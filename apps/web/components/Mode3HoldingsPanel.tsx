@@ -173,7 +173,7 @@ function formatThresholdLabel(amount: bigint, meta: Mode3TokenMeta): string {
   if (meta.decimalsKnown === false) {
     return `>= ${amount.toString()} base units of ${meta.symbol} (token decimals unverified)`
   }
-  return `>= ${formatBaseUnits(amount, meta.decimals)} ${meta.symbol}`
+  return `>= ${formatExactBaseUnits(amount, meta.decimals)} ${meta.symbol}`
 }
 
 function parseHumanToBaseUnits(
@@ -956,7 +956,7 @@ export function Mode3HoldingsPanel({
                 (mintOwner === CLASSIC_TOKEN_PROGRAM_ID || mintOwner === TOKEN_2022_PROGRAM_ID)
               ) {
                 const mintBytes = fromBase64(mintB64)
-                if (mintBytes.byteLength >= 82 && mintBytes[45] === 1 && mintBytes[44]! <= 255) {
+                if (mintBytes.byteLength >= 82 && mintBytes[45] === 1) {
                   resolvedDecimalsMap.set(extraMintsToResolve[mIdx]!, mintBytes[44]!)
                 }
               }
@@ -1257,7 +1257,7 @@ export function Mode3HoldingsPanel({
           if (proofThr < reqThr) {
             if (meta.decimalsKnown !== false) {
               throw new Error(
-                `Proof only proves ${formatThresholdLabel(proofThr, meta)}, which is below your required ${formatBaseUnits(reqThr, meta.decimals)} ${meta.symbol}.`,
+                `Proof only proves ${formatThresholdLabel(proofThr, meta)}, which is below your required ${formatExactBaseUnits(reqThr, meta.decimals)} ${meta.symbol}.`,
               )
             }
             throw new Error(

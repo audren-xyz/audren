@@ -113,6 +113,7 @@ import {
   encryptSelfNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
+  serializeSelectiveDisclosureProof,
   formatAudrenAddress,
   formatAudrenFullAddress,
   formatPaymentId,
@@ -1448,7 +1449,12 @@ async function ensurePoolPagesPreIxs(params: {
     const body = (await resp.json().catch(() => ({}))) as {
       accounts?: Array<string | null>
       owners?: Array<string | null>
-      lamports?: Array<number | null>
+      lamports?: Array<number | string | null>
+    }
+    const parseLamp = (raw: number | string | null | undefined): bigint => {
+      if (typeof raw === 'string' && /^\d+$/.test(raw)) return BigInt(raw)
+      if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return BigInt(raw)
+      return 0n
     }
     if (resp.ok && Array.isArray(body.accounts) && body.accounts.length === candidates.length + 1) {
       for (let i = 0; i < candidates.length; i++) {
@@ -1457,11 +1463,14 @@ async function ensurePoolPagesPreIxs(params: {
         const decodedLen = b64 ? fromBase64(b64).byteLength : 0
         if (owner === AUDREN_PROGRAM_ID && decodedLen >= 64) {
           existingPages.add(candidates[i]!.pda)
-        } else if (typeof body.lamports?.[i] === 'number' && body.lamports[i]! > 0) {
-          pagePrefundedLamports.set(candidates[i]!.pda, BigInt(body.lamports[i]!))
+        } else {
+          const prefunded = parseLamp(body.lamports?.[i])
+          if (prefunded > 0n) {
+            pagePrefundedLamports.set(candidates[i]!.pda, prefunded)
+          }
         }
       }
-      const rawVaultLamports = BigInt(body.lamports?.[candidates.length] ?? 0)
+      const rawVaultLamports = parseLamp(body.lamports?.[candidates.length])
       vaultAvail =
         rawVaultLamports > liveRent.rentVaultReserve
           ? rawVaultLamports - liveRent.rentVaultReserve
@@ -1797,6 +1806,18 @@ export function LiveWalletVault({
   const [useRelayer, setUseRelayer] = useState(true)
   const [economyMode, setEconomyMode] = useState(false)
 
+  const getScopedGatewayHoldingsProof = useCallback((targetRelayUrl: string): string | undefined => {
+    const auth = gatewayAuthRef.current
+    const proofHdr = auth.holdingsProof.trim()
+    const targetOrigin = getUrlOriginSafe(targetRelayUrl)
+    if (!proofHdr || !auth.origin || targetOrigin !== auth.origin) return undefined
+    try {
+      return normalizeGatewayHoldingsProof(proofHdr)
+    } catch {
+      return undefined
+    }
+  }, [])
+
   const createRelayClient = useCallback((targetRelayUrl: string) => {
     const auth = gatewayAuthRef.current
     const tok = auth.token.trim()
@@ -2036,7 +2057,11 @@ export function LiveWalletVault({
       }
       try {
         const client = createRelayClient(targetRelayUrl)
-        const info = await client.getInfo(targetCluster)
+        const scopedProof = getScopedGatewayHoldingsProof(targetRelayUrl)
+        const info = await client.getInfo(
+          targetCluster,
+          scopedProof ? { holdingsProof: scopedProof } : undefined,
+        )
         if (!isCurrentTarget()) return null
         relayInfoCacheRef.current = { scope, fetchedAt: Date.now(), info }
         relayInfoErrorCacheRef.current = null
@@ -2055,7 +2080,7 @@ export function LiveWalletVault({
         return null
       }
     },
-    [createRelayClient, gatewayAuthEpoch, validateGatewayHoldingsPolicy],
+    [createRelayClient, gatewayAuthEpoch, getScopedGatewayHoldingsProof, validateGatewayHoldingsPolicy],
   )
 
   // Eagerly discover active Gateway metadata & Mode 3 VIP policy whenever the gateway or cluster changes.
@@ -6757,7 +6782,11 @@ export function LiveWalletVault({
       if (useRelayer) {
         if (!isVaultActive()) return
         setStatusMsg('Querying Gateway fee quote…')
-        const info = await relayClient.getInfo(targetCluster)
+        const scopedProof = getScopedGatewayHoldingsProof(relayUrl)
+        const info = await relayClient.getInfo(
+          targetCluster,
+          scopedProof ? { holdingsProof: scopedProof } : undefined,
+        )
         if (!isVaultActive()) return
         if (!info.relayerPubkey) throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
         if (mode === 'send') {
@@ -7724,7 +7753,11 @@ export function LiveWalletVault({
       if (useRelayer) {
         if (!isVaultActive()) return null
         setStatusMsg('Querying Gateway fee quote…')
-        const relayInfo = await relayClient.getInfo(targetCluster)
+        const scopedProof = getScopedGatewayHoldingsProof(relayUrl)
+        const relayInfo = await relayClient.getInfo(
+          targetCluster,
+          scopedProof ? { holdingsProof: scopedProof } : undefined,
+        )
         if (!isVaultActive()) return null
         if (!relayInfo.relayerPubkey) {
           throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
@@ -8854,7 +8887,11 @@ export function LiveWalletVault({
       )
 
       if (useRelayer) {
-        const info = await relayClient.getInfo(targetCluster)
+        const scopedProof = getScopedGatewayHoldingsProof(relayUrl)
+        const info = await relayClient.getInfo(
+          targetCluster,
+          scopedProof ? { holdingsProof: scopedProof } : undefined,
+        )
         if (!isVaultActive()) return
         if (!info.relayerPubkey) throw new Error(`Gateway missing fee payer for ${targetCluster}`)
         const activePool = Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
@@ -11171,23 +11208,7 @@ export function LiveWalletVault({
     verifyReceiptSeqRef.current += 1
     setVerifyingReceipt(false)
     const proof = exportSelectiveDisclosureProof(complianceNote, keys.spendPkBytes)
-    const json = JSON.stringify(
-      {
-        protocolVersion: PROTOCOL_VERSION,
-        poolId: complianceNote.poolId,
-        bundleIndex: proof.bundleIndex.toString(),
-        slotInBundle: proof.slotInBundle,
-        recipientSpendPkHex: toHex(proof.recipientSpendPk),
-        tweakHex: toHex(proof.tweak),
-        effectiveBlindingHex: toHex(proof.effectiveBlinding),
-        stealthOwnerHex: toHex(proof.stealthOwner),
-        mint: base58Encode(proof.mint),
-        amount: proof.amount.toString(),
-        commitmentHex: toHex(proof.commitment),
-      },
-      null,
-      2,
-    )
+    const json = serializeSelectiveDisclosureProof(proof, complianceNote.poolId)
     setReceiptJson(json)
     setReceiptVerdict(null)
     setReceiptVerdictDetail(null)
@@ -11935,7 +11956,12 @@ export function LiveWalletVault({
         normalized,
         Object.keys(opts).length > 0 ? opts : undefined,
       )
-      const info = await probeClient.getInfo(cluster)
+      // Codex R4 M10: pass explicit per-request holdingsProof on /v1/info so testing a
+      // require_proof Gateway protecting /v1/info succeeds cleanly.
+      const info = await probeClient.getInfo(
+        cluster,
+        testHoldingsProof ? { holdingsProof: testHoldingsProof } : undefined,
+      )
       const healthWarn = describeGatewayInfoHealth(normalized, cluster, info)
       if (healthWarn) {
         setGatewayTestResult({ ok: true, warn: true, text: healthWarn })

@@ -589,11 +589,16 @@ export function GatewaysExperience() {
       checkU64BaseUnits(wsolMinLamports, 'WSOL minFeeBaseUnits')
       checkU64BaseUnits(usdcMinUnits, 'USDC minFeeBaseUnits')
       checkU64BaseUnits(flatTollLamports, 'WSOL flatTollBaseUnits')
+      // Codex R4 M8: Resolve the exact effective defaults used by `generatedWrangler` BEFORE
+      // checking `bps <= maxFeeBps` so setting bps=500 with a blank maxFeeBps (default 450)
+      // fails validation instead of silently emitting an invalid schedule that Gateway rejects.
       const bpsTrim = swapWithdrawBps.trim()
       const maxTrim = maxFeeBps.trim()
-      if (/^\d+$/.test(bpsTrim) && /^\d+$/.test(maxTrim) && Number(bpsTrim) > Number(maxTrim)) {
+      const effectiveBps = /^\d+$/.test(bpsTrim) ? Number(bpsTrim) : 0
+      const effectiveMaxBps = /^\d+$/.test(maxTrim) ? Number(maxTrim) : 450
+      if (effectiveBps > effectiveMaxBps) {
         issues.push(
-          `FEE_SCHEDULE bps (${bpsTrim}) cannot exceed maxFeeBps (${maxTrim}). Lower bps or raise maxFeeBps.`,
+          `FEE_SCHEDULE bps (${effectiveBps}) cannot exceed maxFeeBps (${effectiveMaxBps}). Lower bps or raise maxFeeBps.`,
         )
       }
     }

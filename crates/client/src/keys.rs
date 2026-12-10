@@ -1089,6 +1089,133 @@ impl SelectiveDisclosureProof {
             }
         }
     }
+
+    /// Serialize this Mode 1 selective-disclosure receipt to the canonical portable JSON schema
+    /// shared across Rust, TypeScript (`serializeSelectiveDisclosureProof`), and the Web Vault
+    /// (`protocolVersion`, `poolId`, stringified `bundleIndex`/`amount`, base58 `mint`, and lowercase hex scalars).
+    pub fn to_canonical_json(&self, pool_id: u32) -> Result<String, ClientError> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CanonicalReceipt<'a> {
+            protocol_version: u8,
+            pool_id: u32,
+            bundle_index: String,
+            slot_in_bundle: u8,
+            recipient_spend_pk_hex: String,
+            tweak_hex: String,
+            effective_blinding_hex: String,
+            stealth_owner_hex: String,
+            mint: String,
+            amount: String,
+            commitment_hex: String,
+            #[serde(skip)]
+            _phantom: core::marker::PhantomData<&'a ()>,
+        }
+        let encode_hex32 = |bytes: &[u8; 32]| -> String {
+            const LUT: &[u8; 16] = b"0123456789abcdef";
+            let mut s = String::with_capacity(64);
+            for &b in bytes {
+                s.push(LUT[(b >> 4) as usize] as char);
+                s.push(LUT[(b & 0x0f) as usize] as char);
+            }
+            s
+        };
+        let wire = CanonicalReceipt {
+            protocol_version: audren_core::PROTOCOL_VERSION,
+            pool_id,
+            bundle_index: self.bundle_index.to_string(),
+            slot_in_bundle: self.slot_in_bundle,
+            recipient_spend_pk_hex: encode_hex32(&self.recipient_spend_pk),
+            tweak_hex: encode_hex32(&self.tweak),
+            effective_blinding_hex: encode_hex32(&self.effective_blinding),
+            stealth_owner_hex: encode_hex32(&self.stealth_owner),
+            mint: bs58::encode(self.mint).into_string(),
+            amount: self.amount.to_string(),
+            commitment_hex: encode_hex32(&self.commitment),
+            _phantom: core::marker::PhantomData,
+        };
+        serde_json::to_string_pretty(&wire)
+            .map_err(|_| ClientError::InvalidEncoding("failed to serialize canonical Mode 1 receipt"))
+    }
+
+    /// Parse a canonical portable Mode 1 receipt JSON string produced by Rust, TypeScript, or Web Vault.
+    pub fn from_canonical_json(json: &str) -> Result<(u32, Self), ClientError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct CanonicalReceiptDe {
+            protocol_version: u8,
+            pool_id: u32,
+            bundle_index: String,
+            slot_in_bundle: u8,
+            recipient_spend_pk_hex: String,
+            tweak_hex: String,
+            effective_blinding_hex: String,
+            stealth_owner_hex: String,
+            mint: String,
+            amount: String,
+            commitment_hex: String,
+        }
+        let wire: CanonicalReceiptDe = serde_json::from_str(json)
+            .map_err(|_| ClientError::InvalidEncoding("invalid canonical Mode 1 receipt JSON"))?;
+        if wire.protocol_version != audren_core::PROTOCOL_VERSION {
+            return Err(ClientError::InvalidEncoding(
+                "unsupported Mode 1 receipt protocolVersion",
+            ));
+        }
+        let parse_u64_strict = |s: &str| -> Result<u64, ClientError> {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(ClientError::InvalidEncoding("invalid decimal u64 in Mode 1 receipt"));
+            }
+            if s.len() > 1 && s.starts_with('0') {
+                return Err(ClientError::InvalidEncoding("leading zeros disallowed in Mode 1 receipt u64"));
+            }
+            s.parse::<u64>()
+                .map_err(|_| ClientError::InvalidEncoding("u64 overflow in Mode 1 receipt"))
+        };
+        let parse_hex32 = |s: &str| -> Result<[u8; 32], ClientError> {
+            let trimmed = s.strip_prefix("0x").unwrap_or(s);
+            if trimmed.len() != 64 || !trimmed.is_ascii() {
+                return Err(ClientError::InvalidEncoding("expected 64-char hex scalar in Mode 1 receipt"));
+            }
+            let nibble = |b: u8| -> Result<u8, ClientError> {
+                match b {
+                    b'0'..=b'9' => Ok(b - b'0'),
+                    b'a'..=b'f' => Ok(b - b'a' + 10),
+                    b'A'..=b'F' => Ok(b - b'A' + 10),
+                    _ => Err(ClientError::InvalidEncoding("invalid hex scalar in Mode 1 receipt")),
+                }
+            };
+            let raw = trimmed.as_bytes();
+            let mut arr = [0u8; 32];
+            for i in 0..32 {
+                arr[i] = (nibble(raw[i * 2])? << 4) | nibble(raw[i * 2 + 1])?;
+            }
+            Ok(arr)
+        };
+        let mint_vec = bs58::decode(wire.mint.trim())
+            .into_vec()
+            .map_err(|_| ClientError::InvalidEncoding("invalid base58 mint in Mode 1 receipt"))?;
+        let mint: [u8; 32] = mint_vec
+            .try_into()
+            .map_err(|_| ClientError::InvalidEncoding("mint must decode to 32 bytes in Mode 1 receipt"))?;
+        let proof = Self {
+            recipient_spend_pk: parse_hex32(&wire.recipient_spend_pk_hex)?,
+            mint,
+            amount: parse_u64_strict(&wire.amount)?,
+            tweak: parse_hex32(&wire.tweak_hex)?,
+            effective_blinding: parse_hex32(&wire.effective_blinding_hex)?,
+            stealth_owner: parse_hex32(&wire.stealth_owner_hex)?,
+            commitment: parse_hex32(&wire.commitment_hex)?,
+            bundle_index: parse_u64_strict(&wire.bundle_index)?,
+            slot_in_bundle: wire.slot_in_bundle,
+        };
+        if !proof.verify_field_consistency() {
+            return Err(ClientError::InvalidEncoding(
+                "Mode 1 receipt failed cryptographic field consistency",
+            ));
+        }
+        Ok((wire.pool_id, proof))
+    }
 }
 
 // =============================================================================

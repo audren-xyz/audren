@@ -123,7 +123,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 
 - **Pinned operator tools:** Docker, Rust `1.97.1`, Python `>= 3.11`, Node `22+`, `pnpm 10`, `solana` CLI `4.3.0`, `solana-verify` `v0.5.2`, `gh` CLI, and `npx` (`@solana-program/program-metadata@0.11.0`).
 - **Solana cluster credentials:** Export `MAINNET_RPC_URL`, `DEVNET_RPC_URL`, and `AUDREN_KEYPAIR_PATH` via environment variables (or `AUDREN_ENV_FILE`). Supports hardware multisig buffer workflows via `scripts/upgrade-program.sh`.
-- **Cloudflare Worker credentials:** Local deploys read gitignored `apps/web/wrangler.prod.jsonc`; CI/CD reads the `main`-locked GitHub `production` environment secrets.
+- **Cloudflare Worker credentials & GitHub Actions CD opt-in:** Local deploys read gitignored `apps/web/wrangler.prod.jsonc`; automated `.github/workflows/deploy.yml` runs on `main` require repository variable `ENABLE_PRODUCTION_CD=true` alongside the `main`-locked GitHub `production` environment secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WRANGLER_WEB_PROD_CONFIG`) — or trigger manually via `workflow_dispatch`.
 - **Immutable release tags:** GitHub tag ruleset `"Protect release tags"` locks `refs/tags/v*` with zero bypass actors.
 
 ### Exact 2-Commit Mainnet Release Sequence
@@ -133,7 +133,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.4 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.5 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

@@ -1427,6 +1427,56 @@ const IDEMPOTENT_RPC_METHODS = new Set([
   'simulateTransaction',
 ])
 
+function parseRpcJsonLosslessLamports(rawText: string): unknown {
+  let out = ''
+  let i = 0
+  const n = rawText.length
+  while (i < n) {
+    const ch = rawText[i]!
+    if (ch === '"') {
+      const start = i
+      i++
+      while (i < n) {
+        const c = rawText[i]!
+        if (c === '\\') {
+          i += 2
+        } else if (c === '"') {
+          i++
+          break
+        } else {
+          i++
+        }
+      }
+      const keyToken = rawText.slice(start, i)
+      out += keyToken
+      if (keyToken === '"lamports"') {
+        let j = i
+        while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+          j++
+        }
+        if (j < n && rawText[j] === ':') {
+          j++
+          while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+            j++
+          }
+          const numStart = j
+          while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') {
+            j++
+          }
+          if (j > numStart && rawText[j] !== '.' && rawText[j] !== 'e' && rawText[j] !== 'E') {
+            out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"'
+            i = j
+          }
+        }
+      }
+    } else {
+      out += ch
+      i++
+    }
+  }
+  return JSON.parse(out)
+}
+
 async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: unknown[]): Promise<T> {
   const rpcUrls = getRpcUrls(env, cluster)
   const canRetry = IDEMPOTENT_RPC_METHODS.has(method)
@@ -1507,7 +1557,11 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       }
       let json: { result?: T; error?: { code?: number; message?: string; data?: unknown } }
       try {
-        json = (await res.json()) as { result?: T; error?: { code?: number; message?: string; data?: unknown } }
+        const rawText = await res.text()
+        json = parseRpcJsonLosslessLamports(rawText) as {
+          result?: T
+          error?: { code?: number; message?: string; data?: unknown }
+        }
       } catch {
         if (thisAttemptPossiblyDelivered) anyBroadcastPossiblyDelivered = true
         lastErr = new WorkerHttpError(502, `Solana RPC ${method} invalid JSON response`, 'RPC_UNAVAILABLE')
@@ -1921,14 +1975,14 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
   let totalB64Chars = 0
   const out: Array<string | null> = []
   const owners: Array<string | null> = []
-  const lamports: Array<number | null> = []
+  const lamports: Array<number | string | null> = []
   const rpcCfg: { encoding: 'base64'; commitment: 'confirmed' | 'finalized'; dataSlice: { offset: number; length: number } } = {
     encoding: 'base64',
     commitment,
     dataSlice: effectiveDataSlice,
   }
   const res = await solanaRpc<{
-    value?: Array<{ data: [string, string]; owner?: string; lamports?: number } | null>
+    value?: Array<{ data: [string, string]; owner?: string; lamports?: number | string } | null>
   }>(env, cluster, 'getMultipleAccounts', [addresses, rpcCfg])
   if (!Array.isArray(res?.value) || res.value.length !== addresses.length) {
     throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned unexpected response', 'RPC_UNAVAILABLE')
@@ -1946,7 +2000,15 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     }
     out.push(b64)
     owners.push(res.value[i]?.owner ?? null)
-    lamports.push(typeof res.value[i]?.lamports === 'number' ? res.value[i]!.lamports! : null)
+    const rawLamports = res.value[i]?.lamports
+    if (typeof rawLamports === 'string' && /^\d+$/.test(rawLamports)) {
+      const bi = BigInt(rawLamports)
+      lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : rawLamports)
+    } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
+      lamports.push(rawLamports)
+    } else {
+      lamports.push(null)
+    }
   }
   return jsonResponse({ cluster, accounts: out, owners, lamports })
 }

@@ -167,7 +167,9 @@ export type AudrenGatewayErrorCode =
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
   | 'INVALID_RESPONSE'
+  | 'INVALID_FEE_QUOTE'
   | 'INVALID_SUBMIT_RESPONSE'
+  | 'GATEWAY_ERROR'
   | 'RESPONSE_TOO_LARGE'
   | 'UNEXPECTED_REDIRECT';
 
@@ -367,28 +369,28 @@ export function isGatewayVerifierDomainAllowed(
 }
 
 export interface RelayInfoResponse {
-  spec?: string;
+  spec: 'audren-gateway/v1';
   configured: boolean;
   protocolVersion: number;
   cluster: RelayCluster;
-  programId?: string;
-  allowedPoolIds?: number[];
+  programId: string;
+  allowedPoolIds: number[];
   relayerPubkey: string | null;
   relayerPubkeys?: string[];
   lowBalance?: boolean;
   /** Explicit escrow shard IDs (`0..=15`) permitted by this Gateway (omitted or all 16 when unrestricted). */
   escrowShards?: number[];
-  feeOwner?: string | null;
+  feeOwner: string | null;
   relayerShieldedAddress?: string | null;
-  rootsPda?: string | null;
+  rootsPda: string;
   rootHistory?: RelayRootHistoryInfo | null;
   balanceSol: null;
   rentSchedule?: RelayRentSchedule | null;
-  feeModel?: 'free' | 'offchain' | 'onchain' | 'hybrid' | string;
-  acceptedFeeMints?: string[];
-  capabilities?: string[];
-  auth?: RelayAuthInfo;
-  limits?: RelayLimitsInfo;
+  feeModel: 'free' | 'offchain' | 'onchain' | 'hybrid';
+  acceptedFeeMints: string[];
+  capabilities: string[];
+  auth: RelayAuthInfo;
+  limits: RelayLimitsInfo;
   supportedOperations?: {
     transfer?: {
       maxBatchSize?: number;
@@ -397,7 +399,7 @@ export interface RelayInfoResponse {
     };
     [key: string]: unknown;
   };
-  policy?: {
+  policy: {
     baseSwapFeeBps?: number;
     maxSelfPayBps?: number;
     microSwapFeeBps?: number;
@@ -445,13 +447,13 @@ export interface RelayFeeQuoteResponse {
   ok: boolean;
   cluster: RelayCluster;
   op: RelayOperation;
-  relayerPubkey?: string | null;
-  feeOwner?: string | null;
+  relayerPubkey: string | null;
+  feeOwner: string | null;
   billingMode: 'self_paying' | 'sponsored';
   feeSide: 'in' | 'out' | 'shielded_cm2';
   feeMint: string;
   feeTokenProgram: string | null;
-  feeDecimals?: number;
+  feeDecimals: number;
   feeRecipient: string | null;
   feeShieldedAddress: string | null;
   feeRecipientExists: boolean;
@@ -464,7 +466,7 @@ export interface RelayFeeQuoteResponse {
   maxFeeBps: number | null;
   estimatedRelayCostLamports: string;
   estimatedRelayCostUsd: number | null;
-  validUntilUnix?: number;
+  validUntilUnix: number;
   reason: string;
   [key: string]: unknown;
 }
@@ -972,6 +974,12 @@ export class AudrenGatewayClient {
       `/v1/info${query}`,
       this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
+    if (info.spec !== 'audren-gateway/v1') {
+      throw new AudrenGatewayError(
+        `Gateway discovery response has invalid or missing spec (${String(info.spec)})`,
+        { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
+      );
+    }
     if (
       typeof info.protocolVersion !== 'number' ||
       !Number.isInteger(info.protocolVersion) ||
@@ -994,11 +1002,91 @@ export class AudrenGatewayClient {
         { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
       );
     }
+    const assertInfoPubkey = (field: string, value: unknown, allowNull: boolean): void => {
+      if (allowNull && value === null) return;
+      if (typeof value !== 'string' || value.trim().length === 0) {
+        throw new AudrenGatewayError(`Gateway discovery response has invalid or missing ${field}`, {
+          status: 502,
+          code: 'INVALID_RESPONSE',
+          details: info as unknown as Record<string, unknown>,
+        });
+      }
+      try {
+        toPubkeyBytes(value);
+      } catch {
+        throw new AudrenGatewayError(`Gateway discovery response has malformed ${field} pubkey`, {
+          status: 502,
+          code: 'INVALID_RESPONSE',
+          details: info as unknown as Record<string, unknown>,
+        });
+      }
+    };
+    assertInfoPubkey('programId', info.programId, false);
+    assertInfoPubkey('rootsPda', info.rootsPda, false);
+    assertInfoPubkey('relayerPubkey', info.relayerPubkey, true);
+    assertInfoPubkey('feeOwner', info.feeOwner, true);
+    if (info.relayerPubkeys !== undefined) {
+      if (!Array.isArray(info.relayerPubkeys)) {
+        throw new AudrenGatewayError('Gateway discovery response has invalid relayerPubkeys', {
+          status: 502,
+          code: 'INVALID_RESPONSE',
+          details: info as unknown as Record<string, unknown>,
+        });
+      }
+      for (const pk of info.relayerPubkeys) assertInfoPubkey('relayerPubkeys[]', pk, false);
+    }
     if (
-      info.relayerPubkey !== null &&
-      (typeof info.relayerPubkey !== 'string' || info.relayerPubkey.trim().length === 0)
+      !Array.isArray(info.allowedPoolIds) ||
+      !info.allowedPoolIds.every((id) => typeof id === 'number' && Number.isInteger(id) && id >= 0)
     ) {
-      throw new AudrenGatewayError('Gateway discovery response has invalid relayerPubkey', {
+      throw new AudrenGatewayError('Gateway discovery response has invalid or missing allowedPoolIds', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      info.feeModel !== 'free' &&
+      info.feeModel !== 'offchain' &&
+      info.feeModel !== 'onchain' &&
+      info.feeModel !== 'hybrid'
+    ) {
+      throw new AudrenGatewayError(
+        `Gateway discovery response has invalid or missing feeModel (${String(info.feeModel)})`,
+        { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
+      );
+    }
+    if (!Array.isArray(info.acceptedFeeMints)) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid or missing acceptedFeeMints', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    for (const mint of info.acceptedFeeMints) assertInfoPubkey('acceptedFeeMints[]', mint, false);
+    if (!Array.isArray(info.capabilities) || !info.capabilities.every((c) => typeof c === 'string')) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid or missing capabilities', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (!info.auth || typeof info.auth !== 'object' || Array.isArray(info.auth)) {
+      throw new AudrenGatewayError('Gateway discovery response has missing or invalid auth object', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (!info.limits || typeof info.limits !== 'object' || Array.isArray(info.limits)) {
+      throw new AudrenGatewayError('Gateway discovery response has missing or invalid limits object', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (!info.policy || typeof info.policy !== 'object' || Array.isArray(info.policy)) {
+      throw new AudrenGatewayError('Gateway discovery response has missing or invalid policy object', {
         status: 502,
         code: 'INVALID_RESPONSE',
         details: info as unknown as Record<string, unknown>,
@@ -1176,7 +1264,13 @@ export class AudrenGatewayClient {
       ['feeRecipient', quote.feeRecipient],
       ['feeTokenProgram', quote.feeTokenProgram],
     ] as const) {
-      if (val !== undefined && val !== null) {
+      if (!(field in quote) || val === undefined) {
+        throw new AudrenGatewayError(`Gateway omitted required ${field} in fee quote`, {
+          status: 502,
+          code: 'INVALID_FEE_QUOTE',
+        });
+      }
+      if (val !== null) {
         if (typeof val !== 'string') {
           throw new AudrenGatewayError(`Gateway returned non-string ${field} in fee quote`, {
             status: 502,
@@ -1192,6 +1286,65 @@ export class AudrenGatewayClient {
           });
         }
       }
+    }
+    if (
+      !('feeShieldedAddress' in quote) ||
+      (quote.feeShieldedAddress !== null &&
+        (typeof quote.feeShieldedAddress !== 'string' || quote.feeShieldedAddress.trim().length === 0))
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid or missing feeShieldedAddress in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      typeof quote.feeDecimals !== 'number' ||
+      !Number.isInteger(quote.feeDecimals) ||
+      quote.feeDecimals < 0 ||
+      quote.feeDecimals > 255
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid or missing feeDecimals in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      typeof quote.estimatedRelayCostLamports !== 'string' ||
+      !/^(0|[1-9]\d*)$/.test(quote.estimatedRelayCostLamports) ||
+      BigInt(quote.estimatedRelayCostLamports) > U64_MAX
+    ) {
+      throw new AudrenGatewayError(
+        'Gateway returned invalid or missing estimatedRelayCostLamports in fee quote',
+        { status: 502, code: 'INVALID_FEE_QUOTE' },
+      );
+    }
+    if (
+      !('estimatedRelayCostUsd' in quote) ||
+      (quote.estimatedRelayCostUsd !== null &&
+        (typeof quote.estimatedRelayCostUsd !== 'number' ||
+          !Number.isFinite(quote.estimatedRelayCostUsd) ||
+          quote.estimatedRelayCostUsd < 0))
+    ) {
+      throw new AudrenGatewayError(
+        'Gateway returned invalid or missing estimatedRelayCostUsd in fee quote',
+        { status: 502, code: 'INVALID_FEE_QUOTE' },
+      );
+    }
+    if (
+      typeof quote.validUntilUnix !== 'number' ||
+      !Number.isSafeInteger(quote.validUntilUnix) ||
+      quote.validUntilUnix <= 0
+    ) {
+      throw new AudrenGatewayError('Gateway returned invalid or missing validUntilUnix in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (typeof quote.reason !== 'string') {
+      throw new AudrenGatewayError('Gateway returned invalid or missing reason in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
     }
     const feeRaw = quote.relayerFee;
     if (

@@ -166,7 +166,66 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-/** Perform an ordinary Solana JSON-RPC `getMultipleAccounts` call (chunked to <= 100 accounts). */
+/**
+ * Parse a Solana JSON-RPC response string while quoting bare `"lamports"` integer literals so
+ * valid u64 lamport balances above `Number.MAX_SAFE_INTEGER` (`9007199254740991`) never suffer
+ * silent IEEE-754 rounding before `BigInt` conversion (Codex R4 L5).
+ */
+function parseJsonLosslessLamports(rawText: string): unknown {
+  let out = '';
+  let i = 0;
+  const n = rawText.length;
+  while (i < n) {
+    const ch = rawText[i]!;
+    if (ch === '"') {
+      const start = i;
+      i++;
+      while (i < n) {
+        const c = rawText[i]!;
+        if (c === '\\') {
+          i += 2;
+        } else if (c === '"') {
+          i++;
+          break;
+        } else {
+          i++;
+        }
+      }
+      const keyToken = rawText.slice(start, i);
+      out += keyToken;
+      if (keyToken === '"lamports"') {
+        let j = i;
+        while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+          j++;
+        }
+        if (j < n && rawText[j] === ':') {
+          j++;
+          while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+            j++;
+          }
+          const numStart = j;
+          while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') {
+            j++;
+          }
+          if (j > numStart && rawText[j] !== '.' && rawText[j] !== 'e' && rawText[j] !== 'E') {
+            out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"';
+            i = j;
+          }
+        }
+      }
+    } else {
+      out += ch;
+      i++;
+    }
+  }
+  return JSON.parse(out);
+}
+
+/**
+ * Perform an ordinary Solana JSON-RPC `getMultipleAccounts` call (chunked to <= 100 accounts).
+ * Returns `contextSlot: null` when multiple chunks disagree on snapshot slot (with exact
+ * per-chunk slots exposed in `chunkSlots`) so mixed-slot reads never masquerade as one slot.
+ */
 export async function fetchMultipleAccountsRpc(
   rpcUrl: string,
   addresses: readonly string[],
@@ -175,14 +234,20 @@ export async function fetchMultipleAccountsRpc(
     fetchImpl?: typeof fetch;
     headers?: Record<string, string>;
   },
-): Promise<{ contextSlot: bigint | null; accounts: Array<RpcAccountInfo | null> }> {
+): Promise<{
+  contextSlot: bigint | null;
+  chunkSlots: Array<bigint | null>;
+  accounts: Array<RpcAccountInfo | null>;
+}> {
   const fetchFn = options?.fetchImpl ?? globalThis.fetch;
   if (typeof fetchFn !== 'function') {
     throw new Error('fetch is unavailable; pass options.fetchImpl');
   }
   const commitment = options?.commitment ?? 'confirmed';
   const accounts: Array<RpcAccountInfo | null> = [];
+  const chunkSlots: Array<bigint | null> = [];
   let contextSlot: bigint | null = null;
+  let slotDiverged = false;
 
   for (let i = 0; i < addresses.length; i += RPC_BATCH_CHUNK) {
     const chunk = addresses.slice(i, i + RPC_BATCH_CHUNK);
@@ -202,14 +267,15 @@ export async function fetchMultipleAccountsRpc(
     if (!res.ok) {
       throw new Error(`Solana RPC getMultipleAccounts HTTP ${res.status}`);
     }
-    const body = (await res.json()) as {
+    const rawText = await res.text();
+    const body = parseJsonLosslessLamports(rawText) as {
       error?: { message?: string; code?: number };
       result?: {
         context?: { slot?: number };
         value?: Array<{
           data?: [string, string] | string;
           owner?: string;
-          lamports?: number;
+          lamports?: string | number;
         } | null>;
       };
     };
@@ -222,8 +288,18 @@ export async function fetchMultipleAccountsRpc(
     if (!Array.isArray(vals) || vals.length !== chunk.length) {
       throw new Error('Solana RPC getMultipleAccounts returned mismatched account count');
     }
-    if (typeof body.result?.context?.slot === 'number') {
-      contextSlot = BigInt(body.result.context.slot);
+    const chunkSlot =
+      typeof body.result?.context?.slot === 'number' &&
+      Number.isSafeInteger(body.result.context.slot) &&
+      body.result.context.slot >= 0
+        ? BigInt(body.result.context.slot)
+        : null;
+    chunkSlots.push(chunkSlot);
+    if (chunkSlots.length === 1) {
+      contextSlot = chunkSlot;
+    } else if (chunkSlot === null || contextSlot === null || chunkSlot !== contextSlot) {
+      slotDiverged = true;
+      contextSlot = null;
     }
     for (const entry of vals) {
       if (!entry) {
@@ -233,15 +309,29 @@ export async function fetchMultipleAccountsRpc(
         if (typeof b64 !== 'string' || typeof entry.owner !== 'string') {
           throw new Error('Malformed account info from Solana RPC');
         }
+        let lamportsBig = 0n;
+        if (typeof entry.lamports === 'string') {
+          if (!/^\d+$/.test(entry.lamports)) {
+            throw new Error('Malformed lamports string from Solana RPC');
+          }
+          lamportsBig = BigInt(entry.lamports);
+        } else if (typeof entry.lamports === 'number') {
+          if (!Number.isSafeInteger(entry.lamports) || entry.lamports < 0) {
+            throw new Error('Unsafe or non-integer lamports value from Solana RPC');
+          }
+          lamportsBig = BigInt(entry.lamports);
+        } else if (entry.lamports !== undefined) {
+          throw new Error('Malformed lamports value from Solana RPC');
+        }
         accounts.push({
           data: base64ToBytes(b64),
           owner: entry.owner,
-          lamports: BigInt(entry.lamports ?? 0),
+          lamports: lamportsBig,
         });
       }
     }
   }
-  return { contextSlot, accounts };
+  return { contextSlot: slotDiverged ? null : contextSlot, chunkSlots, accounts };
 }
 
 /** Validate `GlobalRootHistory` (`AUDQRT01`) ring bounds, epoch consistency, and compressed G1 framing. */

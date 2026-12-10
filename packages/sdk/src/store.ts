@@ -70,7 +70,11 @@ import {
   XWING_CT_LEN,
 } from './constants.js';
 import { attachSecretRedaction, tryDecryptMemoEntry, type DecryptedMemo } from './crypto.js';
-import type { FullViewingKey, SelectiveDisclosureProof } from './keys.js';
+import {
+  verifySelectiveDisclosureFieldConsistency,
+  type FullViewingKey,
+  type SelectiveDisclosureProof,
+} from './keys.js';
 import {
   decodeMemoMeta,
   decodeSiblingRecord,
@@ -79,7 +83,7 @@ import {
   type MemoMeta,
   type SiblingRecord,
 } from './layout.js';
-import { base58Encode } from './pda.js';
+import { base58Decode, base58Encode } from './pda.js';
 import {
   computeBinaryChunk256RootAndSiblings,
   computeDepositBundle,
@@ -345,8 +349,9 @@ export function exportSelectiveDisclosureProof(
     bundleIndex: note.bundleIndex,
     slotInBundle: note.slotInBundle,
   };
-  // Redact console inspection (util.inspect) while preserving normal JSON.stringify serialization
-  // so Mode 1 receipts serialize with all verifiable fields matching Rust `SelectiveDisclosureProof`.
+  // Redact console inspection (util.inspect) while keeping all fields accessible for explicit
+  // portable JSON serialization via `serializeSelectiveDisclosureProof(proof, poolId)` (because
+  // `amount` and `bundleIndex` are `bigint`, plain `JSON.stringify(proof)` throws a TypeError).
   Object.defineProperty(proof, Symbol.for('nodejs.util.inspect.custom'), {
     value: () =>
       `SelectiveDisclosureProof ${JSON.stringify({
@@ -360,6 +365,107 @@ export function exportSelectiveDisclosureProof(
     configurable: true,
   });
   return proof;
+}
+
+/** Canonical portable Mode 1 receipt JSON shape shared across Rust, TypeScript, and Web Vault. */
+export interface SelectiveDisclosureReceiptJson {
+  protocolVersion: number;
+  poolId: number;
+  bundleIndex: string;
+  slotInBundle: number;
+  recipientSpendPkHex: string;
+  tweakHex: string;
+  effectiveBlindingHex: string;
+  stealthOwnerHex: string;
+  mint: string;
+  amount: string;
+  commitmentHex: string;
+}
+
+/**
+ * Serialize a Mode 1 `SelectiveDisclosureProof` into the canonical portable JSON string shared
+ * across Rust (`SelectiveDisclosureProof::to_canonical_json`), TypeScript, and the Web Vault.
+ */
+export function serializeSelectiveDisclosureProof(
+  proof: SelectiveDisclosureProof,
+  poolId = 0,
+): string {
+  if (!Number.isInteger(poolId) || poolId < 0 || poolId > 0xffff_ffff) {
+    throw new RangeError('poolId must be an unsigned 32-bit integer');
+  }
+  const wire: SelectiveDisclosureReceiptJson = {
+    protocolVersion: PROTOCOL_VERSION,
+    poolId,
+    bundleIndex: proof.bundleIndex.toString(),
+    slotInBundle: proof.slotInBundle,
+    recipientSpendPkHex: bytesToHex(proof.recipientSpendPk),
+    tweakHex: bytesToHex(proof.tweak),
+    effectiveBlindingHex: bytesToHex(proof.effectiveBlinding),
+    stealthOwnerHex: bytesToHex(proof.stealthOwner),
+    mint: base58Encode(proof.mint),
+    amount: proof.amount.toString(),
+    commitmentHex: bytesToHex(proof.commitment),
+  };
+  return JSON.stringify(wire, null, 2);
+}
+
+/**
+ * Parse and cryptographically field-verify a canonical portable Mode 1 receipt JSON string
+ * produced by Rust, TypeScript, or the Web Vault.
+ */
+export function parseSelectiveDisclosureProofJson(
+  rawJson: string | SelectiveDisclosureReceiptJson,
+): { protocolVersion: number; poolId: number; proof: SelectiveDisclosureProof } {
+  const data: SelectiveDisclosureReceiptJson =
+    typeof rawJson === 'string'
+      ? (JSON.parse(rawJson) as SelectiveDisclosureReceiptJson)
+      : rawJson;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error('Mode 1 receipt JSON must be an object');
+  }
+  if (data.protocolVersion !== PROTOCOL_VERSION) {
+    throw new Error(`Unsupported Mode 1 receipt protocolVersion (expected ${PROTOCOL_VERSION})`);
+  }
+  if (!Number.isInteger(data.poolId) || data.poolId < 0 || data.poolId > 0xffff_ffff) {
+    throw new Error('Mode 1 receipt poolId must be a uint32 integer');
+  }
+  if (!Number.isInteger(data.slotInBundle) || data.slotInBundle < 0 || data.slotInBundle > 3) {
+    throw new Error('Mode 1 receipt slotInBundle must be in 0..=3');
+  }
+  if (typeof data.mint !== 'string' || data.mint.trim().length === 0) {
+    throw new Error('Mode 1 receipt mint must be a non-empty base58 string');
+  }
+  const mintBytes = base58Decode(data.mint.trim());
+  if (mintBytes.byteLength !== 32) {
+    throw new Error('Mode 1 receipt mint must decode to 32 bytes');
+  }
+  const proof: SelectiveDisclosureProof = {
+    recipientSpendPk: hexToBytesExact(data.recipientSpendPkHex, 32, 'recipientSpendPkHex'),
+    mint: mintBytes,
+    amount: parseStrictJsonU64(data.amount, 'amount'),
+    tweak: hexToBytesExact(data.tweakHex, 32, 'tweakHex'),
+    effectiveBlinding: hexToBytesExact(data.effectiveBlindingHex, 32, 'effectiveBlindingHex'),
+    stealthOwner: hexToBytesExact(data.stealthOwnerHex, 32, 'stealthOwnerHex'),
+    commitment: hexToBytesExact(data.commitmentHex, 32, 'commitmentHex'),
+    bundleIndex: parseStrictJsonU64(data.bundleIndex, 'bundleIndex'),
+    slotInBundle: data.slotInBundle,
+  };
+  if (!verifySelectiveDisclosureFieldConsistency(proof)) {
+    throw new Error('Mode 1 receipt failed cryptographic field consistency');
+  }
+  Object.defineProperty(proof, Symbol.for('nodejs.util.inspect.custom'), {
+    value: () =>
+      `SelectiveDisclosureProof ${JSON.stringify({
+        amount: proof.amount.toString(),
+        bundleIndex: proof.bundleIndex.toString(),
+        slotInBundle: proof.slotInBundle,
+        tweak: '[REDACTED]',
+        effectiveBlinding: '[REDACTED]',
+      })}`,
+    enumerable: false,
+    configurable: true,
+  });
+  return { protocolVersion: data.protocolVersion, poolId: data.poolId, proof };
 }
 
 /**
@@ -723,6 +829,14 @@ export class CompactWalletStore {
       typeof raw === 'string' ? (JSON.parse(raw) as SerializedCompactWalletStore) : raw;
     if (!data || typeof data !== 'object' || data.version !== 2) {
       throw new Error('Invalid or unsupported CompactWalletStore version (expected v2)');
+    }
+    if (
+      typeof data.poolId !== 'number' ||
+      !Number.isInteger(data.poolId) ||
+      data.poolId < 0 ||
+      data.poolId > 0xffff_ffff
+    ) {
+      throw new Error('Invalid or missing CompactWalletStore poolId (expected uint32)');
     }
     const store = new CompactWalletStore(data.poolId, parseStrictJsonU64(data.birthdaySlot, 'birthdaySlot'));
     if (BigInt(data.finalizedSubroots.length) > MAX_SUBROOTS) {
@@ -1426,12 +1540,36 @@ export class CompactWalletStore {
     staged.nextMemoIndex = pendingNextMemo;
     if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
       // Rewind any out-of-order unverified nullifier cursor back to the last verified memo-complete
-      // horizon so newly discovered notes must be checked against those nullifiers before spend.
-      staged.nextNfIndex = staged.verifiedNfHorizon;
+      // horizon, reconciling spend marks at or beyond the new cursor before lowering `nextNfIndex`
+      // (Codex R4 H1).
+      staged.rewindNfCursor(staged.verifiedNfHorizon);
     }
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
     return newNotes.length;
+  }
+
+  /**
+   * Atomically rewind `this.nextNfIndex` to `targetNfIndex`, clearing spend marks observed at
+   * `spentNfIndex >= targetNfIndex` and failing closed if a spent note lacks `spentNfIndex`.
+   */
+  private rewindNfCursor(targetNfIndex: bigint): void {
+    if (this.nextNfIndex <= targetNfIndex) return;
+    for (const note of this.notes) {
+      if (note.spent) {
+        if (note.spentNfIndex === undefined || note.spentNfIndex === null) {
+          throw new Error('cannot rewind nullifier cursor past spent note without spentNfIndex');
+        }
+        if (note.spentNfIndex >= targetNfIndex) {
+          note.spent = false;
+          note.spentNfIndex = null;
+        }
+      }
+    }
+    this.nextNfIndex = targetNfIndex;
+    if (this.verifiedNfHorizon > targetNfIndex) {
+      this.verifiedNfHorizon = targetNfIndex;
+    }
   }
 
   /**
@@ -1556,21 +1694,8 @@ export class CompactWalletStore {
       }
     }
     // Reconcile any unverified nullifiers ingested past `treeHdr.nfCount` back to the
-    // authenticated snapshot head, reversing spend marks observed at `nfIndex >= treeHdr.nfCount`.
-    if (staged.nextNfIndex > treeHdr.nfCount) {
-      for (const note of staged.notes) {
-        if (note.spent) {
-          if (note.spentNfIndex === undefined || note.spentNfIndex === null) {
-            throw new Error('cannot rewind snapshot past spent note without spentNfIndex');
-          }
-          if (note.spentNfIndex >= treeHdr.nfCount) {
-            note.spent = false;
-            note.spentNfIndex = null;
-          }
-        }
-      }
-      staged.nextNfIndex = treeHdr.nfCount;
-    }
+    // authenticated snapshot head using the same single rewind helper as memo discovery.
+    staged.rewindNfCursor(treeHdr.nfCount);
     staged.verifiedNfHorizon =
       staged.nextNfIndex < treeHdr.nfCount ? staged.nextNfIndex : treeHdr.nfCount;
     this.adopt(staged);

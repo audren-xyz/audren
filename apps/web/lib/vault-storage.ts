@@ -92,7 +92,7 @@ async function idbGet(key: string): Promise<string | null> {
       return null
     }
   }
-  return new Promise((resolve) => {
+  const idbVal = await new Promise<string | null>((resolve) => {
     let result: string | null = null
     let settled = false
     const finish = () => {
@@ -118,6 +118,26 @@ async function idbGet(key: string): Promise<string | null> {
       finish()
     }
   })
+  if (idbVal !== null) return idbVal
+  // Codex R4 L1: On IndexedDB miss, check fallback localStorage copy (from a prior session where
+  // IDB was unavailable) and lazily migrate it into IndexedDB so backend transitions never hide
+  // the latest encrypted cache.
+  let fallbackVal: string | null = null
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      fallbackVal = window.localStorage.getItem(key)
+    }
+  } catch {
+    fallbackVal = null
+  }
+  if (fallbackVal !== null) {
+    try {
+      await idbSet(key, fallbackVal)
+    } catch {
+      // Keep returning the readable fallback ciphertext even if lazy migration fails
+    }
+  }
+  return fallbackVal
 }
 
 async function idbSet(key: string, value: string): Promise<void> {
@@ -157,25 +177,46 @@ async function idbSet(key: string, value: string): Promise<void> {
       fail(err)
     }
   })
-}
-
-async function idbDelete(key: string): Promise<void> {
-  // Remove any fallback localStorage copy when accessible (browsers with DOM storage disabled may
-  // lack localStorage while IndexedDB succeeds — only treat localStorage failure as fatal when
-  // IndexedDB is unsupported or also fails).
-  let localStorageErr: unknown = null
+  // Codex R4 L1: Retire any stale fallback copy in localStorage after IndexedDB persists the newer
+  // ciphertext so switching back to fallback mode later cannot resurrect stale data.
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(key)
     }
+  } catch {
+    // ignore when DOM storage is disabled
+  }
+}
+
+async function idbDelete(key: string): Promise<void> {
+  // Codex R4 M7: Distinguish an unavailable/disabled localStorage backend (which cannot retain a
+  // fallback copy) from an accessible localStorage backend whose removeItem() failed so a surviving
+  // encrypted fallback copy is NEVER silently reported as erased.
+  let localStorageRef: Storage | null = null
+  let localStorageAccessErr: unknown = null
+  let localStorageDeleteErr: unknown = null
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      localStorageRef = window.localStorage
+    }
   } catch (err) {
-    localStorageErr = err
+    // Browser blocked DOM storage access entirely (e.g. SecurityError in locked-down iframe);
+    // record access error only in case IndexedDB is also unsupported.
+    localStorageAccessErr = err
+  }
+  if (localStorageRef) {
+    try {
+      localStorageRef.removeItem(key)
+    } catch (err) {
+      localStorageDeleteErr = err
+    }
   }
   const opened = await openVaultDbDetailed()
   if (opened.kind === 'unsupported') {
-    if (localStorageErr) {
-      throw localStorageErr instanceof Error
-        ? localStorageErr
+    const lsErr = localStorageDeleteErr ?? localStorageAccessErr
+    if (lsErr) {
+      throw lsErr instanceof Error
+        ? lsErr
         : new Error('Failed to clear localStorage vault cache copy')
     }
     return
@@ -222,12 +263,17 @@ async function idbDelete(key: string): Promise<void> {
   } catch (err) {
     idbErr = err
   }
-  if (idbErr && localStorageErr) {
+  if (idbErr && localStorageDeleteErr) {
     throw new Error(
-      `Failed to clear both IndexedDB and localStorage vault cache copies (${idbErr instanceof Error ? idbErr.message : String(idbErr)}; ${localStorageErr instanceof Error ? localStorageErr.message : String(localStorageErr)})`,
+      `Failed to clear both IndexedDB and localStorage vault cache copies (${idbErr instanceof Error ? idbErr.message : String(idbErr)}; ${localStorageDeleteErr instanceof Error ? localStorageDeleteErr.message : String(localStorageDeleteErr)})`,
     )
   }
   if (idbErr) throw idbErr
+  if (localStorageDeleteErr) {
+    throw new Error(
+      `Cleared IndexedDB cache, but failed to erase fallback localStorage copy (${localStorageDeleteErr instanceof Error ? localStorageDeleteErr.message : String(localStorageDeleteErr)})`,
+    )
+  }
 }
 
 const COMPACT_STORE_KDF = 'nk-pq1' as const

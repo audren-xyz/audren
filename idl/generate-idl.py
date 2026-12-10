@@ -647,7 +647,7 @@ def build_audren_codama(core: dict) -> dict:
             [
                 ix_acc("feePayer", True, True, ["Rent & transaction fee payer."]),
                 ix_acc("poolState", True, False, ["PoolState PDA."]),
-                ix_acc("roots", True, False, ["GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."]),
+                ix_acc("roots", True, False, ["GlobalRootHistory PDA (created and initialized atomically; always writable)."]),
                 ix_acc("treeState", True, False, ["Unified TreeState PDA."]),
                 ix_acc("rentVault", True, False, ["Pool RentVault sentinel PDA."]),
                 ix_acc("bundlePage0", True, False, ["Initial BundlePage(seq=0) PDA."]),
@@ -695,10 +695,10 @@ def build_audren_codama(core: dict) -> dict:
             tags["TAG_DEPOSIT"],
             [
                 "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update.",
-                "Fixed accounts: 14 accounts (`depositor`..`systemProgram`). `depositor` is writable unless `!DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER` (which supports a read-only PDA depositor for SPL/Token-2022 CPI). Packed flag-selected trailing `remainingAccounts` after `systemProgram` (present ONLY when the corresponding flag bit is set — never padded with placeholders): [kemPage(w) when bit6 `DEPOSIT_FLAG_KEM_CAPSULE`] || [nextBundlePage(w) when bit0] || [nextMemoPage(w) when bit1] || [nextKemPage(w) when bit7] || [rentPayer(w,s) when bit4 `DEPOSIT_FLAG_SEPARATE_RENT_PAYER`] || [optional Token-2022 transfer hook accounts].",
+                "Fixed accounts: 14 accounts (`depositor`..`systemProgram`). `depositor` defaults writable so all standard SOL & SPL deposits work out of the box (callers using `!DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER` for read-only PDA CPIs may downgrade `depositor` to read-only via `audren-cpi` or SDK builders). Packed flag-selected trailing `remainingAccounts` after `systemProgram` (present ONLY when the corresponding flag bit is set — never padded with placeholders): [kemPage(w) when bit6 `DEPOSIT_FLAG_KEM_CAPSULE`] || [nextBundlePage(w) when bit0] || [nextMemoPage(w) when bit1] || [nextKemPage(w) when bit7] || [rentPayer(w,s) when bit4 `DEPOSIT_FLAG_SEPARATE_RENT_PAYER`] || [optional Token-2022 transfer hook accounts].",
             ],
             [
-                ix_acc("depositor", False, True, ["Depositor signer (must be writable unless !NATIVE_SOL && SEPARATE_RENT_PAYER, which supports a read-only PDA depositor)."]),
+                ix_acc("depositor", True, True, ["Depositor signer (writable by default for standard SOL/SPL rent debit; callers using !NATIVE_SOL && SEPARATE_RENT_PAYER may pass a read-only PDA signer)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
                 ix_acc("roots", True, False, ["GlobalRootHistory PDA (updated atomically)."]),
                 ix_acc("vaultAuthority", False, False, ["Unified vault_auth PDA."]),
@@ -788,7 +788,7 @@ def build_audren_codama(core: dict) -> dict:
             [
                 ix_acc("payer", True, True, ["Transaction fee & nullifier rent payer (never signs router CPI)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
-                ix_acc("roots", True, False, ["GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."]),
+                ix_acc("roots", True, False, ["GlobalRootHistory PDA (created and initialized atomically; always writable)."]),
                 ix_acc("nullifier0", True, False, ["Primary NullifierPDA."]),
                 ix_acc("nullifier1", True, False, ["Secondary NullifierPDA (or System Program when economy nf1 == 0)."]),
                 ix_acc("treeState", True, False, ["Unified TreeState PDA."]),
@@ -854,10 +854,10 @@ def build_audren_codama(core: dict) -> dict:
             tags["TAG_UPDATE_POOL"],
             [
                 "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-                "Fixed accounts: [signer, poolState]. `signer` is read-only unless it pays rent for SetGuardian (4) or SetVaultGuard (5) without a separate `rentPayer`. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(r), roots(w)].",
+                "Fixed accounts: [signer, poolState]. `signer` defaults writable so all 10 governance actions (including SetGuardian (4) and SetVaultGuard (5) without a separate `rentPayer`) succeed out of the box (actions 0..3, 6..9, or 4..5 with a separate `rentPayer`, may also pass `signer` read-only). Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(r), roots(w)].",
             ],
             [
-                ix_acc("signer", False, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; must be writable only when paying rent for SetGuardian/SetVaultGuard without a separate rentPayer)."]),
+                ix_acc("signer", True, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; writable by default so self-funded SetGuardian/SetVaultGuard succeed, read-only also permitted when not paying rent)."]),
                 ix_acc("poolState", True, False, ["PoolState PDA."]),
             ],
             [

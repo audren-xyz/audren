@@ -1742,12 +1742,43 @@ impl CompactWalletStore {
         staged.next_memo_index = pending_next_memo;
         if discovered > 0 && staged.next_nf_index > staged.verified_nf_horizon {
             // Rewind any unverified out-of-order nullifier cursor back to the last verified
-            // memo-complete horizon so newly discovered notes must be checked against those nullifiers.
-            staged.next_nf_index = staged.verified_nf_horizon;
+            // memo-complete horizon, reconciling any spend marks at or beyond the new cursor
+            // before lowering `next_nf_index` (Codex R4 H1).
+            staged.rewind_nf_cursor(staged.verified_nf_horizon)?;
         }
         staged.freeze_complete_frontier_chunks()?;
         *self = staged;
         Ok(discovered)
+    }
+
+    /// Rewind `self.next_nf_index` back to `target_nf_index` atomically, clearing any spend marks
+    /// observed at `spent_nf_index >= target_nf_index` and failing closed if a spent note lacks
+    /// `spent_nf_index` so `spent_nf_index < next_nf_index` always holds across snapshots.
+    fn rewind_nf_cursor(&mut self, target_nf_index: u64) -> Result<(), ClientError> {
+        if self.next_nf_index <= target_nf_index {
+            return Ok(());
+        }
+        for note in &mut self.notes {
+            if note.spent {
+                match note.spent_nf_index {
+                    Some(idx) if idx >= target_nf_index => {
+                        note.spent = false;
+                        note.spent_nf_index = None;
+                    }
+                    Some(_) => {}
+                    None => {
+                        return Err(ClientError::InvalidEncoding(
+                            "cannot rewind nullifier cursor past spent note without spent_nf_index",
+                        ));
+                    }
+                }
+            }
+        }
+        self.next_nf_index = target_nf_index;
+        if self.verified_nf_horizon > target_nf_index {
+            self.verified_nf_horizon = target_nf_index;
+        }
+        Ok(())
     }
 
     /// Verify that `self.finalized_subroots` and `self.frontier_bundles` reproduce EVERY covered
@@ -2018,26 +2049,8 @@ impl CompactWalletStore {
             }
         }
         // Reconcile any unverified nullifiers ingested past `tree_hdr.nf_count` back to the
-        // authenticated snapshot head, reversing spend marks observed at `nf_index >= tree_hdr.nf_count`.
-        if staged.next_nf_index > tree_hdr.nf_count {
-            for note in &mut staged.notes {
-                if note.spent {
-                    match note.spent_nf_index {
-                        Some(idx) if idx >= tree_hdr.nf_count => {
-                            note.spent = false;
-                            note.spent_nf_index = None;
-                        }
-                        Some(_) => {}
-                        None => {
-                            return Err(ClientError::InvalidEncoding(
-                                "cannot rewind snapshot past spent note without spent_nf_index",
-                            ));
-                        }
-                    }
-                }
-            }
-            staged.next_nf_index = tree_hdr.nf_count;
-        }
+        // authenticated snapshot head using the same single rewind helper as memo discovery.
+        staged.rewind_nf_cursor(tree_hdr.nf_count)?;
         staged.verified_nf_horizon = staged.next_nf_index.min(tree_hdr.nf_count);
         *self = staged;
         Ok(promoted)
@@ -3562,5 +3575,188 @@ mod tests {
             !store.notes[0].spent && store.notes[0].spent_nf_index.is_none(),
             "Codex M03: rewinding snapshot below spent_nf_index must reverse the future spend mark"
         );
+    }
+
+    #[test]
+    fn memo_discovery_rewind_reconciles_spent_nf_index_and_roundtrips_json() {
+        use crate::keys::{encrypt_self_note_memo_with_payment_id, AudrenKeys, SelectiveDisclosureProof};
+        use crate::prover::AudrenProver;
+        use ark_ff::Zero;
+        use audren_circuits::solana_export::compute_a_global_compressed;
+        use audren_core::layout::{
+            GlobalRootHistory, MemoMeta, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_EPOCH_COUNT,
+            RT_OFF_EPOCH_CURSOR, RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_LATEST_SLOT,
+            RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
+            RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_SLOT, RT_OFF_VERSION, RT_OFF_VK_ID, TREE_MAGIC,
+            TREE_STATE_LEN, TR_OFF_DIGITS, TR_OFF_LIVE_PEAKS, TR_OFF_NEXT_BUNDLE, TR_OFF_NEXT_MEMO,
+            TR_OFF_NF_COUNT, TR_OFF_POOL_ID, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_PEAKS,
+            TR_OFF_SUBROOT_COUNT, TR_OFF_VERSION,
+        };
+        use audren_core::TOTAL_PEAKS;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let prover = AudrenProver::from_canonical_pk();
+        let vk = &prover.vk;
+        let keys = AudrenKeys::from_seed(&[0x73u8; 32]).unwrap();
+        let fvk = keys.full_viewing_key();
+        let mint = [0x44u8; 32];
+        let asset_id = derive_asset_id(&mint);
+        let amount = 250_000u64;
+        let mut rng = StdRng::from_seed([0x77u8; 32]);
+
+        let mut bn_page = vec![0u8; BUNDLE_PAGE_LEN];
+        bn_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&BUNDLE_MAGIC);
+        bn_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        bn_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut mm_page1 = vec![0u8; MEMO_PAGE_LEN];
+        mm_page1[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+        mm_page1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        mm_page1[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut mm_page2 = vec![0u8; MEMO_PAGE_LEN];
+        mm_page2[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+        mm_page2[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        mm_page2[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut leaves = Vec::new();
+        for idx in 0u32..2 {
+            let memo_res =
+                encrypt_self_note_memo_with_payment_id(&fvk, amount, &mint, &[0u8; 14], &mut rng)
+                    .unwrap();
+            let st = fr_from_be_bytes_strict(&memo_res.stealth_owner).unwrap();
+            let bl = fr_from_be_bytes_strict(&memo_res.blinding).unwrap();
+            let up = compute_deposit_user_pre(st, bl);
+            let leaf_fr = compute_deposit_bundle(up, asset_id, amount, idx as u64);
+            let leaf = fr_to_be_bytes(&leaf_fr);
+            leaves.push(leaf_fr);
+            let i = idx as usize;
+            bn_page[BN_OFF_BUNDLES + i * 32..BN_OFF_BUNDLES + (i + 1) * 32].copy_from_slice(&leaf);
+
+            let meta = MemoMeta {
+                bundle_index: idx,
+                slot_in_bundle: 0,
+                bundle_kind: BUNDLE_KIND_DEPOSIT,
+                flags: 0,
+                reserved: 0,
+                sibling_index: audren_core::layout::MEMO_INDEX_NONE,
+                kem_index: audren_core::layout::MEMO_INDEX_NONE,
+            };
+            let target_pages: Vec<&mut Vec<u8>> = if idx == 0 {
+                vec![&mut mm_page1, &mut mm_page2]
+            } else {
+                vec![&mut mm_page2]
+            };
+            for page in target_pages {
+                page[MM_OFF_VIEW_TAGS + i * 2..MM_OFF_VIEW_TAGS + (i + 1) * 2]
+                    .copy_from_slice(&memo_res.memo_entry[0..2]);
+                page[MM_OFF_EPHEMERAL_PKS + i * 32..MM_OFF_EPHEMERAL_PKS + (i + 1) * 32]
+                    .copy_from_slice(&memo_res.memo_entry[2..34]);
+                page[MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN
+                    ..MM_OFF_CIPHERTEXTS + (i + 1) * MEMO_CT_LEN]
+                    .copy_from_slice(&memo_res.memo_entry[34..34 + MEMO_CT_LEN]);
+                page[MM_OFF_METAS + i * MEMO_META_LEN..MM_OFF_METAS + (i + 1) * MEMO_META_LEN]
+                    .copy_from_slice(&meta.encode());
+            }
+        }
+
+        let mut store = CompactWalletStore::new(0, 0);
+        store.ingest_bundle_pages(&[(0, bn_page.as_slice())]).unwrap();
+        assert_eq!(
+            store
+                .ingest_memo_pages(&fvk, &[(0, mm_page1.as_slice())], &[(0, bn_page.as_slice())], &[], &[], None)
+                .unwrap(),
+            1
+        );
+
+        let mut nf_page = vec![0u8; NF_PAGE_LEN];
+        nf_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        nf_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        nf_page[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN]
+            .copy_from_slice(&store.notes[0].nullifier[0..NF_PREFIX_LEN]);
+        assert_eq!(store.ingest_nullifier_pages(&[(0, nf_page.as_slice())], None).unwrap(), 1);
+        assert!(store.notes[0].spent);
+        assert_eq!(store.notes[0].spent_nf_index, Some(0));
+        assert_eq!(store.next_nf_index, 1);
+        assert_eq!(store.verified_nf_horizon, 0);
+
+        // Discovering deposit 1 rewinds `next_nf_index` back to `verified_nf_horizon = 0`.
+        assert_eq!(
+            store
+                .ingest_memo_pages(&fvk, &[(0, mm_page2.as_slice())], &[(0, bn_page.as_slice())], &[], &[], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.next_nf_index, 0);
+        assert!(!store.notes[0].spent && store.notes[0].spent_nf_index.is_none());
+
+        // Snapshot MUST round-trip cleanly through canonical JSON without failing the restore invariant.
+        let bytes = store.to_json_bytes().unwrap();
+        let mut restored = CompactWalletStore::from_json_bytes(&bytes).unwrap();
+        assert_eq!(restored.notes.len(), 2);
+        assert_eq!(restored.next_nf_index, 0);
+
+        // Authenticating against a zero-nullifier snapshot MUST yield full 500,000 unspent balance.
+        let mut peaks = [Fr::zero(); TOTAL_PEAKS];
+        peaks[2] = poseidon2_hash3(leaves[0], leaves[1], domain_fr(&audren_core::DOMAIN_NODE));
+        let a_global_bytes = compute_a_global_compressed(vk, &peaks);
+        let peak_bytes = fr_to_be_bytes(&peaks[2]);
+
+        let mut tree_raw = vec![0u8; TREE_STATE_LEN];
+        tree_raw[0..8].copy_from_slice(&TREE_MAGIC);
+        tree_raw[TR_OFF_VERSION] = PROTOCOL_VERSION;
+        tree_raw[TR_OFF_POOL_ID..TR_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        tree_raw[TR_OFF_NEXT_BUNDLE..TR_OFF_NEXT_BUNDLE + 8].copy_from_slice(&2u64.to_le_bytes());
+        tree_raw[TR_OFF_NEXT_MEMO..TR_OFF_NEXT_MEMO + 8].copy_from_slice(&2u64.to_le_bytes());
+        tree_raw[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&0u64.to_le_bytes());
+        tree_raw[TR_OFF_SUBROOT_COUNT..TR_OFF_SUBROOT_COUNT + 8].copy_from_slice(&0u64.to_le_bytes());
+        tree_raw[TR_OFF_DIGITS + 1] = 1;
+        tree_raw[TR_OFF_STABLE_DIGITS + 1] = 1;
+        tree_raw[TR_OFF_LIVE_PEAKS + 2 * 32..TR_OFF_LIVE_PEAKS + 3 * 32].copy_from_slice(&peak_bytes);
+        tree_raw[TR_OFF_STABLE_PEAKS + 2 * 32..TR_OFF_STABLE_PEAKS + 3 * 32].copy_from_slice(&peak_bytes);
+
+        let mut roots_raw = vec![0u8; ROOT_HISTORY_LEN];
+        roots_raw[0..8].copy_from_slice(&ROOTS_MAGIC);
+        roots_raw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+        roots_raw[RT_OFF_VK_ID] = 0;
+        roots_raw[RT_OFF_POOL_ID..RT_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        roots_raw[RT_OFF_SLOT_CURSOR..RT_OFF_SLOT_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        roots_raw[RT_OFF_EPOCH_CURSOR..RT_OFF_EPOCH_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+        roots_raw[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots_raw[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots_raw[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
+        roots_raw[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8].copy_from_slice(&1u64.to_le_bytes());
+        roots_raw[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&64u64.to_le_bytes());
+        roots_raw[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8].copy_from_slice(&32u64.to_le_bytes());
+        roots_raw[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 48].copy_from_slice(&a_global_bytes);
+        roots_raw[RT_OFF_SLOT_RING + 48..RT_OFF_SLOT_RING + 56].copy_from_slice(&100u64.to_le_bytes());
+        roots_raw[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 48].copy_from_slice(&a_global_bytes);
+        roots_raw[RT_OFF_EPOCH_RING + 80..RT_OFF_EPOCH_RING + 88].copy_from_slice(&64u64.to_le_bytes());
+        let roots = GlobalRootHistory::decode(&roots_raw).unwrap();
+
+        assert_eq!(restored.authenticate_notes_with_fvk(&fvk, &tree_raw, &roots, vk).unwrap(), 2);
+        let unspent_total: u64 = restored.unspent_notes(None).iter().map(|n| n.amount).sum();
+        assert_eq!(unspent_total, 500_000, "zero-nullifier snapshot must expose full 500,000 unspent units");
+
+        // Codex R4 M6: canonical portable Mode 1 receipt JSON round-trip matching TypeScript & Web Vault
+        let receipt = SelectiveDisclosureProof {
+            recipient_spend_pk: fvk.spend_pk,
+            mint: restored.notes[0].mint,
+            amount: restored.notes[0].amount,
+            tweak: restored.notes[0].tweak,
+            effective_blinding: restored.notes[0].blinding,
+            stealth_owner: restored.notes[0].stealth_owner,
+            commitment: restored.notes[0].commitment,
+            bundle_index: restored.notes[0].bundle_index,
+            slot_in_bundle: restored.notes[0].slot_in_bundle,
+        };
+        let receipt_json = receipt.to_canonical_json(0).unwrap();
+        assert!(receipt_json.contains("\"protocolVersion\": 2"));
+        assert!(receipt_json.contains("\"commitmentHex\""));
+        let (parsed_pool_id, parsed_receipt) =
+            SelectiveDisclosureProof::from_canonical_json(&receipt_json).unwrap();
+        assert_eq!(parsed_pool_id, 0);
+        assert_eq!(parsed_receipt, receipt);
     }
 }

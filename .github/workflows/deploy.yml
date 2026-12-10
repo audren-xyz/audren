@@ -33,7 +33,7 @@ defaults:
 
 jobs:
   preflight:
-    name: Check Production Deploy Credentials
+    name: Check Release Alignment & Production CD Opt-In
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' &&

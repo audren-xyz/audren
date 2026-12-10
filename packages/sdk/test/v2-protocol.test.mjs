@@ -139,10 +139,13 @@ import {
   encryptSelfNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
+  fetchMultipleAccountsRpc,
   formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
   inspectToken2022SelfPaySafety,
+  parseSelectiveDisclosureProofJson,
+  serializeSelectiveDisclosureProof,
   isGatewayVerifierDomainAllowed,
   parseAudrenAddress,
   parseAudrenPaymentUri,
@@ -1133,10 +1136,13 @@ test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u6
     configured: true,
     cluster: 'mainnet',
     op: 'withdraw',
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
     billingMode: 'sponsored',
     feeSide: 'out',
     feeMint: WSOL_MINT,
     feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+    feeDecimals: 9,
     feeRecipient: null,
     feeShieldedAddress: null,
     feeRecipientExists: false,
@@ -1147,6 +1153,7 @@ test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u6
     maxFeeBps: null,
     estimatedRelayCostLamports: '2200000',
     estimatedRelayCostUsd: 0.3,
+    validUntilUnix: Math.floor(Date.now() / 1000) + 60,
     reason: 'sponsored_within_cap',
   };
   const validSig64 = base58Encode(new Uint8Array(64).fill(0x55));
@@ -1842,34 +1849,24 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
     );
   }
 
-  // L08, L09 & Claude M1: Mode 1 slotInBundle range check + redacted util.inspect + verifiable JSON.stringify
+  // L08, L09 & Codex R4 M6 / Claude #1: canonical portable Mode 1 receipt JSON export/import + redacted util.inspect
   const receipt = exportSelectiveDisclosureProof(store.notes[1], fvk.spendPk);
   assert.equal(verifySelectiveDisclosureFieldConsistency(receipt), true);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 4 }), false);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: -1 }), false);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 1.5 }), false);
   const receiptInspect = inspect(receipt);
-  const receiptJsonStr = JSON.stringify(receipt, (_k, v) =>
-    typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v,
-  );
+  const receiptJsonStr = serializeSelectiveDisclosureProof(receipt, store.poolId);
   const receiptParsed = JSON.parse(receiptJsonStr);
   assert.ok(receiptInspect.includes('[REDACTED]'), 'L09: util.inspect must redact Mode 1 receipt');
-  assert.ok(!receiptJsonStr.includes('[REDACTED]'), 'Claude M1: JSON.stringify must NOT redact verifiable Mode 1 receipt');
-  for (const field of ['recipientSpendPk', 'mint', 'amount', 'tweak', 'effectiveBlinding', 'stealthOwner', 'commitment', 'bundleIndex', 'slotInBundle']) {
-    assert.ok(field in receiptParsed, `Claude M1: serialized Mode 1 receipt missing required field ${field}`);
-  }
-  const reconstructedReceipt = {
-    recipientSpendPk: Uint8Array.from(Buffer.from(receiptParsed.recipientSpendPk, 'hex')),
-    mint: Uint8Array.from(Buffer.from(receiptParsed.mint, 'hex')),
-    amount: BigInt(receiptParsed.amount),
-    tweak: Uint8Array.from(Buffer.from(receiptParsed.tweak, 'hex')),
-    effectiveBlinding: Uint8Array.from(Buffer.from(receiptParsed.effectiveBlinding, 'hex')),
-    stealthOwner: Uint8Array.from(Buffer.from(receiptParsed.stealthOwner, 'hex')),
-    commitment: Uint8Array.from(Buffer.from(receiptParsed.commitment, 'hex')),
-    bundleIndex: BigInt(receiptParsed.bundleIndex),
-    slotInBundle: receiptParsed.slotInBundle,
-  };
-  assert.equal(verifySelectiveDisclosureFieldConsistency(reconstructedReceipt), true);
+  assert.ok(!receiptJsonStr.includes('[REDACTED]'), 'M6: canonical Mode 1 JSON must NOT redact verifiable fields');
+  assert.equal(receiptParsed.protocolVersion, PROTOCOL_VERSION);
+  assert.equal(receiptParsed.poolId, store.poolId);
+  assert.equal(receiptParsed.amount, amount.toString());
+  const roundTripped = parseSelectiveDisclosureProofJson(receiptJsonStr);
+  assert.equal(roundTripped.poolId, store.poolId);
+  assert.equal(verifySelectiveDisclosureFieldConsistency(roundTripped.proof), true);
+  assert.ok(inspect(roundTripped.proof).includes('[REDACTED]'), 'parsed receipt retains inspect redaction');
   assert.equal(receipt.tweak.byteLength, 32, 'L09: direct property access preserved');
 
   // L10: InspectedBearerNote redacts paymentIdDisplay and nullifierPda in inspect & JSON.stringify
@@ -1964,46 +1961,268 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
       ).getInfo('devnet'),
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
   );
-  // Codex L06: getInfo must reject omitted configured or non-null numeric balanceSol
+  // Codex L06 & Codex R4 M4: getInfo enforces complete OpenAPI schema + valid 32-byte pubkeys
+  const fullValidInfoPayload = {
+    ok: true,
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    allowedPoolIds: [0],
+    rootsPda: deriveRootsPdaSync(0).address,
+    relayerPubkey: mkPubkey(0x55),
+    feeOwner: mkPubkey(0x55),
+    feeModel: 'hybrid',
+    acceptedFeeMints: [WSOL_MINT],
+    capabilities: ['auto-open-page', 'v1-tx', 'fee-quote'],
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: { maxBodyBytes: 32768 },
+    policy: { screeningEnabled: false },
+    balanceSol: null,
+  };
   await assert.rejects(
-    () =>
-      mkClient(
-        JSON.stringify({
-          ok: true,
-          protocolVersion: PROTOCOL_VERSION,
-          cluster: 'devnet',
-          relayerPubkey: mkPubkey(0x55),
-          balanceSol: null,
-        }),
-      ).getInfo('devnet'),
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, configured: undefined })).getInfo('devnet'),
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
   );
   await assert.rejects(
-    () =>
-      mkClient(
-        JSON.stringify({
-          ok: true,
-          configured: true,
-          protocolVersion: PROTOCOL_VERSION,
-          cluster: 'devnet',
-          relayerPubkey: mkPubkey(0x55),
-          balanceSol: 1.5,
-        }),
-      ).getInfo('devnet'),
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, balanceSol: 1.5 })).getInfo('devnet'),
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
   );
-  const validInfo = await mkClient(
-    JSON.stringify({
-      ok: true,
-      configured: true,
-      protocolVersion: PROTOCOL_VERSION,
-      cluster: 'devnet',
-      relayerPubkey: mkPubkey(0x55),
-      balanceSol: null,
-    }),
-  ).getInfo('devnet');
+  await assert.rejects(
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, spec: undefined })).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  await assert.rejects(
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, relayerPubkey: '1' })).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  const validInfo = await mkClient(JSON.stringify(fullValidInfoPayload)).getInfo('devnet');
   assert.equal(validInfo.cluster, 'devnet');
   assert.equal(validInfo.configured, true);
   assert.equal(validInfo.balanceSol, null);
   assert.equal(validInfo.rentSchedule, undefined);
+});
+
+test('Round 4 SDK regressions: H1 memo-discovery rewind, L4 missing poolId, L5 lossless lamports, L6 chunk slots, M4 quote schema & M10 per-request proof on getInfo', async () => {
+  // 1. Codex R4 H1: memo discovery rewinding nextNfIndex to verifiedNfHorizon MUST reverse spend marks at >= horizon
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x73), 0);
+  const fvk = exportFullViewingKey(keys);
+  const mint = base58Decode(WSOL_MINT);
+  const assetId = deriveAssetId(mint);
+  const amt = 250_000n;
+  const ascii = new TextEncoder();
+
+  const bnPage = new Uint8Array(BUNDLE_PAGE_LEN);
+  bnPage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bnPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(bnPage.buffer).setUint16(PG_OFF_COUNT, 2, true);
+
+  const mmPage1 = new Uint8Array(MEMO_PAGE_LEN);
+  mmPage1.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mmPage1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(mmPage1.buffer).setUint16(PG_OFF_COUNT, 1, true);
+
+  const mmPage2 = new Uint8Array(MEMO_PAGE_LEN);
+  mmPage2.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mmPage2[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(mmPage2.buffer).setUint16(PG_OFF_COUNT, 2, true);
+
+  const forest = new RedundantForest();
+  for (let i = 0; i < 2; i++) {
+    const epk = new Uint8Array(32).fill(0x20 + i);
+    const memo = encryptSelfNoteMemo(fvk, amt, mint, null, epk);
+    const up = computeDepositUserPre(
+      frFromBeBytesStrict(memo.stealthOwner),
+      frFromBeBytesStrict(memo.blinding),
+    );
+    const leafFr = computeDepositBundle(up, assetId, amt, BigInt(i));
+    const leaf = frToBeBytes(leafFr);
+    forest.append(leafFr);
+    bnPage.set(leaf, BN_OFF_BUNDLES + i * 32);
+
+    const metaBytes = encodeMemoMeta({
+      bundleIndex: i,
+      slotInBundle: 0,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      flags: 0,
+      reserved: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+    });
+    for (const page of i === 0 ? [mmPage1, mmPage2] : [mmPage2]) {
+      page.set(memo.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS + i * 2);
+      page.set(memo.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + i * 32);
+      page.set(memo.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN);
+      page.set(metaBytes, MM_OFF_METAS + i * MEMO_META_LEN);
+    }
+  }
+
+  const store = new CompactWalletStore(0, 0n);
+  store.ingestBundlePages([{ pageSeq: 0n, data: bnPage }]);
+  assert.equal(
+    store.ingestMemoPages({
+      fvk,
+      memoPages: [{ pageSeq: 0n, data: mmPage1 }],
+      bundlePages: [{ pageSeq: 0n, data: bnPage }],
+      siblingPages: [],
+      kemPages: [],
+    }),
+    1,
+  );
+  const nfPage = new Uint8Array(NF_PAGE_LEN);
+  nfPage.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+  nfPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(nfPage.buffer).setUint16(PG_OFF_COUNT, 1, true);
+  nfPage.set(store.notes[0].nullifier.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES);
+  assert.equal(store.ingestNullifierPages([{ pageSeq: 0n, data: nfPage }]), 1);
+  assert.equal(store.notes[0].spent, true);
+  assert.equal(store.notes[0].spentNfIndex, 0n);
+  assert.equal(store.nextNfIndex, 1n);
+
+  // Discovering deposit 1 rewinds nextNfIndex -> 0n and MUST clear spent/spentNfIndex
+  assert.equal(
+    store.ingestMemoPages({
+      fvk,
+      memoPages: [{ pageSeq: 0n, data: mmPage2 }],
+      bundlePages: [{ pageSeq: 0n, data: bnPage }],
+      siblingPages: [],
+      kemPages: [],
+    }),
+    1,
+  );
+  assert.equal(store.nextNfIndex, 0n);
+  assert.equal(store.notes[0].spent, false);
+  assert.equal(store.notes[0].spentNfIndex, null);
+  const roundTripped = CompactWalletStore.fromJSON(store.toJsonString());
+  assert.equal(roundTripped.notes.length, 2);
+  assert.equal(roundTripped.nextNfIndex, 0n);
+
+  // 2. Codex R4 L4: missing poolId must fail closed instead of defaulting to pool 0
+  const emptyPool7 = new CompactWalletStore(7, 0n).toJSON();
+  delete emptyPool7.poolId;
+  assert.throws(() => CompactWalletStore.fromJSON(emptyPool7), /poolId/i);
+
+  // 3. Codex R4 L5 & L6: lossless lamports > MAX_SAFE_INTEGER + divergent multi-chunk slots -> contextSlot: null
+  let chunkCall = 0;
+  const addrs101 = Array.from({ length: 101 }, (_, idx) =>
+    base58Encode(new Uint8Array(32).fill((idx % 250) + 1)),
+  );
+  const rpcRes = await fetchMultipleAccountsRpc('https://rpc.test', addrs101, {
+    fetchImpl: async () => {
+      chunkCall++;
+      if (chunkCall === 1) {
+        const items = Array.from({ length: 100 }, (_, i) =>
+          i === 0
+            ? `{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":9007199254740993}`
+            : 'null',
+        );
+        return new Response(
+          `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":500},"value":[${items.join(',')}]}}`,
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":503},"value":[null]}}`,
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  assert.equal(rpcRes.accounts[0]?.lamports, 9007199254740993n, 'L5: lamports > MAX_SAFE_INTEGER preserved losslessly');
+  assert.equal(rpcRes.contextSlot, null, 'L6: mixed chunk slots must report null common contextSlot');
+  assert.deepEqual(rpcRes.chunkSlots, [500n, 503n]);
+
+  // 4. Codex R4 M4 & M10: getFeeQuote rejects missing validUntilUnix/feeDecimals; per-request holdingsProof sent on getInfo
+  let observedInfoProof = null;
+  const infoPayload = {
+    ok: true,
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    allowedPoolIds: [0],
+    rootsPda: deriveRootsPdaSync(0).address,
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
+    feeModel: 'hybrid',
+    acceptedFeeMints: [WSOL_MINT],
+    capabilities: ['fee-quote'],
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: { maxBodyBytes: 32768 },
+    policy: { screeningEnabled: false },
+    balanceSol: null,
+  };
+  const fakeProofObj = {
+    schema: 'audren-balance-proof/v2',
+    protocolVersion: 2,
+    poolId: 0,
+    vkId: 0,
+    mint: WSOL_MINT,
+    minThreshold: '1000',
+    verifierDomain: 'gw.test',
+    challengeHex: '11'.repeat(32),
+    expiresAtUnix: null,
+    rootRingKind: 0,
+    rootRingIdx: 0,
+    aGlobalHex: '22'.repeat(48),
+    rootSlot: '100',
+    subProofs: [
+      {
+        proofB64: Buffer.alloc(192).toString('base64'),
+        nf0Hex: '33'.repeat(32),
+        nf1Hex: '00'.repeat(32),
+        provenAmount: '1000',
+        noteCount: 1,
+      },
+    ],
+  };
+  const fakeDefaultHdr = Buffer.from(JSON.stringify(fakeProofObj)).toString('base64url');
+  const fakeExplicitHdr = Buffer.from(
+    JSON.stringify({ ...fakeProofObj, challengeHex: '44'.repeat(32) }),
+  ).toString('base64url');
+  const m10Client = new AudrenGatewayClient('https://gw.test', {
+    holdingsProof: fakeDefaultHdr,
+    fetch: async (url, init) => {
+      const hdrs = new Headers(init?.headers);
+      if (String(url).includes('/v1/info')) {
+        observedInfoProof = hdrs.get('x-audren-holdings-proof');
+        return new Response(JSON.stringify(infoPayload), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          cluster: 'devnet',
+          op: 'transfer',
+          relayerPubkey: WSOL_MINT,
+          feeOwner: WSOL_MINT,
+          billingMode: 'sponsored',
+          feeSide: 'shielded_cm2',
+          feeMint: WSOL_MINT,
+          feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+          feeRecipient: null,
+          feeShieldedAddress: null,
+          feeRecipientExists: false,
+          needsFeeAtaSetup: false,
+          relayerFee: '0',
+          minFlatFeeUnits: '0',
+          feeBps: 0,
+          maxFeeBps: null,
+          estimatedRelayCostLamports: '1000',
+          estimatedRelayCostUsd: null,
+          reason: 'ok',
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  await m10Client.getInfo('devnet');
+  assert.equal(observedInfoProof, null, 'M10: constructor default holdingsProof remains omitted on passive getInfo');
+  await m10Client.getInfo('devnet', { holdingsProof: fakeExplicitHdr });
+  assert.equal(observedInfoProof, fakeExplicitHdr, 'M10: explicit per-request holdingsProof sent on getInfo');
+  await assert.rejects(
+    () => m10Client.getFeeQuote({ op: 'transfer' }),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_FEE_QUOTE',
+    'M4: missing feeDecimals/validUntilUnix must be rejected',
+  );
 });

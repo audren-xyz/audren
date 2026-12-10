@@ -2066,6 +2066,7 @@ export function DevnetDemoExperience() {
                                     )
                                   }
                                 } else if (statusJson.failed) {
+                                  setNoteSpentOnDevnet(null)
                                   setPendingTransferSig(null)
                                   setPendingTransferCheckedUnspent(false)
                                   setErrorMsg(
