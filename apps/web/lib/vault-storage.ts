@@ -255,7 +255,10 @@ async function idbGet(key: string): Promise<string | null> {
   const db = await openVaultDb()
   if (!db) {
     if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
-    return initialFallbackVal
+    // Codex R9 #17: Re-read localStorage AFTER awaiting `openVaultDb()` so a cross-tab clear
+    // that landed while IndexedDB was opening is never resurrected from a stale pre-await snapshot.
+    const latestFallbackRes = readLocalStorageRawDetailed(key)
+    return latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
   }
   let idbVal: string | null = null
   try {

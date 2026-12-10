@@ -2204,25 +2204,25 @@ test('Round 4 SDK regressions: H1 memo-discovery rewind, L4 missing poolId, L5 l
   };
   const fakeProofObj = {
     schema: 'audren-balance-proof/v2',
-    protocolVersion: 2,
+    programId: AUDREN_PROGRAM_ID,
     poolId: 0,
     vkId: 0,
     mint: WSOL_MINT,
     minThreshold: '1000',
     verifierDomain: 'gw.test',
     challengeHex: '11'.repeat(32),
-    expiresAtUnix: null,
-    rootRingKind: 0,
-    rootRingIdx: 0,
-    aGlobalHex: '22'.repeat(48),
-    rootSlot: '100',
-    subProofs: [
+    expiresAtUnix: 0,
+    proofs: [
       {
-        proofB64: Buffer.alloc(192).toString('base64'),
-        nf0Hex: '33'.repeat(32),
-        nf1Hex: '00'.repeat(32),
-        provenAmount: '1000',
-        noteCount: 1,
+        subThreshold: '1000',
+        aGlobalHex: '22'.repeat(48),
+        sha256RootHex: '33'.repeat(32),
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        nullifiersHex: ['33'.repeat(32), '00'.repeat(32)],
+        outCommitmentsHex: ['00'.repeat(32), '00'.repeat(32), '00'.repeat(32)],
+        bInnerHex: '00'.repeat(32),
+        proofHex: 'aa'.repeat(192),
       },
     ],
   };
@@ -2763,11 +2763,17 @@ test('Round 7 regression invariants: #7 malformed RPC rows, #9/#10/#27 owned byt
 
   // #11: Mode 3 header decoding preserves exact u64 > 2^53 and rejects float/exponent/unsafe numbers
   const b64url = (s) => Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-  const exactHdr = b64url('{"schema":"audren-balance-proof/v2","minThreshold":9007199254740993,"poolId":0,"vkId":0,"expiresAtUnix":0,"proofs":[{"subThreshold":9007199254740993}]}');
+  const fullSubProofJson = (subThr) =>
+    `{"subThreshold":${subThr},"aGlobalHex":"${'bb'.repeat(48)}","sha256RootHex":"${'cc'.repeat(32)}","rootRingKind":0,"rootRingIdx":0,"nullifiersHex":["${'11'.repeat(32)}","${'00'.repeat(32)}"],"outCommitmentsHex":["${'00'.repeat(32)}","${'00'.repeat(32)}","${'00'.repeat(32)}"],"bInnerHex":"${'00'.repeat(32)}","proofHex":"${'aa'.repeat(192)}"}`;
+  const exactHdr = b64url(
+    `{"schema":"audren-balance-proof/v2","programId":"${AUDREN_PROGRAM_ID}","poolId":0,"vkId":0,"mint":"${WSOL_MINT}","minThreshold":9007199254740993,"verifierDomain":"example.com","challengeHex":"${'22'.repeat(32)}","expiresAtUnix":0,"proofs":[${fullSubProofJson('9007199254740993')}]}`,
+  );
   const decodedExact = decodeBalanceProofHeader(exactHdr);
   assert.equal(decodedExact.minThreshold, '9007199254740993', '#11: unquoted u64 > 2^53 preserved losslessly');
   assert.equal(decodedExact.proofs[0].subThreshold, '9007199254740993');
-  const floatHdr = b64url('{"schema":"audren-balance-proof/v2","minThreshold":10000000.0,"poolId":0,"vkId":0,"expiresAtUnix":0,"proofs":[]}');
+  const floatHdr = b64url(
+    `{"schema":"audren-balance-proof/v2","programId":"${AUDREN_PROGRAM_ID}","poolId":0,"vkId":0,"mint":"${WSOL_MINT}","minThreshold":10000000.0,"verifierDomain":"example.com","challengeHex":"${'22'.repeat(32)}","expiresAtUnix":0,"proofs":[]}`,
+  );
   assert.throws(
     () => decodeBalanceProofHeader(floatHdr),
     (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
@@ -2935,11 +2941,15 @@ test('Round 8 SDK regressions: immutable VK, Buffer copy isolation, strict RPC t
     expiresAtUnix: 0,
     proofs: [
       {
-        proof192Hex: 'aa'.repeat(192),
         subThreshold: '__NUM__',
+        aGlobalHex: 'bb'.repeat(48),
+        sha256RootHex: 'cc'.repeat(32),
         rootRingKind: 0,
         rootRingIdx: 0,
-        aGlobalHex: 'bb'.repeat(48),
+        nullifiersHex: ['11'.repeat(32), '00'.repeat(32)],
+        outCommitmentsHex: ['00'.repeat(32), '00'.repeat(32), '00'.repeat(32)],
+        bInnerHex: '00'.repeat(32),
+        proofHex: 'aa'.repeat(192),
       },
     ],
   }).replaceAll('"__NUM__"', '9007199254740993');
@@ -2977,4 +2987,143 @@ test('Round 8 SDK regressions: immutable VK, Buffer copy isolation, strict RPC t
   assert.throws(() => buildBearerClaimUri(bTok, 'https:/claims.example'));
   const validUri = buildBearerClaimUri(bTok, 'https://claims.example/claim');
   assert.equal(decodeBearerNote(validUri).token, bTok);
+});
+
+test('R9 regressions: frozen VK hex arrays, strict Mode 3 shape, bearer host parity, combined AbortSignal timeout, bulk bundle-page import', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    AudrenBalanceProofError,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    BUNDLE_PAGE_LEN,
+    CompactWalletStore,
+    PROTOCOL_VERSION,
+    VK_IC_DIRECT_UNCOMPRESSED_HEX,
+    VK_IC_PEAKS_UNCOMPRESSED_HEX,
+    WSOL_MINT,
+    buildBearerClaimUri,
+    decodeBalanceProofHeader,
+    decodeBearerNote,
+    encodeBearerNote,
+  } = await import('../dist/index.js');
+
+  // R9 #20: Exported VK hex arrays are frozen at module load before getFrozenVerifyingKey() caches them
+  assert.equal(Object.isFrozen(VK_IC_DIRECT_UNCOMPRESSED_HEX), true);
+  assert.equal(Object.isFrozen(VK_IC_PEAKS_UNCOMPRESSED_HEX), true);
+  assert.throws(() => {
+    /** @type {string[]} */ (/** @type {unknown} */ (VK_IC_DIRECT_UNCOMPRESSED_HEX)).reverse();
+  }, TypeError);
+  assert.throws(() => {
+    /** @type {string[]} */ (/** @type {unknown} */ (VK_IC_PEAKS_UNCOMPRESSED_HEX)).reverse();
+  }, TypeError);
+
+  // R9 #19: decodeBalanceProofHeader & AudrenGatewayClient reject payloads missing `proofs` or subproof fields
+  const b64url = (s) =>
+    Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  const missingProofsHdr = b64url(
+    JSON.stringify({
+      schema: 'audren-balance-proof/v2',
+      programId: AUDREN_PROGRAM_ID,
+      poolId: 0,
+      vkId: 0,
+      mint: WSOL_MINT,
+      minThreshold: '1000',
+      verifierDomain: 'example.com',
+      challengeHex: '22'.repeat(32),
+      expiresAtUnix: 0,
+    }),
+  );
+  assert.throws(
+    () => decodeBalanceProofHeader(missingProofsHdr),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+  );
+  assert.throws(
+    () => new AudrenGatewayClient('https://gw.test', { holdingsProof: missingProofsHdr }),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+  );
+  const emptyProofsHdr = b64url(
+    JSON.stringify({
+      schema: 'audren-balance-proof/v2',
+      programId: AUDREN_PROGRAM_ID,
+      poolId: 0,
+      vkId: 0,
+      mint: WSOL_MINT,
+      minThreshold: '1000',
+      verifierDomain: 'example.com',
+      challengeHex: '22'.repeat(32),
+      expiresAtUnix: 0,
+      proofs: [],
+    }),
+  );
+  assert.throws(
+    () => new AudrenGatewayClient('https://gw.test', { holdingsProof: emptyProofsHdr }),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+  );
+
+  // R9 #21 / L1: Bearer claim base URL matches Rust/Swift/Kotlin ASCII host validation verbatim
+  const bTok = encodeBearerNote({
+    network: 'mainnet',
+    poolId: 0,
+    secret: new Uint8Array(32).fill(0x51),
+    bundleIndex: 1n,
+    memoIndex: 2n,
+  });
+  for (const badBase of [
+    'https:///evil.com',
+    'https://ex_ample.com',
+    'https://-bad-.com',
+    'https://a..b',
+    'https://evil.com\\x',
+    'https://audren.xyz/foo\\bar',
+    'https://bücher.example',
+  ]) {
+    assert.throws(() => buildBearerClaimUri(bTok, badBase), `must reject ${badBase}`);
+    assert.throws(() => decodeBearerNote(`${badBase}#${bTok}`), `must reject decode of ${badBase}`);
+  }
+  const punyUri = buildBearerClaimUri(bTok, 'https://xn--bcher-kva.example/claim');
+  assert.equal(decodeBearerNote(punyUri).token, bTok);
+
+  // R9 #13: Caller AbortSignal does NOT disable router timeoutMs
+  const callerCtrl = new AbortController();
+  const slowRouter = new AudrenSwapRouter({
+    timeoutMs: 25,
+    providers: ['jupiter'],
+    jupiter: { apiKey: 'test-key' },
+    fetchImpl: (_url, init) =>
+      new Promise((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new Error('aborted'));
+          return;
+        }
+        sig?.addEventListener('abort', () => reject(sig.reason ?? new Error('aborted')), { once: true });
+      }),
+  });
+  const t0 = Date.now();
+  await assert.rejects(() =>
+    slowRouter.quote({
+      inputMint: WSOL_MINT,
+      outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+      amount: 1_000_000n,
+      signal: callerCtrl.signal,
+    }),
+  );
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 500, `Expected router timeout (~25ms) even with caller AbortSignal, took ${elapsedMs}ms`);
+
+  // R9 #12: Bulk ingestBundlePages (>160k leaves) does NOT overflow call stack
+  const store = new CompactWalletStore(0);
+  const pages = [];
+  for (let seq = 0; seq < 512; seq++) {
+    const raw = new Uint8Array(BUNDLE_PAGE_LEN);
+    raw.set(new TextEncoder().encode('AUDQBN01'), 0);
+    raw[8] = PROTOCOL_VERSION;
+    const dv = new DataView(raw.buffer);
+    dv.setUint16(10, 318, true); // PG_OFF_COUNT = 10, BUNDLES_PER_PAGE = 318 => 512 * 318 = 162,816 leaves
+    dv.setUint32(12, 0, true); // PG_OFF_POOL_ID = 12
+    dv.setBigUint64(16, BigInt(seq), true); // PG_OFF_PAGE_SEQ = 16
+    pages.push({ pageSeq: BigInt(seq), data: raw });
+  }
+  store.ingestBundlePages(pages);
+  assert.equal(store.frontierBundleStart + BigInt(store.frontierBundles.length), BigInt(512 * 318));
 });

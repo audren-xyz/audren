@@ -648,7 +648,7 @@ async function fetchBatchedChecked(
     if (!Array.isArray(resp) || resp.length !== chunk.length) {
       throw new Error('RPC batch fetcher returned truncated or mismatched response count');
     }
-    out.push(...resp);
+    for (const item of resp) out.push(item);
   }
   return out;
 }

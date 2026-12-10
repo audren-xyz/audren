@@ -1240,7 +1240,7 @@ export class CompactWalletStore {
     }
 
     const staged = this.clone();
-    staged.frontierBundles.push(...toAppend);
+    for (const leaf of toAppend) staged.frontierBundles.push(leaf);
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
   }
@@ -1650,7 +1650,7 @@ export class CompactWalletStore {
     }
 
     const staged = this.clone();
-    staged.notes.push(...newNotes);
+    for (const note of newNotes) staged.notes.push(note);
     staged.nextMemoIndex = pendingNextMemo;
     if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
       // Rewind any out-of-order unverified nullifier cursor back to the last verified memo-complete

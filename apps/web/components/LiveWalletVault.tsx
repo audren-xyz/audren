@@ -5337,11 +5337,12 @@ export function LiveWalletVault({
         (info?.feeModel === 'hybrid' && info.policy?.allowMicroSubsidy !== false)
 
       // Solve Max Withdraw fixed-point locally WITHOUT transmitting exact pre-fee
-      // `maxSpendableNotePair` to `/v1/fee-quote`: query `/v1/fee-quote` with a fixed public
-      // reference probe (1e15 base units) to read exact `minFlatFeeUnits`, `feeBps`, inferred
-      // `flatToll`, and decimals, then solve `netMax + fee(netMax) <= maxSpendableNotePair`
-      // strictly locally using floor bps division (`floor(net * bps / 10_000)`), Token-2022
-      // 2-hop transfer-fee gross-up, and micro-sponsorship parity with Gateway v1 `pricing.ts`.
+      // `maxSpendableNotePair` to `/v1/fee-quote`: query the balance-independent paid tariff
+      // FIRST (`amount` omitted) to read exact `minFlatFeeUnits`, `feeBps`, `maxFeeBps`, and
+      // Token-2022 transfer fee metadata, then send one optional balance-independent toll probe
+      // only when `feeBps > 0` to measure any additive `flatToll` (or universal sponsorship),
+      // and solve `netMax + fee(netMax) <= maxSpendableNotePair` strictly locally with full
+      // floor-bps, Token-2022 2-hop gross-up, and micro-sponsorship parity with `pricing.ts`.
       let resolvedDecimals = activeMintDecimals
       let finalFee = 0n
       let finalBillingMode: 'self_paying' | 'sponsored' = 'sponsored'
@@ -5603,8 +5604,12 @@ export function LiveWalletVault({
               : maxSelfPayBps
 
         // If `feeBps > 0`, perform one balance-independent probe strictly above the fee floor so
-        // any additive `flatTollUnits` is measured cleanly without leaking the user's note balance.
+        // any additive `flatTollUnits` (or universal hybrid micro-sponsorship when bps + toll/T22
+        // exceeds maxFeeBps at every amount) is measured cleanly without leaking the user's balance.
         let inferredRawFlatToll = 0n
+        let probeSponsored = false
+        let probeSponsoredReason: string | null = null
+        let probeAmountUsed = 0n
         if (fq.billingMode === 'self_paying' && effectiveFeeBps > 0n) {
           const minProbeForBps =
             rawFlatFloorUnits > 0n
@@ -5618,6 +5623,7 @@ export function LiveWalletVault({
             minProbeForBps > minProbeForMaxCap ? minProbeForBps : minProbeForMaxCap
           const baseProbe = desiredProbe > 1_000_000_000_000_000n ? desiredProbe : 1_000_000_000_000_000n
           const tollProbeAmount = baseProbe > U64_MAX / 2n ? U64_MAX / 2n : baseProbe
+          probeAmountUsed = tollProbeAmount
           try {
             const fqProbe = await client.getFeeQuote({
               cluster: targetCluster,
@@ -5641,13 +5647,41 @@ export function LiveWalletVault({
               ) {
                 inferredRawFlatToll = probeFeeTotalRaw - probeBpsFloor
               }
+            } else if (fqProbe.billingMode === 'sponsored' && !requiresWithdrawRecipientAta) {
+              // Codex R9 #6: Because `fee(x) / x` is monotonically non-increasing in `x`, a
+              // sponsored probe at `tollProbeAmount` proves every smaller withdrawal (e.g. hybrid
+              // schedule with `bps == maxFeeBps` plus additive flat toll / T22 gross-up or
+              // sponsorship hook) is sponsored at zero fee.
+              probeSponsored = true
+              probeSponsoredReason =
+                fqProbe.reason || 'Small action sponsored under relay rate limits.'
             }
-          } catch {
+          } catch (probeErr) {
+            if (
+              probeErr instanceof AudrenGatewayError &&
+              probeErr.code === 'AMOUNT_TOO_SMALL' &&
+              maxSpendableNotePair <= tollProbeAmount
+            ) {
+              setWithdrawFeePreview(null)
+              setErrorMsg(
+                `This gateway's fee schedule exceeds its maximum fee cap for this withdrawal (${probeErr.message}). Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.`,
+              )
+              return
+            }
             // Fall back to base tariff without extra flat toll if secondary probe fails
           }
         }
 
-        if (fq.billingMode === 'self_paying' && (rawFlatFloorUnits > 0n || effectiveFeeBps > 0n)) {
+        if (
+          probeSponsored &&
+          (maxSpendableNotePair <= probeAmountUsed ||
+            (effectiveMaxFeeBps !== null && effectiveFeeBps >= effectiveMaxFeeBps))
+        ) {
+          netMax = maxSpendableNotePair
+          finalFee = 0n
+          finalBillingMode = 'sponsored'
+          finalReason = probeSponsoredReason ?? 'Small action sponsored under relay rate limits.'
+        } else if (fq.billingMode === 'self_paying' && (rawFlatFloorUnits > 0n || effectiveFeeBps > 0n)) {
           const solved = solveLocalFixedPoint(
             rawFlatFloorUnits,
             effectiveFeeBps,
@@ -6868,6 +6902,7 @@ export function LiveWalletVault({
         1 + (hasFee ? 1 : 0) + (curTotalIn > amount + (hasFee ? curFee : 0n) ? 1 : 0)
 
       let relayerSupportsShieldedSendFee = false
+      let relayFeeModel: string | undefined
       const quoteRelayerFee = async (
         curOmitNf1: boolean,
         curTotalIn: bigint,
@@ -6904,31 +6939,57 @@ export function LiveWalletVault({
             economyMode,
             poolPaused,
           })
-        const fq =
-          mode === 'send'
-            ? await relayClient.getFeeQuote({
-                cluster: targetCluster,
-                poolId: 0,
-                op: 'transfer',
-                mint: mintStr,
-                outputCount: sendOutCount,
-                kemCount: sendRecipientIsSelf ? 1 : 2,
-                omitNf1: curOmitNf1,
-                relayerPubkey: payerPubkey,
-              })
-            : await relayClient.getFeeQuote({
-                cluster: targetCluster,
-                poolId: 0,
-                op: 'withdraw',
-                mint: mintStr,
-                amount: amount.toString(),
-                unwrapWsol: isWsolUnwrap,
-                outputCount: withdrawOutCount,
-                kemCount: 0,
-                missingAtaCount: missingRecipientAta ? 1 : 0,
-                omitNf1: curOmitNf1,
-                relayerPubkey: payerPubkey,
-              })
+        let fq: Awaited<ReturnType<typeof relayClient.getFeeQuote>>
+        try {
+          fq =
+            mode === 'send'
+              ? await relayClient.getFeeQuote({
+                  cluster: targetCluster,
+                  poolId: 0,
+                  op: 'transfer',
+                  mint: mintStr,
+                  outputCount: sendOutCount,
+                  kemCount: sendRecipientIsSelf ? 1 : 2,
+                  omitNf1: curOmitNf1,
+                  relayerPubkey: payerPubkey,
+                })
+              : await relayClient.getFeeQuote({
+                  cluster: targetCluster,
+                  poolId: 0,
+                  op: 'withdraw',
+                  mint: mintStr,
+                  amount: amount.toString(),
+                  unwrapWsol: isWsolUnwrap,
+                  outputCount: withdrawOutCount,
+                  kemCount: 0,
+                  missingAtaCount: missingRecipientAta ? 1 : 0,
+                  omitNf1: curOmitNf1,
+                  relayerPubkey: payerPubkey,
+                })
+        } catch (err) {
+          // Codex R9 #7: `/v1/fee-quote` is optional on conforming `free` / `offchain` Gateways
+          // (gateway-v1.md). When a free/offchain Gateway returns 404 and no recipient ATA needs
+          // sponsorship, proceed cleanly with 0-fee sponsored submission.
+          if (
+            mode === 'withdraw' &&
+            !missingRecipientAta &&
+            (relayFeeModel === 'free' || relayFeeModel === 'offchain') &&
+            err instanceof AudrenGatewayError &&
+            (err.status === 404 || err.code === 'NOT_FOUND')
+          ) {
+            return {
+              relayerFee: 0n,
+              billingMode: 'sponsored',
+              feeRecipient: null,
+              feeShieldedAddress: null,
+              needsFeeAtaSetup: false,
+              feeBps: 0,
+              feeRecipientExists: false,
+              outputCount: withdrawOutCount,
+            }
+          }
+          throw err
+        }
         if (fq.feeMint && fq.feeMint !== mintStr) {
           throw new Error('Gateway returned a fee quote for an unexpected mint.')
         }
@@ -7021,6 +7082,7 @@ export function LiveWalletVault({
         )
         if (!isVaultActive()) return
         if (!info.relayerPubkey) throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
+        relayFeeModel = info.feeModel
         if (mode === 'send') {
           const privateTransferMode = await resolvePrivateTransferAccess(targetCluster, relayUrl, info)
           if (!isVaultActive()) return
@@ -9170,19 +9232,36 @@ export function LiveWalletVault({
 
         const quoteExecFee = async (curOmitNf1: boolean, curOutputCount: number) => {
           const feeMint = effectiveSwapFeeOnOutput ? swapOutMint : inMintStr
-          const fq = await relayClient.getFeeQuote({
-            cluster: targetCluster,
-            op: 'exec_escrow',
-            mint: feeMint,
-            amount: effectiveSwapFeeOnOutput ? activeQuoteOut : amountIn.toString(),
-            feeOnOutput: effectiveSwapFeeOnOutput,
-            outputCount: curOutputCount,
-            missingAtaCount: baseMissingAtaCount,
-            ...(baseExtraAtaMints.length > 0 ? { extraAtaMints: baseExtraAtaMints } : {}),
-            omitNf1: curOmitNf1,
-            targetProgramId: routerProg,
-            relayerPubkey: payerPubkey,
-          })
+          let fq: Awaited<ReturnType<typeof relayClient.getFeeQuote>>
+          try {
+            fq = await relayClient.getFeeQuote({
+              cluster: targetCluster,
+              op: 'exec_escrow',
+              mint: feeMint,
+              amount: effectiveSwapFeeOnOutput ? activeQuoteOut : amountIn.toString(),
+              feeOnOutput: effectiveSwapFeeOnOutput,
+              outputCount: curOutputCount,
+              missingAtaCount: baseMissingAtaCount,
+              ...(baseExtraAtaMints.length > 0 ? { extraAtaMints: baseExtraAtaMints } : {}),
+              omitNf1: curOmitNf1,
+              targetProgramId: routerProg,
+              relayerPubkey: payerPubkey,
+            })
+          } catch (err) {
+            if (
+              (info.feeModel === 'free' || info.feeModel === 'offchain') &&
+              err instanceof AudrenGatewayError &&
+              (err.status === 404 || err.code === 'NOT_FOUND')
+            ) {
+              return {
+                fee: 0n,
+                feeRecipient: null,
+                needsFeeAtaSetup: false,
+                outputCount: curOutputCount,
+              }
+            }
+            throw err
+          }
           if (fq.feeMint && fq.feeMint !== feeMint) {
             throw new Error('Gateway returned a swap fee quote for an unexpected mint.')
           }
@@ -10559,20 +10638,37 @@ export function LiveWalletVault({
         let needsFeeAtaSetup = false
 
         const quoteKaminoFee = async (curOmitNf1: boolean, curOutputCount: number) => {
-          const fq = await relayClient.getFeeQuote({
-            cluster: 'mainnet',
-            op: 'exec_escrow',
-            mint: feeMint,
-            amount: feeAmt.toString(),
-            feeOnOutput: plan.feeOnOutput,
-            outputCount: curOutputCount,
-            ...(baseMissingAtaCount > 0
-              ? { missingAtaCount: baseMissingAtaCount, extraAtaMints: baseExtraAtaMints }
-              : {}),
-            omitNf1: curOmitNf1,
-            targetProgramId: plan.routerProg,
-            relayerPubkey: payerPubkey,
-          })
+          let fq: Awaited<ReturnType<typeof relayClient.getFeeQuote>>
+          try {
+            fq = await relayClient.getFeeQuote({
+              cluster: 'mainnet',
+              op: 'exec_escrow',
+              mint: feeMint,
+              amount: feeAmt.toString(),
+              feeOnOutput: plan.feeOnOutput,
+              outputCount: curOutputCount,
+              ...(baseMissingAtaCount > 0
+                ? { missingAtaCount: baseMissingAtaCount, extraAtaMints: baseExtraAtaMints }
+                : {}),
+              omitNf1: curOmitNf1,
+              targetProgramId: plan.routerProg,
+              relayerPubkey: payerPubkey,
+            })
+          } catch (err) {
+            if (
+              (info.feeModel === 'free' || info.feeModel === 'offchain') &&
+              err instanceof AudrenGatewayError &&
+              (err.status === 404 || err.code === 'NOT_FOUND')
+            ) {
+              return {
+                fee: 0n,
+                feeRecipient: null,
+                needsFeeAtaSetup: false,
+                outputCount: curOutputCount,
+              }
+            }
+            throw err
+          }
           if (fq.feeMint && fq.feeMint !== feeMint) {
             throw new Error('Gateway returned a Kamino fee quote for an unexpected mint.')
           }

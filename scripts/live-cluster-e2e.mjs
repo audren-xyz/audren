@@ -19,13 +19,12 @@
  *      `ASSET_MODE_PUBLIC`, read-only `GlobalRootHistory`, atomic 1-shot `audren_pq1_unwrap` PDA)
  *   9. Live `ArchiveRoot` (`0x19`) creating permanent 128 B `RootCheckpoint` (`AUDQCP01`)
  *
- * Reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` from environment
- * (default keypair: `~/.config/solana/id.json`; optional `AUDREN_ENV_FILE`). Never logs secrets.
+ * Reads `DEVNET_RPC_URL` / `MAINNET_RPC_URL` and `AUDREN_KEYPAIR_PATH` (required) from environment
+ * (optional `AUDREN_ENV_FILE`). Never logs secrets.
  */
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -179,8 +178,10 @@ if (!RPC_URL) {
 
 const RECEIPT_OUT_PATH =
   argValue('--receipt-out') || path.join(ROOT, 'target', 'deploy', `${CLUSTER}-e2e-receipt.json`);
-const KEYPAIR_PATH =
-  process.env.AUDREN_KEYPAIR_PATH?.trim() || path.join(homedir(), '.config/solana/id.json');
+const KEYPAIR_PATH = process.env.AUDREN_KEYPAIR_PATH?.trim() || '';
+if (!KEYPAIR_PATH) {
+  throw new Error('Missing AUDREN_KEYPAIR_PATH (explicit Solana authority keypair path is required).');
+}
 let payerSeed;
 let payerPubkeyBytes;
 let payerPubkey;
@@ -273,11 +274,24 @@ async function rpc(method, params = []) {
 
 async function getAccountRaw(pubkey, commitment = 'confirmed') {
   const res = await rpc('getAccountInfo', [pubkey, { encoding: 'base64', commitment }]);
-  if (!res?.value?.data?.[0]) return null;
+  if (!res || typeof res !== 'object') {
+    throw new Error(`RPC getAccountInfo returned malformed result for ${pubkey}`);
+  }
+  if (res.value === null) return null;
+  if (
+    typeof res.value !== 'object' ||
+    !Array.isArray(res.value.data) ||
+    res.value.data.length !== 2 ||
+    typeof res.value.data[0] !== 'string' ||
+    res.value.data[1] !== 'base64' ||
+    typeof res.value.owner !== 'string'
+  ) {
+    throw new Error(`RPC getAccountInfo returned malformed account row for ${pubkey}`);
+  }
   return {
     data: fromBase64(res.value.data[0]),
     owner: res.value.owner,
-    lamports: BigInt(res.value.lamports),
+    lamports: toExactBigInt(res.value.lamports, `account(${pubkey}).lamports`),
   };
 }
 
@@ -353,13 +367,27 @@ async function sendV1Tx(instructions, cuLimit, label) {
   for (let i = 0; i < 90; i++) {
     const st = await rpc('getSignatureStatuses', [[txSig], { searchTransactionHistory: true }]);
     const v = st?.value?.[0];
-    if (v && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized') && v.err) {
+    if (
+      v &&
+      typeof v === 'object' &&
+      'err' in v &&
+      v.err !== null &&
+      (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized')
+    ) {
       throw new Error(`${label} failed on-chain (${txSig}, ${v.confirmationStatus}): ${JSON.stringify(v.err)}`);
     }
-    if (v && v.confirmationStatus === 'finalized') {
-      const slot = typeof v.slot === 'number' ? v.slot : 0;
-      console.log(`[${CLUSTER}] ${label}: ${txSig} (finalized slot=${slot})`);
-      return { signature: txSig, slot };
+    if (
+      v &&
+      typeof v === 'object' &&
+      'err' in v &&
+      v.err === null &&
+      v.confirmationStatus === 'finalized' &&
+      typeof v.slot === 'number' &&
+      Number.isSafeInteger(v.slot) &&
+      v.slot > 0
+    ) {
+      console.log(`[${CLUSTER}] ${label}: ${txSig} (finalized slot=${v.slot})`);
+      return { signature: txSig, slot: v.slot };
     }
     await new Promise((r) => setTimeout(r, 1000));
   }

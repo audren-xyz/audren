@@ -25,7 +25,7 @@ set -euo pipefail
 #   AUDREN_ENV_FILE      - Optional path to a local shell env file
 #   MAINNET_RPC_URL      - Solana Mainnet RPC URL
 #   DEVNET_RPC_URL       - Solana Devnet RPC URL
-#   AUDREN_KEYPAIR_PATH  - Upgrade authority / fee payer keypair JSON (default: ~/.config/solana/id.json)
+#   AUDREN_KEYPAIR_PATH  - Upgrade authority / fee payer keypair JSON (required for signing/deploy commands)
 #   AUDREN_PROGRAM_ID    - Target program ID (default: AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3)
 #   AUDREN_SO_PATH       - Optional explicit path to sBPFv3 `.so` artifact
 #
@@ -65,7 +65,7 @@ PROGRAM_LIB_NAME="audren"
 PROGRAM_WORKSPACE_PATH="program"
 
 PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3}"
-KEYPAIR="${AUDREN_KEYPAIR_PATH:-$HOME/.config/solana/id.json}"
+KEYPAIR="${AUDREN_KEYPAIR_PATH:-}"
 VERIFIABLE_SO_PATH="$ROOT/program/target/deploy/audren.so"
 VERIFIABLE_META_PATH="$ROOT/program/target/deploy/audren.verifiable.json"
 LOCAL_SO_PATH="$ROOT/target/deploy/audren.so"
@@ -152,7 +152,7 @@ resolve_rpc() {
 }
 
 require_keypair() {
-  [[ -f "$KEYPAIR" ]] || { echo "Error: upgrade authority keypair file missing or unreadable (check AUDREN_KEYPAIR_PATH)" >&2; exit 1; }
+  [[ -n "$KEYPAIR" && -f "$KEYPAIR" ]] || { echo "Error: AUDREN_KEYPAIR_PATH is required and must point to a readable upgrade authority keypair file" >&2; exit 1; }
 }
 
 resolve_solana_cli() {
@@ -1253,8 +1253,15 @@ if (!Array.isArray(payload?.result?.value) || payload.result.value.length !== re
 const [poolAcc, rootsAcc, treeAcc, guardianAcc, ...guardAccs] = payload.result.value;
 
 const requireOwnedBytes = (acc, label, addr) => {
-  if (!acc || !acc.data?.[0]) {
-    throw new Error(`${label} (${addr}) is not initialized on ${cluster}`);
+  if (
+    !acc ||
+    typeof acc !== 'object' ||
+    !Array.isArray(acc.data) ||
+    acc.data.length !== 2 ||
+    typeof acc.data[0] !== 'string' ||
+    acc.data[1] !== 'base64'
+  ) {
+    throw new Error(`${label} (${addr}) is not initialized or has invalid base64 RPC data on ${cluster}`);
   }
   if (acc.owner !== programId) {
     throw new Error(`${label} (${addr}) owner mismatch: expected ${programId}, got ${acc.owner}`);
@@ -1538,19 +1545,35 @@ elf_sha, elf_len = fetch_sha256_and_bytes(assets["audren.so"])
 if elf_sha != proto_elf_sha or elf_len != proto_elf_bytes:
     sys.exit(f"Drift detected: downloaded Release {tag} audren.so ({elf_sha}, {elf_len} B) != pinned ({proto_elf_sha}, {proto_elf_bytes} B)")
 
-local_files = {
+binary_files = {
     "audren_joinsplit.pk": root / "crates/audren-circuits/params/audren_joinsplit.pk",
     "audren_joinsplit.upk": root / "packages/sdk/wasm/audren_joinsplit.upk",
     "transcript.json": root / "ceremony/transcript.json",
-    "audren.codama.json": root / "idl/audren.codama.json",
-    "audren.anchor.json": root / "idl/audren.anchor.json",
-    "security.json": root / "idl/security.json",
 }
-for name, local_path in local_files.items():
+for name, local_path in binary_files.items():
     expected_sha = hashlib.sha256(local_path.read_bytes()).hexdigest()
     actual_sha, _ = fetch_sha256_and_bytes(assets[name])
     if actual_sha != expected_sha:
         sys.exit(f"Drift detected: downloaded Release {tag} asset {name} ({actual_sha}) != repo {local_path} ({expected_sha})")
+
+metadata_files = {
+    "audren.codama.json": "idl/audren.codama.json",
+    "audren.anchor.json": "idl/audren.anchor.json",
+    "security.json": "idl/security.json",
+}
+import subprocess
+for name, rel_path in metadata_files.items():
+    accepted_shas = {hashlib.sha256((root / rel_path).read_bytes()).hexdigest()}
+    tag_blob = subprocess.run(
+        ["git", "-C", str(root), "show", f"{tag}:{rel_path}"],
+        capture_output=True,
+        check=False,
+    )
+    if tag_blob.returncode == 0 and tag_blob.stdout:
+        accepted_shas.add(hashlib.sha256(tag_blob.stdout).hexdigest())
+    actual_sha, _ = fetch_sha256_and_bytes(assets[name])
+    if actual_sha not in accepted_shas:
+        sys.exit(f"Drift detected: downloaded Release {tag} asset {name} ({actual_sha}) != repo HEAD or immutable tag {tag} ({sorted(accepted_shas)})")
 
 print(f"Verified GitHub Release {tag}: stream-hashed all 8 release assets with exact parity ({elf_sha[:16]}..., {elf_len} B).")
 PY
@@ -2255,7 +2278,14 @@ def b58decode(s: str) -> bytes:
             break
     return (b"\x00" * leading) + raw
 
-def verify_devnet_finalized_tx(sig, expected_tag: int, label: str, expected_asset_mode=None):
+def verify_devnet_finalized_tx(
+    sig,
+    expected_tag: int,
+    label: str,
+    expected_asset_mode=None,
+    expected_output_mask=None,
+    expected_unwrap: bool = False,
+):
     if not isinstance(sig, str) or len(sig) < 32:
         sys.exit(f"Error: Devnet smoke receipt missing finalized signature for {label}.")
     tx = devnet_rpc_call("getTransaction", [
@@ -2293,8 +2323,12 @@ def verify_devnet_finalized_tx(sig, expected_tag: int, label: str, expected_asse
         if len(raw) < 5 or struct.unpack_from("<I", raw, 1)[0] != 0:
             continue
         if expected_asset_mode is not None:
-            # Tag 0x14 Transact: [0]=tag, [1..5]=pool_id, [5]=vk_id, [6]=output_mask, [7]=asset_mode
-            if len(raw) < 8 or raw[5] != 0 or raw[7] != expected_asset_mode:
+            # Tag 0x14 Transact: [0]=tag, [1..5]=pool_id, [5]=vk_id, [6]=output_mask, [7]=asset_mode, [8]=withdraw_flags
+            if len(raw) < 9 or raw[5] != 0 or raw[7] != expected_asset_mode:
+                continue
+            if expected_output_mask is not None and raw[6] != expected_output_mask:
+                continue
+            if expected_unwrap and (raw[8] & 0x08) == 0:
                 continue
         matched = True
         break
@@ -2318,7 +2352,14 @@ for idx, w in enumerate(withdrawals):
     if wd_sig in seen_wd_sigs:
         sys.exit(f"Error: Devnet smoke receipt contains duplicate withdrawal signature: {wd_sig}.")
     seen_wd_sigs.add(wd_sig)
-    verify_devnet_finalized_tx(wd_sig, 0x14, f"Withdrawal[{idx}] (0x14)", expected_asset_mode=1)
+    verify_devnet_finalized_tx(
+        wd_sig,
+        0x14,
+        f"Withdrawal[{idx}] (0x14)",
+        expected_asset_mode=1,
+        expected_output_mask=0,
+        expected_unwrap=True,
+    )
 if len(seen_wd_sigs) < 2:
     sys.exit("Error: Devnet smoke receipt must contain >= 2 distinct finalized withdrawals.")
 verify_devnet_finalized_tx((smoke.get("archiveRoot") or {}).get("signature"), 0x19, "ArchiveRoot (0x19)")

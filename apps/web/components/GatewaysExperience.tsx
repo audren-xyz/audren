@@ -320,7 +320,7 @@ export function GatewaysExperience() {
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = `audren-hot-payer-${generatedHotKey.pubkeyB58.slice(0, 6)}.json`
+    a.download = `audren-gateway-key-${generatedHotKey.pubkeyB58.slice(0, 6)}.json`
     a.click()
     URL.revokeObjectURL(url)
   }
@@ -593,7 +593,7 @@ export function GatewaysExperience() {
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       checkUint(swapWithdrawBps, 'FEE_SCHEDULE bps', 0, 2_000)
-      checkUint(maxFeeBps, 'FEE_SCHEDULE maxFeeBps', 50, 5_000)
+      checkUint(maxFeeBps, 'FEE_SCHEDULE maxFeeBps', 1, 5_000)
       checkUint(costMultiplierBps, 'FEE_SCHEDULE costMultiplierBps', 10_000, 50_000)
       checkU64BaseUnits(wsolMinLamports, 'WSOL minFeeBaseUnits')
       checkU64BaseUnits(usdcMinUnits, 'USDC minFeeBaseUnits')
@@ -619,10 +619,14 @@ export function GatewaysExperience() {
     checkUint(sponsoredPerIpDay, 'SPONSORED_PER_IP_PER_DAY', 0, 100_000)
     checkUint(sponsoredCooldownSec, 'SPONSORED_COOLDOWN_SEC', 0, 3_600)
     checkUint(selfPayPerIp10m, 'SELF_PAY_PER_IP_PER_10M', 1, 10_000)
-    checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 10_000)
+    const effectiveAuth = feeModel === 'offchain' && authMode === 'none' ? 'apikey' : authMode
+    if (effectiveAuth === 'jwt' || effectiveAuth === 'either') {
+      checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 10_000)
+    }
     return issues
   }, [
     feeModel,
+    authMode,
     swapWithdrawBps,
     maxFeeBps,
     costMultiplierBps,
@@ -992,14 +996,16 @@ export function GatewaysExperience() {
       lines.push('# 2. Provision required R2 buckets (and signed OFAC screening snapshot BEFORE deploy if enabled)')
     }
     if (enableScreening) {
-      lines.push('umask 077 && mkdir -p ~/.config/audren-gateway')
+      lines.push('export SCREENING_KEY_PATH="<path-to-screening-signing-key-file>" # keep outside repo')
+      lines.push('export SCREENING_SNAPSHOT_PATH="<path-to-screening-snapshot-file>" # keep outside repo')
+      lines.push('umask 077 && mkdir -p "$(dirname "$SCREENING_KEY_PATH")" "$(dirname "$SCREENING_SNAPSHOT_PATH")"')
       lines.push(`${pn} exec wrangler r2 bucket create ${sanitizedWorkerName}-screening ${cfgFlag}`)
-      lines.push('test -f ~/.config/audren-gateway/screening-key.json || npx --yes @audren-xyz/gateway-screening-publisher --generate-key > ~/.config/audren-gateway/screening-key.json')
-      lines.push('node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingPubkeyHex\'')
+      lines.push('test -f "$SCREENING_KEY_PATH" || npx --yes @audren-xyz/gateway-screening-publisher --generate-key > "$SCREENING_KEY_PATH"')
+      lines.push('node -e \'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.env.SCREENING_KEY_PATH,"utf8")).signingPubkeyHex)\'')
       lines.push('# Paste that 64-hex signingPubkeyHex into SCREENING_SIGNING_PUBKEY_HEX inside wrangler.prod.jsonc (never upload signingKeySeedHex to the Worker)')
-      lines.push('SCREENING_SIGNING_KEY_HEX=$(node -p \'JSON.parse(require("fs").readFileSync(process.env.HOME+"/.config/audren-gateway/screening-key.json","utf8")).signingKeySeedHex\') \\')
-      lines.push('  npx --yes @audren-xyz/gateway-screening-publisher --out ~/.config/audren-gateway/ofac-solana.json --min-addresses 1')
-      lines.push(`${pn} exec wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file ~/.config/audren-gateway/ofac-solana.json --content-type application/json --remote ${cfgFlag}`)
+      lines.push('SCREENING_SIGNING_KEY_HEX=$(node -e \'const fs=require("fs"); console.log(JSON.parse(fs.readFileSync(process.env.SCREENING_KEY_PATH,"utf8")).signingKeySeedHex)\') \\')
+      lines.push('  npx --yes @audren-xyz/gateway-screening-publisher --out "$SCREENING_SNAPSHOT_PATH" --min-addresses 1')
+      lines.push(`${pn} exec wrangler r2 object put ${sanitizedWorkerName}-screening/screening/ofac-solana.json --file "$SCREENING_SNAPSHOT_PATH" --content-type application/json --remote ${cfgFlag}`)
       lines.push('# Schedule refreshes within SCREENING_MAX_AGE_SEC=86400 (e.g. .github/workflows/publish-screening.yml every 6h)')
     }
     if (enableR2Audit) {
@@ -1014,7 +1020,7 @@ export function GatewaysExperience() {
     lines.push(
       `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (~0.25 SOL; 0.02 SOL LOW_BALANCE cutoff), and attach secrets`,
     )
-    lines.push('export RELAYER_KEYPAIR_PATH="/path/to/your-solana-keypair.json" # keep outside repo')
+    lines.push('export RELAYER_KEYPAIR_PATH="<path-to-keypair-file>" # keep outside repo')
     lines.push('umask 077 && mkdir -p "$(dirname "$RELAYER_KEYPAIR_PATH")"')
     lines.push('solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"')
     if (cluster === 'devnet') {
@@ -1331,6 +1337,28 @@ export function GatewaysExperience() {
     }
     return null
   }, [holdingsGateVerifyPerIpPerMin])
+
+  const holdingsGateHookErrors = useMemo(() => {
+    return [
+      holdingsGateMintError,
+      holdingsGateThresholdError,
+      holdingsGateBucketSecError,
+      holdingsGateMaxRootAgeError,
+      holdingsGateMaxSubProofsError,
+      holdingsGateMaxProofAgeError,
+      holdingsGateRateLimitError,
+      holdingsGateVerifyPerIpError,
+    ].filter((err): err is string => Boolean(err))
+  }, [
+    holdingsGateMintError,
+    holdingsGateThresholdError,
+    holdingsGateBucketSecError,
+    holdingsGateMaxRootAgeError,
+    holdingsGateMaxSubProofsError,
+    holdingsGateMaxProofAgeError,
+    holdingsGateRateLimitError,
+    holdingsGateVerifyPerIpError,
+  ])
 
   const dynamicHoldingsGateCode = useMemo(() => {
     const usdcMint =
@@ -2782,12 +2810,35 @@ ${optionLines.join('\n')}
               <button
                 type="button"
                 className={styles.darkBtn}
+                disabled={activeHookTab === 'holdingsGate' && holdingsGateHookErrors.length > 0}
+                title={
+                  activeHookTab === 'holdingsGate' && holdingsGateHookErrors.length > 0
+                    ? 'Fix invalid Holdings Gate settings before copying hook code'
+                    : undefined
+                }
                 onClick={() => copyText('hook', currentHook.code)}
               >
                 {copiedId === 'hook' ? <Check size={12} /> : <Copy size={12} />}
                 {copiedId === 'hook' ? 'Copied' : 'Copy'}
               </button>
             </div>
+            {activeHookTab === 'holdingsGate' && holdingsGateHookErrors.length > 0 && (
+              <div
+                role="alert"
+                style={{
+                  margin: '0 0 12px',
+                  padding: '10px 12px',
+                  borderRadius: '8px',
+                  border: '1px solid rgba(255, 118, 117, 0.5)',
+                  background: 'rgba(180, 35, 24, 0.16)',
+                  color: '#ffd8d6',
+                  fontSize: '13px',
+                  lineHeight: 1.5,
+                }}
+              >
+                Fix invalid Holdings Gate field{holdingsGateHookErrors.length > 1 ? 's' : ''} before copying: {holdingsGateHookErrors[0]}
+              </div>
+            )}
             <p style={{ margin: '0 0 12px', fontSize: '14px', lineHeight: 1.55, color: '#d6d2c7' }}>
               {currentHook.summary}
             </p>

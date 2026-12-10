@@ -416,10 +416,7 @@ fn is_valid_https_host(host: &str) -> bool {
     }
     if host.starts_with('[') && host.ends_with(']') {
         let inner = &host[1..host.len() - 1];
-        return !inner.is_empty()
-            && inner
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
     host.split('.').all(|label| {
         !label.is_empty()
@@ -467,10 +464,11 @@ fn validate_bearer_claim_base_url(raw: &str) -> Result<(), ClientError> {
         || trimmed.contains('?')
         || trimmed.contains('#')
         || trimmed.contains('%')
+        || trimmed.contains('\\')
         || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
     {
         return Err(ClientError::InvalidEncoding(
-            "bearer claim base URL must not contain whitespace, query, fragment, or percent-encoding",
+            "bearer claim base URL must not contain whitespace, backslash, query, fragment, or percent-encoding",
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -867,6 +865,20 @@ mod tests {
         let uri = build_bearer_claim_uri(&token, Some("https://audren.xyz/claim")).unwrap();
         assert_eq!(decode_bearer_note(&uri).unwrap().bundle_index, 123);
         assert!(decode_bearer_note(&format!("https://audren.xyz/claim?t={token}")).is_err());
+        for bad in [
+            "https:///evil.com",
+            "https://ex_ample.com",
+            "https://-bad-.com",
+            "https://a..b",
+            "https://evil.com\\x",
+            "https://audren.xyz/foo\\bar",
+            "https://bücher.example",
+            "https://[1::2::3]/claim",
+        ] {
+            assert!(build_bearer_claim_uri(&token, Some(bad)).is_err(), "must reject {bad}");
+        }
+        assert!(build_bearer_claim_uri(&token, Some("https://xn--bcher-kva.example/claim")).is_ok());
+        assert!(build_bearer_claim_uri(&token, Some("https://[::1]/claim")).is_ok());
 
         let prep = prepare_bearer_note(&secret, [0x99u8; 32], 50_000, &audren_core::WSOL_MINT, [0u8; 14])
             .unwrap();

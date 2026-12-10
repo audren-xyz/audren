@@ -2113,7 +2113,17 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
 
   type TokenAcctRow = {
     pubkey: string
-    account: { data: { parsed: { info: { mint: string; tokenAmount: { amount: string; decimals: number; uiAmountString: string } } } } }
+    account: {
+      data: {
+        parsed: {
+          info: {
+            mint: string
+            state?: string
+            tokenAmount: { amount: string; decimals: number; uiAmountString: string }
+          }
+        }
+      }
+    }
   }
   const [balRes, splSettled, t22Settled] = await Promise.all([
     solanaRpc<{ value: string | number }>(env, cluster, 'getBalance', [owner, { commitment: 'confirmed' }]),
@@ -2122,7 +2132,10 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       { programId: CLASSIC_TOKEN_PROGRAM_ID },
       { encoding: 'jsonParsed', commitment: 'confirmed' },
     ]).then(
-      (v) => ({ ok: true as const, rows: Array.isArray(v?.value) ? v.value : [] }),
+      (v) =>
+        Array.isArray(v?.value)
+          ? { ok: true as const, rows: v.value }
+          : { ok: false as const, rows: [] as TokenAcctRow[] },
       () => ({ ok: false as const, rows: [] as TokenAcctRow[] }),
     ),
     solanaRpc<{ value: TokenAcctRow[] }>(env, cluster, 'getTokenAccountsByOwner', [
@@ -2130,7 +2143,10 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       { programId: TOKEN_2022_PROGRAM_ID },
       { encoding: 'jsonParsed', commitment: 'confirmed' },
     ]).then(
-      (v) => ({ ok: true as const, rows: Array.isArray(v?.value) ? v.value : [] }),
+      (v) =>
+        Array.isArray(v?.value)
+          ? { ok: true as const, rows: v.value }
+          : { ok: false as const, rows: [] as TokenAcctRow[] },
       () => ({ ok: false as const, rows: [] as TokenAcctRow[] }),
     ),
   ])
@@ -2169,6 +2185,13 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
         typeof tokAmt?.uiAmountString === 'string' && tokAmt.uiAmountString.length > 0
           ? tokAmt.uiAmountString
           : amount
+      const acctState = typeof info?.state === 'string' ? info.state : null
+      const unsupportedReason =
+        acctState && acctState !== 'initialized'
+          ? acctState === 'frozen'
+            ? 'This token account is frozen and cannot transfer tokens into the shielded vault.'
+            : `This token account is in "${acctState}" state and cannot transfer tokens into the shielded vault.`
+          : undefined
       out.push({
         ata,
         mint,
@@ -2176,7 +2199,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
         decimals,
         uiAmountString,
         tokenProgram,
-        unsupportedReason: undefined,
+        unsupportedReason,
       })
     }
     return { tokens: out, existingAtas }
@@ -2244,7 +2267,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       if (reasonByMint.size > 0) {
         for (const t of tokens) {
           const r = reasonByMint.get(t.mint)
-          if (r) t.unsupportedReason = r
+          if (r && !t.unsupportedReason) t.unsupportedReason = r
         }
       }
     } catch {
@@ -2310,16 +2333,19 @@ async function handleRpcTxStatus(request: Request, env: Env): Promise<Response> 
       slot: null,
     })
   }
-  const confirmed = cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
-  const failed = confirmed && Boolean(cur.err)
+  const reachedConfirmed = cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
+  const hasExplicitErr = Object.prototype.hasOwnProperty.call(cur, 'err')
+  const hasValidSlot = typeof cur.slot === 'number' && Number.isSafeInteger(cur.slot) && cur.slot > 0
+  const failed = reachedConfirmed && hasExplicitErr && cur.err !== null
+  const confirmed = reachedConfirmed && hasExplicitErr && cur.err === null && hasValidSlot
   return jsonResponse({
     cluster,
     signature,
     found: true,
-    confirmed: confirmed && !failed,
+    confirmed,
     failed,
     confirmationStatus: cur.confirmationStatus ?? null,
-    slot: typeof cur.slot === 'number' ? cur.slot : null,
+    slot: hasValidSlot ? cur.slot! : null,
   })
 }
 
@@ -2798,13 +2824,29 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
             unknownTables,
             { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 8_248 } },
           ])
+          if (!Array.isArray(altRes?.value) || altRes.value.length !== unknownTables.length) {
+            return jsonResponse(
+              { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+              503,
+            )
+          }
           for (let i = 0; i < unknownTables.length; i++) {
-            const acc = altRes.value?.[i]
+            const acc = altRes.value[i]
+            if (acc === null) continue
             if (
-              !acc ||
-              acc.owner !== 'AddressLookupTab1e1111111111111111111111111' ||
-              !acc.data?.[0]
+              typeof acc !== 'object' ||
+              typeof acc.owner !== 'string' ||
+              !Array.isArray(acc.data) ||
+              acc.data.length !== 2 ||
+              typeof acc.data[0] !== 'string' ||
+              acc.data[1] !== 'base64'
             ) {
+              return jsonResponse(
+                { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+                503,
+              )
+            }
+            if (acc.owner !== 'AddressLookupTab1e1111111111111111111111111') {
               continue
             }
             const raw = fromBase64(acc.data[0])
@@ -2994,7 +3036,20 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
           )
         }
         for (const acc of splRes.value) {
-          if (!acc?.owner || !acc.data?.[0]) continue
+          if (acc === null) continue
+          if (
+            typeof acc !== 'object' ||
+            typeof acc.owner !== 'string' ||
+            !Array.isArray(acc.data) ||
+            acc.data.length !== 2 ||
+            typeof acc.data[0] !== 'string' ||
+            acc.data[1] !== 'base64'
+          ) {
+            return jsonResponse(
+              { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+              503,
+            )
+          }
           const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
           for (const authAddr of decodedAuths) {
             if (loaded.blockedSet.has(authAddr)) {
@@ -3077,8 +3132,30 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
         )
       }
       for (const acc of simRes.value.accounts) {
-        if (!acc?.owner || !acc.data?.[0]) continue
-        const decodedAuths = decodeSplAccountAuthorities(acc.owner, fromBase64(acc.data[0]))
+        if (acc === null) continue
+        if (
+          typeof acc !== 'object' ||
+          typeof acc.owner !== 'string' ||
+          !Array.isArray(acc.data) ||
+          acc.data.length !== 2 ||
+          typeof acc.data[0] !== 'string' ||
+          acc.data[1] !== 'base64'
+        ) {
+          return jsonResponse(
+            { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+            503,
+          )
+        }
+        let accBytes: Uint8Array
+        try {
+          accBytes = fromBase64(acc.data[0])
+        } catch {
+          return jsonResponse(
+            { error: 'Screening service unavailable', code: 'SCREENING_UNAVAILABLE' },
+            503,
+          )
+        }
+        const decodedAuths = decodeSplAccountAuthorities(acc.owner, accBytes)
         for (const authAddr of decodedAuths) {
           if (loaded.blockedSet.has(authAddr)) {
             return jsonResponse(

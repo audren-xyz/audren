@@ -649,7 +649,11 @@ def main() -> None:
     if not (rs_peaks_block):
         sys.exit("Missing VK_IC_PEAKS_UNCOMPRESSED in program/src/vk_generated.rs")
     rs_peaks = [parse_u8_hex(x) for x in re.findall(r"\[([^\]]+)\]", rs_peaks_block.group(1))]
-    ts_peaks_block = re.search(r"VK_IC_PEAKS_UNCOMPRESSED_HEX[^=]*=\s*\[(.*?)\];", ts_vk_src, re.S)
+    ts_peaks_block = re.search(
+        r"VK_IC_PEAKS_UNCOMPRESSED_HEX[^=]*=\s*(?:Object\.freeze\()?\[(.*?)\]\)?;",
+        ts_vk_src,
+        re.S,
+    )
     if not (ts_peaks_block):
         sys.exit("Missing VK_IC_PEAKS_UNCOMPRESSED_HEX in packages/sdk/src/vk-constants.ts")
     ts_peaks = re.findall(r"'([0-9a-f]+)'", ts_peaks_block.group(1))
@@ -660,7 +664,11 @@ def main() -> None:
     if not (rs_direct_block):
         sys.exit("Missing VK_IC_DIRECT_UNCOMPRESSED in program/src/vk_generated.rs")
     rs_direct = [parse_u8_hex(x) for x in re.findall(r"\[([^\]]+)\]", rs_direct_block.group(1))]
-    ts_direct_block = re.search(r"VK_IC_DIRECT_UNCOMPRESSED_HEX[^=]*=\s*\[(.*?)\];", ts_vk_src, re.S)
+    ts_direct_block = re.search(
+        r"VK_IC_DIRECT_UNCOMPRESSED_HEX[^=]*=\s*(?:Object\.freeze\()?\[(.*?)\]\)?;",
+        ts_vk_src,
+        re.S,
+    )
     if not (ts_direct_block):
         sys.exit("Missing VK_IC_DIRECT_UNCOMPRESSED_HEX in packages/sdk/src/vk-constants.ts")
     ts_direct = re.findall(r"'([0-9a-f]+)'", ts_direct_block.group(1))
@@ -911,9 +919,16 @@ def main() -> None:
         if not (sw_m and "<REDACTED>" in sw_m.group(1)):
             sys.exit(f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type}")
 
-    # Verify doc/discovery inventories match exact live UniFFI export & <REDACTED> counts
+    # Verify EVERY doc/discovery inventory occurrence matches exact live UniFFI export & <REDACTED> counts
     exp_count_str = str(len(ffi_exports))
     redacted_count_str = str(len(sensitive_types))
+    exp_count_re = re.compile(
+        r"(?:\*\*|`)?(\d+)(?:\*\*|`)?\s+(?:synced\s+)?(?:zero-panic\s+)?(?:UniFFI\s+)?(?:Swift/Kotlin\s+)?(?:`#\[uniffi::export\]`\s+functions|exports)\b",
+        re.I,
+    )
+    redacted_count_re = re.compile(
+        r"(?:\*\*|`)?(\d+)(?:\*\*|`)?\s+(?:secret-bearing\s+FFI\s+structs|`?<REDACTED>`?)",
+    )
     for inv_rel in (
         "AGENTS.md",
         "ARCHITECTURE.md",
@@ -926,10 +941,20 @@ def main() -> None:
         "apps/web/public/llms-full.txt",
     ):
         inv_txt = (ROOT / inv_rel).read_text(encoding="utf-8")
-        if exp_count_str not in inv_txt:
-            sys.exit(f"{inv_rel} missing live UniFFI export count {exp_count_str}")
-        if not re.search(rf"\b{re.escape(redacted_count_str)}\b`?\s+(?:secret-bearing\s+FFI\s+structs|`?<REDACTED>`?)", inv_txt):
-            sys.exit(f"{inv_rel} missing live <REDACTED> struct count {redacted_count_str}")
+        exp_hits = exp_count_re.findall(inv_txt)
+        min_exp_hits = 4 if inv_rel == "apps/web/public/llms-full.txt" else 1
+        if len(exp_hits) < min_exp_hits:
+            sys.exit(f"{inv_rel} has {len(exp_hits)} UniFFI export count mentions (expected >= {min_exp_hits})")
+        bad_exp = [h for h in exp_hits if h != exp_count_str]
+        if bad_exp:
+            sys.exit(f"{inv_rel} has stale UniFFI export count(s) {bad_exp} (live={exp_count_str})")
+        red_hits = redacted_count_re.findall(inv_txt)
+        min_red_hits = 2 if inv_rel == "apps/web/public/llms-full.txt" else 1
+        if len(red_hits) < min_red_hits:
+            sys.exit(f"{inv_rel} has {len(red_hits)} <REDACTED> struct count mentions (expected >= {min_red_hits})")
+        bad_red = [h for h in red_hits if h != redacted_count_str]
+        if bad_red:
+            sys.exit(f"{inv_rel} has stale <REDACTED> struct count(s) {bad_red} (live={redacted_count_str})")
 
     # 17. Post-Quantum Security & Cryptographic Response Guide & llms*.txt parity
     crypto_guide = (ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md").read_text(encoding="utf-8")

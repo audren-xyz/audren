@@ -501,8 +501,94 @@ function base64UrlToBytes(str: string): Uint8Array {
   return out;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isCanonicalU64String(v: unknown): v is string {
+  return typeof v === 'string' && /^(?:0|[1-9]\d{0,19})$/.test(v) && BigInt(v) <= U64_MAX;
+}
+
+function validateThresholdBalanceProofShape(parsed: unknown): ThresholdBalanceProof {
+  if (!isPlainObject(parsed)) {
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'Balance proof payload must be an object');
+  }
+  const {
+    schema,
+    programId,
+    poolId,
+    vkId,
+    mint,
+    minThreshold,
+    verifierDomain,
+    challengeHex,
+    expiresAtUnix,
+    proofs,
+  } = parsed;
+  if (
+    typeof schema !== 'string' ||
+    typeof programId !== 'string' ||
+    typeof poolId !== 'number' ||
+    !Number.isInteger(poolId) ||
+    poolId < 0 ||
+    poolId > 0xffff_ffff ||
+    typeof vkId !== 'number' ||
+    !Number.isInteger(vkId) ||
+    vkId < 0 ||
+    vkId > 255 ||
+    typeof mint !== 'string' ||
+    !isCanonicalU64String(minThreshold) ||
+    typeof verifierDomain !== 'string' ||
+    typeof challengeHex !== 'string' ||
+    typeof expiresAtUnix !== 'number' ||
+    !Number.isSafeInteger(expiresAtUnix) ||
+    expiresAtUnix < 0 ||
+    !Array.isArray(proofs)
+  ) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'Balance proof payload is missing required fields or has invalid field types',
+    );
+  }
+  for (let i = 0; i < proofs.length; i++) {
+    const sp = proofs[i];
+    if (
+      !isPlainObject(sp) ||
+      !isCanonicalU64String(sp.subThreshold) ||
+      typeof sp.aGlobalHex !== 'string' ||
+      typeof sp.sha256RootHex !== 'string' ||
+      typeof sp.rootRingKind !== 'number' ||
+      !Number.isInteger(sp.rootRingKind) ||
+      sp.rootRingKind < 0 ||
+      sp.rootRingKind > 255 ||
+      typeof sp.rootRingIdx !== 'number' ||
+      !Number.isInteger(sp.rootRingIdx) ||
+      sp.rootRingIdx < 0 ||
+      sp.rootRingIdx > 255 ||
+      !Array.isArray(sp.nullifiersHex) ||
+      sp.nullifiersHex.length !== 2 ||
+      typeof sp.nullifiersHex[0] !== 'string' ||
+      typeof sp.nullifiersHex[1] !== 'string' ||
+      !Array.isArray(sp.outCommitmentsHex) ||
+      sp.outCommitmentsHex.length !== 3 ||
+      typeof sp.outCommitmentsHex[0] !== 'string' ||
+      typeof sp.outCommitmentsHex[1] !== 'string' ||
+      typeof sp.outCommitmentsHex[2] !== 'string' ||
+      typeof sp.bInnerHex !== 'string' ||
+      typeof sp.proofHex !== 'string'
+    ) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `Balance proof proofs[${i}] is missing required fields or has invalid field types`,
+      );
+    }
+  }
+  return parsed as unknown as ThresholdBalanceProof;
+}
+
 export function encodeBalanceProofHeader(proof: ThresholdBalanceProof): string {
-  const jsonBytes = utf8Encoder.encode(JSON.stringify(proof));
+  const validated = validateThresholdBalanceProofShape(proof);
+  const jsonBytes = utf8Encoder.encode(JSON.stringify(validated));
   const encoded = bytesToBase64Url(jsonBytes);
   if (encoded.length > MAX_BALANCE_PROOF_HEADER_BYTES) {
     throw new AudrenBalanceProofError(
@@ -719,10 +805,7 @@ export function decodeBalanceProofHeader(header: string): ThresholdBalanceProof 
       cause: err,
     });
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new AudrenBalanceProofError('INVALID_FORMAT', 'Balance proof payload must be an object');
-  }
-  return parsed as ThresholdBalanceProof;
+  return validateThresholdBalanceProofShape(parsed);
 }
 
 // =============================================================================

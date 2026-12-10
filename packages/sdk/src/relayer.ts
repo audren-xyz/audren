@@ -14,6 +14,8 @@ import { base58Decode, toPubkeyBytes } from './pda.js';
 import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
+  BALANCE_PROOF_SCHEMA,
+  MAX_BALANCE_PROOF_SUB_PROOFS,
   MAX_VERIFIER_DOMAIN_BYTES,
   decodeBalanceProofHeader,
   encodeBalanceProofHeader,
@@ -119,10 +121,32 @@ function normalizeHoldingsProofHeaderInput(raw: string): string {
         'holdingsProof JSON string must decode to an object',
       );
     }
-    return encodeBalanceProofHeader(parsed as ThresholdBalanceProof);
+    const header = encodeBalanceProofHeader(parsed as ThresholdBalanceProof);
+    const decoded = decodeBalanceProofHeader(header);
+    if (
+      decoded.schema !== BALANCE_PROOF_SCHEMA ||
+      decoded.proofs.length === 0 ||
+      decoded.proofs.length > MAX_BALANCE_PROOF_SUB_PROOFS
+    ) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'holdingsProof must use audren-balance-proof/v2 with 1..=8 sub-proofs',
+      );
+    }
+    return header;
   }
   // Validate compact base64url header strictly so malformed inputs fail fast client-side.
-  decodeBalanceProofHeader(cleaned);
+  const decoded = decodeBalanceProofHeader(cleaned);
+  if (
+    decoded.schema !== BALANCE_PROOF_SCHEMA ||
+    decoded.proofs.length === 0 ||
+    decoded.proofs.length > MAX_BALANCE_PROOF_SUB_PROOFS
+  ) {
+    throw new AudrenBalanceProofError(
+      'INVALID_FORMAT',
+      'holdingsProof must use audren-balance-proof/v2 with 1..=8 sub-proofs',
+    );
+  }
   return cleaned;
 }
 

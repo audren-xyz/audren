@@ -595,11 +595,30 @@ function validateAggregatorBaseUrl(raw: string, providerLabel: string): string {
 }
 
 function buildFetchSignal(signal?: AbortSignal, timeoutMs = 10_000): AbortSignal | undefined {
-  if (signal) return signal;
-  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' && timeoutMs > 0) {
-    return AbortSignal.timeout(timeoutMs);
+  const timeoutSignal =
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.timeout === 'function' &&
+    timeoutMs > 0
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  if (!signal) return timeoutSignal;
+  if (!timeoutSignal) return signal;
+  if (typeof AbortSignal.any === 'function') {
+    return AbortSignal.any([signal, timeoutSignal]);
   }
-  return undefined;
+  const ctrl = new AbortController();
+  const forward = (src: AbortSignal): void => {
+    if (!ctrl.signal.aborted) ctrl.abort(src.reason);
+  };
+  if (signal.aborted) {
+    forward(signal);
+  } else if (timeoutSignal.aborted) {
+    forward(timeoutSignal);
+  } else {
+    signal.addEventListener('abort', () => forward(signal), { once: true });
+    timeoutSignal.addEventListener('abort', () => forward(timeoutSignal), { once: true });
+  }
+  return ctrl.signal;
 }
 
 async function safeAggregatorFetch(
@@ -3776,7 +3795,7 @@ export class AudrenSwapRouter {
       }
     };
     // Overflow tightening ladder (triggered only when every ranked candidate overflows the
-    // 64 AccountMeta CPI cap or 46 unique Tx v1 account cap):
+    // 64 AccountMeta CPI cap or 44 unique Tx v1 account cap):
     // 1. Tighten to 1-hop direct single-path (without starving 1-hop CLMM/DLMM unique accounts).
     // 2. Step down maxAccounts to <= 28 (eliminates parallel splits on routers without maxSplits).
     // 3. Last-resort step-down to maxAccounts = 20.

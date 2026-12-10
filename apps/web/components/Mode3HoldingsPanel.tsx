@@ -536,6 +536,7 @@ export function Mode3HoldingsPanel({
   const [proveError, setProveError] = useState<string | null>(null)
   const [generatedProofJson, setGeneratedProofJson] = useState<string>('')
   const [generatedHeader, setGeneratedHeader] = useState<string>('')
+  const [generatedHasExpiry, setGeneratedHasExpiry] = useState<boolean>(false)
   const [generatedElapsedMs, setGeneratedElapsedMs] = useState<number | null>(null)
   const [copiedKey, setCopiedKey] = useState<'json' | 'header' | null>(null)
   const proveSeqRef = useRef(0)
@@ -798,7 +799,11 @@ export function Mode3HoldingsPanel({
       return
     }
 
-    // Build ordered claim plans (1 claim = single proof; 2+ claims = multi-asset portfolio bundle).
+    // Build ordered claim plans (1 claim = single proof; 2..=8 claims = multi-asset portfolio bundle).
+    if (1 + extraClaims.length > 8) {
+      setProveError('Portfolio bundles support at most 8 distinct assets (matching verifier limit).')
+      return
+    }
     const allClaimSpecs: Array<{
       mint: string
       minThreshold: bigint
@@ -905,6 +910,7 @@ export function Mode3HoldingsPanel({
         setGeneratedProofJson(JSON.stringify(proofsOut, null, 2))
         setGeneratedHeader(JSON.stringify(headersOut))
       }
+      setGeneratedHasExpiry(expiresAtUnix > 0)
       setGeneratedElapsedMs(Math.round(nowMs() - t0))
     } catch (err) {
       if (proveSeqRef.current !== mySeq || controller.signal.aborted) return
@@ -1537,7 +1543,7 @@ export function Mode3HoldingsPanel({
 
   const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
     if (!generatedHeader) return
-    const nextRequireExpiry = expirySec > 0
+    const nextRequireExpiry = generatedHasExpiry
     // Codex R8 #8: Suppress the rule-change invalidation effect triggered by updating
     // `requireExpiry` or clearing prior custom rules so the immediate live verification
     // launched below is never discarded by its own programmatic state reset.
@@ -2333,22 +2339,30 @@ export function Mode3HoldingsPanel({
 
               {mintGroups.length > 1 + extraClaims.length && (
                 <div>
-                  <button
-                    type="button"
-                    className="lv-mini-btn"
-                    disabled={proving}
-                    onClick={() => {
-                      const used = new Set([activeGroup.mint, ...extraClaims.map((c) => c.mint)])
-                      const next = mintGroups.find((g) => !used.has(g.mint))
-                      if (!next) return
-                      setExtraClaims((prev) => [
-                        ...prev,
-                        { mint: next.mint, kind: 'threshold', thresholdText: '' },
-                      ])
-                    }}
-                  >
-                    <Plus size={12} /> Add another token (portfolio bundle)
-                  </button>
+                  {1 + extraClaims.length < 8 ? (
+                    <button
+                      type="button"
+                      className="lv-mini-btn"
+                      disabled={proving}
+                      onClick={() => {
+                        if (1 + extraClaims.length >= 8) return
+                        const used = new Set([activeGroup.mint, ...extraClaims.map((c) => c.mint)])
+                        const next = mintGroups.find((g) => !used.has(g.mint))
+                        if (!next) return
+                        setExtraClaims((prev) =>
+                          prev.length >= 7
+                            ? prev
+                            : [...prev, { mint: next.mint, kind: 'threshold', thresholdText: '' }],
+                        )
+                      }}
+                    >
+                      <Plus size={12} /> Add another token (portfolio bundle)
+                    </button>
+                  ) : (
+                    <span style={{ fontSize: '12px', color: 'var(--ink-secondary)' }}>
+                      Portfolio bundles support up to 8 tokens.
+                    </span>
+                  )}
                 </div>
               )}
 

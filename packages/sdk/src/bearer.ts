@@ -467,6 +467,54 @@ function decodeRawAudb1(rawToken: string): DecodedBearerNote {
   }
 }
 
+function isValidHttpsHost(host: string): boolean {
+  if (host.length === 0 || host.length > 253 || host.startsWith('.') || host.endsWith('.')) {
+    return false;
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    const inner = host.slice(1, -1);
+    return inner.length > 0 && /^[0-9a-fA-F:.]+$/.test(inner);
+  }
+  return host.split('.').every((label) => {
+    return (
+      label.length > 0 &&
+      label.length <= 63 &&
+      !label.startsWith('-') &&
+      !label.endsWith('-') &&
+      /^[a-zA-Z0-9-]+$/.test(label)
+    );
+  });
+}
+
+function isValidPort(port: string): boolean {
+  if (port.length === 0 || port.length > 5 || !/^[0-9]+$/.test(port)) return false;
+  const n = Number(port);
+  return Number.isInteger(n) && n >= 1 && n <= 65_535;
+}
+
+function parseHostAndPort(auth: string): { host: string; port?: string } | null {
+  if (auth.length === 0 || auth.includes('@')) return null;
+  if (auth.startsWith('[')) {
+    const close = auth.indexOf(']');
+    if (close < 0) return null;
+    const host = auth.slice(0, close + 1);
+    const rest = auth.slice(close + 1);
+    if (rest.length === 0) return { host };
+    if (rest.startsWith(':')) {
+      const port = rest.slice(1);
+      return isValidPort(port) ? { host, port } : null;
+    }
+    return null;
+  }
+  const colon = auth.indexOf(':');
+  if (colon >= 0) {
+    const host = auth.slice(0, colon);
+    const port = auth.slice(colon + 1);
+    return isValidPort(port) ? { host, port } : null;
+  }
+  return { host: auth };
+}
+
 function validateBearerClaimBaseUrl(raw: string): void {
   const trimmed = raw.trim();
   if (
@@ -474,16 +522,40 @@ function validateBearerClaimBaseUrl(raw: string): void {
     trimmed.includes('?') ||
     trimmed.includes('#') ||
     trimmed.includes('%') ||
+    trimmed.includes('\\') ||
     /[\x00-\x20\x7f]/.test(trimmed)
   ) {
     throw new Error(
-      'bearer claim base URL must not contain whitespace, query, fragment, or percent-encoding',
+      'bearer claim base URL must not contain whitespace, backslash, query, fragment, or percent-encoding',
     );
   }
   const lower = trimmed.toLowerCase();
   if (lower.includes('audb1')) throw new Error('invalid bearer claim base URL');
-  if (!lower.startsWith('https://') && !lower.startsWith('http://')) {
+  let validOrigin = false;
+  if (lower.startsWith('https://')) {
+    const rest = lower.slice('https://'.length);
+    const slash = rest.indexOf('/');
+    const auth = slash >= 0 ? rest.slice(0, slash) : rest;
+    const parsedAuth = parseHostAndPort(auth);
+    validOrigin = parsedAuth !== null && isValidHttpsHost(parsedAuth.host);
+  } else if (lower.startsWith('http://')) {
+    const rest = lower.slice('http://'.length);
+    const slash = rest.indexOf('/');
+    const auth = slash >= 0 ? rest.slice(0, slash) : rest;
+    const parsedAuth = parseHostAndPort(auth);
+    validOrigin =
+      parsedAuth !== null &&
+      (parsedAuth.host === 'localhost' ||
+        parsedAuth.host === '127.0.0.1' ||
+        parsedAuth.host === '[::1]');
+    if (!validOrigin) {
+      throw new Error('HTTP bearer claim base URL is allowed only for localhost/loopback');
+    }
+  } else {
     throw new Error('bearer claim base URL must use https:// (or localhost http://)');
+  }
+  if (!validOrigin) {
+    throw new Error('invalid bearer claim base URL');
   }
   let u: URL;
   try {
