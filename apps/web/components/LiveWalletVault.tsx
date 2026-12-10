@@ -2075,6 +2075,8 @@ export function LiveWalletVault({
               g.maxProofAgeSec >= 1
             ? g.maxProofAgeSec
             : undefined
+      const tierLabelVal = typeof g.tierLabel === 'string' ? g.tierLabel.trim().slice(0, 64) : ''
+      if (!tierLabelVal) return null
       const modeVal = g.mode === 'require_proof' ? 'require_proof' : 'sponsor_if_proven'
       return {
         mode: modeVal,
@@ -2085,11 +2087,9 @@ export function LiveWalletVault({
         requireExpiry: Boolean(g.requireExpiry),
         challengeBucketSec: typeof bucket === 'number' ? bucket : null,
         grantFeeExempt: Boolean(g.grantFeeExempt),
+        tierLabel: tierLabelVal,
         ...(maxSubProofsVal !== undefined ? { maxSubProofs: maxSubProofsVal } : {}),
         ...(maxProofAgeSecVal !== undefined ? { maxProofAgeSec: maxProofAgeSecVal } : {}),
-        ...(typeof g.tierLabel === 'string' && g.tierLabel.trim()
-          ? { tierLabel: g.tierLabel.trim().slice(0, 64) }
-          : {}),
       }
     },
     [],
