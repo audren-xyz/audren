@@ -1071,51 +1071,108 @@ export class AudrenGatewayClient {
         details: info as unknown as Record<string, unknown>,
       });
     }
+    const failInvalidInfo = (msg: string): never => {
+      throw new AudrenGatewayError(msg, {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    };
+    const isNonNegSafeInt = (v: unknown): v is number =>
+      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
+    const isCanonicalU64Str = (v: unknown): v is string =>
+      typeof v === 'string' && /^(?:0|[1-9]\d*)$/.test(v) && BigInt(v) <= U64_MAX;
+
     if (!info.auth || typeof info.auth !== 'object' || Array.isArray(info.auth)) {
-      throw new AudrenGatewayError('Gateway discovery response has missing or invalid auth object', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
-    }
-    if (!info.limits || typeof info.limits !== 'object' || Array.isArray(info.limits)) {
-      throw new AudrenGatewayError('Gateway discovery response has missing or invalid limits object', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
-    }
-    if (!info.policy || typeof info.policy !== 'object' || Array.isArray(info.policy)) {
-      throw new AudrenGatewayError('Gateway discovery response has missing or invalid policy object', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
-    }
-    if (info.balanceSol !== null) {
-      throw new AudrenGatewayError('Gateway discovery response has invalid balanceSol (expected null)', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
-    }
-    if (typeof info.configured !== 'boolean') {
-      throw new AudrenGatewayError('Gateway discovery response has missing or invalid configured flag', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
+      failInvalidInfo('Gateway discovery response has missing or invalid auth object');
     }
     if (
-      info.rentSchedule !== undefined &&
-      info.rentSchedule !== null &&
-      (typeof info.rentSchedule !== 'object' || Array.isArray(info.rentSchedule))
+      (info.auth.mode !== 'none' &&
+        info.auth.mode !== 'apikey' &&
+        info.auth.mode !== 'jwt' &&
+        info.auth.mode !== 'either') ||
+      typeof info.auth.required !== 'boolean' ||
+      typeof info.auth.infoRequiresAuth !== 'boolean'
     ) {
-      throw new AudrenGatewayError('Gateway discovery response has invalid rentSchedule', {
-        status: 502,
-        code: 'INVALID_RESPONSE',
-        details: info as unknown as Record<string, unknown>,
-      });
+      failInvalidInfo('Gateway discovery response has missing or invalid auth fields');
+    }
+    if (!info.limits || typeof info.limits !== 'object' || Array.isArray(info.limits)) {
+      failInvalidInfo('Gateway discovery response has missing or invalid limits object');
+    }
+    if (
+      !isNonNegSafeInt(info.limits.maxBodyBytes) ||
+      !isCanonicalU64Str(info.limits.maxTxOutflowLamports) ||
+      !isCanonicalU64Str(info.limits.maxPriorityFeeLamports) ||
+      !isNonNegSafeInt(info.limits.sponsoredPerIpPerHour) ||
+      !isNonNegSafeInt(info.limits.sponsoredPerIpPerDay) ||
+      !isNonNegSafeInt(info.limits.sponsoredCooldownSec) ||
+      !isNonNegSafeInt(info.limits.selfPayPerIpPer10m)
+    ) {
+      failInvalidInfo('Gateway discovery response has missing or invalid limits fields');
+    }
+    if (!info.policy || typeof info.policy !== 'object' || Array.isArray(info.policy)) {
+      failInvalidInfo('Gateway discovery response has missing or invalid policy object');
+    }
+    if (
+      typeof info.policy.geoRestricted !== 'boolean' ||
+      typeof info.policy.screeningEnabled !== 'boolean' ||
+      typeof info.policy.allowPublicOnboardingSubsidy !== 'boolean' ||
+      typeof info.policy.allowMicroSubsidy !== 'boolean' ||
+      (info.policy.allowedTargetPrograms !== null &&
+        !Array.isArray(info.policy.allowedTargetPrograms))
+    ) {
+      failInvalidInfo('Gateway discovery response has missing or invalid policy fields');
+    }
+    if (Array.isArray(info.policy.allowedTargetPrograms)) {
+      for (const prog of info.policy.allowedTargetPrograms) {
+        assertInfoPubkey('policy.allowedTargetPrograms[]', prog, false);
+      }
+    }
+    if (info.policy.holdingsGate !== undefined) {
+      const hg = info.policy.holdingsGate;
+      if (!hg || typeof hg !== 'object' || Array.isArray(hg)) {
+        throw failInvalidInfo('Gateway discovery response has invalid policy.holdingsGate object');
+      }
+      if (
+        (hg.mode !== 'sponsor_if_proven' && hg.mode !== 'require_proof') ||
+        typeof hg.minThreshold !== 'string' ||
+        !/^[1-9]\d*$/.test(hg.minThreshold) ||
+        BigInt(hg.minThreshold) > U64_MAX ||
+        typeof hg.verifierDomain !== 'string' ||
+        hg.verifierDomain.length === 0 ||
+        !isNonNegSafeInt(hg.poolId) ||
+        hg.poolId > 0xffff_ffff ||
+        typeof hg.requireExpiry !== 'boolean' ||
+        (hg.challengeBucketSec !== null &&
+          (!isNonNegSafeInt(hg.challengeBucketSec) || hg.challengeBucketSec < 60)) ||
+        typeof hg.grantFeeExempt !== 'boolean' ||
+        typeof hg.tierLabel !== 'string' ||
+        hg.tierLabel.length === 0
+      ) {
+        throw failInvalidInfo('Gateway discovery response has invalid policy.holdingsGate fields');
+      }
+      assertInfoPubkey('policy.holdingsGate.mint', hg.mint, false);
+    }
+    if (info.balanceSol !== null) {
+      failInvalidInfo('Gateway discovery response has invalid balanceSol (expected null)');
+    }
+    if (typeof info.configured !== 'boolean') {
+      failInvalidInfo('Gateway discovery response has missing or invalid configured flag');
+    }
+    if (info.rentSchedule !== undefined && info.rentSchedule !== null) {
+      if (typeof info.rentSchedule !== 'object' || Array.isArray(info.rentSchedule)) {
+        failInvalidInfo('Gateway discovery response has invalid rentSchedule');
+      }
+      if (
+        !isCanonicalU64Str(info.rentSchedule.nullifierRentLamports) ||
+        !isCanonicalU64Str(info.rentSchedule.nfPageRentPerNfLamports) ||
+        !isCanonicalU64Str(info.rentSchedule.noteRentPerLeafLamports) ||
+        !isCanonicalU64Str(info.rentSchedule.kemRentPerCapsuleLamports) ||
+        !isCanonicalU64Str(info.rentSchedule.ataRentLamports) ||
+        !isCanonicalU64Str(info.rentSchedule.swapBaselineLamports)
+      ) {
+        failInvalidInfo('Gateway discovery response has missing or invalid rentSchedule fields');
+      }
     }
     return info;
   }

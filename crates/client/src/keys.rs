@@ -1162,6 +1162,11 @@ impl SelectiveDisclosureProof {
                 "unsupported Mode 1 receipt protocolVersion",
             ));
         }
+        if wire.slot_in_bundle > 3 {
+            return Err(ClientError::InvalidEncoding(
+                "Mode 1 receipt slotInBundle must be in 0..=3",
+            ));
+        }
         let parse_u64_strict = |s: &str| -> Result<u64, ClientError> {
             if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ClientError::InvalidEncoding("invalid decimal u64 in Mode 1 receipt"));
@@ -1173,8 +1178,7 @@ impl SelectiveDisclosureProof {
                 .map_err(|_| ClientError::InvalidEncoding("u64 overflow in Mode 1 receipt"))
         };
         let parse_hex32 = |s: &str| -> Result<[u8; 32], ClientError> {
-            let trimmed = s.strip_prefix("0x").unwrap_or(s);
-            if trimmed.len() != 64 || !trimmed.is_ascii() {
+            if s.len() != 64 || !s.is_ascii() {
                 return Err(ClientError::InvalidEncoding("expected 64-char hex scalar in Mode 1 receipt"));
             }
             let nibble = |b: u8| -> Result<u8, ClientError> {
@@ -1185,7 +1189,7 @@ impl SelectiveDisclosureProof {
                     _ => Err(ClientError::InvalidEncoding("invalid hex scalar in Mode 1 receipt")),
                 }
             };
-            let raw = trimmed.as_bytes();
+            let raw = s.as_bytes();
             let mut arr = [0u8; 32];
             for i in 0..32 {
                 arr[i] = (nibble(raw[i * 2])? << 4) | nibble(raw[i * 2 + 1])?;

@@ -547,7 +547,7 @@ const PIPELINE_STEPS = [
     title: 'One Transaction v1',
     line1: 'Solana Tx v1 0x81 (4,096 B, <= 64 keys)',
     line2: 'Gateway or Direct Self-Pay + Auto-OpenPage',
-    foot: '200k–720k CU calibrated budgets',
+    foot: '200k to 720k CU calibrated budgets',
   },
   {
     tag: '4. Settle',
@@ -863,7 +863,7 @@ export function DevelopersExperience() {
                   <code>FEE_MODEL=hybrid</code>, bounded onboarding sponsorship, all compliance
                   hooks off). Paste a single hot fee-payer private key into{' '}
                   <code>RELAYER_SECRETS_JSON</code> (Phantom Base58, <code>solana-keygen</code>{' '}
-                  JSON, or base64 array), fund it with ~0.05–0.25 SOL, and your Gateway is live.
+                  JSON, or base64 array), fund it with ~0.05 to 0.25 SOL, and your Gateway is live.
                 </p>
                 <div className={styles.cellFoot} style={{ alignItems: 'center' }}>
                   <a
@@ -929,7 +929,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li><code>ExecViaEscrow</code> (<code>0x15</code>) supports any compatible PDA-signing Native SOL, SPL, or Token-2022 Solana program CPI (including lossless partial-fill <code>AUDQRFD1</code> refunds via <code>EXEC_FLAG_REFUND_LEFTOVER</code>, zero-output actions via <code>EXEC_FLAG_ZERO_OUTPUT</code>, direct native SOL legs via <code>EXEC_FLAG_NATIVE_SOL_IN</code> / <code>EXEC_EXT_FLAG_NATIVE_SOL_OUT</code>, separate <code>TransferHook</code> accounts via <code>EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS</code>, and input/output gateway fees via <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) with strict pre/post escrow integrity checks.</li>
                   <li>Solana programs can CPI directly into Audren via the zero-allocation <code>#![no_std]</code> <code>audren-cpi</code> crate using <code>Deposit</code> (<code>0x12</code>) flags <code>DEPOSIT_FLAG_SEPARATE_RENT_PAYER</code> (<code>0x10</code>) and <code>DEPOSIT_FLAG_DYNAMIC_MEMO</code> (<code>0x20</code>, stamping net post-fee amounts on-chain into <code>AUDQDYN1</code> memos), and anyone can permanently anchor live roots via permissionless <code>ArchiveRoot</code> (<code>0x19</code>, 128 B <code>AUDQCP01</code> <code>RootCheckpoint</code> storing both <code>a_global</code> and STARK-ready <code>sha256_root</code>).</li>
-                  <li>TypeScript apps on <code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, zero-indexer RPC syncing via <code>syncCompactWalletStoreRpc</code>, proactive <code>planAutoOpenPages</code> lookahead, and pending-spend exclusion via <code>excludeNullifiers</code>. Runtime-agnostic gateway embedding is published on npm as <code>@audren-xyz/gateway-core@2.0.4</code>.</li>
+                  <li>TypeScript apps on <code>@audren-xyz/sdk@{AUDREN.publishedSdkVersion}</code> get zero-boilerplate browser proving via <code>@audren-xyz/sdk/worker</code>, zero-indexer RPC syncing via <code>syncCompactWalletStoreRpc</code>, proactive <code>planAutoOpenPages</code> lookahead, and pending-spend exclusion via <code>excludeNullifiers</code>. Runtime-agnostic gateway embedding is published on npm as <code>@audren-xyz/gateway-core@2.0.5</code>.</li>
                   <li>Self-paying <code>Transact</code> (<code>0x14</code>) supports atomic <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> to fund 0-SOL wallets or session keypairs (plus 2 sequential 2 → 1 merges per Solana Transaction v1), paired with unified zero-dust <code>Deposit(DEPOSIT_FLAG_NATIVE_SOL | DEPOSIT_FLAG_FEE_FROM_AMOUNT)</code> sweeps.</li>
                   <li>All four example suites import the official SDKs directly with zero duplicated cryptography.</li>
                 </ul>

@@ -299,6 +299,11 @@ function redactOwnedNote(note: OwnedNote): OwnedNote {
   );
 }
 
+/** Always allocate an owned Uint8Array copy (immune to Node.js Buffer.prototype.slice aliasing). */
+function copyOwnedBytes(src: Uint8Array): Uint8Array {
+  return new Uint8Array(src);
+}
+
 function cloneNote(n: OwnedNote): OwnedNote {
   return redactOwnedNote({
     poolId: n.poolId,
@@ -306,27 +311,27 @@ function cloneNote(n: OwnedNote): OwnedNote {
     slotInBundle: n.slotInBundle,
     bundleKind: n.bundleKind,
     memoIndex: n.memoIndex,
-    mint: n.mint.slice(),
+    mint: copyOwnedBytes(n.mint),
     amount: n.amount,
-    tweak: n.tweak.slice(),
-    blinding: n.blinding.slice(),
-    stealthOwner: n.stealthOwner.slice(),
-    commitment: n.commitment.slice(),
-    bundleLeaf: n.bundleLeaf.slice(),
-    nullifier: n.nullifier.slice(),
-    sibA: n.sibA.slice(),
-    sibB: n.sibB.slice(),
-    sibC: n.sibC.slice(),
-    producerNf0: n.producerNf0.slice(),
+    tweak: copyOwnedBytes(n.tweak),
+    blinding: copyOwnedBytes(n.blinding),
+    stealthOwner: copyOwnedBytes(n.stealthOwner),
+    commitment: copyOwnedBytes(n.commitment),
+    bundleLeaf: copyOwnedBytes(n.bundleLeaf),
+    nullifier: copyOwnedBytes(n.nullifier),
+    sibA: copyOwnedBytes(n.sibA),
+    sibB: copyOwnedBytes(n.sibB),
+    sibC: copyOwnedBytes(n.sibC),
+    producerNf0: copyOwnedBytes(n.producerNf0),
     execOtherOutAmount: n.execOtherOutAmount,
     execOtherRfdAmount: n.execOtherRfdAmount,
-    paymentId: n.paymentId.slice(),
+    paymentId: copyOwnedBytes(n.paymentId),
     isDynamic: n.isDynamic,
     isRefund: n.isRefund,
     spent: n.spent,
     spentNfIndex: n.spentNfIndex ?? null,
     authenticated: n.authenticated,
-    frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map((s) => s.slice()) : null,
+    frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map((s) => copyOwnedBytes(s)) : null,
   });
 }
 
@@ -612,13 +617,13 @@ export function buildVerifiedOwnedNote(params: {
     slotInBundle: meta.slotInBundle,
     bundleKind: meta.bundleKind,
     memoIndex,
-    mint: dec.mint.slice(),
+    mint: copyOwnedBytes(dec.mint),
     amount: dec.amount,
-    tweak: dec.tweak.slice(),
+    tweak: copyOwnedBytes(dec.tweak),
     blinding: frToBeBytes(effBlindFr),
-    stealthOwner: dec.stealthOwner.slice(),
+    stealthOwner: copyOwnedBytes(dec.stealthOwner),
     commitment,
-    bundleLeaf: bundleLeafBe.slice(),
+    bundleLeaf: copyOwnedBytes(bundleLeafBe),
     nullifier,
     sibA: frToBeBytes(sibA),
     sibB: frToBeBytes(sibB),
@@ -626,7 +631,7 @@ export function buildVerifiedOwnedNote(params: {
     producerNf0: frToBeBytes(producerNf0Fr),
     execOtherOutAmount: execOtherOut,
     execOtherRfdAmount: execOtherRfd,
-    paymentId: dec.paymentId.slice(),
+    paymentId: copyOwnedBytes(dec.paymentId),
     isDynamic: dec.isDynamic,
     isRefund: dec.isRefund,
     spent: false,
@@ -731,9 +736,9 @@ export class CompactWalletStore {
 
   clone(): CompactWalletStore {
     const c = new CompactWalletStore(this.poolId, this.birthdaySlot);
-    c.finalizedSubroots = this.finalizedSubroots.map((s) => s.slice());
+    c.finalizedSubroots = this.finalizedSubroots.map((s) => copyOwnedBytes(s));
     c.frontierBundleStart = this.frontierBundleStart;
-    c.frontierBundles = this.frontierBundles.map((b) => b.slice());
+    c.frontierBundles = this.frontierBundles.map((b) => copyOwnedBytes(b));
     c.nextMemoIndex = this.nextMemoIndex;
     c.nextNfIndex = this.nextNfIndex;
     c.verifiedNfHorizon = this.verifiedNfHorizon;
@@ -1058,7 +1063,7 @@ export class CompactWalletStore {
       if (endIdx <= baseIdx) continue;
       const roots: Uint8Array[] = [];
       for (let i = 0; i < endIdx - baseIdx; i++) {
-        roots.push(raw.slice(SR_OFF_ROOTS + i * 32, SR_OFF_ROOTS + (i + 1) * 32));
+        roots.push(copyOwnedBytes(raw.subarray(SR_OFF_ROOTS + i * 32, SR_OFF_ROOTS + (i + 1) * 32)));
       }
       runningLen = Math.max(runningLen, endIdx);
       validated.push({ baseIdx, roots });
@@ -1099,7 +1104,7 @@ export class CompactWalletStore {
       for (let i = 0; i < cnt; i++) {
         const bIdx = base + BigInt(i);
         if (bIdx >= cap) break;
-        const leaf = raw.slice(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32);
+        const leaf = copyOwnedBytes(raw.subarray(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32));
         if (!isCanonicalFr(leaf)) throw new Error('Non-canonical Fr in BundlePage');
         const prev = byIdx.get(bIdx);
         if (prev && !bytesEqual(prev, leaf)) {
@@ -1540,9 +1545,9 @@ export class CompactWalletStore {
     staged.nextMemoIndex = pendingNextMemo;
     if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
       // Rewind any out-of-order unverified nullifier cursor back to the last verified memo-complete
-      // horizon, reconciling spend marks at or beyond the new cursor before lowering `nextNfIndex`
-      // (Codex R4 H1).
-      staged.rewindNfCursor(staged.verifiedNfHorizon);
+      // horizon, reconciling spend marks at or beyond the new cursor AND de-authenticating any
+      // cleared spend so it NEVER reappears in spendable balances before replay completes (Codex R4 H1 + R5 M01).
+      staged.rewindNfCursor(staged.verifiedNfHorizon, true);
     }
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
@@ -1552,8 +1557,11 @@ export class CompactWalletStore {
   /**
    * Atomically rewind `this.nextNfIndex` to `targetNfIndex`, clearing spend marks observed at
    * `spentNfIndex >= targetNfIndex` and failing closed if a spent note lacks `spentNfIndex`.
+   * When `clearAuthenticated` is true (memo-discovery mid-sync rewind), any note whose observed
+   * spend was cleared is marked `authenticated = false` so it remains ineligible for spending
+   * (including across JSON save/reload) until nullifier replay and re-authentication complete.
    */
-  private rewindNfCursor(targetNfIndex: bigint): void {
+  private rewindNfCursor(targetNfIndex: bigint, clearAuthenticated: boolean): void {
     if (this.nextNfIndex <= targetNfIndex) return;
     for (const note of this.notes) {
       if (note.spent) {
@@ -1563,6 +1571,9 @@ export class CompactWalletStore {
         if (note.spentNfIndex >= targetNfIndex) {
           note.spent = false;
           note.spentNfIndex = null;
+          if (clearAuthenticated) {
+            note.authenticated = false;
+          }
         }
       }
     }
@@ -1695,7 +1706,7 @@ export class CompactWalletStore {
     }
     // Reconcile any unverified nullifiers ingested past `treeHdr.nfCount` back to the
     // authenticated snapshot head using the same single rewind helper as memo discovery.
-    staged.rewindNfCursor(treeHdr.nfCount);
+    staged.rewindNfCursor(treeHdr.nfCount, false);
     staged.verifiedNfHorizon =
       staged.nextNfIndex < treeHdr.nfCount ? staged.nextNfIndex : treeHdr.nfCount;
     this.adopt(staged);
@@ -1812,21 +1823,21 @@ export class CompactWalletStore {
         ringKind: ROOT_RING_SLOT,
         ringIdx: roots.slotCursor,
         slot: latestEntry.slot,
-        aGlobal: latestEntry.aGlobal.slice(),
-        sha256Root: roots.latestSha256Root.slice(),
+        aGlobal: copyOwnedBytes(latestEntry.aGlobal),
+        sha256Root: copyOwnedBytes(roots.latestSha256Root),
         bundleCount: hdr.nextBundleIndex,
-        digits: hdr.digits.slice(),
-        peaks: hdr.livePeaks.map((p) => p.slice()),
+        digits: copyOwnedBytes(hdr.digits),
+        peaks: hdr.livePeaks.map((p) => copyOwnedBytes(p)),
       },
       stable: {
         ringKind: ROOT_RING_EPOCH,
         ringIdx: roots.epochCursor,
         slot: stableEntry.slot,
-        aGlobal: stableEntry.aGlobal.slice(),
-        sha256Root: stableEntry.sha256Root.slice(),
+        aGlobal: copyOwnedBytes(stableEntry.aGlobal),
+        sha256Root: copyOwnedBytes(stableEntry.sha256Root),
         bundleCount: hdr.stableBundleIndex,
-        digits: hdr.stableDigits.slice(),
-        peaks: hdr.stablePeaks.map((p) => p.slice()),
+        digits: copyOwnedBytes(hdr.stableDigits),
+        peaks: hdr.stablePeaks.map((p) => copyOwnedBytes(p)),
       },
     };
   }

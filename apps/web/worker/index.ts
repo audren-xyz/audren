@@ -1427,7 +1427,23 @@ const IDEMPOTENT_RPC_METHODS = new Set([
   'simulateTransaction',
 ])
 
-function parseRpcJsonLosslessLamports(rawText: string): unknown {
+const LOSSLESS_LAMPORTS_KEYS: ReadonlySet<string> = new Set(['lamports'])
+const LOSSLESS_BALANCE_KEYS: ReadonlySet<string> = new Set(['lamports', 'value'])
+
+/**
+ * Parse a Solana JSON-RPC response string while quoting bare numeric literals under target keys
+ * (`"lamports"`, plus `"value"` for `getBalance`) so valid u64 lamport balances above
+ * `Number.MAX_SAFE_INTEGER` (`9007199254740991`) never suffer silent IEEE-754 rounding, escaped
+ * keys (`"lamp\u006frts"`) are decoded accurately, invalid JSON (`0007`) fails closed, and
+ * non-integer floats (`1.00000000000000001`) are preserved verbatim for strict unsigned-integer
+ * validation (Codex R4 L5 + R5 M12 + R5 L01).
+ */
+function parseRpcJsonLosslessLamports(
+  rawText: string,
+  targetKeys: ReadonlySet<string> = LOSSLESS_LAMPORTS_KEYS,
+): unknown {
+  // 1. Validate strict RFC 8259 JSON syntax first so malformed literals like `0007` fail closed.
+  JSON.parse(rawText)
   let out = ''
   let i = 0
   const n = rawText.length
@@ -1449,21 +1465,33 @@ function parseRpcJsonLosslessLamports(rawText: string): unknown {
       }
       const keyToken = rawText.slice(start, i)
       out += keyToken
-      if (keyToken === '"lamports"') {
-        let j = i
-        while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
-          j++
-        }
-        if (j < n && rawText[j] === ':') {
+      let j = i
+      while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+        j++
+      }
+      if (j < n && rawText[j] === ':') {
+        const decodedKey = keyToken.includes('\\')
+          ? (JSON.parse(keyToken) as string)
+          : keyToken.slice(1, -1)
+        if (targetKeys.has(decodedKey)) {
           j++
           while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
             j++
           }
           const numStart = j
-          while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') {
-            j++
-          }
-          if (j > numStart && rawText[j] !== '.' && rawText[j] !== 'e' && rawText[j] !== 'E') {
+          const first = rawText[numStart]
+          if (first !== undefined && (first === '-' || (first >= '0' && first <= '9'))) {
+            while (
+              j < n &&
+              ((rawText[j]! >= '0' && rawText[j]! <= '9') ||
+                rawText[j] === '.' ||
+                rawText[j] === 'e' ||
+                rawText[j] === 'E' ||
+                rawText[j] === '+' ||
+                rawText[j] === '-')
+            ) {
+              j++
+            }
             out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"'
             i = j
           }
@@ -1558,7 +1586,10 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
       let json: { result?: T; error?: { code?: number; message?: string; data?: unknown } }
       try {
         const rawText = await res.text()
-        json = parseRpcJsonLosslessLamports(rawText) as {
+        json = parseRpcJsonLosslessLamports(
+          rawText,
+          method === 'getBalance' ? LOSSLESS_BALANCE_KEYS : LOSSLESS_LAMPORTS_KEYS,
+        ) as {
           result?: T
           error?: { code?: number; message?: string; data?: unknown }
         }
@@ -2001,7 +2032,7 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     out.push(b64)
     owners.push(res.value[i]?.owner ?? null)
     const rawLamports = res.value[i]?.lamports
-    if (typeof rawLamports === 'string' && /^\d+$/.test(rawLamports)) {
+    if (typeof rawLamports === 'string' && /^(?:0|[1-9]\d*)$/.test(rawLamports)) {
       const bi = BigInt(rawLamports)
       lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : rawLamports)
     } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
@@ -2028,7 +2059,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     account: { data: { parsed: { info: { mint: string; tokenAmount: { amount: string; decimals: number; uiAmountString: string } } } } }
   }
   const [balRes, splSettled, t22Settled] = await Promise.all([
-    solanaRpc<{ value: number }>(env, cluster, 'getBalance', [owner, { commitment: 'confirmed' }]),
+    solanaRpc<{ value: string | number }>(env, cluster, 'getBalance', [owner, { commitment: 'confirmed' }]),
     solanaRpc<{ value: TokenAcctRow[] }>(env, cluster, 'getTokenAccountsByOwner', [
       owner,
       { programId: CLASSIC_TOKEN_PROGRAM_ID },
@@ -2153,10 +2184,20 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     }
   }
 
+  const rawSolBal = balRes?.value
+  let solLamportsStr: string
+  if (typeof rawSolBal === 'string' && /^(?:0|[1-9]\d*)$/.test(rawSolBal)) {
+    solLamportsStr = rawSolBal
+  } else if (typeof rawSolBal === 'number' && Number.isSafeInteger(rawSolBal) && rawSolBal >= 0) {
+    solLamportsStr = String(rawSolBal)
+  } else {
+    throw new WorkerHttpError(502, 'Solana RPC getBalance returned malformed balance value', 'RPC_UNAVAILABLE')
+  }
+
   return jsonResponse({
     cluster,
     owner,
-    solLamports: String(balRes.value ?? 0),
+    solLamports: solLamportsStr,
     tokens,
     partialTokens: !splSettled.ok || !t22Settled.ok,
     splOk: splSettled.ok,

@@ -44,12 +44,12 @@ import {
   filterNotesByMint,
   fromBase64,
   fromHex,
+  parseSelectiveDisclosureProofJson,
   planThresholdBalanceProof,
   sanitizeBalanceProofInputString,
   toHex,
   verifyBalanceProofOnChainState,
   verifySelectiveDisclosureAgainstOnchainBundle,
-  verifySelectiveDisclosureFieldConsistency,
   verifyThresholdBalanceProofCrypto,
   type AudrenKeys,
   type CompactWalletStore,
@@ -1579,38 +1579,22 @@ export function Mode3HoldingsPanel({
           'That is a Mode 3 holdings proof JSON. Switch to the "Holdings & Portfolio Proofs (Mode 3)" tab above to verify it.',
         )
       }
-      const poolId = typeof parsed.poolId === 'number' ? parsed.poolId : 0
-      const bundleRaw = parsed.bundleIndex ?? parsed.leafIndex
-      const slotInBundle =
-        typeof parsed.slotInBundle === 'number' && Number.isInteger(parsed.slotInBundle)
-          ? parsed.slotInBundle
-          : 0
       const siblingIndexRaw = parsed.siblingIndex
-      const amountRaw = parsed.amount
-      const recipientSpendPkRaw = parsed.recipientSpendPkHex ?? parsed.recipientSpendPk
-      const tweakRaw = parsed.tweakHex ?? parsed.tweak
-      const stealthRaw = parsed.stealthOwnerHex ?? parsed.stealthOwner
-      const blindingRaw =
-        parsed.effectiveBlindingHex ?? parsed.effectiveBlinding ?? parsed.blindingHex ?? parsed.blinding
-      const commitmentRaw = parsed.commitmentHex ?? parsed.commitment
-      const mintRaw = parsed.mintHex ?? parsed.mint
-
-      if (
-        !Number.isInteger(poolId) ||
-        poolId < 0 ||
-        poolId > 0xffff_ffff ||
-        slotInBundle < 0 ||
-        slotInBundle > 3 ||
-        typeof recipientSpendPkRaw !== 'string' ||
-        typeof tweakRaw !== 'string' ||
-        typeof stealthRaw !== 'string' ||
-        typeof blindingRaw !== 'string' ||
-        typeof commitmentRaw !== 'string' ||
-        typeof mintRaw !== 'string'
-      ) {
+      let parsedMode1: ReturnType<typeof parseSelectiveDisclosureProofJson>
+      try {
+        parsedMode1 = parseSelectiveDisclosureProofJson(raw)
+      } catch (parseErr) {
         throw new Error(
-          'Paste a valid Audren Mode 1 SelectiveDisclosureProof JSON (with poolId, bundleIndex, slotInBundle, recipientSpendPkHex, mint, amount, tweakHex, effectiveBlindingHex, stealthOwnerHex, commitmentHex).',
+          parseErr instanceof Error
+            ? parseErr.message
+            : 'Paste a valid canonical Audren v2 Mode 1 receipt JSON.',
         )
+      }
+      const poolId = parsedMode1.poolId
+      const proofObj = parsedMode1.proof
+      const { bundleIndex, slotInBundle, amount, mint: mintBytes } = proofObj
+      if (amount === 0n) {
+        throw new Error('Mode 1 receipt amount must be greater than zero.')
       }
       const parseStrictU64 = (v: unknown, label: string): bigint => {
         if (typeof v === 'number') {
@@ -1619,59 +1603,17 @@ export function Mode3HoldingsPanel({
         }
         if (typeof v === 'string') {
           const t = v.trim()
-          if (!/^\d{1,20}$/.test(t)) throw new Error(`${label} must be a non-negative integer string.`)
+          if (!/^(?:0|[1-9]\d*)$/.test(t)) throw new Error(`${label} must be a canonical non-negative integer string.`)
           const b = BigInt(t)
           if (b > 0xffff_ffff_ffff_ffffn) throw new Error(`${label} exceeds u64 range.`)
           return b
         }
         throw new Error(`${label} is required.`)
       }
-      const bundleIndex = parseStrictU64(bundleRaw, 'bundleIndex')
-      const amount = parseStrictU64(amountRaw, 'amount')
-      if (amount === 0n) {
-        throw new Error('Mode 1 receipt amount must be greater than zero.')
-      }
       const siblingIndex =
         siblingIndexRaw !== undefined && siblingIndexRaw !== null
           ? parseStrictU64(siblingIndexRaw, 'siblingIndex')
           : null
-
-      const hex64 = (s: string, label: string): Uint8Array => {
-        const clean = s.trim().replace(/^0x/i, '')
-        if (!/^[0-9a-fA-F]{64}$/.test(clean)) {
-          throw new Error(`${label} must be a 64-character hex string.`)
-        }
-        return fromHex(clean)
-      }
-      const recipientSpendPk = hex64(recipientSpendPkRaw, 'recipientSpendPk')
-      const tweak = hex64(tweakRaw, 'tweak')
-      const stealthOwner = hex64(stealthRaw, 'stealthOwner')
-      const effectiveBlinding = hex64(blindingRaw, 'effectiveBlinding')
-      const commitment = hex64(commitmentRaw, 'commitment')
-      const cleanMint = mintRaw.trim().replace(/^0x/i, '')
-      const mintBytes = /^[0-9a-fA-F]{64}$/.test(cleanMint)
-        ? fromHex(cleanMint)
-        : base58Decode(mintRaw.trim())
-      if (mintBytes.byteLength !== 32) {
-        throw new Error('Receipt mint must be a 32-byte Solana address or 64-char hex.')
-      }
-
-      const proofObj = {
-        recipientSpendPk,
-        mint: mintBytes,
-        amount,
-        tweak,
-        effectiveBlinding,
-        stealthOwner,
-        commitment,
-        bundleIndex,
-        slotInBundle,
-      }
-      if (!verifySelectiveDisclosureFieldConsistency(proofObj)) {
-        setMode1Verdict('invalid')
-        setMode1Detail('Tampered receipt: Poseidon2 commitment does not match (recipientSpendPk, tweak, mint, amount, effectiveBlinding).')
-        return
-      }
 
       const bundlePageSeq = bundleIndex / BigInt(BUNDLES_PER_PAGE)
       const bundleSlot = Number(bundleIndex % BigInt(BUNDLES_PER_PAGE))
@@ -1920,7 +1862,7 @@ export function Mode3HoldingsPanel({
       const amtDisp =
         meta.decimalsKnown === false
           ? `${amount.toString()} base units of ${meta.symbol}`
-          : `${formatBaseUnits(amount, meta.decimals)} ${meta.symbol}`
+          : `${formatExactBaseUnits(amount, meta.decimals)} ${meta.symbol}`
       if (ok) {
         setMode1Verdict('valid')
         setMode1Detail(

@@ -2073,6 +2073,7 @@ export function DevnetDemoExperience() {
                                     `Previous transfer tx ${shortHash(pendingTransferSig, 8, 6)} failed on Devnet and the note is still unspent. You may safely retry.`,
                                   )
                                 } else {
+                                  setNoteSpentOnDevnet(null)
                                   setPendingTransferCheckedUnspent(true)
                                   setErrorMsg(
                                     `Nullifier is not yet spent on Devnet (tx ${shortHash(pendingTransferSig, 8, 6)} may still be confirming or expired). Check Solscan first, then click "Allow retry broadcast" only after confirming the previous tx expired.`,
@@ -2106,6 +2107,7 @@ export function DevnetDemoExperience() {
                               className="btn-secondary lv-submit-btn"
                               disabled={checkingPendingTransfer || proving}
                               onClick={() => {
+                                setNoteSpentOnDevnet(null)
                                 setPendingTransferSig(null)
                                 setPendingTransferCheckedUnspent(false)
                                 setErrorMsg(null)

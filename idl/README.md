@@ -7,7 +7,7 @@ Complete, machine-verified Interface Definition Languages (IDLs), canonical on-c
 | File | Standard / Role | Program / Scope | Address |
 | :--- | :--- | :--- | :--- |
 | [`audren.codama.json`](./audren.codama.json) | **Codama v1.8.0** (canonical Solana standard) | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
-| [`audren.anchor.json`](./audren.anchor.json) | **Anchor v0.30+ compatible** (`spec: 0.1.0`) | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
+| [`audren.anchor.json`](./audren.anchor.json) | **Anchor v0.31+ compatible** (`spec: 0.1.0`; stock `BorshInstructionCoder` requires `@coral-xyz/anchor >= 0.31` for 1-byte Pinocchio discriminators) | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`security.json`](./security.json) | **Solana Program Metadata (`security`)** | `audren` (`program/`) | `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3` |
 | [`audren-mock-router.codama.json`](./audren-mock-router.codama.json) | **Codama v1.8.0** | `audren-mock-router` (`tests/mock-router/`) | Test-only (ephemeral LiteSVM ID) |
 
@@ -33,7 +33,7 @@ python3 idl/verify-idl.py
 `idl/verify-idl.py` runs on every CI build (`Zero-Drift & Docs Verification`):
 1. Byte-for-byte freshness of all 5 IDL JSONs and `packages/sdk/src/idl.ts`.
 2. Exact 10 instruction tags (`0x10..=0x19`), 42 error codes (`6000..=6041`), 14 fixed `AUDQ*` account layouts (Codama & Anchor round-trip sizing), and 18 `audren_pq1_*` PDA seeds.
-3. Unified release version alignment (`2.0.0` protocol/program/crates/Kotlin + `2.0.5` published `@audren-xyz/sdk`) across manifests + `idl/security.json` + embedded `.security.txt`.
+3. Unified release version alignment (`2.0.0` protocol/program/crates/Kotlin + `2.0.6` published `@audren-xyz/sdk`) across manifests + `idl/security.json` + embedded `.security.txt`.
 4. Verifiable build toolchain pins (`rust-toolchain.toml`, `scripts/build-sbf.py`, `scripts/upgrade-program.sh`, `program/Cargo.toml`, `tests/mock-*/Cargo.toml`, `.github/workflows/ci.yml`).
 5. Cross-layer wire constant & `JUPITER_CPI_EXCLUDED_DEXES` (3 layers: Rust client, TypeScript SDK, Web Worker) parity.
 6. Byte-identical BLS12-381 `.pk`, `.upk`, `.wasm`, `ceremony/transcript.json`, `program/src/vk_generated.rs` (`VK_IS_CEREMONY_FROZEN = true`), mechanical 52-peak + 17-direct VerifyingKey parity with `packages/sdk/src/vk-constants.ts`, and WASM/UPK/worker `?v=` cache-buster pins.

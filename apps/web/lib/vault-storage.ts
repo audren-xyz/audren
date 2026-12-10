@@ -83,14 +83,52 @@ async function openVaultDb(): Promise<IDBDatabase | null> {
   return res.kind === 'ok' ? res.db : null
 }
 
+let lastEnvelopeSavedAtMs = 0
+
+function nextEnvelopeSavedAtMs(): number {
+  const now = Date.now()
+  lastEnvelopeSavedAtMs = now > lastEnvelopeSavedAtMs ? now : lastEnvelopeSavedAtMs + 1
+  return lastEnvelopeSavedAtMs
+}
+
+function extractEnvelopeSavedAtMs(raw: string | null): number {
+  if (!raw) return -1
+  try {
+    const parsed = JSON.parse(raw) as { savedAtMs?: unknown }
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.savedAtMs === 'number' &&
+      Number.isFinite(parsed.savedAtMs) &&
+      parsed.savedAtMs >= 0
+    ) {
+      return parsed.savedAtMs
+    }
+  } catch {
+    // malformed envelope gets lowest precedence
+  }
+  return 0
+}
+
+export interface ClearCacheResult {
+  complete: boolean
+  clearedIndexedDb: boolean
+  clearedLocalStorage: boolean
+  unavailableBackends: Array<'indexedDB' | 'localStorage'>
+}
+
 async function idbGet(key: string): Promise<string | null> {
+  let fallbackVal: string | null = null
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      fallbackVal = window.localStorage.getItem(key)
+    }
+  } catch {
+    fallbackVal = null
+  }
   const db = await openVaultDb()
   if (!db) {
-    try {
-      return window.localStorage.getItem(key)
-    } catch {
-      return null
-    }
+    return fallbackVal
   }
   const idbVal = await new Promise<string | null>((resolve) => {
     let result: string | null = null
@@ -118,18 +156,29 @@ async function idbGet(key: string): Promise<string | null> {
       finish()
     }
   })
-  if (idbVal !== null) return idbVal
-  // Codex R4 L1: On IndexedDB miss, check fallback localStorage copy (from a prior session where
-  // IDB was unavailable) and lazily migrate it into IndexedDB so backend transitions never hide
-  // the latest encrypted cache.
-  let fallbackVal: string | null = null
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      fallbackVal = window.localStorage.getItem(key)
+  // Codex R5 M10 / Claude R5 L5: Always compare both backends by monotonic `savedAtMs` so a
+  // restored IndexedDB holding an older snapshot NEVER hides a newer localStorage fallback write!
+  if (idbVal !== null && fallbackVal !== null) {
+    const idbTs = extractEnvelopeSavedAtMs(idbVal)
+    const fallbackTs = extractEnvelopeSavedAtMs(fallbackVal)
+    if (fallbackTs > idbTs) {
+      try {
+        await idbSet(key, fallbackVal)
+      } catch {
+        // Keep returning the newer fallback ciphertext even if lazy IDB migration fails
+      }
+      return fallbackVal
     }
-  } catch {
-    fallbackVal = null
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.removeItem(key)
+      }
+    } catch {
+      // ignore stale fallback cleanup failure
+    }
+    return idbVal
   }
+  if (idbVal !== null) return idbVal
   if (fallbackVal !== null) {
     try {
       await idbSet(key, fallbackVal)
@@ -146,39 +195,51 @@ async function idbSet(key: string, value: string): Promise<void> {
     window.localStorage.setItem(key, value)
     return
   }
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-    const closeDb = () => {
-      try {
-        db.close()
-      } catch {
-        // ignore
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const closeDb = () => {
+        try {
+          db.close()
+        } catch {
+          // ignore
+        }
       }
-    }
-    const succeed = () => {
-      if (settled) return
-      settled = true
-      closeDb()
-      resolve()
-    }
-    const fail = (err: unknown) => {
-      if (settled) return
-      settled = true
-      closeDb()
-      reject(err instanceof Error ? err : new Error('IndexedDB write failed'))
-    }
+      const succeed = () => {
+        if (settled) return
+        settled = true
+        closeDb()
+        resolve()
+      }
+      const fail = (err: unknown) => {
+        if (settled) return
+        settled = true
+        closeDb()
+        reject(err instanceof Error ? err : new Error('IndexedDB write failed'))
+      }
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite')
+        tx.objectStore(IDB_STORE).put(value, key)
+        tx.oncomplete = succeed
+        tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
+        tx.onabort = () => fail(tx.error ?? new Error('IndexedDB transaction aborted'))
+      } catch (err) {
+        fail(err)
+      }
+    })
+  } catch (idbWriteErr) {
+    // Fall back to localStorage with the newer `savedAtMs` so next reload reconciles forward.
     try {
-      const tx = db.transaction(IDB_STORE, 'readwrite')
-      tx.objectStore(IDB_STORE).put(value, key)
-      tx.oncomplete = succeed
-      tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
-      tx.onabort = () => fail(tx.error ?? new Error('IndexedDB transaction aborted'))
-    } catch (err) {
-      fail(err)
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(key, value)
+        return
+      }
+    } catch {
+      // rethrow original IDB write error if fallback also fails
     }
-  })
-  // Codex R4 L1: Retire any stale fallback copy in localStorage after IndexedDB persists the newer
-  // ciphertext so switching back to fallback mode later cannot resurrect stale data.
+    throw idbWriteErr
+  }
+  // Retire any stale fallback copy in localStorage only after IndexedDB persists the newer ciphertext.
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.removeItem(key)
@@ -188,38 +249,50 @@ async function idbSet(key: string, value: string): Promise<void> {
   }
 }
 
-async function idbDelete(key: string): Promise<void> {
-  // Codex R4 M7: Distinguish an unavailable/disabled localStorage backend (which cannot retain a
-  // fallback copy) from an accessible localStorage backend whose removeItem() failed so a surviving
-  // encrypted fallback copy is NEVER silently reported as erased.
+async function idbDelete(key: string): Promise<ClearCacheResult> {
+  // Codex R4 M7 + Codex R5 M11: Distinguish inaccessible backends from erased backends so Clear Cache
+  // NEVER reports complete erasure when either IndexedDB or localStorage was unavailable and could
+  // still retain an encrypted copy once restored.
   let localStorageRef: Storage | null = null
   let localStorageAccessErr: unknown = null
   let localStorageDeleteErr: unknown = null
+  let clearedLocalStorage = false
+  const unavailableBackends: Array<'indexedDB' | 'localStorage'> = []
+
   try {
     if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
       localStorageRef = window.localStorage
+    } else {
+      unavailableBackends.push('localStorage')
     }
   } catch (err) {
-    // Browser blocked DOM storage access entirely (e.g. SecurityError in locked-down iframe);
-    // record access error only in case IndexedDB is also unsupported.
     localStorageAccessErr = err
+    unavailableBackends.push('localStorage')
   }
   if (localStorageRef) {
     try {
       localStorageRef.removeItem(key)
+      clearedLocalStorage = true
     } catch (err) {
       localStorageDeleteErr = err
     }
   }
+
   const opened = await openVaultDbDetailed()
   if (opened.kind === 'unsupported') {
+    unavailableBackends.push('indexedDB')
     const lsErr = localStorageDeleteErr ?? localStorageAccessErr
     if (lsErr) {
       throw lsErr instanceof Error
         ? lsErr
         : new Error('Failed to clear localStorage vault cache copy')
     }
-    return
+    return {
+      complete: false,
+      clearedIndexedDb: false,
+      clearedLocalStorage,
+      unavailableBackends,
+    }
   }
   if (opened.kind === 'error') {
     throw new Error(
@@ -228,6 +301,7 @@ async function idbDelete(key: string): Promise<void> {
   }
   const db = opened.db
   let idbErr: unknown = null
+  let clearedIndexedDb = false
   try {
     await new Promise<void>((resolve, reject) => {
       let settled = false
@@ -260,6 +334,7 @@ async function idbDelete(key: string): Promise<void> {
         fail(err)
       }
     })
+    clearedIndexedDb = true
   } catch (err) {
     idbErr = err
   }
@@ -273,6 +348,12 @@ async function idbDelete(key: string): Promise<void> {
     throw new Error(
       `Cleared IndexedDB cache, but failed to erase fallback localStorage copy (${localStorageDeleteErr instanceof Error ? localStorageDeleteErr.message : String(localStorageDeleteErr)})`,
     )
+  }
+  return {
+    complete: clearedIndexedDb && clearedLocalStorage && unavailableBackends.length === 0,
+    clearedIndexedDb,
+    clearedLocalStorage,
+    unavailableBackends,
   }
 }
 
@@ -354,6 +435,7 @@ export async function encryptCompactStoreEnvelope(
   }
   return JSON.stringify({
     kdf: COMPACT_STORE_KDF,
+    savedAtMs: nextEnvelopeSavedAtMs(),
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -514,6 +596,7 @@ export async function encryptMintMetaEnvelope(
   return JSON.stringify({
     v: 2,
     kdf: COMPACT_STORE_KDF,
+    savedAtMs: nextEnvelopeSavedAtMs(),
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -631,14 +714,32 @@ export async function clearEncryptedCompactStore(
   cluster: string,
   poolId = 0,
   walletScope = 'local',
-): Promise<void> {
-  if (typeof window === 'undefined') return
+): Promise<ClearCacheResult> {
+  if (typeof window === 'undefined') {
+    return {
+      complete: false,
+      clearedIndexedDb: false,
+      clearedLocalStorage: false,
+      unavailableBackends: ['indexedDB', 'localStorage'],
+    }
+  }
   const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
-  await Promise.all([
+  const results = await Promise.all([
     idbDelete(hashedKey),
     idbDelete(`${hashedKey}:mints`),
     idbDelete(`${hashedKey}:mints:onchain`),
   ])
+  const unavailableSet = new Set<'indexedDB' | 'localStorage'>()
+  for (const r of results) {
+    for (const b of r.unavailableBackends) unavailableSet.add(b)
+  }
+  const unavailableBackends = Array.from(unavailableSet)
+  return {
+    complete: results.every((r) => r.complete) && unavailableBackends.length === 0,
+    clearedIndexedDb: results.every((r) => r.clearedIndexedDb),
+    clearedLocalStorage: results.every((r) => r.clearedLocalStorage),
+    unavailableBackends,
+  }
 }
 
 // ============================================================================

@@ -3285,7 +3285,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": false,
             "isOptional": false,
             "docs": [
-              "GlobalRootHistory PDA (created and initialized atomically; always writable)."
+              "GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."
             ]
           },
           {

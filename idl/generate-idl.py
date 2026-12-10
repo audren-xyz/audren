@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic Codama (v1.8.0) and Anchor-compatible (v0.30+) IDLs for Audren v2.
+"""Generate deterministic Codama (v1.8.0) and Anchor-compatible (v0.31+) IDLs for Audren v2.
 
 Reads authoritative constants (program ID, error codes 6000..=6041, instruction tags 0x10..=0x19,
 18 `audren_pq1_*` PDA seeds, `AUDQ*` account magics, and fixed byte lengths) directly from
@@ -788,7 +788,7 @@ def build_audren_codama(core: dict) -> dict:
             [
                 ix_acc("payer", True, True, ["Transaction fee & nullifier rent payer (never signs router CPI)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
-                ix_acc("roots", True, False, ["GlobalRootHistory PDA (created and initialized atomically; always writable)."]),
+                ix_acc("roots", True, False, ["GlobalRootHistory PDA (writable when !ZERO_OUTPUT || changeMask != 0 || REFUND_LEFTOVER; read-only on pure zero-output calls)."]),
                 ix_acc("nullifier0", True, False, ["Primary NullifierPDA."]),
                 ix_acc("nullifier1", True, False, ["Secondary NullifierPDA (or System Program when economy nf1 == 0)."]),
                 ix_acc("treeState", True, False, ["Unified TreeState PDA."]),

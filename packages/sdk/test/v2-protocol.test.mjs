@@ -1977,10 +1977,39 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
     acceptedFeeMints: [WSOL_MINT],
     capabilities: ['auto-open-page', 'v1-tx', 'fee-quote'],
     auth: { mode: 'none', required: false, infoRequiresAuth: false },
-    limits: { maxBodyBytes: 32768 },
-    policy: { screeningEnabled: false },
+    limits: {
+      maxBodyBytes: 32768,
+      maxTxOutflowLamports: '100000000',
+      maxPriorityFeeLamports: '10000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 60,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: true,
+      allowedTargetPrograms: null,
+    },
     balanceSol: null,
   };
+  await assert.rejects(
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, auth: {} })).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+    'Codex R5 L04: empty auth object must be rejected',
+  );
+  await assert.rejects(
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, limits: {} })).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+    'Codex R5 L04: empty limits object must be rejected',
+  );
+  await assert.rejects(
+    () => mkClient(JSON.stringify({ ...fullValidInfoPayload, policy: {} })).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+    'Codex R5 L04: empty policy object must be rejected',
+  );
   await assert.rejects(
     () => mkClient(JSON.stringify({ ...fullValidInfoPayload, configured: undefined })).getInfo('devnet'),
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
@@ -2149,8 +2178,22 @@ test('Round 4 SDK regressions: H1 memo-discovery rewind, L4 missing poolId, L5 l
     acceptedFeeMints: [WSOL_MINT],
     capabilities: ['fee-quote'],
     auth: { mode: 'none', required: false, infoRequiresAuth: false },
-    limits: { maxBodyBytes: 32768 },
-    policy: { screeningEnabled: false },
+    limits: {
+      maxBodyBytes: 32768,
+      maxTxOutflowLamports: '100000000',
+      maxPriorityFeeLamports: '10000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 60,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: true,
+      allowedTargetPrograms: null,
+    },
     balanceSol: null,
   };
   const fakeProofObj = {
@@ -2224,5 +2267,200 @@ test('Round 4 SDK regressions: H1 memo-discovery rewind, L4 missing poolId, L5 l
     () => m10Client.getFeeQuote({ op: 'transfer' }),
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_FEE_QUOTE',
     'M4: missing feeDecimals/validUntilUnix must be rejected',
+  );
+});
+
+test('Round 5 regression invariants: M01 spent rewind unspendable, M08 Node Buffer isolation, M09 planner deficit, L01 escaped/malformed lamports, L02 Mode 1 0x rejection', async () => {
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x61));
+  const fvk = exportFullViewingKey(keys);
+  const mint = new Uint8Array(32).fill(0x52);
+  const assetId = deriveAssetId(mint);
+  const ascii = new TextEncoder();
+
+  // Build 2 deposit bundles + memos
+  const bnBuf = Buffer.alloc(BUNDLE_PAGE_LEN);
+  bnBuf.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bnBuf[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  bnBuf.writeUInt16LE(2, PG_OFF_COUNT);
+
+  const mm1 = new Uint8Array(MEMO_PAGE_LEN);
+  mm1.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mm1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(mm1.buffer).setUint16(PG_OFF_COUNT, 1, true);
+
+  const mm2 = new Uint8Array(MEMO_PAGE_LEN);
+  mm2.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mm2[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(mm2.buffer).setUint16(PG_OFF_COUNT, 2, true);
+
+  const leaves = [];
+  for (let i = 0; i < 2; i++) {
+    const enc = encryptSelfNoteMemo(fvk, 250_000n, mint, null, new Uint8Array(32).fill(0x80 + i));
+    const leafFr = computeDepositBundle(
+      computeDepositUserPre(frFromBeBytesStrict(enc.stealthOwner), frFromBeBytesStrict(enc.blinding)),
+      assetId,
+      250_000n,
+      BigInt(i),
+    );
+    const leaf = frToBeBytes(leafFr);
+    leaves.push(leaf);
+    bnBuf.set(leaf, BN_OFF_BUNDLES + i * 32);
+    const meta = encodeMemoMeta({
+      bundleIndex: i,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+      slotInBundle: 0,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      flags: 0,
+    });
+    const setMemo = (page) => {
+      page.set(enc.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS + i * 2);
+      page.set(enc.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + i * 32);
+      page.set(enc.memoEntry.subarray(34, 106), MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN);
+      page.set(meta, MM_OFF_METAS + i * MEMO_META_LEN);
+    };
+    setMemo(mm2);
+    if (i === 0) setMemo(mm1);
+  }
+
+  // Codex R5 M08: Node Buffer reuse after ingestBundlePages + clone MUST NOT corrupt retained frontier leaves!
+  const bufStore = new CompactWalletStore(0, 0n);
+  bufStore.ingestBundlePages([{ pageSeq: 0n, data: bnBuf }]);
+  const clonedStore = bufStore.clone();
+  const origLeaf0Hex = Buffer.from(bufStore.frontierBundles[0]).toString('hex');
+  bnBuf.fill(0);
+  assert.equal(Buffer.from(bufStore.frontierBundles[0]).toString('hex'), origLeaf0Hex, 'M08: store leaf unaffected by caller Buffer.fill(0)');
+  assert.equal(Buffer.from(clonedStore.frontierBundles[0]).toString('hex'), origLeaf0Hex, 'M08: cloned store leaf unaffected by caller Buffer.fill(0)');
+
+  // Restore bnBuf bytes for M01 test
+  bnBuf.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bnBuf[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  bnBuf.writeUInt16LE(2, PG_OFF_COUNT);
+  bnBuf.set(leaves[0], BN_OFF_BUNDLES);
+  bnBuf.set(leaves[1], BN_OFF_BUNDLES + 32);
+
+  // Codex R5 M01: Spent authenticated note MUST NOT reappear in unspentNotes()/balances() on memo-discovery rewind!
+  const m1Store = new CompactWalletStore(0, 0n);
+  m1Store.ingestBundlePages([{ pageSeq: 0n, data: bnBuf }], 1n);
+  m1Store.ingestMemoPages({
+    fvk,
+    memoPages: [{ pageSeq: 0n, data: mm1 }],
+    bundlePages: [{ pageSeq: 0n, data: bnBuf }],
+    siblingPages: [],
+    kemPages: [],
+    maxMemoIndex: 1n,
+  });
+  m1Store.notes[0].authenticated = true;
+  m1Store.verifiedNfHorizon = 1n;
+  m1Store.nextNfIndex = 1n;
+  assert.equal(m1Store.unspentNotes().length, 1);
+
+  const nfPage = new Uint8Array(NF_PAGE_LEN);
+  nfPage.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+  nfPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(nfPage.buffer).setUint16(PG_OFF_COUNT, 2, true);
+  nfPage.set(new Uint8Array(NF_PREFIX_LEN).fill(0xAA), NF_OFF_PREFIXES);
+  nfPage.set(m1Store.notes[0].nullifier.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES + NF_PREFIX_LEN);
+  assert.equal(m1Store.ingestNullifierPages([{ pageSeq: 0n, data: nfPage }]), 1);
+  assert.equal(m1Store.unspentNotes().length, 0);
+
+  m1Store.ingestBundlePages([{ pageSeq: 0n, data: bnBuf }]);
+  assert.equal(
+    m1Store.ingestMemoPages({
+      fvk,
+      memoPages: [{ pageSeq: 0n, data: mm2 }],
+      bundlePages: [{ pageSeq: 0n, data: bnBuf }],
+      siblingPages: [],
+      kemPages: [],
+    }),
+    1,
+  );
+  assert.equal(m1Store.nextNfIndex, 1n);
+  assert.equal(m1Store.notes[0].authenticated, false, 'M01: rewound spent note must be de-authenticated');
+  assert.equal(m1Store.unspentNotes().length, 0, 'M01: spent note must not reappear in spendable balance');
+  assert.equal(m1Store.balances().size, 0);
+  const reloadedM1 = CompactWalletStore.fromJSON(m1Store.toJsonString());
+  assert.equal(reloadedM1.unspentNotes().length, 0, 'M01: spent note must remain unspendable across JSON reload');
+
+  // Codex R5 M09: Planner deficit accounts for highest attainable net spendable after merge fees
+  const mkNote = (bi, amt) => ({
+    poolId: 0,
+    bundleIndex: BigInt(bi),
+    slotInBundle: 0,
+    bundleKind: BUNDLE_KIND_DEPOSIT,
+    memoIndex: BigInt(bi),
+    mint,
+    amount: BigInt(amt),
+    tweak: new Uint8Array(32).fill(1),
+    blinding: new Uint8Array(32).fill(2),
+    stealthOwner: new Uint8Array(32).fill(3),
+    commitment: new Uint8Array(32).fill(4),
+    bundleLeaf: new Uint8Array(32).fill(5),
+    nullifier: new Uint8Array(32).fill(10 + bi),
+    sibA: new Uint8Array(32),
+    sibB: new Uint8Array(32),
+    sibC: new Uint8Array(32),
+    producerNf0: new Uint8Array(32),
+    execOtherOutAmount: 0n,
+    execOtherRfdAmount: 0n,
+    paymentId: new Uint8Array(14),
+    isDynamic: false,
+    isRefund: false,
+    spent: false,
+    spentNfIndex: null,
+    authenticated: true,
+    frozenIntraSiblings: null,
+  });
+  const m09Notes = [mkNote(0, 8), mkNote(1, 8), mkNote(2, 1), mkNote(3, 1), mkNote(4, 1)];
+  assert.equal(
+    planMultiNoteSpend(m09Notes, 16n, { strategy: 'economy', consolidationFeePerTx: 2n }).status,
+    'ready',
+  );
+  const p17 = planMultiNoteSpend(m09Notes, 17n, { strategy: 'economy', consolidationFeePerTx: 2n });
+  assert.equal(p17.status, 'insufficient_balance');
+  assert.equal(p17.deficit, 1n, 'M09: target 17 vs max attainable 16 -> deficit 1');
+  const p20 = planMultiNoteSpend(m09Notes, 20n, { strategy: 'economy', consolidationFeePerTx: 2n });
+  assert.equal(p20.status, 'insufficient_balance');
+  assert.equal(p20.deficit, 4n, 'M09: target 20 vs max attainable 16 -> deficit 4');
+
+  // Codex R5 L01: Escaped "lamp\u006frts" key preserved losslessly; invalid 0007 and float 1.00000000000000001 rejected
+  const escapedRes = await fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+    fetchImpl: async () =>
+      new Response(
+        `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamp\\u006frts":9007199254740993}]}}`,
+        { status: 200 },
+      ),
+  });
+  assert.equal(escapedRes.accounts[0]?.lamports, 9007199254740993n, 'L01: escaped lamports key preserved losslessly');
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":0007}]}}`,
+            { status: 200 },
+          ),
+      }),
+    'L01: invalid JSON literal 0007 must be rejected',
+  );
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":1.00000000000000001}]}}`,
+            { status: 200 },
+          ),
+      }),
+    'L01: non-integer lamports float 1.00000000000000001 must be rejected',
+  );
+
+  // Codex R5 L02: Canonical Mode 1 receipt parser rejects 0x-prefixed tweakHex identically to Rust
+  const m1Receipt = exportSelectiveDisclosureProof(m1Store.notes[0], fvk.spendPk);
+  const m1Json = serializeSelectiveDisclosureProof(m1Receipt, 0);
+  assert.throws(
+    () => parseSelectiveDisclosureProofJson(m1Json.replace('"tweakHex": "', '"tweakHex": "0x')),
+    /tweakHex/,
+    'L02: 0x-prefixed tweakHex must be rejected',
   );
 });

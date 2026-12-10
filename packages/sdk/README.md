@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v2.0.5`) — Audren TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.6`) — Audren TypeScript SDK
 
 Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
@@ -7,7 +7,7 @@ Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, P
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.5
+npm install @audren-xyz/sdk@2.0.6
 ```
 
 ## Subpath Exports
@@ -17,13 +17,13 @@ npm install @audren-xyz/sdk@2.0.5
 | `@audren-xyz/sdk` | Zero-WASM (`"sideEffects": false`) core: hash-based keys, hybrid PQ **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`), dual Bech32m `audpq1...` / `aud1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer links with PQ-symmetric memos, HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` `RedundantForest`, all 18 `audren_pq1_*` PDAs & 14 `AUDQ*` decoders, 10 instruction builders (`0x10..=0x19`), `CompactWalletStore` + `syncCompactWalletStoreRpc`, `AudrenSwapRouter` (6 DEX aggregators), `AudrenGatewayClient`, Solana Tx v1 (`0x81`) compiler (`compileV1Message`, `serializeV1Transaction`), Token-2022 helpers (`inspectToken2022SelfPaySafety`), and pure-JS `@noble/curves/bls12-381` Mode 3 verifiers (zero WASM). |
 | `@audren-xyz/sdk/prover` | Single-threaded BLS12-381 WASM Groth16 prover (`audren_circuits.wasm` `880 KB` / `880,349 B` + uncompressed `audren_joinsplit.upk` `16.2 MB` or compressed `.pk` `8.1 MB`, ~3.7 s warm / 104.6 MiB peak linear memory measured, SHA-256 verification enabled by default, automatic WASM linear-memory zeroization). |
 | `@audren-xyz/sdk/worker` | Dedicated browser Web Worker prover client (`createBrowserProverClient`). |
-| `@audren-xyz/sdk/idl` | Auto-generated `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+). |
+| `@audren-xyz/sdk/idl` | Auto-generated `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.31+). |
 | `@audren-xyz/sdk/prover-worker.js` | Bundled browser Web Worker script for self-hosted apps. |
 | `@audren-xyz/sdk/wasm/audren_circuits.wasm` | Frozen deterministic WASM prover binary (`880,349 B`). |
 | `@audren-xyz/sdk/wasm/audren_joinsplit.upk` | Frozen uncompressed BLS12-381 proving key (`16,210,224 B`, fast single-threaded WASM load). |
 | `@audren-xyz/sdk/wasm/audren_joinsplit.pk` | Frozen compressed BLS12-381 proving key (`8,105,136 B`). |
 | `@audren-xyz/sdk/idl/codama.json` | Raw Codama v1.8.0 IDL JSON. |
-| `@audren-xyz/sdk/idl/anchor.json` | Raw Anchor v0.30+ IDL JSON. |
+| `@audren-xyz/sdk/idl/anchor.json` | Raw Anchor v0.31+ IDL JSON. |
 
 ---
 

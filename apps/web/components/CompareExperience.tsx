@@ -109,7 +109,7 @@ const MODE_META: Record<
   'entry-exit': {
     label: 'Deposit & withdraw',
     headline: 'Public entry and exit boundaries, nullifier cost, and pause behavior',
-    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.001–0.015 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
+    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.001 to 0.015 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
     col5Header: 'Assets, rent & pause',
     rows: [
       {
@@ -151,7 +151,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain and NonTransferable mints are rejected by Token-2022 and SDK preflight) · permanent rent ~0.001–0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
+        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain and NonTransferable mints are rejected by Token-2022 and SDK preflight) · permanent rent ~0.001 to 0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
       },
     ],
   },

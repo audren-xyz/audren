@@ -153,7 +153,7 @@ def main() -> None:
     expected_anchor = gen.build_audren_anchor(core, expected_codama)
     expected_mock = gen.build_mock_router_codama()
 
-    # 1. Byte-for-byte freshness check for all generated IDLs
+    # 1. Exact UTF-8 byte-for-byte freshness check for all generated IDLs (rejects CRLF / whitespace drift)
     checks = [
         (ROOT / "idl" / "audren.codama.json", expected_codama),
         (ROOT / "idl" / "audren.anchor.json", expected_anchor),
@@ -162,8 +162,8 @@ def main() -> None:
         (ROOT / "packages" / "sdk" / "idl" / "audren.anchor.json", expected_anchor),
     ]
     for path, exp in checks:
-        expected_text = json.dumps(exp, indent=2) + "\n"
-        if path.read_text() != expected_text:
+        expected_bytes = (json.dumps(exp, indent=2) + "\n").encode("utf-8")
+        if path.read_bytes() != expected_bytes:
             sys.exit(f"Stale or drifted IDL bytes at {path}; run python3 idl/generate-idl.py")
 
     sdk_ts_expected = (
@@ -173,7 +173,7 @@ def main() -> None:
         f"export const AUDREN_ANCHOR_IDL = {json.dumps(expected_anchor, indent=2)} as const;\n"
     )
     sdk_ts_path = ROOT / "packages" / "sdk" / "src" / "idl.ts"
-    if not (sdk_ts_path.read_text() == sdk_ts_expected):
+    if sdk_ts_path.read_bytes() != sdk_ts_expected.encode("utf-8"):
         sys.exit(f"Stale or drifted TS IDL at {sdk_ts_path}; run python3 idl/generate-idl.py")
 
     prog = expected_codama["program"]
@@ -264,6 +264,19 @@ def main() -> None:
         "inVaultAuthority", "inMint", "inVaultAta", "inEscrowSlot", "inTokenProgram", "inVaultGuard",
     ]):
         sys.exit("ExecViaEscrow IDL missing mandatory 6 input-leg accounts")
+    ex_roots_docs = " ".join(codama_ix_by_name["execViaEscrow"]["accounts"][2].get("docs", []))
+    if "ZERO_OUTPUT" not in ex_roots_docs or "created" in ex_roots_docs.lower():
+        sys.exit(f"ExecViaEscrow roots docs must accurately document conditional ZERO_OUTPUT writability, got: {ex_roots_docs}")
+
+    # Verify Anchor v0.31+ 1-byte Pinocchio instruction discriminators & OpenPage 22 B wire framing
+    for a_name, a_ix in anchor_ix_by_name.items():
+        if not (isinstance(a_ix.get("discriminator"), list) and len(a_ix["discriminator"]) == 1):
+            sys.exit(f"Anchor IDL instruction {a_name} must declare a 1-byte Pinocchio discriminator")
+    op_anchor = anchor_ix_by_name["open_page"]
+    if op_anchor["discriminator"] != [0x11] or [a["name"] for a in op_anchor["args"]] != [
+        "page_kind", "pool_id", "page_seq", "max_payer_deficit",
+    ]:
+        sys.exit(f"Anchor open_page framing drifted: {op_anchor['discriminator']} / {op_anchor['args']}")
 
     # Anchor IDL must never emit Borsh u32-prefixed `bytes` for Pinocchio raw unprefixed tails
     for a_name, a_ix in anchor_ix_by_name.items():
@@ -314,7 +327,7 @@ def main() -> None:
         if not (acc["size"] == expected_sizes[name]):
             sys.exit('verify-idl invariant failed: acc["size"] == expected_sizes[name]')
 
-    # 4b. Anchor v0.30+ discriminator(8) + body sum parity
+    # 4b. Anchor v0.31+ discriminator(8) + body sum parity
     anchor_type_map = {t["name"]: t["type"] for t in expected_anchor["types"]}
 
     def anchor_fixed_size(t) -> int:

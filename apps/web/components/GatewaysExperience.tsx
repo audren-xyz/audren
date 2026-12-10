@@ -643,13 +643,45 @@ export function GatewaysExperience() {
   const preIxRulesError = useMemo(() => {
     const raw = allowedPreIxRulesJson.trim()
     if (!raw) return null
+    let parsed: unknown
     try {
-      const parsed = JSON.parse(raw) as unknown
-      if (!Array.isArray(parsed)) return 'ALLOWED_PRE_IX_RULES_JSON must be a JSON array.'
-      return null
+      parsed = JSON.parse(raw)
     } catch {
       return 'ALLOWED_PRE_IX_RULES_JSON must be valid JSON.'
     }
+    if (!Array.isArray(parsed)) return 'ALLOWED_PRE_IX_RULES_JSON must be a JSON array.'
+    for (let i = 0; i < parsed.length; i++) {
+      const item = parsed[i]
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        return `ALLOWED_PRE_IX_RULES_JSON[${i}] must be a JSON object.`
+      }
+      const obj = item as Record<string, unknown>
+      const programId = typeof obj.programId === 'string' ? obj.programId.trim() : ''
+      let validProg = false
+      try {
+        validProg = programId.length > 0 && base58Decode(programId).byteLength === 32
+      } catch {
+        validProg = false
+      }
+      if (!validProg) {
+        return `ALLOWED_PRE_IX_RULES_JSON[${i}].programId must be a valid 32-byte Base58 Solana program ID.`
+      }
+      const rawMaxLen = obj.maxDataLen
+      if (typeof rawMaxLen !== 'number' || !Number.isInteger(rawMaxLen) || rawMaxLen < 1 || rawMaxLen > 512) {
+        return `ALLOWED_PRE_IX_RULES_JSON[${i}].maxDataLen must be an integer between 1 and 512.`
+      }
+      const discRaw =
+        typeof obj.discriminatorPrefixHex === 'string' ? obj.discriminatorPrefixHex.trim() : ''
+      const cleanHex = discRaw.replace(/^0x/i, '')
+      if (!cleanHex || cleanHex.length % 2 !== 0 || !/^[0-9a-fA-F]+$/.test(cleanHex)) {
+        return `ALLOWED_PRE_IX_RULES_JSON[${i}].discriminatorPrefixHex must be non-empty even-length hex.`
+      }
+      const byteLen = cleanHex.length / 2
+      if (byteLen > rawMaxLen) {
+        return `ALLOWED_PRE_IX_RULES_JSON[${i}].discriminatorPrefixHex (${byteLen} B) exceeds maxDataLen (${rawMaxLen} B).`
+      }
+    }
+    return null
   }, [allowedPreIxRulesJson])
 
   const generatedWrangler = useMemo(() => {
@@ -1133,7 +1165,7 @@ export function GatewaysExperience() {
     try {
       const decoded = base58Decode(raw)
       if (decoded.byteLength !== 32) {
-        return 'Invalid Solana token mint address. Paste a full Base58 mint address (32–44 characters).'
+        return 'Invalid Solana token mint address. Paste a full Base58 mint address (32 to 44 characters).'
       }
       return null
     } catch {
@@ -2258,12 +2290,12 @@ ${optionLines.join('\n')}
                         </label>
                       )}
                       <label className={`${styles.field} ${styles.fieldFull}`}>
-                        <span className={styles.fieldLabel}>SELF_PAY_FEE_MINTS (optional mint CSV override)</span>
+                        <span className={styles.fieldLabel}>SELF_PAY_FEE_MINTS (optional additional accepted fee mints CSV)</span>
                         <input
                           className={`${styles.input} mono`}
                           value={selfPayFeeMints}
                           onChange={(e) => setSelfPayFeeMints(e.target.value)}
-                          placeholder="Empty = mints in FEE_SCHEDULE_JSON (default WSOL); non-WSOL mints need PRICE_FEED_URL or a non-zero floor"
+                          placeholder="Combined with mints in FEE_SCHEDULE_JSON (to remove a default mint, edit FEE_SCHEDULE_JSON)"
                         />
                       </label>
                       <label className={`${styles.field} ${styles.fieldFull}`}>
@@ -2454,10 +2486,14 @@ ${optionLines.join('\n')}
                       <button
                         type="button"
                         className={styles.darkBtn}
-                        disabled={numericConfigWarnings.length > 0}
+                        disabled={
+                          numericConfigWarnings.length > 0 ||
+                          Boolean(preIxRulesError) ||
+                          Boolean(allowedEscrowShardsError)
+                        }
                         title={
-                          numericConfigWarnings.length > 0
-                            ? 'Fix invalid numeric settings below before exporting'
+                          numericConfigWarnings.length > 0 || preIxRulesError || allowedEscrowShardsError
+                            ? 'Fix invalid configuration settings below before exporting'
                             : undefined
                         }
                         onClick={() => copyText(activeOutputTab, activeOutputText)}
@@ -2469,10 +2505,14 @@ ${optionLines.join('\n')}
                         <button
                           type="button"
                           className={styles.darkBtn}
-                          disabled={numericConfigWarnings.length > 0}
+                          disabled={
+                            numericConfigWarnings.length > 0 ||
+                            Boolean(preIxRulesError) ||
+                            Boolean(allowedEscrowShardsError)
+                          }
                           title={
-                            numericConfigWarnings.length > 0
-                              ? 'Fix invalid numeric settings below before downloading'
+                            numericConfigWarnings.length > 0 || preIxRulesError || allowedEscrowShardsError
+                              ? 'Fix invalid configuration settings below before downloading'
                               : undefined
                           }
                           onClick={downloadWrangler}
@@ -2488,11 +2528,15 @@ ${optionLines.join('\n')}
                   {(screeningConfigWarning ||
                     jwtConfigWarning ||
                     numericConfigWarnings.length > 0 ||
+                    preIxRulesError ||
+                    allowedEscrowShardsError ||
                     (enableHoldingsGate && holdingsGateDomainWarning)) && (
                     <div style={{ padding: '10px 14px', borderTop: '1px solid rgba(255,255,255,0.12)', fontSize: '12px', color: '#f3c778', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       {screeningConfigWarning && <span>{screeningConfigWarning}</span>}
                       {jwtConfigWarning && <span>{jwtConfigWarning}</span>}
                       {enableHoldingsGate && holdingsGateDomainWarning && <span>{holdingsGateDomainWarning}</span>}
+                      {preIxRulesError && <span>{preIxRulesError}</span>}
+                      {allowedEscrowShardsError && <span>{allowedEscrowShardsError}</span>}
                       {numericConfigWarnings.map((w) => (
                         <span key={w}>{w}</span>
                       ))}
@@ -2524,7 +2568,7 @@ ${optionLines.join('\n')}
                         optional fields). Only <code>RELAYER_SECRETS_JSON</code> is needed: paste a
                         Phantom / Solflare 64-byte Base58 key, a <code>solana-keygen</code> JSON
                         file, or generate a fresh hot keypair locally below. Fund the address with
-                        ~0.05–0.25 SOL, and swap <code>RPC_URL</code> anytime for QuickNode, Helius,
+                        ~0.05 to 0.25 SOL, and swap <code>RPC_URL</code> anytime for QuickNode, Helius,
                         or Triton.
                       </>
                     )}
@@ -2536,7 +2580,7 @@ ${optionLines.join('\n')}
                         <span className={styles.fieldLabel}>
                           {cluster === 'devnet'
                             ? '1. Solana address to fund (Devnet SOL airdrop)'
-                            : '1. Solana address to fund (~0.05–0.25 SOL on Mainnet)'}
+                            : '1. Solana address to fund (~0.05 to 0.25 SOL on Mainnet)'}
                         </span>
                         <div className={styles.keygenCodeRow}>
                           <code className="mono">{generatedHotKey.pubkeyB58}</code>

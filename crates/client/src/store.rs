@@ -1742,9 +1742,10 @@ impl CompactWalletStore {
         staged.next_memo_index = pending_next_memo;
         if discovered > 0 && staged.next_nf_index > staged.verified_nf_horizon {
             // Rewind any unverified out-of-order nullifier cursor back to the last verified
-            // memo-complete horizon, reconciling any spend marks at or beyond the new cursor
-            // before lowering `next_nf_index` (Codex R4 H1).
-            staged.rewind_nf_cursor(staged.verified_nf_horizon)?;
+            // memo-complete horizon, reconciling spend marks at or beyond the new cursor AND
+            // de-authenticating any cleared spend so it NEVER reappears in spendable balances
+            // before nullifier replay and verification complete (Codex R4 H1 + R5 M01).
+            staged.rewind_nf_cursor(staged.verified_nf_horizon, true)?;
         }
         staged.freeze_complete_frontier_chunks()?;
         *self = staged;
@@ -1754,7 +1755,14 @@ impl CompactWalletStore {
     /// Rewind `self.next_nf_index` back to `target_nf_index` atomically, clearing any spend marks
     /// observed at `spent_nf_index >= target_nf_index` and failing closed if a spent note lacks
     /// `spent_nf_index` so `spent_nf_index < next_nf_index` always holds across snapshots.
-    fn rewind_nf_cursor(&mut self, target_nf_index: u64) -> Result<(), ClientError> {
+    /// When `clear_authenticated` is true (memo-discovery mid-sync rewind), any note whose observed
+    /// spend was cleared is marked `authenticated = false` so it remains ineligible for spending
+    /// (including across JSON save/reload) until nullifier replay and re-authentication complete.
+    fn rewind_nf_cursor(
+        &mut self,
+        target_nf_index: u64,
+        clear_authenticated: bool,
+    ) -> Result<(), ClientError> {
         if self.next_nf_index <= target_nf_index {
             return Ok(());
         }
@@ -1764,6 +1772,9 @@ impl CompactWalletStore {
                     Some(idx) if idx >= target_nf_index => {
                         note.spent = false;
                         note.spent_nf_index = None;
+                        if clear_authenticated {
+                            note.authenticated = false;
+                        }
                     }
                     Some(_) => {}
                     None => {
@@ -2050,7 +2061,7 @@ impl CompactWalletStore {
         }
         // Reconcile any unverified nullifiers ingested past `tree_hdr.nf_count` back to the
         // authenticated snapshot head using the same single rewind helper as memo discovery.
-        staged.rewind_nf_cursor(tree_hdr.nf_count)?;
+        staged.rewind_nf_cursor(tree_hdr.nf_count, false)?;
         staged.verified_nf_horizon = staged.next_nf_index.min(tree_hdr.nf_count);
         *self = staged;
         Ok(promoted)
@@ -2771,6 +2782,59 @@ pub fn plan_consolidation_pairs(
     plan_consolidation_pairs_excluding(same_mint_notes, max_pairs, stable_bundle_index, &[])
 }
 
+fn max_attainable_net_u128(
+    normalized: &[OwnedNote],
+    preferred: Option<&OwnedNote>,
+    fee128: u128,
+) -> u128 {
+    if let Some(pref) = preferred {
+        let mut others_desc: Vec<&OwnedNote> = normalized
+            .iter()
+            .filter(|n| !same_owned_note(n, pref))
+            .collect();
+        others_desc.sort_by(|a, b| cmp_note_desc(a, b));
+        let mut best = pref.amount as u128;
+        let mut acc_others: u128 = 0;
+        for (idx, n) in others_desc.iter().enumerate() {
+            acc_others += n.amount as u128;
+            let k = idx + 1;
+            if k == 1 {
+                best = best.max((pref.amount as u128) + acc_others);
+            } else {
+                let fees = ((k - 1) as u128).saturating_mul(fee128);
+                if acc_others > fees && (n.amount as u128) > fee128 {
+                    let merged_other = (acc_others - fees).min(u64::MAX as u128);
+                    best = best.max((pref.amount as u128) + merged_other);
+                } else {
+                    break;
+                }
+            }
+        }
+        return best;
+    }
+
+    let mut desc: Vec<&OwnedNote> = normalized.iter().collect();
+    desc.sort_by(|a, b| cmp_note_desc(a, b));
+    let mut best: u128 = 0;
+    let mut acc: u128 = 0;
+    for (idx, n) in desc.iter().enumerate() {
+        acc += n.amount as u128;
+        let k = idx + 1;
+        if k <= 2 {
+            best = best.max(acc);
+        } else {
+            let fees = ((k - 2) as u128).saturating_mul(fee128);
+            if acc > fees && (n.amount as u128) > fee128 {
+                let net = (acc - fees).min((u64::MAX as u128) * 2);
+                best = best.max(net);
+            } else {
+                break;
+            }
+        }
+    }
+    best
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn plan_multi_note_spend_with_fee_excluding(
     same_mint_notes: &[OwnedNote],
@@ -2785,11 +2849,26 @@ pub fn plan_multi_note_spend_with_fee_excluding(
     let normalized = normalize_same_mint_notes_excluding(same_mint_notes, exclude_nullifiers);
     let total_available_u128: u128 = normalized.iter().map(|n| n.amount as u128).sum();
     let total_available = total_available_u128.min(u64::MAX as u128) as u64;
+    let fee128 = consolidation_fee_per_tx as u128;
+    let req128 = required_amount as u128;
 
-    if normalized.is_empty() || (required_amount as u128) > total_available_u128 {
+    let preferred = preferred_note
+        .and_then(|p| normalized.iter().find(|n| same_owned_note(n, p)))
+        .cloned();
+    if preferred_note.is_some() && preferred.is_none() {
         return SpendPlan::InsufficientBalance {
             total_available,
-            deficit: required_amount.saturating_sub(total_available),
+            deficit: required_amount,
+        };
+    }
+
+    let max_attainable = max_attainable_net_u128(&normalized, preferred.as_ref(), fee128);
+    let exact_deficit = req128.saturating_sub(max_attainable).min(u64::MAX as u128) as u64;
+
+    if normalized.is_empty() || req128 > total_available_u128 {
+        return SpendPlan::InsufficientBalance {
+            total_available,
+            deficit: exact_deficit,
         };
     }
 
@@ -2813,20 +2892,8 @@ pub fn plan_multi_note_spend_with_fee_excluding(
         };
     }
 
-    let preferred = preferred_note
-        .and_then(|p| normalized.iter().find(|n| same_owned_note(n, p)))
-        .cloned();
-    if preferred_note.is_some() && preferred.is_none() {
-        return SpendPlan::InsufficientBalance {
-            total_available,
-            deficit: required_amount,
-        };
-    }
-
     let max_allowed = if consolidation_fee_per_tx > 0 { 1 } else { 2 };
     let cap = max_batch_pairs.clamp(1, max_allowed);
-    let fee128 = consolidation_fee_per_tx as u128;
-    let req128 = required_amount as u128;
 
     if let Some(pref) = preferred {
         let mut others_desc: Vec<OwnedNote> = normalized
@@ -2840,7 +2907,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
         if others_desc.len() < 2 {
             return SpendPlan::InsufficientBalance {
                 total_available,
-                deficit: required_amount.saturating_sub(max_single_tx_amount),
+                deficit: exact_deficit,
             };
         }
 
@@ -2862,9 +2929,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
         if needed_others_count < 2 || (pref.amount as u128) + acc_others < total_needed {
             return SpendPlan::InsufficientBalance {
                 total_available,
-                deficit: total_needed
-                    .saturating_sub((pref.amount as u128) + acc_others)
-                    .min(u64::MAX as u128) as u64,
+                deficit: exact_deficit,
             };
         }
 
@@ -2885,7 +2950,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
         if merge_pairs.is_empty() {
             return SpendPlan::InsufficientBalance {
                 total_available,
-                deficit: required_amount.saturating_sub(max_single_tx_amount),
+                deficit: exact_deficit,
             };
         }
 
@@ -2908,14 +2973,14 @@ pub fn plan_multi_note_spend_with_fee_excluding(
                 if pair_total <= fee128 {
                     return SpendPlan::InsufficientBalance {
                         total_available,
-                        deficit: required_amount.saturating_sub(max_single_tx_amount),
+                        deficit: exact_deficit,
                     };
                 }
                 let sum = pair_total - fee128;
                 if sum > u64::MAX as u128 {
                     return SpendPlan::InsufficientBalance {
                         total_available,
-                        deficit: 0,
+                        deficit: exact_deficit,
                     };
                 }
                 next.push(sum);
@@ -2930,7 +2995,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
         {
             return SpendPlan::InsufficientBalance {
                 total_available,
-                deficit: required_amount.saturating_sub(max_single_tx_amount),
+                deficit: exact_deficit,
             };
         }
         return SpendPlan::NeedsConsolidation {
@@ -2962,7 +3027,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
     if needed_count < 3 || acc < total_needed {
         return SpendPlan::InsufficientBalance {
             total_available,
-            deficit: total_needed.saturating_sub(acc).min(u64::MAX as u128) as u64,
+            deficit: exact_deficit,
         };
     }
 
@@ -2983,7 +3048,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
     if merge_pairs.is_empty() {
         return SpendPlan::InsufficientBalance {
             total_available,
-            deficit: required_amount.saturating_sub(max_single_tx_amount),
+            deficit: exact_deficit,
         };
     }
 
@@ -3006,14 +3071,14 @@ pub fn plan_multi_note_spend_with_fee_excluding(
             if pair_total <= fee128 {
                 return SpendPlan::InsufficientBalance {
                     total_available,
-                    deficit: required_amount.saturating_sub(max_single_tx_amount),
+                    deficit: exact_deficit,
                 };
             }
             let sum = pair_total - fee128;
             if sum > u64::MAX as u128 {
                 return SpendPlan::InsufficientBalance {
                     total_available,
-                    deficit: 0,
+                    deficit: exact_deficit,
                 };
             }
             next.push(sum);
@@ -3025,7 +3090,7 @@ pub fn plan_multi_note_spend_with_fee_excluding(
     if sim.len() < 2 || sim[0] + sim[1] < req128 || rounds_needed == 0 {
         return SpendPlan::InsufficientBalance {
             total_available,
-            deficit: required_amount.saturating_sub(max_single_tx_amount),
+            deficit: exact_deficit,
         };
     }
     SpendPlan::NeedsConsolidation {
@@ -3758,5 +3823,230 @@ mod tests {
             SelectiveDisclosureProof::from_canonical_json(&receipt_json).unwrap();
         assert_eq!(parsed_pool_id, 0);
         assert_eq!(parsed_receipt, receipt);
+
+        // Codex R5 L02 / Claude R5 L4: 0x-prefixed hex scalars MUST be rejected in canonical Mode 1 JSON.
+        let prefixed = receipt_json.replace("\"tweakHex\": \"", "\"tweakHex\": \"0x");
+        assert!(
+            SelectiveDisclosureProof::from_canonical_json(&prefixed).is_err(),
+            "canonical Mode 1 parser must reject 0x-prefixed tweakHex"
+        );
+    }
+
+    #[test]
+    fn rewound_observed_spend_stays_unspendable_until_replay_and_planner_deficit_is_exact() {
+        use crate::keys::{encrypt_self_note_memo_with_payment_id, AudrenKeys};
+        use crate::prover::AudrenProver;
+        use ark_ff::Zero;
+        use audren_circuits::solana_export::compute_a_global_compressed;
+        use audren_core::layout::{
+            GlobalRootHistory, MemoMeta, ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_EPOCH_COUNT,
+            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_LATEST_SLOT, RT_OFF_SLOT_COUNT,
+            RT_OFF_SLOT_RING, RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_SLOT, RT_OFF_VERSION,
+            TREE_MAGIC, TREE_STATE_LEN, TR_OFF_DIGITS, TR_OFF_LIVE_PEAKS, TR_OFF_NEXT_BUNDLE,
+            TR_OFF_NEXT_MEMO, TR_OFF_NF_COUNT, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_PEAKS,
+            TR_OFF_VERSION,
+        };
+        use audren_core::TOTAL_PEAKS;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        // 1. Codex R5 M01: Spent note whose spend is cleared by memo-discovery rewind MUST NOT
+        //    reappear in unspent_notes() / balances() (even across JSON save/reload) until replay.
+        let prover = AudrenProver::from_canonical_pk();
+        let vk = &prover.vk;
+        let keys = AudrenKeys::from_seed(&[0x91u8; 32]).unwrap();
+        let fvk = keys.full_viewing_key();
+        let mint = [0x55u8; 32];
+        let asset_id = derive_asset_id(&mint);
+        let mut rng = StdRng::from_seed([0x92u8; 32]);
+
+        let mut bn_page1 = vec![0u8; BUNDLE_PAGE_LEN];
+        bn_page1[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&BUNDLE_MAGIC);
+        bn_page1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        bn_page1[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut bn_page2 = vec![0u8; BUNDLE_PAGE_LEN];
+        bn_page2[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&BUNDLE_MAGIC);
+        bn_page2[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        bn_page2[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut mm_page1 = vec![0u8; MEMO_PAGE_LEN];
+        mm_page1[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+        mm_page1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        mm_page1[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+
+        let mut mm_page2 = vec![0u8; MEMO_PAGE_LEN];
+        mm_page2[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+        mm_page2[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        mm_page2[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+
+        let mut leaves = Vec::new();
+        for idx in 0..2u64 {
+            let memo_res =
+                encrypt_self_note_memo_with_payment_id(&fvk, 250_000, &mint, &[0u8; 14], &mut rng)
+                    .unwrap();
+            let leaf_fr = compute_deposit_bundle(
+                compute_deposit_user_pre(
+                    fr_from_be_bytes_strict(&memo_res.stealth_owner).unwrap(),
+                    fr_from_be_bytes_strict(&memo_res.blinding).unwrap(),
+                ),
+                asset_id,
+                250_000,
+                idx,
+            );
+            let leaf = fr_to_be_bytes(&leaf_fr);
+            leaves.push(leaf_fr);
+            let i = idx as usize;
+            bn_page2[BN_OFF_BUNDLES + i * 32..BN_OFF_BUNDLES + (i + 1) * 32].copy_from_slice(&leaf);
+            if idx == 0 {
+                bn_page1[BN_OFF_BUNDLES..BN_OFF_BUNDLES + 32].copy_from_slice(&leaf);
+            }
+            let meta = MemoMeta {
+                bundle_index: idx as u32,
+                sibling_index: MEMO_INDEX_NONE,
+                kem_index: MEMO_INDEX_NONE,
+                slot_in_bundle: 0,
+                bundle_kind: BUNDLE_KIND_DEPOSIT,
+                flags: 0,
+                reserved: 0,
+            }
+            .encode();
+            let target_pages: Vec<&mut Vec<u8>> = if idx == 0 {
+                vec![&mut mm_page1, &mut mm_page2]
+            } else {
+                vec![&mut mm_page2]
+            };
+            for page in target_pages {
+                page[MM_OFF_VIEW_TAGS + i * 2..MM_OFF_VIEW_TAGS + (i + 1) * 2]
+                    .copy_from_slice(&memo_res.memo_entry[0..2]);
+                page[MM_OFF_EPHEMERAL_PKS + i * 32..MM_OFF_EPHEMERAL_PKS + (i + 1) * 32]
+                    .copy_from_slice(&memo_res.memo_entry[2..34]);
+                page[MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN..MM_OFF_CIPHERTEXTS + (i + 1) * MEMO_CT_LEN]
+                    .copy_from_slice(&memo_res.memo_entry[34..34 + MEMO_CT_LEN]);
+                page[MM_OFF_METAS + i * MEMO_META_LEN..MM_OFF_METAS + (i + 1) * MEMO_META_LEN]
+                    .copy_from_slice(&meta);
+            }
+        }
+
+        let mut store = CompactWalletStore::new(0, 0);
+        store.ingest_bundle_pages(&[(0, bn_page1.as_slice())]).unwrap();
+        assert_eq!(
+            store
+                .ingest_memo_pages(&fvk, &[(0, mm_page1.as_slice())], &[(0, bn_page1.as_slice())], &[], &[], Some(1))
+                .unwrap(),
+            1
+        );
+
+        let mut nf_page1 = vec![0u8; NF_PAGE_LEN];
+        nf_page1[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page1[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        nf_page1[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        nf_page1[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].fill(0xAA);
+        store.ingest_nullifier_pages(&[(0, nf_page1.as_slice())], Some(1)).unwrap();
+
+        let mut peaks1 = [Fr::zero(); TOTAL_PEAKS];
+        peaks1[0] = leaves[0];
+        let a_global1 = compute_a_global_compressed(vk, &peaks1);
+        let mut tree1 = vec![0u8; TREE_STATE_LEN];
+        tree1[0..8].copy_from_slice(&TREE_MAGIC);
+        tree1[TR_OFF_VERSION] = PROTOCOL_VERSION;
+        tree1[TR_OFF_NEXT_BUNDLE..TR_OFF_NEXT_BUNDLE + 8].copy_from_slice(&1u64.to_le_bytes());
+        tree1[TR_OFF_NEXT_MEMO..TR_OFF_NEXT_MEMO + 8].copy_from_slice(&1u64.to_le_bytes());
+        tree1[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&1u64.to_le_bytes());
+        tree1[TR_OFF_DIGITS] = 1;
+        tree1[TR_OFF_STABLE_DIGITS] = 1;
+        tree1[TR_OFF_LIVE_PEAKS..TR_OFF_LIVE_PEAKS + 32].copy_from_slice(&fr_to_be_bytes(&leaves[0]));
+        tree1[TR_OFF_STABLE_PEAKS..TR_OFF_STABLE_PEAKS + 32].copy_from_slice(&fr_to_be_bytes(&leaves[0]));
+
+        let mut roots1_raw = vec![0u8; ROOT_HISTORY_LEN];
+        roots1_raw[0..8].copy_from_slice(&ROOTS_MAGIC);
+        roots1_raw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+        roots1_raw[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots1_raw[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots1_raw[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
+        roots1_raw[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8].copy_from_slice(&1u64.to_le_bytes());
+        roots1_raw[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&64u64.to_le_bytes());
+        roots1_raw[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8].copy_from_slice(&32u64.to_le_bytes());
+        roots1_raw[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 48].copy_from_slice(&a_global1);
+        roots1_raw[RT_OFF_SLOT_RING + 48..RT_OFF_SLOT_RING + 56].copy_from_slice(&100u64.to_le_bytes());
+        roots1_raw[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 48].copy_from_slice(&a_global1);
+        roots1_raw[RT_OFF_EPOCH_RING + 80..RT_OFF_EPOCH_RING + 88].copy_from_slice(&64u64.to_le_bytes());
+        let roots1 = GlobalRootHistory::decode(&roots1_raw).unwrap();
+        assert_eq!(store.authenticate_notes_with_fvk(&fvk, &tree1, &roots1, vk).unwrap(), 1);
+        assert_eq!(store.verified_nf_horizon, 1);
+        assert_eq!(store.unspent_notes(None).len(), 1);
+
+        // Ingest note 0 spend at index 1
+        let mut nf_page2 = nf_page1.clone();
+        nf_page2[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+        let note0_nf = store.notes[0].nullifier;
+        nf_page2[NF_OFF_PREFIXES + NF_PREFIX_LEN..NF_OFF_PREFIXES + 2 * NF_PREFIX_LEN]
+            .copy_from_slice(&note0_nf[0..NF_PREFIX_LEN]);
+        assert_eq!(store.ingest_nullifier_pages(&[(0, nf_page2.as_slice())], None).unwrap(), 1);
+        assert_eq!(store.unspent_notes(None).len(), 0);
+
+        // Ingest second owned memo before replaying nullifiers -> note 0 MUST stay unspendable!
+        store.ingest_bundle_pages(&[(0, bn_page2.as_slice())]).unwrap();
+        assert_eq!(
+            store
+                .ingest_memo_pages(&fvk, &[(0, mm_page2.as_slice())], &[(0, bn_page2.as_slice())], &[], &[], None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(store.next_nf_index, 1);
+        assert!(!store.notes[0].authenticated, "rewound spent note must be de-authenticated");
+        assert!(store.unspent_notes(None).is_empty(), "spent note must not reappear in spendable balance");
+        assert!(store.balances().is_empty());
+
+        let reloaded = CompactWalletStore::from_json_bytes(&store.to_json_bytes().unwrap()).unwrap();
+        assert!(reloaded.unspent_notes(None).is_empty(), "spent note must remain unspendable across JSON reload");
+
+        // 2. Codex R5 M09: Planner deficit reflects highest attainable net spendable after merge fees.
+        let mk = |bi: u64, amount: u64| OwnedNote {
+            pool_id: 0,
+            bundle_index: bi,
+            slot_in_bundle: 0,
+            bundle_kind: BUNDLE_KIND_DEPOSIT,
+            memo_index: bi,
+            mint,
+            amount,
+            tweak: [1u8; 32],
+            blinding: [2u8; 32],
+            stealth_owner: [3u8; 32],
+            commitment: [4u8; 32],
+            bundle_leaf: [5u8; 32],
+            nullifier: [bi as u8 + 10; 32],
+            sib_a: [0u8; 32],
+            sib_b: [0u8; 32],
+            sib_c: [0u8; 32],
+            producer_nf0: [0u8; 32],
+            exec_other_out_amount: 0,
+            exec_other_rfd_amount: 0,
+            payment_id: [0u8; 14],
+            is_dynamic: false,
+            is_refund: false,
+            spent: false,
+            spent_nf_index: None,
+            authenticated: true,
+            frozen_intra_siblings: None,
+        };
+        let notes = [mk(0, 8), mk(1, 8), mk(2, 1), mk(3, 1), mk(4, 1)];
+        assert!(matches!(
+            plan_multi_note_spend_with_fee_excluding(&notes, 16, NoteSelectionStrategy::Economy, None, None, 2, 2, &[]),
+            SpendPlan::Ready { .. }
+        ));
+        match plan_multi_note_spend_with_fee_excluding(&notes, 17, NoteSelectionStrategy::Economy, None, None, 2, 2, &[]) {
+            SpendPlan::InsufficientBalance { total_available, deficit } => {
+                assert_eq!(total_available, 19);
+                assert_eq!(deficit, 1);
+            }
+            other => panic!("expected InsufficientBalance(deficit=1), got {other:?}"),
+        }
+        match plan_multi_note_spend_with_fee_excluding(&notes, 20, NoteSelectionStrategy::Economy, None, None, 2, 2, &[]) {
+            SpendPlan::InsufficientBalance { total_available, deficit } => {
+                assert_eq!(total_available, 19);
+                assert_eq!(deficit, 4);
+            }
+            other => panic!("expected InsufficientBalance(deficit=4), got {other:?}"),
+        }
     }
 }

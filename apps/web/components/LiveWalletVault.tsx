@@ -113,6 +113,7 @@ import {
   encryptSelfNoteMemo,
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
+  parseSelectiveDisclosureProofJson,
   serializeSelectiveDisclosureProof,
   formatAudrenAddress,
   formatAudrenFullAddress,
@@ -142,7 +143,6 @@ import {
   toHex,
   validateNk,
   verifySelectiveDisclosureAgainstOnchainBundle,
-  verifySelectiveDisclosureFieldConsistency,
   xwingPublicKeyFromSeed,
   type AccountBatchFetcher,
   type AudrenInstruction,
@@ -158,7 +158,6 @@ import {
   type RelayInstructionPayload,
   type RelaySetupAta,
   type RootSnapshotChoice,
-  type SelectiveDisclosureProof,
   type SwapAggregatorId,
   type Token2022TransferFee,
   type TreeState,
@@ -458,7 +457,6 @@ function normalizeGatewayHoldingsProof(raw: string | null | undefined): string {
   return encodeBalanceProofHeader(decoded)
 }
 
-const U32_MAX = 0xffff_ffff
 const U64_MAX = 0xffff_ffff_ffff_ffffn
 const STRICT_HEX_64_RE = /^(?:0x)?[0-9a-fA-F]{64}$/
 
@@ -940,7 +938,7 @@ function describeGatewayInfoHealth(
     return `Gateway ${host} is reachable on ${targetCluster}, but RELAYER_SECRETS_JSON is not configured yet (no fee-payer keypair). Add the secret in Cloudflare Settings -> Variables & Secrets.`
   }
   if (ext.lowBalance === true) {
-    return `Gateway ${host} fee payer (${shortHash(info.relayerPubkey, 6, 4)}) is low on SOL. Fund it with ~0.05–0.25 SOL on ${targetCluster} so it can pay Solana fees.`
+    return `Gateway ${host} fee payer (${shortHash(info.relayerPubkey, 6, 4)}) is low on SOL. Fund it with ~0.05 to 0.25 SOL on ${targetCluster} so it can pay Solana fees.`
   }
   return null
 }
@@ -5286,8 +5284,9 @@ export function LiveWalletVault({
         }
         const safeToll = flatTollUnits > flatFloorUnits ? flatFloorUnits : flatTollUnits
         const baseFloor = flatFloorUnits - safeToll
-        const ceilBps = (cand: bigint) =>
-          effectiveBps > 0n ? (cand * effectiveBps + 9_999n) / 10_000n : 0n
+        // Exact parity with Gateway v1 `pricing.ts:462` (`floor(basis * bps / 10_000)`) — Codex R5 M02
+        const floorBps = (cand: bigint) =>
+          effectiveBps > 0n ? (cand * effectiveBps) / 10_000n : 0n
         // Exact parity with Gateway v1 `pricing.ts` (`required <= floor(basis * maxFeeBps / 10_000)`, or unlimited when `null`)
         const withinMaxFeeBps = (fee: bigint, basis: bigint) => {
           if (effectiveMaxFeeBps === null) return true
@@ -5299,8 +5298,9 @@ export function LiveWalletVault({
         // When `effectiveMaxFeeBps === null` on a `hybrid` gateway, micro-subsidy never fires.
         const canMicroSubsidize = allowSponsoredMicroFallback && effectiveMaxFeeBps !== null
 
-        // 1. O(1) percentage-fee regime (`ceilBps(net) >= baseFloor`):
-        //    `net + ceilBps(net) + safeToll <= total` -> `net <= (total - safeToll) * 10000 / (10000 + bps)`
+        // 1. O(1) percentage-fee regime (`floorBps(net) >= baseFloor`):
+        //    `net + floorBps(net) + safeToll <= total` -> `net <= (total - safeToll) * 10000 / (10000 + bps)`
+        //    Gateway requires `fee < basisAmount` unconditionally for EVERY self-paying quote (Codex R5 M03).
         if (
           effectiveBps > 0n &&
           maxSpendableNotePair > safeToll &&
@@ -5308,15 +5308,14 @@ export function LiveWalletVault({
         ) {
           const rem = maxSpendableNotePair - safeToll
           const n0 = (rem * 10_000n) / (10_000n + effectiveBps)
-          for (const cand of [n0 + 1n, n0, n0 - 1n]) {
+          for (const cand of [n0 + 2n, n0 + 1n, n0, n0 - 1n]) {
             if (cand <= 0n) continue
-            const pctFee = ceilBps(cand)
+            const pctFee = floorBps(cand)
             const totalFee = (pctFee > baseFloor ? pctFee : baseFloor) + safeToll
             const ratioOk = withinMaxFeeBps(totalFee, cand)
-            const feeLtBasisOk = !canMicroSubsidize || totalFee < cand
             if (
               pctFee >= baseFloor &&
-              feeLtBasisOk &&
+              totalFee < cand &&
               cand + totalFee <= maxSpendableNotePair &&
               ratioOk
             ) {
@@ -5324,31 +5323,31 @@ export function LiveWalletVault({
             }
           }
         }
-        // 2. O(1) flat-floor regime (`ceilBps(net) <= baseFloor`): `net = total - flatFloorUnits`
+        // 2. O(1) flat-floor regime (`floorBps(net) <= baseFloor`): `net = total - flatFloorUnits`
         if (maxSpendableNotePair > flatFloorUnits) {
           const candFlatNet = maxSpendableNotePair - flatFloorUnits
-          const pctAtFlat = ceilBps(candFlatNet)
+          const pctAtFlat = floorBps(candFlatNet)
           if (
             pctAtFlat <= baseFloor &&
-            (!canMicroSubsidize || flatFloorUnits < candFlatNet) &&
+            flatFloorUnits < candFlatNet &&
             withinMaxFeeBps(flatFloorUnits, candFlatNet)
           ) {
             return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
           }
-          // 3. O(1) `maxSelfPayBps` cliff band (strictly guarded by `pctAtFlat <= baseFloor`)
+          // 3. O(1) `maxSelfPayBps` cliff band (strictly guarded by `pctAtFlat <= baseFloor` and `flatFloorUnits < candFlatNet`)
           if (pctAtFlat <= baseFloor) {
             if (!canMicroSubsidize) {
-              if (candFlatNet > 0n && effectiveMaxFeeBps === null) {
-                return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
-              }
               return {
                 net: 0n,
                 fee: flatFloorUnits,
                 selfPaying: true,
-                exceedsMaxFeeBps: candFlatNet > 0n && effectiveMaxFeeBps !== null,
-                belowMinFloor: candFlatNet <= 0n,
+                exceedsMaxFeeBps: flatFloorUnits < candFlatNet && effectiveMaxFeeBps !== null,
+                belowMinFloor: flatFloorUnits >= candFlatNet,
               }
-            } else if (withinMaxFeeBps(flatFloorUnits, maxSpendableNotePair)) {
+            } else if (
+              flatFloorUnits < candFlatNet &&
+              withinMaxFeeBps(flatFloorUnits, maxSpendableNotePair)
+            ) {
               return { net: candFlatNet, fee: flatFloorUnits, selfPaying: true }
             }
           }
@@ -10867,7 +10866,7 @@ export function LiveWalletVault({
           error:
             cleanHex.length > 28
               ? 'Hex memo is too long (maximum 14 bytes / 28 hex characters after 0x).'
-              : 'Enter valid even-length hex after 0x (0–9, a–f, up to 28 characters).',
+              : 'Enter valid even-length hex after 0x (0 to 9, a to f, up to 28 characters).',
         }
       }
       const byteLen = new TextEncoder().encode(trimmed).byteLength
@@ -11257,103 +11256,11 @@ export function LiveWalletVault({
         )
       }
 
-      const parseStrictInt = (raw: unknown, label: string, max: number): number => {
-        if (typeof raw === 'number') {
-          if (!Number.isInteger(raw) || raw < 0 || raw > max) {
-            throw new Error(`Invalid receipt field "${label}" (expected an integer between 0 and ${max}).`)
-          }
-          return raw
-        }
-        if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
-          const n = Number(raw.trim())
-          if (!Number.isSafeInteger(n) || n < 0 || n > max) {
-            throw new Error(`Invalid receipt field "${label}" (out of valid range 0–${max}).`)
-          }
-          return n
-        }
-        throw new Error(`Missing or invalid receipt field "${label}".`)
-      }
-
-      const parseStrictU64 = (raw: unknown, label: string, requirePositive = false): bigint => {
-        let v: bigint | null = null
-        if (typeof raw === 'number') {
-          if (Number.isSafeInteger(raw) && raw >= 0) v = BigInt(raw)
-        } else if (typeof raw === 'string' && /^\d+$/.test(raw.trim())) {
-          const parsedBig = BigInt(raw.trim())
-          if (parsedBig >= 0n && parsedBig <= U64_MAX) v = parsedBig
-        }
-        if (v === null) {
-          throw new Error(`Missing or invalid receipt field "${label}".`)
-        }
-        if (requirePositive && v <= 0n) {
-          throw new Error('Receipt amount must be greater than 0.')
-        }
-        return v
-      }
-
-      const parseStrictHex32 = (raw: unknown, label: string): Uint8Array => {
-        if (typeof raw !== 'string' || !STRICT_HEX_64_RE.test(raw.trim())) {
-          throw new Error(`Receipt field "${label}" must be a complete 64-character hex value.`)
-        }
-        const bytes = fromHex(raw.trim())
-        if (bytes.byteLength !== 32) {
-          throw new Error(`Receipt field "${label}" is incomplete or malformed.`)
-        }
-        return bytes
-      }
-
-      const parseMint32 = (rawMint: unknown, rawMintHex: unknown): Uint8Array => {
-        if (typeof rawMintHex === 'string') {
-          return parseStrictHex32(rawMintHex, 'mintHex')
-        }
-        if (typeof rawMint !== 'string' || !rawMint.trim()) {
-          throw new Error('Receipt is missing the token mint address.')
-        }
-        const trimmed = rawMint.trim()
-        if (STRICT_HEX_64_RE.test(trimmed)) {
-          return fromHex(trimmed)
-        }
-        let decoded: Uint8Array
-        try {
-          decoded = base58Decode(trimmed)
-        } catch {
-          throw new Error('Receipt token mint is not a valid Solana address.')
-        }
-        if (decoded.byteLength !== 32) {
-          throw new Error('Receipt token mint is not a valid Solana address.')
-        }
-        return decoded
-      }
-
-      const poolId = p.poolId !== undefined ? parseStrictInt(p.poolId, 'poolId', U32_MAX) : 0
-      const bundleIndex = parseStrictU64(p.bundleIndex, 'bundleIndex', false)
-      const slotInBundle = parseStrictInt(p.slotInBundle, 'slotInBundle', 3)
-      const amount = parseStrictU64(p.amount, 'amount', true)
-      const recipientSpendPk = parseStrictHex32(p.recipientSpendPkHex ?? p.recipientSpendPk, 'recipientSpendPk')
-      const tweak = parseStrictHex32(p.tweakHex ?? p.tweak, 'tweak')
-      const effectiveBlinding = parseStrictHex32(
-        p.effectiveBlindingHex ?? p.effectiveBlinding ?? p.blindingHex ?? p.blinding,
-        'effectiveBlinding',
-      )
-      const stealthOwner = parseStrictHex32(p.stealthOwnerHex ?? p.stealthOwner, 'stealthOwner')
-      const commitment = parseStrictHex32(p.commitmentHex ?? p.commitment, 'commitment')
-      const mint = parseMint32(p.mint, p.mintHex)
-
-      const sdp: SelectiveDisclosureProof = {
-        recipientSpendPk,
-        mint,
-        amount,
-        tweak,
-        effectiveBlinding,
-        stealthOwner,
-        commitment,
-        bundleIndex,
-        slotInBundle,
-      }
-      if (!verifySelectiveDisclosureFieldConsistency(sdp)) {
-        setReceiptVerdict('invalid')
-        setReceiptVerdictDetail('Receipt commitment or field bounds failed local BLS12-381 Poseidon2 verification.')
-        return
+      // Claude R5 L4 / Codex R5 L02: Use the canonical SDK Mode 1 parser so Rust, TS, and Web Vault
+      // enforce identical schema, protocolVersion, poolId, and 64-char hex validation.
+      const { poolId, proof: sdp } = parseSelectiveDisclosureProofJson(trimmedReceipt)
+      if (sdp.amount <= 0n) {
+        throw new Error('Receipt amount must be greater than 0.')
       }
 
       const bundlePageSeq = sdp.bundleIndex / BigInt(BUNDLES_PER_PAGE)
@@ -16161,8 +16068,9 @@ export function LiveWalletVault({
                         onClick={async () => {
                           const targetCluster = cluster
                           const startVaultEpoch = vaultEpochRef.current
+                          let clearRes: Awaited<ReturnType<typeof clearEncryptedCompactStore>>
                           try {
-                            await clearEncryptedCompactStore(keys.spendPkBytes, targetCluster, 0, walletScope)
+                            clearRes = await clearEncryptedCompactStore(keys.spendPkBytes, targetCluster, 0, walletScope)
                           } catch (clearErr) {
                             if (vaultEpochRef.current === startVaultEpoch && clusterRef.current === targetCluster) {
                               setErrorMsg(`Failed to clear local browser cache: ${formatUserActionError(clearErr)}`)
@@ -16179,7 +16087,11 @@ export function LiveWalletVault({
                           setUnspentNotes([])
                           setAllNotes([])
                           setSyncError(null)
-                          setBackupStatus('Cleared encrypted browser cache (IndexedDB + localStorage); rescanning from birthday slot...')
+                          setBackupStatus(
+                            clearRes.complete
+                              ? 'Cleared encrypted browser cache (IndexedDB + localStorage); rescanning from birthday slot...'
+                              : `Partial cache clear: ${clearRes.unavailableBackends.join(' and ')} unavailable, so older encrypted data stored there could not be erased. Rescanning from birthday slot...`,
+                          )
                           void syncVault(keys, targetCluster, null, walletScope, {
                             birthdaySlot: subaccountIndex === 0 ? birthdayByCluster[targetCluster] : 0n,
                             resetStore: true,
@@ -16211,8 +16123,9 @@ export function LiveWalletVault({
                     onClick={async () => {
                       const targetCluster = cluster
                       const startVaultEpoch = vaultEpochRef.current
+                      let clearRes: Awaited<ReturnType<typeof clearEncryptedCompactStore>>
                       try {
-                        await clearEncryptedCompactStore(keys.spendPkBytes, targetCluster, 0, walletScope)
+                        clearRes = await clearEncryptedCompactStore(keys.spendPkBytes, targetCluster, 0, walletScope)
                       } catch (clearErr) {
                         if (vaultEpochRef.current === startVaultEpoch && clusterRef.current === targetCluster) {
                           setErrorMsg(`Failed to reset local browser cache: ${formatUserActionError(clearErr)}`)
@@ -16229,6 +16142,11 @@ export function LiveWalletVault({
                       setUnspentNotes([])
                       setAllNotes([])
                       setSyncError(null)
+                      if (!clearRes.complete) {
+                        setBackupStatus(
+                          `Partial cache reset: ${clearRes.unavailableBackends.join(' and ')} unavailable, so older encrypted data stored there could not be erased.`,
+                        )
+                      }
                       void syncVault(keys, targetCluster, null, walletScope, {
                         birthdaySlot: subaccountIndex === 0 ? birthdayByCluster[targetCluster] : 0n,
                         resetStore: true,

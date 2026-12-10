@@ -167,11 +167,16 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 /**
- * Parse a Solana JSON-RPC response string while quoting bare `"lamports"` integer literals so
+ * Parse a Solana JSON-RPC response string while quoting bare `"lamports"` numeric literals so
  * valid u64 lamport balances above `Number.MAX_SAFE_INTEGER` (`9007199254740991`) never suffer
- * silent IEEE-754 rounding before `BigInt` conversion (Codex R4 L5).
+ * silent IEEE-754 rounding before `BigInt` conversion, escaped keys (`"lamp\u006frts"`) are
+ * decoded accurately, invalid JSON (`0007`) fails closed, and non-integer floats
+ * (`1.00000000000000001`) are preserved verbatim for strict unsigned-integer validation
+ * (Codex R4 L5 + R5 L01).
  */
 function parseJsonLosslessLamports(rawText: string): unknown {
+  // 1. Validate strict RFC 8259 JSON syntax first so malformed tokens like `0007` fail closed.
+  JSON.parse(rawText);
   let out = '';
   let i = 0;
   const n = rawText.length;
@@ -193,21 +198,33 @@ function parseJsonLosslessLamports(rawText: string): unknown {
       }
       const keyToken = rawText.slice(start, i);
       out += keyToken;
-      if (keyToken === '"lamports"') {
-        let j = i;
-        while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
-          j++;
-        }
-        if (j < n && rawText[j] === ':') {
+      let j = i;
+      while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
+        j++;
+      }
+      if (j < n && rawText[j] === ':') {
+        const decodedKey = keyToken.includes('\\')
+          ? (JSON.parse(keyToken) as string)
+          : keyToken.slice(1, -1);
+        if (decodedKey === 'lamports') {
           j++;
           while (j < n && (rawText[j] === ' ' || rawText[j] === '\t' || rawText[j] === '\n' || rawText[j] === '\r')) {
             j++;
           }
           const numStart = j;
-          while (j < n && rawText[j]! >= '0' && rawText[j]! <= '9') {
-            j++;
-          }
-          if (j > numStart && rawText[j] !== '.' && rawText[j] !== 'e' && rawText[j] !== 'E') {
+          const first = rawText[numStart];
+          if (first !== undefined && (first === '-' || (first >= '0' && first <= '9'))) {
+            while (
+              j < n &&
+              ((rawText[j]! >= '0' && rawText[j]! <= '9') ||
+                rawText[j] === '.' ||
+                rawText[j] === 'e' ||
+                rawText[j] === 'E' ||
+                rawText[j] === '+' ||
+                rawText[j] === '-')
+            ) {
+              j++;
+            }
             out += rawText.slice(i, numStart) + '"' + rawText.slice(numStart, j) + '"';
             i = j;
           }
@@ -311,8 +328,8 @@ export async function fetchMultipleAccountsRpc(
         }
         let lamportsBig = 0n;
         if (typeof entry.lamports === 'string') {
-          if (!/^\d+$/.test(entry.lamports)) {
-            throw new Error('Malformed lamports string from Solana RPC');
+          if (!/^(?:0|[1-9]\d*)$/.test(entry.lamports)) {
+            throw new Error('Malformed lamports value from Solana RPC');
           }
           lamportsBig = BigInt(entry.lamports);
         } else if (typeof entry.lamports === 'number') {

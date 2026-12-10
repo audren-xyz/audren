@@ -391,6 +391,61 @@ export function planConsolidationPairs(
  * Full multi-note spend planner handling single-tx spends, opportunistic 2->1 consolidation,
  * optional per-merge consolidation fees, and fragmented balances spanning >= 3 notes.
  */
+function maxAttainableNetAmount(
+  normalized: readonly OwnedNote[],
+  preferred: OwnedNote | null,
+  feePerMerge: bigint,
+): bigint {
+  if (preferred) {
+    const othersDesc = normalized
+      .filter((n) => !sameOwnedNote(n, preferred))
+      .sort(cmpDesc);
+    let best = preferred.amount;
+    let accOthers = 0n;
+    for (let i = 0; i < othersDesc.length; i++) {
+      const n = othersDesc[i]!;
+      accOthers += n.amount;
+      const k = i + 1;
+      if (k === 1) {
+        const cand = preferred.amount + accOthers;
+        if (cand > best) best = cand;
+      } else {
+        const fees = BigInt(k - 1) * feePerMerge;
+        if (accOthers > fees && n.amount > feePerMerge) {
+          const mergedOther = accOthers - fees > U64_MAX ? U64_MAX : accOthers - fees;
+          const cand = preferred.amount + mergedOther;
+          if (cand > best) best = cand;
+        } else {
+          break;
+        }
+      }
+    }
+    return best;
+  }
+
+  const desc = [...normalized].sort(cmpDesc);
+  let best = 0n;
+  let acc = 0n;
+  const maxTwoNotes = U64_MAX * 2n;
+  for (let i = 0; i < desc.length; i++) {
+    const n = desc[i]!;
+    acc += n.amount;
+    const k = i + 1;
+    if (k <= 2) {
+      if (acc > best) best = acc;
+    } else {
+      const fees = BigInt(k - 2) * feePerMerge;
+      if (acc > fees && n.amount > feePerMerge) {
+        const net = acc - fees > maxTwoNotes ? maxTwoNotes : acc - fees;
+        if (net > best) best = net;
+      } else {
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 export function planMultiNoteSpend(
   sameMintNotes: readonly OwnedNote[],
   requiredAmount: bigint,
@@ -408,11 +463,26 @@ export function planMultiNoteSpend(
   }
   const normalized = normalizeSameMintNotes(sameMintNotes, options.excludeNullifiers);
   const totalAvailable = normalized.reduce((sum, n) => sum + n.amount, 0n);
+
+  const preferred = options.preferredNote
+    ? (normalized.find((n) => sameOwnedNote(n, options.preferredNote!)) ?? null)
+    : null;
+  if (options.preferredNote && !preferred) {
+    return {
+      status: 'insufficient_balance',
+      totalAvailable,
+      deficit: requiredAmount,
+    };
+  }
+
+  const maxAttainable = maxAttainableNetAmount(normalized, preferred, feePerMerge);
+  const exactDeficit = requiredAmount > maxAttainable ? requiredAmount - maxAttainable : 0n;
+
   if (normalized.length === 0 || requiredAmount > totalAvailable) {
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: requiredAmount > totalAvailable ? requiredAmount - totalAvailable : 0n,
+      deficit: exactDeficit,
     };
   }
 
@@ -429,17 +499,6 @@ export function planMultiNoteSpend(
     };
   }
 
-  const preferred = options.preferredNote
-    ? (normalized.find((n) => sameOwnedNote(n, options.preferredNote!)) ?? null)
-    : null;
-  if (options.preferredNote && !preferred) {
-    return {
-      status: 'insufficient_balance',
-      totalAvailable,
-      deficit: requiredAmount,
-    };
-  }
-
   const maxBatchPairs = clampBatchPairs(options.maxBatchPairs, feePerMerge);
 
   if (preferred) {
@@ -451,7 +510,7 @@ export function planMultiNoteSpend(
       return {
         status: 'insufficient_balance',
         totalAvailable,
-        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+        deficit: exactDeficit,
       };
     }
 
@@ -471,10 +530,7 @@ export function planMultiNoteSpend(
       return {
         status: 'insufficient_balance',
         totalAvailable,
-        deficit:
-          totalNeededWithFees > preferred.amount + accOthers
-            ? totalNeededWithFees - (preferred.amount + accOthers)
-            : 0n,
+        deficit: exactDeficit,
       };
     }
 
@@ -496,7 +552,7 @@ export function planMultiNoteSpend(
       return {
         status: 'insufficient_balance',
         totalAvailable,
-        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+        deficit: exactDeficit,
       };
     }
 
@@ -517,12 +573,12 @@ export function planMultiNoteSpend(
           return {
             status: 'insufficient_balance',
             totalAvailable,
-            deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+            deficit: exactDeficit,
           };
         }
         const net = merged - feePerMerge;
         if (net > U64_MAX) {
-          return { status: 'insufficient_balance', totalAvailable, deficit: 0n };
+          return { status: 'insufficient_balance', totalAvailable, deficit: exactDeficit };
         }
         next.push(net);
       }
@@ -533,7 +589,7 @@ export function planMultiNoteSpend(
       return {
         status: 'insufficient_balance',
         totalAvailable,
-        deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+        deficit: exactDeficit,
       };
     }
 
@@ -563,7 +619,7 @@ export function planMultiNoteSpend(
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: totalNeededWithFees > acc ? totalNeededWithFees - acc : 0n,
+      deficit: exactDeficit,
     };
   }
 
@@ -585,7 +641,7 @@ export function planMultiNoteSpend(
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+      deficit: exactDeficit,
     };
   }
 
@@ -606,12 +662,12 @@ export function planMultiNoteSpend(
         return {
           status: 'insufficient_balance',
           totalAvailable,
-          deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+          deficit: exactDeficit,
         };
       }
       const net = merged - feePerMerge;
       if (net > U64_MAX) {
-        return { status: 'insufficient_balance', totalAvailable, deficit: 0n };
+        return { status: 'insufficient_balance', totalAvailable, deficit: exactDeficit };
       }
       next.push(net);
     }
@@ -622,7 +678,7 @@ export function planMultiNoteSpend(
     return {
       status: 'insufficient_balance',
       totalAvailable,
-      deficit: requiredAmount > maxSingleTxAmount ? requiredAmount - maxSingleTxAmount : 0n,
+      deficit: exactDeficit,
     };
   }
 

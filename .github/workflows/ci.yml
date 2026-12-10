@@ -241,6 +241,8 @@ jobs:
               body = re.sub(r'<style[^>]*>.*?</style>', '', body, flags=re.S | re.I)
               if '—' in body:
                   sys.exit(f'FAIL: rendered em-dash found in {f}')
+              if '–' in body:
+                  sys.exit(f'FAIL: rendered en-dash found in {f}')
               if not f.endswith('404.html') and not f.endswith('_not-found.html'):
                   if 'property="og:url"' not in s:
                       sys.exit(f'FAIL: missing og:url in {f}')
@@ -258,6 +260,8 @@ jobs:
               t = open(txt, encoding='utf-8').read()
               if '—' in t:
                   sys.exit(f'FAIL: em-dash found in {txt}')
+              if '–' in t:
+                  sys.exit(f'FAIL: en-dash found in {txt}')
           print(f'OK: zero-slop + SEO verified across {len(html_files)} HTML pages, {len(css_files)} CSS bundles, and llms*.txt')
           PY
           pnpm --dir apps/web exec wrangler deploy --dry-run --outdir /tmp/wrangler-web-dry

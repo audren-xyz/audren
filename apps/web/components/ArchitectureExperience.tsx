@@ -21,31 +21,31 @@ const INSTRUCTIONS = [
     tag: '0x11',
     name: 'OpenPage',
     summary:
-      'Idempotent, permissionless page opener (14,200–18,500 CU measured, 35k budget) for all 6 page kinds: BundlePage (10,240 B, 318 bundles), SiblingPage (10,240 B, 53 x 192 B records), SubrootPage (10,240 B, 318 x 256-bundle subroots), MemoPage (9,824 B, 80 notes), KemEnvelopePage (10,144 B, 9 x 1,120 B X-Wing capsules), and NullifierPage (9,664 B, 600 x 16 B prefixes). Reimbursed deterministically from RentVault and auto-prepended inline by wallets and Gateways.',
+      'Idempotent, permissionless page opener (14,200 to 18,500 CU measured, 35k budget) for all 6 page kinds: BundlePage (10,240 B, 318 bundles), SiblingPage (10,240 B, 53 x 192 B records), SubrootPage (10,240 B, 318 x 256-bundle subroots), MemoPage (9,824 B, 80 notes), KemEnvelopePage (10,144 B, 9 x 1,120 B X-Wing capsules), and NullifierPage (9,664 B, 600 x 16 B prefixes). Reimbursed deterministically from RentVault and auto-prepended inline by wallets and Gateways.',
   },
   {
     tag: '0x12',
     name: 'Deposit',
     summary:
-      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (243,246–380,000 CU measured, 520k budget; Token-2022 Fee+Hook 620k budget; 0 ZK proof). Commits measured net vault balance delta, updates the unified H = 26 forest via radix-2^29 Poseidon2(t=3) plus incremental BLS12-381 A_global and parallel SHA-256 frontier, writes a 106 B memo plus on-chain 16 B MemoMeta, optionally stores a 1,120 B X-Wing capsule in KemEnvelopePage, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20, AUDQDYN1).',
+      'Unified entry for Native SOL (atomic SyncNative wrap into canonical WSOL vault ATA with optional DEPOSIT_FLAG_FEE_FROM_AMOUNT zero-dust sweep), Classic SPL, and Token-2022 (243,246 to 380,000 CU measured, 520k budget; Token-2022 Fee+Hook 620k budget; 0 ZK proof). Commits measured net vault balance delta, updates the unified H = 26 forest via radix-2^29 Poseidon2(t=3) plus incremental BLS12-381 A_global and parallel SHA-256 frontier, writes a 106 B memo plus on-chain 16 B MemoMeta, optionally stores a 1,120 B X-Wing capsule in KemEnvelopePage, and supports DEPOSIT_FLAG_SEPARATE_RENT_PAYER (0x10) and DEPOSIT_FLAG_DYNAMIC_MEMO (0x20, AUDQDYN1).',
   },
   {
     tag: '0x13',
     name: 'RegisterKemKey',
     summary:
-      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400–15,000 CU measured, 25k budget), enabling compact 65 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
+      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400 to 15,000 CU measured, 25k budget), enabling compact 65 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
   },
   {
     tag: '0x14',
     name: 'Transact',
     summary:
-      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298–124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780–520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000–590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
+      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123,298 to 124,129 CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 143,780 to 520,000 CU (680k budget); SPL / WSOL unwrap withdrawals measure 185,000 to 590,000 CU (720k budget; Token-2022 + Hook 800k budget).',
   },
   {
     tag: '0x15',
     name: 'ExecViaEscrow',
     summary:
-      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (210,000–620,000 CU base measured, 720k base budget + router CPI <= 1.4M CU) through 16 sharded audren_pq1_escrow PDAs with inline GlobalRootHistory and VaultGuard outflow enforcement, canonical ATA checks, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUDQRFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts, and 72 B XOR-masked AUDQDYN1 dynamic output memos.',
+      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (210,000 to 620,000 CU base measured, 720k base budget + router CPI <= 1.4M CU) through 16 sharded audren_pq1_escrow PDAs with inline GlobalRootHistory and VaultGuard outflow enforcement, canonical ATA checks, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUDQRFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts, and 72 B XOR-masked AUDQDYN1 dynamic output memos.',
   },
   {
     tag: '0x16',
@@ -57,19 +57,19 @@ const INSTRUCTIONS = [
     tag: '0x17',
     name: 'UpdatePool',
     summary:
-      'Authority-signed governance supporting rent-fee updates (note_rent_fee, nf_rent_fee, kem_rent_fee), 2-step authority transfer, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), per-mint VaultGuard rolling outflow caps (action 5), selective timelock delay/queue/cancel (actions 6–8, immediate tightening vs delayed loosening), and tested in-place verifying-key rotation RotateVk (action 9, 554,058 CU measured / 600k budget) that re-accumulates A_global across all 52 live and 52 stable peaks without opening a new pool.',
+      'Authority-signed governance supporting rent-fee updates (note_rent_fee, nf_rent_fee, kem_rent_fee), 2-step authority transfer, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), per-mint VaultGuard rolling outflow caps (action 5), selective timelock delay/queue/cancel (actions 6 to 8, immediate tightening vs delayed loosening), and tested in-place verifying-key rotation RotateVk (action 9, 554,058 CU measured / 600k budget) that re-accumulates A_global across all 52 live and 52 stable peaks without opening a new pool.',
   },
   {
     tag: '0x18',
     name: 'TripSoundnessCanary',
     summary:
-      'Permissionless BLS12-381 soundness canary (112,000–145,000 CU measured, 200k budget). Anyone presenting a valid Groth16 proof over the provably unsatisfiable sentinel statement (audren/pq1/canary with canary_flag = 1 and zero peaks/inputs/outputs, which constrains canary_flag == 0 in R1CS) immediately forces PAUSE_HARD_FREEZE = 2 in one transaction even if authority was renounced.',
+      'Permissionless BLS12-381 soundness canary (112,000 to 145,000 CU measured, 200k budget). Anyone presenting a valid Groth16 proof over the provably unsatisfiable sentinel statement (audren/pq1/canary with canary_flag = 1 and zero peaks/inputs/outputs, which constrains canary_flag == 0 in R1CS) immediately forces PAUSE_HARD_FREEZE = 2 in one transaction even if authority was renounced.',
   },
   {
     tag: '0x19',
     name: 'ArchiveRoot',
     summary:
-      'Permissionless, pause-exempt archival of the latest slot_ring tip or any retained epoch_ring GlobalRootHistory entry into a permanent 128 B RootCheckpoint PDA (audren_pq1_root_cp, AUDQCP01; 12,500–16,000 CU measured, 35k budget) storing both the 48 B BLS12-381 a_global accumulator and the 32 B STARK-ready sha256_root with read-only GlobalRootHistory.',
+      'Permissionless, pause-exempt archival of the latest slot_ring tip or any retained epoch_ring GlobalRootHistory entry into a permanent 128 B RootCheckpoint PDA (audren_pq1_root_cp, AUDQCP01; 12,500 to 16,000 CU measured, 35k budget) storing both the 48 B BLS12-381 a_global accumulator and the 32 B STARK-ready sha256_root with read-only GlobalRootHistory.',
   },
 ] as const
 
@@ -461,7 +461,7 @@ export function ArchitectureExperience() {
                   const measuredText =
                     row.cu === row.maxCu
                       ? `${(row.cu / 1000).toFixed(1)}k`
-                      : `${(row.cu / 1000).toFixed(1)}k–${(row.maxCu / 1000).toFixed(1)}k`
+                      : `${(row.cu / 1000).toFixed(1)}k to ${(row.maxCu / 1000).toFixed(1)}k`
                   return (
                     <div key={row.ix} className={styles.cuRow}>
                       <span className={styles.cuName}>{row.ix}</span>
@@ -664,7 +664,7 @@ export function ArchitectureExperience() {
                     the unified H = 26 Regular Redundant Binary Forest (<code>TreeState</code>, 52
                     peaks, 100,663,295 bundles), updates the incremental BLS12-381{' '}
                     <code>A_global</code> accumulator and parallel 4-ary SHA-256 frontier in O(1)
-                    amortized work (1–26 Poseidon2 hashes, no multi-lane duplication), and updates{' '}
+                    amortized work (1 to 26 Poseidon2 hashes, no multi-lane duplication), and updates{' '}
                     <code>GlobalRootHistory</code> (<code>AUDQRT01</code>, 10,144 B: 104-entry{' '}
                     <code>slot_ring</code> + 44-entry <code>epoch_ring</code>) inline. Full exits (
                     <code>output_mask == 0</code>) lock <code>GlobalRootHistory</code> read-only with
@@ -861,7 +861,7 @@ export function ArchitectureExperience() {
                     escalation 0 → 1 → 2 only).
                   </li>
                   <li>
-                    <code>TripSoundnessCanary</code> (<code>0x18</code>, 112k–145k CU) lets any
+                    <code>TripSoundnessCanary</code> (<code>0x18</code>, 112k to 145k CU) lets any
                     unprivileged caller with a forged BLS12-381 proof over the unsatisfiable{' '}
                     <code>audren/pq1/canary</code> statement freeze Pool #0 immediately, even if
                     authority was renounced.
