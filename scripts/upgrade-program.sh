@@ -1660,6 +1660,8 @@ import {
   deriveVaultAuthPdaSync,
   deriveVaultGuardPdaSync,
   findProgramAddressSync,
+  frFromBeBytesStrict,
+  frToBeBytes,
 } from './packages/sdk/dist/index.js';
 const [rpcUrl, programId, receiptPath] = process.argv.slice(2);
 const MAINNET_GENESIS = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
@@ -1714,21 +1716,23 @@ const rpc = async (method, params) => {
   return body.result;
 };
 const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
-// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (lamports per byte-2yr).
+// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (in activation order) plus
+// SIMD-0438 reset safeguard (`agave-feature-set 4.5.0/src/lib.rs`).
 const SIMD_0437_TIERS = [
-  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
-  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
-  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D' },
-  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6' },
+  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC', isReset: false },
+  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81', isReset: false },
+  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D', isReset: false },
+  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6', isReset: false },
+  { lpb: 696n, pubkey: '4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME', isReset: false },
+  { lpb: 6_960n, pubkey: 'FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM', isReset: true },
 ];
 const BASELINE_RENT_LPB = 6_960n;
-let cachedSimd0437Activations = null;
-const getSimd0437Activations = async () => {
-  if (cachedSimd0437Activations !== null) return cachedSimd0437Activations;
+const fetchRentGateSnapshot = async () => {
   const res = await rpc('getMultipleAccounts', [
     SIMD_0437_TIERS.map((t) => t.pubkey),
     { encoding: 'base64', commitment: 'finalized' },
   ]);
+  const contextSlot = toExactBigInt(res?.context?.slot ?? 0, 'getMultipleAccounts.context.slot');
   const vals = res?.value ?? [];
   const active = [];
   for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
@@ -1736,32 +1740,61 @@ const getSimd0437Activations = async () => {
     if (acc && acc.owner === FEATURE_GATE_PROGRAM_ID && acc.data?.[0]) {
       const raw = Uint8Array.from(Buffer.from(acc.data[0], 'base64'));
       if (raw.length >= 9 && raw[0] === 1) {
-        active.push({ lpb: SIMD_0437_TIERS[i].lpb, activatedAt: readU64Le(raw, 1) });
+        active.push({
+          lpb: SIMD_0437_TIERS[i].lpb,
+          isReset: SIMD_0437_TIERS[i].isReset,
+          activatedAt: readU64Le(raw, 1),
+        });
       }
     }
   }
-  cachedSimd0437Activations = active;
-  return active;
+  return { contextSlot, active };
+};
+const evalRentLpbAtSlot = (active, targetSlot) => {
+  // Mirrors Agave v4.5.0 / litesvm-0.18.0: apply active SIMD-0437 tiers in order, then SIMD-0438 reset last.
+  let lpb = BASELINE_RENT_LPB;
+  let resetActive = false;
+  for (const tier of active) {
+    if (tier.activatedAt <= targetSlot) {
+      if (tier.isReset) {
+        resetActive = true;
+      } else {
+        lpb = tier.lpb;
+      }
+    }
+  }
+  return resetActive ? BASELINE_RENT_LPB : lpb;
 };
 const getRentExemptFloor = async (dataLen) => {
   const raw = toExactBigInt(await rpc('getMinimumBalanceForRentExemption', [dataLen]), `rent(${dataLen})`);
   return raw === 0n ? 1n : raw;
 };
-// Resolve the exact consensus SysvarRent floor for any finalized slot using on-chain SIMD-0437
-// Feature11111... activation slots (never inferring the rate circularly from observed tx balances).
+// Resolve the exact consensus SysvarRent floor for any finalized slot using on-chain Agave v4.5.0
+// SIMD-0437/SIMD-0438 Feature11111... activation slots. Re-fetches feature gates once if live
+// `rent(0)` disagrees with `context.slot` so an epoch boundary flip mid-check can never leak a
+// later tier's rate onto a pre-activation historical slot.
 const makeSlotRentFloorResolver = async (txSlot) => {
-  const activations = await getSimd0437Activations();
-  let slotLpb = BASELINE_RENT_LPB;
-  let hasLaterActivation = false;
-  for (const tier of activations) {
-    if (tier.activatedAt <= txSlot) {
-      if (tier.lpb < slotLpb) slotLpb = tier.lpb;
-    } else {
-      hasLaterActivation = true;
-    }
+  let snap = await fetchRentGateSnapshot();
+  let liveRent0 = await getRentExemptFloor(0);
+  let contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
+  if (liveRent0 !== 128n * contextLpb) {
+    // Re-read feature gates once in case a SIMD-0437/0438 gate activated between the two RPC calls.
+    snap = await fetchRentGateSnapshot();
+    contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
+    liveRent0 = await getRentExemptFloor(0);
+  }
+  const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
+  const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
+  if (liveRent0 === 128n * contextLpb) {
+    // Standard Agave v4.5.0 consensus rent formula confirmed live: compute directly from `slotLpb`
+    // (immune to any subsequent epoch transition after this snapshot).
+    return async (dataLen) => {
+      const calc = (BigInt(dataLen) + 128n) * slotLpb;
+      return calc === 0n ? 1n : calc;
+    };
   }
   if (!hasLaterActivation) {
-    // At or after the latest active SIMD-0437 tier: live RPC reflects any future stepdown or zero-rent cluster.
+    // Non-standard / zero-rent / post-v4.5.0 cluster at current tip: query live RPC rent directly.
     return async (dataLen) => await getRentExemptFloor(dataLen);
   }
   return async (dataLen) => {
@@ -2144,7 +2177,14 @@ async function main() {
     const privCm0 = privIx.rawData.subarray(268, 300);
     const privCm1 = privIx.rawData.subarray(300, 332);
     const privCm2 = privIx.rawData.subarray(332, 364);
-    const privBundleCm = computeTransactBundle(privCm0, privCm1, privCm2, privNf0);
+    const privBundleCm = frToBeBytes(
+      computeTransactBundle(
+        frFromBeBytesStrict(privCm0),
+        frFromBeBytesStrict(privCm1),
+        frFromBeBytesStrict(privCm2),
+        frFromBeBytesStrict(privNf0),
+      ),
+    );
     // Find which BundlePage holds `privBundleCm` (checking both `privIx.ixAccounts[7]` and rollover page if set).
     const candidateBundlePdas = [privIx.ixAccounts[7]];
     const privPageAccs = (
@@ -2155,7 +2195,7 @@ async function main() {
     }
     const startPage = decodeBundlePage(Uint8Array.from(Buffer.from(privPageAccs[0].data[0], 'base64')));
     const totalPagesToScan = Number(startPage.pageSeq) + 2;
-    const maxPageSeq = Math.min(totalPagesToScan, Number(ts.nextBundle / BigInt(BUNDLES_PER_PAGE)) + 1);
+    const maxPageSeq = Math.min(totalPagesToScan, Number(ts.nextBundleIndex / BigInt(BUNDLES_PER_PAGE)) + 1);
     const frontier = Array.from({ length: SHA256_TREE_DEPTH_4ARY }, () => [
       new Uint8Array(32),
       new Uint8Array(32),

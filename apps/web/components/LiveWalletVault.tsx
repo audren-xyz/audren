@@ -5470,22 +5470,48 @@ export function LiveWalletVault({
       }
     }
 
-    // 3. Also check `grossFee(cand) >= cand` above `flatEnd` (only possible if `bps >= 10_000` or T22 gross-up)
+    // 3. Also check `grossFee(cand) >= cand` above `flatEnd` (e.g. T22 gross-up amplification).
+    // Codex R13 #8: Because `grossUpT22Fee` amplifies `+1` jumps in `m = floor(cand * bps / 10_000)`
+    // by `> 1`, `grossFee(cand) >= cand` can oscillate across `m`-plateaus (e.g. sponsored at 32,
+    // charged at 33, sponsored at 34..35). Walk `m`-plateaus downward directly instead of binary-searching:
+    // on plateau `m`, `grossFee` is constant `g = grossUpT22Fee(m + rawFlatToll)`, so the largest
+    // self-eat candidate on plateau `m` is `min(g, R_m, availableBudget)` iff `>= L_m`.
     let selfEatMax = 0n
-    if (bps > 0n && availableBudget > flatEnd && availableBudget > (capMax > flatMax ? capMax : flatMax)) {
-      const grossCheckStart = capMax > flatMax ? capMax + 1n : flatEnd + 1n
-      if (grossCheckStart <= availableBudget && isUnacceptable(grossCheckStart)) {
-        let sLo = grossCheckStart
-        let sHi = availableBudget - 1n
-        while (sLo < sHi) {
-          const mid = (sLo + sHi + 1n) >> 1n
-          if (isUnacceptable(mid)) {
-            sLo = mid
-          } else {
-            sHi = mid - 1n
+    const bestBeforeSelfEat = capMax > flatMax ? capMax : flatMax
+    if (bps > 0n && availableBudget > flatEnd && availableBudget > bestBeforeSelfEat) {
+      const t22Bps3 = activeT22Fee ? activeT22Fee.bps : 0n
+      const t22Max3 = activeT22Fee ? activeT22Fee.maxFee : 0n
+      const effT22Bps3 = t22Bps3 * 2n
+      const effT22Max3 = t22Max3 * 2n
+      const mMin = rawBaseFloor + 1n
+      let mUpper = (availableBudget * bps) / 10_000n
+      if (bps < 10_000n) {
+        const diff10k = 10_000n - bps
+        const mByAbs = ((rawFlatToll + effT22Max3 + 2n) * bps) / diff10k + 4n
+        if (mByAbs < mUpper) mUpper = mByAbs
+        if (effT22Bps3 < 10_000n) {
+          const propDen = 10_000n - effT22Bps3 - bps
+          if (propDen > 0n) {
+            const mByProp = ((rawFlatToll + 4n) * bps) / propDen + 8n
+            if (mByProp < mUpper) mUpper = mByProp
           }
         }
-        if (isUnacceptable(sLo)) selfEatMax = sLo
+      }
+      const maxMPlateaus = 50_000
+      let scannedM = 0
+      for (let m = mUpper; m >= mMin && scannedM < maxMPlateaus; m--, scannedM++) {
+        const rM = ((m + 1n) * 10_000n - 1n) / bps
+        if (rM <= bestBeforeSelfEat) break
+        const lM = (m * 10_000n + bps - 1n) / bps
+        if (lM <= availableBudget) {
+          const g = grossUpT22Fee(m + rawFlatToll, activeT22Fee)
+          let cand = g < rM ? g : rM
+          if (availableBudget < cand) cand = availableBudget
+          if (cand >= lM && cand > bestBeforeSelfEat && isUnacceptable(cand)) {
+            selfEatMax = cand
+            break
+          }
+        }
       }
     }
 
@@ -9748,7 +9774,29 @@ export function LiveWalletVault({
         }
 
         let quotedOutputCount = computeSwapOutputCount(totalIn, 0n)
-        applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+        try {
+          applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+        } catch (firstErr) {
+          // Codex R13 #3: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
+          // on an input-side swap, retry with 1 output (zero change) matching Swap Max before failing.
+          if (!effectiveSwapFeeOnOutput && quotedOutputCount === 2) {
+            let q1: Awaited<ReturnType<typeof quoteExecFee>> | null = null
+            try {
+              q1 = await quoteExecFee(omitNf1, 1)
+            } catch {
+              q1 = null
+            }
+            if (!isPreSubmitActive()) return
+            if (q1 && totalIn === amountIn + q1.fee) {
+              applyExecFee(q1)
+              quotedOutputCount = 1
+            } else {
+              throw firstErr
+            }
+          } else {
+            throw firstErr
+          }
+        }
 
         // Gateways enforce a hard anti-griefing rule forbidding 0-fee sponsored micro-swaps from
         // paying rent for uninitialized intermediate-hop escrow ATAs. If a multi-hop route won
@@ -10702,18 +10750,22 @@ export function LiveWalletVault({
             CLASSIC_TOKEN_PROGRAM_ID,
           ).address
           const fetcher = createWorkerBatchFetcher('mainnet')
-          const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
-            true,
-            true,
-            true,
-          ])
+          // Codex R13 #5: Fail conservatively on RPC error AND never cache failed probes so
+          // Kamino Max never reuses a poisoned 0-missing-ATA entry after RPC recovers.
+          let previewProbeOk = true
+          const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => {
+            previewProbeOk = false
+            return [false, false, false]
+          })
           if (!active) return
           const extraMints: string[] = []
           if (!ataRes[0]) extraMints.push(kaminoOutMint)
           if (!ataRes[1]) extraMints.push(kaminoOutMint)
           if (!ataRes[2]) extraMints.push(kaminoInMint)
           probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
-          kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+          if (previewProbeOk) {
+            kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+          }
         }
         const fq = await rc.getFeeQuote({
           cluster: 'mainnet',
@@ -10841,18 +10893,20 @@ export function LiveWalletVault({
           CLASSIC_TOKEN_PROGRAM_ID,
         ).address
         const fetcher = createWorkerBatchFetcher('mainnet')
-        const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => [
-          false,
-          false,
-          false,
-        ])
+        let maxProbeOk = true
+        const ataRes = await fetcher([outVaultAta, outEscrowAta, inEscrowAta]).catch(() => {
+          maxProbeOk = false
+          return [false, false, false]
+        })
         if (!isCurrent()) return
         const extraMints: string[] = []
         if (!ataRes[0]) extraMints.push(kaminoOutMint)
         if (!ataRes[1]) extraMints.push(kaminoOutMint)
         if (!ataRes[2]) extraMints.push(kaminoInMint)
         probedAtas = { missingCount: extraMints.length, extraAtaMints: extraMints }
-        kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+        if (maxProbeOk) {
+          kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
+        }
       }
       const targetProgramId = targetAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
       // Codex R12 #12: Compute `omitNf1` from the actual selected notes for each candidate amount
@@ -11241,7 +11295,30 @@ export function LiveWalletVault({
 
         let quotedOutputCount = computeKaminoOutCount(totalIn, 0n)
         let quotedOmitNf1 = omitNf1
-        let q = await quoteKaminoFee(omitNf1, quotedOutputCount)
+        let q: Awaited<ReturnType<typeof quoteKaminoFee>>
+        try {
+          q = await quoteKaminoFee(omitNf1, quotedOutputCount)
+        } catch (firstErr) {
+          // Codex R13 #3: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
+          // on an input-side Kamino op, retry with 1 output (zero change) matching Kamino Max before failing.
+          if (!plan.feeOnOutput && quotedOutputCount === 2) {
+            let q1: Awaited<ReturnType<typeof quoteKaminoFee>> | null = null
+            try {
+              q1 = await quoteKaminoFee(omitNf1, 1)
+            } catch {
+              q1 = null
+            }
+            if (!isVaultActive()) return
+            if (q1 && totalIn === amountIn + q1.fee) {
+              q = q1
+              quotedOutputCount = 1
+            } else {
+              throw firstErr
+            }
+          } else {
+            throw firstErr
+          }
+        }
         if (!isVaultActive()) return
         relayerFeeAmount = q.fee
         relayerFeeRecipient = q.feeRecipient

@@ -1,3 +1,4 @@
+import { sha256 } from '@noble/hashes/sha2.js'
 import { CompactWalletStore, base58Encode, type AudrenKeys } from '@audren-xyz/sdk'
 import { fromBase64, toBase64 } from './audren-crypto'
 
@@ -26,17 +27,18 @@ const IDB_NAME = 'audren_vault_store'
 const IDB_STORE = 'compact_stores'
 const IDB_VERSION = 1
 
-async function hashedStoreKey(
+// Codex R13 #2: Compute storage key synchronously via `@noble/hashes/sha2.js` so `save*`
+// reads `clearSeq` and allocates `savedAtMs` BEFORE any async gap where another tab can clear.
+function hashedStoreKey(
   cluster: string,
   poolId: number,
   spendPkBytes: Uint8Array,
   walletScope = 'local',
-): Promise<string> {
+): string {
   const preimage = encoder.encode(
     `audren/pq1/store-key:${cluster}:${poolId}:${walletScope}:${base58Encode(spendPkBytes)}`,
   )
-  const src = asBufferSource(preimage)
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', src.view))
+  const digest = sha256(preimage)
   let hex = ''
   for (let i = 0; i < digest.byteLength; i++) hex += digest[i]!.toString(16).padStart(2, '0')
   return `audren_pq1_store:${cluster}:${poolId}:${hex}`
@@ -896,12 +898,16 @@ export async function encryptCompactStoreEnvelope(
   cluster: string,
   poolId: number,
   storeJson: string,
+  capturedSavedAtMs?: number,
 ): Promise<string> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
-  // Codex R10 #8: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry before
-  // async WebCrypto work so an earlier slow encryption can never outrank a newer tab's save.
-  const savedAtMs = nextEnvelopeSavedAtMs()
+  // Codex R10 #8 & R13 #2: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry
+  // before any async IndexedDB/WebCrypto work so an earlier slow save can never outrank a clear or newer save.
+  const savedAtMs =
+    typeof capturedSavedAtMs === 'number' && Number.isSafeInteger(capturedSavedAtMs) && capturedSavedAtMs > 0
+      ? capturedSavedAtMs
+      : nextEnvelopeSavedAtMs()
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'compact-store-key', [
     'encrypt',
@@ -999,7 +1005,7 @@ export async function loadEncryptedCompactStore(
 ): Promise<CompactWalletStore | null> {
   if (typeof window === 'undefined') return null
   try {
-    const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
+    const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
     const raw = await idbGet(hashedKey)
     if (!raw) return null
     const { store } = await decryptCompactStoreEnvelope(keys, cluster, poolId, raw)
@@ -1043,13 +1049,13 @@ function sanitizePersistedMintMeta(parsed: unknown): Record<string, PersistedMin
   return out
 }
 
-async function mintMetaKey(
+function mintMetaKey(
   spendPkBytes: Uint8Array,
   cluster: string,
   poolId: number,
   walletScope = 'local',
-): Promise<string> {
-  const base = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
+): string {
+  const base = hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   // On-chain-verified decimals only; distinct key invalidates any older cached directory decimals.
   return `${base}:mints:onchain`
 }
@@ -1059,11 +1065,15 @@ export async function encryptMintMetaEnvelope(
   cluster: string,
   poolId: number,
   meta: Record<string, PersistedMintMeta>,
+  capturedSavedAtMs?: number,
 ): Promise<string> {
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
-  // Codex R10 #8: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry.
-  const savedAtMs = nextEnvelopeSavedAtMs()
+  // Codex R10 #8 & R13 #2: Allocate cross-tab monotonic `savedAtMs` SYNCHRONOUSLY at capture entry.
+  const savedAtMs =
+    typeof capturedSavedAtMs === 'number' && Number.isSafeInteger(capturedSavedAtMs) && capturedSavedAtMs > 0
+      ? capturedSavedAtMs
+      : nextEnvelopeSavedAtMs()
   const iv = crypto.getRandomValues(new Uint8Array(12))
   const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'mint-meta-key', [
     'encrypt',
@@ -1159,7 +1169,7 @@ export async function loadEncryptedMintMeta(
 ): Promise<Record<string, PersistedMintMeta>> {
   if (typeof window === 'undefined') return {}
   try {
-    const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
+    const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
     const raw = await idbGet(key)
     if (!raw) return {}
     const { meta } = await decryptMintMetaEnvelope(keys, cluster, poolId, raw)
@@ -1185,15 +1195,15 @@ export async function saveEncryptedMintMeta(
   const saveSlot = `${wClearKey}:mints`
   const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
   saveSeqBySlot.set(saveSlot, mySaveSeq)
+  const capturedSavedAtMs = nextEnvelopeSavedAtMs()
+  const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const isSuperseded = (): boolean =>
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
-    if (isSuperseded()) return
     const expectedClearSeq = await readIdbClearSeq(key)
     if (isSuperseded()) return
-    const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
+    const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta, capturedSavedAtMs)
     if (isSuperseded()) return
     await idbSet(key, payload, {
       expectedClearSeq,
@@ -1220,15 +1230,21 @@ export async function saveEncryptedCompactStore(
   const saveSlot = `${wClearKey}:store`
   const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
   saveSeqBySlot.set(saveSlot, mySaveSeq)
+  const capturedSavedAtMs = nextEnvelopeSavedAtMs()
+  const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
   const isSuperseded = (): boolean =>
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
     (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
   try {
-    const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-    if (isSuperseded()) return
     const expectedClearSeq = await readIdbClearSeq(hashedKey)
     if (isSuperseded()) return
-    const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
+    const payload = await encryptCompactStoreEnvelope(
+      keys,
+      cluster,
+      poolId,
+      JSON.stringify(store.toJSON()),
+      capturedSavedAtMs,
+    )
     if (isSuperseded()) return
     await idbSet(hashedKey, payload, {
       expectedClearSeq,
@@ -1257,12 +1273,12 @@ export async function clearEncryptedCompactStore(
     }
   }
   // Codex R8 #5 & R10 #2: Bump synchronous wallet clear generation AND save sequences BEFORE any
-  // async hash/delete work so concurrent in-flight saves immediately abort before committing.
+  // async delete work so concurrent in-flight saves immediately abort before committing.
   const wClearKey = walletClearScopeKey(spendPkBytes, cluster, poolId, walletScope)
   walletClearGenByScope.set(wClearKey, (walletClearGenByScope.get(wClearKey) ?? 0) + 1)
   saveSeqBySlot.set(`${wClearKey}:store`, (saveSeqBySlot.get(`${wClearKey}:store`) ?? 0) + 1)
   saveSeqBySlot.set(`${wClearKey}:mints`, (saveSeqBySlot.get(`${wClearKey}:mints`) ?? 0) + 1)
-  const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
+  const hashedKey = hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const results = await Promise.all([
     idbDelete(hashedKey),
     idbDelete(`${hashedKey}:mints`),

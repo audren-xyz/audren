@@ -408,36 +408,74 @@ async function getRentExemptFloor(dataLen) {
 }
 
 const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
-// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (lamports per byte-2yr).
+// Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates (in activation order) plus
+// SIMD-0438 reset safeguard (`agave-feature-set 4.5.0/src/lib.rs`).
 const SIMD_0437_TIERS = [
-  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
-  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
-  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D' },
-  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6' },
+  { lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC', isReset: false },
+  { lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81', isReset: false },
+  { lpb: 2_575n, pubkey: 'rntCigrTppP5JdZz7K8TyN9sMzLdAcXp8SejYpVpX6D', isReset: false },
+  { lpb: 1_322n, pubkey: '4FHGMQnBFgEQWE9YVqPQq1gdNUNJGWUC2xkHRgaiQGx6', isReset: false },
+  { lpb: 696n, pubkey: '4u5Ax8mtSGzGSQsG1cX8XKpizhocnmUTTdZyuxUfKgME', isReset: false },
+  { lpb: 6_960n, pubkey: 'FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM', isReset: true },
 ];
 const BASELINE_RENT_LPB = 6_960n;
 
-async function makeSlotRentFloorResolver(txSlot) {
+async function fetchRentGateSnapshot() {
   const res = await rpc('getMultipleAccounts', [
     SIMD_0437_TIERS.map((t) => t.pubkey),
     { encoding: 'base64', commitment: 'finalized' },
   ]);
+  const contextSlot = toExactBigInt(res?.context?.slot ?? 0, 'getMultipleAccounts.context.slot');
   const vals = res?.value ?? [];
-  let slotLpb = BASELINE_RENT_LPB;
-  let hasLaterActivation = false;
+  const active = [];
   for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
     const acc = vals[i];
     if (acc && acc.owner === FEATURE_GATE_PROGRAM_ID && acc.data?.[0]) {
       const raw = Buffer.from(acc.data[0], 'base64');
       if (raw.length >= 9 && raw[0] === 1) {
-        const activatedAt = raw.readBigUInt64LE(1);
-        if (activatedAt <= txSlot) {
-          if (SIMD_0437_TIERS[i].lpb < slotLpb) slotLpb = SIMD_0437_TIERS[i].lpb;
-        } else {
-          hasLaterActivation = true;
-        }
+        active.push({
+          lpb: SIMD_0437_TIERS[i].lpb,
+          isReset: SIMD_0437_TIERS[i].isReset,
+          activatedAt: raw.readBigUInt64LE(1),
+        });
       }
     }
+  }
+  return { contextSlot, active };
+}
+
+function evalRentLpbAtSlot(active, targetSlot) {
+  let lpb = BASELINE_RENT_LPB;
+  let resetActive = false;
+  for (const tier of active) {
+    if (tier.activatedAt <= targetSlot) {
+      if (tier.isReset) {
+        resetActive = true;
+      } else {
+        lpb = tier.lpb;
+      }
+    }
+  }
+  return resetActive ? BASELINE_RENT_LPB : lpb;
+}
+
+async function makeSlotRentFloorResolver(txSlot) {
+  let snap = await fetchRentGateSnapshot();
+  let liveRent0 = await getRentExemptFloor(0);
+  let contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
+  if (liveRent0 !== 128n * contextLpb) {
+    // Re-read feature gates once in case a SIMD-0437/0438 gate activated between the two RPC calls.
+    snap = await fetchRentGateSnapshot();
+    contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
+    liveRent0 = await getRentExemptFloor(0);
+  }
+  const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
+  const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
+  if (liveRent0 === 128n * contextLpb) {
+    return async (dataLen) => {
+      const calc = (BigInt(dataLen) + 128n) * slotLpb;
+      return calc === 0n ? 1n : calc;
+    };
   }
   if (!hasLaterActivation) {
     return async (dataLen) => await getRentExemptFloor(dataLen);

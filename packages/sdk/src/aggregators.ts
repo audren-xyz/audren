@@ -789,7 +789,28 @@ async function safeAggregatorFetch(
       redirect: 'manual',
     });
     if (res.type === 'opaqueredirect' || (res.status >= 300 && res.status < 400)) {
-      await res.body?.cancel?.().catch(() => {});
+      // Codex R13 #9: Race redirect body cancellation against the managed abort signal so a
+      // stalled body.cancel() can never overrun an explicit timeoutMs deadline.
+      if (res.body?.cancel) {
+        const cancelPromise = Promise.resolve(res.body.cancel()).catch(() => {});
+        const sig = managed.signal;
+        if (!sig) {
+          await cancelPromise;
+        } else if (!sig.aborted) {
+          let onAbort: (() => void) | undefined;
+          try {
+            await Promise.race([
+              cancelPromise,
+              new Promise<void>((resolve) => {
+                onAbort = () => resolve();
+                sig.addEventListener('abort', onAbort, { once: true });
+              }),
+            ]);
+          } finally {
+            if (onAbort) sig.removeEventListener('abort', onAbort);
+          }
+        }
+      }
       throw new Error(
         res.type === 'opaqueredirect'
           ? `${providerLabel} returned unexpected opaque HTTP redirect`
@@ -2552,17 +2573,40 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         });
 
       const feeObj = raw.fee ?? raw.platformFee;
-      const parsedSlippage = Number(raw.slippageBps);
-      const effectiveSlippageBps =
-        Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000
-          ? Math.trunc(parsedSlippage)
-          : req.slippageBps;
-      // Codex R12 #28: Persist the validated `inAmount` and exact quoted `slippageBps` onto
-      // `rawQuote` so `swapInstructions` never rejects a quote accepted by `quote()` or silently
-      // overrides an explicit slippage quote with a 50 bps fallback.
+      // Codex R13 #4: Fail closed if Bedrock widens slippageBps beyond caller's requested limit or
+      // supplies a non-numeric/out-of-bounds otherAmountThreshold (preventing weakened price protection).
+      let effectiveSlippageBps = req.slippageBps;
+      if (raw.slippageBps !== undefined && raw.slippageBps !== null) {
+        const rawSlip =
+          typeof raw.slippageBps === 'number'
+            ? raw.slippageBps
+            : typeof raw.slippageBps === 'string' && /^\d+$/.test(raw.slippageBps.trim())
+              ? Number(raw.slippageBps.trim())
+              : NaN;
+        if (!Number.isInteger(rawSlip) || rawSlip < 0 || rawSlip > req.slippageBps) {
+          throw new Error(
+            `Bedrock returned slippageBps (${String(raw.slippageBps)}) exceeding requested limit (${req.slippageBps})`,
+          );
+        }
+        effectiveSlippageBps = rawSlip;
+      }
+      let thresholdBi: bigint;
+      if (raw.otherAmountThreshold !== undefined && raw.otherAmountThreshold !== null) {
+        const parsedThresh = parsePositiveUintString(raw.otherAmountThreshold);
+        if (parsedThresh === null || parsedThresh > outBi) {
+          throw new Error('Bedrock returned invalid otherAmountThreshold');
+        }
+        thresholdBi = parsedThresh;
+      } else {
+        const computedFloor = (outBi * BigInt(10_000 - effectiveSlippageBps)) / 10_000n;
+        thresholdBi = computedFloor > 0n ? computedFloor : 1n;
+      }
+      // Codex R12 #28 + R13 #4: Persist the validated `inAmount`, `otherAmountThreshold`, and
+      // bounded `slippageBps` onto `rawQuote` so `swapInstructions` always enforces strict price protection.
       const rawWithParams: BedrockQuoteRaw = {
         ...raw,
         inAmount: inBi.toString(),
+        otherAmountThreshold: thresholdBi.toString(),
         slippageBps: effectiveSlippageBps,
         _audrenQuoteParams: {
           ...(onlyDirectRoutes ? { onlyDirectRoutes: true } : {}),
@@ -2582,7 +2626,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         outputMint: raw.outputMint ?? req.outputMint,
         inAmount: inBi.toString(),
         outAmount: outBi.toString(),
-        otherAmountThreshold: raw.otherAmountThreshold ?? outBi.toString(),
+        otherAmountThreshold: thresholdBi.toString(),
         slippageBps: effectiveSlippageBps,
         priceImpactPct: raw.priceImpactPct ?? null,
         platformFee: feeObj?.amount
@@ -2611,9 +2655,19 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       if (inAmountBi === null) {
         throw new Error('Invalid Bedrock quoteResponse: missing positive inAmount');
       }
+      if (
+        origRaw?.otherAmountThreshold !== undefined &&
+        origRaw?.otherAmountThreshold !== null &&
+        parsePositiveUintString(origRaw.otherAmountThreshold) === null
+      ) {
+        throw new Error('Invalid Bedrock quoteResponse: invalid otherAmountThreshold');
+      }
       const origMinOut = parsePositiveUintString(
         origRaw?.otherAmountThreshold ?? origRaw?.outAmount,
       );
+      if (origMinOut === null) {
+        throw new Error('Invalid Bedrock quoteResponse: missing positive otherAmountThreshold/outAmount');
+      }
       const parsedSlippage = Number(origRaw?.slippageBps);
       const slippageBps =
         Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000

@@ -1826,6 +1826,35 @@ export class AudrenGatewayClient {
         details: resp as unknown as Record<string, unknown>,
       });
     }
+    // Codex R13 #7: Enforce Gateway v1 receipt contract parity with conformance CLI:
+    // `idempotentReplay` must be boolean when present, and `slot` must be a non-negative safe
+    // integer whenever present AND required on fresh HTTP 200 `confirmed` receipts.
+    if (resp.idempotentReplay !== undefined && typeof resp.idempotentReplay !== 'boolean') {
+      throw new AudrenGatewayError('Gateway submit response returned non-boolean idempotentReplay', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    const isValidSlot =
+      typeof resp.slot === 'number' && Number.isSafeInteger(resp.slot) && resp.slot >= 0;
+    if (resp.slot !== undefined && !isValidSlot) {
+      throw new AudrenGatewayError('Gateway submit response returned invalid slot', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.status === 'confirmed' && resp.idempotentReplay !== true && !isValidSlot) {
+      throw new AudrenGatewayError('Gateway confirmed submit response omitted valid slot', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
     return resp;
   }
 }

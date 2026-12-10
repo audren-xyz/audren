@@ -1176,6 +1176,7 @@ test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u6
           ok: true,
           status: 'confirmed',
           signature: validSig64,
+          slot: 480_000_000,
           cluster: 'mainnet',
           relayerPubkey: WSOL_MINT,
           openedPagesCount: 0,
@@ -3731,6 +3732,8 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
     'https://xn--ll-0ea.example/claim',
     'https://xn--bcher-kva.example/claim',
     'https://bücher.example/claim',
+    'https://\u212a.example/claim',
+    'https://\u017f.example/claim',
   ]) {
     assert.throws(() => buildBearerClaimUri(bTok, badBase), `must reject ${badBase}`);
   }
@@ -3804,4 +3807,150 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
     10,
     'R12-fix #28: Bedrock buildSwapInstructions must preserve quoted 10 bps slippage',
   );
+  assert.equal(
+    parsedBedrockBody.minimumOut,
+    '1998',
+    'R13-fix #4: Bedrock must always compute and forward positive minimumOut',
+  );
+
+  // R13-fix #4: Bedrock MUST reject widened slippageBps and non-numeric otherAmountThreshold
+  const bedrockWideSlipRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          slippageBps: 500,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      bedrockWideSlipRouter.quote({
+        provider: 'bedrock',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 10,
+      }),
+    /exceeding requested limit/i,
+    'R13-fix #4: Bedrock must reject server-widened slippageBps (500 > 10)',
+  );
+  const bedrockBadThreshRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          otherAmountThreshold: 'unavailable',
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      bedrockBadThreshRouter.quote({
+        provider: 'bedrock',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 10,
+      }),
+    /invalid otherAmountThreshold/i,
+    'R13-fix #4: Bedrock must reject non-numeric otherAmountThreshold',
+  );
+
+  // R13-fix #9: Redirect body.cancel() MUST honor timeoutMs deadline
+  const bedrockSlowRedirectRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiUrl: 'https://bedrock.example.test' },
+    fetchImpl: async () => {
+      const slowBody = {
+        cancel: () => new Promise((resolve) => setTimeout(resolve, 400)),
+      };
+      return {
+        type: 'default',
+        status: 302,
+        ok: false,
+        body: slowBody,
+      };
+    },
+  });
+  const tRedir = Date.now();
+  await assert.rejects(
+    () =>
+      bedrockSlowRedirectRouter.quote({
+        provider: 'bedrock',
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 10,
+        timeoutMs: 25,
+      }),
+    /unexpected HTTP 302 redirect/i,
+  );
+  assert.ok(
+    Date.now() - tRedir < 250,
+    'R13-fix #9: slow redirect body.cancel() must not overrun timeoutMs',
+  );
+
+  // R13-fix #7: submitRelayedInstruction MUST reject missing/string slot and non-boolean idempotentReplay
+  for (const badReceipt of [
+    {
+      ok: true,
+      cluster: 'devnet',
+      status: 'confirmed',
+      signature: base58Encode(new Uint8Array(64).fill(0x56)),
+      relayerPubkey: WSOL_MINT,
+      openedPagesCount: 0,
+      feeMode: 'sponsored',
+    },
+    {
+      ok: true,
+      cluster: 'devnet',
+      status: 'confirmed',
+      signature: base58Encode(new Uint8Array(64).fill(0x56)),
+      slot: '12345',
+      relayerPubkey: WSOL_MINT,
+      openedPagesCount: 0,
+      feeMode: 'sponsored',
+    },
+    {
+      ok: true,
+      cluster: 'devnet',
+      status: 'confirmed',
+      signature: base58Encode(new Uint8Array(64).fill(0x56)),
+      slot: 12345,
+      relayerPubkey: WSOL_MINT,
+      openedPagesCount: 0,
+      feeMode: 'sponsored',
+      idempotentReplay: 'false',
+    },
+  ]) {
+    const gwBadRcpt = new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        new Response(JSON.stringify(badReceipt), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    await assert.rejects(
+      () =>
+        gwBadRcpt.submitRelayedInstruction({
+          cluster: 'devnet',
+          instructionDataB64: 'FA==',
+          accounts: [],
+        }),
+      /INVALID_SUBMIT_RESPONSE|slot|idempotentReplay/i,
+    );
+  }
 });

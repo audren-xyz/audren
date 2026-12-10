@@ -482,6 +482,12 @@ function isNumericTailLabel(label: string): boolean {
   return /^[0-9]+$/.test(label) || /^0[xX][0-9a-fA-F]*$/.test(label);
 }
 
+// Codex R13 #11: ASCII-only lowercasing matching Rust `str::to_ascii_lowercase()` so Unicode
+// case-folding characters (e.g. U+212A KELVIN SIGN `K` -> `k`) are rejected identically across SDKs.
+function asciiLowerCase(s: string): string {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
 function isValidHttpsHost(host: string): boolean {
   if (host.length === 0 || host.length > 253 || host.startsWith('.') || host.endsWith('.')) {
     return false;
@@ -492,7 +498,7 @@ function isValidHttpsHost(host: string): boolean {
   }
   const labels = host.split('.');
   const labelsOk = labels.every((label) => {
-    const lowerLabel = label.toLowerCase();
+    const lowerLabel = asciiLowerCase(label);
     // Claude R12 F1 / Codex R12 #15: Reject all `xn--` Punycode/IDN labels identically to Rust
     // (eliminating UTS-46 cross-runtime drift and IDN homograph phishing on bearer claim links).
     return (
@@ -557,7 +563,7 @@ function validateBearerClaimBaseUrl(raw: string): void {
       'bearer claim base URL must not contain whitespace, backslash, query, fragment, or percent-encoding',
     );
   }
-  const lower = trimmed.toLowerCase();
+  const lower = asciiLowerCase(trimmed);
   if (lower.includes('audb1')) throw new Error('invalid bearer claim base URL');
   let validOrigin = false;
   if (lower.startsWith('https://')) {
@@ -593,7 +599,7 @@ function validateBearerClaimBaseUrl(raw: string): void {
   }
   if (u.username || u.password) throw new Error('invalid bearer claim base URL');
   if (u.protocol === 'https:') {
-    if (!u.hostname || u.hostname.split('.').some((l) => l.toLowerCase().startsWith('xn--'))) {
+    if (!u.hostname || u.hostname.split('.').some((l) => asciiLowerCase(l).startsWith('xn--'))) {
       throw new Error('invalid bearer claim base URL');
     }
   } else if (u.protocol === 'http:') {
