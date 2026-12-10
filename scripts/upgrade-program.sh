@@ -1728,10 +1728,18 @@ const SIMD_0437_TIERS = [
   { order: 5, lpb: 6_960n, pubkey: 'FKHykrPqQnrgc2NEmgRC3TTH62TAW7MkmHNmdcoL5CzM' },
 ];
 const BASELINE_RENT_LPB = 6_960n;
-const fetchRentGateSnapshot = async () => {
+const fetchRentGateSnapshot = async (minContextSlot) => {
+  const cfg = { encoding: 'base64', commitment: 'finalized' };
+  if (
+    typeof minContextSlot === 'bigint' &&
+    minContextSlot > 0n &&
+    minContextSlot <= BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    cfg.minContextSlot = Number(minContextSlot);
+  }
   const res = await rpc('getMultipleAccounts', [
     SIMD_0437_TIERS.map((t) => t.pubkey),
-    { encoding: 'base64', commitment: 'finalized' },
+    cfg,
   ]);
   const contextSlot = toExactBigInt(res?.context?.slot ?? 0, 'getMultipleAccounts.context.slot');
   const vals = res?.value ?? [];
@@ -1769,21 +1777,33 @@ const evalRentLpbAtSlot = (active, targetSlot) => {
   }
   return winner ? winner.lpb : BASELINE_RENT_LPB;
 };
+const fetchFreshRentGateSnapshotForSlot = async (txSlot) => {
+  let snap = await fetchRentGateSnapshot(txSlot);
+  for (let attempt = 0; attempt < 3 && snap.contextSlot < txSlot; attempt++) {
+    await new Promise((r) => setTimeout(r, 250));
+    snap = await fetchRentGateSnapshot(txSlot);
+  }
+  if (snap.contextSlot < txSlot) {
+    throw new Error(
+      `Stale finalized RPC feature-gate snapshot (context.slot=${snap.contextSlot} < txSlot=${txSlot}); cannot verify historical SIMD-0437/0438 rent floor safely`,
+    );
+  }
+  return snap;
+};
 const getRentExemptFloor = async (dataLen) => {
   const raw = toExactBigInt(await rpc('getMinimumBalanceForRentExemption', [dataLen]), `rent(${dataLen})`);
   return raw === 0n ? 1n : raw;
 };
 // Resolve the exact consensus SysvarRent floor for any finalized slot using on-chain Agave v4.5.0
-// SIMD-0437/SIMD-0438 Feature11111... activation slots. Re-fetches feature gates once if live
-// `rent(0)` disagrees with `context.slot` so an epoch boundary flip mid-check can never leak a
-// later tier's rate onto a pre-activation historical slot.
+// SIMD-0437/SIMD-0438 Feature11111... activation slots. Enforces `context.slot >= txSlot` and
+// re-fetches once if live `rent(0)` disagrees with `context.slot`.
 const makeSlotRentFloorResolver = async (txSlot) => {
-  let snap = await fetchRentGateSnapshot();
+  let snap = await fetchFreshRentGateSnapshotForSlot(txSlot);
   let liveRent0 = await getRentExemptFloor(0);
   let contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
   if (liveRent0 !== 128n * contextLpb) {
     // Re-read feature gates once in case a SIMD-0437/0438 gate activated between the two RPC calls.
-    snap = await fetchRentGateSnapshot();
+    snap = await fetchFreshRentGateSnapshotForSlot(txSlot);
     contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
     liveRent0 = await getRentExemptFloor(0);
   }

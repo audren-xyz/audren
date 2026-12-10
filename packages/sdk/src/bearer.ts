@@ -559,14 +559,11 @@ function validateBearerClaimBaseUrl(raw: string): void {
   const trimmed = trimAsciiWhitespace(raw);
   if (
     trimmed.length === 0 ||
-    trimmed.includes('?') ||
-    trimmed.includes('#') ||
-    trimmed.includes('%') ||
-    trimmed.includes('\\') ||
-    /[\x00-\x20\x7f\u0080-\u009f\ufeff]/.test(trimmed)
+    /[^\x21-\x7e]/.test(trimmed) ||
+    /[?#%\\"<>^`{}]/.test(trimmed)
   ) {
     throw new Error(
-      'bearer claim base URL must not contain whitespace, control characters, backslash, query, fragment, or percent-encoding',
+      'bearer claim base URL must contain only canonical printable ASCII URL characters without whitespace, control characters, backslash, query, fragment, or percent-encoding',
     );
   }
   const lower = asciiLowerCase(trimmed);

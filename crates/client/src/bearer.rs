@@ -518,17 +518,16 @@ fn trim_ascii_whitespace(s: &str) -> &str {
 fn validate_bearer_claim_base_url(raw: &str) -> Result<(), ClientError> {
     let trimmed = trim_ascii_whitespace(raw);
     if trimmed.is_empty()
-        || trimmed.contains('?')
-        || trimmed.contains('#')
-        || trimmed.contains('%')
-        || trimmed.contains('\\')
-        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || trimmed
-            .chars()
-            .any(|c| matches!(c, '\u{0080}'..='\u{009F}' | '\u{FEFF}'))
+        || trimmed.bytes().any(|b| {
+            !(0x21..=0x7e).contains(&b)
+                || matches!(
+                    b,
+                    b'?' | b'#' | b'%' | b'\\' | b'"' | b'<' | b'>' | b'^' | b'`' | b'{' | b'}'
+                )
+        })
     {
         return Err(ClientError::InvalidEncoding(
-            "bearer claim base URL must not contain whitespace, control characters, backslash, query, fragment, or percent-encoding",
+            "bearer claim base URL must contain only canonical printable ASCII URL characters without whitespace, control characters, backslash, query, fragment, or percent-encoding",
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -957,6 +956,14 @@ mod tests {
             "https://example.test/claim\u{FEFF}",
             "\u{0085}https://example.test/claim",
             "https://example.test/claim\u{0085}",
+            "https://example.test/a\u{00A0}b",
+            "https://example.test/a\"b",
+            "https://example.test/a<b",
+            "https://example.test/a>b",
+            "https://example.test/a^b",
+            "https://example.test/a`b",
+            "https://example.test/a{b",
+            "https://example.test/a}b",
         ] {
             assert!(build_bearer_claim_uri(&token, Some(bad)).is_err(), "must reject {bad}");
         }

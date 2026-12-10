@@ -1365,6 +1365,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         throw new Error('Jupiter adapter not configured (set apiKey or apiUrl)');
       }
       const t0 = Date.now();
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
       const doFetch = async (
         directOnly: boolean,
@@ -1380,7 +1381,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         const qs = new URLSearchParams({
           inputMint: req.inputMint,
           outputMint: req.outputMint,
-          amount: req.amount,
+          amount: canonicalAmount,
           slippageBps: String(req.slippageBps),
           maxAccounts: String(safeMaxAccounts),
           ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
@@ -1424,9 +1425,9 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       if (outBi === null) throw new Error('Jupiter returned invalid or zero outAmount');
       if (raw.inAmount !== undefined) {
         const inBi = parsePositiveUintString(raw.inAmount);
-        if (inBi === null || inBi.toString() !== req.amount) {
+        if (inBi === null || inBi.toString() !== canonicalAmount) {
           throw new Error(
-            `Jupiter returned mismatched inAmount (${String(raw.inAmount)} != requested ${req.amount})`,
+            `Jupiter returned mismatched inAmount (${String(raw.inAmount)} != requested ${canonicalAmount})`,
           );
         }
       }
@@ -1440,7 +1441,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
             ammKey: si.ammKey,
             inputMint: si.inputMint ?? req.inputMint,
             outputMint: si.outputMint ?? req.outputMint,
-            inAmount: si.inAmount ?? req.amount,
+            inAmount: si.inAmount ?? canonicalAmount,
             outAmount: si.outAmount ?? outBi.toString(),
             percent: item.percent,
           };
@@ -1459,7 +1460,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         provider: 'jupiter',
         inputMint: raw.inputMint ?? req.inputMint,
         outputMint: raw.outputMint ?? req.outputMint,
-        inAmount: raw.inAmount ?? req.amount,
+        inAmount: parsePositiveUintString(raw.inAmount)?.toString() ?? canonicalAmount,
         outAmount: outBi.toString(),
         otherAmountThreshold: thresholdBi.toString(),
         slippageBps: effectiveSlippageBps,
@@ -1596,12 +1597,13 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       }
       const base = resolveBase();
       const t0 = Date.now();
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const excluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
       const dflowMaxRouteLen = req.maxHops ?? 2;
       const qs = new URLSearchParams({
         inputMint: req.inputMint,
         outputMint: req.outputMint,
-        amount: req.amount,
+        amount: canonicalAmount,
         slippageBps: String(req.slippageBps),
         transactionVersion: 'v1',
         ...(excluded.length > 0 ? { excludeDexes: excluded.join(',') } : {}),
@@ -1649,7 +1651,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
           ammKey: leg.marketKey,
           inputMint: m,
           outputMint: leg.outputMint ?? req.outputMint,
-          inAmount: String(leg.inAmount ?? req.amount),
+          inAmount: String(leg.inAmount ?? canonicalAmount),
           outAmount: String(leg.outAmount ?? outBi.toString()),
           percent: pct,
         };
@@ -1668,7 +1670,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         provider: 'dflow',
         inputMint: raw.inputMint ?? req.inputMint,
         outputMint: raw.outputMint ?? req.outputMint,
-        inAmount: String(raw.inAmount ?? req.amount),
+        inAmount: parsePositiveUintString(raw.inAmount)?.toString() ?? canonicalAmount,
         outAmount: outBi.toString(),
         otherAmountThreshold: thresholdBi.toString(),
         slippageBps: effectiveSlippageBps,
@@ -1832,6 +1834,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       const t0 = Date.now();
       const escrowPubkey = req.escrowPubkey;
 
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const fetchOkxCandidate = async (directRoute: boolean): Promise<{
         entry: OkxSwapIxData;
         rr: NonNullable<OkxSwapIxData['routerResult']>;
@@ -1840,7 +1843,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       }> => {
         const qs = new URLSearchParams({
           chainIndex: OKX_CHAIN_INDEX,
-          amount: req.amount,
+          amount: canonicalAmount,
           fromTokenAddress: req.inputMint,
           toTokenAddress: req.outputMint,
           slippagePercent: (req.slippageBps / 100).toString(),
@@ -1905,7 +1908,14 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       }
       const { entry, rr, outBi, swapIx } = candidate;
       const outAmount = outBi.toString();
-      const minOut = ((outBi * BigInt(10_000 - req.slippageBps)) / 10_000n).toString();
+      const { thresholdBi } = validateQuotedSlippageAndMinOut(
+        'OKX',
+        outBi,
+        req.slippageBps,
+        undefined,
+        undefined,
+      );
+      const minOut = thresholdBi.toString();
 
       const routePlan: Array<{ swapInfo: SwapRouteLegSummary; percent: number }> = [];
       const pushDexProtocols = (dexProtocol: unknown, fromMint: string, toMint: string) => {
@@ -1925,7 +1935,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
               label,
               inputMint: fromMint,
               outputMint: toMint,
-              inAmount: req.amount,
+              inAmount: canonicalAmount,
               outAmount,
               percent: Number.isFinite(pct) ? pct : 100,
             },
@@ -1966,7 +1976,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
             label: 'OKX Aggregator',
             inputMint: req.inputMint,
             outputMint: req.outputMint,
-            inAmount: req.amount,
+            inAmount: canonicalAmount,
             outAmount,
           },
           percent: 100,
@@ -2202,6 +2212,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         ? null
         : (req.allowedRouterPrograms ?? null);
 
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const fetchTitanCandidate = async (
         onlyDirect: boolean,
         accountsLimit: number,
@@ -2215,7 +2226,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         const qs = new URLSearchParams({
           inputMint: req.inputMint,
           outputMint: req.outputMint,
-          amount: req.amount,
+          amount: canonicalAmount,
           slippageBps: String(req.slippageBps),
           userPublicKey: escrowPubkey,
           outputWsol: 'true',
@@ -2379,7 +2390,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
                 ammKey: s.ammKey,
                 inputMint: s.inputMint ?? req.inputMint,
                 outputMint: s.outputMint ?? req.outputMint,
-                inAmount: String(s.inAmount ?? req.amount),
+                inAmount: String(s.inAmount ?? canonicalAmount),
                 outAmount: String(s.outAmount ?? outAmount),
               },
               percent: 100,
@@ -2390,7 +2401,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
                   label: winnerKey || 'Titan',
                   inputMint: req.inputMint,
                   outputMint: req.outputMint,
-                  inAmount: req.amount,
+                  inAmount: canonicalAmount,
                   outAmount,
                 },
                 percent: 100,
@@ -2402,7 +2413,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         provider: 'titan',
         inputMint: decoded.inputMint ?? req.inputMint,
         outputMint: decoded.outputMint ?? req.outputMint,
-        inAmount: String(route.inAmount ?? req.amount),
+        inAmount: parsePositiveUintString(route.inAmount)?.toString() ?? canonicalAmount,
         outAmount,
         otherAmountThreshold: minOut,
         slippageBps: effectiveSlippageBps,
@@ -2577,10 +2588,11 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       const maxPaths = req.maxPaths ?? 1;
       const maxRouteSplits = req.maxRouteSplits ?? 1;
       const maxHops = onlyDirectRoutes ? 1 : (req.maxHops ?? 2);
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const qs = new URLSearchParams({
         inputMint: req.inputMint,
         outputMint: req.outputMint,
-        amount: req.amount,
+        amount: canonicalAmount,
         swapMode: 'ExactIn',
         slippageBps: String(req.slippageBps),
         programAuthority: 'true',
@@ -2705,27 +2717,31 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       ) {
         throw new Error('Invalid Bedrock quoteResponse: invalid otherAmountThreshold');
       }
-      const origMinOut = parsePositiveUintString(
-        origRaw?.otherAmountThreshold ?? origRaw?.outAmount,
-      );
-      if (origMinOut === null) {
-        throw new Error('Invalid Bedrock quoteResponse: missing positive otherAmountThreshold/outAmount');
-      }
-      const parsedSlippage = Number(origRaw?.slippageBps);
-      const slippageBps =
-        Number.isFinite(parsedSlippage) && parsedSlippage >= 0 && parsedSlippage <= 10_000
-          ? Math.trunc(parsedSlippage)
-          : 50;
       const origOutBi = parsePositiveUintString(origRaw?.outAmount);
-      if (origOutBi !== null) {
-        const requiredOrigFloor = (origOutBi * BigInt(10_000 - slippageBps)) / 10_000n;
-        const effectiveFloor = requiredOrigFloor > 0n ? requiredOrigFloor : 1n;
-        if (origMinOut < effectiveFloor || origMinOut > origOutBi) {
-          throw new Error(
-            `Invalid Bedrock quoteResponse: otherAmountThreshold (${origMinOut.toString()}) outside slippage floor [${effectiveFloor.toString()}, ${origOutBi.toString()}]`,
-          );
-        }
+      if (origOutBi === null) {
+        throw new Error('Invalid Bedrock quoteResponse: missing positive outAmount');
       }
+      const rawOrigSlip = origRaw?.slippageBps;
+      let slippageBps = 50;
+      if (rawOrigSlip !== undefined && rawOrigSlip !== null) {
+        const parsedSlippage =
+          typeof rawOrigSlip === 'number'
+            ? rawOrigSlip
+            : typeof rawOrigSlip === 'string' && /^\d+$/.test(rawOrigSlip.trim())
+              ? Number(rawOrigSlip.trim())
+              : NaN;
+        if (!Number.isInteger(parsedSlippage) || parsedSlippage < 0 || parsedSlippage >= 10_000) {
+          throw new Error('Invalid Bedrock quoteResponse: invalid slippageBps');
+        }
+        slippageBps = parsedSlippage;
+      }
+      const { thresholdBi: origMinOut } = validateQuotedSlippageAndMinOut(
+        'Bedrock quoteResponse',
+        origOutBi,
+        slippageBps,
+        origRaw?.slippageBps,
+        origRaw?.otherAmountThreshold,
+      );
       const savedParams = isPlainObject(origRaw?._audrenQuoteParams)
         ? origRaw._audrenQuoteParams
         : null;
@@ -2858,23 +2874,36 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           throw new Error('Bedrock swap-instructions returned mismatched inAmount');
         }
       }
-      if (origMinOut !== null) {
-        if (payload.outAmount !== undefined) {
-          const builtOut = parsePositiveUintString(payload.outAmount);
-          if (builtOut === null || builtOut < origMinOut) {
-            throw new Error(
-              'Bedrock swap-instructions HTTP 409: live output fell below quoted minimumOut; re-quote and retry',
-            );
-          }
+      let validatedUpdatedOut: bigint | null = null;
+      let validatedUpdatedMinOut: bigint | null = null;
+      let validatedUpdatedSlippageBps: number | null = null;
+      if (
+        payload.outAmount !== undefined ||
+        payload.otherAmountThreshold !== undefined ||
+        payload.slippageBps !== undefined
+      ) {
+        const builtOut =
+          payload.outAmount !== undefined ? parsePositiveUintString(payload.outAmount) : origOutBi;
+        if (builtOut === null || builtOut < origMinOut) {
+          throw new Error(
+            'Bedrock swap-instructions HTTP 409: live output fell below quoted minimumOut; re-quote and retry',
+          );
         }
-        if (payload.otherAmountThreshold !== undefined) {
-          const builtMinOut = parsePositiveUintString(payload.otherAmountThreshold);
-          if (builtMinOut === null || builtMinOut < origMinOut) {
-            throw new Error(
-              'Bedrock swap-instructions HTTP 409: live otherAmountThreshold fell below quoted minimumOut; re-quote and retry',
-            );
-          }
+        const checkedLive = validateQuotedSlippageAndMinOut(
+          'Bedrock swap-instructions',
+          builtOut,
+          slippageBps,
+          payload.slippageBps,
+          payload.otherAmountThreshold,
+        );
+        if (checkedLive.thresholdBi < origMinOut) {
+          throw new Error(
+            'Bedrock swap-instructions HTTP 409: live otherAmountThreshold fell below quoted minimumOut; re-quote and retry',
+          );
         }
+        validatedUpdatedOut = builtOut;
+        validatedUpdatedMinOut = checkedLive.thresholdBi;
+        validatedUpdatedSlippageBps = checkedLive.effectiveSlippageBps;
       }
       if (Array.isArray(payload.routePlan)) {
         const effectiveExcluded = req.excludeDexes ?? [];
@@ -2933,16 +2962,16 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       }
 
       const updatedQuote: Record<string, unknown> | undefined =
-        payload.outAmount !== undefined
+        validatedUpdatedOut !== null &&
+        validatedUpdatedMinOut !== null &&
+        validatedUpdatedSlippageBps !== null
           ? {
               inputMint: payload.inputMint ?? req.inputMint,
               outputMint: payload.outputMint ?? req.outputMint,
               inAmount: payload.inAmount ?? inAmountBi.toString(),
-              outAmount: payload.outAmount,
-              ...(payload.otherAmountThreshold !== undefined
-                ? { otherAmountThreshold: payload.otherAmountThreshold }
-                : {}),
-              ...(payload.slippageBps !== undefined ? { slippageBps: payload.slippageBps } : {}),
+              outAmount: validatedUpdatedOut.toString(),
+              otherAmountThreshold: validatedUpdatedMinOut.toString(),
+              slippageBps: validatedUpdatedSlippageBps,
               ...(payload.priceImpactPct !== undefined ? { priceImpactPct: payload.priceImpactPct } : {}),
               ...(Array.isArray(payload.routePlan) ? { routePlan: payload.routePlan } : {}),
               ...(payload.contextSlot !== undefined ? { contextSlot: payload.contextSlot } : {}),
@@ -3213,6 +3242,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         config.positiveSlippageBps && config.positiveSlippageBps > 0 && posSlipAccount,
       );
 
+      const canonicalAmount = parsePositiveUintString(req.amount)!.toString();
       const fetchCandidate = async (
         accountsLimit: number,
       ): Promise<{
@@ -3226,7 +3256,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         const qs = new URLSearchParams({
           inputMint: req.inputMint,
           outputMint: req.outputMint,
-          amount: req.amount,
+          amount: canonicalAmount,
           payer: escrowPubkey,
           slippageBps: String(req.slippageBps),
           wrapUnwrapSol: 'false',
@@ -3284,7 +3314,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         if (decoded.outputMint && decoded.outputMint !== req.outputMint) {
           throw new Error(`bloXroute returned mismatched outputMint ${decoded.outputMint}`);
         }
-        const inBi = parsePositiveUintString(decoded.inputAmount ?? req.amount);
+        const inBi = parsePositiveUintString(decoded.inputAmount ?? canonicalAmount);
         const outBi = parsePositiveUintString(decoded.outputAmount);
         if (inBi === null || outBi === null) {
           throw new Error('bloXroute returned invalid inputAmount or outputAmount');
@@ -3757,31 +3787,51 @@ export class AudrenSwapRouter {
       const feeErr = this.checkFeeAccountForAdapter(adapter, adapterReq);
       if (feeErr) throw new Error(feeErr);
       const quote = await adapter.quote(adapterReq);
-      if (parsePositiveUintString(quote.outAmount) === null) {
+      const quotedOutBi = parsePositiveUintString(quote.outAmount);
+      if (quotedOutBi === null) {
         throw new Error(`Aggregator "${chosen}" returned invalid non-positive outAmount`);
       }
+      // Claude R15 M1 + Codex R15 #3: Enforce identical slippageBps & otherAmountThreshold floor
+      // validation on BOTH explicit-provider and automatic selection, and materialize canonical
+      // `otherAmountThreshold`/`slippageBps` onto the returned NormalizedSwapQuote.
+      const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
+        chosen,
+        quotedOutBi,
+        adapterReq.slippageBps,
+        quote.slippageBps,
+        quote.otherAmountThreshold,
+      );
+      const normalizedQuote: NormalizedSwapQuote = {
+        ...quote,
+        outAmount: quotedOutBi.toString(),
+        slippageBps: effectiveSlippageBps,
+        otherAmountThreshold: thresholdBi.toString(),
+      };
       // Codex R10 #5: Apply the same inAmount and input/output mint invariants to explicit
       // provider selection as automatic selection, using canonical numeric equality.
-      const quotedInBi = parsePositiveUintString(quote.inAmount);
+      const quotedInBi = parsePositiveUintString(normalizedQuote.inAmount);
       if (quotedInBi === null || quotedInBi !== BigInt(adapterReq.amount)) {
         throw new Error(
-          `Aggregator "${chosen}" returned mismatched inAmount (${String(quote.inAmount)} != requested ${adapterReq.amount})`,
+          `Aggregator "${chosen}" returned mismatched inAmount (${String(normalizedQuote.inAmount)} != requested ${adapterReq.amount})`,
         );
       }
-      if (quote.inputMint !== adapterReq.inputMint || quote.outputMint !== adapterReq.outputMint) {
+      if (
+        normalizedQuote.inputMint !== adapterReq.inputMint ||
+        normalizedQuote.outputMint !== adapterReq.outputMint
+      ) {
         throw new Error(`Aggregator "${chosen}" returned mismatched input/output mints`);
       }
       const badVenue =
-        effectiveExcluded.length > 0 ? findExcludedCpiVenue(quote, effectiveExcluded) : null;
+        effectiveExcluded.length > 0 ? findExcludedCpiVenue(normalizedQuote, effectiveExcluded) : null;
       if (badVenue) {
         throw new Error(`Aggregator "${chosen}" routed via PDA-CPI-excluded venue "${badVenue}"`);
       }
-      const routerErr = this.checkPrebuiltRouterAllowlist(quote, req);
+      const routerErr = this.checkPrebuiltRouterAllowlist(normalizedQuote, req);
       if (routerErr) throw new Error(routerErr);
       return {
-        winner: quote,
-        rankedQuotes: [quote],
-        candidates: [{ provider: chosen, outAmount: quote.outAmount, latencyMs: quote.latencyMs }],
+        winner: normalizedQuote,
+        rankedQuotes: [normalizedQuote],
+        candidates: [{ provider: chosen, outAmount: normalizedQuote.outAmount, latencyMs: normalizedQuote.latencyMs }],
         escrowPubkey,
       };
     }
@@ -3830,8 +3880,9 @@ export class AudrenSwapRouter {
           });
           return;
         }
+        let checkedSlippage: { effectiveSlippageBps: number; thresholdBi: bigint };
         try {
-          validateQuotedSlippageAndMinOut(
+          checkedSlippage = validateQuotedSlippageAndMinOut(
             id,
             quotedOutBi,
             entry.adapterReq.slippageBps,
@@ -3846,52 +3897,58 @@ export class AudrenSwapRouter {
           });
           return;
         }
-        const quotedInBi = parsePositiveUintString(res.value.inAmount);
+        const normalizedCandidate: NormalizedSwapQuote = {
+          ...res.value,
+          outAmount: quotedOutBi.toString(),
+          slippageBps: checkedSlippage.effectiveSlippageBps,
+          otherAmountThreshold: checkedSlippage.thresholdBi.toString(),
+        };
+        const quotedInBi = parsePositiveUintString(normalizedCandidate.inAmount);
         if (quotedInBi === null || quotedInBi !== BigInt(entry.adapterReq.amount)) {
           candidates.push({
             provider: id,
-            latencyMs: res.value.latencyMs,
-            error: `Aggregator returned mismatched inAmount (${String(res.value.inAmount)} != requested ${entry.adapterReq.amount})`,
+            latencyMs: normalizedCandidate.latencyMs,
+            error: `Aggregator returned mismatched inAmount (${String(normalizedCandidate.inAmount)} != requested ${entry.adapterReq.amount})`,
           });
           return;
         }
         if (
-          res.value.inputMint !== entry.adapterReq.inputMint ||
-          res.value.outputMint !== entry.adapterReq.outputMint
+          normalizedCandidate.inputMint !== entry.adapterReq.inputMint ||
+          normalizedCandidate.outputMint !== entry.adapterReq.outputMint
         ) {
           candidates.push({
             provider: id,
-            latencyMs: res.value.latencyMs,
+            latencyMs: normalizedCandidate.latencyMs,
             error: 'Aggregator returned mismatched input/output mints',
           });
           return;
         }
         const badVenue =
           entry.effectiveExcluded.length > 0
-            ? findExcludedCpiVenue(res.value, entry.effectiveExcluded)
+            ? findExcludedCpiVenue(normalizedCandidate, entry.effectiveExcluded)
             : null;
         if (badVenue) {
           candidates.push({
             provider: id,
-            latencyMs: res.value.latencyMs,
+            latencyMs: normalizedCandidate.latencyMs,
             error: `Rejected PDA-CPI-excluded venue "${badVenue}"`,
           });
           return;
         }
-        const routerErr = this.checkPrebuiltRouterAllowlist(res.value, req);
+        const routerErr = this.checkPrebuiltRouterAllowlist(normalizedCandidate, req);
         if (routerErr) {
           candidates.push({
             provider: id,
-            latencyMs: res.value.latencyMs,
+            latencyMs: normalizedCandidate.latencyMs,
             error: routerErr,
           });
           return;
         }
-        quotes.push(res.value);
+        quotes.push(normalizedCandidate);
         candidates.push({
           provider: id,
-          outAmount: res.value.outAmount,
-          latencyMs: res.value.latencyMs,
+          outAmount: normalizedCandidate.outAmount,
+          latencyMs: normalizedCandidate.latencyMs,
         });
       } else {
         candidates.push({
@@ -4018,19 +4075,65 @@ export class AudrenSwapRouter {
       candQuote: NormalizedSwapQuote,
       instructions: NormalizedSwapInstructions,
     ): { effectiveQuote: NormalizedSwapQuote; prepared: PreparedExecAction } => {
-      const effectiveQuote: NormalizedSwapQuote = instructions.updatedQuote
-        ? {
-            ...candQuote,
-            outAmount:
-              parsePositiveUintString(instructions.updatedQuote.outAmount)?.toString() ??
-              candQuote.outAmount,
-            otherAmountThreshold:
-              parsePositiveUintString(
-                instructions.updatedQuote.otherAmountThreshold ?? instructions.updatedQuote.outAmount,
-              )?.toString() ?? candQuote.otherAmountThreshold,
-            rawQuote: instructions.updatedQuote,
+      // Claude R15 M1 + Codex R15 #3: Validate ANY adapter's refreshed `updatedQuote` against the
+      // caller's slippage limit AND original approved floor so no refreshed quote can return
+      // `otherAmountThreshold > outAmount`, widened `slippageBps`, or degraded `minOut`.
+      let effectiveQuote: NormalizedSwapQuote = candQuote;
+      if (instructions.updatedQuote) {
+        const uq = instructions.updatedQuote;
+        const expectedInBi = parsePositiveUintString(req.amount)!;
+        if (uq.inAmount !== undefined) {
+          const updatedInBi = parsePositiveUintString(uq.inAmount);
+          if (updatedInBi === null || updatedInBi !== expectedInBi) {
+            throw new Error(
+              `Aggregator "${candQuote.provider}" updatedQuote returned mismatched inAmount (${String(uq.inAmount)} != requested ${expectedInBi.toString()})`,
+            );
           }
-        : candQuote;
+        }
+        if (uq.inputMint !== undefined && uq.inputMint !== req.inputMint) {
+          throw new Error(
+            `Aggregator "${candQuote.provider}" updatedQuote returned mismatched inputMint (${String(uq.inputMint)})`,
+          );
+        }
+        if (uq.outputMint !== undefined && uq.outputMint !== req.outputMint) {
+          throw new Error(
+            `Aggregator "${candQuote.provider}" updatedQuote returned mismatched outputMint (${String(uq.outputMint)})`,
+          );
+        }
+        const origApprovedMinOut = parsePositiveUintString(candQuote.otherAmountThreshold);
+        const updatedOutBi =
+          uq.outAmount !== undefined
+            ? parsePositiveUintString(uq.outAmount)
+            : parsePositiveUintString(candQuote.outAmount);
+        if (updatedOutBi === null) {
+          throw new Error(`Aggregator "${candQuote.provider}" returned invalid updatedQuote outAmount`);
+        }
+        const maxAllowedSlippage = Math.min(req.slippageBps, candQuote.slippageBps);
+        const checkedUpdated = validateQuotedSlippageAndMinOut(
+          `${candQuote.provider} updatedQuote`,
+          updatedOutBi,
+          maxAllowedSlippage,
+          uq.slippageBps,
+          uq.otherAmountThreshold,
+        );
+        if (origApprovedMinOut !== null && checkedUpdated.thresholdBi < origApprovedMinOut) {
+          throw new Error(
+            `Aggregator "${candQuote.provider}" updatedQuote otherAmountThreshold (${checkedUpdated.thresholdBi.toString()}) fell below approved minimum (${origApprovedMinOut.toString()})`,
+          );
+        }
+        effectiveQuote = {
+          ...candQuote,
+          outAmount: updatedOutBi.toString(),
+          otherAmountThreshold: checkedUpdated.thresholdBi.toString(),
+          slippageBps: checkedUpdated.effectiveSlippageBps,
+          rawQuote: {
+            ...uq,
+            outAmount: updatedOutBi.toString(),
+            otherAmountThreshold: checkedUpdated.thresholdBi.toString(),
+            slippageBps: checkedUpdated.effectiveSlippageBps,
+          },
+        };
+      }
 
       const prepared = prepareExecViaEscrowAction({
         poolId: req.poolId,

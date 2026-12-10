@@ -420,10 +420,18 @@ const SIMD_0437_TIERS = [
 ];
 const BASELINE_RENT_LPB = 6_960n;
 
-async function fetchRentGateSnapshot() {
+async function fetchRentGateSnapshot(minContextSlot) {
+  const cfg = { encoding: 'base64', commitment: 'finalized' };
+  if (
+    typeof minContextSlot === 'bigint' &&
+    minContextSlot > 0n &&
+    minContextSlot <= BigInt(Number.MAX_SAFE_INTEGER)
+  ) {
+    cfg.minContextSlot = Number(minContextSlot);
+  }
   const res = await rpc('getMultipleAccounts', [
     SIMD_0437_TIERS.map((t) => t.pubkey),
-    { encoding: 'base64', commitment: 'finalized' },
+    cfg,
   ]);
   const contextSlot = toExactBigInt(res?.context?.slot ?? 0, 'getMultipleAccounts.context.slot');
   const vals = res?.value ?? [];
@@ -460,13 +468,27 @@ function evalRentLpbAtSlot(active, targetSlot) {
   return winner ? winner.lpb : BASELINE_RENT_LPB;
 }
 
+async function fetchFreshRentGateSnapshotForSlot(txSlot) {
+  let snap = await fetchRentGateSnapshot(txSlot);
+  for (let attempt = 0; attempt < 3 && snap.contextSlot < txSlot; attempt++) {
+    await new Promise((r) => setTimeout(r, 250));
+    snap = await fetchRentGateSnapshot(txSlot);
+  }
+  if (snap.contextSlot < txSlot) {
+    throw new Error(
+      `Stale finalized RPC feature-gate snapshot (context.slot=${snap.contextSlot} < txSlot=${txSlot}); cannot verify historical SIMD-0437/0438 rent floor safely`,
+    );
+  }
+  return snap;
+}
+
 async function makeSlotRentFloorResolver(txSlot) {
-  let snap = await fetchRentGateSnapshot();
+  let snap = await fetchFreshRentGateSnapshotForSlot(txSlot);
   let liveRent0 = await getRentExemptFloor(0);
   let contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
   if (liveRent0 !== 128n * contextLpb) {
     // Re-read feature gates once in case a SIMD-0437/0438 gate activated between the two RPC calls.
-    snap = await fetchRentGateSnapshot();
+    snap = await fetchFreshRentGateSnapshotForSlot(txSlot);
     contextLpb = evalRentLpbAtSlot(snap.active, snap.contextSlot);
     liveRent0 = await getRentExemptFloor(0);
   }

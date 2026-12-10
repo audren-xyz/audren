@@ -119,12 +119,14 @@ import {
   computeRootCheckpointSeedHash,
   computeSafeMaxRouterAccounts,
   createBloxrouteSwapAdapter,
+  createJupiterSwapAdapter,
   createOkxSwapAdapter,
   createTitanSwapAdapter,
   decodeBalanceProofHeader,
   decodeBearerNote,
   decodeGlobalRootHistory,
   deriveAssetId,
+  deriveAssociatedTokenAddressSync,
   deriveBundlePdaSync,
   deriveDefiSessionKeypair,
   deriveEscrowPdaSync,
@@ -4095,5 +4097,365 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
     `\u0085${canonicalBearerUri}`,
   ]) {
     assert.throws(() => decodeBearerNote(badInput), `R14-fix #11: must reject ${JSON.stringify(badInput)}`);
+  }
+
+  // Round 15 regressions:
+  // 1) Explicit-provider AND auto custom-adapter slippage/threshold validation + omission materialization
+  const makeCustomAdapter = (quotePatch, swapIxPatch = {}) => ({
+    id: 'custom_r15',
+    capabilities: {
+      nativeProgramAuthoritySupport: true,
+      supportsExcludeDexes: false,
+      supportsMaxAccounts: false,
+      supportsPlatformFee: false,
+    },
+    isConfigured: () => true,
+    async quote(req) {
+      return {
+        provider: 'custom_r15',
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        inAmount: req.amount,
+        outAmount: '2000',
+        slippageBps: req.slippageBps,
+        otherAmountThreshold: '1980',
+        routePlan: [],
+        latencyMs: 1,
+        rawQuote: {},
+        ...quotePatch,
+      };
+    },
+    async swapInstructions(req) {
+      const escrowInAta = deriveAssociatedTokenAddressSync(
+        req.escrowPubkey,
+        req.inputMint,
+        CLASSIC_TOKEN_PROGRAM_ID,
+      ).address;
+      const escrowOutAta = deriveAssociatedTokenAddressSync(
+        req.escrowPubkey,
+        req.outputMint,
+        CLASSIC_TOKEN_PROGRAM_ID,
+      ).address;
+      return {
+        provider: 'custom_r15',
+        swapInstruction: {
+          programId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+          accounts: [
+            { pubkey: req.escrowPubkey, isSigner: true, isWritable: false },
+            { pubkey: escrowInAta, isSigner: false, isWritable: true },
+            { pubkey: escrowOutAta, isSigner: false, isWritable: true },
+          ],
+          data: 'AQ==',
+        },
+        setupInstructions: [],
+        cleanupInstruction: null,
+        addressLookupTableAddresses: [],
+        ...swapIxPatch,
+      };
+    },
+  });
+  for (const mode of ['custom_r15', 'auto']) {
+    const rBadSlip = new AudrenSwapRouter({
+      enabledProviders: ['custom_r15'],
+      customAdapters: [makeCustomAdapter({ slippageBps: 500, otherAmountThreshold: '1998' })],
+    });
+    await assert.rejects(
+      () =>
+        rBadSlip.quote({
+          provider: mode,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 10,
+        }),
+      /exceeding requested limit|No swap aggregator succeeded/i,
+    );
+    const rBadMin = new AudrenSwapRouter({
+      enabledProviders: ['custom_r15'],
+      customAdapters: [makeCustomAdapter({ slippageBps: 10, otherAmountThreshold: '1900' })],
+    });
+    await assert.rejects(
+      () =>
+        rBadMin.quote({
+          provider: mode,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 10,
+        }),
+      /below.*slippage|No swap aggregator succeeded/i,
+    );
+    const rOmitted = new AudrenSwapRouter({
+      enabledProviders: ['custom_r15'],
+      customAdapters: [makeCustomAdapter({ otherAmountThreshold: undefined })],
+    });
+    const resOmitted = await rOmitted.quote({
+      provider: mode,
+      inputMint: WSOL_MINT,
+      outputMint: usdcMint,
+      amount: '1000',
+      slippageBps: 10,
+    });
+    assert.equal(resOmitted.winner.otherAmountThreshold, '1998');
+  }
+
+  // 2) OKX outAmount=1 clamps otherAmountThreshold to '1' (not '0') and passes both explicit & auto
+  const okxOneUnitAdapter = createOkxSwapAdapter({
+    apiKey: 'k',
+    secretKey: 's',
+    passphrase: 'p',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          code: '0',
+          data: [
+            {
+              routerResult: {
+                fromTokenAmount: '1000',
+                toTokenAmount: '1',
+                fromToken: { tokenContractAddress: WSOL_MINT },
+                toToken: { tokenContractAddress: usdcMint },
+              },
+              instructionLists: [
+                {
+                  programId: '6m2CDdhRgxpH4WjvdzxAYbGxwdGUz5MziiL5jek2kBma',
+                  accounts: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: true }],
+                  data: 'AQ==',
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  for (const mode of ['okx', 'auto']) {
+    const okxRouter = new AudrenSwapRouter({
+      enabledProviders: ['okx'],
+      customAdapters: [okxOneUnitAdapter],
+      allowUnverifiedRouter: true,
+    });
+    const q = await okxRouter.quote({
+      provider: mode,
+      escrowPubkey: WSOL_MINT,
+      inputMint: WSOL_MINT,
+      outputMint: usdcMint,
+      amount: '1000',
+      slippageBps: 50,
+    });
+    assert.equal(q.winner.outAmount, '1');
+    assert.equal(q.winner.otherAmountThreshold, '1');
+  }
+
+  // 3) Direct Jupiter adapter accepts leading-zero amount strings ('01000' -> '1000')
+  let jupSeenUrl = '';
+  const directJup = createJupiterSwapAdapter({
+    apiKey: 'k',
+    fetchImpl: async (url) => {
+      jupSeenUrl = String(url);
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          outAmount: '2000',
+          otherAmountThreshold: '1990',
+          slippageBps: 50,
+          routePlan: [],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const directJupQ = await directJup.quote({
+    escrowPubkey: WSOL_MINT,
+    inputMint: WSOL_MINT,
+    outputMint: usdcMint,
+    amount: '01000',
+    slippageBps: 50,
+  });
+  assert.equal(directJupQ.inAmount, '1000');
+  assert.ok(jupSeenUrl.includes('amount=1000'));
+
+  // 4) Bedrock swapInstructions rejects missing origRaw.outAmount & bad refreshed quotes
+  await assert.rejects(
+    () =>
+      bedrockSlippageRouter.buildSwapInstructions({
+        provider: 'bedrock',
+        quoteResponse: {
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          inAmount: '1000',
+          slippageBps: 100,
+          otherAmountThreshold: '99',
+        },
+        escrowPubkey: WSOL_MINT,
+      }),
+    /missing (?:or invalid|positive) outAmount/i,
+  );
+  for (const refreshedPatch of [
+    { outAmount: '100', otherAmountThreshold: '101' },
+    { outAmount: '200', otherAmountThreshold: '99' },
+    { outAmount: '200', otherAmountThreshold: '198', slippageBps: 5000 },
+  ]) {
+    const brRefreshedBad = new AudrenSwapRouter({
+      enabledProviders: ['bedrock'],
+      bedrock: { apiUrl: 'https://bedrock.example.test' },
+      allowUnverifiedRouter: true,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            ...refreshedPatch,
+            swapInstruction: {
+              programId: 'proVF4pMXVaYqmy4NjniPh4pqKNfMmsihgd4wdkCX3u',
+              accounts: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: true }],
+              data: 'AQ==',
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    });
+    await assert.rejects(
+      () =>
+        brRefreshedBad.buildSwapInstructions({
+          provider: 'bedrock',
+          quoteResponse: {
+            inputMint: WSOL_MINT,
+            outputMint: usdcMint,
+            inAmount: '1000',
+            outAmount: '100',
+            slippageBps: 100,
+            otherAmountThreshold: '99',
+          },
+          escrowPubkey: WSOL_MINT,
+        }),
+      /exceed|below|slippage|otherAmountThreshold/i,
+    );
+  }
+
+  // 5) planPrivateSwap validates ANY adapter's refreshed updatedQuote
+  for (const badUq of [
+    { outAmount: '100', otherAmountThreshold: '101' },
+    { outAmount: '2000', otherAmountThreshold: '1900' },
+    { outAmount: '2000', otherAmountThreshold: '1998', slippageBps: 500 },
+    { outAmount: '2000', otherAmountThreshold: '1998', inAmount: '500' },
+  ]) {
+    const rBadUq = new AudrenSwapRouter({
+      enabledProviders: ['custom_r15'],
+      customAdapters: [
+        makeCustomAdapter(
+          { slippageBps: 10, otherAmountThreshold: '1998' },
+          { updatedQuote: badUq },
+        ),
+      ],
+    });
+    await assert.rejects(
+      () =>
+        rBadUq.planPrivateSwap({
+          provider: 'custom_r15',
+          poolId: 0,
+          shardId: 0,
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 10,
+        }),
+      /updatedQuote|below|exceed|mismatched/i,
+    );
+  }
+
+  // 6) AudrenGatewayClient.getInfo() & submitRelayedInstruction() Round 15 invariants
+  const baseValidInfo = {
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: 2,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    rootsPda: deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address,
+    allowedPoolIds: [0],
+    escrowShards: [0, 1],
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
+    feeModel: 'free',
+    acceptedFeeMints: [],
+    balanceSol: null,
+    lowBalance: false,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 65536,
+      maxTxOutflowLamports: '1000000000',
+      maxPriorityFeeLamports: '1000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: false,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: [],
+    },
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+  };
+  for (const badInfoPatch of [
+    { escrowShards: [] },
+    { rootsPda: WSOL_MINT },
+    { rootHistory: {} },
+    { rootHistory: { poolId: 1, pda: baseValidInfo.rootsPda, rootsPda: baseValidInfo.rootsPda, vkId: 0 } },
+    { rootHistory: { poolId: 0, pda: WSOL_MINT, rootsPda: baseValidInfo.rootsPda, vkId: 0 } },
+    { rootHistory: { poolId: 0, pda: baseValidInfo.rootsPda, rootsPda: baseValidInfo.rootsPda, vkId: 256 } },
+  ]) {
+    const gwBadInfo = new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        new Response(JSON.stringify({ ...baseValidInfo, ...badInfoPatch }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    await assert.rejects(() => gwBadInfo.getInfo(), /escrowShards|rootsPda|rootHistory/i);
+  }
+  const gwBadReplayPages = new AudrenGatewayClient('https://gw.example.test', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          cluster: 'devnet',
+          feeMode: 'sponsored',
+          signature: '5'.repeat(88),
+          status: 'confirmed',
+          slot: 123,
+          relayerPubkey: WSOL_MINT,
+          billingMode: 'sponsored',
+          priorityFeeLamports: '0',
+          openedPagesCount: 1,
+          idempotentReplay: true,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      gwBadReplayPages.submitRelayedInstruction({
+        cluster: 'devnet',
+        instructionDataB64: 'FA==',
+        accounts: [],
+      }),
+    /idempotentReplay.*openedPagesCount|INVALID_SUBMIT_RESPONSE/i,
+  );
+
+  // 7) Rust/TS bearer claim base URL parity rejects non-ASCII & WHATWG percent-encoded ASCII chars
+  for (const badBase of [
+    'https://example.test/a\u00A0b',
+    'https://example.test/a"b',
+    'https://example.test/a<b',
+    'https://example.test/a>b',
+    'https://example.test/a^b',
+    'https://example.test/a`b',
+    'https://example.test/a{b',
+    'https://example.test/a}b',
+  ]) {
+    assert.throws(() => buildBearerClaimUri(bTok, badBase), `R15 bearer parity must reject ${JSON.stringify(badBase)}`);
   }
 });

@@ -10,7 +10,7 @@
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 import { PROTOCOL_VERSION, WSOL_MINT } from './constants.js';
-import { base58Decode, toPubkeyBytes } from './pda.js';
+import { base58Decode, deriveRootsPdaSync, toPubkeyBytes } from './pda.js';
 import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
@@ -1225,10 +1225,16 @@ export class AudrenGatewayClient {
     if (info.escrowShards !== undefined) {
       if (
         !Array.isArray(info.escrowShards) ||
+        info.escrowShards.length === 0 ||
         !info.escrowShards.every((s) => isNonNegSafeInt(s) && s <= 15)
       ) {
         failInvalidInfo('Gateway discovery response has invalid escrowShards');
       }
+    }
+    const primaryPoolId = info.allowedPoolIds[0]!;
+    const expectedPrimaryRootsPda = deriveRootsPdaSync(primaryPoolId, info.programId).address;
+    if (info.rootsPda !== expectedPrimaryRootsPda) {
+      failInvalidInfo('Gateway discovery response rootsPda does not match derived primary pool GlobalRootHistory PDA');
     }
     if (info.rootHistory !== undefined) {
       const rh = info.rootHistory;
@@ -1238,12 +1244,16 @@ export class AudrenGatewayClient {
       if (
         !isNonNegSafeInt(rh.poolId) ||
         rh.poolId > 0xffff_ffff ||
+        rh.poolId !== primaryPoolId ||
         (rh.vkId !== null && (!isNonNegSafeInt(rh.vkId) || rh.vkId > 255))
       ) {
         throw failInvalidInfo('Gateway discovery response has invalid rootHistory fields');
       }
       assertInfoPubkey('rootHistory.pda', rh.pda, false);
       assertInfoPubkey('rootHistory.rootsPda', rh.rootsPda, false);
+      if (rh.pda !== info.rootsPda || rh.rootsPda !== info.rootsPda) {
+        failInvalidInfo('Gateway discovery response rootHistory PDA disagrees with rootsPda');
+      }
     }
     if (
       info.relayerShieldedAddress !== undefined &&
@@ -1834,6 +1844,14 @@ export class AudrenGatewayClient {
     // integer whenever present AND required on fresh HTTP 200 `confirmed` receipts.
     if (resp.idempotentReplay !== undefined && typeof resp.idempotentReplay !== 'boolean') {
       throw new AudrenGatewayError('Gateway submit response returned non-boolean idempotentReplay', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.idempotentReplay === true && resp.openedPagesCount !== 0) {
+      throw new AudrenGatewayError('Gateway idempotentReplay receipt must report openedPagesCount === 0', {
         status: 502,
         code: 'INVALID_SUBMIT_RESPONSE',
         signature: resp.signature,
