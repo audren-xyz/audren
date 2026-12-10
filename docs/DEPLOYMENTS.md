@@ -70,7 +70,7 @@ Mainnet releases use deterministic Linux/Docker builds via the Solana Foundation
 
 ## Measured Local LiteSVM On-Chain Compute Units (Frozen BLS12-381 Keys)
 
-Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`program/target/deploy/audren.so`, `d16b022a...` Docker verifiable). On the unified `H = 26` Regular Redundant Binary Forest, **0-merge** appends occur only at `27` powers-of-two boundaries (`next_bundle = 2^k - 1`, `k = 0..=26`, e.g. empty-pool bundles `0` and `1`); **99.999973%** of steady-state appends execute **exactly 1 on-chain `Poseidon2(t=3)` merge** (`~210k CU`). Full matrix, Agave `4.5.0-rc.1` saturation benchmarks, and live `SIMD-0437-3` (`2,575` lamports/byte) rent economics are documented in [`docs/ENGINEERING_REVIEW.md`](ENGINEERING_REVIEW.md):
+Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 binary (`program/target/deploy/audren.so`, `d16b022a...` Docker verifiable; except `RotateVk`, which loads `target/deploy-vk-rot/audren.so` built with `--features test-vk-rotation` since the production ELF compiles only `vk_id = 0`). On the unified `H = 26` Regular Redundant Binary Forest, **0-merge** appends occur only at `27` powers-of-two boundaries (`next_bundle = 2^k - 1`, `k = 0..=26`, e.g. empty-pool bundles `0` and `1`); **99.999973%** of steady-state appends execute **exactly 1 on-chain `Poseidon2(t=3)` merge** (`~210k CU`). Full matrix, Agave `4.5.0-rc.1` saturation benchmarks, and live `SIMD-0437-3` (`2,575` lamports/byte) rent economics are documented in [`docs/ENGINEERING_REVIEW.md`](ENGINEERING_REVIEW.md):
 
 | Flow | Instruction & Mode | Measured CU (0-Merge / Steady 1-Merge) | Pinned Budget | Notes |
 |---|---|---|---|---|
@@ -81,7 +81,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 | **Withdraw + Change (WSOL Unwrap / T22 Hook)** | `0x14 Transact` (`ASSET_MODE_PUBLIC`, change) | **`394,337 CU`** *(WSOL)* / **`385,853 CU`** *(T22 Hook)* | `720,000` / `800,000` | 1-merge steady state + `VaultGuard` + atomic WSOL unwrap / hook CPI |
 | **Full Exit + Atomic WSOL Unwrap** | `0x14 Transact` (`output_mask == 0`, `UNWRAP_WSOL`) | **`123,298–146,757 CU`** *(always, no merge)* | `200,000` | Read-only `GlobalRootHistory` (still writes `TreeState`/`RentVault`); succeeds at `MAX_BUNDLES` for notes `<= max_single_tx` |
 | **Private DeFi Swap + Refund + KEM** | `0x15 ExecViaEscrow` (mock router, 1-merge) | **`643,083 CU`** *(2 Poseidon2s + router CPI)* | `720,000` + route | Live Mainnet Jupiter/Kamino txs consume `498k–764k CU` |
-| **In-Place Saturated `RotateVk`** | `0x17 UpdatePool(RotateVk = 9)` | `554,062 CU` | `600,000` | Worst-case 104-G1-mul recomputation of `A_global` (52 live + 52 stable peaks) |
+| **In-Place Saturated `RotateVk`** | `0x17 UpdatePool(RotateVk = 9)` | `554,062 CU` *(`test-vk-rotation` ELF)* | `600,000` | Worst-case 104-G1-mul recomputation of `A_global` (52 live + 52 stable peaks) measured on `target/deploy-vk-rot/audren.so` |
 
 ## Live Audren `v2.0.0` Mainnet & Devnet Receipts (Finalized Dec 9, 2026)
 
@@ -136,7 +136,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.11 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.12 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

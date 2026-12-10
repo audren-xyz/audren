@@ -1205,7 +1205,13 @@ async function main() {
       return Response.json({
         code: '0',
         data: [{
-          routerResult: { toTokenAmount: '705500', dexRouterList: [{ dexProtocol: { dexName: 'Whirlpool', percent: '100' } }] },
+          routerResult: {
+            fromTokenAmount: '10000000',
+            toTokenAmount: '705500',
+            fromToken: { tokenContractAddress: wsolMint },
+            toToken: { tokenContractAddress: usdcMint },
+            dexRouterList: [{ dexProtocol: { dexName: 'Whirlpool', percent: '100' } }],
+          },
           instructionLists: [{ programId: auditedRouters[4], accounts: mockRouterAccounts, data: 'AQID' }],
           addressLookupTableAccount: [],
         }],

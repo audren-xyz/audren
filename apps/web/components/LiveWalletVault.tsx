@@ -5386,6 +5386,111 @@ export function LiveWalletVault({
   }
 
   /**
+   * Exact solver for the largest integer `cand` in `[1, availableBudget]` where `isUnacceptable(cand)`
+   * is TRUE (`rawFee >= cand`, `grossFee >= cand`, or `fee > floor(cand * maxFeeBps / 10_000)`).
+   *
+   * Codex R11 #4: When `bps > 0` and `maxFeeBps > bps`, `isUnacceptable(cand)` oscillates near the
+   * fee-cap crossover because `floor(cand * bps / 10_000)` and `floor(cand * maxFeeBps / 10_000)`
+   * step at different integers — naive binary search can drop larger valid sponsored candidates
+   * (e.g. `36` for budget `37` under 10% fee / 11% cap / 1+1 floor). Because `grossFee(cand)` is
+   * monotonically non-decreasing, on every `cap == k` plateau `[L_k, R_k]` (`R_k = floor(((k+1)*10000 - 1) / maxFeeBps)`),
+   * `isUnacceptable` holds on the plateau iff it holds at the right endpoint `min(availableBudget, R_k)`.
+   */
+  const findLargestUnacceptableCandidate = (
+    availableBudget: bigint,
+    isUnacceptable: (cand: bigint) => boolean,
+    rawBaseFloor: bigint,
+    rawFlatToll: bigint,
+    bps: bigint,
+    maxFeeBps: bigint | null,
+    activeT22Fee: Token2022TransferFee | null,
+  ): bigint => {
+    if (availableBudget <= 0n) return 0n
+    if (isUnacceptable(availableBudget)) return availableBudget
+
+    // 1. Flat region (`floor(cand * bps / 10_000) <= rawBaseFloor`): `grossFee(cand)` is constant,
+    // so `isUnacceptable(cand)` is strictly monotonic non-increasing on `[1, flatEnd]`.
+    const flatEnd =
+      bps > 0n
+        ? (((rawBaseFloor + 1n) * 10_000n - 1n) / bps < availableBudget
+            ? ((rawBaseFloor + 1n) * 10_000n - 1n) / bps
+            : availableBudget)
+        : availableBudget
+    let flatMax = 0n
+    if (flatEnd >= 1n && isUnacceptable(1n)) {
+      let fLo = 1n
+      let fHi = flatEnd
+      while (fLo < fHi) {
+        const mid = (fLo + fHi + 1n) >> 1n
+        if (isUnacceptable(mid)) {
+          fLo = mid
+        } else {
+          fHi = mid - 1n
+        }
+      }
+      if (isUnacceptable(fLo)) flatMax = fLo
+    }
+
+    // 2. Bps region (`cand > flatEnd`): walk cap plateaus `k` downward from the exact upper bound.
+    let capMax = 0n
+    if (bps > 0n && maxFeeBps !== null && maxFeeBps > 0n && availableBudget > flatEnd) {
+      const capAtBudget = (availableBudget * maxFeeBps) / 10_000n
+      const t22Bps = activeT22Fee ? activeT22Fee.bps : 0n
+      const t22Max = activeT22Fee ? activeT22Fee.maxFee : 0n
+      let kUpper = capAtBudget
+      if (maxFeeBps > bps) {
+        const diff = maxFeeBps - bps
+        // Hard upper bound using `grossUpT22Fee(raw) <= raw + t22Max`
+        const kByAbsCap = (bps + (rawFlatToll + t22Max + 2n) * maxFeeBps) / diff + 4n
+        if (kByAbsCap < kUpper) kUpper = kByAbsCap
+        // Tighter proportional upper bound when `t22Max` is huge (e.g. u64::MAX) and `t22Bps` is small
+        if (t22Bps > 0n && t22Bps < 10_000n) {
+          const propDen = (10_000n - t22Bps) * maxFeeBps - 10_000n * bps
+          if (propDen > 0n) {
+            const kByProp = ((rawFlatToll + 4n) * 10_000n * maxFeeBps) / propDen + 8n
+            if (kByProp < kUpper) kUpper = kByProp
+          }
+        }
+      }
+      const maxPlateaus = 50_000
+      let scanned = 0
+      for (let k = kUpper; k >= 0n && scanned < maxPlateaus; k--, scanned++) {
+        const rightEnd = ((k + 1n) * 10_000n - 1n) / maxFeeBps
+        const cand = rightEnd < availableBudget ? rightEnd : availableBudget
+        if (cand <= flatMax) break
+        if (isUnacceptable(cand)) {
+          capMax = cand
+          break
+        }
+      }
+    }
+
+    // 3. Also check `grossFee(cand) >= cand` above `flatEnd` (only possible if `bps >= 10_000` or T22 gross-up)
+    let selfEatMax = 0n
+    if (bps > 0n && availableBudget > flatEnd && availableBudget > (capMax > flatMax ? capMax : flatMax)) {
+      const grossCheckStart = capMax > flatMax ? capMax + 1n : flatEnd + 1n
+      if (grossCheckStart <= availableBudget && isUnacceptable(grossCheckStart)) {
+        let sLo = grossCheckStart
+        let sHi = availableBudget - 1n
+        while (sLo < sHi) {
+          const mid = (sLo + sHi + 1n) >> 1n
+          if (isUnacceptable(mid)) {
+            sLo = mid
+          } else {
+            sHi = mid - 1n
+          }
+        }
+        if (isUnacceptable(sLo)) selfEatMax = sLo
+      }
+    }
+
+    let best = flatMax
+    if (capMax > best) best = capMax
+    if (selfEatMax > best) best = selfEatMax
+    return best
+  }
+
+  /**
    * Find the largest candidate in `[1, availableBudget]` where `feeAcceptable(cand)` is FALSE
    * (so a hybrid gateway with micro-subsidy sponsors it at zero fee). Returns `0n` if none exists.
    */
@@ -5458,19 +5563,15 @@ export function LiveWalletVault({
       }
       return false
     }
-    if (isUnacceptable(availableBudget)) return availableBudget
-    if (!isUnacceptable(1n)) return 0n
-    let sLo = 1n
-    let sHi = availableBudget - 1n
-    while (sLo < sHi) {
-      const mid = (sLo + sHi + 1n) >> 1n
-      if (isUnacceptable(mid)) {
-        sLo = mid
-      } else {
-        sHi = mid - 1n
-      }
-    }
-    return isUnacceptable(sLo) ? sLo : 0n
+    return findLargestUnacceptableCandidate(
+      availableBudget,
+      isUnacceptable,
+      rawBaseFloor,
+      rawFlatToll,
+      bps,
+      maxFeeBps,
+      activeT22Fee,
+    )
   }
 
   const handleClickMaxSwap = async () => {
@@ -5483,6 +5584,7 @@ export function LiveWalletVault({
     }
     const targetCluster = cluster
     const targetMint = activeMintStr
+    const targetOutMint = swapOutMint
     const startSession = sessionEpochRef.current
     const isCurrent = () =>
       clusterRef.current === targetCluster &&
@@ -5491,6 +5593,8 @@ export function LiveWalletVault({
       activeMintRef.current === targetMint
     setQuotingMaxSwap(true)
     try {
+      const info = await getCachedRelayInfo(targetCluster, relayUrl)
+      if (!isCurrent()) return
       const client = createRelayClient(relayUrl)
       const relayScope = `${targetCluster}|${relayUrl}`
       const pinnedRelayer =
@@ -5499,6 +5603,41 @@ export function LiveWalletVault({
         swapProviderChoice === 'auto'
           ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider ?? 'jupiter']
           : KNOWN_ROUTER_BY_PROVIDER[swapProviderChoice]
+
+      // Codex R11 #5: Probe missing vault/escrow ATAs for the active swap pair & shard just like
+      // `handleSwap` / `handleClickMaxKamino` so input-side WSOL fee quotes include ATA setup rent
+      // and Swap Max never populates a larger amount than the wallet can actually spend.
+      const targetShard = swapQuoteShard ?? swapEscrowShard ?? 0
+      const inMeta = getTokenMeta(targetMint)
+      const inTp = inMeta.tokenProgram ?? WELL_KNOWN_TOKENS[targetMint]?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
+      const outMeta = targetOutMint ? getTokenMeta(targetOutMint) : null
+      const outTp =
+        (targetOutMint
+          ? outMeta?.tokenProgram ?? WELL_KNOWN_TOKENS[targetOutMint]?.tokenProgram
+          : undefined) ?? CLASSIC_TOKEN_PROGRAM_ID
+      const vaultAuth = deriveVaultAuthPdaSync(0).address
+      const escrowPda = deriveEscrowPdaSync(0, targetShard).address
+      const ataAddrs: string[] = []
+      const ataMints: string[] = []
+      if (targetOutMint && targetOutMint !== targetMint) {
+        ataAddrs.push(
+          deriveAssociatedTokenAddressSync(vaultAuth, targetOutMint, outTp).address,
+          deriveAssociatedTokenAddressSync(escrowPda, targetOutMint, outTp).address,
+        )
+        ataMints.push(targetOutMint, targetOutMint)
+      }
+      ataAddrs.push(deriveAssociatedTokenAddressSync(escrowPda, targetMint, inTp).address)
+      ataMints.push(targetMint)
+      const fetcher = createWorkerBatchFetcher(targetCluster)
+      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => true))
+      if (!isCurrent()) return
+      const extraAtaMints: string[] = []
+      for (let i = 0; i < ataAddrs.length; i++) {
+        if (!ataRes[i]) extraAtaMints.push(ataMints[i]!)
+      }
+      const missingAtaCount = extraAtaMints.length
+      const omitNf1ForMax = activeMintNotes.length === 1 && economyMode
+
       const fq = await client.getFeeQuote({
         cluster: targetCluster,
         op: 'exec_escrow',
@@ -5506,7 +5645,8 @@ export function LiveWalletVault({
         amount: maxSpendableNotePair.toString(),
         feeOnOutput: false,
         outputCount: 1,
-        omitNf1: false,
+        omitNf1: omitNf1ForMax,
+        ...(missingAtaCount > 0 ? { missingAtaCount, extraAtaMints } : {}),
         ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
         ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
       })
@@ -5518,40 +5658,42 @@ export function LiveWalletVault({
       const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
       hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
       const netMax = solveInputSideMaxFromQuote(maxSpendableNotePair, maxSpendableNotePair, fq, targetMint)
+      // Codex R11 #4: On hybrid gateways, a larger micro-subsidized candidate can strictly dominate
+      // the largest self-paying `netMax` (e.g. sponsored 27 > paid 19 for 28 available units).
+      // Always check whether a larger sponsored candidate beats `netMax` before committing `netMax`.
+      const sponsoredCand = solveMaxSponsoredInputFromQuote(
+        maxSpendableNotePair,
+        maxSpendableNotePair,
+        fq,
+        targetMint,
+      )
+      if (sponsoredCand > netMax && (info?.feeModel === 'hybrid' || netMax === 0n)) {
+        try {
+          const fallbackFq = await client.getFeeQuote({
+            cluster: targetCluster,
+            op: 'exec_escrow',
+            mint: targetMint,
+            amount: sponsoredCand.toString(),
+            feeOnOutput: false,
+            outputCount: 1,
+            omitNf1: omitNf1ForMax,
+            ...(missingAtaCount > 0 ? { missingAtaCount, extraAtaMints } : {}),
+            ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
+            ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+          })
+          if (!isCurrent()) return
+          if (fallbackFq.billingMode === 'sponsored') {
+            setSwapAmount(formatUnitsExact(sponsoredCand, resolvedDecimals))
+            return
+          }
+        } catch {
+          // fall through to netMax or error
+        }
+      }
+      if (!isCurrent()) return
       if (netMax > 0n) {
         setSwapAmount(formatUnitsExact(netMax, resolvedDecimals))
       } else {
-        // Codex R10 #6: Balance after fee cannot satisfy Gateway's `maxFeeBps` / floor cap;
-        // probe the largest micro-subsidy candidate (e.g. 99 for 100 available with 10 floor / 10% cap).
-        const sponsoredCand = solveMaxSponsoredInputFromQuote(
-          maxSpendableNotePair,
-          maxSpendableNotePair,
-          fq,
-          targetMint,
-        )
-        if (sponsoredCand > 0n) {
-          try {
-            const fallbackFq = await client.getFeeQuote({
-              cluster: targetCluster,
-              op: 'exec_escrow',
-              mint: targetMint,
-              amount: sponsoredCand.toString(),
-              feeOnOutput: false,
-              outputCount: 1,
-              omitNf1: false,
-              ...(maxTargetProgramId ? { targetProgramId: maxTargetProgramId } : {}),
-              ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
-            })
-            if (!isCurrent()) return
-            if (fallbackFq.billingMode === 'sponsored') {
-              setSwapAmount(formatUnitsExact(sponsoredCand, resolvedDecimals))
-              return
-            }
-          } catch {
-            // fall through to clear error
-          }
-        }
-        if (!isCurrent()) return
         setErrorMsg(
           'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
         )
@@ -5690,27 +5832,21 @@ export function LiveWalletVault({
             hi = mid - 1n
           }
         }
-        // Helper for hybrid cliff-band micro-sponsorship (Claude R7 M1 / Codex R7 #4):
-        // The Gateway evaluates sponsorship at the REQUESTED amount, NOT at `lo`. If `maxSpendableNotePair`
-        // itself satisfies `feeAcceptable(...)`, the Gateway would charge self-paying on the full balance
-        // (exceeding available notes). Binary-search for the largest amount in `[1, maxSpendableNotePair]`
-        // where `feeAcceptable(cand).ok` is FALSE so the returned Max is genuinely sponsored.
-        const solveMaxSponsored = (searchLo: bigint): { net: bigint; fee: bigint; selfPaying: false } | null => {
-          if (!feeAcceptable(maxSpendableNotePair).ok) {
-            return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
-          }
-          let sLo = searchLo > 0n ? searchLo : 1n
-          if (feeAcceptable(sLo).ok) return null
-          let sHi = maxSpendableNotePair - 1n
-          while (sLo < sHi) {
-            const mid = (sLo + sHi + 1n) >> 1n
-            if (!feeAcceptable(mid).ok) {
-              sLo = mid
-            } else {
-              sHi = mid - 1n
-            }
-          }
-          return !feeAcceptable(sLo).ok ? { net: sLo, fee: 0n, selfPaying: false } : null
+        // Helper for hybrid cliff-band micro-sponsorship (Claude R7 M1 / Codex R7 #4 / Codex R11 #4):
+        // Uses exact right-endpoint plateau walking so non-monotonic rounding oscillations between
+        // `floor(cand * bps / 10_000)` and `floor(cand * maxFeeBps / 10_000)` never miss the largest
+        // sponsored candidate (e.g. 36 for 37 available under 10% fee / 11% cap / 1+1 floor).
+        const solveMaxSponsored = (): { net: bigint; fee: bigint; selfPaying: false } | null => {
+          const bestSponsored = findLargestUnacceptableCandidate(
+            maxSpendableNotePair,
+            (cand) => !feeAcceptable(cand).ok,
+            rawBaseFloor,
+            safeToll,
+            effectiveBps,
+            effectiveMaxFeeBps,
+            t22Fee,
+          )
+          return bestSponsored > 0n ? { net: bestSponsored, fee: 0n, selfPaying: false } : null
         }
 
         // Codex R10 #6: If micro-subsidy is enabled and the full available balance itself triggers
@@ -5746,7 +5882,7 @@ export function LiveWalletVault({
           }
           if (bestPaid) {
             if (canMicroSubsidize) {
-              const sponsored = solveMaxSponsored(1n)
+              const sponsored = solveMaxSponsored()
               if (sponsored && sponsored.net > bestPaid.net) {
                 return sponsored
               }
@@ -5762,7 +5898,7 @@ export function LiveWalletVault({
               belowMinFloor: !check.exceedsCap,
             }
           }
-          const sponsored = solveMaxSponsored(lo)
+          const sponsored = solveMaxSponsored()
           if (sponsored) return sponsored
           return {
             net: 0n,
@@ -5776,7 +5912,7 @@ export function LiveWalletVault({
         if (!canMicroSubsidize) {
           return { net: 0n, fee: minGrossFee, selfPaying: true, belowMinFloor: true }
         }
-        const sponsored = solveMaxSponsored(1n)
+        const sponsored = solveMaxSponsored()
         if (sponsored) return sponsored
         return { net: 0n, fee: minGrossFee, selfPaying: true, belowMinFloor: true }
       }
@@ -10696,47 +10832,47 @@ export function LiveWalletVault({
       }
       const availableAfterMerges = grossMax > mergeFees ? grossMax - mergeFees : 0n
       const netMax = solveInputSideMaxFromQuote(availableAfterMerges, grossMax, fq, kaminoInMint)
-      if (netMax > 0n) {
+      // Codex R10 #6 / R11 #4: Always check whether a hybrid micro-subsidized candidate strictly
+      // beats the largest self-paying `netMax` (e.g. sponsored 27 > paid 19 for 28 available units).
+      let sponsoredAmt: bigint | null = null
+      const sponsoredCand = solveMaxSponsoredInputFromQuote(
+        availableAfterMerges,
+        grossMax,
+        fq,
+        kaminoInMint,
+      )
+      if (sponsoredCand > netMax && info?.feeModel === 'hybrid') {
+        try {
+          const checkFq = await rc.getFeeQuote({
+            cluster: 'mainnet',
+            op: 'exec_escrow',
+            mint: kaminoInMint,
+            amount: sponsoredCand.toString(),
+            feeOnOutput: false,
+            outputCount: 1,
+            omitNf1: kaminoNotes.length === 1 && economyMode,
+            missingAtaCount: probedAtas.missingCount,
+            extraAtaMints: probedAtas.extraAtaMints,
+            targetProgramId,
+            ...(pinned ? { relayerPubkey: pinned } : {}),
+          })
+          if (!isCurrent()) return
+          if (checkFq.billingMode === 'sponsored') {
+            sponsoredAmt = sponsoredCand
+          }
+        } catch {
+          // fall through to netMax or error
+        }
+      }
+      if (!isCurrent()) return
+      if (sponsoredAmt !== null) {
+        setKaminoAmount(formatUnitsExact(sponsoredAmt, 6))
+      } else if (netMax > 0n) {
         setKaminoAmount(formatUnitsExact(netMax, 6))
       } else {
-        // Codex R10 #6: Probe the largest micro-subsidy candidate on hybrid gateways instead of setting an unquotable Max.
-        let sponsoredAmt: bigint | null = null
-        const sponsoredCand = solveMaxSponsoredInputFromQuote(
-          availableAfterMerges,
-          grossMax,
-          fq,
-          kaminoInMint,
+        setErrorMsg(
+          'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
         )
-        if (sponsoredCand > 0n && info?.feeModel === 'hybrid') {
-          try {
-            const checkFq = await rc.getFeeQuote({
-              cluster: 'mainnet',
-              op: 'exec_escrow',
-              mint: kaminoInMint,
-              amount: sponsoredCand.toString(),
-              feeOnOutput: false,
-              outputCount: 1,
-              omitNf1: kaminoNotes.length === 1 && economyMode,
-              missingAtaCount: probedAtas.missingCount,
-              extraAtaMints: probedAtas.extraAtaMints,
-              targetProgramId,
-              ...(pinned ? { relayerPubkey: pinned } : {}),
-            })
-            if (!isCurrent()) return
-            if (checkFq.billingMode === 'sponsored') {
-              sponsoredAmt = sponsoredCand
-            }
-          } catch {
-            // fall through to clear error
-          }
-        }
-        if (sponsoredAmt !== null) {
-          setKaminoAmount(formatUnitsExact(sponsoredAmt, 6))
-        } else {
-          setErrorMsg(
-            'Spendable note balance is too small to satisfy this gateway fee floor under its maxFeeBps cap. Uncheck "Use Audren Gateway" for Direct Self-Pay or choose another gateway.',
-          )
-        }
       }
     } catch {
       if (!isCurrent()) return

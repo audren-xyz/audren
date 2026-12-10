@@ -574,8 +574,8 @@ export interface RelaySubmitResponse {
   cluster: RelayCluster;
   relayerPubkey: string;
   slot?: number;
-  openedPagesCount?: number;
-  feeMode?: 'self_paying' | 'sponsored' | 'exempt' | (string & {});
+  openedPagesCount: number;
+  feeMode: 'self_paying' | 'sponsored' | 'exempt';
   /** `true` when this response replayed the stored signature of an identical canonical submission after a dropped HTTP response. */
   idempotentReplay?: boolean;
   warning?: string;

@@ -78,7 +78,7 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
 | Repository | Purpose |
 |---|---|
 | **[`audren-xyz/audren`](https://github.com/audren-xyz/audren)** *(this repo)* | Core `#![no_std]` sBPFv3 Solana program (`program/`), BLS12-381 Groth16 circuit & WASM prover, Codama & Anchor IDLs, 4 official Apache-2.0 SDKs (`Rust`, [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), `Swift`, `Kotlin`), and `audren.xyz` web app + `/gateways/` policy builder |
-| **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec, Cloudflare Workers reference implementation (`@audren-xyz/gateway-core@2.0.10`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher |
+| **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec, Cloudflare Workers reference implementation (`@audren-xyz/gateway-core@2.0.11`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher |
 | **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** | Runnable examples across Rust, TypeScript (`@audren-xyz/sdk` + `AudrenSwapRouter`), Swift, and Kotlin verified in CI |
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec) + `#![no_std]` Program CPI
@@ -89,7 +89,7 @@ All four official Audren SDKs share a 2-tier unopinionated design verified byte-
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16` BLS12-381) | Services, CLIs, bots | ~150–250 ms *(measured)* |
 | **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`OpenPage` / `Deposit` / `RegisterKemKey` / `Transact` / `ArchiveRoot`) |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.11` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KB`, `880,349 B`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.12` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KB`, `880,349 B`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`135` zero-panic exports) over `crates/audren-ffi` | iOS 15+, macOS 13+ | Native Rust speed |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`135` zero-panic exports) over `crates/audren-ffi` | Android API 24+, JVM 21+ | Native Rust speed |
 
@@ -106,7 +106,7 @@ Unrecognized instruction tags fail closed with `InvalidInstruction (6000)`.
 | `0x14` | `Transact` | 2-in/3-out `192 B` BLS12-381 Groth16 private transfer (0/1/2 X-Wing capsules in 1 Tx v1), public withdrawal, or atomic WSOL unwrap (`0x08`) |
 | `0x15` | `ExecViaEscrow` | Protocol-neutral DeFi CPI via 16 sharded escrows with `AUDQDYN1`/`AUDQRFD1` memos, `REFUND_LEFTOVER`, `ZERO_OUTPUT`, `NATIVE_SOL_IN`/`OUT`, and `SEPARATE_HOOK_ACCOUNTS` |
 | `0x16` | `SetPaused` | Tri-state emergency circuit breaker (`PAUSE_OPEN = 0`, `PAUSE_SOFT = 1`, `PAUSE_HARD_FREEZE = 2`) with instant pause escalation and timelocked unpause |
-| `0x17` | `UpdatePool` | Fees, 2-step authority transfer, permanent renounce, `PoolGuardian`, `VaultGuard`, selective timelock queue/cancel, and tested in-place `RotateVk = 9` (`<= 600k CU`, `554,058 CU` measured) |
+| `0x17` | `UpdatePool` | Fees, 2-step authority transfer, permanent renounce, `PoolGuardian`, `VaultGuard`, selective timelock queue/cancel, and tested in-place `RotateVk = 9` (`<= 600k CU`, `554,062 CU` measured on `test-vk-rotation`) |
 | `0x18` | `TripSoundnessCanary` | Permissionless BLS12-381 Groth16 circuit breaker against provably unsatisfiable `audren/pq1/canary` -> forces `PAUSE_HARD_FREEZE = 2` |
 | `0x19` | `ArchiveRoot` | Permissionless, pause-exempt archival of the latest `slot_ring` tip or any retained `epoch_ring` `GlobalRootHistory` entry into a permanent `128 B` `RootCheckpoint` (`AUDQCP01` with `a_global` + `sha256_root`) |
 

@@ -3508,6 +3508,8 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
               routerResult: {
                 fromTokenAmount: '500',
                 toTokenAmount: '2000',
+                fromToken: { tokenContractAddress: WSOL_MINT },
+                toToken: { tokenContractAddress: usdcMint },
               },
               instructionLists: [
                 {
@@ -3589,7 +3591,97 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
     Object.defineProperty(AbortSignal, 'any', { value: origAny2, configurable: true });
   }
 
-  // R10-fix #27: Bearer URL host parity rejects bare 0x / 0X tail labels
+  // R10-fix #27 / R11-fix #9: Bearer URL host parity rejects bare 0x/0X (incl. 1.2.3.0x) and invalid Punycode (xn--a.example)
   assert.throws(() => buildBearerClaimUri(bTok, 'https://foo.0x/claim'));
   assert.throws(() => buildBearerClaimUri(bTok, 'https://foo.0X/claim'));
+  assert.throws(() => buildBearerClaimUri(bTok, 'https://1.2.3.0x/claim'));
+  assert.throws(() => buildBearerClaimUri(bTok, 'https://xn--a.example/claim'));
+
+  // R11-fix #7: OKX adapter must fail closed when fromTokenAmount or tokenContractAddress is missing
+  const okxMissingFieldsRouter = new AudrenSwapRouter({
+    providers: ['okx'],
+    okx: { apiKey: 'k', secretKey: 's', passphrase: 'p' },
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          code: '0',
+          data: [
+            {
+              routerResult: {
+                toTokenAmount: '2000',
+              },
+              instructionLists: [
+                {
+                  programId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+                  accounts: [{ pubkey: WSOL_MINT, isSigner: false, isWritable: true }],
+                  data: 'AQ==',
+                },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      okxMissingFieldsRouter.quote({
+        provider: 'okx',
+        escrowPubkey: WSOL_MINT,
+        inputMint: WSOL_MINT,
+        outputMint: usdcMint,
+        amount: '1000',
+        slippageBps: 50,
+      }),
+    /missing or invalid fromTokenAmount/i,
+    'R11-fix #7: OKX missing fromTokenAmount must be rejected instead of substituting req.amount',
+  );
+
+  // R11-fix #8: Fallback timeout without AbortSignal.any must also abort streamed HTTP error getReader()
+  const origAny3 = AbortSignal.any;
+  try {
+    Object.defineProperty(AbortSignal, 'any', { value: undefined, configurable: true });
+    const callerCtrl3 = new AbortController();
+    const slowErrStreamRouter = new AudrenSwapRouter({
+      timeoutMs: 15,
+      providers: ['dflow'],
+      dflow: { apiKey: 'test-key' },
+      fetchImpl: async () =>
+        /** @type {Response} */ ({
+          ok: false,
+          status: 500,
+          statusText: 'Internal Server Error',
+          type: 'basic',
+          headers: new Headers({ 'content-type': 'text/plain' }),
+          body: {
+            cancel: async () => {},
+            getReader: () => ({
+              read: () =>
+                new Promise((resolve) =>
+                  setTimeout(() => resolve({ value: new TextEncoder().encode('late'), done: false }), 180),
+                ),
+              cancel: async () => {},
+              releaseLock: () => {},
+            }),
+          },
+          text: async () => '',
+        }),
+    });
+    const tErr0 = Date.now();
+    await assert.rejects(
+      () =>
+        slowErrStreamRouter.quote({
+          provider: 'dflow',
+          inputMint: WSOL_MINT,
+          outputMint: usdcMint,
+          amount: '1000',
+          slippageBps: 50,
+          signal: callerCtrl3.signal,
+        }),
+      'R11-fix #8: stalled HTTP error getReader() must abort near timeout',
+    );
+    assert.ok(Date.now() - tErr0 < 100, 'stalled HTTP error stream must abort near 15ms timeout');
+  } finally {
+    Object.defineProperty(AbortSignal, 'any', { value: origAny3, configurable: true });
+  }
 });

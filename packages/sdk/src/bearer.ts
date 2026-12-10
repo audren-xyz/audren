@@ -479,7 +479,7 @@ function isCanonicalIpv4(host: string): boolean {
 }
 
 function isNumericTailLabel(label: string): boolean {
-  return /^[0-9]+$/.test(label) || /^0[xX][0-9a-fA-F]+$/.test(label);
+  return /^[0-9]+$/.test(label) || /^0[xX][0-9a-fA-F]*$/.test(label);
 }
 
 function isValidHttpsHost(host: string): boolean {

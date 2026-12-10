@@ -678,6 +678,59 @@ function bindManagedResponse(res: Response, managed: ManagedFetchSignal): Respon
                 return target.cancel(reason);
               };
             }
+            if (prop === 'getReader' && typeof target.getReader === 'function') {
+              return (...args: unknown[]) => {
+                const reader = (target.getReader as (...a: unknown[]) => ReadableStreamDefaultReader<Uint8Array>)(
+                  ...args,
+                );
+                if (!signal) return reader;
+                return new Proxy(reader, {
+                  get(rTarget, rProp) {
+                    if (rProp === 'read') {
+                      return async () => {
+                        if (signal.aborted) {
+                          void rTarget.cancel(signal.reason).catch(() => {});
+                          managed.cleanup();
+                          throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+                        }
+                        let onAbort: (() => void) | undefined;
+                        try {
+                          const abortPromise = new Promise<never>((_, reject) => {
+                            onAbort = () => {
+                              void rTarget.cancel(signal.reason).catch(() => {});
+                              managed.cleanup();
+                              reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+                            };
+                            signal.addEventListener('abort', onAbort, { once: true });
+                          });
+                          const resChunk = await Promise.race([rTarget.read(), abortPromise]);
+                          if (resChunk.done) {
+                            managed.cleanup();
+                          }
+                          return resChunk;
+                        } finally {
+                          if (onAbort) signal.removeEventListener('abort', onAbort);
+                        }
+                      };
+                    }
+                    if (rProp === 'cancel') {
+                      return (reason?: unknown) => {
+                        managed.cleanup();
+                        return rTarget.cancel(reason);
+                      };
+                    }
+                    if (rProp === 'releaseLock') {
+                      return () => {
+                        managed.cleanup();
+                        return rTarget.releaseLock();
+                      };
+                    }
+                    const rVal = Reflect.get(rTarget, rProp, rTarget);
+                    return typeof rVal === 'function' ? rVal.bind(rTarget) : rVal;
+                  },
+                });
+              };
+            }
             const val = Reflect.get(target, prop, target);
             return typeof val === 'function' ? val.bind(target) : val;
           },
@@ -1821,27 +1874,30 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
       }
 
       const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet);
-      // Codex R10 #5: Surface OKX's returned `fromTokenAmount` and token mints verbatim instead
-      // of echoing `req.*`, so mismatched provider quotes are rejected consistently.
-      const quotedInAmount =
-        rr.fromTokenAmount !== undefined && rr.fromTokenAmount !== null
-          ? String(rr.fromTokenAmount)
-          : req.amount;
+      // Codex R10 #5 / R11 #7: Fail closed if OKX omits `fromTokenAmount`, `fromToken`, or `toToken`
+      // instead of silently substituting `req.*` and letting exact-input validation pass an incomplete quote.
+      const quotedInBi = parsePositiveUintString(rr.fromTokenAmount);
+      if (quotedInBi === null) {
+        throw new Error('OKX API returned missing or invalid fromTokenAmount');
+      }
       const quotedInputMint =
         typeof rr.fromToken?.tokenContractAddress === 'string' &&
         rr.fromToken.tokenContractAddress.trim().length > 0
           ? rr.fromToken.tokenContractAddress.trim()
-          : req.inputMint;
+          : null;
       const quotedOutputMint =
         typeof rr.toToken?.tokenContractAddress === 'string' &&
         rr.toToken.tokenContractAddress.trim().length > 0
           ? rr.toToken.tokenContractAddress.trim()
-          : req.outputMint;
+          : null;
+      if (!quotedInputMint || !quotedOutputMint) {
+        throw new Error('OKX API returned missing fromToken or toToken contract address');
+      }
       return {
         provider: 'okx',
         inputMint: quotedInputMint,
         outputMint: quotedOutputMint,
-        inAmount: quotedInAmount,
+        inAmount: quotedInBi.toString(),
         outAmount,
         otherAmountThreshold: minOut,
         slippageBps: req.slippageBps,

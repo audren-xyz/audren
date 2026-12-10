@@ -169,7 +169,7 @@ const TIMELOCK_DELAY_SLOTS = BigInt(
 );
 if (CLUSTER === 'mainnet' && TIMELOCK_DELAY_SLOTS === 0n && !ALLOW_ZERO_TIMELOCK) {
   throw new Error(
-    'Refusing to initialize Mainnet Pool #0 with timelock_delay_slots = 0 (default 216000 slots ~= 24h; pass --allow-zero-timelock only if intentionally overriding).',
+    'Refusing to initialize Mainnet Pool #0 with timelock_delay_slots = 0 (default 216000 slots ~= 12h nominal / ~12.8h at observed Mainnet cadence; pass --allow-zero-timelock only if intentionally overriding).',
   );
 }
 const ROOT_EPOCH_INTERVAL = BigInt(
@@ -800,16 +800,18 @@ async function getRentExemptLamports(dataLen) {
   try {
     const res = await rpc('getMinimumBalanceForRentExemption', [dataLen, { commitment: 'confirmed' }]);
     let lamports = null;
-    if (typeof res === 'number' && Number.isSafeInteger(res) && res > 0) {
+    if (typeof res === 'number' && Number.isSafeInteger(res) && res >= 0) {
       lamports = BigInt(res);
     } else if (typeof res === 'string' && /^\d+$/.test(res)) {
-      const parsed = BigInt(res);
-      if (parsed > 0n) lamports = parsed;
+      lamports = BigInt(res);
     }
     if (lamports !== null) {
+      // Match on-chain `program/src/lib.rs:659` zero-rent 1-lamport floor so zero-rent clusters
+      // never misclassify a valid `0` RPC response as a failure and fall back to 6,960 lpb.
+      const effective = lamports === 0n ? 1n : lamports;
       // Only cache live RPC responses; never pin a transient-fallback estimate for the rest of the run.
-      rentExemptCache.set(dataLen, lamports);
-      return lamports;
+      rentExemptCache.set(dataLen, effective);
+      return effective;
     }
   } catch {
     // Fall back to baseline formula `(dataLen + 128) * 3480 * 2` without caching on transient RPC failure
@@ -842,11 +844,13 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     const c = candidates[i];
     const targetDataLen = PAGE_DATA_LEN_BY_KIND[c.pageKind] ?? BUNDLE_PAGE_LEN;
     const pageRent = await getRentExemptLamports(targetDataLen);
+    const existingLamports = BigInt(pageAcc?.lamports ?? 0);
+    const pageDeficit = pageRent > existingLamports ? pageRent - existingLamports : 0n;
     if (!c.mandatory) {
-      if (vaultAvail < pageRent) continue; // omit optional page if RentVault cannot subsidize it
-      vaultAvail -= pageRent;
+      if (vaultAvail < pageDeficit) continue; // omit optional page if RentVault cannot subsidize its remaining deficit
+      vaultAvail -= pageDeficit;
     } else {
-      vaultAvail = vaultAvail > pageRent ? vaultAvail - pageRent : 0n;
+      vaultAvail = vaultAvail > pageDeficit ? vaultAvail - pageDeficit : 0n;
     }
     out.push(
       buildOpenPageInstruction({

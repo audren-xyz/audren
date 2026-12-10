@@ -15,13 +15,13 @@ const INSTRUCTIONS = [
     tag: '0x10',
     name: 'InitPool',
     summary:
-      'Authority-signed pool bootstrap with separated payer and authority signers (48,117 CU measured, 85k budget). Creates PoolState (256 B, AUDQPL01), TreeState (4,816 B, AUDQTR01, unified H = 26 Regular Redundant Binary Forest plus parallel 4-ary depth-14 SHA-256 migration frontier), GlobalRootHistory (10,144 B, AUDQRT01, immutable root_epoch_interval in 1..=256), RentVault (16 B, AUDQRV01), and seq-0 pages across all 6 page kinds.',
+      'Pool bootstrap (new pool authority pubkey passed in instruction data; Pool #0 signed by the program upgrade authority; 52,742 CU measured, 85k budget). Creates PoolState (256 B, AUDQPL01), TreeState (4,816 B, AUDQTR01, unified H = 26 Regular Redundant Binary Forest plus parallel 4-ary depth-14 SHA-256 migration frontier), GlobalRootHistory (10,144 B, AUDQRT01, immutable root_epoch_interval in 1..=256), RentVault (16 B, AUDQRV01), and seq-0 pages across all 6 page kinds.',
   },
   {
     tag: '0x11',
     name: 'OpenPage',
     summary:
-      'Idempotent, permissionless page opener (14,200 to 18,500 CU measured, 35k budget) for all 6 page kinds: BundlePage (10,240 B, 318 bundles), SiblingPage (10,240 B, 53 x 192 B records), SubrootPage (10,240 B, 318 x 256-bundle subroots), MemoPage (9,824 B, 80 notes), KemEnvelopePage (10,144 B, 9 x 1,120 B X-Wing capsules), and NullifierPage (9,664 B, 600 x 16 B prefixes). Reimbursed deterministically from RentVault and auto-prepended inline by wallets and Gateways.',
+      'Idempotent, permissionless page opener (6,838 CU idempotent / 13,368 CU fresh measured, 35k budget) for all 6 page kinds: BundlePage (10,240 B, 318 bundles), SiblingPage (10,240 B, 53 x 192 B records), SubrootPage (10,240 B, 318 x 256-bundle subroots), MemoPage (9,824 B, 80 notes), KemEnvelopePage (10,144 B, 9 x 1,120 B X-Wing capsules), and NullifierPage (9,664 B, 600 x 16 B prefixes). Reimbursed deterministically from RentVault and auto-prepended inline by wallets and Gateways.',
   },
   {
     tag: '0x12',
@@ -33,19 +33,19 @@ const INSTRUCTIONS = [
     tag: '0x13',
     name: 'RegisterKemKey',
     summary:
-      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 12,400 to 15,000 CU measured, 25k budget), enabling compact 65 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
+      'Permissionless, pause-exempt one-time registration of a 1,216 B X-Wing public key (ML-KEM-768 + X25519) into a 1,248 B KemKeyRegistry PDA (audren_pq1_kemkey, AUDQKR01; 9,324 CU idempotent / 11,109 CU fresh LiteSVM / 12,609 CU Mainnet, 25k budget), enabling compact 65 B aud1... short addresses alongside zero-RPC full audpq1... addresses.',
   },
   {
     tag: '0x14',
     name: 'Transact',
     summary:
-      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123k to 147k CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 144k CU (0-merge) and 372k to 402k CU in steady-state 1-merge (455k CU worst-case with 4 inline OpenPages, 680k base budget); SPL / WSOL unwrap withdrawals with change measure 387k to 395k CU steady-state (720k budget; Token-2022 + Hook 800k budget).',
+      '192 B BLS12-381 Groth16 (verified via native Solana BLS12-381 syscalls with exact 576 B GT check) 2-in/3-out spend across the unified H = 26 MASP proving against GlobalRootHistory. Full exits (output_mask == 0, read-only GlobalRootHistory avoiding root-history write-lock contention while still writing TreeState and NullifierPage, open during PAUSE_SOFT and halted only under PAUSE_HARD_FREEZE) measure 123k to 147k CU (200k budget); private 2-in/3-out transfers with up to 2 X-Wing 1,120 B capsules in a single Transaction v1 (<= 4,096 B) measure 144k CU (0-merge) and 372k to 402k CU in steady-state 1-merge (455k CU worst-case with 4 inline OpenPages, 680k base budget); SPL / WSOL unwrap withdrawals with change measure 386k to 394k CU steady-state (720k budget; Token-2022 + Hook 800k budget).',
   },
   {
     tag: '0x15',
     name: 'ExecViaEscrow',
     summary:
-      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (210,000 to 620,000 CU base measured, 720k base budget + router CPI <= 1.4M CU) through 16 sharded audren_pq1_escrow PDAs with inline GlobalRootHistory and VaultGuard outflow enforcement, canonical ATA checks, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUDQRFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts, and 72 B XOR-masked AUDQDYN1 dynamic output memos.',
+      'Protocol-neutral 1-tx Native SOL, SPL, and Token-2022 shielded DeFi CPI (643,083 CU steady-state mock router; 497,685 to 764,480 CU live Mainnet Jupiter/Kamino; 720k base budget + router CPI <= 1.4M CU) through 16 sharded audren_pq1_escrow PDAs with inline GlobalRootHistory and VaultGuard outflow enforcement, canonical ATA checks, WatchedEscrowBuf firewall, ctx_hash-bound router_accounts, input or output relayer fees (EXEC_FLAG_FEE_ON_OUTPUT), lossless partial-fill refunds (EXEC_FLAG_REFUND_LEFTOVER / AUDQRFD1), zero-output mode (EXEC_FLAG_ZERO_OUTPUT), native SOL legs (EXEC_FLAG_NATIVE_SOL_IN / EXEC_EXT_FLAG_NATIVE_SOL_OUT), separate Token-2022 TransferHook accounts, and 72 B XOR-masked AUDQDYN1 dynamic output memos.',
   },
   {
     tag: '0x16',
@@ -57,19 +57,19 @@ const INSTRUCTIONS = [
     tag: '0x17',
     name: 'UpdatePool',
     summary:
-      'Authority-signed governance supporting rent-fee updates (note_rent_fee, nf_rent_fee, kem_rent_fee), 2-step authority transfer, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), per-mint VaultGuard rolling outflow caps (action 5), selective timelock delay/queue/cancel (actions 6 to 8, immediate tightening vs delayed loosening), and tested in-place verifying-key rotation RotateVk (action 9, 554,058 CU measured / 600k budget) that re-accumulates A_global across all 52 live and 52 stable peaks without opening a new pool.',
+      'Authority-signed governance supporting rent-fee updates (note_rent_fee, nf_rent_fee, kem_rent_fee), 2-step authority transfer, permanent authority renouncement (forbidden while paused), delegated PoolGuardian configuration (action 4), per-mint VaultGuard rolling outflow caps (action 5), selective timelock delay/queue/cancel (actions 6 to 8, immediate tightening vs delayed loosening), and tested in-place verifying-key rotation RotateVk (action 9, 554,062 CU measured on test-vk-rotation ELF / 600k budget) that re-accumulates A_global across all 52 live and 52 stable peaks without opening a new pool.',
   },
   {
     tag: '0x18',
     name: 'TripSoundnessCanary',
     summary:
-      'Permissionless BLS12-381 soundness canary (112,000 to 145,000 CU measured, 200k budget). Anyone presenting a valid Groth16 proof over the provably unsatisfiable sentinel statement (audren/pq1/canary with canary_flag = 1 and zero peaks/inputs/outputs, which constrains canary_flag == 0 in R1CS) immediately forces PAUSE_HARD_FREEZE = 2 in one transaction even if authority was renounced.',
+      'Permissionless BLS12-381 soundness canary (4,415 CU fail-closed reject / ~130k CU full pairing check, 200k budget). Anyone presenting a valid Groth16 proof over the provably unsatisfiable sentinel statement (audren/pq1/canary with canary_flag = 1 and zero peaks/inputs/outputs, which constrains canary_flag == 0 in R1CS) immediately forces PAUSE_HARD_FREEZE = 2 in one transaction even if authority was renounced.',
   },
   {
     tag: '0x19',
     name: 'ArchiveRoot',
     summary:
-      'Permissionless, pause-exempt archival of the latest slot_ring tip or any retained epoch_ring GlobalRootHistory entry into a permanent 128 B RootCheckpoint PDA (audren_pq1_root_cp, AUDQCP01; 12,500 to 16,000 CU measured, 35k budget) storing both the 48 B BLS12-381 a_global accumulator and the 32 B STARK-ready sha256_root with read-only GlobalRootHistory.',
+      'Permissionless, pause-exempt archival of the latest slot_ring tip or any retained epoch_ring GlobalRootHistory entry into a permanent 128 B RootCheckpoint PDA (audren_pq1_root_cp, AUDQCP01; 5,652 CU Mainnet / 7,188 CU LiteSVM, 35k budget) storing both the 48 B BLS12-381 a_global accumulator and the 32 B STARK-ready sha256_root with read-only GlobalRootHistory.',
   },
 ] as const
 
@@ -440,8 +440,9 @@ export function ArchitectureExperience() {
                 <h2>Measured compute units</h2>
               </div>
               <p>
-                Measured in the LiteSVM end-to-end suite against the compiled{' '}
-                {AUDREN.sourceElfBytes.toLocaleString()}-byte {AUDREN.releaseTag} program ELF, using
+                Measured in LiteSVM against the frozen {AUDREN.sourceElfBytes.toLocaleString()}-byte{' '}
+                {AUDREN.releaseTag} production ELF (with RotateVk measured on the test-vk-rotation
+                build and ExecViaEscrow showing live Mainnet Jupiter/Kamino transactions), using
                 radix-2<sup>29</sup> HorizenLabs <code>Poseidon2(t=3)</code> and native Solana
                 BLS12-381 pairing and MSM syscalls over Solana Transaction v1
                 (<code>0x81</code>, 4,096 B).

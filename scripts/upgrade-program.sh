@@ -1909,15 +1909,48 @@ async function main() {
     if (preBals[vIdx] - postBals[vIdx] !== onChainWdAmt) {
       throw new Error(`Withdrawal ${wd.signature} WSOL vault lamport debit mismatch`);
     }
-    // Pin every rent-bearing account individually against live SysvarRent so no rent sink can mask a reduced payout.
+    // Pin every rent-bearing account individually against Solana's SysvarRent formula so no rent
+    // sink can mask a reduced payout — while remaining compatible with historical withdrawals
+    // finalized before a SIMD-0437 rent-reduction activation (e.g. 5,080 lpb before slot 479,520,000).
     // Supports both brand-new (preBalance === 0) and prefunded System-owned empty PDAs (charging exact deficit).
-    const expectedNfRent = await getRentExemptFloor(0);
+    const MAX_HISTORICAL_LPB = 6_960n;
+    const currentNfRent = await getRentExemptFloor(0);
+    const currentLpb = currentNfRent > 1n && currentNfRent % 128n === 0n ? currentNfRent / 128n : 0n;
+    let slotLpb = currentLpb;
+    let expectedNfRent = currentNfRent;
+    if (postBals[nf0Idx] > preBals[nf0Idx]) {
+      if (postBals[nf0Idx] === currentNfRent) {
+        expectedNfRent = currentNfRent;
+      } else if (
+        postBals[nf0Idx] > currentNfRent &&
+        postBals[nf0Idx] <= 128n * MAX_HISTORICAL_LPB &&
+        postBals[nf0Idx] % 128n === 0n
+      ) {
+        const inferredLpb = postBals[nf0Idx] / 128n;
+        if (inferredLpb < currentLpb || inferredLpb > MAX_HISTORICAL_LPB) {
+          throw new Error(
+            `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} implies illegal historical rent rate (${inferredLpb} lpb)`,
+          );
+        }
+        slotLpb = inferredLpb;
+        expectedNfRent = postBals[nf0Idx];
+      } else {
+        throw new Error(
+          `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} transition (${preBals[nf0Idx]} -> ${postBals[nf0Idx]}) != valid rent floor (live ${currentNfRent})`,
+        );
+      }
+    }
     const expectedNfDeficit = preBals[nf0Idx] < expectedNfRent ? expectedNfRent - preBals[nf0Idx] : 0n;
     if (postBals[nf0Idx] !== preBals[nf0Idx] + expectedNfDeficit) {
       throw new Error(
         `Withdrawal ${wd.signature} NullifierPDA ${nf0Pda} transition (${preBals[nf0Idx]} -> ${postBals[nf0Idx]}) != expected top-up (+${expectedNfDeficit} to ${preBals[nf0Idx] + expectedNfDeficit})`,
       );
     }
+    const rentFloorAtSlot = async (dataLen) => {
+      if (slotLpb === currentLpb) return await getRentExemptFloor(dataLen);
+      const calc = (BigInt(dataLen) + 128n) * slotLpb;
+      return calc === 0n ? 1n : calc;
+    };
     // OpenPage (0x11) canonical account order: [0]=payer, [1]=pool, [2]=tree, [3]=rent_vault, [4]=page, [5]=system.
     const openPagePdas = Array.from(
       new Set(
@@ -1938,7 +1971,24 @@ async function main() {
         throw new Error(`Withdrawal ${wd.signature} created OpenPage PDA ${pagePda} missing on-chain`);
       }
       const pageLen = Buffer.from(pageAccRes.value.data[0], 'base64').length;
-      const expectedPageRent = await getRentExemptFloor(pageLen);
+      const denom = BigInt(pageLen) + 128n;
+      let expectedPageRent = await rentFloorAtSlot(pageLen);
+      // If NullifierPDA was already prefunded (so slotLpb stayed at currentLpb) and this historical
+      // withdrawal created a page under an earlier SIMD-0437 tier, infer slotLpb once and enforce it
+      // consistently across every subsequent page and RentVault bound in this tx.
+      if (
+        postBals[nf0Idx] === preBals[nf0Idx] &&
+        slotLpb === currentLpb &&
+        postBals[pIdx] > expectedPageRent &&
+        postBals[pIdx] <= denom * MAX_HISTORICAL_LPB &&
+        postBals[pIdx] % denom === 0n
+      ) {
+        const inferredPageLpb = postBals[pIdx] / denom;
+        if (inferredPageLpb >= currentLpb && inferredPageLpb <= MAX_HISTORICAL_LPB) {
+          slotLpb = inferredPageLpb;
+          expectedPageRent = postBals[pIdx];
+        }
+      }
       const expectedPageDeficit = preBals[pIdx] < expectedPageRent ? expectedPageRent - preBals[pIdx] : 0n;
       if (postBals[pIdx] !== preBals[pIdx] + expectedPageDeficit) {
         throw new Error(
@@ -1951,12 +2001,18 @@ async function main() {
     const rvIdx = wdTx.keys.indexOf(rentVaultPda);
     const rvPre = rvIdx >= 0 ? preBals[rvIdx] : 0n;
     const rvDelta = rvIdx >= 0 ? postBals[rvIdx] - rvPre : 0n;
+    // If both NullifierPDA and all pages were already prefunded, upper-bound RentVault against MAX_HISTORICAL_LPB
+    // so historical pre-SIMD-0437 receipts still validate cleanly while strictly bounded by PoolState.nf_rent_fee.
+    const rvFloorFn =
+      postBals[nf0Idx] === preBals[nf0Idx] && createdPagesRentSum === 0n && slotLpb === currentLpb
+        ? async (dataLen) => (BigInt(dataLen) + 128n) * MAX_HISTORICAL_LPB
+        : rentFloorAtSlot;
     const [minVaultRent, page10kRent, memoPageRent, kemPageRent, nfPageRent] = await Promise.all([
-      getRentExemptFloor(16),
-      getRentExemptFloor(10_240),
-      getRentExemptFloor(9_824),
-      getRentExemptFloor(10_144),
-      getRentExemptFloor(NF_PAGE_LEN),
+      rvFloorFn(16),
+      rvFloorFn(10_240),
+      rvFloorFn(9_824),
+      rvFloorFn(10_144),
+      rvFloorFn(NF_PAGE_LEN),
     ]);
     const rentVaultTarget = minVaultRent + page10kRent * 3n + memoPageRent + kemPageRent + nfPageRent;
     const livePerNf = (nfPageRent + 599n) / 600n;

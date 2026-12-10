@@ -86,6 +86,52 @@ async function openVaultDb(): Promise<IDBDatabase | null> {
 let lastEnvelopeSavedAtMs = 0
 const lastRevisionByKey = new Map<string, number>()
 const SAVE_CLOCK_STORAGE_KEY = 'audren:v2:save-clock'
+// Codex R11 #6: Per-key monotonic cross-tab clear watermark stored in BOTH localStorage and
+// IndexedDB under `${key}:cleared` (key is already a salted SHA-256 hash; zero plaintext).
+// Scoped per-key so clearing Devnet or Wallet B NEVER affects Mainnet or Wallet A, while any
+// in-flight save to `key` whose `savedAtMs <= clearClock(key)` is atomically rejected in both tabs.
+const clearClockByKey = new Map<string, number>()
+
+function clearClockStorageKey(key: string): string {
+  return `${key}:cleared`
+}
+
+function readPersistedClearClock(key: string): number {
+  let persisted = clearClockByKey.get(key) ?? 0
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      const raw = window.localStorage.getItem(clearClockStorageKey(key))
+      const parsed = raw ? Number(raw) : 0
+      if (Number.isSafeInteger(parsed) && parsed > persisted) persisted = parsed
+    }
+  } catch {
+    // ignore storage access failure
+  }
+  return persisted
+}
+
+function writePersistedClearClock(key: string, clearedAtMs: number): void {
+  const prevMem = clearClockByKey.get(key) ?? 0
+  const next = Math.max(prevMem, clearedAtMs)
+  clearClockByKey.set(key, next)
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      const cur = readPersistedClearClock(key)
+      window.localStorage.setItem(clearClockStorageKey(key), String(Math.max(cur, next)))
+    }
+  } catch {
+    // ignore storage access failure
+  }
+}
+
+function parseClearClockValue(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return raw
+  if (typeof raw === 'string' && /^\d+$/.test(raw)) {
+    const n = Number(raw)
+    if (Number.isSafeInteger(n) && n > 0) return n
+  }
+  return 0
+}
 
 function nextEnvelopeSavedAtMs(): number {
   const now = Date.now()
@@ -94,7 +140,7 @@ function nextEnvelopeSavedAtMs(): number {
     if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
       const raw = window.localStorage.getItem(SAVE_CLOCK_STORAGE_KEY)
       const parsed = raw ? Number(raw) : 0
-      if (Number.isSafeInteger(parsed) && parsed > 0) persisted = parsed
+      if (Number.isSafeInteger(parsed) && parsed > persisted) persisted = parsed
     }
   } catch {
     // ignore storage access failure
@@ -138,6 +184,12 @@ function extractEnvelopeOrder(raw: string | null): EnvelopeOrder {
 }
 
 function compareEnvelopeOrder(a: EnvelopeOrder, b: EnvelopeOrder): number {
+  // Codex R11 #6: Compare cross-tab monotonic `savedAtMs` FIRST so an older localStorage fallback
+  // save stamped with a higher revision while IndexedDB was unavailable can NEVER outrank a newer
+  // IndexedDB snapshot; fall back to `revision` when timestamps are equal or absent (<= 0).
+  if (a.savedAtMs > 0 && b.savedAtMs > 0 && a.savedAtMs !== b.savedAtMs) {
+    return a.savedAtMs - b.savedAtMs
+  }
   if (a.revision !== b.revision) return a.revision - b.revision
   return a.savedAtMs - b.savedAtMs
 }
@@ -240,20 +292,29 @@ function removeLocalStorageIfUnchangedOrOlder(
   }
 }
 
-async function readIdbRaw(db: IDBDatabase, key: string): Promise<string | null> {
-  return await new Promise<string | null>((resolve) => {
+async function readIdbRawWithClearClock(
+  db: IDBDatabase,
+  key: string,
+): Promise<{ value: string | null; clearClock: number }> {
+  return await new Promise<{ value: string | null; clearClock: number }>((resolve) => {
     let result: string | null = null
+    let clearClock = 0
     let settled = false
     const finish = () => {
       if (settled) return
       settled = true
-      resolve(result)
+      resolve({ value: result, clearClock })
     }
     try {
       const tx = db.transaction(IDB_STORE, 'readonly')
-      const req = tx.objectStore(IDB_STORE).get(key)
+      const store = tx.objectStore(IDB_STORE)
+      const req = store.get(key)
       req.onsuccess = () => {
         result = typeof req.result === 'string' ? req.result : null
+      }
+      const ccReq = store.get(clearClockStorageKey(key))
+      ccReq.onsuccess = () => {
+        clearClock = parseClearClockValue(ccReq.result)
       }
       tx.oncomplete = finish
       tx.onerror = finish
@@ -281,11 +342,20 @@ async function idbGet(key: string): Promise<string | null> {
     // Codex R9 #17: Re-read localStorage AFTER awaiting `openVaultDb()` so a cross-tab clear
     // that landed while IndexedDB was opening is never resurrected from a stale pre-await snapshot.
     const latestFallbackRes = readLocalStorageRawDetailed(key)
-    return latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
+    const chosen = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
+    const cc = readPersistedClearClock(key)
+    if (chosen !== null && cc > 0) {
+      const ord = extractEnvelopeOrder(chosen)
+      if (ord.savedAtMs > 0 && ord.savedAtMs <= cc) return null
+    }
+    return chosen
   }
   let idbVal: string | null = null
+  let idbClearClock = 0
   try {
-    idbVal = await readIdbRaw(db, key)
+    const read = await readIdbRawWithClearClock(db, key)
+    idbVal = read.value
+    idbClearClock = read.clearClock
   } finally {
     try {
       db.close()
@@ -298,11 +368,24 @@ async function idbGet(key: string): Promise<string | null> {
   if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) {
     return null
   }
+  const effectiveClearClock = Math.max(readPersistedClearClock(key), idbClearClock)
+  if (effectiveClearClock > 0) writePersistedClearClock(key, effectiveClearClock)
   // Claude R7 L2 / Codex R7 #5: Distinguish a clean `null` reread (fallback retired/cleared by
   // another tab or `idbDelete`) from a localStorage access failure; NEVER resurrect a stale
   // pre-await `initialFallbackVal` when localStorage cleanly reports `null`.
   const latestFallbackRes = readLocalStorageRawDetailed(key)
-  const fallbackVal = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
+  let fallbackVal = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
+  if (idbVal !== null && effectiveClearClock > 0) {
+    const o = extractEnvelopeOrder(idbVal)
+    if (o.savedAtMs > 0 && o.savedAtMs <= effectiveClearClock) idbVal = null
+  }
+  if (fallbackVal !== null && effectiveClearClock > 0) {
+    const o = extractEnvelopeOrder(fallbackVal)
+    if (o.savedAtMs > 0 && o.savedAtMs <= effectiveClearClock) {
+      removeLocalStorageIfUnchangedOrOlder(key, fallbackVal, o)
+      fallbackVal = null
+    }
+  }
 
   const idbOrder = extractEnvelopeOrder(idbVal)
   const fallbackOrder = extractEnvelopeOrder(fallbackVal)
@@ -404,6 +487,10 @@ async function idbSet(
     }
     const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
     const incomingOrder = extractEnvelopeOrder(value)
+    const persistedClear = readPersistedClearClock(key)
+    if (incomingOrder.savedAtMs > 0 && persistedClear > 0 && incomingOrder.savedAtMs <= persistedClear) {
+      return { status: 'cleared' }
+    }
     if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
       return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
     }
@@ -450,12 +537,23 @@ async function idbSet(
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
         const store = tx.objectStore(IDB_STORE)
-        // Claude R7 L2 / Codex R7 #5 & #6 / Codex R10 #8: Always read current IndexedDB state and
-        // check `savedAtMs` / `revision` atomically inside the SAME readwrite transaction so a
-        // delayed save from another tab (or delayed migration) can NEVER overwrite a newer snapshot.
+        // Claude R7 L2 / Codex R7 #5 & #6 / Codex R10 #8 / Codex R11 #6: Read current IndexedDB
+        // state AND cross-tab clear watermark atomically inside the SAME readwrite transaction so
+        // a delayed save from another tab can NEVER overwrite a newer snapshot or resurrect data
+        // after a completed Clear.
+        const ccReq = store.get(clearClockStorageKey(key))
+        let idbClearClock = 0
+        ccReq.onsuccess = () => {
+          idbClearClock = parseClearClockValue(ccReq.result)
+        }
         const getReq = store.get(key)
         getReq.onsuccess = () => {
-          if (isStaleClear()) {
+          const effectiveClear = Math.max(readPersistedClearClock(key), idbClearClock)
+          if (effectiveClear > 0) writePersistedClearClock(key, effectiveClear)
+          if (
+            isStaleClear() ||
+            (writtenOrder.savedAtMs > 0 && effectiveClear > 0 && writtenOrder.savedAtMs <= effectiveClear)
+          ) {
             outcome = { status: 'cleared' }
             return
           }
@@ -532,6 +630,10 @@ async function idbSet(
       if (typeof window !== 'undefined' && window.localStorage) {
         const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
         const incomingOrder = extractEnvelopeOrder(value)
+        const persistedClear = readPersistedClearClock(key)
+        if (incomingOrder.savedAtMs > 0 && persistedClear > 0 && incomingOrder.savedAtMs <= persistedClear) {
+          return { status: 'cleared' }
+        }
         if (latestLsOrder.savedAtMs >= incomingOrder.savedAtMs && incomingOrder.savedAtMs > 0) {
           return { status: 'newer_in_idb', value: readLocalStorageRaw(key) ?? '' }
         }
@@ -561,8 +663,11 @@ async function idbSet(
 }
 
 async function idbDelete(key: string): Promise<ClearCacheResult> {
-  // Bump per-key clear epoch BEFORE erasing so any concurrent `idbGet` / lazy migration aborts.
+  // Bump per-key clear epoch AND global cross-tab monotonic clear watermark BEFORE erasing so
+  // any concurrent `idbGet`, lazy migration, or in-flight save from another tab aborts atomically.
   clearEpochByKey.set(key, (clearEpochByKey.get(key) ?? 0) + 1)
+  const clearedAtMs = nextEnvelopeSavedAtMs()
+  writePersistedClearClock(key, clearedAtMs)
   // Codex R4 M7 + Codex R5 M11 + Codex R6 L13: Record per-backend outcomes so partial erasure
   // (e.g. localStorage cleared while IndexedDB open/delete failed) returns an explicit partial
   // result instead of throwing and aborting Reset & rescan.
@@ -641,7 +746,13 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
       }
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
-        tx.objectStore(IDB_STORE).delete(key)
+        const store = tx.objectStore(IDB_STORE)
+        store.delete(key)
+        const ccReq = store.get(clearClockStorageKey(key))
+        ccReq.onsuccess = () => {
+          const prev = parseClearClockValue(ccReq.result)
+          store.put(Math.max(prev, clearedAtMs), clearClockStorageKey(key))
+        }
         tx.oncomplete = done
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB delete transaction failed'))
         tx.onabort = () => fail(tx.error ?? new Error('IndexedDB delete transaction aborted'))
