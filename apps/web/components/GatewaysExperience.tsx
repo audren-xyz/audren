@@ -2501,12 +2501,14 @@ ${optionLines.join('\n')}
                         className={styles.darkBtn}
                         disabled={
                           numericConfigWarnings.length > 0 ||
+                          Boolean(programIdError) ||
                           Boolean(preIxRulesError) ||
                           Boolean(allowedEscrowShardsError) ||
                           Boolean(selfPayFeeMintsError)
                         }
                         title={
                           numericConfigWarnings.length > 0 ||
+                          programIdError ||
                           preIxRulesError ||
                           allowedEscrowShardsError ||
                           selfPayFeeMintsError
@@ -2524,12 +2526,14 @@ ${optionLines.join('\n')}
                           className={styles.darkBtn}
                           disabled={
                             numericConfigWarnings.length > 0 ||
+                            Boolean(programIdError) ||
                             Boolean(preIxRulesError) ||
                             Boolean(allowedEscrowShardsError) ||
                             Boolean(selfPayFeeMintsError)
                           }
                           title={
                             numericConfigWarnings.length > 0 ||
+                            programIdError ||
                             preIxRulesError ||
                             allowedEscrowShardsError ||
                             selfPayFeeMintsError
@@ -2549,6 +2553,7 @@ ${optionLines.join('\n')}
                   {(screeningConfigWarning ||
                     jwtConfigWarning ||
                     numericConfigWarnings.length > 0 ||
+                    programIdError ||
                     preIxRulesError ||
                     allowedEscrowShardsError ||
                     selfPayFeeMintsError ||
@@ -2557,6 +2562,7 @@ ${optionLines.join('\n')}
                       {screeningConfigWarning && <span>{screeningConfigWarning}</span>}
                       {jwtConfigWarning && <span>{jwtConfigWarning}</span>}
                       {enableHoldingsGate && holdingsGateDomainWarning && <span>{holdingsGateDomainWarning}</span>}
+                      {programIdError && <span>{programIdError}</span>}
                       {preIxRulesError && <span>{preIxRulesError}</span>}
                       {allowedEscrowShardsError && <span>{allowedEscrowShardsError}</span>}
                       {selfPayFeeMintsError && <span>{selfPayFeeMintsError}</span>}

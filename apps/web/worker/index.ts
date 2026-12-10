@@ -289,19 +289,27 @@ async function fetchClusterRentSchedule(
   }
   try {
     const [r10240, r9824, r10144, r9664, r165, r16, r0] = await Promise.all([
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_240]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_824]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_144]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_664]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [165]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [16]),
-      solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [0]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_240]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_824]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [10_144]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [9_664]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [165]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [16]),
+      solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [0]),
     ])
     const toStrictRentFloor = (v: unknown, label: string): bigint => {
-      if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+      let bi: bigint
+      if (typeof v === 'string' && /^(?:0|[1-9]\d*)$/.test(v)) {
+        bi = BigInt(v)
+      } else if (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0) {
+        bi = BigInt(v)
+      } else {
         throw new Error(`Invalid Solana RPC rent response for ${label}`)
       }
-      return v === 0 ? 1n : BigInt(v)
+      if (bi > U64_MAX) {
+        throw new Error(`Out-of-range u64 Solana RPC rent response for ${label}`)
+      }
+      return bi === 0n ? 1n : bi
     }
     const schedule: ClusterRentSchedule = {
       bundlePageLamports: toStrictRentFloor(r10240, 'bundlePage'),
@@ -1429,6 +1437,7 @@ const IDEMPOTENT_RPC_METHODS = new Set([
 
 const LOSSLESS_LAMPORTS_KEYS: ReadonlySet<string> = new Set(['lamports'])
 const LOSSLESS_BALANCE_KEYS: ReadonlySet<string> = new Set(['lamports', 'value'])
+const LOSSLESS_RENT_KEYS: ReadonlySet<string> = new Set(['lamports', 'result'])
 
 /**
  * Parse a Solana JSON-RPC response string while quoting bare numeric literals under target keys
@@ -1588,7 +1597,11 @@ async function solanaRpc<T>(env: Env, cluster: Cluster, method: string, params: 
         const rawText = await res.text()
         json = parseRpcJsonLosslessLamports(
           rawText,
-          method === 'getBalance' ? LOSSLESS_BALANCE_KEYS : LOSSLESS_LAMPORTS_KEYS,
+          method === 'getBalance'
+            ? LOSSLESS_BALANCE_KEYS
+            : method === 'getMinimumBalanceForRentExemption'
+              ? LOSSLESS_RENT_KEYS
+              : LOSSLESS_LAMPORTS_KEYS,
         ) as {
           result?: T
           error?: { code?: number; message?: string; data?: unknown }
@@ -1862,31 +1875,48 @@ async function fetchPoolSnapshot(
   }
 
   const pool = decodePoolState(fromBase64(poolAcc.data[0]))
-  const [epochInfo, page10kRent, memoRent, kemRent] = await Promise.all([
+  const [epochInfo, page10kRentRaw, memoRentRaw, kemRentRaw] = await Promise.all([
     solanaRpc<{ epoch: number; absoluteSlot: number }>(env, cluster, 'getEpochInfo', [
       { commitment: 'confirmed' },
     ]),
-    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
-    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
-    solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
+    solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [BUNDLE_PAGE_LEN]),
+    solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [MEMO_PAGE_LEN]),
+    solanaRpc<string | number>(env, cluster, 'getMinimumBalanceForRentExemption', [KEM_PAGE_LEN]),
   ])
+  const parsePoolRentU64 = (raw: string | number, label: string): bigint => {
+    let bi: bigint
+    if (typeof raw === 'string' && /^(?:0|[1-9]\d*)$/.test(raw)) {
+      bi = BigInt(raw)
+    } else if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0) {
+      bi = BigInt(raw)
+    } else {
+      throw new WorkerHttpError(502, `Solana RPC returned invalid ${label} rent value`, 'RPC_UNAVAILABLE')
+    }
+    if (bi > U64_MAX) {
+      throw new WorkerHttpError(502, `Solana RPC returned out-of-range u64 ${label} rent value`, 'RPC_UNAVAILABLE')
+    }
+    return bi
+  }
+  const page10kRent = parsePoolRentU64(page10kRentRaw, 'bundlePage')
+  const memoRent = parsePoolRentU64(memoRentRaw, 'memoPage')
+  const kemRent = parsePoolRentU64(kemRentRaw, 'kemPage')
   const currentSlot = epochInfo.absoluteSlot
   const currentEpoch = epochInfo.epoch
   const deterministicNoteRentFee = deterministicDepositRentFee({
     noteRentFeeCap: pool.noteRentFee,
     kemRentFeeCap: pool.kemRentFee,
     hasKem: false,
-    page10kRent: BigInt(page10kRent),
-    memoRent: BigInt(memoRent),
-    kemRent: BigInt(kemRent),
+    page10kRent,
+    memoRent,
+    kemRent,
   })
   const deterministicNoteRentFeeWithKem = deterministicDepositRentFee({
     noteRentFeeCap: pool.noteRentFee,
     kemRentFeeCap: pool.kemRentFee,
     hasKem: true,
-    page10kRent: BigInt(page10kRent),
-    memoRent: BigInt(memoRent),
-    kemRent: BigInt(kemRent),
+    page10kRent,
+    memoRent,
+    kemRent,
   })
 
   let tree: InitializedPoolSnapshot['tree'] = null

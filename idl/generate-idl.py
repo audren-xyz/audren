@@ -21,7 +21,7 @@ CODAMA_VERSION = "1.8.0"
 
 
 def read_toml_value(manifest_path: Path, section: str, key: str) -> str:
-    text = manifest_path.read_text()
+    text = manifest_path.read_text(encoding="utf-8")
     in_section = False
     target = f"[{section}]"
     key_re = re.compile(rf'^{re.escape(key)}\s*=\s*"([^"]+)"')
@@ -48,9 +48,9 @@ MOCK_ROUTER_VERSION = read_cargo_version(ROOT / "tests" / "mock-router" / "Cargo
 
 
 def parse_core_constants() -> dict:
-    lib_rs = (CORE_DIR / "lib.rs").read_text()
-    ix_rs = (CORE_DIR / "instruction.rs").read_text()
-    layout_rs = (CORE_DIR / "layout.rs").read_text()
+    lib_rs = (CORE_DIR / "lib.rs").read_text(encoding="utf-8")
+    ix_rs = (CORE_DIR / "instruction.rs").read_text(encoding="utf-8")
+    layout_rs = (CORE_DIR / "layout.rs").read_text(encoding="utf-8")
 
     prog_id_m = re.search(r'AUDREN_PROGRAM_ID: Bytes32 =\s*decode_base58\("([^"]+)"\)', lib_rs)
     if not prog_id_m:

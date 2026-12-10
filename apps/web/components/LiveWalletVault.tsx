@@ -1090,15 +1090,27 @@ async function resolveMintOnChain(
   const owner = json.owners?.[0] ?? null
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID
   const isValidMintOwner = isToken2022 || owner === CLASSIC_TOKEN_PROGRAM_ID
-  const data = isValidMintOwner && json.accounts[0] ? fromBase64(json.accounts[0]) : null
-  const decimals = data && data.byteLength >= 45 ? (parseValidDecimals(data[44]) ?? null) : null
-  const transferFee = isToken2022 ? parseToken2022TransferFeeConfig(data, currentEpoch) : null
-  const nextEpochTransferFee = isToken2022
-    ? parseToken2022TransferFeeConfig(data, currentEpoch + 1n)
-    : null
-  const latestEpochTransferFee = isToken2022
-    ? parseToken2022TransferFeeConfig(data, 0xffff_ffff_ffff_ffffn)
-    : null
+  const rawData = isValidMintOwner && json.accounts[0] ? fromBase64(json.accounts[0]) : null
+  // Codex R7 #17: Strictly validate SPL / Token-2022 initialized Mint layout (matching
+  // `program/src/custody.rs:436` & `token2022.ts:280`) so a 165-byte Token Account can never
+  // be misread as a trusted Mint with a random owner byte as decimals.
+  const isValidMintLayout = (() => {
+    if (!rawData) return false
+    if (!isToken2022) return rawData.byteLength === 82 && rawData[45] === 1
+    if (rawData.byteLength === 82) return rawData[45] === 1
+    if (rawData.byteLength < 166 || rawData[45] !== 1 || rawData[165] !== 1) return false
+    for (let i = 82; i < 165; i++) {
+      if (rawData[i] !== 0) return false
+    }
+    return true
+  })()
+  const data = isValidMintLayout ? rawData : null
+  const decimals = data ? (parseValidDecimals(data[44]) ?? null) : null
+  const transferFee = isToken2022 && data ? parseToken2022TransferFeeConfig(data, currentEpoch) : null
+  const nextEpochTransferFee =
+    isToken2022 && data ? parseToken2022TransferFeeConfig(data, currentEpoch + 1n) : null
+  const latestEpochTransferFee =
+    isToken2022 && data ? parseToken2022TransferFeeConfig(data, 0xffff_ffff_ffff_ffffn) : null
   const worstCaseTransferFee: Token2022TransferFee | null = (() => {
     const a = transferFee
     const b = latestEpochTransferFee ?? nextEpochTransferFee
@@ -1115,8 +1127,14 @@ async function resolveMintOnChain(
     (transferFee?.bps ?? 0n) !== (nextEpochTransferFee?.bps ?? 0n) ||
       (transferFee?.maxFee ?? 0n) !== (nextEpochTransferFee?.maxFee ?? 0n),
   )
-  const transferHookProgram = isToken2022 ? parseToken2022TransferHook(data) : null
-  const unsupportedReason = isToken2022 ? parseToken2022UnsupportedReason(data) : null
+  const transferHookProgram = isToken2022 && data ? parseToken2022TransferHook(data) : null
+  const unsupportedReason = !isValidMintOwner
+    ? 'Account is not owned by Classic SPL Token or Token-2022.'
+    : !isValidMintLayout
+      ? 'Account is not an initialized SPL or Token-2022 Mint.'
+      : isToken2022
+        ? parseToken2022UnsupportedReason(data)
+        : null
   return {
     tokenProgram: isToken2022 ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
     isToken2022,
@@ -5406,6 +5424,29 @@ export function LiveWalletVault({
             hi = mid - 1n
           }
         }
+        // Helper for hybrid cliff-band micro-sponsorship (Claude R7 M1 / Codex R7 #4):
+        // The Gateway evaluates sponsorship at the REQUESTED amount, NOT at `lo`. If `maxSpendableNotePair`
+        // itself satisfies `feeAcceptable(...)`, the Gateway would charge self-paying on the full balance
+        // (exceeding available notes). Binary-search for the largest amount in `[1, maxSpendableNotePair]`
+        // where `feeAcceptable(cand).ok` is FALSE so the returned Max is genuinely sponsored.
+        const solveMaxSponsored = (searchLo: bigint): { net: bigint; fee: bigint; selfPaying: false } | null => {
+          if (!feeAcceptable(maxSpendableNotePair).ok) {
+            return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
+          }
+          let sLo = searchLo > 0n ? searchLo : 1n
+          if (feeAcceptable(sLo).ok) return null
+          let sHi = maxSpendableNotePair - 1n
+          while (sLo < sHi) {
+            const mid = (sLo + sHi + 1n) >> 1n
+            if (!feeAcceptable(mid).ok) {
+              sLo = mid
+            } else {
+              sHi = mid - 1n
+            }
+          }
+          return !feeAcceptable(sLo).ok ? { net: sLo, fee: 0n, selfPaying: false } : null
+        }
+
         if (lo > 0n) {
           const check = feeAcceptable(lo)
           if (check.ok) {
@@ -5420,16 +5461,36 @@ export function LiveWalletVault({
               belowMinFloor: !check.exceedsCap,
             }
           }
-          return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
+          const sponsored = solveMaxSponsored(lo)
+          if (sponsored) return sponsored
+          return {
+            net: 0n,
+            fee: check.grossFee,
+            selfPaying: true,
+            exceedsMaxFeeBps: check.exceedsCap,
+            belowMinFloor: !check.exceedsCap,
+          }
         }
         const minGrossFee = grossUpT22Fee(rawFlatFloorUnits, t22Fee)
         if (!canMicroSubsidize) {
           return { net: 0n, fee: minGrossFee, selfPaying: true, belowMinFloor: true }
         }
-        return { net: maxSpendableNotePair, fee: 0n, selfPaying: false }
+        const sponsored = solveMaxSponsored(1n)
+        if (sponsored) return sponsored
+        return { net: 0n, fee: minGrossFee, selfPaying: true, belowMinFloor: true }
       }
 
       if (info?.feeModel === 'free' || info?.feeModel === 'offchain') {
+        // Codex R7 #13: Mirror Gateway `pricing.ts:461` anti-siphon rule: free/offchain gateways
+        // reject withdraw recipient ATA creation with `402 FEE_REQUIRED`, so never cache an
+        // unusable zero-fee preview when `requiresWithdrawRecipientAta` is true.
+        if (requiresWithdrawRecipientAta) {
+          setWithdrawFeePreview(null)
+          setErrorMsg(
+            'This recipient does not yet have a token account for this mint, and this gateway cannot sponsor new withdraw token accounts. Switch to Direct Self-Pay or initialize the recipient token account first.',
+          )
+          return
+        }
         netMax = maxSpendableNotePair
         finalFee = 0n
         finalBillingMode = 'sponsored'
@@ -5467,20 +5528,29 @@ export function LiveWalletVault({
         hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram)
         finalFeeRecipient = fq.feeRecipient ?? null
 
-        let activeT22Fee: Token2022TransferFee | null = null
-        if (fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID && targetMint !== WSOL_MINT) {
-          try {
-            const mintInfo = await resolveMintOnChain(
-              targetCluster,
-              targetMint,
-              poolInfo?.currentEpoch ?? 0n,
-            )
-            if (!isCurrent()) return
-            activeT22Fee = mintInfo.worstCaseTransferFee
-          } catch {
-            activeT22Fee = null
-          }
-        }
+        // Claude R7 M2 / Codex R7 #1: NEVER call `resolveMintOnChain` (`/api/rpc/accounts`) in
+        // relayed mode (it would disclose the shielded mint to the web host). Read the worst-case
+        // Token-2022 transfer fee directly from the selected Gateway's `/v1/fee-quote` response.
+        const rawTf = (
+          fq as { feeMintTransferFee?: { bps?: unknown; maxFee?: unknown } | null }
+        ).feeMintTransferFee
+        const activeT22Fee: Token2022TransferFee | null =
+          fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID &&
+          targetMint !== WSOL_MINT &&
+          rawTf &&
+          typeof rawTf === 'object' &&
+          typeof rawTf.bps === 'number' &&
+          Number.isInteger(rawTf.bps) &&
+          rawTf.bps >= 0 &&
+          rawTf.bps <= 10_000 &&
+          typeof rawTf.maxFee === 'string' &&
+          /^(?:0|[1-9]\d*)$/.test(rawTf.maxFee)
+            ? {
+                epoch: 0n,
+                bps: BigInt(rawTf.bps),
+                maxFee: BigInt(rawTf.maxFee),
+              }
+            : null
 
         let grossFlatFloorUnits = 0n
         if (fq.billingMode === 'self_paying') {

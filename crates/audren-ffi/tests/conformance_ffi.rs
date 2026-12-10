@@ -51,10 +51,11 @@ use audren_ffi::{
     encode_audren_address, encode_audren_full_address, encode_balance_proof_header_ffi,
     encode_bearer_note_ffi, encrypt_note_memo, encrypt_note_memo_derand_ffi,
     encrypt_self_change_with_xwing_padding_ffi, encrypt_self_note_memo, export_full_viewing_key,
-    export_subaccount_full_viewing_key, is_valid_audren_address, is_valid_bearer_note_ffi,
-    jupiter_cpi_excluded_dexes, parse_audren_payment_uri, plan_auto_open_pages_ffi,
+    export_selective_disclosure_proof_json, export_subaccount_full_viewing_key,
+    is_valid_audren_address, is_valid_bearer_note_ffi, jupiter_cpi_excluded_dexes,
+    parse_audren_payment_uri, parse_selective_disclosure_proof_json, plan_auto_open_pages_ffi,
     plan_bearer_inspect_nullifiers_ffi, plan_bearer_inspect_pages_ffi,
-    plan_bearer_inspect_siblings_ffi, poseidon2_hash3_ffi, poseidon2_perm_t3_ffi,
+    plan_bearer_inspect_siblings_ffi, plan_multi_note_spend_ffi, poseidon2_hash3_ffi, poseidon2_perm_t3_ffi,
     prepare_bearer_note_ffi, prepare_dynamic_bearer_deposit_ffi, prepare_dynamic_note_memo,
     prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_ffi, select_hrw_page_decoys_ffi, try_decrypt_memo_entry_ffi,
@@ -1125,6 +1126,37 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
         u32::MAX,
     )
     .is_err());
+
+    // Round 7 FFI regressions: canonical Mode 1 JSON round-trip/strictness & non-hex nullifier rejection
+    {
+        let m1_json = v["modes_1_and_3"]["mode1_receipt_json"].as_str().unwrap().to_string();
+        let parsed = parse_selective_disclosure_proof_json(m1_json.clone()).unwrap();
+        assert_eq!(parsed.pool_id, 0);
+        assert!(format!("{parsed:?}").contains("<REDACTED>"));
+        let re_exported =
+            export_selective_disclosure_proof_json(parsed.proof.clone(), parsed.pool_id).unwrap();
+        assert_eq!(re_exported, m1_json);
+        let bad_slot = m1_json.replace("\"slotInBundle\": 0", "\"slotInBundle\": 256");
+        assert_ne!(bad_slot, m1_json);
+        assert!(parse_selective_disclosure_proof_json(bad_slot).is_err());
+        let bad_ver = m1_json.replace("\"protocolVersion\": 2", "\"protocolVersion\": 2.0");
+        assert_ne!(bad_ver, m1_json);
+        assert!(parse_selective_disclosure_proof_json(bad_ver).is_err());
+
+        // Codex R7 #25: `+a` in a 64-char exclude_nullifiers hex string must be rejected, not parsed as 0x0a
+        let empty_store = compact_store_new_json(0, 0).unwrap();
+        let bad_hex = format!("+a{}", "00".repeat(31));
+        assert!(plan_multi_note_spend_ffi(
+            empty_store,
+            Address::new_from_array(WSOL_MINT).to_string(),
+            1_000,
+            "economy".into(),
+            2,
+            0,
+            vec![bad_hex],
+        )
+        .is_err());
+    }
 
     assert!(decode_pool_state_account(vec![0u8; 4]).is_err());
     assert!(decode_tree_header_account(vec![0u8; 4]).is_err());

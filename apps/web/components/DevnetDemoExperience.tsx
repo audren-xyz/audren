@@ -713,9 +713,6 @@ export function DevnetDemoExperience() {
     setReceiptTampered(false)
     setSandboxMode3Artifact(null)
     setSandboxMode3Verdict(null)
-    setNoteSpentOnDevnet(null)
-    setPendingTransferSig(null)
-    setPendingTransferCheckedUnspent(false)
 
     try {
       const assetId = deriveAssetId(WSOL_MINT_BYTES)
@@ -740,6 +737,9 @@ export function DevnetDemoExperience() {
           ownedNote: built.ownedNote,
           aGlobalHex: built.aGlobalHex,
         })
+        setNoteSpentOnDevnet(null)
+        setPendingTransferSig(null)
+        setPendingTransferCheckedUnspent(false)
         return
       }
 

@@ -2688,3 +2688,166 @@ test('Round 6 regression invariants: M1 stale horizon rejection, M7 Buffer isola
     );
   }
 });
+
+test('Round 7 regression invariants: #7 malformed RPC rows, #9/#10/#27 owned byte copies, #11 Mode 3 strict lossless JSON, #26 ctx_hash bounds, #28 capabilities enum', async () => {
+  const {
+    AudrenBalanceProofError,
+    AudrenGatewayClient,
+    AudrenGatewayError,
+    AUDREN_PROGRAM_ID,
+    PROTOCOL_VERSION,
+    WSOL_MINT,
+    base58Decode,
+    compileV1Message,
+    computeBalanceProofCtxHash,
+    decodeBalanceProofHeader,
+    deriveKeysFromSeed,
+    deriveRootsPdaSync,
+    fetchMultipleAccountsRpc,
+    parseAudrenShortAddress,
+    prepareBearerNote,
+    resolveCompactAudrenAddress,
+    verifyThresholdBalanceProofCrypto,
+  } = await import('../dist/index.js');
+
+  // #7: Malformed non-null RPC rows (false, 0, "") MUST throw instead of returning null
+  for (const badRow of ['false', '0', '""', '[]']) {
+    await assert.rejects(
+      () =>
+        fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+          fetchImpl: async () =>
+            new Response(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[${badRow}]}}`, {
+              status: 200,
+            }),
+        }),
+      /Malformed non-null account row/,
+      `#7: malformed RPC row ${badRow} must throw`,
+    );
+  }
+
+  // #9: resolveCompactAudrenAddress copies spendPk and Node Buffer xwingPk into owned Uint8Arrays
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x5a));
+  const compact = parseAudrenShortAddress(keys.shortAddress);
+  const spendPkCopy = new Uint8Array(compact.spendPk);
+  const xwingBuf = Buffer.from(keys.xwingPk);
+  const resolved = resolveCompactAudrenAddress(compact, xwingBuf);
+  compact.spendPk.fill(0);
+  xwingBuf.fill(0);
+  assert.deepEqual(resolved.spendPk, spendPkCopy, '#9: spendPk must be owned copy');
+  assert.deepEqual(resolved.xwingPk, keys.xwingPk, '#9: xwingPk must be owned copy (isolated from Node Buffer)');
+
+  // #10: prepareBearerNote isolates mint from caller Buffer mutation (both field and JSON summary)
+  const mintBuf = Buffer.from(base58Decode(WSOL_MINT));
+  const bearer = prepareBearerNote({ secret: new Uint8Array(32).fill(0x5b), amount: 500_000n, mint: mintBuf });
+  mintBuf.fill(0xff);
+  assert.deepEqual(bearer.mint, base58Decode(WSOL_MINT), '#10: bearer.mint must survive caller Buffer mutation');
+  assert.equal(JSON.parse(JSON.stringify(bearer)).mint, WSOL_MINT, '#10: bearer JSON mint must stay WSOL');
+
+  // #27: compileV1Message returns owned copies of signerPubkeys
+  const payerBuf = Buffer.from(new Uint8Array(32).fill(0x33));
+  const progBytes = new Uint8Array(32).fill(0x44);
+  const compiled = compileV1Message({
+    feePayer: payerBuf,
+    recentBlockhash: new Uint8Array(32).fill(0x55),
+    instructions: [{ programId: progBytes, accounts: [], data: new Uint8Array([1]) }],
+    config: { computeUnitLimit: 200_000 },
+  });
+  payerBuf.fill(0x99);
+  assert.deepEqual(compiled.signerPubkeys[0], new Uint8Array(32).fill(0x33), '#27: signerPubkeys must be owned copy');
+
+  // #11: Mode 3 header decoding preserves exact u64 > 2^53 and rejects float/exponent/unsafe numbers
+  const b64url = (s) => Buffer.from(s, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  const exactHdr = b64url('{"schema":"audren-balance-proof/v2","minThreshold":9007199254740993,"poolId":0,"vkId":0,"expiresAtUnix":0,"proofs":[{"subThreshold":9007199254740993}]}');
+  const decodedExact = decodeBalanceProofHeader(exactHdr);
+  assert.equal(decodedExact.minThreshold, '9007199254740993', '#11: unquoted u64 > 2^53 preserved losslessly');
+  assert.equal(decodedExact.proofs[0].subThreshold, '9007199254740993');
+  const floatHdr = b64url('{"schema":"audren-balance-proof/v2","minThreshold":10000000.0,"poolId":0,"vkId":0,"expiresAtUnix":0,"proofs":[]}');
+  assert.throws(
+    () => decodeBalanceProofHeader(floatHdr),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+    '#11: fractional threshold 10000000.0 must be rejected',
+  );
+  assert.throws(
+    () =>
+      verifyThresholdBalanceProofCrypto(
+        {
+          schema: 'audren-balance-proof/v2',
+          vkId: 0,
+          programId: AUDREN_PROGRAM_ID,
+          poolId: 0,
+          mint: WSOL_MINT,
+          minThreshold: 9007199254740992 + 1000, // unsafe number
+          verifierDomain: 'test.example',
+          challengeHex: '11'.repeat(32),
+          expiresAtUnix: 0,
+          proofs: [],
+        },
+        { mint: WSOL_MINT, minThreshold: 1n, verifierDomain: 'test.example', challenge: new Uint8Array(32).fill(0x11) },
+      ),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+    '#11: unsafe JS number in pre-parsed minThreshold must be rejected',
+  );
+
+  // #26: computeBalanceProofCtxHash rejects fractional / out-of-range poolId and vkId
+  const baseCtx = {
+    poolId: 0,
+    vkId: 0,
+    mint: WSOL_MINT,
+    minThreshold: 100n,
+    subThreshold: 100n,
+    subIndex: 0,
+    subCount: 1,
+    verifierDomain: 'test.example',
+    challenge: new Uint8Array(32).fill(0x22),
+    expiresAtUnix: 0,
+  };
+  for (const bad of [{ poolId: 0.5 }, { poolId: 4294967296 }, { vkId: 256 }, { vkId: -1 }, { expiresAtUnix: 0.5 }]) {
+    assert.throws(
+      () => computeBalanceProofCtxHash({ ...baseCtx, ...bad }),
+      (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_PARAMETERS',
+      `#26: invalid context param ${JSON.stringify(bad)} must throw`,
+    );
+  }
+
+  // #28: getInfo() rejects capabilities outside the 8-value OpenAPI enum
+  const typoInfo = {
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    allowedPoolIds: [0],
+    rootsPda: deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address,
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
+    feeModel: 'free',
+    acceptedFeeMints: [WSOL_MINT],
+    capabilities: ['typo'],
+    balanceSol: null,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 32768,
+      maxTxOutflowLamports: '100000000',
+      maxPriorityFeeLamports: '100000',
+      sponsoredPerIpPerHour: 40,
+      sponsoredPerIpPerDay: 150,
+      sponsoredCooldownSec: 2,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: null,
+    },
+  };
+  const typoCli = new AudrenGatewayClient('https://gw.test', {
+    fetch: async () => new Response(JSON.stringify(typoInfo), { status: 200 }),
+  });
+  await assert.rejects(
+    () => typoCli.getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+    '#28: unknown capability string must be rejected',
+  );
+});

@@ -380,7 +380,7 @@ def main() -> None:
     # 6. Verify canonical Program Metadata security.json and version alignment
     prog_version = gen.PROGRAM_VERSION
     sec_path = ROOT / "idl" / "security.json"
-    sec = json.loads(sec_path.read_text())
+    sec = json.loads(sec_path.read_text(encoding="utf-8"))
     for required_key in ("name", "project_url", "contacts", "policy", "source_code", "version", "source_release"):
         if not (sec.get(required_key)):
             sys.exit(f"Missing required security.json key: {required_key}")
@@ -410,31 +410,31 @@ def main() -> None:
         "tests/mock-hook/Cargo.toml",
         "tests/mock-cpi-caller/Cargo.toml",
     ):
-        txt = (ROOT / rel_manifest).read_text()
+        txt = (ROOT / rel_manifest).read_text(encoding="utf-8")
         if "version.workspace = true" in txt:
             continue
         ver = gen.read_cargo_version(ROOT / rel_manifest)
         if not (ver == prog_version):
             sys.exit(f"{rel_manifest} version {ver} != {prog_version}")
-    sdk_pkg = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text())
+    sdk_pkg = json.loads((ROOT / "packages" / "sdk" / "package.json").read_text(encoding="utf-8"))
     sdk_parts = tuple(int(x) for x in sdk_pkg["version"].split("."))
     prog_parts = tuple(int(x) for x in prog_version.split("."))
     if not (len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2]):
         sys.exit(f"packages/sdk/package.json version {sdk_pkg['version']} incompatible with {prog_version}")
-    idl_readme = (ROOT / "idl" / "README.md").read_text()
+    idl_readme = (ROOT / "idl" / "README.md").read_text(encoding="utf-8")
     if f"`{sdk_pkg['version']}` published `@audren-xyz/sdk`" not in idl_readme:
         sys.exit(f"idl/README.md SDK version drifted from packages/sdk/package.json ({sdk_pkg['version']})")
-    web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text())
+    web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8"))
     if not (web_pkg["version"] == prog_version):
         sys.exit(f"apps/web/package.json version {web_pkg['version']} != {prog_version}")
-    kotlin_gradle = (ROOT / "packages" / "kotlin" / "build.gradle.kts").read_text()
+    kotlin_gradle = (ROOT / "packages" / "kotlin" / "build.gradle.kts").read_text(encoding="utf-8")
     km = re.search(r'^version\s*=\s*"([^"]+)"', kotlin_gradle, re.M)
     if not (km and km.group(1) == prog_version):
         sys.exit(f"packages/kotlin/build.gradle.kts version != {prog_version}")
 
     # 8. Embedded .security.txt in on-chain programs
     for rel_src in ("program/src/lib.rs", "tests/mock-router/src/lib.rs"):
-        src = (ROOT / rel_src).read_text()
+        src = (ROOT / rel_src).read_text(encoding="utf-8")
         if not ('link_section = ".security.txt"' in src):
             sys.exit(f"{rel_src} missing .security.txt")
         if not ("email:security@audren.xyz" in src):
@@ -443,8 +443,8 @@ def main() -> None:
             sys.exit(f"{rel_src} must bind source_release to CARGO_PKG_VERSION")
 
     # 9. Verified Build manifest metadata & sBPFv3 toolchain pin parity
-    build_sbf = (ROOT / "scripts" / "build-sbf.py").read_text()
-    upgrade_sh = (ROOT / "scripts" / "upgrade-program.sh").read_text()
+    build_sbf = (ROOT / "scripts" / "build-sbf.py").read_text(encoding="utf-8")
+    upgrade_sh = (ROOT / "scripts" / "upgrade-program.sh").read_text(encoding="utf-8")
     builder_ver = re.search(r'^BUILDER_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
     tools_ver = re.search(r'^TOOLS_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
     sbf_arch = re.search(r'^ARCH\s*=\s*"([^"]+)"', build_sbf, re.M).group(1)
@@ -470,7 +470,7 @@ def main() -> None:
     rust_channel = gen.read_toml_value(ROOT / "rust-toolchain.toml", "toolchain", "channel")
     if not (re.search(r'^HOST_VERSION\s*=\s*"([^"]+)"', build_sbf, re.M).group(1) == rust_channel):
         sys.exit('verify-idl invariant failed: re.search(r\'^HOST_VERSION\\s*=\\s*"([^"]+)"\', build_sbf, re.M).group(1) == rust_channel')
-    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     ci_rust_all = re.findall(r"toolchain:\s*'([^']+)'", ci_yml)
     if not (ci_rust_all and all(t == rust_channel for t in ci_rust_all)):
         sys.exit('verify-idl invariant failed: ci_rust_all and all(t == rust_channel for t in ci_rust_all)')
@@ -480,15 +480,15 @@ def main() -> None:
         sys.exit('verify-idl invariant failed: f"--arch {sbf_arch}" in ci_yml and f"--tools-version {tools_ver}" in ci_yml')
 
     # 10. Cross-layer JUPITER_CPI_EXCLUDED_DEXES parity
-    rust_router = (ROOT / "crates" / "client" / "src" / "router.rs").read_text()
+    rust_router = (ROOT / "crates" / "client" / "src" / "router.rs").read_text(encoding="utf-8")
     rust_dexes = parse_ts_string_array(rust_router, "JUPITER_CPI_EXCLUDED_DEXES")
-    sdk_dexes = parse_ts_string_array((ROOT / "packages" / "sdk" / "src" / "swap.ts").read_text(), "JUPITER_CPI_EXCLUDED_DEXES")
-    web_dexes = parse_ts_string_array((ROOT / "apps" / "web" / "worker" / "index.ts").read_text(), "JUPITER_CPI_EXCLUDED_DEXES")
+    sdk_dexes = parse_ts_string_array((ROOT / "packages" / "sdk" / "src" / "swap.ts").read_text(encoding="utf-8"), "JUPITER_CPI_EXCLUDED_DEXES")
+    web_dexes = parse_ts_string_array((ROOT / "apps" / "web" / "worker" / "index.ts").read_text(encoding="utf-8"), "JUPITER_CPI_EXCLUDED_DEXES")
     if not (rust_dexes == sdk_dexes == web_dexes):
         sys.exit(f"JUPITER_CPI_EXCLUDED_DEXES drifted: rust={rust_dexes} sdk={sdk_dexes} web={web_dexes}")
 
     # 11. SDK constants.ts wire parity with crates/audren-core
-    sdk_consts = (ROOT / "packages" / "sdk" / "src" / "constants.ts").read_text()
+    sdk_consts = (ROOT / "packages" / "sdk" / "src" / "constants.ts").read_text(encoding="utf-8")
     if not (f"AUDREN_PROGRAM_ID = '{CANONICAL_PROGRAM_ID}'" in sdk_consts):
         sys.exit('verify-idl invariant failed: f"AUDREN_PROGRAM_ID = \'{CANONICAL_PROGRAM_ID}\'" in sdk_consts')
     for seed_val in core_seeds:
@@ -516,11 +516,11 @@ def main() -> None:
             sys.exit(f"SDK AUDREN_ERRORS[{err_code}] missing")
 
     core_ix_src = (
-        (ROOT / "crates" / "audren-core" / "src" / "instruction.rs").read_text()
+        (ROOT / "crates" / "audren-core" / "src" / "instruction.rs").read_text(encoding="utf-8")
         + "\n"
-        + (ROOT / "crates" / "audren-core" / "src" / "layout.rs").read_text()
+        + (ROOT / "crates" / "audren-core" / "src" / "layout.rs").read_text(encoding="utf-8")
         + "\n"
-        + (ROOT / "crates" / "audren-core" / "src" / "lib.rs").read_text()
+        + (ROOT / "crates" / "audren-core" / "src" / "lib.rs").read_text(encoding="utf-8")
     )
     known_rust: dict[str, int] = {}
     known_ts: dict[str, int] = {}
@@ -706,7 +706,7 @@ def main() -> None:
         sys.exit(f"apps/web/lib/prover-worker-client.ts PROVER_WORKER_URL drifted from ?v={worker_js_tag8}")
 
     # 13. apps/web/lib/protocol.ts & docs/DEPLOYMENTS.md parity
-    web_proto = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text()
+    web_proto = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text(encoding="utf-8")
     if not (parse_ts_const_str(web_proto, "version") == prog_version):
         sys.exit('verify-idl invariant failed: parse_ts_const_str(web_proto, "version") == prog_version')
     if not (parse_ts_const_str(web_proto, "sdkVersion") == sdk_pkg["version"]):
@@ -741,7 +741,7 @@ def main() -> None:
     if not (re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit)):
         sys.exit('verify-idl invariant failed: re.fullmatch(r"[0-9a-f]{40}", proto_verified_commit)')
 
-    deployments_md = (ROOT / "docs" / "DEPLOYMENTS.md").read_text()
+    deployments_md = (ROOT / "docs" / "DEPLOYMENTS.md").read_text(encoding="utf-8")
     for must_have in (
         CANONICAL_PROGRAM_ID, CANONICAL_PROGRAM_DATA, CANONICAL_POOL0_PDA,
         CANONICAL_IDL_PDA, CANONICAL_SECURITY_PDA, CANONICAL_OTTER_VERIFY_PDA,
@@ -775,10 +775,28 @@ def main() -> None:
         r"api\.mainnet-beta\.solana\.com|api\.devnet\.solana\.com|Mainnet-Beta|eslint-disable|\bTODO:|\bFIXME:|\bDEV_DETERMINISTIC_VK\b|\bsetup_joinsplit_dev\b"
     )
     scan_exts = {".rs", ".ts", ".tsx", ".mjs", ".js", ".py", ".sh", ".md", ".json", ".jsonc", ".toml"}
-    for path in ROOT.rglob("*"):
+    git_tracked_paths: list[Path] | None = None
+    try:
+        ls_out = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        )
+        git_tracked_paths = [
+            ROOT / rel
+            for rel in ls_out.stdout.decode("utf-8", errors="ignore").split("\0")
+            if rel
+        ]
+    except Exception:
+        git_tracked_paths = None
+
+    scan_candidates = git_tracked_paths if git_tracked_paths is not None else list(ROOT.rglob("*"))
+    for path in scan_candidates:
         if not path.is_file() or path.suffix not in scan_exts or any(part in skip_dirs for part in path.parts):
             continue
-        if path.name in ("Cargo.lock", "pnpm-lock.yaml", "wrangler.prod.jsonc") or path == Path(__file__).resolve():
+        if path.name in ("Cargo.lock", "pnpm-lock.yaml") or path == Path(__file__).resolve():
+            continue
+        if git_tracked_paths is None and path.name == "wrangler.prod.jsonc":
             continue
         txt = path.read_text(encoding="utf-8", errors="ignore")
         if not (not stale_re.search(txt)):
@@ -787,7 +805,7 @@ def main() -> None:
             if not (not forbidden_re.search(txt)):
                 sys.exit(f"Forbidden token in {path.relative_to(ROOT)}")
 
-    wtxt = (ROOT / "apps/web/wrangler.jsonc").read_text()
+    wtxt = (ROOT / "apps/web/wrangler.jsonc").read_text(encoding="utf-8")
     require(not re.search(r'"account_id"\s*:', wtxt), "apps/web/wrangler.jsonc must not contain account_id")
     require(not re.search(r'"routes"\s*:', wtxt), "apps/web/wrangler.jsonc must not contain routes")
     require("quiknode.pro" not in wtxt and "helius-rpc.com" not in wtxt, "apps/web/wrangler.jsonc must not contain private RPC URLs")
@@ -840,8 +858,8 @@ def main() -> None:
 
     ffi_src = (ROOT / "crates" / "audren-ffi" / "src" / "lib.rs").read_text(encoding="utf-8")
     ffi_exports = re.findall(r"#\[uniffi::export(?:\([^\n]*\))?\](?:\s*#\[[^\]]+\])*\s*pub fn (\w+)\s*\(", ffi_src)
-    if not (len(ffi_exports) >= 133):
-        sys.exit(f"Expected >= 133 UniFFI exports, found {len(ffi_exports)}")
+    if not (len(ffi_exports) >= 135):
+        sys.exit(f"Expected >= 135 UniFFI exports, found {len(ffi_exports)}")
     swift_gen = (ROOT / "packages" / "swift" / "Sources" / "AudrenSDK" / "AudrenSDK.swift").read_text(encoding="utf-8")
     kotlin_gen = (ROOT / "packages" / "kotlin" / "src" / "main" / "kotlin" / "xyz" / "audren" / "sdk" / "audren_ffi.kt").read_text(encoding="utf-8")
     for fn_snake in ffi_exports:
@@ -856,6 +874,7 @@ def main() -> None:
         "FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey", "FfiXWingEncapResult",
         "FfiProveHoldingsParams", "FfiEncryptedXWingMemo", "FfiEncryptedSelfMemo",
         "FfiDynamicMemoPrep", "FfiDecryptedMemo", "FfiSelectiveDisclosureProof",
+        "FfiParsedSelectiveDisclosureProof",
         "FfiDepositParams", "FfiExecCtxHashParams", "FfiExecViaEscrowParams",
         "FfiStoreMutationResult", "FfiJoinSplitOutputSpec", "FfiProveJoinSplitFromStoreParams",
         "FfiEncodeBearerNoteParams", "FfiDecodedBearerNote", "FfiPreparedBearerNote",
@@ -922,29 +941,23 @@ def main() -> None:
     if not (f"Last reviewed: {reviewed_iso}" in arch_tsx):
         sys.exit('verify-idl invariant failed: f"Last reviewed: {reviewed_iso}" in arch_tsx')
 
-    # 18. Private credential path hygiene (tracked files only; never echo matched value)
+    # 18. Private credential path & local secret filename hygiene (tracked files only; never echo matched value)
     private_ops_re = re.compile(r"(?:^|[\s`'\"(])\.credentials/[^\s`'\"]+")
     hygiene_exts = {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}
-    ignored_operator_names = {"wrangler.prod.jsonc", "wrangler.mainnet.jsonc", "wrangler.devnet.jsonc", ".dev.vars"}
-    tracked_paths: list[Path] | None = None
-    try:
-        ls = subprocess.run(
-            ["git", "-C", str(ROOT), "ls-files", "-z"],
-            capture_output=True,
-            check=True,
-        )
-        tracked_paths = [
-            ROOT / rel
-            for rel in ls.stdout.decode("utf-8", errors="ignore").split("\0")
-            if rel
-        ]
-    except Exception:
-        tracked_paths = None
-    hygiene_candidates = tracked_paths if tracked_paths is not None else list(ROOT.rglob("*"))
+    forbidden_tracked_names = {"wrangler.prod.jsonc", "wrangler.mainnet.jsonc", "wrangler.devnet.jsonc", ".dev.vars"}
+    hygiene_candidates = git_tracked_paths if git_tracked_paths is not None else list(ROOT.rglob("*"))
     for path in hygiene_candidates:
-        if not path.is_file() or path.suffix not in hygiene_exts:
+        if git_tracked_paths is not None:
+            if (
+                path.name in forbidden_tracked_names
+                or (path.name.startswith(".env") and not path.name.endswith(".example"))
+            ):
+                sys.exit(
+                    f"Forbidden local/operator credential file tracked in git: {path.relative_to(ROOT)}"
+                )
+        elif path.name in forbidden_tracked_names or (path.name.startswith(".env") and not path.name.endswith(".example")):
             continue
-        if path.name in ignored_operator_names or path.name.startswith(".env"):
+        if not path.is_file() or path.suffix not in hygiene_exts:
             continue
         if any(part in skip_dirs for part in path.parts) or path == Path(__file__).resolve():
             continue
@@ -1146,7 +1159,7 @@ def main() -> None:
     print(
         f"verify-idl: ok (v{prog_version}, 10 instructions 0x10..=0x19, 14 AUDQ* accounts, "
         f"18 audren_pq1_* PDAs, 42 errors, 4 SDKs ({len(ffi_exports)} synced UniFFI exports, "
-        f"22 <REDACTED> types) + spec/test-vectors.json v2, frozen BLS12-381 ceremony artifacts "
+        f"23 <REDACTED> types) + spec/test-vectors.json v2, frozen BLS12-381 ceremony artifacts "
         f"(.pk {len(pk_bytes):,} B / .upk {len(upk_bytes):,} B / .wasm {len(wasm_bytes):,} B), "
         f"BLS12-381 Artifact Gate PASSED, PQ guide reviewed {reviewed_iso}, "
         f"Agave {builder_ver}/{tools_ver}/sBPF{sbf_arch} pins matched)"

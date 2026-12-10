@@ -862,6 +862,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_export_full_viewing_key(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_inspect_token2022_unsafe_self_pay_ffi(
@@ -873,6 +875,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_jupiter_cpi_excluded_dexes(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_parse_audren_payment_uri(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_parse_selective_disclosure_proof_json(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi(
     ): Int
@@ -1143,6 +1147,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_export_full_viewing_key(`seed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_export_selective_disclosure_proof_json(`proof`: RustBuffer.ByValue,`poolId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_export_subaccount_full_viewing_key(`masterSeed`: RustBuffer.ByValue,`index`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_inspect_token2022_unsafe_self_pay_ffi(`mintData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1154,6 +1160,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_jupiter_cpi_excluded_dexes(uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_parse_audren_payment_uri(`uri`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_parse_selective_disclosure_proof_json(`json`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_parse_token2022_transfer_hook_ffi(`mintData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1622,6 +1630,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_export_full_viewing_key() and 0xFFFF) != 63114) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() and 0xFFFF) != 28543) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key() and 0xFFFF) != 38522) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1638,6 +1649,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_parse_audren_payment_uri() and 0xFFFF) != 3945) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_parse_selective_disclosure_proof_json() and 0xFFFF) != 64375) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() and 0xFFFF) != 58623) {
@@ -4488,6 +4502,42 @@ public object FfiConverterTypeFfiParsedPaymentUri: FfiConverterRustBuffer<FfiPar
             FfiConverterOptionalString.write(value.`mint`, buf)
             FfiConverterOptionalString.write(value.`memo`, buf)
             FfiConverterOptionalByteArray.write(value.`paymentId`, buf)
+    }
+}
+
+
+
+data class FfiParsedSelectiveDisclosureProof (
+    var `poolId`: kotlin.UInt
+    , 
+    var `proof`: FfiSelectiveDisclosureProof
+    
+){
+    override fun toString(): String =
+        "FfiParsedSelectiveDisclosureProof(poolId=$poolId, proof=$proof, secrets=<REDACTED>)"
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiParsedSelectiveDisclosureProof: FfiConverterRustBuffer<FfiParsedSelectiveDisclosureProof> {
+    override fun read(buf: ByteBuffer): FfiParsedSelectiveDisclosureProof {
+        return FfiParsedSelectiveDisclosureProof(
+            FfiConverterUInt.read(buf),
+            FfiConverterTypeFfiSelectiveDisclosureProof.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiParsedSelectiveDisclosureProof) = (
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterTypeFfiSelectiveDisclosureProof.allocationSize(value.`proof`)
+    )
+
+    override fun write(value: FfiParsedSelectiveDisclosureProof, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterTypeFfiSelectiveDisclosureProof.write(value.`proof`, buf)
     }
 }
 
@@ -7837,6 +7887,23 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
+        /**
+         * Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
+         * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+         */
+    @Throws(AudrenFfiException::class) fun `exportSelectiveDisclosureProofJson`(`proof`: FfiSelectiveDisclosureProof, `poolId`: kotlin.UInt): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_export_selective_disclosure_proof_json(
+    
+        
+        FfiConverterTypeFfiSelectiveDisclosureProof.lower(`proof`),
+        FfiConverterUInt.lower(`poolId`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `exportSubaccountFullViewingKey`(`masterSeed`: kotlin.ByteArray, `index`: kotlin.UInt): FfiFullViewingKey {
             return FfiConverterTypeFfiFullViewingKey.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -7900,6 +7967,23 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     
         
         FfiConverterString.lower(`uri`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Strictly parse canonical Mode 1 receipt JSON (matching Rust `from_canonical_json` and TypeScript
+         * `parseSelectiveDisclosureProofJson`: rejects malformed JSON, duplicate keys, non-integer numbers,
+         * invalid `protocolVersion`, invalid `slotInBundle`, and invalid Base58/hex/u64 fields).
+         */
+    @Throws(AudrenFfiException::class) fun `parseSelectiveDisclosureProofJson`(`json`: kotlin.String): FfiParsedSelectiveDisclosureProof {
+            return FfiConverterTypeFfiParsedSelectiveDisclosureProof.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_parse_selective_disclosure_proof_json(
+    
+        
+        FfiConverterString.lower(`json`),_status)
 }
     )
     }

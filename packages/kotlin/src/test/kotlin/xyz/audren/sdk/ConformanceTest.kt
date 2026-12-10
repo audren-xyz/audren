@@ -404,21 +404,20 @@ class ConformanceTest {
 
         // 7. Mode 1 SelectiveDisclosureProof & Mode 3 ThresholdBalanceProof (real BLS12-381 Groth16!)
         val mVec = v.getJSONObject("modes_1_and_3")
-        val m1 = JSONObject(mVec.getString("mode1_receipt_json"))
-        assertEquals(2, m1.getInt("protocolVersion"))
-        assertEquals(0, m1.getInt("poolId"))
-        assertEquals(wsolMintB58, m1.getString("mint"))
-        val sd = FfiSelectiveDisclosureProof(
-            recipientSpendPk = hexToBytes(m1.getString("recipientSpendPkHex")),
-            mint = wsolMintBytes,
-            amount = m1.getString("amount").toULong(),
-            tweak = hexToBytes(m1.getString("tweakHex")),
-            effectiveBlinding = hexToBytes(m1.getString("effectiveBlindingHex")),
-            stealthOwner = hexToBytes(m1.getString("stealthOwnerHex")),
-            commitment = hexToBytes(m1.getString("commitmentHex")),
-            bundleIndex = m1.getString("bundleIndex").toULong(),
-            slotInBundle = m1.getInt("slotInBundle").toUByte()
-        )
+        val m1Json = mVec.getString("mode1_receipt_json")
+        val parsedM1 = parseSelectiveDisclosureProofJson(m1Json)
+        assertEquals(0u, parsedM1.poolId)
+        assertTrue(parsedM1.toString().contains("<REDACTED>"))
+        val sd = parsedM1.proof
+        assertTrue(wsolMintBytes.contentEquals(sd.mint))
+        assertEquals(m1Json, exportSelectiveDisclosureProofJson(sd, parsedM1.poolId))
+        // Strict canonical JSON rejection: slotInBundle=256 and non-integer protocolVersion=2.0 must fail
+        val badSlot = m1Json.replace("\"slotInBundle\": 0", "\"slotInBundle\": 256")
+        assertTrue(badSlot != m1Json)
+        assertFailsWith<AudrenFfiException> { parseSelectiveDisclosureProofJson(badSlot) }
+        val badVer = m1Json.replace("\"protocolVersion\": 2", "\"protocolVersion\": 2.0")
+        assertTrue(badVer != m1Json)
+        assertFailsWith<AudrenFfiException> { parseSelectiveDisclosureProofJson(badVer) }
         assertTrue(verifySelectiveDisclosureFieldConsistency(sd))
         val leaf0 = hexToBytes(v.getJSONObject("forest").getJSONArray("inserted_leaves_hex").getString(0))
         assertTrue(verifySelectiveDisclosureProof(sd, leaf0, null))

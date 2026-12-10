@@ -1,6 +1,6 @@
 # `AudrenSDK` (`packages/swift`) — Swift SDK for iOS & macOS
 
-Official Apache-2.0 Swift SDK (`iOS 15+` / `macOS 13+`, Swift `5.10`) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`133` zero-panic UniFFI exports, `22` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
+Official Apache-2.0 Swift SDK (`iOS 15+` / `macOS 13+`, Swift `5.10`) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`135` zero-panic UniFFI exports, `22` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
 
 > **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
 

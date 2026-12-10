@@ -294,7 +294,7 @@ export function compileV1Message(params: {
   return {
     messageBytes,
     numRequiredSignatures,
-    signerPubkeys: metas.slice(0, numRequiredSignatures).map((m) => m.pubkey),
+    signerPubkeys: metas.slice(0, numRequiredSignatures).map((m) => new Uint8Array(m.pubkey)),
   };
 }
 

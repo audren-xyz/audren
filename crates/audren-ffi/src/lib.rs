@@ -175,7 +175,10 @@ fn fixed_bytes<const N: usize>(v: &[u8], label: &str) -> Result<[u8; N], AudrenF
 
 fn parse_hex_32(s: &str, label: &str) -> Result<[u8; 32], AudrenFfiError> {
     let trimmed = s.trim();
-    if !trimmed.is_ascii() || trimmed.len() != 64 {
+    if !trimmed.is_ascii()
+        || trimmed.len() != 64
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err(AudrenFfiError::InvalidArgument {
             msg: format!("{label} must be 64 ASCII hex chars"),
         });
@@ -480,6 +483,12 @@ pub struct FfiSelectiveDisclosureProof {
     pub commitment: Vec<u8>,
     pub bundle_index: u64,
     pub slot_in_bundle: u8,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiParsedSelectiveDisclosureProof {
+    pub pool_id: u32,
+    pub proof: FfiSelectiveDisclosureProof,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -1095,6 +1104,16 @@ impl core::fmt::Debug for FfiSelectiveDisclosureProof {
             .field("commitment_len", &self.commitment.len())
             .field("bundle_index", &self.bundle_index)
             .field("slot_in_bundle", &self.slot_in_bundle)
+            .finish()
+    }
+}
+
+impl core::fmt::Debug for FfiParsedSelectiveDisclosureProof {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FfiParsedSelectiveDisclosureProof")
+            .field("pool_id", &self.pool_id)
+            .field("proof", &self.proof)
+            .field("secrets", &"<REDACTED>")
             .finish()
     }
 }
@@ -2213,6 +2232,51 @@ pub fn verify_selective_disclosure_field_consistency(
         slot_in_bundle: proof.slot_in_bundle,
     };
     Ok(p.verify_field_consistency())
+}
+
+/// Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
+/// `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+#[uniffi::export]
+pub fn export_selective_disclosure_proof_json(
+    proof: FfiSelectiveDisclosureProof,
+    pool_id: u32,
+) -> Result<String, AudrenFfiError> {
+    let p = SelectiveDisclosureProof {
+        recipient_spend_pk: fixed_bytes(&proof.recipient_spend_pk, "recipient_spend_pk")?,
+        mint: fixed_bytes(&proof.mint, "mint")?,
+        amount: proof.amount,
+        tweak: fixed_bytes(&proof.tweak, "tweak")?,
+        effective_blinding: fixed_bytes(&proof.effective_blinding, "effective_blinding")?,
+        stealth_owner: fixed_bytes(&proof.stealth_owner, "stealth_owner")?,
+        commitment: fixed_bytes(&proof.commitment, "commitment")?,
+        bundle_index: proof.bundle_index,
+        slot_in_bundle: proof.slot_in_bundle,
+    };
+    Ok(p.to_canonical_json(pool_id)?)
+}
+
+/// Strictly parse canonical Mode 1 receipt JSON (matching Rust `from_canonical_json` and TypeScript
+/// `parseSelectiveDisclosureProofJson`: rejects malformed JSON, duplicate keys, non-integer numbers,
+/// invalid `protocolVersion`, invalid `slotInBundle`, and invalid Base58/hex/u64 fields).
+#[uniffi::export]
+pub fn parse_selective_disclosure_proof_json(
+    json: String,
+) -> Result<FfiParsedSelectiveDisclosureProof, AudrenFfiError> {
+    let (pool_id, p) = SelectiveDisclosureProof::from_canonical_json(&json)?;
+    Ok(FfiParsedSelectiveDisclosureProof {
+        pool_id,
+        proof: FfiSelectiveDisclosureProof {
+            recipient_spend_pk: p.recipient_spend_pk.to_vec(),
+            mint: p.mint.to_vec(),
+            amount: p.amount,
+            tweak: p.tweak.to_vec(),
+            effective_blinding: p.effective_blinding.to_vec(),
+            stealth_owner: p.stealth_owner.to_vec(),
+            commitment: p.commitment.to_vec(),
+            bundle_index: p.bundle_index,
+            slot_in_bundle: p.slot_in_bundle,
+        },
+    })
 }
 
 // =============================================================================

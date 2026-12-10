@@ -326,7 +326,7 @@ export function prepareBearerNote(params: {
   if (typeof params.amount !== 'bigint' || params.amount <= 0n || params.amount > U64_MAX) {
     throw new RangeError('bearer note amount must be a positive u64 bigint');
   }
-  const mintBytes = toPubkeyBytes(params.mint);
+  const mintBytes = new Uint8Array(toPubkeyBytes(params.mint));
   const keys = deriveBearerKeys(params.secret);
   const fvk = exportFullViewingKey(keys);
   const pid14 = new Uint8Array(MEMO_PAYMENT_ID_LEN);
@@ -357,7 +357,7 @@ export function prepareBearerNote(params: {
       commitment,
       memo106: enc.memoEntry,
       amount: params.amount,
-      mint: mintBytes.slice(),
+      mint: new Uint8Array(mintBytes),
       paymentId: pid14,
     },
     ['tweak', 'blinding'],

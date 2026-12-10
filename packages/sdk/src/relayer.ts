@@ -383,7 +383,7 @@ export interface RelayInfoResponse {
   feeOwner: string | null;
   relayerShieldedAddress?: string | null;
   rootsPda: string;
-  rootHistory?: RelayRootHistoryInfo | null;
+  rootHistory?: RelayRootHistoryInfo;
   balanceSol: null;
   rentSchedule?: RelayRentSchedule | null;
   feeModel: 'free' | 'offchain' | 'onchain' | 'hybrid';
@@ -466,6 +466,8 @@ export interface RelayFeeQuoteResponse {
   maxFeeBps: number | null;
   estimatedRelayCostLamports: string;
   estimatedRelayCostUsd: number | null;
+  /** Optional worst-case Token-2022 transfer fee config of `feeMint` (present for Token-2022 fee mints, `null` otherwise). */
+  feeMintTransferFee?: { bps: number; maxFee: string } | null;
   validUntilUnix: number;
   reason: string;
   [key: string]: unknown;
@@ -1064,7 +1066,20 @@ export class AudrenGatewayClient {
       });
     }
     for (const mint of info.acceptedFeeMints) assertInfoPubkey('acceptedFeeMints[]', mint, false);
-    if (!Array.isArray(info.capabilities) || !info.capabilities.every((c) => typeof c === 'string')) {
+    const ALLOWED_CAPABILITIES = new Set([
+      'auto-open-page',
+      'v1-tx',
+      'fee-quote',
+      'batch-private',
+      'shielded-cm2-fee',
+      'holdings-gate',
+      'idempotent-retry',
+      'deadline-block-height',
+    ]);
+    if (
+      !Array.isArray(info.capabilities) ||
+      !info.capabilities.every((c) => typeof c === 'string' && ALLOWED_CAPABILITIES.has(c))
+    ) {
       throw new AudrenGatewayError('Gateway discovery response has invalid or missing capabilities', {
         status: 502,
         code: 'INVALID_RESPONSE',
@@ -1187,12 +1202,6 @@ export class AudrenGatewayClient {
       }
       assertInfoPubkey('rootHistory.pda', rh.pda, false);
       assertInfoPubkey('rootHistory.rootsPda', rh.rootsPda, false);
-    }
-    if (info.relayerPubkeys !== undefined) {
-      if (!Array.isArray(info.relayerPubkeys)) {
-        failInvalidInfo('Gateway discovery response has invalid relayerPubkeys');
-      }
-      for (const pk of info.relayerPubkeys) assertInfoPubkey('relayerPubkeys[]', pk, false);
     }
     if (
       info.relayerShieldedAddress !== undefined &&
@@ -1459,6 +1468,25 @@ export class AudrenGatewayClient {
         status: 502,
         code: 'INVALID_FEE_QUOTE',
       });
+    }
+    if (quote.feeMintTransferFee !== undefined && quote.feeMintTransferFee !== null) {
+      const tf = quote.feeMintTransferFee;
+      if (
+        typeof tf !== 'object' ||
+        Array.isArray(tf) ||
+        typeof tf.bps !== 'number' ||
+        !Number.isInteger(tf.bps) ||
+        tf.bps < 0 ||
+        tf.bps > 10_000 ||
+        typeof tf.maxFee !== 'string' ||
+        !/^(0|[1-9]\d*)$/.test(tf.maxFee) ||
+        BigInt(tf.maxFee) > U64_MAX
+      ) {
+        throw new AudrenGatewayError('Gateway returned invalid feeMintTransferFee in fee quote', {
+          status: 502,
+          code: 'INVALID_FEE_QUOTE',
+        });
+      }
     }
     const feeRaw = quote.relayerFee;
     if (

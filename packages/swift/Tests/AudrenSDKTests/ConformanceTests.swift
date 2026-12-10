@@ -143,20 +143,6 @@ private struct BearerVectors: Decodable {
     let hrw_decoys_memo_8_of_64: [UInt64]
 }
 
-private struct Mode1ReceiptJson: Decodable {
-    let protocolVersion: UInt8
-    let poolId: UInt32
-    let bundleIndex: String
-    let slotInBundle: UInt8
-    let recipientSpendPkHex: String
-    let tweakHex: String
-    let effectiveBlindingHex: String
-    let stealthOwnerHex: String
-    let mint: String
-    let amount: String
-    let commitmentHex: String
-}
-
 private struct Mode1AndMode3Vectors: Decodable {
     let mode1_receipt_json: String
     let mode3_verifier_domain: String
@@ -658,21 +644,22 @@ final class ConformanceTests: XCTestCase {
         }
 
         // 7. Mode 1 SelectiveDisclosureProof & Mode 3 ThresholdBalanceProof (real BLS12-381 Groth16!)
-        let m1Raw = try JSONDecoder().decode(Mode1ReceiptJson.self, from: Data(v.modes_1_and_3.mode1_receipt_json.utf8))
-        XCTAssertEqual(m1Raw.protocolVersion, 2)
-        XCTAssertEqual(m1Raw.poolId, 0)
-        XCTAssertEqual(m1Raw.mint, wsolMintB58)
-        let sd = FfiSelectiveDisclosureProof(
-            recipientSpendPk: hexToData(m1Raw.recipientSpendPkHex),
-            mint: wsolMintBytes,
-            amount: UInt64(m1Raw.amount)!,
-            tweak: hexToData(m1Raw.tweakHex),
-            effectiveBlinding: hexToData(m1Raw.effectiveBlindingHex),
-            stealthOwner: hexToData(m1Raw.stealthOwnerHex),
-            commitment: hexToData(m1Raw.commitmentHex),
-            bundleIndex: UInt64(m1Raw.bundleIndex)!,
-            slotInBundle: m1Raw.slotInBundle
+        let parsedM1 = try parseSelectiveDisclosureProofJson(json: v.modes_1_and_3.mode1_receipt_json)
+        XCTAssertEqual(parsedM1.poolId, 0)
+        XCTAssertTrue(String(describing: parsedM1).contains("<REDACTED>"))
+        let sd = parsedM1.proof
+        XCTAssertEqual(sd.mint, wsolMintBytes)
+        XCTAssertEqual(
+            try exportSelectiveDisclosureProofJson(proof: sd, poolId: parsedM1.poolId),
+            v.modes_1_and_3.mode1_receipt_json
         )
+        // Strict canonical JSON rejection: slotInBundle=256 and non-integer protocolVersion=2.0 must fail
+        let badSlot = v.modes_1_and_3.mode1_receipt_json.replacingOccurrences(of: "\"slotInBundle\": 0", with: "\"slotInBundle\": 256")
+        XCTAssertNotEqual(badSlot, v.modes_1_and_3.mode1_receipt_json)
+        XCTAssertThrowsError(try parseSelectiveDisclosureProofJson(json: badSlot))
+        let badVer = v.modes_1_and_3.mode1_receipt_json.replacingOccurrences(of: "\"protocolVersion\": 2", with: "\"protocolVersion\": 2.0")
+        XCTAssertNotEqual(badVer, v.modes_1_and_3.mode1_receipt_json)
+        XCTAssertThrowsError(try parseSelectiveDisclosureProofJson(json: badVer))
         XCTAssertTrue(try verifySelectiveDisclosureFieldConsistency(proof: sd))
         XCTAssertTrue(try verifySelectiveDisclosureProof(
             proof: sd,

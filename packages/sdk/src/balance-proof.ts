@@ -296,12 +296,18 @@ function isAllZero32(b: Uint8Array): boolean {
 }
 
 function u16le(n: number): Uint8Array {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff) {
+    throw new AudrenBalanceProofError('INVALID_PARAMETERS', `u16 out of range: ${String(n)}`);
+  }
   const b = new Uint8Array(2);
   new DataView(b.buffer).setUint16(0, n, true);
   return b;
 }
 
 function u32le(n: number): Uint8Array {
+  if (!Number.isInteger(n) || n < 0 || n > 0xffff_ffff) {
+    throw new AudrenBalanceProofError('INVALID_PARAMETERS', `u32 out of range: ${String(n)}`);
+  }
   const b = new Uint8Array(4);
   new DataView(b.buffer).setUint32(0, n, true);
   return b;
@@ -410,6 +416,12 @@ export function computeBalanceProofCtxHash(params: {
   expiresAtUnix: number | bigint;
 }): Uint8Array {
   const vkId = params.vkId ?? VK_ID_DEFAULT;
+  if (!Number.isInteger(params.poolId) || params.poolId < 0 || params.poolId > 0xffff_ffff) {
+    throw new AudrenBalanceProofError('INVALID_PARAMETERS', 'poolId must be a u32 integer');
+  }
+  if (!Number.isInteger(vkId) || vkId < 0 || vkId > 0xff) {
+    throw new AudrenBalanceProofError('INVALID_PARAMETERS', 'vkId must be a u8 integer');
+  }
   if (params.minThreshold <= 0n || params.subThreshold <= 0n) {
     throw new AudrenBalanceProofError(
       'INVALID_PARAMETERS',
@@ -431,15 +443,28 @@ export function computeBalanceProofCtxHash(params: {
   }
   validateVerifierDomain(params.verifierDomain);
   const domainBytes = utf8Encoder.encode(params.verifierDomain);
-  const expBig =
-    typeof params.expiresAtUnix === 'bigint' ? params.expiresAtUnix : BigInt(params.expiresAtUnix);
+  let expBig: bigint;
+  if (typeof params.expiresAtUnix === 'bigint') {
+    expBig = params.expiresAtUnix;
+  } else if (
+    typeof params.expiresAtUnix === 'number' &&
+    Number.isSafeInteger(params.expiresAtUnix) &&
+    params.expiresAtUnix >= 0
+  ) {
+    expBig = BigInt(params.expiresAtUnix);
+  } else {
+    throw new AudrenBalanceProofError(
+      'INVALID_PARAMETERS',
+      'expiresAtUnix must be a non-negative integer u64',
+    );
+  }
 
   const digest = sha256(
     concatBytes(
       utf8Encoder.encode(BALANCE_PROOF_CTX_DOMAIN),
       toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID),
       u32le(params.poolId),
-      new Uint8Array([vkId & 0xff]),
+      new Uint8Array([vkId]),
       toPubkeyBytes(params.mint),
       u64le(params.minThreshold),
       u64le(params.subThreshold),
@@ -488,6 +513,194 @@ export function encodeBalanceProofHeader(proof: ThresholdBalanceProof): string {
   return encoded;
 }
 
+const STRICT_UINT_JSON_KEYS = new Set([
+  'poolId',
+  'vkId',
+  'expiresAtUnix',
+  'rootRingKind',
+  'rootRingIdx',
+]);
+const LOSSLESS_U64_STR_OR_UINT_KEYS = new Set(['minThreshold', 'subThreshold']);
+
+/**
+ * RFC 8259 strict JSON pre-parser for Mode 3 headers matching Rust `serde_json`:
+ * - Rejects duplicate keys in any object (including Unicode escapes).
+ * - Rejects fractional/exponent/negative JSON numbers on all integer fields (e.g. `10000000.0`, `1e7`).
+ * - Quotes exact unsigned integer JSON tokens on `minThreshold` / `subThreshold` before `JSON.parse`
+ *   so unquoted u64 values above `Number.MAX_SAFE_INTEGER` (`9007199254740993`) never lose precision.
+ */
+function parseStrictBalanceProofJson(text: string): unknown {
+  let i = 0;
+  const n = text.length;
+  const out: string[] = [];
+  const skipWs = (): void => {
+    while (i < n && (text[i] === ' ' || text[i] === '\t' || text[i] === '\r' || text[i] === '\n')) {
+      i++;
+    }
+  };
+  const readStringToken = (): { raw: string; decoded: string } => {
+    const start = i;
+    if (text[i] !== '"') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected JSON string');
+    i++;
+    while (i < n) {
+      const ch = text[i]!;
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        const raw = text.slice(start, i);
+        const decoded = JSON.parse(raw) as string;
+        return { raw, decoded };
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        throw new AudrenBalanceProofError('INVALID_FORMAT', 'Control char in JSON string');
+      }
+      i++;
+    }
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'Unterminated JSON string');
+  };
+  const readNumberToken = (): string => {
+    const start = i;
+    if (text[i] === '-') i++;
+    if (text[i] === '0') {
+      i++;
+    } else if (i < n && text[i]! >= '1' && text[i]! <= '9') {
+      while (i < n && text[i]! >= '0' && text[i]! <= '9') i++;
+    } else {
+      throw new AudrenBalanceProofError('INVALID_FORMAT', 'Malformed JSON number');
+    }
+    if (text[i] === '.') {
+      i++;
+      if (i >= n || text[i]! < '0' || text[i]! > '9') {
+        throw new AudrenBalanceProofError('INVALID_FORMAT', 'Malformed JSON fraction');
+      }
+      while (i < n && text[i]! >= '0' && text[i]! <= '9') i++;
+    }
+    if (text[i] === 'e' || text[i] === 'E') {
+      i++;
+      if (text[i] === '+' || text[i] === '-') i++;
+      if (i >= n || text[i]! < '0' || text[i]! > '9') {
+        throw new AudrenBalanceProofError('INVALID_FORMAT', 'Malformed JSON exponent');
+      }
+      while (i < n && text[i]! >= '0' && text[i]! <= '9') i++;
+    }
+    return text.slice(start, i);
+  };
+  const walkValue = (keyName: string | null, depth: number): void => {
+    if (depth > 16) throw new AudrenBalanceProofError('INVALID_FORMAT', 'JSON nesting too deep');
+    skipWs();
+    if (i >= n) throw new AudrenBalanceProofError('INVALID_FORMAT', 'Unexpected end of JSON');
+    const ch = text[i]!;
+    if (ch === '{') {
+      i++;
+      out.push('{');
+      skipWs();
+      const seen = new Set<string>();
+      let first = true;
+      while (i < n && text[i] !== '}') {
+        if (!first) {
+          if (text[i] !== ',') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected comma');
+          i++;
+          out.push(',');
+          skipWs();
+        }
+        first = false;
+        const { raw, decoded } = readStringToken();
+        if (seen.has(decoded)) {
+          throw new AudrenBalanceProofError('INVALID_FORMAT', `Duplicate JSON key: ${decoded}`);
+        }
+        seen.add(decoded);
+        out.push(raw);
+        skipWs();
+        if (text[i] !== ':') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected colon');
+        i++;
+        out.push(':');
+        walkValue(decoded, depth + 1);
+        skipWs();
+      }
+      if (text[i] !== '}') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected }');
+      i++;
+      out.push('}');
+      return;
+    }
+    if (ch === '[') {
+      i++;
+      out.push('[');
+      skipWs();
+      let first = true;
+      while (i < n && text[i] !== ']') {
+        if (!first) {
+          if (text[i] !== ',') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected comma');
+          i++;
+          out.push(',');
+          skipWs();
+        }
+        first = false;
+        walkValue(null, depth + 1);
+        skipWs();
+      }
+      if (text[i] !== ']') throw new AudrenBalanceProofError('INVALID_FORMAT', 'Expected ]');
+      i++;
+      out.push(']');
+      return;
+    }
+    if (ch === '"') {
+      const { raw } = readStringToken();
+      out.push(raw);
+      return;
+    }
+    if (ch === '-' || (ch >= '0' && ch <= '9')) {
+      const numTok = readNumberToken();
+      if (keyName !== null && LOSSLESS_U64_STR_OR_UINT_KEYS.has(keyName)) {
+        if (!/^(?:0|[1-9][0-9]*)$/.test(numTok) || BigInt(numTok) > U64_MAX) {
+          throw new AudrenBalanceProofError(
+            'INVALID_FORMAT',
+            `${keyName} must be an exact unsigned u64 integer`,
+          );
+        }
+        out.push(`"${numTok}"`);
+        return;
+      }
+      if (keyName !== null && STRICT_UINT_JSON_KEYS.has(keyName)) {
+        if (!/^(?:0|[1-9][0-9]*)$/.test(numTok)) {
+          throw new AudrenBalanceProofError(
+            'INVALID_FORMAT',
+            `${keyName} must be a canonical unsigned integer`,
+          );
+        }
+        const v = BigInt(numTok);
+        if (v > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new AudrenBalanceProofError('INVALID_FORMAT', `${keyName} exceeds safe integer range`);
+        }
+      }
+      out.push(numTok);
+      return;
+    }
+    if (text.startsWith('true', i)) {
+      i += 4;
+      out.push('true');
+      return;
+    }
+    if (text.startsWith('false', i)) {
+      i += 5;
+      out.push('false');
+      return;
+    }
+    if (text.startsWith('null', i)) {
+      i += 4;
+      out.push('null');
+      return;
+    }
+    throw new AudrenBalanceProofError('INVALID_FORMAT', 'Unexpected JSON token');
+  };
+  walkValue(null, 0);
+  skipWs();
+  if (i !== n) throw new AudrenBalanceProofError('INVALID_FORMAT', 'Trailing data in JSON');
+  return JSON.parse(out.join('')) as unknown;
+}
+
 export function decodeBalanceProofHeader(header: string): ThresholdBalanceProof {
   const cleaned = sanitizeBalanceProofInputString(header);
   if (!cleaned || cleaned.length > MAX_BALANCE_PROOF_HEADER_BYTES) {
@@ -499,7 +712,7 @@ export function decodeBalanceProofHeader(header: string): ThresholdBalanceProof 
   let parsed: unknown;
   try {
     const raw = base64UrlToBytes(cleaned);
-    parsed = JSON.parse(utf8Decoder.decode(raw));
+    parsed = parseStrictBalanceProofJson(utf8Decoder.decode(raw));
   } catch (err) {
     if (err instanceof AudrenBalanceProofError) throw err;
     throw new AudrenBalanceProofError('INVALID_FORMAT', 'Malformed balance proof header payload', {
@@ -884,7 +1097,18 @@ export function assembleThresholdBalanceProof(
 // =============================================================================
 
 function parseStrictPositiveU64Decimal(raw: string | number, label: string): bigint {
-  const s = typeof raw === 'number' ? String(raw) : raw;
+  let s: string;
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw < 1) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        `${label} must be a positive safe integer or canonical decimal u64 string`,
+      );
+    }
+    s = String(raw);
+  } else {
+    s = raw;
+  }
   if (typeof s !== 'string' || !/^[1-9][0-9]*$/.test(s)) {
     throw new AudrenBalanceProofError('INVALID_FORMAT', `${label} must be a positive decimal u64`);
   }

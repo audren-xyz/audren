@@ -598,7 +598,12 @@ export function Mode3HoldingsPanel({
     }
   }, [initialCluster])
 
+  const suppressNextRuleInvalidationRef = useRef(false)
   useEffect(() => {
+    if (suppressNextRuleInvalidationRef.current) {
+      suppressNextRuleInvalidationRef.current = false
+      return
+    }
     let active = true
     void Promise.resolve().then(() => {
       if (!active) return
@@ -1414,6 +1419,17 @@ export function Mode3HoldingsPanel({
 
   const handleLoadOfflineSample = useCallback(
     (sample: Mode3OfflineSample) => {
+      // Codex R7 #15: If any custom verifier rule was edited prior to clicking a built-in sample,
+      // suppress the single rule-reset invalidation effect so it does not wipe the sample's own run.
+      if (
+        expectedDomain !== '' ||
+        expectedChallenge !== '' ||
+        expectedMint !== '' ||
+        expectedThresholdInput !== '' ||
+        requireExpiry !== false
+      ) {
+        suppressNextRuleInvalidationRef.current = true
+      }
       verifySeqRef.current += 1
       setVerifying(false)
       setVerifyInput(sample.header)
@@ -1434,7 +1450,14 @@ export function Mode3HoldingsPanel({
         requireExp: false,
       })
     },
-    [runVerification],
+    [
+      expectedDomain,
+      expectedChallenge,
+      expectedMint,
+      expectedThresholdInput,
+      requireExpiry,
+      runVerification,
+    ],
   )
 
   // Keep latest runVerification callback in a ref so the Sandbox -> Verifier handoff effect
@@ -2069,9 +2092,11 @@ export function Mode3HoldingsPanel({
                   } else {
                     setChallengeHex('')
                     const defaultNoBucketExp = g.requireExpiry ? 600 : 0
+                    // Claude R7 L1 / Codex R7 #14: Gateway enforces expiry whenever `maxProofAgeSec`
+                    // is configured (even with `requireExpiry: false`), so bound by `maxAge`.
                     setExpirySec(
-                      maxAge !== null && defaultNoBucketExp > 0
-                        ? Math.min(defaultNoBucketExp, maxAge)
+                      maxAge !== null
+                        ? Math.min(defaultNoBucketExp || maxAge, maxAge)
                         : defaultNoBucketExp,
                     )
                     setProveError(

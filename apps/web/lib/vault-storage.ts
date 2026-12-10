@@ -163,15 +163,22 @@ function writePersistedRevision(key: string, revision: number): void {
   }
 }
 
-function readLocalStorageRaw(key: string): string | null {
+const clearEpochByKey = new Map<string, number>()
+
+function readLocalStorageRawDetailed(key: string): { ok: true; value: string | null } | { ok: false } {
   try {
     if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
-      return window.localStorage.getItem(key)
+      return { ok: true, value: window.localStorage.getItem(key) }
     }
   } catch {
     // ignore storage access failure
   }
-  return null
+  return { ok: false }
+}
+
+function readLocalStorageRaw(key: string): string | null {
+  const res = readLocalStorageRawDetailed(key)
+  return res.ok ? res.value : null
 }
 
 function removeLocalStorageIfUnchangedOrOlder(
@@ -228,9 +235,12 @@ export interface ClearCacheResult {
 }
 
 async function idbGet(key: string): Promise<string | null> {
-  const initialFallbackVal = readLocalStorageRaw(key)
+  const clearEpochAtStart = clearEpochByKey.get(key) ?? 0
+  const initialFallbackRes = readLocalStorageRawDetailed(key)
+  const initialFallbackVal = initialFallbackRes.ok ? initialFallbackRes.value : null
   const db = await openVaultDb()
   if (!db) {
+    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
     return initialFallbackVal
   }
   let idbVal: string | null = null
@@ -243,10 +253,16 @@ async function idbGet(key: string): Promise<string | null> {
       // ignore
     }
   }
-  // Re-read localStorage AFTER the async IndexedDB read completes so a concurrent fallback write
-  // in another tab is NEVER clobbered by a stale pre-read snapshot (Codex R6 M8).
-  const latestFallbackVal = readLocalStorageRaw(key)
-  const fallbackVal = latestFallbackVal ?? initialFallbackVal
+  // Codex R7 #5: If `idbDelete(key)` ran while this read was in flight, abort immediately
+  // without resurrecting pre-clear fallback ciphertext.
+  if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) {
+    return null
+  }
+  // Claude R7 L2 / Codex R7 #5: Distinguish a clean `null` reread (fallback retired/cleared by
+  // another tab or `idbDelete`) from a localStorage access failure; NEVER resurrect a stale
+  // pre-await `initialFallbackVal` when localStorage cleanly reports `null`.
+  const latestFallbackRes = readLocalStorageRawDetailed(key)
+  const fallbackVal = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
 
   const idbOrder = extractEnvelopeOrder(idbVal)
   const fallbackOrder = extractEnvelopeOrder(fallbackVal)
@@ -267,11 +283,11 @@ async function idbGet(key: string): Promise<string | null> {
   if (idbVal !== null && fallbackVal !== null) {
     if (compareEnvelopeOrder(fallbackOrder, idbOrder) > 0) {
       try {
-        await idbSet(key, fallbackVal, { preserveRevision: true })
+        await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
       } catch {
         // Keep returning the newer fallback ciphertext even if lazy IDB migration fails
       }
-      return fallbackVal
+      return (clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart ? null : fallbackVal
     }
     removeLocalStorageIfUnchangedOrOlder(key, fallbackVal, idbOrder)
     return idbVal
@@ -279,10 +295,11 @@ async function idbGet(key: string): Promise<string | null> {
   if (idbVal !== null) return idbVal
   if (fallbackVal !== null) {
     try {
-      await idbSet(key, fallbackVal, { preserveRevision: true })
+      await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
     } catch {
       // Keep returning the readable fallback ciphertext even if lazy migration fails
     }
+    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
   }
   return fallbackVal
 }
@@ -290,12 +307,16 @@ async function idbGet(key: string): Promise<string | null> {
 async function idbSet(
   key: string,
   value: string,
-  options?: { preserveRevision?: boolean },
+  options?: { preserveRevision?: boolean; clearEpoch?: number },
 ): Promise<void> {
+  const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
   const preFallbackVal = readLocalStorageRaw(key)
   const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
   const db = await openVaultDb()
   if (!db) {
+    if (options?.preserveRevision && (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
+      return
+    }
     const nextRev =
       Math.max(
         lastRevisionByKey.get(key) ?? 0,
@@ -315,6 +336,7 @@ async function idbSet(
 
   let finalVal = value
   let writtenOrder = extractEnvelopeOrder(value)
+  let skippedStaleMigration = false
   try {
     if (!options?.preserveRevision) {
       const preIdbVal = await readIdbRaw(db, key)
@@ -356,7 +378,35 @@ async function idbSet(
       }
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
-        tx.objectStore(IDB_STORE).put(finalVal, key)
+        const store = tx.objectStore(IDB_STORE)
+        if (options?.preserveRevision) {
+          // Claude R7 L2 / Codex R7 #5 & #6: Perform revision comparison and clear-epoch check
+          // atomically inside the SAME readwrite transaction so a delayed migration can NEVER
+          // overwrite a newer IndexedDB revision or resurrect a cleared cache.
+          const getReq = store.get(key)
+          getReq.onsuccess = () => {
+            if ((clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
+              skippedStaleMigration = true
+              return
+            }
+            const latestLs = readLocalStorageRawDetailed(key)
+            if (latestLs.ok && latestLs.value === null) {
+              skippedStaleMigration = true
+              return
+            }
+            const curRaw = typeof getReq.result === 'string' ? getReq.result : null
+            if (curRaw !== null) {
+              const curOrder = extractEnvelopeOrder(curRaw)
+              if (compareEnvelopeOrder(curOrder, writtenOrder) >= 0) {
+                skippedStaleMigration = true
+                return
+              }
+            }
+            store.put(finalVal, key)
+          }
+        } else {
+          store.put(finalVal, key)
+        }
         tx.oncomplete = succeed
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
         tx.onabort = () => fail(tx.error ?? new Error('IndexedDB transaction aborted'))
@@ -370,6 +420,9 @@ async function idbSet(
     } catch {
       // ignore
     }
+    if (options?.preserveRevision && (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
+      return
+    }
     // Fall back to localStorage with the allocated monotonic `revision` so next reload reconciles forward.
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
@@ -381,11 +434,15 @@ async function idbSet(
     }
     throw idbWriteErr
   }
-  // Retire any stale fallback copy in localStorage ONLY if it is still unchanged or <= our written revision.
-  removeLocalStorageIfUnchangedOrOlder(key, preFallbackVal, writtenOrder)
+  if (!skippedStaleMigration) {
+    // Retire any stale fallback copy in localStorage ONLY if it is still unchanged or <= our written revision.
+    removeLocalStorageIfUnchangedOrOlder(key, preFallbackVal, writtenOrder)
+  }
 }
 
 async function idbDelete(key: string): Promise<ClearCacheResult> {
+  // Bump per-key clear epoch BEFORE erasing so any concurrent `idbGet` / lazy migration aborts.
+  clearEpochByKey.set(key, (clearEpochByKey.get(key) ?? 0) + 1)
   // Codex R4 M7 + Codex R5 M11 + Codex R6 L13: Record per-backend outcomes so partial erasure
   // (e.g. localStorage cleared while IndexedDB open/delete failed) returns an explicit partial
   // result instead of throwing and aborting Reset & rescan.

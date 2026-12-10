@@ -447,13 +447,15 @@ export function resolveCompactAudrenAddress(
   if (diff !== 0) {
     throw new Error('Fetched xwingPk SHA-256 does not match compact address kemKeyHash');
   }
-  const encoded = formatAudrenFullAddress(parsed.spendPk, xwingPk);
+  const spendPk = new Uint8Array(parsed.spendPk);
+  const ownedXwingPk = new Uint8Array(xwingPk);
+  const encoded = formatAudrenFullAddress(spendPk, ownedXwingPk);
   return {
     kind: 'full',
     encoded,
-    spendPk: parsed.spendPk,
-    xwingPk: xwingPk.slice(),
-    kemKeyHash: hash,
+    spendPk,
+    xwingPk: ownedXwingPk,
+    kemKeyHash: new Uint8Array(hash),
   };
 }
 

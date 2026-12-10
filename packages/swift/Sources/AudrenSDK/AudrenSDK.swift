@@ -3433,6 +3433,60 @@ public func FfiConverterTypeFfiParsedPaymentUri_lower(_ value: FfiParsedPaymentU
 }
 
 
+public struct FfiParsedSelectiveDisclosureProof: Equatable, Hashable {
+    public var poolId: UInt32
+    public var proof: FfiSelectiveDisclosureProof
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(poolId: UInt32, proof: FfiSelectiveDisclosureProof) {
+        self.poolId = poolId
+        self.proof = proof
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiParsedSelectiveDisclosureProof: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiParsedSelectiveDisclosureProof: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiParsedSelectiveDisclosureProof {
+        return
+            try FfiParsedSelectiveDisclosureProof(
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                proof: FfiConverterTypeFfiSelectiveDisclosureProof.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiParsedSelectiveDisclosureProof, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterTypeFfiSelectiveDisclosureProof.write(value.proof, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedSelectiveDisclosureProof_lift(_ buf: RustBuffer) throws -> FfiParsedSelectiveDisclosureProof {
+    return try FfiConverterTypeFfiParsedSelectiveDisclosureProof.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiParsedSelectiveDisclosureProof_lower(_ value: FfiParsedSelectiveDisclosureProof) -> RustBuffer {
+    return FfiConverterTypeFfiParsedSelectiveDisclosureProof.lower(value)
+}
+
+
 public struct FfiPaymentUriParams: Equatable, Hashable {
     public var address: String
     public var amount: UInt64?
@@ -6487,6 +6541,19 @@ public func exportFullViewingKey(seed: Data)throws  -> FfiFullViewingKey  {
     )
 })
 }
+/**
+ * Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
+ * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+ */
+public func exportSelectiveDisclosureProofJson(proof: FfiSelectiveDisclosureProof, poolId: UInt32)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_export_selective_disclosure_proof_json(
+        FfiConverterTypeFfiSelectiveDisclosureProof_lower(proof),
+        FfiConverterUInt32.lower(poolId),uniffiCallStatus
+    )
+})
+}
 public func exportSubaccountFullViewingKey(masterSeed: Data, index: UInt32)throws  -> FfiFullViewingKey  {
     return try  FfiConverterTypeFfiFullViewingKey_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6532,6 +6599,19 @@ public func parseAudrenPaymentUri(uri: String)throws  -> FfiParsedPaymentUri  {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_parse_audren_payment_uri(
         FfiConverterString.lower(uri),uniffiCallStatus
+    )
+})
+}
+/**
+ * Strictly parse canonical Mode 1 receipt JSON (matching Rust `from_canonical_json` and TypeScript
+ * `parseSelectiveDisclosureProofJson`: rejects malformed JSON, duplicate keys, non-integer numbers,
+ * invalid `protocolVersion`, invalid `slotInBundle`, and invalid Base58/hex/u64 fields).
+ */
+public func parseSelectiveDisclosureProofJson(json: String)throws  -> FfiParsedSelectiveDisclosureProof  {
+    return try  FfiConverterTypeFfiParsedSelectiveDisclosureProof_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_parse_selective_disclosure_proof_json(
+        FfiConverterString.lower(json),uniffiCallStatus
     )
 })
 }
@@ -7189,6 +7269,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_export_full_viewing_key() != 63114) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() != 28543) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key() != 38522) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7205,6 +7288,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_parse_audren_payment_uri() != 3945) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_parse_selective_disclosure_proof_json() != 64375) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() != 58623) {
@@ -7390,6 +7476,13 @@ extension FfiDecryptedMemo: CustomStringConvertible, CustomDebugStringConvertibl
 extension FfiSelectiveDisclosureProof: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiSelectiveDisclosureProof(recipientSpendPk=<\(recipientSpendPk.count)B>, mint=<\(mint.count)B>, amount=\(amount), tweak=<REDACTED>, effectiveBlinding=<REDACTED>, commitment=<\(commitment.count)B>, bundleIndex=\(bundleIndex), slotInBundle=\(slotInBundle))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiParsedSelectiveDisclosureProof: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiParsedSelectiveDisclosureProof(poolId=\(poolId), proof=\(proof), secrets=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

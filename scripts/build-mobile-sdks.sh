@@ -111,6 +111,11 @@ kt_patches = [
         '        "FfiSelectiveDisclosureProof(recipientSpendPk=<${recipientSpendPk.size}B>, mint=<${mint.size}B>, amount=$amount, tweak=<REDACTED>, effectiveBlinding=<REDACTED>, commitment=<${commitment.size}B>, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle)"\n',
     ),
     (
+        "FfiParsedSelectiveDisclosureProof",
+        '    override fun toString(): String =\n'
+        '        "FfiParsedSelectiveDisclosureProof(poolId=$poolId, proof=$proof, secrets=<REDACTED>)"\n',
+    ),
+    (
         "FfiDepositParams",
         '    override fun toString(): String =\n'
         '        "FfiDepositParams(programId=$programId, depositor=$depositor, poolId=$poolId, mint=$mint, amount=$amount, userPre=<${userPre.size}B>, memo106=<REDACTED>)"\n',
@@ -254,6 +259,13 @@ extension FfiDecryptedMemo: CustomStringConvertible, CustomDebugStringConvertibl
 extension FfiSelectiveDisclosureProof: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiSelectiveDisclosureProof(recipientSpendPk=<\\(recipientSpendPk.count)B>, mint=<\\(mint.count)B>, amount=\\(amount), tweak=<REDACTED>, effectiveBlinding=<REDACTED>, commitment=<\\(commitment.count)B>, bundleIndex=\\(bundleIndex), slotInBundle=\\(slotInBundle))"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiParsedSelectiveDisclosureProof: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiParsedSelectiveDisclosureProof(poolId=\\(poolId), proof=\\(proof), secrets=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

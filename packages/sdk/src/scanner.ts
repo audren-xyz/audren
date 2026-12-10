@@ -319,9 +319,12 @@ export async function fetchMultipleAccountsRpc(
       contextSlot = null;
     }
     for (const entry of vals) {
-      if (!entry) {
+      if (entry === null) {
         accounts.push(null);
       } else {
+        if (typeof entry !== 'object' || Array.isArray(entry)) {
+          throw new Error('Malformed non-null account row from Solana RPC');
+        }
         const b64 = Array.isArray(entry.data) ? entry.data[0] : entry.data;
         if (typeof b64 !== 'string' || typeof entry.owner !== 'string') {
           throw new Error('Malformed account info from Solana RPC');

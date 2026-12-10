@@ -2239,8 +2239,80 @@ if live_devnet_slot != int(rec_slot):
         f"Error: live finalized Devnet ProgramData lastDeployedSlot ({live_devnet_slot}) != Devnet rehearsal/smoke slot ({rec_slot}). "
         "Superseded Devnet evidence cannot authorize Mainnet promotion; re-run Devnet deploy + smoke on this commit."
     )
-if not smoke.get("archiveRoot", {}).get("signature") or len(smoke.get("withdrawals", [])) < 2:
-    sys.exit("Error: Devnet smoke receipt is incomplete (missing finalized withdrawals or archiveRoot).")
+def b58decode(s: str) -> bytes:
+    num = 0
+    for ch in s:
+        idx = B58_ALPHABET.find(ch)
+        if idx < 0:
+            raise ValueError(f"invalid base58 char {ch!r}")
+        num = num * 58 + idx
+    raw = num.to_bytes((num.bit_length() + 7) // 8, "big") if num > 0 else b""
+    leading = 0
+    for ch in s:
+        if ch == "1":
+            leading += 1
+        else:
+            break
+    return (b"\x00" * leading) + raw
+
+def verify_devnet_finalized_tx(sig, expected_tag: int, label: str, expected_asset_mode=None):
+    if not isinstance(sig, str) or len(sig) < 32:
+        sys.exit(f"Error: Devnet smoke receipt missing finalized signature for {label}.")
+    tx = devnet_rpc_call("getTransaction", [
+        sig,
+        {"encoding": "json", "commitment": "finalized", "maxSupportedTransactionVersion": 1},
+    ])
+    if not tx or not isinstance(tx.get("meta"), dict):
+        sys.exit(f"Error: Devnet smoke {label} ({sig}) not found at finalized commitment on Devnet.")
+    if tx["meta"].get("err") is not None:
+        sys.exit(f"Error: Devnet smoke {label} ({sig}) failed on-chain: {tx['meta']['err']}.")
+    tx_slot = int(tx.get("slot", 0))
+    if tx_slot < live_devnet_slot:
+        sys.exit(
+            f"Error: Devnet smoke {label} ({sig}) slot {tx_slot} predates live Devnet ProgramData slot {live_devnet_slot}."
+        )
+    msg = tx.get("transaction", {}).get("message", {})
+    raw_keys = msg.get("accountKeys", [])
+    keys = [k if isinstance(k, str) else k.get("pubkey", "") for k in raw_keys]
+    loaded = tx["meta"].get("loadedAddresses") or {}
+    keys.extend(loaded.get("writable") or [])
+    keys.extend(loaded.get("readonly") or [])
+    matched = False
+    for ix in msg.get("instructions") or []:
+        pidx = ix.get("programIdIndex")
+        if not isinstance(pidx, int) or pidx < 0 or pidx >= len(keys):
+            continue
+        if keys[pidx] != exp_prog:
+            continue
+        data_b58 = ix.get("data", "")
+        if not isinstance(data_b58, str) or not data_b58:
+            continue
+        raw = b58decode(data_b58)
+        if not raw or raw[0] != expected_tag:
+            continue
+        if len(raw) >= 5 and struct.unpack_from("<I", raw, 1)[0] != 0:
+            continue
+        if expected_asset_mode is not None:
+            # Tag 0x14 Transact: [0]=tag, [1..5]=pool_id, [5]=asset_mode
+            if len(raw) < 6 or raw[5] != expected_asset_mode:
+                continue
+        matched = True
+        break
+    if not matched:
+        sys.exit(
+            f"Error: Devnet smoke {label} ({sig}) did not execute expected Audren tag 0x{expected_tag:02x} on Pool #0 ({exp_prog})."
+        )
+
+withdrawals = smoke.get("withdrawals")
+if not isinstance(withdrawals, list) or len(withdrawals) < 2:
+    sys.exit("Error: Devnet smoke receipt is incomplete (requires >= 2 finalized withdrawals).")
+verify_devnet_finalized_tx((smoke.get("deposit") or {}).get("signature"), 0x12, "Deposit (0x12)")
+verify_devnet_finalized_tx((smoke.get("privateTransfer") or {}).get("signature"), 0x14, "PrivateTransfer (0x14)", expected_asset_mode=0)
+for idx, w in enumerate(withdrawals):
+    if not isinstance(w, dict):
+        sys.exit(f"Error: Devnet smoke receipt withdrawals[{idx}] is malformed.")
+    verify_devnet_finalized_tx(w.get("signature"), 0x14, f"Withdrawal[{idx}] (0x14)", expected_asset_mode=1)
+verify_devnet_finalized_tx((smoke.get("archiveRoot") or {}).get("signature"), 0x19, "ArchiveRoot (0x19)")
 meta_src = meta.get("source_sha256")
 rec_src = rec.get("sourceSha256")
 smoke_src = smoke.get("sourceSha256")
