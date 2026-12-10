@@ -197,6 +197,8 @@ jobs:
           pnpm --dir packages/sdk build
           (cd packages/sdk && npm pack --dry-run >/dev/null)
       - name: Typecheck, lint, build, zero-slop/SEO/WASM/PK audit & bundle-check apps/web
+        env:
+          NODE_OPTIONS: --max-old-space-size=6144
         run: |
           set -euo pipefail
           pnpm --dir apps/web install --frozen-lockfile

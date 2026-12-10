@@ -8,8 +8,8 @@
   "scripts": {
     "dev": "next dev --port 3040",
     "build": "next build",
-    "lint": "eslint .",
-    "typecheck": "tsc --noEmit",
+    "lint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
+    "typecheck": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc --noEmit",
     "check": "pnpm typecheck && pnpm lint && pnpm build",
     "deploy": "pnpm check && wrangler deploy",
     "deploy:prod": "pnpm check && wrangler deploy --config wrangler.prod.jsonc",
@@ -19,7 +19,7 @@
     "e2e:audit": "tsx scripts/e2e-full-audit.ts"
   },
   "dependencies": {
-    "@audren-xyz/sdk": "^2.0.17",
+    "@audren-xyz/sdk": "^2.0.18",
     "@noble/curves": "^2.4.0",
     "@noble/hashes": "^2.4.0",
     "@solana/kit": "^8.6.0",

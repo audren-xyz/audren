@@ -314,7 +314,7 @@ export interface HoldingsGatePolicyInfo {
   requireExpiry: boolean;
   challengeBucketSec: number | null;
   grantFeeExempt: boolean;
-  tierLabel?: string;
+  tierLabel: string;
   maxSubProofs?: number;
   maxProofAgeSec?: number | null;
   maxRootAgeSlots?: string | null;
@@ -459,7 +459,7 @@ export interface RelayInfoResponse {
     customTargetAllowlist?: boolean;
     allowedTargetPrograms?: string[] | null;
     /** Advertised Mode 3 ZK holdings gate / VIP fee-sponsorship policy (when enabled on the Gateway). */
-    holdingsGate?: HoldingsGatePolicyInfo | null;
+    holdingsGate?: HoldingsGatePolicyInfo;
     [key: string]: unknown;
   };
   termsUrl?: string | null;
@@ -1254,12 +1254,13 @@ export class AudrenGatewayClient {
       if (rh.pda !== info.rootsPda || rh.rootsPda !== info.rootsPda) {
         failInvalidInfo('Gateway discovery response rootHistory PDA disagrees with rootsPda');
       }
-      // Codex R16 Gateway #5: Enforce exact compile-time/runtime type parity on optional numeric
-      // `rootHistory` telemetry fields (`slotCount`/`epochCount` are numbers; slots/interval are u64).
-      if (rh.slotCount !== undefined && !isNonNegSafeInt(rh.slotCount)) {
+      // Codex R16 Gateway #5 + R17 #19 / Claude R17 #2: Enforce exact compile-time/runtime/OpenAPI/conformance
+      // parity on optional non-null `rootHistory` telemetry fields (`slotCount` 0..=104, `epochCount` 0..=44,
+      // and slots/interval as non-negative safe integers or canonical u64 decimal strings).
+      if (rh.slotCount !== undefined && (!isNonNegSafeInt(rh.slotCount) || rh.slotCount > 104)) {
         failInvalidInfo('Gateway discovery response has invalid rootHistory.slotCount');
       }
-      if (rh.epochCount !== undefined && !isNonNegSafeInt(rh.epochCount)) {
+      if (rh.epochCount !== undefined && (!isNonNegSafeInt(rh.epochCount) || rh.epochCount > 44)) {
         failInvalidInfo('Gateway discovery response has invalid rootHistory.epochCount');
       }
       for (const [k, v] of [

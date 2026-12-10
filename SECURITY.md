@@ -24,7 +24,7 @@ In-scope components (`v2.0.0`):
 - `crates/audren-circuits/` — BLS12-381 Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS, `2^15` FFT) and `audren_circuits.wasm` prover (`880 KB`, `880,349 B`)
 - `crates/client/` — Rust SDK (BLS12-381 prover, X-Wing KEM, `CompactWalletStore`, RPC scanner, Mode 1/2/3 disclosures, `audren-bearer/v2`, `ExecViaEscrow`, deterministic `DefiSessionKeypair`)
 - `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`135` synced zero-panic exports, `23` `<REDACTED>` sensitive structs)
-- `packages/sdk/` — `@audren-xyz/sdk@2.0.17`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker`
+- `packages/sdk/` — `@audren-xyz/sdk@2.0.18`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker`
 - `packages/swift/` — `AudrenSDK` Swift (iOS 15+ / macOS 13+) SDK
 - `packages/kotlin/` — `xyz.audren.sdk` Kotlin (Android API 24+ / JVM 21+) SDK
 - [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) — standalone open-source Audren Gateway v1 (`audren-gateway/v1`, `@audren-xyz/gateway-core` on npm) running `gateway.audren.xyz` & `devnet-gateway.audren.xyz`

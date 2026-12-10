@@ -4938,3 +4938,324 @@ test('24. R16 hardening: direct adapter ExactIn/mint/Bedrock/Titan/bloXroute inv
     assert.throws(() => decodeBearerNote(badUri), `R16: decodeBearerNote must reject whitespace around #: ${JSON.stringify(badUri)}`);
   }
 });
+
+test('25. R17 hardening: Jupiter/bloXroute mints, Titan inAmount, Bedrock metadata/fee refresh, excluded venue re-check, provider pin, DFlow conflict, bloXroute u64 fee, rootHistory bounds', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    WSOL_MINT,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    createJupiterSwapAdapter,
+    createDFlowSwapAdapter,
+    createTitanSwapAdapter,
+    createBedrockSwapAdapter,
+    createBloxrouteSwapAdapter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+    deriveRootsPdaSync,
+  } = await import('../dist/index.js');
+
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const JUP_PROG = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address;
+  const ESCROW0_WSOL_ATA = deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT).address;
+  const ESCROW0_USDC_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDC).address;
+  const jsonRes = (body, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  const validSwapIx = {
+    programId: JUP_PROG,
+    accounts: [
+      { pubkey: ESCROW0, isSigner: true, isWritable: false },
+      { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+    ],
+    data: 'AQID',
+  };
+
+  // 1) Codex R17 #11 + Claude R17 #3: Jupiter rejects reversed mints; bloXroute rejects empty string mints
+  const jupBadMint = createJupiterSwapAdapter({
+    apiKey: 'k',
+    fetchImpl: async () =>
+      jsonRes({ inputMint: USDC, outputMint: WSOL_MINT, inAmount: '1000', outAmount: '500', otherAmountThreshold: '495' }),
+  });
+  await assert.rejects(
+    () => jupBadMint.quote({ inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100 }),
+    /mismatched inputMint/i,
+  );
+  const bloxEmptyMint = createBloxrouteSwapAdapter({
+    authHeader: 'k',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: '',
+        outputMint: USDC,
+        inputAmount: '1000',
+        outputAmount: '500',
+        outputAmountMin: '495',
+        swapInstruction: validSwapIx,
+      }),
+  });
+  await assert.rejects(
+    () => bloxEmptyMint.quote({ inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100, escrowPubkey: ESCROW0 }),
+    /mismatched inputMint/i,
+  );
+
+  // 2) Codex R17 #12: Titan skips candidate missing inAmount and selects valid runner-up
+  const titanMissingIn = createTitanSwapAdapter({
+    apiKey: 'k',
+    fetchImpl: async () =>
+      jsonRes({
+        quotes: {
+          incompleteLeader: {
+            outAmount: '999999',
+            instructions: [{ p: JUP_PROG, a: [{ p: ESCROW0, s: true, w: false }, { p: ESCROW0_WSOL_ATA, s: false, w: true }, { p: ESCROW0_USDC_ATA, s: false, w: true }], d: 'AQ==' }],
+          },
+          validRunnerUp: {
+            inAmount: '1000',
+            outAmount: '100',
+            instructions: [{ p: JUP_PROG, a: [{ p: ESCROW0, s: true, w: false }, { p: ESCROW0_WSOL_ATA, s: false, w: true }, { p: ESCROW0_USDC_ATA, s: false, w: true }], d: 'Ag==' }],
+          },
+        },
+      }),
+  });
+  const titanRes = await titanMissingIn.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    escrowPubkey: ESCROW0,
+  });
+  assert.equal(titanRes.outAmount, '100');
+  assert.equal(titanRes.inAmount, '1000');
+
+  // 3) Codex R17 #13: Bedrock persists inferred mints on rawQuote so omitted-mint builds succeed and reversed-pair builds fail
+  const bedrockMinimal = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/quote')) {
+        return jsonRes({ inAmount: '1000', outAmount: '100', otherAmountThreshold: '99' });
+      }
+      return jsonRes({
+        routePlan: [{ swapInfo: { label: 'NewDex', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '100' }, percent: 100 }],
+        contextSlot: 12,
+        priceImpactPct: '0.2',
+        fee: { amount: '2', feeBps: 20, mint: USDC },
+        swapInstruction: validSwapIx,
+      });
+    },
+  });
+  const brQuote = await bedrockMinimal.quote({ inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100 });
+  assert.equal(brQuote.rawQuote.inputMint, WSOL_MINT);
+  assert.equal(brQuote.rawQuote.outputMint, USDC);
+  // Building without explicit inputMint/outputMint succeeds using persisted rawQuote mints
+  const brIxNoMints = await bedrockMinimal.swapInstructions({ quoteResponse: brQuote.rawQuote, escrowPubkey: ESCROW0 });
+  // Codex R17 #14: Even without repeating outAmount, refreshed routePlan/slot/impact/fee emits updatedQuote
+  assert.ok(brIxNoMints.updatedQuote, 'R17 #14: Bedrock must emit updatedQuote when metadata/fee changes');
+  assert.equal(brIxNoMints.updatedQuote.contextSlot, 12);
+  assert.equal(brIxNoMints.updatedQuote.priceImpactPct, '0.2');
+  assert.equal(brIxNoMints.updatedQuote.fee.amount, '2');
+  // Reversed mint pair MUST fail closed
+  await assert.rejects(
+    () =>
+      bedrockMinimal.swapInstructions({
+        quoteResponse: brQuote.rawQuote,
+        escrowPubkey: ESCROW0,
+        inputMint: USDC,
+        outputMint: WSOL_MINT,
+      }),
+    /mismatched inputMint/i,
+  );
+
+  // 4) Codex R17 #14: planPrivateSwap refreshes routePlan, contextSlot, priceImpactPct, AND quote.platformFee
+  const brRouter = new AudrenSwapRouter({ customAdapters: [bedrockMinimal] });
+  const brPlan = await brRouter.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    excludeDexes: [],
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(brPlan.quote.routePlan[0]?.swapInfo?.label, 'NewDex');
+  assert.equal(brPlan.quote.contextSlot, 12);
+  assert.equal(brPlan.quote.priceImpactPct, '0.2');
+  assert.equal(brPlan.quote.platformFee?.amount, '2');
+  assert.equal(brPlan.quote.rawQuote.fee.amount, '2');
+
+  // 5) Codex R17 #15 & #16: planPrivateSwap rejects excluded venue in refreshed routePlan; buildSwapInstructions pins provider
+  const customExcludedRefreshAdapter = {
+    id: 'custom-pin',
+    label: 'CustomPin',
+    capabilities: {
+      supportsDirectRoutes: true,
+      supportsMaxAccounts: true,
+      supportsExcludeDexes: true,
+      supportsPlatformFee: false,
+      maxAccountsIncludesBaseAccounts: false,
+    },
+    isConfigured: () => true,
+    quote: async () => ({
+      provider: 'spoofed-quote',
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '495',
+      slippageBps: 100,
+      priceImpactPct: '0.1',
+      platformFee: null,
+      routePlan: [{ swapInfo: { label: 'AllowedDex', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '500' }, percent: 100 }],
+      contextSlot: 10,
+      latencyMs: 1,
+      rawQuote: { ok: true },
+    }),
+    swapInstructions: async () => ({
+      provider: 'instructions-other',
+      swapInstruction: validSwapIx,
+      addressLookupTableAddresses: [],
+      updatedQuote: {
+        outAmount: '500',
+        otherAmountThreshold: '495',
+        routePlan: [{ swapInfo: { label: 'ExcludedVenue', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '500' }, percent: 100 }],
+      },
+    }),
+  };
+  const customRouter = new AudrenSwapRouter({ customAdapters: [customExcludedRefreshAdapter] });
+  const builtCustom = await customRouter.buildSwapInstructions({
+    provider: 'custom-pin',
+    quoteResponse: { ok: true },
+    escrowPubkey: ESCROW0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(builtCustom.provider, 'custom-pin', 'R17 #16: buildSwapInstructions must pin registered provider ID');
+  await assert.rejects(
+    () =>
+      customRouter.planPrivateSwap({
+        provider: 'custom-pin',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        amount: '1000',
+        slippageBps: 100,
+        excludeDexes: ['ExcludedVenue'],
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /excluded.*ExcludedVenue/i,
+  );
+
+  // 6) Codex R17 #17: DFlow rejects conflicting minOutAmount vs otherAmountThreshold
+  const dflowConflict = createDFlowSwapAdapter({
+    apiKey: 'k',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inAmount: '1000',
+        outAmount: '100',
+        minOutAmount: '99',
+        otherAmountThreshold: '100',
+      }),
+  });
+  await assert.rejects(
+    () => dflowConflict.quote({ inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100 }),
+    /conflicting minOutAmount.*otherAmountThreshold/i,
+  );
+
+  // 7) Codex R17 #18: bloXroute rejects platformFee.amount > u64::MAX
+  const bloxFeeOverflow = createBloxrouteSwapAdapter({
+    authHeader: 'k',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inputAmount: '1000',
+        outputAmount: '500',
+        outputAmountMin: '495',
+        platformFee: { amount: '18446744073709551616', bps: 50 },
+        swapInstruction: validSwapIx,
+      }),
+  });
+  await assert.rejects(
+    () =>
+      bloxFeeOverflow.quote({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        amount: '1000',
+        slippageBps: 100,
+        escrowPubkey: ESCROW0,
+        platformFeeBps: 50,
+        feeAccountAta: ESCROW0_WSOL_ATA,
+      }),
+    /out-of-range platformFee\.amount/i,
+  );
+
+  // 8) Codex R17 #19 + Claude R17 #2: SDK rootHistory enforces slotCount <= 104, epochCount <= 44, and accepts u64 string slots
+  const rootsPda0 = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address;
+  const makeInfoGw = (rootHistory) =>
+    new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        jsonRes({
+          spec: 'audren-gateway/v1',
+          configured: true,
+          protocolVersion: 2,
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: rootsPda0,
+          rootHistory,
+          allowedPoolIds: [0],
+          relayerPubkey: WSOL_MINT,
+          feeOwner: WSOL_MINT,
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: {
+            maxBodyBytes: 65536,
+            maxTxOutflowLamports: '1000000000',
+            maxPriorityFeeLamports: '1000000',
+            sponsoredPerIpPerHour: 10,
+            sponsoredPerIpPerDay: 50,
+            sponsoredCooldownSec: 5,
+            selfPayPerIpPer10m: 40,
+          },
+          policy: {
+            geoRestricted: false,
+            screeningEnabled: false,
+            allowPublicOnboardingSubsidy: false,
+            allowMicroSubsidy: false,
+            allowedTargetPrograms: [],
+          },
+          capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+        }),
+    });
+  await assert.rejects(
+    () => makeInfoGw({ poolId: 0, pda: rootsPda0, rootsPda: rootsPda0, vkId: 0, slotCount: 105 }).getInfo(),
+    /rootHistory\.slotCount/i,
+  );
+  await assert.rejects(
+    () => makeInfoGw({ poolId: 0, pda: rootsPda0, rootsPda: rootsPda0, vkId: 0, epochCount: 45 }).getInfo(),
+    /rootHistory\.epochCount/i,
+  );
+  const okInfo = await makeInfoGw({
+    poolId: 0,
+    pda: rootsPda0,
+    rootsPda: rootsPda0,
+    vkId: 0,
+    slotCount: 104,
+    epochCount: 44,
+    latestSlot: '479478184',
+    stableSlot: 10,
+    stableEpochId: '1',
+    epochInterval: 64,
+  }).getInfo();
+  assert.equal(okInfo.rootHistory?.slotCount, 104);
+  assert.equal(okInfo.rootHistory?.latestSlot, '479478184');
+});

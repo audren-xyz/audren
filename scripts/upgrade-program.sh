@@ -1718,7 +1718,9 @@ const rpc = async (method, params) => {
 const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
 // Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates plus SIMD-0438 reset safeguard
 // (`agave-feature-set 4.5.0/src/lib.rs`, `solana-runtime-4.5.0/src/bank.rs:6361-6403`).
-// `order` breaks same-epoch activation ties (lower SIMD-0437 tier wins; SIMD-0438 reset wins last).
+// `order` breaks same-slot activation ties: Agave `bank.rs` applies tiers sequentially
+// (`6333 -> 5080 -> 2575 -> 1322 -> 696 -> 6960` reset), so higher `order` (lower SIMD-0437
+// lamports/byte rate, and SIMD-0438 reset `order=5` last) wins.
 const SIMD_0437_TIERS = [
   { order: 0, lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
   { order: 1, lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
@@ -1761,8 +1763,8 @@ const fetchRentGateSnapshot = async (minContextSlot) => {
 };
 const evalRentLpbAtSlot = (active, targetSlot) => {
   // Exact Agave v4.5.0 `solana-runtime/src/bank.rs:6361-6403` activation-epoch semantics:
-  // the most recently activated gate (`activatedAt <= targetSlot`) wins, breaking same-epoch ties
-  // by canonical `order` (lowest SIMD-0437 tier, then SIMD-0438 reset safeguard).
+  // the most recently activated gate (`activatedAt <= targetSlot`) wins, breaking same-slot ties
+  // by highest `order` (lowest SIMD-0437 lamports/byte rate applied last, then SIMD-0438 reset).
   let winner = null;
   for (const tier of active) {
     if (tier.activatedAt <= targetSlot) {
@@ -1833,8 +1835,8 @@ const makeSlotRentFloorResolver = async (txSlot) => {
   }
   const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
   const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
-  const laggingKnownTier = snap.active.length > 0 && KNOWN_RENT_FLOORS_0.has(liveRent0);
-  if (liveRent0 === 128n * contextLpb || laggingKnownTier || hasLaterActivation) {
+  const isKnownAgaveRentTier = KNOWN_RENT_FLOORS_0.has(liveRent0);
+  if (liveRent0 === 128n * contextLpb || isKnownAgaveRentTier || hasLaterActivation) {
     // Authoritative Agave v4.5.0 consensus rent formula from finalized feature-gate accounts
     // (immune to subsequent epoch transitions or lagging load-balanced `getMinimumBalanceForRentExemption`).
     return async (dataLen) => {

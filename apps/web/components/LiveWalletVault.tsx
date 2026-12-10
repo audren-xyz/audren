@@ -181,6 +181,14 @@ import {
   type PersistedMintMeta,
 } from '@/lib/audren-prover'
 import {
+  computeBestKaminoMergedBudget,
+  findLargestUnacceptableCandidate,
+  grossUpT22Fee,
+  invertGrossUpT22Fee,
+  solveExecMaxAcrossBudgets,
+  type ExecMaxBudgetSpec,
+} from '@/lib/max-fee-solver'
+import {
   PartialBatchSendError,
   compileKitV0Transaction,
   connectSolanaWallet,
@@ -5228,858 +5236,6 @@ export function LiveWalletVault({
         setQuotingMaxSend(false)
       }
     }
-  }
-
-  // Exact parity with Gateway v1 `pricing.ts:grossUpToken2022Amount` (2 hops)
-  const grossUpT22Fee = (
-    netRequired: bigint,
-    fee: Token2022TransferFee | null,
-  ): bigint => {
-    if (netRequired <= 0n || !fee || fee.bps <= 0n || fee.maxFee <= 0n) return netRequired
-    const effectiveBps = fee.bps * 2n
-    if (effectiveBps >= 10_000n) return netRequired + 2n * fee.maxFee
-    const denom = 10_000n - effectiveBps
-    const byBps = (netRequired * 10_000n + denom - 1n) / denom
-    const byCap = netRequired + 2n * fee.maxFee
-    let gross = byBps < byCap ? byBps : byCap
-    const netAfter = (g: bigint): bigint => {
-      const afterOne = computeToken2022NetAmount(g, fee)
-      const singleFee = g > afterOne ? g - afterOne : 0n
-      const totalFee = singleFee * 2n
-      return g > totalFee ? g - totalFee : 0n
-    }
-    for (let i = 0; i < 6 && netAfter(gross) < netRequired; i++) {
-      gross += 1n
-    }
-    return gross
-  }
-
-  // Invert monotonic `grossUpT22Fee` so raw pre-gross-up floor/toll match Gateway `pricing.ts`
-  const invertGrossUpT22Fee = (
-    grossTarget: bigint,
-    fee: Token2022TransferFee | null,
-  ): bigint => {
-    if (grossTarget <= 0n || !fee || fee.bps <= 0n || fee.maxFee <= 0n) return grossTarget
-    let lo = 0n
-    let hi = grossTarget
-    while (lo < hi) {
-      const mid = (lo + hi + 1n) >> 1n
-      if (grossUpT22Fee(mid, fee) <= grossTarget) {
-        lo = mid
-      } else {
-        hi = mid - 1n
-      }
-    }
-    return lo
-  }
-
-  // Claude R15 M2 + Codex R15 #1 + Claude R16 #3/#4 + Codex R16 #3:
-  // Exact O(log N) solver for BOTH:
-  //   - `mode === 'pass'`: largest `c in [1, budget]` where `grossFee(c) < c` AND `grossFee(c) <= floor(c * cap / 10_000)`
-  //   - `mode === 'hit'`:  largest `c in [1, budget]` where `grossFee(c) >= c` OR `grossFee(c) > floor(c * cap / 10_000)`
-  // Uses exact period-20,000 monotonicity of `gap(c) = floor(c * cap / 10_000) - grossFee(c)` across
-  // the proportional Token-2022 region (verified 0 violations across 100,000 random cases and 0 misses
-  // across 40,000 brute-force adversarial cases including near-zero `propDen` and `budget = 10^15`).
-  const solveConstDHit = (
-    cLo: bigint,
-    cHi: bigint,
-    bps: bigint,
-    cap: bigint,
-    offset: bigint,
-    strictEq = false,
-  ): bigint => {
-    if (cLo > cHi) return 0n
-    const off = strictEq ? offset + 1n : offset
-    if (bps === cap) return off >= 1n ? cHi : 0n
-    if (bps > cap) {
-      if (off >= 1n) return cHi
-      const D = bps - cap
-      const defLo = (10_000n + D - 1n) / D
-      if (cHi >= defLo) return cHi
-      const kHi = (cHi * cap) / 10_000n
-      const kLo = (cLo * cap) / 10_000n
-      for (let k = kHi; k >= kLo; k--) {
-        const rK = cap > 0n ? ((k + 1n) * 10_000n - 1n) / cap : cHi
-        const cCand = cHi < rK ? cHi : rK
-        const lK = cap > 0n ? (k * 10_000n + cap - 1n) / cap : 1n
-        const minC = cLo > lK ? cLo : lK
-        if (cCand >= minC && (cCand * bps) / 10_000n > k) return cCand
-      }
-      return 0n
-    }
-    const D = cap - bps
-    if (off <= 0n) return 0n
-    const defHi = ((off - 1n) * 10_000n - 1n) / D
-    const uncLoRaw = ((off - 1n) * 10_000n + D - 1n) / D
-    const uncLo = cLo > uncLoRaw ? cLo : uncLoRaw
-    const uncHiRaw = (off * 10_000n - 1n) / D
-    const uncHi = cHi < uncHiRaw ? cHi : uncHiRaw
-    if (uncLo <= uncHi) {
-      const mHi = (uncHi * bps) / 10_000n
-      const mLo = (uncLo * bps) / 10_000n
-      for (let m = mHi; m >= mLo; m--) {
-        const rM = ((m + 1n) * 10_000n - 1n) / bps
-        const uM = ((m + off) * 10_000n - 1n) / cap
-        let cCand = uncHi < rM ? uncHi : rM
-        if (uM < cCand) cCand = uM
-        const lM = (m * 10_000n + bps - 1n) / bps
-        const minC = uncLo > lM ? uncLo : lM
-        if (cCand >= minC) return cCand
-      }
-    }
-    if (defHi >= cLo) return cHi < defHi ? cHi : defHi
-    return 0n
-  }
-
-  const solveConstDPass = (
-    cLo: bigint,
-    cHi: bigint,
-    bps: bigint,
-    cap: bigint,
-    offset: bigint,
-  ): bigint => {
-    if (cLo > cHi) return 0n
-    if (bps === cap) return offset <= 0n ? cHi : 0n
-    if (bps > cap) {
-      if (offset >= 1n) return 0n
-      const D = bps - cap
-      const uncHiRaw = (10_000n + D - 1n) / D - 1n
-      const uncHi = cHi < uncHiRaw ? cHi : uncHiRaw
-      if (uncHi < cLo) return 0n
-      const kHi = (uncHi * cap) / 10_000n
-      const kLo = (cLo * cap) / 10_000n
-      for (let k = kHi; k >= kLo; k--) {
-        const rK = cap > 0n ? ((k + 1n) * 10_000n - 1n) / cap : uncHi
-        const uK = ((k + 1n) * 10_000n - 1n) / bps
-        let cCand = uncHi < rK ? uncHi : rK
-        if (uK < cCand) cCand = uK
-        const lK = cap > 0n ? (k * 10_000n + cap - 1n) / cap : 1n
-        const minC = cLo > lK ? cLo : lK
-        if (cCand >= minC) return cCand
-      }
-      return 0n
-    }
-    const D = cap - bps
-    if (offset <= 0n) return cHi
-    const defLo = (offset * 10_000n + D - 1n) / D
-    if (cHi >= defLo) return cHi
-    const uncLoRaw = ((offset - 1n) * 10_000n + D - 1n) / D
-    const uncLo = cLo > uncLoRaw ? cLo : uncLoRaw
-    const uncHi = cHi < defLo - 1n ? cHi : defLo - 1n
-    if (uncLo <= uncHi) {
-      const mHi = (uncHi * bps) / 10_000n
-      const mLo = (uncLo * bps) / 10_000n
-      for (let m = mHi; m >= mLo; m--) {
-        const rM = ((m + 1n) * 10_000n - 1n) / bps
-        const cCand = uncHi < rM ? uncHi : rM
-        const lM = (m * 10_000n + bps - 1n) / bps
-        const minC = uncLo > lM ? uncLo : lM
-        if (cCand >= minC && (cCand * cap) / 10_000n >= m + offset) return cCand
-      }
-    }
-    return 0n
-  }
-
-  const solveExactFeeBoundary = (
-    budget: bigint,
-    rawBaseFloor: bigint,
-    rawFlatToll: bigint,
-    bps: bigint,
-    maxFeeBps: bigint | null,
-    activeT22Fee: Token2022TransferFee | null,
-    mode: 'hit' | 'pass',
-  ): bigint => {
-    if (budget <= 0n) return 0n
-    const effT22 = Boolean(activeT22Fee && activeT22Fee.bps > 0n && activeT22Fee.maxFee > 0n)
-    const t22Fee = effT22 ? activeT22Fee : null
-    const rawFeeAt = (c: bigint): bigint => {
-      const pct = (c * bps) / 10_000n
-      return (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
-    }
-    const grossFeeAt = (c: bigint): bigint => grossUpT22Fee(rawFeeAt(c), t22Fee)
-    const dAt = (c: bigint): bigint => grossFeeAt(c) - rawFeeAt(c)
-
-    const flatEndRaw = bps > 0n ? ((rawBaseFloor + 1n) * 10_000n - 1n) / bps : budget
-    const flatEnd = flatEndRaw < budget ? flatEndRaw : budget
-    let best = 0n
-
-    if (flatEnd >= 1n) {
-      const gFlat = grossFeeAt(1n)
-      if (mode === 'hit') {
-        const c1 = flatEnd < gFlat ? flatEnd : gFlat
-        const c2 =
-          maxFeeBps !== null && maxFeeBps > 0n && gFlat > 0n
-            ? ((gFlat * 10_000n - 1n) / maxFeeBps < flatEnd
-                ? (gFlat * 10_000n - 1n) / maxFeeBps
-                : flatEnd)
-            : 0n
-        best = c1 > c2 ? c1 : c2
-      } else {
-        if (
-          flatEnd > gFlat &&
-          (maxFeeBps === null || (flatEnd * maxFeeBps) / 10_000n >= gFlat)
-        ) {
-          best = flatEnd
-        }
-      }
-    }
-
-    if (bps <= 0n || budget <= flatEnd) return best
-    const cStart = flatEnd + 1n
-    const effCapMain = maxFeeBps !== null && maxFeeBps < 10_000n ? maxFeeBps : 10_000n
-
-    if (!t22Fee) {
-      if (mode === 'hit') {
-        const h1 = solveConstDHit(cStart, budget, bps, effCapMain, rawFlatToll, effCapMain === 10_000n)
-        if (h1 > best) best = h1
-        if (effCapMain !== 10_000n) {
-          const h2 = solveConstDHit(cStart, budget, bps, 10_000n, rawFlatToll, true)
-          if (h2 > best) best = h2
-        }
-      } else {
-        const p1 = solveConstDPass(cStart, budget, bps, effCapMain, rawFlatToll)
-        if (p1 > best && grossFeeAt(p1) < p1) best = p1
-      }
-      return best
-    }
-
-    const firstCGeD = (targetD: bigint, loBound = cStart, hiBound = budget): bigint => {
-      if (dAt(hiBound) < targetD) return hiBound + 1n
-      let lo = loBound
-      let hi = hiBound
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1n
-        if (dAt(mid) >= targetD) hi = mid
-        else lo = mid + 1n
-      }
-      return lo
-    }
-
-    const solveWindow = (wLo: bigint, wHi: bigint, effCap: bigint): bigint => {
-      if (wLo > wHi) return 0n
-      let curC = wHi
-      while (curC >= wLo) {
-        const curD = dAt(curC)
-        const c1 = firstCGeD(curD, wLo, curC)
-        if (mode === 'hit') {
-          const cand = solveConstDHit(c1, curC, bps, effCap, rawFlatToll + curD, effCap === 10_000n)
-          if (cand > 0n) return cand
-        } else {
-          const cand = solveConstDPass(c1, curC, bps, effCap, rawFlatToll + curD)
-          if (cand > 0n && grossFeeAt(cand) < cand) return cand
-        }
-        curC = c1 - 1n
-      }
-      return 0n
-    }
-
-    const dCap = 2n * t22Fee.maxFee
-    let cPropHi = budget
-    if (dAt(budget) === dCap) {
-      const cCapStart = firstCGeD(dCap, cStart, budget)
-      const capChecks = mode === 'hit' && effCapMain !== 10_000n ? [effCapMain, 10_000n] : [effCapMain]
-      for (const ec of capChecks) {
-        if (budget <= best) break
-        if (mode === 'hit') {
-          const cand = solveConstDHit(cCapStart, budget, bps, ec, rawFlatToll + dCap, ec === 10_000n)
-          if (cand > best) best = cand
-        } else {
-          const cand = solveConstDPass(cCapStart, budget, bps, ec, rawFlatToll + dCap)
-          if (cand > best && grossFeeAt(cand) < cand) best = cand
-        }
-      }
-      cPropHi = cCapStart - 1n
-    }
-
-    if (cPropHi >= cStart && cPropHi > best) {
-      const A = 10_000n - 2n * t22Fee.bps
-      const PERIOD = 20_000n
-      const searchProp = (effCap: bigint) => {
-        if (cPropHi <= best) return
-        if (bps >= effCap) {
-          if (mode === 'hit') {
-            const topLo = cPropHi - PERIOD + 1n > cStart ? cPropHi - PERIOD + 1n : cStart
-            const c1 = solveWindow(topLo, cPropHi, effCap)
-            if (c1 > best) best = c1
-            if (best < cStart) {
-              const botHi = cStart + PERIOD - 1n < cPropHi ? cStart + PERIOD - 1n : cPropHi
-              const c2 = solveWindow(cStart, botHi, effCap)
-              if (c2 > best) best = c2
-            }
-          } else if (rawFlatToll === 0n && dAt(cStart) === 0n) {
-            const c2Raw = firstCGeD(1n, cStart, cPropHi) - 1n
-            const c2 = c2Raw < cPropHi ? c2Raw : cPropHi
-            const cand = solveConstDPass(cStart, c2, bps, effCap, 0n)
-            if (cand > best && grossFeeAt(cand) < cand) best = cand
-          }
-          return
-        }
-        if (A <= 0n) return
-        const propDen = A * effCap - 10_000n * bps
-        const span = cPropHi - cStart + 1n
-        if (
-          span <= PERIOD ||
-          propDen === 0n ||
-          (mode === 'pass' && propDen > 0n) ||
-          (mode === 'hit' && propDen < 0n)
-        ) {
-          const wLo = cPropHi - PERIOD + 1n > cStart ? cPropHi - PERIOD + 1n : cStart
-          const cand = solveWindow(wLo, cPropHi, effCap)
-          if (cand > best) best = cand
-          return
-        }
-        const numFull = span / PERIOD
-        let loB = 0n
-        let hiB = numFull - 1n
-        let foundVal = 0n
-        while (loB <= hiB) {
-          const mid = (loB + hiB) >> 1n
-          const wHi = cPropHi - mid * PERIOD
-          const wLo = wHi - PERIOD + 1n
-          const cand = solveWindow(wLo, wHi, effCap)
-          if (cand > 0n) {
-            foundVal = cand
-            hiB = mid - 1n
-          } else {
-            loB = mid + 1n
-          }
-        }
-        if (foundVal > best) {
-          best = foundVal
-          return
-        }
-        if (foundVal === 0n) {
-          const remHi = cPropHi - numFull * PERIOD
-          if (remHi >= cStart && remHi > best) {
-            const cand = solveWindow(cStart, remHi, effCap)
-            if (cand > best) best = cand
-          }
-        }
-      }
-      searchProp(effCapMain)
-      if (mode === 'hit' && effCapMain !== 10_000n) {
-        searchProp(10_000n)
-      }
-    }
-    return best
-  }
-
-  // Codex R10 #5 + R16 #4: Solve exact fixed point `netMax + fee(netMax) <= availableBudget` for
-  // input-side Swap / Kamino Max while enforcing BOTH the gateway's `maxFeeBps` AND the wallet's
-  // 15% (`1_500 bps`) hard submission guard (`fee * 100 <= amount * 15`).
-  const solveInputSideMaxDetailedFromQuote = (
-    availableBudget: bigint,
-    grossQuotedAmount: bigint,
-    fq: {
-      billingMode?: string | null
-      relayerFee?: string | null
-      feeBps?: number | null
-      maxFeeBps?: number | null
-      minFlatFeeUnits?: string | null
-      feeTokenProgram?: string | null
-      feeMintTransferFee?: { bps?: unknown; maxFee?: unknown } | null
-    },
-    mintStr: string,
-    enforceWallet15PctCap = true,
-  ): { amount: bigint; fee: bigint; exactZeroChange: boolean } => {
-    if (availableBudget <= 0n) return { amount: 0n, fee: 0n, exactZeroChange: false }
-    if (fq.billingMode !== 'self_paying') return { amount: availableBudget, fee: 0n, exactZeroChange: true }
-    const grossQuotedFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
-    if (grossQuotedFee <= 0n) return { amount: availableBudget, fee: 0n, exactZeroChange: true }
-    const bps =
-      typeof fq.feeBps === 'number' && Number.isFinite(fq.feeBps)
-        ? BigInt(Math.max(0, Math.min(2_000, Math.trunc(fq.feeBps))))
-        : 0n
-    const rawTf = fq.feeMintTransferFee
-    const activeT22Fee: Token2022TransferFee | null =
-      fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID &&
-      mintStr !== WSOL_MINT &&
-      rawTf &&
-      typeof rawTf === 'object' &&
-      typeof rawTf.bps === 'number' &&
-      Number.isInteger(rawTf.bps) &&
-      rawTf.bps >= 0 &&
-      rawTf.bps <= 10_000 &&
-      typeof rawTf.maxFee === 'string' &&
-      /^(?:0|[1-9]\d*)$/.test(rawTf.maxFee)
-        ? {
-            epoch: 0n,
-            bps: BigInt(rawTf.bps),
-            maxFee: BigInt(rawTf.maxFee),
-          }
-        : null
-    const grossMinFlat =
-      typeof fq.minFlatFeeUnits === 'string' && /^\d+$/.test(fq.minFlatFeeUnits)
-        ? BigInt(fq.minFlatFeeUnits)
-        : 0n
-    const rawMinFlat = invertGrossUpT22Fee(grossMinFlat, activeT22Fee)
-    const rawQuotedFee = invertGrossUpT22Fee(grossQuotedFee, activeT22Fee)
-    const bpsFeeAtGross = grossQuotedAmount > 0n ? (grossQuotedAmount * bps) / 10_000n : 0n
-
-    let rawFlatToll = 0n
-    let rawBaseFloor = rawMinFlat
-    if (grossQuotedAmount > 0n && rawQuotedFee > rawMinFlat) {
-      const inferredToll = rawQuotedFee > bpsFeeAtGross ? rawQuotedFee - bpsFeeAtGross : 0n
-      if (rawMinFlat > 0n) {
-        rawFlatToll = inferredToll <= rawMinFlat ? inferredToll : rawMinFlat
-        rawBaseFloor = rawMinFlat - rawFlatToll
-      } else {
-        rawFlatToll = inferredToll
-        rawBaseFloor = 0n
-      }
-    }
-
-    const gatewayMaxFeeBps: bigint | null =
-      typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
-        ? BigInt(Math.trunc(fq.maxFeeBps))
-        : null
-    const effectivePaidCapBps: bigint | null = enforceWallet15PctCap
-      ? gatewayMaxFeeBps !== null && gatewayMaxFeeBps < 1_500n
-        ? gatewayMaxFeeBps
-        : 1_500n
-      : gatewayMaxFeeBps
-
-    const rawFeeFor = (cand: bigint): bigint => {
-      const pct = (cand * bps) / 10_000n
-      return (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
-    }
-    const grossFeeFor = (cand: bigint): bigint => grossUpT22Fee(rawFeeFor(cand), activeT22Fee)
-    const feeAcceptable = (cand: bigint): { ok: boolean; exceedsCap: boolean } => {
-      const rawFee = rawFeeFor(cand)
-      const grossFee = grossUpT22Fee(rawFee, activeT22Fee)
-      if (rawFee >= cand || grossFee >= cand) return { ok: false, exceedsCap: false }
-      if (effectivePaidCapBps !== null) {
-        const cap = (cand * effectivePaidCapBps) / 10_000n
-        if (rawFee > cap || grossFee > cap) return { ok: false, exceedsCap: true }
-      }
-      return { ok: true, exceedsCap: false }
-    }
-
-    let lo = 0n
-    let hi = availableBudget
-    while (lo < hi) {
-      const mid = (lo + hi + 1n) >> 1n
-      if (mid + grossFeeFor(mid) <= availableBudget) {
-        lo = mid
-      } else {
-        hi = mid - 1n
-      }
-    }
-    if (lo <= 0n) return { amount: 0n, fee: 0n, exactZeroChange: false }
-    const loCheck = feeAcceptable(lo)
-    if (loCheck.ok) {
-      const loFee = grossFeeFor(lo)
-      return { amount: lo, fee: loFee, exactZeroChange: lo + loFee === availableBudget }
-    }
-    const bestPass = solveExactFeeBoundary(
-      lo,
-      rawBaseFloor,
-      rawFlatToll,
-      bps,
-      effectivePaidCapBps,
-      activeT22Fee,
-      'pass',
-    )
-    if (bestPass > 0n && bestPass + grossFeeFor(bestPass) <= availableBudget && feeAcceptable(bestPass).ok) {
-      const passFee = grossFeeFor(bestPass)
-      return { amount: bestPass, fee: passFee, exactZeroChange: bestPass + passFee === availableBudget }
-    }
-    return { amount: 0n, fee: 0n, exactZeroChange: false }
-  }
-
-  const findLargestUnacceptableCandidate = (
-    availableBudget: bigint,
-    isUnacceptable: (cand: bigint) => boolean,
-    rawBaseFloor: bigint,
-    rawFlatToll: bigint,
-    bps: bigint,
-    maxFeeBps: bigint | null,
-    activeT22Fee: Token2022TransferFee | null,
-  ): bigint => {
-    if (availableBudget <= 0n) return 0n
-    if (isUnacceptable(availableBudget)) return availableBudget
-    const solved = solveExactFeeBoundary(
-      availableBudget,
-      rawBaseFloor,
-      rawFlatToll,
-      bps,
-      maxFeeBps,
-      activeT22Fee,
-      'hit',
-    )
-    return solved > 0n && isUnacceptable(solved) ? solved : 0n
-  }
-
-  /**
-   * Find the largest candidate in `[1, availableBudget]` where `feeAcceptable(cand)` is FALSE
-   * (so a hybrid gateway with micro-subsidy sponsors it at zero fee). Returns `0n` if none exists.
-   */
-  const solveMaxSponsoredInputFromQuote = (
-    availableBudget: bigint,
-    grossQuotedAmount: bigint,
-    fq: {
-      billingMode?: string | null
-      relayerFee?: string | null
-      feeBps?: number | null
-      maxFeeBps?: number | null
-      minFlatFeeUnits?: string | null
-      feeTokenProgram?: string | null
-      feeMintTransferFee?: { bps?: unknown; maxFee?: unknown } | null
-    },
-    mintStr: string,
-  ): bigint => {
-    if (availableBudget <= 0n || fq.billingMode !== 'self_paying') return 0n
-    const grossQuotedFee = parseBigIntSafe(fq.relayerFee || '0') ?? 0n
-    if (grossQuotedFee <= 0n) return 0n
-    const bps =
-      typeof fq.feeBps === 'number' && Number.isFinite(fq.feeBps)
-        ? BigInt(Math.max(0, Math.min(2_000, Math.trunc(fq.feeBps))))
-        : 0n
-    const rawTf = fq.feeMintTransferFee
-    const activeT22Fee: Token2022TransferFee | null =
-      fq.feeTokenProgram === TOKEN_2022_PROGRAM_ID &&
-      mintStr !== WSOL_MINT &&
-      rawTf &&
-      typeof rawTf === 'object' &&
-      typeof rawTf.bps === 'number' &&
-      Number.isInteger(rawTf.bps) &&
-      rawTf.bps >= 0 &&
-      rawTf.bps <= 10_000 &&
-      typeof rawTf.maxFee === 'string' &&
-      /^(?:0|[1-9]\d*)$/.test(rawTf.maxFee)
-        ? { epoch: 0n, bps: BigInt(rawTf.bps), maxFee: BigInt(rawTf.maxFee) }
-        : null
-    const grossMinFlat =
-      typeof fq.minFlatFeeUnits === 'string' && /^\d+$/.test(fq.minFlatFeeUnits)
-        ? BigInt(fq.minFlatFeeUnits)
-        : 0n
-    const rawMinFlat = invertGrossUpT22Fee(grossMinFlat, activeT22Fee)
-    const rawQuotedFee = invertGrossUpT22Fee(grossQuotedFee, activeT22Fee)
-    const bpsFeeAtGross = grossQuotedAmount > 0n ? (grossQuotedAmount * bps) / 10_000n : 0n
-    let rawFlatToll = 0n
-    let rawBaseFloor = rawMinFlat
-    if (grossQuotedAmount > 0n && rawQuotedFee > rawMinFlat) {
-      const inferredToll = rawQuotedFee > bpsFeeAtGross ? rawQuotedFee - bpsFeeAtGross : 0n
-      if (rawMinFlat > 0n) {
-        rawFlatToll = inferredToll <= rawMinFlat ? inferredToll : rawMinFlat
-        rawBaseFloor = rawMinFlat - rawFlatToll
-      } else {
-        rawFlatToll = inferredToll
-        rawBaseFloor = 0n
-      }
-    }
-    const maxFeeBps: bigint | null =
-      typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
-        ? BigInt(Math.trunc(fq.maxFeeBps))
-        : null
-    const isUnacceptable = (cand: bigint): boolean => {
-      const pct = (cand * bps) / 10_000n
-      const rawFee = (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
-      const grossFee = grossUpT22Fee(rawFee, activeT22Fee)
-      if (rawFee >= cand || grossFee >= cand) return true
-      if (maxFeeBps !== null) {
-        const cap = (cand * maxFeeBps) / 10_000n
-        if (rawFee > cap || grossFee > cap) return true
-      }
-      return false
-    }
-    return findLargestUnacceptableCandidate(
-      availableBudget,
-      isUnacceptable,
-      rawBaseFloor,
-      rawFlatToll,
-      bps,
-      maxFeeBps,
-      activeT22Fee,
-    )
-  }
-
-  // Codex R16 #1-#6: Unified exact ExecViaEscrow Max solver shared by Swap Max and Kamino Max.
-  // Evaluates every candidate funding budget (pair, top single note with `omitNf1 = true`, and
-  // merged total for Kamino > 2 notes when beneficial), enforces strict `twoOutBudget = budget - 1`
-  // on 2-output quotes (never applying 2-output sponsorship to a zero-change 1-output spend),
-  // enforces the wallet's 15% submission cap, handles `AMOUNT_TOO_SMALL` via 10^12 -> 10^18 -> omitted
-  // amount tariff discovery, and verifies every solved amount against real note selection.
-  const solveExecMaxAcrossBudgets = async (params: {
-    client: AudrenGatewayClient
-    cluster: 'mainnet' | 'devnet'
-    mint: string
-    feeModel: string | null | undefined
-    missingAtaCount: number
-    extraAtaMints: string[]
-    targetProgramId?: string
-    pinnedRelayer?: string
-    budgets: Array<{
-      budget: bigint
-      omitNf1: boolean
-      selectedTotalFor: (spendPlusFee: bigint) => bigint
-      omitNf1For: (spendPlusFee: bigint) => boolean
-    }>
-    isCurrent: () => boolean
-    onHydrateQuote?: (fq: Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>) => void
-  }): Promise<{
-    bestAmt: bigint
-    feeMintMismatch: boolean
-    sawAmountTooSmall: boolean
-  }> => {
-    const isAmountTooSmallErr = (e: unknown): boolean =>
-      (e instanceof AudrenGatewayError &&
-        (e.code === 'AMOUNT_TOO_SMALL' || (e.status === 400 && /too small|maxFeeBps|fee cap/i.test(e.message)))) ||
-      (typeof e === 'object' &&
-        e !== null &&
-        (e as { code?: unknown }).code === 'AMOUNT_TOO_SMALL')
-
-    const callQuote = async (
-      amount: bigint | undefined,
-      outputCount: 1 | 2,
-      omitNf1: boolean,
-    ) =>
-      await params.client.getFeeQuote({
-        cluster: params.cluster,
-        op: 'exec_escrow',
-        mint: params.mint,
-        ...(amount !== undefined ? { amount: amount.toString() } : {}),
-        feeOnOutput: false,
-        outputCount,
-        omitNf1,
-        ...(params.missingAtaCount > 0
-          ? { missingAtaCount: params.missingAtaCount, extraAtaMints: params.extraAtaMints }
-          : {}),
-        ...(params.targetProgramId ? { targetProgramId: params.targetProgramId } : {}),
-        ...(params.pinnedRelayer ? { relayerPubkey: params.pinnedRelayer } : {}),
-      })
-
-    let sawAmountTooSmall = false
-    const fetchTariff = async (
-      probeAmt: bigint,
-      outputCount: 1 | 2,
-      omitNf1: boolean,
-    ): Promise<{
-      fq: Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>
-      quotedAmt: bigint
-      usedFallback: boolean
-    } | null> => {
-      try {
-        const fq = await callQuote(probeAmt, outputCount, omitNf1)
-        return { fq, quotedAmt: probeAmt, usedFallback: false }
-      } catch (err) {
-        if (!params.isCurrent()) return null
-        if (!isAmountTooSmallErr(err)) throw err
-        sawAmountTooSmall = true
-        const ref1 = probeAmt > 1_000_000_000_000n ? probeAmt * 10n : 1_000_000_000_000n
-        const fallbackAmounts: Array<bigint | undefined> = [
-          ref1,
-          1_000_000_000_000_000_000n,
-          undefined,
-        ]
-        for (const candRef of fallbackAmounts) {
-          if (candRef !== undefined && candRef === probeAmt) continue
-          try {
-            const fq = await callQuote(candRef, outputCount, omitNf1)
-            return { fq, quotedAmt: candRef ?? 0n, usedFallback: true }
-          } catch (refErr) {
-            if (!params.isCurrent()) return null
-            if (!isAmountTooSmallErr(refErr)) throw refErr
-          }
-        }
-        return null
-      }
-    }
-
-    const verifyExactCandidate = async (
-      cand: bigint,
-      b: (typeof params.budgets)[number],
-    ): Promise<boolean> => {
-      if (cand <= 0n || cand > b.budget) return false
-      const sel1 = b.selectedTotalFor(cand)
-      const outFor0Fee: 1 | 2 = sel1 > cand ? 2 : 1
-      const omitFor0Fee = b.omitNf1For(cand)
-      try {
-        const vFq = await callQuote(cand, outFor0Fee, omitFor0Fee)
-        if (!params.isCurrent()) return false
-        if (vFq.billingMode === 'sponsored') {
-          return sel1 >= cand
-        }
-        const fee = parseBigIntSafe(vFq.relayerFee || '0') ?? 0n
-        if (fee <= 0n) return sel1 >= cand
-        if (fee * 100n > cand * 15n) return false
-        const totalNeeded = cand + fee
-        if (totalNeeded > b.budget) return false
-        const selTotal = b.selectedTotalFor(totalNeeded)
-        if (selTotal < totalNeeded) return false
-        const actualOut: 1 | 2 = selTotal > totalNeeded ? 2 : 1
-        const actualOmit = b.omitNf1For(totalNeeded)
-        if (actualOut === outFor0Fee && actualOmit === omitFor0Fee) {
-          return true
-        }
-        const vFq2 = await callQuote(cand, actualOut, actualOmit)
-        if (!params.isCurrent()) return false
-        if (vFq2.billingMode === 'sponsored') {
-          return actualOut === 2 ? sel1 > cand : sel1 === cand
-        }
-        const fee2 = parseBigIntSafe(vFq2.relayerFee || '0') ?? 0n
-        return (
-          fee2 * 100n <= cand * 15n &&
-          cand + fee2 <= b.budget &&
-          b.selectedTotalFor(cand + fee2) >= cand + fee2 &&
-          (b.selectedTotalFor(cand + fee2) > cand + fee2 ? 2 : 1) === actualOut
-        )
-      } catch {
-        return false
-      }
-    }
-
-    let bestAmt = 0n
-    let hydrated = false
-    for (const b of params.budgets) {
-      if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-      if (b.budget <= 0n || b.budget <= bestAmt) continue
-
-      // 1) Evaluate 1-output (exact zero-change) against `b.budget`
-      const t1 = await fetchTariff(b.budget, 1, b.omitNf1)
-      if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-      if (t1) {
-        if (!hydrated) {
-          hydrated = true
-          if (t1.fq.feeMint && t1.fq.feeMint !== params.mint) {
-            return { bestAmt: b.budget, feeMintMismatch: true, sawAmountTooSmall: false }
-          }
-          params.onHydrateQuote?.(t1.fq)
-        }
-        if (t1.fq.billingMode === 'sponsored' && !t1.usedFallback && b.selectedTotalFor(b.budget) === b.budget) {
-          if (b.budget > bestAmt) bestAmt = b.budget
-          continue
-        }
-        const solved1 = solveInputSideMaxDetailedFromQuote(
-          b.budget,
-          t1.quotedAmt,
-          t1.fq,
-          params.mint,
-          true,
-        )
-        if (
-          solved1.amount > bestAmt &&
-          solved1.exactZeroChange &&
-          b.selectedTotalFor(solved1.amount + solved1.fee) === b.budget &&
-          b.omitNf1For(solved1.amount + solved1.fee) === b.omitNf1
-        ) {
-          if (!t1.usedFallback || (await verifyExactCandidate(solved1.amount, b))) {
-            bestAmt = solved1.amount
-          }
-        }
-      }
-
-      // 2) Evaluate 2-output strictly capped at `twoOutBudget = b.budget - 1` so a 2-output quote
-      //    can NEVER return a zero-change 1-output spend (fixes Codex R16 #1 `98 -> 97`).
-      const twoOutBudget =
-        b.selectedTotalFor(b.budget) === b.budget && b.budget > 1n ? b.budget - 1n : b.budget
-      if (twoOutBudget <= 0n || twoOutBudget <= bestAmt) continue
-
-      const twoOutOmit = b.omitNf1For(twoOutBudget)
-      const t2 = await fetchTariff(twoOutBudget, 2, twoOutOmit)
-      if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-      if (!t2) continue
-      if (!hydrated) {
-        hydrated = true
-        if (t2.fq.feeMint && t2.fq.feeMint !== params.mint) {
-          return { bestAmt: b.budget, feeMintMismatch: true, sawAmountTooSmall: false }
-        }
-        params.onHydrateQuote?.(t2.fq)
-      }
-
-      if (t2.fq.billingMode === 'sponsored' && !t2.usedFallback && b.selectedTotalFor(twoOutBudget) > twoOutBudget) {
-        if (twoOutBudget > bestAmt) bestAmt = twoOutBudget
-        continue
-      }
-
-      // 2a) Paid 2-output max <= twoOutBudget (with 15% wallet cap & exact change verification)
-      const solved2 = solveInputSideMaxDetailedFromQuote(
-        twoOutBudget,
-        t2.quotedAmt,
-        t2.fq,
-        params.mint,
-        true,
-      )
-      if (solved2.amount > bestAmt && solved2.amount <= twoOutBudget) {
-        const total2 = solved2.amount + solved2.fee
-        const sel2 = b.selectedTotalFor(total2)
-        if (
-          total2 <= b.budget &&
-          sel2 > total2 &&
-          b.omitNf1For(total2) === twoOutOmit &&
-          (!t2.usedFallback || (await verifyExactCandidate(solved2.amount, b)))
-        ) {
-          bestAmt = solved2.amount
-        }
-      }
-
-      // 2b) Hybrid micro-subsidized candidate <= twoOutBudget (and 1-output candidate <= b.budget)
-      if (params.feeModel === 'hybrid' || bestAmt === 0n) {
-        const spCand2 = solveMaxSponsoredInputFromQuote(
-          twoOutBudget,
-          t2.quotedAmt,
-          t2.fq,
-          params.mint,
-        )
-        const spCand1 = t1
-          ? solveMaxSponsoredInputFromQuote(b.budget, t1.quotedAmt, t1.fq, params.mint)
-          : 0n
-        const spCandidates: bigint[] = []
-        if (spCand2 > bestAmt) spCandidates.push(spCand2)
-        if (spCand1 > bestAmt && spCand1 !== spCand2) spCandidates.push(spCand1)
-        spCandidates.sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
-        for (const spCand of spCandidates) {
-          if (spCand <= bestAmt) break
-          try {
-            const spOmit = b.omitNf1For(spCand)
-            const spOut: 1 | 2 = b.selectedTotalFor(spCand) > spCand ? 2 : 1
-            const spFq = await callQuote(spCand, spOut, spOmit)
-            if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-            if (spFq.billingMode === 'sponsored') {
-              bestAmt = spCand
-              break
-            }
-            if (spOmit !== twoOutOmit && spFq.billingMode === 'self_paying') {
-              const paidSub = solveInputSideMaxDetailedFromQuote(
-                spOut === 2 ? twoOutBudget : b.budget,
-                spCand,
-                spFq,
-                params.mint,
-                true,
-              )
-              if (
-                paidSub.amount > bestAmt &&
-                b.omitNf1For(paidSub.amount + paidSub.fee) === spOmit &&
-                (spOut === 2
-                  ? b.selectedTotalFor(paidSub.amount + paidSub.fee) > paidSub.amount + paidSub.fee
-                  : paidSub.exactZeroChange && b.selectedTotalFor(paidSub.amount + paidSub.fee) === b.budget)
-              ) {
-                bestAmt = paidSub.amount
-              }
-              const spSub = solveMaxSponsoredInputFromQuote(
-                spCand > 1n ? spCand - 1n : 0n,
-                spCand,
-                spFq,
-                params.mint,
-              )
-              if (spSub > bestAmt && b.omitNf1For(spSub) === spOmit) {
-                const spSubOut: 1 | 2 = b.selectedTotalFor(spSub) > spSub ? 2 : 1
-                const vSpSub = await callQuote(spSub, spSubOut, spOmit)
-                if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-                if (vSpSub.billingMode === 'sponsored') {
-                  bestAmt = spSub
-                  break
-                }
-              }
-            }
-          } catch {
-            // ignore optional hybrid verification miss
-          }
-        }
-      }
-    }
-
-    return { bestAmt, feeMintMismatch: false, sawAmountTooSmall }
   }
 
   const handleClickMaxSwap = async () => {
@@ -11309,7 +10465,7 @@ export function LiveWalletVault({
     if (kaminoNotes.length === 0 || grossMax <= 0n) return
     const mySeq = ++maxKaminoSeqRef.current
     const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
-    if (!useRelayer || feeOnOutput) {
+    if (!useRelayer || (feeOnOutput && kaminoNotes.length <= 2)) {
       setQuotingMaxKamino(false)
       setKaminoAmount(formatUnitsExact(grossMax, 6))
       return
@@ -11333,7 +10489,7 @@ export function LiveWalletVault({
           : info?.relayerPubkey
       const ataProbeKey = `${targetAction}|${targetShard}`
       let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
-      if (!probedAtas) {
+      if (!feeOnOutput && !probedAtas) {
         const vaultAuth = deriveVaultAuthPdaSync(0).address
         const escrowPda = deriveEscrowPdaSync(0, targetShard).address
         const outVaultAta = deriveAssociatedTokenAddressSync(
@@ -11387,7 +10543,7 @@ export function LiveWalletVault({
         })
         return sel ? sel.reduce((s, n) => s + n.amount, 0n) : kaminoMaxPair
       }
-      let mergeFees = 0n
+      let perMergeFee = 0n
       // Account for shielded consolidation fees when > 2 notes must be merged on a paid gateway
       if (kaminoNotes.length > 2 && info?.relayerShieldedAddress) {
         try {
@@ -11401,28 +10557,29 @@ export function LiveWalletVault({
             ...(pinned ? { relayerPubkey: pinned } : {}),
           })
           if (!isCurrent()) return
-          const perMergeFee =
+          perMergeFee =
             mergeFq.billingMode === 'self_paying' ? (parseBigIntSafe(mergeFq.relayerFee || '0') ?? 0n) : 0n
-          mergeFees = perMergeFee * BigInt(kaminoNotes.length - 2)
         } catch {
           // ignore optional merge fee preview failure
         }
       }
-      const availableAfterMerges = grossMax > mergeFees ? grossMax - mergeFees : 0n
-      const kaminoBudgets: Array<{
-        budget: bigint
-        omitNf1: boolean
-        selectedTotalFor: (spendPlusFee: bigint) => bigint
-        omitNf1For: (spendPlusFee: bigint) => boolean
-      }> = []
-      // Codex R16 #6: Only use the merged budget when merging >2 notes actually yields MORE spendable
-      // units than the top 2-note pair without merging! Always evaluate direct pair (and single note) too.
-      if (kaminoNotes.length > 2 && availableAfterMerges > kaminoMaxPair) {
+      // Codex R17 #2 & #4: Optimal partial-consolidation budget over all top-k subsets (k=3..N),
+      // honoring any pinned note identically to `planMultiNoteSpend`.
+      const bestMergedBudget = computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
+      if (feeOnOutput) {
+        const feeOnOutMax = bestMergedBudget > kaminoMaxPair ? bestMergedBudget : kaminoMaxPair
+        setKaminoAmount(formatUnitsExact(feeOnOutMax, 6))
+        return
+      }
+      const kaminoBudgets: ExecMaxBudgetSpec[] = []
+      // Codex R16 #6 + R17 #2/#3 + Claude R17 #1: Merging k >= 3 notes via k - 2 merges always leaves
+      // 2 notes for the final ExecViaEscrow spend, so omitNf1 MUST be false (never economyMode).
+      if (bestMergedBudget > kaminoMaxPair) {
         kaminoBudgets.push({
-          budget: availableAfterMerges,
-          omitNf1: economyMode,
-          selectedTotalFor: () => availableAfterMerges,
-          omitNf1For: () => economyMode,
+          budget: bestMergedBudget,
+          omitNf1: false,
+          selectedTotalFor: () => bestMergedBudget,
+          omitNf1For: () => false,
         })
       }
       if (kaminoMaxPair > 0n) {
@@ -11454,8 +10611,8 @@ export function LiveWalletVault({
         cluster: 'mainnet',
         mint: kaminoInMint,
         feeModel: info?.feeModel,
-        missingAtaCount: probedAtas.missingCount,
-        extraAtaMints: probedAtas.extraAtaMints,
+        missingAtaCount: probedAtas?.missingCount ?? 0,
+        extraAtaMints: probedAtas?.extraAtaMints ?? [],
         targetProgramId,
         pinnedRelayer: pinned ?? undefined,
         budgets: kaminoBudgets,
@@ -16666,7 +15823,8 @@ export function LiveWalletVault({
                       </div>
                       {kaminoQuote && kaminoQuoteMatches ? (() => {
                         const expectedBig = parseBigIntSafe(kaminoQuote.expectedOut) ?? 0n
-                        const grossMin = (expectedBig * 9_850n) / 10_000n
+                        const rawGrossMin = (expectedBig * 9_850n) / 10_000n
+                        const grossMin = expectedBig > 0n && rawGrossMin === 0n ? 1n : rawGrossMin
                         const outFee =
                           useRelayer &&
                           activeKaminoFeePreview &&
@@ -16773,8 +15931,12 @@ export function LiveWalletVault({
                           kaminoQuote && kaminoQuoteMatches
                             ? parseBigIntSafe(kaminoQuote.expectedOut)
                             : null
-                        const grossMinAtClick =
+                        const rawGrossMinAtClick =
                           expectedBigAtClick !== null ? (expectedBigAtClick * 9_850n) / 10_000n : null
+                        const grossMinAtClick =
+                          rawGrossMinAtClick !== null && expectedBigAtClick !== null && expectedBigAtClick > 0n && rawGrossMinAtClick === 0n
+                            ? 1n
+                            : rawGrossMinAtClick
                         const outFeeAtClick =
                           useRelayer &&
                           activeKaminoFeePreview &&

@@ -93,6 +93,7 @@ const SAVE_CLOCK_STORAGE_KEY = 'audren:v2:save-clock'
 // Scoped per-key so clearing Devnet or Wallet B NEVER affects Mainnet or Wallet A, while any
 // in-flight save to `key` whose `savedAtMs <= clearClock(key)` is atomically rejected in both tabs.
 const clearClockByKey = new Map<string, number>()
+const pendingMintMetaBySlot = new Map<string, Record<string, PersistedMintMeta>>()
 
 function clearClockStorageKey(key: string): string {
   return `${key}:cleared`
@@ -191,32 +192,15 @@ async function withStorageKeyLock<T>(key: string, fn: () => Promise<T>): Promise
   return await fn()
 }
 
-function nowMonotonicOrderMs(): number {
-  try {
-    if (
-      typeof performance !== 'undefined' &&
-      typeof performance.timeOrigin === 'number' &&
-      typeof performance.now === 'function'
-    ) {
-      return performance.timeOrigin + performance.now()
-    }
-  } catch {
-    // ignore
-  }
-  return Date.now()
-}
-
 function postVaultSyncEvent(
-  type: 'saved' | 'cleared',
+  type: 'save_start' | 'saved' | 'cleared',
   key: string,
   opId: string,
-  startedWallMs?: number,
-  startedPerfMs?: number,
 ): void {
   try {
     if (typeof BroadcastChannel === 'function') {
       const bc = new BroadcastChannel(VAULT_SYNC_CHANNEL_NAME)
-      bc.postMessage({ type, key, opId, startedWallMs, startedPerfMs })
+      bc.postMessage({ type, key, opId })
       bc.close()
     }
   } catch {
@@ -224,13 +208,24 @@ function postVaultSyncEvent(
   }
 }
 
+// Codex R17 #10: Pure Lamport causal ordering across tabs via BroadcastChannel (zero wall-clock
+// dependence). When `announceStart` is true, opening the watcher synchronously announces
+// `save_start` so any EARLIER in-flight save whose channel is already open supersedes itself
+// immediately, whereas a LATER save never receives an older peer's earlier `save_start` — even
+// across arbitrary backwards wall-clock jumps (`2000 -> 1900`).
 function openPeerSyncWatcher(
   key: string,
   opId: string,
-  myStartedWallMs: number,
-  myStartedPerfMs: number,
-): { isPeerSuperseded: () => boolean; close: () => void } {
-  let superseded = false
+  announceStart = true,
+): {
+  isPeerCleared: () => boolean
+  isPeerSuperseded: () => boolean
+  getPeerSavedCount: () => number
+  close: () => void
+} {
+  let peerCleared = false
+  let peerNewerStarted = false
+  let peerSavedCount = 0
   let bc: BroadcastChannel | null = null
   try {
     if (typeof BroadcastChannel === 'function') {
@@ -241,34 +236,31 @@ function openPeerSyncWatcher(
           type?: unknown
           key?: unknown
           opId?: unknown
-          startedWallMs?: unknown
-          startedPerfMs?: unknown
         } | null
         if (!msg || msg.key !== key || msg.opId === opId) return
         if (msg.type === 'cleared') {
-          superseded = true
+          peerCleared = true
+          return
+        }
+        if (msg.type === 'save_start') {
+          peerNewerStarted = true
           return
         }
         if (msg.type === 'saved') {
-          // Claude R16 #7 / Codex R16 Storage #2: An older peer save committing late must NEVER
-          // cancel a newer in-progress save when Web Locks is unavailable. Supersede ONLY if the
-          // committing peer started after (or on the same wall ms with a later monotonic start).
-          const peerWall = typeof msg.startedWallMs === 'number' ? msg.startedWallMs : Number.POSITIVE_INFINITY
-          const peerPerf = typeof msg.startedPerfMs === 'number' ? msg.startedPerfMs : Number.POSITIVE_INFINITY
-          if (
-            peerWall > myStartedWallMs ||
-            (peerWall === myStartedWallMs && peerPerf >= myStartedPerfMs)
-          ) {
-            superseded = true
-          }
+          peerSavedCount += 1
         }
+      }
+      if (announceStart) {
+        bc.postMessage({ type: 'save_start', key, opId })
       }
     }
   } catch {
     bc = null
   }
   return {
-    isPeerSuperseded: () => superseded,
+    isPeerCleared: () => peerCleared,
+    isPeerSuperseded: () => peerCleared || peerNewerStarted,
+    getPeerSavedCount: () => peerSavedCount,
     close: () => {
       try {
         bc?.close()
@@ -717,19 +709,21 @@ async function idbSet(
     expectedClearSeq?: number | null
     expectedRevision?: number | null
     expectedLsRevision?: number | null
+    entryLsClearClock?: number
+    strictRevisionCas?: boolean
     walletClearKey?: string
     walletClearGen?: number
     saveSlot?: string
     saveSeq?: number
     opId?: string
-    startedWallMs?: number
-    startedPerfMs?: number
     isPeerSuperseded?: () => boolean
   },
 ): Promise<IdbSetResult> {
   const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
   const isStaleClear = (): boolean =>
     (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch ||
+    (options?.entryLsClearClock !== undefined &&
+      readLocalStorageClearClock(key) > options.entryLsClearClock) ||
     (options?.walletClearKey !== undefined &&
       options?.walletClearGen !== undefined &&
       (walletClearGenByScope.get(options.walletClearKey) ?? 0) !== options.walletClearGen) ||
@@ -765,9 +759,10 @@ async function idbSet(
     }
     if (
       latestLsRaw !== null &&
-      incomingOrder.savedAtMs > 0 &&
-      (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
-        (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
+      ((options?.strictRevisionCas && latestLsOrder.revision !== expectedLsRev) ||
+        (incomingOrder.savedAtMs > 0 &&
+          (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
+            (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))))
     ) {
       return { status: 'newer_in_idb', value: latestLsRaw }
     }
@@ -784,7 +779,7 @@ async function idbSet(
     writePersistedRevision(key, nextRev)
     window.localStorage.setItem(key, finalVal)
     if (options?.opId) {
-      postVaultSyncEvent('saved', key, options.opId, options.startedWallMs, options.startedPerfMs)
+      postVaultSyncEvent('saved', key, options.opId)
     }
     return { status: 'written' }
   }
@@ -877,28 +872,34 @@ async function idbSet(
           const latestLsRaw = readLocalStorageRaw(key)
           const latestLsOrder = extractEnvelopeOrder(latestLsRaw)
           const expectedLsRev = options?.expectedLsRevision ?? preFallbackOrder.revision
-          // Codex R14 #6: Reject strictly newer `savedAtMs` unconditionally; on an exact same-ms
-          // tie (`curOrder.savedAtMs === writtenOrder.savedAtMs`), reject ONLY if another tab
-          // committed a higher `revision` AFTER this save sampled `expectedRevision` (or if
-          // `expectedRevision` was unavailable), so sequential cross-tab saves within the same
-          // millisecond with localStorage disabled are never dropped while concurrent races still fail closed.
+          // Codex R14 #6 + R17 #8: Reject strictly newer `savedAtMs` unconditionally; on an exact
+          // same-ms tie reject if another tab committed a higher `revision`; and when
+          // `strictRevisionCas` is enabled (additive mint metadata merge), reject ANY revision
+          // change so a concurrent peer mint save is re-read and merged instead of overwritten.
+          const idbRevChanged =
+            Boolean(options?.strictRevisionCas) &&
+            options?.expectedRevision !== undefined &&
+            options.expectedRevision !== null &&
+            curOrder.revision !== options.expectedRevision
           const idbNewerSameMs =
-            curRaw !== null &&
-            writtenOrder.savedAtMs > 0 &&
-            (curOrder.savedAtMs > writtenOrder.savedAtMs ||
-              (curOrder.savedAtMs === writtenOrder.savedAtMs &&
-                (options?.expectedRevision === undefined ||
-                  options.expectedRevision === null ||
-                  curOrder.revision > options.expectedRevision)))
+            idbRevChanged ||
+            (curRaw !== null &&
+              writtenOrder.savedAtMs > 0 &&
+              (curOrder.savedAtMs > writtenOrder.savedAtMs ||
+                (curOrder.savedAtMs === writtenOrder.savedAtMs &&
+                  (options?.expectedRevision === undefined ||
+                    options.expectedRevision === null ||
+                    curOrder.revision > options.expectedRevision))))
           if (idbNewerSameMs) {
-            outcome = { status: 'newer_in_idb', value: curRaw! }
+            outcome = { status: 'newer_in_idb', value: curRaw ?? '' }
             return
           }
           if (
             latestLsRaw !== null &&
-            writtenOrder.savedAtMs > 0 &&
-            (latestLsOrder.savedAtMs > writtenOrder.savedAtMs ||
-              (latestLsOrder.savedAtMs === writtenOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
+            ((options?.strictRevisionCas && latestLsOrder.revision !== expectedLsRev) ||
+              (writtenOrder.savedAtMs > 0 &&
+                (latestLsOrder.savedAtMs > writtenOrder.savedAtMs ||
+                  (latestLsOrder.savedAtMs === writtenOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))))
           ) {
             outcome = { status: 'newer_in_idb', value: latestLsRaw }
             return
@@ -951,9 +952,10 @@ async function idbSet(
         }
         if (
           latestLsRaw !== null &&
-          incomingOrder.savedAtMs > 0 &&
-          (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
-            (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))
+          ((options?.strictRevisionCas && latestLsOrder.revision !== expectedLsRev) ||
+            (incomingOrder.savedAtMs > 0 &&
+              (latestLsOrder.savedAtMs > incomingOrder.savedAtMs ||
+                (latestLsOrder.savedAtMs === incomingOrder.savedAtMs && latestLsOrder.revision > expectedLsRev))))
         ) {
           return { status: 'newer_in_idb', value: latestLsRaw }
         }
@@ -970,7 +972,7 @@ async function idbSet(
         if (isStaleClear()) return { status: 'cleared' }
         window.localStorage.setItem(key, finalVal)
         if (options?.opId) {
-          postVaultSyncEvent('saved', key, options.opId, options.startedWallMs, options.startedPerfMs)
+          postVaultSyncEvent('saved', key, options.opId)
         }
         return { status: 'written' }
       }
@@ -981,7 +983,7 @@ async function idbSet(
   }
   if (outcome.status === 'written') {
     if (options?.opId) {
-      postVaultSyncEvent('saved', key, options.opId, options.startedWallMs, options.startedPerfMs)
+      postVaultSyncEvent('saved', key, options.opId)
     }
     // Retire any stale fallback copy in localStorage ONLY if it is still unchanged or <= our written revision.
     removeLocalStorageIfUnchangedOrOlder(key, preFallbackVal, writtenOrder)
@@ -1454,31 +1456,40 @@ export async function saveEncryptedMintMeta(
   walletScope = 'local',
 ): Promise<void> {
   if (typeof window === 'undefined') return
-  // Codex R8 #5 & R10 #2: Capture synchronous wallet clear generation AND per-slot save sequence
-  // BEFORE awaiting AES-GCM encryption so an in-flight older or pre-clear save can NEVER commit
-  // over a newer save or after `clearEncryptedCompactStore`.
+  // Codex R8 #5 & R10 #2 + R17 #7/#8/#9: Capture synchronous clear watermarks AND accumulate
+  // additive same-tab mint metadata BEFORE any async work so neither a concurrent cross-tab clear
+  // nor overlapping same-tab / cross-tab mint saves can resurrect cleared state or lose a mint.
   const wClearKey = walletClearScopeKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const wClearGen = walletClearGenByScope.get(wClearKey) ?? 0
   const saveSlot = `${wClearKey}:mints`
   const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
   saveSeqBySlot.set(saveSlot, mySaveSeq)
+  pendingMintMetaBySlot.set(saveSlot, { ...(pendingMintMetaBySlot.get(saveSlot) ?? {}), ...meta })
   const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const opId = makeVaultSyncOpId()
   const startedWallMs = Date.now()
-  const startedPerfMs = nowMonotonicOrderMs()
+  const entryLsClearClock = readLocalStorageClearClock(key)
+  const entryKnownClearClock = readPersistedClearClock(key)
+  const peerWatcher = openPeerSyncWatcher(key, opId, false)
+  const isCleared = (): boolean =>
+    (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
+    readLocalStorageClearClock(key) > entryLsClearClock ||
+    peerWatcher.isPeerCleared()
   try {
     await withStorageKeyLock(key, async () => {
-      const peerWatcher = openPeerSyncWatcher(key, opId, startedWallMs, startedPerfMs)
-      const isSuperseded = (): boolean =>
-        (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
-        (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq ||
-        peerWatcher.isPeerSuperseded()
-      try {
-        if (isSuperseded()) return
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (isCleared()) return
         const lsRaw = readLocalStorageRaw(key)
         const lsOrder = extractEnvelopeOrder(lsRaw)
         const startState = await readIdbStartState(key)
-        if (isSuperseded()) return
+        if (isCleared()) return
+        if (
+          startState &&
+          startState.clearClock > entryKnownClearClock &&
+          startState.clearClock >= startedWallMs
+        ) {
+          return
+        }
         // Codex R16 Storage #1: Floor `savedAtMs` against the existing record's timestamp so a
         // backwards system-clock jump with `localStorage` disabled never silently discards a save.
         const capturedSavedAtMs = Math.max(
@@ -1486,9 +1497,9 @@ export async function saveEncryptedMintMeta(
           startState?.savedAtMs ?? 0,
           lsOrder.savedAtMs,
         )
-        // Claude R16 Out-of-Scope #12: Merge additive learned mint metadata with any valid existing
-        // peer record under the lock so Tab B saving MintY never clobbers Tab A's MintX decimals.
-        let mergedMeta: Record<string, PersistedMintMeta> = meta
+        // Codex R17 #8 & #9: Decrypt and merge BOTH usable IndexedDB AND usable localStorage
+        // fallback records (ordered older -> newer) plus accumulated same-tab pending mints so
+        // IDB outage recovery and concurrent cross-tab/same-tab mint writes never drop a mint.
         const lsClearNow = readLocalStorageClearClock(key)
         const idbClearNow = startState?.clearClock ?? 0
         const idbRawUsable =
@@ -1497,44 +1508,65 @@ export async function saveEncryptedMintMeta(
             ? startState.raw
             : null
         const lsRawUsable =
-          !idbRawUsable &&
           lsRaw &&
-          !(Math.max(lsClearNow, idbClearNow) > 0 && lsOrder.savedAtMs > 0 && lsOrder.savedAtMs <= Math.max(lsClearNow, idbClearNow))
+          !(
+            Math.max(lsClearNow, idbClearNow) > 0 &&
+            lsOrder.savedAtMs > 0 &&
+            lsOrder.savedAtMs <= Math.max(lsClearNow, idbClearNow)
+          )
             ? lsRaw
             : null
-        const existingRaw = idbRawUsable ?? lsRawUsable
-        if (existingRaw) {
+        const sources: Array<{ raw: string; order: EnvelopeOrder }> = []
+        if (idbRawUsable) {
+          sources.push({ raw: idbRawUsable, order: extractEnvelopeOrder(idbRawUsable) })
+        }
+        if (lsRawUsable && lsRawUsable !== idbRawUsable) {
+          sources.push({ raw: lsRawUsable, order: lsOrder })
+        }
+        sources.sort((a, b) => compareEnvelopeOrder(a.order, b.order))
+        let mergedMeta: Record<string, PersistedMintMeta> = {}
+        for (const src of sources) {
           try {
-            const existing = await decryptMintMetaEnvelope(keys, cluster, poolId, existingRaw)
-            if (existing.meta && Object.keys(existing.meta).length > 0) {
-              mergedMeta = { ...existing.meta, ...meta }
+            const dec = await decryptMintMetaEnvelope(keys, cluster, poolId, src.raw)
+            if (dec.meta && Object.keys(dec.meta).length > 0) {
+              mergedMeta = { ...mergedMeta, ...dec.meta }
             }
           } catch {
             // ignore undecryptable legacy/corrupt record
           }
         }
-        if (isSuperseded()) return
+        const localBatch = pendingMintMetaBySlot.get(saveSlot) ?? meta
+        mergedMeta = { ...mergedMeta, ...localBatch }
+        if (isCleared()) return
         const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, mergedMeta, capturedSavedAtMs)
-        if (isSuperseded()) return
-        await idbSet(key, payload, {
+        if (isCleared()) return
+        const res = await idbSet(key, payload, {
           expectedClearSeq: startState?.clearSeq ?? null,
-          expectedRevision: startState?.revision ?? null,
+          expectedRevision: startState?.revision ?? -1,
           expectedLsRevision: lsOrder.revision,
+          entryLsClearClock,
+          strictRevisionCas: true,
           walletClearKey: wClearKey,
           walletClearGen: wClearGen,
-          saveSlot,
-          saveSeq: mySaveSeq,
           opId,
-          startedWallMs,
-          startedPerfMs,
-          isPeerSuperseded: peerWatcher.isPeerSuperseded,
+          isPeerSuperseded: peerWatcher.isPeerCleared,
         })
-      } finally {
-        peerWatcher.close()
+        if (res.status === 'cleared') return
+        if (res.status === 'newer_in_idb') {
+          continue
+        }
+        if ((saveSeqBySlot.get(saveSlot) ?? 0) === mySaveSeq) {
+          pendingMintMetaBySlot.delete(saveSlot)
+          return
+        }
+        // A newer same-tab call added more mints while we wrote; loop once more to flush them too.
+        if (attempt === 5) return
       }
     })
   } catch {
     // non-fatal
+  } finally {
+    peerWatcher.close()
   }
 }
 
@@ -1554,51 +1586,59 @@ export async function saveEncryptedCompactStore(
   const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
   const opId = makeVaultSyncOpId()
   const startedWallMs = Date.now()
-  const startedPerfMs = nowMonotonicOrderMs()
+  const entryLsClearClock = readLocalStorageClearClock(hashedKey)
+  const entryKnownClearClock = readPersistedClearClock(hashedKey)
+  // Codex R17 #7 & #10: Open Lamport causal BroadcastChannel watcher BEFORE awaiting lock/IDB so
+  // any newer peer save immediately supersedes an older in-flight save even across backwards clock jumps.
+  const peerWatcher = openPeerSyncWatcher(hashedKey, opId, true)
+  const isSuperseded = (): boolean =>
+    (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
+    (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq ||
+    readLocalStorageClearClock(hashedKey) > entryLsClearClock ||
+    peerWatcher.isPeerSuperseded()
   try {
     await withStorageKeyLock(hashedKey, async () => {
-      const peerWatcher = openPeerSyncWatcher(hashedKey, opId, startedWallMs, startedPerfMs)
-      const isSuperseded = (): boolean =>
-        (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
-        (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq ||
-        peerWatcher.isPeerSuperseded()
-      try {
-        if (isSuperseded()) return
-        const lsOrder = extractEnvelopeOrder(readLocalStorageRaw(hashedKey))
-        const startState = await readIdbStartState(hashedKey)
-        if (isSuperseded()) return
-        const capturedSavedAtMs = Math.max(
-          nextEnvelopeSavedAtMs(),
-          startState?.savedAtMs ?? 0,
-          lsOrder.savedAtMs,
-        )
-        const payload = await encryptCompactStoreEnvelope(
-          keys,
-          cluster,
-          poolId,
-          JSON.stringify(store.toJSON()),
-          capturedSavedAtMs,
-        )
-        if (isSuperseded()) return
-        await idbSet(hashedKey, payload, {
-          expectedClearSeq: startState?.clearSeq ?? null,
-          expectedRevision: startState?.revision ?? null,
-          expectedLsRevision: lsOrder.revision,
-          walletClearKey: wClearKey,
-          walletClearGen: wClearGen,
-          saveSlot,
-          saveSeq: mySaveSeq,
-          opId,
-          startedWallMs,
-          startedPerfMs,
-          isPeerSuperseded: peerWatcher.isPeerSuperseded,
-        })
-      } finally {
-        peerWatcher.close()
+      if (isSuperseded()) return
+      const lsOrder = extractEnvelopeOrder(readLocalStorageRaw(hashedKey))
+      const startState = await readIdbStartState(hashedKey)
+      if (isSuperseded()) return
+      if (
+        startState &&
+        startState.clearClock > entryKnownClearClock &&
+        startState.clearClock >= startedWallMs
+      ) {
+        return
       }
+      const capturedSavedAtMs = Math.max(
+        nextEnvelopeSavedAtMs(),
+        startState?.savedAtMs ?? 0,
+        lsOrder.savedAtMs,
+      )
+      const payload = await encryptCompactStoreEnvelope(
+        keys,
+        cluster,
+        poolId,
+        JSON.stringify(store.toJSON()),
+        capturedSavedAtMs,
+      )
+      if (isSuperseded()) return
+      await idbSet(hashedKey, payload, {
+        expectedClearSeq: startState?.clearSeq ?? null,
+        expectedRevision: startState?.revision ?? null,
+        expectedLsRevision: lsOrder.revision,
+        entryLsClearClock,
+        walletClearKey: wClearKey,
+        walletClearGen: wClearGen,
+        saveSlot,
+        saveSeq: mySaveSeq,
+        opId,
+        isPeerSuperseded: peerWatcher.isPeerSuperseded,
+      })
     })
   } catch {
     // ignore storage quota errors
+  } finally {
+    peerWatcher.close()
   }
 }
 
@@ -1622,6 +1662,7 @@ export async function clearEncryptedCompactStore(
   walletClearGenByScope.set(wClearKey, (walletClearGenByScope.get(wClearKey) ?? 0) + 1)
   saveSeqBySlot.set(`${wClearKey}:store`, (saveSeqBySlot.get(`${wClearKey}:store`) ?? 0) + 1)
   saveSeqBySlot.set(`${wClearKey}:mints`, (saveSeqBySlot.get(`${wClearKey}:mints`) ?? 0) + 1)
+  pendingMintMetaBySlot.delete(`${wClearKey}:mints`)
   const hashedKey = hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const results = await Promise.all([
     idbDelete(hashedKey),

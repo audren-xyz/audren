@@ -410,6 +410,9 @@ async function getRentExemptFloor(dataLen) {
 const FEATURE_GATE_PROGRAM_ID = 'Feature111111111111111111111111111111111111';
 // Canonical Agave v4.5.0 SIMD-0437 rent-reduction feature gates plus SIMD-0438 reset safeguard
 // (`agave-feature-set 4.5.0/src/lib.rs`, `solana-runtime-4.5.0/src/bank.rs:6361-6403`).
+// `order` breaks same-slot activation ties: Agave `bank.rs` applies tiers sequentially
+// (`6333 -> 5080 -> 2575 -> 1322 -> 696 -> 6960` reset), so higher `order` (lower SIMD-0437
+// lamports/byte rate, and SIMD-0438 reset `order=5` last) wins.
 const SIMD_0437_TIERS = [
   { order: 0, lpb: 6_333n, pubkey: '4a6f7o7iTcA8hRDCrPLkSatnt5Ykxiu36wo5p1Tt12wC' },
   { order: 1, lpb: 5_080n, pubkey: '61BtM7BkDEE8Yq5fskEVAQT9mYA8qCejJWoLe5apqg81' },
@@ -520,8 +523,8 @@ async function makeSlotRentFloorResolver(txSlot) {
   }
   const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
   const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
-  const laggingKnownTier = snap.active.length > 0 && KNOWN_RENT_FLOORS_0.has(liveRent0);
-  if (liveRent0 === 128n * contextLpb || laggingKnownTier || hasLaterActivation) {
+  const isKnownAgaveRentTier = KNOWN_RENT_FLOORS_0.has(liveRent0);
+  if (liveRent0 === 128n * contextLpb || isKnownAgaveRentTier || hasLaterActivation) {
     return async (dataLen) => {
       const calc = (BigInt(dataLen) + 128n) * slotLpb;
       return calc === 0n ? 1n : calc;

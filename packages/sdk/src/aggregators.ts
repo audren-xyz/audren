@@ -968,6 +968,21 @@ function parsePositiveUintString(v: unknown): bigint | null {
   return bi > 0n && bi <= U64_MAX ? bi : null;
 }
 
+function parseNonNegUintString(v: unknown): bigint | null {
+  if (typeof v === 'bigint') {
+    return v >= 0n && v <= U64_MAX ? v : null;
+  }
+  if (typeof v === 'number') {
+    if (!Number.isSafeInteger(v) || v < 0) return null;
+    return BigInt(v);
+  }
+  if (typeof v !== 'string') return null;
+  const trimmed = v.trim();
+  if (!/^\d+$/.test(trimmed) || trimmed.length > 20) return null;
+  const bi = BigInt(trimmed);
+  return bi >= 0n && bi <= U64_MAX ? bi : null;
+}
+
 function validateQuoteParams(req: SwapAdapterQuoteRequest): void {
   if (typeof req.inputMint !== 'string' || !req.inputMint.trim() || typeof req.outputMint !== 'string' || !req.outputMint.trim()) {
     throw new RangeError('inputMint and outputMint must be non-empty mint pubkey strings');
@@ -1431,6 +1446,12 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
           );
         }
       }
+      if (raw.inputMint !== undefined && raw.inputMint !== req.inputMint) {
+        throw new Error(`Jupiter returned mismatched inputMint (${String(raw.inputMint)})`);
+      }
+      if (raw.outputMint !== undefined && raw.outputMint !== req.outputMint) {
+        throw new Error(`Jupiter returned mismatched outputMint (${String(raw.outputMint)})`);
+      }
 
       const routePlan = (Array.isArray(raw.routePlan) ? raw.routePlan : [])
         .filter((item): item is NonNullable<typeof item> => Boolean(item && typeof item === 'object'))
@@ -1679,9 +1700,14 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         raw.slippageBps,
         raw.minOutAmount ?? raw.otherAmountThreshold,
       );
-      let effectiveSlippageBps = primaryCheck.effectiveSlippageBps;
-      let thresholdBi = primaryCheck.thresholdBi;
-      if (raw.minOutAmount !== undefined && raw.otherAmountThreshold !== undefined) {
+      const effectiveSlippageBps = primaryCheck.effectiveSlippageBps;
+      const thresholdBi = primaryCheck.thresholdBi;
+      if (
+        raw.minOutAmount !== undefined &&
+        raw.minOutAmount !== null &&
+        raw.otherAmountThreshold !== undefined &&
+        raw.otherAmountThreshold !== null
+      ) {
         const altCheck = validateQuotedSlippageAndMinOut(
           'DFlow',
           outBi,
@@ -1689,9 +1715,10 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
           raw.slippageBps,
           raw.otherAmountThreshold,
         );
-        if (altCheck.thresholdBi > thresholdBi) thresholdBi = altCheck.thresholdBi;
-        if (altCheck.effectiveSlippageBps < effectiveSlippageBps) {
-          effectiveSlippageBps = altCheck.effectiveSlippageBps;
+        if (altCheck.thresholdBi !== thresholdBi) {
+          throw new Error(
+            `DFlow returned conflicting minOutAmount (${thresholdBi.toString()}) and otherAmountThreshold (${altCheck.thresholdBi.toString()})`,
+          );
         }
       }
 
@@ -2368,19 +2395,19 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
             continue;
           }
           try {
-            // Claude R16 #1 + Codex R16 Adapter #1 & #5: Validate exact `inAmount` AND slippage floor
-            // per candidate BEFORE locking the winner so a valid runner-up is selected when candidate #1
-            // returns a bad input amount or widened slippage.
-            if (cand.route.inAmount !== undefined) {
-              const candInBi = parsePositiveUintString(cand.route.inAmount);
-              if (candInBi === null || candInBi.toString() !== canonicalAmount) {
-                if (firstErr === null) {
-                  firstErr = new Error(
-                    `Titan returned mismatched inAmount (${String(cand.route.inAmount)} != requested ${canonicalAmount})`,
-                  );
-                }
-                continue;
+            // Claude R16 #1 + Codex R16 Adapter #1 & #5 + Codex R17 #12: Require and validate exact
+            // `inAmount` AND slippage floor per candidate BEFORE locking the winner so an incomplete
+            // candidate (omitting `inAmount`) or widened slippage falls through to a valid runner-up.
+            const candInBi = parsePositiveUintString(cand.route.inAmount);
+            if (candInBi === null || candInBi.toString() !== canonicalAmount) {
+              if (firstErr === null) {
+                firstErr = new Error(
+                  cand.route.inAmount === undefined
+                    ? 'Titan route missing inAmount'
+                    : `Titan returned mismatched inAmount (${String(cand.route.inAmount)} != requested ${canonicalAmount})`,
+                );
               }
+              continue;
             }
             const { effectiveSlippageBps, thresholdBi } = validateQuotedSlippageAndMinOut(
               'Titan',
@@ -2727,10 +2754,13 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         raw.slippageBps,
         raw.otherAmountThreshold,
       );
-      // Codex R12 #28 + R13 #4: Persist the validated `inAmount`, `otherAmountThreshold`, and
-      // bounded `slippageBps` onto `rawQuote` so `swapInstructions` always enforces strict price protection.
+      // Codex R12 #28 + R13 #4 + R17 #13: Persist the validated mint pair, `inAmount`,
+      // `otherAmountThreshold`, and bounded `slippageBps` onto `rawQuote` so `swapInstructions`
+      // always reconciles the original mint pair even when optional mint args are omitted.
       const rawWithParams: BedrockQuoteRaw = {
         ...raw,
+        inputMint: raw.inputMint ?? req.inputMint,
+        outputMint: raw.outputMint ?? req.outputMint,
         inAmount: inBi.toString(),
         otherAmountThreshold: thresholdBi.toString(),
         slippageBps: effectiveSlippageBps,
@@ -3074,22 +3104,30 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           ? { platformFeeBps: effectiveFeeBps, feeAccount: effectiveFeeAccount }
           : {}),
       };
+      const hasUpdatedMetadata =
+        Array.isArray(payload.routePlan) ||
+        payload.contextSlot !== undefined ||
+        payload.priceImpactPct !== undefined ||
+        payload.fee !== undefined ||
+        payload.platformFee !== undefined;
       const updatedQuote: Record<string, unknown> | undefined =
-        validatedUpdatedOut !== null &&
-        validatedUpdatedMinOut !== null &&
-        validatedUpdatedSlippageBps !== null
+        (validatedUpdatedOut !== null &&
+          validatedUpdatedMinOut !== null &&
+          validatedUpdatedSlippageBps !== null) ||
+        hasUpdatedMetadata
           ? {
               inputMint: payload.inputMint ?? effectiveInputMint,
               outputMint: payload.outputMint ?? effectiveOutputMint,
               inAmount: payload.inAmount ?? inAmountBi.toString(),
-              outAmount: validatedUpdatedOut.toString(),
-              otherAmountThreshold: validatedUpdatedMinOut.toString(),
-              slippageBps: validatedUpdatedSlippageBps,
+              outAmount: (validatedUpdatedOut ?? origOutBi).toString(),
+              otherAmountThreshold: (validatedUpdatedMinOut ?? origMinOut).toString(),
+              slippageBps: validatedUpdatedSlippageBps ?? slippageBps,
               _audrenQuoteParams: preservedQuoteParams,
               ...(payload.priceImpactPct !== undefined ? { priceImpactPct: payload.priceImpactPct } : {}),
               ...(Array.isArray(payload.routePlan) ? { routePlan: payload.routePlan } : {}),
               ...(payload.contextSlot !== undefined ? { contextSlot: payload.contextSlot } : {}),
               ...(payload.fee !== undefined ? { fee: payload.fee } : {}),
+              ...(payload.platformFee !== undefined ? { platformFee: payload.platformFee } : {}),
             }
           : undefined;
 
@@ -3422,11 +3460,11 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
           throw new Error('bloXroute returned non-object swap-instructions JSON');
         }
         const decoded = decodedRaw as BloxrouteSwapInstructionsResponseJson;
-        if (decoded.inputMint && decoded.inputMint !== req.inputMint) {
-          throw new Error(`bloXroute returned mismatched inputMint ${decoded.inputMint}`);
+        if (decoded.inputMint !== undefined && decoded.inputMint !== req.inputMint) {
+          throw new Error(`bloXroute returned mismatched inputMint (${String(decoded.inputMint)})`);
         }
-        if (decoded.outputMint && decoded.outputMint !== req.outputMint) {
-          throw new Error(`bloXroute returned mismatched outputMint ${decoded.outputMint}`);
+        if (decoded.outputMint !== undefined && decoded.outputMint !== req.outputMint) {
+          throw new Error(`bloXroute returned mismatched outputMint (${String(decoded.outputMint)})`);
         }
         const inBi = parsePositiveUintString(decoded.inputAmount ?? canonicalAmount);
         const outBi = parsePositiveUintString(decoded.outputAmount);
@@ -3545,12 +3583,16 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       let platformFee: NormalizedSwapQuote['platformFee'] = null;
       if (feeApplied) {
         const rawFeeAmt = decoded.platformFee?.amount;
-        const explicitFeeAmt =
-          typeof rawFeeAmt === 'number' && Number.isSafeInteger(rawFeeAmt) && rawFeeAmt >= 0
-            ? String(rawFeeAmt)
-            : typeof rawFeeAmt === 'string' && /^\d+$/.test(rawFeeAmt.trim())
-              ? BigInt(rawFeeAmt.trim()).toString()
-              : null;
+        let explicitFeeAmt: string | null = null;
+        if (rawFeeAmt !== undefined && rawFeeAmt !== null) {
+          const feeBi = parseNonNegUintString(rawFeeAmt);
+          if (feeBi === null) {
+            throw new Error(
+              `bloXroute returned invalid or out-of-range platformFee.amount (${String(rawFeeAmt)})`,
+            );
+          }
+          explicitFeeAmt = feeBi.toString();
+        }
         const feeBaseBi = platformFeeMode === 'inputMint' ? inBi : outBi;
         const feeAmt =
           explicitFeeAmt ?? ((feeBaseBi * BigInt(req.platformFeeBps!)) / 10_000n).toString();
@@ -4166,6 +4208,7 @@ export class AudrenSwapRouter {
 
     return {
       ...built,
+      provider: providerId,
       ...(intermediateEscrowAtas.length > 0 ? { intermediateEscrowAtas } : {}),
     };
   }
@@ -4271,6 +4314,18 @@ export class AudrenSwapRouter {
                 };
               })
           : candQuote.routePlan;
+        const effectiveExcluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+        if (effectiveExcluded.length > 0) {
+          const badRefreshedVenue = findExcludedCpiVenue(
+            { routePlan: refreshedRoutePlan },
+            effectiveExcluded,
+          );
+          if (badRefreshedVenue !== null) {
+            throw new Error(
+              `Aggregator "${candQuote.provider}" updatedQuote routed via PDA-CPI-excluded venue "${badRefreshedVenue}"`,
+            );
+          }
+        }
         const refreshedPriceImpactPct =
           uq.priceImpactPct !== undefined
             ? uq.priceImpactPct === null
@@ -4283,12 +4338,47 @@ export class AudrenSwapRouter {
             : uq.contextSlot === null
               ? null
               : candQuote.contextSlot;
+        let refreshedPlatformFee: NormalizedSwapQuote['platformFee'] = candQuote.platformFee;
+        if (uq.fee !== undefined || uq.platformFee !== undefined) {
+          const rawFeeObj = uq.fee !== undefined ? uq.fee : uq.platformFee;
+          if (rawFeeObj === null) {
+            refreshedPlatformFee = null;
+          } else if (isPlainObject(rawFeeObj)) {
+            const rawAmt = rawFeeObj.amount;
+            if (rawAmt !== undefined && rawAmt !== null && rawAmt !== '') {
+              const feeBi = parseNonNegUintString(rawAmt);
+              if (feeBi === null) {
+                throw new Error(
+                  `Aggregator "${candQuote.provider}" updatedQuote returned invalid platformFee.amount (${String(rawAmt)})`,
+                );
+              }
+              const rawBps =
+                typeof rawFeeObj.feeBps === 'number' && Number.isFinite(rawFeeObj.feeBps)
+                  ? rawFeeObj.feeBps
+                  : typeof rawFeeObj.bps === 'number' && Number.isFinite(rawFeeObj.bps)
+                    ? rawFeeObj.bps
+                    : (candQuote.platformFee?.feeBps ?? req.platformFeeBps ?? 0);
+              const feeMint =
+                typeof rawFeeObj.mint === 'string' && rawFeeObj.mint.trim()
+                  ? rawFeeObj.mint.trim()
+                  : (candQuote.platformFee?.mint ?? req.outputMint);
+              refreshedPlatformFee = {
+                amount: feeBi.toString(),
+                feeBps: rawBps,
+                mint: feeMint,
+              };
+            } else {
+              refreshedPlatformFee = null;
+            }
+          }
+        }
         effectiveQuote = {
           ...candQuote,
           outAmount: updatedOutBi.toString(),
           otherAmountThreshold: checkedUpdated.thresholdBi.toString(),
           slippageBps: checkedUpdated.effectiveSlippageBps,
           priceImpactPct: refreshedPriceImpactPct,
+          platformFee: refreshedPlatformFee,
           routePlan: refreshedRoutePlan,
           contextSlot: refreshedContextSlot,
           rawQuote: {
