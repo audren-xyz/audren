@@ -698,7 +698,7 @@ export function encryptSelfNoteMemo(
     if (epkOverride32.byteLength !== 32 || isAllZero32(epkOverride32)) {
       throw new RangeError('epkOverride32 must be non-zero 32 bytes');
     }
-    epk = epkOverride32.slice();
+    epk = new Uint8Array(epkOverride32);
   } else {
     const rnd = new Uint8Array(32);
     do {
@@ -783,7 +783,7 @@ export function prepareDynamicSelfNoteMemo(
     if (epkOverride32.byteLength !== 32 || isAllZero32(epkOverride32)) {
       throw new RangeError('epkOverride32 must be non-zero 32 bytes');
     }
-    epk = epkOverride32.slice();
+    epk = new Uint8Array(epkOverride32);
   } else {
     const rnd = new Uint8Array(32);
     do {

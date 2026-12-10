@@ -1139,9 +1139,8 @@ impl SelectiveDisclosureProof {
     }
 
     /// Parse a canonical portable Mode 1 receipt JSON string produced by Rust, TypeScript, or Web Vault.
+    /// Strictly rejects duplicate top-level keys (including unknown extension fields) for parity with TS.
     pub fn from_canonical_json(json: &str) -> Result<(u32, Self), ClientError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
         struct CanonicalReceiptDe {
             protocol_version: u8,
             pool_id: u32,
@@ -1154,6 +1153,95 @@ impl SelectiveDisclosureProof {
             mint: String,
             amount: String,
             commitment_hex: String,
+        }
+        impl<'de> serde::Deserialize<'de> for CanonicalReceiptDe {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                struct ReceiptVisitor;
+                impl<'de> serde::de::Visitor<'de> for ReceiptVisitor {
+                    type Value = CanonicalReceiptDe;
+
+                    fn expecting(&self, formatter: &mut core::fmt::Formatter) -> core::fmt::Result {
+                        formatter.write_str("a canonical Mode 1 receipt JSON object")
+                    }
+
+                    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+                    where
+                        A: serde::de::MapAccess<'de>,
+                    {
+                        let mut seen = std::collections::HashSet::new();
+                        let mut protocol_version: Option<u8> = None;
+                        let mut pool_id: Option<u32> = None;
+                        let mut bundle_index: Option<String> = None;
+                        let mut slot_in_bundle: Option<u8> = None;
+                        let mut recipient_spend_pk_hex: Option<String> = None;
+                        let mut tweak_hex: Option<String> = None;
+                        let mut effective_blinding_hex: Option<String> = None;
+                        let mut stealth_owner_hex: Option<String> = None;
+                        let mut mint: Option<String> = None;
+                        let mut amount: Option<String> = None;
+                        let mut commitment_hex: Option<String> = None;
+
+                        while let Some(key) = map.next_key::<String>()? {
+                            if !seen.insert(key.clone()) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate field `{key}`"
+                                )));
+                            }
+                            match key.as_str() {
+                                "protocolVersion" => protocol_version = Some(map.next_value()?),
+                                "poolId" => pool_id = Some(map.next_value()?),
+                                "bundleIndex" => bundle_index = Some(map.next_value()?),
+                                "slotInBundle" => slot_in_bundle = Some(map.next_value()?),
+                                "recipientSpendPkHex" => {
+                                    recipient_spend_pk_hex = Some(map.next_value()?)
+                                }
+                                "tweakHex" => tweak_hex = Some(map.next_value()?),
+                                "effectiveBlindingHex" => {
+                                    effective_blinding_hex = Some(map.next_value()?)
+                                }
+                                "stealthOwnerHex" => stealth_owner_hex = Some(map.next_value()?),
+                                "mint" => mint = Some(map.next_value()?),
+                                "amount" => amount = Some(map.next_value()?),
+                                "commitmentHex" => commitment_hex = Some(map.next_value()?),
+                                _ => {
+                                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                                }
+                            }
+                        }
+
+                        Ok(CanonicalReceiptDe {
+                            protocol_version: protocol_version
+                                .ok_or_else(|| serde::de::Error::missing_field("protocolVersion"))?,
+                            pool_id: pool_id
+                                .ok_or_else(|| serde::de::Error::missing_field("poolId"))?,
+                            bundle_index: bundle_index
+                                .ok_or_else(|| serde::de::Error::missing_field("bundleIndex"))?,
+                            slot_in_bundle: slot_in_bundle
+                                .ok_or_else(|| serde::de::Error::missing_field("slotInBundle"))?,
+                            recipient_spend_pk_hex: recipient_spend_pk_hex.ok_or_else(|| {
+                                serde::de::Error::missing_field("recipientSpendPkHex")
+                            })?,
+                            tweak_hex: tweak_hex
+                                .ok_or_else(|| serde::de::Error::missing_field("tweakHex"))?,
+                            effective_blinding_hex: effective_blinding_hex.ok_or_else(|| {
+                                serde::de::Error::missing_field("effectiveBlindingHex")
+                            })?,
+                            stealth_owner_hex: stealth_owner_hex.ok_or_else(|| {
+                                serde::de::Error::missing_field("stealthOwnerHex")
+                            })?,
+                            mint: mint.ok_or_else(|| serde::de::Error::missing_field("mint"))?,
+                            amount: amount
+                                .ok_or_else(|| serde::de::Error::missing_field("amount"))?,
+                            commitment_hex: commitment_hex
+                                .ok_or_else(|| serde::de::Error::missing_field("commitmentHex"))?,
+                        })
+                    }
+                }
+                deserializer.deserialize_map(ReceiptVisitor)
+            }
         }
         let wire: CanonicalReceiptDe = serde_json::from_str(json)
             .map_err(|_| ClientError::InvalidEncoding("invalid canonical Mode 1 receipt JSON"))?;

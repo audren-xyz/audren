@@ -529,7 +529,7 @@ const LOSSLESS_U64_STR_OR_UINT_KEYS = new Set(['minThreshold', 'subThreshold']);
  * - Quotes exact unsigned integer JSON tokens on `minThreshold` / `subThreshold` before `JSON.parse`
  *   so unquoted u64 values above `Number.MAX_SAFE_INTEGER` (`9007199254740993`) never lose precision.
  */
-function parseStrictBalanceProofJson(text: string): unknown {
+export function parseStrictBalanceProofJson(text: string): unknown {
   let i = 0;
   const n = text.length;
   const out: string[] = [];

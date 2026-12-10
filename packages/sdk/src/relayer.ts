@@ -17,6 +17,7 @@ import {
   MAX_VERIFIER_DOMAIN_BYTES,
   decodeBalanceProofHeader,
   encodeBalanceProofHeader,
+  parseStrictBalanceProofJson,
   sanitizeBalanceProofInputString,
   type ThresholdBalanceProof,
 } from './balance-proof.js';
@@ -103,15 +104,22 @@ function normalizeHoldingsProofHeaderInput(raw: string): string {
     );
   }
   if (cleaned.startsWith('{')) {
-    let parsed: ThresholdBalanceProof;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(cleaned) as ThresholdBalanceProof;
+      parsed = parseStrictBalanceProofJson(cleaned);
     } catch (err) {
+      if (err instanceof AudrenBalanceProofError) throw err;
       throw new AudrenBalanceProofError('INVALID_FORMAT', 'invalid holdingsProof JSON string', {
         cause: err,
       });
     }
-    return encodeBalanceProofHeader(parsed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new AudrenBalanceProofError(
+        'INVALID_FORMAT',
+        'holdingsProof JSON string must decode to an object',
+      );
+    }
+    return encodeBalanceProofHeader(parsed as ThresholdBalanceProof);
   }
   // Validate compact base64url header strictly so malformed inputs fail fast client-side.
   decodeBalanceProofHeader(cleaned);

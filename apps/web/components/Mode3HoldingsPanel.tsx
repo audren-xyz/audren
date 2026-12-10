@@ -45,6 +45,7 @@ import {
   fromBase64,
   fromHex,
   parseSelectiveDisclosureProofJson,
+  parseStrictBalanceProofJson,
   planThresholdBalanceProof,
   sanitizeBalanceProofInputString,
   toHex,
@@ -230,7 +231,7 @@ function parseSingleProofObjOrHeader(item: unknown, showProver = false): Thresho
     const cleaned = sanitizeBalanceProofInputString(item)
     if (!cleaned) throw new Error('Portfolio bundle contains an empty proof entry.')
     if (cleaned.startsWith('{')) {
-      return parseSingleProofObjOrHeader(JSON.parse(cleaned), showProver)
+      return parseSingleProofObjOrHeader(parseStrictBalanceProofJson(cleaned), showProver)
     }
     return decodeBalanceProofHeader(cleaned)
   }
@@ -300,8 +301,11 @@ function parseProofBundleFriendly(raw: string, showProver = false): ParsedProofI
   if (cleaned.startsWith('[')) {
     let parsed: unknown
     try {
-      parsed = JSON.parse(cleaned)
-    } catch {
+      parsed = parseStrictBalanceProofJson(cleaned)
+    } catch (err) {
+      if (err instanceof AudrenBalanceProofError && /Duplicate JSON key|unsigned|safe integer/i.test(err.message)) {
+        throw new Error(`Invalid portfolio JSON: ${err.message}`)
+      }
       throw new Error(
         'Incomplete or malformed portfolio JSON array: make sure you copied the entire bundle from "[" to "]".',
       )
@@ -322,8 +326,11 @@ function parseProofBundleFriendly(raw: string, showProver = false): ParsedProofI
   if (cleaned.startsWith('{')) {
     let parsed: unknown
     try {
-      parsed = JSON.parse(cleaned)
-    } catch {
+      parsed = parseStrictBalanceProofJson(cleaned)
+    } catch (err) {
+      if (err instanceof AudrenBalanceProofError && /Duplicate JSON key|unsigned|safe integer/i.test(err.message)) {
+        throw new Error(`Invalid holdings proof JSON: ${err.message}`)
+      }
       throw new Error(
         'Incomplete or malformed JSON: make sure you copied the entire proof from the opening "{" to the closing "}".',
       )
@@ -1530,6 +1537,20 @@ export function Mode3HoldingsPanel({
 
   const handleLoadGeneratedIntoVerifier = (autoVerifyLive: boolean) => {
     if (!generatedHeader) return
+    const nextRequireExpiry = expirySec > 0
+    // Codex R8 #8: Suppress the rule-change invalidation effect triggered by updating
+    // `requireExpiry` or clearing prior custom rules so the immediate live verification
+    // launched below is never discarded by its own programmatic state reset.
+    if (
+      autoVerifyLive &&
+      (expectedDomain !== '' ||
+        expectedChallenge !== '' ||
+        expectedMint !== '' ||
+        expectedThresholdInput !== '' ||
+        requireExpiry !== nextRequireExpiry)
+    ) {
+      suppressNextRuleInvalidationRef.current = true
+    }
     verifySeqRef.current += 1
     setVerifying(false)
     setVerifyInput(generatedHeader)
@@ -1539,7 +1560,7 @@ export function Mode3HoldingsPanel({
     setExpectedChallenge('')
     setExpectedMint('')
     setExpectedThresholdInput('')
-    setRequireExpiry(expirySec > 0)
+    setRequireExpiry(nextRequireExpiry)
     setUntamperedBackup(null)
     setVerifyVerdict(null)
     setVerifyErrorCode(null)
@@ -1552,7 +1573,7 @@ export function Mode3HoldingsPanel({
         challenge: '',
         mint: '',
         thresholdStr: '',
-        requireExp: expirySec > 0,
+        requireExp: nextRequireExpiry,
       })
     }
   }

@@ -2290,11 +2290,11 @@ def verify_devnet_finalized_tx(sig, expected_tag: int, label: str, expected_asse
         raw = b58decode(data_b58)
         if not raw or raw[0] != expected_tag:
             continue
-        if len(raw) >= 5 and struct.unpack_from("<I", raw, 1)[0] != 0:
+        if len(raw) < 5 or struct.unpack_from("<I", raw, 1)[0] != 0:
             continue
         if expected_asset_mode is not None:
-            # Tag 0x14 Transact: [0]=tag, [1..5]=pool_id, [5]=asset_mode
-            if len(raw) < 6 or raw[5] != expected_asset_mode:
+            # Tag 0x14 Transact: [0]=tag, [1..5]=pool_id, [5]=vk_id, [6]=output_mask, [7]=asset_mode
+            if len(raw) < 8 or raw[5] != 0 or raw[7] != expected_asset_mode:
                 continue
         matched = True
         break
@@ -2308,10 +2308,19 @@ if not isinstance(withdrawals, list) or len(withdrawals) < 2:
     sys.exit("Error: Devnet smoke receipt is incomplete (requires >= 2 finalized withdrawals).")
 verify_devnet_finalized_tx((smoke.get("deposit") or {}).get("signature"), 0x12, "Deposit (0x12)")
 verify_devnet_finalized_tx((smoke.get("privateTransfer") or {}).get("signature"), 0x14, "PrivateTransfer (0x14)", expected_asset_mode=0)
+seen_wd_sigs = set()
 for idx, w in enumerate(withdrawals):
     if not isinstance(w, dict):
         sys.exit(f"Error: Devnet smoke receipt withdrawals[{idx}] is malformed.")
-    verify_devnet_finalized_tx(w.get("signature"), 0x14, f"Withdrawal[{idx}] (0x14)", expected_asset_mode=1)
+    wd_sig = w.get("signature")
+    if not isinstance(wd_sig, str) or not wd_sig:
+        sys.exit(f"Error: Devnet smoke receipt withdrawals[{idx}] is missing a signature.")
+    if wd_sig in seen_wd_sigs:
+        sys.exit(f"Error: Devnet smoke receipt contains duplicate withdrawal signature: {wd_sig}.")
+    seen_wd_sigs.add(wd_sig)
+    verify_devnet_finalized_tx(wd_sig, 0x14, f"Withdrawal[{idx}] (0x14)", expected_asset_mode=1)
+if len(seen_wd_sigs) < 2:
+    sys.exit("Error: Devnet smoke receipt must contain >= 2 distinct finalized withdrawals.")
 verify_devnet_finalized_tx((smoke.get("archiveRoot") or {}).get("signature"), 0x19, "ArchiveRoot (0x19)")
 meta_src = meta.get("source_sha256")
 rec_src = rec.get("sourceSha256")

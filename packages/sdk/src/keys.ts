@@ -241,9 +241,9 @@ export function deriveSubaccountKeys(masterSeed32: Uint8Array, index: number): A
 export function exportFullViewingKey(keysOrSeed: AudrenKeys | Uint8Array): FullViewingKey {
   const keys = keysOrSeed instanceof Uint8Array ? deriveKeysFromSeed(keysOrSeed) : keysOrSeed;
   const fvk: FullViewingKey = {
-    spendPk: keys.spendPkBytes.slice(),
-    nk: keys.nkBytes.slice(),
-    xwingSeed: keys.xwingSeed.slice(),
+    spendPk: new Uint8Array(keys.spendPkBytes),
+    nk: new Uint8Array(keys.nkBytes),
+    xwingSeed: new Uint8Array(keys.xwingSeed),
   };
   return attachSecretRedaction(
     fvk,

@@ -1142,6 +1142,10 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
         let bad_ver = m1_json.replace("\"protocolVersion\": 2", "\"protocolVersion\": 2.0");
         assert_ne!(bad_ver, m1_json);
         assert!(parse_selective_disclosure_proof_json(bad_ver).is_err());
+        // Codex R8 #19: duplicate unknown extension key must be rejected identically to TypeScript
+        let dup_ext = m1_json.replacen("{", "{\"reference\":\"a\",\"reference\":\"b\",", 1);
+        assert_ne!(dup_ext, m1_json);
+        assert!(parse_selective_disclosure_proof_json(dup_ext).is_err());
 
         // Codex R7 #25: `+a` in a 64-char exclude_nullifiers hex string must be rejected, not parsed as 0x0a
         let empty_store = compact_store_new_json(0, 0).unwrap();

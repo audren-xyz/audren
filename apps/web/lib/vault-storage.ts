@@ -164,6 +164,20 @@ function writePersistedRevision(key: string, revision: number): void {
 }
 
 const clearEpochByKey = new Map<string, number>()
+const walletClearGenByScope = new Map<string, number>()
+
+function walletClearScopeKey(
+  spendPkBytes: Uint8Array,
+  cluster: string,
+  poolId: number,
+  walletScope: string,
+): string {
+  let hex = ''
+  for (let i = 0; i < spendPkBytes.byteLength; i++) {
+    hex += spendPkBytes[i]!.toString(16).padStart(2, '0')
+  }
+  return `${cluster}:${poolId}:${walletScope}:${hex}`
+}
 
 function readLocalStorageRawDetailed(key: string): { ok: true; value: string | null } | { ok: false } {
   try {
@@ -277,45 +291,85 @@ async function idbGet(key: string): Promise<string | null> {
     writePersistedRevision(key, maxSeenRev)
   }
 
-  // Codex R5 M10 / Claude R5 L5 / Codex R6 M8: Compare both backends by durable per-key
-  // monotonic `revision` (tie-breaking on `savedAtMs`) so restored IndexedDB or clock rollbacks
-  // NEVER hide or delete a newer localStorage fallback write.
+  // Codex R5 M10 / Claude R5 L5 / Codex R6 M8 / Codex R8 #6: Compare both backends by durable
+  // per-key monotonic `revision` (tie-breaking on `savedAtMs`) and NEVER resurrect cleared
+  // cross-tab `localStorage` ciphertext when lazy migration fails or is skipped.
+  const finishLazyMigration = (
+    mig: IdbSetResult,
+    fallbackValue: string,
+  ): string | null => {
+    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
+    if (mig.status === 'cleared') return null
+    if (mig.status === 'newer_in_idb') return mig.value
+    if (mig.status === 'written') return fallbackValue
+    const postLs = readLocalStorageRawDetailed(key)
+    return postLs.ok ? postLs.value : fallbackValue
+  }
   if (idbVal !== null && fallbackVal !== null) {
     if (compareEnvelopeOrder(fallbackOrder, idbOrder) > 0) {
+      let mig: IdbSetResult = { status: 'failed' }
       try {
-        await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
+        mig = await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
       } catch {
-        // Keep returning the newer fallback ciphertext even if lazy IDB migration fails
+        // Leave localStorage untouched and reread below
       }
-      return (clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart ? null : fallbackVal
+      return finishLazyMigration(mig, fallbackVal)
     }
     removeLocalStorageIfUnchangedOrOlder(key, fallbackVal, idbOrder)
     return idbVal
   }
   if (idbVal !== null) return idbVal
   if (fallbackVal !== null) {
+    let mig: IdbSetResult = { status: 'failed' }
     try {
-      await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
+      mig = await idbSet(key, fallbackVal, { preserveRevision: true, clearEpoch: clearEpochAtStart })
     } catch {
-      // Keep returning the readable fallback ciphertext even if lazy migration fails
+      // Leave localStorage untouched and reread below
     }
-    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
+    return finishLazyMigration(mig, fallbackVal)
   }
-  return fallbackVal
+  return null
 }
+
+type IdbSetResult =
+  | { status: 'written' }
+  | { status: 'newer_in_idb'; value: string }
+  | { status: 'cleared' }
+  | { status: 'failed' }
 
 async function idbSet(
   key: string,
   value: string,
-  options?: { preserveRevision?: boolean; clearEpoch?: number },
-): Promise<void> {
+  options?: {
+    preserveRevision?: boolean
+    clearEpoch?: number
+    walletClearKey?: string
+    walletClearGen?: number
+  },
+): Promise<IdbSetResult> {
   const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
+  const isStaleClear = (): boolean =>
+    (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch ||
+    (options?.walletClearKey !== undefined &&
+      options?.walletClearGen !== undefined &&
+      (walletClearGenByScope.get(options.walletClearKey) ?? 0) !== options.walletClearGen)
+  if (isStaleClear()) return { status: 'cleared' }
   const preFallbackVal = readLocalStorageRaw(key)
   const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
   const db = await openVaultDb()
+  if (isStaleClear()) {
+    try {
+      db?.close()
+    } catch {
+      // ignore
+    }
+    return { status: 'cleared' }
+  }
   if (!db) {
-    if (options?.preserveRevision && (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
-      return
+    // Codex R8 #6: Lazy migration already read from localStorage; never rewrite localStorage on
+    // IndexedDB open failure (doing so can resurrect ciphertext cleared by another tab).
+    if (options?.preserveRevision) {
+      return { status: 'failed' }
     }
     const nextRev =
       Math.max(
@@ -323,23 +377,28 @@ async function idbSet(
         readPersistedRevision(key),
         Math.max(0, preFallbackOrder.revision),
       ) + 1
-    const finalVal = options?.preserveRevision
-      ? value
-      : stampEnvelopeRevision(value, nextRev)
-    if (!options?.preserveRevision) {
-      lastRevisionByKey.set(key, nextRev)
-      writePersistedRevision(key, nextRev)
-    }
+    const finalVal = stampEnvelopeRevision(value, nextRev)
+    if (isStaleClear()) return { status: 'cleared' }
+    lastRevisionByKey.set(key, nextRev)
+    writePersistedRevision(key, nextRev)
     window.localStorage.setItem(key, finalVal)
-    return
+    return { status: 'written' }
   }
 
   let finalVal = value
   let writtenOrder = extractEnvelopeOrder(value)
-  let skippedStaleMigration = false
+  let outcome: IdbSetResult = { status: 'written' }
   try {
     if (!options?.preserveRevision) {
       const preIdbVal = await readIdbRaw(db, key)
+      if (isStaleClear()) {
+        try {
+          db.close()
+        } catch {
+          // ignore
+        }
+        return { status: 'cleared' }
+      }
       const preIdbOrder = extractEnvelopeOrder(preIdbVal)
       const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
       const nextRev =
@@ -385,27 +444,31 @@ async function idbSet(
           // overwrite a newer IndexedDB revision or resurrect a cleared cache.
           const getReq = store.get(key)
           getReq.onsuccess = () => {
-            if ((clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
-              skippedStaleMigration = true
+            if (isStaleClear()) {
+              outcome = { status: 'cleared' }
               return
             }
             const latestLs = readLocalStorageRawDetailed(key)
             if (latestLs.ok && latestLs.value === null) {
-              skippedStaleMigration = true
+              outcome = { status: 'cleared' }
               return
             }
             const curRaw = typeof getReq.result === 'string' ? getReq.result : null
             if (curRaw !== null) {
               const curOrder = extractEnvelopeOrder(curRaw)
               if (compareEnvelopeOrder(curOrder, writtenOrder) >= 0) {
-                skippedStaleMigration = true
+                outcome = { status: 'newer_in_idb', value: curRaw }
                 return
               }
             }
             store.put(finalVal, key)
           }
         } else {
-          store.put(finalVal, key)
+          if (isStaleClear()) {
+            outcome = { status: 'cleared' }
+          } else {
+            store.put(finalVal, key)
+          }
         }
         tx.oncomplete = succeed
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
@@ -420,24 +483,30 @@ async function idbSet(
     } catch {
       // ignore
     }
-    if (options?.preserveRevision && (clearEpochByKey.get(key) ?? 0) !== expectedClearEpoch) {
-      return
+    if (isStaleClear()) {
+      return { status: 'cleared' }
+    }
+    // Codex R8 #6: Never write back to localStorage when a lazy migration from localStorage fails
+    // (another tab may have cleared localStorage while IndexedDB was writing).
+    if (options?.preserveRevision) {
+      return { status: 'failed' }
     }
     // Fall back to localStorage with the allocated monotonic `revision` so next reload reconciles forward.
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(key, finalVal)
-        return
+        return { status: 'written' }
       }
     } catch {
       // rethrow original IDB write error if fallback also fails
     }
     throw idbWriteErr
   }
-  if (!skippedStaleMigration) {
+  if (outcome.status === 'written') {
     // Retire any stale fallback copy in localStorage ONLY if it is still unchanged or <= our written revision.
     removeLocalStorageIfUnchangedOrOlder(key, preFallbackVal, writtenOrder)
   }
+  return outcome
 }
 
 async function idbDelete(key: string): Promise<ClearCacheResult> {
@@ -873,10 +942,16 @@ export async function saveEncryptedMintMeta(
   walletScope = 'local',
 ): Promise<void> {
   if (typeof window === 'undefined') return
+  // Codex R8 #5: Capture synchronous wallet clear generation BEFORE awaiting AES-GCM encryption
+  // so an in-flight background save can NEVER commit after `clearEncryptedCompactStore`.
+  const wClearKey = walletClearScopeKey(keys.spendPkBytes, cluster, poolId, walletScope)
+  const wClearGen = walletClearGenByScope.get(wClearKey) ?? 0
   try {
     const payload = await encryptMintMetaEnvelope(keys, cluster, poolId, meta)
+    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
     const key = await mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
-    await idbSet(key, payload)
+    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
+    await idbSet(key, payload, { walletClearKey: wClearKey, walletClearGen: wClearGen })
   } catch {
     // non-fatal
   }
@@ -890,10 +965,14 @@ export async function saveEncryptedCompactStore(
   walletScope = 'local',
 ): Promise<void> {
   if (typeof window === 'undefined') return
+  const wClearKey = walletClearScopeKey(keys.spendPkBytes, cluster, poolId, walletScope)
+  const wClearGen = walletClearGenByScope.get(wClearKey) ?? 0
   try {
     const payload = await encryptCompactStoreEnvelope(keys, cluster, poolId, JSON.stringify(store.toJSON()))
+    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
     const hashedKey = await hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-    await idbSet(hashedKey, payload)
+    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen) return
+    await idbSet(hashedKey, payload, { walletClearKey: wClearKey, walletClearGen: wClearGen })
   } catch {
     // ignore storage quota errors
   }
@@ -913,6 +992,10 @@ export async function clearEncryptedCompactStore(
       unavailableBackends: ['indexedDB', 'localStorage'],
     }
   }
+  // Codex R8 #5: Bump synchronous wallet clear generation BEFORE any async hash/delete work so
+  // concurrent in-flight saves started prior to Clear immediately abort before committing.
+  const wClearKey = walletClearScopeKey(spendPkBytes, cluster, poolId, walletScope)
+  walletClearGenByScope.set(wClearKey, (walletClearGenByScope.get(wClearKey) ?? 0) + 1)
   const hashedKey = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const results = await Promise.all([
     idbDelete(hashedKey),

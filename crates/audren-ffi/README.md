@@ -4,11 +4,11 @@ Zero-panic UniFFI `0.32.2` bridge over `crates/client` generating the official S
 
 > **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 
-## Export Surface (`133` Zero-Panic Exports, `22` `<REDACTED>` Structs)
+## Export Surface (`135` Zero-Panic Exports, `23` `<REDACTED>` Structs)
 
-`src/lib.rs` exports **133** `#[uniffi::export]` functions verified 1:1 against Swift and Kotlin bindings by `python3 idl/verify-idl.py`:
-- Full BLS12-381 JoinSplit proving, X-Wing (`draft-connolly-cfrg-xwing-kem-11`) keygen/encap/decap, `KemKeyRegistry`, dual `aud1...` / `audpq1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer notes with PQ-symmetric memos, PQ symmetric self-memos, `CompactWalletStore` ingestion/authentication/witness/1-call proving, selective timelock + `RotateVk` + `PoolGuardian` + `VaultGuard` + `TripSoundnessCanary` + `ArchiveRoot`, Mode 1/2/3 disclosures, and `ExecViaEscrow`.
-- **22** secret-bearing FFI structs override Rust `Debug`, Swift `CustomStringConvertible`/`CustomDebugStringConvertible`, and Kotlin `toString()` with `<REDACTED>`.
+`src/lib.rs` exports **135** `#[uniffi::export]` functions verified 1:1 against Swift and Kotlin bindings by `python3 idl/verify-idl.py`:
+- Full BLS12-381 JoinSplit proving, X-Wing (`draft-connolly-cfrg-xwing-kem-11`) keygen/encap/decap, `KemKeyRegistry`, dual `aud1...` / `audpq1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer notes with PQ-symmetric memos, PQ symmetric self-memos, `CompactWalletStore` ingestion/authentication/witness/1-call proving, selective timelock + `RotateVk` + `PoolGuardian` + `VaultGuard` + `TripSoundnessCanary` + `ArchiveRoot`, Mode 1/2/3 disclosures (including canonical cross-SDK Mode 1 JSON `export_selective_disclosure_proof_json` / `parse_selective_disclosure_proof_json`), and `ExecViaEscrow`.
+- **23** secret-bearing FFI structs override Rust `Debug`, Swift `CustomStringConvertible`/`CustomDebugStringConvertible`, and Kotlin `toString()` with `<REDACTED>`.
 
 ## Regenerate Bindings & Verify
 

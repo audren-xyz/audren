@@ -976,7 +976,7 @@ pub struct FfiInspectedBearerNote {
     pub owned_note_json: String,
 }
 
-// Manual secret-redacted `Debug` implementations for all 22 sensitive FFI records
+// Manual secret-redacted `Debug` implementations for all 23 sensitive FFI records
 // (mirrors Swift `CustomStringConvertible` & Kotlin `toString()` redactions).
 impl core::fmt::Debug for FfiAudrenKeys {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -2235,7 +2235,7 @@ pub fn verify_selective_disclosure_field_consistency(
 }
 
 /// Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
-/// `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+/// `SelectiveDisclosureProof::to_canonical_json` and TypeScript `serializeSelectiveDisclosureProof`.
 #[uniffi::export]
 pub fn export_selective_disclosure_proof_json(
     proof: FfiSelectiveDisclosureProof,

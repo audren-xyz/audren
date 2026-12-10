@@ -1,6 +1,6 @@
 # `xyz.audren.sdk` (`packages/kotlin`) — Kotlin SDK for Android & JVM
 
-Official Apache-2.0 Kotlin SDK (`packages/kotlin`, JVM `21+` / Android NDK `jniLibs`, Gradle `9.7.1`, local Gradle include — not published on Maven Central) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`135` zero-panic UniFFI exports, `22` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
+Official Apache-2.0 Kotlin SDK (`packages/kotlin`, JVM `21+` / Android NDK `jniLibs`, Gradle `9.7.1`, local Gradle include — not published on Maven Central) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`135` zero-panic UniFFI exports including canonical Mode 1 receipt JSON `exportSelectiveDisclosureProofJson` / `parseSelectiveDisclosureProofJson`, `23` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
 
 > **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
 

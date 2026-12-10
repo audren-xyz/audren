@@ -325,10 +325,16 @@ export async function fetchMultipleAccountsRpc(
         if (typeof entry !== 'object' || Array.isArray(entry)) {
           throw new Error('Malformed non-null account row from Solana RPC');
         }
-        const b64 = Array.isArray(entry.data) ? entry.data[0] : entry.data;
-        if (typeof b64 !== 'string' || typeof entry.owner !== 'string') {
-          throw new Error('Malformed account info from Solana RPC');
+        if (
+          !Array.isArray(entry.data) ||
+          entry.data.length !== 2 ||
+          typeof entry.data[0] !== 'string' ||
+          entry.data[1] !== 'base64' ||
+          typeof entry.owner !== 'string'
+        ) {
+          throw new Error('Malformed or non-base64 account data tuple from Solana RPC');
         }
+        const b64 = entry.data[0];
         let lamportsBig: bigint;
         if (typeof entry.lamports === 'string') {
           if (!/^(?:0|[1-9]\d*)$/.test(entry.lamports)) {

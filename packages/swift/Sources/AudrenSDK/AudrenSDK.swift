@@ -6543,7 +6543,7 @@ public func exportFullViewingKey(seed: Data)throws  -> FfiFullViewingKey  {
 }
 /**
  * Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
- * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+ * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `serializeSelectiveDisclosureProof`.
  */
 public func exportSelectiveDisclosureProofJson(proof: FfiSelectiveDisclosureProof, poolId: UInt32)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -7269,7 +7269,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_export_full_viewing_key() != 63114) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() != 28543) {
+    if (uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() != 63939) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key() != 38522) {

@@ -89,6 +89,7 @@ import {
   VK_ID_DEFAULT,
   WSOL_MINT,
   XWING_CT_LEN,
+  AudrenBalanceProofError,
   AudrenGatewayClient,
   AudrenGatewayError,
   AudrenSwapRouter,
@@ -102,6 +103,7 @@ import {
   buildDepositInstruction,
   buildExecViaEscrowInstruction,
   buildInitPoolInstruction,
+  buildBearerClaimUri,
   buildOpenPageInstruction,
   buildRegisterKemKeyInstruction,
   buildSetPausedInstruction,
@@ -119,6 +121,7 @@ import {
   createBloxrouteSwapAdapter,
   createOkxSwapAdapter,
   createTitanSwapAdapter,
+  decodeBalanceProofHeader,
   decodeBearerNote,
   decodeGlobalRootHistory,
   deriveAssetId,
@@ -143,8 +146,10 @@ import {
   formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
+  getFrozenVerifyingKey,
   inspectToken2022SelfPaySafety,
   parseSelectiveDisclosureProofJson,
+  parseStrictBalanceProofJson,
   serializeSelectiveDisclosureProof,
   isGatewayVerifierDomainAllowed,
   parseAudrenAddress,
@@ -171,6 +176,7 @@ import {
   verifyBearerNoteFromAccounts,
   verifySelectiveDisclosureFieldConsistency,
 } from '../dist/index.js';
+import { decodeProveOutputBytes } from '../dist/prover.js';
 import { createBrowserProverClient } from '../dist/worker-entry.js';
 
 const WSOL_BYTES = base58Decode(WSOL_MINT);
@@ -2850,4 +2856,125 @@ test('Round 7 regression invariants: #7 malformed RPC rows, #9/#10/#27 owned byt
     (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
     '#28: unknown capability string must be rejected',
   );
+});
+
+test('Round 8 SDK regressions: immutable VK, Buffer copy isolation, strict RPC tuple, lossless raw JSON, bearer URI', async () => {
+  // R8 #9: getFrozenVerifyingKey returns deeply frozen arrays & cannot corrupt computeAGlobalCompressed
+  const vk = getFrozenVerifyingKey();
+  assert.equal(Object.isFrozen(vk), true);
+  assert.equal(Object.isFrozen(vk.icPeaks), true);
+  assert.equal(Object.isFrozen(vk.icDirect), true);
+  assert.throws(() => {
+    /** @type {any} */ (vk.icPeaks).reverse();
+  }, TypeError);
+
+  // R8 #10: exportFullViewingKey & decodeProveOutputBytes isolate returned bytes from Node Buffer mutation
+  const rawKeys = deriveKeysFromSeed(new Uint8Array(32).fill(0x55));
+  const bufKeys = {
+    ...rawKeys,
+    spendPkBytes: Buffer.from(rawKeys.spendPkBytes),
+    nkBytes: Buffer.from(rawKeys.nkBytes),
+    xwingSeed: Buffer.from(rawKeys.xwingSeed),
+  };
+  const expFvk = exportFullViewingKey(bufKeys);
+  const nkSnap = Buffer.from(expFvk.nk).toString('hex');
+  const xwSnap = Buffer.from(expFvk.xwingSeed).toString('hex');
+  bufKeys.nkBytes.fill(0);
+  bufKeys.xwingSeed.fill(0);
+  assert.equal(Buffer.from(expFvk.nk).toString('hex'), nkSnap);
+  assert.equal(Buffer.from(expFvk.xwingSeed).toString('hex'), xwSnap);
+
+  const proveBuf = Buffer.alloc(480, 0x3c);
+  const decodedProve = decodeProveOutputBytes(proveBuf);
+  proveBuf.fill(0);
+  assert.equal(decodedProve.proof192[0], 0x3c);
+  assert.equal(decodedProve.rfdPre[31], 0x3c);
+
+  // R8 #11: fetchMultipleAccountsRpc rejects non-base64 encoding tuple and raw unlabelled strings
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { context: { slot: 1 }, value: [{ data: ['1111', 'base58'], owner: WSOL_MINT, lamports: 1 }] },
+            }),
+            { status: 200 },
+          ),
+      }),
+    'R8 #11: base58 tuple must be rejected',
+  );
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { context: { slot: 1 }, value: [{ data: '1111', owner: WSOL_MINT, lamports: 1 }] },
+            }),
+            { status: 200 },
+          ),
+      }),
+    'R8 #11: raw string data without base64 tuple must be rejected',
+  );
+
+  // R8 #7: raw Mode 3 JSON preserves > 2^53 numeric threshold losslessly in relayer header normalization & rejects duplicates
+  const rawHighThresholdJson = JSON.stringify({
+    schema: 'audren-balance-proof/v2',
+    programId: AUDREN_PROGRAM_ID,
+    poolId: 0,
+    vkId: 0,
+    mint: WSOL_MINT,
+    minThreshold: '__NUM__',
+    verifierDomain: 'gw.test',
+    challengeHex: '11'.repeat(32),
+    expiresAtUnix: 0,
+    proofs: [
+      {
+        proof192Hex: 'aa'.repeat(192),
+        subThreshold: '__NUM__',
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        aGlobalHex: 'bb'.repeat(48),
+      },
+    ],
+  }).replaceAll('"__NUM__"', '9007199254740993');
+  const strictParsed = /** @type {any} */ (parseStrictBalanceProofJson(rawHighThresholdJson));
+  assert.equal(strictParsed.minThreshold, '9007199254740993');
+  assert.equal(strictParsed.proofs[0].subThreshold, '9007199254740993');
+  let sentHeader = '';
+  const hdrCli = new AudrenGatewayClient('https://gw.test', {
+    holdingsProof: rawHighThresholdJson,
+    fetch: async (_u, init) => {
+      const h = new Headers(init?.headers);
+      sentHeader = h.get('X-Audren-Holdings-Proof') || '';
+      return new Response(JSON.stringify({ ok: true }), { status: 500 });
+    },
+  });
+  await assert.rejects(() =>
+    hdrCli.getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: WSOL_MINT }),
+  );
+  assert.ok(sentHeader.length > 0);
+  const decodedSent = decodeBalanceProofHeader(sentHeader);
+  assert.equal(decodedSent.minThreshold, '9007199254740993');
+  assert.throws(
+    () => new AudrenGatewayClient('https://gw.test', { holdingsProof: '{"a":1,"a":2}' }),
+    (e) => e instanceof AudrenBalanceProofError && e.code === 'INVALID_FORMAT',
+  );
+
+  // R8 #18: buildBearerClaimUri rejects malformed single-slash https:/ URL that decodeBearerNote would reject
+  const bTok = encodeBearerNote({
+    network: 'mainnet',
+    poolId: 0,
+    secret: new Uint8Array(32).fill(0x42),
+    bundleIndex: 0n,
+    memoIndex: 0n,
+  });
+  assert.throws(() => buildBearerClaimUri(bTok, 'https:/claims.example'));
+  const validUri = buildBearerClaimUri(bTok, 'https://claims.example/claim');
+  assert.equal(decodeBearerNote(validUri).token, bTok);
 });

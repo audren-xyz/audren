@@ -1630,7 +1630,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_export_full_viewing_key() and 0xFFFF) != 63114) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() and 0xFFFF) != 28543) {
+    if ((lib.uniffi_audren_ffi_checksum_func_export_selective_disclosure_proof_json() and 0xFFFF) != 63939) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_export_subaccount_full_viewing_key() and 0xFFFF) != 38522) {
@@ -7889,7 +7889,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 
         /**
          * Export a Mode 1 `SelectiveDisclosureProof` into canonical cross-SDK JSON matching
-         * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `exportSelectiveDisclosureProofJson`.
+         * `SelectiveDisclosureProof::to_canonical_json` and TypeScript `serializeSelectiveDisclosureProof`.
          */
     @Throws(AudrenFfiException::class) fun `exportSelectiveDisclosureProofJson`(`proof`: FfiSelectiveDisclosureProof, `poolId`: kotlin.UInt): kotlin.String {
             return FfiConverterString.lift(

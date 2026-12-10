@@ -870,7 +870,7 @@ def main() -> None:
         if not (f"fun `{fn_camel}`(" in kotlin_gen or f"fun {fn_camel}(" in kotlin_gen):
             sys.exit(f"Kotlin binding missing `{fn_snake}` -> `{fn_camel}`")
 
-    for sensitive_type in (
+    sensitive_types = (
         "FfiAudrenKeys", "FfiDefiSessionKeypair", "FfiFullViewingKey", "FfiXWingEncapResult",
         "FfiProveHoldingsParams", "FfiEncryptedXWingMemo", "FfiEncryptedSelfMemo",
         "FfiDynamicMemoPrep", "FfiDecryptedMemo", "FfiSelectiveDisclosureProof",
@@ -879,7 +879,8 @@ def main() -> None:
         "FfiStoreMutationResult", "FfiJoinSplitOutputSpec", "FfiProveJoinSplitFromStoreParams",
         "FfiEncodeBearerNoteParams", "FfiDecodedBearerNote", "FfiPreparedBearerNote",
         "FfiPreparedDynamicBearerDeposit", "FfiInspectedBearerNote", "FfiOwnedNoteSummary",
-    ):
+    )
+    for sensitive_type in sensitive_types:
         rust_dbg_m = re.search(
             rf"impl\s+core::fmt::Debug\s+for\s+{re.escape(sensitive_type)}\s*\{{(.*?)\n\}}",
             ffi_src, re.S,
@@ -909,6 +910,26 @@ def main() -> None:
         )
         if not (sw_m and "<REDACTED>" in sw_m.group(1)):
             sys.exit(f"Swift binding missing <REDACTED> CustomStringConvertible for {sensitive_type}")
+
+    # Verify doc/discovery inventories match exact live UniFFI export & <REDACTED> counts
+    exp_count_str = str(len(ffi_exports))
+    redacted_count_str = str(len(sensitive_types))
+    for inv_rel in (
+        "AGENTS.md",
+        "ARCHITECTURE.md",
+        "SECURITY.md",
+        "docs/WIRE_STABILITY.md",
+        "crates/audren-ffi/README.md",
+        "idl/README.md",
+        "packages/swift/README.md",
+        "packages/kotlin/README.md",
+        "apps/web/public/llms-full.txt",
+    ):
+        inv_txt = (ROOT / inv_rel).read_text(encoding="utf-8")
+        if exp_count_str not in inv_txt:
+            sys.exit(f"{inv_rel} missing live UniFFI export count {exp_count_str}")
+        if not re.search(rf"\b{re.escape(redacted_count_str)}\b`?\s+(?:secret-bearing\s+FFI\s+structs|`?<REDACTED>`?)", inv_txt):
+            sys.exit(f"{inv_rel} missing live <REDACTED> struct count {redacted_count_str}")
 
     # 17. Post-Quantum Security & Cryptographic Response Guide & llms*.txt parity
     crypto_guide = (ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md").read_text(encoding="utf-8")

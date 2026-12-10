@@ -134,6 +134,7 @@ import {
   prepareDynamicNoteMemo,
   prepareDynamicSelfNoteMemo,
   prepareEscrowAccountsForAudren,
+  parseStrictBalanceProofJson,
   recommendedDepositCuLimit,
   recommendedTransactCuLimit,
   sanitizeBalanceProofInputString,
@@ -242,6 +243,12 @@ interface PublicTokenBalance {
   unsupportedReason?: string
 }
 
+interface PublicExistingAta {
+  ata: string
+  mint: string
+  tokenProgram: string
+}
+
 interface TokenMetaEntry {
   symbol: string
   decimals: number
@@ -347,19 +354,19 @@ async function hashedLocalFlagKey(prefix: string, cluster: SolanaCluster, materi
   return `audren_${prefix}_pq1:${cluster}:${hex.slice(0, 32)}`
 }
 
-function mergePartialPublicTokens(
-  prev: readonly PublicTokenBalance[],
-  fresh: readonly PublicTokenBalance[],
+function mergePartialPublicTokens<T extends { ata: string; tokenProgram: string }>(
+  prev: readonly T[],
+  fresh: readonly T[],
   sameOwnerScope: boolean,
   splOk?: boolean,
   t22Ok?: boolean,
-): PublicTokenBalance[] {
+): T[] {
   if (!sameOwnerScope || (splOk !== false && t22Ok !== false)) {
     return [...fresh]
   }
-  const merged: PublicTokenBalance[] = []
+  const merged: T[] = []
   const seenAtas = new Set<string>()
-  const pushUnique = (row: PublicTokenBalance) => {
+  const pushUnique = (row: T) => {
     if (seenAtas.has(row.ata)) return
     seenAtas.add(row.ata)
     merged.push(row)
@@ -451,7 +458,7 @@ function normalizeGatewayHoldingsProof(raw: string | null | undefined): string {
     throw new Error('Holdings proof header is empty after stripping prefix.')
   }
   const candidate = cleaned.startsWith('{')
-    ? encodeBalanceProofHeader(JSON.parse(cleaned))
+    ? encodeBalanceProofHeader(parseStrictBalanceProofJson(cleaned) as Parameters<typeof encodeBalanceProofHeader>[0])
     : cleaned
   const decoded = decodeBalanceProofHeader(candidate)
   return encodeBalanceProofHeader(decoded)
@@ -1776,8 +1783,10 @@ export function LiveWalletVault({
   const [poolInfo, setPoolInfo] = useState<PoolSummary | null>(null)
   const [pubSolLamports, setPubSolLamports] = useState<bigint>(0n)
   const [pubTokens, setPubTokens] = useState<PublicTokenBalance[]>([])
+  const [pubExistingAtas, setPubExistingAtas] = useState<PublicExistingAta[]>([])
   const pubSolLamportsRef = useRef<bigint>(0n)
   const pubTokensRef = useRef<PublicTokenBalance[]>([])
+  const pubExistingAtasRef = useRef<PublicExistingAta[]>([])
   const pubTokensOwnerScopeRef = useRef<string | null>(null)
   const pubBalancesLoadedRef = useRef<boolean>(false)
   const pubTokensPartialRef = useRef<boolean>(false)
@@ -3035,8 +3044,10 @@ export function LiveWalletVault({
           // Ignore storage unavailability
         }
         pubTokensOwnerScopeRef.current = null
+        pubExistingAtasRef.current = []
         setPubSolLamports(0n)
         setPubTokens([])
+        setPubExistingAtas([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
         setDepositAmount('')
         setDepositInvoiceWarning(null)
@@ -3071,8 +3082,10 @@ export function LiveWalletVault({
       poolSeqRef.current += 1
       resetTransientActionState()
       pubTokensOwnerScopeRef.current = null
+      pubExistingAtasRef.current = []
       setPubSolLamports(0n)
       setPubTokens([])
+      setPubExistingAtas([])
       setDepositSource(DEPOSIT_NATIVE_SOL)
       setDepositAmount('')
       setDepositInvoiceWarning(null)
@@ -3169,11 +3182,13 @@ export function LiveWalletVault({
         if (!ownerAddr) {
           pubSolLamportsRef.current = 0n
           pubTokensRef.current = []
+          pubExistingAtasRef.current = []
           pubTokensOwnerScopeRef.current = null
           pubBalancesLoadedRef.current = false
           pubTokensPartialRef.current = false
           setPubSolLamports(0n)
           setPubTokens([])
+          setPubExistingAtas([])
           return
         }
         try {
@@ -3185,6 +3200,7 @@ export function LiveWalletVault({
             const bj = (await balRes.json().catch(() => ({}))) as {
               solLamports?: string
               tokens?: PublicTokenBalance[]
+              existingAtas?: PublicExistingAta[]
               partialTokens?: boolean
               splOk?: boolean
               t22Ok?: boolean
@@ -3194,6 +3210,9 @@ export function LiveWalletVault({
             const ownerScope = `${targetCluster}:${ownerAddr}`
             const sameScope = pubTokensOwnerScopeRef.current === ownerScope
             const freshToks = Array.isArray(bj.tokens) ? bj.tokens : []
+            const freshAtas = Array.isArray(bj.existingAtas)
+              ? bj.existingAtas
+              : freshToks.map((t) => ({ ata: t.ata, mint: t.mint, tokenProgram: t.tokenProgram }))
             const toks = mergePartialPublicTokens(
               pubTokensRef.current,
               freshToks,
@@ -3201,13 +3220,22 @@ export function LiveWalletVault({
               bj.splOk,
               bj.t22Ok,
             )
+            const atas = mergePartialPublicTokens(
+              pubExistingAtasRef.current,
+              freshAtas,
+              sameScope,
+              bj.splOk,
+              bj.t22Ok,
+            )
             pubSolLamportsRef.current = sol
             pubTokensRef.current = toks
+            pubExistingAtasRef.current = atas
             pubTokensOwnerScopeRef.current = ownerScope
             pubBalancesLoadedRef.current = true
             pubTokensPartialRef.current = Boolean(bj.partialTokens)
             setPubSolLamports(sol)
             setPubTokens(toks)
+            setPubExistingAtas(atas)
           }
         } catch {
           // Worker RPC secret may not be configured in local static preview
@@ -4379,7 +4407,8 @@ export function LiveWalletVault({
     Boolean(connectedAddress) &&
     withdrawRecipient.trim() === connectedAddress &&
     Boolean(canonicalSelfAtaForWithdraw) &&
-    pubTokens.some((t) => t.mint === activeMintStr && t.ata === canonicalSelfAtaForWithdraw)
+    (pubExistingAtas.some((t) => t.mint === activeMintStr && t.ata === canonicalSelfAtaForWithdraw) ||
+      pubTokens.some((t) => t.mint === activeMintStr && t.ata === canonicalSelfAtaForWithdraw))
   const effectiveRelayedMissingAta =
     useRelayer &&
     !(activeMintStr === WSOL_MINT && unwrapWsol) &&
@@ -5500,14 +5529,13 @@ export function LiveWalletVault({
             : 'Gateway sponsors transaction fees, priority fees, and rent under rate limits.'
         finalFeeRecipient = null
       } else {
-        // Fixed public probe amount (10^15 base units, independent of user balance) to read
-        // exact `minFlatFeeUnits`, decimals, and allowlist eligibility without leaking note size.
-        const probeAmount = 1_000_000_000_000_000n
+        // Codex R8 #4: Query the balance-independent paid tariff FIRST (with `amount` omitted so
+        // `basisAmount === null` never accidentally triggers micro-subsidy on high-decimal mints
+        // such as 18-decimal tokens where a fixed `10^15` probe is < 1 token).
         const fq = await client.getFeeQuote({
           cluster: targetCluster,
           op: 'withdraw',
           mint: targetMint,
-          amount: probeAmount.toString(),
           unwrapWsol: unwrapFlag,
           outputCount,
           missingAtaCount: effectiveRelayedMissingAta,
@@ -5567,24 +5595,57 @@ export function LiveWalletVault({
           typeof fq.feeBps === 'number' && Number.isFinite(fq.feeBps)
             ? BigInt(Math.max(0, Math.min(2_000, Math.trunc(fq.feeBps))))
             : baseSwapFeeBps
-        const probeFeeTotalGross = BigInt(fq.relayerFee || '0')
-        const probeFeeTotalRaw = invertGrossUpT22Fee(probeFeeTotalGross, activeT22Fee)
-        const probeBpsFloor =
-          effectiveFeeBps > 0n ? (probeAmount * effectiveFeeBps) / 10_000n : 0n
-        const inferredRawFlatToll =
-          fq.billingMode === 'self_paying' &&
-          effectiveFeeBps > 0n &&
-          probeFeeTotalRaw > probeBpsFloor &&
-          probeFeeTotalRaw - probeBpsFloor <= rawFlatFloorUnits
-            ? probeFeeTotalRaw - probeBpsFloor
-            : 0n
-
         const effectiveMaxFeeBps: bigint | null =
           fq.maxFeeBps === null
             ? null
             : typeof fq.maxFeeBps === 'number' && Number.isFinite(fq.maxFeeBps) && fq.maxFeeBps > 0
               ? BigInt(Math.trunc(fq.maxFeeBps))
               : maxSelfPayBps
+
+        // If `feeBps > 0`, perform one balance-independent probe strictly above the fee floor so
+        // any additive `flatTollUnits` is measured cleanly without leaking the user's note balance.
+        let inferredRawFlatToll = 0n
+        if (fq.billingMode === 'self_paying' && effectiveFeeBps > 0n) {
+          const minProbeForBps =
+            rawFlatFloorUnits > 0n
+              ? (rawFlatFloorUnits * 20_000n) / effectiveFeeBps + 1_000n
+              : 1_000_000_000_000_000n
+          const minProbeForMaxCap =
+            rawFlatFloorUnits > 0n && effectiveMaxFeeBps !== null && effectiveMaxFeeBps > 0n
+              ? (rawFlatFloorUnits * 20_000n) / effectiveMaxFeeBps + 1_000n
+              : 1_000_000_000_000_000n
+          const desiredProbe =
+            minProbeForBps > minProbeForMaxCap ? minProbeForBps : minProbeForMaxCap
+          const baseProbe = desiredProbe > 1_000_000_000_000_000n ? desiredProbe : 1_000_000_000_000_000n
+          const tollProbeAmount = baseProbe > U64_MAX / 2n ? U64_MAX / 2n : baseProbe
+          try {
+            const fqProbe = await client.getFeeQuote({
+              cluster: targetCluster,
+              op: 'withdraw',
+              mint: targetMint,
+              amount: tollProbeAmount.toString(),
+              unwrapWsol: unwrapFlag,
+              outputCount,
+              missingAtaCount: effectiveRelayedMissingAta,
+              omitNf1,
+              ...(activeRelayer ? { relayerPubkey: activeRelayer } : {}),
+            })
+            if (!isCurrent()) return
+            if (fqProbe.billingMode === 'self_paying') {
+              const probeFeeTotalGross = BigInt(fqProbe.relayerFee || '0')
+              const probeFeeTotalRaw = invertGrossUpT22Fee(probeFeeTotalGross, activeT22Fee)
+              const probeBpsFloor = (tollProbeAmount * effectiveFeeBps) / 10_000n
+              if (
+                probeFeeTotalRaw > probeBpsFloor &&
+                probeFeeTotalRaw - probeBpsFloor <= rawFlatFloorUnits
+              ) {
+                inferredRawFlatToll = probeFeeTotalRaw - probeBpsFloor
+              }
+            }
+          } catch {
+            // Fall back to base tariff without extra flat toll if secondary probe fails
+          }
+        }
 
         if (fq.billingMode === 'self_paying' && (rawFlatFloorUnits > 0n || effectiveFeeBps > 0n)) {
           const solved = solveLocalFixedPoint(
@@ -6053,6 +6114,7 @@ export function LiveWalletVault({
             const bj = (await freshBalRes.json().catch(() => ({}))) as {
               solLamports?: string
               tokens?: PublicTokenBalance[]
+              existingAtas?: PublicExistingAta[]
               partialTokens?: boolean
               splOk?: boolean
               t22Ok?: boolean
@@ -6063,9 +6125,19 @@ export function LiveWalletVault({
               const ownerScope = `${targetCluster}:${connected.address}`
               const sameScope = pubTokensOwnerScopeRef.current === ownerScope
               const freshToks = Array.isArray(bj.tokens) ? bj.tokens : []
+              const freshAtas = Array.isArray(bj.existingAtas)
+                ? bj.existingAtas
+                : freshToks.map((t) => ({ ata: t.ata, mint: t.mint, tokenProgram: t.tokenProgram }))
               liveTokens = mergePartialPublicTokens(
                 pubTokensRef.current,
                 freshToks,
+                sameScope,
+                bj.splOk,
+                bj.t22Ok,
+              )
+              const liveAtas = mergePartialPublicTokens(
+                pubExistingAtasRef.current,
+                freshAtas,
                 sameScope,
                 bj.splOk,
                 bj.t22Ok,
@@ -6074,11 +6146,13 @@ export function LiveWalletVault({
               livePartial = Boolean(bj.partialTokens)
               pubSolLamportsRef.current = liveSol
               pubTokensRef.current = liveTokens
+              pubExistingAtasRef.current = liveAtas
               pubTokensOwnerScopeRef.current = ownerScope
               pubBalancesLoadedRef.current = true
               pubTokensPartialRef.current = livePartial
               setPubSolLamports(liveSol)
               setPubTokens(liveTokens)
+              setPubExistingAtas(liveAtas)
             }
           }
         } catch {
@@ -11832,8 +11906,10 @@ export function LiveWalletVault({
         setPoolInfo(null)
         setPendingGatewayPrompt(null)
         stripGatewayQueryParam()
+        pubExistingAtasRef.current = []
         setPubSolLamports(0n)
         setPubTokens([])
+        setPubExistingAtas([])
         setDepositSource(DEPOSIT_NATIVE_SOL)
         setDepositAmount('')
         setDepositInvoiceWarning(null)

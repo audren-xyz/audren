@@ -97,13 +97,13 @@ export const VK_IC_PEAKS_UNCOMPRESSED_HEX: readonly string[] = [
 ];
 
 export interface FrozenBls12VerifyingKey {
-  alphaG1: ReturnType<typeof bls12_381.G1.Point.fromBytes>;
-  betaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
-  gammaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
-  deltaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
-  ic0: ReturnType<typeof bls12_381.G1.Point.fromBytes>;
-  icPeaks: ReturnType<typeof bls12_381.G1.Point.fromBytes>[];
-  icDirect: ReturnType<typeof bls12_381.G1.Point.fromBytes>[];
+  readonly alphaG1: ReturnType<typeof bls12_381.G1.Point.fromBytes>;
+  readonly betaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
+  readonly gammaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
+  readonly deltaG2: ReturnType<typeof bls12_381.G2.Point.fromBytes>;
+  readonly ic0: ReturnType<typeof bls12_381.G1.Point.fromBytes>;
+  readonly icPeaks: readonly ReturnType<typeof bls12_381.G1.Point.fromBytes>[];
+  readonly icDirect: readonly ReturnType<typeof bls12_381.G1.Point.fromBytes>[];
 }
 
 let cachedVk: FrozenBls12VerifyingKey | null = null;
@@ -112,15 +112,15 @@ export function getFrozenVerifyingKey(): FrozenBls12VerifyingKey {
   if (cachedVk) return cachedVk;
   const G1 = bls12_381.G1.Point;
   const G2 = bls12_381.G2.Point;
-  cachedVk = {
+  cachedVk = Object.freeze({
     alphaG1: G1.fromBytes(hexToBytes(VK_ALPHA_G1_UNCOMPRESSED_HEX)),
     betaG2: G2.fromBytes(hexToBytes(VK_BETA_G2_UNCOMPRESSED_HEX)),
     gammaG2: G2.fromBytes(hexToBytes(VK_GAMMA_G2_UNCOMPRESSED_HEX)),
     deltaG2: G2.fromBytes(hexToBytes(VK_DELTA_G2_UNCOMPRESSED_HEX)),
     ic0: G1.fromBytes(hexToBytes(VK_IC_0_UNCOMPRESSED_HEX)),
-    icPeaks: VK_IC_PEAKS_UNCOMPRESSED_HEX.map((h) => G1.fromBytes(hexToBytes(h))),
-    icDirect: VK_IC_DIRECT_UNCOMPRESSED_HEX.map((h) => G1.fromBytes(hexToBytes(h))),
-  };
+    icPeaks: Object.freeze(VK_IC_PEAKS_UNCOMPRESSED_HEX.map((h) => G1.fromBytes(hexToBytes(h)))),
+    icDirect: Object.freeze(VK_IC_DIRECT_UNCOMPRESSED_HEX.map((h) => G1.fromBytes(hexToBytes(h)))),
+  });
   return cachedVk;
 }
 

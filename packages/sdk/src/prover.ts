@@ -229,16 +229,16 @@ export function decodeProveOutputBytes(out: Uint8Array): JoinSplitProofResult {
     throw new RangeError(`Expected ${PROVE_OUTPUT_BYTES}-byte prove output`);
   }
   return {
-    proof192: out.slice(0, 192),
-    nf0: out.slice(192, 224),
-    nf1: out.slice(224, 256),
-    cm0: out.slice(256, 288),
-    cm1: out.slice(288, 320),
-    cm2: out.slice(320, 352),
-    bInner: out.slice(352, 384),
-    execPre: out.slice(384, 416),
-    outPre: out.slice(416, 448),
-    rfdPre: out.slice(448, 480),
+    proof192: new Uint8Array(out.subarray(0, 192)),
+    nf0: new Uint8Array(out.subarray(192, 224)),
+    nf1: new Uint8Array(out.subarray(224, 256)),
+    cm0: new Uint8Array(out.subarray(256, 288)),
+    cm1: new Uint8Array(out.subarray(288, 320)),
+    cm2: new Uint8Array(out.subarray(320, 352)),
+    bInner: new Uint8Array(out.subarray(352, 384)),
+    execPre: new Uint8Array(out.subarray(384, 416)),
+    outPre: new Uint8Array(out.subarray(416, 448)),
+    rfdPre: new Uint8Array(out.subarray(448, 480)),
   };
 }
 

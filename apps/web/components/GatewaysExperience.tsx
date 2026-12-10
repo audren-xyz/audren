@@ -693,6 +693,30 @@ export function GatewaysExperience() {
     return null
   }, [allowedPreIxRulesJson])
 
+  const blockingConfigErrors = useMemo(() => {
+    return [
+      programIdError,
+      allowedPoolsError,
+      feeOwnerError,
+      allowedTargetsError,
+      screeningPubkeyError,
+      preIxRulesError,
+      allowedEscrowShardsError,
+      selfPayFeeMintsError,
+      ...numericConfigWarnings,
+    ].filter((msg): msg is string => Boolean(msg))
+  }, [
+    programIdError,
+    allowedPoolsError,
+    feeOwnerError,
+    allowedTargetsError,
+    screeningPubkeyError,
+    preIxRulesError,
+    allowedEscrowShardsError,
+    selfPayFeeMintsError,
+    numericConfigWarnings,
+  ])
+
   const generatedWrangler = useMemo(() => {
     const bpsNum = /^\d+$/.test(swapWithdrawBps.trim()) ? Number(swapWithdrawBps.trim()) : 0
     const maxBpsNum = /^\d+$/.test(maxFeeBps.trim()) ? Number(maxFeeBps.trim()) : 450
@@ -990,15 +1014,15 @@ export function GatewaysExperience() {
     lines.push(
       `# ${deployStepNum + 1}. Generate a dedicated hot fee-payer keypair outside the repo, fund it (~0.25 SOL; 0.02 SOL LOW_BALANCE cutoff), and attach secrets`,
     )
-    lines.push('umask 077 && mkdir -p ~/.config/audren-gateway')
-    lines.push('solana-keygen new --no-bip39-passphrase -o ~/.config/audren-gateway/payer.json')
+    lines.push('export RELAYER_KEYPAIR_PATH="/path/to/your-solana-keypair.json" # keep outside repo')
+    lines.push('umask 077 && mkdir -p "$(dirname "$RELAYER_KEYPAIR_PATH")"')
+    lines.push('solana-keygen new --no-bip39-passphrase -o "$RELAYER_KEYPAIR_PATH"')
     if (cluster === 'devnet') {
-      lines.push('solana airdrop 1 "$(solana-keygen pubkey ~/.config/audren-gateway/payer.json)" --url devnet')
+      lines.push('solana airdrop 1 "$(solana-keygen pubkey "$RELAYER_KEYPAIR_PATH")" --url devnet')
     } else {
-      lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey ~/.config/audren-gateway/payer.json')
+      lines.push('# Transfer ~0.25 SOL on Mainnet to: solana-keygen pubkey "$RELAYER_KEYPAIR_PATH"')
     }
-    lines.push('KEY_B64=$(node -e "const os=require(\'os\'),fs=require(\'fs\'); const a=JSON.parse(fs.readFileSync(os.homedir()+\'/.config/audren-gateway/payer.json\',\'utf8\')); console.log(Buffer.from(a).toString(\'base64\'))")')
-    lines.push(`printf '["%s"]' "$KEY_B64" | ${pn} exec wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag}`)
+    lines.push(`${pn} exec wrangler secret put RELAYER_SECRETS_JSON ${cfgFlag} < "$RELAYER_KEYPAIR_PATH"`)
     lines.push(`printf '%s' "https://your-solana-${cluster}-rpc.example.com" | ${pn} exec wrangler secret put RPC_URL ${cfgFlag}`)
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
@@ -2499,19 +2523,9 @@ ${optionLines.join('\n')}
                       <button
                         type="button"
                         className={styles.darkBtn}
-                        disabled={
-                          numericConfigWarnings.length > 0 ||
-                          Boolean(programIdError) ||
-                          Boolean(preIxRulesError) ||
-                          Boolean(allowedEscrowShardsError) ||
-                          Boolean(selfPayFeeMintsError)
-                        }
+                        disabled={blockingConfigErrors.length > 0}
                         title={
-                          numericConfigWarnings.length > 0 ||
-                          programIdError ||
-                          preIxRulesError ||
-                          allowedEscrowShardsError ||
-                          selfPayFeeMintsError
+                          blockingConfigErrors.length > 0
                             ? 'Fix invalid configuration settings below before exporting'
                             : undefined
                         }
@@ -2524,19 +2538,9 @@ ${optionLines.join('\n')}
                         <button
                           type="button"
                           className={styles.darkBtn}
-                          disabled={
-                            numericConfigWarnings.length > 0 ||
-                            Boolean(programIdError) ||
-                            Boolean(preIxRulesError) ||
-                            Boolean(allowedEscrowShardsError) ||
-                            Boolean(selfPayFeeMintsError)
-                          }
+                          disabled={blockingConfigErrors.length > 0}
                           title={
-                            numericConfigWarnings.length > 0 ||
-                            programIdError ||
-                            preIxRulesError ||
-                            allowedEscrowShardsError ||
-                            selfPayFeeMintsError
+                            blockingConfigErrors.length > 0
                               ? 'Fix invalid configuration settings below before downloading'
                               : undefined
                           }
@@ -2552,22 +2556,14 @@ ${optionLines.join('\n')}
                   </pre>
                   {(screeningConfigWarning ||
                     jwtConfigWarning ||
-                    numericConfigWarnings.length > 0 ||
-                    programIdError ||
-                    preIxRulesError ||
-                    allowedEscrowShardsError ||
-                    selfPayFeeMintsError ||
+                    blockingConfigErrors.length > 0 ||
                     (enableHoldingsGate && holdingsGateDomainWarning)) && (
                     <div style={{ padding: '10px 14px', borderTop: '1px solid rgba(255,255,255,0.12)', fontSize: '12px', color: '#f3c778', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       {screeningConfigWarning && <span>{screeningConfigWarning}</span>}
                       {jwtConfigWarning && <span>{jwtConfigWarning}</span>}
                       {enableHoldingsGate && holdingsGateDomainWarning && <span>{holdingsGateDomainWarning}</span>}
-                      {programIdError && <span>{programIdError}</span>}
-                      {preIxRulesError && <span>{preIxRulesError}</span>}
-                      {allowedEscrowShardsError && <span>{allowedEscrowShardsError}</span>}
-                      {selfPayFeeMintsError && <span>{selfPayFeeMintsError}</span>}
-                      {numericConfigWarnings.map((w) => (
-                        <span key={w}>{w}</span>
+                      {blockingConfigErrors.map((errMsg) => (
+                        <span key={errMsg}>{errMsg}</span>
                       ))}
                     </div>
                   )}
@@ -2645,7 +2641,7 @@ ${optionLines.join('\n')}
                           className={styles.secondaryBtn}
                           onClick={handleDownloadHotKeypair}
                         >
-                          <Download size={12} /> Save hot-payer.json backup
+                          <Download size={12} /> Save keypair backup
                         </button>
                         <button
                           type="button"

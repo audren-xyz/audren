@@ -2049,7 +2049,30 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned unexpected response', 'RPC_UNAVAILABLE')
   }
   for (let i = 0; i < addresses.length; i++) {
-    const b64 = res.value[i]?.data?.[0] ?? null
+    const acctRow = res.value[i]
+    if (acctRow === null) {
+      out.push(null)
+      owners.push(null)
+      lamports.push(null)
+      continue
+    }
+    if (
+      !acctRow ||
+      typeof acctRow !== 'object' ||
+      Array.isArray(acctRow) ||
+      !Array.isArray(acctRow.data) ||
+      acctRow.data.length !== 2 ||
+      typeof acctRow.data[0] !== 'string' ||
+      acctRow.data[1] !== 'base64' ||
+      typeof acctRow.owner !== 'string'
+    ) {
+      throw new WorkerHttpError(
+        502,
+        'Solana RPC getMultipleAccounts returned malformed or non-base64 account row',
+        'RPC_UNAVAILABLE',
+      )
+    }
+    const b64 = acctRow.data[0]
     if (b64) {
       totalB64Chars += b64.length
       if (totalB64Chars > MAX_TOTAL_B64_CHARS) {
@@ -2059,26 +2082,21 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
         )
       }
     }
-    const acctRow = res.value[i]
-    out.push(b64)
-    owners.push(acctRow?.owner ?? null)
-    if (acctRow === null || acctRow === undefined) {
-      lamports.push(null)
+    const rawLamports = acctRow.lamports
+    let bi: bigint
+    if (typeof rawLamports === 'string' && /^(?:0|[1-9]\d*)$/.test(rawLamports)) {
+      bi = BigInt(rawLamports)
+    } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
+      bi = BigInt(rawLamports)
     } else {
-      const rawLamports = acctRow.lamports
-      let bi: bigint
-      if (typeof rawLamports === 'string' && /^(?:0|[1-9]\d*)$/.test(rawLamports)) {
-        bi = BigInt(rawLamports)
-      } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
-        bi = BigInt(rawLamports)
-      } else {
-        throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned malformed lamports value', 'RPC_UNAVAILABLE')
-      }
-      if (bi > 0xffff_ffff_ffff_ffffn) {
-        throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned out-of-range u64 lamports', 'RPC_UNAVAILABLE')
-      }
-      lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi.toString())
+      throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned malformed lamports value', 'RPC_UNAVAILABLE')
     }
+    if (bi > 0xffff_ffff_ffff_ffffn) {
+      throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned out-of-range u64 lamports', 'RPC_UNAVAILABLE')
+    }
+    out.push(b64)
+    owners.push(acctRow.owner)
+    lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi.toString())
   }
   return jsonResponse({ cluster, accounts: out, owners, lamports })
 }
@@ -2127,6 +2145,11 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       tokenProgram: string
       unsupportedReason: string | undefined
     }> = []
+    const existingAtas: Array<{
+      ata: string
+      mint: string
+      tokenProgram: string
+    }> = []
     for (const row of rows) {
       const ata = typeof row?.pubkey === 'string' ? row.pubkey : null
       const info = row?.account?.data?.parsed?.info
@@ -2138,6 +2161,9 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
           ? tokAmt.decimals
           : null
       if (!ata || !mint || !amount || decimals === null) continue
+      // Codex R8 #12: Preserve ALL initialized ATAs (including zero-balance accounts after
+      // shielding an entire balance) independently of the positive-balance display filter.
+      existingAtas.push({ ata, mint, tokenProgram })
       if (BigInt(amount) <= 0n) continue
       const uiAmountString =
         typeof tokAmt?.uiAmountString === 'string' && tokAmt.uiAmountString.length > 0
@@ -2153,13 +2179,13 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
         unsupportedReason: undefined,
       })
     }
-    return out
+    return { tokens: out, existingAtas }
   }
 
-  const tokens = [
-    ...normalizeTokenRows(splSettled.rows, CLASSIC_TOKEN_PROGRAM_ID),
-    ...normalizeTokenRows(t22Settled.rows, TOKEN_2022_PROGRAM_ID),
-  ]
+  const splNorm = normalizeTokenRows(splSettled.rows, CLASSIC_TOKEN_PROGRAM_ID)
+  const t22Norm = normalizeTokenRows(t22Settled.rows, TOKEN_2022_PROGRAM_ID)
+  const tokens = [...splNorm.tokens, ...t22Norm.tokens]
+  const existingAtas = [...splNorm.existingAtas, ...t22Norm.existingAtas]
 
   // Inspect held Token-2022 mint TLVs once so the Deposit UI can immediately flag unsupported
   // extensions (PermanentDelegate TLV 12 / NonTransferable TLV 9) before the user pays a tx fee.
@@ -2174,7 +2200,10 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       const reasonByMint = new Map<string, string>()
       for (let i = 0; i < t22Mints.length; i++) {
         const acc = mintRes?.value?.[i]
-        const b64 = Array.isArray(acc?.data) ? acc.data[0] : null
+        const b64 =
+          Array.isArray(acc?.data) && acc.data.length === 2 && typeof acc.data[0] === 'string' && acc.data[1] === 'base64'
+            ? acc.data[0]
+            : null
         if (!b64 || acc?.owner !== TOKEN_2022_PROGRAM_ID) continue
         const bytes = fromBase64(b64)
         if (bytes.byteLength <= 166 || bytes[165] !== 1) continue
@@ -2241,6 +2270,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     owner,
     solLamports: solLamportsStr,
     tokens,
+    existingAtas,
     partialTokens: !splSettled.ok || !t22Settled.ok,
     splOk: splSettled.ok,
     t22Ok: t22Settled.ok,

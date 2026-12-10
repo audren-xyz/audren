@@ -482,6 +482,9 @@ function validateBearerClaimBaseUrl(raw: string): void {
   }
   const lower = trimmed.toLowerCase();
   if (lower.includes('audb1')) throw new Error('invalid bearer claim base URL');
+  if (!lower.startsWith('https://') && !lower.startsWith('http://')) {
+    throw new Error('bearer claim base URL must use https:// (or localhost http://)');
+  }
   let u: URL;
   try {
     u = new URL(trimmed);
@@ -702,9 +705,11 @@ export function verifyBearerNoteFromAccounts(params: {
   ) {
     throw new Error('invalid bearer BundlePage header or slot');
   }
-  const bundleLeaf = bundlePageRaw.slice(
-    BN_OFF_BUNDLES + bSlot * 32,
-    BN_OFF_BUNDLES + (bSlot + 1) * 32,
+  const bundleLeaf = new Uint8Array(
+    bundlePageRaw.subarray(
+      BN_OFF_BUNDLES + bSlot * 32,
+      BN_OFF_BUNDLES + (bSlot + 1) * 32,
+    ),
   );
 
   const mSeq = decoded.memoIndex / BigInt(MEMO_NOTES_PER_PAGE);
