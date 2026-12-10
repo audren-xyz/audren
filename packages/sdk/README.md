@@ -1,21 +1,193 @@
 # `@audren-xyz/sdk` (`v2.0.1`) — Audren TypeScript SDK
 
-Official Apache-2.0 TypeScript ESM SDK for Audren (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
+Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
-> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
 
-## Subpath Exports
-
-- **`@audren-xyz/sdk`** (`"sideEffects": false`, zero WASM): Keys, hybrid PQ **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`), dual Bech32m `aud1...` / `audpq1...` addresses, `audren:` payment URIs, `audren-bearer/v2` portable bearer notes with PQ-symmetric memos, HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` `RedundantForest`, all 18 `audren_pq1_*` PDAs & 14 `AUDQ*` decoders, 10 instruction builders (`0x10..=0x19`), `CompactWalletStore` + `authenticateNotesWithFvk` + `syncCompactWalletStoreRpc`, `AudrenSwapRouter` (Jupiter/DFlow/OKX/Titan/Bedrock/bloXroute), `AudrenGatewayClient`, Solana Transaction v1 (`0x81`), and pure-JS `@noble/curves/bls12-381` Mode 3 `verifyThresholdBalanceProofCrypto` / `verifyThresholdBalanceProofEndToEnd` / `verifyPortfolioHoldingsEndToEnd` (zero WASM).
-- **`@audren-xyz/sdk/prover`**: Single-threaded BLS12-381 WASM Groth16 prover (`audren_circuits.wasm` `880 KiB` + uncompressed `audren_joinsplit.upk` `16.2 MB` / compressed `.pk` `8.1 MB`, ~3.7 s warm / 104.6 MiB peak linear memory measured, SHA-256 verification enabled by default, automatic WASM linear-memory zeroization).
-- **`@audren-xyz/sdk/worker`**: Dedicated browser Web Worker prover client (`createBrowserProverClient`).
-- **`@audren-xyz/sdk/idl`**: Auto-generated `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+).
-
-## Install & Verify
+## Install
 
 ```bash
 npm install @audren-xyz/sdk@2.0.1
 ```
+
+## Subpath Exports
+
+| Export | Contents |
+|---|---|
+| `@audren-xyz/sdk` | Zero-WASM (`"sideEffects": false`) core: hash-based keys, hybrid PQ **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`), dual Bech32m `audpq1...` / `aud1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer links with PQ-symmetric memos, HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` `RedundantForest`, all 18 `audren_pq1_*` PDAs & 14 `AUDQ*` decoders, 10 instruction builders (`0x10..=0x19`), `CompactWalletStore` + `syncCompactWalletStoreRpc`, `AudrenSwapRouter` (6 DEX aggregators), `AudrenGatewayClient`, Solana Tx v1 (`0x81`) compiler (`compileV1Message`, `serializeV1Transaction`), Token-2022 helpers (`inspectToken2022SelfPaySafety`), and pure-JS `@noble/curves/bls12-381` Mode 3 verifiers (zero WASM). |
+| `@audren-xyz/sdk/prover` | Single-threaded BLS12-381 WASM Groth16 prover (`audren_circuits.wasm` `880 KB` / `880,349 B` + uncompressed `audren_joinsplit.upk` `16.2 MB` or compressed `.pk` `8.1 MB`, ~3.7 s warm / 104.6 MiB peak linear memory measured, SHA-256 verification enabled by default, automatic WASM linear-memory zeroization). |
+| `@audren-xyz/sdk/worker` | Dedicated browser Web Worker prover client (`createBrowserProverClient`). |
+| `@audren-xyz/sdk/idl` | Auto-generated `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.30+). |
+| `@audren-xyz/sdk/prover-worker.js` | Bundled browser Web Worker script for self-hosted apps. |
+| `@audren-xyz/sdk/wasm/audren_circuits.wasm` | Frozen deterministic WASM prover binary (`880,349 B`). |
+| `@audren-xyz/sdk/wasm/audren_joinsplit.upk` | Frozen uncompressed BLS12-381 proving key (`16,210,224 B`, fast single-threaded WASM load). |
+| `@audren-xyz/sdk/wasm/audren_joinsplit.pk` | Frozen compressed BLS12-381 proving key (`8,105,136 B`). |
+| `@audren-xyz/sdk/idl/codama.json` | Raw Codama v1.8.0 IDL JSON. |
+| `@audren-xyz/sdk/idl/anchor.json` | Raw Anchor v0.30+ IDL JSON. |
+
+---
+
+## Quickstart Guide
+
+### 1. Derive Keys, Dual Addresses (`audpq1...` / `aud1...`) & Compact Registry Resolution
+
+Audren supports two Bech32m receiving address formats backed by the same spend & X-Wing keys:
+- **`audpq1...` (Full PQ, `1,249 B`):** Embeds the `1,216 B` X-Wing public key directly — zero RPC lookup required by senders.
+- **`aud1...` (Compact, `65 B`):** Embeds `SHA-256(xwing_pk)`; the recipient registers once via `RegisterKemKey` (`0x13`), and senders resolve it via 7-decoy batched lookups (`planKemKeyRegistryLookup`).
+
+```ts
+import {
+  buildRegisterKemKeyInstruction,
+  decodeKemKeyRegistry,
+  deriveKeysFromSeed,
+  exportFullViewingKey,
+  fetchMultipleAccountsRpc,
+  parseAudrenShortAddress,
+  planKemKeyRegistryLookup,
+  resolveCompactAudrenAddress,
+} from '@audren-xyz/sdk';
+
+const seed = crypto.getRandomValues(new Uint8Array(32));
+const keys = deriveKeysFromSeed(seed);
+const fvk = exportFullViewingKey(keys); // Read-only { spendPk, nk, xwingSeed }
+
+console.log('Full zero-RPC address :', keys.fullAddress);  // audpq1...
+console.log('Compact address       :', keys.shortAddress); // aud1...
+
+// Recipient one-time registration to enable compact `aud1...` receiving:
+const registerIx = buildRegisterKemKeyInstruction({
+  payer: payerPubkeyB58,
+  xwingPk: keys.xwingPk,
+});
+
+// Sender resolving a compact `aud1...` address with 7 decoys (8-PDA sorted batch):
+const compact = parseAudrenShortAddress(recipientShortAddress);
+const lookup = planKemKeyRegistryLookup({
+  targetKemKeyHash: compact.kemKeyHash,
+  decoyKey: crypto.getRandomValues(new Uint8Array(32)),
+  decoyCount: 7,
+});
+const { accounts } = await fetchMultipleAccountsRpc(rpcUrl, lookup.addresses);
+const targetAcc = accounts[lookup.targetIndex];
+if (!targetAcc) throw new Error('Recipient has not registered KemKeyRegistry (0x13)');
+const reg = decodeKemKeyRegistry(targetAcc.data, compact.kemKeyHash);
+const resolvedRecipient = resolveCompactAudrenAddress(compact, reg.xwingPk);
+```
+
+### 2. Zero-Indexer Wallet Sync (`CompactWalletStore`) & Mandatory Root Authentication
+
+Wallets synchronize directly from ordinary Solana RPC endpoints (`getMultipleAccounts`) with zero custom indexer:
+
+```ts
+import {
+  CompactWalletStore,
+  syncCompactWalletStoreRpc,
+} from '@audren-xyz/sdk';
+
+const store = new CompactWalletStore(0); // Pool #0
+const summary = await syncCompactWalletStoreRpc(rpcUrl, store, fvk, {
+  privacyMode: 'strict', // Fresh per-sync CSPRNG 8-page HRW decoy batches
+});
+
+// Authenticates every discovered note against on-chain GlobalRootHistory (A_global + H=26 witness)
+store.authenticateNotesWithFvk(fvk, summary.rootHistory, summary.treeRaw);
+console.log('Authenticated balances:', store.balances());
+```
+
+### 3. Local BLS12-381 Proving, Transaction v1 (`0x81`) & Gateway v1 (`hybrid` Fallback)
+
+- **Node 22+:** `await AudrenWasmProver.init()` auto-loads the bundled `.wasm` and `.upk` with SHA-256 verification.
+- **Browsers:** Pass `{ wasmUrl, pkUrl }` or offload to a Web Worker via `createBrowserProverClient` from `@audren-xyz/sdk/worker`.
+- **Gateway vs Direct Self-Pay:** In `hybrid` mode, when sponsored quota is exhausted, `/v1/fee-quote` falls back automatically to `billingMode: 'self_paying'` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null` — treat `null` as uncapped flat floor, not `0` bps). On any `AudrenGatewayError`, wallets can submit directly via `compileV1Message` / `serializeV1Transaction` (`0x81`, `<= 4,096 B`).
+
+```ts
+import {
+  AUDREN_DEFAULT_GATEWAY_URL,
+  AudrenGatewayClient,
+  WSOL_MINT,
+  compileV1Message,
+  serializeV1Transaction,
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
+
+const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL);
+const info = await gateway.getInfo('mainnet');
+const quote = await gateway.getFeeQuote({ op: 'transfer', poolId: 0, mint: WSOL_MINT });
+console.log(info.rootsPda, quote.billingMode, quote.relayerFee, quote.maxFeeBps);
+
+const prover = await AudrenWasmProver.init();
+try {
+  // Use prover.proveJoinSplit(...) / prover.proveThresholdBalanceFromStore(...)
+} finally {
+  prover.dispose(); // Zeroizes WASM linear memory
+}
+```
+
+### 4. Multi-Aggregator Shielded Swaps (`AudrenSwapRouter`) & Token-2022 Rules
+
+- **6 built-in DEX aggregators:** Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute (`selection: 'auto'` races all configured adapters and filters PDA-incompatible venues).
+- **Token-2022 custody rules:** `TransferFeeConfig` (net vault delta) and `TransferHook` (sanitized extra accounts) are supported; `PermanentDelegate` mints are rejected on-chain (`AudrenError::InvalidTokenAccount`); `NonTransferable` mints are rejected by Token-2022 and SDK preflight (`inspectToken2022SelfPaySafety`).
+
+```ts
+import {
+  AudrenSwapRouter,
+  inspectToken2022SelfPaySafety,
+  prepareExecViaEscrowAction,
+} from '@audren-xyz/sdk';
+
+const router = AudrenSwapRouter.fromEnv(process.env);
+const safety = inspectToken2022SelfPaySafety(mintAccountData);
+if (!safety.safe) throw new Error(safety.reason);
+// Quote & build ExecViaEscrow (0x15) via router.getQuote(...) + router.buildSwapInstructions(...)
+// or wrap any custom DeFi CPI instruction via prepareExecViaEscrowAction(...).
+```
+
+### 5. Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v2`)
+
+Zero on-chain transactions, up to `8` subproofs (`<= 16,384 B` header), pure-JS `@noble/curves/bls12-381` verification (zero WASM), retired-VK fail-closed rejection, and 1 batched Solana RPC call:
+
+```ts
+import {
+  WSOL_MINT,
+  decodeBalanceProofHeader,
+  encodeBalanceProofHeader,
+  verifyThresholdBalanceProofCrypto,
+  verifyThresholdBalanceProofEndToEnd,
+} from '@audren-xyz/sdk';
+import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
+
+const challenge = crypto.getRandomValues(new Uint8Array(32));
+const prover = await AudrenWasmProver.init();
+let header: string;
+try {
+  const proof = prover.proveThresholdBalanceFromStore({
+    keys, store, treeRaw: summary.treeRaw, rootHistory: summary.rootHistory,
+    mint: WSOL_MINT, minThreshold: 20_000_000_000n,
+    verifierDomain: 'myapp.example', challenge,
+    expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
+  });
+  header = encodeBalanceProofHeader(proof);
+} finally {
+  prover.dispose();
+}
+
+// Offline cryptographic check (zero RPC, zero WASM):
+const parsed = decodeBalanceProofHeader(header);
+const offlineSummary = verifyThresholdBalanceProofCrypto(parsed, {
+  mint: WSOL_MINT, minThreshold: 20_000_000_000n,
+  verifierDomain: 'myapp.example', challenge, requireExpiry: true,
+});
+
+// Live end-to-end check (crypto + GlobalRootHistory / RootCheckpoint + NullifierPDA unspentness):
+const verified = await verifyThresholdBalanceProofEndToEnd({
+  rpcUrl, proof: parsed,
+  expect: { mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'myapp.example', challenge, requireExpiry: true },
+});
+```
+
+## Full Examples & Verification
+
+See runnable end-to-end scripts in [`audren-xyz/examples/typescript`](https://github.com/audren-xyz/examples/tree/main/typescript) (quickstart, private swaps, Kamino Lending/Vaults, bearer links, merchant invoicing, RPC scanner, holdings proofs) and [`docs/WIRE_STABILITY.md`](https://github.com/audren-xyz/audren/blob/main/docs/WIRE_STABILITY.md).
 
 ```bash
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile

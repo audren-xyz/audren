@@ -777,7 +777,7 @@ export function LandingExperience() {
               <div className={styles.holdingsHowStep}>
                 <span className={styles.holdingsStepNum}>Step 2 · Prove free on your device</span>
                 <p>
-                  Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds. No
+                  Your browser builds an unforgeable zero-knowledge proof locally in ~4 seconds. No
                   on-chain transaction, no Solana transaction fees, and your funds never move or
                   leave your vault.
                 </p>

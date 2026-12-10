@@ -93,7 +93,7 @@ sha256sum packages/sdk/wasm/audren_circuits.wasm
 Update pins:
 - `packages/sdk/src/constants.ts` (`CANONICAL_WASM_BYTES`, `CANONICAL_WASM_SHA256`, `CANONICAL_UPK_BYTES`, `CANONICAL_UPK_SHA256`, `CANONICAL_PK_BYTES`, `CANONICAL_PK_SHA256`)
 - `apps/web/public/wasm/prover-worker.js` (constants + `?v=<wasm8>` & `?v=<upk8>`)
-- `apps/web/lib/audren-prover.ts` (`?v=<wasm8>` & `?v=<upk8>`)
+- `apps/web/lib/audren-prover.ts` (`WASM_SHA`, `?v=<wasm8>` & `?v=<upk8>`)
 - `apps/web/lib/prover-worker-client.ts` (`PROVER_WORKER_URL` `?v=<worker8>`)
 - `apps/web/public/llms-full.txt`, `docs/DEPLOYMENTS.md`, `AGENTS.md`
 
@@ -101,7 +101,7 @@ Update pins:
 
 ## 6. On-Chain Upgrade & Compliance Continuity (2-Commit Mainnet Release Pattern)
 
-1. **Deterministic sBPFv3 binary & zero-drift parity:** Align all 14 version manifests to `2.0.0` (with `@audren-xyz/sdk@2.0.1` published on npm), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
+1. **Deterministic sBPFv3 binary & zero-drift parity:** Align the 14 version manifests (13 core/protocol/mobile/app manifests at `2.0.0`, plus `packages/sdk/package.json` at `@audren-xyz/sdk@2.0.1`), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
 2. **Commit 1 -> 4/4 CI Green -> Docker Verifiable Build -> Devnet -> Mainnet -> Commit 2:**
    - Push clean Commit 1 to `origin/main` and wait for all 4 GitHub Actions `CI` jobs to pass `completed / success`.
    - Build Docker verifiable ELF via `./scripts/upgrade-program.sh build-verifiable`.

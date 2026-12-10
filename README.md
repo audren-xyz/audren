@@ -40,15 +40,21 @@ import {
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
 const challenge = crypto.getRandomValues(new Uint8Array(32));
+// Node 22+: init() auto-loads bundled wasm + .upk. In browsers, pass { wasmUrl, pkUrl }
+// or use createBrowserProverClient from '@audren-xyz/sdk/worker'.
 const prover = await AudrenWasmProver.init();
-
-// 1. Prover (browser/mobile/CLI): prove >= 20 SOL (or 1n for >= 1 ownership)
-const proof = prover.proveThresholdBalanceFromStore({
-  keys, store, treeRaw, rootHistory,
-  mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'myapp.example', challenge,
-  expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
-});
-const header = encodeBalanceProofHeader(proof);
+let header: string;
+try {
+  // 1. Prover (browser/mobile/CLI): prove >= 20 SOL (or 1n for >= 1 ownership)
+  const proof = prover.proveThresholdBalanceFromStore({
+    keys, store, treeRaw, rootHistory,
+    mint: WSOL_MINT, minThreshold: 20_000_000_000n, verifierDomain: 'myapp.example', challenge,
+    expiresAtUnix: Math.floor(Date.now() / 1000) + 900,
+  });
+  header = encodeBalanceProofHeader(proof);
+} finally {
+  prover.dispose();
+}
 
 // 2. Verifier (server/browser/Cloudflare Worker — pure JS BLS12-381, zero WASM, 1 RPC call)
 const verified = await verifyThresholdBalanceProofEndToEnd({
@@ -83,7 +89,7 @@ All four official Audren SDKs share a 2-tier unopinionated design verified byte-
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16` BLS12-381) | Services, CLIs, bots | ~150–250 ms *(measured)* |
 | **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`OpenPage` / `Deposit` / `RegisterKemKey` / `Transact` / `ArchiveRoot`) |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.1` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KiB`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.1` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KB`, `880,349 B`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7 s warm / 104.6 MiB linear mem *(measured)* |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`124` zero-panic exports) over `crates/audren-ffi` | iOS 15+, macOS 13+ | Native Rust speed |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`124` zero-panic exports) over `crates/audren-ffi` | Android API 24+, JVM 21+ | Native Rust speed |
 

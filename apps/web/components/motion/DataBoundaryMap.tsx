@@ -13,7 +13,7 @@ const ZONES = [
     kicker: 'Stays on your device',
     title: 'Local keys & prover',
     items: [
-      'Spend, nk & view key derivation',
+      'Spend, nk & X-Wing viewing key derivation',
       'ChaCha20-Poly1305 memo scan',
       'BLS12-381 Groth16 Worker proving',
       'nk-pq1 AES-256-GCM IndexedDB cache',
@@ -28,7 +28,7 @@ const ZONES = [
       'Worker: IP, page reads & isolate-RAM limits',
       '6 DEX aggregators: mints, amount & escrow PDA',
       'Gateway (optional): daily-salted RAM IP limits',
-      'Zero user spend keys, view keys, or seeds',
+      'Zero user spend keys, viewing keys, or seeds',
     ],
     foot: 'Pluggable Gateway (or zero gateway) · self-host web/RPC to split views',
   },

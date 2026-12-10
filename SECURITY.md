@@ -21,7 +21,7 @@ In-scope components (`v2.0.0`):
 - `program/` — Audren on-chain Solana sBPFv3 program (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`, BLS12-381 verifier + radix-2^29 `Poseidon2(t=3)`)
 - `crates/audren-core/` — shared wire layouts, 18 `audren_pq1_*` PDAs, 14 `AUDQ*` accounts, 10 tags `0x10..=0x19`, tight CU limits, and 42 error codes (`6000..=6041`)
 - `crates/audren-cpi/` — `#![no_std]` zero-allocation instruction wire encoders and Pinocchio CPI wrappers for external Solana programs
-- `crates/audren-circuits/` — BLS12-381 Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS, `2^15` FFT) and `audren_circuits.wasm` prover (`880 KiB`)
+- `crates/audren-circuits/` — BLS12-381 Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS, `2^15` FFT) and `audren_circuits.wasm` prover (`880 KB`, `880,349 B`)
 - `crates/client/` — Rust SDK (BLS12-381 prover, X-Wing KEM, `CompactWalletStore`, RPC scanner, Mode 1/2/3 disclosures, `audren-bearer/v2`, `ExecViaEscrow`, deterministic `DefiSessionKeypair`)
 - `crates/audren-ffi/` — zero-panic UniFFI native mobile bridge backing Swift & Kotlin (`124` synced zero-panic exports, `21` `<REDACTED>` sensitive structs)
 - `packages/sdk/` — `@audren-xyz/sdk@2.0.1`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker`

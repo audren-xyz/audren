@@ -14,10 +14,10 @@ const PAYMENTS = [
 ] as const
 
 const CAPTIONS = [
-  'Alice pays your aud1… address. Her wallet mixes fresh randomness with your public keys and derives a one-time owner key.',
+  'Alice pays your audpq1… / aud1… address. Her wallet mixes fresh randomness with your spend and X-Wing public keys and derives a one-time owner key.',
   'Carol pays the same address. Fresh randomness again, so the owner key on-chain is completely different.',
   'Dan pays too. Each deposit is public, but its owner is a new key that does not directly identify your address.',
-  'Your device recognises all three with its view key. Timing, amounts and outside information can still hint at a link, so use the address with that in mind.',
+  'Your device recognises all three with its viewing key (nk / X-Wing KEM key). Timing, amounts and outside information can still hint at a link, so use the address with that in mind.',
 ] as const
 
 const STEP_LABELS = ['Alice pays', 'Carol pays', 'Dan pays', 'You find all 3'] as const

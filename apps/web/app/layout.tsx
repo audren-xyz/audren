@@ -65,7 +65,7 @@ const SITE_JSON_LD = JSON.stringify({
       description:
         'Open-source, permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana for private transfers with 1-tx hybrid PQ X-Wing memos, audren-bearer/v2 claim links, atomic shielded DeFi swaps, optional audren-gateway/v1 fee-payers, selective disclosure receipts, and Mode 3 live BLS12-381 ZK proofs of holdings.',
       publisher: { '@id': 'https://audren.xyz/#organization' },
-      dateModified: '2026-12-08',
+      dateModified: '2026-12-09',
       inLanguage: 'en-US',
     },
     {

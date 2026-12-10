@@ -58,22 +58,31 @@ npx --yes @audren-xyz/gateway-conformance \
 import {
   AUDREN_DEFAULT_GATEWAY_URL,
   AudrenGatewayClient,
+  AudrenGatewayError,
   deriveGatewayHoldingsChallenge,
   encodeBalanceProofHeader,
+  isGatewayVerifierDomainAllowed,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
-const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL);
+const gatewayUrl = AUDREN_DEFAULT_GATEWAY_URL; // or any custom https:// gateway URL
+const gateway = new AudrenGatewayClient(gatewayUrl);
 const info = await gateway.getInfo('mainnet');
 console.log(info.spec, info.feeModel, info.relayerPubkey, info.rootsPda);
 
 if (info.policy?.holdingsGate && info.policy.holdingsGate.challengeBucketSec !== null) {
   const gate = info.policy.holdingsGate;
+  // Guard custom gateways: require verifierDomain to match the gateway hostname before proving.
+  if (!isGatewayVerifierDomainAllowed(gatewayUrl, gate.verifierDomain)) {
+    throw new Error(`Refusing untrusted verifierDomain ${gate.verifierDomain} for ${gatewayUrl}`);
+  }
   const bucketSeconds = BigInt(gate.challengeBucketSec ?? 3600);
   const nowSec = BigInt(Math.floor(Date.now() / 1000));
   const bucketIndex = nowSec / bucketSeconds;
   const challenge = deriveGatewayHoldingsChallenge(gate.verifierDomain, gate.mint, bucketIndex);
 
+  // Node 22+: AudrenWasmProver.init() auto-loads bundled wasm + .upk.
+  // Browsers: pass { wasmUrl, pkUrl } or use createBrowserProverClient from '@audren-xyz/sdk/worker'.
   const prover = await AudrenWasmProver.init();
   try {
     const proof = prover.proveThresholdBalanceFromStore({
@@ -88,9 +97,17 @@ if (info.policy?.holdingsGate && info.policy.holdingsGate.challengeBucketSec !==
       expiresAtUnix: Number((bucketIndex + 2n) * bucketSeconds),
     });
     const header = encodeBalanceProofHeader(proof);
-    const vipGateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, { holdingsProof: header });
+    const vipGateway = new AudrenGatewayClient(gatewayUrl, { holdingsProof: header });
     const quote = await vipGateway.getFeeQuote({ op: 'transfer', poolId: 0, mint: gate.mint });
-    console.log('VIP quote:', quote.billingMode, quote.relayerFee);
+    // In `hybrid` mode, when sponsored quota is exhausted, `/v1/fee-quote` falls back automatically
+    // to `billingMode: 'self_paying'` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null`).
+    console.log('Quote:', quote.billingMode, quote.relayerFee, quote.maxFeeBps);
+  } catch (err) {
+    if (err instanceof AudrenGatewayError) {
+      // Audren is gateway-agnostic: fall back to Direct Self-Pay Transaction v1 (`0x81`).
+      console.warn(`Gateway error (${err.code}); submit directly via Transaction v1.`);
+    }
+    throw err;
   } finally {
     prover.dispose();
   }

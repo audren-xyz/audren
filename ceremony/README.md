@@ -29,7 +29,7 @@ All artifacts below are pinned in `ceremony/transcript.json` and cross-checked b
 - **Uncompressed Proving Key (`16,210,224 B`, SHA-256 `4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09`)** (near-instant ~260 ms single-threaded WASM loading with zero decompression square roots):
   - `packages/sdk/wasm/audren_joinsplit.upk`
   - `apps/web/public/wasm/audren_joinsplit.upk`
-- **On-Chain Verifying Key (`program/src/vk_generated.rs`, SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`)**: declares `pub const VK_IS_CEREMONY_FROZEN: bool = true;` and embeds all 6 BLS12-381 verifying-key tables (`VK_GAMMA_G2_UNCOMPRESSED`, `VK_DELTA_G2_UNCOMPRESSED`, `VK_E_NEG_ALPHA_BETA_GT`, `VK_IC_0_UNCOMPRESSED`, `VK_IC_PEAKS_UNCOMPRESSED`, `VK_IC_DIRECT_UNCOMPRESSED`).
+- **On-Chain Verifying Key (`program/src/vk_generated.rs`, SHA-256 `4341cc94e0b899b420a1d817b809d478c635215506228ca8ab60b29925d1a622`)**: declares `pub const VK_IS_CEREMONY_FROZEN: bool = true;` and embeds 8 BLS12-381 verifying-key tables (6 on-chain `VkSlot` verification tables: `VK_GAMMA_G2_UNCOMPRESSED`, `VK_DELTA_G2_UNCOMPRESSED`, `VK_E_NEG_ALPHA_BETA_GT`, `VK_IC_0_UNCOMPRESSED`, `VK_IC_PEAKS_UNCOMPRESSED`, `VK_IC_DIRECT_UNCOMPRESSED`, plus `VK_ALPHA_G1_UNCOMPRESSED` and `VK_BETA_G2_UNCOMPRESSED` for off-chain parity verification).
 - **Transcript (`ceremony/transcript.json`, SHA-256 `a3c3210fee77c24dcd8c1a02f102b236cddaa792b942d3aadbe7d079f5de0c6c`)**: complete `audren-ceremony/v2` transcript with all Schnorr PoKs, G1/G2 deltas, drand Quicknet BLS12-381 signature, and final artifact digests.
 
 ## Independently Verify the Full Phase-1 + Phase-2 Ceremony
@@ -52,7 +52,7 @@ cargo run --release -p audren-circuits --bin ceremony -- verify \
 
 ## Community Multi-Party In-Place `vk_id = 1` Rotation Runbook
 
-Audren supports **in-place timelocked verifying key rotation** (`UpdatePoolAction::RotateVk = 9`, `TIMELOCK_KIND_ROTATE_VK = 4`) without creating a new pool or forcing user exits:
+Audren supports **in-place timelocked verifying key rotation** (`UPDATE_POOL_ROTATE_VK = 9` / `UpdatePoolAction::RotateVk { new_vk_id: 1 }`, `TIMELOCK_KIND_ROTATE_VK = 4`) without creating a new pool or forcing user exits:
 
 1. Each external contributor builds `ceremony` from source on an air-gapped machine, verifies the incoming appendable prefix (`ceremony verify-prefix --phase1 phase1radix2m15 --initial phase2_0000.pk --steps ... --expected-r1cs-sha256 9ea788f7ca2770a5a2b462ecc8455f638bf4ec9dd8db05c2eab963888694d2cd`), and applies their contribution using an entropy file (`ceremony contribute --in prev.pk --out next.pk --attestation att.json --name "<handle>" --entropy-file <path> --expected-prev-sha256 <prev_sha>`).
 2. Announce a future drand Quicknet round and Solana Mainnet slot in advance, then apply `ceremony beacon` and `ceremony finalize`.

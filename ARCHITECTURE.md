@@ -39,24 +39,26 @@ All accounts use canonical `audren_pq1_*` PDA seeds, fixed offsets, little-endia
 
 ## 2. Cryptographic Construction (BLS12-381 Groth16 + Poseidon2 + X-Wing)
 
-All proofs verify on-chain via Solana's native **BLS12-381** syscalls (`bls12_381_g1_addition`, `bls12_381_g1_multiplication`, `bls12_381_pairing_map`, checking exact `576 B` `GT` target equality), and all hash trees use HorizenLabs **`POSEIDON2_BLS_3_PARAMS`** (`t = 3`, `d = 5`, `R_F = 8`, `R_P = 56`, `MAT_DIAG_M1 = [1, 1, 2]`, implemented on-chain in constant-stack radix-2^29 arithmetic with strict `< r` canonical checks):
+All proofs verify on-chain via Solana's native **BLS12-381** syscalls (`sol_curve_decompress`, `sol_curve_group_op` `GROUP_OP_ADD`/`GROUP_OP_MUL`, and `sol_curve_pairing_map` over `BLS12_381_*_BE`, checking exact `576 B` `GT` target equality), and all hash trees use HorizenLabs **`POSEIDON2_BLS_3_PARAMS`** (`t = 3`, `d = 5`, `R_F = 8`, `R_P = 56`, `MAT_DIAG_M1 = [1, 1, 2]`, implemented on-chain in constant-stack radix-2^29 arithmetic with strict `< r` canonical checks):
 
 - **Domain-separated Poseidon2 compression:** `P2(a, b, c) = Perm(a, b, c)[0] + a` where fixed domain tags are `> 2^240` and always placed in the 3rd lane, strictly disjoint from all canonical inputs and packed Deposit fields (`amount | (bundle_index << 64) | (0xD1 << 128) < 2^200`) so Deposit bundles can never collide with Transact/Exec bundles or internal Merkle nodes.
 - **Key derivation & dual Bech32m addresses (`aud1...` & `audpq1...`):**
-  - `spend_sk = HKDF-SHA256(seed, "audren/pq1/root", "audren/pq1/spend_sk")` (reduced modulo BLS12-381 `Fr`)
+  - `spend_sk = mask_to_fr_be(HKDF-SHA256(seed, "audren/pq1/root", "audren/pq1/spend_sk"))` (clears top 2 bits `bytes[0] &= 0x3F`, mapping all-zero to `1` — do **not** use `% r`)
   - `spend_pk = P2(spend_sk, 0, DOMAIN_PK)`, `nk = P2(spend_sk, 0, DOMAIN_NK)` (100% hash-based, zero elliptic curves)
-  - X-Wing KEM keypair (`draft-connolly-cfrg-xwing-kem-11`): `xwing_seed` derived deterministically via `HKDF-SHA256(seed, "audren/pq1/root", "audren/pq1/xwing_seed")`, expanding to `1,216 B` `xwing_pk` (`ML-KEM-768` EK `1,184 B` || `X25519` PK `32 B`).
-  - **Compact `aud1...` address:** Bech32m encoding `65 B` (`0x02 || spend_pk[32] || kem_key_hash[32]`, where `kem_key_hash = SHA-256("audren/pq1/kem_key_hash" || xwing_pk)`), resolving the full `1,216 B` X-Wing public key via `KemKeyRegistry` (`AUDQKR01`).
+  - X-Wing KEM keypair (`draft-connolly-cfrg-xwing-kem-11`): `xwing_seed` derived deterministically via `HKDF-SHA256(seed, "audren/pq1/root", "audren/pq1/xwing_sk")`, expanding to `1,216 B` `xwing_pk` (`ML-KEM-768` EK `1,184 B` || `X25519` PK `32 B`).
+  - **Compact `aud1...` address:** Bech32m encoding `65 B` (`0x02 || spend_pk[32] || kem_key_hash[32]`, where `kem_key_hash = SHA-256(xwing_pk)` with no domain prefix), resolving the full `1,216 B` X-Wing public key via `KemKeyRegistry` (`AUDQKR01`) using 7-decoy batched lookups (`planKemKeyRegistryLookup`).
   - **Full `audpq1...` address:** Bech32m encoding `1,249 B` (`0x02 || spend_pk[32] || xwing_pk[1,216]`) directly for zero-RPC recipient privacy.
-- **Unified `H = 26` Regular Redundant Binary Forest & Incremental `A_global` Pre-Accumulation:**
-  - Single global tree (`FOREST_HEIGHT = 26`, `TOTAL_PEAKS = 52`, `100,663,295` bundle capacity) eliminates multi-lane fragmentation while keeping peak updates to `<= 2` BLS12-381 G1 scalar multiplications per bundle insertion.
+- **Unified `H = 26` Regular Redundant Binary Forest, `GlobalRootHistory` & Incremental `A_global` Pre-Accumulation:**
+  - Single global tree (`FOREST_HEIGHT = 26` height slots `0..=25` / up to `25` binary steps, `TOTAL_PEAKS = 52`, `100,663,295` bundle capacity) eliminates multi-lane fragmentation while keeping peak updates to `<= 1` `Poseidon2` merge and `1..=4` BLS12-381 G1 scalar multiplications per bundle insertion.
+  - `GlobalRootHistory` (`AUDQRT01`) maintains a dual ring: `slot_ring[104]` records every insertion for instant spendability on confirmation, while `epoch_ring[44]` snapshots every `root_epoch_interval` slots (`default 64`) for long-lived witnesses. `ArchiveRoot` (`0x19`) permanently archives either the latest `slot_ring` tip or any retained `epoch_ring` entry into a `128 B` `RootCheckpoint` (`AUDQCP01`).
   - `JoinSplitRedundantForestCircuit` (`27,166` R1CS, `2^15 = 32,768` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars) lets the on-chain verifier reuse pre-accumulated `A_global` (stored compressed as `48 B` in `GlobalRootHistory` and decompressed to `96 B` in-memory for G1 syscalls), cutting `Transact` (`0x14`) measured on-chain verification cost to **`123k–144k CU`**.
   - In-place timelocked `RotateVk` (`0x17` action `9`) recomputes `A_global` over all 52 live + 52 stable peaks under a new VK in `<= 600,000 CU` (empirically measured `554,058 CU`).
-- **Hybrid PQ X-Wing & PQ Symmetric Memos:**
-  - Third-party recipient outputs attach a `1,120 B` X-Wing ciphertext stored in `KemEnvelopePage` (`AUDQKM01`), bound into the `ChaCha20-Poly1305` AAD (`audren/pq1/*` KDF) without binding mutable shared-state indices (`bundle_index` / `kem_slot_idx`) that would cause transaction-race griefing.
+- **Hybrid PQ X-Wing & PQ Symmetric Memos (`56 B` v2 plaintext):**
+  - Static AEAD memos encrypt `56 B` (`ver=2 (1 B) || amount_u64 (8 B LE) || mint_32 (32 B) || payment_id_14 (14 B) || reserved=0 (1 B)`) with `ChaCha20-Poly1305` (`72 B` ciphertext + tag, `34 B` AAD). Third-party recipient outputs attach a `1,120 B` X-Wing ciphertext stored in `KemEnvelopePage` (`AUDQKM01`), bound into the AEAD AAD (`audren/pq1/*` KDF) without binding mutable shared-state indices (`bundle_index` / `kem_slot_idx`) that would cause transaction-race griefing.
   - Self-owned deposits, change notes, dynamic `AUDQDYN1`/`AUDQRFD1` outputs, and `audren-bearer/v2` notes use PQ symmetric `nk`-keyed encryption (zero X-Wing capsule rent unless constant-shape padding via `encryptSelfChangeWithXWingPadding` is opted in).
-- **Parallel 4-ary Depth-14 `SHA-256` Migration Frontier:**
-  - Updated inline on every bundle insertion and archived permanently into `128 B` `RootCheckpoint` (`AUDQCP01`) via `ArchiveRoot` (`0x19`), anchoring future post-quantum STARK cutover.
+- **Note Nullifier & Parallel 4-ary Depth-14 `SHA-256` Migration Frontier:**
+  - Every note nullifier is derived as `nf = P2(nk, P2(bundle_leaf, slot_in_bundle, DOMAIN_NF_INNER), DOMAIN_NF)` (zero elliptic curves; dummy inputs use `P2(nk, r, DOMAIN_DUMMY_NF)` or `0` when omitted).
+  - The parallel 4-ary depth-14 `SHA-256` migration frontier updates inline on every bundle insertion and archives permanently into `128 B` `RootCheckpoint` (`AUDQCP01`) via `ArchiveRoot` (`0x19`), anchoring future post-quantum STARK cutover.
 
 ---
 
@@ -73,7 +75,7 @@ Wallets synchronize directly against any ordinary Solana RPC endpoint via batche
 ## 4. `ExecViaEscrow` Custody Isolation, Governance Timelocks & Optional Gateways
 
 1. `NullifierPDA` creation and `NullifierPage` append execute **before** external router CPI; only `escrow` shard (`0..16`) signs.
-2. Canonical ATAs (`validate_canonical_ata`), escrow firewall (rejecting all `audren_pq1_*` PDAs and vault custody ATAs from `router_accounts`), pre/post-CPI owner/delegate/close-authority/lamport/slippage checks, exact vault delta checks, and Token-2022 `TransferFeeConfig`/`TransferHook` isolation (rejecting `PermanentDelegate` mints on-chain) enforce strict solvency.
+2. Canonical ATAs (`validate_canonical_ata`), escrow firewall (rejecting all `audren_pq1_*` PDAs and vault custody ATAs from `router_accounts`), pre/post-CPI owner/delegate/close-authority/lamport/slippage checks, exact vault delta checks, and Token-2022 extension rules (`TransferFeeConfig` measured net delta and sanitized `TransferHook` accounts supported; `PermanentDelegate` rejected on-chain with `AudrenError::InvalidTokenAccount` for shared vault solvency; `NonTransferable` rejected by Token-2022 and SDK preflight; restrictive account TLVs `ConfidentialTransferAccount` / `MemoTransfer` / `CpiGuard` checked on vault/escrow accounts and via `inspectToken2022SelfPaySafety` for Gateway self-pay) enforce strict solvency.
 3. Selective on-chain timelock (`PoolState.timelock_delay_slots <= 216,000`) requires queueing and waiting before unpausing, loosening `VaultGuard` caps, transferring/renouncing authority, or executing `RotateVk`, while keeping defensive actions (`SetPaused` escalation, `VaultGuard` tightening, permissionless `TripSoundnessCanary`) instant.
 4. `crates/audren-ffi` exposes `124` zero-panic UniFFI exports (`21` `<REDACTED>` sensitive FFI types across Rust/Swift/Kotlin). Standalone `audren-xyz/gateway` (`@audren-xyz/gateway-core@2.0.0`) enforces `audren_pq1_*` firewalls, calibrated CU budgets (`<= 1,400,000 CU`), and 2-capsule X-Wing `cm2` fee verification.
 

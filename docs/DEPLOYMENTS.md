@@ -16,6 +16,7 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **TreeState PDA (`audren_pq1_tree`)** | `5ruVXDhuhbnZTeRFYcQKCEvaD6vCvmDqYQavZjfNGFFz` (`4,816 B` `AUDQTR01`, unified `H = 26` forest + `A_global` + 4-ary depth-14 `SHA-256` frontier) |
 | **RentVault PDA (`audren_pq1_rent_vault`)** | `GoMg1s9FCPuybetsGzbhQDdtDPQkV3MXhxHDA1ve2Mhq` (`16 B` `AUDQRV01`) |
 | **Vault Authority PDA (`audren_pq1_vault_auth`)** | `L4q7Lav7xFgpVH6Tr2LhLAD1nGpcLBagUgmzGHVWH3P` |
+| **PoolGuardian PDA (`audren_pq1_guardian`)** | `FfgzoZDVPiVBAxU24wouZMbY6sMqK1eCaWU5z9KLY9Ye` (`64 B` `AUDQGD01`, delegated pause-only signer `LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`, `0 -> 1 -> 2` escalation only) |
 | **Program Upgrade Authority (BPF Loader v3)** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (Solana BPF Loader upgrade authority has no native on-chain timelock; planned hardware multisig + Q1 2027 Solana Native Recovery Keys) |
 | **Pool #0 Governance Authority** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (protected by Pool #0 selective on-chain timelock on unpause, VaultGuard loosening, delay reduction, `RotateVk`, guardian changes, and authority transfer) |
 | **Instruction Architecture** | Solana sBPFv3 (`pinocchio 0.12.0`, `#![no_std]`) + Transaction v1 (`0x81`, `4,096 B`) |
@@ -27,6 +28,22 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **Verifiable sBPFv3 ELF (`v2.0.0`, Docker Linux x86_64)** | `303,792 B` · SHA-256 `d16b022a27dae5fc2ee3683fd71f2201708d6f88ef778f538ec15cf319d557d2` · `solana-verify` `a5eb26d4351727f308f4655a4b8b178ad7fd55ba7cb01c73aec954623b8f6bbd` |
 | **Published IDLs** | [`idl/audren.codama.json`](../idl/audren.codama.json) (Codama v1.8.0) · [`idl/audren.anchor.json`](../idl/audren.anchor.json) (Anchor v0.30+) |
 | **Security Policy & Post-Quantum Guide** | [`SECURITY.md`](../SECURITY.md) · [`docs/CRYPTOGRAPHIC_RESPONSE.md`](CRYPTOGRAPHIC_RESPONSE.md) · [`idl/security.json`](../idl/security.json) (`security@audren.xyz`) · [`https://audren.xyz/.well-known/security.txt`](https://audren.xyz/.well-known/security.txt) |
+
+## Pool `#0` Active `VaultGuard` PDAs (`audren_pq1_guard`, `96 B` `AUDQVG01`)
+
+All Pool `#0` `VaultGuard` caps use a rolling `216,000`-slot linear refill window (`~24 h`). Tightening caps is instant; loosening caps is timelocked (`TIMELOCK_KIND_LOOSEN_VAULT_GUARD = 2`):
+
+| Cluster | Asset | Mint | `VaultGuard` PDA | Rolling Window Cap | Single-Tx Cap |
+|---|---|---|---|---:|---:|
+| Mainnet | SOL (WSOL) | `So11111111111111111111111111111111111111112` | `5Na4LKkxVAoa2Kaj7AdvxvqrYeX7e3SNkB3DtyKDdZNm` | `500 SOL` | `100 SOL` |
+| Mainnet | USDC | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `76pSvw6WNQ6eGNg3i64PN6xFtvPrbsoaY85atH2c1Hpj` | `100,000 USDC` | `25,000 USDC` |
+| Mainnet | USDT | `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` | `F4g9xC6LnoT4ZuUvmBWWibXnWJHRoBko7KMhd87zg11f` | `100,000 USDT` | `25,000 USDT` |
+| Mainnet | PYUSD *(T22)* | `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` | `4ryJwyAuSAn5VfHe3yBN3iDHT7HFU5Dd9CsXCqWAQ9if` | `100,000 PYUSD` | `25,000 PYUSD` |
+| Mainnet | EURC | `HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr` | `7ybsNdTwXskfsNqHUqh4xUGr7UETm3uTRrePwxL3wDRK` | `100,000 EURC` | `25,000 EURC` |
+| Mainnet | JitoSOL | `J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn` | `2MBfK6vX5GNg7ccDFauVrcxq1R6eVmGy91CH7rbTbyyH` | `500 JitoSOL` | `100 JitoSOL` |
+| Mainnet | JLP | `27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4` | `Cx3o8wmXR5vDSxctCudst92EtqsdLzqifmsCFAiWz681` | `25,000 JLP` | `5,000 JLP` |
+| Devnet | SOL (WSOL) | `So11111111111111111111111111111111111111112` | `5Na4LKkxVAoa2Kaj7AdvxvqrYeX7e3SNkB3DtyKDdZNm` | `500 SOL` | `100 SOL` |
+| Devnet | USDC (Devnet) | `4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU` | `2eSDGM4nGSfuiG3Bpq2nrWxLKgn89kso5diF8S4JXRP5` | `100,000 USDC` | `25,000 USDC` |
 
 ## On-Chain Program Metadata (`ProgM6JCCvbYkfKqJYHePx4xxSUSqJp7rh8Lyv7nk7S`)
 

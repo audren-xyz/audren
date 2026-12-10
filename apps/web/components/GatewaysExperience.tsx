@@ -1578,7 +1578,7 @@ ${optionLines.join('\n')}
                           checked={allowOnboardingSubsidy}
                           onChange={(e) => setAllowOnboardingSubsidy(e.target.checked)}
                         />
-                        <span>Sponsor bounded single private transfers for public onboarding</span>
+                        <span>Sponsor bounded single private transfers for public onboarding (auto-falls back to self-paying flat floor with maxFeeBps: null when quota is reached)</span>
                       </label>
                     )}
                   </div>
@@ -2646,14 +2646,16 @@ ${optionLines.join('\n')}
               <h3>Edge TLS 1.3 (X25519MLKEM768), VaultGuard pre-flight &amp; key rotation</h3>
               <ul className={`${shell.dashList} ${shell.dashListTwoCol}`}>
                 <li>
-                  Hosted reference Gateways (<code>gateway.audren.xyz</code> and{' '}
+                  Cryptographic posture: Hash-based note ownership, hybrid post-quantum
+                  confidentiality for supported recipient memos, and classical BLS12-381 spend
+                  soundness. Hosted reference Gateways (<code>gateway.audren.xyz</code> and{' '}
                   <code>devnet-gateway.audren.xyz</code>) enforce Minimum TLS Version 1.3 with
                   hybrid post-quantum <code>X25519MLKEM768</code> key exchange preferred for
-                  supporting clients (classical X25519 TLS 1.3 fallback permitted for legacy
-                  clients; TLS 1.2 <code>kRSA</code> disabled, Always Use HTTPS enabled) over a
-                  non-P-256 P-384 CA chain (Let&apos;s Encrypt <code>YE2</code> via Workers Routes,
-                  clearing Chrome&apos;s March 15, 2027 P-256 CA distrust deadline), protecting
-                  connections negotiating <code>X25519MLKEM768</code> against
+                  supporting clients (classical X25519 TLS 1.3 fallback permitted for TLS 1.3
+                  clients without PQ support; TLS 1.2 <code>kRSA</code> disabled, Always Use HTTPS
+                  enabled) over a non-P-256 P-384 CA chain (Let&apos;s Encrypt <code>YE2</code> via
+                  Workers Routes, clearing Chrome&apos;s March 15, 2027 P-256 CA distrust
+                  deadline), protecting connections negotiating <code>X25519MLKEM768</code> against
                   harvest-now-decrypt-later eavesdropping.
                 </li>
                 <li>

@@ -151,7 +151,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain) · permanent rent ~0.001–0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
+        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain and NonTransferable mints are rejected by Token-2022 and SDK preflight) · permanent rent ~0.001–0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
       },
     ],
   },
@@ -706,7 +706,8 @@ export function CompareExperience() {
                   so emergency freeze and future STARK cutover stay possible). Each spend pays
                   permanent nullifier and page rent (tracking <code>SysvarRent</code>), and shared
                   per-token vaults mean issuer freeze or pausable-mint controls reach every holder of
-                  that token (Token-2022 <code>PermanentDelegate</code> mints are rejected on-chain).
+                  that token (Token-2022 <code>PermanentDelegate</code> mints are rejected on-chain,
+                  and <code>NonTransferable</code> mints are rejected by Token-2022 and SDK preflight).
                 </p>
                 <div className={styles.cellFoot}>
                   <Link href="/faq" className={styles.textLink}>

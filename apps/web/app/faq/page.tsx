@@ -36,7 +36,7 @@ const FAQ_JSON_LD = jsonLdScript({
     {
       '@type': 'FAQPage',
       url: 'https://audren.xyz/faq/',
-      dateModified: '2026-12-08',
+      dateModified: '2026-12-09',
       mainEntity: FAQS.map((item) => ({
         '@type': 'Question',
         name: item.q,

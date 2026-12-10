@@ -70,10 +70,10 @@ const FLOWS: FlowDefinition[] = [
       {
         actor: 'Public Solana wallet',
         title: 'Any Solana wallet, supported tokens',
-        shortLabel: 'Pick 500 USDC and enter a private aud1… address',
-        packetLabel: '500 USDC + aud1…',
+        shortLabel: 'Pick 500 USDC and enter a private audpq1… / aud1… address',
+        packetLabel: '500 USDC + audpq1… / aud1…',
         detail:
-          'Choose SOL, USDC, or any supported Solana token and enter a reusable aud1… address. No zero-knowledge proof is needed to deposit: your wallet simply signs one standard Solana transaction and pays normal network fees plus small permanent storage rent.',
+          'Choose SOL, USDC, or any supported Solana token and enter a reusable audpq1… (zero-RPC full PQ) or compact aud1… address. No zero-knowledge proof is needed to deposit: your wallet simply signs one standard Solana transaction and pays normal network fees plus small permanent storage rent.',
         cryptoTag: '1 standard wallet signature · Zero ZK proof needed',
       },
       {
@@ -82,7 +82,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Creates a one-time receiving key for this deposit only',
         packetLabel: 'Sealed note + encrypted memo',
         detail:
-          'Combining the recipient’s spend and view public keys with fresh randomness, the deposit derives a brand-new, one-time stealth owner that nobody else can link back to the reusable aud1… address, and encrypts the token and amount into a tiny memo only the receiver can read (self-deposits encrypt directly with your post-quantum symmetric nk key).',
+          'Combining the recipient’s spend and hybrid PQ X-Wing KEM public keys with fresh randomness, the deposit derives a brand-new, one-time stealth owner that nobody else can link back to the reusable audpq1… / aud1… address, and encrypts the token and amount into a 106-byte memo plus 1,120-byte X-Wing capsule only the receiver can read (self-deposits encrypt directly with your post-quantum symmetric nk key).',
         cryptoTag: 'Fresh one-time stealth address · End-to-end encrypted memo',
       },
       {
@@ -115,7 +115,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'Recipient (You)',
         visibility: 'hidden',
         badge: 'Not directly linked',
-        value: 'A fresh one-time key is published instead of your aud1… address (note: deposit amount and timing are public)',
+        value: 'A fresh one-time key is published instead of your audpq1… / aud1… address (note: deposit amount and timing are public)',
       },
       {
         label: 'Link to other payments',
@@ -135,7 +135,7 @@ const FLOWS: FlowDefinition[] = [
     id: 'private-to-private',
     tabTitle: 'Private → Private',
     tabSub: 'Send without showing your wallet',
-    exampleHeadline: 'You send 500 USDC privately to Bob’s aud1… address',
+    exampleHeadline: 'You send 500 USDC privately to Bob’s audpq1… / aud1… address',
     exampleNote:
       'When sent through an optional fee-paying Gateway, Solana observers cannot see which balance you spent, who sent it, who received it, which token moved, or how much. Gateways still see your IP and transaction timing (or you can self-pay directly).',
     txHref: solscanTx(AUDREN.mainnet.transferTx, 'mainnet'),
@@ -146,11 +146,11 @@ const FLOWS: FlowDefinition[] = [
       {
         actor: 'Proof built on your device',
         title: 'Prove ownership without pointing to your deposit',
-        shortLabel: '192-byte proof built locally in ~2 seconds',
+        shortLabel: '192-byte proof built locally in ~4 seconds',
         packetLabel: 'Local ZK Proof',
         detail:
-          'Your browser builds a tiny 192-byte zero-knowledge proof locally in ~2 seconds proving you own unspent funds somewhere in the shared pool without ever revealing which deposit they came from. Your spending key never leaves your device.',
-        cryptoTag: 'Local browser proving · ~2s · Keys stay on device',
+          'Your browser builds a tiny 192-byte zero-knowledge proof locally in ~4 seconds proving you own unspent funds somewhere in the shared pool without ever revealing which deposit they came from. Your spending key never leaves your device.',
+        cryptoTag: 'Local browser proving · ~4s · Keys stay on device',
       },
       {
         actor: 'Hidden token & amount',
@@ -311,12 +311,12 @@ const FLOWS: FlowDefinition[] = [
         cryptoTag: 'Domain-bound · Expiry window · Single token or portfolio',
       },
       {
-        actor: 'Prove locally (~2s)',
+        actor: 'Prove locally (~4s)',
         title: 'Generate a free proof on your device',
         shortLabel: 'Zero Solana fees · Your funds never move',
         packetLabel: 'Portable Proof / Header',
         detail:
-          'Your browser builds an unforgeable zero-knowledge proof locally in ~2 seconds using the exact same cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
+          'Your browser builds an unforgeable zero-knowledge proof locally in ~4 seconds using the exact same cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
         cryptoTag: 'Free off-chain proof · Unspendable on Solana · Zero fees',
       },
       {
@@ -463,7 +463,7 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'Can anyone spend the same private balance twice?',
     verdict: 'Blocked permanently on Solana',
     answer:
-      'Each private note produces one unique spend mark (nullifier) derived from your nullifier key (shareable in a read-only viewing key), note commitment, and pool position. The first time you spend it, Solana creates a permanent on-chain record for that mark. Any replay attempt sees the record already exists and rejects the transaction immediately.',
+      'Each private note produces one unique spend mark (nullifier) derived from your nullifier key (shareable in a read-only viewing key), its bundle leaf, and its slot inside the bundle. The first time you spend it, Solana creates a permanent on-chain record for that mark. Any replay attempt sees the record already exists and rejects the transaction immediately.',
     primitive: 'Unique per-note spend marks · Verified on-chain by Solana',
   },
   {
@@ -588,8 +588,8 @@ export function HowAudrenWorksVisual() {
             <div className="aud-addr-head">
               <div className="aud-addr-title-wrap">
                 <h3>
-                  Share one reusable <code>aud1…</code> address to receive through fresh one-time
-                  keys.
+                  Share one reusable <code>audpq1…</code> (zero-RPC) or compact <code>aud1…</code>{' '}
+                  address to receive through fresh one-time keys.
                 </h3>
               </div>
               <span className="mono" style={{ fontSize: 12, color: '#55574e' }}>

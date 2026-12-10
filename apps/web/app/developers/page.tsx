@@ -45,8 +45,8 @@ const DEVELOPERS_JSON_LD = jsonLdScript({
         {
           '@type': 'HowToStep',
           position: 1,
-          name: 'Install the SDK and derive reusable aud1... keys',
-          text: 'Install @audren-xyz/sdk (or Rust audren-client, Swift AudrenSDK, Kotlin xyz.audren.sdk) and derive a reusable BIP-350 Bech32m aud1... receiving address and read-only FullViewingKey locally.',
+          name: 'Install the SDK and derive reusable audpq1... and aud1... keys',
+          text: 'Install @audren-xyz/sdk (or Rust audren-client, Swift AudrenSDK, Kotlin xyz.audren.sdk) and derive a reusable BIP-350 Bech32m audpq1... full PQ address (zero-RPC), compact aud1... address (backed by one-time RegisterKemKey 0x13), and read-only FullViewingKey locally.',
         },
         {
           '@type': 'HowToStep',

@@ -123,7 +123,7 @@ export function DemoPrivacyLens({
         ['Reusable receive address', shortAud1],
         [
           isWatchOnly ? 'Ledger & note decryption' : 'Proving & note decryption',
-          isWatchOnly ? 'Read-only Mode 2 FullViewingKey' : 'Local browser prover (~2s)',
+          isWatchOnly ? 'Read-only Mode 2 FullViewingKey' : 'Local browser prover (~4s)',
         ],
       ],
       hiddenTitle: 'Protected from every external party',
@@ -182,7 +182,7 @@ export function DemoPrivacyLens({
       hiddenTitle: 'Blind to infrastructure operators',
       hidden: [
         ['Private transfer amount & token', 'Encrypted inside commitment'],
-        ['Your private spend & view keys', 'Never transmitted'],
+        ['Your private spend & viewing keys', 'Never transmitted'],
         ['Reference gateway IP logging', 'Zero raw IPs on disk (daily RAM-salted IP digests for rate limits; zero IP on broadcast WAL)'],
       ],
     },

@@ -12514,7 +12514,7 @@ export function LiveWalletVault({
                 <div className="lv-balance-row">
                   <div>
                     <span className="lv-row-title">No shielded balance yet</span>
-                    <span>Shield SOL or SPL tokens on the right, or share your aud1… receive address</span>
+                    <span>Shield SOL or SPL tokens on the right, or share your audpq1… / aud1… receive address</span>
                   </div>
                   <span className="lv-balance-amt mono">0.00</span>
                 </div>
@@ -12789,7 +12789,7 @@ export function LiveWalletVault({
                       }}
                     >
                       <span className="lv-label">
-                        Private invoice / payment request (encrypted ≤ 14 B memo · 1 static aud1… address)
+                        Private invoice / payment request (encrypted ≤ 14 B memo · 1 reusable audpq1… / aud1… address)
                       </span>
                       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: '8px' }}>
                         <select
@@ -13511,7 +13511,7 @@ export function LiveWalletVault({
                             })
                           }
                         >
-                          {showDepositCustomRecipient ? 'Shield to my own vault' : 'Shield to another aud1…'}
+                          {showDepositCustomRecipient ? 'Shield to my own vault' : 'Shield to another audpq1… / aud1…'}
                         </button>
                       </div>
                     </div>
@@ -13614,7 +13614,7 @@ export function LiveWalletVault({
                             }
                             setDepositCustomRecipient(val)
                           }}
-                          placeholder="Recipient aud1… address or audren: URI (leave blank for your own vault)"
+                          placeholder="Recipient audpq1… / aud1… address or audren: URI (leave blank for your own vault)"
                         />
                         {depositInvoiceWarning && (
                           <div className="lv-notice-bar is-warn" style={{ marginTop: '6px' }}>
@@ -13811,7 +13811,7 @@ export function LiveWalletVault({
                         </div>
                       )}
                       <div className="lv-field-block">
-                        <label className="lv-label">Recipient aud1… address or audren: payment link</label>
+                        <label className="lv-label">Recipient audpq1… / aud1… address or audren: payment link</label>
                         <input
                           type="text"
                           className="lv-input mono"
@@ -13885,7 +13885,7 @@ export function LiveWalletVault({
                               setPaymentRequestBanner(null)
                             }
                           }}
-                          placeholder="aud1… or paste audren: payment URI"
+                          placeholder="audpq1… / aud1… or paste audren: payment URI"
                         />
                         {sendRecipientCheck.error && (
                           <span className="lv-receipt-verdict is-forged">{sendRecipientCheck.error}</span>
@@ -15352,7 +15352,7 @@ export function LiveWalletVault({
                             <div>
                               <span className="lv-checkbox-title">Economy mode (1 nullifier on 1-note spends)</span>
                               <span>
-                                Saves ~0.00089 SOL in NullifierPDA rent (plus nf_rent_fee, live SysvarRent) on 1-note spends by omitting the unused second nullifier. Tradeoff: observers can distinguish 1-note spends from 2-note spends.
+                                Saves ~0.00033 SOL in NullifierPDA rent (live SysvarRent, plus amortized nf_rent_fee) on 1-note spends by omitting the unused second nullifier. Tradeoff: observers can distinguish 1-note spends from 2-note spends.
                               </span>
                             </div>
                           </label>

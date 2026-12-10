@@ -1627,7 +1627,7 @@ export function DevnetDemoExperience() {
                       <div className="lv-balance-row">
                         <div>
                           <span className="lv-row-title">Spend public key (BLS12-381 Fr)</span>
-                          <span className="mono">Poseidon2(DOMAIN_PK, spend_sk, 0)</span>
+                          <span className="mono">Poseidon2(spend_sk, 0, DOMAIN_PK)</span>
                         </div>
                         <span className="mono">{shortHash(toHex(keys.spendPkBytes), 10, 8)}</span>
                       </div>

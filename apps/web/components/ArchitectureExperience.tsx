@@ -92,17 +92,17 @@ const CIRCUIT_CONSTRAINTS = [
   {
     id: 'Bundle',
     label: 'Domain-separated bundle leaf',
-    formula: 'Deposit: P2(user_pre, asset_id, amt|pos|0xD1<<128)  ·  Transact: P2(pair01_nf, cm2, DOMAIN_TRIPLE)  ·  Exec: P2(exec_pre, packed, DOMAIN_EXEC_BUNDLE)',
+    formula: 'Deposit: P2(user_pre, asset_id, amt|(pos<<64)|(0xD1<<128))  ·  Transact: P2(pair01_nf, cm2, DOMAIN_TRIPLE)  ·  Exec: P2(exec_pre, packed, DOMAIN_EXEC_BUNDLE)',
   },
   {
     id: 'Forest',
     label: 'Unified H = 26 Regular Redundant Binary Forest',
-    formula: '26 binary P2(left, right, DOMAIN_NODE) levels -> active peak_p in 52-peak A_global (100,663,295 bundles)',
+    formula: '26 height slots (0..=25, up to 25 binary P2(left, right, DOMAIN_NODE) steps) -> active peak_p in 52-peak A_global (100,663,295 bundles)',
   },
   {
     id: 'Nullifier',
     label: 'Real & padded dummy nullifiers',
-    formula: 'nf = P2(P2(nk, cm, DOMAIN_NF_INNER), pos, DOMAIN_NF)  [or P2(nk, r, DOMAIN_DUMMY_NF) / 0 if omit_nf1]',
+    formula: 'nf = P2(nk, P2(bundle_leaf, slot_in_bundle, DOMAIN_NF_INNER), DOMAIN_NF)  [or P2(nk, r, DOMAIN_DUMMY_NF) / 0 if omit_nf1]',
   },
   {
     id: 'Balance',
@@ -159,7 +159,7 @@ const MEMO_PAGE_MAP = [
     inScan: false,
     bg: '#e8efe8',
     color: '#1b2b22',
-    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B v2 plaintext (amount_u64 || mint_32 || ver=2 || flags || payment_id_14) + 16 B tag with 34 B AAD, or 72 B XOR-masked AUDQDYN1 output / AUDQRFD1 refund dynamic memos.',
+    desc: 'ChaCha20-Poly1305 AEAD ciphertext over 56 B v2 plaintext (ver=2 || amount_u64 || mint_32 || payment_id_14 || reserved=0) + 16 B tag with 34 B AAD, or 72 B XOR-masked AUDQDYN1 output / AUDQRFD1 refund dynamic memos.',
   },
   {
     offset: '8,544..9,824',
@@ -645,10 +645,11 @@ export function ArchitectureExperience() {
                       Upgrade authority and issuers:
                     </span>{' '}
                     The BPF upgrade authority remains mutable during pre-audit releases (ready for
-                    hardware multisig and Q1 2027 Solana PQ Recovery Keys). Token-2022 mints with a
-                    permanent delegate are rejected on-chain, while token issuers keep mint-level
-                    controls (freeze authority, pausable mint, upgradable transfer hook) over the
-                    shared vault account.
+                    hardware multisig and Q1 2027 Solana PQ Recovery Keys). Token-2022 mints with
+                    PermanentDelegate are rejected on-chain for shared vault solvency, and
+                    NonTransferable mints are rejected by Token-2022 and SDK preflight, while token
+                    issuers keep mint-level controls (freeze authority, pausable mint, upgradable
+                    transfer hook) over the shared vault account.
                   </li>
                 </ul>
               </article>
@@ -704,20 +705,28 @@ export function ArchitectureExperience() {
                 <ul className={styles.dashList}>
                   <li>
                     Using any Gateway is strictly optional: submit directly through your own Solana
-                    RPC via Transaction v1 (<code>0x81</code>, 4,096 B), fund a one-time burner
-                    wallet for zero-gateway spends, or route through any{' '}
+                    RPC via Transaction v0 (<code>0x80</code>, &le; 1,232 B, with optional external
+                    swap-router ALTs) or auto-upgraded Transaction v1 (<code>0x81</code>, &le; 4,096
+                    B, up to 64 static accounts inline with zero Audren ALTs), fund a one-time
+                    burner wallet for zero-gateway spends, or route through any{' '}
                     <code>audren-gateway/v1</code> operator (clone and self-host from{' '}
                     <code>audren-xyz/gateway</code>) with multi-key fee-payer pools and cold{' '}
-                    <code>FEE_OWNER_PUBKEY</code> routing.
+                    <code>FEE_OWNER_PUBKEY</code> routing. Browser wallet verifiers should allow
+                    paired Phantom Lighthouse <code>MemoryWrite</code> / <code>MemoryClose</code>{' '}
+                    guard instructions closing temporary PDAs back to the fee payer.
                   </li>
                   <li>
                     Supports four fee models (<code>free</code>, <code>onchain</code>,{' '}
                     <code>offchain</code>, <code>hybrid</code>) and four typed operator hooks (
                     <code>onRequest</code>, <code>onQuoteFee</code>, <code>onBeforeBroadcast</code>,{' '}
-                    <code>onAfterSubmit</code>): shielded <code>cm2</code> transfer fee notes
-                    verified via read-only v2 FVK (supporting both PQ self-memo and 2-capsule X-Wing
-                    fee notes via <code>computeTransactEffBlinding</code>), public withdrawal fees,
-                    and <code>ExecViaEscrow</code> input/output fees (
+                    <code>onAfterSubmit</code>): in <code>hybrid</code> mode, when sponsored quota
+                    is exhausted, <code>/v1/fee-quote</code> automatically falls back to{' '}
+                    <code>self_paying</code> at the flat cost floor (<code>feeBps: 0</code>,{' '}
+                    <code>maxFeeBps: null</code>). Shielded <code>cm2</code> transfer fee notes are
+                    verified via read-only v2 FVK by decapsulating the <code>1,120 B</code> X-Wing
+                    capsule on <code>cm2</code> (via <code>computeTransactEffBlinding</code>,
+                    rejecting self-memos and dynamic memos), alongside public withdrawal fees and{' '}
+                    <code>ExecViaEscrow</code> input/output fees (
                     <code>EXEC_FLAG_FEE_ON_OUTPUT</code>) decoupled from 6-aggregator swap routing (
                     <code>AudrenSwapRouter</code> across Jupiter, DFlow, OKX, Titan, Bedrock, and
                     bloXroute).
@@ -758,7 +767,7 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-08. Hash-based note ownership, hybrid post-quantum
+                Last reviewed: 2026-12-09. Hash-based note ownership, hybrid post-quantum
                 confidentiality for supported recipient memos, and classical BLS12-381 spend
                 soundness. BLS12-381 is treated explicitly as an interim classical curve until
                 Solana L1 supports practical single-transaction post-quantum proof verification and

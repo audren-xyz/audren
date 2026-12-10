@@ -16,7 +16,7 @@
 
 - [ ] `python3 idl/verify-idl.py` passes cleanly
 - [ ] `cargo clippy -- -D warnings` and `cargo check` pass for `program/`, `crates/audren-cpi/`, `tests/mock-router/`, `tests/mock-hook/`, `tests/mock-cpi-caller/`, and `--workspace --tests`, plus `cargo test --manifest-path program/Cargo.toml`
-- [ ] `cargo run -p audren-circuits --release --bin ceremony -- verify` passes cleanly
+- [ ] `cargo run -p audren-circuits --release --bin ceremony -- verify --phase1 /path/to/phase1radix2m15 --upk packages/sdk/wasm/audren_joinsplit.upk` passes cleanly
 - [ ] `pnpm` typecheck/tests/build pass for touched TypeScript packages (`packages/sdk`, `apps/relay`, `apps/web`)
 - [ ] If `crates/audren-ffi/` changed: regenerated Swift/Kotlin bindings and conformance tests pass
 - [ ] If `program/` changed: LiteSVM E2E & Cross-SDK suites pass (`litesvm_e2e`, `cross_sdk_litesvm`)

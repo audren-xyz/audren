@@ -13,7 +13,7 @@ Read the root [`AGENTS.md`](../AGENTS.md) first. This directory holds the isolat
 ## 2. Source Layout
 
 - `program/src/lib.rs` — Pinocchio entrypoint, instruction dispatcher (`0x10..=0x19`; unrecognized tags fail closed with `Custom(6000)`), disjoint SBF heap arenas, `KemEnvelopePage`/`KemKeyRegistry`, selective timelock + `RotateVk`, `PoolGuardian` / `VaultGuard` / provably unsatisfiable `TripSoundnessCanary`, `128 B` `ArchiveRoot`, `ExecViaEscrow` firewall, atomic `audren_pq1_unwrap`, and `.security.txt`.
-- `program/src/state.rs` — Zero-copy byte-slice views over all 14 `AUDQ*` accounts (`PoolState`, `RentVault`, `TreeState`, `BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `KemKeyRegistry`, `NullifierPage`, `GlobalRootHistory`, `PoolGuardian`, `VaultGuard`, `RootCheckpoint`).
+- `program/src/state.rs` — Re-exports `audren-core` fixed account layouts (`AUDQ*`) and implements all 18 `audren_pq1_*` PDA derivation helpers plus `expected_ata`, `check_owned_and_magic`, and `is_supported_token_program`.
 - `program/src/custody.rs` — Canonical PDA/ATA derivation & validation, Token-2022 TLV inspection (`TransferFeeConfig`/`TransferHook`), pure-`u128` IEEE-754 `SysvarRent` emulation, and SPL/Token-2022 transfer CPI helpers.
 - `program/src/forest.rs` — Unified `H = 26` Regular Redundant Binary Forest updater, incremental BLS12-381 `A_global` G1 peak accumulation, CoW `stable_peaks` snapshot management, and parallel 4-ary depth-14 `SHA-256` migration frontier.
 - `program/src/poseidon.rs` — Constant-stack radix-2^29 HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr` with strict `< r` canonical checks.

@@ -202,7 +202,7 @@ async function deriveStoreAesKeyRaw(
 }
 
 /**
- * v2 AES-256-GCM key derived from `nkBytes` (`Poseidon2(DOMAIN_NK, spendSk, 0)`), which has zero
+ * v2 AES-256-GCM key derived from `nkBytes` (`Poseidon2(spendSk, 0, DOMAIN_NK)`), which has zero
  * public elliptic-curve point, with distinct `audren/pq1/*` domain separators for
  * `CompactWalletStore` vs `PersistedMintMeta`.
  */

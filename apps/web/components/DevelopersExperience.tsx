@@ -22,6 +22,8 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   WSOL_MINT,
   base58Decode,
   buildAudrenPaymentUri,
+  buildRegisterKemKeyInstruction,
+  decodeKemKeyRegistry,
   deriveDefiSessionKeypair,
   deriveKeysFromSeed,
   derivePoolPdaSync,
@@ -31,19 +33,40 @@ const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> =
   exportFullViewingKey,
   exportSelectiveDisclosureProof,
   exportSubaccountFullViewingKey,
+  fetchMultipleAccountsRpc,
+  inspectToken2022SelfPaySafety,
   parseAudrenPaymentUri,
+  parseAudrenShortAddress,
+  planKemKeyRegistryLookup,
+  resolveCompactAudrenAddress,
   syncCompactWalletStoreRpc,
+  AudrenSwapRouter,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
-// 1. Keys: reusable audpq1… / aud1… address, isolated sub-account, read-only viewing keys, session B_0
+// 1. Keys: zero-RPC audpq1… & compact aud1… addresses, sub-account, viewing keys, session B_0
 const seed32   = crypto.getRandomValues(new Uint8Array(32)); // load from encrypted backup in production
 const rpcUrl   = 'https://your-solana-rpc.example.com';
 const keys     = deriveKeysFromSeed(seed32);
 const merchant = deriveSubaccountKeys(seed32, 2); // isolated #2 Merchant sub-account
-const fvk      = exportFullViewingKey(keys);
+const fvk      = exportFullViewingKey(keys); // { spendPk, nk, xwingSeed }
 const merchFvk = exportSubaccountFullViewingKey(seed32, 2); // watch-only backend (auto-decrypts payment_id)
 const session  = deriveDefiSessionKeypair(seed32, 'audren-app-session', 0); // public when it touches external DeFi
+
+// Optional one-time RegisterKemKey (0x13) to receive via compact aud1… (audpq1… needs zero RPC lookup)
+const regKemIx = buildRegisterKemKeyInstruction({ payer: payerPubkeyB58, xwingPk: keys.xwingPk });
+// Sender resolving a compact aud1… recipient via 7-decoy batched KemKeyRegistry lookup (8 sorted PDAs):
+const compactRecip = parseAudrenShortAddress(keys.shortAddress);
+const kemPlan = planKemKeyRegistryLookup({
+  targetKemKeyHash: compactRecip.kemKeyHash,
+  decoyKey: crypto.getRandomValues(new Uint8Array(32)),
+  decoyCount: 7,
+});
+const { accounts: kemAccs } = await fetchMultipleAccountsRpc(rpcUrl, kemPlan.addresses);
+const kemReg = kemAccs[kemPlan.targetIndex]
+  ? decodeKemKeyRegistry(kemAccs[kemPlan.targetIndex]!.data, compactRecip.kemKeyHash)
+  : null;
+const resolvedFull = kemReg ? resolveCompactAudrenAddress(compactRecip, kemReg.xwingPk) : null;
 
 // 2. Private checkout invoice URI (cleartext query in URI; encrypted inside the on-chain 106 B static memo)
 const invoiceUri = buildAudrenPaymentUri({
@@ -57,7 +80,7 @@ const paymentId14 = parsed.paymentId ?? encodePaymentId('INV-2026-0042'); // pas
 const poolPda  = derivePoolPdaSync(0).address;
 const rootsPda = deriveRootsPdaSync(0).address;
 
-// 4. Zero-indexer sync over ordinary Solana RPC (loop until res.fullyCaughtUp)
+// 4. Zero-indexer sync over ordinary Solana RPC (loop until res.fullyCaughtUp, then authenticate)
 const store = new CompactWalletStore(0);
 const merchantStore = new CompactWalletStore(0);
 let treeRaw: Uint8Array | null = null;
@@ -70,14 +93,18 @@ for (const [targetStore, viewKey] of [[store, fvk], [merchantStore, merchFvk]] a
       treeRaw = res.treeRaw;
       rootHistory = res.rootHistory;
     }
-    if (res.fullyCaughtUp) { synced = true; break; }
+    if (res.fullyCaughtUp) {
+      targetStore.authenticateNotesWithFvk(viewKey, res.rootHistory, res.treeRaw);
+      synced = true;
+      break;
+    }
   }
   if (!synced) throw new Error('Wallet sync incomplete; do not display balance or spend');
 }
 
 // Reconcile paid merchant invoices on merchantStore (synced with read-only Mode 2 merchFvk)
 const paidNotes = merchantStore.notesByPaymentId(paymentId14, true);
-console.log(keys.fullAddress, merchFvk.spendPk.length, poolPda, rootsPda, session.pubkeyBase58, paidNotes.length);
+console.log(keys.fullAddress, regKemIx.data.length, resolvedFull?.encoded, poolPda, rootsPda, session.pubkeyBase58, paidNotes.length);
 
 // 5. Same-asset note selection + GlobalRootHistory + witnesses + Mode 1 receipt
 const wsolBytes = base58Decode(WSOL_MINT);
@@ -89,14 +116,17 @@ if (notes.length > 0 && treeRaw && rootHistory) {
   console.log(snapshot.peaks.length, paths.length, receipt.bundleIndex);
 }
 
-// 6. Local BLS12-381 Groth16 prover (browser: serve wasm & 16.21 MB .upk; Node: omit URLs) + optional Gateway
+// 6. Local BLS12-381 Groth16 prover + 6-DEX swap router + Token-2022 preflight + optional Gateway
 const prover = await AudrenWasmProver.init({
-  wasmUrl: '/wasm/audren_circuits.wasm',
+  wasmUrl: '/wasm/audren_circuits.wasm', // omit URLs in Node 22+; browsers can use @audren-xyz/sdk/worker
   pkUrl: '/wasm/audren_joinsplit.upk',
 });
+const swapRouter = AudrenSwapRouter.fromEnv(process.env); // Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute
 const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, {
-  bearerToken: undefined, // optional JWT, apiKey, or Mode 3 holdingsProof for gated operator gateways
-});`,
+  bearerToken: undefined, // optional JWT, apiKey, or Mode 3 holdingsProof; hybrid fallback returns maxFeeBps: null
+});
+void inspectToken2022SelfPaySafety; // preflight Token-2022 mints (PermanentDelegate / NonTransferable rejected)
+void swapRouter;`,
   },
   holdings: {
     tab: 'Mode 3 Holdings & Portfolio',
@@ -108,6 +138,7 @@ const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, {
   deriveGatewayHoldingsChallenge,
   encodeBalanceProofHeader,
   verifyPortfolioHoldingsEndToEnd,
+  verifyThresholdBalanceProofCrypto,
   verifyThresholdBalanceProofEndToEnd,
 } from '@audren-xyz/sdk';
 import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
@@ -130,10 +161,20 @@ const proof = prover.proveThresholdBalanceFromStore({
 });
 const header = encodeBalanceProofHeader(proof); // compact base64url <= 16,384 B
 
-// 2. Verifier (server / browser / Cloudflare Worker: zero WASM, 1 batched Solana RPC call):
+// 2. Verifier (server / browser / Cloudflare Worker: pure-JS BLS12-381, zero WASM):
+const decoded = decodeBalanceProofHeader(header);
+// 2a. Offline cryptographic pairing + domain + expiry check (zero RPC):
+const offlineSummary = verifyThresholdBalanceProofCrypto(decoded, {
+  mint: WSOL_MINT,
+  minThreshold: 20_000_000_000n,
+  verifierDomain: 'myapp.example',
+  challenge,
+  requireExpiry: true,
+});
+// 2b. Live end-to-end check (crypto + GlobalRootHistory / RootCheckpoint + NullifierPDA unspentness):
 const verified = await verifyThresholdBalanceProofEndToEnd({
   rpcUrl: process.env.SOLANA_RPC_URL!,
-  proof: decodeBalanceProofHeader(header),
+  proof: decoded,
   expect: {
     mint: WSOL_MINT,
     minThreshold: 20_000_000_000n,
@@ -142,7 +183,7 @@ const verified = await verifyThresholdBalanceProofEndToEnd({
     requireExpiry: true,
   },
 });
-console.log('Verified live unspent >=', verified.summary.provenThreshold, 'lamports');
+console.log('Verified live unspent >=', offlineSummary.provenThreshold, verified.summary.provenThreshold);
 
 // 3. Multi-asset portfolio verification across multiple distinct mints concurrently:
 const usdcProof = prover.proveThresholdBalanceFromStore({
@@ -244,7 +285,7 @@ export function prepareBearerGift(params: { masterSeed32?: Uint8Array; uniqueBea
     paymentId: 'GIFT-01', // optional <= 14 B encrypted in static on-chain memo
   });
   // Public funding (Deposit 0x12): pass prepared.userPre & prepared.memo106.
-  // Private funding (Transact 0x14): prove prepared.commitment locally & pass prepared.memo106.
+  // Private funding (Transact 0x14): pass prepared.stealthOwner & raw prepared.blinding in JoinSplitOutputWitness (circuit mixes rho_j -> cm_j) & pass prepared.memo106.
   return { secret, prepared };
 }
 
@@ -905,18 +946,24 @@ export function DevelopersExperience() {
                 <span className={styles.cellIndex}>Checklist</span>
                 <h3>Read before integrating</h3>
                 <p className={styles.cellLead}>
-                  Audren verifies BLS12-381 proofs under Zcash Powers of Tau (<code>phase1radix2m15</code>, 87 contributions plus beacon #88) plus
-                  a BGM17 Phase-2 ceremony that so far has Audren’s three contributions (
-                  <code>ceremony/transcript.json</code>, upgradeable in place via timelocked <code>UpdatePool(RotateVk)</code>), and remains pre-audit with direct operator BPF upgrade authority (planned for hardware multisig; Pool #0 governance actions use selective on-chain timelocks) pending independent security
-                  review.
+                  Cryptographic posture: Hash-based note ownership, hybrid post-quantum
+                  confidentiality for supported recipient memos, and classical BLS12-381 spend
+                  soundness. Audren verifies BLS12-381 proofs under Zcash Powers of Tau (
+                  <code>phase1radix2m15</code>, 87 contributions plus beacon #88) plus a BGM17
+                  Phase-2 ceremony that so far has Audren’s three contributions (
+                  <code>ceremony/transcript.json</code>, upgradeable in place via timelocked{' '}
+                  <code>UpdatePool(RotateVk)</code>), and remains pre-audit with direct operator BPF
+                  upgrade authority (planned for hardware multisig; Pool #0 governance actions use
+                  selective on-chain timelocks) pending independent security review.
                 </p>
                 <ul className={styles.dashList}>
-                  <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed.</li>
+                  <li>Persist <code>CompactWalletStore</code> locally (IndexedDB / mobile disk) with an optional birthday slot so recovery skips pages closed before the wallet existed, and always call <code>authenticateNotesWithFvk</code> before displaying or spending balances.</li>
                   <li>Back up the encrypted 32-byte master seed (PBKDF2-SHA256 600k + AES-256-GCM); lost spend keys cannot be recovered by any operator, and portable backups preserve access across future Solana PQ wallet migrations.</li>
-                  <li>Use post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> for static AEAD deposits/change and <code>prepareDynamicSelfNoteMemo</code> for on-chain XOR-masked swap outputs and refunds), keep default <code>strict</code> per-sync CSPRNG HRW decoys enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
-                  <li>Surface clear UX notices that deposits, withdrawals, DeFi CPI legs, and session wallet positions remain public on Solana.</li>
+                  <li>Use post-quantum symmetric self-memos (<code>encryptSelfNoteMemo</code> for static AEAD deposits/change and <code>prepareDynamicSelfNoteMemo</code> for on-chain XOR-masked swap outputs and refunds), keep default <code>strict</code> per-sync CSPRNG HRW decoys and 7-decoy <code>planKemKeyRegistryLookup</code> enabled, and wire <code>VaultGuard</code> / <code>PoolGuardian</code> / <code>TripSoundnessCanary</code> handling per <code>docs/CRYPTOGRAPHIC_RESPONSE.md</code>.</li>
+                  <li>Token-2022 rules: <code>TransferFeeConfig</code> (net vault delta) and <code>TransferHook</code> (sanitized extra accounts) are supported; <code>PermanentDelegate</code> mints are rejected on-chain (<code>InvalidTokenAccount</code>), and <code>NonTransferable</code> mints are rejected by Token-2022 and SDK preflight (<code>inspectToken2022SelfPaySafety</code>).</li>
+                  <li>Direct Self-Pay wire &amp; browser wallet guards: Audren needs zero Address Lookup Tables; Direct Self-Pay compiles Transaction v0 (<code>0x80</code>, &le; 1,232 B, supporting external swap-router ALTs) and auto-upgrades to Transaction v1 (<code>0x81</code>, &le; 4,096 B, &le; 64 static accounts) whenever payloads exceed 1,232 B. Wallet signature verifiers should permit paired Phantom Lighthouse <code>MemoryWrite</code> / <code>MemoryClose</code> guard instructions closing temporary PDAs back to the fee payer.</li>
                   <li>Fetch <code>GlobalRootHistory</code> via <code>fetchGlobalRootHistory(rpcUrl, 0)</code> (and derive authenticated height-26 witnesses with <code>CompactWalletStore.buildWitnessesFromTreeAndRoots</code> for instant spendability upon confirmation, target ~150ms under Alpenglow), and prepend <code>buildAutoOpenPageInstructions</code> on direct transactions with calibrated tight CU limits.</li>
-                  <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet (from an external SOL source or a one-time <code>WITHDRAW_FLAG_UNWRAP_WSOL</code> withdrawal paid by an already-funded wallet or Gateway) for subsequent zero-gateway spends, or deploy your own Gateway with custom monetization and compliance hooks.</li>
+                  <li>Gateways (<code>audren-gateway/v1</code>) are strictly optional: submit via Direct Self-Pay, fund a one-time burner wallet for zero-gateway spends, or use any Gateway. In <code>hybrid</code> mode, when sponsored quota is exhausted, <code>/v1/fee-quote</code> automatically falls back to <code>self_paying</code> at the flat cost floor (<code>feeBps: 0</code>, <code>maxFeeBps: null</code>; treat <code>null</code> as uncapped flat floor, not 0 bps).</li>
                 </ul>
                 <div className={styles.cellFoot}>
                   <Link href="/gateways" className={styles.textLink}>

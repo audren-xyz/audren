@@ -90,21 +90,22 @@ export default function HowItWorksPage() {
             <h1>Public assets. Private ownership.</h1>
             <p className={styles.heroLead}>
               The shared pool holds original Solana assets while your device holds the spending key.
-              Step through one reusable <code>aud1…</code> address, five real-world flows (including
-              live proofs of holdings), and the checks Solana enforces before any spend settles.
+              Step through reusable <code>audpq1…</code> / <code>aud1…</code> addresses, five
+              real-world flows (including live proofs of holdings), and the checks Solana enforces
+              before any spend settles.
             </p>
           </div>
           <div className={styles.heroMetaStrip}>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Receiving address</span>
               <span className={styles.heroMetaValue}>
-                One reusable <code>aud1…</code> address → private stealth payments
+                Reusable <code>audpq1…</code> (zero-RPC) or compact <code>aud1…</code> → stealth payments
               </span>
             </div>
             <div className={styles.heroMetaCell}>
               <span className={styles.heroMetaLabel}>Local proofs</span>
               <span className={styles.heroMetaValue}>
-                Built on your device in ~2s; keys never leave
+                Built on your device in ~4s; keys never leave
               </span>
             </div>
             <div className={styles.heroMetaCell}>
