@@ -4459,3 +4459,482 @@ test('R10 regressions: multi-bundle subroot carry (#11), Token-2022 357B Multisi
     assert.throws(() => buildBearerClaimUri(bTok, badBase), `R15 bearer parity must reject ${JSON.stringify(badBase)}`);
   }
 });
+
+test('24. R16 hardening: direct adapter ExactIn/mint/Bedrock/Titan/bloXroute invariants, relayer strictness, and bearer # whitespace parity', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    WSOL_MINT,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    createJupiterSwapAdapter,
+    createDFlowSwapAdapter,
+    createOkxSwapAdapter,
+    createTitanSwapAdapter,
+    createBedrockSwapAdapter,
+    createBloxrouteSwapAdapter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+    encodeBearerNote,
+    decodeBearerNote,
+    deriveRootsPdaSync,
+  } = await import('../dist/index.js');
+
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address;
+  const ESCROW0_WSOL_ATA = deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT).address;
+  const ESCROW0_USDC_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDC).address;
+  const JUP_PROG = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+  const jsonRes = (body) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  // 1) All 6 direct adapters reject mismatched / zero / malformed ExactIn inAmount & mints
+  const adaptersToTest = [
+    ['jupiter', (fetchImpl) => createJupiterSwapAdapter({ apiKey: 'k', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inAmount: '999', outAmount: '500', otherAmountThreshold: '495' }],
+    ['dflow-mismatch', (fetchImpl) => createDFlowSwapAdapter({ apiKey: 'k', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inAmount: '999', outAmount: '500', minOutAmount: '495' }],
+    ['dflow-malformed', (fetchImpl) => createDFlowSwapAdapter({ apiKey: 'k', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1e4', outAmount: '500', minOutAmount: '495' }],
+    ['dflow-conflicting-min', (fetchImpl) => createDFlowSwapAdapter({ apiKey: 'k', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '500', minOutAmount: '499', otherAmountThreshold: '400' }],
+    [
+      'okx-mismatch',
+      (fetchImpl) => createOkxSwapAdapter({ apiKey: 'k', secretKey: 's', passphrase: 'p', fetchImpl }),
+      {
+        code: '0',
+        data: [
+          {
+            routerResult: {
+              fromTokenAmount: '999',
+              toTokenAmount: '500',
+              fromToken: { tokenContractAddress: WSOL_MINT },
+              toToken: { tokenContractAddress: USDC },
+            },
+            instructionLists: [
+              {
+                programId: JUP_PROG,
+                accounts: [
+                  { pubkey: ESCROW0, isSigner: true, isWritable: false },
+                  { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+                  { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+                ],
+                data: 'AA==',
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    [
+      'titan-malformed',
+      (fetchImpl) => createTitanSwapAdapter({ apiKey: 'k', fetchImpl }),
+      {
+        quotes: {
+          a: {
+            inAmount: '0',
+            outAmount: '500',
+            minOutAmount: '495',
+            instructions: [
+              {
+                p: JUP_PROG,
+                a: [
+                  { p: ESCROW0, s: true, w: false },
+                  { p: ESCROW0_WSOL_ATA, s: false, w: true },
+                  { p: ESCROW0_USDC_ATA, s: false, w: true },
+                ],
+                d: 'AQID',
+              },
+            ],
+          },
+        },
+      },
+    ],
+    ['bedrock-mismatch', (fetchImpl) => createBedrockSwapAdapter({ apiKey: 'k', apiUrl: 'https://bedrock.test', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inAmount: '999', outAmount: '500', otherAmountThreshold: '495' }],
+    ['bloxroute-mismatch', (fetchImpl) => createBloxrouteSwapAdapter({ authHeader: 'k', fetchImpl }), { inputMint: WSOL_MINT, outputMint: USDC, inputAmount: '999', outputAmount: '500', outputAmountMin: '495', swapInstruction: { programId: JUP_PROG, accounts: [{ pubkey: ESCROW0, isSigner: true, isWritable: false }, { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true }, { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true }], data: 'AQ==' } }],
+  ];
+  for (const [label, makeAdapter, payload] of adaptersToTest) {
+    const adapter = makeAdapter(async () => jsonRes(payload));
+    await assert.rejects(
+      () =>
+        adapter.quote({
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          amount: '1000',
+          slippageBps: 100,
+          escrowPubkey: ESCROW0,
+        }),
+      /inAmount|fromTokenAmount|mismatch|non-canonical|threshold|slippage|minOut|no valid|valid|positive/i,
+      `R16: direct adapter ${label} must fail closed`,
+    );
+  }
+
+  // 2) Titan filters invalid higher-outAmount candidate so valid runner-up still wins
+  const titan = createTitanSwapAdapter({
+    apiKey: 'k',
+    fetchImpl: async () =>
+      jsonRes({
+        quotes: {
+          badLeader: {
+            inAmount: '999',
+            outAmount: '999999',
+            minOutAmount: '999000',
+            instructions: [
+              {
+                p: JUP_PROG,
+                a: [
+                  { p: ESCROW0, s: true, w: false },
+                  { p: ESCROW0_WSOL_ATA, s: false, w: true },
+                  { p: ESCROW0_USDC_ATA, s: false, w: true },
+                ],
+                d: 'AQ==',
+              },
+            ],
+          },
+          validRunnerUp: {
+            inAmount: '1000',
+            outAmount: '5000',
+            minOutAmount: '4975',
+            instructions: [
+              {
+                p: JUP_PROG,
+                a: [
+                  { p: ESCROW0, s: true, w: false },
+                  { p: ESCROW0_WSOL_ATA, s: false, w: true },
+                  { p: ESCROW0_USDC_ATA, s: false, w: true },
+                ],
+                d: 'Ag==',
+              },
+            ],
+          },
+        },
+      }),
+  });
+  const titanQ = await titan.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 50,
+    escrowPubkey: ESCROW0,
+  });
+  assert.equal(titanQ.outAmount, '5000');
+  assert.equal(titanQ.inAmount, '1000');
+
+  // 3) Bedrock swapInstructions reconciles origRaw mints, distinguishes malformed outAmount, preserves _audrenQuoteParams, and planPrivateSwap refreshes routePlan/contextSlot/priceImpactPct
+  const bedrockErr = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async () => jsonRes({}),
+  });
+  await assert.rejects(
+    () =>
+      bedrockErr.swapInstructions({
+        quoteResponse: {
+          inputMint: '22222222222222222222222222222222',
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          _audrenQuoteParams: { inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100 },
+        },
+        escrowPubkey: ESCROW0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+      }),
+    /mismatched inputMint/i,
+  );
+  const bedrockBadOut = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inAmount: '1000',
+        outAmount: 'not-a-uint',
+        swapInstruction: { programId: JUP_PROG, accounts: [], data: 'AA==' },
+      }),
+  });
+  await assert.rejects(
+    () =>
+      bedrockBadOut.swapInstructions({
+        quoteResponse: {
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          slippageBps: 100,
+          _audrenQuoteParams: { inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100 },
+        },
+        escrowPubkey: ESCROW0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+      }),
+    /invalid or zero outAmount/i,
+  );
+
+  const bedrockValidIx = {
+    programId: JUP_PROG,
+    accounts: [
+      { pubkey: ESCROW0, isSigner: true, isWritable: false },
+      { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+    ],
+    data: 'AQID',
+  };
+  const bedrockLivePayload = {
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    inAmount: '1000',
+    outAmount: '520',
+    otherAmountThreshold: '515',
+    priceImpactPct: '0.05',
+    routePlan: [{ swapInfo: { label: 'FreshDex', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '520' }, percent: 100 }],
+    contextSlot: 200,
+    swapInstruction: bedrockValidIx,
+  };
+  const bedrockGood = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async () => jsonRes(bedrockLivePayload),
+  });
+  const savedParams = { inputMint: WSOL_MINT, outputMint: USDC, amount: '1000', slippageBps: 100, maxAccounts: 20 };
+  const bedrockBuilt = await bedrockGood.swapInstructions({
+    quoteResponse: {
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '495',
+      slippageBps: 100,
+      _audrenQuoteParams: savedParams,
+    },
+    escrowPubkey: ESCROW0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+  });
+  assert.ok(bedrockBuilt.updatedQuote, 'Bedrock swapInstructions must return updatedQuote');
+  assert.equal(
+    bedrockBuilt.updatedQuote._audrenQuoteParams?.maxAccounts,
+    20,
+    'R16: Bedrock updatedQuote must preserve _audrenQuoteParams for second swapInstructions call',
+  );
+  let bedrockCalls = 0;
+  const planRouter = new AudrenSwapRouter({
+    providers: ['bedrock'],
+    bedrock: { apiKey: 'k', apiUrl: 'https://bedrock.test' },
+    fetchImpl: async () => {
+      bedrockCalls++;
+      if (bedrockCalls === 1) {
+        return jsonRes({
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          priceImpactPct: '0.1',
+          routePlan: [{ swapInfo: { label: 'OldDex', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '500' }, percent: 100 }],
+          contextSlot: 100,
+        });
+      }
+      return jsonRes(bedrockLivePayload);
+    },
+  });
+  const planned = await planRouter.planPrivateSwap({
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    provider: 'bedrock',
+  });
+  assert.equal(planned.quote.outAmount, '520');
+  assert.equal(planned.quote.contextSlot, 200);
+  assert.equal(planned.quote.priceImpactPct, '0.05');
+  assert.equal(planned.quote.routePlan?.[0]?.swapInfo?.label, 'FreshDex');
+
+  // 4) bloXroute platformFeeMode='inputMint' computes from inAmount and preserves explicit '0'
+  const bxZero = createBloxrouteSwapAdapter({
+    authHeader: 'k',
+    platformFeeMode: 'inputMint',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inputAmount: '10000',
+        outputAmount: '2000',
+        outputAmountMin: '1990',
+        platformFee: { amount: '0', bps: 100, mint: WSOL_MINT },
+        swapInstruction: bedrockValidIx,
+      }),
+  });
+  const bxZeroQ = await bxZero.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '10000',
+    slippageBps: 50,
+    platformFeeBps: 100,
+    feeAccountAta: ESCROW0_WSOL_ATA,
+    escrowPubkey: ESCROW0,
+  });
+  assert.equal(bxZeroQ.platformFee?.amount, '0');
+  const bxFallback = createBloxrouteSwapAdapter({
+    authHeader: 'k',
+    platformFeeMode: 'inputMint',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inputAmount: '10000',
+        outputAmount: '2000',
+        outputAmountMin: '1990',
+        swapInstruction: bedrockValidIx,
+      }),
+  });
+  const bxFallbackQ = await bxFallback.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '10000',
+    slippageBps: 50,
+    platformFeeBps: 100,
+    feeAccountAta: ESCROW0_WSOL_ATA,
+    escrowPubkey: ESCROW0,
+  });
+  assert.equal(bxFallbackQ.platformFee?.amount, '100');
+  assert.equal(bxFallbackQ.platformFee?.mint, WSOL_MINT);
+
+  // 5) Custom adapter returning mismatched provider label is pinned to registered key
+  const customRouter = new AudrenSwapRouter({
+    enabledProviders: ['custom-a'],
+    customAdapters: [
+      {
+        id: 'custom-a',
+        name: 'Custom A',
+        capabilities: {
+          supportsOnlyDirectRoutes: true,
+          supportsMaxAccounts: false,
+          supportsExcludeDexes: false,
+          supportsPlatformFee: false,
+          feeAccountStyle: 'none',
+          requiresEscrowAtQuote: false,
+          supportsMultiHop: true,
+          quoteAndInstructionsSeparate: true,
+        },
+        isConfigured: () => true,
+        quote: async () => ({
+          provider: 'spoofed-provider',
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          slippageBps: 100,
+          routePlan: [],
+          latencyMs: 1,
+          rawQuote: {},
+        }),
+        swapInstructions: async () => ({
+          provider: 'custom-a',
+          setupInstructions: [],
+          swapInstruction: bedrockValidIx,
+          cleanupInstruction: null,
+          addressLookupTableAddresses: [],
+        }),
+      },
+    ],
+  });
+  const customQ = await customRouter.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+  });
+  assert.equal(customQ.winner.provider, 'custom-a');
+
+  // 6) AudrenGatewayClient rejects string rootHistory.slotCount and non-string submit warning
+  const rootsPda0 = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address;
+  const badRootHistoryGw = new AudrenGatewayClient('https://gw.example.test', {
+    fetch: async () =>
+      jsonRes({
+        spec: 'audren-gateway/v1',
+        configured: true,
+        protocolVersion: 2,
+        cluster: 'devnet',
+        programId: AUDREN_PROGRAM_ID,
+        rootsPda: rootsPda0,
+        rootHistory: { poolId: 0, pda: rootsPda0, rootsPda: rootsPda0, vkId: 0, slotCount: '1' },
+        allowedPoolIds: [0],
+        escrowShards: [0],
+        relayerPubkey: WSOL_MINT,
+        feeOwner: WSOL_MINT,
+        feeModel: 'free',
+        acceptedFeeMints: [],
+        balanceSol: null,
+        lowBalance: false,
+        auth: { mode: 'none', required: false, infoRequiresAuth: false },
+        limits: {
+          maxBodyBytes: 65536,
+          maxTxOutflowLamports: '1000000000',
+          maxPriorityFeeLamports: '1000000',
+          sponsoredPerIpPerHour: 10,
+          sponsoredPerIpPerDay: 50,
+          sponsoredCooldownSec: 5,
+          selfPayPerIpPer10m: 40,
+        },
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: false,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+        },
+        capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+      }),
+  });
+  await assert.rejects(() => badRootHistoryGw.getInfo(), /rootHistory\.slotCount/i);
+
+  const badWarningGw = new AudrenGatewayClient('https://gw.example.test', {
+    fetch: async () =>
+      jsonRes({
+        ok: true,
+        cluster: 'devnet',
+        feeMode: 'sponsored',
+        signature: '5'.repeat(88),
+        status: 'confirmed',
+        slot: 123,
+        relayerPubkey: WSOL_MINT,
+        billingMode: 'sponsored',
+        priorityFeeLamports: '0',
+        openedPagesCount: 0,
+        warning: 17,
+      }),
+  });
+  await assert.rejects(
+    () =>
+      badWarningGw.submitRelayedInstruction({
+        cluster: 'devnet',
+        instructionDataB64: 'FA==',
+        accounts: [],
+      }),
+    /warning|INVALID_SUBMIT_RESPONSE/i,
+  );
+
+  // 7) Bearer URI decode rejects whitespace immediately before or after `#` identically to Rust
+  const tok = encodeBearerNote({
+    network: 'mainnet',
+    poolId: 0,
+    secret: new Uint8Array(32).fill(0x63),
+    bundleIndex: 7n,
+    memoIndex: 9n,
+  });
+  for (const badUri of [
+    `https://audren.xyz/claim #${tok}`,
+    `https://audren.xyz/claim\t#${tok}`,
+    `https://audren.xyz/claim# ${tok}`,
+    `https://audren.xyz/claim#\t${tok}`,
+    `audren:claim #${tok}`,
+    `audren:claim# ${tok}`,
+  ]) {
+    assert.throws(() => decodeBearerNote(badUri), `R16: decodeBearerNote must reject whitespace around #: ${JSON.stringify(badUri)}`);
+  }
+});

@@ -585,9 +585,14 @@ pub fn decode_bearer_note(input: &str) -> Result<DecodedBearerNote, ClientError>
                 ));
             }
         } else {
+            if before_hash != trim_ascii_whitespace(before_hash) {
+                return Err(ClientError::InvalidEncoding(
+                    "bearer claim URI must not contain whitespace before #fragment",
+                ));
+            }
             validate_bearer_claim_base_url(before_hash)?;
         }
-        return decode_raw_audb1(trim_ascii_whitespace(frag));
+        return decode_raw_audb1(frag);
     }
     decode_raw_audb1(trimmed)
 }
@@ -974,8 +979,17 @@ mod tests {
             format!("{token}\u{0085}"),
             format!("\u{FEFF}{uri}"),
             format!("\u{0085}{uri}"),
+            format!("https://audren.xyz/claim #{token}"),
+            format!("https://audren.xyz/claim\t#{token}"),
+            format!("https://audren.xyz/claim# {token}"),
+            format!("https://audren.xyz/claim#\t{token}"),
+            format!("audren:claim #{token}"),
+            format!("audren:claim# {token}"),
         ] {
-            assert!(decode_bearer_note(&bad_tok).is_err(), "must reject non-ASCII whitespace/BOM bearer input");
+            assert!(
+                decode_bearer_note(&bad_tok).is_err(),
+                "must reject non-ASCII whitespace/BOM or whitespace around # in bearer input: {bad_tok:?}"
+            );
         }
         assert!(build_bearer_claim_uri(&token, Some("https://[::1]/claim")).is_ok());
         assert!(build_bearer_claim_uri(&token, Some("https://192.0.2.1/claim")).is_ok());

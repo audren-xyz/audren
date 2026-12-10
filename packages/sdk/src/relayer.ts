@@ -286,10 +286,10 @@ export interface RelayRentSchedule {
 }
 
 export interface RelayRootHistoryInfo {
-  poolId?: number;
-  pda?: string;
-  rootsPda?: string;
-  vkId?: number | null;
+  poolId: number;
+  pda: string;
+  rootsPda: string;
+  vkId: number | null;
   latestSlot?: string | number;
   stableSlot?: string | number;
   stableEpochId?: string | number;
@@ -1254,6 +1254,24 @@ export class AudrenGatewayClient {
       if (rh.pda !== info.rootsPda || rh.rootsPda !== info.rootsPda) {
         failInvalidInfo('Gateway discovery response rootHistory PDA disagrees with rootsPda');
       }
+      // Codex R16 Gateway #5: Enforce exact compile-time/runtime type parity on optional numeric
+      // `rootHistory` telemetry fields (`slotCount`/`epochCount` are numbers; slots/interval are u64).
+      if (rh.slotCount !== undefined && !isNonNegSafeInt(rh.slotCount)) {
+        failInvalidInfo('Gateway discovery response has invalid rootHistory.slotCount');
+      }
+      if (rh.epochCount !== undefined && !isNonNegSafeInt(rh.epochCount)) {
+        failInvalidInfo('Gateway discovery response has invalid rootHistory.epochCount');
+      }
+      for (const [k, v] of [
+        ['latestSlot', rh.latestSlot],
+        ['stableSlot', rh.stableSlot],
+        ['stableEpochId', rh.stableEpochId],
+        ['epochInterval', rh.epochInterval],
+      ] as const) {
+        if (v !== undefined && !isNonNegSafeInt(v) && !isCanonicalU64Str(v)) {
+          failInvalidInfo(`Gateway discovery response has invalid rootHistory.${k}`);
+        }
+      }
     }
     if (
       info.relayerShieldedAddress !== undefined &&
@@ -1852,6 +1870,14 @@ export class AudrenGatewayClient {
     }
     if (resp.idempotentReplay === true && resp.openedPagesCount !== 0) {
       throw new AudrenGatewayError('Gateway idempotentReplay receipt must report openedPagesCount === 0', {
+        status: 502,
+        code: 'INVALID_SUBMIT_RESPONSE',
+        signature: resp.signature,
+        details: resp as unknown as Record<string, unknown>,
+      });
+    }
+    if (resp.warning !== undefined && typeof resp.warning !== 'string') {
+      throw new AudrenGatewayError('Gateway submit response returned non-string warning', {
         status: 502,
         code: 'INVALID_SUBMIT_RESPONSE',
         signature: resp.signature,

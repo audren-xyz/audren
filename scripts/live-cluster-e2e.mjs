@@ -468,18 +468,44 @@ function evalRentLpbAtSlot(active, targetSlot) {
   return winner ? winner.lpb : BASELINE_RENT_LPB;
 }
 
+const KNOWN_RENT_FLOORS_0 = new Set([
+  128n * BASELINE_RENT_LPB,
+  ...SIMD_0437_TIERS.map((t) => 128n * t.lpb),
+]);
+
+function isMinContextSlotNotReachedError(err) {
+  const msg = String(err?.message ?? err ?? '');
+  return (
+    msg.includes('-32016') ||
+    msg.includes('MinContextSlotNotReached') ||
+    msg.includes('Minimum context slot has not been reached')
+  );
+}
+
 async function fetchFreshRentGateSnapshotForSlot(txSlot) {
-  let snap = await fetchRentGateSnapshot(txSlot);
-  for (let attempt = 0; attempt < 3 && snap.contextSlot < txSlot; attempt++) {
-    await new Promise((r) => setTimeout(r, 250));
-    snap = await fetchRentGateSnapshot(txSlot);
+  let snap = null;
+  let lastMinContextErr = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      snap = await fetchRentGateSnapshot(txSlot);
+      lastMinContextErr = null;
+      if (snap.contextSlot >= txSlot) return snap;
+    } catch (err) {
+      if (!isMinContextSlotNotReachedError(err)) throw err;
+      lastMinContextErr = err;
+    }
+    if (attempt < 3) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
-  if (snap.contextSlot < txSlot) {
+  if (lastMinContextErr) {
     throw new Error(
-      `Stale finalized RPC feature-gate snapshot (context.slot=${snap.contextSlot} < txSlot=${txSlot}); cannot verify historical SIMD-0437/0438 rent floor safely`,
+      `Stale finalized RPC feature-gate snapshot (minContextSlot=${txSlot} not reached after retries): ${lastMinContextErr.message}`,
     );
   }
-  return snap;
+  throw new Error(
+    `Stale finalized RPC feature-gate snapshot (context.slot=${snap?.contextSlot ?? 0n} < txSlot=${txSlot}); cannot verify historical SIMD-0437/0438 rent floor safely`,
+  );
 }
 
 async function makeSlotRentFloorResolver(txSlot) {
@@ -494,19 +520,14 @@ async function makeSlotRentFloorResolver(txSlot) {
   }
   const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
   const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
-  if (liveRent0 === 128n * contextLpb) {
+  const laggingKnownTier = snap.active.length > 0 && KNOWN_RENT_FLOORS_0.has(liveRent0);
+  if (liveRent0 === 128n * contextLpb || laggingKnownTier || hasLaterActivation) {
     return async (dataLen) => {
       const calc = (BigInt(dataLen) + 128n) * slotLpb;
       return calc === 0n ? 1n : calc;
     };
   }
-  if (!hasLaterActivation) {
-    return async (dataLen) => await getRentExemptFloor(dataLen);
-  }
-  return async (dataLen) => {
-    const calc = (BigInt(dataLen) + 128n) * slotLpb;
-    return calc === 0n ? 1n : calc;
-  };
+  return async (dataLen) => await getRentExemptFloor(dataLen);
 }
 
 async function verifyFinalizedWithdrawalReceipt(

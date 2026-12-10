@@ -638,9 +638,12 @@ export function decodeBearerNote(input: string): DecodedBearerNote {
         throw new Error('native bearer claim URI must use exact audren:claim#<audb1...> action');
       }
     } else {
+      if (beforeHash !== trimAsciiWhitespace(beforeHash)) {
+        throw new Error('bearer claim URI must not contain whitespace before #fragment');
+      }
       validateBearerClaimBaseUrl(beforeHash);
     }
-    return decodeRawAudb1(trimAsciiWhitespace(frag));
+    return decodeRawAudb1(frag);
   }
   return decodeRawAudb1(trimmed);
 }
