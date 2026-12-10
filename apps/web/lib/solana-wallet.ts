@@ -1248,9 +1248,9 @@ export function compileDirectV1Transaction(params: {
 /**
  * Compile a Solana Direct Self-Pay transaction for Wallet Standard browser wallets
  * (Phantom / Solflare / Backpack). Uses v0 when the compiled wire packet fits within the
- * legacy 1,232 B MTU, and automatically upgrades to Solana Transaction v1 (`0x81`, 4,096 B)
- * whenever `forceV1` is true or a v2 payload (e.g., X-Wing capsule / RegisterKemKey /
- * BLS12-381 ExecViaEscrow) exceeds 1,232 B.
+ * 1,232 B MTU and 64-account limit, and automatically upgrades to Solana Transaction v1
+ * (`0x81`, 4,096 B, compute budget encoded in the header) whenever `forceV1` is true,
+ * adding ComputeBudget would exceed 64 static accounts, or the compiled payload exceeds 1,232 B.
  */
 export function compileKitV0Transaction(params: {
   feePayer: string
@@ -1277,6 +1277,22 @@ export function compileKitV0Transaction(params: {
       : []
 
   const kitIxs = [...budgetIxs, ...params.instructions].map(toKitInstruction)
+
+  // If adding ComputeBudget instructions pushes static account count over 64 (while the raw
+  // instructions without ComputeBudget fit in <= 64 accounts), upgrade directly to Transaction v1
+  // which encodes compute budget settings in the v1 header without a ComputeBudget account.
+  if (budgetIxs.length > 0 && (!params.lookupTables || Object.keys(params.lookupTables).length === 0)) {
+    const v0Accounts = new Set<string>([params.feePayer])
+    for (const kitIx of kitIxs) {
+      v0Accounts.add(kitIx.programAddress)
+      if (kitIx.accounts) {
+        for (const acc of kitIx.accounts) v0Accounts.add(acc.address)
+      }
+    }
+    if (v0Accounts.size > 64) {
+      return compileDirectV1Transaction(params)
+    }
+  }
 
   const baseMessage = pipe(
     createTransactionMessage({ version: 0 }),

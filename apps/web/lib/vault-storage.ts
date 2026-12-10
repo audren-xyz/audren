@@ -138,40 +138,53 @@ async function idbSet(key: string, value: string): Promise<void> {
 }
 
 async function idbDelete(key: string): Promise<void> {
+  // Always remove any fallback localStorage copy as well so switching between IDB and localStorage
+  // never leaves behind a stale encrypted snapshot after the user clears local cache.
+  let localStorageErr: unknown = null
+  try {
+    window.localStorage.removeItem(key)
+  } catch (err) {
+    localStorageErr = err
+  }
   const db = await openVaultDb()
   if (!db) {
-    try {
-      window.localStorage.removeItem(key)
-    } catch {
-      // ignore
-    }
+    if (localStorageErr) throw localStorageErr
     return
   }
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     let settled = false
-    const finish = () => {
-      if (settled) return
-      settled = true
+    const closeDb = () => {
       try {
         db.close()
       } catch {
         // ignore
       }
+    }
+    const done = () => {
+      if (settled) return
+      settled = true
+      closeDb()
       resolve()
+    }
+    const fail = (err: unknown) => {
+      if (settled) return
+      settled = true
+      closeDb()
+      reject(err instanceof Error ? err : new Error('Failed to clear IndexedDB vault cache'))
     }
     try {
       const tx = db.transaction(IDB_STORE, 'readwrite')
       tx.objectStore(IDB_STORE).delete(key)
-      tx.oncomplete = finish
-      tx.onerror = finish
-      tx.onabort = finish
-    } catch {
-      finish()
+      tx.oncomplete = done
+      tx.onerror = () => fail(tx.error ?? new Error('IndexedDB delete transaction failed'))
+      tx.onabort = () => fail(tx.error ?? new Error('IndexedDB delete transaction aborted'))
+    } catch (err) {
+      fail(err)
     }
   })
 }
 
-const COMPACT_STORE_KDF_V2 = 'nk-pq1' as const
+const COMPACT_STORE_KDF = 'nk-pq1' as const
 
 type VaultStorageKeys = Pick<AudrenKeys, 'spendPkBytes' | 'nkBytes'>
 
@@ -206,7 +219,7 @@ async function deriveStoreAesKeyRaw(
  * public elliptic-curve point, with distinct `audren/pq1/*` domain separators for
  * `CompactWalletStore` vs `PersistedMintMeta`.
  */
-async function deriveStoreAesKeyV2(
+async function deriveStoreAesKey(
   nkBytes: Uint8Array,
   cluster: string,
   poolId: number,
@@ -225,7 +238,7 @@ export async function encryptCompactStoreEnvelope(
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'compact-store-key', [
+  const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'compact-store-key', [
     'encrypt',
   ])
   const plainBytes = encoder.encode(storeJson)
@@ -248,7 +261,7 @@ export async function encryptCompactStoreEnvelope(
     aadSrc.ownedCopy?.fill(0)
   }
   return JSON.stringify({
-    kdf: COMPACT_STORE_KDF_V2,
+    kdf: COMPACT_STORE_KDF,
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -276,10 +289,10 @@ export async function decryptCompactStoreEnvelope(
   }
   const ctBytes = fromBase64(env.ct)
 
-  if (env.kdf !== COMPACT_STORE_KDF_V2) {
+  if (env.kdf !== COMPACT_STORE_KDF) {
     throw new Error(`Unsupported compact store KDF version: ${String(env.kdf)}`)
   }
-  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'compact-store-key', [
+  const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'compact-store-key', [
     'decrypt',
   ])
 
@@ -371,7 +384,8 @@ async function mintMetaKey(
   walletScope = 'local',
 ): Promise<string> {
   const base = await hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
-  return `${base}:mints`
+  // On-chain-verified decimals only; distinct key invalidates any older cached directory decimals.
+  return `${base}:mints:onchain`
 }
 
 export async function encryptMintMetaEnvelope(
@@ -383,7 +397,7 @@ export async function encryptMintMetaEnvelope(
   assertKeyBytes32(keys.spendPkBytes, 'spendPkBytes')
   assertKeyBytes32(keys.nkBytes, 'nkBytes')
   const iv = crypto.getRandomValues(new Uint8Array(12))
-  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'mint-meta-key', [
+  const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'mint-meta-key', [
     'encrypt',
   ])
   const plainBytes = encoder.encode(JSON.stringify(meta))
@@ -407,7 +421,7 @@ export async function encryptMintMetaEnvelope(
   }
   return JSON.stringify({
     v: 2,
-    kdf: COMPACT_STORE_KDF_V2,
+    kdf: COMPACT_STORE_KDF,
     iv: toBase64(iv),
     ct: toBase64(new Uint8Array(ct)),
   })
@@ -435,10 +449,10 @@ export async function decryptMintMetaEnvelope(
   }
   const ctBytes = fromBase64(env.ct)
 
-  if (env.v !== 2 || env.kdf !== COMPACT_STORE_KDF_V2) {
+  if (env.v !== 2 || env.kdf !== COMPACT_STORE_KDF) {
     throw new Error(`Unsupported mint meta envelope version: ${String(env.v)}`)
   }
-  const aesKey = await deriveStoreAesKeyV2(keys.nkBytes, cluster, poolId, 'mint-meta-key', ['decrypt'])
+  const aesKey = await deriveStoreAesKey(keys.nkBytes, cluster, poolId, 'mint-meta-key', ['decrypt'])
 
   const ivSrc = asBufferSource(ivBytes)
   const ctSrc = asBufferSource(ctBytes)
@@ -531,6 +545,7 @@ export async function clearEncryptedCompactStore(
   await Promise.all([
     idbDelete(hashedKey),
     idbDelete(`${hashedKey}:mints`),
+    idbDelete(`${hashedKey}:mints:onchain`),
   ])
 }
 

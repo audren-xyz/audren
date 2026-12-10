@@ -165,6 +165,11 @@ kt_patches = [
         '    override fun toString(): String =\n'
         '        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, mintB58=$mintB58, amount=$amount, paymentIdDisplay=$paymentIdDisplay, isDynamic=$isDynamic, nullifierPda=$nullifierPda, tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"\n',
     ),
+    (
+        "FfiOwnedNoteSummary",
+        '    override fun toString(): String =\n'
+        '        "FfiOwnedNoteSummary(bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, bundleKind=$bundleKind, memoIndex=$memoIndex, mint=$mint, amount=$amount, nullifierHex=<REDACTED>, spent=$spent, authenticated=$authenticated)"\n',
+    ),
 ]
 for cls, override_code in kt_patches:
     marker = f'"{cls}('
@@ -326,6 +331,13 @@ extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugS
 extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiInspectedBearerNote(status=\\(status), network=\\(network), poolId=\\(poolId), bundleIndex=\\(bundleIndex), slotInBundle=\\(slotInBundle), mintB58=\\(mintB58), amount=\\(amount), paymentIdDisplay=\\(String(describing: paymentIdDisplay)), isDynamic=\\(isDynamic), nullifierPda=\\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiOwnedNoteSummary: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiOwnedNoteSummary(bundleIndex=\\(bundleIndex), slotInBundle=\\(slotInBundle), bundleKind=\\(bundleKind), memoIndex=\\(memoIndex), mint=\\(mint), amount=\\(amount), nullifierHex=<REDACTED>, spent=\\(spent), authenticated=\\(authenticated))"
     }
     public var debugDescription: String { description }
 }

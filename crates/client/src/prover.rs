@@ -89,27 +89,24 @@ impl AudrenProver {
         Ok(Self { pk, vk })
     }
 
-    /// Load a compressed `ProvingKey<Bls12_381>` enforcing `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256`
-    /// once ceremony constants are frozen.
+    /// Load a compressed `ProvingKey<Bls12_381>` enforcing `CANONICAL_PK_BYTES` / `CANONICAL_PK_SHA256`.
     pub fn from_compressed_pk(bytes: &[u8]) -> Result<Self, ClientError> {
         use sha2::{Digest, Sha256};
-        if audren_circuits::CANONICAL_PK_BYTES > 0 {
-            if bytes.len() != audren_circuits::CANONICAL_PK_BYTES {
-                return Err(ClientError::InvalidEncoding(
-                    "proving key length does not match CANONICAL_PK_BYTES",
-                ));
-            }
-            let digest = Sha256::digest(bytes);
-            let mut hex = String::with_capacity(64);
-            for b in digest {
-                use std::fmt::Write as _;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            if hex != audren_circuits::CANONICAL_PK_SHA256 {
-                return Err(ClientError::InvalidEncoding(
-                    "proving key SHA-256 does not match CANONICAL_PK_SHA256",
-                ));
-            }
+        if bytes.len() != audren_circuits::CANONICAL_PK_BYTES {
+            return Err(ClientError::InvalidEncoding(
+                "proving key length does not match CANONICAL_PK_BYTES",
+            ));
+        }
+        let digest = Sha256::digest(bytes);
+        let mut hex = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        if hex != audren_circuits::CANONICAL_PK_SHA256 {
+            return Err(ClientError::InvalidEncoding(
+                "proving key SHA-256 does not match CANONICAL_PK_SHA256",
+            ));
         }
         Self::from_custom_compressed_pk(bytes)
     }

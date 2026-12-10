@@ -1,8 +1,8 @@
 /**
  * SPL Token-2022 mint extension parsers and fee-on-transfer net amount helpers.
  *
- * Shared canonical implementation used by `@audren-xyz/sdk`, `apps/relay`, and `apps/web`
- * so wallets and relayers never drift on Token-2022 TLV offsets or epoch-aware fee selection.
+ * Shared canonical implementation used by `@audren-xyz/sdk`, `audren-xyz/gateway`, and `apps/web`
+ * so wallets and gateways never drift on Token-2022 TLV offsets or epoch-aware fee selection.
  */
 
 import { base58Decode, base58Encode, type DerivedPda, findProgramAddressSync } from './pda.js';

@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v2.0.1`) — Audren TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.2`) — Audren TypeScript SDK
 
 Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
@@ -7,7 +7,7 @@ Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, P
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.1
+npm install @audren-xyz/sdk@2.0.2
 ```
 
 ## Subpath Exports
@@ -85,12 +85,19 @@ import {
 } from '@audren-xyz/sdk';
 
 const store = new CompactWalletStore(0); // Pool #0
-const summary = await syncCompactWalletStoreRpc(rpcUrl, store, fvk, {
-  privacyMode: 'strict', // Fresh per-sync CSPRNG 8-page HRW decoy batches
-});
-
-// Authenticates every discovered note against on-chain GlobalRootHistory (A_global + H=26 witness)
-store.authenticateNotesWithFvk(fvk, summary.rootHistory, summary.treeRaw);
+let synced = false;
+for (let i = 0; i < 10_000; i++) {
+  const summary = await syncCompactWalletStoreRpc(rpcUrl, store, fvk, {
+    privacyMode: 'strict', // Fresh per-sync CSPRNG 8-page HRW decoy batches
+  });
+  if (summary.fullyCaughtUp) {
+    // Authenticates every discovered note against on-chain GlobalRootHistory (A_global + H=26 witness)
+    store.authenticateNotesWithFvk(fvk, summary.treeRaw, summary.rootHistory);
+    synced = true;
+    break;
+  }
+}
+if (!synced) throw new Error('Wallet sync incomplete');
 console.log('Authenticated balances:', store.balances());
 ```
 
@@ -112,12 +119,13 @@ import { AudrenWasmProver } from '@audren-xyz/sdk/prover';
 
 const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL);
 const info = await gateway.getInfo('mainnet');
-const quote = await gateway.getFeeQuote({ op: 'transfer', poolId: 0, mint: WSOL_MINT });
+// Omit `mint` on private `transfer` quotes to avoid disclosing hidden note mints
+const quote = await gateway.getFeeQuote({ op: 'transfer', poolId: 0 });
 console.log(info.rootsPda, quote.billingMode, quote.relayerFee, quote.maxFeeBps);
 
 const prover = await AudrenWasmProver.init();
 try {
-  // Use prover.proveJoinSplit(...) / prover.proveThresholdBalanceFromStore(...)
+  // Use prover.prove(...) / prover.proveThresholdBalanceFromStore(...)
 } finally {
   prover.dispose(); // Zeroizes WASM linear memory
 }
@@ -138,7 +146,7 @@ import {
 const router = AudrenSwapRouter.fromEnv(process.env);
 const safety = inspectToken2022SelfPaySafety(mintAccountData);
 if (!safety.safe) throw new Error(safety.reason);
-// Quote & build ExecViaEscrow (0x15) via router.getQuote(...) + router.buildSwapInstructions(...)
+// Quote & build ExecViaEscrow (0x15) via router.quote(...) + router.buildSwapInstructions(...)
 // or wrap any custom DeFi CPI instruction via prepareExecViaEscrowAction(...).
 ```
 

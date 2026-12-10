@@ -1,7 +1,7 @@
 {
   "name": "Audren",
   "logo": "https://audren.xyz/icon.svg",
-  "description": "Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Unified H=26 Regular Redundant Binary Forest MASP, protocol-agnostic DeFi execution (ExecViaEscrow), and indexer-free ordinary-RPC wallet sync on Solana.",
+  "description": "Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Unified H=26 Regular Redundant Binary Forest MASP, protocol-agnostic DeFi execution (ExecViaEscrow), and indexer-free ordinary-RPC wallet sync on Solana.",
   "sdk": "https://github.com/audren-xyz/audren/tree/main/packages/sdk",
   "project_url": "https://audren.xyz",
   "contacts": [

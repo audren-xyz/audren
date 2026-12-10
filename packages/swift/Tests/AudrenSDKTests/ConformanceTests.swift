@@ -668,10 +668,10 @@ final class ConformanceTests: XCTestCase {
             bundleIndex: m1Raw.bundle_index,
             slotInBundle: m1Raw.slot_in_bundle
         )
-        XCTAssertTrue(try verifySelectiveDisclosureProof(proof: sd, bundleLeafOpt: nil, siblingRecordOpt: nil))
+        XCTAssertTrue(try verifySelectiveDisclosureFieldConsistency(proof: sd))
         XCTAssertTrue(try verifySelectiveDisclosureProof(
             proof: sd,
-            bundleLeafOpt: hexToData(v.forest.inserted_leaves_hex[0]),
+            bundleLeaf: hexToData(v.forest.inserted_leaves_hex[0]),
             siblingRecordOpt: nil
         ))
         XCTAssertTrue(String(describing: sd).contains("<REDACTED>"))

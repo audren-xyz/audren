@@ -141,7 +141,6 @@ export type AudrenGatewayErrorCode =
   | 'POLICY_DENIED'
   | 'NOT_FOUND'
   | 'NULLIFIER_IN_FLIGHT'
-  | 'ENDPOINT_RETIRED'
   | 'PAYLOAD_TOO_LARGE'
   | 'SIMULATION_FAILED'
   | 'SIMULATION_INCOMPLETE'
@@ -155,12 +154,17 @@ export type AudrenGatewayErrorCode =
   | 'POOL_PAUSED'
   | 'POOL_HARD_FROZEN'
   | 'RPC_UNAVAILABLE'
+  | 'RPC_CLUSTER_MISMATCH'
   | 'SLOT_SKEW'
   | 'SCREENING_UNAVAILABLE'
   | 'PRICE_FEED_UNAVAILABLE'
   | 'HOLDINGS_VERIFICATION_UNAVAILABLE'
   | 'POLICY_ERROR'
-  | 'LOW_BALANCE';
+  | 'LOW_BALANCE'
+  | 'UNSUPPORTED_MEDIA_TYPE'
+  | 'TIMEOUT'
+  | 'NETWORK_ERROR'
+  | 'INVALID_RESPONSE';
 
 export interface RelayLimitsInfo {
   maxBodyBytes?: number;
@@ -275,24 +279,62 @@ const MULTI_TENANT_PUBLIC_SUFFIXES = new Set([
   'appspot.com',
   'cloudfront.net',
   'amazonaws.com',
-  'co.uk',
-  'org.uk',
-  'gov.uk',
-  'ac.uk',
-  'com.br',
-  'com.au',
-  'co.jp',
-  'com.sg',
-  'co.nz',
-  'co.in',
-  'com.mx',
+  'azurewebsites.net',
+  'run.app',
+  'web.app',
+  'firebaseapp.com',
+  'railway.app',
+  'deno.dev',
+  'val.run',
+  'koyeb.app',
+  'fastly.net',
 ]);
+
+const GENERIC_CCTLD_SECOND_LEVEL_LABELS = new Set([
+  'ac',
+  'co',
+  'com',
+  'ed',
+  'edu',
+  'go',
+  'gob',
+  'gov',
+  'gr',
+  'id',
+  'lg',
+  'mil',
+  'ne',
+  'net',
+  'or',
+  'org',
+  'sch',
+]);
+
+function isSharedParentSuffix(domain: string): boolean {
+  if (!domain.includes('.')) return true;
+  if (MULTI_TENANT_PUBLIC_SUFFIXES.has(domain)) return true;
+  const labels = domain.split('.');
+  // Reject 2-label ccTLD public suffixes such as co.za, co.uk, com.br, com.au, co.kr, org.jp, etc.
+  if (
+    labels.length === 2 &&
+    labels[1]!.length === 2 &&
+    GENERIC_CCTLD_SECOND_LEVEL_LABELS.has(labels[0]!)
+  ) {
+    return true;
+  }
+  // Reject nested multi-tenant cloud roots (e.g., <account>.workers.dev, <region>.amazonaws.com).
+  if (labels.length >= 2) {
+    const tail2 = `${labels[labels.length - 2]}.${labels[labels.length - 1]}`;
+    if (MULTI_TENANT_PUBLIC_SUFFIXES.has(tail2)) return true;
+  }
+  return false;
+}
 
 /**
  * Validates that an advertised Gateway `policy.holdingsGate.verifierDomain` belongs to the
- * Gateway URL's own origin (exact hostname match or non-shared parent domain, e.g.
+ * Gateway URL's own origin (exact hostname match or non-shared registrable parent domain, e.g.
  * `gateway.audren.xyz` -> `audren.xyz`). Prevents malicious custom Gateways from harvesting
- * stateless VIP proofs for unrelated victim verifier domains.
+ * stateless VIP proofs for unrelated victim verifier domains or shared hosting suffixes.
  */
 export function isGatewayVerifierDomainAllowed(
   gatewayUrl: string,
@@ -315,7 +357,7 @@ export function isGatewayVerifierDomainAllowed(
     return false;
   }
   if (gwHost === domain) return true;
-  if (!domain.includes('.') || MULTI_TENANT_PUBLIC_SUFFIXES.has(domain)) return false;
+  if (isSharedParentSuffix(domain)) return false;
   return gwHost.endsWith(`.${domain}`);
 }
 
@@ -328,6 +370,7 @@ export interface RelayInfoResponse {
   allowedPoolIds?: number[];
   relayerPubkey: string | null;
   relayerPubkeys?: string[];
+  lowBalance?: boolean;
   /** Explicit escrow shard IDs (`0..=15`) permitted by this Gateway (omitted or all 16 when unrestricted). */
   escrowShards?: number[];
   feeOwner?: string | null;

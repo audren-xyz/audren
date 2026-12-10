@@ -134,7 +134,6 @@ import {
   KVAULT_PRIME_USDC_STATE,
   USDC_MAINNET_MINT,
 } from '../lib/kamino-defi'
-import { getPool0LookupTable } from '../lib/protocol'
 
 interface ServiceBinding {
   fetch(input: Request | URL | string, init?: RequestInit): Promise<Response>
@@ -278,7 +277,11 @@ async function verifyRpcGenesisHashForUrl(rpcUrl: string, cluster: Cluster): Pro
   genesisHashVerifiedCache.set(cacheKey, now)
 }
 
-async function fetchClusterRentSchedule(env: Env, cluster: Cluster): Promise<ClusterRentSchedule> {
+async function fetchClusterRentSchedule(
+  env: Env,
+  cluster: Cluster,
+  opts?: { strict?: boolean },
+): Promise<ClusterRentSchedule> {
   const now = Date.now()
   const cached = clusterRentCache.get(cluster)
   if (cached && now - cached.fetchedAt < RENT_CACHE_TTL_MS) {
@@ -309,7 +312,14 @@ async function fetchClusterRentSchedule(env: Env, cluster: Cluster): Promise<Clu
     }
     clusterRentCache.set(cluster, { fetchedAt: now, schedule })
     return schedule
-  } catch {
+  } catch (err) {
+    if (opts?.strict) {
+      throw new WorkerHttpError(
+        503,
+        err instanceof Error ? err.message : 'Unable to fetch live cluster rent schedule from Solana RPC',
+        'RPC_UNAVAILABLE',
+      )
+    }
     return {
       bundlePageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_BUNDLE]!,
       siblingPageLamports: PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SIBLING]!,
@@ -347,7 +357,7 @@ async function handleRpcRent(url: URL, env: Env): Promise<Response> {
   const cluster = parseCluster(
     url.searchParams.has('cluster') ? url.searchParams.get('cluster') : undefined,
   )
-  const schedule = await fetchClusterRentSchedule(env, cluster)
+  const schedule = await fetchClusterRentSchedule(env, cluster, { strict: true })
   return jsonResponse({
     cluster,
     bundlePageLamports: schedule.bundlePageLamports.toString(),
@@ -1105,8 +1115,8 @@ function createWebSwapRouter(env: Env): AudrenSwapRouter {
   return AudrenSwapRouter.fromEnv(env, { timeoutMs: 8_000 })
 }
 
-// Kept byte-for-byte in sync with crates/client/src/router.rs,
-// packages/sdk/src/swap.ts, and apps/relay/src/aggregators/jupiter.ts.
+// Kept byte-for-byte in sync with crates/client/src/router.rs
+// and packages/sdk/src/swap.ts.
 const JUPITER_CPI_EXCLUDED_DEXES = [
   'Kipseli',
   'Quantum',
@@ -1136,7 +1146,8 @@ interface ResolvedTokenInfo {
   symbol: string
   name: string
   decimals: number | null
-  tokenProgram: string
+  decimalsOnChain: boolean
+  tokenProgram: string | null
   logoUrl: string | null
   priceUsd: number | null
   liquidityUsd: number | null
@@ -1899,9 +1910,9 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
     dataSlice = { offset, length }
   }
   const MAX_TOTAL_B64_CHARS = 3_000_000 // ~2.25 MiB decoded (covers 100 x 10,240 B MemoPages with headroom)
-  // Default upper-bound dataSlice when omitted: every Audren account, SPL/Token-2022 mint/ATA,
-  // and frozen Pool #0 ALT is <= 10,240 B, so clamping unsliced fetches to 10,500 B prevents
-  // 100x multi-MiB BPF ProgramData responses from blowing the 128 MiB Worker isolate RAM limit.
+  // Default upper-bound dataSlice when omitted: every Audren account and SPL/Token-2022 mint/ATA
+  // is <= 10,240 B, so clamping unsliced fetches to 10,500 B prevents 100x multi-MiB BPF
+  // ProgramData responses from blowing the 128 MiB Worker isolate RAM limit.
   const effectiveDataSlice = dataSlice ?? { offset: 0, length: 10_500 }
   let totalB64Chars = 0
   const out: Array<string | null> = []
@@ -1970,26 +1981,49 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     ),
   ])
 
+  const normalizeTokenRows = (rows: TokenAcctRow[], tokenProgram: string) => {
+    const out: Array<{
+      ata: string
+      mint: string
+      amount: string
+      decimals: number
+      uiAmountString: string
+      tokenProgram: string
+      unsupportedReason: string | undefined
+    }> = []
+    for (const row of rows) {
+      const ata = typeof row?.pubkey === 'string' ? row.pubkey : null
+      const info = row?.account?.data?.parsed?.info
+      const mint = typeof info?.mint === 'string' ? info.mint : null
+      const tokAmt = info?.tokenAmount
+      const amount = typeof tokAmt?.amount === 'string' && /^\d+$/.test(tokAmt.amount) ? tokAmt.amount : null
+      const decimals =
+        typeof tokAmt?.decimals === 'number' && Number.isInteger(tokAmt.decimals) && tokAmt.decimals >= 0 && tokAmt.decimals <= 18
+          ? tokAmt.decimals
+          : null
+      if (!ata || !mint || !amount || decimals === null) continue
+      if (BigInt(amount) <= 0n) continue
+      const uiAmountString =
+        typeof tokAmt?.uiAmountString === 'string' && tokAmt.uiAmountString.length > 0
+          ? tokAmt.uiAmountString
+          : amount
+      out.push({
+        ata,
+        mint,
+        amount,
+        decimals,
+        uiAmountString,
+        tokenProgram,
+        unsupportedReason: undefined,
+      })
+    }
+    return out
+  }
+
   const tokens = [
-    ...splSettled.rows.map((row) => ({
-      ata: row.pubkey,
-      mint: row.account.data.parsed.info.mint,
-      amount: row.account.data.parsed.info.tokenAmount.amount,
-      decimals: row.account.data.parsed.info.tokenAmount.decimals,
-      uiAmountString: row.account.data.parsed.info.tokenAmount.uiAmountString,
-      tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-      unsupportedReason: undefined as string | undefined,
-    })),
-    ...t22Settled.rows.map((row) => ({
-      ata: row.pubkey,
-      mint: row.account.data.parsed.info.mint,
-      amount: row.account.data.parsed.info.tokenAmount.amount,
-      decimals: row.account.data.parsed.info.tokenAmount.decimals,
-      uiAmountString: row.account.data.parsed.info.tokenAmount.uiAmountString,
-      tokenProgram: TOKEN_2022_PROGRAM_ID,
-      unsupportedReason: undefined as string | undefined,
-    })),
-  ].filter((t) => BigInt(t.amount) > 0n)
+    ...normalizeTokenRows(splSettled.rows, CLASSIC_TOKEN_PROGRAM_ID),
+    ...normalizeTokenRows(t22Settled.rows, TOKEN_2022_PROGRAM_ID),
+  ]
 
   // Inspect held Token-2022 mint TLVs once so the Deposit UI can immediately flag unsupported
   // extensions (PermanentDelegate TLV 12 / NonTransferable TLV 9) before the user pays a tx fee.
@@ -2059,6 +2093,54 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
     solLamports: String(balRes.value ?? 0),
     tokens,
     partialTokens: !splSettled.ok || !t22Settled.ok,
+    splOk: splSettled.ok,
+    t22Ok: t22Settled.ok,
+  })
+}
+
+async function handleRpcTxStatus(request: Request, env: Env): Promise<Response> {
+  const body = await readJsonBodyBounded<{ cluster?: string; signature?: unknown }>(request)
+  const cluster = parseCluster(body?.cluster)
+  const signature = typeof body?.signature === 'string' ? body.signature.trim() : ''
+  if (!signature || signature.length < 32 || signature.length > 100) {
+    return jsonResponse({ error: 'Valid base58 transaction signature is required' }, 400)
+  }
+  try {
+    if (base58Decode(signature).byteLength !== 64) {
+      return jsonResponse({ error: 'Invalid transaction signature length' }, 400)
+    }
+  } catch {
+    return jsonResponse({ error: 'Malformed base58 transaction signature' }, 400)
+  }
+  const stRes = await solanaRpc<{
+    value?: Array<{
+      slot?: number
+      err?: unknown
+      confirmationStatus?: string | null
+    } | null>
+  }>(env, cluster, 'getSignatureStatuses', [[signature], { searchTransactionHistory: true }])
+  const cur = stRes?.value?.[0] ?? null
+  if (!cur) {
+    return jsonResponse({
+      cluster,
+      signature,
+      found: false,
+      confirmed: false,
+      failed: false,
+      confirmationStatus: null,
+      slot: null,
+    })
+  }
+  const confirmed = cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
+  const failed = Boolean(cur.err)
+  return jsonResponse({
+    cluster,
+    signature,
+    found: true,
+    confirmed: confirmed && !failed,
+    failed,
+    confirmationStatus: cur.confirmationStatus ?? null,
+    slot: typeof cur.slot === 'number' ? cur.slot : null,
   })
 }
 
@@ -2525,13 +2607,9 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     let fullAccountList: Array<string | null> = [...parsedTx.staticKeys]
     let hasUnresolvedScreenedSlot = false
     if (parsedTx.addressTableLookups.length > 0) {
-      const tableEntries = new Map<string, string[]>(Object.entries(getPool0LookupTable(cluster)))
+      const tableEntries = new Map<string, string[]>()
       const unknownTables = Array.from(
-        new Set(
-          parsedTx.addressTableLookups
-            .map((l) => l.tableAddress)
-            .filter((addr) => !tableEntries.has(addr)),
-        ),
+        new Set(parsedTx.addressTableLookups.map((l) => l.tableAddress)),
       )
       if (unknownTables.length > 0) {
         try {
@@ -2951,12 +3029,15 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
 function normalizeGatewayCard(mint: string, card: GatewayTokenCard): ResolvedTokenInfo {
   const flagged = Array.isArray(card.trust?.flags) && card.trust!.flags!.length > 0
   const tier = typeof card.trust?.tier === 'number' ? card.trust.tier : null
+  // Restrict off-chain directory cards strictly to display metadata; decimals & tokenProgram
+  // MUST come exclusively from authenticated on-chain SPL/Token-2022 mint account reads.
   return {
     mint,
     symbol: !flagged && card.symbol?.trim() ? card.symbol.trim() : shortMint(mint),
     name: !flagged && card.name?.trim() ? card.name.trim() : 'Solana Token',
-    decimals: typeof card.decimals === 'number' ? card.decimals : null,
-    tokenProgram: card.tokenProgram === 'token-2022' ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
+    decimals: null,
+    decimalsOnChain: false,
+    tokenProgram: null,
     logoUrl: null,
     priceUsd: typeof card.price?.mid === 'number' && card.price.mid > 0 ? card.price.mid : null,
     liquidityUsd: typeof card.liquidityUsd === 'number' && card.liquidityUsd > 0 ? card.liquidityUsd : null,
@@ -2972,8 +3053,9 @@ function normalizeJupiterToken(tok: JupiterTokenV2): ResolvedTokenInfo {
     mint: tok.id,
     symbol,
     name: !flagged && tok.name?.trim() ? tok.name.trim() : 'Solana Token',
-    decimals: typeof tok.decimals === 'number' ? tok.decimals : null,
-    tokenProgram: tok.tokenProgram === TOKEN_2022_PROGRAM_ID ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID,
+    decimals: null,
+    decimalsOnChain: false,
+    tokenProgram: null,
     logoUrl: null,
     priceUsd: typeof tok.usdPrice === 'number' && tok.usdPrice > 0 ? tok.usdPrice : null,
     liquidityUsd: typeof tok.liquidity === 'number' && tok.liquidity > 0 ? tok.liquidity : null,
@@ -3051,42 +3133,41 @@ async function handleTokensResolve(request: Request, env: Env): Promise<Response
       if (missingSet.has(r.id)) out[r.id] = normalizeJupiterToken(r)
     }
   }
-  // Always hydrate on-chain decimals & tokenProgram for any mint still missing metadata or decimals
-  const needsChain = mints.filter((m) => !out[m] || out[m]!.decimals === null)
-  if (needsChain.length > 0) {
-    try {
-      const res = await solanaRpc<{
-        value: Array<{ data: [string, string]; owner: string } | null>
-      }>(env, cluster, 'getMultipleAccounts', [
-        needsChain,
-        { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 4_096 } },
-      ])
-      needsChain.forEach((mint, idx) => {
-        const acc = res.value[idx]
-        if (!acc?.data?.[0]) return
-        const bytes = fromBase64(acc.data[0])
-        if (!isInitializedSplMint(acc.owner, bytes)) return
-        const decimals = bytes[44]!
-        const tokenProgram = acc.owner === TOKEN_2022_PROGRAM_ID ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID
-        const prev = out[mint]
-        out[mint] = prev
-          ? { ...prev, decimals: prev.decimals ?? decimals, tokenProgram }
-          : {
-              mint,
-              symbol: shortMint(mint),
-              name: 'Solana Token',
-              decimals,
-              tokenProgram,
-              logoUrl: null,
-              priceUsd: null,
-              liquidityUsd: null,
-              verified: false,
-              flagged: false,
-            }
-      })
-    } catch {
-      // Cluster RPC may be unconfigured in local preview
-    }
+  // ALWAYS hydrate decimals & tokenProgram exclusively from authenticated on-chain mint accounts
+  // on the requested cluster (never trust off-chain directory decimals or cross-cluster metadata).
+  try {
+    const res = await solanaRpc<{
+      value: Array<{ data: [string, string]; owner: string } | null>
+    }>(env, cluster, 'getMultipleAccounts', [
+      mints,
+      { encoding: 'base64', commitment: 'confirmed', dataSlice: { offset: 0, length: 4_096 } },
+    ])
+    mints.forEach((mint, idx) => {
+      const acc = res.value?.[idx]
+      if (!acc?.data?.[0]) return
+      const bytes = fromBase64(acc.data[0])
+      if (!isInitializedSplMint(acc.owner, bytes)) return
+      const decimals = bytes[44]!
+      const tokenProgram = acc.owner === TOKEN_2022_PROGRAM_ID ? TOKEN_2022_PROGRAM_ID : CLASSIC_TOKEN_PROGRAM_ID
+      const prev = out[mint]
+      out[mint] = prev
+        ? { ...prev, decimals, decimalsOnChain: true, tokenProgram }
+        : {
+            mint,
+            symbol: shortMint(mint),
+            name: 'Solana Token',
+            decimals,
+            decimalsOnChain: true,
+            tokenProgram,
+            logoUrl: null,
+            priceUsd: null,
+            liquidityUsd: null,
+            verified: false,
+            flagged: false,
+          }
+    })
+  } catch {
+    // Cluster RPC may be unconfigured in local preview; decimalsOnChain remains false
   }
   return jsonResponse({ tokens: out })
 }
@@ -4862,6 +4943,18 @@ const worker = {
 
       if (url.pathname === '/api/rpc/send' && request.method === 'POST') {
         return await handleRpcSend(request, env)
+      }
+
+      if (url.pathname === '/api/rpc/tx-status' && request.method === 'POST') {
+        const rlRes = enforceRateLimit(
+          request,
+          'api_read',
+          RATE_MAX_READ_PER_MIN,
+          RATE_WINDOW_SHORT_MS,
+          'API read rate limit exceeded; retry shortly',
+        )
+        if (rlRes) return rlRes
+        return await handleRpcTxStatus(request, env)
       }
 
       if (url.pathname === '/api/tokens/resolve' && request.method === 'POST') {

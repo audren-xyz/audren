@@ -28,7 +28,7 @@ import {
   type SolanaInstruction,
 } from '../lib/audren-crypto'
 import { MODE3_OFFLINE_SAMPLES } from '../lib/mode3-samples'
-import { getPool0LookupTable } from '../lib/protocol'
+import { AUDREN } from '../lib/protocol'
 import {
   compileKitV0Transaction,
   normalizeWalletError,
@@ -51,13 +51,21 @@ const feePayerBytes = ed25519.getPublicKey(seed)
 const feePayer = base58Encode(feePayerBytes)
 const blockhash1 = base58Encode(new Uint8Array(32).fill(0x11))
 const blockhash2 = base58Encode(new Uint8Array(32).fill(0x22))
-const altMap = getPool0LookupTable('mainnet')
+const mockRouterAlt = base58Encode(new Uint8Array(32).fill(0x77))
+const altMap: Record<string, string[]> = {
+  [mockRouterAlt]: [
+    AUDREN.pool0Pda,
+    WSOL_MINT,
+    '11111111111111111111111111111111',
+    'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
+  ],
+}
 
 const coreAudrenIx: SolanaInstruction = {
   programId: AUDREN_PROG,
   accounts: [
     { pubkey: feePayerBytes, isSigner: true, isWritable: true },
-    { pubkey: base58Decode('5Bvt5f5QMfsVb9TyX8bzkRMvAX6JSWwRtnymGveF9U3G'), isSigner: false, isWritable: true },
+    { pubkey: base58Decode(AUDREN.pool0Pda), isSigner: false, isWritable: true },
     { pubkey: base58Decode(WSOL_MINT), isSigner: false, isWritable: false },
     { pubkey: SYSTEM_PROG, isSigner: false, isWritable: false },
     { pubkey: TOKEN_PROG, isSigner: false, isWritable: false },

@@ -1,13 +1,13 @@
 # Contributing to Audren
 
-Thank you for your interest in contributing to Audren (`v2.0.0`). Every pull request is verified automatically in CI across on-chain program layouts, IDLs, all 4 SDKs, relayer policy, web checks, and documentation.
+Thank you for your interest in contributing to Audren (`v2.0.0`). Every pull request is verified automatically in CI across on-chain program layouts, IDLs, all 4 SDKs, web checks, and documentation.
 
 ## Before You Start
 
 1. Read [`AGENTS.md`](AGENTS.md) for workspace boundaries, frozen BLS12-381 artifacts, pinned toolchains, and operational rules.
 2. Read [`ARCHITECTURE.md`](ARCHITECTURE.md) and [`program/AGENTS.md`](program/AGENTS.md) if your change touches `program/`, `crates/audren-core/`, or `crates/client/`.
 3. Read [`apps/web/AGENTS.md`](apps/web/AGENTS.md) before editing landing/vault UI or copy (CI enforces strict zero-slop typography, HTML, SEO, and WASM/UPK cache-buster gates).
-4. For standalone Audren Gateway v1 (`audren-gateway/v1`) features, hooks, or conformance tests, contribute directly to [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway). Read [`apps/relay/AGENTS.md`](apps/relay/AGENTS.md) before editing the bundled multi-cluster worker in `apps/relay/`.
+4. For standalone Audren Gateway v1 (`audren-gateway/v1`) features, hooks, or conformance tests, contribute directly to [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).
 5. For security vulnerabilities, **do not** open a public issue or pull request — follow [`SECURITY.md`](SECURITY.md) (`security@audren.xyz`).
 
 ## Local Verification Checklist (Cold-Start Order)
@@ -39,11 +39,9 @@ cargo test -p audren-client --release --lib
 cargo test -p audren-client --release --test conformance_vectors
 cargo test -p audren-ffi --release --test conformance_ffi
 
-# 3. TypeScript SDK, Relay & Web
+# 3. TypeScript SDK & Web
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk typecheck && CI=1 npx --yes pnpm@10 --dir packages/sdk test
-CI=1 npx --yes pnpm@10 --dir apps/relay install --frozen-lockfile
-CI=1 npx --yes pnpm@10 --dir apps/relay typecheck && CI=1 npx --yes pnpm@10 --dir apps/relay test
 CI=1 npx --yes pnpm@10 --dir apps/web install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir apps/web check && CI=1 npx --yes pnpm@10 --dir apps/web e2e:audit
 

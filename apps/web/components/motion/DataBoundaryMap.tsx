@@ -39,7 +39,7 @@ const ZONES = [
     items: [
       'Private transfer: hidden mint, amount & key',
       'Deposit / Exit: public amounts',
-      'DeFi CPI & Bᵢ: public protocol legs',
+      'DeFi CPI & session wallets: public legs',
       'Root ring index, fee payer & timing',
     ],
     foot: 'Permanent public blockchain record',

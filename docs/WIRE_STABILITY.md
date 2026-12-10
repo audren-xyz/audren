@@ -72,7 +72,7 @@ Every instruction checks `(flags & !ALLOWED_FLAGS) == 0` fail-closed on-chain:
 ## 5. Cross-Language & On-Chain Conformance Gates
 
 Any wire change MUST pass all five automated gates before release:
-1. `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (zero-drift across Core, CPI, Program, Codama/Anchor IDLs, 4 SDKs, `124` UniFFI exports, `21` `<REDACTED>` sensitive FFI types, frozen BLS12-381 `.pk`/`.upk`/`.wasm`, mechanical 52-peak + 17-direct VerifyingKey parity, Docs, and Web).
+1. `python3 idl/generate-idl.py && python3 idl/verify-idl.py` (zero-drift across Core, CPI, Program, Codama/Anchor IDLs, 4 SDKs, `133` UniFFI exports, `22` `<REDACTED>` sensitive FFI types, frozen BLS12-381 `.pk`/`.upk`/`.wasm`, mechanical 52-peak + 17-direct VerifyingKey parity, Docs, and Web).
 2. `cargo test --manifest-path crates/audren-cpi/Cargo.toml --test golden_wire_conformance` (default + `--no-default-features`).
 3. `spec/test-vectors.json` (`audren-test-vectors/v2`) byte-for-byte conformance across Rust, UniFFI, TypeScript (including all 3 official IETF `draft-connolly-cfrg-xwing-kem-11` KATs), Swift, and Kotlin.
 4. Real compiled sBPFv3 LiteSVM E2E (`litesvm_e2e` including saturated 104-G1-mul `RotateVk` + `cross_sdk_litesvm`) with zero `Stack offset of` compiler warnings.

@@ -190,6 +190,7 @@ export interface SerializedCompactWalletStore {
   frontierBundles: string[];
   nextMemoIndex: string;
   nextNfIndex: string;
+  verifiedNfHorizon?: string;
   notes: SerializedOwnedNote[];
 }
 
@@ -584,6 +585,8 @@ export class CompactWalletStore {
   frontierBundles: Uint8Array[] = [];
   nextMemoIndex = 0n;
   nextNfIndex = 0n;
+  /** Highest `nextNfIndex` scanned strictly after memos caught up to a matching `TreeState` head. */
+  verifiedNfHorizon = 0n;
   notes: OwnedNote[] = [];
   private _generation = 0;
 
@@ -607,6 +610,7 @@ export class CompactWalletStore {
     c.frontierBundles = this.frontierBundles.map((b) => b.slice());
     c.nextMemoIndex = this.nextMemoIndex;
     c.nextNfIndex = this.nextNfIndex;
+    c.verifiedNfHorizon = this.verifiedNfHorizon;
     c.notes = this.notes.map(cloneNote);
     return c;
   }
@@ -623,6 +627,7 @@ export class CompactWalletStore {
     this.frontierBundles = [];
     this.nextMemoIndex = 0n;
     this.nextNfIndex = 0n;
+    this.verifiedNfHorizon = 0n;
     this.notes = [];
     this._generation += 1;
   }
@@ -640,6 +645,7 @@ export class CompactWalletStore {
     this.birthdaySlot = nextBirthday;
     this.nextMemoIndex = 0n;
     this.nextNfIndex = 0n;
+    this.verifiedNfHorizon = 0n;
     this.notes = [];
     this._generation += 1;
   }
@@ -654,6 +660,7 @@ export class CompactWalletStore {
       frontierBundles: this.frontierBundles.map(bytesToHex),
       nextMemoIndex: this.nextMemoIndex.toString(),
       nextNfIndex: this.nextNfIndex.toString(),
+      verifiedNfHorizon: this.verifiedNfHorizon.toString(),
       notes: this.notes.map((n) => ({
         poolId: n.poolId,
         bundleIndex: n.bundleIndex.toString(),
@@ -718,6 +725,11 @@ export class CompactWalletStore {
     });
     store.nextMemoIndex = parseStrictJsonU64(data.nextMemoIndex, 'nextMemoIndex');
     store.nextNfIndex = parseStrictJsonU64(data.nextNfIndex, 'nextNfIndex');
+    const parsedHorizon =
+      data.verifiedNfHorizon !== undefined
+        ? parseStrictJsonU64(data.verifiedNfHorizon, 'verifiedNfHorizon')
+        : 0n;
+    store.verifiedNfHorizon = parsedHorizon > store.nextNfIndex ? store.nextNfIndex : parsedHorizon;
 
     const seen = new Set<string>();
     store.notes = data.notes.map((sn, i) => {
@@ -1371,6 +1383,11 @@ export class CompactWalletStore {
     const staged = this.clone();
     staged.notes.push(...newNotes);
     staged.nextMemoIndex = pendingNextMemo;
+    if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
+      // Rewind any out-of-order unverified nullifier cursor back to the last verified memo-complete
+      // horizon so newly discovered notes must be checked against those nullifiers before spend.
+      staged.nextNfIndex = staged.verifiedNfHorizon;
+    }
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
     return newNotes.length;
@@ -1497,6 +1514,7 @@ export class CompactWalletStore {
         promoted++;
       }
     }
+    staged.verifiedNfHorizon = staged.nextNfIndex;
     this.adopt(staged);
     return promoted;
   }
@@ -1776,6 +1794,7 @@ export class CompactWalletStore {
     this.frontierBundles = other.frontierBundles;
     this.nextMemoIndex = other.nextMemoIndex;
     this.nextNfIndex = other.nextNfIndex;
+    this.verifiedNfHorizon = other.verifiedNfHorizon;
     this.notes = other.notes;
   }
 }

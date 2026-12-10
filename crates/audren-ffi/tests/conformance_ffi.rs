@@ -1,9 +1,9 @@
 //! Canonical Cross-Language Conformance Suite for `audren-ffi` (UniFFI -> Swift / Kotlin).
 //!
-//! Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for
+//! Hash-based note ownership, hybrid post-quantum confidentiality for
 //! supported recipient memos, and classical BLS12-381 spend soundness.
 //!
-//! Verifies byte-for-byte parity between `crates/audren-ffi` (`124` zero-panic UniFFI exports)
+//! Verifies byte-for-byte parity between `crates/audren-ffi` (zero-panic UniFFI exports)
 //! and `spec/test-vectors.json` (`audren-test-vectors/v2`), plus zero-panic validation of
 //! malformed inputs across every decoder, key/address parser, memo/X-Wing helper, bearer v2
 //! codec, Mode 1/3 disclosure/holdings verifier, and all 10 v2 instruction builders (`0x10..=0x19`).
@@ -58,7 +58,8 @@ use audren_ffi::{
     prepare_bearer_note_ffi, prepare_dynamic_bearer_deposit_ffi, prepare_dynamic_note_memo,
     prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_ffi, select_hrw_page_decoys_ffi, try_decrypt_memo_entry_ffi,
-    verify_selective_disclosure_proof, verify_threshold_balance_proof_crypto_ffi,
+    verify_selective_disclosure_field_consistency, verify_selective_disclosure_proof,
+    verify_threshold_balance_proof_crypto_ffi,
     xwing_decapsulate_ffi, xwing_encapsulate_derand_ffi, FfiAccountMeta,
     FfiBalanceProofExpectation, FfiDepositParams, FfiEncodeBearerNoteParams, FfiExecCtxHashParams,
     FfiPaymentUriParams, FfiSelectiveDisclosureProof, FfiTransactCtxHashParams, FfiTransactParams,
@@ -772,10 +773,11 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
         slot_in_bundle: m1["slot_in_bundle"].as_u64().unwrap() as u8,
     };
     let leaf0 = from_hex(v["forest"]["inserted_leaves_hex"][0].as_str().unwrap());
-    assert!(verify_selective_disclosure_proof(sd.clone(), Some(leaf0.clone()), None).unwrap());
+    assert!(verify_selective_disclosure_field_consistency(sd.clone()).unwrap());
+    assert!(verify_selective_disclosure_proof(sd.clone(), leaf0.clone(), None).unwrap());
     let mut sd_bad = sd;
     sd_bad.amount += 1;
-    assert!(!verify_selective_disclosure_proof(sd_bad, Some(leaf0), None).unwrap());
+    assert!(!verify_selective_disclosure_proof(sd_bad, leaf0, None).unwrap());
 
     let bp_header = v["modes_1_and_3"]["mode3_header"].as_str().unwrap().to_string();
     let bp_json = decode_balance_proof_header_ffi(bp_header.clone()).unwrap();

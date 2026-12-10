@@ -6695,6 +6695,17 @@ public func recommendedCuLimitFfi(kind: String)throws  -> UInt32  {
     )
 })
 }
+public func recommendedCuLimitWithHeadroomFfi(kind: String, openPageCount: UInt8, classicAtaCount: UInt8, token2022AtaCount: UInt8)throws  -> UInt32  {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_recommended_cu_limit_with_headroom_ffi(
+        FfiConverterString.lower(kind),
+        FfiConverterUInt8.lower(openPageCount),
+        FfiConverterUInt8.lower(classicAtaCount),
+        FfiConverterUInt8.lower(token2022AtaCount),uniffiCallStatus
+    )
+})
+}
 public func selectHrwPageDecoysFfi(decoyKey: Data, namespace: String, epochBucket: UInt64, minSeq: UInt64, totalPages: UInt64, realSeqs: [UInt64], targetTotal: UInt32)throws  -> [UInt64]  {
     return try  FfiConverterSequenceUInt64.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6706,6 +6717,80 @@ public func selectHrwPageDecoysFfi(decoyKey: Data, namespace: String, epochBucke
         FfiConverterUInt64.lower(totalPages),
         FfiConverterSequenceUInt64.lower(realSeqs),
         FfiConverterUInt32.lower(targetTotal),uniffiCallStatus
+    )
+})
+}
+public func timelockHashAcceptAuthorityFfi(programId: String, poolId: UInt32, newAuthority: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_accept_authority_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterString.lower(newAuthority),uniffiCallStatus
+    )
+})
+}
+public func timelockHashLoosenVaultGuardFfi(programId: String, poolId: UInt32, mint: String, enabled: Bool, maxOutflow: UInt64, windowSlots: UInt64, maxSingleTx: UInt64, resetUsed: Bool)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_loosen_vault_guard_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterString.lower(mint),
+        FfiConverterBool.lower(enabled),
+        FfiConverterUInt64.lower(maxOutflow),
+        FfiConverterUInt64.lower(windowSlots),
+        FfiConverterUInt64.lower(maxSingleTx),
+        FfiConverterBool.lower(resetUsed),uniffiCallStatus
+    )
+})
+}
+public func timelockHashReduceDelayFfi(programId: String, poolId: UInt32, newDelaySlots: UInt64)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_reduce_delay_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterUInt64.lower(newDelaySlots),uniffiCallStatus
+    )
+})
+}
+public func timelockHashRenounceAuthorityFfi(programId: String, poolId: UInt32)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_renounce_authority_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),uniffiCallStatus
+    )
+})
+}
+public func timelockHashRotateVkFfi(programId: String, poolId: UInt32, newVkId: UInt8)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_rotate_vk_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterUInt8.lower(newVkId),uniffiCallStatus
+    )
+})
+}
+public func timelockHashSetGuardianFfi(programId: String, poolId: UInt32, newGuardian: String)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_set_guardian_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterString.lower(newGuardian),uniffiCallStatus
+    )
+})
+}
+public func timelockHashUnpauseFfi(programId: String, poolId: UInt32, targetPause: UInt8)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_timelock_hash_unpause_ffi(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(poolId),
+        FfiConverterUInt8.lower(targetPause),uniffiCallStatus
     )
 })
 }
@@ -6734,12 +6819,34 @@ public func verifyBearerNoteFromAccountsFfi(encodedNote: String, bundlePageData:
     )
 })
 }
-public func verifySelectiveDisclosureProof(proof: FfiSelectiveDisclosureProof, bundleLeafOpt: Data?, siblingRecordOpt: Data?)throws  -> Bool  {
+/**
+ * Off-chain structural field-consistency check ONLY for a Mode 1 `SelectiveDisclosureProof`.
+ *
+ * WARNING: Does NOT prove on-chain payment inclusion — anyone holding `recipient_spend_pk` can
+ * construct a self-consistent off-chain receipt. Always pair with `verify_selective_disclosure_proof`
+ * against an authenticated on-chain `BundlePage` leaf before trusting a payment.
+ */
+public func verifySelectiveDisclosureFieldConsistency(proof: FfiSelectiveDisclosureProof)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_verify_selective_disclosure_field_consistency(
+        FfiConverterTypeFfiSelectiveDisclosureProof_lower(proof),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verify a Mode 1 `SelectiveDisclosureProof` against an authenticated on-chain `BundlePage` leaf
+ * (and `SiblingRecord` for `Transact`/`ExecViaEscrow` bundles).
+ *
+ * Always requires `bundle_leaf` (32 B) read from slot `proof.bundle_index` of an authenticated
+ * on-chain `BundlePage` so off-chain forged receipts are rejected fail-closed.
+ */
+public func verifySelectiveDisclosureProof(proof: FfiSelectiveDisclosureProof, bundleLeaf: Data, siblingRecordOpt: Data?)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(
         FfiConverterTypeFfiSelectiveDisclosureProof_lower(proof),
-        FfiConverterOptionData.lower(bundleLeafOpt),
+        FfiConverterData.lower(bundleLeaf),
         FfiConverterOptionData.lower(siblingRecordOpt),uniffiCallStatus
     )
 })
@@ -7148,7 +7255,31 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_ffi() != 55803) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_recommended_cu_limit_with_headroom_ffi() != 14475) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_select_hrw_page_decoys_ffi() != 46171) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_accept_authority_ffi() != 27865) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_loosen_vault_guard_ffi() != 21199) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_reduce_delay_ffi() != 1183) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_renounce_authority_ffi() != 57648) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_rotate_vk_ffi() != 9959) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_set_guardian_ffi() != 27548) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_timelock_hash_unpause_ffi() != 6965) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_try_decrypt_memo_entry_ffi() != 52292) {
@@ -7157,7 +7288,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_verify_bearer_note_from_accounts_ffi() != 49147) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() != 37727) {
+    if (uniffi_audren_ffi_checksum_func_verify_selective_disclosure_field_consistency() != 11316) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() != 43814) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_crypto_ffi() != 34846) {
@@ -7333,6 +7467,13 @@ extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugS
 extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
         "FfiInspectedBearerNote(status=\(status), network=\(network), poolId=\(poolId), bundleIndex=\(bundleIndex), slotInBundle=\(slotInBundle), mintB58=\(mintB58), amount=\(amount), paymentIdDisplay=\(String(describing: paymentIdDisplay)), isDynamic=\(isDynamic), nullifierPda=\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
+    }
+    public var debugDescription: String { description }
+}
+
+extension FfiOwnedNoteSummary: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        "FfiOwnedNoteSummary(bundleIndex=\(bundleIndex), slotInBundle=\(slotInBundle), bundleKind=\(bundleKind), memoIndex=\(memoIndex), mint=\(mint), amount=\(amount), nullifierHex=<REDACTED>, spent=\(spent), authenticated=\(authenticated))"
     }
     public var debugDescription: String { description }
 }

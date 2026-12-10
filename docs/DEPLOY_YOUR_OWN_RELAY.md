@@ -6,19 +6,19 @@ Audren is **100% gateway-agnostic** and **zero-crank**. Users can submit single 
 
 A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for Audren `Transact` (`0x14`) and `ExecViaEscrow` (`0x15`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute via `AudrenSwapRouter` and compose DeFi CPIs via `prepareExecViaEscrowAction`).
 
-The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/gateway-core@2.0.0`), normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
+The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/gateway-core@2.0.1`), normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
 ---
 
-## Standalone `audren-xyz/gateway` vs Bundled `apps/relay`
+## Standalone `audren-xyz/gateway` Reference
 
-| Dimension | Standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Recommended) | Bundled `apps/relay/` (in `audren-xyz/audren`) |
-|---|---|---|
-| Cluster scope | Single cluster per Worker (`CLUSTER="mainnet"` or `"devnet"`) | Multi-cluster (`?cluster=mainnet\|devnet`) |
-| Hosted references | `https://gateway.audren.xyz` (Mainnet, `AUDREN_DEFAULT_GATEWAY_URL`), `https://devnet-gateway.audren.xyz` (Devnet, `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`) | Un-deployed open-source multi-cluster template |
-| Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` | Hybrid self-paying + bounded sponsorship |
-| Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, no-raw-IP audit, + Mode 3 pure-JS BLS12-381 VIP holdings gate | Core firewall & anti-abuse only |
-| Audren firewall | `audren_pq1_*` PDAs (`rootsPda = CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY`), tags `0x14`/`0x15`, calibrated CU budgets (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification | Matching core firewall |
+| Dimension | Standalone [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`audren-gateway/v1`) |
+|---|---|
+| Cluster scope | Single cluster per Worker (`CLUSTER="mainnet"` or `"devnet"`) |
+| Hosted references | `https://gateway.audren.xyz` (Mainnet, `AUDREN_DEFAULT_GATEWAY_URL`), `https://devnet-gateway.audren.xyz` (Devnet, `AUDREN_DEFAULT_DEVNET_GATEWAY_URL`) |
+| Commercial fee models | All 4 (`free`, `onchain`, `offchain`, `hybrid`) + cold `FEE_OWNER_PUBKEY` |
+| Compliance & VIP hooks | Built-in opt-in GeoIP, API-Key/JWKS JWT, signed R2 OFAC screening, no-raw-IP audit, + Mode 3 pure-JS BLS12-381 VIP holdings gate |
+| Audren firewall | `audren_pq1_*` PDAs (`rootsPda = CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY`), tags `0x14`/`0x15`, calibrated CU budgets (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification |
 
 ---
 
@@ -52,7 +52,7 @@ npx --yes @audren-xyz/gateway-conformance \
   --cluster mainnet
 ```
 
-## Connect `@audren-xyz/sdk@2.0.1`
+## Connect `@audren-xyz/sdk@2.0.2`
 
 ```ts
 import {
@@ -98,7 +98,7 @@ if (info.policy?.holdingsGate && info.policy.holdingsGate.challengeBucketSec !==
     });
     const header = encodeBalanceProofHeader(proof);
     const vipGateway = new AudrenGatewayClient(gatewayUrl, { holdingsProof: header });
-    const quote = await vipGateway.getFeeQuote({ op: 'transfer', poolId: 0, mint: gate.mint });
+    const quote = await vipGateway.getFeeQuote({ op: 'transfer', poolId: 0 });
     // In `hybrid` mode, when sponsored quota is exhausted, `/v1/fee-quote` falls back automatically
     // to `billingMode: 'self_paying'` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null`).
     console.log('Quote:', quote.billingMode, quote.relayerFee, quote.maxFeeBps);

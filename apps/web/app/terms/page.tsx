@@ -96,8 +96,10 @@ export default function TermsPage() {
               <h3>Non-custodial Apache-2.0 software</h3>
               <p className={styles.cellLead}>
                 Audren on-chain code and client libraries are released as non-custodial open-source
-                software under the Apache-2.0 license: under the deployed program, no operator key can
-                spend your notes.
+                software under the Apache-2.0 license: under the currently deployed program, no
+                operator key can spend your notes, though the mutable single-key Solana BPF upgrade
+                authority can replace the program binary directly until migrated to a hardware
+                multisig or made immutable.
               </p>
               <ul className={styles.dashList}>
                 <li>During pre-audit releases, the Solana BPF Upgradeable Loader upgrade authority can replace the program binary directly (the loader itself does not enforce a timelock). Pool #0 governance de-escalation, VaultGuard cap loosening, authority transfer, and in-place verifying-key rotation are enforced by <code>PoolState</code>&rsquo;s on-chain selective timelock (<code>timelock_delay_slots</code>). Cryptographic posture: Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Because BLS12-381 spend soundness is treated explicitly as an interim classical curve, the upgrade authority is intentionally kept mutable (planned for hardware multisig plus Q1 2027 Solana PQ Recovery Keys) so an emergency freeze or future STARK cutover remains possible; see the <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>Post-Quantum Security &amp; Cryptographic Response Guide</a>. Verify the deployed hash below before use.</li>

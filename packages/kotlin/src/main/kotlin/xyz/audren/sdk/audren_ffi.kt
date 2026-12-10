@@ -906,11 +906,29 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_recommended_cu_limit_with_headroom_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_select_hrw_page_decoys_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_accept_authority_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_loosen_vault_guard_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_reduce_delay_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_renounce_authority_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_rotate_vk_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_set_guardian_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_timelock_hash_unpause_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_try_decrypt_memo_entry_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_verify_bearer_note_from_accounts_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_verify_selective_disclosure_field_consistency(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof(
     ): Int
@@ -1169,13 +1187,31 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_ffi(`kind`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
+    external fun uniffi_audren_ffi_fn_func_recommended_cu_limit_with_headroom_ffi(`kind`: RustBuffer.ByValue,`openPageCount`: Byte,`classicAtaCount`: Byte,`token2022AtaCount`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
     external fun uniffi_audren_ffi_fn_func_select_hrw_page_decoys_ffi(`decoyKey`: RustBuffer.ByValue,`namespace`: RustBuffer.ByValue,`epochBucket`: Long,`minSeq`: Long,`totalPages`: Long,`realSeqs`: RustBuffer.ByValue,`targetTotal`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_accept_authority_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`newAuthority`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_loosen_vault_guard_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`mint`: RustBuffer.ByValue,`enabled`: Byte,`maxOutflow`: Long,`windowSlots`: Long,`maxSingleTx`: Long,`resetUsed`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_reduce_delay_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`newDelaySlots`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_renounce_authority_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_rotate_vk_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`newVkId`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_set_guardian_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`newGuardian`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_timelock_hash_unpause_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`targetPause`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_try_decrypt_memo_entry_ffi(`fvk`: RustBuffer.ByValue,`memoEntry`: RustBuffer.ByValue,`kemCt`: RustBuffer.ByValue,`isDynamic`: Byte,`isRefund`: Byte,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_verify_bearer_note_from_accounts_ffi(`encodedNote`: RustBuffer.ByValue,`bundlePageData`: RustBuffer.ByValue,`memoPageData`: RustBuffer.ByValue,`siblingPageData`: RustBuffer.ByValue,`nullifierPdaExists`: Byte,`programId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(`proof`: RustBuffer.ByValue,`bundleLeafOpt`: RustBuffer.ByValue,`siblingRecordOpt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_verify_selective_disclosure_field_consistency(`proof`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(`proof`: RustBuffer.ByValue,`bundleLeaf`: RustBuffer.ByValue,`siblingRecordOpt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun uniffi_audren_ffi_fn_func_verify_threshold_balance_proof_crypto_ffi(`proofJson`: RustBuffer.ByValue,`expectation`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1652,7 +1688,31 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_ffi() and 0xFFFF) != 55803) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_recommended_cu_limit_with_headroom_ffi() and 0xFFFF) != 14475) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_select_hrw_page_decoys_ffi() and 0xFFFF) != 46171) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_accept_authority_ffi() and 0xFFFF) != 27865) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_loosen_vault_guard_ffi() and 0xFFFF) != 21199) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_reduce_delay_ffi() and 0xFFFF) != 1183) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_renounce_authority_ffi() and 0xFFFF) != 57648) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_rotate_vk_ffi() and 0xFFFF) != 9959) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_set_guardian_ffi() and 0xFFFF) != 27548) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_timelock_hash_unpause_ffi() and 0xFFFF) != 6965) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_try_decrypt_memo_entry_ffi() and 0xFFFF) != 52292) {
@@ -1661,7 +1721,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_verify_bearer_note_from_accounts_ffi() and 0xFFFF) != 49147) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() and 0xFFFF) != 37727) {
+    if ((lib.uniffi_audren_ffi_checksum_func_verify_selective_disclosure_field_consistency() and 0xFFFF) != 11316) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_verify_selective_disclosure_proof() and 0xFFFF) != 43814) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_verify_threshold_balance_proof_crypto_ffi() and 0xFFFF) != 34846) {
@@ -4228,11 +4291,9 @@ data class FfiOwnedNoteSummary (
     var `authenticated`: kotlin.Boolean
     
 ){
-    
+    override fun toString(): String =
+        "FfiOwnedNoteSummary(bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, bundleKind=$bundleKind, memoIndex=$memoIndex, mint=$mint, amount=$amount, nullifierHex=<REDACTED>, spent=$spent, authenticated=$authenticated)"
 
-    
-
-    
     companion object
 }
 
@@ -8066,6 +8127,21 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
+    @Throws(AudrenFfiException::class) fun `recommendedCuLimitWithHeadroomFfi`(`kind`: kotlin.String, `openPageCount`: kotlin.UByte, `classicAtaCount`: kotlin.UByte, `token2022AtaCount`: kotlin.UByte): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_recommended_cu_limit_with_headroom_ffi(
+    
+        
+        FfiConverterString.lower(`kind`),
+        FfiConverterUByte.lower(`openPageCount`),
+        FfiConverterUByte.lower(`classicAtaCount`),
+        FfiConverterUByte.lower(`token2022AtaCount`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `selectHrwPageDecoysFfi`(`decoyKey`: kotlin.ByteArray, `namespace`: kotlin.String, `epochBucket`: kotlin.ULong, `minSeq`: kotlin.ULong, `totalPages`: kotlin.ULong, `realSeqs`: List<kotlin.ULong>, `targetTotal`: kotlin.UInt): List<kotlin.ULong> {
             return FfiConverterSequenceULong.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -8079,6 +8155,108 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterULong.lower(`totalPages`),
         FfiConverterSequenceULong.lower(`realSeqs`),
         FfiConverterUInt.lower(`targetTotal`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashAcceptAuthorityFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `newAuthority`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_accept_authority_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterString.lower(`newAuthority`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashLoosenVaultGuardFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `mint`: kotlin.String, `enabled`: kotlin.Boolean, `maxOutflow`: kotlin.ULong, `windowSlots`: kotlin.ULong, `maxSingleTx`: kotlin.ULong, `resetUsed`: kotlin.Boolean): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_loosen_vault_guard_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterString.lower(`mint`),
+        FfiConverterBoolean.lower(`enabled`),
+        FfiConverterULong.lower(`maxOutflow`),
+        FfiConverterULong.lower(`windowSlots`),
+        FfiConverterULong.lower(`maxSingleTx`),
+        FfiConverterBoolean.lower(`resetUsed`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashReduceDelayFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `newDelaySlots`: kotlin.ULong): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_reduce_delay_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterULong.lower(`newDelaySlots`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashRenounceAuthorityFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_renounce_authority_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashRotateVkFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `newVkId`: kotlin.UByte): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_rotate_vk_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterUByte.lower(`newVkId`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashSetGuardianFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `newGuardian`: kotlin.String): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_set_guardian_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterString.lower(`newGuardian`),_status)
+}
+    )
+    }
+    
+
+    @Throws(AudrenFfiException::class) fun `timelockHashUnpauseFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `targetPause`: kotlin.UByte): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_timelock_hash_unpause_ffi(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`poolId`),
+        FfiConverterUByte.lower(`targetPause`),_status)
 }
     )
     }
@@ -8117,14 +8295,40 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `verifySelectiveDisclosureProof`(`proof`: FfiSelectiveDisclosureProof, `bundleLeafOpt`: kotlin.ByteArray?, `siblingRecordOpt`: kotlin.ByteArray?): kotlin.Boolean {
+        /**
+         * Off-chain structural field-consistency check ONLY for a Mode 1 `SelectiveDisclosureProof`.
+         *
+         * WARNING: Does NOT prove on-chain payment inclusion — anyone holding `recipient_spend_pk` can
+         * construct a self-consistent off-chain receipt. Always pair with `verify_selective_disclosure_proof`
+         * against an authenticated on-chain `BundlePage` leaf before trusting a payment.
+         */
+    @Throws(AudrenFfiException::class) fun `verifySelectiveDisclosureFieldConsistency`(`proof`: FfiSelectiveDisclosureProof): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_verify_selective_disclosure_field_consistency(
+    
+        
+        FfiConverterTypeFfiSelectiveDisclosureProof.lower(`proof`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Verify a Mode 1 `SelectiveDisclosureProof` against an authenticated on-chain `BundlePage` leaf
+         * (and `SiblingRecord` for `Transact`/`ExecViaEscrow` bundles).
+         *
+         * Always requires `bundle_leaf` (32 B) read from slot `proof.bundle_index` of an authenticated
+         * on-chain `BundlePage` so off-chain forged receipts are rejected fail-closed.
+         */
+    @Throws(AudrenFfiException::class) fun `verifySelectiveDisclosureProof`(`proof`: FfiSelectiveDisclosureProof, `bundleLeaf`: kotlin.ByteArray, `siblingRecordOpt`: kotlin.ByteArray?): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_verify_selective_disclosure_proof(
     
         
         FfiConverterTypeFfiSelectiveDisclosureProof.lower(`proof`),
-        FfiConverterOptionalByteArray.lower(`bundleLeafOpt`),
+        FfiConverterByteArray.lower(`bundleLeaf`),
         FfiConverterOptionalByteArray.lower(`siblingRecordOpt`),_status)
 }
     )

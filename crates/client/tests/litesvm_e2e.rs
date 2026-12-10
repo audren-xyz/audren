@@ -1,5 +1,5 @@
 //! Audren v2 End-to-End LiteSVM Integration, Security & Gate 1/2 Benchmark Suite
-//! (Zero-BN254 BLS12-381 Groth16 + Hybrid PQ X-Wing + Unified `H = 26` Forest + Tx v1 `0x81`).
+//! (BLS12-381 Groth16 + Hybrid Post-Quantum X-Wing + Unified `H = 26` Forest + Tx v1 `0x81`).
 //!
 //! Executes real compiled sBPFv3 binaries:
 //!   - `audren.so`
@@ -585,16 +585,16 @@ fn test_gate1_full_lifecycle_all_8_note_types_and_seed_restored_spending() {
     let payer = Keypair::new();
     svm.airdrop(&payer.pubkey(), 200_000_000_000).unwrap();
 
-    // 1. Legacy v1 instruction tags (0x00..=0x0A) MUST fail closed with InvalidInstruction (6000)
-    let legacy_ix = Instruction {
+    // 1. Unrecognized instruction tags (e.g., 0x00) MUST fail closed with InvalidInstruction (6000)
+    let unrecognized_ix = Instruction {
         program_id: pid,
         accounts: vec![AccountMeta::new(payer.pubkey(), true)],
         data: vec![0x00u8, 0, 0, 0, 0],
     };
     expect_err_code(
-        send_v1(&mut svm, &payer, &[], &[legacy_ix], 50_000),
+        send_v1(&mut svm, &payer, &[], &[unrecognized_ix], 50_000),
         6000,
-        "legacy v1 tag 0x00 must fail closed",
+        "unrecognized instruction tag 0x00 must fail closed",
     );
 
     // 2. InitPool (0x10) + verify empty pool 0xc0.. identity G1 & MSM parity

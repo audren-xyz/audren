@@ -419,7 +419,7 @@ class ConformanceTest {
             bundleIndex = m1.getLong("bundle_index").toULong(),
             slotInBundle = m1.getInt("slot_in_bundle").toUByte()
         )
-        assertTrue(verifySelectiveDisclosureProof(sd, null, null))
+        assertTrue(verifySelectiveDisclosureFieldConsistency(sd))
         val leaf0 = hexToBytes(v.getJSONObject("forest").getJSONArray("inserted_leaves_hex").getString(0))
         assertTrue(verifySelectiveDisclosureProof(sd, leaf0, null))
         assertTrue(sd.toString().contains("<REDACTED>"))

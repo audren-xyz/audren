@@ -32,19 +32,6 @@ updates:
         update-types:
           - version-update:semver-major
   - package-ecosystem: npm
-    directory: /apps/relay
-    schedule:
-      interval: weekly
-    groups:
-      relay-minor-patch:
-        update-types:
-          - minor
-          - patch
-    ignore:
-      - dependency-name: '*'
-        update-types:
-          - version-update:semver-major
-  - package-ecosystem: npm
     directory: /apps/web
     schedule:
       interval: weekly

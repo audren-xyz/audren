@@ -26,6 +26,10 @@ JUPITER_API_KEY=""
 # BEDROCK_API_URL=""
 # BEDROCK_API_KEY=""
 # BEDROCK_SIGNING_KEY=""
+# BEDROCK_JWT_KID=""
+# BEDROCK_JWT_ISS=""
+# BEDROCK_JWT_AUD=""
+# BEDROCK_JWT_SUB=""
 # bloXroute: start on keyless public testing (https://api-dev.blox.ag); once API-whitelisted by bloXroute,
 # set BLOXROUTE_AUTH_HEADER (raw header value, no "Bearer " prefix) and switch to https://api.blox.ag.
 # BLOXROUTE_API_URL="https://api-dev.blox.ag"

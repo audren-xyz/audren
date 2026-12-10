@@ -160,12 +160,12 @@ jobs:
           if not (d.get('cluster') == '${cluster}' and d.get('feeModel') == '${model}'): sys.exit(f'cluster/feeModel mismatch: {d}')
           if d.get('balanceSol') is not None: sys.exit('Gateway must never expose hot balance')
           if d.get('policy', {}).get('screeningEnabled') is not True: sys.exit(f'screeningEnabled missing: {d}')
-          if 'addressScreening' in d.get('policy', {}): sys.exit(f'legacy addressScreening field present: {d}')
+          if 'addressScreening' in d.get('policy', {}): sys.exit(f'unexpected addressScreening field present: {d}')
           if d.get('policy', {}).get('geoRestricted') is not True: sys.exit(f'geoRestricted missing: {d}')
           rent_raw = d.get('rentSchedule', {}).get('noteRentPerLeafLamports')
           if rent_raw is None or int(str(rent_raw)) < 0: sys.exit(f'bad rentSchedule: {d}')
           if ${POOL_PAUSED} == 0 and int(str(rent_raw)) <= 0: sys.exit(f'noteRentPerLeafLamports must be > 0 when unpaused: {d}')
-          if 'pageRentPerNoteLamports' in d.get('rentSchedule', {}): sys.exit(f'legacy pageRentPerNoteLamports present: {d}')
+          if 'pageRentPerNoteLamports' in d.get('rentSchedule', {}): sys.exit(f'unexpected pageRentPerNoteLamports present: {d}')
           print('Gateway /v1/info OK:', '${url}', d['feeModel'], d['relayerPubkey'], 'poolPaused=${POOL_PAUSED}')
           "
           done

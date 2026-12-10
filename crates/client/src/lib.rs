@@ -1,4 +1,4 @@
-//! Audren v2 Rust SDK (`audren-client`) — Zero-BN254 BLS12-381 + Hybrid PQ X-Wing.
+//! Audren v2 Rust SDK (`audren-client`) — BLS12-381 Groth16 + Hybrid Post-Quantum X-Wing.
 //!
 //! Provides zero-indexer ordinary-RPC state synchronization (`CompactWalletStore`),
 //! BLS12-381 Groth16 proving (`AudrenProver`), normative CFRG X-Wing KEM (`xwing`),

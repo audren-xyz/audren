@@ -13,9 +13,9 @@ import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from './au
 
 export const AUDREN = {
   version: '2.0.0',
-  sdkVersion: '2.0.1',
+  sdkVersion: '2.0.2',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
-  publishedSdkVersion: '2.0.1',
+  publishedSdkVersion: '2.0.2',
   protocolVersion: 2,
   releaseTag: 'v2.0.0',
   // Verified on Solana Mainnet at commit 92dac860c69c (OtterSec remote attestation).
@@ -165,13 +165,6 @@ export const AUDREN = {
     withdrawTx: '3PFpCnpNKBjziZLhWoMEtYBVM8sHrEWkp9cXAmo1QeFr2SMUcyBpQJ64mHiSHUUPydgka3cBo5WcSYFm5yatAD1Z',
   },
 } as const
-
-// Audren requires zero Address Lookup Tables (Solana Transaction v1 0x81 carries up to 64
-// static accounts inline). Returning an empty map forces Worker screening to verify any external ALT live on-chain.
-export function getPool0LookupTable(_cluster: 'mainnet' | 'devnet'): Record<string, string[]> {
-  void _cluster
-  return {}
-}
 
 interface StaticTokenMeta {
   symbol: string

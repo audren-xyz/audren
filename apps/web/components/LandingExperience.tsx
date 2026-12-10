@@ -248,7 +248,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Private balance & asset proofs',
     title: 'Prove you hold at least X (or own a token) without revealing your wallet.',
     detail:
-      'Create a free, unforgeable zero-knowledge proof directly in your browser showing you own a token (amount hidden) or hold at least a chosen amount (like ≥ 20 SOL or ≥ 300 USDC) right now. Anyone can verify it live against Solana in milliseconds with zero Solana transaction fees, zero wallet connect, and zero risk to your funds, or export a single-payment receipt for accounting.',
+      'Create a free, BLS12-381 Groth16 zero-knowledge proof directly in your browser showing you own a token (amount hidden) or hold at least a chosen amount (like ≥ 20 SOL or ≥ 300 USDC) right now. Anyone can verify it live against Solana in milliseconds with zero Solana transaction fees, zero wallet connect, and zero risk to your funds, or export a single-payment receipt for accounting.',
     steps: [
       {
         phase: 'Prove locally',
@@ -777,7 +777,7 @@ export function LandingExperience() {
               <div className={styles.holdingsHowStep}>
                 <span className={styles.holdingsStepNum}>Step 2 · Prove free on your device</span>
                 <p>
-                  Your browser builds an unforgeable zero-knowledge proof locally in ~4 seconds. No
+                  Your browser builds a cryptographically verified zero-knowledge proof locally in ~4 seconds. No
                   on-chain transaction, no Solana transaction fees, and your funds never move or
                   leave your vault.
                 </p>

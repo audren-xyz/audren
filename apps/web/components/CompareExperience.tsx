@@ -158,7 +158,7 @@ const MODE_META: Record<
   swap: {
     label: 'Shielded DeFi',
     headline: 'Composing with live Solana DeFi vs. custom per-app circuits',
-    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (0x15) composes directly with unmodified Mainnet liquidity in one Transaction v1 (720k base budget + router CPI <= 1.4M CU), with decoupled 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with auto best-price racing) plus Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful borrowing or perps).',
+    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (0x15) composes directly with unmodified Mainnet liquidity in one Transaction v1 (720k base budget + router CPI <= 1.4M CU), with decoupled 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with auto best-price racing) plus Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic DefiSessionKeypair session wallets with zero-dust sweeps for stateful borrowing or perps).',
     col5Header: 'Liquidity & execution',
     rows: [
       {
@@ -197,10 +197,10 @@ const MODE_META: Record<
         method: 'Audren',
         sub: 'Atomic ExecViaEscrow (0x15) + Self-Paying DeFi Sessions (0x14 + 0x12)',
         highlight: true,
-        senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or Bᵢ session) · fresh stealth note', state: 'partial' },
+        senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or DefiSessionKeypair) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Single-tx Transaction v1 (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, JitoSOL, JLP, Kamino Lending & Kamino Vaults; 720k base budget + route <= 1.4M CU) + zero-dust Bᵢ sessions',
+        assets: 'Single-tx Transaction v1 (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, JitoSOL, JLP, Kamino Lending & Kamino Vaults; 720k base budget + route <= 1.4M CU) + zero-dust DefiSessionKeypair sessions',
       },
     ],
   },
@@ -263,7 +263,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'DeFi execution',
-        text: 'Privacy Cash withdraws to an ephemeral wallet, trades on Jupiter, and reshields across multiple transactions. Audren settles aggregator swaps, Kamino Lending supply/redeem, and Kamino Yield Vault deposit/withdraw atomically in one Transaction v1 via ExecViaEscrow (720k base budget + route <= 1.4M CU), plus deterministic Bᵢ session wallets with zero-dust sweeps for stateful protocols.',
+        text: 'Privacy Cash withdraws to an ephemeral wallet, trades on Jupiter, and reshields across multiple transactions. Audren settles aggregator swaps, Kamino Lending supply/redeem, and Kamino Yield Vault deposit/withdraw atomically in one Transaction v1 via ExecViaEscrow (720k base budget + route <= 1.4M CU), plus deterministic DefiSessionKeypair session wallets with zero-dust sweeps for stateful protocols.',
       },
       {
         label: 'Balance & holdings proofs',

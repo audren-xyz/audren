@@ -84,7 +84,7 @@ import {
   type JoinSplitOutputWitness,
   type JoinSplitWitness,
 } from '../lib/audren-prover'
-import { AUDREN, getPool0LookupTable } from '../lib/protocol'
+import { AUDREN } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
 import {
   decryptCompactStoreEnvelope,
@@ -313,12 +313,6 @@ async function main() {
     )
   }
 
-  for (const cluster of ['mainnet', 'devnet'] as const) {
-    const altMap = getPool0LookupTable(cluster)
-    if (Object.keys(altMap).length !== 0) {
-      throw new Error(`Pool #0 must not attach static ALTs on ${cluster}`)
-    }
-  }
   const workerSrc = await readFile(resolve(process.cwd(), 'public/wasm/prover-worker.js'), 'utf8')
   if (
     !workerSrc.includes('?v=b40616d4') ||
@@ -442,7 +436,7 @@ async function main() {
     lastValidBlockHeight: 1n,
     instructions: [audrenInstructionToSolana(sampleIx)],
     computeUnitLimit: CU_LIMIT_TRANSACT_PRIVATE,
-    lookupTables: getPool0LookupTable('mainnet'),
+    
   })
   if (v0Wire.byteLength > 4096) {
     throw new Error(`Direct Self-Pay Transact exceeded Solana Tx v1 4,096 B (${v0Wire.byteLength} B)`)
@@ -913,7 +907,7 @@ async function main() {
     lastValidBlockHeight: 1n,
     instructions: [audrenInstructionToSolana(depIx)],
     computeUnitLimit: CU_LIMIT_DEPOSIT,
-    lookupTables: getPool0LookupTable('mainnet'),
+    
   })
   const envWithScreening = {
     ...envWithDummyRpc,
@@ -1012,7 +1006,7 @@ async function main() {
     lastValidBlockHeight: 1n,
     instructions: [audrenInstructionToSolana(feeAccScreenIx)],
     computeUnitLimit: CU_LIMIT_TRANSACT_FULL_EXIT,
-    lookupTables: getPool0LookupTable('mainnet'),
+    
   })
   const blockedFeeAccRes = await webWorker.fetch(
     new Request('https://audren.xyz/api/rpc/send', {
@@ -1085,7 +1079,7 @@ async function main() {
     lastValidBlockHeight: 1n,
     instructions: [audrenInstructionToSolana(execIx)],
     computeUnitLimit: CU_LIMIT_EXEC_VIA_ESCROW_BASE,
-    lookupTables: getPool0LookupTable('mainnet'),
+    
   })
   const fakePostSimSpl = new Uint8Array(165)
   fakePostSimSpl.set(base58Decode(WSOL_MINT), 0)
@@ -1546,13 +1540,13 @@ async function main() {
           ),
       },
       {
-        label: 'legacy nk-v2 rejection',
+        label: 'unsupported kdf tag rejection',
         run: () =>
           decryptCompactStoreEnvelope(
             keys,
             'mainnet',
             0,
-            JSON.stringify({ kdf: 'nk-v2', iv: v2Parsed.iv, ct: v2Parsed.ct }),
+            JSON.stringify({ kdf: 'unsupported-kdf', iv: v2Parsed.iv, ct: v2Parsed.ct }),
           ),
       },
       {
@@ -1696,39 +1690,39 @@ async function main() {
       if (!threw) throw new Error(`Vault backup check MUST fail closed on ${bfc.label}`)
     }
 
-    // 5. Legacy envelopes are strictly rejected (zero-legacy nk-pq1 only); direct v2 save/load works cleanly
+    // 5. Untagged or unknown-version envelopes are strictly rejected (nk-pq1 only); direct save/load works cleanly
     const enc = new TextEncoder()
-    const v1Info = enc.encode('audren/v1/compact-store-key:mainnet:0')
-    const v1Pre = new Uint8Array(keys.xwingSeed.byteLength + v1Info.byteLength)
-    v1Pre.set(keys.xwingSeed, 0)
-    v1Pre.set(v1Info, keys.xwingSeed.byteLength)
-    const v1Digest = new Uint8Array(await crypto.subtle.digest('SHA-256', v1Pre))
-    const v1AesKey = await crypto.subtle.importKey('raw', v1Digest, 'AES-GCM', false, ['encrypt'])
-    const v1Aad = new Uint8Array(keys.spendPkBytes)
-    const v1Iv1 = crypto.getRandomValues(new Uint8Array(12))
-    const v1StoreCt = new Uint8Array(
+    const altInfo = enc.encode('audren/untrusted/compact-store-key:mainnet:0')
+    const altPre = new Uint8Array(keys.xwingSeed.byteLength + altInfo.byteLength)
+    altPre.set(keys.xwingSeed, 0)
+    altPre.set(altInfo, keys.xwingSeed.byteLength)
+    const altDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', altPre))
+    const altAesKey = await crypto.subtle.importKey('raw', altDigest, 'AES-GCM', false, ['encrypt'])
+    const altAad = new Uint8Array(keys.spendPkBytes)
+    const altIv1 = crypto.getRandomValues(new Uint8Array(12))
+    const altStoreCt = new Uint8Array(
       await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: v1Iv1, additionalData: v1Aad },
-        v1AesKey,
+        { name: 'AES-GCM', iv: altIv1, additionalData: altAad },
+        altAesKey,
         enc.encode(v2Json),
       ),
     )
-    const legacyStorePayload = JSON.stringify({
-      iv: Buffer.from(v1Iv1).toString('base64'),
-      ct: Buffer.from(v1StoreCt).toString('base64'),
+    const untaggedStorePayload = JSON.stringify({
+      iv: Buffer.from(altIv1).toString('base64'),
+      ct: Buffer.from(altStoreCt).toString('base64'),
     })
-    const v1Iv2 = crypto.getRandomValues(new Uint8Array(12))
-    const v1MetaCt = new Uint8Array(
+    const altIv2 = crypto.getRandomValues(new Uint8Array(12))
+    const altMetaCt = new Uint8Array(
       await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv: v1Iv2, additionalData: v1Aad },
-        v1AesKey,
+        { name: 'AES-GCM', iv: altIv2, additionalData: altAad },
+        altAesKey,
         enc.encode(JSON.stringify(sampleMeta)),
       ),
     )
-    const legacyMetaPayload = JSON.stringify({
+    const untaggedMetaPayload = JSON.stringify({
       v: 1,
-      iv: Buffer.from(v1Iv2).toString('base64'),
-      ct: Buffer.from(v1MetaCt).toString('base64'),
+      iv: Buffer.from(altIv2).toString('base64'),
+      ct: Buffer.from(altMetaCt).toString('base64'),
     })
 
     const memStorage = new Map<string, string>()
@@ -1748,10 +1742,10 @@ async function main() {
       const hashPre = enc.encode(`audren/pq1/store-key:mainnet:0:local:${base58Encode(keys.spendPkBytes)}`)
       const hashHex = Buffer.from(await crypto.subtle.digest('SHA-256', hashPre)).toString('hex')
       const hashedKey = `audren_pq1_store:mainnet:0:${hashHex}`
-      const metaKey = `${hashedKey}:mints`
+      const metaKey = `${hashedKey}:mints:onchain`
 
-      memStorage.set(hashedKey, legacyStorePayload)
-      memStorage.set(metaKey, legacyMetaPayload)
+      memStorage.set(hashedKey, untaggedStorePayload)
+      memStorage.set(metaKey, untaggedMetaPayload)
 
       const loadedLegacyStore = await loadEncryptedCompactStore(keys, 'mainnet', 0, 'local')
       if (loadedLegacyStore !== null) {
@@ -1808,7 +1802,7 @@ async function main() {
       instructions: [testDepIx],
       computeUnitLimit: CU_LIMIT_DEPOSIT,
       priorityMicroLamportsPerCu: 10_000n,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const expectedMsg = extractMsg(expectedWire)
     const exactOk = verifySignedTransactionMessageIntegrity(expectedMsg, expectedMsg, testFeePayer)
@@ -1826,7 +1820,7 @@ async function main() {
       instructions: [...Array.from({ length: 10 }, () => lighthouseIx), testDepIx, lighthouseIx, lighthouseIx],
       computeUnitLimit: CU_LIMIT_DEPOSIT + 40_000,
       priorityMicroLamportsPerCu: 250_000n,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const phantomOk = verifySignedTransactionMessageIntegrity(
       expectedMsg,
@@ -1898,7 +1892,7 @@ async function main() {
         instructions: [memWriteIx, testDepIx, assertDeltaIx, memCloseIx],
         computeUnitLimit: CU_LIMIT_DEPOSIT + 60_000,
         priorityMicroLamportsPerCu: 50_000n,
-        lookupTables: getPool0LookupTable('mainnet'),
+        
       })
       const pairedRes = verifySignedTransactionMessageIntegrity(expectedMsg, extractMsg(pairedWire), testFeePayer)
       if (!pairedRes.ok) {
@@ -1912,7 +1906,7 @@ async function main() {
         instructions: [memWriteIx, testDepIx, assertDeltaIx],
         computeUnitLimit: CU_LIMIT_DEPOSIT + 60_000,
         priorityMicroLamportsPerCu: 50_000n,
-        lookupTables: getPool0LookupTable('mainnet'),
+        
       })
       const unclosedRes = verifySignedTransactionMessageIntegrity(expectedMsg, extractMsg(unclosedWire), testFeePayer)
       if (unclosedRes.ok) {
@@ -1933,7 +1927,7 @@ async function main() {
       instructions: [testDepIx, rogueSysIx],
       computeUnitLimit: CU_LIMIT_DEPOSIT,
       priorityMicroLamportsPerCu: 10_000n,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const rogueRes = verifySignedTransactionMessageIntegrity(
       expectedMsg,
@@ -1952,7 +1946,7 @@ async function main() {
       instructions: [mutatedDepIx],
       computeUnitLimit: CU_LIMIT_DEPOSIT,
       priorityMicroLamportsPerCu: 10_000n,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const mutatedRes = verifySignedTransactionMessageIntegrity(
       expectedMsg,
@@ -1969,7 +1963,7 @@ async function main() {
       instructions: [testDepIx],
       computeUnitLimit: CU_LIMIT_DEPOSIT,
       priorityMicroLamportsPerCu: 99_000_000n,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const crazyFeeRes = verifySignedTransactionMessageIntegrity(
       expectedMsg,
@@ -2036,7 +2030,7 @@ async function main() {
         lastValidBlockHeight: 1n,
         instructions: [{ ...testDepIx, data: badFlagDepData }],
         computeUnitLimit: CU_LIMIT_DEPOSIT,
-        lookupTables: getPool0LookupTable('mainnet'),
+        
       })
       const badFlagRes = await webWorker.fetch(
         new Request('https://audren.xyz/api/rpc/send', {
@@ -2071,7 +2065,7 @@ async function main() {
         lastValidBlockHeight: 1n,
         instructions: [{ ...testDepIx, data: badComboDepData }],
         computeUnitLimit: CU_LIMIT_DEPOSIT,
-        lookupTables: getPool0LookupTable('mainnet'),
+        
       })
       const badComboRes = await webWorker.fetch(
         new Request('https://audren.xyz/api/rpc/send', {
@@ -2110,7 +2104,7 @@ async function main() {
         instructions: [{ ...testDepIx, accounts: sepRentAccounts, data: sepRentDepData }],
         computeUnitLimit: CU_LIMIT_DEPOSIT,
         priorityMicroLamportsPerCu: 2_000_000n,
-        lookupTables: getPool0LookupTable('mainnet'),
+        
       })
       const sepRentOkRes = await webWorker.fetch(
         new Request('https://audren.xyz/api/rpc/send', {
@@ -2235,7 +2229,7 @@ async function main() {
         },
       ],
       computeUnitLimit: 300_000,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const badKlendRes = await webWorker.fetch(
       new Request('https://audren.xyz/api/rpc/send', {
@@ -2277,7 +2271,7 @@ async function main() {
         },
       ],
       computeUnitLimit: 100_000,
-      lookupTables: getPool0LookupTable('mainnet'),
+      
     })
     const standaloneKlendRes = await webWorker.fetch(
       new Request('https://audren.xyz/api/rpc/send', {

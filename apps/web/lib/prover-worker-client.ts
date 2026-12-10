@@ -17,8 +17,8 @@ interface PendingJob {
 }
 
 const PROVER_WORKER_URL = '/wasm/prover-worker.js?v=466f1d8f'
-export const PROVER_WARM_TIMEOUT_MS = 30_000
-export const PROVER_PROVE_TIMEOUT_MS = 45_000
+export const PROVER_WARM_TIMEOUT_MS = 120_000
+export const PROVER_PROVE_TIMEOUT_MS = 120_000
 
 let worker: Worker | null = null
 let nextRequestId = 1

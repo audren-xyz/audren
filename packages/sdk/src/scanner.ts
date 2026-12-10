@@ -1100,6 +1100,7 @@ async function syncCompactWalletStoreUnlocked(
       if (seqs[seqs.length - 1] === endNf && working.nextNfIndex < treeHdr.nfCount) {
         throw new Error('tail NullifierPage truncated below TreeState.nfCount');
       }
+      working.verifiedNfHorizon = working.nextNfIndex;
     }
   }
 

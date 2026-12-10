@@ -1,8 +1,8 @@
 /**
  * Canonical Audren v2 constants matching `crates/audren-core` byte-for-byte.
  *
- * Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality
- * for supported recipient memos, and classical BLS12-381 spend soundness.
+ * Hash-based note ownership, hybrid post-quantum confidentiality for supported
+ * recipient memos, and classical BLS12-381 spend soundness.
  */
 
 export const AUDREN_PROGRAM_ID = 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3';
@@ -65,7 +65,7 @@ export const CU_LIMIT_ARCHIVE_ROOT = 35_000;
 export const CU_LIMIT_ROTATE_VK = 600_000;
 export const MAX_TX_CU_LIMIT = 1_400_000;
 
-// Canonical 18 v2 PDA seed prefixes (`audren_pq1_*`, distinct from legacy v1 or retired draft seeds)
+// Canonical 18 PDA seed prefixes (`audren_pq1_*`)
 export const POOL_SEED = 'audren_pq1_pool';
 export const VAULT_AUTH_SEED = 'audren_pq1_vault_auth';
 export const TREE_SEED = 'audren_pq1_tree';
@@ -85,7 +85,7 @@ export const GUARDIAN_SEED = 'audren_pq1_guardian';
 export const VAULT_GUARD_SEED = 'audren_pq1_guard';
 export const ROOT_CHECKPOINT_SEED = 'audren_pq1_root_cp';
 
-// Instruction discriminators (`0x10..=0x19`; 10 instructions total; v1 `0x00..=0x0A` fail closed)
+// Instruction discriminators (`0x10..=0x19`; 10 instructions total; unrecognized tags fail closed)
 export const TAG_INIT_POOL = 0x10;
 export const TAG_OPEN_PAGE = 0x11;
 export const TAG_DEPOSIT = 0x12;

@@ -31,7 +31,6 @@ set -euo pipefail
 #
 # Usage:
 #   ./scripts/upgrade-program.sh build-verifiable
-#   ./scripts/upgrade-program.sh check-legacy-frozen <devnet|mainnet>
 #   ./scripts/upgrade-program.sh prepare-buffer <devnet|mainnet> --authority <MULTISIG_PUBKEY> [--commit <sha>]
 #   ./scripts/upgrade-program.sh devnet
 #   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
@@ -77,8 +76,6 @@ usage() {
   cat >&2 <<'EOF'
 Usage:
   ./scripts/upgrade-program.sh build-verifiable
-  ./scripts/upgrade-program.sh check-legacy-frozen <devnet|mainnet>
-  ./scripts/upgrade-program.sh freeze-legacy-v1 <devnet|mainnet> [--pool-id 0] [--mode soft|hard] [--allow-nonzero-vault-after-reconciliation]
   ./scripts/upgrade-program.sh prepare-buffer <devnet|mainnet> --authority <MULTISIG_PUBKEY> [--commit <sha>]
   ./scripts/upgrade-program.sh devnet
   ./scripts/upgrade-program.sh mainnet [--commit <sha>]
@@ -132,359 +129,6 @@ PY
     echo "Error: RPC endpoint genesis hash mismatch for --cluster $cluster! Expected $expected_genesis, got $actual_genesis (check MAINNET_RPC_URL / DEVNET_RPC_URL)." >&2
     exit 1
   fi
-}
-
-verify_legacy_v1_frozen_before_upgrade() {
-  local cluster="$1" rpc_url="$2" commitment="${3:-finalized}"
-  if [[ "${ALLOW_UNFROZEN_V1_UPGRADE:-0}" == "1" ]]; then
-    echo "  [WARN] Skipping legacy v1 hard-freeze & vault balance precheck (ALLOW_UNFROZEN_V1_UPGRADE=1)." >&2
-    return 0
-  fi
-  node --input-type=module - "$cluster" "$rpc_url" "$PROGRAM_ID" "$commitment" <<'JS'
-import { findProgramAddressSync } from './packages/sdk/dist/index.js';
-const [cluster, rpcUrl, programId, commitment] = process.argv.slice(2);
-const enc = new TextEncoder();
-const u32le = (n) => {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n, true);
-  return b;
-};
-const v2Pool0 = findProgramAddressSync([enc.encode('audren_pq1_pool'), u32le(0)], programId).address;
-const rpc = async (method, params) => {
-  const res = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  if (!res.ok) throw new Error(`RPC ${method} HTTP ${res.status} on ${cluster}`);
-  const body = await res.json();
-  if (body.error) throw new Error(`RPC ${method} failed on ${cluster}: ${JSON.stringify(body.error)}`);
-  return body.result;
-};
-
-async function run() {
-  // Always inspect any existing legacy v1 AUD1PL01 pool accounts — even if v2 Pool #0 already exists
-  // (e.g. rollback to v1 followed by re-upgrade to v2) — so legacy custody reconciliation is never skipped.
-  const v2Acc = (await rpc('getAccountInfo', [v2Pool0, { encoding: 'base64', commitment }]))?.value;
-  const hasV2Pool0 = Boolean(v2Acc && v2Acc.owner === programId);
-
-  // Scan ALL legacy v1 AUD1PL01 pool accounts on this program independently of Pool #0.
-  const magicB64 = Buffer.from('AUD1PL01', 'ascii').toString('base64');
-  const discovered = await rpc('getProgramAccounts', [
-    programId,
-    {
-      encoding: 'base64',
-      commitment,
-      filters: [
-        { dataSize: 128 },
-        { memcmp: { offset: 0, bytes: magicB64, encoding: 'base64' } },
-      ],
-    },
-  ]);
-  if (!Array.isArray(discovered)) {
-    throw new Error(`Unexpected getProgramAccounts response for legacy v1 pools on ${cluster}`);
-  }
-  // Also inspect canonical Pool #0 PDA directly so a non-128-byte corrupted Pool #0 is never missed.
-  const legacyPool0Pda = findProgramAddressSync([enc.encode('audren_pool'), u32le(0)], programId).address;
-  const pool0Acc = (await rpc('getAccountInfo', [legacyPool0Pda, { encoding: 'base64', commitment }]))?.value;
-  const poolEntries = new Map();
-  for (const item of discovered) {
-    if (typeof item?.pubkey === 'string' && Array.isArray(item?.account?.data) && typeof item.account.data[0] === 'string') {
-      poolEntries.set(item.pubkey, Buffer.from(item.account.data[0], 'base64'));
-    }
-  }
-  if (pool0Acc && pool0Acc.owner === programId && Array.isArray(pool0Acc.data) && typeof pool0Acc.data[0] === 'string') {
-    poolEntries.set(legacyPool0Pda, Buffer.from(pool0Acc.data[0], 'base64'));
-  }
-
-  if (poolEntries.size === 0) {
-    console.log(`Pre-flight: no legacy v1 pools found on ${cluster} (${commitment}); safe to deploy v2.`);
-    return;
-  }
-
-  const poolIdsToCheck = new Set();
-  for (const [pubkey, raw] of poolEntries.entries()) {
-    if (raw.length !== 128 || raw.subarray(0, 8).toString('ascii') !== 'AUD1PL01') {
-      throw new Error(
-        `legacy v1 pool ${pubkey} on ${cluster} has unexpected layout (len=${raw.length}, magic=${raw.subarray(0, 8).toString('hex')}). Refusing upgrade fail-closed.`,
-      );
-    }
-    const poolId = raw.readUInt32LE(12);
-    const expectedPda = findProgramAddressSync([enc.encode('audren_pool'), u32le(poolId)], programId).address;
-    if (expectedPda !== pubkey) {
-      throw new Error(`legacy v1 pool ${pubkey} has mismatched canonical PDA for pool_id=${poolId} (expected ${expectedPda}).`);
-    }
-    const paused = raw[10];
-    if (paused !== 2) {
-      throw new Error(
-        `legacy v1 pool #${poolId} (${pubkey}) on ${cluster} is NOT hard-frozen (paused=${paused}, expected 2=PAUSE_HARD_FREEZE). ` +
-          `Withdraw any remaining v1 balances and run: ./scripts/upgrade-program.sh freeze-legacy-v1 ${cluster} --pool-id ${poolId}`,
-      );
-    }
-    poolIdsToCheck.add(poolId);
-  }
-
-  const nonZero = [];
-  for (const poolId of [...poolIdsToCheck].sort((a, b) => a - b)) {
-    const v1VaultAuth = findProgramAddressSync([enc.encode('audren_vault_auth'), u32le(poolId)], programId).address;
-    for (const [label, tokProg] of [
-      ['SPL Token', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'],
-      ['Token-2022', 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'],
-    ]) {
-      const res = await rpc('getTokenAccountsByOwner', [
-        v1VaultAuth,
-        { programId: tokProg },
-        { encoding: 'jsonParsed', commitment },
-      ]);
-      if (!Array.isArray(res?.value)) {
-        throw new Error(`Malformed getTokenAccountsByOwner response for legacy pool #${poolId} vault_auth ${v1VaultAuth} (${label}) on ${cluster}`);
-      }
-      for (const item of res.value) {
-        const rawAmt = item?.account?.data?.parsed?.info?.tokenAmount?.amount;
-        if (typeof rawAmt !== 'string' || !/^\d+$/.test(rawAmt)) {
-          throw new Error(`Malformed parsed token account ${item?.pubkey} under legacy pool #${poolId} vault_auth ${v1VaultAuth}`);
-        }
-        const amt = BigInt(rawAmt);
-        if (amt > 0n) {
-          const info = item.account.data.parsed.info;
-          nonZero.push(`pool=#${poolId} ${label} mint=${info.mint} ata=${item.pubkey} amount=${info.tokenAmount.uiAmountString ?? rawAmt}`);
-        }
-      }
-    }
-  }
-
-  if (nonZero.length > 0) {
-    throw new Error(
-      `legacy v1 vault_auth PDA(s) on ${cluster} still hold non-zero token balances:\n  - ` +
-        nonZero.join('\n  - ') +
-        `\nUpgrading to Audren v2 permanently removes legacy v1 withdrawal paths! ` +
-        `Withdraw/reconcile all legacy balances first (or set ALLOW_UNFROZEN_V1_UPGRADE=1 only after explicit owner sign-off).`,
-    );
-  }
-  console.log(
-    `Pre-flight (${commitment}): ${poolIdsToCheck.size} legacy v1 pool(s) confirmed hard-frozen (AUD1PL01, paused=2) with zero SPL/Token-2022 vault balances on ${cluster}${hasV2Pool0 ? ' (v2 Pool #0 already present)' : ''}.`,
-  );
-}
-
-run().catch((err) => {
-  const msg = (err instanceof Error ? err.message : String(err)).replace(/https?:\/\/\S+/gi, '[redacted-url]');
-  console.error(`Error: ${msg}`);
-  process.exit(1);
-});
-JS
-}
-
-freeze_legacy_v1_pool() {
-  local cluster="$1" rpc_url="$2" pool_id="${3:-0}" mode="${4:-hard}" allow_nonzero="${5:-0}"
-  require_keypair
-  node --input-type=module - "$cluster" "$rpc_url" "$PROGRAM_ID" "$KEYPAIR" "$pool_id" "$mode" "$allow_nonzero" <<'JS'
-import { readFileSync } from 'node:fs';
-import { ed25519 } from './packages/sdk/node_modules/@noble/curves/ed25519.js';
-import {
-  base58Decode,
-  base58Encode,
-  compileV1Message,
-  findProgramAddressSync,
-  serializeV1Transaction,
-} from './packages/sdk/dist/index.js';
-
-const [cluster, rpcUrl, programId, keypairPath, poolIdRaw, modeRaw, allowNonZeroRaw] = process.argv.slice(2);
-if (!/^(0|[1-9][0-9]*)$/.test(poolIdRaw)) {
-  console.error('Error: --pool-id must be a canonical base-10 u32 integer.');
-  process.exit(1);
-}
-const poolIdBig = BigInt(poolIdRaw);
-if (poolIdBig > 0xffffffffn) {
-  console.error('Error: --pool-id must be a valid u32 integer (0..=4294967295).');
-  process.exit(1);
-}
-const poolId = Number(poolIdBig);
-if (modeRaw !== 'soft' && modeRaw !== 'hard') {
-  console.error('Error: --mode must be "soft" (PAUSE_DEPOSITS=1, preserves exits) or "hard" (PAUSE_HARD_FREEZE=2).');
-  process.exit(1);
-}
-const targetPaused = modeRaw === 'soft' ? 1 : 2;
-const allowNonZero = allowNonZeroRaw === '1';
-
-const enc = new TextEncoder();
-const u32le = (n) => {
-  const b = new Uint8Array(4);
-  new DataView(b.buffer).setUint32(0, n, true);
-  return b;
-};
-const rpc = async (method, params) => {
-  const res = await fetch(rpcUrl, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
-  });
-  if (!res.ok) throw new Error(`RPC ${method} HTTP ${res.status} on ${cluster}`);
-  const body = await res.json();
-  if (body.error) {
-    const code = typeof body.error?.code === 'number' ? body.error.code : 'unknown';
-    throw new Error(`RPC ${method} failed on ${cluster} (code=${code})`);
-  }
-  return body.result;
-};
-
-async function run() {
-  let rawKp;
-  try {
-    rawKp = JSON.parse(readFileSync(keypairPath, 'utf8'));
-  } catch {
-    throw new Error('Failed to read or parse Solana authority keypair JSON.');
-  }
-  if (
-    !Array.isArray(rawKp) ||
-    (rawKp.length !== 32 && rawKp.length !== 64) ||
-    !rawKp.every((b) => Number.isInteger(b) && b >= 0 && b <= 255)
-  ) {
-    throw new Error('Invalid Solana authority keypair JSON (expected 32 or 64 integer bytes in 0..=255).');
-  }
-  const seed = Uint8Array.from(rawKp.slice(0, 32));
-  const pubBytes = ed25519.getPublicKey(seed);
-  if (rawKp.length === 64) {
-    for (let i = 0; i < 32; i++) {
-      if (pubBytes[i] !== rawKp[32 + i]) {
-        throw new Error('Authority keypair public half mismatch.');
-      }
-    }
-  }
-  const legacyPoolPda = findProgramAddressSync([enc.encode('audren_pool'), u32le(poolId)], programId).address;
-  const acc = (await rpc('getAccountInfo', [legacyPoolPda, { encoding: 'base64', commitment: 'confirmed' }]))?.value;
-  if (!acc || acc.owner !== programId || !acc.data?.[0]) {
-    throw new Error(`Legacy v1 Pool #${poolId} (${legacyPoolPda}) not found on ${cluster}.`);
-  }
-  const raw = Buffer.from(acc.data[0], 'base64');
-  if (raw.length !== 128 || raw.subarray(0, 8).toString('ascii') !== 'AUD1PL01') {
-    throw new Error(`Account ${legacyPoolPda} is not a legacy v1 AUD1PL01 pool.`);
-  }
-  if (raw[10] === targetPaused) {
-    console.log(`Legacy v1 Pool #${poolId} (${legacyPoolPda}) is already at paused=${targetPaused} (${modeRaw}) on ${cluster}.`);
-    return;
-  }
-  if (raw[10] === 2 && targetPaused === 1) {
-    console.log(`Legacy v1 Pool #${poolId} (${legacyPoolPda}) is already hard-frozen (paused=2) on ${cluster}.`);
-    return;
-  }
-
-  // Before signing PAUSE_HARD_FREEZE=2 (which disables v1 full exits!), verify all target pool vaults are zero.
-  if (targetPaused === 2) {
-    const v1VaultAuth = findProgramAddressSync([enc.encode('audren_vault_auth'), u32le(poolId)], programId).address;
-    const nonZero = [];
-    for (const [label, tokProg] of [
-      ['SPL Token', 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA'],
-      ['Token-2022', 'TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb'],
-    ]) {
-      const res = await rpc('getTokenAccountsByOwner', [
-        v1VaultAuth,
-        { programId: tokProg },
-        { encoding: 'jsonParsed', commitment: 'confirmed' },
-      ]);
-      if (!Array.isArray(res?.value)) {
-        throw new Error(`Malformed getTokenAccountsByOwner response for legacy pool #${poolId} (${label}) on ${cluster}`);
-      }
-      for (const item of res.value) {
-        const rawAmt = item?.account?.data?.parsed?.info?.tokenAmount?.amount;
-        if (typeof rawAmt !== 'string' || !/^\d+$/.test(rawAmt)) {
-          throw new Error(`Malformed token account under legacy pool #${poolId} vault_auth ${v1VaultAuth}`);
-        }
-        if (BigInt(rawAmt) > 0n) {
-          const info = item.account.data.parsed.info;
-          nonZero.push(`${label} mint=${info.mint} ata=${item.pubkey} amount=${info.tokenAmount.uiAmountString ?? rawAmt}`);
-        }
-      }
-    }
-    if (nonZero.length > 0 && !allowNonZero) {
-      throw new Error(
-        `Refusing PAUSE_HARD_FREEZE=2 on legacy v1 Pool #${poolId} (${cluster}) because vault_auth ${v1VaultAuth} still holds non-zero balances:\n  - ` +
-          nonZero.join('\n  - ') +
-          `\nHard freeze disables legacy v1 withdrawals! First close new deposits while preserving exits via:\n` +
-          `  ./scripts/upgrade-program.sh freeze-legacy-v1 ${cluster} --pool-id ${poolId} --mode soft\n` +
-          `Then withdraw/reconcile balances to 0 (or pass --allow-nonzero-vault-after-reconciliation only after explicit owner reconciliation sign-off).`,
-      );
-    }
-    if (nonZero.length > 0 && allowNonZero) {
-      console.warn(
-        `WARNING: Proceeding with PAUSE_HARD_FREEZE=2 on Pool #${poolId} with non-zero reconciled vault balance(s) (--allow-nonzero-vault-after-reconciliation).`,
-      );
-    }
-  }
-
-  // v1.7.0 Tag 0x07 SetPaused: [0x07, pool_id_le4, targetPaused], accounts = [authority(signer, writable), pool_acc(writable)]
-  const ixData = new Uint8Array(6);
-  ixData[0] = 0x07;
-  ixData.set(u32le(poolId), 1);
-  ixData[5] = targetPaused;
-  const { value: bh } = await rpc('getLatestBlockhash', [{ commitment: 'confirmed' }]);
-  const msg = compileV1Message({
-    feePayer: pubBytes,
-    recentBlockhash: base58Decode(bh.blockhash),
-    instructions: [
-      {
-        programId: base58Decode(programId),
-        accounts: [
-          { pubkey: pubBytes, isSigner: true, isWritable: true },
-          { pubkey: base58Decode(legacyPoolPda), isSigner: false, isWritable: true },
-        ],
-        data: ixData,
-      },
-    ],
-    config: { computeUnitLimit: 40_000, priorityFeeLamports: 5_000n },
-  });
-  const sig = ed25519.sign(msg.messageBytes, seed);
-  const localSig = base58Encode(sig);
-  const rawTx = serializeV1Transaction(msg, [sig]);
-  console.log(`Broadcasting legacy v1 SetPaused(${poolId}, ${targetPaused}) on ${cluster}: localSig=${localSig}`);
-  let rpcSig;
-  try {
-    rpcSig = await rpc('sendTransaction', [
-      Buffer.from(rawTx).toString('base64'),
-      { encoding: 'base64', skipPreflight: false, preflightCommitment: 'confirmed' },
-    ]);
-  } catch (sendErr) {
-    const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
-    throw new Error(
-      `Legacy v1 SetPaused(${poolId}, ${targetPaused}) sendTransaction error (localSig=${localSig}; inspect on-chain before retrying): ${errMsg}`,
-    );
-  }
-  if (typeof rpcSig !== 'string' || rpcSig !== localSig) {
-    throw new Error(
-      `Legacy v1 SetPaused(${poolId}, ${targetPaused}) RPC returned unexpected signature (${String(rpcSig)}) for locally signed tx ${localSig}; inspect ${localSig} before retrying`,
-    );
-  }
-  const txSig = localSig;
-  for (let i = 0; i < 90; i++) {
-    const st = await rpc('getSignatureStatuses', [[txSig], { searchTransactionHistory: true }]);
-    const v = st?.value?.[0];
-    if (v && (v.confirmationStatus === 'confirmed' || v.confirmationStatus === 'finalized') && v.err) {
-      throw new Error(`Legacy v1 SetPaused(${poolId}, ${targetPaused}) failed on-chain (${txSig}): ${JSON.stringify(v.err)}`);
-    }
-    if (v && v.confirmationStatus === 'finalized') {
-      const postPool = (await rpc('getAccountInfo', [legacyPoolPda, { encoding: 'base64', commitment: 'finalized' }]))?.value;
-      if (!postPool || postPool.owner !== programId || !Array.isArray(postPool.data) || typeof postPool.data[0] !== 'string') {
-        throw new Error(`Legacy v1 pool #${poolId} (${legacyPoolPda}) missing or invalid after finalized SetPaused (${txSig})`);
-      }
-      const postRaw = Buffer.from(postPool.data[0], 'base64');
-      if (postRaw.length !== 128 || postRaw.subarray(0, 8).toString('ascii') !== 'AUD1PL01' || postRaw[10] !== targetPaused) {
-        throw new Error(
-          `Legacy v1 pool #${poolId} finalized paused byte (${postRaw[10]}) != expected ${targetPaused} after tx ${txSig}`,
-        );
-      }
-      console.log(`Finalized & verified legacy v1 SetPaused(${poolId}, ${targetPaused}, mode=${modeRaw}) on ${cluster}: ${txSig} (slot=${v.slot ?? 0})`);
-      return;
-    }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  throw new Error(`Legacy v1 SetPaused(${poolId}, ${targetPaused}) finalization timeout: ${txSig}`);
-}
-
-run().catch((err) => {
-  const msg = (err instanceof Error ? err.message : String(err)).replace(/\S+:\/\/\S+/gi, '[redacted-url]');
-  console.error(`Error: ${msg}`);
-  process.exit(1);
-});
-JS
 }
 
 resolve_rpc() {
@@ -958,7 +602,7 @@ for name, rows, cols in nested_required:
             f"Error: selected ELF {sys.argv[2]} does NOT embed the exact frozen ceremony {name} ({rows}x{cols} B) table from program/src/vk_generated.rs! Rebuild from frozen ceremony keys."
         )
 
-# Reject test-vk-rotation test VK tables and any BN254 symbols in production ELFs
+# Reject test-vk-rotation test VK tables and any disallowed curve/hash symbols in production ELFs
 test_vk_path = pathlib.Path(sys.argv[1]).parent / "vk_rotation_test.rs"
 if test_vk_path.is_file():
     test_src = test_vk_path.read_text(encoding="utf-8")
@@ -1047,7 +691,7 @@ PY
   mkdir -p "$(dirname "$VERIFIABLE_SO_PATH")"
   cp "$built_so" "$VERIFIABLE_SO_PATH"
 
-  echo "Validating sBPFv3 ELF header & Zero-BN254 artifact gate..."
+  echo "Validating sBPFv3 ELF header & BLS12-381 artifact gate..."
   python3 "$ROOT/scripts/build-sbf.py" --check-elf "$VERIFIABLE_SO_PATH"
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check --require-elf "$VERIFIABLE_SO_PATH"
   local exec_hash
@@ -2443,7 +2087,7 @@ select_and_verify_deploy_elf() {
     exit 1
   fi
 
-  echo "Pre-flight: verifying local IDLs, Zero-BN254 artifact gate & selected ELF ($SO_PATH)..."
+  echo "Pre-flight: verifying local IDLs, BLS12-381 artifact gate & selected ELF ($SO_PATH)..."
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check --require-elf "$SO_PATH"
 
   echo "Pre-flight: verifying sBPFv3 ELF header, source-bound freshness, frozen VK binding & embedded .security.txt version ($SO_PATH)..."
@@ -2626,13 +2270,6 @@ case "$1" in
     build_verifiable
     exit 0
     ;;
-  check-legacy-frozen)
-    [[ $# -eq 2 ]] || usage
-    CLUSTER="$2"
-    RPC_URL="$(resolve_rpc "$CLUSTER")"
-    verify_legacy_v1_frozen_before_upgrade "$CLUSTER" "$RPC_URL"
-    exit 0
-    ;;
   prepare-buffer)
     [[ $# -ge 4 ]] || usage
     CLUSTER="$2"
@@ -2691,12 +2328,10 @@ case "$1" in
     echo "  Buffer Authority:  $MULTISIG_AUTHORITY"
     echo "  ELF SHA-256:       $ELF_SHA"
     echo "  Next (multisig handoff):"
-    echo "    1. Immediately before multisig approval, verify ALL legacy v1 pools (not only Pool #0) are hard-frozen and have zero vault balances:"
-    echo "       ./scripts/upgrade-program.sh check-legacy-frozen $CLUSTER"
-    echo "    2. If ProgramData capacity < ELF size, extend ProgramData first: solana program extend $PROGRAM_ID <extra_bytes> --keypair <payer> --payer <payer> --url <rpc>"
-    echo "    3. Create & approve the Squads v4 / multisig BPFLoaderUpgradeable::Upgrade proposal targeting buffer $BUF_PUBKEY."
-    echo "    4. Execute authority-signed InitPool (0x10) for fresh v2 Pool #0 (audren_pq1_*), then configure PoolGuardian & all VaultGuards."
-    echo "    5. Run './scripts/upgrade-program.sh metadata $CLUSTER' and './scripts/upgrade-program.sh verify $CLUSTER'."
+    echo "    1. If ProgramData capacity < ELF size, extend ProgramData first: solana program extend $PROGRAM_ID <extra_bytes> --keypair <payer> --payer <payer> --url <rpc>"
+    echo "    2. Create & approve the Squads v4 / multisig BPFLoaderUpgradeable::Upgrade proposal targeting buffer $BUF_PUBKEY."
+    echo "    3. Ensure Pool #0 (audren_pq1_*), PoolGuardian & all VaultGuards are initialized and configured."
+    echo "    4. Run './scripts/upgrade-program.sh metadata $CLUSTER' and './scripts/upgrade-program.sh verify $CLUSTER'."
     exit 0
     ;;
   idl|security|metadata)
@@ -2734,38 +2369,6 @@ case "$1" in
     python3 "$ROOT/idl/verify-idl.py"
     COMMIT_SHA="$(resolve_verified_commit "$COMMIT_ARG")"
     verify_onchain_build "$CLUSTER" "$RPC_URL" "$COMMIT_SHA"
-    exit 0
-    ;;
-  freeze-legacy-v1)
-    [[ $# -ge 2 ]] || usage
-    CLUSTER="$2"
-    shift 2
-    POOL_ID_ARG="0"
-    FREEZE_MODE_ARG="hard"
-    ALLOW_NONZERO_ARG="0"
-    while [[ $# -gt 0 ]]; do
-      case "$1" in
-        --pool-id)
-          [[ $# -ge 2 ]] || usage
-          POOL_ID_ARG="$2"
-          shift 2
-          ;;
-        --mode)
-          [[ $# -ge 2 ]] || usage
-          FREEZE_MODE_ARG="$2"
-          shift 2
-          ;;
-        --allow-nonzero-vault-after-reconciliation)
-          ALLOW_NONZERO_ARG="1"
-          shift
-          ;;
-        *)
-          usage
-          ;;
-      esac
-    done
-    RPC_URL="$(resolve_rpc "$CLUSTER")"
-    freeze_legacy_v1_pool "$CLUSTER" "$RPC_URL" "$POOL_ID_ARG" "$FREEZE_MODE_ARG" "$ALLOW_NONZERO_ARG"
     exit 0
     ;;
   release)
@@ -2893,14 +2496,13 @@ JS
     if [[ "$CLUSTER" == "mainnet" ]]; then
       TOTAL_STEPS=4
     fi
-    verify_legacy_v1_frozen_before_upgrade "$CLUSTER" "$RPC_URL"
-    # Snapshot the live on-chain binary before v1->v2 activation and validate BOTH its ELF64
+    # Snapshot the live on-chain binary before activation and validate BOTH its ELF64
     # loadable structure AND canonical SHA-256 equality with an independent finalized ProgramData RPC read.
     mkdir -p "$ROOT/target/deploy/backups"
-    V1_BACKUP_SO="$ROOT/target/deploy/backups/audren-preupgrade-${CLUSTER}-$(date -u +%Y%m%dT%H%M%SZ).so"
+    PREUPGRADE_BACKUP_SO="$ROOT/target/deploy/backups/audren-preupgrade-${CLUSTER}-$(date -u +%Y%m%dT%H%M%SZ).so"
     PROGRAM_DATA_PDA="$("$SOLANA_BIN" program show "$PROGRAM_ID" --url "$RPC_URL" --output json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("programdataAddress", ""))' 2>/dev/null || echo "")"
-    if ( umask 077 && "$SOLANA_BIN" program dump "$PROGRAM_ID" "$V1_BACKUP_SO" --url "$RPC_URL" >/dev/null 2>&1 ) && \
-       python3 - "$V1_BACKUP_SO" "$PROGRAM_DATA_PDA" "$RPC_URL" <<'PY'
+    if ( umask 077 && "$SOLANA_BIN" program dump "$PROGRAM_ID" "$PREUPGRADE_BACKUP_SO" --url "$RPC_URL" >/dev/null 2>&1 ) && \
+       python3 - "$PREUPGRADE_BACKUP_SO" "$PROGRAM_DATA_PDA" "$RPC_URL" <<'PY'
 import base64, hashlib, json, pathlib, struct, sys, urllib.request
 elf_path, pd_pda, rpc_url = sys.argv[1:]
 b = pathlib.Path(elf_path).read_bytes()
@@ -2943,13 +2545,13 @@ if hashlib.sha256(b.rstrip(b"\x00")).hexdigest() != hashlib.sha256(onchain_exec.
     sys.exit("dumped rollback ELF canonical bytes disagree with finalized on-chain ProgramData")
 PY
     then
-      echo "  [0] Saved verified pre-upgrade on-chain ELF rollback backup: $V1_BACKUP_SO (sha256=$(sha256_file "$V1_BACKUP_SO"))"
+      echo "  [0] Saved verified pre-upgrade on-chain ELF rollback backup: $PREUPGRADE_BACKUP_SO (sha256=$(sha256_file "$PREUPGRADE_BACKUP_SO"))"
     else
-      rm -f "$V1_BACKUP_SO"
-      V1_BACKUP_SO=""
+      rm -f "$PREUPGRADE_BACKUP_SO"
+      PREUPGRADE_BACKUP_SO=""
       if [[ "$CLUSTER" == "mainnet" && "${ALLOW_MISSING_ROLLBACK_BACKUP:-0}" != "1" ]]; then
         echo "Error: failed to dump a valid pre-upgrade ELF rollback backup of $PROGRAM_ID on Mainnet." >&2
-        echo "Refusing to activate v2 without a verified rollback binary on disk (check RPC / set ALLOW_MISSING_ROLLBACK_BACKUP=1 only if brand-new deploy)." >&2
+        echo "Refusing to upgrade without a verified rollback binary on disk (check RPC / set ALLOW_MISSING_ROLLBACK_BACKUP=1 only for a fresh program deploy)." >&2
         exit 1
       fi
     fi
@@ -3007,8 +2609,6 @@ PY
         exit 1
       fi
       sleep 3
-      echo "  [1b.0] Re-checking all legacy v1 pools immediately before buffer activation (confirmed commitment)..."
-      verify_legacy_v1_frozen_before_upgrade "$CLUSTER" "$RPC_URL" "confirmed"
       echo "  [1b] Deploying verified buffer $BUF_PUBKEY to $PROGRAM_ID via --use-rpc..."
       if ! "$SOLANA_BIN" program deploy \
         --buffer "$BUF_PUBKEY" \
@@ -3026,7 +2626,6 @@ PY
       fi
       rm -f "$BUF_KEYPAIR"
     else
-      verify_legacy_v1_frozen_before_upgrade "$CLUSTER" "$RPC_URL" "confirmed"
       "$SOLANA_BIN" program deploy "$SO_PATH" \
         --program-id "$PROGRAM_ID" \
         --upgrade-authority "$KEYPAIR" \
@@ -3037,16 +2636,8 @@ PY
         --with-compute-unit-price "$PRIORITY_FEE" \
         --url "$RPC_URL"
     fi
-    echo "  [1b.1] Post-activation audit: verifying zero unexpected legacy v1 pool/balance arrived during upgrade slot..."
-    if ! verify_legacy_v1_frozen_before_upgrade "$CLUSTER" "$RPC_URL" "confirmed"; then
-      echo "CRITICAL: Post-activation legacy v1 audit detected an unexpected v1 pool or balance that arrived during the upgrade slot!" >&2
-      if [[ -n "${V1_BACKUP_SO:-}" && -f "$V1_BACKUP_SO" ]]; then
-        ROLLBACK_RPC_VAR="MAINNET_RPC_URL"
-        [[ "$CLUSTER" == "devnet" ]] && ROLLBACK_RPC_VAR="DEVNET_RPC_URL"
-        echo "Immediate rollback command to restore legacy v1 exits (Zero-BN254 v2 intentionally refuses v1 instructions):" >&2
-        echo "  \"$SOLANA_BIN\" program deploy \"$V1_BACKUP_SO\" --program-id \"$PROGRAM_ID\" --upgrade-authority \"\$AUDREN_KEYPAIR_PATH\" --keypair \"\$AUDREN_KEYPAIR_PATH\" --url \"\$${ROLLBACK_RPC_VAR}\"" >&2
-      fi
-      exit 1
+    if [[ -n "${PREUPGRADE_BACKUP_SO:-}" && -f "$PREUPGRADE_BACKUP_SO" ]]; then
+      echo "  [1b.1] Pre-upgrade rollback ELF preserved at $PREUPGRADE_BACKUP_SO"
     fi
 
     if [[ "${SKIP_INIT_POOL:-0}" != "1" ]]; then

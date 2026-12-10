@@ -196,20 +196,13 @@ jobs:
           pnpm --dir packages/sdk test
           pnpm --dir packages/sdk build
           (cd packages/sdk && npm pack --dry-run >/dev/null)
-      - name: Typecheck, unit-test & bundle-check apps/relay
-        run: |
-          set -euo pipefail
-          pnpm --dir apps/relay install --frozen-lockfile
-          pnpm --dir apps/relay typecheck
-          pnpm --dir apps/relay test
-          pnpm --dir apps/relay exec wrangler deploy --dry-run --outdir /tmp/wrangler-relay-dry
-          rm -rf /tmp/wrangler-relay-dry
       - name: Typecheck, lint, build, zero-slop/SEO/WASM/PK audit & bundle-check apps/web
         run: |
           set -euo pipefail
           pnpm --dir apps/web install --frozen-lockfile
           pnpm --dir apps/web check
           pnpm --dir apps/web e2e:audit
+          pnpm --dir apps/web e2e:chaos
           for f in \
             apps/web/out/.well-known/security.txt \
             apps/web/out/llms.txt \

@@ -3,7 +3,7 @@
 //! Independently verifiable Phase-2 Groth16 trusted setup for the frozen BLS12-381
 //! `JoinSplitRedundantForestCircuit` (unified `H = 26`, `52` pre-accumulated peaks + `17` direct
 //! scalars = `69` public inputs, `27,166` R1CS constraints, `27,146` witnesses, `2^15 = 32,768`
-//! FFT domain, ZERO BN254):
+//! FFT domain, pure BLS12-381):
 //!
 //!   1. `init` — Parses & pairing-verifies official Zcash Powers of Tau (`phase1radix2m15`,
 //!      87 public human contributors + #88 Bitcoin block beacon, exact `2^15` BLS12-381 domain),

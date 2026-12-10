@@ -316,7 +316,7 @@ const FLOWS: FlowDefinition[] = [
         shortLabel: 'Zero Solana fees · Your funds never move',
         packetLabel: 'Portable Proof / Header',
         detail:
-          'Your browser builds an unforgeable zero-knowledge proof locally in ~4 seconds using the exact same cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
+          'Your browser builds a BLS12-381 Groth16 zero-knowledge proof locally in ~4 seconds using the exact same cryptographic circuit, domain-separated off-chain so nobody can ever replay it as an on-chain spend. Your funds stay untouched in your vault.',
         cryptoTag: 'Free off-chain proof · Unspendable on Solana · Zero fees',
       },
       {

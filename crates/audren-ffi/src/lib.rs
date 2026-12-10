@@ -1,6 +1,6 @@
 //! Audren v2 Mobile & Native FFI Facade (UniFFI -> Swift for iOS/macOS & Kotlin for Android/JVM).
 //!
-//! Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported
+//! Hash-based note ownership, hybrid post-quantum confidentiality for supported
 //! recipient memos, and classical BLS12-381 spend soundness.
 //!
 //! Exposes all Audren v2 building blocks backed directly by `audren-core`, `audren-circuits`,
@@ -57,6 +57,13 @@ use audren_client::{
     instructions::{
         compute_page_rollovers, compute_soundness_canary_ctx as rust_compute_soundness_canary_ctx,
         deterministic_deposit_rent_fee, plan_auto_open_pages as rust_plan_auto_open_pages,
+        timelock_hash_accept_authority as rust_timelock_hash_accept_authority,
+        timelock_hash_loosen_vault_guard as rust_timelock_hash_loosen_vault_guard,
+        timelock_hash_reduce_delay as rust_timelock_hash_reduce_delay,
+        timelock_hash_renounce_authority as rust_timelock_hash_renounce_authority,
+        timelock_hash_rotate_vk as rust_timelock_hash_rotate_vk,
+        timelock_hash_set_guardian as rust_timelock_hash_set_guardian,
+        timelock_hash_unpause as rust_timelock_hash_unpause,
         try_build_archive_root, try_build_deposit, try_build_exec_via_escrow, try_build_init_pool,
         try_build_open_page, try_build_register_kem_key, try_build_set_paused, try_build_transact,
         try_build_trip_soundness_canary, try_build_update_pool, try_compute_exec_ctx_hash,
@@ -511,7 +518,7 @@ pub struct FfiMintBalance {
     pub amount: u64,
 }
 
-#[derive(Clone, Debug, uniffi::Record)]
+#[derive(Clone, uniffi::Record)]
 pub struct FfiOwnedNoteSummary {
     pub bundle_index: u64,
     pub slot_in_bundle: u8,
@@ -522,6 +529,22 @@ pub struct FfiOwnedNoteSummary {
     pub nullifier_hex: String,
     pub spent: bool,
     pub authenticated: bool,
+}
+
+impl core::fmt::Debug for FfiOwnedNoteSummary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FfiOwnedNoteSummary")
+            .field("bundle_index", &self.bundle_index)
+            .field("slot_in_bundle", &self.slot_in_bundle)
+            .field("bundle_kind", &self.bundle_kind)
+            .field("memo_index", &self.memo_index)
+            .field("mint", &self.mint)
+            .field("amount", &self.amount)
+            .field("nullifier_hex", &"<REDACTED>")
+            .field("spent", &self.spent)
+            .field("authenticated", &self.authenticated)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -2140,10 +2163,15 @@ pub fn try_decrypt_memo_entry_ffi(
     )
 }
 
+/// Verify a Mode 1 `SelectiveDisclosureProof` against an authenticated on-chain `BundlePage` leaf
+/// (and `SiblingRecord` for `Transact`/`ExecViaEscrow` bundles).
+///
+/// Always requires `bundle_leaf` (32 B) read from slot `proof.bundle_index` of an authenticated
+/// on-chain `BundlePage` so off-chain forged receipts are rejected fail-closed.
 #[uniffi::export]
 pub fn verify_selective_disclosure_proof(
     proof: FfiSelectiveDisclosureProof,
-    bundle_leaf_opt: Option<Vec<u8>>,
+    bundle_leaf: Vec<u8>,
     sibling_record_opt: Option<Vec<u8>>,
 ) -> Result<bool, AudrenFfiError> {
     let p = SelectiveDisclosureProof {
@@ -2157,19 +2185,38 @@ pub fn verify_selective_disclosure_proof(
         bundle_index: proof.bundle_index,
         slot_in_bundle: proof.slot_in_bundle,
     };
-    if let Some(leaf_vec) = bundle_leaf_opt {
-        let leaf = fixed_bytes::<32>(&leaf_vec, "bundle_leaf")?;
-        let sib = match sibling_record_opt {
-            Some(ref raw) => Some(
-                SiblingRecord::decode(raw)
-                    .ok_or(ClientError::InvalidEncoding("invalid SiblingRecord bytes"))?,
-            ),
-            None => None,
-        };
-        Ok(p.verify_against_onchain_bundle(&leaf, sib.as_ref()))
-    } else {
-        Ok(p.verify_field_consistency())
-    }
+    let leaf = fixed_bytes::<32>(&bundle_leaf, "bundle_leaf")?;
+    let sib = match sibling_record_opt {
+        Some(ref raw) => Some(
+            SiblingRecord::decode(raw)
+                .ok_or(ClientError::InvalidEncoding("invalid SiblingRecord bytes"))?,
+        ),
+        None => None,
+    };
+    Ok(p.verify_against_onchain_bundle(&leaf, sib.as_ref()))
+}
+
+/// Off-chain structural field-consistency check ONLY for a Mode 1 `SelectiveDisclosureProof`.
+///
+/// WARNING: Does NOT prove on-chain payment inclusion — anyone holding `recipient_spend_pk` can
+/// construct a self-consistent off-chain receipt. Always pair with `verify_selective_disclosure_proof`
+/// against an authenticated on-chain `BundlePage` leaf before trusting a payment.
+#[uniffi::export]
+pub fn verify_selective_disclosure_field_consistency(
+    proof: FfiSelectiveDisclosureProof,
+) -> Result<bool, AudrenFfiError> {
+    let p = SelectiveDisclosureProof {
+        recipient_spend_pk: fixed_bytes(&proof.recipient_spend_pk, "recipient_spend_pk")?,
+        mint: fixed_bytes(&proof.mint, "mint")?,
+        amount: proof.amount,
+        tweak: fixed_bytes(&proof.tweak, "tweak")?,
+        effective_blinding: fixed_bytes(&proof.effective_blinding, "effective_blinding")?,
+        stealth_owner: fixed_bytes(&proof.stealth_owner, "stealth_owner")?,
+        commitment: fixed_bytes(&proof.commitment, "commitment")?,
+        bundle_index: proof.bundle_index,
+        slot_in_bundle: proof.slot_in_bundle,
+    };
+    Ok(p.verify_field_consistency())
 }
 
 // =============================================================================
@@ -3387,24 +3434,130 @@ pub fn build_archive_root_ix(
 
 #[uniffi::export]
 pub fn recommended_cu_limit_ffi(kind: String) -> Result<u32, AudrenFfiError> {
-    match kind.as_str() {
-        "init_pool" => Ok(CU_LIMIT_INIT_POOL),
-        "open_page" => Ok(CU_LIMIT_OPEN_PAGE),
-        "register_kem_key" => Ok(CU_LIMIT_REGISTER_KEM_KEY),
-        "deposit" => Ok(CU_LIMIT_DEPOSIT),
-        "deposit_hook" => Ok(CU_LIMIT_DEPOSIT_HOOK),
-        "transact_full_exit" => Ok(CU_LIMIT_TRANSACT_FULL_EXIT),
-        "transact_private" => Ok(CU_LIMIT_TRANSACT_PRIVATE),
-        "transact_withdraw" => Ok(CU_LIMIT_TRANSACT_WITHDRAW),
-        "transact_withdraw_hook" => Ok(CU_LIMIT_TRANSACT_WITHDRAW_HOOK),
-        "exec_via_escrow_base" => Ok(CU_LIMIT_EXEC_VIA_ESCROW_BASE),
-        "trip_soundness_canary" => Ok(CU_LIMIT_TRIP_SOUNDNESS_CANARY),
-        "archive_root" => Ok(CU_LIMIT_ARCHIVE_ROOT),
-        "rotate_vk" => Ok(CU_LIMIT_ROTATE_VK),
-        _ => Err(AudrenFfiError::InvalidArgument {
-            msg: format!("unknown recommended_cu_limit kind: {kind}"),
-        }),
-    }
+    recommended_cu_limit_with_headroom_ffi(kind, 0, 0, 0)
+}
+
+#[uniffi::export]
+pub fn recommended_cu_limit_with_headroom_ffi(
+    kind: String,
+    open_page_count: u8,
+    classic_ata_count: u8,
+    token_2022_ata_count: u8,
+) -> Result<u32, AudrenFfiError> {
+    let base = match kind.as_str() {
+        "init_pool" => CU_LIMIT_INIT_POOL,
+        "open_page" => CU_LIMIT_OPEN_PAGE,
+        "register_kem_key" => CU_LIMIT_REGISTER_KEM_KEY,
+        "deposit" => CU_LIMIT_DEPOSIT,
+        "deposit_hook" => CU_LIMIT_DEPOSIT_HOOK,
+        "transact_full_exit" => CU_LIMIT_TRANSACT_FULL_EXIT,
+        "transact_private" => CU_LIMIT_TRANSACT_PRIVATE,
+        "transact_withdraw" => CU_LIMIT_TRANSACT_WITHDRAW,
+        "transact_withdraw_hook" => CU_LIMIT_TRANSACT_WITHDRAW_HOOK,
+        "exec_via_escrow_base" => CU_LIMIT_EXEC_VIA_ESCROW_BASE,
+        "trip_soundness_canary" => CU_LIMIT_TRIP_SOUNDNESS_CANARY,
+        "archive_root" => CU_LIMIT_ARCHIVE_ROOT,
+        "rotate_vk" => CU_LIMIT_ROTATE_VK,
+        _ => {
+            return Err(AudrenFfiError::InvalidArgument {
+                msg: format!("unknown recommended_cu_limit kind: {kind}"),
+            });
+        }
+    };
+    let page_cu = CU_LIMIT_OPEN_PAGE.saturating_mul(u32::from(open_page_count));
+    let ata_cu = audren_client::instructions::recommended_cu_limit_create_ata(
+        usize::from(classic_ata_count),
+        usize::from(token_2022_ata_count),
+    );
+    Ok(base.saturating_add(page_cu).saturating_add(ata_cu).min(1_400_000))
+}
+
+#[uniffi::export]
+pub fn timelock_hash_unpause_ffi(
+    program_id: String,
+    pool_id: u32,
+    target_pause: u8,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    Ok(rust_timelock_hash_unpause(&pid, pool_id, target_pause).to_vec())
+}
+
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn timelock_hash_loosen_vault_guard_ffi(
+    program_id: String,
+    pool_id: u32,
+    mint: String,
+    enabled: bool,
+    max_outflow: u64,
+    window_slots: u64,
+    max_single_tx: u64,
+    reset_used: bool,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let m = parse_addr(&mint, "mint")?;
+    Ok(rust_timelock_hash_loosen_vault_guard(
+        &pid,
+        pool_id,
+        &m,
+        enabled,
+        max_outflow,
+        window_slots,
+        max_single_tx,
+        reset_used,
+    )
+    .to_vec())
+}
+
+#[uniffi::export]
+pub fn timelock_hash_reduce_delay_ffi(
+    program_id: String,
+    pool_id: u32,
+    new_delay_slots: u64,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    Ok(rust_timelock_hash_reduce_delay(&pid, pool_id, new_delay_slots).to_vec())
+}
+
+#[uniffi::export]
+pub fn timelock_hash_rotate_vk_ffi(
+    program_id: String,
+    pool_id: u32,
+    new_vk_id: u8,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    Ok(rust_timelock_hash_rotate_vk(&pid, pool_id, new_vk_id).to_vec())
+}
+
+#[uniffi::export]
+pub fn timelock_hash_set_guardian_ffi(
+    program_id: String,
+    pool_id: u32,
+    new_guardian: String,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let g = parse_addr(&new_guardian, "new_guardian")?;
+    Ok(rust_timelock_hash_set_guardian(&pid, pool_id, &g).to_vec())
+}
+
+#[uniffi::export]
+pub fn timelock_hash_accept_authority_ffi(
+    program_id: String,
+    pool_id: u32,
+    new_authority: String,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let a = parse_addr(&new_authority, "new_authority")?;
+    Ok(rust_timelock_hash_accept_authority(&pid, pool_id, &a).to_vec())
+}
+
+#[uniffi::export]
+pub fn timelock_hash_renounce_authority_ffi(
+    program_id: String,
+    pool_id: u32,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    Ok(rust_timelock_hash_renounce_authority(&pid, pool_id).to_vec())
 }
 
 #[uniffi::export]
@@ -3697,18 +3850,19 @@ pub fn prepare_bearer_note_ffi(
 ) -> Result<FfiPreparedBearerNote, AudrenFfiError> {
     let s = fixed_bytes::<32>(&secret, "secret");
     secret.zeroize();
-    let mut s = s?;
+    let s = Zeroizing::new(s?);
     let mint_bytes = parse_addr(&mint, "mint")?.to_bytes();
     let pid = resolve_payment_id(payment_id)?;
-    let mut r32 = [0u8; 32];
+    let mut r32 = Zeroizing::new([0u8; 32]);
     match rand_32 {
-        Some(v) => r32 = fixed_bytes::<32>(&v, "rand_32")?,
-        None => OsRng.fill_bytes(&mut r32),
+        Some(mut v) => {
+            let parsed = fixed_bytes::<32>(&v, "rand_32");
+            v.zeroize();
+            *r32 = parsed?;
+        }
+        None => OsRng.fill_bytes(&mut *r32),
     }
-    let res = rust_prepare_bearer_note(&s, r32, amount, &mint_bytes, pid);
-    s.zeroize();
-    r32.zeroize();
-    let p = res?;
+    let p = rust_prepare_bearer_note(&s, *r32, amount, &mint_bytes, pid)?;
     Ok(FfiPreparedBearerNote {
         stealth_owner: p.stealth_owner.to_vec(),
         tweak: p.tweak.to_vec(),
@@ -3727,16 +3881,17 @@ pub fn prepare_dynamic_bearer_deposit_ffi(
 ) -> Result<FfiPreparedDynamicBearerDeposit, AudrenFfiError> {
     let s = fixed_bytes::<32>(&secret, "secret");
     secret.zeroize();
-    let mut s = s?;
-    let mut r32 = [0u8; 32];
+    let s = Zeroizing::new(s?);
+    let mut r32 = Zeroizing::new([0u8; 32]);
     match rand_32 {
-        Some(v) => r32 = fixed_bytes::<32>(&v, "rand_32")?,
-        None => OsRng.fill_bytes(&mut r32),
+        Some(mut v) => {
+            let parsed = fixed_bytes::<32>(&v, "rand_32");
+            v.zeroize();
+            *r32 = parsed?;
+        }
+        None => OsRng.fill_bytes(&mut *r32),
     }
-    let res = rust_prepare_dynamic_bearer_deposit(&s, r32);
-    s.zeroize();
-    r32.zeroize();
-    let p = res?;
+    let p = rust_prepare_dynamic_bearer_deposit(&s, *r32)?;
     Ok(FfiPreparedDynamicBearerDeposit {
         stealth_owner: p.stealth_owner.to_vec(),
         tweak: p.tweak.to_vec(),

@@ -1692,7 +1692,7 @@ pub fn try_build_transact(params: &TransactParams) -> Result<AudrenInstruction, 
 // 0x15 ExecViaEscrow
 // =============================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExecViaEscrowParams {
     pub program_id: Address,
     pub payer: Address,
@@ -1745,6 +1745,28 @@ pub struct ExecViaEscrowParams {
     pub next_memo_seq: Option<u64>,
     pub next_kem_seq: Option<u64>,
     pub next_nf_seq: Option<u64>,
+}
+
+impl core::fmt::Debug for ExecViaEscrowParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ExecViaEscrowParams")
+            .field("program_id", &self.program_id)
+            .field("payer", &self.payer)
+            .field("pool_id", &self.pool_id)
+            .field("vk_id", &self.vk_id)
+            .field("escrow_shard", &self.escrow_shard)
+            .field("change_mask", &self.change_mask)
+            .field("amount_in", &self.amount_in)
+            .field("min_amount_out", &self.min_amount_out)
+            .field("relayer_fee_amount", &self.relayer_fee_amount)
+            .field("router_program", &self.router_program)
+            .field("mint_in", &self.mint_in)
+            .field("mint_out", &self.mint_out)
+            .field("out_blinding", &"<REDACTED>")
+            .field("dyn_mask_72", &"<REDACTED>")
+            .field("change_memos", &"<REDACTED>")
+            .finish()
+    }
 }
 
 pub fn try_build_exec_via_escrow(params: &ExecViaEscrowParams) -> Result<AudrenInstruction, ClientError> {

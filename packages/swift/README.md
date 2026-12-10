@@ -1,13 +1,13 @@
 # `AudrenSDK` (`packages/swift`) — Swift SDK for iOS & macOS
 
-Official Apache-2.0 Swift SDK (`iOS 15+` / `macOS 13+`, Swift `5.10`) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`124` zero-panic UniFFI exports, `21` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
+Official Apache-2.0 Swift SDK (`iOS 15+` / `macOS 13+`, Swift `5.10`) for **Audren** (`v2.0.0`, `PROTOCOL_VERSION = 2`) backed by `crates/audren-ffi` (`133` zero-panic UniFFI exports, `22` `<REDACTED>` sensitive structs, native Rust-speed BLS12-381 prover + X-Wing hybrid PQ memos).
 
 > **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](../../docs/CRYPTOGRAPHIC_RESPONSE.md).
 
 ## Package Integration & Native FFI Library
 
-- **Local monorepo / macOS:** Build `cargo build -p audren-ffi --release` (defaults to `../../target/release`) or override the native library directory with `AUDREN_FFI_LIB_DIR=/path/to/lib`.
-- **iOS App Store / Device + Simulator:** Build `AudrenFFI.xcframework` locally via `./scripts/build-mobile-sdks.sh ios` (not yet attached as a prebuilt binary to the `v2.0.0` GitHub Release).
+- **Local monorepo / macOS (SwiftPM):** Build `cargo build -p audren-ffi --release` (defaults to `../../target/release` via `Package.swift`) or override the native library directory with `AUDREN_FFI_LIB_DIR=/path/to/lib`.
+- **iOS App Store / Device + Simulator (XCFramework):** Run `./scripts/build-mobile-sdks.sh ios` to produce `packages/swift/AudrenFFI.xcframework` (`aarch64-apple-ios`, `aarch64-apple-ios-sim`, `x86_64-apple-ios`), then add it to your iOS app's Xcode project or SwiftPM manifest as a `.binaryTarget(name: "AudrenFFI", path: ".../AudrenFFI.xcframework")` alongside `Sources/AudrenSDK/AudrenSDK.swift` (note: `packages/swift/Package.swift` links the host macOS Rust library directly and does not declare an iOS `.binaryTarget`).
 
 ```swift
 // Package.swift
@@ -34,7 +34,7 @@ print("Compact address      :", keys.shortAddress)  // aud1...
 
 let poolPda = try derivePoolPda(programId: programId, poolId: 0).address
 let rootsPda = try deriveRootsPda(programId: programId, poolId: 0).address
-let regIx = try buildRegisterKemKeyInstruction(
+let regIx = try buildRegisterKemKeyIx(
     programId: programId,
     payer: payerPubkeyB58,
     xwingPk: keys.xwingPk

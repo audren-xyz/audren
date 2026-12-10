@@ -112,7 +112,7 @@ def parse_core_constants() -> dict:
 
 
 ERROR_DOCS: dict[str, str] = {
-    "InvalidInstruction": "Malformed instruction tag (legacy v1 tags 0x00..=0x0A fail closed), length, flags, or argument encoding.",
+    "InvalidInstruction": "Malformed instruction tag, length, flags, or argument encoding.",
     "InvalidPda": "Account address does not match expected `audren_pq1_*` PDA derivation.",
     "InvalidAccount": "Missing, unwritable, wrong-owner, or aliased account.",
     "InvalidTree": "Invalid or uninitialized unified `TreeState` account.",
@@ -927,7 +927,7 @@ def build_audren_codama(core: dict) -> dict:
             "version": PROGRAM_VERSION,
             "origin": "shank",
             "docs": [
-                "Audren v2 — Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Unified H=26 Regular Redundant Binary Forest MASP and protocol-agnostic DeFi execution (`ExecViaEscrow`) on Solana.",
+                "Audren v2 — Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Unified H=26 Regular Redundant Binary Forest MASP and protocol-agnostic DeFi execution (`ExecViaEscrow`) on Solana.",
             ],
             "accounts": accounts,
             "instructions": instructions,
@@ -1039,7 +1039,7 @@ def build_audren_anchor(core: dict, codama: dict) -> dict:
             "name": "audren",
             "version": PROGRAM_VERSION,
             "spec": "0.1.0",
-            "description": "Audren v2 — Zero BN254 in Audren v2, hash-based note ownership, hybrid PQ confidentiality for supported recipient memos, and classical BLS12-381 spend soundness (Pinocchio + sBPFv3).",
+            "description": "Audren v2 — Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness (Pinocchio + sBPFv3).",
             "repository": "https://github.com/audren-xyz/audren",
         },
         "instructions": anchor_instructions,

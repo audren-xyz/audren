@@ -575,7 +575,7 @@ export function ArchitectureExperience() {
                   <li>
                     Public deposits, public withdrawals, external DeFi CPI legs (
                     <code>ExecViaEscrow</code>), and stateful positions opened by deterministic
-                    session wallets (<code>Bᵢ</code> via{' '}
+                    session wallets (<code>DefiSessionKeypair</code> via{' '}
                     <code>HKDF-SHA256(&quot;audren/pq1/defi_session&quot;)</code>) remain public on
                     Solana.
                   </li>
@@ -933,7 +933,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ BLS12-381 WASM prover), Swift (iOS), or
-                Kotlin (Android) SDK (124 zero-panic UniFFI exports), all four verified byte-for-byte
+                Kotlin (Android) SDK (133 zero-panic UniFFI exports), all four verified byte-for-byte
                 against <code>spec/test-vectors.json</code>.
               </p>
             </div>

@@ -643,6 +643,12 @@ pub struct CompactWalletStore {
     pub next_memo_index: u64,
     #[serde(default, alias = "nextNfIndex", deserialize_with = "deserialize_u64_flex")]
     pub next_nf_index: u64,
+    /// Highest `next_nf_index` scanned ONLY AFTER memos were proven caught up to a matching
+    /// `TreeState` head. If a low-level caller advances `next_nf_index` ahead of memo recovery,
+    /// discovering any new note automatically rewinds `next_nf_index` to this verified horizon so
+    /// already-spent notes can never pass authentication as spendable.
+    #[serde(default, alias = "verifiedNfHorizon", deserialize_with = "deserialize_u64_flex")]
+    pub verified_nf_horizon: u64,
     pub notes: Vec<OwnedNote>,
 }
 
@@ -656,6 +662,7 @@ impl CompactWalletStore {
             frontier_bundles: Vec::new(),
             next_memo_index: 0,
             next_nf_index: 0,
+            verified_nf_horizon: 0,
             notes: Vec::new(),
         }
     }
@@ -667,15 +674,115 @@ impl CompactWalletStore {
         self.frontier_bundles.clear();
         self.next_memo_index = 0;
         self.next_nf_index = 0;
+        self.verified_nf_horizon = 0;
         self.notes.clear();
     }
 
+    /// Serialize to the canonical cross-SDK v2 camelCase JSON format (`version: 2`, decimal
+    /// u64 strings, lowercase hex byte fields) compatible with Rust, TypeScript, Swift, and Kotlin.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, ClientError> {
-        serde_json::to_vec(self).map_err(|_| ClientError::InvalidEncoding("serialize store"))
+        fn enc_hex(bytes: &[u8]) -> String {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            let mut out = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+            out
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SerializedNote {
+            pool_id: u32,
+            bundle_index: String,
+            slot_in_bundle: u8,
+            bundle_kind: u8,
+            memo_index: String,
+            mint: String,
+            amount: String,
+            tweak: String,
+            blinding: String,
+            stealth_owner: String,
+            commitment: String,
+            bundle_leaf: String,
+            nullifier: String,
+            sib_a: String,
+            sib_b: String,
+            sib_c: String,
+            producer_nf0: String,
+            exec_other_out_amount: String,
+            exec_other_rfd_amount: String,
+            payment_id: String,
+            is_dynamic: bool,
+            is_refund: bool,
+            spent: bool,
+            authenticated: bool,
+            frozen_intra_siblings: Option<Vec<String>>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SerializedStore {
+            version: u8,
+            pool_id: u32,
+            birthday_slot: String,
+            finalized_subroots: Vec<String>,
+            frontier_bundle_start: String,
+            frontier_bundles: Vec<String>,
+            next_memo_index: String,
+            next_nf_index: String,
+            verified_nf_horizon: String,
+            notes: Vec<SerializedNote>,
+        }
+        let wire = SerializedStore {
+            version: PROTOCOL_VERSION,
+            pool_id: self.pool_id,
+            birthday_slot: self.birthday_slot.to_string(),
+            finalized_subroots: self.finalized_subroots.iter().map(|b| enc_hex(b)).collect(),
+            frontier_bundle_start: self.frontier_bundle_start.to_string(),
+            frontier_bundles: self.frontier_bundles.iter().map(|b| enc_hex(b)).collect(),
+            next_memo_index: self.next_memo_index.to_string(),
+            next_nf_index: self.next_nf_index.to_string(),
+            verified_nf_horizon: self.verified_nf_horizon.to_string(),
+            notes: self
+                .notes
+                .iter()
+                .map(|n| SerializedNote {
+                    pool_id: n.pool_id,
+                    bundle_index: n.bundle_index.to_string(),
+                    slot_in_bundle: n.slot_in_bundle,
+                    bundle_kind: n.bundle_kind,
+                    memo_index: n.memo_index.to_string(),
+                    mint: enc_hex(&n.mint),
+                    amount: n.amount.to_string(),
+                    tweak: enc_hex(&n.tweak),
+                    blinding: enc_hex(&n.blinding),
+                    stealth_owner: enc_hex(&n.stealth_owner),
+                    commitment: enc_hex(&n.commitment),
+                    bundle_leaf: enc_hex(&n.bundle_leaf),
+                    nullifier: enc_hex(&n.nullifier),
+                    sib_a: enc_hex(&n.sib_a),
+                    sib_b: enc_hex(&n.sib_b),
+                    sib_c: enc_hex(&n.sib_c),
+                    producer_nf0: enc_hex(&n.producer_nf0),
+                    exec_other_out_amount: n.exec_other_out_amount.to_string(),
+                    exec_other_rfd_amount: n.exec_other_rfd_amount.to_string(),
+                    payment_id: enc_hex(&n.payment_id),
+                    is_dynamic: n.is_dynamic,
+                    is_refund: n.is_refund,
+                    spent: n.spent,
+                    authenticated: n.authenticated,
+                    frozen_intra_siblings: n
+                        .frozen_intra_siblings
+                        .as_ref()
+                        .map(|sibs| sibs.iter().map(|s| enc_hex(s)).collect()),
+                })
+                .collect(),
+        };
+        serde_json::to_vec(&wire).map_err(|_| ClientError::InvalidEncoding("serialize store"))
     }
 
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ClientError> {
-        let store: Self = serde_json::from_slice(bytes)
+        let mut store: Self = serde_json::from_slice(bytes)
             .map_err(|_| ClientError::InvalidEncoding("deserialize store"))?;
         if (store.finalized_subroots.len() as u64) > MAX_SUBROOTS {
             return Err(ClientError::InvalidEncoding(
@@ -734,6 +841,9 @@ impl CompactWalletStore {
                 }
             }
         }
+        if store.verified_nf_horizon > store.next_nf_index {
+            store.verified_nf_horizon = store.next_nf_index;
+        }
         Ok(store)
     }
 
@@ -768,6 +878,7 @@ impl CompactWalletStore {
         self.birthday_slot = trusted_birthday_slot;
         self.next_memo_index = 0;
         self.next_nf_index = 0;
+        self.verified_nf_horizon = 0;
         self.notes.clear();
     }
 
@@ -1497,6 +1608,11 @@ impl CompactWalletStore {
         let mut staged = self.clone();
         staged.notes.extend(new_notes);
         staged.next_memo_index = pending_next_memo;
+        if discovered > 0 && staged.next_nf_index > staged.verified_nf_horizon {
+            // Rewind any unverified out-of-order nullifier cursor back to the last verified
+            // memo-complete horizon so newly discovered notes must be checked against those nullifiers.
+            staged.next_nf_index = staged.verified_nf_horizon;
+        }
         staged.freeze_complete_frontier_chunks()?;
         *self = staged;
         Ok(discovered)
@@ -1769,6 +1885,7 @@ impl CompactWalletStore {
                 promoted += 1;
             }
         }
+        staged.verified_nf_horizon = staged.next_nf_index;
         *self = staged;
         Ok(promoted)
     }
@@ -2972,5 +3089,126 @@ mod tests {
             }
             other => panic!("expected NeedsConsolidation, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn out_of_order_nullifier_rewind_and_canonical_v2_json_roundtrip() {
+        use crate::keys::{encrypt_self_note_memo_with_payment_id, AudrenKeys};
+        use audren_core::layout::MemoMeta;
+        use rand::{rngs::StdRng, SeedableRng};
+
+        let keys = AudrenKeys::from_seed(&[0x33u8; 32]).unwrap();
+        let fvk = keys.full_viewing_key();
+        let mint = [0x44u8; 32];
+        let amount = 5_000_000u64;
+        let asset_id = derive_asset_id(&mint);
+        let mut rng = StdRng::from_seed([0x55u8; 32]);
+        let memo_res =
+            encrypt_self_note_memo_with_payment_id(&fvk, amount, &mint, &[0u8; 14], &mut rng)
+                .unwrap();
+        let stealth_fr = fr_from_be_bytes_strict(&memo_res.stealth_owner).unwrap();
+        let blinding_fr = fr_from_be_bytes_strict(&memo_res.blinding).unwrap();
+        let nk_fr = fr_from_be_bytes_strict(&keys.nk).unwrap();
+        let user_pre = compute_deposit_user_pre(stealth_fr, blinding_fr);
+        let bundle_leaf_fr = compute_deposit_bundle(user_pre, asset_id, amount, 0);
+        let bundle_leaf = fr_to_be_bytes(&bundle_leaf_fr);
+        let nf = fr_to_be_bytes(&compute_real_nullifier(nk_fr, bundle_leaf_fr, 0));
+
+        // Build BundlePage #0 (count = 1)
+        let mut bn_page = vec![0u8; BUNDLE_PAGE_LEN];
+        bn_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&BUNDLE_MAGIC);
+        bn_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        bn_page[PG_OFF_POOL_ID..PG_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        bn_page[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+        bn_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        bn_page[BN_OFF_BUNDLES..BN_OFF_BUNDLES + 32].copy_from_slice(&bundle_leaf);
+
+        // Build MemoPage #0 (count = 1)
+        let mut mm_page = vec![0u8; MEMO_PAGE_LEN];
+        mm_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&MEMO_MAGIC);
+        mm_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        mm_page[PG_OFF_POOL_ID..PG_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        mm_page[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+        mm_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        mm_page[MM_OFF_VIEW_TAGS..MM_OFF_VIEW_TAGS + 2]
+            .copy_from_slice(&memo_res.memo_entry[0..2]);
+        mm_page[MM_OFF_EPHEMERAL_PKS..MM_OFF_EPHEMERAL_PKS + 32]
+            .copy_from_slice(&memo_res.memo_entry[2..34]);
+        mm_page[MM_OFF_CIPHERTEXTS..MM_OFF_CIPHERTEXTS + MEMO_CT_LEN]
+            .copy_from_slice(&memo_res.memo_entry[34..34 + MEMO_CT_LEN]);
+        let meta = MemoMeta {
+            bundle_index: 0,
+            slot_in_bundle: 0,
+            bundle_kind: BUNDLE_KIND_DEPOSIT,
+            flags: 0,
+            reserved: 0,
+            sibling_index: MEMO_INDEX_NONE,
+            kem_index: MEMO_INDEX_NONE,
+        };
+        let meta_bytes = meta.encode();
+        mm_page[MM_OFF_METAS..MM_OFF_METAS + MEMO_META_LEN].copy_from_slice(&meta_bytes);
+
+        // Build NullifierPage #0 containing the note's 16-byte nullifier prefix
+        let mut nf_page = vec![0u8; NF_PAGE_LEN];
+        nf_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        nf_page[PG_OFF_POOL_ID..PG_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+        nf_page[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8].copy_from_slice(&0u64.to_le_bytes());
+        nf_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        nf_page[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN]
+            .copy_from_slice(&nf[..NF_PREFIX_LEN]);
+
+        let mut store = CompactWalletStore::new(0, 0);
+        // 1. Out-of-order: ingest NullifierPage BEFORE MemoPage
+        let marked_early = store
+            .ingest_nullifier_pages(&[(0, nf_page.as_slice())], None)
+            .unwrap();
+        assert_eq!(marked_early, 0);
+        assert_eq!(store.next_nf_index, 1);
+        assert_eq!(store.verified_nf_horizon, 0);
+
+        // 2. Now ingest BundlePage + MemoPage: store must rewind next_nf_index back to verified_nf_horizon (0)
+        store.ingest_bundle_pages(&[(0, bn_page.as_slice())]).unwrap();
+        let discovered = store
+            .ingest_memo_pages(
+                &fvk,
+                &[(0, mm_page.as_slice())],
+                &[(0, bn_page.as_slice())],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        assert_eq!(discovered, 1);
+        assert_eq!(store.notes.len(), 1);
+        assert!(!store.notes[0].spent);
+        assert_eq!(
+            store.next_nf_index, 0,
+            "newly discovered note must rewind unverified next_nf_index to verified_nf_horizon"
+        );
+
+        // 3. Re-ingesting NullifierPage after rewind catches the spent note
+        let marked_after = store
+            .ingest_nullifier_pages(&[(0, nf_page.as_slice())], None)
+            .unwrap();
+        assert_eq!(marked_after, 1);
+        assert!(store.notes[0].spent);
+        assert_eq!(store.next_nf_index, 1);
+
+        // 4. Canonical cross-SDK v2 JSON round-trip (version=2, camelCase, hex, decimal strings)
+        let json_bytes = store.to_json_bytes().unwrap();
+        let json_val: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(json_val["version"], 2);
+        assert_eq!(json_val["poolId"], 0);
+        assert_eq!(json_val["nextMemoIndex"], "1");
+        assert_eq!(json_val["nextNfIndex"], "1");
+        assert_eq!(json_val["verifiedNfHorizon"], "0");
+        assert!(json_val["notes"][0]["nullifier"].is_string());
+        assert_eq!(json_val["notes"][0]["amount"], amount.to_string());
+        let restored = CompactWalletStore::from_json_bytes(&json_bytes).unwrap();
+        assert_eq!(restored.notes.len(), 1);
+        assert!(restored.notes[0].spent);
+        assert_eq!(restored.notes[0].nullifier, nf);
+        assert_eq!(restored.next_nf_index, 1);
     }
 }

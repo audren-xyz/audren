@@ -33,7 +33,6 @@ pub const DEFAULT_DEVNET_GATEWAY_URL: &str = "https://devnet-gateway.audren.xyz"
 /// MUST remain synced identically across:
 /// - `crates/client/src/router.rs`
 /// - `packages/sdk/src/swap.ts`
-/// - `apps/relay/src/aggregators/jupiter.ts`
 /// - `apps/web/worker/index.ts`
 ///
 /// Verified automatically by `python3 idl/verify-idl.py`.

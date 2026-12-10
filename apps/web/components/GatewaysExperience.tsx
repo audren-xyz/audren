@@ -49,12 +49,20 @@ export const CUSTOM_HOOKS: readonly GatewayHooks[] = [
         const challenge = btoa(
           JSON.stringify({
             x402Version: 2,
-            scheme: 'exact',
-            network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
-            asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
-            payTo: '<YOUR_USDC_TREASURY_PUBKEY>',
-            maxAmountRequired: '10000',
-            description: 'Audren Gateway relay request',
+            resource: {
+              url: 'https://<your-gateway>/v1/relay/submit',
+              description: 'Audren Gateway relay request',
+            },
+            accepts: [
+              {
+                scheme: 'exact',
+                network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
+                amount: '10000',
+                asset: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+                payTo: '<YOUR_USDC_TREASURY_PUBKEY>',
+                maxTimeoutSeconds: 60,
+              },
+            ],
           }),
         );
         return {
@@ -212,21 +220,21 @@ export function GatewaysExperience() {
   const [feeOwnerPubkey, setFeeOwnerPubkey] = useState('')
   const [swapWithdrawBps, setSwapWithdrawBps] = useState('25')
   const [maxFeeBps, setMaxFeeBps] = useState('450')
-  const [costMultiplierBps, setCostMultiplierBps] = useState('11500')
+  const [costMultiplierBps, setCostMultiplierBps] = useState('11000')
   const [wsolMinLamports, setWsolMinLamports] = useState('2000000')
   const [usdcMinUnits, setUsdcMinUnits] = useState('250000')
   const [flatTollLamports, setFlatTollLamports] = useState('0')
   const [enablePriceFeed, setEnablePriceFeed] = useState(false)
   const [allowOnboardingSubsidy, setAllowOnboardingSubsidy] = useState(true)
 
-  const [blockedCountries, setBlockedCountries] = useState<string[]>(['CU', 'IR', 'KP', 'SY'])
+  const [blockedCountries, setBlockedCountries] = useState<string[]>([])
   const [customCountries, setCustomCountries] = useState('')
   const [blockedUsStates, setBlockedUsStates] = useState<string[]>([])
   const [customUsStates, setCustomUsStates] = useState('')
   const [blockTorExit, setBlockTorExit] = useState(false)
   const [geoFailClosed, setGeoFailClosed] = useState(true)
   const [geoBlockInfo, setGeoBlockInfo] = useState(false)
-  const [enableScreening, setEnableScreening] = useState(true)
+  const [enableScreening, setEnableScreening] = useState(false)
   const [screeningPubkeyHex, setScreeningPubkeyHex] = useState('')
   const [authMode, setAuthMode] = useState<AuthMode>('none')
   const [authRequired, setAuthRequired] = useState(false)
@@ -237,7 +245,7 @@ export function GatewaysExperience() {
   const [jwtAllowedAlgs, setJwtAllowedAlgs] = useState<JwtAllowedAlgs>('EdDSA,ES256,RS256')
   const [jwtKycClaim, setJwtKycClaim] = useState(false)
 
-  const [useSendRpc, setUseSendRpc] = useState(true)
+  const [useSendRpc, setUseSendRpc] = useState(false)
   const [allowedTargets, setAllowedTargets] = useState('')
   const [allowedEscrowShards, setAllowedEscrowShards] = useState('')
   const [corsOrigins, setCorsOrigins] = useState('*')
@@ -325,7 +333,7 @@ export function GatewaysExperience() {
     setFeeOwnerPubkey('')
     setSwapWithdrawBps('25')
     setMaxFeeBps('450')
-    setCostMultiplierBps('11500')
+    setCostMultiplierBps('11000')
     setWsolMinLamports('2000000')
     setUsdcMinUnits('250000')
     setFlatTollLamports('0')
@@ -347,7 +355,7 @@ export function GatewaysExperience() {
     setJwtAudience('')
     setJwtAllowedAlgs('EdDSA,ES256,RS256')
     setJwtKycClaim(false)
-    setUseSendRpc(true)
+    setUseSendRpc(false)
     setAllowedTargets('')
     setAllowedEscrowShards('')
     setCorsOrigins('*')
@@ -419,6 +427,8 @@ export function GatewaysExperience() {
     setWorkerName('audren-gateway-prod')
     setCluster('mainnet')
     setFeeModel('hybrid')
+    setCostMultiplierBps('11500')
+    setUseSendRpc(true)
     setAllowOnboardingSubsidy(true)
     setAllowMicroSubsidy(true)
     setBlockedCountries(['CU', 'IR', 'KP', 'SY'])
@@ -520,13 +530,62 @@ export function GatewaysExperience() {
     if (eff !== 'jwt' && eff !== 'either') return null
     const jwks = jwtJwksUrl.trim()
     const iss = jwtIssuer.trim()
+    const aud = jwtAudience.trim()
     if (jwks && !jwks.startsWith('https://')) return 'JWT_JWKS_URL must use https://.'
     if (iss && !iss.startsWith('https://')) return 'JWT_ISSUER must use https://.'
-    if (!jwks || !iss) {
-      return 'Fill in JWT_JWKS_URL and JWT_ISSUER before deploying (placeholder URLs will fail startup validation with 503 POLICY_ERROR).'
+    if (!jwks || !iss || !aud) {
+      return 'Fill in JWT_JWKS_URL, JWT_ISSUER, and JWT_AUDIENCE before deploying (JWT auth requires explicit issuer and audience claims; placeholders fail closed).'
     }
     return null
-  }, [feeModel, authMode, jwtJwksUrl, jwtIssuer])
+  }, [feeModel, authMode, jwtJwksUrl, jwtIssuer, jwtAudience])
+
+  const numericConfigWarnings = useMemo(() => {
+    const issues: string[] = []
+    const checkPosFloat = (raw: string, label: string, maxVal: number) => {
+      const s = raw.trim()
+      if (!s) return
+      if (!/^\d+(?:\.\d+)?$/.test(s)) {
+        issues.push(`${label} must be a non-negative decimal number (got "${s}").`)
+        return
+      }
+      const n = Number(s)
+      if (!Number.isFinite(n) || n > maxVal) {
+        issues.push(`${label} exceeds safe bound (${maxVal}).`)
+      }
+    }
+    const checkUint = (raw: string, label: string, minVal: number, maxVal: number) => {
+      const s = raw.trim()
+      if (!s) return
+      if (!/^\d+$/.test(s)) {
+        issues.push(`${label} must be a whole integer (got "${s}").`)
+        return
+      }
+      const n = Number(s)
+      if (!Number.isSafeInteger(n) || n < minVal || n > maxVal) {
+        issues.push(`${label} must be between ${minVal} and ${maxVal}.`)
+      }
+    }
+    checkPosFloat(maxDailySponsoredSol, 'MAX_DAILY_SPONSORED_SOL', 1000)
+    checkPosFloat(maxDailyExemptSol, 'MAX_DAILY_EXEMPT_SOL', 1000)
+    checkPosFloat(maxDailyRevertBurnSol, 'MAX_DAILY_REVERT_BURN_SOL', 100)
+    checkPosFloat(refillMinSol, 'REFILL_MIN_SOL', 100)
+    checkUint(sponsoredPerIpHour, 'SPONSORED_PER_IP_PER_HOUR', 0, 10_000)
+    checkUint(sponsoredPerIpDay, 'SPONSORED_PER_IP_PER_DAY', 0, 100_000)
+    checkUint(sponsoredCooldownSec, 'SPONSORED_COOLDOWN_SEC', 0, 86_400)
+    checkUint(selfPayPerIp10m, 'SELF_PAY_PER_IP_PER_10M', 1, 100_000)
+    checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 100_000)
+    return issues
+  }, [
+    maxDailySponsoredSol,
+    maxDailyExemptSol,
+    maxDailyRevertBurnSol,
+    refillMinSol,
+    sponsoredPerIpHour,
+    sponsoredPerIpDay,
+    sponsoredCooldownSec,
+    selfPayPerIp10m,
+    jwtRateLimitPerMin,
+  ])
 
   const usdcFloorWarning = useMemo(() => {
     if (feeModel !== 'onchain' && feeModel !== 'hybrid') return null
@@ -835,14 +894,14 @@ export function GatewaysExperience() {
     if (useSendRpc) {
       lines.push('# Optional staked SWQoS / Jito / Sender landing endpoint')
       lines.push(`printf '%s' "https://your-staked-send-rpc.example.com" | ${pn} exec wrangler secret put SEND_RPC_URL ${cfgFlag}`)
-      lines.push('# Optional send-only HTTP headers forwarded strictly to sendTransaction (never read RPC):')
+      lines.push('# Optional send-host HTTP headers forwarded to SEND_RPC_URL (sendTransaction + send-host getGenesisHash; never read RPC):')
       lines.push(`# printf '%s' '{"X-API-Key":"<YOUR_SEND_RPC_KEY>"}' | ${pn} exec wrangler secret put SEND_RPC_HEADERS_JSON ${cfgFlag}`)
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
       lines.push(
         feeModel === 'onchain'
           ? '# Required for private transfers in onchain mode: export read-only Mode 2 FullViewingKey from an OFFLINE master seed (zero spend authority on the Worker)'
-          : '# Optional read-only Mode 2 FullViewingKey for shielded cm2 transfer fees (keep master seed strictly offline)',
+          : '# Required in hybrid mode to enable self-paying cm2 private transfers once onboarding sponsorship quota is reached (read-only Mode 2 FullViewingKey; keep master seed strictly offline)',
       )
       lines.push('# One-liner to derive RELAYER_FVK_JSON offline using @audren-xyz/sdk (uncomment both lines once ready):')
       lines.push('# FVK_JSON=$(node --input-type=module -e "import { randomBytes } from \'node:crypto\'; import { deriveKeysFromSeed, exportFullViewingKey } from \'@audren-xyz/sdk\'; const seed = randomBytes(32); console.error(\'SAVE OFFLINE SEED HEX:\', seed.toString(\'hex\')); const fvk = exportFullViewingKey(deriveKeysFromSeed(seed)); console.log(JSON.stringify({ spendPkHex: Buffer.from(fvk.spendPk).toString(\'hex\'), nkHex: Buffer.from(fvk.nk).toString(\'hex\'), xwingSeedHex: Buffer.from(fvk.xwingSeed).toString(\'hex\') }));")')
@@ -854,9 +913,10 @@ export function GatewaysExperience() {
       lines.push(`printf '%s' "<YOUR_PRICE_FEED_API_KEY>" | ${pn} exec wrangler secret put PRICE_FEED_API_KEY ${cfgFlag}`)
     }
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
-      lines.push('# Hash a fresh API key with SHA-256 and store only the hash in API_KEYS_JSON:')
+      const defaultKeyFeeExempt = feeModel === 'offchain' || feeModel === 'free'
+      lines.push('# Hash a fresh API key with SHA-256 and store only the hash in API_KEYS_JSON (set feeExempt: true explicitly only for sponsored/offchain partners):')
       lines.push('RAW_KEY="aud_live_$(openssl rand -hex 24)" && echo "SAVE CLIENT KEY: $RAW_KEY"')
-      lines.push('API_KEYS_JSON=$(node -e "const c=require(\'crypto\'); const h=c.createHash(\'sha256\').update(process.argv[1]).digest(\'hex\'); console.log(JSON.stringify([{ keySha256Hex: h, callerId: \'partner-a\', rateLimitPerMin: 120, feeExempt: true }]))" "$RAW_KEY")')
+      lines.push(`API_KEYS_JSON=$(node -e "const c=require('crypto'); const h=c.createHash('sha256').update(process.argv[1]).digest('hex'); console.log(JSON.stringify([{ keySha256Hex: h, callerId: 'partner-a', rateLimitPerMin: 120, feeExempt: ${defaultKeyFeeExempt} }]))" "$RAW_KEY")`)
       lines.push(`printf '%s' "$API_KEYS_JSON" | ${pn} exec wrangler secret put API_KEYS_JSON ${cfgFlag}`)
     }
     if (enableAuditWebhook) {
@@ -920,17 +980,23 @@ export function GatewaysExperience() {
     ]
     if (useSendRpc) {
       lines.push('SEND_RPC_URL="https://your-staked-send-rpc.example.com"')
-      lines.push('# Optional headers forwarded strictly to sendTransaction (never read RPC):')
+      lines.push('# Optional headers forwarded to SEND_RPC_URL (sendTransaction + send-host getGenesisHash; never read RPC):')
       lines.push('# SEND_RPC_HEADERS_JSON=\'{"X-API-Key":"<YOUR_SEND_RPC_KEY>"}\'')
     }
     if (feeModel === 'onchain' || feeModel === 'hybrid') {
+      lines.push(
+        feeModel === 'onchain'
+          ? '# Required for private transfers in onchain mode:'
+          : '# Required in hybrid mode for self-paying cm2 private-transfer fallback once onboarding quota is exhausted:',
+      )
       lines.push('# RELAYER_FVK_JSON=\'{"spendPkHex":"...","nkHex":"...","xwingSeedHex":"..."}\'')
     }
     if (effectiveEnablePriceFeed) {
       lines.push('PRICE_FEED_API_KEY="<YOUR_PRICE_FEED_API_KEY>"')
     }
     if (effectiveAuthMode === 'apikey' || effectiveAuthMode === 'either') {
-      lines.push('API_KEYS_JSON=\'[{"keySha256Hex":"<64_HEX_SHA256>","callerId":"local-dev","rateLimitPerMin":120,"feeExempt":true}]\'')
+      const defaultKeyFeeExempt = feeModel === 'offchain' || feeModel === 'free'
+      lines.push(`API_KEYS_JSON='[{"keySha256Hex":"<64_HEX_SHA256>","callerId":"local-dev","rateLimitPerMin":120,"feeExempt":${defaultKeyFeeExempt}}]'`)
     }
     if (enableAuditWebhook) {
       lines.push('AUDIT_WEBHOOK_URL="https://siem.example.com/audren-audit"')
@@ -1018,7 +1084,11 @@ export function GatewaysExperience() {
 
   const holdingsGateDomainWarning = useMemo(() => {
     const raw = holdingsGateDomain.trim()
-    if (!raw) return null
+    if (!raw) {
+      return enableHoldingsGate
+        ? `Set verifierDomain to your exact deployed hostname (e.g. "${sanitizedWorkerName}.your-subdomain.workers.dev" or "gateway.yourdomain.com") before deploying; placeholder domains are rejected by the SDK verifier domain check.`
+        : null
+    }
     if (/:\/\/|[/?#]/.test(raw)) {
       const stripped = normalizeHoldingsDomain(raw)
       return `Normalized to bare hostname "${stripped || `${sanitizedWorkerName}.<your-subdomain>.workers.dev`}" (no scheme, path, query, or hash).`
@@ -1026,8 +1096,12 @@ export function GatewaysExperience() {
     if (/\s/.test(raw)) {
       return 'Spaces removed: verifierDomain must be a bare ASCII hostname.'
     }
+    const norm = normalizeHoldingsDomain(raw)
+    if (norm.includes('<') || norm.includes('>')) {
+      return 'Replace angle-bracket placeholders with your exact deployed hostname.'
+    }
     return null
-  }, [holdingsGateDomain, sanitizedWorkerName])
+  }, [enableHoldingsGate, holdingsGateDomain, sanitizedWorkerName])
 
   const holdingsGateThresholdError = useMemo(() => {
     if (holdingsGateOwnershipOnly) return null
@@ -1578,7 +1652,7 @@ ${optionLines.join('\n')}
                           checked={allowOnboardingSubsidy}
                           onChange={(e) => setAllowOnboardingSubsidy(e.target.checked)}
                         />
-                        <span>Sponsor bounded single private transfers for public onboarding (auto-falls back to self-paying flat floor with maxFeeBps: null when quota is reached)</span>
+                        <span>Sponsor bounded single private transfers for public onboarding (requires RELAYER_FVK_JSON for self-paying flat-floor fallback once quota is reached)</span>
                       </label>
                     )}
                   </div>
@@ -2328,6 +2402,19 @@ ${optionLines.join('\n')}
                   <pre className={styles.codeBox}>
                     <code>{activeOutputText}</code>
                   </pre>
+                  {(screeningConfigWarning ||
+                    jwtConfigWarning ||
+                    numericConfigWarnings.length > 0 ||
+                    (enableHoldingsGate && holdingsGateDomainWarning)) && (
+                    <div style={{ padding: '10px 14px', borderTop: '1px solid rgba(255,255,255,0.12)', fontSize: '12px', color: '#f3c778', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                      {screeningConfigWarning && <span>{screeningConfigWarning}</span>}
+                      {jwtConfigWarning && <span>{jwtConfigWarning}</span>}
+                      {enableHoldingsGate && holdingsGateDomainWarning && <span>{holdingsGateDomainWarning}</span>}
+                      {numericConfigWarnings.map((w) => (
+                        <span key={w}>{w}</span>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 <div className={styles.deployCard}>

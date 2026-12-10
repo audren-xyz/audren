@@ -9,17 +9,20 @@
  *   `< 105 MiB` linear memory) and scrubs all witness/seed buffers in `finally`.
  */
 
-import {
-  CANONICAL_PK_BYTES,
-  CANONICAL_PK_SHA256,
-  CANONICAL_UPK_BYTES,
-  CANONICAL_UPK_SHA256,
-  CANONICAL_WASM_BYTES,
-  CANONICAL_WASM_SHA256,
-  PROVE_OUTPUT_BYTES,
-  WASM_ABI_VERSION,
-  WITNESS_TOTAL_BYTES,
-} from './constants.js';
+// Self-contained frozen ceremony & WASM ABI constants (zero sibling imports so
+// `@audren-xyz/sdk/prover-worker.js` can be served directly as a standalone static asset).
+const WASM_ABI_VERSION = 2;
+const WITNESS_TOTAL_BYTES = 4_457;
+const PROVE_OUTPUT_BYTES = 480;
+const CANONICAL_PK_BYTES = 8_105_136;
+const CANONICAL_PK_SHA256 =
+  '1ce92006cbe487e55395b194f409496e98abc9f4faf5e7935b31ffcb7747b3f6';
+const CANONICAL_UPK_BYTES = 16_210_224;
+const CANONICAL_UPK_SHA256 =
+  '4a4eb5d81f9d5fef7e02afdbbb14f18be4e2c314cc64723753a2b90a82a0bf09';
+const CANONICAL_WASM_BYTES = 880_349;
+const CANONICAL_WASM_SHA256 =
+  'b40616d40ad0c1da20fe466fcdfeff2faa7de3797778bc856ed1e5401e828072';
 
 interface WasmProverExports {
   memory: WebAssembly.Memory;

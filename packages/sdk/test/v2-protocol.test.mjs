@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
 
 import {
@@ -23,6 +24,10 @@ import {
   MM_OFF_EPHEMERAL_PKS,
   MM_OFF_METAS,
   MM_OFF_VIEW_TAGS,
+  NF_OFF_PREFIXES,
+  NF_PAGE_LEN,
+  NF_PAGE_MAGIC,
+  NF_PREFIX_LEN,
   OPEN_PAGE_KIND_BUNDLE,
   OPEN_PAGE_KIND_KEM,
   OPEN_PAGE_KIND_MEMO,
@@ -106,6 +111,7 @@ import {
   computeDepositBundle,
   computeDepositUserPre,
   computePageRollovers,
+  computeRealNullifier,
   computeRootCheckpointSeedHash,
   computeSafeMaxRouterAccounts,
   createBloxrouteSwapAdapter,
@@ -129,6 +135,7 @@ import {
   frFromBeBytesStrict,
   frToBeBytes,
   inspectToken2022SelfPaySafety,
+  isGatewayVerifierDomainAllowed,
   parseAudrenAddress,
   parseAudrenPaymentUri,
   parseToken2022TransferFeeConfig,
@@ -1471,4 +1478,107 @@ test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u6
       }),
   });
   await assert.rejects(() => badGwHugeBody.getInfo(), (err) => err.code === 'RESPONSE_TOO_LARGE');
+});
+
+test('SDK hardening regressions: out-of-order nullifier rewind, shared-suffix verifierDomain blocks, and self-contained dist/prover-worker.js', () => {
+  // 1. Out-of-order ingestNullifierPages before ingestMemoPages rewinds nextNfIndex to verifiedNfHorizon
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x66));
+  const fvk = exportFullViewingKey(keys);
+  const amount = 2_500_000n;
+  const assetId = deriveAssetId(WSOL_BYTES);
+  const memoRes = encryptSelfNoteMemo(fvk, amount, WSOL_BYTES, new Uint8Array(14), new Uint8Array(32).fill(0x77));
+  const stealth = frFromBeBytesStrict(memoRes.stealthOwner);
+  const blinding = frFromBeBytesStrict(memoRes.blinding);
+  const userPre = computeDepositUserPre(stealth, blinding);
+  const bundleLeafFr = computeDepositBundle(userPre, assetId, amount, 0n);
+  const bundleLeaf = frToBeBytes(bundleLeafFr);
+  const nf = frToBeBytes(computeRealNullifier(keys.nk, bundleLeafFr, 0));
+
+  const bnPage = new Uint8Array(BUNDLE_PAGE_LEN);
+  const bdv = new DataView(bnPage.buffer);
+  bnPage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bnPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  bdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  bdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+  bdv.setUint16(PG_OFF_COUNT, 1, true);
+  bnPage.set(bundleLeaf, BN_OFF_BUNDLES);
+
+  const mmPage = new Uint8Array(MEMO_PAGE_LEN);
+  const mdv = new DataView(mmPage.buffer);
+  mmPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mmPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  mdv.setUint32(PG_OFF_POOL_ID, 0, true);
+  mdv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+  mdv.setUint16(PG_OFF_COUNT, 1, true);
+  mmPage.set(memoRes.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS);
+  mmPage.set(memoRes.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS);
+  mmPage.set(memoRes.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS);
+  mmPage.set(
+    encodeMemoMeta({
+      bundleIndex: 0,
+      slotInBundle: 0,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      flags: 0,
+      reserved: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+    }),
+    MM_OFF_METAS,
+  );
+
+  const nfPage = new Uint8Array(NF_PAGE_LEN);
+  const ndv = new DataView(nfPage.buffer);
+  nfPage.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+  nfPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  ndv.setUint32(PG_OFF_POOL_ID, 0, true);
+  ndv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+  ndv.setUint16(PG_OFF_COUNT, 1, true);
+  nfPage.set(nf.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES);
+
+  const store = new CompactWalletStore(0, 0n);
+  assert.equal(store.ingestNullifierPages([{ pageSeq: 0n, data: nfPage }]), 0);
+  assert.equal(store.nextNfIndex, 1n);
+  assert.equal(store.verifiedNfHorizon, 0n);
+
+  store.ingestBundlePages([{ pageSeq: 0n, data: bnPage }]);
+  assert.equal(
+    store.ingestMemoPages({
+      fvk,
+      memoPages: [{ pageSeq: 0n, data: mmPage }],
+      bundlePages: [{ pageSeq: 0n, data: bnPage }],
+      siblingPages: [],
+      kemPages: [],
+    }),
+    1,
+  );
+  assert.equal(store.notes.length, 1);
+  assert.equal(store.notes[0].spent, false);
+  assert.equal(store.nextNfIndex, 0n, 'must rewind unverified nextNfIndex when new notes appear');
+
+  assert.equal(store.ingestNullifierPages([{ pageSeq: 0n, data: nfPage }]), 1);
+  assert.equal(store.notes[0].spent, true);
+
+  // Canonical v2 JSON round-trip preserves verifiedNfHorizon and spent flag
+  const json = store.toJSON();
+  assert.equal(json.version, 2);
+  const restored = CompactWalletStore.fromJSON(json);
+  assert.equal(restored.notes.length, 1);
+  assert.equal(restored.notes[0].spent, true);
+  assert.equal(restored.verifiedNfHorizon, 0n);
+
+  // 2. isGatewayVerifierDomainAllowed blocks shared multi-label public suffixes & hosting domains
+  assert.equal(isGatewayVerifierDomainAllowed('https://gateway.audren.xyz', 'audren.xyz'), true);
+  assert.equal(isGatewayVerifierDomainAllowed('https://gateway.audren.xyz', 'gateway.audren.xyz'), true);
+  assert.equal(isGatewayVerifierDomainAllowed('https://gateway.audren.xyz', 'api.audren.xyz'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://sub.app.co.za', 'app.co.za'), true);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.co.za', 'co.za'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.com.cn', 'com.cn'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.workers.dev', 'workers.dev'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.pages.dev', 'pages.dev'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.github.io', 'github.io'), false);
+  assert.equal(isGatewayVerifierDomainAllowed('https://a.com.au', 'com.au'), false);
+
+  // 3. Built dist/prover-worker.js is 100% self-contained (zero import/export statements for classic Worker)
+  const workerJs = readFileSync(new URL('../dist/prover-worker.js', import.meta.url), 'utf8');
+  assert.equal(/^\s*(import|export)\b/m.test(workerJs), false, 'dist/prover-worker.js must have zero module import/export');
 });

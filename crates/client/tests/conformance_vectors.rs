@@ -1,11 +1,11 @@
 //! Canonical Cross-Language Conformance Vector Suite for Audren v2 (`spec/test-vectors.json`).
 //!
-//! Zero BN254 — covers BLS12-381 Poseidon2(t=3), X-Wing (`draft-connolly-cfrg-xwing-kem-11`),
-//! dual Bech32m `aud1...` short + full addresses, all 18 `audren_pq1_*` PDAs, `AUDQ*` account
+//! Covers BLS12-381 Poseidon2(t=3), X-Wing (`draft-connolly-cfrg-xwing-kem-11`),
+//! dual Bech32m `aud1...` compact + `audpq1...` full addresses, all 18 `audren_pq1_*` PDAs, `AUDQ*` account
 //! layouts, `RedundantForest` + `A_global` + SHA-256 frontier, `Transact` (`0x14`) &
 //! `ExecViaEscrow` (`0x15`) relayer-safe `ctx_hash`, `TripSoundnessCanary` (`0x18`),
-//! `ArchiveRoot` (`0x19`), `audren-bearer/v1` v2 bearer notes, Mode 1 `SelectiveDisclosureProof`,
-//! Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v1`), and a frozen BLS12-381 Groth16
+//! `ArchiveRoot` (`0x19`), `audren-bearer/v2` bearer notes, Mode 1 `SelectiveDisclosureProof`,
+//! Mode 3 `ThresholdBalanceProof` (`audren-balance-proof/v2`), and a frozen BLS12-381 Groth16
 //! `4,457 B` witness ABI + `480 B` prove output!
 //!
 //! Verified byte-for-byte on every CI run by:
@@ -932,7 +932,7 @@ fn generate_vectors() -> ConformanceVectorsV2 {
         bundle_index: 0,
         slot_in_bundle: 0,
     };
-    assert!(mode1.verify(), "Mode 1 receipt verifies field consistency");
+    assert!(mode1.verify_field_consistency(), "Mode 1 receipt verifies field consistency");
     assert!(
         mode1.verify_against_onchain_bundle(&fr_to_be_bytes(&leaf0), None),
         "Mode 1 receipt verifies against Deposit bundle leaf"

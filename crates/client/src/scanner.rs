@@ -1079,6 +1079,7 @@ where
                     "tail NullifierPage truncated below TreeState.nf_count",
                 ));
             }
+            working.verified_nf_horizon = working.next_nf_index;
         }
     }
 

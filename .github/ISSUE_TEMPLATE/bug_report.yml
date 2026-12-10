@@ -1,5 +1,5 @@
 name: Bug Report
-description: Report a reproducible bug in the Audren program, SDK, relayer, or web app.
+description: Report a reproducible bug in the Audren program, SDK, or web app.
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -18,7 +18,6 @@ body:
         - packages/sdk (@audren-xyz/sdk TypeScript)
         - packages/swift (AudrenSDK iOS/macOS)
         - packages/kotlin (xyz.audren.sdk Android/JVM)
-        - apps/relay (Privacy Relayer)
         - apps/web (audren.xyz Web App)
         - idl/, spec/test-vectors.json, or docs/
     validations:

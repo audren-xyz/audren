@@ -926,7 +926,7 @@ impl FullViewingKey {
 
 /// Mode 1 `SelectiveDisclosureProof` (zero keys revealed; verifies single-note payment commitment
 /// over BLS12-381 `Poseidon2(t=3)`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectiveDisclosureProof {
     pub recipient_spend_pk: [u8; 32],
     pub mint: [u8; 32],
@@ -939,6 +939,18 @@ pub struct SelectiveDisclosureProof {
     pub slot_in_bundle: u8,
 }
 
+impl core::fmt::Debug for SelectiveDisclosureProof {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SelectiveDisclosureProof")
+            .field("amount", &self.amount)
+            .field("bundle_index", &self.bundle_index)
+            .field("slot_in_bundle", &self.slot_in_bundle)
+            .field("tweak", &"<REDACTED>")
+            .field("effective_blinding", &"<REDACTED>")
+            .finish()
+    }
+}
+
 impl SelectiveDisclosureProof {
     /// Verify internal cryptographic field consistency of this disclosure receipt
     /// (`stealth_owner == P2(recipient_spend_pk, tweak)` and `commitment == NoteCommit(...)`).
@@ -948,6 +960,12 @@ impl SelectiveDisclosureProof {
     /// Verifiers MUST ALSO call [`Self::verify_against_onchain_bundle`] against an authenticated
     /// on-chain `BundlePage` leaf (and `SiblingRecord` for `Transact`/`ExecViaEscrow`).
     pub fn verify_field_consistency(&self) -> bool {
+        if self.amount == 0
+            || self.bundle_index >= audren_core::MAX_BUNDLES
+            || self.slot_in_bundle > 3
+        {
+            return false;
+        }
         let Some(spk) = fr_from_be_bytes_strict(&self.recipient_spend_pk) else {
             return false;
         };
@@ -964,12 +982,6 @@ impl SelectiveDisclosureProof {
         let asset_id = derive_asset_id(&self.mint);
         let cm = compute_note_commitment(stealth, asset_id, self.amount, bl);
         fr_to_be_bytes(&cm) == self.commitment
-    }
-
-    /// Backwards-compatible alias for [`Self::verify_field_consistency`].
-    /// Does NOT verify on-chain inclusion by itself; pair with [`Self::verify_against_onchain_bundle`].
-    pub fn verify(&self) -> bool {
-        self.verify_field_consistency()
     }
 
     /// Verify BOTH internal cryptographic consistency AND exact match against an on-chain
