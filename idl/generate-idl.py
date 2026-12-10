@@ -693,9 +693,12 @@ def build_audren_codama(core: dict) -> dict:
         ix_node(
             "deposit",
             tags["TAG_DEPOSIT"],
-            ["Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update."],
             [
-                ix_acc("depositor", True, True, ["Depositor signer (may be read-only when !NATIVE_SOL && SEPARATE_RENT_PAYER)."]),
+                "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update.",
+                "Fixed accounts: 14 accounts (`depositor`..`systemProgram`). `depositor` is writable unless `!DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER` (which supports a read-only PDA depositor for SPL/Token-2022 CPI). Packed flag-selected trailing `remainingAccounts` after `systemProgram` (present ONLY when the corresponding flag bit is set — never padded with placeholders): [kemPage(w) when bit6 `DEPOSIT_FLAG_KEM_CAPSULE`] || [nextBundlePage(w) when bit0] || [nextMemoPage(w) when bit1] || [nextKemPage(w) when bit7] || [rentPayer(w,s) when bit4 `DEPOSIT_FLAG_SEPARATE_RENT_PAYER`] || [optional Token-2022 transfer hook accounts].",
+            ],
+            [
+                ix_acc("depositor", False, True, ["Depositor signer (must be writable unless !NATIVE_SOL && SEPARATE_RENT_PAYER, which supports a read-only PDA depositor)."]),
                 ix_acc("poolState", False, False, ["PoolState PDA (read-only)."]),
                 ix_acc("roots", True, False, ["GlobalRootHistory PDA (updated atomically)."]),
                 ix_acc("vaultAuthority", False, False, ["Unified vault_auth PDA."]),
@@ -709,11 +712,6 @@ def build_audren_codama(core: dict) -> dict:
                 ix_acc("subrootPage", True, False, ["Active SubrootPage PDA."]),
                 ix_acc("memoPage", True, False, ["Active MemoPage PDA."]),
                 ix_acc("systemProgram", False, False, ["System Program."]),
-                ix_acc("kemPage", True, False, ["Active KemEnvelopePage PDA (required when DEPOSIT_FLAG_KEM_CAPSULE is set)."], is_optional=True),
-                ix_acc("nextBundlePage", True, False, ["Optional rollover BundlePage."], is_optional=True),
-                ix_acc("nextMemoPage", True, False, ["Optional rollover MemoPage."], is_optional=True),
-                ix_acc("nextKemPage", True, False, ["Optional rollover KemEnvelopePage."], is_optional=True),
-                ix_acc("rentPayer", True, True, ["Optional separate writable System-owned rent payer when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."], is_optional=True),
             ],
             [
                 ix_arg("poolId", num_t("u32")),
@@ -856,10 +854,10 @@ def build_audren_codama(core: dict) -> dict:
             tags["TAG_UPDATE_POOL"],
             [
                 "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-                "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)].",
+                "Fixed accounts: [signer, poolState]. `signer` is read-only unless it pays rent for SetGuardian (4) or SetVaultGuard (5) without a separate `rentPayer`. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(r), roots(w)].",
             ],
             [
-                ix_acc("signer", True, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when a separate rentPayer funds SetGuardian/SetVaultGuard)."]),
+                ix_acc("signer", False, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; must be writable only when paying rent for SetGuardian/SetVaultGuard without a separate rentPayer)."]),
                 ix_acc("poolState", True, False, ["PoolState PDA."]),
             ],
             [

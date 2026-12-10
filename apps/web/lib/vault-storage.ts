@@ -42,8 +42,15 @@ async function hashedStoreKey(
   return `audren_pq1_store:${cluster}:${poolId}:${hex}`
 }
 
-async function openVaultDb(): Promise<IDBDatabase | null> {
-  if (typeof window === 'undefined' || !('indexedDB' in window)) return null
+type OpenVaultDbResult =
+  | { kind: 'ok'; db: IDBDatabase }
+  | { kind: 'unsupported' }
+  | { kind: 'error'; error: Error }
+
+async function openVaultDbDetailed(): Promise<OpenVaultDbResult> {
+  if (typeof window === 'undefined' || !('indexedDB' in window) || !window.indexedDB) {
+    return { kind: 'unsupported' }
+  }
   return new Promise((resolve) => {
     try {
       const req = window.indexedDB.open(IDB_NAME, IDB_VERSION)
@@ -53,12 +60,27 @@ async function openVaultDb(): Promise<IDBDatabase | null> {
           db.createObjectStore(IDB_STORE)
         }
       }
-      req.onsuccess = () => resolve(req.result)
-      req.onerror = () => resolve(null)
-    } catch {
-      resolve(null)
+      req.onsuccess = () => resolve({ kind: 'ok', db: req.result })
+      req.onerror = () =>
+        resolve({
+          kind: 'error',
+          error:
+            req.error instanceof Error
+              ? req.error
+              : new Error('IndexedDB failed to open'),
+        })
+    } catch (err) {
+      resolve({
+        kind: 'error',
+        error: err instanceof Error ? err : new Error('IndexedDB failed to open'),
+      })
     }
   })
+}
+
+async function openVaultDb(): Promise<IDBDatabase | null> {
+  const res = await openVaultDbDetailed()
+  return res.kind === 'ok' ? res.db : null
 }
 
 async function idbGet(key: string): Promise<string | null> {
@@ -138,19 +160,32 @@ async function idbSet(key: string, value: string): Promise<void> {
 }
 
 async function idbDelete(key: string): Promise<void> {
-  // Always remove any fallback localStorage copy as well so switching between IDB and localStorage
-  // never leaves behind a stale encrypted snapshot after the user clears local cache.
+  // Remove any fallback localStorage copy when accessible (browsers with DOM storage disabled may
+  // lack localStorage while IndexedDB succeeds — only treat localStorage failure as fatal when
+  // IndexedDB is unsupported or also fails).
   let localStorageErr: unknown = null
   try {
-    window.localStorage.removeItem(key)
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key)
+    }
   } catch (err) {
     localStorageErr = err
   }
-  const db = await openVaultDb()
-  if (!db) {
-    if (localStorageErr) throw localStorageErr
+  const opened = await openVaultDbDetailed()
+  if (opened.kind === 'unsupported') {
+    if (localStorageErr) {
+      throw localStorageErr instanceof Error
+        ? localStorageErr
+        : new Error('Failed to clear localStorage vault cache copy')
+    }
     return
   }
+  if (opened.kind === 'error') {
+    throw new Error(
+      `Failed to open IndexedDB to erase encrypted vault cache (${opened.error.message})`,
+    )
+  }
+  const db = opened.db
   let idbErr: unknown = null
   try {
     await new Promise<void>((resolve, reject) => {
@@ -193,11 +228,6 @@ async function idbDelete(key: string): Promise<void> {
     )
   }
   if (idbErr) throw idbErr
-  if (localStorageErr) {
-    throw localStorageErr instanceof Error
-      ? localStorageErr
-      : new Error('Failed to clear fallback localStorage vault cache copy')
-  }
 }
 
 const COMPACT_STORE_KDF = 'nk-pq1' as const

@@ -147,6 +147,8 @@ export interface OwnedNote {
   isDynamic: boolean;
   isRefund: boolean;
   spent: boolean;
+  /** Exact global `NullifierPage` index at which this note's spend was observed (enables safe snapshot rewind). */
+  spentNfIndex?: bigint | null;
   /** `true` ONLY once FVK ownership, opening, height-26 Merkle witness against verified `A_global`, and nullifier catch-up are verified. */
   authenticated: boolean;
   /** Frozen 8-level binary intra-chunk siblings (8 × 32 B) once the 256-bundle chunk seals. */
@@ -177,6 +179,7 @@ export interface SerializedOwnedNote {
   isDynamic: boolean;
   isRefund: boolean;
   spent: boolean;
+  spentNfIndex?: string | null;
   authenticated: boolean;
   frozenIntraSiblings: string[] | null;
 }
@@ -317,6 +320,7 @@ function cloneNote(n: OwnedNote): OwnedNote {
     isDynamic: n.isDynamic,
     isRefund: n.isRefund,
     spent: n.spent,
+    spentNfIndex: n.spentNfIndex ?? null,
     authenticated: n.authenticated,
     frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map((s) => s.slice()) : null,
   });
@@ -341,18 +345,21 @@ export function exportSelectiveDisclosureProof(
     bundleIndex: note.bundleIndex,
     slotInBundle: note.slotInBundle,
   };
-  return attachSecretRedaction(
-    proof,
-    [],
-    () => ({
-      amount: proof.amount.toString(),
-      bundleIndex: proof.bundleIndex.toString(),
-      slotInBundle: proof.slotInBundle,
-      tweak: '[REDACTED]',
-      effectiveBlinding: '[REDACTED]',
-    }),
-    'SelectiveDisclosureProof',
-  );
+  // Redact console inspection (util.inspect) while preserving normal JSON.stringify serialization
+  // so Mode 1 receipts serialize with all verifiable fields matching Rust `SelectiveDisclosureProof`.
+  Object.defineProperty(proof, Symbol.for('nodejs.util.inspect.custom'), {
+    value: () =>
+      `SelectiveDisclosureProof ${JSON.stringify({
+        amount: proof.amount.toString(),
+        bundleIndex: proof.bundleIndex.toString(),
+        slotInBundle: proof.slotInBundle,
+        tweak: '[REDACTED]',
+        effectiveBlinding: '[REDACTED]',
+      })}`,
+    enumerable: false,
+    configurable: true,
+  });
+  return proof;
 }
 
 /**
@@ -517,6 +524,7 @@ export function buildVerifiedOwnedNote(params: {
     isDynamic: dec.isDynamic,
     isRefund: dec.isRefund,
     spent: false,
+    spentNfIndex: null,
     authenticated: false,
     frozenIntraSiblings: null,
   });
@@ -697,6 +705,9 @@ export class CompactWalletStore {
         isDynamic: n.isDynamic,
         isRefund: n.isRefund,
         spent: n.spent,
+        ...(n.spentNfIndex !== undefined && n.spentNfIndex !== null
+          ? { spentNfIndex: n.spentNfIndex.toString() }
+          : {}),
         authenticated: n.authenticated,
         frozenIntraSiblings: n.frozenIntraSiblings ? n.frozenIntraSiblings.map(bytesToHex) : null,
       })),
@@ -790,6 +801,13 @@ export class CompactWalletStore {
           `store note[${i}] boolean flags (isDynamic, isRefund, spent, authenticated) must be JSON booleans`,
         );
       }
+      let spentNfIndex: bigint | null = null;
+      if (sn.spentNfIndex !== undefined && sn.spentNfIndex !== null) {
+        spentNfIndex = parseStrictJsonU64(sn.spentNfIndex, `notes[${i}].spentNfIndex`);
+        if (!sn.spent || spentNfIndex >= store.nextNfIndex) {
+          throw new RangeError(`store note[${i}] spentNfIndex out of range`);
+        }
+      }
       return redactOwnedNote({
         poolId: sn.poolId,
         bundleIndex,
@@ -814,6 +832,7 @@ export class CompactWalletStore {
         isDynamic: sn.isDynamic,
         isRefund: sn.isRefund,
         spent: sn.spent,
+        spentNfIndex,
         authenticated: sn.authenticated,
         frozenIntraSiblings,
       });
@@ -1537,8 +1556,19 @@ export class CompactWalletStore {
       }
     }
     // Reconcile any unverified nullifiers ingested past `treeHdr.nfCount` back to the
-    // authenticated snapshot head so future memos never skip nullifiers beyond this snapshot.
+    // authenticated snapshot head, reversing spend marks observed at `nfIndex >= treeHdr.nfCount`.
     if (staged.nextNfIndex > treeHdr.nfCount) {
+      for (const note of staged.notes) {
+        if (note.spent) {
+          if (note.spentNfIndex === undefined || note.spentNfIndex === null) {
+            throw new Error('cannot rewind snapshot past spent note without spentNfIndex');
+          }
+          if (note.spentNfIndex >= treeHdr.nfCount) {
+            note.spent = false;
+            note.spentNfIndex = null;
+          }
+        }
+      }
       staged.nextNfIndex = treeHdr.nfCount;
     }
     staged.verifiedNfHorizon =
@@ -1590,7 +1620,7 @@ export class CompactWalletStore {
 
     const capNf = maxNfIndex ?? U64_MAX;
     let pendingNextNf = this.nextNfIndex;
-    const toMark: number[] = [];
+    const toMark: Array<{ ni: number; nfIdx: bigint }> = [];
 
     for (const { seq, raw } of sorted) {
       if (raw.byteLength !== NF_PAGE_LEN) throw new Error('invalid NullifierPage length');
@@ -1615,18 +1645,22 @@ export class CompactWalletStore {
       const limitSlot = limitU64 > pageBase ? Number(limitU64 - pageBase) : 0;
 
       for (let slot = startSlot; slot < limitSlot; slot++) {
+        const nfIdx = pageBase + BigInt(slot);
         const off = NF_OFF_PREFIXES + slot * NF_PREFIX_LEN;
         const key = bytesToHex(raw.subarray(off, off + NF_PREFIX_LEN));
         const idxs = prefixToNotes.get(key);
-        if (idxs) toMark.push(...idxs);
-        pendingNextNf = pageBase + BigInt(slot) + 1n;
+        if (idxs) {
+          for (const ni of idxs) toMark.push({ ni, nfIdx });
+        }
+        pendingNextNf = nfIdx + 1n;
       }
     }
 
     let marked = 0;
-    for (const ni of toMark) {
+    for (const { ni, nfIdx } of toMark) {
       if (!this.notes[ni]!.spent) {
         this.notes[ni]!.spent = true;
+        this.notes[ni]!.spentNfIndex = nfIdx;
         marked++;
       }
     }

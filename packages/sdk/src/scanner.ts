@@ -626,7 +626,13 @@ async function syncCompactWalletStoreUnlocked(
   startGeneration: number = store.generation,
 ): Promise<SyncSummary> {
   const programId = options.programId ?? AUDREN_PROGRAM_ID;
-  const privacyMode: SyncPrivacyMode = options.privacyMode ?? 'strict';
+  const rawPrivacyMode = options.privacyMode ?? 'strict';
+  if (rawPrivacyMode !== 'strict' && rawPrivacyMode !== 'fast') {
+    throw new RangeError(
+      `Unsupported sync privacyMode "${String(rawPrivacyMode)}" (expected "strict" or "fast")`,
+    );
+  }
+  const privacyMode: SyncPrivacyMode = rawPrivacyMode;
   const epochBucket = options.decoyEpochBucket ?? 0n;
   const poolId = store.poolId;
 

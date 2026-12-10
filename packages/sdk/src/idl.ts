@@ -2543,7 +2543,8 @@ export const AUDREN_CODAMA_IDL = {
         "kind": "instructionNode",
         "name": "deposit",
         "docs": [
-          "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update."
+          "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update.",
+          "Fixed accounts: 14 accounts (`depositor`..`systemProgram`). `depositor` is writable unless `!DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER` (which supports a read-only PDA depositor for SPL/Token-2022 CPI). Packed flag-selected trailing `remainingAccounts` after `systemProgram` (present ONLY when the corresponding flag bit is set \u2014 never padded with placeholders): [kemPage(w) when bit6 `DEPOSIT_FLAG_KEM_CAPSULE`] || [nextBundlePage(w) when bit0] || [nextMemoPage(w) when bit1] || [nextKemPage(w) when bit7] || [rentPayer(w,s) when bit4 `DEPOSIT_FLAG_SEPARATE_RENT_PAYER`] || [optional Token-2022 transfer hook accounts]."
         ],
         "discriminators": [
           {
@@ -2567,11 +2568,11 @@ export const AUDREN_CODAMA_IDL = {
           {
             "kind": "instructionAccountNode",
             "name": "depositor",
-            "isWritable": true,
+            "isWritable": false,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Depositor signer (may be read-only when !NATIVE_SOL && SEPARATE_RENT_PAYER)."
+              "Depositor signer (must be writable unless !NATIVE_SOL && SEPARATE_RENT_PAYER, which supports a read-only PDA depositor)."
             ]
           },
           {
@@ -2702,56 +2703,6 @@ export const AUDREN_CODAMA_IDL = {
             "isOptional": false,
             "docs": [
               "System Program."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "kemPage",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Active KemEnvelopePage PDA (required when DEPOSIT_FLAG_KEM_CAPSULE is set)."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "nextBundlePage",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional rollover BundlePage."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "nextMemoPage",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional rollover MemoPage."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "nextKemPage",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional rollover KemEnvelopePage."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "rentPayer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": true,
-            "docs": [
-              "Optional separate writable System-owned rent payer when DEPOSIT_FLAG_SEPARATE_RENT_PAYER is set."
             ]
           }
         ],
@@ -3875,7 +3826,7 @@ export const AUDREN_CODAMA_IDL = {
         "name": "updatePool",
         "docs": [
           "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-          "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)]."
+          "Fixed accounts: [signer, poolState]. `signer` is read-only unless it pays rent for SetGuardian (4) or SetVaultGuard (5) without a separate `rentPayer`. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(r), roots(w)]."
         ],
         "discriminators": [
           {
@@ -3899,11 +3850,11 @@ export const AUDREN_CODAMA_IDL = {
           {
             "kind": "instructionAccountNode",
             "name": "signer",
-            "isWritable": true,
+            "isWritable": false,
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when a separate rentPayer funds SetGuardian/SetVaultGuard)."
+              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; must be writable only when paying rent for SetGuardian/SetVaultGuard without a separate rentPayer)."
             ]
           },
           {
@@ -5615,6 +5566,7 @@ export const AUDREN_ANCHOR_IDL = {
       "name": "deposit",
       "docs": [
         "Unified deposit for Native SOL (`DEPOSIT_FLAG_NATIVE_SOL` + `SyncNative`) and Classic SPL / Token-2022 (net TransferFee + active TransferHook) into canonical `vault_auth` ATA, supporting separate `rent_payer` (`0x10`), dynamic `AUDQDYN1` memo stamping (`0x20`), optional X-Wing KEM capsule (`0x40`), and inline Regular Redundant Binary Forest + `A_global` + SHA-256 update.",
+        "Fixed accounts: 14 accounts (`depositor`..`systemProgram`). `depositor` is writable unless `!DEPOSIT_FLAG_NATIVE_SOL && DEPOSIT_FLAG_SEPARATE_RENT_PAYER` (which supports a read-only PDA depositor for SPL/Token-2022 CPI). Packed flag-selected trailing `remainingAccounts` after `systemProgram` (present ONLY when the corresponding flag bit is set \u2014 never padded with placeholders): [kemPage(w) when bit6 `DEPOSIT_FLAG_KEM_CAPSULE`] || [nextBundlePage(w) when bit0] || [nextMemoPage(w) when bit1] || [nextKemPage(w) when bit7] || [rentPayer(w,s) when bit4 `DEPOSIT_FLAG_SEPARATE_RENT_PAYER`] || [optional Token-2022 transfer hook accounts].",
         "Wire note (Pinocchio unprefixed raw tail): `optional_kem_ct` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
@@ -5623,7 +5575,7 @@ export const AUDREN_ANCHOR_IDL = {
       "accounts": [
         {
           "name": "depositor",
-          "writable": true,
+          "writable": false,
           "signer": true
         },
         {
@@ -5690,36 +5642,6 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "system_program",
           "writable": false,
           "signer": false
-        },
-        {
-          "name": "kem_page",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "next_bundle_page",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "next_memo_page",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "next_kem_page",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "rent_payer",
-          "writable": true,
-          "signer": true,
-          "optional": true
         }
       ],
       "args": [
@@ -6288,7 +6210,7 @@ export const AUDREN_ANCHOR_IDL = {
       "name": "update_pool",
       "docs": [
         "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-        "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)].",
+        "Fixed accounts: [signer, poolState]. `signer` is read-only unless it pays rent for SetGuardian (4) or SetVaultGuard (5) without a separate `rentPayer`. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(r), roots(w)].",
         "Wire note (Pinocchio unprefixed raw tail): `payload` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
@@ -6297,7 +6219,7 @@ export const AUDREN_ANCHOR_IDL = {
       "accounts": [
         {
           "name": "signer",
-          "writable": true,
+          "writable": false,
           "signer": true
         },
         {

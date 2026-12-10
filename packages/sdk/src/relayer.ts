@@ -153,6 +153,8 @@ export type AudrenGatewayErrorCode =
   | 'LANE_ROLLOVER_BUSY'
   | 'POOL_PAUSED'
   | 'POOL_HARD_FROZEN'
+  | 'GUARD_UNAVAILABLE'
+  | 'FEE_OVERFLOW'
   | 'RPC_UNAVAILABLE'
   | 'RPC_CLUSTER_MISMATCH'
   | 'SLOT_SKEW'
@@ -164,7 +166,10 @@ export type AudrenGatewayErrorCode =
   | 'UNSUPPORTED_MEDIA_TYPE'
   | 'TIMEOUT'
   | 'NETWORK_ERROR'
-  | 'INVALID_RESPONSE';
+  | 'INVALID_RESPONSE'
+  | 'INVALID_SUBMIT_RESPONSE'
+  | 'RESPONSE_TOO_LARGE'
+  | 'UNEXPECTED_REDIRECT';
 
 export interface RelayLimitsInfo {
   maxBodyBytes?: number;
@@ -363,7 +368,7 @@ export function isGatewayVerifierDomainAllowed(
 
 export interface RelayInfoResponse {
   spec?: string;
-  configured?: boolean;
+  configured: boolean;
   protocolVersion: number;
   cluster: RelayCluster;
   programId?: string;
@@ -377,7 +382,7 @@ export interface RelayInfoResponse {
   relayerShieldedAddress?: string | null;
   rootsPda?: string | null;
   rootHistory?: RelayRootHistoryInfo | null;
-  balanceSol: number | null;
+  balanceSol: null;
   rentSchedule?: RelayRentSchedule | null;
   feeModel?: 'free' | 'offchain' | 'onchain' | 'hybrid' | string;
   acceptedFeeMints?: string[];
@@ -453,10 +458,10 @@ export interface RelayFeeQuoteResponse {
   needsFeeAtaSetup: boolean;
   relayerFee: string;
   /** Minimum flat fee floor in base units of `feeMint` (independent of `amount` / percentage bps). */
-  minFlatFeeUnits?: string;
+  minFlatFeeUnits: string;
   feeBps: number;
   /** Maximum percentage fee ceiling in bps for this mint/op, or `null` when unbounded. */
-  maxFeeBps?: number | null;
+  maxFeeBps: number | null;
   estimatedRelayCostLamports: string;
   estimatedRelayCostUsd: number | null;
   validUntilUnix?: number;
@@ -999,18 +1004,15 @@ export class AudrenGatewayClient {
         details: info as unknown as Record<string, unknown>,
       });
     }
-    if (
-      info.balanceSol !== null &&
-      (typeof info.balanceSol !== 'number' || !Number.isFinite(info.balanceSol))
-    ) {
-      throw new AudrenGatewayError('Gateway discovery response has invalid balanceSol', {
+    if (info.balanceSol !== null) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid balanceSol (expected null)', {
         status: 502,
         code: 'INVALID_RESPONSE',
         details: info as unknown as Record<string, unknown>,
       });
     }
-    if (info.configured !== undefined && typeof info.configured !== 'boolean') {
-      throw new AudrenGatewayError('Gateway discovery response has invalid configured flag', {
+    if (typeof info.configured !== 'boolean') {
+      throw new AudrenGatewayError('Gateway discovery response has missing or invalid configured flag', {
         status: 502,
         code: 'INVALID_RESPONSE',
         details: info as unknown as Record<string, unknown>,

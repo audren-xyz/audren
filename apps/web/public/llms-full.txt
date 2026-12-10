@@ -1,6 +1,6 @@
 # Audren Protocol: Complete Engineering & AI Agent Reference
 
-> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (`v2.0.0`, wire `PROTOCOL_VERSION = 2`, npm `@audren-xyz/sdk@2.0.3`, `@audren-xyz/gateway-core@2.0.2`, Apache-2.0) on Solana.
+> Canonical, single-fetch technical specification for AI coding agents, protocol architects, wallet integrators, and infrastructure operators evaluating or building on Audren (`v2.0.0`, wire `PROTOCOL_VERSION = 2`, npm `@audren-xyz/sdk@2.0.4`, `@audren-xyz/gateway-core@2.0.3`, Apache-2.0) on Solana.
 >
 > Cryptographic posture: Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness.
 > Last reviewed: 2026-12-09
@@ -33,7 +33,7 @@ Core design properties that distinguish Audren on Solana:
    - `0 bps` protocol fee; whole-note full exits (`Transact 0x14` with `output_mask == 0`, including atomic WSOL-to-SOL unwrap) lock `GlobalRootHistory` read-only and remain open during `PAUSE_SOFT = 1`.
    - Per-mint `VaultGuard` rolling outflow caps (`AUDQVG01`, `96 B`, `OutflowCapExceeded = 6033`), escalation-only `PoolGuardian` (`AUDQGD01`), selective on-chain timelock (`PoolState.timelock_delay_slots`: immediate tightening/pause vs delayed unpause/cap-loosening/governance), tested in-place timelocked `RotateVk` (`0x17` action `9`, `554,058 CU` measured / `600,000` budget), permissionless provably unsatisfiable `TripSoundnessCanary` (`0x18`, `112k-145k CU` measured / `200,000` budget), and pause-exempt `ArchiveRoot` (`0x19`, `128 B` `AUDQCP01` `RootCheckpoint` storing both `a_global` and `32 B` `sha256_root` for future STARK cutover).
 6. **Single-Transaction, Protocol-Neutral DeFi Composability (`ExecViaEscrow`, `0x15`):** Executes arbitrary external Native SOL, SPL, or Token-2022 DeFi CPIs atomically inside one Solana Transaction v1 (`0x81`, `4,096 B`) through 16 sharded `audren_pq1_escrow` PDAs (`720k` base budget + router CPI `<= 1.4M CU`, `<= 64` static accounts). Supports lossless partial-fill refund notes (`EXEC_FLAG_REFUND_LEFTOVER` / `AUDQRFD1`), zero-output repayments/burns (`EXEC_FLAG_ZERO_OUTPUT`), direct native SOL input/output legs (`EXEC_FLAG_NATIVE_SOL_IN` / `EXEC_EXT_FLAG_NATIVE_SOL_OUT`), separate Token-2022 `TransferHook` accounts (`EXEC_EXT_FLAG_SEPARATE_HOOK_ACCOUNTS`), and `AUDQDYN1` dynamic output memos. Swap routing is decoupled via `AudrenSwapRouter` across 6 DEX aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute) plus Kamino Lending & Yield Vaults and deterministic `DefiSessionKeypair` session wallets (`HKDF-SHA256("audren/pq1/defi_session")`).
-7. **Credibly Neutral, 100% Optional Gateways (`audren-gateway/v1`):** Users have **two zero-gateway submission paths** (Direct Self-Pay via Solana Transaction v1 `0x81`, or Funded One-Time Burner Wallet) plus **any optional `audren-gateway/v1` operator** (`audren-xyz/gateway`, `@audren-xyz/gateway-core@2.0.2`).
+7. **Credibly Neutral, 100% Optional Gateways (`audren-gateway/v1`):** Users have **two zero-gateway submission paths** (Direct Self-Pay via Solana Transaction v1 `0x81`, or Funded One-Time Burner Wallet) plus **any optional `audren-gateway/v1` operator** (`audren-xyz/gateway`, `@audren-xyz/gateway-core@2.0.3`).
 8. **Built-In Institutional Auditability & Encrypted Payment Memos:**
    - **Encrypted `14 B` Payment Memos (`payment_id`) & Payment URIs (`audren:<aud1...|audpq1...>?...`):** Authenticated inside the static `106 B` ChaCha20-Poly1305 memo outside `cm`.
    - **Mode 1 (`SelectiveDisclosureProof`):** Per-note commitment opening verified against `BundlePage` (and `SiblingPage` for multi-output bundles) with zero keys or `payment_id` text disclosed.
@@ -44,7 +44,7 @@ Core design properties that distinguish Audren on Solana:
 
 ## 2. Canonical On-Chain Addresses, Hashes & Frozen Ceremony Artifacts
 
-Version nomenclature: Protocol & Program release = `v2.0.0`; binary wire = `PROTOCOL_VERSION = 2`; Solana transaction format = Transaction v1 (`0x81`, `4,096 B`, up to `64` static accounts inline, no ALTs required); npm SDK = `@audren-xyz/sdk@2.0.3`; Gateway core = `@audren-xyz/gateway-core@2.0.2`.
+Version nomenclature: Protocol & Program release = `v2.0.0`; binary wire = `PROTOCOL_VERSION = 2`; Solana transaction format = Transaction v1 (`0x81`, `4,096 B`, up to `64` static accounts inline, no ALTs required); npm SDK = `@audren-xyz/sdk@2.0.4`; Gateway core = `@audren-xyz/gateway-core@2.0.3`.
 
 All Pool #0 PDAs use the `audren_pq1_*` seed family (see `docs/DEPLOYMENTS.md` for live Mainnet & Devnet receipts):
 
@@ -112,12 +112,12 @@ Use canonical Solana fee terminology everywhere: **Solana transaction fees**, **
 
 ---
 
-## 4. TypeScript SDK (`@audren-xyz/sdk@2.0.3`): Architecture & Key Exports
+## 4. TypeScript SDK (`@audren-xyz/sdk@2.0.4`): Architecture & Key Exports
 
 Requires **Node `>= 22`** or modern browser with WebCrypto + WebAssembly. Install from npm (zero API keys required for core shielding, syncing, and proving):
 
 ```bash
-npm install --save-exact @audren-xyz/sdk@2.0.3
+npm install --save-exact @audren-xyz/sdk@2.0.4
 ```
 
 Package entry points:
@@ -138,7 +138,7 @@ Package entry points:
 - Audren requires zero Address Lookup Tables. Direct Self-Pay compiles standard Solana Transaction v0 (`0x80`, `<= 1,232 B`, optionally compressing external swap-router accounts with router ALTs) and automatically upgrades to Solana Transaction v1 (`0x81`, `<= 4,096 B`, up to 64 static accounts inline with native compute-budget header fields) whenever payloads exceed `1,232 B` or static account count exceeds v0 capacity (X-Wing capsules, `RegisterKemKey`, `ExecViaEscrow`), keeping ~240 B headroom below `4,096 B` for wallet guards.
 - Browser wallets (such as Phantom/Blowfish) inject Lighthouse guard instructions including paired `MemoryWrite` (opcode `0`) + `MemoryClose` (opcode `1`) temporary PDAs (`["memory", feePayer, [id], [bump]]`). Signed-transaction verifiers MUST allow paired `MemoryWrite`/`MemoryClose` instructions (confirming every opened PDA closes back to `feePayer` with zero unauthorized writable promotions) so valid wallet signatures are not falsely rejected.
 
-### Turnkey TypeScript Integration Recipes (`@audren-xyz/sdk@2.0.3`)
+### Turnkey TypeScript Integration Recipes (`@audren-xyz/sdk@2.0.4`)
 
 ```ts
 // 1. Keys, dual addresses (audpq1... zero-RPC & aud1... compact), 7-decoy KemKeyRegistry lookup & RPC sync
@@ -216,7 +216,7 @@ All four SDKs verify byte-for-byte cryptographic parity against `spec/test-vecto
 
 | SDK | Packaging | Keys, X-Wing, PDAs, Memo Crypto, Mode 1/2/3 & All 10 Builders | Local BLS12-381 Prover | `CompactWalletStore` & Witness Reconstruction | Gateway HTTP & `AudrenSwapRouter` |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **TypeScript** (`@audren-xyz/sdk@2.0.3`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`, `/worker`) | Yes (BLS12-381, X-Wing `audpq1`/`aud1`, `RegisterKemKey`, `audren-bearer/v2`, pure-JS `@noble/curves/bls12-381` Mode 3 verifier) | Yes (WASM `880 KB` + `/worker`) | Yes (`strict` HRW decoys + `fast`) | Yes (+ Tx v1 `0x81` compiler + 6-aggregator router) |
+| **TypeScript** (`@audren-xyz/sdk@2.0.4`) | npm (`@audren-xyz/sdk`, `/prover`, `/idl`, `/worker`) | Yes (BLS12-381, X-Wing `audpq1`/`aud1`, `RegisterKemKey`, `audren-bearer/v2`, pure-JS `@noble/curves/bls12-381` Mode 3 verifier) | Yes (WASM `880 KB` + `/worker`) | Yes (`strict` HRW decoys + `fast`) | Yes (+ Tx v1 `0x81` compiler + 6-aggregator router) |
 | **Rust** (`crates/client`) | Git Cargo crate (`audren-client`) | Yes (native `ml-kem` + `x25519-dalek` X-Wing, `audren-bearer/v2`, 1-call Mode 3 prover/verifier) | Yes (native `ark-groth16` BLS12-381) | Yes | Zero HTTP deps |
 | **Swift** (`packages/swift`, iOS 15+ / macOS 13+) | Local SPM + XCFramework (`crates/audren-ffi`, `133` exports) | Yes (`133` zero-panic UniFFI exports, 22 `<REDACTED>` secret types, X-Wing, `audren-bearer/v2`, Mode 1/2/3) | Yes (native 1-call store JoinSplit + Mode 3) | Yes (`CompactWalletStore` ingestion, pruning, witnesses & HRW decoys) | App-layer HTTP |
 | **Kotlin** (`packages/kotlin`, Android API 24+ / JVM 21+) | Gradle `9.7.1` + JNA (`crates/audren-ffi`, `133` exports) | Yes (`133` zero-panic UniFFI exports, 22 `<REDACTED>` secret types, X-Wing, `audren-bearer/v2`, Mode 1/2/3) | Yes (native 1-call store JoinSplit + Mode 3) | Yes (`CompactWalletStore` ingestion, pruning, witnesses & HRW decoys) | App-layer HTTP |
@@ -236,7 +236,7 @@ let cp = verify_root_checkpoint(&AUDREN_PROGRAM_ADDRESS, cp_acc, 0, &seed_hash, 
 
 ---
 
-## 6. Audren Gateway (`audren-xyz/gateway`, `@audren-xyz/gateway-core@2.0.2`)
+## 6. Audren Gateway (`audren-xyz/gateway`, `@audren-xyz/gateway-core@2.0.3`)
 
 Gateways are strictly optional fee-payers and policy enforcement edges holding zero custody and zero user spend keys. Independent operators ALWAYS clone or deploy **`https://github.com/audren-xyz/gateway`**:
 

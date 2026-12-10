@@ -6,7 +6,7 @@ Official Apache-2.0 Kotlin SDK (`packages/kotlin`, JVM `21+` / Android NDK `jniL
 
 ## Native FFI Library Setup (JVM & Android)
 
-- **JVM / Desktop (Gradle `kotlin("jvm")`):** Include `packages/kotlin` via Gradle `includeBuild("../audren/packages/kotlin")` in your `settings.gradle.kts`, build `cargo build -p audren-ffi --release`, and pass `-Djna.library.path=/path/to/audren/target/release` to your consuming application's JVM (this project's own `gradle test` task sets `jna.library.path` from `AUDREN_FFI_LIB_DIR` or `../../target/release`).
+- **JVM / Desktop (Gradle `kotlin("jvm")`):** Include `packages/kotlin` via Gradle `includeBuild("../audren/packages/kotlin")` in your `settings.gradle.kts`, declare `implementation("xyz.audren:audren-sdk-kotlin:2.0.0")` in your module's `build.gradle.kts`, build `cargo build -p audren-ffi --release`, and pass `-Djna.library.path=/path/to/audren/target/release` to your consuming application's JVM (this project's own `gradle test` task sets `jna.library.path` from `AUDREN_FFI_LIB_DIR` or `../../target/release`).
 - **Android (`arm64-v8a`, `armeabi-v7a`, `x86_64`):** Build Android `.so` libraries into `jniLibs/` via `./scripts/build-mobile-sdks.sh android` (requires `cargo-ndk` + Android NDK) and include `src/main/kotlin/xyz/audren/sdk/audren_ffi.kt` plus `net.java.dev.jna:jna:5.15.0@aar` in your Android Gradle module (the `packages/kotlin` build file targets JVM; Android apps package the Kotlin source + `jniLibs/` in an Android module).
 
 ## Quickstart Snippet

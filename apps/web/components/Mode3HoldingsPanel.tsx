@@ -956,7 +956,7 @@ export function Mode3HoldingsPanel({
                 (mintOwner === CLASSIC_TOKEN_PROGRAM_ID || mintOwner === TOKEN_2022_PROGRAM_ID)
               ) {
                 const mintBytes = fromBase64(mintB64)
-                if (mintBytes.byteLength >= 82 && mintBytes[45] === 1 && mintBytes[44]! <= 18) {
+                if (mintBytes.byteLength >= 82 && mintBytes[45] === 1 && mintBytes[44]! <= 255) {
                   resolvedDecimalsMap.set(extraMintsToResolve[mIdx]!, mintBytes[44]!)
                 }
               }

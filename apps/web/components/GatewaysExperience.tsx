@@ -571,6 +571,32 @@ export function GatewaysExperience() {
         issues.push(`${label} must be between ${minVal} and ${maxVal}.`)
       }
     }
+    const checkU64BaseUnits = (raw: string, label: string) => {
+      const s = raw.trim()
+      if (!s) return
+      if (!/^(0|[1-9]\d*)$/.test(s)) {
+        issues.push(`${label} must be a canonical non-negative integer in base units (got "${s}").`)
+        return
+      }
+      if (BigInt(s) > 18_446_744_073_709_551_615n) {
+        issues.push(`${label} exceeds u64 max (18446744073709551615).`)
+      }
+    }
+    if (feeModel === 'onchain' || feeModel === 'hybrid') {
+      checkUint(swapWithdrawBps, 'FEE_SCHEDULE bps', 0, 2_000)
+      checkUint(maxFeeBps, 'FEE_SCHEDULE maxFeeBps', 50, 5_000)
+      checkUint(costMultiplierBps, 'FEE_SCHEDULE costMultiplierBps', 10_000, 50_000)
+      checkU64BaseUnits(wsolMinLamports, 'WSOL minFeeBaseUnits')
+      checkU64BaseUnits(usdcMinUnits, 'USDC minFeeBaseUnits')
+      checkU64BaseUnits(flatTollLamports, 'WSOL flatTollBaseUnits')
+      const bpsTrim = swapWithdrawBps.trim()
+      const maxTrim = maxFeeBps.trim()
+      if (/^\d+$/.test(bpsTrim) && /^\d+$/.test(maxTrim) && Number(bpsTrim) > Number(maxTrim)) {
+        issues.push(
+          `FEE_SCHEDULE bps (${bpsTrim}) cannot exceed maxFeeBps (${maxTrim}). Lower bps or raise maxFeeBps.`,
+        )
+      }
+    }
     checkSolAmount(maxDailySponsoredSol, 'MAX_DAILY_SPONSORED_SOL', 1000)
     checkSolAmount(maxDailyExemptSol, 'MAX_DAILY_EXEMPT_SOL', 1000)
     checkSolAmount(maxDailyRevertBurnSol, 'MAX_DAILY_REVERT_BURN_SOL', 100)
@@ -582,6 +608,13 @@ export function GatewaysExperience() {
     checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 10_000)
     return issues
   }, [
+    feeModel,
+    swapWithdrawBps,
+    maxFeeBps,
+    costMultiplierBps,
+    wsolMinLamports,
+    usdcMinUnits,
+    flatTollLamports,
     maxDailySponsoredSol,
     maxDailyExemptSol,
     maxDailyRevertBurnSol,
@@ -615,13 +648,12 @@ export function GatewaysExperience() {
   }, [allowedPreIxRulesJson])
 
   const generatedWrangler = useMemo(() => {
-    const bpsNum = Math.max(0, Math.min(2000, Number.parseInt(swapWithdrawBps || '0', 10) || 0))
-    const rawMaxBps = Math.max(50, Math.min(5000, Number.parseInt(maxFeeBps || '450', 10) || 450))
-    const maxBpsNum = Math.max(bpsNum, rawMaxBps)
-    const multNum = Math.max(10000, Math.min(50000, Number.parseInt(costMultiplierBps || '11500', 10) || 11500))
-    const wsolMin = /^\d+$/.test(wsolMinLamports.trim()) ? wsolMinLamports.trim() : '2000000'
-    const usdcMin = /^\d+$/.test(usdcMinUnits.trim()) ? usdcMinUnits.trim() : '250000'
-    const flatToll = /^\d+$/.test(flatTollLamports.trim()) ? flatTollLamports.trim() : '0'
+    const bpsNum = /^\d+$/.test(swapWithdrawBps.trim()) ? Number(swapWithdrawBps.trim()) : 0
+    const maxBpsNum = /^\d+$/.test(maxFeeBps.trim()) ? Number(maxFeeBps.trim()) : 450
+    const multNum = /^\d+$/.test(costMultiplierBps.trim()) ? Number(costMultiplierBps.trim()) : 11500
+    const wsolMin = /^(0|[1-9]\d*)$/.test(wsolMinLamports.trim()) ? wsolMinLamports.trim() : '2000000'
+    const usdcMin = /^(0|[1-9]\d*)$/.test(usdcMinUnits.trim()) ? usdcMinUnits.trim() : '250000'
+    const flatToll = /^(0|[1-9]\d*)$/.test(flatTollLamports.trim()) ? flatTollLamports.trim() : '0'
 
     const usdcMint =
       cluster === 'devnet'

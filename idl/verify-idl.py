@@ -233,12 +233,25 @@ def main() -> None:
     ]):
         sys.exit("Transact fixed accounts must stop at systemProgram (public outflow precedes optional kemPage)")
 
-    # Verify Deposit (0x12) header offsets (151 B after tag = 152 B total)
+    # Verify Deposit (0x12) header offsets (151 B after tag = 152 B total) & packed fixed accounts
     dep_offsets, dep_fixed_len = fixed_arg_offsets(codama_ix_by_name["deposit"])
     if not (dep_offsets == {"poolId": 0, "flags": 4, "amount": 5, "userPre": 13, "memo106": 45}):
         sys.exit('verify-idl invariant failed: dep_offsets == {"poolId": 0, "flags": 4, "amount": 5, "userPre": 13, "memo106": 45}')
     if not (dep_fixed_len == 151):
         sys.exit('verify-idl invariant failed: dep_fixed_len == 151')
+    dep_accs = codama_ix_by_name["deposit"]["accounts"]
+    if not ([a["name"] for a in dep_accs] == [
+        "depositor", "poolState", "roots", "vaultAuthority", "mint", "sourceAccount", "vaultAta",
+        "tokenProgram", "treeState", "rentVault", "bundlePage", "subrootPage", "memoPage", "systemProgram",
+    ]):
+        sys.exit("Deposit fixed accounts must stop at systemProgram (packed flag-selected tail)")
+    if dep_accs[0]["isWritable"] is not False or dep_accs[0]["isSigner"] is not True:
+        sys.exit("Deposit depositor must allow read-only signer for separate-rent-payer CPI")
+    upd_accs = codama_ix_by_name["updatePool"]["accounts"]
+    if upd_accs[0]["isWritable"] is not False or upd_accs[0]["isSigner"] is not True:
+        sys.exit("UpdatePool signer must default read-only (writable only on self-funded guardian/vaultGuard creation)")
+    if "RotateVk (9) = [treeState(r), roots(w)]" not in " ".join(codama_ix_by_name["updatePool"].get("docs", [])):
+        sys.exit("UpdatePool RotateVk docs must declare treeState(r) and roots(w)")
 
     # Verify ExecViaEscrow (0x15) fixed header (622 B after tag = 623 B total) & mandatory input-leg accounts
     ex_offsets, ex_fixed_len = fixed_arg_offsets(codama_ix_by_name["execViaEscrow"])
@@ -391,6 +404,9 @@ def main() -> None:
     prog_parts = tuple(int(x) for x in prog_version.split("."))
     if not (len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2]):
         sys.exit(f"packages/sdk/package.json version {sdk_pkg['version']} incompatible with {prog_version}")
+    idl_readme = (ROOT / "idl" / "README.md").read_text()
+    if f"`{sdk_pkg['version']}` published `@audren-xyz/sdk`" not in idl_readme:
+        sys.exit(f"idl/README.md SDK version drifted from packages/sdk/package.json ({sdk_pkg['version']})")
     web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text())
     if not (web_pkg["version"] == prog_version):
         sys.exit(f"apps/web/package.json version {web_pkg['version']} != {prog_version}")

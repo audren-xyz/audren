@@ -7,7 +7,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 - **Engines & lockfile pin:** Requires **Node `>= 22`** and **`pnpm 10`** (all relative ESM imports in `src/` use `.js` specifiers). Use `CI=1 npx --yes pnpm@10 ...` when updating lockfiles on hosts with pnpm 11.
 - **Pure BLS12-381 + X-Wing Dependencies:** All off-chain curve and KEM operations use `@noble/curves/bls12-381` and `@noble/post-quantum` (`ml_kem768` for X-Wing `draft-connolly-cfrg-xwing-kem-11`), enforced mechanically by `python3 idl/verify-idl.py`.
 - **Published npm package & local `dist/` consumers:**
-  - Published publicly on npm as [`@audren-xyz/sdk@2.0.3`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
+  - Published publicly on npm as [`@audren-xyz/sdk@2.0.4`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
   - Downstream apps — **`apps/web`**, standalone **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**, and **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** — consume the **published** `@audren-xyz/sdk` from npm.
   - Local repo scripts (`scripts/upgrade-program.sh`, `scripts/live-cluster-e2e.mjs`) and `cross_sdk_litesvm` import local `packages/sdk/dist/*.js` directly, so always run `CI=1 npx --yes pnpm@10 --dir packages/sdk build` first.
 - **Tree-shaking boundary:** Keep `"sideEffects": false` in `package.json` and keep `AUDREN_CODAMA_IDL` / `AUDREN_ANCHOR_IDL` on `@audren-xyz/sdk/idl` (NOT re-exported from `src/index.ts`).
@@ -36,7 +36,7 @@ CI=1 npx --yes pnpm@10 --dir packages/sdk test
 (cd packages/sdk && npm pack --dry-run)
 npm whoami
 (cd packages/sdk && npm publish --access public)
-npm view @audren-xyz/sdk@2.0.3 name version dist.tarball license
+npm view @audren-xyz/sdk@2.0.4 name version dist.tarball license
 ```
 
 Then upgrade downstream consumers using pinned **`pnpm 10`**:

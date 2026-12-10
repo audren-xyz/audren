@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v2.0.3`) — Audren TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.4`) — Audren TypeScript SDK
 
 Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
@@ -7,7 +7,7 @@ Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, P
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.3
+npm install @audren-xyz/sdk@2.0.4
 ```
 
 ## Subpath Exports
@@ -105,7 +105,7 @@ console.log('Authenticated balances:', store.balances());
 
 - **Node 22+:** `await AudrenWasmProver.init()` auto-loads the bundled `.wasm` and `.upk` with SHA-256 verification.
 - **Browsers:** Pass `{ wasmUrl, pkUrl }` or offload to a Web Worker via `createBrowserProverClient` from `@audren-xyz/sdk/worker`.
-- **Gateway vs Direct Self-Pay:** In `hybrid` mode, when sponsored quota is exhausted, `/v1/fee-quote` falls back automatically to `billingMode: 'self_paying'` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null` — treat `null` as uncapped flat floor, not `0` bps). On a definitive pre-broadcast `AudrenGatewayError` (such as `4xx` rejection before submission), wallets can rebuild and submit directly via `compileV1Message` / `serializeV1Transaction` (`0x81`, `<= 4,096 B`); after any ambiguous submit error (timeout, network error, `5xx`, `INVALID_RESPONSE`, `INVALID_SUBMIT_RESPONSE`, `RESPONSE_TOO_LARGE`, or `BROADCAST_AMBIGUOUS`), reconcile the input `NullifierPDA` / transaction signature at `confirmed` commitment BEFORE initiating a replacement send so you never double-pay.
+- **Gateway vs Direct Self-Pay:** In `hybrid` mode, when sponsored quota is exhausted, `/v1/fee-quote` falls back automatically to `billingMode: 'self_paying'` at the flat cost floor (`feeBps: 0`, `maxFeeBps: null` — treat `null` as uncapped flat floor, not `0` bps). On a definitive pre-broadcast `AudrenGatewayError` (such as `4xx` rejection before submission), wallets can rebuild and submit directly via `compileV1Message` / `serializeV1Transaction` (`0x81`, `<= 4,096 B`); after any ambiguous submit error (timeout, network error, `5xx`, `INVALID_RESPONSE`, `INVALID_SUBMIT_RESPONSE`, `RESPONSE_TOO_LARGE`, or a `status: 'sent_unconfirmed'` response), reconcile the input `NullifierPDA` / transaction signature at `confirmed` commitment BEFORE initiating a replacement send so you never double-pay.
 
 ```ts
 import {

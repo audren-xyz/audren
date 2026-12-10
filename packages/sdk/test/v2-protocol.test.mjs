@@ -541,10 +541,27 @@ test('CompactWalletStore, syncCompactWalletStore, HRW decoys & wallet-planner (v
         syncStore,
         fvk,
         async (addrs) => addrs.map((a) => accountsMap.get(a) ?? null),
-        { privacyMode: 'direct' },
+        { privacyMode: 'fast' },
       ),
     /BundlePage 0 missing/,
   );
+
+  // Codex M04: unrecognized privacyMode must fail closed BEFORE making any RPC call
+  let badModeFetched = false;
+  await assert.rejects(
+    () =>
+      syncCompactWalletStore(
+        syncStore,
+        fvk,
+        async (addrs) => {
+          badModeFetched = true;
+          return addrs.map(() => null);
+        },
+        { privacyMode: 'direct' },
+      ),
+    /Unsupported sync privacyMode/i,
+  );
+  assert.equal(badModeFetched, false, 'M04: invalid privacyMode must reject before any RPC call');
 
   // Concurrent reset during head RPC fetch must abort the stale scan before committing notes!
   const resetStore = new CompactWalletStore(0);
@@ -564,7 +581,7 @@ test('CompactWalletStore, syncCompactWalletStore, HRW decoys & wallet-planner (v
       await headFetchPaused;
       return addrs.map((a) => accountsMap.get(a) ?? null);
     },
-    { privacyMode: 'direct' },
+    { privacyMode: 'fast' },
   );
   await waitHeadFetchStarted;
   resetStore.reset(5n);
@@ -1773,7 +1790,7 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
     store,
     fvk,
     async (addrs) => addrs.map((a) => s1.map.get(a) ?? null),
-    { privacyMode: 'direct' },
+    { privacyMode: 'fast' },
   );
   assert.equal(res1.fullyCaughtUp, true);
   assert.equal(store.nextNfIndex, 1n);
@@ -1789,18 +1806,29 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
       if (addrs.includes(nfAddr)) nfPageFetchedInPass2 = true;
       return addrs.map((a) => s2.map.get(a) ?? null);
     },
-    { privacyMode: 'direct' },
+    { privacyMode: 'fast' },
   );
   assert.equal(res2.discoveredNotes, 1);
   assert.equal(nfPageFetchedInPass2, false, 'M09: verified horizon must prevent rewinding historical nullifiers');
   assert.equal(store.verifiedNfHorizon, 1n);
 
-  // M10: authenticateNotesWithFvk reconciles over-advanced nextNfIndex back to snapshot nfCount
-  store.nextNfIndex = 5n;
+  // M10 & Codex M03: ingesting a future NullifierPage past snapshot nfCount and rewinding must reverse the future spend mark!
+  const futureNfPage = new Uint8Array(NF_PAGE_LEN);
+  futureNfPage.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+  futureNfPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(futureNfPage.buffer).setUint16(PG_OFF_COUNT, 2, true);
+  futureNfPage.set(new Uint8Array(NF_PREFIX_LEN).fill(0xAA), NF_OFF_PREFIXES);
+  futureNfPage.set(store.notes[1].nullifier.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES + NF_PREFIX_LEN);
+  assert.equal(store.ingestNullifierPages([{ pageSeq: 0n, data: futureNfPage }]), 1);
+  assert.equal(store.notes[1].spent, true);
+  assert.equal(store.notes[1].spentNfIndex, 1n);
+  assert.equal(store.nextNfIndex, 2n);
   store.verifiedNfHorizon = 0n;
   store.authenticateNotesWithFvk(fvk, s2.treeRaw, s2.roots);
   assert.equal(store.nextNfIndex, 1n, 'M10: over-advanced nextNfIndex must reconcile to treeHdr.nfCount');
   assert.equal(store.verifiedNfHorizon, 1n, 'M10: verifiedNfHorizon must cap at treeHdr.nfCount');
+  assert.equal(store.notes[1].spent, false, 'Codex M03: rewind below spentNfIndex must clear future spend mark');
+  assert.equal(store.notes[1].spentNfIndex, null);
 
   // L06: strict boolean parsing rejects string "false"
   const serialized = store.toJSON();
@@ -1814,16 +1842,34 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
     );
   }
 
-  // L08 & L09: Mode 1 slotInBundle range check + redacted util.inspect / JSON.stringify
+  // L08, L09 & Claude M1: Mode 1 slotInBundle range check + redacted util.inspect + verifiable JSON.stringify
   const receipt = exportSelectiveDisclosureProof(store.notes[1], fvk.spendPk);
   assert.equal(verifySelectiveDisclosureFieldConsistency(receipt), true);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 4 }), false);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: -1 }), false);
   assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 1.5 }), false);
   const receiptInspect = inspect(receipt);
-  const receiptJson = JSON.stringify(receipt);
+  const receiptJsonStr = JSON.stringify(receipt, (_k, v) =>
+    typeof v === 'bigint' ? v.toString() : v instanceof Uint8Array ? Buffer.from(v).toString('hex') : v,
+  );
+  const receiptParsed = JSON.parse(receiptJsonStr);
   assert.ok(receiptInspect.includes('[REDACTED]'), 'L09: util.inspect must redact Mode 1 receipt');
-  assert.ok(receiptJson.includes('[REDACTED]'), 'L09: JSON.stringify must redact Mode 1 receipt');
+  assert.ok(!receiptJsonStr.includes('[REDACTED]'), 'Claude M1: JSON.stringify must NOT redact verifiable Mode 1 receipt');
+  for (const field of ['recipientSpendPk', 'mint', 'amount', 'tweak', 'effectiveBlinding', 'stealthOwner', 'commitment', 'bundleIndex', 'slotInBundle']) {
+    assert.ok(field in receiptParsed, `Claude M1: serialized Mode 1 receipt missing required field ${field}`);
+  }
+  const reconstructedReceipt = {
+    recipientSpendPk: Uint8Array.from(Buffer.from(receiptParsed.recipientSpendPk, 'hex')),
+    mint: Uint8Array.from(Buffer.from(receiptParsed.mint, 'hex')),
+    amount: BigInt(receiptParsed.amount),
+    tweak: Uint8Array.from(Buffer.from(receiptParsed.tweak, 'hex')),
+    effectiveBlinding: Uint8Array.from(Buffer.from(receiptParsed.effectiveBlinding, 'hex')),
+    stealthOwner: Uint8Array.from(Buffer.from(receiptParsed.stealthOwner, 'hex')),
+    commitment: Uint8Array.from(Buffer.from(receiptParsed.commitment, 'hex')),
+    bundleIndex: BigInt(receiptParsed.bundleIndex),
+    slotInBundle: receiptParsed.slotInBundle,
+  };
+  assert.equal(verifySelectiveDisclosureFieldConsistency(reconstructedReceipt), true);
   assert.equal(receipt.tweak.byteLength, 32, 'L09: direct property access preserved');
 
   // L10: InspectedBearerNote redacts paymentIdDisplay and nullifierPda in inspect & JSON.stringify
@@ -1909,8 +1955,37 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
       mkClient(
         JSON.stringify({
           ok: true,
+          configured: true,
           protocolVersion: PROTOCOL_VERSION,
           cluster: 'mainnet',
+          relayerPubkey: mkPubkey(0x55),
+          balanceSol: null,
+        }),
+      ).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  // Codex L06: getInfo must reject omitted configured or non-null numeric balanceSol
+  await assert.rejects(
+    () =>
+      mkClient(
+        JSON.stringify({
+          ok: true,
+          protocolVersion: PROTOCOL_VERSION,
+          cluster: 'devnet',
+          relayerPubkey: mkPubkey(0x55),
+          balanceSol: null,
+        }),
+      ).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  await assert.rejects(
+    () =>
+      mkClient(
+        JSON.stringify({
+          ok: true,
+          configured: true,
+          protocolVersion: PROTOCOL_VERSION,
+          cluster: 'devnet',
           relayerPubkey: mkPubkey(0x55),
           balanceSol: 1.5,
         }),
@@ -1920,12 +1995,15 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
   const validInfo = await mkClient(
     JSON.stringify({
       ok: true,
+      configured: true,
       protocolVersion: PROTOCOL_VERSION,
       cluster: 'devnet',
       relayerPubkey: mkPubkey(0x55),
-      balanceSol: 1.5,
+      balanceSol: null,
     }),
   ).getInfo('devnet');
   assert.equal(validInfo.cluster, 'devnet');
+  assert.equal(validInfo.configured, true);
+  assert.equal(validInfo.balanceSol, null);
   assert.equal(validInfo.rentSchedule, undefined);
 });

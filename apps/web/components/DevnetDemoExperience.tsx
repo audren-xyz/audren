@@ -1974,7 +1974,9 @@ export function DevnetDemoExperience() {
                                 : 'Prove & broadcast live Devnet Transact'}
                           </button>
                         )}
-                      {pendingTransferSig && sandboxNote?.isLiveDevnet && !noteSpentOnDevnet && (
+                      {pendingTransferSig &&
+                        sandboxNote?.isLiveDevnet &&
+                        (!noteSpentOnDevnet || noteSpentOnDevnet === 'CONFLICT_UNATTRIBUTED') && (
                         <>
                           <button
                             type="button"
@@ -2048,14 +2050,21 @@ export function DevnetDemoExperience() {
                                   json.accounts[0] !== null && json.owners[0] === AUDREN_PROGRAM_ID,
                                 )
                                 if (isSpent) {
-                                  // Nullifier is spent on-chain, but pendingTransferSig is NOT confirmed as the winning tx.
-                                  // Record a conflict without attributing the unconfirmed signature to proof artifacts.
+                                  // Nullifier is spent on-chain, but pendingTransferSig is NOT yet confirmed as the winning tx.
+                                  // Never attach an unverified signature to proof artifacts.
                                   setNoteSpentOnDevnet('CONFLICT_UNATTRIBUTED')
-                                  setPendingTransferSig(null)
                                   setPendingTransferCheckedUnspent(false)
-                                  setErrorMsg(
-                                    `Conflict: this note's nullifier is already spent on Devnet, but tx ${shortHash(pendingTransferSig, 8, 6)} is not confirmed as the winning transaction. Another transaction consumed this note; no unverified signature was attached to the proof artifact.`,
-                                  )
+                                  if (statusJson.failed) {
+                                    setPendingTransferSig(null)
+                                    setErrorMsg(
+                                      `Conflict: this note's nullifier is already spent on Devnet while tx ${shortHash(pendingTransferSig, 8, 6)} failed on-chain. Another transaction consumed this note; no unverified signature was attached to the proof artifact.`,
+                                    )
+                                  } else {
+                                    // Keep pendingTransferSig & recheck control available until attribution positively resolves.
+                                    setErrorMsg(
+                                      `Spent on Devnet: transaction attribution pending for tx ${shortHash(pendingTransferSig, 8, 6)}. No unverified signature was attached to the proof artifact; click "Check Devnet status" again once confirmation settles.`,
+                                    )
+                                  }
                                 } else if (statusJson.failed) {
                                   setPendingTransferSig(null)
                                   setPendingTransferCheckedUnspent(false)

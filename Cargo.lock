@@ -619,7 +619,6 @@ dependencies = [
  "audren-circuits",
  "audren-client",
  "audren-core",
- "bs58",
  "litesvm",
  "rand 0.8.8",
  "serde_json",

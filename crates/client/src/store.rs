@@ -59,26 +59,27 @@ use crate::{
 pub const SUBROOT_CHUNK_LEVELS: usize = 8;
 const MAX_SUBROOTS: u64 = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
 
-fn deserialize_u64_flex<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FlexU64 {
-        Num(u64),
-        Str(String),
+fn parse_canonical_u64_str(s: &str) -> Result<u64, String> {
+    let bytes = s.as_bytes();
+    let valid_canon = bytes == b"0"
+        || (!bytes.is_empty()
+            && (b'1'..=b'9').contains(&bytes[0])
+            && bytes.iter().all(u8::is_ascii_digit));
+    if !valid_canon {
+        return Err("expected canonical base-10 u64 string".to_string());
     }
-    match FlexU64::deserialize(d)? {
-        FlexU64::Num(n) => Ok(n),
-        FlexU64::Str(s) => {
-            let bytes = s.as_bytes();
-            let valid_canon = bytes == b"0"
-                || (!bytes.is_empty()
-                    && (b'1'..=b'9').contains(&bytes[0])
-                    && bytes.iter().all(u8::is_ascii_digit));
-            if !valid_canon {
-                return Err(serde::de::Error::custom("expected canonical base-10 u64 string"));
-            }
-            s.parse::<u64>().map_err(serde::de::Error::custom)
-        }
+    s.parse::<u64>().map_err(|e| e.to_string())
+}
+
+fn deserialize_u64_str<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    let s = String::deserialize(d)?;
+    parse_canonical_u64_str(&s).map_err(serde::de::Error::custom)
+}
+
+fn deserialize_opt_u64_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => parse_canonical_u64_str(&s).map(Some).map_err(serde::de::Error::custom),
     }
 }
 
@@ -100,42 +101,20 @@ fn parse_hex_exact<const N: usize>(s: &str) -> Result<[u8; N], String> {
     Ok(out)
 }
 
-fn deserialize_bytes_flex<'de, D: Deserializer<'de>, const N: usize>(
+fn deserialize_hex_exact<'de, D: Deserializer<'de>, const N: usize>(
     d: D,
 ) -> Result<[u8; N], D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FlexBytes {
-        Arr(Vec<u8>),
-        Hex(String),
-    }
-    match FlexBytes::deserialize(d)? {
-        FlexBytes::Arr(v) => v
-            .try_into()
-            .map_err(|_| serde::de::Error::custom(format!("expected {N} bytes"))),
-        FlexBytes::Hex(s) => parse_hex_exact::<N>(&s).map_err(serde::de::Error::custom),
-    }
+    let s = String::deserialize(d)?;
+    parse_hex_exact::<N>(&s).map_err(serde::de::Error::custom)
 }
 
-fn deserialize_vec_bytes_flex<'de, D: Deserializer<'de>, const N: usize>(
+fn deserialize_vec_hex_exact<'de, D: Deserializer<'de>, const N: usize>(
     d: D,
 ) -> Result<Vec<[u8; N]>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FlexBytes {
-        Arr(Vec<u8>),
-        Hex(String),
-    }
-    let items = Vec::<FlexBytes>::deserialize(d)?;
+    let items = Vec::<String>::deserialize(d)?;
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        let arr = match item {
-            FlexBytes::Arr(v) => v
-                .try_into()
-                .map_err(|_| serde::de::Error::custom(format!("expected {N} bytes")))?,
-            FlexBytes::Hex(s) => parse_hex_exact::<N>(&s).map_err(serde::de::Error::custom)?,
-        };
-        out.push(arr);
+    for s in items {
+        out.push(parse_hex_exact::<N>(&s).map_err(serde::de::Error::custom)?);
     }
     Ok(out)
 }
@@ -143,26 +122,15 @@ fn deserialize_vec_bytes_flex<'de, D: Deserializer<'de>, const N: usize>(
 fn deserialize_opt_frozen_sibs<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<Option<[[u8; 32]; SUBROOT_CHUNK_LEVELS]>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum FlexBytes {
-        Arr(Vec<u8>),
-        Hex(String),
-    }
-    let Some(items) = Option::<Vec<FlexBytes>>::deserialize(d)? else {
+    let Some(items) = Option::<Vec<String>>::deserialize(d)? else {
         return Ok(None);
     };
     if items.len() != SUBROOT_CHUNK_LEVELS {
         return Err(serde::de::Error::custom("expected 8 frozen binary siblings"));
     }
     let mut out = [[0u8; 32]; SUBROOT_CHUNK_LEVELS];
-    for (i, item) in items.into_iter().enumerate() {
-        out[i] = match item {
-            FlexBytes::Arr(v) => v
-                .try_into()
-                .map_err(|_| serde::de::Error::custom("expected 32 bytes"))?,
-            FlexBytes::Hex(s) => parse_hex_exact::<32>(&s).map_err(serde::de::Error::custom)?,
-        };
+    for (i, s) in items.into_iter().enumerate() {
+        out[i] = parse_hex_exact::<32>(&s).map_err(serde::de::Error::custom)?;
     }
     Ok(Some(out))
 }
@@ -191,56 +159,37 @@ impl RootSnapshotChoice {
 }
 
 /// An owned shielded note tracked by `CompactWalletStore` (supports all 3 bundle kinds & all 8 slots).
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OwnedNote {
-    #[serde(alias = "poolId")]
     pub pool_id: u32,
-    #[serde(alias = "bundleIndex", deserialize_with = "deserialize_u64_flex")]
     pub bundle_index: u64,
-    #[serde(alias = "slotInBundle")]
     pub slot_in_bundle: u8,
-    #[serde(alias = "bundleKind")]
     pub bundle_kind: u8,
-    #[serde(default, alias = "memoIndex", deserialize_with = "deserialize_u64_flex")]
     pub memo_index: u64,
-    #[serde(deserialize_with = "deserialize_bytes_flex")]
     pub mint: [u8; 32],
-    #[serde(deserialize_with = "deserialize_u64_flex")]
     pub amount: u64,
-    #[serde(deserialize_with = "deserialize_bytes_flex")]
     pub tweak: [u8; 32],
     /// Effective blinding for `JoinSplitInputWitness`:
     /// - `Deposit` & `Exec` slots 2/3: direct note blinding
     /// - `Transact` slots 0..=2 & `Exec` change slots 0..=1: `P2(raw_blinding, rho_j, DOMAIN_EFF_BLIND)`
-    #[serde(deserialize_with = "deserialize_bytes_flex")]
     pub blinding: [u8; 32],
-    #[serde(alias = "stealthOwner", deserialize_with = "deserialize_bytes_flex")]
     pub stealth_owner: [u8; 32],
-    #[serde(deserialize_with = "deserialize_bytes_flex")]
     pub commitment: [u8; 32],
-    #[serde(alias = "bundleLeaf", deserialize_with = "deserialize_bytes_flex")]
     pub bundle_leaf: [u8; 32],
-    #[serde(deserialize_with = "deserialize_bytes_flex")]
     pub nullifier: [u8; 32],
-    #[serde(default, alias = "sibA", deserialize_with = "deserialize_bytes_flex")]
     pub sib_a: [u8; 32],
-    #[serde(default, alias = "sibB", deserialize_with = "deserialize_bytes_flex")]
     pub sib_b: [u8; 32],
-    #[serde(default, alias = "sibC", deserialize_with = "deserialize_bytes_flex")]
     pub sib_c: [u8; 32],
-    #[serde(default, alias = "producerNf0", deserialize_with = "deserialize_bytes_flex")]
     pub producer_nf0: [u8; 32],
-    #[serde(default, alias = "execOtherOutAmount", deserialize_with = "deserialize_u64_flex")]
     pub exec_other_out_amount: u64,
-    #[serde(default, alias = "execOtherRfdAmount", deserialize_with = "deserialize_u64_flex")]
     pub exec_other_rfd_amount: u64,
-    #[serde(default, alias = "paymentId", deserialize_with = "deserialize_bytes_flex")]
     pub payment_id: [u8; MEMO_PAYMENT_ID_LEN],
-    #[serde(default, alias = "isDynamic")]
     pub is_dynamic: bool,
-    #[serde(default, alias = "isRefund")]
     pub is_refund: bool,
     pub spent: bool,
+    /// Exact global `NullifierPage` index at which this note's spend was observed (enables safe
+    /// snapshot rewind when low-level callers ingest nullifiers ahead of a `TreeState` snapshot).
+    pub spent_nf_index: Option<u64>,
     /// `true` ONLY once the note's ownership (`FullViewingKey`), opening, height-26 Merkle path
     /// against verified `TreeState` peaks (`GlobalRootHistory.A_global`), AND full `NullifierPage`
     /// catch-up have all been verified via [`CompactWalletStore::authenticate_notes_with_fvk`].
@@ -248,14 +197,8 @@ pub struct OwnedNote {
     /// state; restoring from untrusted backups MUST use
     /// [`CompactWalletStore::from_untrusted_cache_with_birthday`], which retains only the
     /// `A_global`-verifiable forest cache and resyncs memos and nullifiers from scratch.
-    #[serde(default)]
     pub authenticated: bool,
     /// Frozen 8-level binary intra-chunk siblings (`256 B`) populated once the 256-bundle chunk seals.
-    #[serde(
-        default,
-        alias = "frozenIntraSiblings",
-        deserialize_with = "deserialize_opt_frozen_sibs"
-    )]
     pub frozen_intra_siblings: Option<[[u8; 32]; SUBROOT_CHUNK_LEVELS]>,
 }
 
@@ -587,6 +530,7 @@ pub fn build_verified_owned_note(
         is_dynamic: dec.is_dynamic,
         is_refund: dec.is_refund,
         spent: false,
+        spent_nf_index: None,
         authenticated: false,
         frozen_intra_siblings: None,
     })
@@ -648,7 +592,7 @@ fn enc_lower_hex(bytes: &[u8]) -> String {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CanonicalWireNote<'a> {
+struct CanonicalWireNote {
     pool_id: u32,
     bundle_index: String,
     slot_in_bundle: u8,
@@ -672,15 +616,146 @@ struct CanonicalWireNote<'a> {
     is_dynamic: bool,
     is_refund: bool,
     spent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    spent_nf_index: Option<String>,
     authenticated: bool,
     frozen_intra_siblings: Option<Vec<String>>,
-    #[serde(skip)]
-    _marker: core::marker::PhantomData<&'a ()>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CanonicalWireNoteDe {
+    pool_id: u32,
+    #[serde(deserialize_with = "deserialize_u64_str")]
+    bundle_index: u64,
+    slot_in_bundle: u8,
+    bundle_kind: u8,
+    #[serde(deserialize_with = "deserialize_u64_str")]
+    memo_index: u64,
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    mint: [u8; 32],
+    #[serde(deserialize_with = "deserialize_u64_str")]
+    amount: u64,
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    tweak: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    blinding: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    stealth_owner: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    commitment: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    bundle_leaf: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    nullifier: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    sib_a: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    sib_b: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    sib_c: [u8; 32],
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    producer_nf0: [u8; 32],
+    #[serde(deserialize_with = "deserialize_u64_str")]
+    exec_other_out_amount: u64,
+    #[serde(deserialize_with = "deserialize_u64_str")]
+    exec_other_rfd_amount: u64,
+    #[serde(deserialize_with = "deserialize_hex_exact")]
+    payment_id: [u8; MEMO_PAYMENT_ID_LEN],
+    is_dynamic: bool,
+    is_refund: bool,
+    spent: bool,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_str")]
+    spent_nf_index: Option<u64>,
+    authenticated: bool,
+    #[serde(deserialize_with = "deserialize_opt_frozen_sibs")]
+    frozen_intra_siblings: Option<[[u8; 32]; SUBROOT_CHUNK_LEVELS]>,
+}
+
+impl From<CanonicalWireNoteDe> for OwnedNote {
+    fn from(n: CanonicalWireNoteDe) -> Self {
+        Self {
+            pool_id: n.pool_id,
+            bundle_index: n.bundle_index,
+            slot_in_bundle: n.slot_in_bundle,
+            bundle_kind: n.bundle_kind,
+            memo_index: n.memo_index,
+            mint: n.mint,
+            amount: n.amount,
+            tweak: n.tweak,
+            blinding: n.blinding,
+            stealth_owner: n.stealth_owner,
+            commitment: n.commitment,
+            bundle_leaf: n.bundle_leaf,
+            nullifier: n.nullifier,
+            sib_a: n.sib_a,
+            sib_b: n.sib_b,
+            sib_c: n.sib_c,
+            producer_nf0: n.producer_nf0,
+            exec_other_out_amount: n.exec_other_out_amount,
+            exec_other_rfd_amount: n.exec_other_rfd_amount,
+            payment_id: n.payment_id,
+            is_dynamic: n.is_dynamic,
+            is_refund: n.is_refund,
+            spent: n.spent,
+            spent_nf_index: n.spent_nf_index,
+            authenticated: n.authenticated,
+            frozen_intra_siblings: n.frozen_intra_siblings,
+        }
+    }
+}
+
+impl From<&OwnedNote> for CanonicalWireNote {
+    fn from(n: &OwnedNote) -> Self {
+        Self {
+            pool_id: n.pool_id,
+            bundle_index: n.bundle_index.to_string(),
+            slot_in_bundle: n.slot_in_bundle,
+            bundle_kind: n.bundle_kind,
+            memo_index: n.memo_index.to_string(),
+            mint: enc_lower_hex(&n.mint),
+            amount: n.amount.to_string(),
+            tweak: enc_lower_hex(&n.tweak),
+            blinding: enc_lower_hex(&n.blinding),
+            stealth_owner: enc_lower_hex(&n.stealth_owner),
+            commitment: enc_lower_hex(&n.commitment),
+            bundle_leaf: enc_lower_hex(&n.bundle_leaf),
+            nullifier: enc_lower_hex(&n.nullifier),
+            sib_a: enc_lower_hex(&n.sib_a),
+            sib_b: enc_lower_hex(&n.sib_b),
+            sib_c: enc_lower_hex(&n.sib_c),
+            producer_nf0: enc_lower_hex(&n.producer_nf0),
+            exec_other_out_amount: n.exec_other_out_amount.to_string(),
+            exec_other_rfd_amount: n.exec_other_rfd_amount.to_string(),
+            payment_id: enc_lower_hex(&n.payment_id),
+            is_dynamic: n.is_dynamic,
+            is_refund: n.is_refund,
+            spent: n.spent,
+            spent_nf_index: n.spent_nf_index.map(|i| i.to_string()),
+            authenticated: n.authenticated,
+            frozen_intra_siblings: n
+                .frozen_intra_siblings
+                .as_ref()
+                .map(|sibs| sibs.iter().map(|s| enc_lower_hex(s)).collect()),
+        }
+    }
+}
+
+impl Serialize for OwnedNote {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        CanonicalWireNote::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for OwnedNote {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        CanonicalWireNoteDe::deserialize(deserializer).map(OwnedNote::from)
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct CanonicalWireStore<'a> {
+struct CanonicalWireStore {
     version: u8,
     pool_id: u32,
     birthday_slot: String,
@@ -690,7 +765,7 @@ struct CanonicalWireStore<'a> {
     next_memo_index: String,
     next_nf_index: String,
     verified_nf_horizon: String,
-    notes: Vec<CanonicalWireNote<'a>>,
+    notes: Vec<CanonicalWireNote>,
 }
 
 #[derive(Deserialize)]
@@ -698,22 +773,21 @@ struct CanonicalWireStore<'a> {
 struct CanonicalWireStoreDe {
     version: u8,
     pool_id: u32,
-    #[serde(deserialize_with = "deserialize_u64_flex")]
+    #[serde(deserialize_with = "deserialize_u64_str")]
     birthday_slot: u64,
-    #[serde(default, deserialize_with = "deserialize_vec_bytes_flex")]
+    #[serde(deserialize_with = "deserialize_vec_hex_exact")]
     finalized_subroots: Vec<[u8; 32]>,
-    #[serde(default, deserialize_with = "deserialize_u64_flex")]
+    #[serde(deserialize_with = "deserialize_u64_str")]
     frontier_bundle_start: u64,
-    #[serde(default, deserialize_with = "deserialize_vec_bytes_flex")]
+    #[serde(deserialize_with = "deserialize_vec_hex_exact")]
     frontier_bundles: Vec<[u8; 32]>,
-    #[serde(default, deserialize_with = "deserialize_u64_flex")]
+    #[serde(deserialize_with = "deserialize_u64_str")]
     next_memo_index: u64,
-    #[serde(default, deserialize_with = "deserialize_u64_flex")]
+    #[serde(deserialize_with = "deserialize_u64_str")]
     next_nf_index: u64,
-    #[serde(default, deserialize_with = "deserialize_u64_flex")]
-    verified_nf_horizon: u64,
-    #[serde(default)]
-    notes: Vec<OwnedNote>,
+    #[serde(default, deserialize_with = "deserialize_opt_u64_str")]
+    verified_nf_horizon: Option<u64>,
+    notes: Vec<CanonicalWireNoteDe>,
 }
 
 impl Serialize for CompactWalletStore {
@@ -755,12 +829,12 @@ impl Serialize for CompactWalletStore {
                     is_dynamic: n.is_dynamic,
                     is_refund: n.is_refund,
                     spent: n.spent,
+                    spent_nf_index: n.spent_nf_index.map(|i| i.to_string()),
                     authenticated: n.authenticated,
                     frozen_intra_siblings: n
                         .frozen_intra_siblings
                         .as_ref()
                         .map(|sibs| sibs.iter().map(|s| enc_lower_hex(s)).collect()),
-                    _marker: core::marker::PhantomData,
                 })
                 .collect(),
         };
@@ -771,26 +845,7 @@ impl Serialize for CompactWalletStore {
 impl<'de> Deserialize<'de> for CompactWalletStore {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = CanonicalWireStoreDe::deserialize(deserializer)?;
-        if raw.version != PROTOCOL_VERSION {
-            return Err(serde::de::Error::custom(format!(
-                "unsupported CompactWalletStore version {} (expected {})",
-                raw.version, PROTOCOL_VERSION
-            )));
-        }
-        let store = Self {
-            pool_id: raw.pool_id,
-            birthday_slot: raw.birthday_slot,
-            finalized_subroots: raw.finalized_subroots,
-            frontier_bundle_start: raw.frontier_bundle_start,
-            frontier_bundles: raw.frontier_bundles,
-            next_memo_index: raw.next_memo_index,
-            next_nf_index: raw.next_nf_index,
-            verified_nf_horizon: raw.verified_nf_horizon,
-            notes: raw.notes,
-        };
-        store
-            .validate_invariants()
-            .map_err(|e| serde::de::Error::custom(e.to_string()))
+        Self::from_wire_de(raw).map_err(|e| serde::de::Error::custom(e.to_string()))
     }
 }
 
@@ -877,6 +932,13 @@ impl CompactWalletStore {
             {
                 return Err(ClientError::InvalidFieldElement);
             }
+            if let Some(nf_idx) = note.spent_nf_index {
+                if !note.spent || nf_idx >= self.next_nf_index {
+                    return Err(ClientError::InvalidEncoding(
+                        "store note spent_nf_index out of range",
+                    ));
+                }
+            }
             if let Some(ref sibs) = note.frozen_intra_siblings {
                 for s in sibs {
                     if !audren_core::is_canonical_fr(s) {
@@ -891,9 +953,30 @@ impl CompactWalletStore {
         Ok(self)
     }
 
+    fn from_wire_de(raw: CanonicalWireStoreDe) -> Result<Self, ClientError> {
+        if raw.version != PROTOCOL_VERSION {
+            return Err(ClientError::InvalidEncoding(
+                "unsupported CompactWalletStore version (expected 2)",
+            ));
+        }
+        let store = Self {
+            pool_id: raw.pool_id,
+            birthday_slot: raw.birthday_slot,
+            finalized_subroots: raw.finalized_subroots,
+            frontier_bundle_start: raw.frontier_bundle_start,
+            frontier_bundles: raw.frontier_bundles,
+            next_memo_index: raw.next_memo_index,
+            next_nf_index: raw.next_nf_index,
+            verified_nf_horizon: raw.verified_nf_horizon.unwrap_or(0),
+            notes: raw.notes.into_iter().map(OwnedNote::from).collect(),
+        };
+        store.validate_invariants()
+    }
+
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, ClientError> {
-        serde_json::from_slice(bytes)
-            .map_err(|_| ClientError::InvalidEncoding("deserialize store"))
+        let raw: CanonicalWireStoreDe = serde_json::from_slice(bytes)
+            .map_err(|_| ClientError::InvalidEncoding("deserialize store"))?;
+        Self::from_wire_de(raw)
     }
 
     /// Restore ONLY the `A_global`-verifiable forest cache (`finalized_subroots`,
@@ -1935,8 +2018,24 @@ impl CompactWalletStore {
             }
         }
         // Reconcile any unverified nullifiers ingested past `tree_hdr.nf_count` back to the
-        // authenticated snapshot head so future memos never skip nullifiers beyond this snapshot.
+        // authenticated snapshot head, reversing spend marks observed at `nf_index >= tree_hdr.nf_count`.
         if staged.next_nf_index > tree_hdr.nf_count {
+            for note in &mut staged.notes {
+                if note.spent {
+                    match note.spent_nf_index {
+                        Some(idx) if idx >= tree_hdr.nf_count => {
+                            note.spent = false;
+                            note.spent_nf_index = None;
+                        }
+                        Some(_) => {}
+                        None => {
+                            return Err(ClientError::InvalidEncoding(
+                                "cannot rewind snapshot past spent note without spent_nf_index",
+                            ));
+                        }
+                    }
+                }
+            }
             staged.next_nf_index = tree_hdr.nf_count;
         }
         staged.verified_nf_horizon = staged.next_nf_index.min(tree_hdr.nf_count);
@@ -2001,7 +2100,7 @@ impl CompactWalletStore {
 
         let cap_nf = max_nf_index.unwrap_or(u64::MAX);
         let mut pending_next_nf = self.next_nf_index;
-        let mut to_mark: Vec<usize> = Vec::new();
+        let mut to_mark: Vec<(usize, u64)> = Vec::new();
 
         for (seq, raw) in sorted {
             if raw.len() != NF_PAGE_LEN
@@ -2029,22 +2128,26 @@ impl CompactWalletStore {
             let limit_slot = limit_u64.saturating_sub(page_base) as usize;
 
             for slot in start_slot..limit_slot {
+                let nf_idx = page_base + slot as u64;
                 let mut p = [0u8; NF_PREFIX_LEN];
                 p.copy_from_slice(
                     &raw[NF_OFF_PREFIXES + slot * NF_PREFIX_LEN
                         ..NF_OFF_PREFIXES + (slot + 1) * NF_PREFIX_LEN],
                 );
                 if let Some(idxs) = prefix_to_notes.get(&p) {
-                    to_mark.extend_from_slice(idxs);
+                    for &ni in idxs {
+                        to_mark.push((ni, nf_idx));
+                    }
                 }
-                pending_next_nf = page_base + slot as u64 + 1;
+                pending_next_nf = nf_idx + 1;
             }
         }
 
         let mut marked = 0usize;
-        for ni in to_mark {
+        for (ni, nf_idx) in to_mark {
             if !self.notes[ni].spent {
                 self.notes[ni].spent = true;
+                self.notes[ni].spent_nf_index = Some(nf_idx);
                 marked += 1;
             }
         }
@@ -2984,6 +3087,7 @@ mod tests {
                 is_dynamic: false,
                 is_refund: false,
                 spent: false,
+                spent_nf_index: None,
                 authenticated: true,
                 frozen_intra_siblings: None,
             });
@@ -3084,6 +3188,7 @@ mod tests {
             is_dynamic: false,
             is_refund: false,
             spent: false,
+            spent_nf_index: None,
             authenticated: true,
             frozen_intra_siblings: None,
         };
@@ -3277,8 +3382,11 @@ mod tests {
             bad["version"] = serde_json::json!(bad_ver);
             let bad_bytes = serde_json::to_vec(&bad).unwrap();
             assert!(
-                CompactWalletStore::from_json_bytes(&bad_bytes).is_err(),
-                "must reject version={bad_ver}"
+                matches!(
+                    CompactWalletStore::from_json_bytes(&bad_bytes),
+                    Err(ClientError::InvalidEncoding(msg)) if msg.contains("unsupported CompactWalletStore version")
+                ),
+                "must propagate specific unsupported version error for version={bad_ver}"
             );
             assert!(
                 serde_json::from_slice::<CompactWalletStore>(&bad_bytes).is_err(),
@@ -3292,15 +3400,21 @@ mod tests {
             assert!(CompactWalletStore::from_json_bytes(&missing_bytes).is_err());
             assert!(serde_json::from_slice::<CompactWalletStore>(&missing_bytes).is_err());
         }
+        // Reject partial/non-canonical JSON (missing required fields, numeric u64s, snake_case) matching TS (L8)
+        assert!(CompactWalletStore::from_json_bytes(br#"{"version":2,"poolId":0,"birthdaySlot":0}"#).is_err());
+        assert!(CompactWalletStore::from_json_bytes(br#"{"version":2,"poolId":0,"birthdaySlot":"0"}"#).is_err());
 
-        // 6. Reject non-canonical producerNf0 on import (L07)
+        // 6. Reject non-canonical producerNf0 with specific InvalidFieldElement error (L07 + Claude L7)
         {
             let mut bad_nf0 = json_val.clone();
             bad_nf0["notes"][0]["producerNf0"] = serde_json::json!("ff".repeat(32));
             let bad_bytes = serde_json::to_vec(&bad_nf0).unwrap();
             assert!(
-                CompactWalletStore::from_json_bytes(&bad_bytes).is_err(),
-                "must reject non-canonical producerNf0"
+                matches!(
+                    CompactWalletStore::from_json_bytes(&bad_bytes),
+                    Err(ClientError::InvalidFieldElement)
+                ),
+                "must propagate InvalidFieldElement for non-canonical producerNf0"
             );
         }
     }
@@ -3372,8 +3486,20 @@ mod tests {
             .ingest_memo_pages(&fvk, &[(0, mm_page.as_slice())], &[(0, bn_page.as_slice())], &[], &[], None)
             .unwrap();
 
-        // Simulate store having ingested 2 nullifiers while the supplied TreeState snapshot only has nf_count = 1
-        store.next_nf_index = 2;
+        // Simulate store having ingested 2 nullifiers (slot 0 unrelated, slot 1 spending our note)
+        // while the supplied TreeState snapshot only has nf_count = 1 (Codex M03):
+        let mut nf_page = vec![0u8; NF_PAGE_LEN];
+        nf_page[PG_OFF_MAGIC..PG_OFF_MAGIC + 8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+        nf_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&2u16.to_le_bytes());
+        nf_page[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].fill(0xAA);
+        let note_nf = store.notes[0].nullifier;
+        nf_page[NF_OFF_PREFIXES + NF_PREFIX_LEN..NF_OFF_PREFIXES + 2 * NF_PREFIX_LEN]
+            .copy_from_slice(&note_nf[0..NF_PREFIX_LEN]);
+        assert_eq!(store.ingest_nullifier_pages(&[(0, nf_page.as_slice())], None).unwrap(), 1);
+        assert!(store.notes[0].spent);
+        assert_eq!(store.notes[0].spent_nf_index, Some(1));
+        assert_eq!(store.next_nf_index, 2);
         store.verified_nf_horizon = 0;
 
         let mut peaks = [Fr::zero(); TOTAL_PEAKS];
@@ -3431,6 +3557,10 @@ mod tests {
         assert_eq!(
             store.verified_nf_horizon, 1,
             "verified_nf_horizon must never exceed snapshot nf_count"
+        );
+        assert!(
+            !store.notes[0].spent && store.notes[0].spent_nf_index.is_none(),
+            "Codex M03: rewinding snapshot below spent_nf_index must reverse the future spend mark"
         );
     }
 }
