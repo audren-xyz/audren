@@ -177,7 +177,7 @@ jobs:
         run: swift test
 
   typescript-and-web:
-    name: TypeScript SDK, Relayer & Web App Build
+    name: TypeScript SDK & Web App Build
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:

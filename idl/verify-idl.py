@@ -642,6 +642,23 @@ def main() -> None:
         sys.exit('verify-idl invariant failed: wasm_sha256 in worker_js_txt and f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}" in worker_js_txt')
     if not (upk_sha256 in worker_js_txt and f"CANONICAL_UPK_BYTES = {len(upk_bytes)}" in worker_js_txt):
         sys.exit('verify-idl invariant failed: upk_sha256 in worker_js_txt and f"CANONICAL_UPK_BYTES = {len(upk_bytes)}" in worker_js_txt')
+    sdk_worker_ts_txt = (ROOT / "packages" / "sdk" / "src" / "prover-worker.ts").read_text(encoding="utf-8")
+    sdk_worker_norm = re.sub(r"(?<=\d)_(?=\d)", "", sdk_worker_ts_txt)
+    for expected_snippet in (
+        f"CANONICAL_WASM_BYTES = {len(wasm_bytes)}",
+        wasm_sha256,
+        f"CANONICAL_UPK_BYTES = {len(upk_bytes)}",
+        upk_sha256,
+        f"CANONICAL_PK_BYTES = {len(pk_bytes)}",
+        pk_sha256,
+        "WASM_ABI_VERSION = 2",
+        "WITNESS_TOTAL_BYTES = 4457",
+        "PROVE_OUTPUT_BYTES = 480",
+    ):
+        require(
+            expected_snippet in sdk_worker_norm,
+            f"packages/sdk/src/prover-worker.ts missing/drifted canonical constant: {expected_snippet}",
+        )
     for rel_pin_file in (
         "apps/web/public/wasm/prover-worker.js",
         "apps/web/lib/audren-prover.ts",
@@ -1035,7 +1052,7 @@ def main() -> None:
         if key in scanned_bins:
             continue
         if not bp.is_file():
-            require(not required, f"Zero-BN254 Binary Gate FAILED: required binary missing at {bp}")
+            require(not required, f"BLS12-381 Binary Gate FAILED: required binary missing at {bp}")
             continue
         scanned_bins.add(key)
         raw = bp.read_bytes()
@@ -1043,7 +1060,7 @@ def main() -> None:
         for forbidden_bin in (b"ark_bn254", b"alt_bn128", b"sol_poseidon"):
             require(
                 forbidden_bin not in raw_lower,
-                f"Zero-BN254 Binary Gate FAILED: found `{forbidden_bin.decode()}` inside {bp}",
+                f"BLS12-381 Binary Gate FAILED: found `{forbidden_bin.decode()}` inside {bp}",
             )
         if is_elf or bp.suffix == ".so":
             require(
@@ -1056,7 +1073,7 @@ def main() -> None:
             for sc_name, sc_le in forbidden_syscall_hashes:
                 require(
                     sc_name.encode("ascii") not in raw and sc_le not in raw,
-                    f"Zero-BN254 ELF Gate FAILED: forbidden BN254/Poseidon syscall `{sc_name}` referenced in {bp}",
+                    f"BLS12-381 ELF Gate FAILED: forbidden BN254/Poseidon syscall `{sc_name}` referenced in {bp}",
                 )
             require(
                 b"audren_pq1_pool" in raw and bls_pairing_hash_le in raw and frozen_vk_gt_bytes in raw,

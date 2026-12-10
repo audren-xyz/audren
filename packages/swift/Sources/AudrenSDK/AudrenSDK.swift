@@ -7466,7 +7466,7 @@ extension FfiPreparedDynamicBearerDeposit: CustomStringConvertible, CustomDebugS
 
 extension FfiInspectedBearerNote: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
-        "FfiInspectedBearerNote(status=\(status), network=\(network), poolId=\(poolId), bundleIndex=\(bundleIndex), slotInBundle=\(slotInBundle), mintB58=\(mintB58), amount=\(amount), paymentIdDisplay=\(String(describing: paymentIdDisplay)), isDynamic=\(isDynamic), nullifierPda=\(nullifierPda), tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
+        "FfiInspectedBearerNote(status=\(status), network=\(network), poolId=\(poolId), bundleIndex=\(bundleIndex), slotInBundle=\(slotInBundle), mintB58=\(mintB58), amount=\(amount), paymentIdDisplay=<REDACTED>, isDynamic=\(isDynamic), nullifierPda=<REDACTED>, tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
     }
     public var debugDescription: String { description }
 }

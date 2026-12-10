@@ -57,7 +57,7 @@ let cp = verify_root_checkpoint_with_vk(
     &checkpoint_seed_hash,
     &expected_a_global_48,
     &expected_sha256_root_32,
-    Some(0), // expected_vk_id (use verify_root_checkpoint or None ONLY for archival inspection)
+    Some(0), // expected_vk_id (use verify_root_checkpoint_any_vk or None ONLY for archival inspection)
 )?;
 ```
 

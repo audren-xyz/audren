@@ -183,13 +183,14 @@ function buildPoolFixture(keys, amounts) {
   // Slot entry 0: a_global(48) + slot(8)
   rootsRaw.set(aGlobal, RT_OFF_SLOT_RING);
   rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
-  // Epoch entry 0: a_global(48) + sha256_root(32) + epoch_id(8) + slot(8)
+  // Epoch entry 0: a_global(48) + sha256_root(32) + slot(8) + reserved(8 zero bytes)
   rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING);
   rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48);
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 10n, true);
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 0n, true);
 
   const roots = decodeGlobalRootHistory(rootsRaw);
+  assert.equal(roots.epochRing[0].slot, 480n);
   const store = new CompactWalletStore(0);
   store.ingestBundlePages([{ pageSeq: 0n, data: bundlePage }]);
   store.ingestMemoPages({

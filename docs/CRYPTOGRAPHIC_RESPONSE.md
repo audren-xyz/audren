@@ -47,7 +47,7 @@
 3. **Self-owned notes and local storage use PQ symmetric cryptography automatically.**  
    Deposits to self and change notes use `nk`-keyed ChaCha20-Poly1305 (or `AUDQDYN1`/`AUDQRFD1` dynamic masks for swaps/refunds) — zero X-Wing capsule rent overhead unless you explicitly opt into constant-shape padding (`encryptSelfChangeWithXWingPadding`).
 4. **Sweep idle `DefiSessionKeypair` wallets back into the shielded pool and verify origins.**  
-   Deterministic DeFi session wallets (`DefiSessionKeypair`) are ordinary Solana `Ed25519` accounts. Wallet-derivation prompts in the Web Vault explicitly name the origin domain, cluster, and wallet address — only sign them on `https://audren.xyz` or a local self-hosted instance, and prefer a standalone random-seed local vault with an encrypted backup for significant balances (because any signature over the identical text derives spend authority).
+   Deterministic DeFi session wallets (`DefiSessionKeypair`) are ordinary Solana `Ed25519` accounts. Wallet-derivation prompts in the Web Vault bind the cluster and wallet address so recovery works across `https://audren.xyz` and self-hosted mirrors — only sign them on a trusted origin, and prefer a standalone random-seed local vault with an encrypted backup for significant balances (because any signature over the identical text derives spend authority).
 
 ### 2.2 For Institutions, Treasury Teams & Verifiers
 
@@ -68,7 +68,7 @@
    Follow the **T1 vs. T3 Guardrail** in [Section 5](#5-threat-scenarios-operator-playbooks--stark-cutover-runbook): never pin `P-256` edge certs or restrict JWTs to `EdDSA`/`ES256` when responding to a 256-bit ECC advisory.
 3. **Isolate hot fee-payer float from accumulated fee revenue.**  
    Keep `RELAYER_SECRETS_JSON` funded only with operational SOL (`~0.15–0.25 SOL`), route revenue to a cold/hardware `FEE_OWNER_PUBKEY`, and use read-only `RELAYER_FVK_JSON` (zero spend capability) for shielded `cm2` fee verification (which decapsulates the `1,120 B` X-Wing capsule on `cm2` and rejects self-memos or dynamic memos).
-4. **Run `audren-xyz/gateway` (`audren-gateway/v1`, `@audren-xyz/gateway-core@2.0.1`).**  
+4. **Run `audren-xyz/gateway` (`audren-gateway/v1`, `@audren-xyz/gateway-core@2.0.2`).**  
    Audren Gateway enforces `audren_pq1_*` PDA allowlists, instruction tags `0x14`/`0x15` (rejecting all other tags), calibrated compute-unit caps (`<= 1,400,000 CU`), 2-capsule X-Wing `cm2` fee verification, and pre-flight `PAUSE_SOFT`/`PAUSE_HARD_FREEZE` + `VaultGuard` checks.
 
 ---
@@ -209,8 +209,8 @@ Applies to all 4 Cloudflare Workers hostnames: `audren.xyz`, `www.audren.xyz`, `
 Secret names: **`RELAYER_SECRETS_JSON`** + **`FEE_OWNER_PUBKEY`** on standalone `audren-xyz/gateway` (`gateway.audren.xyz` / `devnet-gateway.audren.xyz`).
 
 1. Generate a fresh `Ed25519` hot fee-payer (`NEW`) funded with `0.15–0.25 SOL`; keep `FEE_OWNER_PUBKEY` pointed at a separate cold/hardware address.
-2. Upload **`["<NEW_B64>","<OLD_B64>"]`** so in-flight `ctx_hash`-bound transactions referencing `OLD` still confirm. Wait **60 seconds**.
-3. Upload **`["<NEW_B64>"]`** to remove `OLD` from active signing, wait **120 seconds** (`REFILL_LOCK_TTL_MS = 120_000`), then sweep remaining SOL and token ATAs from `OLD` to cold storage.
+2. Upload **`["<NEW_B64>","<OLD_B64>"]`** AND set **`DRAINING_RELAYER_PUBKEYS="<OLD_PUBKEY>"`** so `/v1/info` and `/v1/fee-quote` immediately stop issuing new quotes for `OLD` (even on explicit `?relayerPubkey=<OLD_PUBKEY>`) while `/v1/relay/submit` continues signing in-flight `ctx_hash`-bound quotes referencing `OLD`. Wait **`>= 90` seconds** (`> 60 s` quote TTL).
+3. Upload **`["<NEW_B64>"]`** and clear **`DRAINING_RELAYER_PUBKEYS=""`** to remove `OLD` from active signing, wait **120 seconds** (`REFILL_LOCK_TTL_MS = 120_000`), then sweep remaining SOL and token ATAs from `OLD` to cold storage.
 
 #### Screening Snapshot Signing Key Rollover (`SCREENING_SIGNING_PUBKEY_HEX`)
 

@@ -83,7 +83,7 @@ pub fn prepare_escrow_accounts_for_audren(
         .collect()
 }
 
-/// Protocol-neutral prepared DeFi action bundle for arbitrary `ExecViaEscrow` (`Tag 6`) CPIs
+/// Protocol-neutral prepared DeFi action bundle for arbitrary `ExecViaEscrow` (`Tag 0x15`) CPIs
 /// (AMMs, CLOBs, lending markets, yield vaults, LST staking, loan repayments, native-SOL protocols).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedExecAction {
@@ -99,11 +99,11 @@ pub struct PreparedExecAction {
     pub router_accounts: Vec<AudrenAccountMeta>,
 }
 
-/// Validate and normalize ANY arbitrary external DeFi CPI for `ExecViaEscrow` (`Tag 6`),
+/// Validate and normalize ANY arbitrary external DeFi CPI for `ExecViaEscrow` (`Tag 0x15`),
 /// enforcing the on-chain target program denylist, forbidding Audren custody PDAs from appearing
 /// inside `router_accounts`, stripping `is_signer` from `escrow_pda`, and normalizing Solana's
 /// transaction-wide writability promotion identically to `try_compute_exec_ctx_hash` /
-/// `try_build_exec_via_escrow_v2`.
+/// `try_build_exec_via_escrow`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_exec_via_escrow_action(
     program_id: &Address,

@@ -1130,6 +1130,7 @@ async function syncCompactWalletStoreUnlocked(
   store.frontierBundles = working.frontierBundles;
   store.nextMemoIndex = working.nextMemoIndex;
   store.nextNfIndex = working.nextNfIndex;
+  store.verifiedNfHorizon = working.verifiedNfHorizon;
   store.notes = working.notes;
 
   return {

@@ -70,7 +70,7 @@ export const FAQS: readonly FaqItem[] = [
     category: 'custody',
     catLabel: 'Custody, setup & audits',
     q: 'Is it safe to sign the Audren vault message?',
-    a: 'Only on audren.xyz or a copy you host yourself. When you unlock with a Solana wallet (Phantom, Solflare, or Backpack), the signature over the Audren Vault Key Derivation message becomes your Audren key. The prompt explicitly names the website origin, cluster, and wallet address so you can verify what you are signing, yet any phishing site that tricks you into signing that identical text can derive the same keys and spend your private notes. For significant balances, prefer a standalone random-seed local vault with an exported encrypted backup rather than wallet-signature derivation.',
+    a: 'Only on audren.xyz or a copy you host yourself. When you unlock with a Solana wallet (Phantom, Solflare, or Backpack), the signature over the Audren Vault Key Derivation message (which binds your selected cluster and Solana wallet address so you can also recover across self-hosted mirrors) becomes your Audren key. Any phishing site that tricks you into signing that identical text can derive the same keys and spend your private notes. For significant balances, prefer a standalone random-seed local vault with an exported encrypted backup rather than wallet-signature derivation.',
   },
   {
     id: 'payment-memos',

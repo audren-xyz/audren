@@ -151,37 +151,53 @@ async function idbDelete(key: string): Promise<void> {
     if (localStorageErr) throw localStorageErr
     return
   }
-  await new Promise<void>((resolve, reject) => {
-    let settled = false
-    const closeDb = () => {
-      try {
-        db.close()
-      } catch {
-        // ignore
+  let idbErr: unknown = null
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false
+      const closeDb = () => {
+        try {
+          db.close()
+        } catch {
+          // ignore
+        }
       }
-    }
-    const done = () => {
-      if (settled) return
-      settled = true
-      closeDb()
-      resolve()
-    }
-    const fail = (err: unknown) => {
-      if (settled) return
-      settled = true
-      closeDb()
-      reject(err instanceof Error ? err : new Error('Failed to clear IndexedDB vault cache'))
-    }
-    try {
-      const tx = db.transaction(IDB_STORE, 'readwrite')
-      tx.objectStore(IDB_STORE).delete(key)
-      tx.oncomplete = done
-      tx.onerror = () => fail(tx.error ?? new Error('IndexedDB delete transaction failed'))
-      tx.onabort = () => fail(tx.error ?? new Error('IndexedDB delete transaction aborted'))
-    } catch (err) {
-      fail(err)
-    }
-  })
+      const done = () => {
+        if (settled) return
+        settled = true
+        closeDb()
+        resolve()
+      }
+      const fail = (err: unknown) => {
+        if (settled) return
+        settled = true
+        closeDb()
+        reject(err instanceof Error ? err : new Error('Failed to clear IndexedDB vault cache'))
+      }
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite')
+        tx.objectStore(IDB_STORE).delete(key)
+        tx.oncomplete = done
+        tx.onerror = () => fail(tx.error ?? new Error('IndexedDB delete transaction failed'))
+        tx.onabort = () => fail(tx.error ?? new Error('IndexedDB delete transaction aborted'))
+      } catch (err) {
+        fail(err)
+      }
+    })
+  } catch (err) {
+    idbErr = err
+  }
+  if (idbErr && localStorageErr) {
+    throw new Error(
+      `Failed to clear both IndexedDB and localStorage vault cache copies (${idbErr instanceof Error ? idbErr.message : String(idbErr)}; ${localStorageErr instanceof Error ? localStorageErr.message : String(localStorageErr)})`,
+    )
+  }
+  if (idbErr) throw idbErr
+  if (localStorageErr) {
+    throw localStorageErr instanceof Error
+      ? localStorageErr
+      : new Error('Failed to clear fallback localStorage vault cache copy')
+  }
 }
 
 const COMPACT_STORE_KDF = 'nk-pq1' as const
@@ -361,7 +377,7 @@ function sanitizePersistedMintMeta(parsed: unknown): Record<string, PersistedMin
       typeof m.decimals === 'number' &&
       Number.isInteger(m.decimals) &&
       m.decimals >= 0 &&
-      m.decimals <= 18 &&
+      m.decimals <= 255 &&
       typeof m.symbol === 'string' &&
       typeof m.name === 'string' &&
       typeof m.tokenProgram === 'string'

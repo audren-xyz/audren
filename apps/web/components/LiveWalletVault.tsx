@@ -479,7 +479,7 @@ function getSwapQuickOutputs(cluster: SolanaCluster): ReadonlyArray<{ label: str
 }
 
 function parseValidDecimals(raw: unknown): number | undefined {
-  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 18 ? raw : undefined
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 255 ? raw : undefined
 }
 
 function parseBigIntSafe(raw: string | null | undefined): bigint | null {
@@ -596,11 +596,11 @@ function computeMaxAllowedRelayerFee(previewFee: bigint, decimals: number): bigi
   // Never allow a silent Sponsored (0) -> Self-Paying (> 0) transition without explicit confirmation
   // (also closes 1-whole-token dust-cushion bypass on 0-decimal mints).
   if (previewFee <= 0n) return 0n
-  const safeDec = Number.isInteger(decimals) ? Math.max(0, Math.min(18, decimals)) : 9
+  const safeDec = Number.isInteger(decimals) ? Math.max(0, Math.min(255, decimals)) : 9
   const dustExp = Math.max(0, safeDec - 4)
   const rawDust = 10n ** BigInt(dustExp)
-  // Bound dust cushion by previewFee so a 1-base-unit preview on an unhydrated 18-decimal mint
-  // can never silently permit a 10^14x fee jump while preserving full 0.0001-token headroom on normal fees.
+  // Bound dust cushion by previewFee so a 1-base-unit preview on an unhydrated high-decimal mint
+  // can never silently permit a huge fee jump while preserving full 0.0001-token headroom on normal fees.
   const dustCushion = rawDust < previewFee ? rawDust : previewFee
   return (previewFee * 125n) / 100n + dustCushion
 }
@@ -1194,7 +1194,6 @@ function clearKnownKemRegistryCache(): void {
 
 async function resolveFullRecipientAddress(
   rawAddr: string,
-  nkBytes: Uint8Array,
   fetcher: AccountBatchFetcher,
   scopeKey: string,
   candidateExistingPdas?: readonly string[],
@@ -1614,7 +1613,7 @@ export function LiveWalletVault({
   type PendingInvoiceSendState = {
     signature: string | null
     cluster: SolanaCluster
-    address: string
+    address?: string
     mint?: string
     amountBase?: bigint
     memo?: string
@@ -1641,15 +1640,13 @@ export function LiveWalletVault({
         .then((storageKey) => {
           try {
             if (next) {
+              // Persist ONLY minimal reconciliation identifiers (zero plaintext recipient, mint, amount, or memo)
+              // so locking the Vault never leaves private invoice metadata readable in sessionStorage.
               window.sessionStorage.setItem(
                 storageKey,
                 JSON.stringify({
                   signature: next.signature,
                   cluster: next.cluster,
-                  address: next.address,
-                  mint: next.mint,
-                  amountBase: next.amountBase !== undefined ? next.amountBase.toString() : undefined,
-                  memo: next.memo,
                   nf0Pda: next.nf0Pda,
                   conflict: Boolean(next.conflict),
                 }),
@@ -2174,17 +2171,12 @@ export function LiveWalletVault({
           const parsed = JSON.parse(raw) as {
             signature?: unknown
             cluster?: unknown
-            address?: unknown
-            mint?: unknown
-            amountBase?: unknown
-            memo?: unknown
             nf0Pda?: unknown
             conflict?: unknown
           }
           if (
             parsed &&
             parsed.cluster === targetCluster &&
-            typeof parsed.address === 'string' &&
             typeof parsed.nf0Pda === 'string' &&
             parsed.nf0Pda.length > 0 &&
             (parsed.signature === null || typeof parsed.signature === 'string')
@@ -2192,13 +2184,6 @@ export function LiveWalletVault({
             const restored: PendingInvoiceSendState = {
               signature: parsed.signature,
               cluster: targetCluster,
-              address: parsed.address,
-              mint: typeof parsed.mint === 'string' ? parsed.mint : undefined,
-              amountBase:
-                typeof parsed.amountBase === 'string' && /^\d+$/.test(parsed.amountBase)
-                  ? BigInt(parsed.amountBase)
-                  : undefined,
-              memo: typeof parsed.memo === 'string' ? parsed.memo : undefined,
               nf0Pda: parsed.nf0Pda,
               conflict: Boolean(parsed.conflict),
             }
@@ -3530,7 +3515,9 @@ export function LiveWalletVault({
     setSendMemoText('')
     setPaymentRequestBanner(null)
     paymentRequestRef.current = null
-    setPendingInvoiceSend(null)
+    // Preserve the previous cluster's persisted pending-send guard in sessionStorage so returning
+    // to that cluster restores the reconciliation lock instead of deleting it.
+    setPendingInvoiceSend(null, { persist: false })
     setCheckingPendingInvoice(false)
     setWithdrawAmount('')
     setSwapAmount('')
@@ -4005,17 +3992,9 @@ export function LiveWalletVault({
     let bufView: Uint8Array | null = null
     let digest: Uint8Array | null = null
     try {
-      const originHost =
-        typeof window !== 'undefined' && window.location.host ? window.location.host : 'audren.xyz'
-      const msg = [
-        'Audren Vault Key Derivation',
-        `Domain: ${originHost}`,
-        `Cluster: ${targetCluster}`,
-        `Wallet: ${targetWallet}`,
-        '',
-        'WARNING: This signature derives your shielded vault spend keys.',
-        `Only sign on ${originHost}. Never sign this message on any other site.`,
-      ].join('\n')
+      // Exact canonical released v2.0.0 key-derivation prompt (binds cluster + wallet so users
+      // recover identical vaults across audren.xyz and self-hosted mirrors).
+      const msg = `Audren Vault Key Derivation\nCluster: ${targetCluster}\nWallet: ${targetWallet}`
       sig = await signUtf8MessageWithWallet(connected, msg)
       if (
         clusterRef.current !== targetCluster ||
@@ -5620,7 +5599,6 @@ export function LiveWalletVault({
         mergedLookupTables,
       )
       if (!isSessionStillValid()) return null
-      params.onBroadcastStart?.()
       setStatusMsg('Step 1 of 2: Confirming setup transaction on Solana…')
       const sentPre = await sendAndConfirmSignedTransactions(params.targetCluster, signedPre)
       const preSig = sentPre[0]?.signature
@@ -5665,6 +5643,7 @@ export function LiveWalletVault({
           mergedLookupTables,
         )
         if (!isSessionStillValid()) return null
+        params.onBroadcastStart?.()
         setStatusMsg('Step 2 of 2: Broadcasting main transaction to Solana…')
         const sentMain = await sendAndConfirmSignedTransactions(params.targetCluster, signedMain)
         const last = sentMain[sentMain.length - 1]
@@ -6038,7 +6017,6 @@ export function LiveWalletVault({
         if (!isSelfAddr) {
           resolvedThirdParty = await resolveFullRecipientAddress(
             depositCustomRecipient.trim(),
-            keys.nkBytes,
             fetcher,
             `${targetCluster}:${keys.address}`,
           )
@@ -6368,6 +6346,7 @@ export function LiveWalletVault({
     const isPreSubmitActive = () => (useRelayer ? isVaultActive() : isSessionActive())
     const initialMaxWithdraw = lastQuotedMaxWithdrawRef.current
     let broadcastStarted = false
+    let mainRelaySubmitted = false
     let provedNf0Pda: string | null = null
     setBusy(true)
     setErrorMsg(null)
@@ -7160,7 +7139,6 @@ export function LiveWalletVault({
           } else {
             const fullRec = await resolveFullRecipientAddress(
               sendRecipient.trim(),
-              keys.nkBytes,
               fetcher,
               `${targetCluster}:${keys.address}`,
             )
@@ -7202,7 +7180,6 @@ export function LiveWalletVault({
           if (hasShieldedCm2Fee && feeShieldedAddr) {
             const fullFeeRec = await resolveFullRecipientAddress(
               feeShieldedAddr,
-              keys.nkBytes,
               fetcher,
               `${targetCluster}:${keys.address}`,
             )
@@ -7384,6 +7361,7 @@ export function LiveWalletVault({
         )
         if (!isVaultActive()) return
         setStatusMsg('Submitting zero-signer proof to Audren Gateway…')
+        mainRelaySubmitted = true
         const sub = await relayClient.submitRelayedInstruction({
           cluster: targetCluster,
           instructionDataB64: toBase64(ix.data),
@@ -7543,13 +7521,42 @@ export function LiveWalletVault({
       if (!isVaultActive()) return
       await refreshPoolAndBalances(targetCluster, connectedAddrRef.current)
     } catch (err) {
-      if (useRelayer || broadcastStarted ? isVaultActive() : isSessionActive()) {
-        const isAmbiguousTransport =
+      if (useRelayer || broadcastStarted || mainRelaySubmitted ? isVaultActive() : isSessionActive()) {
+        const DEFINITIVE_PRE_BROADCAST_GATEWAY_CODES = new Set([
+          'LOW_BALANCE',
+          'POOL_PAUSED',
+          'NOT_CONFIGURED',
+          'GUARD_UNAVAILABLE',
+          'SCREENING_UNAVAILABLE',
+          'REVERT_BURN_CIRCUIT_BREAKER',
+          'RPC_CLUSTER_MISMATCH',
+          'AUTH_REQUIRED',
+          'POLICY_DENIED',
+          'RATE_LIMITED',
+          'HOLDINGS_PROOF_REQUIRED',
+          'INVALID_HOLDINGS_PROOF',
+          'HOLDINGS_VERIFICATION_UNAVAILABLE',
+          'PAYMENT_REQUIRED',
+          'INVALID_REQUEST',
+          'BAD_REQUEST',
+          'TX_TOO_LARGE',
+          'INSUFFICIENT_FEE',
+        ])
+        const relayDefinitivelyUnsent =
+          !mainRelaySubmitted ||
           (err instanceof AudrenGatewayError &&
-            (err.code === 'BROADCAST_AMBIGUOUS' ||
-              err.code === 'TIMEOUT' ||
-              err.code === 'NETWORK_ERROR')) ||
-          broadcastStarted
+            (err.details?.broadcasted === false ||
+              (typeof err.status === 'number' && err.status >= 400 && err.status < 500) ||
+              (typeof err.code === 'string' && DEFINITIVE_PRE_BROADCAST_GATEWAY_CODES.has(err.code))))
+        const directDefinitivelyUnsent =
+          !broadcastStarted ||
+          (typeof err === 'object' &&
+            err !== null &&
+            'definitivelyUnsent' in err &&
+            (err as { definitivelyUnsent?: boolean }).definitivelyUnsent === true)
+        const isAmbiguousTransport = useRelayer
+          ? !relayDefinitivelyUnsent
+          : !directDefinitivelyUnsent
         if (isAmbiguousTransport && provedNf0Pda) {
           const maybeSig =
             err instanceof AudrenGatewayError && typeof err.signature === 'string' && err.signature
@@ -7929,7 +7936,6 @@ export function LiveWalletVault({
         effectiveShieldedFee > 0n && feeShieldedAddr
           ? await resolveFullRecipientAddress(
               feeShieldedAddr,
-              keys.nkBytes,
               fetcher,
               `${targetCluster}:${keys.address}`,
             )
@@ -8436,6 +8442,7 @@ export function LiveWalletVault({
   const handleShieldedSwap = async (opts?: {
     overrideNotes?: readonly OwnedNote[]
     allowWhileBusy?: boolean
+    approvedNetMinOut?: bigint
   }) => {
     if (isWatchOnly) {
       setStatusMsg(null)
@@ -8596,6 +8603,13 @@ export function LiveWalletVault({
       }
       if (resolvedOutDec !== undefined) {
         hydrateMintMeta(swapOutMint, resolvedOutDec, outTokenProgram, { trusted: !useRelayer })
+      }
+      const outDecimalsResolved =
+        Boolean(wellKnownOut) || localOutMeta.decimalsKnown || resolvedOutDec !== undefined
+      if (!outDecimalsResolved) {
+        throw new Error(
+          `On-chain decimals for output token ${localOutMeta.symbol} are not verified yet. Refresh the quote or wait for metadata resolution before approving this swap.`,
+        )
       }
       if (!useRelayer && resolvedInDec !== undefined && resolvedInDec !== localInMeta.decimals) {
         setSwapAmount('')
@@ -9262,6 +9276,23 @@ export function LiveWalletVault({
       const netMinOut = computeToken2022NetAmount(afterRelayerFee, outMintInfo.transferFee)
       if (netMinOut <= 0n) {
         throw new Error('Swap output after slippage is too small to cover the gateway fee')
+      }
+      if (opts?.approvedNetMinOut !== undefined && netMinOut < opts.approvedNetMinOut) {
+        if (useRelayer && relayerFeeAmount > 0n) {
+          setSwapFeePreview({
+            quoteKey: currentSwapQuoteKey,
+            relayerFee: relayerFeeAmount,
+            feeMint: effectiveFeeOnOutput ? swapOutMint : inMintStr,
+            feeDecimals: effectiveFeeOnOutput ? outDec : inDec,
+            feeOnOutput: effectiveFeeOnOutput,
+            feeRecipient: relayerFeeRecipient,
+            billingMode: 'self_paying',
+            reason: 'Updated submit-time gateway fee reduced guaranteed minimum output; review and re-submit.',
+          })
+        }
+        throw new Error(
+          `Guaranteed minimum output decreased from ${formatUnits(opts.approvedNetMinOut, outDec)} to ${formatUnits(netMinOut, outDec)} ${outSym} after live fee re-quoting. Review the updated minimum output and click Swap again to confirm.`,
+        )
       }
       const minOut = netMinOut
 
@@ -10089,6 +10120,7 @@ export function LiveWalletVault({
   const handleKaminoDefiExec = async (opts?: {
     overrideNotes?: readonly OwnedNote[]
     allowWhileBusy?: boolean
+    approvedNetMinOut?: bigint
   }) => {
     if (isWatchOnly) {
       setStatusMsg(null)
@@ -10456,6 +10488,23 @@ export function LiveWalletVault({
       const minOut = effectiveFeeOnOutput ? grossMinOut - relayerFeeAmount : grossMinOut
       if (minOut <= 0n) {
         throw new Error('Expected Kamino output after slippage is too small to cover the gateway fee; use a larger amount.')
+      }
+      if (opts?.approvedNetMinOut !== undefined && minOut < opts.approvedNetMinOut) {
+        if (useRelayer && relayerFeeAmount > 0n) {
+          setKaminoFeePreview({
+            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
+            relayerFee: relayerFeeAmount,
+            feeMint: effectiveFeeOnOutput ? outMintStr : inMintStr,
+            feeDecimals: 6,
+            feeOnOutput: effectiveFeeOnOutput,
+            feeRecipient: relayerFeeRecipient,
+            billingMode: 'self_paying',
+            reason: 'Updated submit-time gateway fee reduced guaranteed minimum output; review and re-submit.',
+          })
+        }
+        throw new Error(
+          `Guaranteed Kamino minimum output decreased from ${formatUnits(opts.approvedNetMinOut, 6)} to ${formatUnits(minOut, 6)} ${outSym} after live fee re-quoting. Review the updated minimum output and click submit again to confirm.`,
+        )
       }
 
       const extraWritablePubkeys = Array.from(
@@ -14757,7 +14806,9 @@ export function LiveWalletVault({
                                   <div>
                                     <span>Estimated shielded output</span>
                                     <span className="lv-quote-val is-pine mono">
-                                      {formatUnits(parsedOut, swapOutMeta.decimals)} {swapOutMeta.symbol}
+                                      {swapOutMeta.decimalsKnown
+                                        ? `${formatUnits(parsedOut, swapOutMeta.decimals)} ${swapOutMeta.symbol}`
+                                        : `${parsedOut.toString()} base units (${swapOutMeta.symbol})`}
                                     </span>
                                   </div>
                                   <div>
@@ -14770,7 +14821,9 @@ export function LiveWalletVault({
                                       )
                                     </span>
                                     <span className="lv-quote-val mono">
-                                      {formatUnits(minGuaranteedNet, swapOutMeta.decimals)} {swapOutMeta.symbol}
+                                      {swapOutMeta.decimalsKnown
+                                        ? `${formatUnits(minGuaranteedNet, swapOutMeta.decimals)} ${swapOutMeta.symbol}`
+                                        : `${minGuaranteedNet.toString()} base units (${swapOutMeta.symbol})`}
                                     </span>
                                   </div>
                                 </div>
@@ -14837,9 +14890,38 @@ export function LiveWalletVault({
                           cluster !== 'mainnet' ||
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
+                          !swapOutMeta.decimalsKnown ||
                           !swapQuoteMatches
                         }
                         onClick={() => {
+                          const parsedOutAtClick = parseBigIntSafe(swapQuoteOut)
+                          const safeSlipAtClick = clampSlippageBps(swapSlippageBps)
+                          const grossMinAtClick =
+                            parsedOutAtClick !== null
+                              ? (parsedOutAtClick * BigInt(10_000 - safeSlipAtClick)) / 10_000n
+                              : null
+                          const matchingSwapFeeAtClick =
+                            useRelayer && swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey
+                              ? swapFeePreview
+                              : null
+                          const outFeeAtClick =
+                            matchingSwapFeeAtClick && effectiveSwapFeeOnOutput
+                              ? matchingSwapFeeAtClick.relayerFee
+                              : 0n
+                          const afterRelayerAtClick =
+                            grossMinAtClick !== null
+                              ? grossMinAtClick > outFeeAtClick
+                                ? grossMinAtClick - outFeeAtClick
+                                : 0n
+                              : null
+                          const outT22FeeAtClick =
+                            swapOutMeta.tokenProgram === TOKEN_2022_PROGRAM_ID
+                              ? (swapQuoteMintMeta?.outputTransferFee ?? null)
+                              : null
+                          const approvedNetMinOut =
+                            afterRelayerAtClick !== null
+                              ? computeToken2022NetAmount(afterRelayerAtClick, outT22FeeAtClick)
+                              : undefined
                           if (needsBatchConsolidation) {
                             const swapInputFee =
                               useRelayer &&
@@ -14858,10 +14940,14 @@ export function LiveWalletVault({
                               preferredNote: manualPreferredNote,
                               requirePinnedNoteKey: manualNoteKey,
                               runAction: (freshNotes) =>
-                                handleShieldedSwap({ overrideNotes: freshNotes, allowWhileBusy: true }),
+                                handleShieldedSwap({
+                                  overrideNotes: freshNotes,
+                                  allowWhileBusy: true,
+                                  approvedNetMinOut,
+                                }),
                             })
                           } else {
-                            void handleShieldedSwap()
+                            void handleShieldedSwap({ approvedNetMinOut })
                           }
                         }}
                       >
@@ -15116,7 +15202,7 @@ export function LiveWalletVault({
                     <div className="lv-notice-bar is-warn">
                       <AlertCircle size={14} />
                       <span style={{ flex: 1 }}>
-                        Live Kamino Lending, Kamino Yield Vaults, JitoSOL staking, and JLP perps LP run on Mainnet. Switch to Mainnet to execute atomic shielded DeFi.
+                        Live Kamino Lending, Kamino Yield Vaults, and JitoSOL / JLP escrow swaps run on Mainnet. Switch to Mainnet to execute atomic shielded DeFi.
                       </span>
                       <button
                         type="button"
@@ -15326,9 +15412,29 @@ export function LiveWalletVault({
                         isWatchOnly ||
                         cluster !== 'mainnet' ||
                         kaminoNotes.length === 0 ||
-                        !kaminoAmount.trim()
+                        !kaminoAmount.trim() ||
+                        !kaminoQuoteMatches
                       }
                       onClick={() => {
+                        const expectedBigAtClick =
+                          kaminoQuote && kaminoQuoteMatches
+                            ? parseBigIntSafe(kaminoQuote.expectedOut)
+                            : null
+                        const grossMinAtClick =
+                          expectedBigAtClick !== null ? (expectedBigAtClick * 9_850n) / 10_000n : null
+                        const outFeeAtClick =
+                          useRelayer &&
+                          activeKaminoFeePreview &&
+                          activeKaminoFeePreview.feeOnOutput &&
+                          activeKaminoFeePreview.relayerFee > 0n
+                            ? activeKaminoFeePreview.relayerFee
+                            : 0n
+                        const approvedNetMinOut =
+                          grossMinAtClick !== null
+                            ? grossMinAtClick > outFeeAtClick
+                              ? grossMinAtClick - outFeeAtClick
+                              : 0n
+                            : undefined
                         if (needsKaminoBatchConsolidation) {
                           const reqAmt =
                             (parseUnits(kaminoAmount, 6) ?? 0n) +
@@ -15343,10 +15449,14 @@ export function LiveWalletVault({
                             requirePinnedNoteKey: kaminoPinnedKey,
                             actionLabel: 'executing Kamino DeFi',
                             runAction: (freshNotes) =>
-                              handleKaminoDefiExec({ overrideNotes: freshNotes, allowWhileBusy: true }),
+                              handleKaminoDefiExec({
+                                overrideNotes: freshNotes,
+                                allowWhileBusy: true,
+                                approvedNetMinOut,
+                              }),
                           })
                         } else {
-                          void handleKaminoDefiExec()
+                          void handleKaminoDefiExec({ approvedNetMinOut })
                         }
                       }}
                     >
@@ -15376,7 +15486,7 @@ export function LiveWalletVault({
                   </div>
 
                   <div className={lensStyles.defiCard}>
-                    <span className="lv-label">Liquid staking &amp; perps LP (atomic 0x15)</span>
+                    <span className="lv-label">Yield token escrow swaps (atomic 0x15)</span>
                     <div className={lensStyles.defiQuickGrid}>
                       <button
                         type="button"
@@ -15389,8 +15499,8 @@ export function LiveWalletVault({
                           setTab('swap')
                         }}
                       >
-                        <span>Stake SOL -&gt; JitoSOL</span>
-                        <span>Hold staking yield privately in Pool #0</span>
+                        <span>Swap SOL for JitoSOL</span>
+                        <span>Acquire JitoSOL via escrow swap for staking yield exposure in Pool #0</span>
                       </button>
                       <button
                         type="button"
@@ -15403,8 +15513,8 @@ export function LiveWalletVault({
                           setTab('swap')
                         }}
                       >
-                        <span>Enter Perps LP: USDC -&gt; JLP</span>
-                        <span>Acquire Jupiter Perps LP via shared escrow</span>
+                        <span>Swap USDC for JLP</span>
+                        <span>Acquire Jupiter Perps LP exposure via shared escrow swap</span>
                       </button>
                     </div>
                   </div>
@@ -15415,7 +15525,7 @@ export function LiveWalletVault({
                         <div>
                           <span className="lv-label">Stateful borrow, perps &amp; CLMM</span>
                           <h4 className={lensStyles.defiCardTitle}>
-                            Deterministic Session Wallet <span>B<sub>{sessionIndex}</sub></span>
+                            Deterministic Session Wallet <span>Session #{sessionIndex}</span>
                           </h4>
                         </div>
                         <div className="lv-priority-btns">
@@ -15436,7 +15546,7 @@ export function LiveWalletVault({
                         </div>
                       </div>
                       <p className="lv-quote-loading">
-                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>B<sub>{sessionIndex}</sub></span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your public wallet'}, then sweep back cleanly when closed.
+                        For stateful Solana protocols that require a persistent public position PDA (borrowing, perp margin, CLMM ranges), fund <span>Session #{sessionIndex}</span> via relayed Withdraw with zero on-chain signer link to {connected?.name ? `your ${connected.name} wallet` : 'your public wallet'}, then sweep back cleanly when closed.
                       </p>
                       {mainnetEphemeralGateActive ? (
                         <div className="lv-addr-row">
@@ -15471,7 +15581,7 @@ export function LiveWalletVault({
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap', marginTop: '6px' }}>
                         <span className="mono" style={{ fontSize: '12.5px', color: 'var(--ink-secondary)' }}>
-                          Session B<sub>{sessionIndex}</sub> balance:{' '}
+                          Session #{sessionIndex} balance:{' '}
                           {sessionBalanceLamports === null
                             ? 'Not checked yet'
                             : `${formatUnits(sessionBalanceLamports, 9)} SOL`}
@@ -15523,7 +15633,7 @@ export function LiveWalletVault({
                           }}
                         >
                           <span style={{ fontSize: '12px', color: '#8a5a00' }}>
-                            Session B<sub>{sessionIndex}</sub> 64-byte Solana secret key (import into Phantom/Backpack for Drift or Kamino Borrow; never share):
+                            Session #{sessionIndex} 64-byte Solana secret key (import into Phantom/Backpack for Drift or Kamino Borrow; never share):
                           </span>
                           <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                             <code className="mono" style={{ fontSize: '11.5px', wordBreak: 'break-all', flex: 1 }}>

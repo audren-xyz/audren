@@ -28,7 +28,7 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
 
 ```text
   Browser (Web UI)
-    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.2`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
+    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.3`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
     │  • Pure `@solana/kit` Wallet Standard connection (`lib/solana-wallet.ts`: Phantom, Solflare, Backpack)
     │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 25 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
     │
@@ -52,7 +52,7 @@ All `POST /api/*` routes enforce `Content-Type: application/json`, same-origin `
 | `GET` | `/api/pool?cluster=mainnet\|devnet` | Live `PoolState` (`rootEpochInterval`, `vkId`, `timelockDelaySlots`), `TreeState` (`AUDQTR01`), and live `GlobalRootHistory` (`rootsPda` dual-ring `latest` & `stable` snapshot summaries) |
 | `GET` | `/api/devnet/pool` | Devnet Pool #0 state augmented with `relayerAvailable`, `relayerAddress`, and `faucetLamports` for the no-wallet Devnet Sandbox |
 | `POST` | `/api/rpc/accounts` | Ordinary batched `getMultipleAccounts` proxy powering zero-indexer `CompactWalletStore` sync (`BundlePage`, `SiblingPage`, `SubrootPage`, `MemoPage`, `KemEnvelopePage`, `KemKeyRegistry`, `NullifierPage`, `GlobalRootHistory`) |
-| `GET` | `/api/rpc/rent?cluster=mainnet\|devnet` | Live Solana `getMinimumBalanceForRentExemption` helper returning current cluster rent floors (`nullifierPdaLamports`, `tokenAccountLamports`, `kemKeyRegistryLamports`, etc.) |
+| `GET` | `/api/rpc/rent?cluster=mainnet\|devnet` | Live Solana `getMinimumBalanceForRentExemption` helper returning current cluster rent floors (`bundlePageLamports`, `siblingPageLamports`, `subrootPageLamports`, `memoPageLamports`, `kemPageLamports`, `nfPageLamports`, `ataLamports`, `nullifierPdaLamports`, `rentVaultReserveLamports`) |
 | `GET` | `/api/wallet/balances?cluster=...&owner=...` | Public SOL, Classic SPL, and Token-2022 balances |
 | `POST` | `/api/tokens/resolve` | Dynamic token symbol/name lookup paired with authoritative on-chain SPL/Token-2022 `decimals` and `tokenProgram` (`decimalsOnChain: boolean`; `logoUrl` is always `null`) |
 | `GET` / `POST` | `/api/rpc/blockhash`, `/api/rpc/send`, `/api/rpc/tx-status` | Fresh blockhash, firewalled Direct Self-Pay legacy/v0/v1 (`0x81`, `<= 4,096 B`) transaction submission + confirmation (enforces tags `0x11..=0x15` and `ArchiveRoot 0x19`, plus opt-in Layer 1 signed-snapshot screening via `SCREENING_ENABLED`), and signature status lookup for ambiguous-broadcast recovery |

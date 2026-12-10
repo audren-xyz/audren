@@ -280,8 +280,8 @@ function buildOfflineSingleNoteState(
   rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 100n, true)
   rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING)
   rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48)
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 1n, true)
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 64n, true)
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 64n, true)
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 0n, true)
 
   const rootHistory = decodeGlobalRootHistory(rootsRaw)
   const store = new CompactWalletStore(0)
@@ -1136,7 +1136,11 @@ export function DevnetDemoExperience() {
         cm0Hex: toHex(result.cm0),
         recipientAmountLamports: sendAmt,
         changeAmountLamports: changeAmt,
-        transactDevnetSig: transactDevnetSig ?? noteSpentOnDevnet ?? undefined,
+        transactDevnetSig:
+          transactDevnetSig ??
+          (noteSpentOnDevnet && noteSpentOnDevnet !== 'CONFLICT_UNATTRIBUTED'
+            ? noteSpentOnDevnet
+            : undefined),
         wireBytes,
       })
     } catch (err) {
@@ -2013,14 +2017,51 @@ export function DevnetDemoExperience() {
                                     json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
                                   )
                                 }
+                                // First verify the pending signature itself at confirmed commitment before attributing the spend.
+                                const statusRes = await fetch('/api/rpc/tx-status', {
+                                  method: 'POST',
+                                  headers: { 'content-type': 'application/json' },
+                                  body: JSON.stringify({
+                                    cluster: 'devnet',
+                                    signature: pendingTransferSig,
+                                  }),
+                                })
+                                const statusJson = (await statusRes.json().catch(() => ({}))) as {
+                                  confirmed?: boolean
+                                  failed?: boolean
+                                  error?: string
+                                }
+                                if (sandboxEpochRef.current !== startEpoch) return
+                                if (!statusRes.ok) {
+                                  throw new Error(
+                                    statusJson.error ?? `Devnet tx-status proxy HTTP ${statusRes.status}`,
+                                  )
+                                }
+                                if (statusJson.confirmed && !statusJson.failed) {
+                                  setNoteSpentOnDevnet(pendingTransferSig)
+                                  setPendingTransferSig(null)
+                                  setPendingTransferCheckedUnspent(false)
+                                  return
+                                }
                                 // NullifierPDA is a 0-byte program-owned account (data === "", owner === AUDREN_PROGRAM_ID)
                                 const isSpent = Boolean(
                                   json.accounts[0] !== null && json.owners[0] === AUDREN_PROGRAM_ID,
                                 )
                                 if (isSpent) {
-                                  setNoteSpentOnDevnet(pendingTransferSig)
+                                  // Nullifier is spent on-chain, but pendingTransferSig is NOT confirmed as the winning tx.
+                                  // Record a conflict without attributing the unconfirmed signature to proof artifacts.
+                                  setNoteSpentOnDevnet('CONFLICT_UNATTRIBUTED')
                                   setPendingTransferSig(null)
                                   setPendingTransferCheckedUnspent(false)
+                                  setErrorMsg(
+                                    `Conflict: this note's nullifier is already spent on Devnet, but tx ${shortHash(pendingTransferSig, 8, 6)} is not confirmed as the winning transaction. Another transaction consumed this note; no unverified signature was attached to the proof artifact.`,
+                                  )
+                                } else if (statusJson.failed) {
+                                  setPendingTransferSig(null)
+                                  setPendingTransferCheckedUnspent(false)
+                                  setErrorMsg(
+                                    `Previous transfer tx ${shortHash(pendingTransferSig, 8, 6)} failed on Devnet and the note is still unspent. You may safely retry.`,
+                                  )
                                 } else {
                                   setPendingTransferCheckedUnspent(true)
                                   setErrorMsg(

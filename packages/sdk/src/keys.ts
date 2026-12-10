@@ -429,6 +429,9 @@ export function verifySelectiveDisclosureFieldConsistency(proof: SelectiveDisclo
   try {
     if (proof.amount <= 0n || proof.amount > U64_MAX) return false;
     if (proof.bundleIndex < 0n || proof.bundleIndex >= MAX_BUNDLES) return false;
+    if (!Number.isInteger(proof.slotInBundle) || proof.slotInBundle < 0 || proof.slotInBundle > 3) {
+      return false;
+    }
     if (proof.mint.byteLength !== 32) return false;
     const spk = frFromBeBytesStrict(proof.recipientSpendPk);
     const tw = frFromBeBytesStrict(proof.tweak);

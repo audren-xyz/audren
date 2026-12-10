@@ -858,7 +858,7 @@ async function main() {
     globalThis.fetch = origFetch
   }
 
-  // Layer 1 signed-snapshot depositor screening on Tag 3 Deposit in /api/rpc/send
+  // Layer 1 signed-snapshot depositor screening on Tag 0x12 Deposit in /api/rpc/send
   const screenSk = new Uint8Array(32).fill(0x42)
   const screenPk = ed25519.getPublicKey(screenSk)
   const screenPkHex = Buffer.from(screenPk).toString('hex')
@@ -1139,7 +1139,7 @@ async function main() {
     )
     if (!postSimRpcSimulated || blockedExecRes.status !== 403) {
       throw new Error(
-        `Expected post-sim opaque 403 POLICY_DENIED for Tag 6 ExecViaEscrow CPI SPL owner, got ${blockedExecRes.status} (simulated=${postSimRpcSimulated}): ${await blockedExecRes.text()}`,
+        `Expected post-sim opaque 403 POLICY_DENIED for Tag 0x15 ExecViaEscrow CPI SPL owner, got ${blockedExecRes.status} (simulated=${postSimRpcSimulated}): ${await blockedExecRes.text()}`,
       )
     }
   } finally {
@@ -2384,6 +2384,159 @@ async function main() {
       }
     } finally {
       globalThis.fetch = origFetchR9
+    }
+  }
+
+  // Round 2 web regressions:
+  // 1. H01: Pin exact released v2.0.0 wallet key-derivation prompt & deterministic vault address
+  {
+    const testSk = new Uint8Array(32).fill(0x19)
+    const testWallet = base58Encode(ed25519.getPublicKey(testSk))
+    const v2Prompt = `Audren Vault Key Derivation\nCluster: mainnet\nWallet: ${testWallet}`
+    const sig = ed25519.sign(new TextEncoder().encode(v2Prompt), testSk)
+    const seed = new Uint8Array(createHash('sha256').update(sig).digest())
+    const derived = deriveKeysFromSeed(seed)
+    const liveVaultSrc = await readFile(resolve('components/LiveWalletVault.tsx'), 'utf8')
+    if (
+      !liveVaultSrc.includes('`Audren Vault Key Derivation\\nCluster: ${targetCluster}\\nWallet: ${targetWallet}`')
+    ) {
+      throw new Error('H01 regression: LiveWalletVault.tsx drifted from canonical released v2.0.0 key-derivation prompt')
+    }
+    if (!derived.shortAddress.startsWith('aud1') || derived.shortAddress.length < 40) {
+      throw new Error(`H01 regression: unexpected derived address ${derived.shortAddress}`)
+    }
+  }
+
+  // 2. M02: compileKitV0Transaction upgrades 62-meta + LUT instruction to Transaction v1 (0x81) instead of overflowing 64 v0 accounts
+  {
+    const feePayer = base58Encode(new Uint8Array(32).fill(0x01))
+    const progIdBytes = new Uint8Array(32).fill(0x02)
+    const metas = Array.from({ length: 62 }, (_, idx) => {
+      const b = new Uint8Array(32)
+      b[0] = 0x10
+      b[1] = idx + 1
+      return { pubkey: b, isSigner: false, isWritable: false }
+    })
+    const altAddr = base58Encode(new Uint8Array(32).fill(0xee))
+    const wireWithAlt = compileKitV0Transaction({
+      feePayer,
+      recentBlockhash: base58Encode(new Uint8Array(32).fill(0x55)),
+      lastValidBlockHeight: 123_456n,
+      instructions: [{ programId: progIdBytes, accounts: metas, data: new Uint8Array([0x14, 0x01]) }],
+      computeUnitLimit: 300_000,
+      lookupTables: { [altAddr]: metas.slice(0, 10).map((m) => base58Encode(m.pubkey)) },
+    })
+    // Transaction v1 (0x81) wire begins with version prefix byte 0x81 (SIMD-0385) before signatures
+    if (wireWithAlt[0] !== 0x81 || wireWithAlt.byteLength > 4_096) {
+      throw new Error(
+        `M02 regression: expected Transaction v1 (0x81, <= 4096 B) for 62-meta + LUT + ComputeBudget tx, got prefix=0x${wireWithAlt[0]?.toString(16)} len=${wireWithAlt.byteLength}`,
+      )
+    }
+  }
+
+  // 3. H02 (19-decimal SPL mint), M05 (processed tx error stays failed: false), L01 (strict /api/rpc/rent rejects null -> 503)
+  {
+    const origFetchR2 = globalThis.fetch
+    const mint19 = base58Encode(new Uint8Array(32).fill(0x7a))
+    const owner19 = base58Encode(new Uint8Array(32).fill(0x7b))
+    const ata19 = base58Encode(new Uint8Array(32).fill(0x7c))
+    const sigProcessedErr = base58Encode(new Uint8Array(64).fill(0x7d))
+    try {
+      globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string; params?: unknown[] }
+        if (rpcBody.method === 'getGenesisHash') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' })
+        }
+        if (rpcBody.method === 'getBalance') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: 500_000_000 } })
+        }
+        if (rpcBody.method === 'getTokenAccountsByOwner') {
+          const progFilter = (rpcBody.params?.[1] as { programId?: string } | undefined)?.programId
+          if (progFilter === 'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA') {
+            return Response.json({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                value: [
+                  {
+                    pubkey: ata19,
+                    account: {
+                      data: {
+                        parsed: {
+                          info: {
+                            mint: mint19,
+                            tokenAmount: {
+                              amount: '10000000000000000000',
+                              decimals: 19,
+                              uiAmountString: '1',
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                ],
+              },
+            })
+          }
+          return Response.json({ jsonrpc: '2.0', id: 1, result: { value: [] } })
+        }
+        if (rpcBody.method === 'getSignatureStatuses') {
+          return Response.json({
+            jsonrpc: '2.0',
+            id: 1,
+            result: { value: [{ slot: 123, err: { InstructionError: [0, { Custom: 1 }] }, confirmationStatus: 'processed' }] },
+          })
+        }
+        if (rpcBody.method === 'getMinimumBalanceForRentExemption') {
+          return Response.json({ jsonrpc: '2.0', id: 1, result: null })
+        }
+        return Response.json({ jsonrpc: '2.0', id: 1, result: null })
+      }) as typeof fetch
+
+      const r2Env = { ...dummyEnv, MAINNET_RPC_URL: 'https://r2-audit-mock.example.invalid' }
+
+      // H02: 19-decimal SPL token must be returned by /api/wallet/balances
+      const balRes = await webWorker.fetch(
+        new Request(`https://audren.xyz/api/wallet/balances?cluster=mainnet&owner=${owner19}`, { method: 'GET' }),
+        r2Env,
+      )
+      const balJson = (await balRes.json()) as { tokens?: Array<{ mint: string; decimals: number; amount: string }> }
+      if (
+        balRes.status !== 200 ||
+        !balJson.tokens?.some((t) => t.mint === mint19 && t.decimals === 19 && t.amount === '10000000000000000000')
+      ) {
+        throw new Error(`H02 regression: /api/wallet/balances dropped 19-decimal SPL mint: ${JSON.stringify(balJson)}`)
+      }
+
+      // M05: processed error on /api/rpc/tx-status must stay confirmed=false, failed=false
+      const txStRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/tx-status', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://audren.xyz',
+            'sec-fetch-site': 'same-origin',
+          },
+          body: JSON.stringify({ cluster: 'mainnet', signature: sigProcessedErr }),
+        }),
+        r2Env,
+      )
+      const txStJson = (await txStRes.json()) as { confirmed?: boolean; failed?: boolean; confirmationStatus?: string }
+      if (txStRes.status !== 200 || txStJson.confirmed !== false || txStJson.failed !== false) {
+        throw new Error(`M05 regression: processed RPC error must not set failed=true: ${JSON.stringify(txStJson)}`)
+      }
+
+      // L01: strict /api/rpc/rent must reject null RPC rent results with 503 instead of caching estimates
+      const rentRes = await webWorker.fetch(
+        new Request('https://audren.xyz/api/rpc/rent?cluster=devnet', { method: 'GET' }),
+        { ...dummyEnv, DEVNET_RPC_URL: 'https://r2-rent-null.example.invalid' },
+      )
+      if (rentRes.status !== 503) {
+        throw new Error(`L01 regression: strict /api/rpc/rent returned HTTP ${rentRes.status} on null RPC rent values`)
+      }
+    } finally {
+      globalThis.fetch = origFetchR2
     }
   }
 

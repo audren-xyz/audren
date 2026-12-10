@@ -3872,7 +3872,7 @@
         "name": "updatePool",
         "docs": [
           "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-          "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)]."
+          "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)]."
         ],
         "discriminators": [
           {
@@ -3900,7 +3900,7 @@
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when separate rentPayer funds SetGuardian/SetVaultGuard)."
+              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when a separate rentPayer funds SetGuardian/SetVaultGuard)."
             ]
           },
           {
@@ -3911,46 +3911,6 @@
             "isOptional": false,
             "docs": [
               "PoolState PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional PoolGuardian (w) / VaultGuard (w) / TreeState (w) PDA depending on action."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount1",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional GlobalRootHistory (w) / Mint (r) / SystemProgram (r) depending on action."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount2",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional SystemProgram (r, non-signer) for SetVaultGuard (5), OR separate rentPayer (w, s) for SetGuardian (4)."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount3",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": true,
-            "docs": [
-              "Optional separate rentPayer (w, s) for SetVaultGuard (5)."
             ]
           }
         ],

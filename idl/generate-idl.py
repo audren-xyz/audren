@@ -856,15 +856,11 @@ def build_audren_codama(core: dict) -> dict:
             tags["TAG_UPDATE_POOL"],
             [
                 "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-                "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)].",
+                "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)].",
             ],
             [
-                ix_acc("signer", True, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when separate rentPayer funds SetGuardian/SetVaultGuard)."]),
+                ix_acc("signer", True, True, ["Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when a separate rentPayer funds SetGuardian/SetVaultGuard)."]),
                 ix_acc("poolState", True, False, ["PoolState PDA."]),
-                ix_acc("auxAccount0", True, False, ["Optional PoolGuardian (w) / VaultGuard (w) / TreeState (w) PDA depending on action."], is_optional=True),
-                ix_acc("auxAccount1", True, False, ["Optional GlobalRootHistory (w) / Mint (r) / SystemProgram (r) depending on action."], is_optional=True),
-                ix_acc("auxAccount2", False, False, ["Optional SystemProgram (r, non-signer) for SetVaultGuard (5), OR separate rentPayer (w, s) for SetGuardian (4)."], is_optional=True),
-                ix_acc("auxAccount3", True, True, ["Optional separate rentPayer (w, s) for SetVaultGuard (5)."], is_optional=True),
             ],
             [
                 ix_arg("poolId", num_t("u32")),

@@ -3875,7 +3875,7 @@ export const AUDREN_CODAMA_IDL = {
         "name": "updatePool",
         "docs": [
           "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-          "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)]."
+          "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)]."
         ],
         "discriminators": [
           {
@@ -3903,7 +3903,7 @@ export const AUDREN_CODAMA_IDL = {
             "isSigner": true,
             "isOptional": false,
             "docs": [
-              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when separate rentPayer funds SetGuardian/SetVaultGuard)."
+              "Pool authority (or pending_authority for AcceptAuthority; or PoolGuardian for CancelTimelock; read-only allowed when a separate rentPayer funds SetGuardian/SetVaultGuard)."
             ]
           },
           {
@@ -3914,46 +3914,6 @@ export const AUDREN_CODAMA_IDL = {
             "isOptional": false,
             "docs": [
               "PoolState PDA."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount0",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional PoolGuardian (w) / VaultGuard (w) / TreeState (w) PDA depending on action."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount1",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional GlobalRootHistory (w) / Mint (r) / SystemProgram (r) depending on action."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount2",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": true,
-            "docs": [
-              "Optional SystemProgram (r, non-signer) for SetVaultGuard (5), OR separate rentPayer (w, s) for SetGuardian (4)."
-            ]
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "auxAccount3",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": true,
-            "docs": [
-              "Optional separate rentPayer (w, s) for SetVaultGuard (5)."
             ]
           }
         ],
@@ -6328,7 +6288,7 @@ export const AUDREN_ANCHOR_IDL = {
       "name": "update_pool",
       "docs": [
         "Pool governance & selective timelock controller: update rent fees (0), propose/accept/renounce authority (1..3), configure `PoolGuardian` (4) or per-mint `VaultGuard` (5), set timelock delay (6), queue/cancel timelock (7..8), or execute timelocked in-place Groth16 VK rotation (`RotateVk`, 9).",
-        "Per-action accounts: SetGuardian (4) = [authority, poolState, poolGuardian(w), systemProgram, optional rentPayer(w,s)]; SetVaultGuard (5) = [authority, poolState, vaultGuard(w), mint, systemProgram, optional rentPayer(w,s)]; RotateVk (9) = [authority, poolState(w), treeState(w), roots(w)]; CancelTimelock (8) = [signer(s), poolState(w), optional poolGuardian(r)].",
+        "Fixed accounts: [signer, poolState]. Action-specific trailing remainingAccounts: SetGuardian (4) = [poolGuardian(w), systemProgram(r), optional rentPayer(w,s)]; SetVaultGuard (5) = [vaultGuard(w), mint(r), systemProgram(r), optional rentPayer(w,s)]; CancelTimelock (8) = [optional poolGuardian(r)]; RotateVk (9) = [treeState(w), roots(w)].",
         "Wire note (Pinocchio unprefixed raw tail): `payload` is omitted from Anchor Borsh args because Anchor `bytes` inserts a 4-byte u32 length prefix whereas the on-chain program reads raw unprefixed trailing bytes. Non-KEM `deposit` (no trailing bytes) matches these fixed Anchor args verbatim; for trailing payloads, append raw bytes or use @audren-xyz/sdk / audren-client / audren-cpi."
       ],
       "discriminator": [
@@ -6344,30 +6304,6 @@ export const AUDREN_ANCHOR_IDL = {
           "name": "pool_state",
           "writable": true,
           "signer": false
-        },
-        {
-          "name": "aux_account0",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "aux_account1",
-          "writable": true,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "aux_account2",
-          "writable": false,
-          "signer": false,
-          "optional": true
-        },
-        {
-          "name": "aux_account3",
-          "writable": true,
-          "signer": true,
-          "optional": true
         }
       ],
       "args": [

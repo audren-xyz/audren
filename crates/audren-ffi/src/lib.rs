@@ -17,7 +17,6 @@
 
 use std::{collections::BTreeSet, str::FromStr, sync::OnceLock};
 
-use ark_bls12_381::Fr;
 use audren_circuits::{
     decode_joinsplit_witness_bytes,
     note::{compute_deposit_user_pre, derive_asset_id, derive_nullifier_key, derive_spend_pk},
@@ -110,10 +109,7 @@ use audren_client::{
     ClientError,
 };
 use audren_core::{
-    instruction::{
-        ASSET_MODE_PRIVATE, ASSET_MODE_PUBLIC, BUNDLE_KIND_DEPOSIT, BUNDLE_KIND_EXEC,
-        BUNDLE_KIND_TRANSACT, GROTH16_PROOF_LEN,
-    },
+    instruction::GROTH16_PROOF_LEN,
     layout::{
         DYN_MEMO_HEAD_LEN, MEMO_CT_LEN, MEMO_ENTRY_WIRE_LEN, MEMO_PAYMENT_ID_LEN, SiblingRecord,
         VaultGuard,
@@ -971,7 +967,7 @@ pub struct FfiInspectedBearerNote {
     pub owned_note_json: String,
 }
 
-// Manual secret-redacted `Debug` implementations for all 21 sensitive FFI records
+// Manual secret-redacted `Debug` implementations for all 22 sensitive FFI records
 // (mirrors Swift `CustomStringConvertible` & Kotlin `toString()` redactions).
 impl core::fmt::Debug for FfiAudrenKeys {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -1251,9 +1247,9 @@ impl core::fmt::Debug for FfiInspectedBearerNote {
             .field("slot_in_bundle", &self.slot_in_bundle)
             .field("mint_b58", &self.mint_b58)
             .field("amount", &self.amount)
-            .field("payment_id_display", &self.payment_id_display)
+            .field("payment_id_display", &"<REDACTED>")
             .field("is_dynamic", &self.is_dynamic)
-            .field("nullifier_pda", &self.nullifier_pda)
+            .field("nullifier_pda", &"<REDACTED>")
             .field("tweak", &"<REDACTED>")
             .field("blinding", &"<REDACTED>")
             .field("owned_note_json", &"<REDACTED>")
@@ -4068,13 +4064,3 @@ pub fn verify_bearer_note_from_accounts_ffi(
         owned_note_json,
     })
 }
-
-// Keep unused imports checked cleanly if any constants are needed by tests
-const _CHECK_MODES: (u8, u8, u8, u8, u8) = (
-    ASSET_MODE_PRIVATE,
-    ASSET_MODE_PUBLIC,
-    BUNDLE_KIND_DEPOSIT,
-    BUNDLE_KIND_TRANSACT,
-    BUNDLE_KIND_EXEC,
-);
-const _CHECK_FR: fn(u64) -> Fr = Fr::from;

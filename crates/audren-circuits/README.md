@@ -15,8 +15,10 @@ Frozen **BLS12-381** Groth16 `JoinSplitRedundantForestCircuit` (`27,166` R1CS co
 ```bash
 cargo test -p audren-circuits --release
 
-# Bit-for-bit reproducible host-path-free WASM build (checked in CI):
+# Bit-for-bit reproducible host-path-free WASM build on Linux amd64 (checked in CI ubuntu-latest;
+# macOS arm64 produces a functional local build that differs by 1 byte from Linux amd64):
 CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
 CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
   cargo build -p audren-circuits --target wasm32-unknown-unknown --release --no-default-features --features wasm
+sha256sum target/wasm32-unknown-unknown/release/audren_circuits.wasm
 ```

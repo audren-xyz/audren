@@ -330,7 +330,7 @@ export function exportSelectiveDisclosureProof(
   if (!(recipientSpendPk instanceof Uint8Array) || recipientSpendPk.byteLength !== 32) {
     throw new RangeError('recipientSpendPk must be 32 bytes');
   }
-  return {
+  const proof: SelectiveDisclosureProof = {
     recipientSpendPk: recipientSpendPk.slice(),
     mint: note.mint.slice(),
     amount: note.amount,
@@ -341,6 +341,18 @@ export function exportSelectiveDisclosureProof(
     bundleIndex: note.bundleIndex,
     slotInBundle: note.slotInBundle,
   };
+  return attachSecretRedaction(
+    proof,
+    [],
+    () => ({
+      amount: proof.amount.toString(),
+      bundleIndex: proof.bundleIndex.toString(),
+      slotInBundle: proof.slotInBundle,
+      tweak: '[REDACTED]',
+      effectiveBlinding: '[REDACTED]',
+    }),
+    'SelectiveDisclosureProof',
+  );
 }
 
 /**
@@ -768,6 +780,16 @@ export class CompactWalletStore {
           return b;
         });
       }
+      if (
+        typeof sn.isDynamic !== 'boolean' ||
+        typeof sn.isRefund !== 'boolean' ||
+        typeof sn.spent !== 'boolean' ||
+        typeof sn.authenticated !== 'boolean'
+      ) {
+        throw new TypeError(
+          `store note[${i}] boolean flags (isDynamic, isRefund, spent, authenticated) must be JSON booleans`,
+        );
+      }
       return redactOwnedNote({
         poolId: sn.poolId,
         bundleIndex,
@@ -789,10 +811,10 @@ export class CompactWalletStore {
         execOtherOutAmount: parseStrictJsonU64(sn.execOtherOutAmount, `notes[${i}].execOtherOutAmount`),
         execOtherRfdAmount: parseStrictJsonU64(sn.execOtherRfdAmount, `notes[${i}].execOtherRfdAmount`),
         paymentId: hexToBytesExact(sn.paymentId, MEMO_PAYMENT_ID_LEN, `notes[${i}].paymentId`),
-        isDynamic: Boolean(sn.isDynamic),
-        isRefund: Boolean(sn.isRefund),
-        spent: Boolean(sn.spent),
-        authenticated: Boolean(sn.authenticated),
+        isDynamic: sn.isDynamic,
+        isRefund: sn.isRefund,
+        spent: sn.spent,
+        authenticated: sn.authenticated,
         frozenIntraSiblings,
       });
     });
@@ -1514,7 +1536,13 @@ export class CompactWalletStore {
         promoted++;
       }
     }
-    staged.verifiedNfHorizon = staged.nextNfIndex;
+    // Reconcile any unverified nullifiers ingested past `treeHdr.nfCount` back to the
+    // authenticated snapshot head so future memos never skip nullifiers beyond this snapshot.
+    if (staged.nextNfIndex > treeHdr.nfCount) {
+      staged.nextNfIndex = treeHdr.nfCount;
+    }
+    staged.verifiedNfHorizon =
+      staged.nextNfIndex < treeHdr.nfCount ? staged.nextNfIndex : treeHdr.nfCount;
     this.adopt(staged);
     return promoted;
   }

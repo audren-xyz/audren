@@ -1278,10 +1278,11 @@ export function compileKitV0Transaction(params: {
 
   const kitIxs = [...budgetIxs, ...params.instructions].map(toKitInstruction)
 
-  // If adding ComputeBudget instructions pushes static account count over 64 (while the raw
+  // Solana enforces a 64-account maximum across BOTH static and ALT-loaded addresses.
+  // If adding ComputeBudget instructions pushes distinct resolved accounts over 64 (while the raw
   // instructions without ComputeBudget fit in <= 64 accounts), upgrade directly to Transaction v1
   // which encodes compute budget settings in the v1 header without a ComputeBudget account.
-  if (budgetIxs.length > 0 && (!params.lookupTables || Object.keys(params.lookupTables).length === 0)) {
+  if (budgetIxs.length > 0) {
     const v0Accounts = new Set<string>([params.feePayer])
     for (const kitIx of kitIxs) {
       v0Accounts.add(kitIx.programAddress)
@@ -1290,7 +1291,17 @@ export function compileKitV0Transaction(params: {
       }
     }
     if (v0Accounts.size > 64) {
-      return compileDirectV1Transaction(params)
+      const rawAccounts = new Set<string>([params.feePayer])
+      for (const ix of params.instructions) {
+        const rawKitIx = toKitInstruction(ix)
+        rawAccounts.add(rawKitIx.programAddress)
+        if (rawKitIx.accounts) {
+          for (const acc of rawKitIx.accounts) rawAccounts.add(acc.address)
+        }
+      }
+      if (rawAccounts.size <= 64) {
+        return compileDirectV1Transaction(params)
+      }
     }
   }
 
@@ -1532,7 +1543,11 @@ export async function sendAndConfirmSignedTransactions(
       if (results.length > 0) {
         throw new PartialBatchSendError(msg, [...results], i)
       }
-      throw new Error(msg)
+      const err = new Error(msg) as Error & { definitivelyUnsent?: boolean }
+      if (isPreBroadcastRejection || (sendRes.status >= 400 && sendRes.status < 500)) {
+        err.definitivelyUnsent = true
+      }
+      throw err
     }
     const confirmedSlot =
       typeof sendJson.slot === 'number' && Number.isSafeInteger(sendJson.slot) && sendJson.slot > 0

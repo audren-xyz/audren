@@ -73,21 +73,23 @@ async function main() {
     }
   }
 
-  for (const [docPath, mustInclude] of [
-    ['/llms.txt', 'AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3'],
-    ['/llms-full.txt', 'audren-gateway/v1'],
-    ['/robots.txt', 'Disallow: /api/'],
-    ['/robots.txt', 'Sitemap: https://audren.xyz/sitemap.xml'],
-    ['/sitemap.xml', 'https://audren.xyz/llms.txt'],
-    ['/manifest.webmanifest', '"name": "Audren"'],
-  ] as const) {
+  const DISCOVERY_CHECKS: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['/llms.txt', ['AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3']],
+    ['/llms-full.txt', ['audren-gateway/v1']],
+    ['/robots.txt', ['Disallow: /api/', 'Sitemap: https://audren.xyz/sitemap.xml']],
+    ['/sitemap.xml', ['https://audren.xyz/llms.txt']],
+    ['/manifest.webmanifest', ['"name": "Audren"']],
+  ]
+  for (const [docPath, markers] of DISCOVERY_CHECKS) {
     const res = await fetch(`${BASE_URL}${docPath}`)
     if (!res.ok) {
       throw new Error(`Discovery artifact ${docPath} returned HTTP ${res.status}`)
     }
     const body = await res.text()
-    if (!body.includes(mustInclude)) {
-      throw new Error(`Discovery artifact ${docPath} missing expected marker: ${mustInclude}`)
+    for (const mustInclude of markers) {
+      if (!body.includes(mustInclude)) {
+        throw new Error(`Discovery artifact ${docPath} missing expected marker: ${mustInclude}`)
+      }
     }
     for (const forbidden of FORBIDDEN_SNIPPETS) {
       if (body.includes(forbidden)) {
@@ -141,7 +143,7 @@ async function main() {
     throw new Error('Invalid or stale /wasm/prover-worker.js payload')
   }
   console.log(
-    `Audren Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + 4 discovery endpoints)`,
+    `Audren Web UI route, SEO/llms.txt/JSON-LD, WASM (${wasmBytes.byteLength} B), & Web Worker check PASSED (${ROUTES.length} routes + ${DISCOVERY_CHECKS.length} discovery endpoints)`,
   )
 }
 

@@ -12,7 +12,7 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 - BLS12-381 Groth16 circuit, ceremony & WASM prover: [`crates/audren-circuits/README.md`](crates/audren-circuits/README.md) · [`ceremony/README.md`](ceremony/README.md)
 - Rust SDK & LiteSVM E2E: [`crates/client/README.md`](crates/client/README.md)
 - UniFFI native mobile bridge: [`crates/audren-ffi/README.md`](crates/audren-ffi/README.md)
-- TypeScript SDK (`@audren-xyz/sdk@2.0.2`, `/idl`, `/prover`, `/worker`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- TypeScript SDK (`@audren-xyz/sdk@2.0.3`, `/idl`, `/prover`, `/worker`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Swift SDK (`AudrenSDK`): [`packages/swift/AGENTS.md`](packages/swift/AGENTS.md) · [`packages/swift/README.md`](packages/swift/README.md)
 - Kotlin SDK (`xyz.audren.sdk`): [`packages/kotlin/AGENTS.md`](packages/kotlin/AGENTS.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md)
 - Standalone Audren Gateway v1 (`audren-gateway/v1`, [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)): [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
@@ -45,7 +45,7 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`133` zero-panic exports, `22` `<REDACTED>` sensitive structs) over `crates/client` generating Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs plus `cross_sdk_litesvm`.
 - **`spec/test-vectors.json`** (`audren-test-vectors/v2`) is the canonical cross-language conformance suite verified byte-for-byte by Rust, UniFFI, TypeScript (plus all 3 official IETF `draft-connolly-cfrg-xwing-kem-11` KATs), Swift, and Kotlin.
 - **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.30+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the zero-drift CI verifier (`idl/verify-idl.py`).
-- **`packages/sdk/`** is the unified TypeScript ESM SDK published on npm as **`@audren-xyz/sdk@2.0.2`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`, pure-JS `@noble/curves/bls12-381`, X-Wing, `AudrenSwapRouter`, `AudrenGatewayClient`). See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
+- **`packages/sdk/`** is the unified TypeScript ESM SDK published on npm as **`@audren-xyz/sdk@2.0.3`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`, pure-JS `@noble/curves/bls12-381`, X-Wing, `AudrenSwapRouter`, `AudrenGatewayClient`). See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
 - **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` policy builder, Mainnet-first Wallet Vault (Tx v1 `0x81` Direct Self-Pay, PQ self-memos + X-Wing recipient memos + `KemKeyRegistry`, `nk-pq1` encrypted IndexedDB storage), browser WASM Sandbox, and AI-agent discovery docs (`apps/web/public/llms*.txt`).
 
 ---
@@ -77,16 +77,18 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 
 ## 5. Deterministic WASM Prover Rebuild & Pin Checklist
 
-Whenever `crates/audren-circuits` changes (never change the R1CS constraints without a new ceremony!), rebuild with exact host-path remapping and update all pin/cache-buster sites enforced by `python3 idl/verify-idl.py`:
+Whenever `crates/audren-circuits` changes (never change the R1CS constraints without a new ceremony!), rebuild on **Linux `amd64`** (matching CI `ubuntu-latest` for canonical byte-for-bit release output; macOS `arm64` produces a functional local build that differs by 1 byte from Linux `amd64`), verify the SHA-256 digest before copying to the two mirrors, and update all pin/cache-buster sites enforced by `python3 idl/verify-idl.py`:
 
 ```bash
+# Run on Linux amd64 (e.g. ubuntu-latest / Linux container) for canonical release bytes:
 rustup target add wasm32-unknown-unknown
 CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
 CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
   cargo build -p audren-circuits --target wasm32-unknown-unknown --release --no-default-features --features wasm
+sha256sum target/wasm32-unknown-unknown/release/audren_circuits.wasm
+# Only after verifying the Linux amd64 digest, update both mirrors:
 cp target/wasm32-unknown-unknown/release/audren_circuits.wasm packages/sdk/wasm/audren_circuits.wasm
 cp target/wasm32-unknown-unknown/release/audren_circuits.wasm apps/web/public/wasm/audren_circuits.wasm
-sha256sum packages/sdk/wasm/audren_circuits.wasm
 ```
 
 Update pins:
@@ -100,20 +102,20 @@ Update pins:
 
 ## 6. On-Chain Upgrade & Compliance Continuity (2-Commit Mainnet Release Pattern)
 
-1. **Deterministic sBPFv3 binary & zero-drift parity:** Align the 13 version manifests (12 core/protocol/mobile/app manifests at `2.0.0`, plus `packages/sdk/package.json` at `@audren-xyz/sdk@2.0.2`), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
+1. **Deterministic sBPFv3 binary & zero-drift parity:** Align the 13 version manifests (12 core/protocol/mobile/app manifests at `2.0.0`, plus `packages/sdk/package.json` at `@audren-xyz/sdk@2.0.3`), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
 2. **Commit 1 -> 4/4 CI Green -> Docker Verifiable Build -> Devnet -> Mainnet -> Commit 2:**
    - Push clean Commit 1 to `origin/main` and wait for all 4 GitHub Actions `CI` jobs to pass `completed / success`.
    - Build Docker verifiable ELF via `./scripts/upgrade-program.sh build-verifiable`.
    - Deploy Devnet first (`./scripts/upgrade-program.sh devnet` + `node scripts/live-cluster-e2e.mjs --cluster devnet --init-guards`), then Mainnet (`./scripts/upgrade-program.sh mainnet` — auto-extends `ProgramData`, deploys buffer, initializes Pool `#0` + guards, publishes & verifies `security`/`idl` Program Metadata, runs OtterSec `verify.osec.io` remote attestation — followed by `node scripts/live-cluster-e2e.mjs --cluster mainnet --init-guards` and `./scripts/upgrade-program.sh release --commit <COMMIT_1_SHA>` to cut the immutable `v2.0.0` tag and GitHub Release).
-   - **Commit 2:** Update `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `AGENTS.md`, `program/AGENTS.md`, and `apps/web/public/llms*.txt` with Commit 1's SHA, Docker ELF SHA-256, `solana-verify` hash, and live tx signatures; deploy `apps/web` (`https://audren.xyz`) and standalone `audren-xyz/gateway` (`gateway.audren.xyz` & `devnet-gateway.audren.xyz`); sync `audren-xyz/examples` & `audren-xyz/.github`; confirm 100% green per-job GitHub Actions CI/CD & Production Verification across all 4 repos.
+   - **Commit 2:** Update `apps/web/lib/protocol.ts`, `docs/DEPLOYMENTS.md`, `AGENTS.md`, `program/AGENTS.md`, and `apps/web/public/llms*.txt` with Commit 1's SHA, Docker ELF SHA-256, `solana-verify` hash, and live tx signatures; deploy `apps/web` (`https://audren.xyz`) and standalone `audren-xyz/gateway` (`gateway.audren.xyz` & `devnet-gateway.audren.xyz`); sync `audren-xyz/examples` & `audren-xyz/.github`; confirm green per-job GitHub Actions CI/CD & Production Verification on `audren-xyz/audren`, CI & deploy checks on `audren-xyz/gateway`, 4-language parity CI on `audren-xyz/examples`, and clean content/revision sync on `audren-xyz/.github`.
 
 ---
 
 ## 7. CI/CD Workflows & Cross-Repo Verification Gate
 
-- **`.github/workflows/ci.yml`:** 4 required jobs (`Zero-Drift & Docs Verification`, `Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)`, `Swift (iOS/macOS) SDK Conformance`, `TypeScript SDK, Relayer & Web App Build`) verifying Zcash `phase1radix2m15` + full ceremony, both production and `test-vk-rotation` sBPFv3 ELFs, bit-for-bit WASM rebuild, `litesvm_e2e`, `cross_sdk_litesvm`, Kotlin/Swift conformance, `.upk` web mirror, and zero-slop web gate.
+- **`.github/workflows/ci.yml`:** 4 required jobs (`Zero-Drift & Docs Verification`, `Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)`, `Swift (iOS/macOS) SDK Conformance`, `TypeScript SDK & Web App Build`) verifying Zcash `phase1radix2m15` + full ceremony, both production and `test-vk-rotation` sBPFv3 ELFs, bit-for-bit WASM rebuild, `litesvm_e2e`, `cross_sdk_litesvm`, Kotlin/Swift conformance, `.upk` web mirror, and zero-slop web gate.
 - **`.github/workflows/deploy.yml`** & **`.github/workflows/verify-production.yml`:** Verify live `audren.xyz` (`audren_circuits.wasm`, `audren_joinsplit.pk`, `audren_joinsplit.upk`, `prover-worker.js`, `security.txt`), live `gateway.audren.xyz` / `devnet-gateway.audren.xyz` (v2 `rootsPda = CYEmGCa5K5bqPZnthwmea9gxn7m3hkG3tKLjoFf2ysVY`), and OtterSec `verify.osec.io` parity.
-- Always inspect per-job GitHub Actions conclusions across all 4 repos and verify live `https://audren.xyz` in a real browser + live `@audren-xyz/gateway-conformance` before calling any release done.
+- Always inspect per-job GitHub Actions conclusions across the 3 code repos (`audren-xyz/audren` CI/CD & Production Verification, `audren-xyz/gateway` CI & deploy checks, `audren-xyz/examples` 4-language parity CI), validate `audren-xyz/.github` docs/revisions, and verify live `https://audren.xyz` in a real browser + live `@audren-xyz/gateway-conformance` before calling any release done.
 
 ---
 

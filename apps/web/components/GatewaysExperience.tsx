@@ -541,16 +541,22 @@ export function GatewaysExperience() {
 
   const numericConfigWarnings = useMemo(() => {
     const issues: string[] = []
-    const checkPosFloat = (raw: string, label: string, maxVal: number) => {
+    const checkSolAmount = (raw: string, label: string, maxSol: number) => {
       const s = raw.trim()
       if (!s) return
       if (!/^\d+(?:\.\d+)?$/.test(s)) {
-        issues.push(`${label} must be a non-negative decimal number (got "${s}").`)
+        issues.push(`${label} must be a non-negative decimal SOL amount (got "${s}").`)
         return
       }
-      const n = Number(s)
-      if (!Number.isFinite(n) || n > maxVal) {
-        issues.push(`${label} exceeds safe bound (${maxVal}).`)
+      const [whole, fracRaw = ''] = s.split('.')
+      const fracTrimmed = fracRaw.replace(/0+$/, '')
+      if (fracTrimmed.length > 9) {
+        issues.push(`${label} exceeds 9 decimal places / 1 lamport precision (got "${s}").`)
+        return
+      }
+      const lamports = BigInt(whole!) * 1_000_000_000n + BigInt(fracTrimmed.padEnd(9, '0'))
+      if (lamports > BigInt(maxSol) * 1_000_000_000n) {
+        issues.push(`${label} exceeds safe bound (${maxSol} SOL).`)
       }
     }
     const checkUint = (raw: string, label: string, minVal: number, maxVal: number) => {
@@ -565,15 +571,15 @@ export function GatewaysExperience() {
         issues.push(`${label} must be between ${minVal} and ${maxVal}.`)
       }
     }
-    checkPosFloat(maxDailySponsoredSol, 'MAX_DAILY_SPONSORED_SOL', 1000)
-    checkPosFloat(maxDailyExemptSol, 'MAX_DAILY_EXEMPT_SOL', 1000)
-    checkPosFloat(maxDailyRevertBurnSol, 'MAX_DAILY_REVERT_BURN_SOL', 100)
-    checkPosFloat(refillMinSol, 'REFILL_MIN_SOL', 100)
+    checkSolAmount(maxDailySponsoredSol, 'MAX_DAILY_SPONSORED_SOL', 1000)
+    checkSolAmount(maxDailyExemptSol, 'MAX_DAILY_EXEMPT_SOL', 1000)
+    checkSolAmount(maxDailyRevertBurnSol, 'MAX_DAILY_REVERT_BURN_SOL', 100)
+    checkSolAmount(refillMinSol, 'REFILL_MIN_SOL', 100)
     checkUint(sponsoredPerIpHour, 'SPONSORED_PER_IP_PER_HOUR', 0, 10_000)
     checkUint(sponsoredPerIpDay, 'SPONSORED_PER_IP_PER_DAY', 0, 100_000)
-    checkUint(sponsoredCooldownSec, 'SPONSORED_COOLDOWN_SEC', 0, 86_400)
-    checkUint(selfPayPerIp10m, 'SELF_PAY_PER_IP_PER_10M', 1, 100_000)
-    checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 100_000)
+    checkUint(sponsoredCooldownSec, 'SPONSORED_COOLDOWN_SEC', 0, 3_600)
+    checkUint(selfPayPerIp10m, 'SELF_PAY_PER_IP_PER_10M', 1, 10_000)
+    checkUint(jwtRateLimitPerMin, 'JWT_RATE_LIMIT_PER_MIN', 1, 10_000)
     return issues
   }, [
     maxDailySponsoredSol,
@@ -680,6 +686,41 @@ export function GatewaysExperience() {
       .filter(Boolean)
       .join(',')
 
+    const sanitizeSolExport = (raw: string, fallback: string, maxSol: number): string => {
+      const s = raw.trim()
+      if (!s || !/^\d+(?:\.\d+)?$/.test(s)) return fallback
+      const [whole, fracRaw = ''] = s.split('.')
+      const fracTrimmed = fracRaw.replace(/0+$/, '')
+      if (fracTrimmed.length > 9) return fallback
+      const lamports = BigInt(whole!) * 1_000_000_000n + BigInt(fracTrimmed.padEnd(9, '0'))
+      if (lamports < 0n || lamports > BigInt(maxSol) * 1_000_000_000n) return fallback
+      return fracTrimmed.length > 0 ? `${whole}.${fracTrimmed}` : whole!
+    }
+    const sanitizeUintExport = (raw: string, minVal: number, maxVal: number): string | null => {
+      const s = raw.trim()
+      if (!s || !/^\d+$/.test(s)) return null
+      const n = Number(s)
+      if (!Number.isSafeInteger(n)) return null
+      return String(Math.max(minVal, Math.min(maxVal, n)))
+    }
+    const cleanSponsoredHour = sanitizeUintExport(sponsoredPerIpHour, 0, 10_000)
+    const cleanSponsoredDay = sanitizeUintExport(sponsoredPerIpDay, 0, 100_000)
+    const cleanCooldownSec = sanitizeUintExport(sponsoredCooldownSec, 0, 3_600)
+    const cleanSelfPay10m = sanitizeUintExport(selfPayPerIp10m, 1, 10_000)
+    const cleanJwtRate = sanitizeUintExport(jwtRateLimitPerMin, 1, 10_000)
+    const cleanMaxDailySponsored = sanitizeSolExport(
+      maxDailySponsoredSol,
+      cluster === 'devnet' ? '1.0' : '0.05',
+      1000,
+    )
+    const cleanMaxDailyExempt = maxDailyExemptSol.trim()
+      ? sanitizeSolExport(maxDailyExemptSol, '', 1000)
+      : ''
+    const cleanMaxDailyRevert = maxDailyRevertBurnSol.trim()
+      ? sanitizeSolExport(maxDailyRevertBurnSol, '', 100)
+      : ''
+    const cleanRefillMinSol = refillMinSol.trim() ? sanitizeSolExport(refillMinSol, '', 100) : ''
+
     const vars: Record<string, string> = {
       CLUSTER: cluster,
       ENVIRONMENT: 'production',
@@ -693,22 +734,13 @@ export function GatewaysExperience() {
       ALLOW_PUBLIC_ONBOARDING_SUBSIDY:
         feeModel === 'hybrid' && allowOnboardingSubsidy ? 'true' : 'false',
       ...(feeModel === 'hybrid' ? { ALLOW_MICRO_SUBSIDY: allowMicroSubsidy ? 'true' : 'false' } : {}),
-      MAX_DAILY_SPONSORED_SOL:
-        maxDailySponsoredSol.trim() || (cluster === 'devnet' ? '1.0' : '0.05'),
-      ...(maxDailyExemptSol.trim() ? { MAX_DAILY_EXEMPT_SOL: maxDailyExemptSol.trim() } : {}),
-      ...(maxDailyRevertBurnSol.trim()
-        ? { MAX_DAILY_REVERT_BURN_SOL: maxDailyRevertBurnSol.trim() }
-        : {}),
-      ...(sponsoredPerIpHour.trim()
-        ? { SPONSORED_PER_IP_PER_HOUR: sponsoredPerIpHour.trim() }
-        : {}),
-      ...(sponsoredPerIpDay.trim()
-        ? { SPONSORED_PER_IP_PER_DAY: sponsoredPerIpDay.trim() }
-        : {}),
-      ...(sponsoredCooldownSec.trim()
-        ? { SPONSORED_COOLDOWN_SEC: sponsoredCooldownSec.trim() }
-        : {}),
-      ...(selfPayPerIp10m.trim() ? { SELF_PAY_PER_IP_PER_10M: selfPayPerIp10m.trim() } : {}),
+      MAX_DAILY_SPONSORED_SOL: cleanMaxDailySponsored,
+      ...(cleanMaxDailyExempt ? { MAX_DAILY_EXEMPT_SOL: cleanMaxDailyExempt } : {}),
+      ...(cleanMaxDailyRevert ? { MAX_DAILY_REVERT_BURN_SOL: cleanMaxDailyRevert } : {}),
+      ...(cleanSponsoredHour !== null ? { SPONSORED_PER_IP_PER_HOUR: cleanSponsoredHour } : {}),
+      ...(cleanSponsoredDay !== null ? { SPONSORED_PER_IP_PER_DAY: cleanSponsoredDay } : {}),
+      ...(cleanCooldownSec !== null ? { SPONSORED_COOLDOWN_SEC: cleanCooldownSec } : {}),
+      ...(cleanSelfPay10m !== null ? { SELF_PAY_PER_IP_PER_10M: cleanSelfPay10m } : {}),
       ...(selfPayFeeMints.trim() ? { SELF_PAY_FEE_MINTS: selfPayFeeMints.trim() } : {}),
       BLOCKED_COUNTRIES: mergedBlockedCountries.join(','),
       BLOCKED_US_STATES: mergedBlockedUsStates.join(','),
@@ -732,9 +764,7 @@ export function GatewaysExperience() {
             JWT_ISSUER: jwtIssuer.trim() || 'https://<your-idp>',
             JWT_AUDIENCE: jwtAudience.trim() || sanitizedWorkerName,
             JWT_ALLOWED_ALGS: jwtAllowedAlgs,
-            ...(jwtRateLimitPerMin.trim()
-              ? { JWT_RATE_LIMIT_PER_MIN: jwtRateLimitPerMin.trim() }
-              : {}),
+            ...(cleanJwtRate !== null ? { JWT_RATE_LIMIT_PER_MIN: cleanJwtRate } : {}),
             ...(jwtKycClaim ? { JWT_REQUIRED_CLAIMS_JSON: JSON.stringify({ kyc_verified: true }) } : {}),
           }
         : {}),
@@ -748,8 +778,8 @@ export function GatewaysExperience() {
       ...(termsUrl.trim() ? { TERMS_URL: termsUrl.trim() } : {}),
       ...(policyUrl.trim() ? { POLICY_URL: policyUrl.trim() } : {}),
       ENABLE_REFILL_CRON: effectiveEnableRefillCron ? 'true' : 'false',
-      ...(effectiveEnableRefillCron && refillMinSol.trim()
-        ? { REFILL_MIN_SOL: refillMinSol.trim() }
+      ...(effectiveEnableRefillCron && cleanRefillMinSol
+        ? { REFILL_MIN_SOL: cleanRefillMinSol }
         : {}),
       ENABLE_OPEN_PAGE_LOOKAHEAD_CRON: enableLookaheadCron ? 'true' : 'false',
     }
@@ -2387,13 +2417,29 @@ ${optionLines.join('\n')}
                       <button
                         type="button"
                         className={styles.darkBtn}
+                        disabled={numericConfigWarnings.length > 0}
+                        title={
+                          numericConfigWarnings.length > 0
+                            ? 'Fix invalid numeric settings below before exporting'
+                            : undefined
+                        }
                         onClick={() => copyText(activeOutputTab, activeOutputText)}
                       >
                         {copiedId === activeOutputTab ? <Check size={12} /> : <Copy size={12} />}
                         {copiedId === activeOutputTab ? 'Copied' : 'Copy'}
                       </button>
                       {activeOutputTab === 'wrangler' && (
-                        <button type="button" className={styles.darkBtn} onClick={downloadWrangler}>
+                        <button
+                          type="button"
+                          className={styles.darkBtn}
+                          disabled={numericConfigWarnings.length > 0}
+                          title={
+                            numericConfigWarnings.length > 0
+                              ? 'Fix invalid numeric settings below before downloading'
+                              : undefined
+                          }
+                          onClick={downloadWrangler}
+                        >
                           <Download size={12} /> Download
                         </button>
                       )}

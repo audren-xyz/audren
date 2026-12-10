@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { inspect } from 'node:util';
+import vm from 'node:vm';
 
 import {
   ASSET_MODE_PRIVATE,
@@ -79,6 +80,7 @@ import {
   TR_OFF_MAGIC,
   TR_OFF_NEXT_BUNDLE,
   TR_OFF_NEXT_MEMO,
+  TR_OFF_NF_COUNT,
   TR_OFF_POOL_ID,
   TR_OFF_STABLE_BUNDLE_INDEX,
   TR_OFF_STABLE_DIGITS,
@@ -117,20 +119,26 @@ import {
   createBloxrouteSwapAdapter,
   createOkxSwapAdapter,
   createTitanSwapAdapter,
+  decodeBearerNote,
   decodeGlobalRootHistory,
   deriveAssetId,
+  deriveBundlePdaSync,
   deriveDefiSessionKeypair,
   deriveEscrowPdaSync,
   deriveKeysFromSeed,
+  deriveMemoPdaSync,
+  deriveNfPagePdaSync,
   deriveRootsPdaSync,
   deriveSubrootPdaSync,
   deriveTreePdaSync,
+  encodeBearerNote,
   encodeMemoMeta,
   encodePaymentId,
   encryptNoteMemo,
   encryptSelfChangeWithXWingPadding,
   encryptSelfNoteMemo,
   exportFullViewingKey,
+  exportSelectiveDisclosureProof,
   formatPaymentId,
   frFromBeBytesStrict,
   frToBeBytes,
@@ -143,6 +151,7 @@ import {
   planConsolidationPairs,
   planKemKeyRegistryLookup,
   planMultiNoteSpend,
+  prepareBearerNote,
   prepareExecViaEscrowAction,
   recommendedRotateVkCuLimit,
   selectHrwPageDecoys,
@@ -156,6 +165,8 @@ import {
   toV1Instruction,
   tryDecryptMemoEntry,
   validateXWingPublicKey,
+  verifyBearerNoteFromAccounts,
+  verifySelectiveDisclosureFieldConsistency,
 } from '../dist/index.js';
 import { createBrowserProverClient } from '../dist/worker-entry.js';
 
@@ -493,9 +504,10 @@ test('CompactWalletStore, syncCompactWalletStore, HRW decoys & wallet-planner (v
   rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
   rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING);
   rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48);
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 10n, true);
-  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 480n, true);
+  rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 0n, true);
   const roots = decodeGlobalRootHistory(rootsRaw);
+  assert.equal(roots.epochRing[0].slot, 480n);
 
   const accountsMap = new Map();
   const treeAddr = deriveTreePdaSync(0).address;
@@ -1480,7 +1492,7 @@ test('Round 5 SDK hardening: Bech32m non-leak, X-Wing low-order parity, store u6
   await assert.rejects(() => badGwHugeBody.getInfo(), (err) => err.code === 'RESPONSE_TOO_LARGE');
 });
 
-test('SDK hardening regressions: out-of-order nullifier rewind, shared-suffix verifierDomain blocks, and self-contained dist/prover-worker.js', () => {
+test('SDK hardening regressions: out-of-order nullifier rewind, shared-suffix verifierDomain blocks, and self-contained dist/prover-worker.js', async () => {
   // 1. Out-of-order ingestNullifierPages before ingestMemoPages rewinds nextNfIndex to verifiedNfHorizon
   const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x66));
   const fvk = exportFullViewingKey(keys);
@@ -1578,7 +1590,342 @@ test('SDK hardening regressions: out-of-order nullifier rewind, shared-suffix ve
   assert.equal(isGatewayVerifierDomainAllowed('https://a.github.io', 'github.io'), false);
   assert.equal(isGatewayVerifierDomainAllowed('https://a.com.au', 'com.au'), false);
 
-  // 3. Built dist/prover-worker.js is 100% self-contained (zero import/export statements for classic Worker)
+  // 3. Built dist/prover-worker.js is 100% self-contained AND warms cleanly with shipped .wasm + .upk (L12)
   const workerJs = readFileSync(new URL('../dist/prover-worker.js', import.meta.url), 'utf8');
   assert.equal(/^\s*(import|export)\b/m.test(workerJs), false, 'dist/prover-worker.js must have zero module import/export');
+
+  const shippedWasm = readFileSync(new URL('../wasm/audren_circuits.wasm', import.meta.url));
+  const shippedUpk = readFileSync(new URL('../wasm/audren_joinsplit.upk', import.meta.url));
+  const posted = [];
+  const workerSandbox = {
+    URL,
+    Uint8Array,
+    Uint32Array,
+    Int32Array,
+    DataView,
+    ArrayBuffer,
+    TextDecoder,
+    TextEncoder,
+    WebAssembly,
+    Response,
+    Map,
+    Set,
+    Promise,
+    Error,
+    TypeError,
+    RangeError,
+    crypto: globalThis.crypto,
+    performance: globalThis.performance,
+    console,
+    fetch: async (url) => {
+      const s = String(url);
+      if (s.includes('audren_circuits.wasm')) {
+        return new Response(shippedWasm, { status: 200 });
+      }
+      if (s.includes('audren_joinsplit.upk')) {
+        return new Response(shippedUpk, { status: 200 });
+      }
+      return new Response('not found', { status: 404 });
+    },
+    postMessage: (msg) => {
+      posted.push(msg);
+    },
+    self: null,
+  };
+  workerSandbox.self = workerSandbox;
+  vm.runInNewContext(workerJs, workerSandbox, { filename: 'dist/prover-worker.js' });
+  assert.equal(typeof workerSandbox.onmessage, 'function', 'prover-worker must register self.onmessage');
+  await workerSandbox.onmessage({
+    data: {
+      id: 1,
+      type: 'warm',
+      wasmUrl: 'https://audren.xyz/wasm/audren_circuits.wasm',
+      pkUrl: 'https://audren.xyz/wasm/audren_joinsplit.upk',
+      cacheName: false,
+    },
+  });
+  assert.ok(
+    posted.some((m) => m.id === 1 && m.ok === true),
+    `prover-worker failed to warm with shipped artifacts: ${JSON.stringify(posted)}`,
+  );
+});
+
+test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10), strict booleans (L06), Mode 1 slot & redaction (L08/L09), bearer redaction (L10), getInfo validation (L11)', async () => {
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x91));
+  const fvk = exportFullViewingKey(keys);
+  const mint = base58Decode(WSOL_MINT);
+  const amount = 250_000n;
+  const assetId = deriveAssetId(mint);
+
+  // Build 2 deposit notes in BundlePage #0 + MemoPage #0 + NullifierPage #0 spending note #0
+  const m0 = encryptSelfNoteMemo(fvk, amount, mint, new Uint8Array(14));
+  const m1 = encryptSelfNoteMemo(fvk, amount, mint, new Uint8Array(14));
+  const leaf0 = computeDepositBundle(
+    computeDepositUserPre(frFromBeBytesStrict(m0.stealthOwner), frFromBeBytesStrict(m0.blinding)),
+    assetId,
+    amount,
+    0n,
+  );
+  const leaf1 = computeDepositBundle(
+    computeDepositUserPre(frFromBeBytesStrict(m1.stealthOwner), frFromBeBytesStrict(m1.blinding)),
+    assetId,
+    amount,
+    1n,
+  );
+  const nf0 = frToBeBytes(computeRealNullifier(frFromBeBytesStrict(fvk.nk), leaf0, 0));
+
+  const buildSnapshot = (bundleCount, nfCount) => {
+    const forest = new RedundantForest();
+    forest.append(leaf0);
+    if (bundleCount >= 2) forest.append(leaf1);
+    const aGlobal = computeAGlobalCompressed(forest.peaks);
+    const shaRoot = new Uint8Array(32).fill(0x22);
+
+    const bnPage = new Uint8Array(BUNDLE_PAGE_LEN);
+    bnPage.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+    bnPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+    new DataView(bnPage.buffer).setUint16(PG_OFF_COUNT, bundleCount, true);
+    bnPage.set(frToBeBytes(leaf0), BN_OFF_BUNDLES);
+    if (bundleCount >= 2) bnPage.set(frToBeBytes(leaf1), BN_OFF_BUNDLES + 32);
+
+    const mmPage = new Uint8Array(MEMO_PAGE_LEN);
+    mmPage.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+    mmPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+    new DataView(mmPage.buffer).setUint16(PG_OFF_COUNT, bundleCount, true);
+    const memos = bundleCount >= 2 ? [m0, m1] : [m0];
+    memos.forEach((m, idx) => {
+      mmPage.set(m.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS + idx * 2);
+      mmPage.set(m.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS + idx * 32);
+      mmPage.set(m.memoEntry.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS + idx * MEMO_CT_LEN);
+      mmPage.set(
+        encodeMemoMeta({
+          bundleIndex: idx,
+          slotInBundle: 0,
+          bundleKind: BUNDLE_KIND_DEPOSIT,
+          flags: 0,
+          reserved: 0,
+          siblingIndex: MEMO_INDEX_NONE,
+          kemIndex: MEMO_INDEX_NONE,
+        }),
+        MM_OFF_METAS + idx * MEMO_META_LEN,
+      );
+    });
+
+    const nfPage = new Uint8Array(NF_PAGE_LEN);
+    nfPage.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+    nfPage[PG_OFF_VERSION] = PROTOCOL_VERSION;
+    new DataView(nfPage.buffer).setUint16(PG_OFF_COUNT, nfCount, true);
+    if (nfCount >= 1) nfPage.set(nf0.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES);
+
+    const treeRaw = new Uint8Array(TREE_STATE_LEN);
+    treeRaw.set(ascii.encode(TREE_MAGIC), TR_OFF_MAGIC);
+    treeRaw[TR_OFF_VERSION] = PROTOCOL_VERSION;
+    const tdv = new DataView(treeRaw.buffer);
+    tdv.setUint32(TR_OFF_POOL_ID, 0, true);
+    tdv.setBigUint64(TR_OFF_NEXT_BUNDLE, BigInt(bundleCount), true);
+    tdv.setBigUint64(TR_OFF_NEXT_MEMO, BigInt(bundleCount), true);
+    tdv.setBigUint64(TR_OFF_NF_COUNT, BigInt(nfCount), true);
+    tdv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, BigInt(bundleCount), true);
+    for (let h = 0; h < 26; h++) {
+      treeRaw[TR_OFF_DIGITS + h] = forest.digits[h];
+      treeRaw[TR_OFF_STABLE_DIGITS + h] = forest.digits[h];
+    }
+    for (let i = 0; i < 52; i++) {
+      const b = frToBeBytes(forest.peaks[i]);
+      treeRaw.set(b, TR_OFF_LIVE_PEAKS + i * 32);
+      treeRaw.set(b, TR_OFF_STABLE_PEAKS + i * 32);
+    }
+
+    const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN);
+    rootsRaw.set(ascii.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+    rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+    rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT;
+    const rdv = new DataView(rootsRaw.buffer);
+    rdv.setUint32(RT_OFF_POOL_ID, 0, true);
+    rdv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+    rdv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+    rdv.setBigUint64(RT_OFF_LATEST_SLOT, 500n, true);
+    rdv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 10n, true);
+    rdv.setBigUint64(RT_OFF_STABLE_SLOT, 480n, true);
+    rdv.setBigUint64(RT_OFF_EPOCH_INTERVAL, 32n, true);
+    rootsRaw.set(shaRoot, RT_OFF_LATEST_SHA256_ROOT);
+    rootsRaw.set(aGlobal, RT_OFF_SLOT_RING);
+    rdv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
+    rootsRaw.set(aGlobal, RT_OFF_EPOCH_RING);
+    rootsRaw.set(shaRoot, RT_OFF_EPOCH_RING + 48);
+    rdv.setBigUint64(RT_OFF_EPOCH_RING + 80, 480n, true);
+    rdv.setBigUint64(RT_OFF_EPOCH_RING + 88, 0n, true);
+
+    const map = new Map([
+      [deriveTreePdaSync(0).address, treeRaw],
+      [deriveRootsPdaSync(0).address, rootsRaw],
+      [deriveBundlePdaSync(0, 0n).address, bnPage],
+      [deriveMemoPdaSync(0, 0n).address, mmPage],
+      [deriveNfPagePdaSync(0, 0n).address, nfPage],
+    ]);
+    return { map, treeRaw, roots: decodeGlobalRootHistory(rootsRaw), bnPage, mmPage };
+  };
+
+  // M09: syncCompactWalletStore commits verifiedNfHorizon so subsequent new-note discovery does NOT rewind to 0
+  const s1 = buildSnapshot(1, 1);
+  const store = new CompactWalletStore(0);
+  const res1 = await syncCompactWalletStore(
+    store,
+    fvk,
+    async (addrs) => addrs.map((a) => s1.map.get(a) ?? null),
+    { privacyMode: 'direct' },
+  );
+  assert.equal(res1.fullyCaughtUp, true);
+  assert.equal(store.nextNfIndex, 1n);
+  assert.equal(store.verifiedNfHorizon, 1n, 'M09: verifiedNfHorizon must commit with atomic sync');
+
+  const s2 = buildSnapshot(2, 1);
+  let nfPageFetchedInPass2 = false;
+  const nfAddr = deriveNfPagePdaSync(0, 0n).address;
+  const res2 = await syncCompactWalletStore(
+    store,
+    fvk,
+    async (addrs) => {
+      if (addrs.includes(nfAddr)) nfPageFetchedInPass2 = true;
+      return addrs.map((a) => s2.map.get(a) ?? null);
+    },
+    { privacyMode: 'direct' },
+  );
+  assert.equal(res2.discoveredNotes, 1);
+  assert.equal(nfPageFetchedInPass2, false, 'M09: verified horizon must prevent rewinding historical nullifiers');
+  assert.equal(store.verifiedNfHorizon, 1n);
+
+  // M10: authenticateNotesWithFvk reconciles over-advanced nextNfIndex back to snapshot nfCount
+  store.nextNfIndex = 5n;
+  store.verifiedNfHorizon = 0n;
+  store.authenticateNotesWithFvk(fvk, s2.treeRaw, s2.roots);
+  assert.equal(store.nextNfIndex, 1n, 'M10: over-advanced nextNfIndex must reconcile to treeHdr.nfCount');
+  assert.equal(store.verifiedNfHorizon, 1n, 'M10: verifiedNfHorizon must cap at treeHdr.nfCount');
+
+  // L06: strict boolean parsing rejects string "false"
+  const serialized = store.toJSON();
+  for (const field of ['isDynamic', 'isRefund', 'spent', 'authenticated']) {
+    const mutated = structuredClone(serialized);
+    mutated.notes[0][field] = 'false';
+    assert.throws(
+      () => CompactWalletStore.fromJSON(mutated),
+      /must be JSON booleans/,
+      `L06: must reject string "${field}"`,
+    );
+  }
+
+  // L08 & L09: Mode 1 slotInBundle range check + redacted util.inspect / JSON.stringify
+  const receipt = exportSelectiveDisclosureProof(store.notes[1], fvk.spendPk);
+  assert.equal(verifySelectiveDisclosureFieldConsistency(receipt), true);
+  assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 4 }), false);
+  assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: -1 }), false);
+  assert.equal(verifySelectiveDisclosureFieldConsistency({ ...receipt, slotInBundle: 1.5 }), false);
+  const receiptInspect = inspect(receipt);
+  const receiptJson = JSON.stringify(receipt);
+  assert.ok(receiptInspect.includes('[REDACTED]'), 'L09: util.inspect must redact Mode 1 receipt');
+  assert.ok(receiptJson.includes('[REDACTED]'), 'L09: JSON.stringify must redact Mode 1 receipt');
+  assert.equal(receipt.tweak.byteLength, 32, 'L09: direct property access preserved');
+
+  // L10: InspectedBearerNote redacts paymentIdDisplay and nullifierPda in inspect & JSON.stringify
+  const bearerSecret = new Uint8Array(32).fill(0x88);
+  const bearerPrep = prepareBearerNote({
+    secret: bearerSecret,
+    amount,
+    mint,
+    paymentId: 'INV-9988',
+  });
+  const bearerLeaf = computeDepositBundle(
+    computeDepositUserPre(
+      frFromBeBytesStrict(bearerPrep.stealthOwner),
+      frFromBeBytesStrict(bearerPrep.blinding),
+    ),
+    assetId,
+    amount,
+    0n,
+  );
+  const bBn = new Uint8Array(BUNDLE_PAGE_LEN);
+  bBn.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bBn[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(bBn.buffer).setUint16(PG_OFF_COUNT, 1, true);
+  bBn.set(frToBeBytes(bearerLeaf), BN_OFF_BUNDLES);
+
+  const bMm = new Uint8Array(MEMO_PAGE_LEN);
+  bMm.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  bMm[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  new DataView(bMm.buffer).setUint16(PG_OFF_COUNT, 1, true);
+  bMm.set(bearerPrep.memo106.subarray(0, 2), MM_OFF_VIEW_TAGS);
+  bMm.set(bearerPrep.memo106.subarray(2, 34), MM_OFF_EPHEMERAL_PKS);
+  bMm.set(bearerPrep.memo106.subarray(34, 34 + MEMO_CT_LEN), MM_OFF_CIPHERTEXTS);
+  bMm.set(
+    encodeMemoMeta({
+      bundleIndex: 0,
+      slotInBundle: 0,
+      bundleKind: BUNDLE_KIND_DEPOSIT,
+      flags: 0,
+      reserved: 0,
+      siblingIndex: MEMO_INDEX_NONE,
+      kemIndex: MEMO_INDEX_NONE,
+    }),
+    MM_OFF_METAS,
+  );
+  const encodedBearer = encodeBearerNote({
+    secret: bearerSecret,
+    network: 'devnet',
+    poolId: 0,
+    bundleIndex: 0n,
+    memoIndex: 0n,
+  });
+  const inspected = verifyBearerNoteFromAccounts({
+    decoded: decodeBearerNote(encodedBearer),
+    bundlePageRaw: bBn,
+    memoPageRaw: bMm,
+    nullifierPdaOwnedByProgram: false,
+  });
+  assert.equal(inspected.paymentIdDisplay, 'INV-9988');
+  assert.ok(inspected.nullifierPda.length >= 32);
+  const inspectedText = inspect(inspected);
+  const inspectedJson = JSON.stringify(inspected);
+  assert.ok(!inspectedText.includes('INV-9988'), 'L10: inspect must not expose paymentIdDisplay');
+  assert.ok(!inspectedText.includes(inspected.nullifierPda), 'L10: inspect must not expose nullifierPda');
+  assert.ok(!inspectedJson.includes('INV-9988'), 'L10: JSON must not expose paymentIdDisplay');
+  assert.ok(!inspectedJson.includes(inspected.nullifierPda), 'L10: JSON must not expose nullifierPda');
+
+  // L11: getInfo rejects {} / wrong cluster / malformed HTTP 200 JSON with INVALID_RESPONSE, accepts omitted rentSchedule
+  const mkClient = (bodyText) =>
+    new AudrenGatewayClient('https://gateway.example', {
+      fetch: async () =>
+        new Response(bodyText, { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+  await assert.rejects(
+    () => mkClient('{}').getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  await assert.rejects(
+    () => mkClient('not-json').getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  await assert.rejects(
+    () =>
+      mkClient(
+        JSON.stringify({
+          ok: true,
+          protocolVersion: PROTOCOL_VERSION,
+          cluster: 'mainnet',
+          relayerPubkey: mkPubkey(0x55),
+          balanceSol: 1.5,
+        }),
+      ).getInfo('devnet'),
+    (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+  );
+  const validInfo = await mkClient(
+    JSON.stringify({
+      ok: true,
+      protocolVersion: PROTOCOL_VERSION,
+      cluster: 'devnet',
+      relayerPubkey: mkPubkey(0x55),
+      balanceSol: 1.5,
+    }),
+  ).getInfo('devnet');
+  assert.equal(validInfo.cluster, 'devnet');
+  assert.equal(validInfo.rentSchedule, undefined);
 });

@@ -20,7 +20,6 @@ default = []
 bindgen-cli = ["uniffi/cli"]
 
 [dependencies]
-ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 audren-circuits = { path = "../audren-circuits" }
 audren-client = { path = "../client" }
 audren-core = { path = "../audren-core" }
@@ -33,6 +32,7 @@ zeroize = "1.9"
 
 [dev-dependencies]
 agave-feature-set = "=4.3.2"
+ark-bls12-381 = { version = "=0.5.0", default-features = false, features = ["curve"] }
 bs58 = "0.5"
 litesvm = "=0.18.3"
 solana-account = "4.5.0"

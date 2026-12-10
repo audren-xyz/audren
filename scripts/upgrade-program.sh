@@ -450,7 +450,7 @@ required = [
     "Zero-Drift & Docs Verification",
     "Rust Circuits, sBPFv3, SDK, FFI & Kotlin (Android/JVM)",
     "Swift (iOS/macOS) SDK Conformance",
-    "TypeScript SDK, Relayer & Web App Build",
+    "TypeScript SDK & Web App Build",
 ]
 by_name = {j.get("name", ""): j for j in data.get("jobs", [])}
 

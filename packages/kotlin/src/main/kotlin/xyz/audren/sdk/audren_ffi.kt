@@ -3824,7 +3824,7 @@ data class FfiInspectedBearerNote (
     
 ){
     override fun toString(): String =
-        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, mintB58=$mintB58, amount=$amount, paymentIdDisplay=$paymentIdDisplay, isDynamic=$isDynamic, nullifierPda=$nullifierPda, tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
+        "FfiInspectedBearerNote(status=$status, network=$network, poolId=$poolId, bundleIndex=$bundleIndex, slotInBundle=$slotInBundle, mintB58=$mintB58, amount=$amount, paymentIdDisplay=<REDACTED>, isDynamic=$isDynamic, nullifierPda=<REDACTED>, tweak=<REDACTED>, blinding=<REDACTED>, ownedNoteJson=<REDACTED>)"
 
     companion object
 }

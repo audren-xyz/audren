@@ -15,7 +15,10 @@ dependencies: [
     .package(path: "../audren/packages/swift"), // or build AudrenFFI.xcframework for iOS
 ],
 targets: [
-    .executableTarget(name: "MyApp", dependencies: ["AudrenSDK"]),
+    .executableTarget(
+        name: "MyApp",
+        dependencies: [.product(name: "AudrenSDK", package: "swift")]
+    ),
 ]
 ```
 

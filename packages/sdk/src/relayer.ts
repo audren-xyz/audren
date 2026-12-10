@@ -9,7 +9,7 @@
  */
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
-import { WSOL_MINT } from './constants.js';
+import { PROTOCOL_VERSION, WSOL_MINT } from './constants.js';
 import { base58Decode, toPubkeyBytes } from './pda.js';
 import {
   AudrenBalanceProofError,
@@ -378,7 +378,7 @@ export interface RelayInfoResponse {
   rootsPda?: string | null;
   rootHistory?: RelayRootHistoryInfo | null;
   balanceSol: number | null;
-  rentSchedule: RelayRentSchedule | null;
+  rentSchedule?: RelayRentSchedule | null;
   feeModel?: 'free' | 'offchain' | 'onchain' | 'hybrid' | string;
   acceptedFeeMints?: string[];
   capabilities?: string[];
@@ -887,6 +887,7 @@ export class AudrenGatewayClient {
     if (parseFailed || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       throw new AudrenGatewayError('Gateway returned invalid or empty JSON object', {
         status: res.status,
+        code: 'INVALID_RESPONSE',
       });
     }
     const obj = parsed as Record<string, unknown>;
@@ -962,10 +963,71 @@ export class AudrenGatewayClient {
 
   async getInfo(cluster?: RelayCluster, options?: RelayRequestOptions): Promise<RelayInfoResponse> {
     const query = cluster ? `?cluster=${encodeURIComponent(cluster)}` : '';
-    return this.requestJson<RelayInfoResponse>(
+    const info = await this.requestJson<RelayInfoResponse>(
       `/v1/info${query}`,
       this.mergeRequestOptions(undefined, options, NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS),
     );
+    if (
+      typeof info.protocolVersion !== 'number' ||
+      !Number.isInteger(info.protocolVersion) ||
+      info.protocolVersion !== PROTOCOL_VERSION
+    ) {
+      throw new AudrenGatewayError(
+        `Gateway discovery response has invalid or unsupported protocolVersion (${String(info.protocolVersion)})`,
+        { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
+      );
+    }
+    if (info.cluster !== 'mainnet' && info.cluster !== 'devnet') {
+      throw new AudrenGatewayError(
+        `Gateway discovery response has invalid cluster (${String(info.cluster)})`,
+        { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
+      );
+    }
+    if (cluster !== undefined && info.cluster !== cluster) {
+      throw new AudrenGatewayError(
+        `Gateway discovery cluster mismatch: expected "${cluster}", got "${info.cluster}"`,
+        { status: 502, code: 'INVALID_RESPONSE', details: info as unknown as Record<string, unknown> },
+      );
+    }
+    if (
+      info.relayerPubkey !== null &&
+      (typeof info.relayerPubkey !== 'string' || info.relayerPubkey.trim().length === 0)
+    ) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid relayerPubkey', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      info.balanceSol !== null &&
+      (typeof info.balanceSol !== 'number' || !Number.isFinite(info.balanceSol))
+    ) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid balanceSol', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (info.configured !== undefined && typeof info.configured !== 'boolean') {
+      throw new AudrenGatewayError('Gateway discovery response has invalid configured flag', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    if (
+      info.rentSchedule !== undefined &&
+      info.rentSchedule !== null &&
+      (typeof info.rentSchedule !== 'object' || Array.isArray(info.rentSchedule))
+    ) {
+      throw new AudrenGatewayError('Gateway discovery response has invalid rentSchedule', {
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        details: info as unknown as Record<string, unknown>,
+      });
+    }
+    return info;
   }
 
   async getStats(options?: RelayRequestOptions): Promise<RelayAdminStatsResponse> {

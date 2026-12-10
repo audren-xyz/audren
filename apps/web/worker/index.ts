@@ -297,18 +297,22 @@ async function fetchClusterRentSchedule(
       solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [16]),
       solanaRpc<number>(env, cluster, 'getMinimumBalanceForRentExemption', [0]),
     ])
-    const toRentFloor = (v: number, fallback: bigint) =>
-      typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? (v === 0 ? 1n : BigInt(v)) : fallback
+    const toStrictRentFloor = (v: unknown, label: string): bigint => {
+      if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+        throw new Error(`Invalid Solana RPC rent response for ${label}`)
+      }
+      return v === 0 ? 1n : BigInt(v)
+    }
     const schedule: ClusterRentSchedule = {
-      bundlePageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_BUNDLE]!),
-      siblingPageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SIBLING]!),
-      subrootPageLamports: toRentFloor(r10240, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_SUBROOT]!),
-      memoPageLamports: toRentFloor(r9824, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_MEMO]!),
-      kemPageLamports: toRentFloor(r10144, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_KEM]!),
-      nfPageLamports: toRentFloor(r9664, PAGE_RENT_FALLBACK_BY_KIND[OPEN_PAGE_KIND_NULLIFIER]!),
-      ataLamports: toRentFloor(r165, 2_039_280n),
-      nullifierPdaLamports: toRentFloor(r0, NULLIFIER_PDA_RENT_LAMPORTS),
-      rentVaultReserveLamports: toRentFloor(r16, LANE_RENT_VAULT_RESERVE_FLOOR),
+      bundlePageLamports: toStrictRentFloor(r10240, 'bundlePage'),
+      siblingPageLamports: toStrictRentFloor(r10240, 'siblingPage'),
+      subrootPageLamports: toStrictRentFloor(r10240, 'subrootPage'),
+      memoPageLamports: toStrictRentFloor(r9824, 'memoPage'),
+      kemPageLamports: toStrictRentFloor(r10144, 'kemPage'),
+      nfPageLamports: toStrictRentFloor(r9664, 'nfPage'),
+      ataLamports: toStrictRentFloor(r165, 'ata'),
+      nullifierPdaLamports: toStrictRentFloor(r0, 'nullifierPda'),
+      rentVaultReserveLamports: toStrictRentFloor(r16, 'rentVaultReserve'),
     }
     clusterRentCache.set(cluster, { fetchedAt: now, schedule })
     return schedule
@@ -1998,7 +2002,7 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
       const tokAmt = info?.tokenAmount
       const amount = typeof tokAmt?.amount === 'string' && /^\d+$/.test(tokAmt.amount) ? tokAmt.amount : null
       const decimals =
-        typeof tokAmt?.decimals === 'number' && Number.isInteger(tokAmt.decimals) && tokAmt.decimals >= 0 && tokAmt.decimals <= 18
+        typeof tokAmt?.decimals === 'number' && Number.isInteger(tokAmt.decimals) && tokAmt.decimals >= 0 && tokAmt.decimals <= 255
           ? tokAmt.decimals
           : null
       if (!ata || !mint || !amount || decimals === null) continue
@@ -2132,7 +2136,7 @@ async function handleRpcTxStatus(request: Request, env: Env): Promise<Response> 
     })
   }
   const confirmed = cur.confirmationStatus === 'confirmed' || cur.confirmationStatus === 'finalized'
-  const failed = Boolean(cur.err)
+  const failed = confirmed && Boolean(cur.err)
   return jsonResponse({
     cluster,
     signature,
