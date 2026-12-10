@@ -144,15 +144,17 @@ private struct BearerVectors: Decodable {
 }
 
 private struct Mode1ReceiptJson: Decodable {
-    let recipient_spend_pk: [UInt8]
-    let mint: [UInt8]
-    let amount: UInt64
-    let tweak: [UInt8]
-    let effective_blinding: [UInt8]
-    let stealth_owner: [UInt8]
-    let commitment: [UInt8]
-    let bundle_index: UInt64
-    let slot_in_bundle: UInt8
+    let protocolVersion: UInt8
+    let poolId: UInt32
+    let bundleIndex: String
+    let slotInBundle: UInt8
+    let recipientSpendPkHex: String
+    let tweakHex: String
+    let effectiveBlindingHex: String
+    let stealthOwnerHex: String
+    let mint: String
+    let amount: String
+    let commitmentHex: String
 }
 
 private struct Mode1AndMode3Vectors: Decodable {
@@ -657,16 +659,19 @@ final class ConformanceTests: XCTestCase {
 
         // 7. Mode 1 SelectiveDisclosureProof & Mode 3 ThresholdBalanceProof (real BLS12-381 Groth16!)
         let m1Raw = try JSONDecoder().decode(Mode1ReceiptJson.self, from: Data(v.modes_1_and_3.mode1_receipt_json.utf8))
+        XCTAssertEqual(m1Raw.protocolVersion, 2)
+        XCTAssertEqual(m1Raw.poolId, 0)
+        XCTAssertEqual(m1Raw.mint, wsolMintB58)
         let sd = FfiSelectiveDisclosureProof(
-            recipientSpendPk: Data(m1Raw.recipient_spend_pk),
-            mint: Data(m1Raw.mint),
-            amount: m1Raw.amount,
-            tweak: Data(m1Raw.tweak),
-            effectiveBlinding: Data(m1Raw.effective_blinding),
-            stealthOwner: Data(m1Raw.stealth_owner),
-            commitment: Data(m1Raw.commitment),
-            bundleIndex: m1Raw.bundle_index,
-            slotInBundle: m1Raw.slot_in_bundle
+            recipientSpendPk: hexToData(m1Raw.recipientSpendPkHex),
+            mint: wsolMintBytes,
+            amount: UInt64(m1Raw.amount)!,
+            tweak: hexToData(m1Raw.tweakHex),
+            effectiveBlinding: hexToData(m1Raw.effectiveBlindingHex),
+            stealthOwner: hexToData(m1Raw.stealthOwnerHex),
+            commitment: hexToData(m1Raw.commitmentHex),
+            bundleIndex: UInt64(m1Raw.bundleIndex)!,
+            slotInBundle: m1Raw.slotInBundle
         )
         XCTAssertTrue(try verifySelectiveDisclosureFieldConsistency(proof: sd))
         XCTAssertTrue(try verifySelectiveDisclosureProof(

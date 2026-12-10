@@ -326,7 +326,7 @@ export async function fetchMultipleAccountsRpc(
         if (typeof b64 !== 'string' || typeof entry.owner !== 'string') {
           throw new Error('Malformed account info from Solana RPC');
         }
-        let lamportsBig = 0n;
+        let lamportsBig: bigint;
         if (typeof entry.lamports === 'string') {
           if (!/^(?:0|[1-9]\d*)$/.test(entry.lamports)) {
             throw new Error('Malformed lamports value from Solana RPC');
@@ -337,8 +337,11 @@ export async function fetchMultipleAccountsRpc(
             throw new Error('Unsafe or non-integer lamports value from Solana RPC');
           }
           lamportsBig = BigInt(entry.lamports);
-        } else if (entry.lamports !== undefined) {
-          throw new Error('Malformed lamports value from Solana RPC');
+        } else {
+          throw new Error('Missing or malformed lamports value from Solana RPC');
+        }
+        if (lamportsBig > 0xffff_ffff_ffff_ffffn) {
+          throw new Error('Out-of-range u64 lamports value from Solana RPC');
         }
         accounts.push({
           data: base64ToBytes(b64),
@@ -1145,7 +1148,9 @@ async function syncCompactWalletStoreUnlocked(
         if (cnt > BUNDLES_PER_PAGE) throw new Error('BundlePage count out of range during freeze');
         const base = seq * BigInt(BUNDLES_PER_PAGE);
         for (let k = 0; k < cnt; k++) {
-          const leaf = raw.slice(BN_OFF_BUNDLES + k * 32, BN_OFF_BUNDLES + (k + 1) * 32);
+          const leaf = new Uint8Array(
+            raw.subarray(BN_OFF_BUNDLES + k * 32, BN_OFF_BUNDLES + (k + 1) * 32),
+          );
           frFromBeBytesStrict(leaf);
           bmap.set(base + BigInt(k), leaf);
         }

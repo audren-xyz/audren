@@ -2007,6 +2007,11 @@ impl CompactWalletStore {
     ) -> Result<usize, ClientError> {
         let tree_hdr = TreeStateHeader::decode(tree_raw)
             .ok_or(ClientError::InvalidEncoding("invalid TreeState header"))?;
+        if tree_hdr.nf_count < self.verified_nf_horizon {
+            return Err(ClientError::InvalidEncoding(
+                "TreeState nf_count lags store verified_nf_horizon (cannot rewind verified spends)",
+            ));
+        }
         let live_snap = self.verify_forest_against_tree_and_vk(tree_raw, roots, vk)?;
         if (self.finalized_subroots.len() as u64) != tree_hdr.subroot_count
             || self
@@ -3983,6 +3988,21 @@ mod tests {
             .copy_from_slice(&note0_nf[0..NF_PREFIX_LEN]);
         assert_eq!(store.ingest_nullifier_pages(&[(0, nf_page2.as_slice())], None).unwrap(), 1);
         assert_eq!(store.unspent_notes(None).len(), 0);
+
+        // Codex R6 M1: Stale snapshot with nf_count < verified_nf_horizon must be rejected and
+        // never un-spend a previously verified spent note.
+        let mut stale_store = store.clone();
+        let mut tree1_spent = tree1.clone();
+        tree1_spent[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(stale_store.authenticate_notes_with_fvk(&fvk, &tree1_spent, &roots1, vk).unwrap(), 0);
+        assert_eq!(stale_store.verified_nf_horizon, 2);
+        assert!(stale_store.unspent_notes(None).is_empty());
+        assert!(
+            stale_store.authenticate_notes_with_fvk(&fvk, &tree1, &roots1, vk).is_err(),
+            "authenticate_notes_with_fvk must reject stale snapshot below verified_nf_horizon"
+        );
+        assert_eq!(stale_store.verified_nf_horizon, 2);
+        assert!(stale_store.unspent_notes(None).is_empty());
 
         // Ingest second owned memo before replaying nullifiers -> note 0 MUST stay unspendable!
         store.ingest_bundle_pages(&[(0, bn_page2.as_slice())]).unwrap();

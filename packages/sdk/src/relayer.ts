@@ -1140,6 +1140,7 @@ export class AudrenGatewayClient {
         BigInt(hg.minThreshold) > U64_MAX ||
         typeof hg.verifierDomain !== 'string' ||
         hg.verifierDomain.length === 0 ||
+        hg.verifierDomain.length > 128 ||
         !isNonNegSafeInt(hg.poolId) ||
         hg.poolId > 0xffff_ffff ||
         typeof hg.requireExpiry !== 'boolean' ||
@@ -1147,11 +1148,67 @@ export class AudrenGatewayClient {
           (!isNonNegSafeInt(hg.challengeBucketSec) || hg.challengeBucketSec < 60)) ||
         typeof hg.grantFeeExempt !== 'boolean' ||
         typeof hg.tierLabel !== 'string' ||
-        hg.tierLabel.length === 0
+        hg.tierLabel.length === 0 ||
+        (hg.maxSubProofs !== undefined &&
+          (!isNonNegSafeInt(hg.maxSubProofs) || hg.maxSubProofs < 1 || hg.maxSubProofs > 8)) ||
+        (hg.maxProofAgeSec !== undefined &&
+          hg.maxProofAgeSec !== null &&
+          (!isNonNegSafeInt(hg.maxProofAgeSec) || hg.maxProofAgeSec < 1)) ||
+        (hg.maxRootAgeSlots !== undefined &&
+          hg.maxRootAgeSlots !== null &&
+          !isCanonicalU64Str(hg.maxRootAgeSlots)) ||
+        (hg.commitment !== undefined &&
+          hg.commitment !== 'confirmed' &&
+          hg.commitment !== 'finalized')
       ) {
         throw failInvalidInfo('Gateway discovery response has invalid policy.holdingsGate fields');
       }
       assertInfoPubkey('policy.holdingsGate.mint', hg.mint, false);
+    }
+    if (info.escrowShards !== undefined) {
+      if (
+        !Array.isArray(info.escrowShards) ||
+        !info.escrowShards.every((s) => isNonNegSafeInt(s) && s <= 15)
+      ) {
+        failInvalidInfo('Gateway discovery response has invalid escrowShards');
+      }
+    }
+    if (info.rootHistory !== undefined) {
+      const rh = info.rootHistory;
+      if (!rh || typeof rh !== 'object' || Array.isArray(rh)) {
+        throw failInvalidInfo('Gateway discovery response has invalid rootHistory object');
+      }
+      if (
+        !isNonNegSafeInt(rh.poolId) ||
+        rh.poolId > 0xffff_ffff ||
+        (rh.vkId !== null && (!isNonNegSafeInt(rh.vkId) || rh.vkId > 255))
+      ) {
+        throw failInvalidInfo('Gateway discovery response has invalid rootHistory fields');
+      }
+      assertInfoPubkey('rootHistory.pda', rh.pda, false);
+      assertInfoPubkey('rootHistory.rootsPda', rh.rootsPda, false);
+    }
+    if (info.relayerPubkeys !== undefined) {
+      if (!Array.isArray(info.relayerPubkeys)) {
+        failInvalidInfo('Gateway discovery response has invalid relayerPubkeys');
+      }
+      for (const pk of info.relayerPubkeys) assertInfoPubkey('relayerPubkeys[]', pk, false);
+    }
+    if (
+      info.relayerShieldedAddress !== undefined &&
+      info.relayerShieldedAddress !== null &&
+      typeof info.relayerShieldedAddress !== 'string'
+    ) {
+      failInvalidInfo('Gateway discovery response has invalid relayerShieldedAddress');
+    }
+    if (info.lowBalance !== undefined && typeof info.lowBalance !== 'boolean') {
+      failInvalidInfo('Gateway discovery response has invalid lowBalance flag');
+    }
+    if (info.termsUrl !== undefined && info.termsUrl !== null && typeof info.termsUrl !== 'string') {
+      failInvalidInfo('Gateway discovery response has invalid termsUrl');
+    }
+    if (info.policyUrl !== undefined && info.policyUrl !== null && typeof info.policyUrl !== 'string') {
+      failInvalidInfo('Gateway discovery response has invalid policyUrl');
     }
     if (info.balanceSol !== null) {
       failInvalidInfo('Gateway discovery response has invalid balanceSol (expected null)');

@@ -488,9 +488,18 @@ export function GatewaysExperience() {
     if (!raw) return null
     const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
     if (parts.length === 0) return 'Remove stray commas or leave blank to allow all 16 shards (0..15).'
-    const bad = parts.find((p) => !/^\d+$/.test(p) || BigInt(p) > 15n)
-    return bad ? `Invalid escrow shard "${bad}" (use comma-separated integers 0..15).` : null
+    const bad = parts.find((p) => !/^\d{1,2}$/.test(p) || Number(p) > 15)
+    return bad ? `Invalid escrow shard "${bad}" (use 1-2 digit integers 0..15, matching Gateway config validation).` : null
   }, [allowedEscrowShards])
+
+  const selfPayFeeMintsError = useMemo(() => {
+    const raw = selfPayFeeMints.trim()
+    if (!raw) return null
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (parts.length === 0) return 'Remove stray commas or leave blank.'
+    const bad = parts.find((p) => !isValidBase58Pubkey(p))
+    return bad ? `Invalid SELF_PAY_FEE_MINTS pubkey "${bad}" (expected 32-byte Base58 Solana mint address).` : null
+  }, [selfPayFeeMints])
 
   const feeOwnerError = useMemo(() => {
     const raw = feeOwnerPubkey.trim()
@@ -753,6 +762,7 @@ export function GatewaysExperience() {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
+      .map((s) => (/^\d{1,2}$/.test(s) && Number(s) <= 15 ? String(Number(s)) : s))
       .join(',')
 
     const sanitizeSolExport = (raw: string, fallback: string, maxSol: number): string => {
@@ -2297,6 +2307,9 @@ ${optionLines.join('\n')}
                           onChange={(e) => setSelfPayFeeMints(e.target.value)}
                           placeholder="Combined with mints in FEE_SCHEDULE_JSON (to remove a default mint, edit FEE_SCHEDULE_JSON)"
                         />
+                        {selfPayFeeMintsError && (
+                          <span className={styles.errorNote}>{selfPayFeeMintsError}</span>
+                        )}
                       </label>
                       <label className={`${styles.field} ${styles.fieldFull}`}>
                         <span className={styles.fieldLabel}>ALLOWED_ESCROW_SHARDS (optional 0..15 CSV; blank = all 16 shards)</span>
@@ -2489,10 +2502,14 @@ ${optionLines.join('\n')}
                         disabled={
                           numericConfigWarnings.length > 0 ||
                           Boolean(preIxRulesError) ||
-                          Boolean(allowedEscrowShardsError)
+                          Boolean(allowedEscrowShardsError) ||
+                          Boolean(selfPayFeeMintsError)
                         }
                         title={
-                          numericConfigWarnings.length > 0 || preIxRulesError || allowedEscrowShardsError
+                          numericConfigWarnings.length > 0 ||
+                          preIxRulesError ||
+                          allowedEscrowShardsError ||
+                          selfPayFeeMintsError
                             ? 'Fix invalid configuration settings below before exporting'
                             : undefined
                         }
@@ -2508,10 +2525,14 @@ ${optionLines.join('\n')}
                           disabled={
                             numericConfigWarnings.length > 0 ||
                             Boolean(preIxRulesError) ||
-                            Boolean(allowedEscrowShardsError)
+                            Boolean(allowedEscrowShardsError) ||
+                            Boolean(selfPayFeeMintsError)
                           }
                           title={
-                            numericConfigWarnings.length > 0 || preIxRulesError || allowedEscrowShardsError
+                            numericConfigWarnings.length > 0 ||
+                            preIxRulesError ||
+                            allowedEscrowShardsError ||
+                            selfPayFeeMintsError
                               ? 'Fix invalid configuration settings below before downloading'
                               : undefined
                           }
@@ -2530,6 +2551,7 @@ ${optionLines.join('\n')}
                     numericConfigWarnings.length > 0 ||
                     preIxRulesError ||
                     allowedEscrowShardsError ||
+                    selfPayFeeMintsError ||
                     (enableHoldingsGate && holdingsGateDomainWarning)) && (
                     <div style={{ padding: '10px 14px', borderTop: '1px solid rgba(255,255,255,0.12)', fontSize: '12px', color: '#f3c778', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       {screeningConfigWarning && <span>{screeningConfigWarning}</span>}
@@ -2537,6 +2559,7 @@ ${optionLines.join('\n')}
                       {enableHoldingsGate && holdingsGateDomainWarning && <span>{holdingsGateDomainWarning}</span>}
                       {preIxRulesError && <span>{preIxRulesError}</span>}
                       {allowedEscrowShardsError && <span>{allowedEscrowShardsError}</span>}
+                      {selfPayFeeMintsError && <span>{selfPayFeeMintsError}</span>}
                       {numericConfigWarnings.map((w) => (
                         <span key={w}>{w}</span>
                       ))}

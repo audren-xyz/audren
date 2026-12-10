@@ -523,6 +523,7 @@ export function Mode3HoldingsPanel({
   const [verifierDomain, setVerifierDomain] = useState<string>('audren.xyz')
   const [challengeHex, setChallengeHex] = useState<string>('')
   const [expirySec, setExpirySec] = useState<number>(900)
+  const [presetMaxSubProofs, setPresetMaxSubProofs] = useState<number | null>(null)
   const [proving, setProving] = useState<boolean>(false)
   const [proveProgress, setProveProgress] = useState<string | null>(null)
   const [proveError, setProveError] = useState<string | null>(null)
@@ -597,16 +598,47 @@ export function Mode3HoldingsPanel({
     }
   }, [initialCluster])
 
+  useEffect(() => {
+    let active = true
+    void Promise.resolve().then(() => {
+      if (!active) return
+      verifySeqRef.current += 1
+      setVerifying(false)
+      setVerifyVerdict(null)
+      setVerifyErrorCode(null)
+      setVerifyDetail(null)
+      setVerifiedClaim(null)
+    })
+    return () => {
+      active = false
+    }
+  }, [
+    expectedDomain,
+    expectedChallenge,
+    expectedMint,
+    expectedThresholdInput,
+    thresholdInputMode,
+    requireExpiry,
+  ])
+
   const activeGroup = useMemo(() => {
     return mintGroups.find((g) => g.mint === selectedMint) ?? mintGroups[0] ?? null
   }, [mintGroups, selectedMint])
 
   const activeMeta = activeGroup ? getTokenMeta(activeGroup.mint) : null
 
+  const effectiveMaxSubProofs =
+    presetMaxSubProofs !== null &&
+    gatewayHoldingsPolicy &&
+    activeGroup?.mint === gatewayHoldingsPolicy.mint &&
+    normalizeHostnameInput(verifierDomain) === normalizeHostnameInput(gatewayHoldingsPolicy.verifierDomain)
+      ? presetMaxSubProofs
+      : null
+  const maxNotesForPlan = (effectiveMaxSubProofs ?? 8) * 2
   const maxProvableUnits = activeGroup
     ? [...activeGroup.notes]
         .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
-        .slice(0, 16)
+        .slice(0, maxNotesForPlan)
         .reduce((acc, n) => acc + n.amount, 0n)
     : 0n
 
@@ -624,7 +656,10 @@ export function Mode3HoldingsPanel({
       ? planThresholdBalanceProof(
           filterNotesByMint(activeGroup.notes, activeGroup.mint),
           plannedThresholdUnits,
-          stableBundleIndex !== null ? { stableBundleIndex } : undefined,
+          {
+            ...(stableBundleIndex !== null ? { stableBundleIndex } : {}),
+            ...(effectiveMaxSubProofs !== null ? { maxSubProofs: effectiveMaxSubProofs } : {}),
+          },
         )
       : null
 
@@ -644,7 +679,7 @@ export function Mode3HoldingsPanel({
       return parsedThreshold.error
     }
     if (!livePlan) {
-      return `Threshold exceeds your max provable ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} (top 16 unspent notes).`
+      return `Threshold exceeds your max provable ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} (top ${maxNotesForPlan} unspent notes${effectiveMaxSubProofs !== null ? `, max ${effectiveMaxSubProofs} sub-proof${effectiveMaxSubProofs === 1 ? '' : 's'}` : ''}).`
     }
     const seenPortfolioMints = new Set<string>([activeGroup.mint])
     for (const extra of extraClaims) {
@@ -691,6 +726,8 @@ export function Mode3HoldingsPanel({
     parsedThreshold,
     livePlan,
     maxProvableUnits,
+    effectiveMaxSubProofs,
+    maxNotesForPlan,
     extraClaims,
     mintGroups,
     getTokenMeta,
@@ -744,7 +781,7 @@ export function Mode3HoldingsPanel({
     }
     if (!livePlan) {
       setProveError(
-        `Insufficient unspent ${activeMeta.symbol} notes (max ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} across top 16 notes).`,
+        `Insufficient unspent ${activeMeta.symbol} notes (max ${formatBaseUnits(maxProvableUnits, activeMeta.decimals)} ${activeMeta.symbol} across top ${maxNotesForPlan} notes).`,
       )
       return
     }
@@ -822,6 +859,9 @@ export function Mode3HoldingsPanel({
           verifierDomain: cleanDomain,
           challenge: challengeBytes,
           expiresAtUnix,
+          ...(effectiveMaxSubProofs !== null && spec.mint === activeGroup.mint
+            ? { maxSubProofs: effectiveMaxSubProofs }
+            : {}),
         }),
       )
 
@@ -2000,6 +2040,20 @@ export function Mode3HoldingsPanel({
                     setThresholdText(formatExactBaseUnits(minU, meta.decimals))
                   }
                   setVerifierDomain(g.verifierDomain)
+                  const maxSub =
+                    typeof g.maxSubProofs === 'number' &&
+                    Number.isSafeInteger(g.maxSubProofs) &&
+                    g.maxSubProofs >= 1 &&
+                    g.maxSubProofs <= 8
+                      ? g.maxSubProofs
+                      : null
+                  setPresetMaxSubProofs(maxSub)
+                  const maxAge =
+                    typeof g.maxProofAgeSec === 'number' &&
+                    Number.isSafeInteger(g.maxProofAgeSec) &&
+                    g.maxProofAgeSec >= 1
+                      ? g.maxProofAgeSec
+                      : null
                   if (
                     typeof g.challengeBucketSec === 'number' &&
                     Number.isSafeInteger(g.challengeBucketSec) &&
@@ -2009,11 +2063,17 @@ export function Mode3HoldingsPanel({
                     setChallengeHex(
                       toHex(deriveGatewayHoldingsChallenge(g.verifierDomain, g.mint, bucket)),
                     )
-                    setExpirySec(Math.min(600, Math.max(60, g.challengeBucketSec)))
+                    const defaultBucketExp = Math.min(600, Math.max(60, g.challengeBucketSec))
+                    setExpirySec(maxAge !== null ? Math.min(defaultBucketExp, maxAge) : defaultBucketExp)
                     setProveError(null)
                   } else {
                     setChallengeHex('')
-                    setExpirySec(g.requireExpiry ? 600 : 0)
+                    const defaultNoBucketExp = g.requireExpiry ? 600 : 0
+                    setExpirySec(
+                      maxAge !== null && defaultNoBucketExp > 0
+                        ? Math.min(defaultNoBucketExp, maxAge)
+                        : defaultNoBucketExp,
+                    )
                     setProveError(
                       'This Gateway uses a custom per-request challenge instead of time buckets. Paste the 64-hex X-Audren-Holdings-Challenge header returned by the Gateway before generating your proof.',
                     )

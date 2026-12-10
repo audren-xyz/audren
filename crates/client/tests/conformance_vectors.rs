@@ -937,7 +937,14 @@ fn generate_vectors() -> ConformanceVectorsV2 {
         mode1.verify_against_onchain_bundle(&fr_to_be_bytes(&leaf0), None),
         "Mode 1 receipt verifies against Deposit bundle leaf"
     );
-    let mode1_receipt_json = serde_json::to_string(&mode1).unwrap();
+    let mode1_receipt_json = mode1.to_canonical_json(0).unwrap();
+    let (parsed_m1_pool, parsed_m1) =
+        SelectiveDisclosureProof::from_canonical_json(&mode1_receipt_json)
+            .expect("canonical Mode 1 receipt vector must parse via public importer");
+    assert_eq!(parsed_m1_pool, 0);
+    assert_eq!(parsed_m1.commitment, mode1.commitment);
+    assert_eq!(parsed_m1.amount, mode1.amount);
+    assert!(parsed_m1.verify_against_onchain_bundle(&fr_to_be_bytes(&leaf0), None));
 
     let mode3_domain = "gateway.audren.xyz";
     let mode3_challenge = derive_gateway_holdings_challenge(mode3_domain, &WSOL_MINT, 0).unwrap();

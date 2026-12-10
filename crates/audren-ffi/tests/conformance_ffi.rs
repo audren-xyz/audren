@@ -752,25 +752,21 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
     assert!(!decoys.contains(&1) && !decoys.contains(&5));
 
     // 8. Mode 1 Selective Disclosure & Mode 3 Threshold Balance Proof
-    let m1: Value =
-        serde_json::from_str(v["modes_1_and_3"]["mode1_receipt_json"].as_str().unwrap()).unwrap();
-    let to_u8_vec = |arr: &Value| -> Vec<u8> {
-        arr.as_array()
-            .unwrap()
-            .iter()
-            .map(|x| x.as_u64().unwrap() as u8)
-            .collect()
-    };
+    let (m1_pool_id, m1_parsed) = audren_client::keys::SelectiveDisclosureProof::from_canonical_json(
+        v["modes_1_and_3"]["mode1_receipt_json"].as_str().unwrap(),
+    )
+    .expect("canonical Mode 1 receipt vector must parse via public importer");
+    assert_eq!(m1_pool_id, 0);
     let sd = FfiSelectiveDisclosureProof {
-        recipient_spend_pk: to_u8_vec(&m1["recipient_spend_pk"]),
-        mint: to_u8_vec(&m1["mint"]),
-        amount: m1["amount"].as_u64().unwrap(),
-        tweak: to_u8_vec(&m1["tweak"]),
-        effective_blinding: to_u8_vec(&m1["effective_blinding"]),
-        stealth_owner: to_u8_vec(&m1["stealth_owner"]),
-        commitment: to_u8_vec(&m1["commitment"]),
-        bundle_index: m1["bundle_index"].as_u64().unwrap(),
-        slot_in_bundle: m1["slot_in_bundle"].as_u64().unwrap() as u8,
+        recipient_spend_pk: m1_parsed.recipient_spend_pk.to_vec(),
+        mint: m1_parsed.mint.to_vec(),
+        amount: m1_parsed.amount,
+        tweak: m1_parsed.tweak.to_vec(),
+        effective_blinding: m1_parsed.effective_blinding.to_vec(),
+        stealth_owner: m1_parsed.stealth_owner.to_vec(),
+        commitment: m1_parsed.commitment.to_vec(),
+        bundle_index: m1_parsed.bundle_index,
+        slot_in_bundle: m1_parsed.slot_in_bundle,
     };
     let leaf0 = from_hex(v["forest"]["inserted_leaves_hex"][0].as_str().unwrap());
     assert!(verify_selective_disclosure_field_consistency(sd.clone()).unwrap());

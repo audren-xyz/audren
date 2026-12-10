@@ -145,7 +145,7 @@ interface DevnetPoolSnapshot {
   treePda?: string
   relayerAvailable?: boolean
   relayerAddress?: string | null
-  faucetLamports?: number | null
+  faucetLamports?: string | number | null
   tree?: {
     nextBundleIndex: string
     nextSiblingIndex: string
@@ -578,9 +578,14 @@ export function DevnetDemoExperience() {
         if (!active) return
         setDevnetRelayerAvailable(Boolean(d?.relayerAvailable))
         setDevnetRelayerAddress(d?.relayerAddress ?? null)
-        setDevnetFaucetEmpty(
-          typeof d?.faucetLamports === 'number' && d.faucetLamports < 13_506_000,
-        )
+        const rawFaucet = d?.faucetLamports
+        let faucetLamportsBig: bigint | null = null
+        if (typeof rawFaucet === 'string' && /^(?:0|[1-9]\d*)$/.test(rawFaucet)) {
+          faucetLamportsBig = BigInt(rawFaucet)
+        } else if (typeof rawFaucet === 'number' && Number.isSafeInteger(rawFaucet) && rawFaucet >= 0) {
+          faucetLamportsBig = BigInt(rawFaucet)
+        }
+        setDevnetFaucetEmpty(faucetLamportsBig !== null && faucetLamportsBig < 13_506_000n)
         setDevnetPoolLoaded(true)
       })
       .catch(() => {
@@ -708,6 +713,9 @@ export function DevnetDemoExperience() {
     setReceiptTampered(false)
     setSandboxMode3Artifact(null)
     setSandboxMode3Verdict(null)
+    setNoteSpentOnDevnet(null)
+    setPendingTransferSig(null)
+    setPendingTransferCheckedUnspent(false)
 
     try {
       const assetId = deriveAssetId(WSOL_MINT_BYTES)
@@ -1136,11 +1144,7 @@ export function DevnetDemoExperience() {
         cm0Hex: toHex(result.cm0),
         recipientAmountLamports: sendAmt,
         changeAmountLamports: changeAmt,
-        transactDevnetSig:
-          transactDevnetSig ??
-          (noteSpentOnDevnet && noteSpentOnDevnet !== 'CONFLICT_UNATTRIBUTED'
-            ? noteSpentOnDevnet
-            : undefined),
+        transactDevnetSig: transactDevnetSig ?? undefined,
         wireBytes,
       })
     } catch (err) {

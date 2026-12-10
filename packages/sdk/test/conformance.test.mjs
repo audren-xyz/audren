@@ -140,6 +140,7 @@ import {
   isValidAudrenAddress,
   parseAudrenAddress,
   parseAudrenPaymentUri,
+  parseSelectiveDisclosureProofJson,
   planBearerInspectNullifiers,
   planBearerInspectPages,
   planBearerInspectSiblings,
@@ -673,18 +674,10 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
 
   // 9. Mode 1 Selective Disclosure & Mode 3 Threshold Balance Proof
   const m13 = v.modes_1_and_3;
-  const m1Raw = JSON.parse(m13.mode1_receipt_json);
-  const m1Receipt = {
-    recipientSpendPk: new Uint8Array(m1Raw.recipient_spend_pk),
-    mint: new Uint8Array(m1Raw.mint),
-    amount: BigInt(m1Raw.amount),
-    tweak: new Uint8Array(m1Raw.tweak),
-    effectiveBlinding: new Uint8Array(m1Raw.effective_blinding),
-    stealthOwner: new Uint8Array(m1Raw.stealth_owner),
-    commitment: new Uint8Array(m1Raw.commitment),
-    bundleIndex: BigInt(m1Raw.bundle_index),
-    slotInBundle: m1Raw.slot_in_bundle,
-  };
+  const { protocolVersion: m1Proto, poolId: m1PoolId, proof: m1Receipt } =
+    parseSelectiveDisclosureProofJson(m13.mode1_receipt_json);
+  assert.equal(m1Proto, PROTOCOL_VERSION);
+  assert.equal(m1PoolId, 0);
   assert.equal(verifySelectiveDisclosureFieldConsistency(m1Receipt), true);
   assert.equal(verifySelectiveDisclosureAgainstOnchainBundle(m1Receipt, frToBeBytes(leaf0)), true);
 

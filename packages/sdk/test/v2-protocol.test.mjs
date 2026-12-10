@@ -2464,3 +2464,227 @@ test('Round 5 regression invariants: M01 spent rewind unspendable, M08 Node Buff
     'L02: 0x-prefixed tweakHex must be rejected',
   );
 });
+
+test('Round 6 regression invariants: M1 stale horizon rejection, M7 Buffer isolation, L2 OpenAPI getInfo bounds, L4 strict Mode 1 JSON tokens/dups, L8 missing/overflow lamports', async () => {
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x71));
+  const fvk = exportFullViewingKey(keys);
+  const mint = new Uint8Array(32).fill(0x62);
+  const assetId = deriveAssetId(mint);
+  const ascii = new TextEncoder();
+
+  const bnBuf = Buffer.alloc(BUNDLE_PAGE_LEN);
+  bnBuf.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+  bnBuf[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  bnBuf.writeUInt16LE(1, PG_OFF_COUNT);
+  const mmBuf = Buffer.alloc(MEMO_PAGE_LEN);
+  mmBuf.set(ascii.encode(MEMO_MAGIC), PG_OFF_MAGIC);
+  mmBuf[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  mmBuf.writeUInt16LE(1, PG_OFF_COUNT);
+
+  const enc = encryptSelfNoteMemo(fvk, 250_000n, mint, null, new Uint8Array(32).fill(0x91));
+  const leafFr = computeDepositBundle(
+    computeDepositUserPre(frFromBeBytesStrict(enc.stealthOwner), frFromBeBytesStrict(enc.blinding)),
+    assetId,
+    250_000n,
+    0n,
+  );
+  const leaf = frToBeBytes(leafFr);
+  bnBuf.set(leaf, BN_OFF_BUNDLES);
+  const meta = encodeMemoMeta({
+    bundleIndex: 0,
+    siblingIndex: MEMO_INDEX_NONE,
+    kemIndex: MEMO_INDEX_NONE,
+    slotInBundle: 0,
+    bundleKind: BUNDLE_KIND_DEPOSIT,
+    flags: 0,
+  });
+  mmBuf.set(enc.memoEntry.subarray(0, 2), MM_OFF_VIEW_TAGS);
+  mmBuf.set(enc.memoEntry.subarray(2, 34), MM_OFF_EPHEMERAL_PKS);
+  mmBuf.set(enc.memoEntry.subarray(34, 106), MM_OFF_CIPHERTEXTS);
+  mmBuf.set(meta, MM_OFF_METAS);
+
+  const peaks1 = new Array(52).fill(0n);
+  peaks1[0] = leafFr;
+  const aGlobal1 = computeAGlobalCompressed(peaks1);
+
+  const makeTreeRaw = (nfCount) => {
+    const t = Buffer.alloc(TREE_STATE_LEN);
+    t.set(ascii.encode(TREE_MAGIC), 0);
+    t[TR_OFF_VERSION] = PROTOCOL_VERSION;
+    t.writeBigUInt64LE(1n, TR_OFF_NEXT_BUNDLE);
+    t.writeBigUInt64LE(1n, TR_OFF_NEXT_MEMO);
+    t.writeBigUInt64LE(nfCount, TR_OFF_NF_COUNT);
+    t.writeBigUInt64LE(1n, TR_OFF_STABLE_BUNDLE_INDEX);
+    t[TR_OFF_DIGITS] = 1;
+    t[TR_OFF_STABLE_DIGITS] = 1;
+    t.set(leaf, TR_OFF_LIVE_PEAKS);
+    t.set(leaf, TR_OFF_STABLE_PEAKS);
+    return t;
+  };
+  const rootsRaw = Buffer.alloc(ROOT_HISTORY_LEN);
+  rootsRaw.set(ascii.encode(ROOTS_MAGIC), 0);
+  rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+  rootsRaw.writeUInt16LE(1, RT_OFF_SLOT_COUNT);
+  rootsRaw.writeUInt16LE(1, RT_OFF_EPOCH_COUNT);
+  rootsRaw.writeBigUInt64LE(100n, RT_OFF_LATEST_SLOT);
+  rootsRaw.writeBigUInt64LE(1n, RT_OFF_STABLE_EPOCH_ID);
+  rootsRaw.writeBigUInt64LE(64n, RT_OFF_STABLE_SLOT);
+  rootsRaw.writeBigUInt64LE(32n, RT_OFF_EPOCH_INTERVAL);
+  rootsRaw.set(aGlobal1, RT_OFF_SLOT_RING);
+  rootsRaw.writeBigUInt64LE(100n, RT_OFF_SLOT_RING + 48);
+  rootsRaw.set(aGlobal1, RT_OFF_EPOCH_RING);
+  rootsRaw.writeBigUInt64LE(64n, RT_OFF_EPOCH_RING + 80);
+
+  // M7: Clearing caller-owned Node Buffer after decodeGlobalRootHistory MUST NOT zero aGlobal
+  const rootsDecoded = decodeGlobalRootHistory(rootsRaw);
+  rootsRaw.fill(0);
+  assert.deepEqual(rootsDecoded.slotRing[0].aGlobal, aGlobal1, 'M7: decodeGlobalRootHistory must own its bytes');
+
+  const store = new CompactWalletStore(0);
+  store.ingestBundlePages([{ pageSeq: 0, data: bnBuf }]);
+  store.ingestMemoPages({
+    fvk,
+    memoPages: [{ pageSeq: 0, data: mmBuf }],
+    bundlePages: [{ pageSeq: 0, data: bnBuf }],
+    siblingPages: [],
+    kemPages: [],
+  });
+  const nfBuf = Buffer.alloc(NF_PAGE_LEN);
+  nfBuf.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+  nfBuf[PG_OFF_VERSION] = PROTOCOL_VERSION;
+  nfBuf.writeUInt16LE(1, PG_OFF_COUNT);
+  nfBuf.set(store.notes[0].nullifier.subarray(0, NF_PREFIX_LEN), NF_OFF_PREFIXES);
+  store.ingestNullifierPages([{ pageSeq: 0, data: nfBuf }]);
+  store.authenticateNotesWithFvk(fvk, makeTreeRaw(1n), rootsDecoded);
+  assert.equal(store.verifiedNfHorizon, 1n);
+  assert.equal(store.unspentNotes().length, 0);
+
+  // M1: Calling authenticateNotesWithFvk with earlier nfCount=0 MUST throw and keep note spent
+  const reloaded = CompactWalletStore.fromJSON(store.toJsonString());
+  assert.throws(
+    () => reloaded.authenticateNotesWithFvk(fvk, makeTreeRaw(0n), rootsDecoded),
+    /verifiedNfHorizon/,
+    'M1: authenticateNotesWithFvk must reject snapshot below verifiedNfHorizon',
+  );
+  assert.equal(reloaded.verifiedNfHorizon, 1n);
+  assert.equal(reloaded.unspentNotes().length, 0);
+
+  // M7: exportSelectiveDisclosureProof must isolate caller-owned Node Buffer recipientSpendPk
+  const spendPkBuf = Buffer.from(fvk.spendPk);
+  const receipt = exportSelectiveDisclosureProof(store.notes[0], spendPkBuf);
+  spendPkBuf.fill(0);
+  assert.equal(verifySelectiveDisclosureFieldConsistency(receipt), true, 'M7: exported receipt must own its bytes');
+
+  // L4: parseSelectiveDisclosureProofJson rejects float poolId 0.0 and duplicate keys
+  const canonJson = serializeSelectiveDisclosureProof(receipt, 0);
+  assert.throws(
+    () => parseSelectiveDisclosureProofJson(canonJson.replace('"poolId": 0', '"poolId": 0.0')),
+    /integer token/,
+    'L4: poolId 0.0 must be rejected',
+  );
+  assert.throws(
+    () => parseSelectiveDisclosureProofJson(canonJson.replace('"poolId": 0', '"poolId": 1,\n  "poolId": 0')),
+    /duplicate field/,
+    'L4: duplicate poolId field must be rejected',
+  );
+
+  // L8: Missing lamports on existing account & u64::MAX + 1 rejected while null account preserved
+  const nullOk = await fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+    fetchImpl: async () =>
+      new Response(`{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[null]}}`, { status: 200 }),
+  });
+  assert.equal(nullOk.accounts[0], null);
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111"}]}}`,
+            { status: 200 },
+          ),
+      }),
+    /Missing or malformed lamports/,
+    'L8: omitted lamports on non-null account must throw',
+  );
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.test', [WSOL_MINT], {
+        fetchImpl: async () =>
+          new Response(
+            `{"jsonrpc":"2.0","id":1,"result":{"context":{"slot":1},"value":[{"data":["","base64"],"owner":"11111111111111111111111111111111","lamports":18446744073709551616}]}}`,
+            { status: 200 },
+          ),
+      }),
+    /Out-of-range u64 lamports/,
+    'L8: u64::MAX + 1 lamports must throw',
+  );
+
+  // L2: getInfo() strictly validates optional OpenAPI fields when present
+  const validInfoBase = {
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    allowedPoolIds: [0],
+    rootsPda: deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address,
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
+    feeModel: 'free',
+    acceptedFeeMints: [WSOL_MINT],
+    capabilities: ['fee-quote'],
+    balanceSol: null,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 32768,
+      maxTxOutflowLamports: '100000000',
+      maxPriorityFeeLamports: '100000',
+      sponsoredPerIpPerHour: 40,
+      sponsoredPerIpPerDay: 150,
+      sponsoredCooldownSec: 2,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: null,
+    },
+  };
+  for (const [label, mutated] of [
+    ['rootHistory: {}', { ...validInfoBase, rootHistory: {} }],
+    ['escrowShards: [16]', { ...validInfoBase, escrowShards: [16] }],
+    ['lowBalance: "false"', { ...validInfoBase, lowBalance: 'false' }],
+    [
+      'holdingsGate.maxSubProofs: 9',
+      {
+        ...validInfoBase,
+        policy: {
+          ...validInfoBase.policy,
+          holdingsGate: {
+            mode: 'sponsor_if_proven',
+            mint: WSOL_MINT,
+            minThreshold: '1000',
+            verifierDomain: 'gateway.audren.xyz',
+            poolId: 0,
+            requireExpiry: true,
+            challengeBucketSec: 3600,
+            grantFeeExempt: true,
+            tierLabel: 'vip',
+            maxSubProofs: 9,
+          },
+        },
+      },
+    ],
+  ]) {
+    const cli = new AudrenGatewayClient('https://gw.test', {
+      fetch: async () => new Response(JSON.stringify(mutated), { status: 200 }),
+    });
+    await assert.rejects(
+      () => cli.getInfo('devnet'),
+      (e) => e instanceof AudrenGatewayError && e.code === 'INVALID_RESPONSE',
+      `L2: invalid optional field ${label} must be rejected`,
+    );
+  }
+});

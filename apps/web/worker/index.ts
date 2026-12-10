@@ -2029,16 +2029,25 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
         )
       }
     }
+    const acctRow = res.value[i]
     out.push(b64)
-    owners.push(res.value[i]?.owner ?? null)
-    const rawLamports = res.value[i]?.lamports
-    if (typeof rawLamports === 'string' && /^(?:0|[1-9]\d*)$/.test(rawLamports)) {
-      const bi = BigInt(rawLamports)
-      lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : rawLamports)
-    } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
-      lamports.push(rawLamports)
-    } else {
+    owners.push(acctRow?.owner ?? null)
+    if (acctRow === null || acctRow === undefined) {
       lamports.push(null)
+    } else {
+      const rawLamports = acctRow.lamports
+      let bi: bigint
+      if (typeof rawLamports === 'string' && /^(?:0|[1-9]\d*)$/.test(rawLamports)) {
+        bi = BigInt(rawLamports)
+      } else if (typeof rawLamports === 'number' && Number.isSafeInteger(rawLamports) && rawLamports >= 0) {
+        bi = BigInt(rawLamports)
+      } else {
+        throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned malformed lamports value', 'RPC_UNAVAILABLE')
+      }
+      if (bi > 0xffff_ffff_ffff_ffffn) {
+        throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned out-of-range u64 lamports', 'RPC_UNAVAILABLE')
+      }
+      lamports.push(bi <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(bi) : bi.toString())
     }
   }
   return jsonResponse({ cluster, accounts: out, owners, lamports })
@@ -2187,6 +2196,9 @@ async function handleWalletBalances(url: URL, env: Env): Promise<Response> {
   const rawSolBal = balRes?.value
   let solLamportsStr: string
   if (typeof rawSolBal === 'string' && /^(?:0|[1-9]\d*)$/.test(rawSolBal)) {
+    if (BigInt(rawSolBal) > 0xffff_ffff_ffff_ffffn) {
+      throw new WorkerHttpError(502, 'Solana RPC getBalance returned out-of-range u64 balance', 'RPC_UNAVAILABLE')
+    }
     solLamportsStr = rawSolBal
   } else if (typeof rawSolBal === 'number' && Number.isSafeInteger(rawSolBal) && rawSolBal >= 0) {
     solLamportsStr = String(rawSolBal)

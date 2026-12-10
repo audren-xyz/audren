@@ -253,7 +253,18 @@ fn deserialize_u64_decimal<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Er
         Num(u64),
     }
     match Flex::deserialize(d)? {
-        Flex::Str(s) => s.parse::<u64>().map_err(serde::de::Error::custom),
+        Flex::Str(s) => {
+            let bytes = s.as_bytes();
+            if bytes.is_empty()
+                || !bytes.iter().all(u8::is_ascii_digit)
+                || (bytes.len() > 1 && bytes[0] == b'0')
+            {
+                return Err(serde::de::Error::custom(
+                    "expected canonical unsigned decimal u64 string (no sign, whitespace, or leading zeros)",
+                ));
+            }
+            s.parse::<u64>().map_err(serde::de::Error::custom)
+        }
         Flex::Num(n) => Ok(n),
     }
 }
@@ -1303,4 +1314,51 @@ fn base64url_decode(s: &str) -> Result<Vec<u8>, ClientError> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threshold_decimal_deserializer_rejects_non_canonical_sign_and_leading_zeros() {
+        let base = serde_json::json!({
+            "schema": "audren-balance-proof/v2",
+            "programId": "AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3",
+            "poolId": 0,
+            "vkId": 0,
+            "mint": "So11111111111111111111111111111111111111112",
+            "minThreshold": "20000000000",
+            "verifierDomain": "gateway.audren.xyz",
+            "challengeHex": "00".repeat(32),
+            "expiresAtUnix": 1900000000u64,
+            "proofs": [{
+                "subThreshold": "20000000000",
+                "aGlobalHex": "00".repeat(48),
+                "sha256RootHex": "00".repeat(32),
+                "rootRingKind": 0,
+                "rootRingIdx": 0,
+                "nullifiersHex": ["00".repeat(32), "00".repeat(32)],
+                "outCommitmentsHex": ["00".repeat(32), "00".repeat(32), "00".repeat(32)],
+                "bInnerHex": "00".repeat(32),
+                "proofHex": "00".repeat(192)
+            }]
+        });
+        assert!(serde_json::from_value::<ThresholdBalanceProof>(base.clone()).is_ok());
+
+        for bad in ["+20000000000", "020000000000", " 20000000000", "20000000000 ", ""] {
+            let mut v_min = base.clone();
+            v_min["minThreshold"] = serde_json::Value::String(bad.into());
+            assert!(
+                serde_json::from_value::<ThresholdBalanceProof>(v_min).is_err(),
+                "minThreshold `{bad}` must be rejected"
+            );
+            let mut v_sub = base.clone();
+            v_sub["proofs"][0]["subThreshold"] = serde_json::Value::String(bad.into());
+            assert!(
+                serde_json::from_value::<ThresholdBalanceProof>(v_sub).is_err(),
+                "subThreshold `{bad}` must be rejected"
+            );
+        }
+    }
 }

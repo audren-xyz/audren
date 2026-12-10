@@ -27,6 +27,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -921,16 +922,38 @@ def main() -> None:
     if not (f"Last reviewed: {reviewed_iso}" in arch_tsx):
         sys.exit('verify-idl invariant failed: f"Last reviewed: {reviewed_iso}" in arch_tsx')
 
-    # 18. Private credential path hygiene
+    # 18. Private credential path hygiene (tracked files only; never echo matched value)
     private_ops_re = re.compile(r"(?:^|[\s`'\"(])\.credentials/[^\s`'\"]+")
-    for path in ROOT.rglob("*"):
-        if not path.is_file() or path.suffix not in {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}:
+    hygiene_exts = {".md", ".txt", ".sh", ".mjs", ".ts", ".tsx", ".py", ".json", ".jsonc", ".yml", ".yaml", ".example"}
+    ignored_operator_names = {"wrangler.prod.jsonc", "wrangler.mainnet.jsonc", "wrangler.devnet.jsonc", ".dev.vars"}
+    tracked_paths: list[Path] | None = None
+    try:
+        ls = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files", "-z"],
+            capture_output=True,
+            check=True,
+        )
+        tracked_paths = [
+            ROOT / rel
+            for rel in ls.stdout.decode("utf-8", errors="ignore").split("\0")
+            if rel
+        ]
+    except Exception:
+        tracked_paths = None
+    hygiene_candidates = tracked_paths if tracked_paths is not None else list(ROOT.rglob("*"))
+    for path in hygiene_candidates:
+        if not path.is_file() or path.suffix not in hygiene_exts:
+            continue
+        if path.name in ignored_operator_names or path.name.startswith(".env"):
             continue
         if any(part in skip_dirs for part in path.parts) or path == Path(__file__).resolve():
             continue
-        m_priv = private_ops_re.search(path.read_text(encoding="utf-8", errors="ignore"))
-        if not (not m_priv):
-            sys.exit(f"Private credential path `{m_priv.group(0).strip()}` leaked into {path.relative_to(ROOT)}")
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if private_ops_re.search(line):
+                sys.exit(
+                    f"Private credential path reference leaked into {path.relative_to(ROOT)}:{lineno} [REDACTED]"
+                )
 
     # 19. Artifact-Level BLS12-381 Supply-Chain & Binary Gate
     forbidden_syscalls = [

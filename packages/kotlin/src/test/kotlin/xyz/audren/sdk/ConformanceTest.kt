@@ -23,9 +23,6 @@ class ConformanceTest {
     private fun bytesToHex(bytes: ByteArray): String =
         bytes.joinToString("") { "%02x".format(it) }
 
-    private fun jsonByteArray(arr: JSONArray): ByteArray =
-        ByteArray(arr.length()) { i -> arr.getInt(i).toByte() }
-
     private fun u64Be32(x: Long): ByteArray = ByteArray(32).also { b ->
         for (i in 0 until 8) b[24 + i] = ((x ushr ((7 - i) * 8)) and 0xff).toByte()
     }
@@ -408,16 +405,19 @@ class ConformanceTest {
         // 7. Mode 1 SelectiveDisclosureProof & Mode 3 ThresholdBalanceProof (real BLS12-381 Groth16!)
         val mVec = v.getJSONObject("modes_1_and_3")
         val m1 = JSONObject(mVec.getString("mode1_receipt_json"))
+        assertEquals(2, m1.getInt("protocolVersion"))
+        assertEquals(0, m1.getInt("poolId"))
+        assertEquals(wsolMintB58, m1.getString("mint"))
         val sd = FfiSelectiveDisclosureProof(
-            recipientSpendPk = jsonByteArray(m1.getJSONArray("recipient_spend_pk")),
-            mint = jsonByteArray(m1.getJSONArray("mint")),
-            amount = m1.getLong("amount").toULong(),
-            tweak = jsonByteArray(m1.getJSONArray("tweak")),
-            effectiveBlinding = jsonByteArray(m1.getJSONArray("effective_blinding")),
-            stealthOwner = jsonByteArray(m1.getJSONArray("stealth_owner")),
-            commitment = jsonByteArray(m1.getJSONArray("commitment")),
-            bundleIndex = m1.getLong("bundle_index").toULong(),
-            slotInBundle = m1.getInt("slot_in_bundle").toUByte()
+            recipientSpendPk = hexToBytes(m1.getString("recipientSpendPkHex")),
+            mint = wsolMintBytes,
+            amount = m1.getString("amount").toULong(),
+            tweak = hexToBytes(m1.getString("tweakHex")),
+            effectiveBlinding = hexToBytes(m1.getString("effectiveBlindingHex")),
+            stealthOwner = hexToBytes(m1.getString("stealthOwnerHex")),
+            commitment = hexToBytes(m1.getString("commitmentHex")),
+            bundleIndex = m1.getString("bundleIndex").toULong(),
+            slotInBundle = m1.getInt("slotInBundle").toUByte()
         )
         assertTrue(verifySelectiveDisclosureFieldConsistency(sd))
         val leaf0 = hexToBytes(v.getJSONObject("forest").getJSONArray("inserted_leaves_hex").getString(0))

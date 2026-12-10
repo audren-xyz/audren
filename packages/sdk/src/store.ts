@@ -344,13 +344,13 @@ export function exportSelectiveDisclosureProof(
     throw new RangeError('recipientSpendPk must be 32 bytes');
   }
   const proof: SelectiveDisclosureProof = {
-    recipientSpendPk: recipientSpendPk.slice(),
-    mint: note.mint.slice(),
+    recipientSpendPk: copyOwnedBytes(recipientSpendPk),
+    mint: copyOwnedBytes(note.mint),
     amount: note.amount,
-    tweak: note.tweak.slice(),
-    effectiveBlinding: note.blinding.slice(),
-    stealthOwner: note.stealthOwner.slice(),
-    commitment: note.commitment.slice(),
+    tweak: copyOwnedBytes(note.tweak),
+    effectiveBlinding: copyOwnedBytes(note.blinding),
+    stealthOwner: copyOwnedBytes(note.stealthOwner),
+    commitment: copyOwnedBytes(note.commitment),
     bundleIndex: note.bundleIndex,
     slotInBundle: note.slotInBundle,
   };
@@ -415,16 +415,123 @@ export function serializeSelectiveDisclosureProof(
 }
 
 /**
+ * Validate raw JSON text for a Mode 1 receipt BEFORE using `JSON.parse` values:
+ * - Reject duplicate top-level object keys (including Unicode-escaped duplicates), matching Rust serde.
+ * - Reject non-integer numeric tokens (`0.0`, `1e0`, `-0`, etc.) for integer fields
+ *   `protocolVersion`, `poolId`, and `slotInBundle`, matching Rust typed deserialization.
+ */
+function validateStrictMode1ReceiptJsonText(rawJson: string): void {
+  const n = rawJson.length;
+  let i = 0;
+  const skipWs = () => {
+    while (i < n && (rawJson[i] === ' ' || rawJson[i] === '\t' || rawJson[i] === '\n' || rawJson[i] === '\r')) {
+      i++;
+    }
+  };
+  const readStringToken = (): string => {
+    const start = i;
+    i++; // opening quote
+    while (i < n) {
+      const ch = rawJson[i]!;
+      if (ch === '\\') {
+        i += 2;
+      } else if (ch === '"') {
+        i++;
+        return rawJson.slice(start, i);
+      } else {
+        i++;
+      }
+    }
+    throw new Error('Unterminated string in Mode 1 receipt JSON');
+  };
+  const readValueToken = (): string => {
+    skipWs();
+    const start = i;
+    const ch = rawJson[i];
+    if (ch === '"') return readStringToken();
+    if (ch === '{' || ch === '[') {
+      let depth = 0;
+      while (i < n) {
+        const c = rawJson[i]!;
+        if (c === '"') {
+          readStringToken();
+          continue;
+        }
+        if (c === '{' || c === '[') depth++;
+        else if (c === '}' || c === ']') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            return rawJson.slice(start, i);
+          }
+        }
+        i++;
+      }
+      throw new Error('Unterminated nested value in Mode 1 receipt JSON');
+    }
+    while (
+      i < n &&
+      rawJson[i] !== ',' &&
+      rawJson[i] !== '}' &&
+      rawJson[i] !== ']' &&
+      rawJson[i] !== ' ' &&
+      rawJson[i] !== '\t' &&
+      rawJson[i] !== '\n' &&
+      rawJson[i] !== '\r'
+    ) {
+      i++;
+    }
+    return rawJson.slice(start, i);
+  };
+
+  skipWs();
+  if (rawJson[i] !== '{') {
+    throw new Error('Mode 1 receipt JSON must be an object');
+  }
+  i++;
+  skipWs();
+  const seenKeys = new Set<string>();
+  const strictIntKeys = new Set(['protocolVersion', 'poolId', 'slotInBundle']);
+  if (rawJson[i] === '}') return;
+  while (i < n) {
+    skipWs();
+    if (rawJson[i] !== '"') break;
+    const keyTok = readStringToken();
+    const key = JSON.parse(keyTok) as string;
+    if (seenKeys.has(key)) {
+      throw new Error(`Mode 1 receipt JSON contains duplicate field "${key}"`);
+    }
+    seenKeys.add(key);
+    skipWs();
+    if (rawJson[i] !== ':') break;
+    i++;
+    const valTok = readValueToken();
+    if (strictIntKeys.has(key) && !/^(?:0|[1-9]\d*)$/.test(valTok)) {
+      throw new Error(`Mode 1 receipt ${key} must be a canonical unsigned integer token`);
+    }
+    skipWs();
+    if (rawJson[i] === ',') {
+      i++;
+    } else {
+      break;
+    }
+  }
+}
+
+/**
  * Parse and cryptographically field-verify a canonical portable Mode 1 receipt JSON string
  * produced by Rust, TypeScript, or the Web Vault.
  */
 export function parseSelectiveDisclosureProofJson(
   rawJson: string | SelectiveDisclosureReceiptJson,
 ): { protocolVersion: number; poolId: number; proof: SelectiveDisclosureProof } {
-  const data: SelectiveDisclosureReceiptJson =
-    typeof rawJson === 'string'
-      ? (JSON.parse(rawJson) as SelectiveDisclosureReceiptJson)
-      : rawJson;
+  let data: SelectiveDisclosureReceiptJson;
+  if (typeof rawJson === 'string') {
+    data = JSON.parse(rawJson) as SelectiveDisclosureReceiptJson;
+    validateStrictMode1ReceiptJsonText(rawJson);
+  } else {
+    data = rawJson;
+  }
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
     throw new Error('Mode 1 receipt JSON must be an object');
   }
@@ -1254,7 +1361,9 @@ export class CompactWalletStore {
       const base = seq * BigInt(BUNDLES_PER_PAGE);
       for (let i = 0; i < cnt; i++) {
         const bi = base + BigInt(i);
-        const leaf = raw.slice(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32);
+        const leaf = copyOwnedBytes(
+          raw.subarray(BN_OFF_BUNDLES + i * 32, BN_OFF_BUNDLES + (i + 1) * 32),
+        );
         if (!isCanonicalFr(leaf)) throw new Error('Non-canonical Fr in BundlePage');
         const existing = bundlesMap.get(bi);
         if (existing) {
@@ -1672,6 +1781,11 @@ export class CompactWalletStore {
     roots: GlobalRootHistory,
   ): number {
     const treeHdr = decodeTreeState(treeRaw);
+    if (treeHdr.nfCount < this.verifiedNfHorizon) {
+      throw new Error(
+        'TreeState nfCount lags store verifiedNfHorizon (cannot rewind verified spends)',
+      );
+    }
     const liveSnap = this.verifyForestAgainstTreeAndVk(treeRaw, roots);
     if (
       BigInt(this.finalizedSubroots.length) !== treeHdr.subrootCount ||

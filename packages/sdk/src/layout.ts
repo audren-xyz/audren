@@ -279,15 +279,19 @@ export type SiblingRecord =
       flags: number;
     };
 
+function copySlice(data: Uint8Array, start: number, end: number): Uint8Array {
+  return new Uint8Array(data.subarray(start, end));
+}
+
 export function decodeSiblingRecord(raw: Uint8Array, off = 0): SiblingRecord | null {
   if (!(raw instanceof Uint8Array) || raw.byteLength < off + SIBLING_RECORD_LEN) return null;
   const slice = raw.subarray(off, off + SIBLING_RECORD_LEN);
   const kind = slice[184]!;
   if (kind === BUNDLE_KIND_TRANSACT) {
-    const cm0 = slice.slice(0, 32);
-    const cm1 = slice.slice(32, 64);
-    const cm2 = slice.slice(64, 96);
-    const nf0 = slice.slice(96, 128);
+    const cm0 = copySlice(slice, 0, 32);
+    const cm1 = copySlice(slice, 32, 64);
+    const cm2 = copySlice(slice, 64, 96);
+    const nf0 = copySlice(slice, 96, 128);
     if (
       !isCanonicalFr(cm0) ||
       !isCanonicalFr(cm1) ||
@@ -301,11 +305,11 @@ export function decodeSiblingRecord(raw: Uint8Array, off = 0): SiblingRecord | n
     return { kind: 'transact', cm0, cm1, cm2, nf0 };
   }
   if (kind === BUNDLE_KIND_EXEC) {
-    const cm0 = slice.slice(0, 32);
-    const cm1 = slice.slice(32, 64);
-    const outPre = slice.slice(64, 96);
-    const rfdPre = slice.slice(96, 128);
-    const nf0 = slice.slice(128, 160);
+    const cm0 = copySlice(slice, 0, 32);
+    const cm1 = copySlice(slice, 32, 64);
+    const outPre = copySlice(slice, 64, 96);
+    const rfdPre = copySlice(slice, 96, 128);
+    const nf0 = copySlice(slice, 128, 160);
     if (
       !isCanonicalFr(cm0) ||
       !isCanonicalFr(cm1) ||
@@ -394,8 +398,12 @@ export function decodePoolState(data: Uint8Array): PoolState {
   ) {
     throw new Error('PoolState header invariants violated');
   }
-  const authorityBytes = data.slice(PL_OFF_AUTHORITY, PL_OFF_AUTHORITY + 32);
-  const pendingAuthorityBytes = data.slice(PL_OFF_PENDING_AUTHORITY, PL_OFF_PENDING_AUTHORITY + 32);
+  const authorityBytes = copySlice(data, PL_OFF_AUTHORITY, PL_OFF_AUTHORITY + 32);
+  const pendingAuthorityBytes = copySlice(
+    data,
+    PL_OFF_PENDING_AUTHORITY,
+    PL_OFF_PENDING_AUTHORITY + 32,
+  );
   return {
     version,
     bump: data[PL_OFF_BUMP]!,
@@ -416,7 +424,7 @@ export function decodePoolState(data: Uint8Array): PoolState {
     kemRentFee: v.getBigUint64(PL_OFF_KEM_RENT_FEE, true),
     timelockDelaySlots,
     timelockEtaSlot: v.getBigUint64(PL_OFF_TIMELOCK_ETA_SLOT, true),
-    timelockActionHash: data.slice(PL_OFF_TIMELOCK_ACTION_HASH, PL_OFF_TIMELOCK_ACTION_HASH + 32),
+    timelockActionHash: copySlice(data, PL_OFF_TIMELOCK_ACTION_HASH, PL_OFF_TIMELOCK_ACTION_HASH + 32),
   };
 }
 
@@ -456,13 +464,13 @@ export function decodeTreeState(data: Uint8Array): TreeState {
   if (nextBundleIndex > MAX_BUNDLES || stableBundleIndex > nextBundleIndex) {
     throw new Error('TreeState bundle counts out of bounds');
   }
-  const digits = data.slice(TR_OFF_DIGITS, TR_OFF_DIGITS + FOREST_HEIGHT);
-  const stableDigits = data.slice(TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_DIGITS + FOREST_HEIGHT);
+  const digits = copySlice(data, TR_OFF_DIGITS, TR_OFF_DIGITS + FOREST_HEIGHT);
+  const stableDigits = copySlice(data, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_DIGITS + FOREST_HEIGHT);
   const livePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
   const stablePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
   for (let i = 0; i < TOTAL_PEAKS; i++) {
-    const lp = data.slice(TR_OFF_LIVE_PEAKS + i * 32, TR_OFF_LIVE_PEAKS + (i + 1) * 32);
-    const sp = data.slice(TR_OFF_STABLE_PEAKS + i * 32, TR_OFF_STABLE_PEAKS + (i + 1) * 32);
+    const lp = copySlice(data, TR_OFF_LIVE_PEAKS + i * 32, TR_OFF_LIVE_PEAKS + (i + 1) * 32);
+    const sp = copySlice(data, TR_OFF_STABLE_PEAKS + i * 32, TR_OFF_STABLE_PEAKS + (i + 1) * 32);
     if (!isCanonicalFr(lp) || !isCanonicalFr(sp)) {
       throw new Error(`Non-canonical BLS12-381 scalar at TreeState peak ${i}`);
     }
@@ -586,7 +594,7 @@ export function decodeGlobalRootHistory(data: Uint8Array): GlobalRootHistory {
   for (let i = 0; i < slotCount; i++) {
     const off = RT_OFF_SLOT_RING + i * SLOT_ENTRY_LEN;
     slotRing[i] = {
-      aGlobal: data.slice(off, off + 48),
+      aGlobal: copySlice(data, off, off + 48),
       slot: v.getBigUint64(off + 48, true),
     };
   }
@@ -594,8 +602,8 @@ export function decodeGlobalRootHistory(data: Uint8Array): GlobalRootHistory {
   for (let i = 0; i < epochCount; i++) {
     const off = RT_OFF_EPOCH_RING + i * EPOCH_ENTRY_LEN;
     epochRing[i] = {
-      aGlobal: data.slice(off, off + 48),
-      sha256Root: data.slice(off + 48, off + 80),
+      aGlobal: copySlice(data, off, off + 48),
+      sha256Root: copySlice(data, off + 48, off + 80),
       slot: v.getBigUint64(off + 80, true),
     };
   }
@@ -613,7 +621,7 @@ export function decodeGlobalRootHistory(data: Uint8Array): GlobalRootHistory {
     stableEpochId: v.getBigUint64(RT_OFF_STABLE_EPOCH_ID, true),
     stableSlot: v.getBigUint64(RT_OFF_STABLE_SLOT, true),
     epochInterval,
-    latestSha256Root: data.slice(RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SHA256_ROOT + 32),
+    latestSha256Root: copySlice(data, RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SHA256_ROOT + 32),
     slotRing,
     epochRing,
   };
@@ -636,7 +644,7 @@ export function decodePoolGuardian(data: Uint8Array): PoolGuardian {
     throw new Error('Invalid PoolGuardian magic or version');
   }
   const v = dv(data);
-  const guardianBytes = data.slice(GD_OFF_GUARDIAN, GD_OFF_GUARDIAN + 32);
+  const guardianBytes = copySlice(data, GD_OFF_GUARDIAN, GD_OFF_GUARDIAN + 32);
   return {
     version: data[GD_OFF_VERSION]!,
     bump: data[GD_OFF_BUMP]!,
@@ -671,7 +679,7 @@ export function decodeVaultGuard(data: Uint8Array): VaultGuard {
   const enabledRaw = data[VG_OFF_ENABLED]!;
   if (enabledRaw > 1) throw new Error('Invalid VaultGuard enabled flag');
   const v = dv(data);
-  const mintBytes = data.slice(VG_OFF_MINT, VG_OFF_MINT + 32);
+  const mintBytes = copySlice(data, VG_OFF_MINT, VG_OFF_MINT + 32);
   return {
     version: data[VG_OFF_VERSION]!,
     bump: data[VG_OFF_BUMP]!,
@@ -773,7 +781,7 @@ export function decodeRootCheckpoint(data: Uint8Array): RootCheckpoint {
   if (ringKind > ROOT_RING_EPOCH) {
     throw new Error(`Invalid RootCheckpoint ringKind: ${ringKind}`);
   }
-  const aGlobal = data.slice(CP_OFF_A_GLOBAL, CP_OFF_A_GLOBAL + 48);
+  const aGlobal = copySlice(data, CP_OFF_A_GLOBAL, CP_OFF_A_GLOBAL + 48);
   if ((aGlobal[0]! & 0x80) === 0) {
     throw new Error('RootCheckpoint aGlobal missing Zcash compressed flag');
   }
@@ -786,7 +794,7 @@ export function decodeRootCheckpoint(data: Uint8Array): RootCheckpoint {
     poolId: v.getUint32(CP_OFF_POOL_ID, true),
     rootSlot: v.getBigUint64(CP_OFF_ROOT_SLOT, true),
     aGlobal,
-    sha256Root: data.slice(CP_OFF_SHA256_ROOT, CP_OFF_SHA256_ROOT + 32),
+    sha256Root: copySlice(data, CP_OFF_SHA256_ROOT, CP_OFF_SHA256_ROOT + 32),
     archivedSlot: v.getBigUint64(CP_OFF_ARCHIVED_SLOT, true),
   };
 }
@@ -810,7 +818,7 @@ export function decodeKemKeyRegistry(
   if (readMagic(data, KR_OFF_MAGIC) !== KEM_KEY_MAGIC || data[KR_OFF_VERSION] !== PROTOCOL_VERSION) {
     throw new Error('Invalid KemKeyRegistry magic or version');
   }
-  const xwingPk = data.slice(KR_OFF_XWING_PK, KR_OFF_XWING_PK + XWING_PK_LEN);
+  const xwingPk = copySlice(data, KR_OFF_XWING_PK, KR_OFF_XWING_PK + XWING_PK_LEN);
   validateXWingPublicKey(xwingPk);
   const kemKeyHash = computeKemKeyHash(xwingPk);
   if (expectedKemKeyHash) {
@@ -882,7 +890,7 @@ export function decodeBundlePage(data: Uint8Array): BundlePage {
   const bundles: Uint8Array[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
     const off = BN_OFF_BUNDLES + i * 32;
-    const b = data.slice(off, off + 32);
+    const b = copySlice(data, off, off + 32);
     if (!isCanonicalFr(b)) throw new Error(`BundlePage non-canonical Fr at slot ${i}`);
     bundles[i] = b;
   }
@@ -913,7 +921,7 @@ export function decodeSubrootPage(data: Uint8Array): SubrootPage {
   const subroots: Uint8Array[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
     const off = SR_OFF_ROOTS + i * 32;
-    const r = data.slice(off, off + 32);
+    const r = copySlice(data, off, off + 32);
     if (!isCanonicalFr(r)) throw new Error(`SubrootPage non-canonical Fr at slot ${i}`);
     subroots[i] = r;
   }
@@ -936,9 +944,14 @@ export function decodeMemoPage(data: Uint8Array): MemoPage {
   const hdr = decodePageHeader(data, MEMO_PAGE_LEN, MEMO_MAGIC, MEMO_NOTES_PER_PAGE);
   const entries: MemoPageSlot[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
-    const viewTag = data.slice(MM_OFF_VIEW_TAGS + i * 2, MM_OFF_VIEW_TAGS + (i + 1) * 2);
-    const epk = data.slice(MM_OFF_EPHEMERAL_PKS + i * 32, MM_OFF_EPHEMERAL_PKS + (i + 1) * 32);
-    const ciphertext = data.slice(
+    const viewTag = copySlice(data, MM_OFF_VIEW_TAGS + i * 2, MM_OFF_VIEW_TAGS + (i + 1) * 2);
+    const epk = copySlice(
+      data,
+      MM_OFF_EPHEMERAL_PKS + i * 32,
+      MM_OFF_EPHEMERAL_PKS + (i + 1) * 32,
+    );
+    const ciphertext = copySlice(
+      data,
       MM_OFF_CIPHERTEXTS + i * MEMO_CT_LEN,
       MM_OFF_CIPHERTEXTS + (i + 1) * MEMO_CT_LEN,
     );
@@ -962,7 +975,7 @@ export function decodeKemEnvelopePage(data: Uint8Array): KemEnvelopePage {
   const capsules: Uint8Array[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
     const off = KM_OFF_CAPSULES + i * XWING_CT_LEN;
-    capsules[i] = data.slice(off, off + XWING_CT_LEN);
+    capsules[i] = copySlice(data, off, off + XWING_CT_LEN);
   }
   return { ...hdr, capsules };
 }
@@ -976,7 +989,7 @@ export function decodeNullifierPage(data: Uint8Array): NullifierPage {
   const prefixes: Uint8Array[] = new Array(hdr.count);
   for (let i = 0; i < hdr.count; i++) {
     const off = NF_OFF_PREFIXES + i * NF_PREFIX_LEN;
-    prefixes[i] = data.slice(off, off + NF_PREFIX_LEN);
+    prefixes[i] = copySlice(data, off, off + NF_PREFIX_LEN);
   }
   return { ...hdr, prefixes };
 }

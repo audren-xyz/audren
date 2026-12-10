@@ -84,6 +84,7 @@ async function openVaultDb(): Promise<IDBDatabase | null> {
 }
 
 let lastEnvelopeSavedAtMs = 0
+const lastRevisionByKey = new Map<string, number>()
 
 function nextEnvelopeSavedAtMs(): number {
   const now = Date.now()
@@ -91,56 +92,117 @@ function nextEnvelopeSavedAtMs(): number {
   return lastEnvelopeSavedAtMs
 }
 
-function extractEnvelopeSavedAtMs(raw: string | null): number {
-  if (!raw) return -1
+interface EnvelopeOrder {
+  revision: number
+  savedAtMs: number
+}
+
+function extractEnvelopeOrder(raw: string | null): EnvelopeOrder {
+  if (!raw) return { revision: -1, savedAtMs: -1 }
   try {
-    const parsed = JSON.parse(raw) as { savedAtMs?: unknown }
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      typeof parsed.savedAtMs === 'number' &&
-      Number.isFinite(parsed.savedAtMs) &&
-      parsed.savedAtMs >= 0
-    ) {
-      return parsed.savedAtMs
+    const parsed = JSON.parse(raw) as { revision?: unknown; savedAtMs?: unknown }
+    if (parsed && typeof parsed === 'object') {
+      const revision =
+        typeof parsed.revision === 'number' && Number.isSafeInteger(parsed.revision) && parsed.revision >= 0
+          ? parsed.revision
+          : 0
+      const savedAtMs =
+        typeof parsed.savedAtMs === 'number' && Number.isFinite(parsed.savedAtMs) && parsed.savedAtMs >= 0
+          ? parsed.savedAtMs
+          : 0
+      return { revision, savedAtMs }
     }
   } catch {
     // malformed envelope gets lowest precedence
   }
+  return { revision: 0, savedAtMs: 0 }
+}
+
+function compareEnvelopeOrder(a: EnvelopeOrder, b: EnvelopeOrder): number {
+  if (a.revision !== b.revision) return a.revision - b.revision
+  return a.savedAtMs - b.savedAtMs
+}
+
+function stampEnvelopeRevision(raw: string, revision: number): string {
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return JSON.stringify({ ...parsed, revision })
+    }
+  } catch {
+    // fall through for non-JSON values
+  }
+  return raw
+}
+
+function readPersistedRevision(key: string): number {
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      const raw = window.localStorage.getItem(`${key}:rev`)
+      if (raw && /^(?:0|[1-9]\d*)$/.test(raw)) {
+        const n = Number(raw)
+        if (Number.isSafeInteger(n) && n >= 0) return n
+      }
+    }
+  } catch {
+    // ignore storage access failure
+  }
   return 0
 }
 
-export interface ClearCacheResult {
-  complete: boolean
-  clearedIndexedDb: boolean
-  clearedLocalStorage: boolean
-  unavailableBackends: Array<'indexedDB' | 'localStorage'>
-}
-
-async function idbGet(key: string): Promise<string | null> {
-  let fallbackVal: string | null = null
+function writePersistedRevision(key: string, revision: number): void {
   try {
     if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
-      fallbackVal = window.localStorage.getItem(key)
+      const cur = readPersistedRevision(key)
+      if (revision > cur) {
+        window.localStorage.setItem(`${key}:rev`, String(revision))
+      }
     }
   } catch {
-    fallbackVal = null
+    // ignore storage access failure
   }
-  const db = await openVaultDb()
-  if (!db) {
-    return fallbackVal
+}
+
+function readLocalStorageRaw(key: string): string | null {
+  try {
+    if (typeof window !== 'undefined' && 'localStorage' in window && window.localStorage) {
+      return window.localStorage.getItem(key)
+    }
+  } catch {
+    // ignore storage access failure
   }
-  const idbVal = await new Promise<string | null>((resolve) => {
+  return null
+}
+
+function removeLocalStorageIfUnchangedOrOlder(
+  key: string,
+  expectedRaw: string | null,
+  maxRetireOrder: EnvelopeOrder,
+): void {
+  try {
+    if (typeof window === 'undefined' || !('localStorage' in window) || !window.localStorage) return
+    const current = window.localStorage.getItem(key)
+    if (current === null) return
+    if (expectedRaw !== null && current === expectedRaw) {
+      window.localStorage.removeItem(key)
+      return
+    }
+    const currentOrder = extractEnvelopeOrder(current)
+    if (compareEnvelopeOrder(currentOrder, maxRetireOrder) <= 0) {
+      window.localStorage.removeItem(key)
+    }
+  } catch {
+    // ignore stale fallback cleanup failure
+  }
+}
+
+async function readIdbRaw(db: IDBDatabase, key: string): Promise<string | null> {
+  return await new Promise<string | null>((resolve) => {
     let result: string | null = null
     let settled = false
     const finish = () => {
       if (settled) return
       settled = true
-      try {
-        db.close()
-      } catch {
-        // ignore
-      }
       resolve(result)
     }
     try {
@@ -156,32 +218,68 @@ async function idbGet(key: string): Promise<string | null> {
       finish()
     }
   })
-  // Codex R5 M10 / Claude R5 L5: Always compare both backends by monotonic `savedAtMs` so a
-  // restored IndexedDB holding an older snapshot NEVER hides a newer localStorage fallback write!
+}
+
+export interface ClearCacheResult {
+  complete: boolean
+  clearedIndexedDb: boolean
+  clearedLocalStorage: boolean
+  unavailableBackends: Array<'indexedDB' | 'localStorage'>
+}
+
+async function idbGet(key: string): Promise<string | null> {
+  const initialFallbackVal = readLocalStorageRaw(key)
+  const db = await openVaultDb()
+  if (!db) {
+    return initialFallbackVal
+  }
+  let idbVal: string | null = null
+  try {
+    idbVal = await readIdbRaw(db, key)
+  } finally {
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+  }
+  // Re-read localStorage AFTER the async IndexedDB read completes so a concurrent fallback write
+  // in another tab is NEVER clobbered by a stale pre-read snapshot (Codex R6 M8).
+  const latestFallbackVal = readLocalStorageRaw(key)
+  const fallbackVal = latestFallbackVal ?? initialFallbackVal
+
+  const idbOrder = extractEnvelopeOrder(idbVal)
+  const fallbackOrder = extractEnvelopeOrder(fallbackVal)
+  const maxSeenRev = Math.max(
+    lastRevisionByKey.get(key) ?? 0,
+    readPersistedRevision(key),
+    Math.max(0, idbOrder.revision),
+    Math.max(0, fallbackOrder.revision),
+  )
+  if (maxSeenRev > 0) {
+    lastRevisionByKey.set(key, maxSeenRev)
+    writePersistedRevision(key, maxSeenRev)
+  }
+
+  // Codex R5 M10 / Claude R5 L5 / Codex R6 M8: Compare both backends by durable per-key
+  // monotonic `revision` (tie-breaking on `savedAtMs`) so restored IndexedDB or clock rollbacks
+  // NEVER hide or delete a newer localStorage fallback write.
   if (idbVal !== null && fallbackVal !== null) {
-    const idbTs = extractEnvelopeSavedAtMs(idbVal)
-    const fallbackTs = extractEnvelopeSavedAtMs(fallbackVal)
-    if (fallbackTs > idbTs) {
+    if (compareEnvelopeOrder(fallbackOrder, idbOrder) > 0) {
       try {
-        await idbSet(key, fallbackVal)
+        await idbSet(key, fallbackVal, { preserveRevision: true })
       } catch {
         // Keep returning the newer fallback ciphertext even if lazy IDB migration fails
       }
       return fallbackVal
     }
-    try {
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.removeItem(key)
-      }
-    } catch {
-      // ignore stale fallback cleanup failure
-    }
+    removeLocalStorageIfUnchangedOrOlder(key, fallbackVal, idbOrder)
     return idbVal
   }
   if (idbVal !== null) return idbVal
   if (fallbackVal !== null) {
     try {
-      await idbSet(key, fallbackVal)
+      await idbSet(key, fallbackVal, { preserveRevision: true })
     } catch {
       // Keep returning the readable fallback ciphertext even if lazy migration fails
     }
@@ -189,13 +287,52 @@ async function idbGet(key: string): Promise<string | null> {
   return fallbackVal
 }
 
-async function idbSet(key: string, value: string): Promise<void> {
+async function idbSet(
+  key: string,
+  value: string,
+  options?: { preserveRevision?: boolean },
+): Promise<void> {
+  const preFallbackVal = readLocalStorageRaw(key)
+  const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
   const db = await openVaultDb()
   if (!db) {
-    window.localStorage.setItem(key, value)
+    const nextRev =
+      Math.max(
+        lastRevisionByKey.get(key) ?? 0,
+        readPersistedRevision(key),
+        Math.max(0, preFallbackOrder.revision),
+      ) + 1
+    const finalVal = options?.preserveRevision
+      ? value
+      : stampEnvelopeRevision(value, nextRev)
+    if (!options?.preserveRevision) {
+      lastRevisionByKey.set(key, nextRev)
+      writePersistedRevision(key, nextRev)
+    }
+    window.localStorage.setItem(key, finalVal)
     return
   }
+
+  let finalVal = value
+  let writtenOrder = extractEnvelopeOrder(value)
   try {
+    if (!options?.preserveRevision) {
+      const preIdbVal = await readIdbRaw(db, key)
+      const preIdbOrder = extractEnvelopeOrder(preIdbVal)
+      const latestLsOrder = extractEnvelopeOrder(readLocalStorageRaw(key))
+      const nextRev =
+        Math.max(
+          lastRevisionByKey.get(key) ?? 0,
+          readPersistedRevision(key),
+          Math.max(0, preIdbOrder.revision),
+          Math.max(0, preFallbackOrder.revision),
+          Math.max(0, latestLsOrder.revision),
+        ) + 1
+      lastRevisionByKey.set(key, nextRev)
+      writePersistedRevision(key, nextRev)
+      finalVal = stampEnvelopeRevision(value, nextRev)
+      writtenOrder = extractEnvelopeOrder(finalVal)
+    }
     await new Promise<void>((resolve, reject) => {
       let settled = false
       const closeDb = () => {
@@ -219,7 +356,7 @@ async function idbSet(key: string, value: string): Promise<void> {
       }
       try {
         const tx = db.transaction(IDB_STORE, 'readwrite')
-        tx.objectStore(IDB_STORE).put(value, key)
+        tx.objectStore(IDB_STORE).put(finalVal, key)
         tx.oncomplete = succeed
         tx.onerror = () => fail(tx.error ?? new Error('IndexedDB transaction error'))
         tx.onabort = () => fail(tx.error ?? new Error('IndexedDB transaction aborted'))
@@ -228,10 +365,15 @@ async function idbSet(key: string, value: string): Promise<void> {
       }
     })
   } catch (idbWriteErr) {
-    // Fall back to localStorage with the newer `savedAtMs` so next reload reconciles forward.
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+    // Fall back to localStorage with the allocated monotonic `revision` so next reload reconciles forward.
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(key, value)
+        window.localStorage.setItem(key, finalVal)
         return
       }
     } catch {
@@ -239,20 +381,14 @@ async function idbSet(key: string, value: string): Promise<void> {
     }
     throw idbWriteErr
   }
-  // Retire any stale fallback copy in localStorage only after IndexedDB persists the newer ciphertext.
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.removeItem(key)
-    }
-  } catch {
-    // ignore when DOM storage is disabled
-  }
+  // Retire any stale fallback copy in localStorage ONLY if it is still unchanged or <= our written revision.
+  removeLocalStorageIfUnchangedOrOlder(key, preFallbackVal, writtenOrder)
 }
 
 async function idbDelete(key: string): Promise<ClearCacheResult> {
-  // Codex R4 M7 + Codex R5 M11: Distinguish inaccessible backends from erased backends so Clear Cache
-  // NEVER reports complete erasure when either IndexedDB or localStorage was unavailable and could
-  // still retain an encrypted copy once restored.
+  // Codex R4 M7 + Codex R5 M11 + Codex R6 L13: Record per-backend outcomes so partial erasure
+  // (e.g. localStorage cleared while IndexedDB open/delete failed) returns an explicit partial
+  // result instead of throwing and aborting Reset & rescan.
   let localStorageRef: Storage | null = null
   let localStorageAccessErr: unknown = null
   let localStorageDeleteErr: unknown = null
@@ -272,20 +408,27 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
   if (localStorageRef) {
     try {
       localStorageRef.removeItem(key)
+      localStorageRef.removeItem(`${key}:rev`)
       clearedLocalStorage = true
     } catch (err) {
       localStorageDeleteErr = err
+      unavailableBackends.push('localStorage')
     }
   }
 
   const opened = await openVaultDbDetailed()
-  if (opened.kind === 'unsupported') {
+  if (opened.kind === 'unsupported' || opened.kind === 'error') {
     unavailableBackends.push('indexedDB')
-    const lsErr = localStorageDeleteErr ?? localStorageAccessErr
-    if (lsErr) {
-      throw lsErr instanceof Error
-        ? lsErr
-        : new Error('Failed to clear localStorage vault cache copy')
+    if (!clearedLocalStorage) {
+      const primaryErr =
+        opened.kind === 'error'
+          ? new Error(`Failed to open IndexedDB to erase encrypted vault cache (${opened.error.message})`)
+          : (localStorageDeleteErr ?? localStorageAccessErr)
+      if (primaryErr) {
+        throw primaryErr instanceof Error
+          ? primaryErr
+          : new Error('Failed to clear encrypted vault cache')
+      }
     }
     return {
       complete: false,
@@ -293,11 +436,6 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
       clearedLocalStorage,
       unavailableBackends,
     }
-  }
-  if (opened.kind === 'error') {
-    throw new Error(
-      `Failed to open IndexedDB to erase encrypted vault cache (${opened.error.message})`,
-    )
   }
   const db = opened.db
   let idbErr: unknown = null
@@ -337,16 +475,11 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
     clearedIndexedDb = true
   } catch (err) {
     idbErr = err
+    unavailableBackends.push('indexedDB')
   }
-  if (idbErr && localStorageDeleteErr) {
+  if (!clearedIndexedDb && !clearedLocalStorage) {
     throw new Error(
-      `Failed to clear both IndexedDB and localStorage vault cache copies (${idbErr instanceof Error ? idbErr.message : String(idbErr)}; ${localStorageDeleteErr instanceof Error ? localStorageDeleteErr.message : String(localStorageDeleteErr)})`,
-    )
-  }
-  if (idbErr) throw idbErr
-  if (localStorageDeleteErr) {
-    throw new Error(
-      `Cleared IndexedDB cache, but failed to erase fallback localStorage copy (${localStorageDeleteErr instanceof Error ? localStorageDeleteErr.message : String(localStorageDeleteErr)})`,
+      `Failed to clear both IndexedDB and localStorage vault cache copies (${idbErr instanceof Error ? idbErr.message : String(idbErr)}; ${(localStorageDeleteErr ?? localStorageAccessErr) instanceof Error ? ((localStorageDeleteErr ?? localStorageAccessErr) as Error).message : String(localStorageDeleteErr ?? localStorageAccessErr)})`,
     )
   }
   return {
