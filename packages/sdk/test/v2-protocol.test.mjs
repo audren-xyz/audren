@@ -645,6 +645,44 @@ test('CompactWalletStore, syncCompactWalletStore, HRW decoys & wallet-planner (v
   assert.equal(pickedAuthOnly.length, 1);
   assert.notEqual(pickedAuthOnly[0].nullifier, unspent[0].nullifier);
 
+  // Exact 2-note zero-change pair MUST be selected over larger change-producing pairs/singles
+  // in both `economy` and `privacy_consolidate` strategies (Codex R33 #3).
+  const mkPairNote = (idx, amount, bundleIndex = BigInt(idx + 1)) => ({
+    poolId: 0,
+    bundleIndex,
+    slotInBundle: 0,
+    amount,
+    mint: WSOL_BYTES,
+    commitment: new Uint8Array(32).fill(idx + 1),
+    nullifier: new Uint8Array(32).fill(idx + 41),
+    authenticated: true,
+    spent: false,
+  });
+  const trioNotes = [
+    mkPairNote(0, 110_000_000n),
+    mkPairNote(1, 100_000_000n),
+    mkPairNote(2, 92_789_975n),
+  ];
+  const econExactPair = selectInputNotes(trioNotes, 202_789_975n, {
+    strategy: 'economy',
+    stableBundleIndex: 100n,
+  });
+  assert.equal(econExactPair?.length, 2);
+  assert.equal(econExactPair[0].amount + econExactPair[1].amount, 202_789_975n);
+  const econWithBigSingle = selectInputNotes(
+    [mkPairNote(3, 250_000_000n), ...trioNotes],
+    202_789_975n,
+    { strategy: 'economy', stableBundleIndex: 100n },
+  );
+  assert.equal(econWithBigSingle?.length, 2);
+  assert.equal(econWithBigSingle[0].amount + econWithBigSingle[1].amount, 202_789_975n);
+  const privExactPair = selectInputNotes(trioNotes, 202_789_975n, {
+    strategy: 'privacy_consolidate',
+    stableBundleIndex: 100n,
+  });
+  assert.equal(privExactPair?.length, 2);
+  assert.equal(privExactPair[0].amount + privExactPair[1].amount, 202_789_975n);
+
   // deriveDefiSessionKeypair enforces UTF-8 byte length <= 64 (not UTF-16 code unit count)
   assert.throws(
     () => deriveDefiSessionKeypair(new Uint8Array(32).fill(0x11), 'é'.repeat(33)),

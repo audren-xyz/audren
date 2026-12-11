@@ -190,6 +190,30 @@ function cmpDesc(a: OwnedNote, b: OwnedNote): number {
 }
 
 /**
+ * O(N) two-pointer exact 2-note match on an ascending-sorted note array.
+ * Returns `[larger, smaller]` whose amounts sum to `target` exactly, or `null` if none exists.
+ */
+function findExactNotePair(
+  sortedAsc: readonly OwnedNote[],
+  target: bigint,
+): [OwnedNote, OwnedNote] | null {
+  let l = 0;
+  let r = sortedAsc.length - 1;
+  while (l < r) {
+    const sum = sortedAsc[l]!.amount + sortedAsc[r]!.amount;
+    if (sum === target) {
+      return [sortedAsc[r]!, sortedAsc[l]!];
+    }
+    if (sum < target) {
+      l += 1;
+    } else {
+      r -= 1;
+    }
+  }
+  return null;
+}
+
+/**
  * Filter unspent notes to a single mint (Base58 pubkey, 64-char hex, or 32-byte Uint8Array).
  */
 export function filterNotesByMint(
@@ -273,18 +297,37 @@ export function selectInputNotes(
       return null;
     }
     if (requiredAmount <= 0n) return [settledDesc[0] ?? desc[0]!];
+    // 1. Exact single-note zero-change match (1 nullifier, 1 output, zero change)
+    const exactSettledSingle = settledAsc.find((n) => n.amount === requiredAmount);
+    if (exactSettledSingle) return [exactSettledSingle];
+    const exactSingle = asc.find((n) => n.amount === requiredAmount);
+    if (exactSingle) return [exactSingle];
+    // 2. Exact 2-note zero-change match (2 nullifiers, 1 output, zero change — avoids creating
+    //    change and saves the 2nd output fee, preventing false AMOUNT_TOO_SMALL rejections).
+    const exactSettledPair = findExactNotePair(settledAsc, requiredAmount);
+    if (exactSettledPair) return exactSettledPair;
+    const exactPair = findExactNotePair(asc, requiredAmount);
+    if (exactPair) return exactPair;
+    // 3. Smallest single covering note (1 nullifier, 2 outputs)
     const smallestSettledCovering = settledAsc.find((n) => n.amount >= requiredAmount);
     if (smallestSettledCovering) return [smallestSettledCovering];
     const smallestCovering = asc.find((n) => n.amount >= requiredAmount);
     if (smallestCovering) return [smallestCovering];
+    // 4. 2-note covering pair: largest primary + smallest partner covering the deficit
     if (
       settledDesc.length >= 2 &&
       settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount
     ) {
-      return [settledDesc[0]!, settledDesc[1]!];
+      const primary = settledDesc[0]!;
+      const deficit = requiredAmount - primary.amount;
+      const partner = settledAsc.find((n) => !sameOwnedNote(n, primary) && n.amount >= deficit);
+      return [primary, partner ?? settledDesc[1]!];
     }
     if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
-      return [desc[0]!, desc[1]!];
+      const primary = desc[0]!;
+      const deficit = requiredAmount - primary.amount;
+      const partner = asc.find((n) => !sameOwnedNote(n, primary) && n.amount >= deficit);
+      return [primary, partner ?? desc[1]!];
     }
     return null;
   }
@@ -306,6 +349,15 @@ export function selectInputNotes(
       return [desc[0]!, desc[1]!];
     }
     return null;
+  }
+
+  // In `privacy_consolidate` mode, an exact 2-note zero-change pair achieves maximum UTXO
+  // consolidation (`2 -> 0`, net `-2` notes) and avoids a 2nd output fee / change UTXO.
+  if (!preferred && requiredAmount > 0n) {
+    const exactSettledPair = findExactNotePair(settledAsc, requiredAmount);
+    if (exactSettledPair) return exactSettledPair;
+    const exactPair = findExactNotePair(asc, requiredAmount);
+    if (exactPair) return exactPair;
   }
 
   const primary =
