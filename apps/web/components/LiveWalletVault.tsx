@@ -3600,6 +3600,9 @@ export function LiveWalletVault({
                 )
               }
             } catch {
+              // Codex R24 #4: Re-check session + clear-token validity on error so a failed invoice
+              // status request from a superseded cluster never falls through to current UI setters.
+              if (!(await isSyncValid())) return
               // Keep pending guard intact until signature status is confirmed on-chain
             }
           } else if (!curPendingSend.conflict) {
@@ -5343,6 +5346,13 @@ export function LiveWalletVault({
     try {
       const info = await getCachedRelayInfo(targetCluster, relayUrl)
       if (!isCurrent()) return
+      // Codex R24 #2: Fail closed when `/v1/info` is unavailable instead of quoting with unknown feeModel.
+      if (!info) {
+        setErrorMsg(
+          'Gateway /v1/info is currently unavailable; cannot quote maximum relayed swap. Retry or uncheck "Use Audren Gateway" for Direct Self-Pay.',
+        )
+        return
+      }
       const client = createRelayClient(relayUrl)
       const relayScope = `${targetCluster}|${relayUrl}`
       const pinnedRelayer =
@@ -5541,6 +5551,15 @@ export function LiveWalletVault({
     try {
       const info = await getCachedRelayInfo(targetCluster, relayUrl)
       if (!isCurrent()) return
+      // Codex R24 #2: Fail closed when `/v1/info` is unavailable instead of continuing with
+      // hardcoded default policy parameters (`maxSelfPayBps`, `allowMicroSubsidy`).
+      if (!info) {
+        setWithdrawFeePreview(null)
+        setErrorMsg(
+          'Gateway /v1/info is currently unavailable; cannot quote maximum relayed withdrawal. Retry or uncheck "Use Audren Gateway" for Direct Self-Pay.',
+        )
+        return
+      }
       const client = createRelayClient(relayUrl)
       const maxPairNotes = selectInputNotesForMint(activeMintNotes, maxSpendableNotePair, {
         economyMode,
@@ -5866,8 +5885,21 @@ export function LiveWalletVault({
                 inferredRawFlatToll = probeFeeTotalRaw - probeBpsFloor
               }
             }
-          } catch {
-            // Fall back to base tariff without extra flat toll if secondary probe fails or rejects
+          } catch (probeErr) {
+            // Codex R12 #10 + R24 #2: Only fall back to base tariff when the gateway explicitly
+            // rejects the synthetic toll probe as `AMOUNT_TOO_SMALL` / HTTP 400 (tariff cap on high-
+            // decimal or T22 mints). On any transport/server failure (e.g., HTTP 503/502/429),
+            // rethrow so Withdraw Max fails closed instead of under-quoting an additive flat toll.
+            const isExplicitProbeCapReject =
+              (probeErr instanceof AudrenGatewayError &&
+                (probeErr.code === 'AMOUNT_TOO_SMALL' || probeErr.status === 400)) ||
+              (typeof probeErr === 'object' &&
+                probeErr !== null &&
+                ((probeErr as { code?: unknown }).code === 'AMOUNT_TOO_SMALL' ||
+                  (probeErr as { status?: unknown }).status === 400))
+            if (!isExplicitProbeCapReject) {
+              throw probeErr
+            }
           }
         }
 
@@ -10246,6 +10278,20 @@ export function LiveWalletVault({
     () => kaminoNotes.reduce((s, n) => s + n.amount, 0n),
     [kaminoNotes],
   )
+  // Codex R23 #6 + R24 #6: Compute the exact maximum amount reachable within
+  // `MAX_AUTO_CONSOLIDATION_ROUNDS` (at up to 2 merges/round, respecting any pinned note) once and
+  // share it between the Max button label and `handleClickMaxKamino` so the button never advertises
+  // more than clicking it can fill.
+  const kaminoDirectReachableMax = useMemo(() => {
+    if (kaminoPinnedKey && !kaminoPreferredNote) return 0n
+    if (kaminoNotes.length <= 2) return kaminoMaxPair
+    const maxMerges = maxAutoConsolidationMerges(
+      MAX_PARALLEL_MERGE_IXS,
+      Boolean(kaminoPreferredNote),
+    )
+    const merged = computeBestKaminoMergedBudget(kaminoNotes, 0n, kaminoPreferredNote, maxMerges)
+    return merged > kaminoMaxPair ? merged : kaminoMaxPair
+  }, [kaminoNotes, kaminoMaxPair, kaminoPinnedKey, kaminoPreferredNote])
   const currentKaminoUnits = parseUnits(kaminoAmount.trim(), 6)
   const currentKaminoFeeKey =
     currentKaminoUnits && currentKaminoUnits > 0n
@@ -10820,18 +10866,7 @@ export function LiveWalletVault({
 
   const handleClickMaxKamino = async () => {
     if (kaminoPinnedKey && !kaminoPreferredNote) return
-    // Codex R23 #6: Direct Self-Pay auto-consolidation runs at most `MAX_AUTO_CONSOLIDATION_ROUNDS`
-    // rounds of `MAX_PARALLEL_MERGE_IXS` (2) merges, so cap Direct Max to the exact reachable
-    // merged budget (`maxAutoConsolidationMerges(2, hasPreferredNote)`), never raw `kaminoTotal`.
-    const directMaxMerges = maxAutoConsolidationMerges(
-      MAX_PARALLEL_MERGE_IXS,
-      Boolean(kaminoPreferredNote),
-    )
-    const directMergedMax =
-      kaminoNotes.length > 2
-        ? computeBestKaminoMergedBudget(kaminoNotes, 0n, kaminoPreferredNote, directMaxMerges)
-        : 0n
-    const directReachableMax = directMergedMax > kaminoMaxPair ? directMergedMax : kaminoMaxPair
+    const directReachableMax = kaminoDirectReachableMax
     if (kaminoNotes.length === 0 || directReachableMax <= 0n) return
     const mySeq = ++maxKaminoSeqRef.current
     const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
@@ -10851,6 +10886,14 @@ export function LiveWalletVault({
     try {
       const info = await getCachedRelayInfo('mainnet', relayUrl)
       if (!isCurrent()) return
+      // Codex R24 #2: Fail closed when `/v1/info` is unavailable instead of quoting with unknown feeModel/batch policy.
+      if (!info) {
+        setKaminoFeePreview(null)
+        setErrorMsg(
+          'Gateway /v1/info is currently unavailable; cannot quote maximum relayed Kamino action. Retry or uncheck "Use Audren Gateway" for Direct Self-Pay.',
+        )
+        return
+      }
       const rc = createRelayClient(relayUrl)
       const relayScope = `mainnet|${relayUrl}`
       const pinned =
@@ -16216,7 +16259,7 @@ export function LiveWalletVault({
                           >
                             {quotingMaxKamino
                               ? 'Quoting max…'
-                              : `Max (${formatUnits(kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
+                              : `Max (${formatUnits(kaminoDirectReachableMax, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
                           </button>
                         )}
                       </div>

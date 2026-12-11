@@ -459,7 +459,9 @@ async function fetchRentGateSnapshot(minContextSlot) {
         !Array.isArray(acc.data) ||
         acc.data.length !== 2 ||
         typeof acc.data[0] !== 'string' ||
-        acc.data[1] !== 'base64'
+        acc.data[1] !== 'base64' ||
+        acc.data[0].length % 4 !== 0 ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(acc.data[0])
       ) {
         throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
@@ -1012,42 +1014,55 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     getRentExemptLamports(RENT_VAULT_SENTINEL_DATA_LEN, callRentCache),
   ]);
   const vals = res?.value;
-  // Codex R23 #10: Fail closed on truncated/malformed getMultipleAccounts batches or wrong-encoding
-  // account data tuples so an incomplete snapshot never emits spurious/omitted OpenPage instructions.
+  // Codex R23 #10 + R24 #7: Fail closed on truncated/malformed getMultipleAccounts batches,
+  // missing/non-integer `lamports`, missing `owner`, or malformed base64 account tuples so an
+  // incomplete snapshot never silently defaults RentVault/page balances to zero.
   if (!Array.isArray(vals) || vals.length !== addrs.length) {
     throw new Error(
       `Truncated getMultipleAccounts response for auto-open pages (expected ${addrs.length}, got ${Array.isArray(vals) ? vals.length : 'non-array'})`,
     );
   }
-  const vaultAcc = vals[0];
-  if (vaultAcc !== null && typeof vaultAcc !== 'object') {
-    throw new Error('Malformed getMultipleAccounts entry for RentVault');
-  }
-  const vaultLamports = BigInt(vaultAcc?.lamports ?? 0);
+  const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+  const parseRpcAccountRecord = (acc, label) => {
+    if (acc === null) return null;
+    if (typeof acc !== 'object' || Array.isArray(acc)) {
+      throw new Error(`Malformed getMultipleAccounts entry for ${label}`);
+    }
+    if (typeof acc.owner !== 'string' || acc.owner.length === 0) {
+      throw new Error(`Missing or malformed owner on getMultipleAccounts entry for ${label}`);
+    }
+    const rawLamp = acc.lamports;
+    let lamports;
+    if (typeof rawLamp === 'bigint' && rawLamp >= 0n) {
+      lamports = rawLamp;
+    } else if (typeof rawLamp === 'number' && Number.isSafeInteger(rawLamp) && rawLamp >= 0) {
+      lamports = BigInt(rawLamp);
+    } else {
+      throw new Error(`Missing or malformed lamports on getMultipleAccounts entry for ${label}`);
+    }
+    if (
+      !Array.isArray(acc.data) ||
+      acc.data.length !== 2 ||
+      typeof acc.data[0] !== 'string' ||
+      acc.data[1] !== 'base64' ||
+      acc.data[0].length % 4 !== 0 ||
+      !STRICT_B64_RE.test(acc.data[0])
+    ) {
+      throw new Error(`Malformed base64 account data tuple for ${label}`);
+    }
+    return { owner: acc.owner, lamports, dataLen: Buffer.from(acc.data[0], 'base64').length };
+  };
+  const vaultParsed = parseRpcAccountRecord(vals[0], 'RentVault');
+  const vaultLamports = vaultParsed ? vaultParsed.lamports : 0n;
   let vaultAvail = vaultLamports > sentinelReserve ? vaultLamports - sentinelReserve : 0n;
   const out = [];
   for (let i = 0; i < candidates.length; i++) {
-    const pageAcc = vals[i + 1];
-    if (pageAcc !== null && typeof pageAcc !== 'object') {
-      throw new Error(`Malformed getMultipleAccounts entry for candidate page #${i}`);
-    }
-    let pageDataLen = 0;
-    if (pageAcc && pageAcc.owner === PROGRAM_ID) {
-      if (
-        !Array.isArray(pageAcc.data) ||
-        pageAcc.data.length !== 2 ||
-        typeof pageAcc.data[0] !== 'string' ||
-        pageAcc.data[1] !== 'base64'
-      ) {
-        throw new Error(`Malformed base64 account data tuple for candidate page #${i}`);
-      }
-      pageDataLen = Buffer.from(pageAcc.data[0], 'base64').length;
-    }
-    if (pageAcc && pageAcc.owner === PROGRAM_ID && pageDataLen >= 64) continue; // already initialized on-chain
+    const pageParsed = parseRpcAccountRecord(vals[i + 1], `candidate page #${i}`);
+    if (pageParsed && pageParsed.owner === PROGRAM_ID && pageParsed.dataLen >= 64) continue; // already initialized on-chain
     const c = candidates[i];
     const targetDataLen = PAGE_DATA_LEN_BY_KIND[c.pageKind] ?? BUNDLE_PAGE_LEN;
     const pageRent = await getRentExemptLamports(targetDataLen, callRentCache);
-    const existingLamports = BigInt(pageAcc?.lamports ?? 0);
+    const existingLamports = pageParsed ? pageParsed.lamports : 0n;
     const pageDeficit = pageRent > existingLamports ? pageRent - existingLamports : 0n;
     if (!c.mandatory) {
       if (vaultAvail < pageDeficit) continue; // omit optional page if RentVault cannot subsidize its remaining deficit

@@ -2885,11 +2885,36 @@ async function main() {
         throw new Error(`R20 #1 regression: simultaneous 3-tab save yielded ${simLoaded?.birthdaySlot ?? 'null'}`)
       }
 
-      // R23 #2: Rejected save (`idbOpenFailedAtStart: true` after IDB recovers) in either another
-      // tab OR the same tab MUST NOT bump IDB `writeSeq` or same-tab `saveSeqBySlot` and cancel an
-      // earlier valid in-flight save.
-      for (const sameTab of [false, true]) {
-        const scope = sameTab ? 'r23-reject-same' : 'r23-reject-cross'
+      // R23 #2 + R24 #3: Rejected save (`idbOpenFailedAtStart: true` after IDB recovers) in either
+      // another tab OR the same tab MUST NOT bump IDB `writeSeq` or same-tab `saveSeqBySlot` and
+      // cancel an earlier valid in-flight save — tested BOTH with localStorage throwing AND with
+      // writable localStorage where IDB also fails the pre-check and recovers at commit (`forbidIdbRecovery`).
+      const origLsRef = (globalThis.window as { localStorage: Storage }).localStorage
+      const writableLsMap = new Map<string, string>()
+      const writableLsMock = {
+        get length() {
+          return writableLsMap.size
+        },
+        key: (i: number) => Array.from(writableLsMap.keys())[i] ?? null,
+        getItem: (k: string) => writableLsMap.get(k) ?? null,
+        setItem: (k: string, v: string) => {
+          writableLsMap.set(k, v)
+        },
+        removeItem: (k: string) => {
+          writableLsMap.delete(k)
+        },
+      }
+      for (const [sameTab, writableLs, failPreCheck] of [
+        [false, false, false],
+        [true, false, false],
+        [false, true, false],
+        [true, true, true],
+      ] as const) {
+        writableLsMap.clear()
+        ;(globalThis.window as { localStorage: unknown }).localStorage = writableLs
+          ? writableLsMock
+          : origLsRef
+        const scope = `r24-reject-${sameTab ? 'same' : 'cross'}-${writableLs ? 'ls' : 'nols'}-${failPreCheck ? 'rec' : 'imm'}`
         await tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(500n), scope)
         failNextOpen = true
         const badToken = await (sameTab ? tA : tB).captureVaultClearToken(
@@ -2899,7 +2924,7 @@ async function main() {
           scope,
         )
         if (!badToken.idbOpenFailedAtStart) {
-          throw new Error(`R23 #2 setup error: expected idbOpenFailedAtStart=true (sameTab=${sameTab})`)
+          throw new Error(`R23 #2 / R24 #3 setup error: expected idbOpenFailedAtStart=true (${scope})`)
         }
         let enteredValidEncrypt!: () => void
         const enteredValidP = new Promise<void>((r) => {
@@ -2921,7 +2946,8 @@ async function main() {
         }
         const validSaveP = tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(501n), scope)
         await enteredValidP
-        // Now while `tA` holds its valid write ticket mid-encrypt, a rejected save arrives with `badToken`
+        const opensBeforeReject = idbOpenCount
+        if (failPreCheck) failNextOpen = true
         await (sameTab ? tA : tB).saveEncryptedCompactStore(
           vKeys,
           'mainnet',
@@ -2930,15 +2956,78 @@ async function main() {
           scope,
           badToken,
         )
+        if (writableLs && idbOpenCount === opensBeforeReject) {
+          throw new Error(`R24 #3 setup error: rejected save did not exercise IDB check (${scope})`)
+        }
         releaseValidEncrypt()
         await validSaveP
         ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = origEncrypt
         const persisted = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope)
         if (!persisted || persisted.birthdaySlot !== 501n) {
           throw new Error(
-            `R23 #2 regression (sameTab=${sameTab}): rejected save cancelled valid pending save (got ${persisted?.birthdaySlot ?? 'null'})`,
+            `R23 #2 / R24 #3 regression (${scope}): rejected save cancelled valid pending save (got ${persisted?.birthdaySlot ?? 'null'})`,
           )
         }
+      }
+
+      // R24 #5: Lazy migration from localStorage back to IndexedDB opens IndexedDB ONCE (`calls === 1`)
+      // for BOTH `loadEncryptedCompactStore` and `loadEncryptedMintMeta`, migrating cleanly even if a
+      // hypothetical second `indexedDB.open()` would fail.
+      {
+        writableLsMap.clear()
+        ;(globalThis.window as { localStorage: unknown }).localStorage = writableLsMock
+        const origOpen = fakeIndexedDB.open.bind(fakeIndexedDB)
+        const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+        for (const kind of ['store', 'mint'] as const) {
+          const scope = `r24-lazy-mig-${kind}`
+          const recordsBefore = getStoreMap('compact_stores').size
+          ;(globalThis.window as { indexedDB?: unknown }).indexedDB = undefined
+          ;(globalThis as { indexedDB?: unknown }).indexedDB = undefined
+          if (kind === 'store') {
+            await tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(826n), scope)
+          } else {
+            await tA.saveEncryptedMintMeta(
+              vKeys,
+              'mainnet',
+              0,
+              {
+                [usdcMint]: {
+                  symbol: 'USDC',
+                  name: 'USDC',
+                  decimals: 6,
+                  tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+                },
+              },
+              scope,
+            )
+          }
+          ;(globalThis.window as { indexedDB?: unknown }).indexedDB = fakeIndexedDB
+          ;(globalThis as { indexedDB?: unknown }).indexedDB = fakeIndexedDB
+          let calls = 0
+          fakeIndexedDB.open = () => {
+            if (++calls === 2) failNextOpen = true
+            return origOpen()
+          }
+          const loadedVal =
+            kind === 'store'
+              ? (await tA.loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope))?.birthdaySlot
+              : (await tA.loadEncryptedMintMeta(vKeys, 'mainnet', 0, scope))[usdcMint]?.symbol
+          fakeIndexedDB.open = origOpen
+          const addedRecords = getStoreMap('compact_stores').size - recordsBefore
+          // Verify subsequent IDB-only load (with localStorage empty) recovers the migrated record
+          writableLsMap.clear()
+          const idbOnlyVal =
+            kind === 'store'
+              ? (await tA.loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope))?.birthdaySlot
+              : (await tA.loadEncryptedMintMeta(vKeys, 'mainnet', 0, scope))[usdcMint]?.symbol
+          const expected = kind === 'store' ? 826n : 'USDC'
+          if (calls !== 1 || addedRecords < 1 || loadedVal !== expected || idbOnlyVal !== expected) {
+            throw new Error(
+              `R24 #5 regression (${kind}): calls=${calls} added=${addedRecords} loaded=${String(loadedVal)} idbOnly=${String(idbOnlyVal)}`,
+            )
+          }
+        }
+        ;(globalThis.window as { localStorage: unknown }).localStorage = origLsRef
       }
 
       // R23 #3: `loadEncryptedCompactStore` opens IndexedDB ONCE (reusing `openDb` for pre-decrypt
@@ -3419,6 +3508,76 @@ async function main() {
           throw new Error(
             `R23 #4 regression (hasTotals=${Boolean(totals)}): expected 180000000, got ${resFive.bestAmt}`,
           )
+        }
+      }
+
+      // R24 #1: 12-note wallet ([100,80,79..70]*1M) with 20M 1-out fee, 30M 2-out fee, 15% cap:
+      // doomed 2-output-rejected candidates (159M..151M) MUST be filtered in pure arithmetic so
+      // `MAX_LIVE_STEP_CHECKS` is never exhausted before exact zero-change 150M (`150M + 20M = 170M`).
+      {
+        const flatFeeClient = (reject2Out: boolean) => ({
+          async getFeeQuote(req: { amount?: string; outputCount?: number }) {
+            const outCnt = req.outputCount ?? 2
+            if (reject2Out && outCnt === 2) {
+              const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+              e.code = 'AMOUNT_TOO_SMALL'
+              e.status = 400
+              throw e
+            }
+            const fee = (outCnt === 1 ? 20n : 30n) * 1_000_000n
+            if (req.amount && fee * 10_000n > BigInt(req.amount) * 1_500n) {
+              const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+              e.code = 'AMOUNT_TOO_SMALL'
+              e.status = 400
+              throw e
+            }
+            return {
+              billingMode: 'self_paying' as const,
+              feeMint: WSOL_MINT,
+              relayerFee: fee.toString(),
+              minFlatFeeUnits: fee.toString(),
+              feeBps: 0,
+              maxFeeBps: 1500,
+              lamportsPerSol: '1000000000',
+            }
+          },
+        })
+        const base12 = [100, 80, 79, 78, 77, 76, 75, 74, 73, 72, 71, 70].map(
+          (v) => BigInt(v) * 1_000_000n,
+        )
+        const extra260 = Array.from({ length: 260 }, (_, k) => 10_000_000n - BigInt(k) * 1_000n)
+        for (const [label, amounts, reject2] of [
+          ['12notes_t2_present', base12, false],
+          ['12notes_t2_null', base12, true],
+          ['272notes_t2_present', [...base12, ...extra260], false],
+        ] as const) {
+          const ns = mkDistinctNotes(amounts)
+          const pick = (need: bigint) =>
+            selectInputNotes(ns, need, {
+              strategy: 'privacy_consolidate',
+              stableBundleIndex: 1000n,
+            })?.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n) ?? 180_000_000n
+          const res12 = await solveExecMaxAcrossBudgets({
+            client: flatFeeClient(reject2) as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'onchain',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [
+              {
+                budget: 180_000_000n,
+                omitNf1: false,
+                selectedTotalFor: pick,
+                omitNf1For: () => false,
+                achievableTotals: collectAchievableSpendTotals(ns, 180_000_000n),
+              },
+            ],
+            isCurrent: () => true,
+          })
+          if (res12.bestAmt !== 150_000_000n) {
+            throw new Error(`R24 #1 regression (${label}): expected 150000000, got ${res12.bestAmt}`)
+          }
         }
       }
 

@@ -490,6 +490,37 @@ function extractTariffModel(
   return { grossQuotedFee, bps, activeT22Fee, rawBaseFloor, rawFlatToll, gatewayMaxFeeBps }
 }
 
+// Codex R24 #1: Pure-arithmetic tariff evaluator matching `solveInputSideMaxDetailedFromQuote`
+// so `tryExactZeroChangeTotal` can filter doomed 2-output-rejected candidates in O(1) without
+// burning `MAX_LIVE_STEP_CHECKS` on candidates that submission will immediately reject.
+function evaluateTariffForCandidate(
+  cand: bigint,
+  grossQuotedAmount: bigint,
+  fq: MaxFeeQuoteLike,
+  mintStr: string,
+  enforceWallet15PctCap = true,
+): { accepted: boolean; fee: bigint } {
+  if (cand <= 0n) return { accepted: false, fee: 0n }
+  if (fq.billingMode !== 'self_paying') return { accepted: true, fee: 0n }
+  const { grossQuotedFee, bps, activeT22Fee, rawBaseFloor, rawFlatToll, gatewayMaxFeeBps } =
+    extractTariffModel(grossQuotedAmount, fq, mintStr)
+  if (grossQuotedFee <= 0n) return { accepted: true, fee: 0n }
+  const effectivePaidCapBps: bigint | null = enforceWallet15PctCap
+    ? gatewayMaxFeeBps !== null && gatewayMaxFeeBps < 1_500n
+      ? gatewayMaxFeeBps
+      : 1_500n
+    : gatewayMaxFeeBps
+  const pct = (cand * bps) / 10_000n
+  const rawFee = (pct > rawBaseFloor ? pct : rawBaseFloor) + rawFlatToll
+  const grossFee = grossUpT22Fee(rawFee, activeT22Fee)
+  if (rawFee >= cand || grossFee >= cand) return { accepted: false, fee: grossFee }
+  if (effectivePaidCapBps !== null) {
+    const cap = (cand * effectivePaidCapBps) / 10_000n
+    if (rawFee > cap || grossFee > cap) return { accepted: false, fee: grossFee }
+  }
+  return { accepted: true, fee: grossFee }
+}
+
 // Solve exact fixed point `netMax + fee(netMax) <= availableBudget` for input-side Swap / Kamino Max
 // while enforcing BOTH the gateway's `maxFeeBps` AND the wallet's 15% (`1_500 bps`) hard submission guard.
 export function solveInputSideMaxDetailedFromQuote(
@@ -1288,13 +1319,30 @@ export async function solveExecMaxAcrossBudgets(params: {
         )
         const candStep = solvedStep.amount > U64_MAX ? U64_MAX : solvedStep.amount
         // Pure-arithmetic filter (0 RPC calls): only live-verify totals whose 1-output tariff
-        // produces an exact zero-change match AND whose note selector lands on `stepTotal` under
-        // submission's exact two-phase rule (Codex R23 #4: either `selectedTotalFor(candStep) === stepTotal`
-        // directly, OR `selectedTotalFor(candStep) < stepTotal` and expansion `selectedTotalFor(stepTotal) === stepTotal`).
+        // produces an exact zero-change match AND whose note selector actually reaches `stepTotal`
+        // under submission's exact two-phase rule (Codex R23 #4 + R24 #1):
+        // - Case A (`initialSel === stepTotal`): lands on `stepTotal` immediately (`totalIn === cand + fee1`).
+        // - Case B (`initialSel === candStep`): starts at `outputCount = 1`, expands directly via `fee1`
+        //   to `selectedTotalFor(stepTotal) === stepTotal`.
+        // - Case C (`candStep < initialSel < stepTotal`): starts at `outputCount = 2`; submission only
+        //   expands if `t2` accepts `candStep` AND `selectedTotalFor(candStep + fee2) === stepTotal`
+        //   (if `t2` rejects `candStep`, submission never expands and fails unless `initialSel === stepTotal`).
         const initialSel = b.selectedTotalFor(candStep)
-        const landsOnStepTotal =
-          initialSel === stepTotal ||
-          (initialSel < stepTotal && b.selectedTotalFor(stepTotal) === stepTotal)
+        let landsOnStepTotal = false
+        if (initialSel === stepTotal) {
+          landsOnStepTotal = true
+        } else if (initialSel === candStep) {
+          landsOnStepTotal = b.selectedTotalFor(stepTotal) === stepTotal
+        } else if (initialSel > candStep && initialSel < stepTotal && t2) {
+          const t2Eval = evaluateTariffForCandidate(candStep, t2.quotedAmt, t2.fq, params.mint, true)
+          if (t2Eval.accepted) {
+            const expandedNeed = candStep + t2Eval.fee
+            landsOnStepTotal =
+              expandedNeed > initialSel &&
+              expandedNeed <= stepTotal &&
+              b.selectedTotalFor(expandedNeed) === stepTotal
+          }
+        }
         if (
           candStep <= bestAmt ||
           solvedStep.amount + solvedStep.fee !== stepTotal ||

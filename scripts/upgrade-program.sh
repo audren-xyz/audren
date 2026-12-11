@@ -1131,11 +1131,11 @@ EOF
       echo "Error: existing GitHub Release ${tag} metadata missing target_commitish; refusing to edit." >&2
       exit 1
     }
-    existing_rel_id="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); i=d.get("id"); assert isinstance(i,int) and i>0; print(i)' <<<"$existing_rel_json")" || {
+    existing_rel_id="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); i=d.get("id"); assert isinstance(i,int) and not isinstance(i,bool) and i>0; print(i)' <<<"$existing_rel_json")" || {
       echo "Error: existing GitHub Release ${tag} metadata missing numeric id; refusing to edit." >&2
       exit 1
     }
-    existing_asset_names="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); a=d.get("assets"); assert isinstance(a,list); print("\n".join(x["name"] for x in a if isinstance(x,dict) and isinstance(x.get("name"),str)))' <<<"$existing_rel_json")" || {
+    existing_asset_names="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); a=d.get("assets"); assert isinstance(a,list) and all(isinstance(x,dict) and isinstance(x.get("name"),str) and x["name"].strip() for x in a); print("\n".join(x["name"] for x in a))' <<<"$existing_rel_json")" || {
       echo "Error: existing GitHub Release ${tag} metadata missing valid assets array; refusing to upload assets." >&2
       exit 1
     }
@@ -1811,7 +1811,9 @@ const fetchRentGateSnapshot = async (minContextSlot) => {
         !Array.isArray(acc.data) ||
         acc.data.length !== 2 ||
         typeof acc.data[0] !== 'string' ||
-        acc.data[1] !== 'base64'
+        acc.data[1] !== 'base64' ||
+        acc.data[0].length % 4 !== 0 ||
+        !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(acc.data[0])
       ) {
         throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
@@ -1999,7 +2001,9 @@ async function main() {
       !Array.isArray(a.data) ||
       a.data.length !== 2 ||
       typeof a.data[0] !== 'string' ||
-      a.data[1] !== 'base64'
+      a.data[1] !== 'base64' ||
+      a.data[0].length % 4 !== 0 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(a.data[0])
     ) {
       throw new Error(`${label} missing or malformed base64 account tuple on Mainnet`);
     }

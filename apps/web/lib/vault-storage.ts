@@ -1048,6 +1048,7 @@ export interface ClearCacheResult {
 async function idbGet(
   key: string,
   prefetchedIdb?: { value: string | null; clearClock: number; clearSeq: number },
+  existingDb?: IDBDatabase | null,
 ): Promise<string | null> {
   const clearEpochAtStart = clearEpochByKey.get(key) ?? 0
   const initialFallbackRes = readLocalStorageRawDetailed(key)
@@ -1173,6 +1174,7 @@ async function idbGet(
           preserveRevision: true,
           clearEpoch: clearEpochAtStart,
           expectedClearSeq: idbClearSeq,
+          existingDb,
         })
       } catch {
         // Leave localStorage untouched and reread below
@@ -1190,6 +1192,7 @@ async function idbGet(
         preserveRevision: true,
         clearEpoch: clearEpochAtStart,
         expectedClearSeq: idbClearSeq,
+        existingDb,
       })
     } catch {
       // Leave localStorage untouched and reread below
@@ -1225,6 +1228,8 @@ async function idbSet(
     isPeerSuperseded?: () => boolean
     fallbackDelta?: { opId: string; payload: string }
     forbidIdbRecovery?: boolean
+    deferSaveSlotClaim?: boolean
+    existingDb?: IDBDatabase | null
   },
 ): Promise<IdbSetResult> {
   const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
@@ -1237,17 +1242,22 @@ async function idbSet(
       (walletClearGenByScope.get(options.walletClearKey) ?? 0) !== options.walletClearGen) ||
     (options?.saveSlot !== undefined &&
       options?.saveSeq !== undefined &&
-      (saveSeqBySlot.get(options.saveSlot) ?? 0) !== options.saveSeq) ||
+      (options.deferSaveSlotClaim
+        ? (saveSeqBySlot.get(options.saveSlot) ?? 0) > options.saveSeq
+        : (saveSeqBySlot.get(options.saveSlot) ?? 0) !== options.saveSeq)) ||
     Boolean(options?.isPeerSuperseded?.())
   if (isStaleClear()) return { status: 'cleared' }
   const preFallbackVal = readLocalStorageRaw(key)
   const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
-  const db = await openVaultDb()
+  const ownsDb = !options?.existingDb
+  const db = options?.existingDb ?? (await openVaultDb())
   if (isStaleClear() || (options?.forbidIdbRecovery && db !== null)) {
-    try {
-      db?.close()
-    } catch {
-      // ignore
+    if (ownsDb) {
+      try {
+        db?.close()
+      } catch {
+        // ignore
+      }
     }
     return { status: 'cleared' }
   }
@@ -1300,6 +1310,13 @@ async function idbSet(
     } catch (lsErr) {
       if (!wroteDelta) throw lsErr
     }
+    // Codex R24 #3: Claim the deferred same-tab save slot ONLY after the localStorage fallback
+    // write actually succeeds (so a `forbidIdbRecovery` rejection never cancels an in-flight save).
+    if (options?.deferSaveSlotClaim && options.saveSlot && options.saveSeq !== undefined) {
+      if ((saveSeqBySlot.get(options.saveSlot) ?? 0) < options.saveSeq) {
+        saveSeqBySlot.set(options.saveSlot, options.saveSeq)
+      }
+    }
     if (options?.opId) {
       postVaultSyncEvent('saved', key, options.opId)
     }
@@ -1313,6 +1330,7 @@ async function idbSet(
     await new Promise<void>((resolve, reject) => {
       let settled = false
       const closeDb = () => {
+        if (!ownsDb) return
         try {
           db.close()
         } catch {
@@ -1861,11 +1879,15 @@ export async function loadEncryptedCompactStore(
     //   pre-decryption `clearSeq` baseline; read only from the clear-clock-filtered `localStorage` fallback.
     let raw: string | null = null
     if (startState !== null) {
-      raw = await idbGet(hashedKey, {
-        value: startState.raw,
-        clearClock: startState.clearClock,
-        clearSeq: startState.clearSeq,
-      })
+      raw = await idbGet(
+        hashedKey,
+        {
+          value: startState.raw,
+          clearClock: startState.clearClock,
+          clearSeq: startState.clearSeq,
+        },
+        openDb,
+      )
     } else {
       const lsCandidate = readLocalStorageRaw(hashedKey)
       if (lsCandidate !== null) {
@@ -2172,6 +2194,7 @@ export async function loadEncryptedMintMeta(
           expectedLsRevision: lsOrder.revision,
           entryLsClearClock: lsClearClock,
           strictRevisionCas: true,
+          existingDb: openDb,
         })
         // Codex R19 #6: If a peer clear completed during migration, return empty immediately
         // instead of returning the pre-clear decrypted map.
@@ -2525,9 +2548,11 @@ export async function saveEncryptedCompactStore(
       const tokenIdbClearSeq =
         expectedClearToken?.idbAvailableAtStart ? expectedClearToken.idbClearSeq : undefined
       if (needsAsyncTokenCheck) {
-        // Codex R23 #2: Verify durable IDB token eligibility with a readonly transaction FIRST so
-        // an ineligible save (e.g. `idbOpenFailedAtStart` after IDB recovered, or stale
-        // `idbClearSeq`) aborts WITHOUT advancing `saveSeqBySlot`, BroadcastChannel, or `writeSeq`.
+        // Codex R23 #2 + R24 #3: Verify durable IDB token eligibility with a readonly transaction
+        // FIRST so an ineligible save aborts WITHOUT advancing `saveSeqBySlot`, BroadcastChannel,
+        // or `writeSeq`. For `idbOpenFailedAtStart`, defer claiming `saveSeqBySlot` all the way to
+        // synchronous localStorage commit in `idbSet` so a mid-encrypt IDB recovery rejection can
+        // never cancel a concurrent valid in-flight save in the same tab.
         const preState = await readIdbStartState(hashedKey)
         if (isClearedOrLocalSuperseded()) return
         if (
@@ -2543,12 +2568,11 @@ export async function saveEncryptedCompactStore(
           return
         }
         if ((saveSeqBySlot.get(saveSlot) ?? 0) > mySaveSeq) return
-        saveSeqBySlot.set(saveSlot, mySaveSeq)
-        claimedLocalSlot = true
-        peerWatcher.announceSaveStart()
       }
-      // Codex R21 #2 / Claude R21 #1 / Codex R23 #2: Claim a monotonic IDB write ticket ONLY after
-      // token eligibility is verified (and never when `idbOpenFailedAtStart` requires localStorage-only).
+      // Codex R21 #2 / Claude R21 #1 / Codex R23 #2 / R24 #3: Claim a monotonic IDB write ticket
+      // ONLY after token eligibility is verified (and never when `idbOpenFailedAtStart` requires
+      // localStorage-only). For `idbAvailableAtStart`, claim `saveSeqBySlot` only after
+      // `claimIdbWriteSeq` succeeds so a transient IDB failure here never cancels a valid save.
       const claimedState = expectedClearToken?.idbOpenFailedAtStart
         ? null
         : await claimIdbWriteSeq(hashedKey, tokenIdbClearSeq)
@@ -2572,6 +2596,12 @@ export async function saveEncryptedCompactStore(
         (startState !== null || !hasWorkingLocalStorage())
       ) {
         return
+      }
+      if (needsAsyncTokenCheck && !expectedClearToken?.idbOpenFailedAtStart) {
+        if ((saveSeqBySlot.get(saveSlot) ?? 0) > mySaveSeq) return
+        saveSeqBySlot.set(saveSlot, mySaveSeq)
+        claimedLocalSlot = true
+        peerWatcher.announceSaveStart()
       }
       const hasIdbWriteTicket = claimedState !== null
       const isSuperseded = (): boolean =>
@@ -2612,6 +2642,7 @@ export async function saveEncryptedCompactStore(
         saveSeq: mySaveSeq,
         opId,
         forbidIdbRecovery: Boolean(expectedClearToken?.idbOpenFailedAtStart),
+        deferSaveSlotClaim: Boolean(expectedClearToken?.idbOpenFailedAtStart),
         isPeerSuperseded: hasIdbWriteTicket
           ? peerWatcher.isPeerCleared
           : peerWatcher.isPeerSuperseded,
