@@ -9291,11 +9291,11 @@ export function LiveWalletVault({
       const assetId = deriveAssetId(mintBytes)
       const builtMerges: Array<{
         ix: AudrenInstruction
-        treeSnap: TreeState
+        treeSnap: TreeStateWithOptionalStable
         numKems: number
       }> = []
 
-      let curTree: TreeState = { ...initialTree, digits: new Uint8Array(initialTree.digits) }
+      let curTree: TreeStateWithOptionalStable = { ...initialTree, digits: new Uint8Array(initialTree.digits) }
       let totalProverMs = 0
       let totalMergedOut = 0n
 
