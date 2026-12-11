@@ -3123,11 +3123,33 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
               otherAmountThreshold: (validatedUpdatedMinOut ?? origMinOut).toString(),
               slippageBps: validatedUpdatedSlippageBps ?? slippageBps,
               _audrenQuoteParams: preservedQuoteParams,
-              ...(payload.priceImpactPct !== undefined ? { priceImpactPct: payload.priceImpactPct } : {}),
-              ...(Array.isArray(payload.routePlan) ? { routePlan: payload.routePlan } : {}),
-              ...(payload.contextSlot !== undefined ? { contextSlot: payload.contextSlot } : {}),
-              ...(payload.fee !== undefined ? { fee: payload.fee } : {}),
-              ...(payload.platformFee !== undefined ? { platformFee: payload.platformFee } : {}),
+              ...(payload.priceImpactPct !== undefined
+                ? { priceImpactPct: payload.priceImpactPct }
+                : origRaw?.priceImpactPct !== undefined
+                  ? { priceImpactPct: origRaw.priceImpactPct }
+                  : {}),
+              // Codex R18 #14: Preserve original routePlan on metadata-only refreshes so
+              // `discoverIntermediateEscrowAtas` never loses intermediate-hop ATAs.
+              ...(Array.isArray(payload.routePlan)
+                ? { routePlan: payload.routePlan }
+                : Array.isArray(origRaw?.routePlan)
+                  ? { routePlan: origRaw.routePlan }
+                  : {}),
+              ...(payload.contextSlot !== undefined
+                ? { contextSlot: payload.contextSlot }
+                : origRaw?.contextSlot !== undefined
+                  ? { contextSlot: origRaw.contextSlot }
+                  : {}),
+              ...(payload.fee !== undefined
+                ? { fee: payload.fee }
+                : origRaw?.fee !== undefined
+                  ? { fee: origRaw.fee }
+                  : {}),
+              ...(payload.platformFee !== undefined
+                ? { platformFee: payload.platformFee }
+                : origRaw?.platformFee !== undefined
+                  ? { platformFee: origRaw.platformFee }
+                  : {}),
             }
           : undefined;
 
@@ -4197,12 +4219,17 @@ export class AudrenSwapRouter {
       }
     }
 
+    const mergedQuoteForAtaDiscovery = built.updatedQuote
+      ? isPlainObject(req.quoteResponse)
+        ? { ...req.quoteResponse, ...built.updatedQuote }
+        : built.updatedQuote
+      : req.quoteResponse;
     const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
       escrowPubkey: req.escrowPubkey,
       inputMint: req.inputMint,
       outputMint: req.outputMint,
       swapInstruction: built.swapInstruction,
-      quoteResponse: built.updatedQuote ?? req.quoteResponse,
+      quoteResponse: mergedQuoteForAtaDiscovery,
       prebuiltEscrowAtas: built.intermediateEscrowAtas,
     });
 
@@ -4280,12 +4307,21 @@ export class AudrenSwapRouter {
           throw new Error(`Aggregator "${candQuote.provider}" returned invalid updatedQuote outAmount`);
         }
         const maxAllowedSlippage = Math.min(req.slippageBps, candQuote.slippageBps);
+        // Codex R18 #16: When a metadata-only refresh omits `otherAmountThreshold` while leaving
+        // `outAmount` unchanged, inherit the approved `candQuote.otherAmountThreshold` instead of
+        // synthesizing a looser default that fails the `>= origApprovedMinOut` guard.
+        const effectiveUpdatedThreshold =
+          uq.otherAmountThreshold !== undefined
+            ? uq.otherAmountThreshold
+            : uq.outAmount === undefined || updatedOutBi.toString() === candQuote.outAmount
+              ? candQuote.otherAmountThreshold
+              : undefined;
         const checkedUpdated = validateQuotedSlippageAndMinOut(
           `${candQuote.provider} updatedQuote`,
           updatedOutBi,
           maxAllowedSlippage,
           uq.slippageBps,
-          uq.otherAmountThreshold,
+          effectiveUpdatedThreshold,
         );
         if (origApprovedMinOut !== null && checkedUpdated.thresholdBi < origApprovedMinOut) {
           throw new Error(
@@ -4314,7 +4350,12 @@ export class AudrenSwapRouter {
                 };
               })
           : candQuote.routePlan;
-        const effectiveExcluded = req.excludeDexes ?? JUPITER_CPI_EXCLUDED_DEXES;
+        // Codex R18 #13: Respect adapter's `nativeProgramAuthoritySupport` default exclusion policy
+        // identically to initial quote selection (`quote()` line 3898).
+        const candAdapter = this.adapters.get(candQuote.provider);
+        const effectiveExcluded =
+          req.excludeDexes ??
+          (candAdapter?.capabilities.nativeProgramAuthoritySupport ? [] : JUPITER_CPI_EXCLUDED_DEXES);
         if (effectiveExcluded.length > 0) {
           const badRefreshedVenue = findExcludedCpiVenue(
             { routePlan: refreshedRoutePlan },
@@ -4340,8 +4381,10 @@ export class AudrenSwapRouter {
               : candQuote.contextSlot;
         let refreshedPlatformFee: NormalizedSwapQuote['platformFee'] = candQuote.platformFee;
         if (uq.fee !== undefined || uq.platformFee !== undefined) {
-          const rawFeeObj = uq.fee !== undefined ? uq.fee : uq.platformFee;
-          if (rawFeeObj === null) {
+          // Claude R18 F1 + Codex R18 #15: Match Bedrock `quote()` (`raw.fee ?? raw.platformFee`)
+          // so `fee: null` falls through to `platformFee` instead of erasing the disclosed fee.
+          const rawFeeObj = uq.fee ?? uq.platformFee;
+          if (rawFeeObj === null || rawFeeObj === undefined) {
             refreshedPlatformFee = null;
           } else if (isPlainObject(rawFeeObj)) {
             const rawAmt = rawFeeObj.amount;

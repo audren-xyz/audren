@@ -5259,3 +5259,299 @@ test('25. R17 hardening: Jupiter/bloXroute mints, Titan inAmount, Bedrock metada
   assert.equal(okInfo.rootHistory?.slotCount, 104);
   assert.equal(okInfo.rootHistory?.latestSlot, '479478184');
 });
+
+test('26. Round 18 swap refresh parity & gateway discovery/quote hardening', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    WSOL_MINT,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    createBedrockSwapAdapter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+    deriveRootsPdaSync,
+  } = await import('../dist/index.js');
+
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const USDT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+  const JUP_PROG = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address;
+  const ESCROW0_WSOL_ATA = deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT).address;
+  const ESCROW0_USDC_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDC).address;
+  const ESCROW0_USDT_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDT).address;
+  const validSwapIx = {
+    programId: JUP_PROG,
+    accounts: [
+      { pubkey: ESCROW0, isSigner: true, isWritable: true },
+      { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDT_ATA, isSigner: false, isWritable: true },
+    ],
+    data: Buffer.from([1, 2, 3]).toString('base64'),
+  };
+  const jsonRes = (body, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  // 1) Codex R18 #13 & #14: Bedrock slot-only refresh keeps nativeProgramAuthoritySupport (BisonFi allowed)
+  // AND preserves intermediate hop routePlan so intermediateEscrowAtas (USDT ATA) are still discovered.
+  const bedrockHop = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/quote')) {
+        return jsonRes({
+          inAmount: '1000',
+          outAmount: '100',
+          otherAmountThreshold: '99',
+          routePlan: [
+            {
+              swapInfo: { label: 'BisonFi', inputMint: WSOL_MINT, outputMint: USDT, inAmount: '1000', outAmount: '50' },
+              percent: 100,
+            },
+            {
+              swapInfo: { label: 'Raydium', inputMint: USDT, outputMint: USDC, inAmount: '50', outAmount: '100' },
+              percent: 100,
+            },
+          ],
+        });
+      }
+      // Slot-only refresh omits routePlan
+      return jsonRes({
+        contextSlot: 99,
+        swapInstruction: validSwapIx,
+      });
+    },
+  });
+  const brRouter = new AudrenSwapRouter({ customAdapters: [bedrockHop] });
+  const brPlan = await brRouter.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(brPlan.quote.contextSlot, 99, 'R18 #13: Bedrock BisonFi route must pass nativeProgramAuthoritySupport');
+  assert.equal(brPlan.quote.routePlan.length, 2, 'R18 #14: Bedrock slot-only refresh must carry forward routePlan');
+  assert.equal(
+    brPlan.instructions.intermediateEscrowAtas?.length,
+    1,
+    'R18 #14: intermediateEscrowAtas must include intermediate hop USDT ATA after slot-only refresh',
+  );
+  assert.equal(brPlan.instructions.intermediateEscrowAtas?.[0]?.mint, USDT);
+  assert.equal(brPlan.instructions.intermediateEscrowAtas?.[0]?.ata, ESCROW0_USDT_ATA);
+
+  // 2) Codex R18 #15 + Claude R18 F1 + Codex R18 #16:
+  // `fee: null` falls back to `platformFee`, AND metadata-only refresh without `otherAmountThreshold`
+  // preserves the tighter initial quote `otherAmountThreshold` ('499') instead of recomputing '495'.
+  const customRefresh = {
+    id: 'custom-r18',
+    label: 'CustomR18',
+    capabilities: {
+      supportsDirectRoutes: true,
+      supportsMaxAccounts: true,
+      supportsExcludeDexes: true,
+      supportsPlatformFee: true,
+      maxAccountsIncludesBaseAccounts: false,
+    },
+    isConfigured: () => true,
+    quote: async () => ({
+      provider: 'custom-r18',
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '499',
+      slippageBps: 100,
+      priceImpactPct: '0.1',
+      platformFee: null,
+      routePlan: [
+        { swapInfo: { label: 'Raydium', inputMint: WSOL_MINT, outputMint: USDC, inAmount: '1000', outAmount: '500' }, percent: 100 },
+      ],
+      contextSlot: 10,
+      latencyMs: 1,
+      rawQuote: { ok: true },
+    }),
+    swapInstructions: async () => ({
+      provider: 'custom-r18',
+      swapInstruction: validSwapIx,
+      addressLookupTableAddresses: [],
+      updatedQuote: {
+        contextSlot: 12,
+        fee: null,
+        platformFee: { amount: '7', feeBps: 50, mint: USDC },
+      },
+    }),
+  };
+  const customRouter = new AudrenSwapRouter({ customAdapters: [customRefresh] });
+  const customPlan = await customRouter.planPrivateSwap({
+    provider: 'custom-r18',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(customPlan.quote.platformFee?.amount, '7', 'R18 #15 / F1: fee:null must fall back to platformFee');
+  assert.equal(
+    customPlan.quote.otherAmountThreshold,
+    '499',
+    'R18 #16: metadata-only refresh without otherAmountThreshold must preserve approved tighter floor (499)',
+  );
+  assert.equal(customPlan.quote.rawQuote.otherAmountThreshold, '499');
+
+  // 3) Codex R18 #17 (Claude R18 F2), #20, #21: Gateway discovery & quote validation parity
+  const rootsPda0 = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address;
+  const validAudKeys = deriveKeysFromSeed(new Uint8Array(32).fill(9));
+  const validAudAddr = validAudKeys.shortAddress;
+  const validAudFullAddr = validAudKeys.fullAddress;
+  const baseInfoBody = (patch = {}) => ({
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: 2,
+    cluster: 'devnet',
+    programId: AUDREN_PROGRAM_ID,
+    rootsPda: rootsPda0,
+    allowedPoolIds: [0],
+    relayerPubkey: WSOL_MINT,
+    feeOwner: WSOL_MINT,
+    feeModel: 'free',
+    acceptedFeeMints: [],
+    balanceSol: null,
+    lowBalance: false,
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 65536,
+      maxTxOutflowLamports: '1000000000',
+      maxPriorityFeeLamports: '1000000',
+      sponsoredPerIpPerHour: 10,
+      sponsoredPerIpPerDay: 50,
+      sponsoredCooldownSec: 5,
+      selfPayPerIpPer10m: 40,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: false,
+      allowMicroSubsidy: false,
+      allowedTargetPrograms: [],
+    },
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+    ...patch,
+  });
+  const makeInfoClient = (patch) =>
+    new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () => jsonRes(baseInfoBody(patch)),
+    });
+
+  // #17 / F2: whitespace-only tierLabel rejected
+  await assert.rejects(
+    () =>
+      makeInfoClient({
+        capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'],
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: false,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+          holdingsGate: {
+            mode: 'require_proof',
+            verifierDomain: 'gw.example.test',
+            poolId: 0,
+            mint: USDC,
+            minThreshold: '100',
+            requireExpiry: true,
+            challengeBucketSec: 60,
+            grantFeeExempt: false,
+            tierLabel: '   ',
+          },
+        },
+      }).getInfo(),
+    /invalid policy\.holdingsGate/i,
+  );
+
+  // #21: holdings-gate capability without policy.holdingsGate rejected AND vice versa
+  await assert.rejects(
+    () => makeInfoClient({ capabilities: ['fee-quote', 'v1-tx', 'auto-open-page', 'holdings-gate'] }).getInfo(),
+    /holdingsGate.*holdings-gate/i,
+  );
+  await assert.rejects(
+    () =>
+      makeInfoClient({
+        capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
+        policy: {
+          geoRestricted: false,
+          screeningEnabled: false,
+          allowPublicOnboardingSubsidy: false,
+          allowMicroSubsidy: false,
+          allowedTargetPrograms: [],
+          holdingsGate: {
+            mode: 'require_proof',
+            verifierDomain: 'gw.example.test',
+            poolId: 0,
+            mint: USDC,
+            minThreshold: '100',
+            requireExpiry: true,
+            challengeBucketSec: 60,
+            grantFeeExempt: false,
+            tierLabel: 'VIP',
+          },
+        },
+      }).getInfo(),
+    /holdingsGate.*holdings-gate/i,
+  );
+
+  // #20: invalid relayerShieldedAddress in /v1/info rejected; valid aud1... accepted
+  await assert.rejects(
+    () => makeInfoClient({ relayerShieldedAddress: 'x' }).getInfo(),
+    /relayerShieldedAddress/i,
+  );
+  const infoWithValidShielded = await makeInfoClient({ relayerShieldedAddress: validAudAddr }).getInfo();
+  assert.equal(infoWithValidShielded.relayerShieldedAddress, validAudAddr);
+
+  // #20: invalid feeShieldedAddress in /v1/fee-quote rejected; valid aud1... accepted
+  const makeQuoteClient = (feeShieldedAddress) =>
+    new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        jsonRes({
+          ok: true,
+          cluster: 'devnet',
+          op: 'transfer',
+          relayerPubkey: WSOL_MINT,
+          feeOwner: WSOL_MINT,
+          billingMode: 'self_paying',
+          feeSide: 'shielded_cm2',
+          feeMint: USDC,
+          feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+          feeDecimals: 6,
+          feeRecipient: WSOL_MINT,
+          feeShieldedAddress,
+          feeRecipientExists: true,
+          needsFeeAtaSetup: false,
+          relayerFee: '1',
+          minFlatFeeUnits: '1',
+          feeBps: 0,
+          maxFeeBps: null,
+          estimatedRelayCostLamports: '5000',
+          estimatedRelayCostUsd: null,
+          validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+          reason: 'Paid transfer test',
+        }),
+    });
+  await assert.rejects(
+    () => makeQuoteClient('x').getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: USDC }),
+    /feeShieldedAddress/i,
+  );
+  const validQuote = await makeQuoteClient(validAudAddr).getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: USDC });
+  assert.equal(validQuote.feeShieldedAddress, validAudAddr);
+  const validFullQuote = await makeQuoteClient(validAudFullAddr).getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: USDC });
+  assert.equal(validFullQuote.feeShieldedAddress, validAudFullAddr);
+});

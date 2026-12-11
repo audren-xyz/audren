@@ -10,7 +10,7 @@
 
 import type { RouterAccountMeta, RouterSwapInstruction } from './swap.js';
 import { PROTOCOL_VERSION, WSOL_MINT } from './constants.js';
-import { base58Decode, deriveRootsPdaSync, toPubkeyBytes } from './pda.js';
+import { base58Decode, deriveRootsPdaSync, isValidAudrenAddress, toPubkeyBytes } from './pda.js';
 import {
   AudrenBalanceProofError,
   BALANCE_PROOF_HTTP_HEADER,
@@ -452,12 +452,12 @@ export interface RelayInfoResponse {
     microSwapFeeBps?: number;
     selfPayMarginBps?: number;
     geoBlocking?: boolean;
-    geoRestricted?: boolean;
-    screeningEnabled?: boolean;
-    allowPublicOnboardingSubsidy?: boolean;
-    allowMicroSubsidy?: boolean;
+    geoRestricted: boolean;
+    screeningEnabled: boolean;
+    allowPublicOnboardingSubsidy: boolean;
+    allowMicroSubsidy: boolean;
     customTargetAllowlist?: boolean;
-    allowedTargetPrograms?: string[] | null;
+    allowedTargetPrograms: string[] | null;
     /** Advertised Mode 3 ZK holdings gate / VIP fee-sponsorship policy (when enabled on the Gateway). */
     holdingsGate?: HoldingsGatePolicyInfo;
     [key: string]: unknown;
@@ -1185,6 +1185,14 @@ export class AudrenGatewayClient {
         assertInfoPubkey('policy.allowedTargetPrograms[]', prog, false);
       }
     }
+    // Codex R18 #21: Enforce exact biconditional binding between `capabilities` containing
+    // `'holdings-gate'` and `policy.holdingsGate` presence (`gateway-v1.md:131`).
+    const hasHoldingsCapability = info.capabilities.includes('holdings-gate');
+    if (hasHoldingsCapability !== (info.policy.holdingsGate !== undefined)) {
+      failInvalidInfo(
+        'Gateway discovery response must advertise policy.holdingsGate if and only if capabilities includes "holdings-gate"',
+      );
+    }
     if (info.policy.holdingsGate !== undefined) {
       const hg = info.policy.holdingsGate;
       if (!hg || typeof hg !== 'object' || Array.isArray(hg)) {
@@ -1205,7 +1213,7 @@ export class AudrenGatewayClient {
           (!isNonNegSafeInt(hg.challengeBucketSec) || hg.challengeBucketSec < 60)) ||
         typeof hg.grantFeeExempt !== 'boolean' ||
         typeof hg.tierLabel !== 'string' ||
-        hg.tierLabel.length === 0 ||
+        hg.tierLabel.trim().length === 0 ||
         (hg.maxSubProofs !== undefined &&
           (!isNonNegSafeInt(hg.maxSubProofs) || hg.maxSubProofs < 1 || hg.maxSubProofs > 8)) ||
         (hg.maxProofAgeSec !== undefined &&
@@ -1277,7 +1285,7 @@ export class AudrenGatewayClient {
     if (
       info.relayerShieldedAddress !== undefined &&
       info.relayerShieldedAddress !== null &&
-      typeof info.relayerShieldedAddress !== 'string'
+      (typeof info.relayerShieldedAddress !== 'string' || !isValidAudrenAddress(info.relayerShieldedAddress))
     ) {
       failInvalidInfo('Gateway discovery response has invalid relayerShieldedAddress');
     }
@@ -1484,7 +1492,7 @@ export class AudrenGatewayClient {
     if (
       !('feeShieldedAddress' in quote) ||
       (quote.feeShieldedAddress !== null &&
-        (typeof quote.feeShieldedAddress !== 'string' || quote.feeShieldedAddress.trim().length === 0))
+        (typeof quote.feeShieldedAddress !== 'string' || !isValidAudrenAddress(quote.feeShieldedAddress)))
     ) {
       throw new AudrenGatewayError('Gateway returned invalid or missing feeShieldedAddress in fee quote', {
         status: 502,

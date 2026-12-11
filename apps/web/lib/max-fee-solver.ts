@@ -612,6 +612,11 @@ export interface ExecMaxBudgetSpec {
   omitNf1: boolean
   selectedTotalFor: (spendPlusFee: bigint) => bigint
   omitNf1For: (spendPlusFee: bigint) => boolean
+  /**
+   * Optional strict lower bound on `spend + fee` (e.g., `kaminoMaxPair` for a merged Kamino budget)
+   * so a merged budget never accepts an amount that submission would route directly without merging.
+   */
+  minSpendPlusFee?: bigint
 }
 
 // Codex R16 #1-#6 + R17 #1/#5: Unified exact ExecViaEscrow Max solver shared by Swap Max and Kamino Max.
@@ -712,63 +717,150 @@ export async function solveExecMaxAcrossBudgets(params: {
     b: ExecMaxBudgetSpec,
   ): Promise<LiveVerifyOutcome> => {
     if (cand <= 0n || cand > b.budget || cand > U64_MAX) return { ok: false }
-    const sel1 = b.selectedTotalFor(cand)
-    if (sel1 < cand) return { ok: false }
-    const outFor0Fee: 1 | 2 = sel1 > cand ? 2 : 1
-    const omitFor0Fee = b.omitNf1For(cand)
+    let totalIn = b.selectedTotalFor(cand)
+    if (totalIn < cand) return { ok: false }
+    let quotedOmitNf1 = b.omitNf1For(cand)
+    let quotedOut: 1 | 2 = totalIn > cand ? 2 : 1
+    let lastRevealing: LiveVerifyOutcome = { ok: false }
+
+    const fetchLiveQuote = async (outCnt: 1 | 2, omitNf1: boolean) => {
+      const fq = await callQuote(cand, outCnt, omitNf1)
+      if (!params.isCurrent()) return null
+      const fee = fq.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(fq.relayerFee || '0') ?? 0n)
+      lastRevealing = { ok: false, revealingFq: fq, revealingOut: outCnt, revealingOmit: omitNf1 }
+      return { fq, fee }
+    }
+
     try {
-      const vFq = await callQuote(cand, outFor0Fee, omitFor0Fee)
-      if (!params.isCurrent()) return { ok: false }
-      if (vFq.billingMode === 'sponsored') {
-        return { ok: true }
+      let current: { fq: Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>; fee: bigint } | null = null
+      try {
+        current = await fetchLiveQuote(quotedOut, quotedOmitNf1)
+      } catch (firstErr) {
+        // Codex R18 #1: If a 2-output quote rejects (e.g. AMOUNT_TOO_SMALL under maxFeeBps),
+        // still test exact zero-change 1-output when `totalIn` can match `cand + fee1`.
+        if (quotedOut === 2 && isAmountTooSmallErr(firstErr)) {
+          const q1 = await fetchLiveQuote(1, quotedOmitNf1)
+          if (!q1) return { ok: false }
+          if (totalIn === cand + q1.fee) {
+            current = q1
+            quotedOut = 1
+          } else {
+            return lastRevealing
+          }
+        } else {
+          throw firstErr
+        }
       }
-      const fee = parseBigIntSafe(vFq.relayerFee || '0') ?? 0n
-      if (fee <= 0n) return { ok: true }
-      const totalNeeded = cand + fee
-      if (fee * 100n > cand * 15n || totalNeeded > b.budget) {
-        return { ok: false, revealingFq: vFq, revealingOut: outFor0Fee, revealingOmit: omitFor0Fee }
+      if (!current) return { ok: false }
+      let fee = current.fee
+
+      // Codex R18 #1: Zero-change 1-output reconciliation before failing or expanding, mirroring
+      // `LiveWalletVault.tsx:10942-10955` exactly.
+      if (quotedOut === 2 && totalIn <= cand + fee) {
+        try {
+          const q1 = await fetchLiveQuote(1, quotedOmitNf1)
+          if (!q1) return { ok: false }
+          if (totalIn === cand + q1.fee) {
+            fee = q1.fee
+            quotedOut = 1
+          }
+        } catch {
+          // keep 2-output quote and continue to expansion/rejection
+        }
       }
-      const selTotal = b.selectedTotalFor(totalNeeded)
-      if (selTotal < totalNeeded) {
-        return { ok: false, revealingFq: vFq, revealingOut: outFor0Fee, revealingOmit: omitFor0Fee }
+
+      // Codex R18 #2: Mirror submission's exact 4-pass input expansion & requote convergence loop
+      // (`LiveWalletVault.tsx:10958-11018`) so expanded inputs that flip to sponsored (with change)
+      // or settle at 1-output zero-change converge identically to submission.
+      for (let pass = 0; pass < 4; pass++) {
+        const requiredWithFee = cand + fee
+        if (totalIn < requiredWithFee) {
+          if (requiredWithFee > b.budget) {
+            if (quotedOut === 2) {
+              try {
+                const q1 = await fetchLiveQuote(1, quotedOmitNf1)
+                if (!q1) return { ok: false }
+                if (totalIn === cand + q1.fee) {
+                  fee = q1.fee
+                  quotedOut = 1
+                  break
+                }
+              } catch {
+                // fall through to failure
+              }
+            }
+            return lastRevealing
+          }
+          const expandedTotal = b.selectedTotalFor(requiredWithFee)
+          if (expandedTotal < requiredWithFee) {
+            if (quotedOut === 2) {
+              try {
+                const q1 = await fetchLiveQuote(1, quotedOmitNf1)
+                if (!q1) return { ok: false }
+                if (totalIn === cand + q1.fee) {
+                  fee = q1.fee
+                  quotedOut = 1
+                  break
+                }
+              } catch {
+                // fall through to failure
+              }
+            }
+            return lastRevealing
+          }
+          totalIn = expandedTotal
+        }
+        const nextOmitNf1 = b.omitNf1For(totalIn)
+        const neededOut: 1 | 2 = totalIn > cand + fee ? 2 : 1
+        if (nextOmitNf1 === quotedOmitNf1 && neededOut <= quotedOut) {
+          if (neededOut < quotedOut && totalIn <= cand + fee) {
+            try {
+              const q1 = await fetchLiveQuote(neededOut, nextOmitNf1)
+              if (!q1) return { ok: false }
+              if (totalIn === cand + q1.fee) {
+                fee = q1.fee
+                quotedOut = neededOut
+              }
+            } catch {
+              // keep current quote
+            }
+          }
+          if (totalIn >= cand + fee) break
+        }
+        quotedOmitNf1 = nextOmitNf1
+        quotedOut = neededOut
+        const nextQ = await fetchLiveQuote(quotedOut, quotedOmitNf1)
+        if (!nextQ) return { ok: false }
+        fee = nextQ.fee
       }
-      const actualOut: 1 | 2 = selTotal > totalNeeded ? 2 : 1
-      const actualOmit = b.omitNf1For(totalNeeded)
-      if (actualOut === outFor0Fee && actualOmit === omitFor0Fee) {
-        return { ok: true }
-      }
-      const vFq2 = await callQuote(cand, actualOut, actualOmit)
-      if (!params.isCurrent()) return { ok: false }
-      if (vFq2.billingMode === 'sponsored') {
-        const spOk = actualOut === 2 ? sel1 > cand : sel1 === cand
-        return { ok: spOk }
-      }
-      const fee2 = parseBigIntSafe(vFq2.relayerFee || '0') ?? 0n
-      const ok2 =
-        fee2 * 100n <= cand * 15n &&
-        cand + fee2 <= b.budget &&
-        b.selectedTotalFor(cand + fee2) >= cand + fee2 &&
-        (b.selectedTotalFor(cand + fee2) > cand + fee2 ? 2 : 1) === actualOut &&
-        b.omitNf1For(cand + fee2) === actualOmit
-      return ok2
-        ? { ok: true }
-        : { ok: false, revealingFq: vFq2, revealingOut: actualOut, revealingOmit: actualOmit }
+
+      const finalTotalNeeded = cand + fee
+      // Codex R18 #3: Merged budgets MUST strictly exceed `minSpendPlusFee` (direct pair cap),
+      // otherwise submission executes directly without running consolidation.
+      const meetsMinFloor = b.minSpendPlusFee === undefined || finalTotalNeeded > b.minSpendPlusFee
+      const convergedOk =
+        totalIn >= finalTotalNeeded &&
+        finalTotalNeeded <= b.budget &&
+        fee * 100n <= cand * 15n &&
+        meetsMinFloor
+      return convergedOk ? { ok: true } : lastRevealing
     } catch {
-      return { ok: false }
+      return lastRevealing
     }
   }
 
   let bestAmt = 0n
   let hydrated = false
 
-  // Codex R17 #1: Verify any extrapolated candidate live; if a flat-floor probe hid a flat toll,
-  // re-solve from the revealing live quote (both paid and hybrid-sponsored) and live-verify that too!
+  // Codex R17 #1 + R18 #1/#2/#5: Verify any extrapolated candidate live; clamp to U64_MAX; if a
+  // flat-floor probe hid a flat toll, re-solve from the revealing live quote and live-verify that too!
   const verifyAndCommitCandidate = async (
-    cand: bigint,
+    rawCand: bigint,
     b: ExecMaxBudgetSpec,
     twoOutBudget: bigint,
     allowRefine = true,
   ): Promise<void> => {
+    const cand = rawCand > U64_MAX ? U64_MAX : rawCand
     if (cand <= bestAmt || cand > b.budget) return
     const v = await verifyExactCandidate(cand, b)
     if (!params.isCurrent()) return
@@ -785,8 +877,9 @@ export async function solveExecMaxAcrossBudgets(params: {
       params.mint,
       true,
     )
-    if (refinedPaid.amount > bestAmt && refinedPaid.amount !== cand) {
-      await verifyAndCommitCandidate(refinedPaid.amount, b, twoOutBudget, false)
+    const refinedPaidCand = refinedPaid.amount > U64_MAX ? U64_MAX : refinedPaid.amount
+    if (refinedPaidCand > bestAmt && refinedPaidCand !== cand) {
+      await verifyAndCommitCandidate(refinedPaidCand, b, twoOutBudget, false)
     }
     if (params.feeModel === 'hybrid' || bestAmt === 0n) {
       const refinedSp = solveMaxSponsoredInputFromQuote(
@@ -795,19 +888,21 @@ export async function solveExecMaxAcrossBudgets(params: {
         v.revealingFq,
         params.mint,
       )
-      if (refinedSp > bestAmt && refinedSp !== cand) {
-        await verifyAndCommitCandidate(refinedSp, b, twoOutBudget, false)
+      const refinedSpCand = refinedSp > U64_MAX ? U64_MAX : refinedSp
+      if (refinedSpCand > bestAmt && refinedSpCand !== cand) {
+        await verifyAndCommitCandidate(refinedSpCand, b, twoOutBudget, false)
       }
     }
   }
 
   for (const b of params.budgets) {
     if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-    if (b.budget <= 0n || b.budget <= bestAmt) continue
+    const maxSpendForBudget = b.budget > U64_MAX ? U64_MAX : b.budget
+    if (b.budget <= 0n || maxSpendForBudget <= bestAmt) continue
 
     const twoOutBudget =
       b.selectedTotalFor(b.budget) === b.budget && b.budget > 1n ? b.budget - 1n : b.budget
-    const probe1Amt = b.budget > U64_MAX ? U64_MAX : b.budget
+    const probe1Amt = maxSpendForBudget
 
     // 1) Evaluate 1-output (exact zero-change) against `b.budget`
     const t1 = await fetchTariff(probe1Amt, 1, b.omitNf1)
@@ -816,11 +911,16 @@ export async function solveExecMaxAcrossBudgets(params: {
       if (!hydrated) {
         hydrated = true
         if (t1.fq.feeMint && t1.fq.feeMint !== params.mint) {
-          return { bestAmt: b.budget, feeMintMismatch: true, sawAmountTooSmall: false }
+          return { bestAmt: maxSpendForBudget, feeMintMismatch: true, sawAmountTooSmall: false }
         }
         params.onHydrateQuote?.(t1.fq)
       }
-      if (t1.fq.billingMode === 'sponsored' && !t1.usedFallback && b.selectedTotalFor(probe1Amt) === probe1Amt) {
+      if (
+        t1.fq.billingMode === 'sponsored' &&
+        !t1.usedFallback &&
+        b.selectedTotalFor(probe1Amt) === probe1Amt &&
+        (b.minSpendPlusFee === undefined || probe1Amt > b.minSpendPlusFee)
+      ) {
         if (probe1Amt > bestAmt) bestAmt = probe1Amt
         continue
       }
@@ -831,39 +931,46 @@ export async function solveExecMaxAcrossBudgets(params: {
         params.mint,
         true,
       )
+      const cand1 = solved1.amount > U64_MAX ? U64_MAX : solved1.amount
       if (
-        solved1.amount > bestAmt &&
+        cand1 > bestAmt &&
         solved1.exactZeroChange &&
         b.selectedTotalFor(solved1.amount + solved1.fee) === b.budget &&
         b.omitNf1For(solved1.amount + solved1.fee) === b.omitNf1
       ) {
-        await verifyAndCommitCandidate(solved1.amount, b, twoOutBudget, true)
+        await verifyAndCommitCandidate(cand1, b, twoOutBudget, true)
       }
     }
 
     // 2) Evaluate 2-output strictly capped at `twoOutBudget = b.budget - 1` so a 2-output quote
     //    can NEVER return a zero-change 1-output spend.
-    if (twoOutBudget <= 0n || twoOutBudget <= bestAmt) continue
+    const maxTwoOutSpend = twoOutBudget > U64_MAX ? U64_MAX : twoOutBudget
+    if (twoOutBudget <= 0n || maxTwoOutSpend <= bestAmt) continue
 
     const twoOutOmit = b.omitNf1For(twoOutBudget)
-    const probe2Amt = twoOutBudget > U64_MAX ? U64_MAX : twoOutBudget
+    const probe2Amt = maxTwoOutSpend
     const t2 = await fetchTariff(probe2Amt, 2, twoOutOmit)
     if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
     if (!t2) continue
     if (!hydrated) {
       hydrated = true
       if (t2.fq.feeMint && t2.fq.feeMint !== params.mint) {
-        return { bestAmt: b.budget, feeMintMismatch: true, sawAmountTooSmall: false }
+        return { bestAmt: maxSpendForBudget, feeMintMismatch: true, sawAmountTooSmall: false }
       }
       params.onHydrateQuote?.(t2.fq)
     }
 
-    if (t2.fq.billingMode === 'sponsored' && !t2.usedFallback && b.selectedTotalFor(probe2Amt) > probe2Amt) {
+    if (
+      t2.fq.billingMode === 'sponsored' &&
+      !t2.usedFallback &&
+      b.selectedTotalFor(probe2Amt) > probe2Amt &&
+      (b.minSpendPlusFee === undefined || probe2Amt > b.minSpendPlusFee)
+    ) {
       if (probe2Amt > bestAmt) bestAmt = probe2Amt
       continue
     }
 
-    // 2a) Paid 2-output max <= twoOutBudget (live-verified + refined if flat-floor hid toll)
+    // 2a) Paid 2-output max <= min(twoOutBudget, U64_MAX) (live-verified + refined if flat-floor hid toll)
     const solved2 = solveInputSideMaxDetailedFromQuote(
       twoOutBudget,
       t2.quotedAmt,
@@ -871,65 +978,37 @@ export async function solveExecMaxAcrossBudgets(params: {
       params.mint,
       true,
     )
-    if (solved2.amount > bestAmt && solved2.amount <= twoOutBudget) {
-      const total2 = solved2.amount + solved2.fee
+    const cand2 = solved2.amount > U64_MAX ? U64_MAX : solved2.amount
+    if (cand2 > bestAmt && cand2 <= twoOutBudget) {
+      const total2 = cand2 + solved2.fee
       const sel2 = b.selectedTotalFor(total2)
       if (total2 <= b.budget && sel2 > total2 && b.omitNf1For(total2) === twoOutOmit) {
-        await verifyAndCommitCandidate(solved2.amount, b, twoOutBudget, true)
+        await verifyAndCommitCandidate(cand2, b, twoOutBudget, true)
       }
     }
 
-    // 2b) Hybrid micro-subsidized candidate <= twoOutBudget (and 1-output candidate <= b.budget)
+    // 2b) Hybrid micro-subsidized candidate <= min(twoOutBudget, U64_MAX) (and 1-output <= min(b.budget, U64_MAX))
     if (params.feeModel === 'hybrid' || bestAmt === 0n) {
-      const spCand2 = solveMaxSponsoredInputFromQuote(
+      const rawSp2 = solveMaxSponsoredInputFromQuote(
         twoOutBudget,
         t2.quotedAmt,
         t2.fq,
         params.mint,
       )
-      const spCand1 = t1
+      const spCand2 = rawSp2 > U64_MAX ? U64_MAX : rawSp2
+      const rawSp1 = t1
         ? solveMaxSponsoredInputFromQuote(b.budget, t1.quotedAmt, t1.fq, params.mint)
         : 0n
+      const spCand1 = rawSp1 > U64_MAX ? U64_MAX : rawSp1
       const spCandidates: bigint[] = []
       if (spCand2 > bestAmt) spCandidates.push(spCand2)
       if (spCand1 > bestAmt && spCand1 !== spCand2) spCandidates.push(spCand1)
       spCandidates.sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
       for (const spCand of spCandidates) {
         if (spCand <= bestAmt) break
-        try {
-          const spOmit = b.omitNf1For(spCand)
-          const spOut: 1 | 2 = b.selectedTotalFor(spCand) > spCand ? 2 : 1
-          const spFq = await callQuote(spCand, spOut, spOmit)
-          if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-          if (spFq.billingMode === 'sponsored') {
-            bestAmt = spCand
-            break
-          }
-          if (spFq.billingMode === 'self_paying') {
-            // Codex R17 #1: Always live-verify & refine extrapolated paidSub (never accept unverified!)
-            const paidSub = solveInputSideMaxDetailedFromQuote(
-              spOut === 2 ? twoOutBudget : b.budget,
-              spCand,
-              spFq,
-              params.mint,
-              true,
-            )
-            if (paidSub.amount > bestAmt) {
-              await verifyAndCommitCandidate(paidSub.amount, b, twoOutBudget, true)
-            }
-            const spSub = solveMaxSponsoredInputFromQuote(
-              spCand > 1n ? spCand - 1n : 0n,
-              spCand,
-              spFq,
-              params.mint,
-            )
-            if (spSub > bestAmt) {
-              await verifyAndCommitCandidate(spSub, b, twoOutBudget, true)
-            }
-          }
-        } catch {
-          // non-fatal
-        }
+        // Codex R18 #2/#3: Always verify hybrid candidates through `verifyAndCommitCandidate` so
+        // merged-budget floor checks, multi-input expansion, and paid-fallback refinements match submission.
+        await verifyAndCommitCandidate(spCand, b, twoOutBudget, true)
       }
     }
   }

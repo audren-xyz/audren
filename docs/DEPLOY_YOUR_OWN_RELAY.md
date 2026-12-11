@@ -6,7 +6,7 @@ Audren is **100% gateway-agnostic** and **zero-crank**. Users can submit single 
 
 A Gateway acts purely as an optional **Solana fee payer / cosigner** (`accounts[0]`) for Audren `Transact` (`0x14`) and `ExecViaEscrow` (`0x15`) transactions, separating the user's public wallet from the on-chain fee-payer field so users can transact with zero SOL. Gateways **never** receive user spending keys or user viewing keys, **never** take custody of user funds, and **never** require DEX aggregator API keys (wallets route Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute via `AudrenSwapRouter` and compose DeFi CPIs via `prepareExecViaEscrowAction`).
 
-The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/gateway-core@2.0.17`), normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
+The standalone, non-opinionated Gateway reference implementation (`@audren-xyz/gateway-core@2.0.18`), normative specification (`spec/gateway-v1.md` + `spec/openapi.yaml`), signed OFAC screening publisher (`@audren-xyz/gateway-screening-publisher`), and 24-check conformance CLI (`@audren-xyz/gateway-conformance`) live in **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**.
 
 ---
 
@@ -52,7 +52,7 @@ npx --yes @audren-xyz/gateway-conformance \
   --cluster mainnet
 ```
 
-## Connect `@audren-xyz/sdk@2.0.18`
+## Connect `@audren-xyz/sdk@2.0.19`
 
 ```ts
 import {

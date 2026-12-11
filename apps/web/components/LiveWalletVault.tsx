@@ -2075,7 +2075,7 @@ export function LiveWalletVault({
               g.maxProofAgeSec >= 1
             ? g.maxProofAgeSec
             : undefined
-      const tierLabelVal = typeof g.tierLabel === 'string' ? g.tierLabel.trim().slice(0, 64) : ''
+      const tierLabelVal = typeof g.tierLabel === 'string' ? g.tierLabel.trim() : ''
       if (!tierLabelVal) return null
       const modeVal = g.mode === 'require_proof' ? 'require_proof' : 'sponsor_if_proven'
       return {
@@ -10544,6 +10544,7 @@ export function LiveWalletVault({
         return sel ? sel.reduce((s, n) => s + n.amount, 0n) : kaminoMaxPair
       }
       let perMergeFee = 0n
+      let mergeFeeQuoteFailed = false
       // Account for shielded consolidation fees when > 2 notes must be merged on a paid gateway
       if (kaminoNotes.length > 2 && info?.relayerShieldedAddress) {
         try {
@@ -10560,26 +10561,36 @@ export function LiveWalletVault({
           perMergeFee =
             mergeFq.billingMode === 'self_paying' ? (parseBigIntSafe(mergeFq.relayerFee || '0') ?? 0n) : 0n
         } catch {
-          // ignore optional merge fee preview failure
+          // Codex R18 #4: Re-check freshness before proceeding AND never assume free merges
+          // on a paid gateway when the merge fee quote fails.
+          if (!isCurrent()) return
+          mergeFeeQuoteFailed = true
         }
       }
-      // Codex R17 #2 & #4: Optimal partial-consolidation budget over all top-k subsets (k=3..N),
-      // honoring any pinned note identically to `planMultiNoteSpend`.
-      const bestMergedBudget = computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
+      // Codex R17 #2 & #4 + R18 #4: Optimal partial-consolidation budget over all top-k subsets
+      // (k=3..N), honoring any pinned note identically to `planMultiNoteSpend`. On a paid gateway
+      // whose merge quote failed, fall back safely to the direct 2-note pair (`bestMergedBudget = 0n`).
+      const bestMergedBudget =
+        mergeFeeQuoteFailed && info?.feeModel !== 'free'
+          ? 0n
+          : computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
       if (feeOnOutput) {
+        if (!isCurrent()) return
         const feeOnOutMax = bestMergedBudget > kaminoMaxPair ? bestMergedBudget : kaminoMaxPair
         setKaminoAmount(formatUnitsExact(feeOnOutMax, 6))
         return
       }
       const kaminoBudgets: ExecMaxBudgetSpec[] = []
-      // Codex R16 #6 + R17 #2/#3 + Claude R17 #1: Merging k >= 3 notes via k - 2 merges always leaves
-      // 2 notes for the final ExecViaEscrow spend, so omitNf1 MUST be false (never economyMode).
+      // Codex R16 #6 + R17 #2/#3 + R18 #3 + Claude R17 #1: Merging k >= 3 notes via k - 2 merges
+      // always leaves 2 notes (`omitNf1 = false`), AND consolidation only triggers when `spend + fee`
+      // strictly exceeds `kaminoMaxPair` (`minSpendPlusFee: kaminoMaxPair`).
       if (bestMergedBudget > kaminoMaxPair) {
         kaminoBudgets.push({
           budget: bestMergedBudget,
           omitNf1: false,
           selectedTotalFor: () => bestMergedBudget,
           omitNf1For: () => false,
+          minSpendPlusFee: kaminoMaxPair,
         })
       }
       if (kaminoMaxPair > 0n) {

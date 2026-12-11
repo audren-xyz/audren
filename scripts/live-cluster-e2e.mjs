@@ -530,7 +530,16 @@ async function makeSlotRentFloorResolver(txSlot) {
       return calc === 0n ? 1n : calc;
     };
   }
-  return async (dataLen) => await getRentExemptFloor(dataLen);
+  // Codex R18 #26: Only query live RPC rent directly on a zero-rent custom cluster (no active
+  // known SIMD-0437/0438 gates) or when the feature-gate snapshot is at `txSlot` itself. If an
+  // unrecognized post-v4.5.0 tier is active at `context.slot > txSlot`, fail closed rather than
+  // silently repricing a historical receipt at present-day rent.
+  if ((liveRent0 === 1n && snap.active.length === 0) || snap.contextSlot <= txSlot) {
+    return async (dataLen) => await getRentExemptFloor(dataLen);
+  }
+  throw new Error(
+    `Unrecognized post-v4.5.0 rent tier liveRent0=${liveRent0} at finalized context.slot=${snap.contextSlot} > txSlot=${txSlot}; cannot safely resolve historical rent floor without updating SIMD_0437_TIERS`,
+  );
 }
 
 async function verifyFinalizedWithdrawalReceipt(
