@@ -97,7 +97,6 @@ import { AUDREN } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
 import {
   captureVaultClearToken,
-  clearEncryptedCompactStore,
   decryptCompactStoreEnvelope,
   decryptMintMetaEnvelope,
   encryptCompactStoreEnvelope,
@@ -2766,30 +2765,66 @@ async function main() {
         const s = new CompactWalletStore(0, slot)
         return s
       }
-
-      // R21 #1: Clear token captured at scan start aborts persistence even with BC suppressed
-      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan')
-      const scanToken = await captureVaultClearToken(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
-      suppressBc = true
-      await clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
-      suppressBc = false
-      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan', scanToken)
-      if (await isVaultClearTokenCurrent(scanToken)) {
-        throw new Error('R21 #1 regression: clearToken stayed current after peer clear')
-      }
-      const afterDelayedClear = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-scan')
-      if (afterDelayedClear !== null) {
-        throw new Error('R21 #1 regression: scan save resurrected cleared snapshot')
-      }
-
-      // R21 #2 / Claude R21 #1: Backwards clock + 100ms delayed ack + oldest encrypt released first -> newest wins
       type VaultMod = typeof import('../lib/vault-storage')
       const loadTabMod = async (tag: string): Promise<VaultMod> => {
         const url = new URL(`../lib/vault-storage.ts?r21tab=${tag}`, import.meta.url).href
         const m = (await import(url)) as VaultMod & { default?: VaultMod }
         return m.default ?? m
       }
+
       const [tA, tB, tC] = await Promise.all([loadTabMod('1'), loadTabMod('2'), loadTabMod('3')])
+
+      // R21 #1: Clear token captured at scan start aborts persistence even with cross-tab BC suppressed
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan')
+      const scanToken = await captureVaultClearToken(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
+      suppressBc = true
+      await tB.clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
+      suppressBc = false
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan', scanToken)
+      if (await isVaultClearTokenCurrent(scanToken)) {
+        throw new Error('R21 #1 regression: clearToken stayed current after cross-tab peer clear')
+      }
+      const afterDelayedClear = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-scan')
+      if (afterDelayedClear !== null) {
+        throw new Error('R21 #1 regression: scan save resurrected cleared snapshot')
+      }
+
+      // R22 #1 / Claude R22 #1: Transient initial IDB open failure at scan start OR loader start fails closed
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(777n), 'r22-transient')
+      failNextOpen = true
+      const transientToken = await captureVaultClearToken(
+        vKeys.spendPkBytes,
+        'mainnet',
+        0,
+        'r22-transient',
+      )
+      if (!transientToken.idbOpenFailedAtStart) {
+        throw new Error('R22 #1 setup error: expected idbOpenFailedAtStart=true on transient IDB open error')
+      }
+      suppressBc = true
+      await tB.clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r22-transient')
+      suppressBc = false
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(777n), 'r22-transient', transientToken)
+      if (await isVaultClearTokenCurrent(transientToken)) {
+        throw new Error('R22 #1 regression: transient-start token returned true after IDB recovered & cleared')
+      }
+      if ((await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r22-transient')) !== null) {
+        throw new Error('R22 #1 regression: transient-start save resurrected cleared snapshot')
+      }
+      // Also verify loadEncryptedCompactStore fails closed when its initial readIdbStartState fails transiently
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(778n), 'r22-load-transient')
+      failNextOpen = true
+      const loadedOnInitialFail = await loadEncryptedCompactStore(
+        vKeys,
+        'mainnet',
+        0,
+        'r22-load-transient',
+      )
+      if (loadedOnInitialFail !== null) {
+        throw new Error('R22 #1 regression: compact loader opened unguarded IDB after initial readIdbStartState failed')
+      }
+
+      // R21 #2 / Claude R21 #1: Backwards clock + 100ms delayed ack + oldest encrypt released first -> newest wins
       idbStores.clear()
       ackDelayMs = 100
       let fakeNow = 30_000
@@ -2952,13 +2987,23 @@ async function main() {
       producerNf0: new Uint8Array(32),
       execOtherOutAmount: 0n,
       execOtherRfdAmount: 0n,
-      paymentId: new Uint8Array(32),
+      // Codex R22 #12: Canonical PAYMENT_ID_BYTES = 14 (28 hex chars), round-trip verified below.
+      paymentId: new Uint8Array(14),
       isDynamic: false,
       isRefund: false,
       spent: false,
       authenticated: true,
       frozenIntraSiblings: null,
     })
+    // Verify makeOwned fixture round-trips cleanly through CompactWalletStore serialization
+    {
+      const rtStore = new CompactWalletStore(0, 10n)
+      rtStore.notes.push(makeOwned(1_000_000n, 0, 1n))
+      const rtParsed = CompactWalletStore.fromJSON(rtStore.toJSON())
+      if (rtParsed.notes.length !== 1 || rtParsed.notes[0]!.paymentId.byteLength !== 14) {
+        throw new Error('R22 #12 regression: makeOwned note failed CompactWalletStore JSON round-trip')
+      }
+    }
     const makeTariffClient = (reject2Out = false) => ({
       async getFeeQuote(req: { amount?: string; outputCount?: number }) {
         const amt = BigInt(req.amount ?? '100000000')
@@ -3052,7 +3097,130 @@ async function main() {
       }
     }
 
-    // R21 #6 & Claude R21 #2: Post-merge simulation parity for Kamino preview
+    // R19 & R20 controls: [60M, 49_999_999, 49_999_998] -> 99_999_999n and [60M, 49_999_999, 45M] -> 95_454_546n
+    {
+      const r19Notes = [makeOwned(60_000_000n, 0, 10n), makeOwned(49_999_999n, 1, 11n), makeOwned(49_999_998n, 2, 12n)]
+      const r19Sel = (need: bigint) =>
+        selectInputNotes(r19Notes, need, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })?.reduce(
+          (s: bigint, n: OwnedNote) => s + n.amount,
+          0n,
+        ) ?? 109_999_999n
+      const res19 = await solveExecMaxAcrossBudgets({
+        client: makeTariffClient(false) as never,
+        cluster: 'mainnet',
+        mint: WSOL_MINT,
+        feeModel: 'onchain',
+        missingAtaCount: 0,
+        extraAtaMints: [],
+        budgets: [{ budget: 109_999_999n, omitNf1: false, selectedTotalFor: r19Sel, omitNf1For: () => false }],
+        isCurrent: () => true,
+      })
+      if (res19.bestAmt !== 99_999_999n) {
+        throw new Error(`R19 control regression: expected 99999999, got ${res19.bestAmt}`)
+      }
+    }
+
+    // R22 #3: 65 settled notes (60M + 63 x 49_999_999 + 45M) with collectAchievableSpendTotals -> 95_454_546n
+    {
+      const r65Notes = [
+        makeOwned(60_000_000n, 0, 10n),
+        ...Array.from({ length: 63 }, (_, k) => makeOwned(49_999_999n, k + 1, 11n + BigInt(k))),
+        makeOwned(45_000_000n, 64, 80n),
+      ]
+      const r65Sel = (need: bigint) =>
+        selectInputNotes(r65Notes, need, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })?.reduce(
+          (s: bigint, n: OwnedNote) => s + n.amount,
+          0n,
+        ) ?? 109_999_999n
+      const r65Totals = collectAchievableSpendTotals(r65Notes, 109_999_999n)
+      for (const reject2 of [false, true]) {
+        const res65 = await solveExecMaxAcrossBudgets({
+          client: makeTariffClient(reject2) as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'onchain',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 109_999_999n,
+              omitNf1: false,
+              selectedTotalFor: r65Sel,
+              omitNf1For: () => false,
+              achievableTotals: r65Totals,
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (res65.bestAmt !== 95_454_546n) {
+          throw new Error(`R22 #3 65-note regression (t2Null=${reject2}): expected 95454546, got ${res65.bestAmt}`)
+        }
+      }
+    }
+
+    // R22 #4: Narrow non-monotone settlement island [44M settled, 72_919_802 unsettled, 29M unsettled]
+    // (10 bps fee, 15% cap, 1 / 16M floors) WITHOUT achievableTotals -> 72_927_073n
+    {
+      const narrowNotes = [
+        makeOwned(44_000_000n, 0, 10n),
+        makeOwned(72_919_802n, 1, 200n),
+        makeOwned(29_000_000n, 2, 201n),
+      ]
+      const narrowSel = (need: bigint) =>
+        selectInputNotes(narrowNotes, need, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })?.reduce(
+          (s: bigint, n: OwnedNote) => s + n.amount,
+          0n,
+        ) ?? 116_919_802n
+      const make10BpsClient = (reject2Out: boolean) => ({
+        async getFeeQuote(req: { amount?: string; outputCount?: number }) {
+          const amt = BigInt(req.amount ?? '100000000')
+          const outCnt = req.outputCount ?? 2
+          if (reject2Out && outCnt === 2) {
+            const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+            e.code = 'AMOUNT_TOO_SMALL'
+            e.status = 400
+            throw e
+          }
+          const pct = (amt * 10n) / 10000n
+          const floor = outCnt === 1 ? 1n : 16_000_000n
+          const fee = pct > floor ? pct : floor
+          if (fee > (amt * 1500n) / 10000n) {
+            const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+            e.code = 'AMOUNT_TOO_SMALL'
+            e.status = 400
+            throw e
+          }
+          return {
+            billingMode: 'self_paying' as const,
+            feeMint: WSOL_MINT,
+            relayerFee: fee.toString(),
+            feeBps: 10,
+            maxFeeBps: 1500,
+            minFlatFeeUnits: floor.toString(),
+            lamportsPerSol: '1000000000',
+          }
+        },
+      })
+      for (const reject2 of [false, true]) {
+        const resNarrow = await solveExecMaxAcrossBudgets({
+          client: make10BpsClient(reject2) as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'onchain',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            { budget: 116_919_802n, omitNf1: false, selectedTotalFor: narrowSel, omitNf1For: () => false },
+          ],
+          isCurrent: () => true,
+        })
+        if (resNarrow.bestAmt !== 72_927_073n) {
+          throw new Error(`R22 #4 narrow-island regression (t2Null=${reject2}): expected 72927073, got ${resNarrow.bestAmt}`)
+        }
+      }
+    }
+
+    // R21 #6 & Claude R21 #2 & R22 #7: Post-merge simulation parity + unfundable covered=false check
     const claude2Sim = simulateKaminoConsolidatedSelection({
       notes: [makeOwned(10_000_000n, 0, 1n), makeOwned(10_000_000n, 1, 2n), makeOwned(10_000_000n, 2, 3n)],
       targetAmount: 29_000_000n,
@@ -3060,8 +3228,18 @@ async function main() {
       maxPairsPerRound: 1,
       economyMode: false,
     })
-    if (!claude2Sim || claude2Sim.selectedTotal !== 29_000_000n) {
-      throw new Error(`Claude R21 #2 regression: expected post-merge total 29000000, got ${claude2Sim?.selectedTotal}`)
+    if (!claude2Sim || !claude2Sim.covered || claude2Sim.selectedTotal !== 29_000_000n) {
+      throw new Error(`Claude R21 #2 regression: expected covered post-merge total 29000000, got ${claude2Sim?.selectedTotal} (covered=${claude2Sim?.covered})`)
+    }
+    const unfundable30Sim = simulateKaminoConsolidatedSelection({
+      notes: [makeOwned(10_000_000n, 0, 1n), makeOwned(10_000_000n, 1, 2n), makeOwned(10_000_000n, 2, 3n)],
+      targetAmount: 30_000_000n,
+      perMergeFee: 1_000_000n,
+      maxPairsPerRound: 1,
+      economyMode: false,
+    })
+    if (!unfundable30Sim || unfundable30Sim.covered !== false || unfundable30Sim.selectedTotal !== 29_000_000n) {
+      throw new Error(`Codex R22 #7 regression: expected covered=false on unfundable 30M redemption, got ${JSON.stringify(unfundable30Sim)}`)
     }
     const codex6Sim = simulateKaminoConsolidatedSelection({
       notes: [makeOwned(40_000_000n, 0, 1n), makeOwned(40_000_000n, 1, 2n), makeOwned(40_000_000n, 2, 3n)],

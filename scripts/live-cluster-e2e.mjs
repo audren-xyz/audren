@@ -453,10 +453,15 @@ async function fetchRentGateSnapshot(minContextSlot) {
       throw new Error(`Malformed getMultipleAccounts entry for SIMD-0437 feature gate #${i}`);
     }
     if (acc.owner === FEATURE_GATE_PROGRAM_ID) {
-      // Codex R21 #10: Fail closed on malformed FeatureGate account data (Solana Feature::size_of()
-      // is bincode Option<Slot> = 9 bytes: tag 0=None | 1=Some + u64 LE slot).
-      if (!Array.isArray(acc.data) || typeof acc.data[0] !== 'string') {
-        throw new Error(`Malformed FeatureGate account data for SIMD-0437 feature gate #${i}`);
+      // Codex R21 #10 + R22 #8: Fail closed on malformed FeatureGate account tuple/data
+      // (must be exact `[base64Str, 'base64']` encoding Solana Feature::size_of() = 9 bytes).
+      if (
+        !Array.isArray(acc.data) ||
+        acc.data.length !== 2 ||
+        typeof acc.data[0] !== 'string' ||
+        acc.data[1] !== 'base64'
+      ) {
+        throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
       const raw = Buffer.from(acc.data[0], 'base64');
       if (raw.length < 9 || (raw[0] !== 0 && raw[0] !== 1)) {

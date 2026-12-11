@@ -1148,10 +1148,42 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps(payload), encoding="utf-8")
 PY
       gh api -X PATCH "repos/${REPO_OWNER_NAME}/releases/${rel_id}" --input "$patch_json" >/dev/null
     fi
-    gh release upload "$tag" \
-      --repo "$REPO_OWNER_NAME" \
-      --clobber \
-      "${release_assets[@]}"
+    # Codex R22 #9: Never pass `--clobber` on already-present frozen binary/ceremony assets
+    # (`audren.so`, `audren.so.sha256`, `audren_joinsplit.pk`, `audren_joinsplit.upk`,
+    # `transcript.json`) when updating an existing Release, because `gh release upload --clobber`
+    # deletes an existing asset before uploading its replacement. Upload any missing assets cleanly
+    # without `--clobber`, and only `--clobber` the 3 refreshable IDL/security metadata assets.
+    local existing_asset_names=""
+    existing_asset_names="$(gh api "repos/${REPO_OWNER_NAME}/releases/tags/${tag}" --jq '.assets[].name' 2>/dev/null || true)"
+    local missing_assets=()
+    local refresh_meta_assets=()
+    local asset_path asset_base
+    for asset_path in "${release_assets[@]}"; do
+      asset_base="$(basename "$asset_path")"
+      if grep -Fxq "$asset_base" <<<"$existing_asset_names"; then
+        case "$asset_base" in
+          audren.codama.json|audren.anchor.json|security.json)
+            refresh_meta_assets+=("$asset_path")
+            ;;
+          *)
+            echo "Preserving existing frozen release asset: ${asset_base}"
+            ;;
+        esac
+      else
+        missing_assets+=("$asset_path")
+      fi
+    done
+    if [[ ${#missing_assets[@]} -gt 0 ]]; then
+      gh release upload "$tag" \
+        --repo "$REPO_OWNER_NAME" \
+        "${missing_assets[@]}"
+    fi
+    if [[ ${#refresh_meta_assets[@]} -gt 0 ]]; then
+      gh release upload "$tag" \
+        --repo "$REPO_OWNER_NAME" \
+        --clobber \
+        "${refresh_meta_assets[@]}"
+    fi
   else
     echo "Creating GitHub Release ${tag} on ${REPO_OWNER_NAME}..."
     gh release create "$tag" \
@@ -1762,10 +1794,15 @@ const fetchRentGateSnapshot = async (minContextSlot) => {
       throw new Error(`Malformed getMultipleAccounts entry for SIMD-0437 feature gate #${i}`);
     }
     if (acc.owner === FEATURE_GATE_PROGRAM_ID) {
-      // Codex R21 #10: Fail closed on malformed FeatureGate account data (Solana Feature::size_of()
-      // is bincode Option<Slot> = 9 bytes: tag 0=None | 1=Some + u64 LE slot).
-      if (!Array.isArray(acc.data) || typeof acc.data[0] !== 'string') {
-        throw new Error(`Malformed FeatureGate account data for SIMD-0437 feature gate #${i}`);
+      // Codex R21 #10 + R22 #8: Fail closed on malformed FeatureGate account tuple/data
+      // (must be exact `[base64Str, 'base64']` encoding Solana Feature::size_of() = 9 bytes).
+      if (
+        !Array.isArray(acc.data) ||
+        acc.data.length !== 2 ||
+        typeof acc.data[0] !== 'string' ||
+        acc.data[1] !== 'base64'
+      ) {
+        throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
       const raw = Uint8Array.from(Buffer.from(acc.data[0], 'base64'));
       if (raw.length < 9 || (raw[0] !== 0 && raw[0] !== 1)) {

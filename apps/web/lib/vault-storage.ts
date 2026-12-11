@@ -722,6 +722,30 @@ export interface VaultClearToken {
   lsClearClock: number
   idbClearSeq: number | null
   idbAvailableAtStart: boolean
+  /** True when `indexedDB` exists in the environment yet the initial `readIdbStartState` failed transiently. */
+  idbOpenFailedAtStart: boolean
+}
+
+function hasIndexedDbSupport(): boolean {
+  try {
+    return typeof window !== 'undefined' && Boolean(window.indexedDB ?? globalThis.indexedDB)
+  } catch {
+    return false
+  }
+}
+
+function hasWorkingLocalStorage(): boolean {
+  try {
+    if (typeof window === 'undefined' || !('localStorage' in window) || !window.localStorage) {
+      return false
+    }
+    const probeKey = '__audren_ls_probe__'
+    window.localStorage.setItem(probeKey, '1')
+    window.localStorage.removeItem(probeKey)
+    return true
+  } catch {
+    return false
+  }
 }
 
 // Codex R14 #6 + R16 Storage #1 + R21 #3: Read `clearSeq`, `clearClock`, current envelope `revision`,
@@ -883,9 +907,10 @@ async function claimIdbWriteSeq(
   }
 }
 
-// Codex R21 #1: Capture durable clear generations (in-memory, localStorage, and IndexedDB clearSeq)
-// at the START of an async wallet scan so a peer clear with delayed/suppressed BroadcastChannel
-// notifications still invalidates both the UI update and the final `saveEncryptedCompactStore`.
+// Codex R21 #1 + R22 #1 / Claude R22 #1: Capture durable clear generations (in-memory, localStorage,
+// and IndexedDB clearSeq) at the START of an async wallet scan so a peer clear with delayed or
+// suppressed BroadcastChannel notifications — including when IndexedDB transiently fails at scan
+// start and later recovers — still invalidates both the UI update and `saveEncryptedCompactStore`.
 export async function captureVaultClearToken(
   spendPkBytes: Uint8Array,
   cluster: string,
@@ -896,6 +921,7 @@ export async function captureVaultClearToken(
   const hashedKey = hashedStoreKey(cluster, poolId, spendPkBytes, walletScope)
   const walletClearGen = walletClearGenByScope.get(walletClearKey) ?? 0
   const lsClearClock = readLocalStorageClearClock(hashedKey)
+  const idbSupported = hasIndexedDbSupport()
   const startState = typeof window === 'undefined' ? null : await readIdbStartState(hashedKey)
   return {
     walletClearKey,
@@ -904,6 +930,7 @@ export async function captureVaultClearToken(
     lsClearClock,
     idbClearSeq: startState?.clearSeq ?? null,
     idbAvailableAtStart: startState !== null,
+    idbOpenFailedAtStart: startState === null && idbSupported,
   }
 }
 
@@ -917,6 +944,14 @@ export async function isVaultClearTokenCurrent(token: VaultClearToken): Promise<
   if (token.idbAvailableAtStart) {
     const curState = await readIdbStartState(token.hashedKey)
     if (curState === null || curState.clearSeq !== token.idbClearSeq) {
+      return false
+    }
+  } else if (token.idbOpenFailedAtStart) {
+    // Codex R22 #1 / Claude R22 #1: Initial IDB read failed transiently; if IDB is now reachable
+    // (we lack a pre-scan clearSeq baseline) OR localStorage is unavailable (no durable clear clock),
+    // fail closed instead of assuming no peer clear occurred.
+    const curState = await readIdbStartState(token.hashedKey)
+    if (curState !== null || !hasWorkingLocalStorage()) {
       return false
     }
   }
@@ -1751,7 +1786,22 @@ export async function loadEncryptedCompactStore(
     const lsClearClock = readLocalStorageClearClock(hashedKey)
     const startState = await readIdbStartState(hashedKey)
     const idbClearSeq = startState?.clearSeq ?? 0
-    const raw = await idbGet(hashedKey)
+    // Codex R22 #1: When the initial `readIdbStartState` failed (`startState === null`), NEVER open
+    // IndexedDB a second time via `idbGet` without a pre-decryption `clearSeq` baseline; read only
+    // from the `localStorage` fallback (strictly filtered by clear clock).
+    let raw: string | null = null
+    if (startState !== null) {
+      raw = await idbGet(hashedKey)
+    } else {
+      const lsCandidate = readLocalStorageRaw(hashedKey)
+      if (lsCandidate !== null) {
+        const effClear = Math.max(readPersistedClearClock(hashedKey), lsClearClock)
+        const ord = extractEnvelopeOrder(lsCandidate)
+        if (!(effClear > 0 && ord.savedAtMs > 0 && ord.savedAtMs <= effClear)) {
+          raw = lsCandidate
+        }
+      }
+    }
     if (!raw) return null
     const { store } = await decryptCompactStoreEnvelope(keys, cluster, poolId, raw)
     // Codex R20 #3: Re-check peer clears (BC, localStorage clock, AND IDB clearSeq) after async
@@ -2368,11 +2418,19 @@ export async function saveEncryptedCompactStore(
       if (claimedState?.cleared) return
       const startState = claimedState ?? (await readIdbStartState(hashedKey))
       if (isClearedOrLocalSuperseded()) return
-      // Codex R21 #1: If a clear token captured before an async wallet scan saw IDB active,
-      // fail closed whenever IDB is now unavailable or `clearSeq` advanced during the scan.
+      // Codex R21 #1 + R22 #1 / Claude R22 #1: If a clear token captured before an async wallet
+      // scan saw IDB active, fail closed if IDB is now unavailable or `clearSeq` advanced. If IDB
+      // failed transiently at scan start, fail closed whenever IDB is now reachable (lacking a
+      // pre-scan `clearSeq` baseline) OR localStorage is unavailable.
       if (
         expectedClearToken?.idbAvailableAtStart &&
         (startState === null || startState.clearSeq !== expectedClearToken.idbClearSeq)
+      ) {
+        return
+      }
+      if (
+        expectedClearToken?.idbOpenFailedAtStart &&
+        (startState !== null || !hasWorkingLocalStorage())
       ) {
         return
       }

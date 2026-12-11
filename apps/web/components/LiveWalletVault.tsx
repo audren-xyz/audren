@@ -3466,6 +3466,9 @@ export function LiveWalletVault({
           curStore.birthdaySlot = effectiveBirthdaySlot
         }
         if (isMasterSubaccount) {
+          // Codex R22 #2: Validate the durable clear token BEFORE mutating React birthday state so
+          // a peer clear with delayed/suppressed notifications can never reappear on screen.
+          if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
           setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: effectiveBirthdaySlot }))
         }
 
@@ -3513,6 +3516,7 @@ export function LiveWalletVault({
           // Strict RPC privacy: NEVER query the owner's singleton KemKeyRegistry PDA during sync.
           // Invoices safely default to the zero-RPC full `audpq1...` address until the user
           // explicitly registers their compact `aud1...` handle on-chain.
+          let newlySetBirthdaySlot: bigint | null = null
           if (
             isMasterSubaccount &&
             !incompleteSync &&
@@ -3522,7 +3526,7 @@ export function LiveWalletVault({
           ) {
             curStore.birthdaySlot = preScanSlot
             effectiveBirthdaySlot = preScanSlot
-            setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: preScanSlot }))
+            newlySetBirthdaySlot = preScanSlot
           }
           // Codex R21 #1 + #12: Pass the pre-scan durable clear token so delayed cross-tab clears
           // abort persistence atomically, and handle local storage quota errors non-fatally in UI.
@@ -3537,6 +3541,10 @@ export function LiveWalletVault({
             )
           } catch {
             // Non-fatal local cache quota error; in-memory synced wallet remains usable
+          }
+          if (newlySetBirthdaySlot !== null) {
+            if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
+            setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: newlySetBirthdaySlot! }))
           }
         } catch (syncErr) {
           if (!isCurrent()) return
@@ -10505,15 +10513,22 @@ export function LiveWalletVault({
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
-        // Codex R20 #5 + R21 #6 / Claude R21 #2: Simulate exact post-merge note totals (net of
-        // gateway merge fees, matching `handleAutoConsolidateAndRun`) whenever Kamino preview needs
-        // multi-note consolidation, and apply submission's exact zero-change 1-output reconciliation.
-        const grossConsolidatedFallback = kaminoNotes.reduce((s, n) => s + n.amount, 0n)
-        let cachedMergeParams: { perMergeFee: bigint; maxPairsPerRound: number } | null = null
-        const resolveConsolidatedPreviewTotal = async (targetAmt: bigint): Promise<bigint> => {
-          if (kaminoNotes.length <= 2) return grossConsolidatedFallback
+        // Codex R20 #5 + R21 #6 / Claude R21 #2 + Codex R22 #5/#6/#7: Mirror `handleKaminoMax` and
+        // `handleBatchMergeNotes` verbatim (`outputCount: 2, kemCount: 1, omitNf1: false`), fail closed
+        // if the paid-merge quote fails or lacks a shielded fee address, and never publish a fee
+        // preview for an unfundable consolidated redemption or deposit.
+        let cachedMergeParams: { perMergeFee: bigint; maxPairsPerRound: number } | 'unavailable' | null =
+          null
+        const resolveConsolidatedPreview = async (
+          targetAmt: bigint,
+        ): Promise<{ selectedTotal: bigint; covered: boolean } | null> => {
+          if (kaminoNotes.length <= 2) return null
           if (!cachedMergeParams) {
-            let perMergeFee = 0n
+            const privMode = resolveGatewayPrivateTransferMode(info)
+            if (!privMode || privMode.kind === 'unsupported') {
+              cachedMergeParams = 'unavailable'
+              return null
+            }
             const allowsZeroFeeBatch =
               info.feeModel === 'free' ||
               info.feeModel === 'offchain' ||
@@ -10523,31 +10538,43 @@ export function LiveWalletVault({
                 ? Math.trunc(info.maxBatchSize)
                 : 2
             const candidateMaxBatch = Math.max(1, Math.min(2, rawMaxBatch))
-            if (info.feeModel !== 'free' && info.feeModel !== 'offchain') {
+            let perMergeFee = 0n
+            if (!(privMode.kind === 'zero_fee' && info.feeModel !== 'hybrid')) {
               try {
                 const mergeFq = await rc.getFeeQuote({
                   cluster: 'mainnet',
                   op: 'transfer',
                   mint: kaminoInMint,
-                  amount: '1',
-                  outputCount: 1,
+                  outputCount: 2,
+                  kemCount: 1,
                   omitNf1: false,
-                  relayerPubkey: pinned,
+                  ...(pinned ? { relayerPubkey: pinned } : {}),
                 })
-                if (mergeFq.billingMode !== 'sponsored') {
+                if (!active) return null
+                if (mergeFq.billingMode === 'sponsored') {
+                  perMergeFee = 0n
+                } else {
                   const parsedMerge = parseBigIntSafe(mergeFq.relayerFee || '0')
-                  if (parsedMerge !== null && parsedMerge > 0n) {
-                    perMergeFee = parsedMerge
+                  if (
+                    parsedMerge === null ||
+                    (parsedMerge > 0n && !mergeFq.feeShieldedAddress)
+                  ) {
+                    cachedMergeParams = 'unavailable'
+                    return null
                   }
+                  perMergeFee = parsedMerge
                 }
               } catch {
-                // Keep 0n fallback if transfer merge quote fails during preview
+                // Codex R22 #6: Never fabricate a free merge when the transfer merge quote fails.
+                cachedMergeParams = 'unavailable'
+                return null
               }
             }
             const maxPairsPerRound =
               perMergeFee > 0n ? 1 : allowsZeroFeeBatch ? candidateMaxBatch : 1
             cachedMergeParams = { perMergeFee, maxPairsPerRound }
           }
+          if (cachedMergeParams === 'unavailable') return null
           const sim = simulateKaminoConsolidatedSelection({
             notes: kaminoNotes,
             targetAmount: targetAmt,
@@ -10557,23 +10584,40 @@ export function LiveWalletVault({
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
-          return sim ? sim.selectedTotal : grossConsolidatedFallback
+          return sim ? { selectedTotal: sim.selectedTotal, covered: sim.covered } : null
         }
         if (feeOnOutput) {
           const initSel = selectForNeed(rawUnits)
-          const totalInOut = initSel
-            ? initSel.reduce((s, n) => s + n.amount, 0n)
-            : await resolveConsolidatedPreviewTotal(rawUnits)
-          if (!active) return
+          let totalInOut: bigint
+          if (initSel) {
+            totalInOut = initSel.reduce((s, n) => s + n.amount, 0n)
+          } else {
+            const simOut = await resolveConsolidatedPreview(rawUnits)
+            if (!active) return
+            // Codex R22 #7: Do not publish a fee preview when consolidated notes cannot fund `rawUnits`.
+            if (!simOut || !simOut.covered) {
+              setKaminoFeePreview(null)
+              return
+            }
+            totalInOut = simOut.selectedTotal
+          }
           const outCntOut: 1 | 2 = totalInOut > rawUnits ? 2 : 1
           const omitOut = initSel ? (!economyMode ? false : initSel.length <= 1) : false
           fq = await quotePreviewOnce(outCntOut, omitOut)
         } else {
           const initSel = selectForNeed(rawUnits)
-          let totalIn = initSel
-            ? initSel.reduce((s, n) => s + n.amount, 0n)
-            : await resolveConsolidatedPreviewTotal(rawUnits)
-          if (!active) return
+          let totalIn: bigint
+          if (initSel) {
+            totalIn = initSel.reduce((s, n) => s + n.amount, 0n)
+          } else {
+            const simIn = await resolveConsolidatedPreview(rawUnits)
+            if (!active) return
+            if (!simIn || simIn.selectedTotal < rawUnits) {
+              setKaminoFeePreview(null)
+              return
+            }
+            totalIn = simIn.selectedTotal
+          }
           let curOmit = initSel ? (!economyMode ? false : initSel.length <= 1) : false
           let curOut: 1 | 2 = totalIn > rawUnits ? 2 : 1
           const parseFqFee = (q: Awaited<ReturnType<typeof rc.getFeeQuote>>) =>
@@ -10614,8 +10658,13 @@ export function LiveWalletVault({
             if (needed > kaminoMaxPair && kaminoNotes.length > 2) {
               // Entering multi-note consolidation: use exact post-merge net total (`omitNf1 = false`)
               // and apply submission's exact zero-change 1-output reconciliation.
-              totalIn = await resolveConsolidatedPreviewTotal(needed)
+              const simNeeded = await resolveConsolidatedPreview(needed)
               if (!active) return
+              if (!simNeeded || simNeeded.selectedTotal < rawUnits) {
+                setKaminoFeePreview(null)
+                return
+              }
+              totalIn = simNeeded.selectedTotal
               const mergedOut: 1 | 2 = totalIn > needed ? 2 : 1
               if (curOmit || curOut !== mergedOut) {
                 curOmit = false
@@ -10688,6 +10737,12 @@ export function LiveWalletVault({
             fq = await quotePreviewOnce(curOut, curOmit)
             if (!active) return
             curFee = parseFqFee(fq)
+          }
+          // Codex R22 #7: Do not publish a fee preview when neither direct nor consolidated notes
+          // can cover `rawUnits + curFee`.
+          if (totalIn < rawUnits + curFee) {
+            setKaminoFeePreview(null)
+            return
           }
         }
         if (!active) return
