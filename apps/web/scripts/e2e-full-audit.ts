@@ -71,6 +71,33 @@ import {
 import {
   CLASSIC_TOKEN_PROGRAM_ID,
   CompactWalletStore,
+  POOL_MAGIC,
+  POOL_STATE_LEN,
+  PROTOCOL_VERSION,
+  ROOT_HISTORY_LEN,
+  ROOTS_MAGIC,
+  TREE_MAGIC,
+  TREE_STATE_LEN,
+  TR_OFF_DIGITS,
+  TR_OFF_LIVE_PEAKS,
+  TR_OFF_MAGIC,
+  TR_OFF_NEXT_BUNDLE,
+  TR_OFF_NEXT_MEMO,
+  TR_OFF_NF_COUNT,
+  TR_OFF_POOL_ID,
+  TR_OFF_STABLE_BUNDLE_INDEX,
+  TR_OFF_STABLE_DIGITS,
+  TR_OFF_STABLE_EPOCH_ID,
+  TR_OFF_STABLE_PEAKS,
+  TR_OFF_VERSION,
+  RT_OFF_EPOCH_COUNT,
+  RT_OFF_EPOCH_CURSOR,
+  RT_OFF_EPOCH_INTERVAL,
+  RT_OFF_MAGIC,
+  RT_OFF_POOL_ID,
+  RT_OFF_SLOT_COUNT,
+  RT_OFF_SLOT_CURSOR,
+  RT_OFF_VERSION,
   base58Encode,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
@@ -5234,6 +5261,235 @@ async function main() {
         )
         if (!checkedEmpty || checkedEmpty.accounts[0] !== '' || checkedEmpty.owners[0] !== AUDREN.programId) {
           throw new Error('Codex R36 #11/#12 regression: valid 0-byte program-owned account failed validation')
+        }
+
+        // Codex R38 #2, #3, #4, #6: Worker regressions for /api/rpc/accounts empty owner (502),
+        // /api/pool missing TreeState (503), /api/pool damaged stable peak (200 live counters),
+        // and /api/swap/instructions forwarding onlyDirectRoutes=true to Bedrock!
+        const origFetchR38 = globalThis.fetch
+        try {
+          const MAINNET_GEN = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d'
+          // (a) R38 #4: /api/rpc/accounts MUST return 502 on empty owner string ""
+          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+            if (rpcBody.method === 'getGenesisHash') {
+              return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+            }
+            return Response.json({
+              jsonrpc: '2.0',
+              id: 1,
+              result: { value: [{ data: ['', 'base64'], owner: '', lamports: 1000 }] },
+            })
+          }) as typeof fetch
+          const badOwnerRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/rpc/accounts', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                origin: 'https://audren.xyz',
+                'sec-fetch-site': 'same-origin',
+              },
+              body: JSON.stringify({ cluster: 'mainnet', addresses: [AUDREN_PROGRAM_ID] }),
+            }),
+            { ...dummyEnv, MAINNET_RPC_URL: 'https://r38-bad-owner.example.invalid' },
+          )
+          if (badOwnerRes.status !== 502) {
+            throw new Error(`Codex R38 #4 regression: expected 502 on empty owner, got ${badOwnerRes.status}`)
+          }
+
+          // Build minimal valid PoolState, TreeState (nextBundle=3, zeroed occupied stable peak), and GlobalRootHistory
+          const encAscii = new TextEncoder()
+          const poolBuf = new Uint8Array(POOL_STATE_LEN)
+          poolBuf.set(encAscii.encode(POOL_MAGIC), 0)
+          poolBuf[8] = PROTOCOL_VERSION
+          const treeBuf = new Uint8Array(TREE_STATE_LEN)
+          const tv = new DataView(treeBuf.buffer)
+          treeBuf.set(encAscii.encode(TREE_MAGIC), TR_OFF_MAGIC)
+          treeBuf[TR_OFF_VERSION] = PROTOCOL_VERSION
+          tv.setUint32(TR_OFF_POOL_ID, 0, true)
+          tv.setBigUint64(TR_OFF_NEXT_BUNDLE, 3n, true)
+          tv.setBigUint64(TR_OFF_NEXT_MEMO, 3n, true)
+          tv.setBigUint64(TR_OFF_NF_COUNT, 7n, true)
+          tv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, 3n, true)
+          tv.setBigUint64(TR_OFF_STABLE_EPOCH_ID, 1n, true)
+          treeBuf[TR_OFF_DIGITS + 0] = 1
+          treeBuf[TR_OFF_DIGITS + 1] = 1
+          treeBuf[TR_OFF_STABLE_DIGITS + 0] = 1
+          treeBuf[TR_OFF_STABLE_DIGITS + 1] = 1
+          treeBuf[TR_OFF_LIVE_PEAKS + 31] = 1
+          treeBuf[TR_OFF_LIVE_PEAKS + 2 * 32 + 31] = 2
+          treeBuf[TR_OFF_STABLE_PEAKS + 31] = 1
+          // Leave TR_OFF_STABLE_PEAKS + 2*32 zeroed despite stable_digits[1]=1 (damaged stable peak!)
+          const rootsBuf = new Uint8Array(ROOT_HISTORY_LEN)
+          const rv = new DataView(rootsBuf.buffer)
+          rootsBuf.set(encAscii.encode(ROOTS_MAGIC), RT_OFF_MAGIC)
+          rootsBuf[RT_OFF_VERSION] = PROTOCOL_VERSION
+          rv.setUint32(RT_OFF_POOL_ID, 0, true)
+          rv.setUint16(RT_OFF_SLOT_CURSOR, 0, true)
+          rv.setUint16(RT_OFF_SLOT_COUNT, 1, true)
+          rv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
+          rv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
+          rv.setUint32(RT_OFF_EPOCH_INTERVAL, 64, true)
+          const poolB64 = Buffer.from(poolBuf).toString('base64')
+          const treeB64 = Buffer.from(treeBuf).toString('base64')
+          const rootsB64 = Buffer.from(rootsBuf).toString('base64')
+
+          // (b) R38 #6: /api/pool MUST return 503 when PoolState exists but TreeState is null
+          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+            if (rpcBody.method === 'getGenesisHash') {
+              return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+            }
+            if (rpcBody.method === 'getMultipleAccounts') {
+              return Response.json({
+                jsonrpc: '2.0',
+                id: 1,
+                result: {
+                  value: [
+                    { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+                    { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+                    null,
+                    null,
+                  ],
+                },
+              })
+            }
+            if (rpcBody.method === 'getEpochInfo') {
+              return Response.json({ jsonrpc: '2.0', id: 1, result: { epoch: 990, absoluteSlot: 480_000_000 } })
+            }
+            return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
+          }) as typeof fetch
+          const missingTreeRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/pool?cluster=mainnet&poolId=0'),
+            { ...dummyEnv, MAINNET_RPC_URL: 'https://r38-missing-tree.example.invalid' },
+          )
+          if (missingTreeRes.status !== 503) {
+            throw new Error(`Codex R38 #6 regression: /api/pool missing TreeState must return 503, got ${missingTreeRes.status}`)
+          }
+
+          // (c) R38 #3: /api/pool MUST return 200 with live counters when only a stable peak is zeroed
+          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+            if (rpcBody.method === 'getGenesisHash') {
+              return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+            }
+            if (rpcBody.method === 'getMultipleAccounts') {
+              return Response.json({
+                jsonrpc: '2.0',
+                id: 1,
+                result: {
+                  value: [
+                    { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+                    { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+                    { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+                    null,
+                  ],
+                },
+              })
+            }
+            if (rpcBody.method === 'getEpochInfo') {
+              return Response.json({ jsonrpc: '2.0', id: 1, result: { epoch: 990, absoluteSlot: 480_000_000 } })
+            }
+            return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
+          }) as typeof fetch
+          const damagedStablePoolRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/pool?cluster=mainnet&poolId=0'),
+            { ...dummyEnv, MAINNET_RPC_URL: 'https://r38-damaged-stable.example.invalid' },
+          )
+          const damagedStablePoolJson = (await damagedStablePoolRes.json()) as {
+            initialized?: boolean
+            totalBundles?: string
+            totalNullifiers?: string
+          }
+          if (
+            damagedStablePoolRes.status !== 200 ||
+            damagedStablePoolJson.initialized !== true ||
+            damagedStablePoolJson.totalBundles !== '3' ||
+            damagedStablePoolJson.totalNullifiers !== '7'
+          ) {
+            throw new Error(
+              `Codex R38 #3 regression: /api/pool damaged stable peak failed: ${damagedStablePoolRes.status} ${JSON.stringify(damagedStablePoolJson)}`,
+            )
+          }
+
+          // (d) R38 #2: POST /api/swap/instructions MUST forward onlyDirectRoutes=true to Bedrock
+          const USDC_R38 = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+          const USDT_R38 = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
+          const ESCROW0_R38 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address
+          let observedWorkerBedrockBody: Record<string, unknown> | null = null
+          globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+            const u = String(url)
+            if (u.includes('bedrock-r38.example.invalid')) {
+              observedWorkerBedrockBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+              return Response.json({
+                inputMint: WSOL_MINT,
+                outputMint: USDC_R38,
+                inAmount: '1000',
+                outAmount: '2000',
+                otherAmountThreshold: '1980',
+                slippageBps: 100,
+                routePlan: [
+                  { swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDT_R38, inAmount: '1000', outAmount: '1000' } },
+                  { swapInfo: { label: 'Raydium', inputMint: USDT_R38, outputMint: USDC_R38, inAmount: '1000', outAmount: '2000' } },
+                ],
+                swapInstruction: {
+                  programId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+                  accounts: [
+                    { pubkey: ESCROW0_R38, isSigner: true, isWritable: true },
+                    { pubkey: deriveAssociatedTokenAddressSync(ESCROW0_R38, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+                    { pubkey: deriveAssociatedTokenAddressSync(ESCROW0_R38, USDC_R38, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+                  ],
+                  data: 'AQID',
+                },
+              })
+            }
+            return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+          }) as typeof fetch
+          const workerDirectRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/swap/instructions', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                origin: 'https://audren.xyz',
+                'sec-fetch-site': 'same-origin',
+              },
+              body: JSON.stringify({
+                cluster: 'mainnet',
+                provider: 'bedrock',
+                onlyDirectRoutes: true,
+                inputMint: WSOL_MINT,
+                outputMint: USDC_R38,
+                poolId: 0,
+                shardId: 0,
+                quoteResponse: {
+                  inputMint: WSOL_MINT,
+                  outputMint: USDC_R38,
+                  inAmount: '1000',
+                  outAmount: '2000',
+                  otherAmountThreshold: '1980',
+                  slippageBps: 100,
+                  routePlan: [{ swapInfo: { label: 'Whirlpool', inputMint: WSOL_MINT, outputMint: USDC_R38, inAmount: '1000', outAmount: '2000' } }],
+                },
+              }),
+            }),
+            {
+              ...dummyEnv,
+              BEDROCK_API_URL: 'https://bedrock-r38.example.invalid',
+              BEDROCK_API_KEY: 'test-key',
+              MAINNET_RPC_URL: 'https://r38-bedrock.example.invalid',
+            },
+          )
+          if (
+            workerDirectRes.status !== 502 ||
+            observedWorkerBedrockBody?.onlyDirectRoutes !== true ||
+            observedWorkerBedrockBody?.maxHops !== 1
+          ) {
+            throw new Error(
+              `Codex R38 #2 regression: /api/swap/instructions did not forward onlyDirectRoutes=true/maxHops=1 (${workerDirectRes.status}, body=${JSON.stringify(observedWorkerBedrockBody)})`,
+            )
+          }
+        } finally {
+          globalThis.fetch = origFetchR38
         }
       }
     }

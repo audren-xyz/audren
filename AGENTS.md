@@ -12,7 +12,7 @@ Use this handbook first for any investigation, bug fix, dependency update, docum
 - BLS12-381 Groth16 circuit, ceremony & WASM prover: [`crates/audren-circuits/README.md`](crates/audren-circuits/README.md) · [`ceremony/README.md`](ceremony/README.md)
 - Rust SDK & LiteSVM E2E: [`crates/client/README.md`](crates/client/README.md)
 - UniFFI native mobile bridge: [`crates/audren-ffi/README.md`](crates/audren-ffi/README.md)
-- TypeScript SDK (`@audren-xyz/sdk@2.0.27`, `/idl`, `/prover`, `/worker`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- TypeScript SDK (`@audren-xyz/sdk@2.0.28`, `/idl`, `/prover`, `/worker`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Swift SDK (`AudrenSDK`): [`packages/swift/AGENTS.md`](packages/swift/AGENTS.md) · [`packages/swift/README.md`](packages/swift/README.md)
 - Kotlin SDK (`xyz.audren.sdk`): [`packages/kotlin/AGENTS.md`](packages/kotlin/AGENTS.md) · [`packages/kotlin/README.md`](packages/kotlin/README.md)
 - Standalone Audren Gateway v1 (`audren-gateway/v1`, [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)): [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
@@ -45,7 +45,7 @@ Never modify these files unless executing an explicit, planned on-chain protocol
 - **`crates/audren-ffi/`** is the zero-panic UniFFI `0.32.2` native FFI facade (`135` zero-panic exports, `23` `<REDACTED>` sensitive structs) over `crates/client` generating Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) mobile SDKs plus `cross_sdk_litesvm`.
 - **`spec/test-vectors.json`** (`audren-test-vectors/v2`) is the canonical cross-language conformance suite verified byte-for-byte by Rust, UniFFI, TypeScript (plus all 3 official IETF `draft-connolly-cfrg-xwing-kem-11` KATs), Swift, and Kotlin.
 - **`idl/`** owns deterministic Codama v1.8.0 and Anchor v0.31+ IDL generation (`idl/generate-idl.py`), `idl/security.json` version alignment, and the zero-drift CI verifier (`idl/verify-idl.py`).
-- **`packages/sdk/`** is the unified TypeScript ESM SDK published on npm as **`@audren-xyz/sdk@2.0.27`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`, pure-JS `@noble/curves/bls12-381`, X-Wing, `AudrenSwapRouter`, `AudrenGatewayClient`). See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
+- **`packages/sdk/`** is the unified TypeScript ESM SDK published on npm as **`@audren-xyz/sdk@2.0.28`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`, pure-JS `@noble/curves/bls12-381`, X-Wing, `AudrenSwapRouter`, `AudrenGatewayClient`). See [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md#3-publishing--upgrading-audren-xyzsdk-on-npm).
 - **`apps/web/`** is the Next.js 16 static export + Cloudflare Worker landing page, `/gateways/` policy builder, Mainnet-first Wallet Vault (Tx v1 `0x81` Direct Self-Pay, PQ self-memos + X-Wing recipient memos + `KemKeyRegistry`, `nk-pq1` encrypted IndexedDB storage), browser WASM Sandbox, and AI-agent discovery docs (`apps/web/public/llms*.txt`).
 
 ---
@@ -102,7 +102,7 @@ Update pins:
 
 ## 6. On-Chain Upgrade & Compliance Continuity (2-Commit Mainnet Release Pattern)
 
-1. **Deterministic sBPFv3 binary & zero-drift parity:** Align the 13 version manifests (12 core/protocol/mobile/app manifests at `2.0.0`, plus `packages/sdk/package.json` at `@audren-xyz/sdk@2.0.27`), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
+1. **Deterministic sBPFv3 binary & zero-drift parity:** Align the 13 version manifests (12 core/protocol/mobile/app manifests at `2.0.0`, plus `packages/sdk/package.json` at `@audren-xyz/sdk@2.0.28`), run `python3 idl/generate-idl.py && python3 idl/verify-idl.py`, build `packages/sdk`, and publish `@audren-xyz/sdk` (refreshing downstream lockfiles under `pnpm 10`) before pushing Commit 1.
 2. **Commit 1 -> 4/4 CI Green -> Docker Verifiable Build -> Devnet -> Mainnet -> Commit 2:**
    - Push clean Commit 1 to `origin/main` and wait for all 4 GitHub Actions `CI` jobs to pass `completed / success`.
    - Build Docker verifiable ELF via `./scripts/upgrade-program.sh build-verifiable`.

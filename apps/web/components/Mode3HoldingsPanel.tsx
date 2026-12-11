@@ -1628,6 +1628,7 @@ export function Mode3HoldingsPanel({
     setMode1Verifying(true)
     setMode1Verdict(null)
     setMode1Detail(null)
+    let inRpcPhase = false
     try {
       if (/^https?:\/\//i.test(raw)) {
         throw new Error(
@@ -1716,6 +1717,7 @@ export function Mode3HoldingsPanel({
         sibSlot = Number(siblingIndex % BigInt(SIBLINGS_PER_PAGE))
         queryAddrs.push(deriveSiblingPdaSync(poolId, sibPageSeq, AUDREN_PROGRAM_ID).address)
       }
+      inRpcPhase = true
       let res: Response
       try {
         res = await fetch('/api/rpc/accounts', {
@@ -1745,7 +1747,8 @@ export function Mode3HoldingsPanel({
         setMode1Detail(extractRpcProxyError(json) ?? `RPC lookup failed (HTTP ${res.status}); retry shortly.`)
         return
       }
-      if (!checkedInit.accounts[0]) {
+      const rawB64 = checkedInit.accounts[0]
+      if (rawB64 === null) {
         setMode1Verdict('invalid')
         setMode1Detail(
           `BundlePage not found on Solana ${activeCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} (check cluster selection).`,
@@ -1757,7 +1760,12 @@ export function Mode3HoldingsPanel({
         setMode1Detail('BundlePage account is not owned by the canonical Audren program.')
         return
       }
-      const page = decodeBundlePage(fromBase64(checkedInit.accounts[0]))
+      if (rawB64.length === 0) {
+        setMode1Verdict('unavailable')
+        setMode1Detail('RPC returned empty data for Audren BundlePage; retry shortly.')
+        return
+      }
+      const page = decodeBundlePage(fromBase64(rawB64))
       if (page.poolId !== poolId || page.pageSeq !== bundlePageSeq) {
         setMode1Verdict('invalid')
         setMode1Detail('BundlePage header does not match receipt poolId / pageSeq.')
@@ -1770,12 +1778,18 @@ export function Mode3HoldingsPanel({
       }
       let siblingRecord: SiblingRecord | null = null
       if (siblingIndex !== null && sibPageSeq !== null) {
-        if (!checkedInit.accounts[2] || checkedInit.owners[2] !== AUDREN_PROGRAM_ID) {
+        const sibRawB64 = checkedInit.accounts[2]
+        if (sibRawB64 === null || checkedInit.owners[2] !== AUDREN_PROGRAM_ID) {
           setMode1Verdict('invalid')
           setMode1Detail('SiblingPage referenced by this receipt was not found on-chain.')
           return
         }
-        const sibPage = decodeSiblingPage(fromBase64(checkedInit.accounts[2]))
+        if (sibRawB64.length === 0) {
+          setMode1Verdict('unavailable')
+          setMode1Detail('RPC returned empty data for Audren SiblingPage; retry shortly.')
+          return
+        }
+        const sibPage = decodeSiblingPage(fromBase64(sibRawB64))
         if (sibPage.poolId !== poolId || sibPage.pageSeq !== sibPageSeq || sibSlot >= sibPage.count) {
           setMode1Verdict('invalid')
           setMode1Detail('SiblingRecord not present in on-chain SiblingPage.')
@@ -1792,6 +1806,11 @@ export function Mode3HoldingsPanel({
         // Non-deposit (Transact / ExecViaEscrow) bundle without an explicit siblingIndex:
         // resolve exact siblingIndex via O(log N) binary search over monotonically ordered MemoPage metadata.
         const treeRawB64 = checkedInit.accounts[1]
+        if (treeRawB64 === '' && checkedInit.owners[1] === AUDREN_PROGRAM_ID) {
+          setMode1Verdict('unavailable')
+          setMode1Detail('RPC returned empty TreeState data; retry shortly.')
+          return
+        }
         if (treeRawB64 && checkedInit.owners[1] === AUDREN_PROGRAM_ID) {
           const liveTree = decodeTreeStateWithOptionalStable(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
@@ -1831,6 +1850,11 @@ export function Mode3HoldingsPanel({
                 return
               }
               const mRaw = checkedMemo.accounts[0]
+              if (mRaw === '' && checkedMemo.owners[0] === AUDREN_PROGRAM_ID) {
+                setMode1Verdict('unavailable')
+                setMode1Detail('RPC returned empty MemoPage data; retry shortly.')
+                return
+              }
               if (!mRaw || checkedMemo.owners[0] !== AUDREN_PROGRAM_ID) break
               const mp = decodeMemoPage(fromBase64(mRaw))
               if (mp.entries.length === 0) break
@@ -1939,6 +1963,11 @@ export function Mode3HoldingsPanel({
                 return
               }
               const sRaw = checkedSib.accounts[0]
+              if (sRaw === '' && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
+                setMode1Verdict('unavailable')
+                setMode1Detail('RPC returned empty SiblingPage data; retry shortly.')
+                return
+              }
               if (sRaw && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
                 const sp = decodeSiblingPage(fromBase64(sRaw))
                 const rec = rSibSlot < sp.records.length ? sp.records[rSibSlot] : undefined
@@ -1971,7 +2000,7 @@ export function Mode3HoldingsPanel({
       }
     } catch (err) {
       if (mode1SeqRef.current !== mySeq) return
-      setMode1Verdict('invalid')
+      setMode1Verdict(inRpcPhase ? 'unavailable' : 'invalid')
       setMode1Detail(err instanceof Error ? err.message : 'Mode 1 receipt verification failed.')
     } finally {
       if (mode1SeqRef.current === mySeq) {

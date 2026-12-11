@@ -86,7 +86,7 @@ import {
   decodeGlobalRootHistory,
   decodeKemKeyRegistry,
   decodePoolState,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
   deriveBundlePdaSync,
@@ -1867,6 +1867,9 @@ async function fetchPoolSnapshot(
     { encoding: 'base64', commitment: 'confirmed' },
   ])
 
+  if (!Array.isArray(head?.value) || head.value.length !== 4) {
+    throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned unexpected Pool #0 response', 'RPC_UNAVAILABLE')
+  }
   const poolAcc = head.value[0]
   const rootsAcc = head.value[1]
   const treeAcc = head.value[2]
@@ -1933,41 +1936,49 @@ async function fetchPoolSnapshot(
     kemRent,
   })
 
-  let tree: InitializedPoolSnapshot['tree'] = null
-  if (treeAcc?.data?.[0]) {
-    const tr = decodeTreeState(fromBase64(treeAcc.data[0]))
-    tree = {
-      nextBundleIndex: tr.nextBundleIndex.toString(),
-      nextSiblingIndex: tr.nextSiblingIndex.toString(),
-      nextMemoIndex: tr.nextMemoIndex.toString(),
-      nextKemIndex: tr.nextKemIndex.toString(),
-      nfCount: tr.nfCount.toString(),
-      subrootCount: tr.subrootCount.toString(),
-      stableBundleIndex: tr.stableBundleIndex.toString(),
-      stableEpochId: tr.stableEpochId.toString(),
-    }
+  if (!treeAcc?.data?.[0]) {
+    throw new WorkerHttpError(
+      503,
+      'Solana RPC returned incomplete Pool #0 state (missing TreeState account)',
+      'RPC_UNAVAILABLE',
+    )
+  }
+  if (!rootsAcc?.data?.[0]) {
+    throw new WorkerHttpError(
+      503,
+      'Solana RPC returned incomplete Pool #0 state (missing GlobalRootHistory account)',
+      'RPC_UNAVAILABLE',
+    )
+  }
+  const tr = decodeTreeStateWithOptionalStable(fromBase64(treeAcc.data[0]))
+  const tree: InitializedPoolSnapshot['tree'] = {
+    nextBundleIndex: tr.nextBundleIndex.toString(),
+    nextSiblingIndex: tr.nextSiblingIndex.toString(),
+    nextMemoIndex: tr.nextMemoIndex.toString(),
+    nextKemIndex: tr.nextKemIndex.toString(),
+    nfCount: tr.nfCount.toString(),
+    subrootCount: tr.subrootCount.toString(),
+    stableBundleIndex: (tr.stable?.stableBundleIndex ?? 0n).toString(),
+    stableEpochId: (tr.stable ? tr.stableEpochId : 0n).toString(),
   }
 
-  let rootHistory: PoolRootHistorySummary | null = null
-  if (rootsAcc?.data?.[0]) {
-    const rh = decodeGlobalRootHistory(fromBase64(rootsAcc.data[0]))
-    const latestSlotEntry = rh.slotRing[rh.slotCursor]
-    const stableEpochEntry = rh.epochRing[rh.epochCursor]
-    rootHistory = {
-      vkId: rh.vkId,
-      slotCursor: rh.slotCursor,
-      epochCursor: rh.epochCursor,
-      slotCount: rh.slotCount,
-      epochCount: rh.epochCount,
-      latestSlot: rh.latestSlot.toString(),
-      stableSlot: rh.stableSlot.toString(),
-      stableEpochId: rh.stableEpochId.toString(),
-      epochInterval: rh.epochInterval.toString(),
-      latestAGlobalHex: latestSlotEntry ? toHex(latestSlotEntry.aGlobal) : '',
-      stableAGlobalHex: stableEpochEntry ? toHex(stableEpochEntry.aGlobal) : '',
-      latestSha256RootHex: toHex(rh.latestSha256Root),
-      stableSha256RootHex: stableEpochEntry ? toHex(stableEpochEntry.sha256Root) : '',
-    }
+  const rh = decodeGlobalRootHistory(fromBase64(rootsAcc.data[0]))
+  const latestSlotEntry = rh.slotRing[rh.slotCursor]
+  const stableEpochEntry = rh.epochRing[rh.epochCursor]
+  const rootHistory: PoolRootHistorySummary = {
+    vkId: rh.vkId,
+    slotCursor: rh.slotCursor,
+    epochCursor: rh.epochCursor,
+    slotCount: rh.slotCount,
+    epochCount: rh.epochCount,
+    latestSlot: rh.latestSlot.toString(),
+    stableSlot: rh.stableSlot.toString(),
+    stableEpochId: rh.stableEpochId.toString(),
+    epochInterval: rh.epochInterval.toString(),
+    latestAGlobalHex: latestSlotEntry ? toHex(latestSlotEntry.aGlobal) : '',
+    stableAGlobalHex: stableEpochEntry ? toHex(stableEpochEntry.aGlobal) : '',
+    latestSha256RootHex: toHex(rh.latestSha256Root),
+    stableSha256RootHex: stableEpochEntry ? toHex(stableEpochEntry.sha256Root) : '',
   }
 
   return {
@@ -2078,7 +2089,7 @@ async function handleRpcAccounts(request: Request, env: Env): Promise<Response> 
       acctRow.data.length !== 2 ||
       typeof acctRow.data[0] !== 'string' ||
       acctRow.data[1] !== 'base64' ||
-      typeof acctRow.owner !== 'string'
+      !isValidPubkeyStr(acctRow.owner)
     ) {
       throw new WorkerHttpError(
         502,
@@ -3719,6 +3730,7 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
     shardId?: number
     inputMint?: string
     outputMint?: string
+    onlyDirectRoutes?: boolean
     tokenProgramIn?: string
     tokenProgramOut?: string
   }>(request)
@@ -3744,6 +3756,9 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
       { error: `Unknown swap aggregator "${providerId}". Valid: jupiter, dflow, okx, titan, bedrock, bloxroute` },
       400,
     )
+  }
+  if (body.onlyDirectRoutes !== undefined && typeof body.onlyDirectRoutes !== 'boolean') {
+    return jsonResponse({ error: 'onlyDirectRoutes must be a boolean' }, 400)
   }
   const tpIn = body.tokenProgramIn ?? CLASSIC_TOKEN_PROGRAM_ID
   const tpOut = body.tokenProgramOut ?? CLASSIC_TOKEN_PROGRAM_ID
@@ -3785,6 +3800,7 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
       escrowPubkey: escrowPda,
       inputMint: body.inputMint,
       outputMint: body.outputMint,
+      ...(body.onlyDirectRoutes !== undefined ? { onlyDirectRoutes: body.onlyDirectRoutes } : {}),
     })
   } catch (err) {
     const msg = (err instanceof Error ? err.message : String(err)).replace(/https?:\/\/\S+/gi, '[redacted-url]')
@@ -4149,7 +4165,7 @@ async function handleDevnetDeposit(request: Request, env: Env): Promise<Response
         cacheable: false,
       }
     }
-    const tree = decodeTreeState(fromBase64(headRes.value[2].data[0]))
+    const tree = decodeTreeStateWithOptionalStable(fromBase64(headRes.value[2].data[0]))
     const demoLamports = BigInt(headRes.value[5]?.lamports ?? 0)
     if (demoLamports < amount + 5_000_000n) {
       return {
@@ -4710,7 +4726,7 @@ async function handleDevnetRelaySubmit(request: Request, env: Env): Promise<Resp
     }
   }
   const spentNullifiers = hasNf1 ? 2 : 1
-  const tree = decodeTreeState(fromBase64(headRes.value[2].data[0]))
+  const tree = decodeTreeStateWithOptionalStable(fromBase64(headRes.value[2].data[0]))
   const numBundles = outputCount > 0 ? 1 : 0
   const numSiblings = outputCount > 0 ? 1 : 0
   const roll = computePageRollovers({

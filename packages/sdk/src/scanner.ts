@@ -46,7 +46,7 @@ import {
   decodePoolGuardian,
   decodePoolState,
   decodeRootCheckpoint,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   decodeVaultGuard,
   type GlobalRootHistory,
   type KemKeyRegistry,
@@ -57,6 +57,7 @@ import {
   type VaultGuard,
 } from './layout.js';
 import {
+  base58Decode,
   base58Encode,
   deriveBundlePdaSync,
   deriveGuardianPdaSync,
@@ -329,9 +330,18 @@ export async function fetchMultipleAccountsRpc(
           entry.data.length !== 2 ||
           typeof entry.data[0] !== 'string' ||
           entry.data[1] !== 'base64' ||
-          typeof entry.owner !== 'string'
+          typeof entry.owner !== 'string' ||
+          entry.owner.length < 32 ||
+          entry.owner.length > 44
         ) {
           throw new Error('Malformed or non-base64 account data tuple from Solana RPC');
+        }
+        try {
+          if (base58Decode(entry.owner).byteLength !== 32) {
+            throw new Error('non-32-byte owner');
+          }
+        } catch {
+          throw new Error('Malformed account owner pubkey from Solana RPC');
         }
         const b64 = entry.data[0];
         let lamportsBig: bigint;
@@ -403,6 +413,28 @@ export async function fetchPoolState(
   return decodePoolState(acc.data);
 }
 
+function decodeTreeStateForLiveSync(raw: Uint8Array): TreeState {
+  const opt = decodeTreeStateWithOptionalStable(raw);
+  return {
+    version: opt.version,
+    bump: opt.bump,
+    rentBump: opt.rentBump,
+    poolId: opt.poolId,
+    nextBundleIndex: opt.nextBundleIndex,
+    nextSiblingIndex: opt.nextSiblingIndex,
+    nextMemoIndex: opt.nextMemoIndex,
+    nextKemIndex: opt.nextKemIndex,
+    nfCount: opt.nfCount,
+    subrootCount: opt.subrootCount,
+    stableBundleIndex: opt.stable?.stableBundleIndex ?? 0n,
+    stableEpochId: opt.stable ? opt.stableEpochId : 0n,
+    digits: opt.digits,
+    stableDigits: opt.stable?.stableDigits ?? new Uint8Array(26),
+    livePeaks: opt.livePeaks,
+    stablePeaks: opt.stable?.stablePeaks ?? Array.from({ length: 52 }, () => new Uint8Array(32)),
+  };
+}
+
 export async function fetchTreeState(
   rpcUrl: string,
   poolId = 0,
@@ -413,7 +445,7 @@ export async function fetchTreeState(
   const { accounts } = await fetchMultipleAccountsRpc(rpcUrl, [pda], options);
   const acc = accounts[0];
   if (!acc || acc.owner !== programId) return null;
-  return { header: decodeTreeState(acc.data), raw: acc.data };
+  return { header: decodeTreeStateForLiveSync(acc.data), raw: acc.data };
 }
 
 export async function fetchGlobalRootHistory(
@@ -762,7 +794,7 @@ async function syncCompactWalletStoreUnlocked(
   if (!treeRaw) throw new Error('TreeState account missing');
   if (!rootsRaw) throw new Error('GlobalRootHistory account missing');
 
-  const treeHdr = decodeTreeState(treeRaw);
+  const treeHdr = decodeTreeStateForLiveSync(treeRaw);
   if (treeHdr.poolId !== poolId) throw new Error('TreeState poolId mismatch');
   if (
     treeHdr.nextBundleIndex > MAX_BUNDLES ||
@@ -780,7 +812,7 @@ async function syncCompactWalletStoreUnlocked(
   }
 
   // Upfront A_global verification BEFORE fetching/decrypting ANY pages (zero oracle!)
-  const { live: liveSnapHead } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, rootHistory);
+  const { live: liveSnapHead } = CompactWalletStore.snapshotsForWitnessSelection(treeRaw, rootHistory);
   let expectedSubrootCount = 0n;
   for (let h = SUBROOT_CHUNK_LEVELS; h < liveSnapHead.digits.length; h++) {
     expectedSubrootCount += BigInt(liveSnapHead.digits[h]!) << BigInt(h - SUBROOT_CHUNK_LEVELS);

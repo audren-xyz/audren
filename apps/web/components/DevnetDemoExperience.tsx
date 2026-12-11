@@ -359,11 +359,12 @@ function createDevnetBatchFetcher(
         body: JSON.stringify({ cluster: 'devnet', addresses: chunk, commitment }),
       })
       const json = (await res.json().catch(() => ({}))) as unknown
-      if (!res.ok) {
-        throw new Error(extractRpcProxyError(json) ?? `Devnet RPC batch fetch HTTP ${res.status}`)
+      const checkedChunk = validateCheckedRpcAccountsAndOwners(res.ok, json, chunk.length)
+      if (!checkedChunk) {
+        throw new Error(extractRpcProxyError(json) ?? `Devnet RPC batch fetch failed (HTTP ${res.status})`)
       }
       const decodedChunk = decodeCheckedRpcAccountsChunk(
-        json && typeof json === 'object' ? (json as { accounts?: unknown }).accounts : undefined,
+        checkedChunk.accounts,
         chunk.length,
         fromBase64,
         'Devnet RPC batch fetch',
@@ -1221,7 +1222,7 @@ export function DevnetDemoExperience() {
         }
         const rawB64 = checkedRpc.accounts[0]
         const owner = checkedRpc.owners[0]
-        if (!rawB64) {
+        if (rawB64 === null) {
           setReceiptValid('invalid')
           setReceiptSourceNote(`On-chain BundlePage ${shortHash(pda, 6, 4)} not found on Devnet`)
           return
@@ -1230,6 +1231,13 @@ export function DevnetDemoExperience() {
           setReceiptValid('invalid')
           setReceiptSourceNote(
             `Account owner mismatch on ${shortHash(pda, 6, 4)}: expected Audren program ${shortHash(AUDREN_PROGRAM_ID, 6, 4)}`,
+          )
+          return
+        }
+        if (rawB64.length === 0) {
+          setReceiptValid('unavailable')
+          setReceiptSourceNote(
+            `RPC returned empty data for Devnet BundlePage ${shortHash(pda, 6, 4)}; retry shortly.`,
           )
           return
         }

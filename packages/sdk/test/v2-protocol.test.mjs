@@ -6767,7 +6767,7 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
   assert.equal(store.unspentNotes().length, 1, 'Codex R35 #1: equal-count fork rollback must restore note');
 
   // Tampered stable peak outside note0's h=18 path -> MUST reject stable & fall back to valid live (Codex R35 #2)!
-  const { tree: treeTamperedStable, roots: rootsTamperedStable } = buildTreeAndRoots(1, true);
+  const { tree: treeTamperedStable, rootsRaw: rootsTamperedStableRaw, roots: rootsTamperedStable } = buildTreeAndRoots(1, true);
   const { snapshot: fallbackSnap, paths: fallbackPaths } = store.buildWitnessesFromTreeAndRoots(
     [store.notes[0]],
     treeTamperedStable,
@@ -6791,10 +6791,25 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
   assert.equal(zeroStableFallback.ringKind, ROOT_RING_SLOT, 'Codex R36 #8: zeroed occupied stable peak must fall back to live');
   assert.equal(zeroStablePaths[0].peakHeight, 18);
 
-  // Codex R37 #2 / Claude R37 #1: Public buildThresholdBalanceWitnesses MUST also succeed via live fallback!
+  // Codex R37 #2 / Claude R37 #1 / Codex R38 #3: BOTH syncCompactWalletStore AND public
+  // buildThresholdBalanceWitnesses MUST succeed via live fallback when an occupied stable peak is zeroed!
+  const zeroStableSyncStore = store.clone();
+  const zeroStableSyncRes = await syncCompactWalletStore(zeroStableSyncStore, fvk, async (addrs) =>
+    addrs.map((a) =>
+      a === treePda
+        ? treeZeroStable
+        : a === rootsPda
+          ? rootsTamperedStableRaw
+          : a === nf0Pda
+            ? unrelatedNfPage
+            : null,
+    ),
+  );
+  assert.equal(zeroStableSyncRes.fullyCaughtUp, true, 'Codex R38 #3: syncCompactWalletStore must succeed when only stable peak is damaged');
+  assert.equal(zeroStableSyncRes.treeHeader.stableBundleIndex, 0n);
   const mode3Fallback = buildThresholdBalanceWitnesses({
     spendSk: keys.spendSk,
-    store,
+    store: zeroStableSyncStore,
     treeRaw: treeZeroStable,
     rootHistory: rootsTamperedStable,
     programId: AUDREN_PROGRAM_ID,
@@ -7316,6 +7331,40 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
     }),
   };
   const customTwoLegRouter = new AudrenSwapRouter({ customAdapters: [customTwoLegAdapter] });
+  // Codex R38 #1: Named custom adapter MUST also reject 2-leg quote under onlyDirectRoutes=true
+  // (parity with provider='auto' and planPrivateSwap)!
+  await assert.rejects(
+    () =>
+      customTwoLegRouter.quote({
+        provider: 'custom-two-leg',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '1000',
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+    'Codex R38 #1: named custom adapter quote must reject 2-leg route under onlyDirectRoutes=true',
+  );
+  await assert.rejects(
+    () =>
+      customTwoLegRouter.quote({
+        provider: 'auto',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '1000',
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /multi-hop route.*onlyDirectRoutes=true|No swap aggregator succeeded/i,
+    'Codex R38 #1: auto custom adapter quote must reject 2-leg route under onlyDirectRoutes=true',
+  );
   await assert.rejects(
     () =>
       customTwoLegRouter.planPrivateSwap({
@@ -7331,6 +7380,27 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
       }),
     /multi-hop route.*onlyDirectRoutes=true/i,
     'Codex R37 #1b: custom adapter 2-leg routePlan without intermediate ATA must reject under onlyDirectRoutes=true',
+  );
+
+  // Codex R38 #4 neighbor: fetchMultipleAccountsRpc MUST reject empty/malformed owner on present account!
+  await assert.rejects(
+    () =>
+      fetchMultipleAccountsRpc('https://rpc.example.test', [treePda], {
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                context: { slot: 100 },
+                value: [{ data: ['', 'base64'], owner: '', lamports: 1000 }],
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      }),
+    /Malformed|owner/i,
+    'Codex R38 #4 neighbor: fetchMultipleAccountsRpc must reject empty owner pubkey',
   );
 
   assert.equal(rootsNf1.vkId, VK_ID_DEFAULT);

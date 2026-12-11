@@ -4262,6 +4262,19 @@ export class AudrenSwapRouter {
       ) {
         throw new Error(`Aggregator "${chosen}" returned mismatched input/output mints`);
       }
+      if (adapterReq.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied(
+          chosen,
+          adapterReq.inputMint,
+          adapterReq.outputMint,
+          normalizedQuote.routePlan,
+          extractDeclaredRouteIntermediateMints(
+            normalizedQuote.rawQuote,
+            adapterReq.inputMint,
+            adapterReq.outputMint,
+          ),
+        );
+      }
       const badVenue =
         effectiveExcluded.length > 0 ? findExcludedCpiVenue(normalizedQuote, effectiveExcluded) : null;
       if (badVenue) {

@@ -1207,11 +1207,12 @@ function createWorkerBatchFetcher(
         }),
       })
       const json = (await res.json().catch(() => ({}))) as unknown
-      if (!res.ok) {
-        throw new Error(extractRpcProxyError(json) ?? `RPC batch fetch HTTP ${res.status}`)
+      const checkedChunk = validateCheckedRpcAccountsAndOwners(res.ok, json, chunk.length)
+      if (!checkedChunk) {
+        throw new Error(extractRpcProxyError(json) ?? `RPC batch fetch failed (HTTP ${res.status})`)
       }
       const decodedChunk = decodeCheckedRpcAccountsChunk(
-        json && typeof json === 'object' ? (json as { accounts?: unknown }).accounts : undefined,
+        checkedChunk.accounts,
         chunk.length,
         fromBase64,
         'RPC batch fetch',
@@ -10473,6 +10474,7 @@ export function LiveWalletVault({
                   shardId: escrowShard,
                   inputMint: inMintStr,
                   outputMint: swapOutMint,
+                  onlyDirectRoutes: true,
                   tokenProgramIn: inTokenProgram,
                   tokenProgramOut: outTokenProgram,
                 }),
@@ -13116,6 +13118,7 @@ export function LiveWalletVault({
     setVerifyingReceipt(true)
     setReceiptVerdict(null)
     setReceiptVerdictDetail(null)
+    let inRpcPhase = false
     try {
       const trimmedReceipt = (overrideJson ?? receiptJson).trim()
       if (!trimmedReceipt) {
@@ -13154,6 +13157,7 @@ export function LiveWalletVault({
       const bundlePda = deriveBundlePdaSync(poolId, bundlePageSeq, AUDREN_PROGRAM_ID).address
       const treePda = deriveTreePdaSync(poolId, AUDREN_PROGRAM_ID).address
 
+      inRpcPhase = true
       let rpcRes: Response
       try {
         rpcRes = await fetch('/api/rpc/accounts', {
@@ -13184,7 +13188,7 @@ export function LiveWalletVault({
       }
       const rawB64 = checkedBundle.accounts[0]
       const owner = checkedBundle.owners[0]
-      if (!rawB64) {
+      if (rawB64 === null) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
           `On-chain BundlePage ${shortHash(bundlePda, 6, 4)} not found on ${targetCluster}.`,
@@ -13195,6 +13199,13 @@ export function LiveWalletVault({
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
           `Account owner mismatch on ${shortHash(bundlePda, 6, 4)}: expected Audren program ${shortHash(AUDREN_PROGRAM_ID, 6, 4)}.`,
+        )
+        return
+      }
+      if (rawB64.length === 0) {
+        setReceiptVerdict('unavailable')
+        setReceiptVerdictDetail(
+          `RPC returned empty data for Audren BundlePage ${shortHash(bundlePda, 6, 4)}; retry shortly.`,
         )
         return
       }
@@ -13221,6 +13232,11 @@ export function LiveWalletVault({
         // Non-deposit (Transact / ExecViaEscrow) bundle: resolve exact `siblingIndex` via O(log N)
         // binary search over monotonically ordered `MemoPage` metadata, then fetch the exact `SiblingPage`.
         const treeRawB64 = checkedBundle.accounts[1]
+        if (treeRawB64 === '' && checkedBundle.owners[1] === AUDREN_PROGRAM_ID) {
+          setReceiptVerdict('unavailable')
+          setReceiptVerdictDetail('RPC returned empty TreeState data; retry shortly.')
+          return
+        }
         if (treeRawB64 && checkedBundle.owners[1] === AUDREN_PROGRAM_ID) {
           const liveTree = decodeTreeStateWithOptionalStable(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
@@ -13256,6 +13272,11 @@ export function LiveWalletVault({
                 return
               }
               const mRaw = checkedMemo.accounts[0]
+              if (mRaw === '' && checkedMemo.owners[0] === AUDREN_PROGRAM_ID) {
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail('RPC returned empty MemoPage data; retry shortly.')
+                return
+              }
               if (!mRaw || checkedMemo.owners[0] !== AUDREN_PROGRAM_ID) break
               const mp = decodeMemoPage(fromBase64(mRaw))
               if (mp.entries.length === 0) break
@@ -13357,6 +13378,11 @@ export function LiveWalletVault({
                 return
               }
               const sRaw = checkedSib.accounts[0]
+              if (sRaw === '' && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
+                setReceiptVerdict('unavailable')
+                setReceiptVerdictDetail('RPC returned empty SiblingPage data; retry shortly.')
+                return
+              }
               if (sRaw && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
                 const sp = decodeSiblingPage(fromBase64(sRaw))
                 const rec = sibSlot < sp.records.length ? sp.records[sibSlot] : undefined
@@ -13378,7 +13404,7 @@ export function LiveWalletVault({
       )
     } catch (err) {
       if (!isCurrent()) return
-      setReceiptVerdict('invalid')
+      setReceiptVerdict(inRpcPhase ? 'unavailable' : 'invalid')
       setReceiptVerdictDetail(formatUserActionError(err))
     } finally {
       if (verifyReceiptSeqRef.current === mySeq) {

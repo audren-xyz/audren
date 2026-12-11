@@ -2014,8 +2014,8 @@ export class CompactWalletStore {
     treeRaw: Uint8Array,
     roots: GlobalRootHistory,
   ): RootSnapshotChoice {
-    const treeHdr = decodeTreeState(treeRaw);
-    const { live: liveSnap } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, roots);
+    const treeHdr = decodeTreeStateWithOptionalStable(treeRaw);
+    const { live: liveSnap } = CompactWalletStore.snapshotsForWitnessSelection(treeRaw, roots);
     let expectedSubrootCount = 0n;
     for (let h = SUBROOT_CHUNK_LEVELS; h < FOREST_HEIGHT; h++) {
       expectedSubrootCount += BigInt(liveSnap.digits[h]!) << BigInt(h - SUBROOT_CHUNK_LEVELS);
@@ -2117,7 +2117,7 @@ export class CompactWalletStore {
     treeRaw: Uint8Array,
     roots: GlobalRootHistory,
   ): number {
-    const treeHdr = decodeTreeState(treeRaw);
+    const treeHdr = decodeTreeStateWithOptionalStable(treeRaw);
     if (treeHdr.nfCount < this.verifiedNfHorizon) {
       throw new Error(
         'TreeState nfCount lags store verifiedNfHorizon (cannot rewind verified spends)',
@@ -2539,7 +2539,7 @@ export class CompactWalletStore {
     return path;
   }
 
-  private static snapshotsForWitnessSelection(
+  static snapshotsForWitnessSelection(
     treeRaw: Uint8Array,
     roots: GlobalRootHistory,
   ): { live: RootSnapshotChoice; stable: RootSnapshotChoice | null } {
