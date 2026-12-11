@@ -4448,6 +4448,17 @@ export class AudrenSwapRouter {
             }
           }
         }
+        // Codex R20 #7: Preserve original provider metadata (e.g. `routeId`, `_audrenQuoteParams`)
+        // from `candQuote.rawQuote` when merging a partial `updatedQuote`, while clearing any stale
+        // opposing fee alias if the refresh supplied `platformFee` without `fee` (or vice versa).
+        const mergedRawBase: Record<string, unknown> = isPlainObject(candQuote.rawQuote)
+          ? { ...candQuote.rawQuote }
+          : {};
+        if (uq.platformFee !== undefined && uq.fee === undefined) {
+          delete mergedRawBase.fee;
+        } else if (uq.fee !== undefined && uq.platformFee === undefined) {
+          delete mergedRawBase.platformFee;
+        }
         effectiveQuote = {
           ...candQuote,
           outAmount: updatedOutBi.toString(),
@@ -4458,6 +4469,7 @@ export class AudrenSwapRouter {
           routePlan: refreshedRoutePlan,
           contextSlot: refreshedContextSlot,
           rawQuote: {
+            ...mergedRawBase,
             ...uq,
             outAmount: updatedOutBi.toString(),
             otherAmountThreshold: checkedUpdated.thresholdBi.toString(),

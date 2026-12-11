@@ -136,7 +136,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.20 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.21 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

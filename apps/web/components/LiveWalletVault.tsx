@@ -2620,12 +2620,21 @@ export function LiveWalletVault({
     [],
   )
 
-  // Codex R19 #7 / Claude R19 outside-scope #2: Subscribe to cross-tab cache clears so open
-  // peer tabs immediately reset in-memory `tokenMeta` + `store` instead of re-persisting cleared mints.
+  // Codex R19 #7 + R20 #2 / Claude R19 outside-scope #2: Subscribe to cross-tab cache clears so open
+  // peer tabs immediately invalidate any in-flight `syncWallet` (preventing an in-flight RPC scan
+  // from resurrecting the pre-clear snapshot/birthday slot) and reset in-memory `tokenMeta` + `store`.
   useEffect(() => {
     if (!keys) return
     return subscribeVaultStorageClear(keys.spendPkBytes, cluster, 0, walletScope, () => {
+      syncSeqRef.current += 1
+      setSyncing(false)
       setStore(null)
+      setUnspentNotes([])
+      setAllNotes([])
+      setSyncIncomplete(false)
+      latestTreeRawRef.current = null
+      latestRootHistoryRef.current = null
+      setBirthdayByCluster((prev) => ({ ...prev, [cluster]: 0n }))
       setMintMetaHydratedScope(null)
       setTokenMeta(INITIAL_TOKEN_META)
       tokenMetaRef.current = INITIAL_TOKEN_META
@@ -9354,8 +9363,10 @@ export function LiveWalletVault({
 
         let baseMissingAtaCount = relaySetupAtas.length
         let baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
+        const countIntermediateSetupAtas = (atas: readonly RelaySetupAta[]) =>
+          atas.filter((a) => a.mint !== inMintStr && a.mint !== swapOutMint).length
         const hasIntermediateSetupAta = (atas: readonly RelaySetupAta[]) =>
-          atas.some((a) => a.mint !== inMintStr && a.mint !== swapOutMint)
+          countIntermediateSetupAtas(atas) > 0
         let needsSwapFeeAtaSetup = false
         const computeSwapOutputCount = (curTotalIn: bigint, curInFee: bigint) => {
           const inputFee = effectiveSwapFeeOnOutput ? 0n : curInFee
@@ -9443,12 +9454,19 @@ export function LiveWalletVault({
           }
         }
 
-        // Gateways enforce a hard anti-griefing rule forbidding 0-fee sponsored micro-swaps from
-        // paying rent for uninitialized intermediate-hop escrow ATAs. If a multi-hop route won
-        // while the relay quoted a 0-fee micro-swap, seamlessly fall back to a direct 1-hop route
-        // (verified within the user's slippage floor) before spending time generating a Groth16 proof.
-        if (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) {
-          setStatusMsg('Re-routing via direct 1-hop pool for sponsored micro-swap…')
+        // Gateways enforce two hard anti-griefing rules on intermediate-hop escrow ATAs:
+        // (1) 0-fee sponsored micro-swaps cannot create ANY intermediate escrow ATA;
+        // (2) paid relayed swaps allow AT MOST 2 intermediate escrow setupAtas (`firewall.ts:1033`).
+        // Re-route via direct 1-hop pools BEFORE generating a Groth16 proof whenever either limit is exceeded.
+        const needsIntermediateReroute =
+          (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) ||
+          countIntermediateSetupAtas(relaySetupAtas) > 2
+        if (needsIntermediateReroute) {
+          setStatusMsg(
+            relayerFeeAmount === 0n
+              ? 'Re-routing via direct 1-hop pool for sponsored micro-swap…'
+              : 'Re-routing via shorter pool path to stay within Gateway intermediate-ATA limit…',
+          )
           const directQuoteRes = await fetch('/api/swap/quote', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
@@ -9511,7 +9529,10 @@ export function LiveWalletVault({
                   mint: m.mint,
                   tokenProgram: m.tokenProgram,
                 }))
-                if (!hasIntermediateSetupAta(directSetupAtas)) {
+                const directInterCount = countIntermediateSetupAtas(directSetupAtas)
+                const directInterAllowed =
+                  relayerFeeAmount === 0n ? directInterCount === 0 : directInterCount <= 2
+                if (directInterAllowed) {
                   const directUpdatedOut =
                     directBuilt.updatedQuote &&
                     typeof directBuilt.updatedQuote.outAmount === 'string' &&
@@ -9546,6 +9567,13 @@ export function LiveWalletVault({
                 }
               }
             }
+          }
+          // Codex R20 #6: Fail clearly BEFORE proving if a paid multi-hop route still requires > 2
+          // uninitialized intermediate escrow ATAs (which Gateways reject 400 FIREWALL_REJECTED).
+          if (countIntermediateSetupAtas(relaySetupAtas) > 2) {
+            throw new Error(
+              'This multi-hop swap route requires creating more than 2 intermediate escrow token accounts, which exceeds Gateway submission limits. Uncheck "Use Audren Gateway" for Direct Self-Pay or select another aggregator.',
+            )
           }
         }
 
@@ -10375,7 +10403,6 @@ export function LiveWalletVault({
         const feeMint = feeOnOutput ? kaminoOutMint : kaminoInMint
         const feeAmt = feeOnOutput ? parsedExpectedOut : rawUnits
         const targetProgramId = kaminoAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
-        const previewOmitNf1 = kaminoPreviewOmitNf1
         const ataProbeKey = `${kaminoAction}|${kaminoEscrowShard}`
         let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
         if (!probedAtas) {
@@ -10432,25 +10459,32 @@ export function LiveWalletVault({
             relayerPubkey: pinned,
           })
         let fq: Awaited<ReturnType<typeof rc.getFeeQuote>>
+        const selectForNeed = (need: bigint) =>
+          selectInputNotesForMint(kaminoNotes, need, {
+            economyMode,
+            preferredNote: kaminoPreferredNote,
+            stableBundleIndex,
+          })
+        // Codex R20 #5: Mirror submission's exact `computeKaminoOutCount` (`1 + (totalIn > amountIn ? 1 : 0)`)
+        // for BOTH `feeOnOutput` (`klend_redeem` / `kvault_withdraw`) AND consolidated deposits (`initSel === null`).
+        const consolidatedPreviewTotal = kaminoNotes.reduce((s, n) => s + n.amount, 0n)
         if (feeOnOutput) {
-          fq = await quotePreviewOnce(2, previewOmitNf1)
-        } else {
-          const selectForNeed = (need: bigint) =>
-            selectInputNotesForMint(kaminoNotes, need, {
-              economyMode,
-              preferredNote: kaminoPreferredNote,
-              stableBundleIndex,
-            })
           const initSel = selectForNeed(rawUnits)
-          let totalIn = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : kaminoMaxPair
+          const totalInOut = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : consolidatedPreviewTotal
+          const outCntOut: 1 | 2 = totalInOut > rawUnits ? 2 : 1
+          const omitOut = initSel ? (!economyMode ? false : initSel.length <= 1) : false
+          fq = await quotePreviewOnce(outCntOut, omitOut)
+        } else {
+          const initSel = selectForNeed(rawUnits)
+          let totalIn = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : consolidatedPreviewTotal
           let curOmit = initSel ? (!economyMode ? false : initSel.length <= 1) : false
-          let curOut: 1 | 2 = initSel && totalIn > rawUnits ? 2 : 1
+          let curOut: 1 | 2 = totalIn > rawUnits ? 2 : 1
           const parseFqFee = (q: Awaited<ReturnType<typeof rc.getFeeQuote>>) =>
             q.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(q.relayerFee || '0') ?? 0n)
           try {
             fq = await quotePreviewOnce(curOut, curOmit)
           } catch (firstErr) {
-            if (curOut === 2 && initSel) {
+            if (curOut === 2) {
               const q1 = await quotePreviewOnce(1, curOmit)
               const f1 = parseFqFee(q1)
               if (totalIn === rawUnits + f1) {
@@ -10465,7 +10499,7 @@ export function LiveWalletVault({
           }
           if (!active) return
           let curFee = parseFqFee(fq)
-          if (curOut === 2 && initSel && totalIn <= rawUnits + curFee) {
+          if (curOut === 2 && totalIn <= rawUnits + curFee) {
             try {
               const q1 = await quotePreviewOnce(1, curOmit)
               if (!active) return
@@ -10481,9 +10515,13 @@ export function LiveWalletVault({
           for (let pass = 0; pass < 4; pass++) {
             const needed = rawUnits + curFee
             if (needed > kaminoMaxPair && kaminoNotes.length > 2) {
-              // Entering multi-note consolidation: merged spend always uses 2 notes (`omitNf1 = false`).
-              if (curOmit) {
+              // Entering multi-note consolidation: merged spend uses consolidated notes (`omitNf1 = false`)
+              // and produces 2 outputs whenever consolidated total exceeds `rawUnits + curFee` (exact 1-output otherwise).
+              totalIn = consolidatedPreviewTotal
+              const mergedOut: 1 | 2 = totalIn > needed ? 2 : 1
+              if (curOmit || curOut !== mergedOut) {
                 curOmit = false
+                curOut = mergedOut
                 const mergedQ = await quotePreviewOnce(curOut, false)
                 if (!active) return
                 fq = mergedQ

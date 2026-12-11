@@ -308,6 +308,8 @@ function openPeerSyncWatcher(
   let peerCleared = false
   const receivedStartFrom = new Set<string>()
   const mutualTiePeers = new Set<string>()
+  const causallyNewerPeers = new Set<string>()
+  const causallyDeadPeers = new Set<string>()
   const seenByPeer = new Map<string, Set<string>>()
   let peerSavedCount = 0
   let bc: BroadcastChannel | null = null
@@ -376,7 +378,31 @@ function openPeerSyncWatcher(
             seenByPeer.get(msg.opId)?.add(msg.targetOpId)
           }
           if (msg.targetOpId === opId) {
-            mutualTiePeers.add(msg.opId)
+            if (receivedStartFrom.has(msg.opId)) {
+              mutualTiePeers.add(msg.opId)
+            } else if (announceStart && bc) {
+              // Codex R20 #1: We never received `msg.opId`'s `save_start`, meaning we opened strictly
+              // after `msg.opId` broadcast its start (e.g., backwards-clock newer tab). Notify `msg.opId`
+              // explicitly so it yields to us without forcing unacked symmetric peers to all yield.
+              try {
+                bc.postMessage({
+                  type: 'save_unseen',
+                  key,
+                  opId,
+                  targetOpId: msg.opId,
+                })
+              } catch {
+                // ignore closed channel
+              }
+            }
+          }
+          return
+        }
+        if (msg.type === 'save_unseen') {
+          if (msg.targetOpId === opId) {
+            causallyNewerPeers.add(msg.opId)
+          } else if (typeof msg.targetOpId === 'string' && msg.targetOpId.length > 0) {
+            causallyDeadPeers.add(msg.targetOpId)
           }
           return
         }
@@ -396,6 +422,7 @@ function openPeerSyncWatcher(
     bc = null
   }
   const isPeerCausallyDead = (peerId: string): boolean => {
+    if (causallyDeadPeers.has(peerId)) return true
     const pSeen = seenByPeer.get(peerId)
     if (!pSeen || pSeen.size === 0) return false
     for (const q of pSeen) {
@@ -417,8 +444,12 @@ function openPeerSyncWatcher(
     isPeerCleared: () => peerCleared,
     isPeerSuperseded: () => {
       if (peerCleared) return true
+      // Codex R20 #1: Only yield unconditionally to a peer that explicitly proved it opened
+      // strictly after our `save_start` (`save_unseen`). For delayed/unacked symmetric starts,
+      // fall through to the deterministic maximal-set `peerId > opId` tiebreak so concurrent
+      // writers NEVER all yield with zero durable writes.
       for (const peerId of receivedStartFrom) {
-        if (!mutualTiePeers.has(peerId)) {
+        if (causallyNewerPeers.has(peerId)) {
           return true
         }
       }
@@ -432,7 +463,7 @@ function openPeerSyncWatcher(
     },
     hasUnackedPeerStart: () => {
       for (const peerId of receivedStartFrom) {
-        if (!mutualTiePeers.has(peerId)) return true
+        if (!mutualTiePeers.has(peerId) && !causallyNewerPeers.has(peerId)) return true
       }
       return false
     },
@@ -1550,14 +1581,36 @@ export async function loadEncryptedCompactStore(
   walletScope = 'local',
 ): Promise<CompactWalletStore | null> {
   if (typeof window === 'undefined') return null
+  const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
+  const peerWatcher = openPeerSyncWatcher(hashedKey, makeVaultSyncOpId(), false)
   try {
-    const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
+    const clearEpochAtStart = clearEpochByKey.get(hashedKey) ?? 0
+    const lsClearClock = readLocalStorageClearClock(hashedKey)
+    const startState = await readIdbStartState(hashedKey)
+    const idbClearSeq = startState?.clearSeq ?? 0
     const raw = await idbGet(hashedKey)
     if (!raw) return null
     const { store } = await decryptCompactStoreEnvelope(keys, cluster, poolId, raw)
+    // Codex R20 #3: Re-check peer clears (BC, localStorage clock, AND IDB clearSeq) after async
+    // decryption so an in-flight IDB-only load never returns a snapshot cleared during decryption.
+    if (
+      peerWatcher.isPeerCleared() ||
+      (clearEpochByKey.get(hashedKey) ?? 0) !== clearEpochAtStart ||
+      readLocalStorageClearClock(hashedKey) > lsClearClock
+    ) {
+      return null
+    }
+    if (startState !== null) {
+      const endState = await readIdbStartState(hashedKey)
+      if (endState !== null && endState.clearSeq > idbClearSeq) {
+        return null
+      }
+    }
     return store
   } catch {
     return null
+  } finally {
+    peerWatcher.close()
   }
 }
 
@@ -1714,15 +1767,16 @@ export async function loadEncryptedMintMeta(
   walletScope = 'local',
 ): Promise<Record<string, PersistedMintMeta>> {
   if (typeof window === 'undefined') return {}
+  const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
+  const peerWatcher = openPeerSyncWatcher(key, makeVaultSyncOpId(), false)
   try {
     // Codex R18 #7 & #10: Never overwrite IndexedDB with a single-backend lazy migration during
     // mint metadata load. Instead, read ALL usable sources (IndexedDB + localStorage main +
     // localStorage CRDT `${key}:delta:*` entries), decrypt & merge oldest -> newest, and only
     // migrate the merged ciphertext back to IndexedDB without discarding earlier IDB mints.
-    const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
     const clearEpochAtStart = clearEpochByKey.get(key) ?? 0
     const startState = await readIdbStartState(key)
-    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return {}
+    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart || peerWatcher.isPeerCleared()) return {}
     const lsClearClock = readLocalStorageClearClock(key)
     const idbClearClock = startState?.clearClock ?? 0
     const idbClearSeq = startState?.clearSeq ?? 0
@@ -1827,12 +1881,26 @@ export async function loadEncryptedMintMeta(
         // Non-fatal: leave fallback/delta records intact for the next load/save
       }
     }
-    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart || readLocalStorageClearClock(key) > lsClearClock) {
+    // Codex R20 #3: Re-check peer clears (BC, localStorage clock, AND IDB clearSeq) after async
+    // decryption so an IDB-only mint read never returns metadata cleared during decryption.
+    if (
+      peerWatcher.isPeerCleared() ||
+      (clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart ||
+      readLocalStorageClearClock(key) > lsClearClock
+    ) {
       return {}
+    }
+    if (startState !== null) {
+      const endState = await readIdbStartState(key)
+      if (endState !== null && endState.clearSeq > idbClearSeq) {
+        return {}
+      }
     }
     return mergedMeta
   } catch {
     return {}
+  } finally {
+    peerWatcher.close()
   }
 }
 

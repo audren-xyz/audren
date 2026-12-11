@@ -5886,3 +5886,96 @@ test('27. Round 19 swap adapter/planner refresh parity & gateway discovery/quote
   const unconfiguredInfo = await makeCapClient(false, []).getInfo();
   assert.equal(unconfiguredInfo.configured, false);
 });
+
+test('28. Round 20 SDK regression: partial slippage-only refresh preserves provider rawQuote metadata (routeId) for rebuilds', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    WSOL_MINT,
+    AudrenSwapRouter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+  } = await import('../dist/index.js');
+
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const JUP_PROG = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address;
+  const ESCROW0_WSOL_ATA = deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT).address;
+  const ESCROW0_USDC_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDC).address;
+  const validSwapIx = {
+    programId: JUP_PROG,
+    accounts: [
+      { pubkey: ESCROW0, isSigner: true, isWritable: true },
+      { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+    ],
+    data: Buffer.from([1, 2, 3]).toString('base64'),
+  };
+
+  let buildCalls = 0;
+  const routeIdAdapter = {
+    id: 'bedrock',
+    name: 'RouteIdCheck',
+    isConfigured: () => true,
+    capabilities: { nativeProgramAuthoritySupport: true },
+    quote: async () => ({
+      provider: 'bedrock',
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '495',
+      slippageBps: 100,
+      priceImpactPct: null,
+      platformFee: { amount: '1', feeBps: 5, mint: USDC },
+      routePlan: [],
+      contextSlot: 100,
+      latencyMs: 1,
+      rawQuote: { routeId: 'route-20', fee: { amount: '1', feeBps: 5 } },
+    }),
+    swapInstructions: async (req) => {
+      buildCalls += 1;
+      const rq = req.quoteResponse;
+      if (!rq || rq.routeId !== 'route-20') {
+        throw new Error('missing original routeId');
+      }
+      return {
+        provider: 'bedrock',
+        swapInstruction: validSwapIx,
+        addressLookupTableAddresses: [],
+        computeUnitLimit: 300_000,
+        updatedQuote: {
+          slippageBps: 50,
+          platformFee: { amount: '3', feeBps: 15, mint: USDC },
+        },
+      };
+    },
+  };
+
+  const router = new AudrenSwapRouter({ customAdapters: [routeIdAdapter] });
+  const plan = await router.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(plan.quote.otherAmountThreshold, '497');
+  assert.equal(plan.quote.rawQuote.routeId, 'route-20', 'Codex R20 #7: rawQuote must retain routeId');
+  assert.equal('fee' in plan.quote.rawQuote, false, 'stale opposing fee alias must be cleared when platformFee refreshes');
+  assert.equal(plan.quote.rawQuote.platformFee.amount, '3');
+
+  // Rebuilding instructions with plan.quote.rawQuote MUST succeed!
+  const rebuilt = await router.buildSwapInstructions({
+    provider: 'bedrock',
+    quoteResponse: plan.quote.rawQuote,
+    escrowPubkey: ESCROW0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(rebuilt.swapInstruction.programId, JUP_PROG);
+  assert.equal(buildCalls, 2);
+});

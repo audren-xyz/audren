@@ -949,65 +949,111 @@ export async function solveExecMaxAcrossBudgets(params: {
     const probe2Amt = maxTwoOutSpend
     const t2 = await fetchTariff(probe2Amt, 2, twoOutOmit)
     if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
-    if (!t2) continue
-    if (!hydrated) {
-      hydrated = true
-      if (t2.fq.feeMint && t2.fq.feeMint !== params.mint) {
-        return { bestAmt: maxSpendForBudget, feeMintMismatch: true, sawAmountTooSmall: false }
+    if (t2) {
+      if (!hydrated) {
+        hydrated = true
+        if (t2.fq.feeMint && t2.fq.feeMint !== params.mint) {
+          return { bestAmt: maxSpendForBudget, feeMintMismatch: true, sawAmountTooSmall: false }
+        }
+        params.onHydrateQuote?.(t2.fq)
       }
-      params.onHydrateQuote?.(t2.fq)
-    }
 
-    if (
-      t2.fq.billingMode === 'sponsored' &&
-      !t2.usedFallback &&
-      b.selectedTotalFor(probe2Amt) > probe2Amt &&
-      (b.minSpendPlusFee === undefined || probe2Amt > b.minSpendPlusFee)
-    ) {
-      if (probe2Amt > bestAmt) bestAmt = probe2Amt
-      continue
-    }
-
-    // 2a) Paid 2-output max <= min(twoOutBudget, U64_MAX) (live-verified + refined if flat-floor hid toll)
-    const solved2 = solveInputSideMaxDetailedFromQuote(
-      twoOutBudget,
-      t2.quotedAmt,
-      t2.fq,
-      params.mint,
-      true,
-    )
-    const cand2 = solved2.amount > U64_MAX ? U64_MAX : solved2.amount
-    if (cand2 > bestAmt && cand2 <= twoOutBudget) {
-      const total2 = cand2 + solved2.fee
-      // Codex R19 #1: Route directly through `verifyAndCommitCandidate` without discarding exact
-      // zero-change pairs (`sel2 === total2`) or expanded-input selections.
-      if (total2 <= b.budget) {
-        await verifyAndCommitCandidate(cand2, b, twoOutBudget, true)
+      if (
+        t2.fq.billingMode === 'sponsored' &&
+        !t2.usedFallback &&
+        b.selectedTotalFor(probe2Amt) > probe2Amt &&
+        (b.minSpendPlusFee === undefined || probe2Amt > b.minSpendPlusFee)
+      ) {
+        if (probe2Amt > bestAmt) bestAmt = probe2Amt
+        continue
       }
-    }
 
-    // 2b) Hybrid micro-subsidized candidate <= min(twoOutBudget, U64_MAX) (and 1-output <= min(b.budget, U64_MAX))
-    if (params.feeModel === 'hybrid' || bestAmt === 0n) {
-      const rawSp2 = solveMaxSponsoredInputFromQuote(
+      // 2a) Paid 2-output max <= min(twoOutBudget, U64_MAX) (live-verified + refined if flat-floor hid toll)
+      const solved2 = solveInputSideMaxDetailedFromQuote(
         twoOutBudget,
         t2.quotedAmt,
         t2.fq,
         params.mint,
+        true,
       )
-      const spCand2 = rawSp2 > U64_MAX ? U64_MAX : rawSp2
-      const rawSp1 = t1
-        ? solveMaxSponsoredInputFromQuote(b.budget, t1.quotedAmt, t1.fq, params.mint)
-        : 0n
-      const spCand1 = rawSp1 > U64_MAX ? U64_MAX : rawSp1
-      const spCandidates: bigint[] = []
-      if (spCand2 > bestAmt) spCandidates.push(spCand2)
-      if (spCand1 > bestAmt && spCand1 !== spCand2) spCandidates.push(spCand1)
-      spCandidates.sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
-      for (const spCand of spCandidates) {
-        if (spCand <= bestAmt) break
-        // Codex R18 #2/#3: Always verify hybrid candidates through `verifyAndCommitCandidate` so
-        // merged-budget floor checks, multi-input expansion, and paid-fallback refinements match submission.
-        await verifyAndCommitCandidate(spCand, b, twoOutBudget, true)
+      const cand2 = solved2.amount > U64_MAX ? U64_MAX : solved2.amount
+      if (cand2 > bestAmt && cand2 <= twoOutBudget) {
+        const total2 = cand2 + solved2.fee
+        // Codex R19 #1: Route directly through `verifyAndCommitCandidate` without discarding exact
+        // zero-change pairs (`sel2 === total2`) or expanded-input selections.
+        if (total2 <= b.budget) {
+          await verifyAndCommitCandidate(cand2, b, twoOutBudget, true)
+        }
+      }
+
+      // 2b) Hybrid micro-subsidized candidate <= min(twoOutBudget, U64_MAX) (and 1-output <= min(b.budget, U64_MAX))
+      if (params.feeModel === 'hybrid' || bestAmt === 0n) {
+        const rawSp2 = solveMaxSponsoredInputFromQuote(
+          twoOutBudget,
+          t2.quotedAmt,
+          t2.fq,
+          params.mint,
+        )
+        const spCand2 = rawSp2 > U64_MAX ? U64_MAX : rawSp2
+        const rawSp1 = t1
+          ? solveMaxSponsoredInputFromQuote(b.budget, t1.quotedAmt, t1.fq, params.mint)
+          : 0n
+        const spCand1 = rawSp1 > U64_MAX ? U64_MAX : rawSp1
+        const spCandidates: bigint[] = []
+        if (spCand2 > bestAmt) spCandidates.push(spCand2)
+        if (spCand1 > bestAmt && spCand1 !== spCand2) spCandidates.push(spCand1)
+        spCandidates.sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
+        for (const spCand of spCandidates) {
+          if (spCand <= bestAmt) break
+          // Codex R18 #2/#3: Always verify hybrid candidates through `verifyAndCommitCandidate` so
+          // merged-budget floor checks, multi-input expansion, and paid-fallback refinements match submission.
+          await verifyAndCommitCandidate(spCand, b, twoOutBudget, true)
+        }
+      }
+    }
+
+    // Codex R20 #4: When a smaller achievable note-pair/single-note total `< b.budget` can fund an
+    // exact 1-output zero-change spend (e.g., 2-output fee floor exceeds maxFeeBps while 1-output fits
+    // the 2nd-largest pair `[60M, 45M] = 105M` -> `95_454_546 + 9_545_454`), step down through
+    // distinct achievable `selectedTotalFor` totals using the already-fetched 1-output tariff `t1`.
+    if (t1 && b.budget > bestAmt + 1n) {
+      let upper = b.budget
+      for (let step = 0; step < 16 && upper > bestAmt + 1n; step++) {
+        let stepTotal = 0n
+        const directBelow = b.selectedTotalFor(upper - 1n)
+        if (directBelow > 0n && directBelow < upper) {
+          stepTotal = directBelow
+        } else {
+          let lo = bestAmt + 1n
+          let hi = upper - 1n
+          let found = 0n
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1n
+            const st = b.selectedTotalFor(mid)
+            if (st > 0n && st < upper) {
+              found = st
+              lo = mid + 1n
+            } else {
+              hi = mid - 1n
+            }
+          }
+          stepTotal = found
+        }
+        if (stepTotal <= bestAmt || stepTotal >= upper) break
+        if (b.minSpendPlusFee !== undefined && stepTotal <= b.minSpendPlusFee) break
+        const solvedStep = solveInputSideMaxDetailedFromQuote(
+          stepTotal,
+          t1.quotedAmt,
+          t1.fq,
+          params.mint,
+          true,
+        )
+        const candStep = solvedStep.amount > U64_MAX ? U64_MAX : solvedStep.amount
+        if (candStep > bestAmt && solvedStep.amount + solvedStep.fee <= stepTotal) {
+          await verifyAndCommitCandidate(candStep, b, twoOutBudget, true)
+          if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
+        }
+        upper = stepTotal
       }
     }
   }

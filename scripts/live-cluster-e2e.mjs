@@ -437,7 +437,14 @@ async function fetchRentGateSnapshot(minContextSlot) {
     cfg,
   ]);
   const contextSlot = toExactBigInt(res?.context?.slot ?? 0, 'getMultipleAccounts.context.slot');
-  const vals = res?.value ?? [];
+  const vals = res?.value;
+  // Codex R20 #8: Fail closed on truncated/malformed RPC batches so missing SIMD-0437 feature
+  // entries are never silently treated as inactive.
+  if (!Array.isArray(vals) || vals.length !== SIMD_0437_TIERS.length) {
+    throw new Error(
+      `Truncated getMultipleAccounts response for SIMD-0437 feature gates (expected ${SIMD_0437_TIERS.length}, got ${Array.isArray(vals) ? vals.length : 'non-array'})`,
+    );
+  }
   const active = [];
   for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
     const acc = vals[i];
