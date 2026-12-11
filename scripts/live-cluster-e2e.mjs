@@ -1029,19 +1029,32 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     );
   }
   const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-  const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
+  const BASE58_ALPHABET = '123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz';
   const U64_MAX = 0xffff_ffff_ffff_ffffn;
+  const decodeBase58Len = (s) => {
+    if (typeof s !== 'string' || s.length < 32 || s.length > 44) return -1;
+    let num = 0n;
+    for (let i = 0; i < s.length; i++) {
+      const idx = BASE58_ALPHABET.indexOf(s[i]);
+      if (idx < 0) return -1;
+      num = num * 58n + BigInt(idx);
+    }
+    let leadingZeros = 0;
+    while (leadingZeros < s.length && s[leadingZeros] === '1') leadingZeros++;
+    let nonZeroBytes = 0;
+    while (num > 0n) {
+      nonZeroBytes++;
+      num >>= 8n;
+    }
+    return leadingZeros + nonZeroBytes;
+  };
   const parseRpcAccountRecord = (acc, label) => {
     if (acc === null) return null;
     if (typeof acc !== 'object' || Array.isArray(acc)) {
       throw new Error(`Malformed getMultipleAccounts entry for ${label}`);
     }
-    // Codex R25 #6: Reject whitespace/non-Base58 owners and out-of-u64 lamports fail-closed.
-    if (
-      typeof acc.owner !== 'string' ||
-      !BASE58_RE.test(acc.owner) ||
-      (acc.owner !== PROGRAM_ID && (acc.owner.length < 32 || acc.owner.length > 44))
-    ) {
+    // Codex R25 #6 + R26 #4: Require exact 32-byte decoded Base58 pubkey owner and u64 lamports.
+    if (decodeBase58Len(acc.owner) !== 32) {
       throw new Error(`Missing or malformed owner on getMultipleAccounts entry for ${label}`);
     }
     const rawLamp = acc.lamports;

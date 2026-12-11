@@ -874,7 +874,8 @@ read_program_version() {
 import pathlib, re, sys
 text = pathlib.Path(sys.argv[1]).read_text()
 m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
-assert m, "Could not read version from program/Cargo.toml"
+if not m:
+    sys.exit("Error: Could not read version from program/Cargo.toml")
 print(m.group(1))
 PY
 }
@@ -968,7 +969,8 @@ ref_header = subprocess.check_output(
 )
 expected_decls = norm_decls(ref_header)
 expected_syms = set(re.findall(r"\buniffi_audren_ffi_fn_func_\w+\b", ref_header))
-assert expected_decls, "expected non-empty UniFFI declaration set in committed audren_ffiFFI.h"
+if not expected_decls or not expected_syms:
+    sys.exit("Error: expected non-empty UniFFI declaration set in committed audren_ffiFFI.h")
 with zipfile.ZipFile(xc_zip) as zf:
     names = [n for n in zf.namelist() if not n.startswith("__MACOSX/") and "/._" not in n]
     plist_members = [n for n in names if n == "Info.plist" or n.endswith("/Info.plist")]
@@ -1542,8 +1544,14 @@ rel_raw, status_raw, root_str, tag, repo_owner_name = sys.argv[1:]
 root = pathlib.Path(root_str)
 rel = json.loads(rel_raw)
 data = json.loads(status_raw)
-assert rel.get("tag_name") == tag, f"Release tag mismatch: {rel.get('tag_name')} != {tag}"
-assets = {a["name"]: a.get("browser_download_url", "") for a in rel.get("assets", [])}
+if not isinstance(rel, dict) or rel.get("tag_name") != tag:
+    sys.exit(f"Error: Release tag mismatch: {rel.get('tag_name') if isinstance(rel, dict) else type(rel).__name__} != {tag}")
+if not isinstance(data, dict):
+    sys.exit("Error: OtterSec status response is not a JSON object.")
+raw_assets = rel.get("assets")
+if not isinstance(raw_assets, list) or not all(isinstance(a, dict) and isinstance(a.get("name"), str) for a in raw_assets):
+    sys.exit(f"Error: GitHub Release {tag} assets field is malformed.")
+assets = {a["name"]: a.get("browser_download_url", "") for a in raw_assets}
 required = {
     "audren.so",
     "audren.so.sha256",
@@ -1645,14 +1653,31 @@ PY
 import json, sys
 repo = json.loads(sys.argv[1])
 org = json.loads(sys.argv[2])
-assert repo.get("homepage") == "https://audren.xyz", f"Repo homepage mismatch: {repo.get('homepage')}"
-assert repo.get("description"), "Repo description is empty"
-assert (repo.get("license") or {}).get("spdx_id") == "Apache-2.0", f"Repo SPDX license mismatch: {repo.get('license')}"
-assert len(repo.get("topics") or []) >= 6, f"Repo topics too sparse: {repo.get('topics')}"
-assert org.get("name") == "Audren", f"Org display name mismatch: {org.get('name')}"
-assert org.get("blog") == "https://audren.xyz", f"Org blog mismatch: {org.get('blog')}"
-assert org.get("description"), "Org description is empty"
-print(f"Verified GitHub org '{org['name']}' & repo '{repo['full_name']}' (Apache-2.0, {len(repo['topics'])} topics, homepage https://audren.xyz).")
+if not isinstance(repo, dict) or not isinstance(org, dict):
+    sys.exit("Error: GitHub repo/org metadata must be JSON objects.")
+if repo.get("homepage") != "https://audren.xyz":
+    sys.exit(f"Error: Repo homepage mismatch: {repo.get('homepage')!r}")
+if not isinstance(repo.get("description"), str) or not repo["description"].strip():
+    sys.exit("Error: Repo description is empty")
+lic = repo.get("license")
+if not isinstance(lic, dict) or lic.get("spdx_id") != "Apache-2.0":
+    sys.exit(f"Error: Repo SPDX license mismatch: {lic!r}")
+topics = repo.get("topics")
+if not isinstance(topics, list) or len(topics) < 6 or not all(isinstance(t, str) and t.strip() for t in topics):
+    sys.exit(f"Error: Repo topics too sparse or malformed: {topics!r}")
+if org.get("name") != "Audren":
+    sys.exit(f"Error: Org display name mismatch: {org.get('name')!r}")
+if org.get("blog") != "https://audren.xyz":
+    sys.exit(f"Error: Org blog mismatch: {org.get('blog')!r}")
+if not isinstance(org.get("description"), str) or not org["description"].strip():
+    sys.exit("Error: Org description is empty")
+full_name = repo.get("full_name")
+if not isinstance(full_name, str) or not full_name.strip():
+    sys.exit(f"Error: Repo full_name missing: {full_name!r}")
+print(
+    f"Verified GitHub org '{org['name']}' & repo '{full_name}' "
+    f"({lic['spdx_id']}, {len(topics)} topics, homepage {repo['homepage']})."
+)
 PY
   fi
 }
@@ -2615,17 +2640,31 @@ if not rec_slot.isdigit() or int(rec_slot) <= 0 or rec_slot != smoke_slot:
 live_genesis = devnet_rpc_call("getGenesisHash", [])
 if live_genesis != DEVNET_GENESIS:
     sys.exit(f"Error: configured Devnet RPC returned unexpected genesisHash ({live_genesis!r} != {DEVNET_GENESIS}).")
+STRICT_B64 = re.compile(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
+def decode_strict_b64_account(acc, label: str) -> bytes:
+    if not isinstance(acc, dict):
+        sys.exit(f"Error: {label} not found at finalized commitment.")
+    data = acc.get("data")
+    if (
+        not isinstance(data, list)
+        or len(data) != 2
+        or not isinstance(data[0], str)
+        or data[1] != "base64"
+        or len(data[0]) % 4 != 0
+        or STRICT_B64.fullmatch(data[0]) is None
+    ):
+        sys.exit(f"Error: {label} returned malformed base64 account data tuple.")
+    try:
+        return base64.b64decode(data[0], validate=True)
+    except Exception:
+        sys.exit(f"Error: {label} returned invalid base64 account data.")
 prog_acc = (devnet_rpc_call("getAccountInfo", [exp_prog, {"encoding": "base64", "commitment": "finalized"}]) or {}).get("value")
-if not prog_acc or not isinstance(prog_acc.get("data"), list) or not prog_acc["data"]:
-    sys.exit(f"Error: live Devnet program account {exp_prog} not found at finalized commitment.")
-prog_raw = base64.b64decode(prog_acc["data"][0])
+prog_raw = decode_strict_b64_account(prog_acc, f"live Devnet program account {exp_prog}")
 if len(prog_raw) < 36 or struct.unpack_from("<I", prog_raw, 0)[0] != 2:
     sys.exit(f"Error: live Devnet program account {exp_prog} is not an upgradeable BPF Loader Program.")
 pd_addr = b58encode(prog_raw[4:36])
 pd_acc = (devnet_rpc_call("getAccountInfo", [pd_addr, {"encoding": "base64", "commitment": "finalized", "dataSlice": {"offset": 0, "length": 45}}]) or {}).get("value")
-if not pd_acc or not isinstance(pd_acc.get("data"), list) or not pd_acc["data"]:
-    sys.exit(f"Error: live Devnet ProgramData account {pd_addr} not found at finalized commitment.")
-pd_raw = base64.b64decode(pd_acc["data"][0])
+pd_raw = decode_strict_b64_account(pd_acc, f"live Devnet ProgramData account {pd_addr}")
 if len(pd_raw) < 12 or struct.unpack_from("<I", pd_raw, 0)[0] != 3:
     sys.exit(f"Error: live Devnet ProgramData account {pd_addr} has invalid loader state.")
 live_devnet_slot = struct.unpack_from("<Q", pd_raw, 4)[0]
@@ -2999,7 +3038,7 @@ JS
     PROGRAM_DATA_PDA="$("$SOLANA_BIN" program show "$PROGRAM_ID" --url "$RPC_URL" --output json 2>/dev/null | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("programdataAddress", ""))' 2>/dev/null || echo "")"
     if ( umask 077 && "$SOLANA_BIN" program dump "$PROGRAM_ID" "$PREUPGRADE_BACKUP_SO" --url "$RPC_URL" >/dev/null 2>&1 ) && \
        python3 - "$PREUPGRADE_BACKUP_SO" "$PROGRAM_DATA_PDA" "$RPC_URL" <<'PY'
-import base64, hashlib, json, pathlib, struct, sys, urllib.request
+import base64, hashlib, json, pathlib, re, struct, sys, urllib.request
 elf_path, pd_pda, rpc_url = sys.argv[1:]
 b = pathlib.Path(elf_path).read_bytes()
 if len(b) < 64 or b[:4] != b"\x7fELF" or b[4] != 2 or b[5] != 1:
@@ -3030,10 +3069,22 @@ req = urllib.request.Request(
 )
 with urllib.request.urlopen(req, timeout=30) as resp:
     body = json.loads(resp.read().decode("utf-8"))
-acc = (body.get("result") or {}).get("value")
-if not acc or not acc.get("data") or not acc["data"][0]:
-    sys.exit("finalized ProgramData account unreadable")
-pd_raw = base64.b64decode(acc["data"][0])
+acc = (body.get("result") or {}).get("value") if isinstance(body, dict) and isinstance(body.get("result"), dict) else None
+STRICT_B64 = re.compile(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z")
+data = acc.get("data") if isinstance(acc, dict) else None
+if (
+    not isinstance(data, list)
+    or len(data) != 2
+    or not isinstance(data[0], str)
+    or data[1] != "base64"
+    or len(data[0]) % 4 != 0
+    or STRICT_B64.fullmatch(data[0]) is None
+):
+    sys.exit("finalized ProgramData account unreadable or malformed base64 tuple")
+try:
+    pd_raw = base64.b64decode(data[0], validate=True)
+except Exception:
+    sys.exit("finalized ProgramData invalid base64 payload")
 if len(pd_raw) <= 45:
     sys.exit("finalized ProgramData too short")
 onchain_exec = pd_raw[45:]

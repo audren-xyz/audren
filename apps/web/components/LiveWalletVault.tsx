@@ -188,6 +188,7 @@ import {
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
   findLargestUnacceptableCandidate,
+  formatKaminoMaxButtonLabel,
   grossUpT22Fee,
   invertGrossUpT22Fee,
   maxAutoConsolidationMerges,
@@ -16258,11 +16259,14 @@ export function LiveWalletVault({
                             disabled={quotingMaxKamino}
                             onClick={() => void handleClickMaxKamino()}
                           >
-                            {quotingMaxKamino
-                              ? 'Quoting max…'
-                              : useRelayer && kaminoNotes.length > 2
-                                ? 'Max'
-                                : `Max (${formatUnits(useRelayer ? kaminoMaxPair : kaminoDirectReachableMax, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
+                            {formatKaminoMaxButtonLabel({
+                              quoting: quotingMaxKamino,
+                              useRelayer,
+                              noteCount: kaminoNotes.length,
+                              formattedPairMax: formatUnits(kaminoMaxPair, 6),
+                              formattedDirectReachableMax: formatUnits(kaminoDirectReachableMax, 6),
+                              symbol: getTokenMeta(kaminoInMint).symbol,
+                            })}
                           </button>
                         )}
                       </div>

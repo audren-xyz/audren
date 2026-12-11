@@ -1158,18 +1158,115 @@ export async function solveExecMaxAcrossBudgets(params: {
   let bestAmt = 0n
   let hydrated = false
 
-  // Codex R25 #1: Find the largest candidate `<= upperCand` strictly above `floorExclusive` whose
-  // note selection retains >= 1 unit of change (`selectedTotalFor(c) > c`, triggering `outputCount = 2`)
-  // so hybrid micro-subsidy 2-output spends never miss a sponsored candidate 1 unit below an exact pair.
+  // Codex R25 #1 + R26 #1: Find the largest candidate `<= upperCand` strictly above `floorExclusive`
+  // whose note selection retains >= 1 unit of change (`selectedTotalFor(c) > c`, triggering
+  // `outputCount = 2`), with zero hard decrement cap: O(1) fast path -> O(log M) contiguous-run
+  // skip over `achievableTotals` -> unbounded O(log N) exponential backoff + binary search.
   const findLargestPositiveChangeBelow = (
     b: ExecMaxBudgetSpec,
     upperCand: bigint,
     floorExclusive: bigint,
   ): bigint => {
-    let cur = upperCand > U64_MAX ? U64_MAX : upperCand
-    for (let steps = 0; steps < 512 && cur > floorExclusive; steps++) {
+    const hi = upperCand > U64_MAX ? U64_MAX : upperCand
+    const lo = floorExclusive + 1n
+    if (hi < lo) return 0n
+
+    // Fast path: check top 16 integers directly (handles typical wallets in 1-2 calls).
+    let cur = hi
+    const linearLimit = hi - 15n > lo ? hi - 15n : lo
+    while (cur >= linearLimit) {
       if (b.selectedTotalFor(cur) > cur) return cur
       cur -= 1n
+    }
+    if (cur < lo) return 0n
+
+    // Given `foundPos` with `selectedTotalFor(foundPos) === foundSel > foundPos` and an upper
+    // bound `exactBound > foundPos` where `selectedTotalFor(exactBound) <= exactBound`, binary-
+    // search (with plateau jumps `sel - 1`) for the largest positive-change candidate below it.
+    const refineUpperBoundary = (foundPos: bigint, foundSel: bigint, exactBound: bigint): bigint => {
+      let bsLo = foundPos
+      let bsHi = exactBound - 1n
+      if (foundSel - 1n > bsLo && foundSel - 1n <= bsHi) {
+        const jumpCand = foundSel - 1n
+        if (b.selectedTotalFor(jumpCand) > jumpCand) {
+          bsLo = jumpCand
+        }
+      }
+      while (bsLo < bsHi) {
+        const mid = (bsLo + bsHi + 1n) >> 1n
+        const sel = b.selectedTotalFor(mid)
+        if (sel > mid) {
+          bsLo = mid
+          if (sel - 1n > bsLo && sel - 1n <= bsHi) {
+            const jumpCand = sel - 1n
+            if (b.selectedTotalFor(jumpCand) > jumpCand) {
+              bsLo = jumpCand
+            }
+          }
+        } else {
+          bsHi = mid - 1n
+        }
+      }
+      return bsLo
+    }
+
+    // Exact O(log M) contiguous-run skip over `achievableTotals` (distinct, sorted descending).
+    const totals = b.achievableTotals
+    if (totals && totals.length > 0) {
+      let scanCur = cur
+      for (let hops = 0; hops < 64 && scanCur >= lo; hops++) {
+        if (b.selectedTotalFor(scanCur) > scanCur) return scanCur
+        let l = 0
+        let r = totals.length
+        while (l < r) {
+          const m = (l + r) >>> 1
+          if (totals[m]! > scanCur) l = m + 1
+          else r = m
+        }
+        if (l >= totals.length || totals[l]! !== scanCur) {
+          cur = scanCur
+          break
+        }
+        let runLo = l
+        let runHi = totals.length - 1
+        while (runLo < runHi) {
+          const m = (runLo + runHi + 1) >>> 1
+          if (totals[m]! === scanCur - BigInt(m - l)) runLo = m
+          else runHi = m - 1
+        }
+        const runEndVal = totals[runLo]!
+        const checkVal = runEndVal < lo ? lo : runEndVal
+        if (checkVal < scanCur) {
+          const checkSel = b.selectedTotalFor(checkVal)
+          if (checkSel > checkVal) {
+            return refineUpperBoundary(checkVal, checkSel, scanCur)
+          }
+        }
+        const nextGap = runEndVal - 1n
+        if (nextGap < lo) return 0n
+        if (b.selectedTotalFor(nextGap) > nextGap) {
+          return nextGap
+        }
+        scanCur = nextGap - 1n
+        cur = scanCur
+      }
+      if (cur < lo) return 0n
+    }
+
+    // Unbounded O(log N) fallback when `achievableTotals` is absent or truncated:
+    // exponential backoff downward from `cur` until a positive-change point is located, then refine.
+    let prevExact = cur
+    if (b.selectedTotalFor(prevExact) > prevExact) return prevExact
+    let stride = 1n
+    while (prevExact > lo) {
+      const probe = prevExact - stride >= lo ? prevExact - stride : lo
+      const sel = b.selectedTotalFor(probe)
+      if (sel > probe) {
+        return refineUpperBoundary(probe, sel, prevExact)
+      }
+      prevExact = probe
+      if (probe === lo) break
+      stride <<= 1n
     }
     return 0n
   }
@@ -1574,4 +1671,20 @@ export async function solveExecMaxAcrossBudgets(params: {
   }
 
   return { bestAmt, feeMintMismatch: false, sawAmountTooSmall }
+}
+
+// Codex R25 #4 + R26 #6: Single source of truth for the Kamino Max button label so Relayed > 2-note
+// mode never advertises a Direct-only 2-pair ceiling (`kaminoDirectReachableMax`) before quoting.
+export function formatKaminoMaxButtonLabel(params: {
+  quoting: boolean
+  useRelayer: boolean
+  noteCount: number
+  formattedPairMax: string
+  formattedDirectReachableMax: string
+  symbol: string
+}): string {
+  if (params.quoting) return 'Quoting max…'
+  if (params.useRelayer && params.noteCount > 2) return 'Max'
+  const shown = params.useRelayer ? params.formattedPairMax : params.formattedDirectReachableMax
+  return `Max (${shown} ${params.symbol})`
 }

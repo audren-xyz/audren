@@ -55,7 +55,7 @@ case "$CMD" in
     echo "==> Applying secret-redacted string representations to Swift & Kotlin bindings..."
     python3 - <<'PY'
 from pathlib import Path
-import re
+import re, sys
 
 kt_path = Path("packages/kotlin/src/main/kotlin/xyz/audren/sdk/audren_ffi.kt")
 kt = kt_path.read_text(encoding="utf-8")
@@ -185,7 +185,8 @@ for cls, override_code in kt_patches:
         re.S,
     )
     kt_new, count = pattern.subn(rf"\1\n{override_code}\2", kt, count=1)
-    assert count == 1, f"Failed to inject Kotlin toString() redaction for {cls}"
+    if count != 1:
+        sys.exit(f"Error: Failed to inject Kotlin toString() redaction for {cls}")
     kt = kt_new
 kt_path.write_text(kt, encoding="utf-8")
 
@@ -356,7 +357,8 @@ extension FfiOwnedNoteSummary: CustomStringConvertible, CustomDebugStringConvert
 """
 if "extension FfiAudrenKeys: CustomStringConvertible" not in swift:
     anchor = "// swiftlint:enable all"
-    assert anchor in swift, "Missing swiftlint footer in AudrenSDK.swift"
+    if anchor not in swift:
+        sys.exit("Error: Missing swiftlint footer in AudrenSDK.swift")
     swift = swift.replace(anchor, swift_redaction.lstrip("\n") + "\n" + anchor, 1)
     swift_path.write_text(swift, encoding="utf-8")
 PY

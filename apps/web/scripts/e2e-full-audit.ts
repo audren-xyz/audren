@@ -90,6 +90,7 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
   resolveGatewayEffectiveMaxBatchPairs,
   simulateKaminoConsolidatedSelection,
@@ -3675,6 +3676,98 @@ async function main() {
         if (resHyb.bestAmt !== 49_999_998n) {
           throw new Error(`R25 #1 regression: expected 49999998n, got ${resHyb.bestAmt}`)
         }
+
+        // R26 #1: Hybrid Swap Max MUST remain unbounded past 512 consecutive exact pair totals
+        // (both with `achievableTotals`, with truncated `achievableTotals`, without `achievableTotals`,
+        // over a 10,000-step consecutive run, and across mixed settled/pending settlement tiers).
+        const notes515 = [30_000_000n, ...Array.from({ length: 514 }, (_, i) => 20_000_000n - BigInt(i))]
+        const totals515Asc = Array.from(
+          new Set(notes515.flatMap((x, i) => [x, ...notes515.slice(i + 1).map((y) => x + y)])),
+        ).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+        const sel515 = (need: bigint): bigint => {
+          let l = 0
+          let r = totals515Asc.length
+          while (l < r) {
+            const m = (l + r) >>> 1
+            if (totals515Asc[m]! < need) l = m + 1
+            else r = m
+          }
+          return l < totals515Asc.length ? totals515Asc[l]! : 0n
+        }
+        const totals515Desc = [...totals515Asc].reverse()
+        const trunc515Desc = totals515Desc.filter((t) => t !== 49_999_487n)
+        for (const [label, ach] of [
+          ['with_achievableTotals', totals515Desc],
+          ['truncated_achievableTotals', trunc515Desc],
+          ['without_achievableTotals', undefined],
+        ] as const) {
+          const r515 = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [
+              {
+                budget: 50_000_000n,
+                omitNf1: false,
+                omitNf1For: () => false,
+                selectedTotalFor: sel515,
+                ...(ach ? { achievableTotals: ach } : {}),
+              },
+            ],
+            isCurrent: () => true,
+          })
+          if (r515.bestAmt !== 49_999_486n) {
+            throw new Error(`R26 #1 regression (${label}): expected 49999486n, got ${r515.bestAmt}`)
+          }
+        }
+        // 10,000-step consecutive exact plateau without `achievableTotals` -> O(log N) finds 49_990_000n
+        const r10k = await solveExecMaxAcrossBudgets({
+          client: hybClient as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'hybrid',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 50_000_000n,
+              omitNf1: false,
+              omitNf1For: () => false,
+              selectedTotalFor: (need: bigint) => (need >= 49_990_001n ? need : 49_990_001n),
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (r10k.bestAmt !== 49_990_000n) {
+          throw new Error(`R26 #1 regression (10k plateau): expected 49990000n, got ${r10k.bestAmt}`)
+        }
+        // Mixed settled/pending tier: achievableTotals spans [50_000_000..49_999_487] contiguously,
+        // but notes below 49_999_980 are pending so `selectedTotalFor` prefers settled 49_999_980n.
+        // Solver MUST find 49_999_979n (not skip down to 49_999_486n).
+        const rTier = await solveExecMaxAcrossBudgets({
+          client: hybClient as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'hybrid',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 50_000_000n,
+              omitNf1: false,
+              omitNf1For: () => false,
+              selectedTotalFor: (need: bigint) => (need >= 49_999_980n ? need : 49_999_980n),
+              achievableTotals: totals515Desc,
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (rTier.bestAmt !== 49_999_979n) {
+          throw new Error(`R26 #1 regression (settled/pending tier): expected 49999979n, got ${rTier.bestAmt}`)
+        }
       }
 
       // R25 #3: Compliant `free` and `offchain` gateways returning 404/NOT_FOUND on optional
@@ -3820,6 +3913,113 @@ async function main() {
         throw new Error(
           `R23 #6 Preferred-note 35-note regression: max=${prefMax35} sim33=${simPref33?.covered} sim34=${simPref34?.covered}`,
         )
+      }
+
+      // R26 #6: Verify BOTH the Kamino Max button label helper (Direct unpinned/pinned vs Relayed
+      // <= 2 notes vs Relayed > 2 notes plain `Max`) AND that LiveWalletVault.tsx delegates its
+      // rendered Kamino Max button to `formatKaminoMaxButtonLabel(...)` (so restoring the legacy
+      // relayed `Max (34 USDC)` label in LiveWalletVault.tsx fails this suite).
+      {
+        const labelCases: Array<[string, Parameters<typeof formatKaminoMaxButtonLabel>[0], string]> = [
+          [
+            'quoting',
+            {
+              quoting: true,
+              useRelayer: true,
+              noteCount: 35,
+              formattedPairMax: '2',
+              formattedDirectReachableMax: '34',
+              symbol: 'USDC',
+            },
+            'Quoting max…',
+          ],
+          [
+            'direct_unpinned_35',
+            {
+              quoting: false,
+              useRelayer: false,
+              noteCount: 35,
+              formattedPairMax: '2',
+              formattedDirectReachableMax: '34',
+              symbol: 'USDC',
+            },
+            'Max (34 USDC)',
+          ],
+          [
+            'direct_pinned_35',
+            {
+              quoting: false,
+              useRelayer: false,
+              noteCount: 35,
+              formattedPairMax: '2',
+              formattedDirectReachableMax: '33',
+              symbol: 'USDC',
+            },
+            'Max (33 USDC)',
+          ],
+          [
+            'relayed_1_note',
+            {
+              quoting: false,
+              useRelayer: true,
+              noteCount: 1,
+              formattedPairMax: '1',
+              formattedDirectReachableMax: '1',
+              symbol: 'USDC',
+            },
+            'Max (1 USDC)',
+          ],
+          [
+            'relayed_2_notes',
+            {
+              quoting: false,
+              useRelayer: true,
+              noteCount: 2,
+              formattedPairMax: '2',
+              formattedDirectReachableMax: '2',
+              symbol: 'USDC',
+            },
+            'Max (2 USDC)',
+          ],
+          [
+            'relayed_35_notes_plain_max',
+            {
+              quoting: false,
+              useRelayer: true,
+              noteCount: 35,
+              formattedPairMax: '2',
+              formattedDirectReachableMax: '34',
+              symbol: 'USDC',
+            },
+            'Max',
+          ],
+        ]
+        for (const [name, input, expected] of labelCases) {
+          const got = formatKaminoMaxButtonLabel(input)
+          if (got !== expected) {
+            throw new Error(`R26 #6 regression (${name}): expected ${JSON.stringify(expected)}, got ${JSON.stringify(got)}`)
+          }
+        }
+        const liveVaultSrcKamino = await readFile(resolve('components/LiveWalletVault.tsx'), 'utf8')
+        const kaminoBtnIdx = liveVaultSrcKamino.indexOf('handleClickMaxKamino()')
+        if (kaminoBtnIdx < 0) {
+          throw new Error('R26 #6 regression: missing handleClickMaxKamino() button in LiveWalletVault.tsx')
+        }
+        const kaminoBtnEnd = liveVaultSrcKamino.indexOf('</button>', kaminoBtnIdx)
+        const kaminoBtnSlice =
+          kaminoBtnEnd > kaminoBtnIdx ? liveVaultSrcKamino.slice(kaminoBtnIdx, kaminoBtnEnd) : ''
+        if (
+          !kaminoBtnSlice.includes('formatKaminoMaxButtonLabel(') ||
+          !kaminoBtnSlice.includes('quoting: quotingMaxKamino') ||
+          !kaminoBtnSlice.includes('useRelayer') ||
+          !kaminoBtnSlice.includes('noteCount: kaminoNotes.length') ||
+          !kaminoBtnSlice.includes('formattedPairMax: formatUnits(kaminoMaxPair, 6)') ||
+          !kaminoBtnSlice.includes('formattedDirectReachableMax: formatUnits(kaminoDirectReachableMax, 6)')
+        ) {
+          throw new Error(
+            'R26 #6 regression: Kamino Max button in LiveWalletVault.tsx must render via formatKaminoMaxButtonLabel(...)',
+          )
+        }
       }
       const notes19 = mkDistinctNotes(Array.from({ length: 19 }, () => 1_000_000n))
       const max19Pairs2 = computeBestKaminoMergedBudget(
