@@ -353,13 +353,22 @@ function createDevnetBatchFetcher(
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cluster: 'devnet', addresses: chunk, commitment }),
       })
-      const json = (await res.json().catch(() => ({}))) as { accounts?: Array<string | null>; error?: string }
-      if (!res.ok || !json.accounts) {
-        throw new Error(json.error ?? `Devnet RPC batch fetch HTTP ${res.status}`)
+      const json = (await res.json().catch(() => ({}))) as { accounts?: unknown; error?: string }
+      if (!res.ok || !Array.isArray(json.accounts) || json.accounts.length !== chunk.length) {
+        throw new Error(
+          json.error ??
+            `Devnet RPC batch fetch HTTP ${res.status} (${Array.isArray(json.accounts) ? json.accounts.length : 'invalid'} of ${chunk.length} accounts)`,
+        )
       }
       for (let i = 0; i < chunk.length; i++) {
         const b64 = json.accounts[i]
-        out[off + i] = b64 ? fromBase64(b64) : null
+        if (b64 === null) {
+          out[off + i] = null
+        } else if (typeof b64 === 'string' && b64.length > 0) {
+          out[off + i] = fromBase64(b64)
+        } else {
+          throw new Error(`Devnet RPC batch fetch returned invalid account entry at index ${i}`)
+        }
       }
     }
     return out
@@ -1196,7 +1205,7 @@ export function DevnetDemoExperience() {
           error?: string
         }
         if (sandboxEpochRef.current !== startEpoch) return
-        if (!rpcRes.ok || !rpcJson.accounts) {
+        if (!rpcRes.ok || !Array.isArray(rpcJson.accounts) || rpcJson.accounts.length !== 1) {
           throw new Error(rpcJson.error ?? `RPC BundlePage fetch HTTP ${rpcRes.status}`)
         }
         const rawB64 = rpcJson.accounts[0]
@@ -1376,6 +1385,7 @@ export function DevnetDemoExperience() {
         !res.ok ||
         !Array.isArray(json.accounts) ||
         !Array.isArray(json.owners) ||
+        json.accounts.length !== queryAddrs.length ||
         json.owners.length !== json.accounts.length
       ) {
         throw new AudrenBalanceProofError(

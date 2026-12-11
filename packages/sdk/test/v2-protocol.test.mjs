@@ -1837,7 +1837,8 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
     return { map, treeRaw, roots: decodeGlobalRootHistory(rootsRaw), bnPage, mmPage };
   };
 
-  // M09: syncCompactWalletStore commits verifiedNfHorizon so subsequent new-note discovery does NOT rewind to 0
+  // M09: syncCompactWalletStore commits verifiedNfHorizon so subsequent new-note discovery does NOT
+  // rewind historical nullifiers behind the trailing 1-page reorg lookback window.
   const s1 = buildSnapshot(1, 1);
   const store = new CompactWalletStore(0);
   const res1 = await syncCompactWalletStore(
@@ -1851,20 +1852,58 @@ test('Round 2 SDK regressions: verifiedNfHorizon commit (M09), snapshot cap (M10
   assert.equal(store.verifiedNfHorizon, 1n, 'M09: verifiedNfHorizon must commit with atomic sync');
 
   const s2 = buildSnapshot(2, 1);
-  let nfPageFetchedInPass2 = false;
-  const nfAddr = deriveNfPagePdaSync(0, 0n).address;
   const res2 = await syncCompactWalletStore(
     store,
     fvk,
-    async (addrs) => {
-      if (addrs.includes(nfAddr)) nfPageFetchedInPass2 = true;
-      return addrs.map((a) => s2.map.get(a) ?? null);
-    },
+    async (addrs) => addrs.map((a) => s2.map.get(a) ?? null),
     { privacyMode: 'fast' },
   );
   assert.equal(res2.discoveredNotes, 1);
-  assert.equal(nfPageFetchedInPass2, false, 'M09: verified horizon must prevent rewinding historical nullifiers');
-  assert.equal(store.verifiedNfHorizon, 1n);
+  assert.equal(store.nextNfIndex, 1n);
+  assert.equal(store.verifiedNfHorizon, 1n, 'M09: verifiedNfHorizon must remain committed across discovery');
+  // Verify on a multi-page history (nfCount = 1,201 across pages 0..2) that discovering a new note
+  // never rewinds to page 0 (strictly before the 600-nullifier trailing reorg lookback window)!
+  {
+    const sMulti = buildSnapshot(2, 1201);
+    const mkFullNfPage = (seq, count) => {
+      const p = new Uint8Array(NF_PAGE_LEN);
+      const pv = new DataView(p.buffer);
+      p.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+      p[PG_OFF_VERSION] = PROTOCOL_VERSION;
+      pv.setUint32(PG_OFF_POOL_ID, 0, true);
+      pv.setBigUint64(PG_OFF_PAGE_SEQ, BigInt(seq), true);
+      pv.setUint16(PG_OFF_COUNT, count, true);
+      return p;
+    };
+    const nfP0 = deriveNfPagePdaSync(0, 0n).address;
+    const nfP1 = deriveNfPagePdaSync(0, 1n).address;
+    const nfP2 = deriveNfPagePdaSync(0, 2n).address;
+    sMulti.map.set(nfP0, mkFullNfPage(0, 600));
+    sMulti.map.set(nfP1, mkFullNfPage(1, 600));
+    sMulti.map.set(nfP2, mkFullNfPage(2, 1));
+    const multiStore = store.clone();
+    multiStore.nextMemoIndex = 1n;
+    multiStore.notes = multiStore.notes.slice(0, 1);
+    multiStore.nextNfIndex = 1201n;
+    multiStore.verifiedNfHorizon = 1201n;
+    let historicalPage0Fetched = false;
+    const resMulti = await syncCompactWalletStore(
+      multiStore,
+      fvk,
+      async (addrs) => {
+        if (addrs.includes(nfP0)) historicalPage0Fetched = true;
+        return addrs.map((a) => sMulti.map.get(a) ?? null);
+      },
+      { privacyMode: 'fast' },
+    );
+    assert.equal(resMulti.discoveredNotes, 1);
+    assert.equal(
+      historicalPage0Fetched,
+      false,
+      'M09: verified horizon must prevent rewinding historical NullifierPage 0',
+    );
+    assert.equal(multiStore.verifiedNfHorizon, 1201n);
+  }
 
   // M10 & Codex M03: ingesting a future NullifierPage past snapshot nfCount and rewinding must reverse the future spend mark!
   const futureNfPage = new Uint8Array(NF_PAGE_LEN);
@@ -6353,4 +6392,317 @@ test('29. Round 35 scaling & aggregator regressions: SubrootMerkleCache, constan
       }),
     /multi-hop route.*onlyDirectRoutes=true/i,
   );
+});
+
+test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_global fallback, Bedrock refresh direct-route check, clone isolation & slab-boundary cache', async () => {
+  const {
+    AUDREN_AUDITED_SWAP_ROUTERS,
+    ROOT_RING_SLOT,
+    TR_OFF_SUBROOT_COUNT,
+    TR_OFF_STABLE_EPOCH_ID,
+    buildVerifiedOwnedNote,
+    computeBinaryChunk256RootAndSiblings,
+    createBedrockSwapAdapter,
+    deriveStealthOwner,
+    poseidon2Node,
+  } = await import('../dist/index.js');
+
+  const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0).address;
+  const JUP_PROG = AUDREN_AUDITED_SWAP_ROUTERS[0];
+
+  // 1) Codex R35 #3: Bedrock swapInstructions live refresh returning 2-hop plan under onlyDirectRoutes=true MUST reject
+  const brRefreshMultiHop = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/quote')) {
+        return new Response(
+          JSON.stringify({
+            inputMint: WSOL_MINT,
+            outputMint: USDC_MINT,
+            inAmount: '1000',
+            outAmount: '500',
+            otherAmountThreshold: '495',
+            slippageBps: 100,
+            routePlan: [
+              {
+                swapInfo: {
+                  label: 'Orca',
+                  inputMint: WSOL_MINT,
+                  outputMint: USDC_MINT,
+                  inAmount: '1000',
+                  outAmount: '500',
+                },
+                percent: 100,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          slippageBps: 100,
+          routePlan: [
+            {
+              swapInfo: {
+                label: 'Orca',
+                inputMint: WSOL_MINT,
+                outputMint: USDT_MINT,
+                inAmount: '1000',
+                outAmount: '500',
+              },
+              percent: 100,
+            },
+            {
+              swapInfo: {
+                label: 'Meteora',
+                inputMint: USDT_MINT,
+                outputMint: USDC_MINT,
+                inAmount: '500',
+                outAmount: '500',
+              },
+              percent: 100,
+            },
+          ],
+          hops: [{ mint: USDT_MINT, tokenProgram: CLASSIC_TOKEN_PROGRAM_ID }],
+          swapInstruction: {
+            programId: JUP_PROG,
+            accounts: [
+              { pubkey: ESCROW0, isSigner: true, isWritable: false },
+              {
+                pubkey: deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+                isSigner: false,
+                isWritable: true,
+              },
+              {
+                pubkey: deriveAssociatedTokenAddressSync(ESCROW0, USDT_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+                isSigner: false,
+                isWritable: true,
+              },
+              {
+                pubkey: deriveAssociatedTokenAddressSync(ESCROW0, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+                isSigner: false,
+                isWritable: true,
+              },
+            ],
+            data: Buffer.from([1, 2, 3]).toString('base64'),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const brRouter = new AudrenSwapRouter({ customAdapters: [brRefreshMultiHop] });
+  await assert.rejects(
+    () =>
+      brRouter.planPrivateSwap({
+        provider: 'bedrock',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '1000',
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+  );
+
+  // 2) Codex R35 #1, #2, #6, #7, #8: Equal-count fork forward & reverse reconciliation,
+  //    tampered stable peak A_global fallback to live, clone() buffer isolation, and slab-boundary (>1024) extension!
+  const keys = deriveKeysFromSeed(new Uint8Array(32).fill(0x5a));
+  const fvk = exportFullViewingKey(keys);
+  const mintBytes = base58Decode(WSOL_MINT);
+  const assetFr = deriveAssetId(mintBytes);
+  const stealthFr = deriveStealthOwner(keys.spendPk, 77n);
+  const userPreFr = computeDepositUserPre(stealthFr, 99n);
+  const leaf0Fr = computeDepositBundle(userPreFr, assetFr, 10_000_000n, 0n);
+  const leaf0Be = frToBeBytes(leaf0Fr);
+  const nf0Be = frToBeBytes(computeRealNullifier(keys.nk, leaf0Fr, 0));
+
+  const chunk0Leaves = Array.from({ length: 256 }, (_, i) => (i === 0 ? leaf0Fr : BigInt(1000 + i)));
+  const chunk0 = computeBinaryChunk256RootAndSiblings(chunk0Leaves, 0);
+  // Build 1,026 subroots to cross the 1,024-node slab boundary cleanly (height 18 = 1,024 subroots + height 9 = 2 subroots)
+  const subroots = [frToBeBytes(chunk0.root)];
+  for (let i = 1; i < 1026; i++) {
+    subroots.push(frToBeBytes(BigInt(900_000 + i)));
+  }
+  const reduceLevel = (arr) => {
+    let cur = arr.map((b) => frFromBeBytesStrict(b));
+    while (cur.length > 1) {
+      const next = [];
+      for (let i = 0; i < cur.length; i += 2) next.push(poseidon2Node(cur[i], cur[i + 1]));
+      cur = next;
+    }
+    return frToBeBytes(cur[0]);
+  };
+  const peakH18 = reduceLevel(subroots.slice(0, 1024));
+  const peakH9 = reduceLevel(subroots.slice(1024, 1026));
+  const frontierLeaf = frToBeBytes(777_777n);
+
+  const buildTreeAndRoots = (nfCount, stablePeakTamper = false) => {
+    const livePeaks = Array.from({ length: 52 }, () => new Uint8Array(32));
+    livePeaks[2 * 18] = peakH18;
+    livePeaks[2 * 9] = peakH9;
+    livePeaks[0] = frontierLeaf;
+    const stablePeaks = livePeaks.map((p) => p.slice());
+    if (stablePeakTamper) {
+      // Flip one byte in peakH9 (outside note0's h=18 path!) while keeping roots.epochRing.aGlobal unchanged!
+      stablePeaks[2 * 9][31] ^= 1;
+    }
+    const aGlobalLive = computeAGlobalCompressed(livePeaks.map((p) => frFromBeBytesStrict(p)));
+    const totalBundles = BigInt(1026 * 256 + 1);
+    const tree = new Uint8Array(TREE_STATE_LEN);
+    const tv = new DataView(tree.buffer);
+    tree.set(ascii.encode(TREE_MAGIC), TR_OFF_MAGIC);
+    tree[TR_OFF_VERSION] = PROTOCOL_VERSION;
+    tv.setUint32(TR_OFF_POOL_ID, 0, true);
+    tv.setBigUint64(TR_OFF_NEXT_BUNDLE, totalBundles, true);
+    tv.setBigUint64(TR_OFF_SUBROOT_COUNT, 1026n, true);
+    tv.setBigUint64(TR_OFF_NEXT_MEMO, totalBundles, true);
+    tv.setBigUint64(TR_OFF_NF_COUNT, BigInt(nfCount), true);
+    tv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, totalBundles, true);
+    tv.setBigUint64(TR_OFF_STABLE_EPOCH_ID, 1n, true);
+    tree[TR_OFF_DIGITS + 18] = 1;
+    tree[TR_OFF_DIGITS + 9] = 1;
+    tree[TR_OFF_DIGITS + 0] = 1;
+    tree[TR_OFF_STABLE_DIGITS + 18] = 1;
+    tree[TR_OFF_STABLE_DIGITS + 9] = 1;
+    tree[TR_OFF_STABLE_DIGITS + 0] = 1;
+    for (let i = 0; i < 52; i++) {
+      tree.set(livePeaks[i], TR_OFF_LIVE_PEAKS + i * 32);
+      tree.set(stablePeaks[i], TR_OFF_STABLE_PEAKS + i * 32);
+    }
+
+    const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN);
+    const rv = new DataView(rootsRaw.buffer);
+    rootsRaw.set(ascii.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+    rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+    rv.setUint32(RT_OFF_POOL_ID, 0, true);
+    rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT;
+    rv.setUint16(RT_OFF_SLOT_CURSOR, 0, true);
+    rv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+    rv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true);
+    rv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+    rv.setUint32(RT_OFF_EPOCH_INTERVAL, 64, true);
+    rv.setBigUint64(RT_OFF_LATEST_SLOT, 500n, true);
+    rv.setBigUint64(RT_OFF_STABLE_SLOT, 500n, true);
+    rv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 1n, true);
+    rootsRaw.set(aGlobalLive, RT_OFF_SLOT_RING);
+    rv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
+    rootsRaw.set(aGlobalLive, RT_OFF_EPOCH_RING);
+    rootsRaw.fill(0x33, RT_OFF_EPOCH_RING + 48, RT_OFF_EPOCH_RING + 80);
+    rv.setBigUint64(RT_OFF_EPOCH_RING + 80, 500n, true);
+    rootsRaw.fill(0x33, RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SHA256_ROOT + 32);
+    return { tree, rootsRaw, roots: decodeGlobalRootHistory(rootsRaw) };
+  };
+
+  const makeNfPage0 = (prefix16) => {
+    const page = new Uint8Array(NF_PAGE_LEN);
+    const pv = new DataView(page.buffer);
+    page.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
+    page[PG_OFF_VERSION] = PROTOCOL_VERSION;
+    pv.setUint32(PG_OFF_POOL_ID, 0, true);
+    pv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
+    pv.setUint16(PG_OFF_COUNT, 1, true);
+    page.set(prefix16, NF_OFF_PREFIXES);
+    return page;
+  };
+
+  const store = new CompactWalletStore(0, 0n);
+  store.finalizedSubroots = subroots.slice(0, 1024).map((s) => s.slice());
+  // Trigger initial slab build at exact 1,024 boundary, then extend across boundary to 1,026!
+  store.frontierBundleStart = BigInt(1026 * 256);
+  store.frontierBundles = [frontierLeaf.slice()];
+  store.nextMemoIndex = BigInt(1026 * 256 + 1);
+  const note0 = buildVerifiedOwnedNote({
+    poolId: 0,
+    fvk,
+    memoIndex: 0n,
+    meta: { bundleIndex: 0, bundleKind: BUNDLE_KIND_DEPOSIT, slotInBundle: 0 },
+    dec: {
+      tweak: frToBeBytes(77n),
+      blinding: frToBeBytes(99n),
+      mint: mintBytes,
+      amount: 10_000_000n,
+      stealthOwner: frToBeBytes(stealthFr),
+      isDynamic: false,
+      isRefund: false,
+      paymentId: new Uint8Array(14),
+    },
+    bundleLeafBe: leaf0Be,
+    siblingRecord: null,
+  });
+  note0.frozenIntraSiblings = chunk0.siblings.map((s) => frToBeBytes(s));
+  store.notes = [note0];
+  store.finalizedSubroots = subroots.map((s) => s.slice());
+
+  const treePda = deriveTreePdaSync(0).address;
+  const rootsPda = deriveRootsPdaSync(0).address;
+  const nf0Pda = deriveNfPagePdaSync(0, 0n).address;
+  const { tree: treeNf1, rootsRaw: rootsNf1Raw, roots: rootsNf1 } = buildTreeAndRoots(1, false);
+  const unrelatedNfPage = makeNfPage0(new Uint8Array(NF_PREFIX_LEN).fill(0xee));
+  const spentNfPage = makeNfPage0(nf0Be.subarray(0, NF_PREFIX_LEN));
+
+  // Verify clone() buffer isolation (Codex R35 #6)
+  const retainedBeforeSync = store.finalizedSubroots[0];
+  const origByte0 = retainedBeforeSync[0];
+  const cloned = store.clone();
+  cloned.finalizedSubroots[0][0] ^= 0xff;
+  assert.equal(store.finalizedSubroots[0][0], origByte0, 'clone() must not share writable subroot buffers');
+
+  // Sync Fork A (nfCount = 1, unrelated prefix) -> note unspent (10_000_000)
+  const makeBatch = (nfPage) => async (addrs) =>
+    addrs.map((a) =>
+      a === treePda ? treeNf1 : a === rootsPda ? rootsNf1Raw : a === nf0Pda ? nfPage : null,
+    );
+  const resA = await syncCompactWalletStore(store, fvk, makeBatch(unrelatedNfPage));
+  assert.equal(resA.fullyCaughtUp, true);
+  assert.equal(store.unspentNotes().length, 1);
+  // Mutating retained pre-sync reference MUST NOT mutate committed store!
+  retainedBeforeSync[0] ^= 0xff;
+  assert.equal(store.finalizedSubroots[0][0], origByte0, 'pre-sync retained buffer must not mutate committed store');
+
+  // Sync Fork B (equal nfCount = 1, same roots/peaks, wallet nullifier at slot 0) -> MUST mark spent!
+  const resB = await syncCompactWalletStore(store, fvk, makeBatch(spentNfPage));
+  assert.equal(resB.fullyCaughtUp, true);
+  assert.equal(resB.markedSpent, 1);
+  assert.equal(store.unspentNotes().length, 0, 'Codex R35 #1: equal-count fork spend must be detected');
+
+  // Reverse Fork B -> Fork A (equal nfCount = 1, spend rolled back) -> MUST restore spendable!
+  const resBackA = await syncCompactWalletStore(store, fvk, makeBatch(unrelatedNfPage));
+  assert.equal(resBackA.fullyCaughtUp, true);
+  assert.equal(store.unspentNotes().length, 1, 'Codex R35 #1: equal-count fork rollback must restore note');
+
+  // Tampered stable peak outside note0's h=18 path -> MUST reject stable & fall back to valid live (Codex R35 #2)!
+  const { tree: treeTamperedStable, roots: rootsTamperedStable } = buildTreeAndRoots(1, true);
+  const { snapshot: fallbackSnap, paths: fallbackPaths } = store.buildWitnessesFromTreeAndRoots(
+    [store.notes[0]],
+    treeTamperedStable,
+    rootsTamperedStable,
+  );
+  assert.equal(
+    fallbackSnap.ringKind,
+    ROOT_RING_SLOT,
+    'Codex R35 #2: tampered stable peak must fall back cleanly to valid live snapshot',
+  );
+  assert.equal(fallbackPaths[0].peakHeight, 18);
+
+  // Tampered live peak too -> MUST reject cleanly!
+  const treeBothTampered = treeTamperedStable.slice();
+  treeBothTampered[TR_OFF_LIVE_PEAKS + 2 * 9 * 32 + 31] ^= 1;
+  assert.throws(
+    () => store.buildWitnessesFromTreeAndRoots([store.notes[0]], treeBothTampered, rootsTamperedStable),
+    /A_global disagrees/i,
+  );
+  // Suppress unused variable warning for rootsNf1
+  assert.equal(rootsNf1.vkId, VK_ID_DEFAULT);
 });

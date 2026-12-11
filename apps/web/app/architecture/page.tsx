@@ -36,7 +36,7 @@ const ARCHITECTURE_JSON_LD = jsonLdScript({
       '@type': 'TechArticle',
       headline: 'Audren Solana Multi-Asset Shielded Pool (MASP) Specification',
       url: 'https://audren.xyz/architecture/',
-      dateModified: '2026-12-10',
+      dateModified: '2026-12-11',
       author: { '@id': 'https://audren.xyz/#organization' },
       publisher: { '@id': 'https://audren.xyz/#organization' },
       about: [

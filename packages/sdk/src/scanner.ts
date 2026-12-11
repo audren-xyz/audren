@@ -810,7 +810,7 @@ async function syncCompactWalletStoreUnlocked(
   // Fresh CSPRNG 32-byte decoy key per sync call across ALL passes (incl. freeze pass):
   // neither recomputable by the RPC from public TreeState nor linkable across sessions via wallet nk.
   const ephemeralSyncDecoyKey = generateEphemeralSyncDecoyKey();
-  const working = store.cloneForSync();
+  const working = store.clone();
   let highestScannedBundleIndex: bigint | null = null;
 
   // Pass 1A: Sync finalized height-8 SubrootPages
@@ -1208,24 +1208,55 @@ async function syncCompactWalletStoreUnlocked(
   if (memosCaughtUp) {
     working.pruneFrontier(treeHdr.stableBundleIndex);
 
-    // Pass 2: Unconditionally stream all new NullifierPages up to treeHdr.nfCount
-    if (treeHdr.nfCount > working.nextNfIndex) {
-      const startNf = working.nextNfIndex / BigInt(NF_PER_PAGE);
+    // Pass 2: Stream all new NullifierPages up to treeHdr.nfCount AND reconcile a trailing
+    // reorg lookback window (up to 1 full NullifierPage = 600 nullifiers) whenever the wallet
+    // owns notes near the tip, so equal-count fork swaps / rollbacks update spend status cleanly.
+    const nfGap = treeHdr.nfCount > working.nextNfIndex ? treeHdr.nfCount - working.nextNfIndex : 0n;
+    const needsReorgLookback =
+      working.notes.length > 0 &&
+      working.nextNfIndex > 0n &&
+      treeHdr.nfCount > 0n &&
+      nfGap <= BigInt(Math.max(1, MAX_SYNC_PAGES_PER_CALL - 2)) * BigInt(NF_PER_PAGE);
+    if (treeHdr.nfCount > working.nextNfIndex || needsReorgLookback) {
       const endNf = (treeHdr.nfCount - 1n) / BigInt(NF_PER_PAGE);
-      const seqs: bigint[] = [];
-      for (let s = startNf; s <= endNf && seqs.length < MAX_SYNC_PAGES_PER_CALL; s++) seqs.push(s);
-      const pdas = seqs.map((s) => deriveNfPagePdaSync(poolId, s, programId).address);
-      const fetched = await fetchBatchedChecked(fetchBatch, pdas);
-      const pages: PageInput[] = seqs.map((seq, i) => {
-        const raw = fetched[i];
-        if (!raw) throw new Error(`NullifierPage ${seq} missing`);
-        return { pageSeq: seq, data: raw };
-      });
-      markedSpent = working.ingestNullifierPages(pages, treeHdr.nfCount);
-      if (seqs[seqs.length - 1] === endNf && working.nextNfIndex < treeHdr.nfCount) {
-        throw new Error('tail NullifierPage truncated below TreeState.nfCount');
+      if (needsReorgLookback) {
+        const recheckFrom =
+          working.nextNfIndex > BigInt(NF_PER_PAGE)
+            ? working.nextNfIndex - BigInt(NF_PER_PAGE)
+            : 0n;
+        const startNf = recheckFrom / BigInt(NF_PER_PAGE);
+        const windowStart = startNf * BigInt(NF_PER_PAGE);
+        const seqs: bigint[] = [];
+        for (let s = startNf; s <= endNf && seqs.length < MAX_SYNC_PAGES_PER_CALL; s++) seqs.push(s);
+        const pdas = seqs.map((s) => deriveNfPagePdaSync(poolId, s, programId).address);
+        const fetched = await fetchBatchedChecked(fetchBatch, pdas);
+        const pages: PageInput[] = seqs.map((seq, i) => {
+          const raw = fetched[i];
+          if (!raw) throw new Error(`NullifierPage ${seq} missing`);
+          return { pageSeq: seq, data: raw };
+        });
+        markedSpent = working.reconcileNullifierPages(pages, windowStart, treeHdr.nfCount);
+        if (seqs[seqs.length - 1] === endNf && working.nextNfIndex < treeHdr.nfCount) {
+          throw new Error('tail NullifierPage truncated below TreeState.nfCount');
+        }
+        working.verifiedNfHorizon = working.nextNfIndex;
+      } else {
+        const startNf = working.nextNfIndex / BigInt(NF_PER_PAGE);
+        const seqs: bigint[] = [];
+        for (let s = startNf; s <= endNf && seqs.length < MAX_SYNC_PAGES_PER_CALL; s++) seqs.push(s);
+        const pdas = seqs.map((s) => deriveNfPagePdaSync(poolId, s, programId).address);
+        const fetched = await fetchBatchedChecked(fetchBatch, pdas);
+        const pages: PageInput[] = seqs.map((seq, i) => {
+          const raw = fetched[i];
+          if (!raw) throw new Error(`NullifierPage ${seq} missing`);
+          return { pageSeq: seq, data: raw };
+        });
+        markedSpent = working.ingestNullifierPages(pages, treeHdr.nfCount);
+        if (seqs[seqs.length - 1] === endNf && working.nextNfIndex < treeHdr.nfCount) {
+          throw new Error('tail NullifierPage truncated below TreeState.nfCount');
+        }
+        working.verifiedNfHorizon = working.nextNfIndex;
       }
-      working.verifiedNfHorizon = working.nextNfIndex;
     }
   }
 

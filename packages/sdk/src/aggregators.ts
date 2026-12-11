@@ -3163,25 +3163,32 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         validatedUpdatedSlippageBps = checkedLive.effectiveSlippageBps;
       }
       if (Array.isArray(payload.routePlan)) {
+        const normalizedLivePlan = payload.routePlan
+          .filter((item): item is NonNullable<typeof item> =>
+            Boolean(item && typeof item === 'object'),
+          )
+          .map((item) => ({
+            swapInfo: {
+              label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
+              inputMint: item.swapInfo?.inputMint ?? effectiveInputMint,
+              outputMint: item.swapInfo?.outputMint ?? effectiveOutputMint,
+              inAmount: String(item.swapInfo?.inAmount ?? ''),
+              outAmount: String(item.swapInfo?.outAmount ?? ''),
+            },
+          }));
+        if (onlyDirectRoutes) {
+          assertOnlyDirectRouteSatisfied(
+            'bedrock swap-instructions',
+            effectiveInputMint,
+            effectiveOutputMint,
+            normalizedLivePlan,
+          );
+        }
         const effectiveExcluded = req.excludeDexes ?? [];
         const badVenue =
           effectiveExcluded.length > 0
             ? findExcludedCpiVenue(
-                {
-                  routePlan: payload.routePlan
-                    .filter((item): item is NonNullable<typeof item> =>
-                      Boolean(item && typeof item === 'object'),
-                    )
-                    .map((item) => ({
-                      swapInfo: {
-                        label: typeof item.swapInfo?.label === 'string' ? item.swapInfo.label : '',
-                        inputMint: item.swapInfo?.inputMint ?? effectiveInputMint,
-                        outputMint: item.swapInfo?.outputMint ?? effectiveOutputMint,
-                        inAmount: String(item.swapInfo?.inAmount ?? ''),
-                        outAmount: String(item.swapInfo?.outAmount ?? ''),
-                      },
-                    })),
-                },
+                { routePlan: normalizedLivePlan },
                 effectiveExcluded,
               )
             : null;
@@ -3192,16 +3199,16 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
 
       const prebuiltEscrowAtas: RequiredEscrowAta[] = [];
       if (Array.isArray(payload.hops)) {
+        const extraHopMints: string[] = [];
         for (const hop of payload.hops) {
           if (!isPlainObject(hop)) continue;
           const mint = typeof hop.mint === 'string' ? hop.mint.trim() : '';
           const tp = typeof hop.tokenProgram === 'string' ? hop.tokenProgram.trim() : '';
-          if (
-            !mint ||
-            mint === effectiveInputMint ||
-            mint === effectiveOutputMint ||
-            (tp !== CLASSIC_TOKEN_PROGRAM_ID && tp !== TOKEN_2022_PROGRAM_ID)
-          ) {
+          if (!mint || mint === effectiveInputMint || mint === effectiveOutputMint) {
+            continue;
+          }
+          extraHopMints.push(mint);
+          if (tp !== CLASSIC_TOKEN_PROGRAM_ID && tp !== TOKEN_2022_PROGRAM_ID) {
             continue;
           }
           try {
@@ -3215,6 +3222,11 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           } catch {
             // Ignore malformed hop pubkeys; discoverIntermediateEscrowAtas still inspects swapInstruction.
           }
+        }
+        if (onlyDirectRoutes && extraHopMints.length > 0) {
+          throw new Error(
+            `Aggregator "bedrock swap-instructions" returned a multi-hop route (${extraHopMints.join(', ')}) despite onlyDirectRoutes=true`,
+          );
         }
       }
 
@@ -4383,6 +4395,18 @@ export class AudrenSwapRouter {
       quoteResponse: mergedQuoteForAtaDiscovery,
       prebuiltEscrowAtas: built.intermediateEscrowAtas,
     });
+    const quotePinnedDirectOnly =
+      isPlainObject(mergedQuoteForAtaDiscovery) &&
+      isPlainObject(
+        (mergedQuoteForAtaDiscovery as { _audrenQuoteParams?: unknown })._audrenQuoteParams,
+      ) &&
+      (mergedQuoteForAtaDiscovery as { _audrenQuoteParams: { onlyDirectRoutes?: unknown } })
+        ._audrenQuoteParams.onlyDirectRoutes === true;
+    if (quotePinnedDirectOnly && intermediateEscrowAtas.length > 0) {
+      throw new Error(
+        `Aggregator "${providerId}" swap-instructions returned intermediate escrow ATA(s) (${intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
+      );
+    }
 
     return {
       ...built,
@@ -4515,6 +4539,19 @@ export class AudrenSwapRouter {
                 };
               })
           : candQuote.routePlan;
+        if (req.onlyDirectRoutes) {
+          assertOnlyDirectRouteSatisfied(
+            `${candQuote.provider} updatedQuote`,
+            req.inputMint,
+            req.outputMint,
+            refreshedRoutePlan,
+          );
+          if (instructions.intermediateEscrowAtas && instructions.intermediateEscrowAtas.length > 0) {
+            throw new Error(
+              `Aggregator "${candQuote.provider}" updatedQuote required intermediate escrow ATA(s) (${instructions.intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
+            );
+          }
+        }
         // Codex R18 #13: Respect adapter's `nativeProgramAuthoritySupport` default exclusion policy
         // identically to initial quote selection (`quote()` line 3898).
         const candAdapter = this.adapters.get(candQuote.provider);

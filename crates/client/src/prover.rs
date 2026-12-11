@@ -382,11 +382,16 @@ pub fn prove_joinsplit_from_store_with_rng<R: RngCore + CryptoRng>(
         ));
     }
 
-    let (snapshot, mut paths) =
-        store.build_witnesses_from_tree_and_roots(&resolved_notes, tree_raw, root_history)?;
+    let (snapshot, mut paths) = store.build_witnesses_from_tree_and_roots_with_vk(
+        &resolved_notes,
+        tree_raw,
+        root_history,
+        &prover.vk,
+    )?;
     let peaks_fr = snapshot.peaks_fr()?;
     // Verify pre-accumulated A_global matches on-chain GlobalRootHistory before spending prover CPU!
-    let computed_a_global = compute_a_global_compressed(&prover.vk, &peaks_fr);
+    let computed_a_global =
+        crate::store::compute_a_global_cached(&prover.vk, &snapshot.peaks, &peaks_fr);
     if computed_a_global != snapshot.a_global {
         return Err(ClientError::WitnessNotFound(
             "TreeState peaks A_global disagrees with GlobalRootHistory",

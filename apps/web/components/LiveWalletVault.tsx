@@ -192,6 +192,8 @@ import {
   convergeInputSideExecFeeQuote,
   createExactPositiveChangeFinder,
   createKaminoMergedBudgetSpec,
+  computeSwapGrossMinOut,
+  decodeCheckedRpcAccountsChunk,
   extractSwapRouteIntermediateMints,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
@@ -1118,7 +1120,12 @@ async function resolveMintOnChain(
     owners?: Array<string | null>
     error?: string
   }
-  if (!res.ok || !json.accounts) {
+  if (
+    !res.ok ||
+    !Array.isArray(json.accounts) ||
+    json.accounts.length !== 1 ||
+    (Array.isArray(json.owners) && json.owners.length !== 1)
+  ) {
     throw new Error(json.error ?? `Failed to inspect mint ${mintStr}`)
   }
   const owner = json.owners?.[0] ?? null
@@ -1200,13 +1207,18 @@ function createWorkerBatchFetcher(
           commitment,
         }),
       })
-      const json = (await res.json().catch(() => ({}))) as { accounts?: Array<string | null>; error?: string }
-      if (!res.ok || !json.accounts) {
+      const json = (await res.json().catch(() => ({}))) as { accounts?: unknown; error?: string }
+      if (!res.ok) {
         throw new Error(json.error ?? `RPC batch fetch HTTP ${res.status}`)
       }
+      const decodedChunk = decodeCheckedRpcAccountsChunk(
+        json.accounts,
+        chunk.length,
+        fromBase64,
+        'RPC batch fetch',
+      )
       for (let i = 0; i < chunk.length; i++) {
-        const b64 = json.accounts[i]
-        out[off + i] = b64 ? fromBase64(b64) : null
+        out[off + i] = decodedChunk[i]!
       }
     }
     return out
@@ -2004,6 +2016,7 @@ export function LiveWalletVault({
   const [swapQuoteNetIn, setSwapQuoteNetIn] = useState<string | null>(null)
   const [swapInputFeeBps, setSwapInputFeeBps] = useState<number>(0)
   const [swapQuoteOut, setSwapQuoteOut] = useState<string | null>(null)
+  const [swapQuoteMinOut, setSwapQuoteMinOut] = useState<string | null>(null)
   const [swapProviderChoice, setSwapProviderChoice] = useState<'auto' | SwapAggregatorId>('auto')
   const [swapAggregators, setSwapAggregators] = useState<
     Array<{ id: string; name: string; enabled: boolean; configured: boolean }>
@@ -2739,6 +2752,7 @@ export function LiveWalletVault({
 
   const clearSwapQuoteState = useCallback(() => {
     setSwapQuoteOut(null)
+    setSwapQuoteMinOut(null)
     setSwapQuoteRaw(null)
     setSwapQuoteProvider(null)
     setSwapQuoteVenue(null)
@@ -5001,6 +5015,14 @@ export function LiveWalletVault({
             : undefined
         const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
         let activeOutAmt = outAmt
+        let activeMinOutThreshold: string | null =
+          typeof quote.otherAmountThreshold === 'string' &&
+          /^\d+$/.test(quote.otherAmountThreshold.trim())
+            ? quote.otherAmountThreshold.trim()
+            : typeof payloadQuote.otherAmountThreshold === 'string' &&
+                /^\d+$/.test(payloadQuote.otherAmountThreshold.trim())
+              ? payloadQuote.otherAmountThreshold.trim()
+              : null
         let activeResolvedProvider = resolvedProvider
         let activeFirstVenue = firstVenue
         let activePayloadQuote = payloadQuote
@@ -5012,6 +5034,7 @@ export function LiveWalletVault({
               ? (payloadQuote.routePlan as unknown[])
               : []
         setSwapQuoteOut(activeOutAmt)
+        setSwapQuoteMinOut(activeMinOutThreshold)
         setSwapQuoteProvider(activeResolvedProvider)
         setSwapQuoteVenue(activeFirstVenue)
         setSwapQuoteRelayerPubkey(null)
@@ -5030,15 +5053,17 @@ export function LiveWalletVault({
         })
         setSwapQuoteKey(quoteKey)
         const swapUiKey = `${quoteKey}|${buildNotesFingerprint(notesSnap, stableBundleSnap)}`
-        // Codex R33 #2 + Codex R34 #6: Enforce Token-2022 net-output > 0 UNCONDITIONALLY BEFORE
-        // querying the gateway fee endpoint (covering relayed input-side, relayed output-side,
-        // sponsored, gateway-unavailable, AND Direct Self-Pay swaps alike) so a failed gateway fee
-        // lookup can NEVER clear an already-proven zero-net-output block.
+        // Codex R33 #2 + R34 #6 + R35 #4: Enforce Token-2022 net-output > 0 UNCONDITIONALLY BEFORE
+        // querying the gateway fee endpoint using the SDK-validated `otherAmountThreshold` when
+        // present (falling back to slippage floor) so a valid positive guaranteed output is never
+        // falsely blocked and a failed gateway fee lookup can never clear a proven zero-net block.
         const initialOutBig = activeOutAmt ? parseBigIntSafe(activeOutAmt) : null
         if (initialOutBig !== null) {
-          const initialGrossMinRaw = (initialOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
-          const initialGrossMin =
-            initialOutBig > 0n && initialGrossMinRaw === 0n ? 1n : initialGrossMinRaw
+          const initialGrossMin = computeSwapGrossMinOut(
+            initialOutBig,
+            safeSlippage,
+            activeMinOutThreshold,
+          )
           if (computeToken2022NetAmount(initialGrossMin, hydratedOutTransferFee) <= 0n) {
             setSwapFeePreview(null)
             setSwapFeeBlock({
@@ -5088,6 +5113,7 @@ export function LiveWalletVault({
             let probedSwapAtas = initialProbedAtas
             type DirectSwapCandidate = {
               outAmt: string
+              minOutThreshold: string | null
               provider: SwapAggregatorId
               venue: string | null
               payloadQuote: Record<string, unknown>
@@ -5175,8 +5201,17 @@ export function LiveWalletVault({
                       directPayload.routerProgramId.length > 0
                         ? directPayload.routerProgramId
                         : undefined
+                    const directMinOut =
+                      typeof directQ.otherAmountThreshold === 'string' &&
+                      /^\d+$/.test(directQ.otherAmountThreshold.trim())
+                        ? directQ.otherAmountThreshold.trim()
+                        : typeof directPayload.otherAmountThreshold === 'string' &&
+                            /^\d+$/.test(directPayload.otherAmountThreshold.trim())
+                          ? directPayload.otherAmountThreshold.trim()
+                          : null
                     cachedDirectCandidate = {
                       outAmt: directQ.outAmount,
+                      minOutThreshold: directMinOut,
                       provider: directProvider,
                       venue: directVenue,
                       payloadQuote: directPayload,
@@ -5199,6 +5234,7 @@ export function LiveWalletVault({
             }
             const commitDirectSwapCandidate = (cand: DirectSwapCandidate) => {
               activeOutAmt = cand.outAmt
+              activeMinOutThreshold = cand.minOutThreshold
               activeResolvedProvider = cand.provider
               activeFirstVenue = cand.venue
               activePayloadQuote = cand.payloadQuote
@@ -5206,6 +5242,7 @@ export function LiveWalletVault({
               activeRawPlan = cand.rawPlan
               probedSwapAtas = cand.probedAtas
               setSwapQuoteOut(activeOutAmt)
+              setSwapQuoteMinOut(activeMinOutThreshold)
               setSwapQuoteProvider(activeResolvedProvider)
               setSwapQuoteVenue(activeFirstVenue)
               setSwapQuoteRaw(activePayloadQuote)
@@ -5278,11 +5315,17 @@ export function LiveWalletVault({
                   throw err
                 }
               }
-            const evalSwapSafetyCeiling = (routeOutAmt: string, feeAmt: bigint) => {
+            const evalSwapSafetyCeiling = (
+              routeOutAmt: string,
+              feeAmt: bigint,
+              routeMinOutThreshold?: string | null,
+            ) => {
               const parsedOutBig = parseBigIntSafe(routeOutAmt)!
-              const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
-              const previewGrossMin =
-                parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
+              const previewGrossMin = computeSwapGrossMinOut(
+                parsedOutBig,
+                safeSlippage,
+                routeMinOutThreshold,
+              )
               let verdict = checkExecFeeSafetyCeiling({
                 relayerFee: feeAmt,
                 feeOnOutput,
@@ -5499,7 +5542,11 @@ export function LiveWalletVault({
                         directPreview.relayerFee === 0n &&
                         directCand.probedAtas.intermediateMissingCount > 0
                       ) &&
-                      evalSwapSafetyCeiling(directCand.outAmt, directPreview.relayerFee) === 'ok'
+                      evalSwapSafetyCeiling(
+                        directCand.outAmt,
+                        directPreview.relayerFee,
+                        directCand.minOutThreshold,
+                      ) === 'ok'
                     ) {
                       committedDirectRoute = true
                       commitDirectSwapCandidate(directCand)
@@ -5561,7 +5608,11 @@ export function LiveWalletVault({
               // Codex R32 #3 + R33 #2: Enforce the exact 15% wallet safety ceiling & unconditional
               // Token-2022 net-output coverage BEFORE publishing `swapFeePreview` so preview never
               // dispatches a paid merge for a swap that `handleShieldedSwap` will reject.
-              const ceilingVerdict = evalSwapSafetyCeiling(activeOutAmt!, resolvedFee)
+              const ceilingVerdict = evalSwapSafetyCeiling(
+                activeOutAmt!,
+                resolvedFee,
+                activeMinOutThreshold,
+              )
               if (ceilingVerdict !== 'ok') {
                 setSwapFeePreview(null)
                 setSwapFeeBlock({
@@ -5594,13 +5645,9 @@ export function LiveWalletVault({
             if (isSwapQuoteStillActive()) {
               setSwapFeePreview(null)
               const curOutBig = activeOutAmt ? parseBigIntSafe(activeOutAmt) : null
-              const curGrossMinRaw =
-                curOutBig !== null ? (curOutBig * BigInt(10_000 - safeSlippage)) / 10_000n : null
               const curGrossMin =
-                curOutBig !== null && curGrossMinRaw !== null
-                  ? curOutBig > 0n && curGrossMinRaw === 0n
-                    ? 1n
-                    : curGrossMinRaw
+                curOutBig !== null
+                  ? computeSwapGrossMinOut(curOutBig, safeSlippage, activeMinOutThreshold)
                   : null
               if (
                 curGrossMin !== null &&
@@ -9947,6 +9994,7 @@ export function LiveWalletVault({
 
       let activeQuoteRaw: unknown = swapQuoteRaw
       let activeQuoteOut: string = swapQuoteOut
+      let activeQuoteMinOut: string | null = swapQuoteMinOut
       let winningProvider: SwapAggregatorId = swapQuoteProvider ?? 'jupiter'
 
       // Capture the user-approved gross minimum output from the displayed quote BEFORE any
@@ -9956,9 +10004,11 @@ export function LiveWalletVault({
       if (!initialDisplayedQuoteOut || initialDisplayedQuoteOut <= 0n) {
         throw new Error('Swap quote output is unavailable; refresh quote and retry')
       }
-      const rawApprovedGrossMinOut =
-        (initialDisplayedQuoteOut * BigInt(10_000 - safeSlippageBps)) / 10_000n
-      const approvedGrossMinOut = rawApprovedGrossMinOut > 0n ? rawApprovedGrossMinOut : 1n
+      const approvedGrossMinOut = computeSwapGrossMinOut(
+        initialDisplayedQuoteOut,
+        safeSlippageBps,
+        swapQuoteMinOut,
+      )
 
       if (!useRelayer) {
         const expectedNetIn = inMintInfo.transferFee
@@ -10006,6 +10056,19 @@ export function LiveWalletVault({
               ? requoted.rawQuote
               : requoted
           activeQuoteOut = requoted.outAmount
+          activeQuoteMinOut =
+            typeof requoted.otherAmountThreshold === 'string' &&
+            /^\d+$/.test(requoted.otherAmountThreshold.trim())
+              ? requoted.otherAmountThreshold.trim()
+              : activeQuoteRaw &&
+                  typeof activeQuoteRaw === 'object' &&
+                  typeof (activeQuoteRaw as { otherAmountThreshold?: unknown }).otherAmountThreshold ===
+                    'string' &&
+                  /^\d+$/.test(
+                    (activeQuoteRaw as { otherAmountThreshold: string }).otherAmountThreshold.trim(),
+                  )
+                ? (activeQuoteRaw as { otherAmountThreshold: string }).otherAmountThreshold.trim()
+                : null
           if (
             requoted.provider === 'jupiter' ||
             requoted.provider === 'dflow' ||
@@ -10109,6 +10172,11 @@ export function LiveWalletVault({
         }
         activeQuoteOut = builtRoute.updatedQuote.outAmount
         activeQuoteRaw = builtRoute.updatedQuote
+        activeQuoteMinOut =
+          typeof builtRoute.updatedQuote.otherAmountThreshold === 'string' &&
+          /^\d+$/.test(builtRoute.updatedQuote.otherAmountThreshold.trim())
+            ? builtRoute.updatedQuote.otherAmountThreshold.trim()
+            : null
       }
       let routerProg = builtRoute.swapInstruction.programId
       if (!AUDREN_AUDITED_SWAP_ROUTERS.includes(routerProg)) {
@@ -10427,6 +10495,16 @@ export function LiveWalletVault({
                   if (finalDirectOut !== null && finalDirectOut >= approvedGrossMinOut) {
                     activeQuoteRaw = directUpdatedOut ? directBuilt.updatedQuote! : directRaw
                     activeQuoteOut = directUpdatedOut ?? directQuote.outAmount
+                    const directThreshCand = directUpdatedOut
+                      ? directBuilt.updatedQuote?.otherAmountThreshold
+                      : (directQuote.otherAmountThreshold ??
+                        (directRaw && typeof directRaw === 'object'
+                          ? (directRaw as { otherAmountThreshold?: unknown }).otherAmountThreshold
+                          : undefined))
+                    activeQuoteMinOut =
+                      typeof directThreshCand === 'string' && /^\d+$/.test(directThreshCand.trim())
+                        ? directThreshCand.trim()
+                        : null
                     winningProvider = directBuilt.provider ?? directProvider
                     builtRoute = directBuilt
                     routerProg = directBuilt.swapInstruction.programId
@@ -10547,9 +10625,11 @@ export function LiveWalletVault({
           'Live swap quote dropped below your approved minimum guaranteed output. Refresh the quote and click Swap again to approve the new rate.',
         )
       }
-      const routeGrossMinOutRaw = (parsedQuoteOut * BigInt(10_000 - safeSlippageBps)) / 10_000n
-      const routeGrossMinOut =
-        parsedQuoteOut > 0n && routeGrossMinOutRaw === 0n ? 1n : routeGrossMinOutRaw
+      const routeGrossMinOut = computeSwapGrossMinOut(
+        parsedQuoteOut,
+        safeSlippageBps,
+        activeQuoteMinOut,
+      )
       const grossMinOut =
         routeGrossMinOut > approvedGrossMinOut ? routeGrossMinOut : approvedGrossMinOut
       if (grossMinOut <= 0n) {
@@ -16474,9 +16554,11 @@ export function LiveWalletVault({
                           (() => {
                             const parsedOut = parseBigIntSafe(swapQuoteOut)!
                             const safeSlip = clampSlippageBps(swapSlippageBps)
-                            const minGuaranteedGrossRaw = (parsedOut * BigInt(10_000 - safeSlip)) / 10_000n
-                            const minGuaranteedGross =
-                              parsedOut > 0n && minGuaranteedGrossRaw === 0n ? 1n : minGuaranteedGrossRaw
+                            const minGuaranteedGross = computeSwapGrossMinOut(
+                              parsedOut,
+                              safeSlip,
+                              swapQuoteMinOut,
+                            )
                             const matchingSwapFee = activeSwapFeePreview
                             const outputFeeDeduction =
                               matchingSwapFee && effectiveSwapFeeOnOutput ? matchingSwapFee.relayerFee : 0n
@@ -16602,14 +16684,14 @@ export function LiveWalletVault({
                           }
                           const parsedOutAtClick = parseBigIntSafe(swapQuoteOut)
                           const safeSlipAtClick = clampSlippageBps(swapSlippageBps)
-                          const grossMinAtClickRaw =
-                            parsedOutAtClick !== null
-                              ? (parsedOutAtClick * BigInt(10_000 - safeSlipAtClick)) / 10_000n
-                              : null
                           const grossMinAtClick =
-                            grossMinAtClickRaw !== null && parsedOutAtClick !== null && parsedOutAtClick > 0n && grossMinAtClickRaw === 0n
-                              ? 1n
-                              : grossMinAtClickRaw
+                            parsedOutAtClick !== null
+                              ? computeSwapGrossMinOut(
+                                  parsedOutAtClick,
+                                  safeSlipAtClick,
+                                  swapQuoteMinOut,
+                                )
+                              : null
                           const matchingSwapFeeAtClick = activeSwapFeePreview
                           const outFeeAtClick =
                             matchingSwapFeeAtClick && effectiveSwapFeeOnOutput

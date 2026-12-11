@@ -64,84 +64,147 @@ const MAX_SUBROOTS: u64 = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
 const UPPER_SUBROOT_LEVELS: usize = FOREST_HEIGHT - SUBROOT_CHUNK_LEVELS - 1;
 /// Hard bounds on the process-wide public subroot Merkle cache (shared cleanly across repeated
 /// Rust calls and Swift/Kotlin UniFFI JSON round-trips; stores ONLY public on-chain subroot hashes).
+const SUBROOT_SLAB_SHIFT: usize = 10;
+const SUBROOT_SLAB_NODES: usize = 1 << SUBROOT_SLAB_SHIFT; // 1,024 nodes = 32 KiB per slab
+const SUBROOT_SLAB_MASK: usize = SUBROOT_SLAB_NODES - 1;
 const MAX_SUBROOT_CACHE_ENTRIES: usize = 2;
 const MAX_SUBROOT_CACHE_TOTAL_LEAVES: usize = 400_000;
 const MAX_AGLOBAL_CACHE_ENTRIES: usize = 8;
 
-/// Immutable, byte-verified upper Poseidon2 binary tree built over public `finalized_subroots`.
-///
-/// Every height `h >= 8` peak in ANY valid Regular Redundant Binary Forest snapshot (`live` or
-/// `stable`) starts at an exact multiple of `2^(h - 8)` inside `finalized_subroots`, so:
-/// - peak `(h > 8, sr_start)` == `upper_layers[h - 9][sr_start >> (h - 8)]`, and
-/// - witness sibling at height `h > 8` == `upper_layers[h - 9][(sr_idx >> (h - 8)) ^ 1]`.
-///
-/// Tamper safety: every lookup validates exact byte equality against `level0_bytes` (`memcmp`),
-/// so any in-place mutation, replacement, truncation, or untrusted JSON change invalidates
-/// immediately and recomputes honestly.
+/// Immutable, byte-verified upper Poseidon2 binary tree built over public `finalized_subroots`,
+/// stored in reference-counted `1,024`-node slabs (`32 KiB` each) so:
+/// - Extending by `+delta` subroots shares all complete prior slabs via `Arc::clone` (copying at
+///   most the single `<= 32 KiB` partial tail slab per growing level + `O(delta + log N)` hashes),
+/// - Peak `(h > 8, sr_start)` == `upper_node(h - 9, sr_start >> (h - 8))`,
+/// - Witness sibling at height `h > 8` == `upper_node(h - 9, (sr_idx >> (h - 8)) ^ 1)`, and
+/// - Every lookup validates exact byte equality against `level0_slabs` (`O(N)` `memcmp`), so any
+///   in-place mutation, replacement, truncation, or untrusted JSON change invalidates immediately.
 #[derive(Clone)]
 struct SubrootTreeData {
-    level0_bytes: Vec<[u8; 32]>,
-    /// `upper_layers[l]` stores all complete nodes at forest height `9 + l` (`l = 0..17`).
-    upper_layers: [Vec<Fr>; UPPER_SUBROOT_LEVELS],
+    count: usize,
+    level0_slabs: Vec<Arc<Vec<[u8; 32]>>>,
+    upper_counts: [usize; UPPER_SUBROOT_LEVELS],
+    /// `upper_slabs[l]` stores complete nodes at forest height `9 + l` (`l = 0..17`) in 1,024-node slabs.
+    upper_slabs: [Vec<Arc<Vec<Fr>>>; UPPER_SUBROOT_LEVELS],
+}
+
+fn append_slabs_copy<T: Copy>(
+    slabs: &mut Vec<Arc<Vec<T>>>,
+    old_count: usize,
+    new_items: &[T],
+) {
+    if new_items.is_empty() {
+        return;
+    }
+    let full_slabs = old_count >> SUBROOT_SLAB_SHIFT;
+    let old_tail = old_count & SUBROOT_SLAB_MASK;
+    slabs.truncate(full_slabs + usize::from(old_tail > 0));
+    let mut pos = 0usize;
+    if old_tail > 0 {
+        let take = (SUBROOT_SLAB_NODES - old_tail).min(new_items.len());
+        let mut tail = Vec::with_capacity(old_tail + take);
+        tail.extend_from_slice(&slabs[full_slabs][..old_tail]);
+        tail.extend_from_slice(&new_items[..take]);
+        slabs[full_slabs] = Arc::new(tail);
+        pos += take;
+    }
+    while pos < new_items.len() {
+        let take = SUBROOT_SLAB_NODES.min(new_items.len() - pos);
+        let mut slab = Vec::with_capacity(take);
+        slab.extend_from_slice(&new_items[pos..pos + take]);
+        slabs.push(Arc::new(slab));
+        pos += take;
+    }
 }
 
 impl SubrootTreeData {
     fn empty() -> Self {
         Self {
-            level0_bytes: Vec::new(),
-            upper_layers: std::array::from_fn(|_| Vec::new()),
+            count: 0,
+            level0_slabs: Vec::new(),
+            upper_counts: [0; UPPER_SUBROOT_LEVELS],
+            upper_slabs: std::array::from_fn(|_| Vec::new()),
         }
     }
 
+    fn matches_prefix(&self, subroots: &[[u8; 32]], count: usize) -> bool {
+        if self.count < count || subroots.len() < count {
+            return false;
+        }
+        let mut idx = 0usize;
+        for slab in &self.level0_slabs {
+            if idx >= count {
+                break;
+            }
+            let take = slab.len().min(count - idx);
+            if slab[..take] != subroots[idx..idx + take] {
+                return false;
+            }
+            idx += take;
+        }
+        idx == count
+    }
+
+    fn level0_bytes(&self, idx: usize) -> &[u8; 32] {
+        &self.level0_slabs[idx >> SUBROOT_SLAB_SHIFT][idx & SUBROOT_SLAB_MASK]
+    }
+
+    fn upper_node(&self, level: usize, idx: usize) -> Fr {
+        self.upper_slabs[level][idx >> SUBROOT_SLAB_SHIFT][idx & SUBROOT_SLAB_MASK]
+    }
+
     fn extend_from(&mut self, subroots: &[[u8; 32]]) -> Result<(), ClientError> {
-        let old_len = self.level0_bytes.len();
+        let old_len = self.count;
         debug_assert!(subroots.len() >= old_len);
         // Validate every newly appended subroot as a canonical BLS12-381 scalar first.
         let mut new_frs = Vec::with_capacity(subroots.len() - old_len);
         for raw in &subroots[old_len..] {
             new_frs.push(fr_from_be_bytes_strict(raw).ok_or(ClientError::InvalidFieldElement)?);
         }
-        self.level0_bytes.extend_from_slice(&subroots[old_len..]);
+        append_slabs_copy(&mut self.level0_slabs, old_len, &subroots[old_len..]);
+        self.count = subroots.len();
         let d_node = domain_fr(&DOMAIN_NODE);
-        // Level 0 (`h = 9`): pair newly completed leaves from `level0_bytes`.
-        let mut k = self.upper_layers[0].len();
-        let total_l0 = self.level0_bytes.len();
-        if total_l0 / 2 > k {
-            self.upper_layers[0].reserve(total_l0 / 2 - k);
-        }
-        while 2 * k + 1 < total_l0 {
-            let left_idx = 2 * k;
-            let right_idx = left_idx + 1;
-            let left = if left_idx >= old_len {
-                new_frs[left_idx - old_len]
-            } else {
-                fr_from_be_bytes_strict(&self.level0_bytes[left_idx])
-                    .ok_or(ClientError::InvalidFieldElement)?
-            };
-            let right = if right_idx >= old_len {
-                new_frs[right_idx - old_len]
-            } else {
-                fr_from_be_bytes_strict(&self.level0_bytes[right_idx])
-                    .ok_or(ClientError::InvalidFieldElement)?
-            };
-            self.upper_layers[0].push(poseidon2_hash3(left, right, d_node));
-            k += 1;
+        // Level 0 (`h = 9`): pair newly completed leaves from `level0_slabs`.
+        let l0_old = self.upper_counts[0];
+        let l0_target = self.count / 2;
+        if l0_target > l0_old {
+            let mut added = Vec::with_capacity(l0_target - l0_old);
+            for k in l0_old..l0_target {
+                let left_idx = 2 * k;
+                let right_idx = left_idx + 1;
+                let left = if left_idx >= old_len {
+                    new_frs[left_idx - old_len]
+                } else {
+                    fr_from_be_bytes_strict(self.level0_bytes(left_idx))
+                        .ok_or(ClientError::InvalidFieldElement)?
+                };
+                let right = if right_idx >= old_len {
+                    new_frs[right_idx - old_len]
+                } else {
+                    fr_from_be_bytes_strict(self.level0_bytes(right_idx))
+                        .ok_or(ClientError::InvalidFieldElement)?
+                };
+                added.push(poseidon2_hash3(left, right, d_node));
+            }
+            append_slabs_copy(&mut self.upper_slabs[0], l0_old, &added);
+            self.upper_counts[0] = l0_target;
         }
         // Upper levels `l = 1..UPPER_SUBROOT_LEVELS` (`h = 10..=25`).
         for l in 1..UPPER_SUBROOT_LEVELS {
-            let prev_len = self.upper_layers[l - 1].len();
-            let cur_len = self.upper_layers[l].len();
-            if prev_len / 2 <= cur_len {
+            let prev_len = self.upper_counts[l - 1];
+            let cur_old = self.upper_counts[l];
+            let cur_target = prev_len / 2;
+            if cur_target <= cur_old {
                 break;
             }
-            let to_add = prev_len / 2 - cur_len;
-            let mut next_nodes = Vec::with_capacity(to_add);
-            for j in cur_len..(prev_len / 2) {
-                let left = self.upper_layers[l - 1][2 * j];
-                let right = self.upper_layers[l - 1][2 * j + 1];
+            let mut next_nodes = Vec::with_capacity(cur_target - cur_old);
+            for j in cur_old..cur_target {
+                let left = self.upper_node(l - 1, 2 * j);
+                let right = self.upper_node(l - 1, 2 * j + 1);
                 next_nodes.push(poseidon2_hash3(left, right, d_node));
             }
-            self.upper_layers[l].extend(next_nodes);
+            append_slabs_copy(&mut self.upper_slabs[l], cur_old, &next_nodes);
+            self.upper_counts[l] = cur_target;
         }
         Ok(())
     }
@@ -161,10 +224,10 @@ fn get_or_build_subroot_tree(subroots: &[[u8; 32]]) -> Result<Arc<SubrootTreeDat
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // 1. Exact or prefix hit (zero hashing, zero allocation; never evicts a longer matching tree).
-        if let Some(pos) = guard.iter().position(|entry| {
-            entry.level0_bytes.len() >= subroots.len()
-                && entry.level0_bytes[..subroots.len()] == *subroots
-        }) {
+        if let Some(pos) = guard
+            .iter()
+            .position(|entry| entry.matches_prefix(subroots, subroots.len()))
+        {
             let hit = Arc::clone(&guard[pos]);
             if pos + 1 < guard.len() {
                 let item = guard.remove(pos);
@@ -172,14 +235,13 @@ fn get_or_build_subroot_tree(subroots: &[[u8; 32]]) -> Result<Arc<SubrootTreeDat
             }
             return Ok(hit);
         }
-        // 2. Longest strict prefix hit for O(delta + log N) incremental extension outside lock.
+        // 2. Longest strict prefix hit for O(delta + log N) hashing + slab-shared extension outside lock.
         guard
             .iter()
             .filter(|entry| {
-                entry.level0_bytes.len() < subroots.len()
-                    && subroots[..entry.level0_bytes.len()] == entry.level0_bytes[..]
+                entry.count < subroots.len() && entry.matches_prefix(subroots, entry.count)
             })
-            .max_by_key(|entry| entry.level0_bytes.len())
+            .max_by_key(|entry| entry.count)
             .cloned()
     };
 
@@ -195,19 +257,18 @@ fn get_or_build_subroot_tree(subroots: &[[u8; 32]]) -> Result<Arc<SubrootTreeDat
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         // If another thread already cached an equal or longer matching tree while we worked, keep it.
-        if guard.iter().any(|entry| {
-            entry.level0_bytes.len() >= subroots.len()
-                && entry.level0_bytes[..subroots.len()] == *subroots
-        }) {
+        if guard
+            .iter()
+            .any(|entry| entry.matches_prefix(subroots, subroots.len()))
+        {
             return Ok(arc);
         }
         // Replace any strict prefix superseded by this extension.
         guard.retain(|entry| {
-            !(entry.level0_bytes.len() <= subroots.len()
-                && subroots[..entry.level0_bytes.len()] == entry.level0_bytes[..])
+            !(entry.count <= subroots.len() && entry.matches_prefix(subroots, entry.count))
         });
         while guard.len() >= MAX_SUBROOT_CACHE_ENTRIES
-            || guard.iter().map(|e| e.level0_bytes.len()).sum::<usize>() + subroots.len()
+            || guard.iter().map(|e| e.count).sum::<usize>() + subroots.len()
                 > MAX_SUBROOT_CACHE_TOTAL_LEAVES
         {
             if guard.is_empty() {
@@ -227,7 +288,7 @@ fn global_a_global_cache() -> &'static Mutex<Vec<AGlobalCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn compute_a_global_cached(
+pub(crate) fn compute_a_global_cached(
     vk: &ark_groth16::VerifyingKey<ark_bls12_381::Bls12_381>,
     peaks_be: &[[u8; 32]; TOTAL_PEAKS],
     peaks_fr: &[Fr],
@@ -2106,8 +2167,10 @@ impl CompactWalletStore {
                             let tree = subroot_tree.as_ref().ok_or(ClientError::InvalidEncoding(
                                 "missing subroot cache for upper peak",
                             ))?;
-                            tree.upper_layers[h - SUBROOT_CHUNK_LEVELS - 1]
-                                [first_sr >> (h - SUBROOT_CHUNK_LEVELS)]
+                            tree.upper_node(
+                                h - SUBROOT_CHUNK_LEVELS - 1,
+                                first_sr >> (h - SUBROOT_CHUNK_LEVELS),
+                            )
                         };
                         if peak_val != expected_peak {
                             return Err(ClientError::InvalidEncoding(
@@ -2397,6 +2460,131 @@ impl CompactWalletStore {
         Ok(marked)
     }
 
+    /// Re-verify and reconcile a contiguous trailing window `[window_start, max_nf_index)` of
+    /// `NullifierPage`s so equal-count fork changes (where `TreeState.nf_count` does not advance,
+    /// or a recent unfinalized spend is rolled back / reordered on a fork) both mark newly present
+    /// spends AND clear rolled-back spends whose `spent_nf_index` fell inside the re-checked window.
+    pub fn reconcile_nullifier_pages(
+        &mut self,
+        nf_pages: &[(u64, &[u8])],
+        window_start: u64,
+        max_nf_index: Option<u64>,
+    ) -> Result<usize, ClientError> {
+        if nf_pages.is_empty() {
+            return Ok(0);
+        }
+        let mut sorted_raw: Vec<(u64, &[u8])> = nf_pages.to_vec();
+        sorted_raw.sort_by_key(|(seq, _)| *seq);
+        let mut sorted: Vec<(u64, &[u8])> = Vec::with_capacity(sorted_raw.len());
+        for (seq, raw) in sorted_raw {
+            if let Some(&(prev_seq, prev_raw)) = sorted.last() {
+                if prev_seq == seq {
+                    if prev_raw.len() != NF_PAGE_LEN || raw.len() != NF_PAGE_LEN {
+                        return Err(ClientError::InvalidEncoding(
+                            "invalid duplicate NullifierPage length",
+                        ));
+                    }
+                    let c0 = read_u16(prev_raw, PG_OFF_COUNT) as usize;
+                    let c1 = read_u16(raw, PG_OFF_COUNT) as usize;
+                    if c0 > NF_PER_PAGE || c1 > NF_PER_PAGE {
+                        return Err(ClientError::InvalidEncoding(
+                            "NullifierPage count out of range",
+                        ));
+                    }
+                    let overlap = c0.min(c1);
+                    if prev_raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
+                        != raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
+                    {
+                        return Err(ClientError::InvalidEncoding(
+                            "conflicting duplicate NullifierPage in batch",
+                        ));
+                    }
+                    if c1 > c0 {
+                        *sorted.last_mut().unwrap() = (seq, raw);
+                    }
+                    continue;
+                }
+            }
+            sorted.push((seq, raw));
+        }
+
+        let mut prefix_to_notes: HashMap<[u8; NF_PREFIX_LEN], Vec<usize>> = HashMap::new();
+        for (i, n) in self.notes.iter().enumerate() {
+            let mut p = [0u8; NF_PREFIX_LEN];
+            p.copy_from_slice(&n.nullifier[0..NF_PREFIX_LEN]);
+            prefix_to_notes.entry(p).or_default().push(i);
+        }
+
+        let cap_nf = max_nf_index.unwrap_or(u64::MAX);
+        let mut cursor = window_start;
+        let mut found_in_window: HashMap<usize, u64> = HashMap::new();
+
+        for (seq, raw) in sorted {
+            if raw.len() != NF_PAGE_LEN
+                || raw[PG_OFF_MAGIC..PG_OFF_MAGIC + 8] != NF_PAGE_MAGIC
+                || raw[PG_OFF_VERSION] != PROTOCOL_VERSION
+                || read_u32(raw, PG_OFF_POOL_ID) != self.pool_id
+                || read_u64(raw, PG_OFF_PAGE_SEQ) != seq
+            {
+                return Err(ClientError::InvalidEncoding("invalid NullifierPage"));
+            }
+            let cnt = read_u16(raw, PG_OFF_COUNT) as usize;
+            if cnt > NF_PER_PAGE {
+                return Err(ClientError::InvalidEncoding("NullifierPage count out of range"));
+            }
+            let page_base = seq
+                .checked_mul(NF_PER_PAGE as u64)
+                .ok_or(ClientError::InvalidEncoding("NullifierPage seq overflow"))?;
+            if page_base > cursor {
+                return Err(ClientError::InvalidEncoding(
+                    "NullifierPage sequence gap exceeds reconciliation window",
+                ));
+            }
+            let start_slot = cursor.saturating_sub(page_base) as usize;
+            let limit_u64 = (page_base + cnt as u64).min(cap_nf);
+            let limit_slot = limit_u64.saturating_sub(page_base) as usize;
+
+            for slot in start_slot..limit_slot {
+                let nf_idx = page_base + slot as u64;
+                let mut p = [0u8; NF_PREFIX_LEN];
+                p.copy_from_slice(
+                    &raw[NF_OFF_PREFIXES + slot * NF_PREFIX_LEN
+                        ..NF_OFF_PREFIXES + (slot + 1) * NF_PREFIX_LEN],
+                );
+                if let Some(idxs) = prefix_to_notes.get(&p) {
+                    for &ni in idxs {
+                        found_in_window.entry(ni).or_insert(nf_idx);
+                    }
+                }
+                cursor = nf_idx + 1;
+            }
+        }
+
+        let mut marked = 0usize;
+        for (ni, note) in self.notes.iter_mut().enumerate() {
+            if let Some(&found_idx) = found_in_window.get(&ni) {
+                if !note.spent {
+                    note.spent = true;
+                    note.spent_nf_index = Some(found_idx);
+                    marked += 1;
+                } else {
+                    note.spent_nf_index = Some(found_idx);
+                }
+            } else if note.spent {
+                if let Some(spent_idx) = note.spent_nf_index {
+                    if spent_idx >= window_start && spent_idx < cursor {
+                        note.spent = false;
+                        note.spent_nf_index = None;
+                    }
+                }
+            }
+        }
+        if cursor > self.next_nf_index {
+            self.next_nf_index = cursor;
+        }
+        Ok(marked)
+    }
+
     /// Decode live and stable `RootSnapshotChoice`s directly from raw `TreeState` (`4,816 B`) +
     /// `GlobalRootHistory` (`10,144 B`).
     pub fn snapshots_from_tree_and_roots(
@@ -2621,7 +2809,7 @@ impl CompactWalletStore {
                         fr_from_be_bytes_strict(&self.finalized_subroots[sib_idx])
                             .ok_or(ClientError::InvalidFieldElement)?
                     } else {
-                        subroot_tree.upper_layers[level_shift - 1][sib_idx]
+                        subroot_tree.upper_node(level_shift - 1, sib_idx)
                     };
                 }
             }
@@ -2645,40 +2833,82 @@ impl CompactWalletStore {
     }
 
     /// Select ONE shared snapshot (preferring `stable` `epoch_ring`, falling back atomically to
-    /// `live` `slot_ring` for freshly created notes or when pre-seal frontier leaves for `stable`
-    /// were pruned) and build verified `ForestMerklePath`s for every note in `notes`.
-    pub fn build_witnesses_from_tree_and_roots(
+    /// `live` `slot_ring` for freshly created notes, pruned pre-seal frontier leaves, or tampered
+    /// `stable` peaks whose `A_global` disagrees with `GlobalRootHistory`), cryptographically verify
+    /// all 52 peaks against `A_global` under `vk`, and build verified `ForestMerklePath`s for every note.
+    pub fn build_witnesses_from_tree_and_roots_with_vk(
         &self,
         notes: &[&OwnedNote],
         tree_raw: &[u8],
         roots: &GlobalRootHistory,
+        vk: &ark_groth16::VerifyingKey<ark_bls12_381::Bls12_381>,
     ) -> Result<(RootSnapshotChoice, Vec<ForestMerklePath>), ClientError> {
         if notes.is_empty() {
             return Err(ClientError::InvalidEncoding("notes slice must not be empty"));
         }
+        if vk.gamma_abc_g1.len() != 1 + audren_core::TOTAL_PUBLIC_INPUTS {
+            return Err(ClientError::InvalidProofInput(
+                "VerifyingKey gamma_abc_g1 length mismatch",
+            ));
+        }
         let (live, stable) = Self::snapshots_from_tree_and_roots(tree_raw, roots)?;
         let all_in_stable = notes.iter().all(|n| n.bundle_index < stable.bundle_count);
         if all_in_stable && stable.bundle_count > 0 {
-            let mut paths = Vec::with_capacity(notes.len());
-            let mut ok = true;
-            for n in notes {
-                match self.build_witness_for_note(n, &stable) {
-                    Ok(p) => paths.push(p),
-                    Err(_) => {
-                        ok = false;
-                        break;
+            let stable_a_global_ok = stable
+                .peaks_fr()
+                .map(|p_fr| compute_a_global_cached(vk, &stable.peaks, &p_fr) == stable.a_global)
+                .unwrap_or(false);
+            if stable_a_global_ok {
+                let mut paths = Vec::with_capacity(notes.len());
+                let mut ok = true;
+                for n in notes {
+                    match self.build_witness_for_note(n, &stable) {
+                        Ok(p) => paths.push(p),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
+                if ok {
+                    return Ok((stable, paths));
+                }
             }
-            if ok {
-                return Ok((stable, paths));
-            }
+        }
+        let live_peaks_fr = live.peaks_fr()?;
+        if compute_a_global_cached(vk, &live.peaks, &live_peaks_fr) != live.a_global {
+            return Err(ClientError::WitnessNotFound(
+                "TreeState live peaks A_global disagrees with GlobalRootHistory under active VK",
+            ));
         }
         let mut paths = Vec::with_capacity(notes.len());
         for n in notes {
             paths.push(self.build_witness_for_note(n, &live)?);
         }
         Ok((live, paths))
+    }
+
+    /// Select ONE shared snapshot under the canonical `vk_id = 0` verifying key (preferring `stable`
+    /// `epoch_ring`, falling back atomically to `live` `slot_ring` for freshly created notes, pruned
+    /// pre-seal frontier leaves, or tampered `stable` peaks) and build verified `ForestMerklePath`s.
+    /// After a VK rotation (`roots.vk_id != 0`), call [`Self::build_witnesses_from_tree_and_roots_with_vk`].
+    pub fn build_witnesses_from_tree_and_roots(
+        &self,
+        notes: &[&OwnedNote],
+        tree_raw: &[u8],
+        roots: &GlobalRootHistory,
+    ) -> Result<(RootSnapshotChoice, Vec<ForestMerklePath>), ClientError> {
+        if roots.vk_id != audren_core::instruction::VK_ID_DEFAULT {
+            return Err(ClientError::InvalidProofInput(
+                "build_witnesses_from_tree_and_roots_with_vk is required after VK rotation (vk_id != 0)",
+            ));
+        }
+        self.build_witnesses_from_tree_and_roots_with_vk(
+            notes,
+            tree_raw,
+            roots,
+            crate::scanner::default_canonical_vk(),
+        )
     }
 }
 
@@ -4543,7 +4773,7 @@ mod tests {
             (tree, roots)
         };
 
-        let mut subroots: Vec<[u8; 32]> = (0..63u64)
+        let subroots: Vec<[u8; 32]> = (0..63u64)
             .map(|i| if i == 0 { fr_to_be_bytes(&chunk0_root) } else { fill_leaf(20_000 + i) })
             .collect();
         let frontier: Vec<[u8; 32]> = (0..255u64).map(|i| fill_leaf(30_000 + i)).collect();
@@ -4611,8 +4841,7 @@ mod tests {
             "in-place subroot bit flip must bypass cache and fail peak check"
         );
         let mut tampered_mid = store13.clone();
-        subroots[17][31] ^= 1;
-        tampered_mid.finalized_subroots = subroots.clone();
+        tampered_mid.finalized_subroots[17][31] ^= 1;
         assert!(
             tampered_mid.verify_forest_against_tree_and_vk(&tree13, &roots13, vk).is_err(),
             "mid-array subroot mutation must fail peak check"
@@ -4629,5 +4858,103 @@ mod tests {
             store13.verify_forest_against_tree_and_vk(&tree13, &roots13, &bad_vk).is_err(),
             "altered verifying key must miss A_global cache and reject"
         );
+
+        // 5. Codex R35 #2: Tampered occupied stable peak outside note0's path MUST fall back to
+        //    valid `live` snapshot instead of returning a stable snapshot whose A_global mismatches!
+        let mut tree13_bad_stable = tree13.clone();
+        // Flip a byte in stable peak at height 11 (note0 lives under peak height 13)
+        tree13_bad_stable[TR_OFF_STABLE_PEAKS + (2 * 11) * 32 + 31] ^= 1;
+        let (fallback_snap, fallback_paths) = store13
+            .build_witnesses_from_tree_and_roots(&[&store13.notes[0]], &tree13_bad_stable, &roots13)
+            .expect("must fall back cleanly to valid live snapshot");
+        assert_eq!(fallback_snap.ring_kind, ROOT_RING_SLOT);
+        assert_eq!(fallback_paths[0].peak_height, 13);
+        // Tampering BOTH stable AND live peaks must fail closed!
+        let mut tree13_both_bad = tree13_bad_stable.clone();
+        tree13_both_bad[TR_OFF_LIVE_PEAKS + (2 * 11) * 32 + 31] ^= 1;
+        assert!(
+            store13
+                .build_witnesses_from_tree_and_roots(&[&store13.notes[0]], &tree13_both_bad, &roots13)
+                .is_err(),
+            "tampered live A_global must fail closed"
+        );
+
+        // 6. Codex R35 #1: Equal-count fork forward (unspent -> spent) AND reverse (spent -> unspent)
+        //    through full `sync_compact_store_with_batch`!
+        let program_id = solana_address::Address::new_from_array(audren_core::AUDREN_PROGRAM_ID);
+        let (tree_pda, _) = crate::pda::derive_tree_pda(&program_id, 0);
+        let (roots_pda, _) = crate::pda::derive_roots_pda(&program_id, 0);
+        let (nf0_pda, _) = crate::pda::derive_nf_page_pda(&program_id, 0, 0);
+        let (tree_nf1, roots_nf1) = build_snapshot_accounts(12, &subroots[..31], &frontier, 1);
+        let mut roots_nf1_raw = vec![0u8; ROOT_HISTORY_LEN];
+        roots_nf1_raw[0..8].copy_from_slice(&ROOTS_MAGIC);
+        roots_nf1_raw[8] = PROTOCOL_VERSION;
+        roots_nf1_raw[RT_OFF_VK_ID] = audren_core::instruction::VK_ID_DEFAULT;
+        roots_nf1_raw[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots_nf1_raw[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        roots_nf1_raw[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 4]
+            .copy_from_slice(&64u32.to_le_bytes());
+        roots_nf1_raw[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
+        roots_nf1_raw[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&100u64.to_le_bytes());
+        roots_nf1_raw[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
+        roots_nf1_raw[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 48]
+            .copy_from_slice(&roots_nf1.slot_ring[0].a_global);
+        roots_nf1_raw[RT_OFF_SLOT_RING + 48..RT_OFF_SLOT_RING + 56]
+            .copy_from_slice(&100u64.to_le_bytes());
+        roots_nf1_raw[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 48]
+            .copy_from_slice(&roots_nf1.epoch_ring[0].a_global);
+        roots_nf1_raw[RT_OFF_EPOCH_RING + 48..RT_OFF_EPOCH_RING + 80].fill(0x55);
+        roots_nf1_raw[RT_OFF_EPOCH_RING + 80..RT_OFF_EPOCH_RING + 88]
+            .copy_from_slice(&100u64.to_le_bytes());
+        roots_nf1_raw[RT_OFF_LATEST_SHA256_ROOT..RT_OFF_LATEST_SHA256_ROOT + 32].fill(0x55);
+
+        let mut nf_page_other = vec![0u8; NF_PAGE_LEN];
+        nf_page_other[0..8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page_other[8] = PROTOCOL_VERSION;
+        nf_page_other[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        nf_page_other[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].fill(0xee);
+
+        let mut fork_store = store.clone();
+        let sync_fork = |st: &mut CompactWalletStore, nf_bytes: &[u8]| {
+            crate::scanner::sync_compact_store_with_batch(
+                st,
+                &fvk,
+                &program_id,
+                |addrs| {
+                    addrs
+                        .iter()
+                        .map(|a| {
+                            if *a == tree_pda {
+                                Some(tree_nf1.clone())
+                            } else if *a == roots_pda {
+                                Some(roots_nf1_raw.clone())
+                            } else if *a == nf0_pda {
+                                Some(nf_bytes.to_vec())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                },
+                crate::scanner::SyncOptions::default(),
+            )
+            .unwrap()
+        };
+
+        let s_a = sync_fork(&mut fork_store, &nf_page_other);
+        assert!(s_a.fully_caught_up);
+        assert_eq!(fork_store.unspent_notes(None).len(), 1);
+
+        // Equal-count fork B containing note0's nullifier MUST mark spent!
+        let s_b = sync_fork(&mut fork_store, &nf_page);
+        assert!(s_b.fully_caught_up);
+        assert_eq!(s_b.marked_spent, 1);
+        assert!(fork_store.unspent_notes(None).is_empty());
+
+        // Equal-count fork rollback back to Fork A MUST restore spendable!
+        let s_a2 = sync_fork(&mut fork_store, &nf_page_other);
+        assert!(s_a2.fully_caught_up);
+        assert_eq!(fork_store.unspent_notes(None).len(), 1);
     }
 }

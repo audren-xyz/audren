@@ -100,6 +100,52 @@ function parseBigIntSafe(raw: string | null | undefined): bigint | null {
   }
 }
 
+export function computeSwapGrossMinOut(
+  outAmount: bigint,
+  slippageBps: number,
+  otherAmountThreshold?: unknown,
+): bigint {
+  if (outAmount <= 0n) return 0n
+  const clampedSlip = Math.max(0, Math.min(9_999, Math.trunc(slippageBps)))
+  const rawBySlip = (outAmount * BigInt(10_000 - clampedSlip)) / 10_000n
+  const fallbackMin = rawBySlip > 0n ? rawBySlip : 1n
+  const rawThresh =
+    typeof otherAmountThreshold === 'bigint'
+      ? otherAmountThreshold
+      : typeof otherAmountThreshold === 'string' && /^\d+$/.test(otherAmountThreshold.trim())
+        ? BigInt(otherAmountThreshold.trim())
+        : null
+  if (rawThresh !== null && rawThresh > 0n && rawThresh <= outAmount && rawThresh >= fallbackMin) {
+    return rawThresh
+  }
+  return fallbackMin
+}
+
+export function decodeCheckedRpcAccountsChunk(
+  accounts: unknown,
+  expectedLength: number,
+  decodeBase64: (b64: string) => Uint8Array,
+  contextLabel = 'RPC batch fetch',
+): Array<Uint8Array | null> {
+  if (!Array.isArray(accounts) || accounts.length !== expectedLength) {
+    throw new Error(
+      `${contextLabel} returned ${Array.isArray(accounts) ? accounts.length : 'invalid'} accounts for ${expectedLength} requested`,
+    )
+  }
+  const out = new Array<Uint8Array | null>(expectedLength)
+  for (let i = 0; i < expectedLength; i++) {
+    const entry = accounts[i]
+    if (entry === null) {
+      out[i] = null
+    } else if (typeof entry === 'string' && entry.length > 0) {
+      out[i] = decodeBase64(entry)
+    } else {
+      throw new Error(`${contextLabel} returned invalid account entry at index ${i}`)
+    }
+  }
+  return out
+}
+
 // Exact parity with Gateway v1 `pricing.ts:grossUpToken2022Amount` (2 hops)
 export function grossUpT22Fee(
   netRequired: bigint,

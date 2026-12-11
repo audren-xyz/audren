@@ -92,11 +92,13 @@ import {
   checkExecFeeSafetyCeiling,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  computeSwapGrossMinOut,
   convergeInputSideExecFeeQuote,
   createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
+  decodeCheckedRpcAccountsChunk,
   extractSwapRouteIntermediateMints,
   formatKaminoMaxButtonLabel,
   isAmountTooSmallGatewayError,
@@ -5142,6 +5144,45 @@ async function main() {
       } as unknown as Parameters<typeof resolveGatewayEffectiveMaxBatchPairs>[0]
       if (resolveGatewayEffectiveMaxBatchPairs(hybridSubsidyGw, 0n) !== 1) {
         throw new Error('R23 #7 regression: hybrid gateway zero-fee merge must stay capped at 1 pair')
+      }
+
+      // Codex R35 #4: Quoted `otherAmountThreshold = "2"` on `outAmount = "2"` with 50 bps slippage
+      // and a 1% Token-2022 transfer fee capped at 1 base unit leaves net output = 1 (> 0) and MUST NOT
+      // be falsely downgraded to grossMin = 1 / net = 0 (`zero_net_output`).
+      {
+        const { computeToken2022NetAmount } = await import('@audren-xyz/sdk')
+        const grossMin = computeSwapGrossMinOut(2n, 50, '2')
+        const netAfterT22 = computeToken2022NetAmount(grossMin, { bps: 100n, maxFee: 1n })
+        if (grossMin !== 2n || netAfterT22 !== 1n) {
+          throw new Error(
+            `Codex R35 #4 regression: expected grossMin=2n & netAfterT22=1n, got grossMin=${grossMin} net=${netAfterT22}`,
+          )
+        }
+        // Invalid/stale threshold above outAmount or below slippage floor safely falls back
+        if (computeSwapGrossMinOut(1000n, 50, '900') !== 995n) {
+          throw new Error('Codex R35 #4 regression: below-slippage threshold must fall back to 995n')
+        }
+        if (computeSwapGrossMinOut(1000n, 50, '1001') !== 995n) {
+          throw new Error('Codex R35 #4 regression: above-outAmount threshold must fall back to 995n')
+        }
+      }
+
+      // Codex R35 #5: Short `/api/rpc/accounts` response (1 row for 2 requested) MUST throw instead
+      // of silently padding index 1 with `null` (which inflated missing ATA counts).
+      {
+        let shortThrew = false
+        try {
+          decodeCheckedRpcAccountsChunk(['AA=='], 2, (s) => Buffer.from(s, 'base64'))
+        } catch {
+          shortThrew = true
+        }
+        if (!shortThrew) {
+          throw new Error('Codex R35 #5 regression: short accounts batch must throw instead of padding null')
+        }
+        const okChunk = decodeCheckedRpcAccountsChunk(['AA==', null], 2, (s) => Buffer.from(s, 'base64'))
+        if (okChunk.length !== 2 || okChunk[0]?.byteLength !== 1 || okChunk[1] !== null) {
+          throw new Error('Codex R35 #5 regression: valid accounts batch decoded unexpectedly')
+        }
       }
     }
   }

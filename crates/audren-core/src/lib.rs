@@ -1,4 +1,4 @@
-//! Audren Core (v2 — Zero-BN254 BLS12-381 + Hybrid PQ X-Wing) — shared `#![no_std]`
+//! Audren Core (v2 — BLS12-381 + Hybrid PQ X-Wing) — shared `#![no_std]`
 //! constants, HorizenLabs `POSEIDON2_BLS_3_PARAMS` kernel, PDA seeds (`audren_pq1_*`),
 //! offset-checked account layouts (`AUDQ*`), instruction framing (`0x10..=0x19`),
 //! domain separators (`audren/pq1/*`), and canonical error codes.
@@ -20,7 +20,7 @@ pub mod poseidon2;
 /// A 32-byte Solana address, BLS12-381 scalar field element (big-endian), or hash digest.
 pub type Bytes32 = [u8; 32];
 
-/// A 48-byte Zcash-format big-endian compressed BLS12-381 G1 point (`SIMD-0388`).
+/// A 48-byte Zcash-format big-endian compressed BLS12-381 G1 point.
 pub type Bytes48 = [u8; 48];
 
 /// Canonical Audren Mainnet & Devnet Program ID (`AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`).
@@ -28,7 +28,7 @@ pub const AUDREN_PROGRAM_ID: Bytes32 =
     decode_base58("AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3");
 
 /// Protocol version stored in v2 `AUDQ*` accounts
-/// (`2` = Audren v2 zero-BN254 BLS12-381 Groth16 unified `H = 26` Regular Redundant Binary Forest + X-Wing KEM).
+/// (`2` = Audren v2 BLS12-381 Groth16 unified `H = 26` Regular Redundant Binary Forest + X-Wing KEM).
 pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Maximum number of sharded `swap_escrow` PDAs per pool (`0..16`).

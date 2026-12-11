@@ -67,6 +67,7 @@ import {
   SUBROOT_CHUNK_LEVELS,
   SUBROOT_MAGIC,
   SUBROOT_PAGE_LEN,
+  VK_ID_DEFAULT,
   XWING_CT_LEN,
 } from './constants.js';
 import { attachSecretRedaction, tryDecryptMemoEntry, type DecryptedMemo } from './crypto.js';
@@ -115,41 +116,94 @@ const asciiDecoder = new TextDecoder('ascii');
 const MAX_SUBROOTS = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
 const UPPER_SUBROOT_LEVELS = FOREST_HEIGHT - SUBROOT_CHUNK_LEVELS - 1; // 17 levels: h = 9..25
+const SUBROOT_SLAB_SHIFT = 10;
+const SUBROOT_SLAB_NODES = 1 << SUBROOT_SLAB_SHIFT; // 1,024 nodes = 32 KiB per slab
+const SUBROOT_SLAB_MASK = SUBROOT_SLAB_NODES - 1;
 const MAX_SUBROOT_CACHE_ENTRIES = 2;
 const MAX_SUBROOT_CACHE_TOTAL_LEAVES = 400_000;
 const MAX_AGLOBAL_CACHE_ENTRIES = 8;
 const MAX_FRONTIER_CACHE_ENTRIES = 8;
 
 /**
- * Immutable, byte-verified upper Poseidon2 binary tree over public on-chain `finalizedSubroots`.
+ * Immutable, byte-verified upper Poseidon2 binary tree over public on-chain `finalizedSubroots`,
+ * stored in packed 32-byte slabs (`1,024` nodes = `32 KiB` per slab) so:
+ * - Total retained memory stays `<= 25.6 MB` at the `400,000`-subroot cap (zero boxed `bigint` bloat),
+ * - Incremental `+delta` extensions share all complete prior slabs by reference (copying at most
+ *   the single `<= 32 KiB` partial tail slab per growing level + `O(delta + log N)` hashes), and
+ * - Every lookup verifies exact byte equality (`O(N)` `memcmp`) against `level0Slabs` so any
+ *   in-place mutation, replacement, or truncation invalidates immediately.
  *
- * Every height `h >= 8` peak in any valid Regular Redundant Binary Forest snapshot (`live` or
- * `stable`) starts at an exact multiple of `2^(h - 8)` inside `finalizedSubroots`. Every cache
- * hit verifies exact byte equality against `level0Bytes` so any in-place mutation, replacement,
- * or truncation invalidates immediately. Stores ONLY public on-chain subroot hashes (zero keys).
+ * Stores ONLY public on-chain subroot/node hashes (zero secret key material).
  */
 interface SubrootTreeCacheEntry {
   count: number;
-  level0Bytes: Uint8Array;
-  /** `upperLayers[l]` holds all complete nodes at forest height `9 + l` (`l = 0..16`). */
-  upperLayers: bigint[][];
+  level0Slabs: Uint8Array[];
+  upperCounts: number[];
+  /** `upperSlabs[l]` holds packed 32-byte BE slabs of complete nodes at height `9 + l` (`l = 0..16`). */
+  upperSlabs: Uint8Array[][];
 }
 
 const subrootTreeCache: SubrootTreeCacheEntry[] = [];
 const aGlobalCache: Array<{ key: Uint8Array; value: Uint8Array }> = [];
 const verifiedFrontierCache: Uint8Array[] = [];
 
+function readSlabNodeFr(slabs: readonly Uint8Array[], idx: number): bigint {
+  const slab = slabs[idx >>> SUBROOT_SLAB_SHIFT]!;
+  const off = (idx & SUBROOT_SLAB_MASK) * 32;
+  return frFromBeBytesStrict(slab.subarray(off, off + 32));
+}
+
+function appendBytesToSlabs(
+  baseSlabs: readonly Uint8Array[],
+  oldCount: number,
+  items: readonly Uint8Array[],
+  startIdx: number,
+): Uint8Array[] {
+  const addCount = items.length - startIdx;
+  if (addCount <= 0) return baseSlabs.slice();
+  const fullSlabs = oldCount >>> SUBROOT_SLAB_SHIFT;
+  const oldTail = oldCount & SUBROOT_SLAB_MASK;
+  const out = baseSlabs.slice(0, fullSlabs);
+  let pos = startIdx;
+  if (oldTail > 0) {
+    const take = Math.min(SUBROOT_SLAB_NODES - oldTail, items.length - pos);
+    const tail = new Uint8Array((oldTail + take) * 32);
+    tail.set(baseSlabs[fullSlabs]!.subarray(0, oldTail * 32), 0);
+    for (let i = 0; i < take; i++) {
+      tail.set(items[pos + i]!, (oldTail + i) * 32);
+    }
+    out.push(tail);
+    pos += take;
+  }
+  while (pos < items.length) {
+    const take = Math.min(SUBROOT_SLAB_NODES, items.length - pos);
+    const slab = new Uint8Array(take * 32);
+    for (let i = 0; i < take; i++) {
+      slab.set(items[pos + i]!, i * 32);
+    }
+    out.push(slab);
+    pos += take;
+  }
+  return out;
+}
+
 function subrootsMatchPrefix(
   subroots: readonly Uint8Array[],
-  level0Bytes: Uint8Array,
+  level0Slabs: readonly Uint8Array[],
   count: number,
 ): boolean {
-  for (let i = 0; i < count; i++) {
-    const s = subroots[i]!;
-    if (!(s instanceof Uint8Array) || s.byteLength !== 32) return false;
-    const off = i * 32;
-    for (let j = 0; j < 32; j++) {
-      if (s[j] !== level0Bytes[off + j]) return false;
+  let idx = 0;
+  for (let sIdx = 0; idx < count; sIdx++) {
+    const slab = level0Slabs[sIdx]!;
+    const slabNodes = Math.min(slab.byteLength >>> 5, count - idx);
+    for (let k = 0; k < slabNodes; k++) {
+      const s = subroots[idx]!;
+      if (!(s instanceof Uint8Array) || s.byteLength !== 32) return false;
+      const off = k * 32;
+      for (let j = 0; j < 32; j++) {
+        if (s[j] !== slab[off + j]) return false;
+      }
+      idx += 1;
     }
   }
   return true;
@@ -165,42 +219,63 @@ function buildOrExtendSubrootTree(
   for (let i = oldLen; i < newLen; i++) {
     newFrs[i - oldLen] = frFromBeBytesStrict(subroots[i]!);
   }
-  const level0Bytes = new Uint8Array(newLen * 32);
-  if (base && oldLen > 0) {
-    level0Bytes.set(base.level0Bytes.subarray(0, oldLen * 32), 0);
-  }
-  for (let i = oldLen; i < newLen; i++) {
-    level0Bytes.set(subroots[i]!, i * 32);
-  }
-  const upperLayers: bigint[][] = base
-    ? base.upperLayers.map((layer) => layer.slice())
+  const level0Slabs = appendBytesToSlabs(base ? base.level0Slabs : [], oldLen, subroots, oldLen);
+  const upperCounts = base
+    ? base.upperCounts.slice()
+    : new Array<number>(UPPER_SUBROOT_LEVELS).fill(0);
+  const upperSlabs: Uint8Array[][] = base
+    ? base.upperSlabs.map((layer) => layer.slice())
     : Array.from({ length: UPPER_SUBROOT_LEVELS }, () => []);
 
-  const l0 = upperLayers[0]!;
-  let k = l0.length;
-  while (2 * k + 1 < newLen) {
+  const l0Old = upperCounts[0]!;
+  const l0Target = newLen >>> 1;
+  const l0AddedFr: bigint[] = [];
+  const l0AddedBytes: Uint8Array[] = [];
+  for (let k = l0Old; k < l0Target; k++) {
     const leftIdx = 2 * k;
     const rightIdx = leftIdx + 1;
     const left =
-      leftIdx >= oldLen
-        ? newFrs[leftIdx - oldLen]!
-        : frFromBeBytesStrict(level0Bytes.subarray(leftIdx * 32, leftIdx * 32 + 32));
+      leftIdx >= oldLen ? newFrs[leftIdx - oldLen]! : readSlabNodeFr(level0Slabs, leftIdx);
     const right =
-      rightIdx >= oldLen
-        ? newFrs[rightIdx - oldLen]!
-        : frFromBeBytesStrict(level0Bytes.subarray(rightIdx * 32, rightIdx * 32 + 32));
-    l0.push(poseidon2Node(left, right));
-    k += 1;
+      rightIdx >= oldLen ? newFrs[rightIdx - oldLen]! : readSlabNodeFr(level0Slabs, rightIdx);
+    const node = poseidon2Node(left, right);
+    l0AddedFr.push(node);
+    l0AddedBytes.push(frToBeBytes(node));
   }
+  if (l0AddedBytes.length > 0) {
+    upperSlabs[0] = appendBytesToSlabs(upperSlabs[0]!, l0Old, l0AddedBytes, 0);
+    upperCounts[0] = l0Target;
+  }
+
+  let prevOld = l0Old;
+  let prevAddedFr = l0AddedFr;
   for (let l = 1; l < UPPER_SUBROOT_LEVELS; l++) {
-    const prev = upperLayers[l - 1]!;
-    const cur = upperLayers[l]!;
-    const targetLen = prev.length >>> 1;
-    for (let j = cur.length; j < targetLen; j++) {
-      cur.push(poseidon2Node(prev[2 * j]!, prev[2 * j + 1]!));
+    const prevCount = upperCounts[l - 1]!;
+    const curOld = upperCounts[l]!;
+    const curTarget = prevCount >>> 1;
+    if (curTarget <= curOld) break;
+    const prevSlabs = upperSlabs[l - 1]!;
+    const addedFr: bigint[] = [];
+    const addedBytes: Uint8Array[] = [];
+    for (let j = curOld; j < curTarget; j++) {
+      const leftIdx = 2 * j;
+      const rightIdx = leftIdx + 1;
+      const left =
+        leftIdx >= prevOld ? prevAddedFr[leftIdx - prevOld]! : readSlabNodeFr(prevSlabs, leftIdx);
+      const right =
+        rightIdx >= prevOld
+          ? prevAddedFr[rightIdx - prevOld]!
+          : readSlabNodeFr(prevSlabs, rightIdx);
+      const node = poseidon2Node(left, right);
+      addedFr.push(node);
+      addedBytes.push(frToBeBytes(node));
     }
+    upperSlabs[l] = appendBytesToSlabs(upperSlabs[l]!, curOld, addedBytes, 0);
+    upperCounts[l] = curTarget;
+    prevOld = curOld;
+    prevAddedFr = addedFr;
   }
-  return { count: newLen, level0Bytes, upperLayers };
+  return { count: newLen, level0Slabs, upperCounts, upperSlabs };
 }
 
 function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCacheEntry {
@@ -208,14 +283,15 @@ function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCach
   if (n === 0) {
     return {
       count: 0,
-      level0Bytes: new Uint8Array(0),
-      upperLayers: Array.from({ length: UPPER_SUBROOT_LEVELS }, () => []),
+      level0Slabs: [],
+      upperCounts: new Array<number>(UPPER_SUBROOT_LEVELS).fill(0),
+      upperSlabs: Array.from({ length: UPPER_SUBROOT_LEVELS }, () => []),
     };
   }
   // 1. Exact or prefix hit (0 Poseidon2 hashes; never evicts a longer matching tree).
   for (let i = subrootTreeCache.length - 1; i >= 0; i--) {
     const entry = subrootTreeCache[i]!;
-    if (entry.count >= n && subrootsMatchPrefix(subroots, entry.level0Bytes, n)) {
+    if (entry.count >= n && subrootsMatchPrefix(subroots, entry.level0Slabs, n)) {
       if (i !== subrootTreeCache.length - 1) {
         subrootTreeCache.splice(i, 1);
         subrootTreeCache.push(entry);
@@ -223,13 +299,13 @@ function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCach
       return entry;
     }
   }
-  // 2. Longest strict prefix hit for O(delta + log N) incremental extension.
+  // 2. Longest strict prefix hit for O(delta + log N) incremental hashing + slab-shared extension.
   let bestPrefix: SubrootTreeCacheEntry | null = null;
   for (const entry of subrootTreeCache) {
     if (
       entry.count < n &&
       (!bestPrefix || entry.count > bestPrefix.count) &&
-      subrootsMatchPrefix(subroots, entry.level0Bytes, entry.count)
+      subrootsMatchPrefix(subroots, entry.level0Slabs, entry.count)
     ) {
       bestPrefix = entry;
     }
@@ -239,7 +315,7 @@ function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCach
     // Drop any strict prefix superseded by this extension.
     for (let i = subrootTreeCache.length - 1; i >= 0; i--) {
       const entry = subrootTreeCache[i]!;
-      if (entry.count <= n && subrootsMatchPrefix(subroots, entry.level0Bytes, entry.count)) {
+      if (entry.count <= n && subrootsMatchPrefix(subroots, entry.level0Slabs, entry.count)) {
         subrootTreeCache.splice(i, 1);
       }
     }
@@ -255,6 +331,23 @@ function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCach
     subrootTreeCache.push(built);
   }
   return built;
+}
+
+function clone32Packed(src: readonly Uint8Array[]): Uint8Array[] {
+  const n = src.length;
+  if (n === 0) return [];
+  const buf = new Uint8Array(n * 32);
+  const out = new Array<Uint8Array>(n);
+  for (let i = 0; i < n; i++) {
+    const item = src[i]!;
+    if (!(item instanceof Uint8Array) || item.byteLength !== 32) {
+      throw new RangeError(`Expected 32-byte entry at index ${i}`);
+    }
+    const off = i * 32;
+    buf.set(item, off);
+    out[i] = buf.subarray(off, off + 32);
+  }
+  return out;
 }
 
 /**
@@ -1050,26 +1143,9 @@ export class CompactWalletStore {
 
   clone(): CompactWalletStore {
     const c = new CompactWalletStore(this.poolId, this.birthdaySlot);
-    c.finalizedSubroots = this.finalizedSubroots.map((s) => copyOwnedBytes(s));
+    c.finalizedSubroots = clone32Packed(this.finalizedSubroots);
     c.frontierBundleStart = this.frontierBundleStart;
-    c.frontierBundles = this.frontierBundles.map((b) => copyOwnedBytes(b));
-    c.nextMemoIndex = this.nextMemoIndex;
-    c.nextNfIndex = this.nextNfIndex;
-    c.verifiedNfHorizon = this.verifiedNfHorizon;
-    c.notes = this.notes.map(cloneNote);
-    return c;
-  }
-
-  /**
-   * Internal sync staging clone that avoids allocating hundreds of thousands of copies of
-   * immutable 32-byte `finalizedSubroots` entries while keeping rollback atomicity intact.
-   * (`ingestSubrootPages` never mutates existing subroot elements in place.)
-   */
-  cloneForSync(): CompactWalletStore {
-    const c = new CompactWalletStore(this.poolId, this.birthdaySlot);
-    c.finalizedSubroots = this.finalizedSubroots.slice();
-    c.frontierBundleStart = this.frontierBundleStart;
-    c.frontierBundles = this.frontierBundles.slice();
+    c.frontierBundles = clone32Packed(this.frontierBundles);
     c.nextMemoIndex = this.nextMemoIndex;
     c.nextNfIndex = this.nextNfIndex;
     c.verifiedNfHorizon = this.verifiedNfHorizon;
@@ -1463,8 +1539,8 @@ export class CompactWalletStore {
       }
     }
 
-    const staged = this.cloneForSync();
-    for (const leaf of toAppend) staged.frontierBundles.push(leaf);
+    const staged = this.clone();
+    for (const leaf of toAppend) staged.frontierBundles.push(copyOwnedBytes(leaf));
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
   }
@@ -1873,7 +1949,7 @@ export class CompactWalletStore {
       }
     }
 
-    const staged = this.cloneForSync();
+    const staged = this.clone();
     for (const note of newNotes) staged.notes.push(note);
     staged.nextMemoIndex = pendingNextMemo;
     if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
@@ -1995,9 +2071,10 @@ export class CompactWalletStore {
             const peakVal =
               h === SUBROOT_CHUNK_LEVELS
                 ? frFromBeBytesStrict(this.finalizedSubroots[firstSr]!)
-                : subrootTree!.upperLayers[h - SUBROOT_CHUNK_LEVELS - 1]![
-                    firstSr >>> (h - SUBROOT_CHUNK_LEVELS)
-                  ]!;
+                : readSlabNodeFr(
+                    subrootTree!.upperSlabs[h - SUBROOT_CHUNK_LEVELS - 1]!,
+                    firstSr >>> (h - SUBROOT_CHUNK_LEVELS),
+                  );
             if (peakVal !== expectedPeak) {
               throw new Error('SubrootPage entries disagree with TreeState live peak');
             }
@@ -2044,10 +2121,7 @@ export class CompactWalletStore {
     }
     const spk = frFromBeBytesStrict(fvk.spendPk);
     const nk = frFromBeBytesStrict(fvk.nk);
-    // `authenticateNotesWithFvk` only mutates `notes`, `nextNfIndex`, and `verifiedNfHorizon`;
-    // shallow-staging the immutable `finalizedSubroots` & `frontierBundles` arrays avoids copying
-    // tens of megabytes of subroot buffers on every warm sync while keeping atomic rollback intact.
-    const staged = this.cloneForSync();
+    const staged = this.clone();
     let promoted = 0;
     for (const note of staged.notes) {
       if (note.bundleIndex >= treeHdr.nextBundleIndex) {
@@ -2165,6 +2239,125 @@ export class CompactWalletStore {
       }
     }
     this.nextNfIndex = pendingNextNf;
+    return marked;
+  }
+
+  /**
+   * Re-verify and reconcile a contiguous trailing window `[windowStart, capNf)` of `NullifierPage`s
+   * so equal-count fork changes (where `TreeState.nfCount` does not advance, or a recent spend is
+   * rolled back / reordered on a fork) both mark newly present spends AND unmark rolled-back spends
+   * whose `spentNfIndex` fell inside the re-checked window.
+   */
+  reconcileNullifierPages(
+    nfPages: readonly PageInput[],
+    windowStart: bigint,
+    maxNfIndex?: bigint | null,
+  ): number {
+    if (nfPages.length === 0) return 0;
+    const startIdx = parseStrictU64(windowStart, 'windowStart');
+    const sortedRaw = nfPages
+      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
+      .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
+    const sorted: Array<{ seq: bigint; raw: Uint8Array }> = [];
+    for (const item of sortedRaw) {
+      const last = sorted[sorted.length - 1];
+      if (last && last.seq === item.seq) {
+        if (last.raw.byteLength !== NF_PAGE_LEN || item.raw.byteLength !== NF_PAGE_LEN) {
+          throw new Error('invalid duplicate NullifierPage length');
+        }
+        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
+        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
+        const c0 = v0.getUint16(PG_OFF_COUNT, true);
+        const c1 = v1.getUint16(PG_OFF_COUNT, true);
+        if (c0 > NF_PER_PAGE || c1 > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+        const overlap = Math.min(c0, c1);
+        if (
+          !sliceEqual(last.raw, NF_OFF_PREFIXES, item.raw, NF_OFF_PREFIXES, overlap * NF_PREFIX_LEN)
+        ) {
+          throw new Error('conflicting duplicate NullifierPage in batch');
+        }
+        if (c1 > c0) sorted[sorted.length - 1] = item;
+        continue;
+      }
+      sorted.push(item);
+    }
+
+    const prefixToNotes = new Map<string, number[]>();
+    for (let i = 0; i < this.notes.length; i++) {
+      const key = bytesToHex(this.notes[i]!.nullifier.subarray(0, NF_PREFIX_LEN));
+      const arr = prefixToNotes.get(key);
+      if (arr) arr.push(i);
+      else prefixToNotes.set(key, [i]);
+    }
+
+    const capNf = maxNfIndex !== undefined && maxNfIndex !== null
+      ? parseStrictU64(maxNfIndex, 'maxNfIndex')
+      : U64_MAX;
+    let cursor = startIdx;
+    const foundInWindow = new Map<number, bigint>();
+
+    for (const { seq, raw } of sorted) {
+      if (raw.byteLength !== NF_PAGE_LEN) throw new Error('invalid NullifierPage length');
+      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (
+        readMagic(raw) !== NF_PAGE_MAGIC ||
+        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+      ) {
+        throw new Error('invalid NullifierPage header');
+      }
+      const cnt = v.getUint16(PG_OFF_COUNT, true);
+      if (cnt > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+      const pageBase = seq * BigInt(NF_PER_PAGE);
+      if (pageBase > cursor) {
+        throw new Error('NullifierPage sequence gap exceeds reconciliation window');
+      }
+      const startSlot = cursor > pageBase ? Number(cursor - pageBase) : 0;
+      const pageEnd = pageBase + BigInt(cnt);
+      const limitU64 = pageEnd < capNf ? pageEnd : capNf;
+      const limitSlot = limitU64 > pageBase ? Number(limitU64 - pageBase) : 0;
+
+      for (let slot = startSlot; slot < limitSlot; slot++) {
+        const nfIdx = pageBase + BigInt(slot);
+        const off = NF_OFF_PREFIXES + slot * NF_PREFIX_LEN;
+        const key = bytesToHex(raw.subarray(off, off + NF_PREFIX_LEN));
+        const idxs = prefixToNotes.get(key);
+        if (idxs) {
+          for (const ni of idxs) {
+            if (!foundInWindow.has(ni)) foundInWindow.set(ni, nfIdx);
+          }
+        }
+        cursor = nfIdx + 1n;
+      }
+    }
+
+    let marked = 0;
+    for (let ni = 0; ni < this.notes.length; ni++) {
+      const note = this.notes[ni]!;
+      const foundIdx = foundInWindow.get(ni);
+      if (foundIdx !== undefined) {
+        if (!note.spent) {
+          note.spent = true;
+          note.spentNfIndex = foundIdx;
+          marked++;
+        } else {
+          note.spentNfIndex = foundIdx;
+        }
+      } else if (
+        note.spent &&
+        note.spentNfIndex !== null &&
+        note.spentNfIndex !== undefined &&
+        note.spentNfIndex >= startIdx &&
+        note.spentNfIndex < cursor
+      ) {
+        note.spent = false;
+        note.spentNfIndex = null;
+      }
+    }
+    if (cursor > this.nextNfIndex) {
+      this.nextNfIndex = cursor;
+    }
     return marked;
   }
 
@@ -2313,7 +2506,7 @@ export class CompactWalletStore {
           siblings[h] =
             levelShift === 0
               ? frFromBeBytesStrict(this.finalizedSubroots[sibIdx]!)
-              : subrootTree.upperLayers[levelShift - 1]![sibIdx]!;
+              : readSlabNodeFr(subrootTree.upperSlabs[levelShift - 1]!, sibIdx);
         }
       }
     }
@@ -2329,23 +2522,46 @@ export class CompactWalletStore {
 
   /**
    * Select ONE shared snapshot (preferring `stable` `epochRing`, falling back atomically to `live`
-   * `slotRing` for freshly created notes) and build verified `ForestMerklePath`s for every note.
+   * `slotRing` for freshly created notes or when `stable` peaks disagree with `stable.aGlobal`) and
+   * build verified `ForestMerklePath`s for every note.
+   *
+   * Cryptographically verifies that ALL 52 peaks of the returned snapshot accumulate to its
+   * `GlobalRootHistory.aGlobal` under the active VK so tampered peaks outside a note's Merkle path
+   * are never returned to callers or provers.
    */
   buildWitnessesFromTreeAndRoots(
     notes: readonly OwnedNote[],
     treeRaw: Uint8Array,
     roots: GlobalRootHistory,
+    options?: { computeAGlobal?: (peaks: readonly Uint8Array[]) => Uint8Array },
   ): { snapshot: RootSnapshotChoice; paths: ForestMerklePath[] } {
     if (notes.length === 0) throw new Error('notes slice must not be empty');
+    const aGlobalFn =
+      options?.computeAGlobal ??
+      (roots.vkId === VK_ID_DEFAULT
+        ? computeAGlobalCompressedCached
+        : (() => {
+            throw new Error(
+              'buildWitnessesFromTreeAndRoots requires options.computeAGlobal after VK rotation (vkId != 0)',
+            );
+          })());
     const { live, stable } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, roots);
     const allInStable = notes.every((n) => n.bundleIndex < stable.bundleCount);
     if (allInStable && stable.bundleCount > 0n) {
       try {
+        if (!bytesEqual(aGlobalFn(stable.peaks), stable.aGlobal)) {
+          throw new Error('TreeState stable peaks A_global disagrees with GlobalRootHistory');
+        }
         const paths = notes.map((n) => this.buildWitnessForNote(n, stable));
         return { snapshot: stable, paths };
       } catch {
         // Fall through cleanly to `live`
       }
+    }
+    if (!bytesEqual(aGlobalFn(live.peaks), live.aGlobal)) {
+      throw new Error(
+        'TreeState live peaks A_global disagrees with GlobalRootHistory under active VK',
+      );
     }
     const paths = notes.map((n) => this.buildWitnessForNote(n, live));
     return { snapshot: live, paths };

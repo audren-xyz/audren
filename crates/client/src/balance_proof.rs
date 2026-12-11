@@ -671,8 +671,13 @@ pub fn prove_threshold_balance_from_store_with_rng<R: RngCore + CryptoRng>(
 
     for (idx, chunk) in plan.chunks.iter().enumerate() {
         let note_refs: Vec<&OwnedNote> = chunk.notes.iter().collect();
-        let (snap, mut paths): (RootSnapshotChoice, _) =
-            store.build_witnesses_from_tree_and_roots(&note_refs, tree_raw, root_history)?;
+        let (snap, mut paths): (RootSnapshotChoice, _) = store
+            .build_witnesses_from_tree_and_roots_with_vk(
+                &note_refs,
+                tree_raw,
+                root_history,
+                &prover.vk,
+            )?;
         let peaks_fr = snap.peaks_fr()?;
 
         let in0 = chunk.notes[0].to_input_witness(*spend_sk, paths.remove(0))?;

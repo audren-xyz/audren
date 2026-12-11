@@ -769,7 +769,7 @@ export function ArchitectureExperience() {
                 <h2>Post-quantum security, clear boundaries, and what to do today.</h2>
               </div>
               <p>
-                Last reviewed: 2026-12-10. Hash-based note ownership, hybrid post-quantum
+                Last reviewed: 2026-12-11. Hash-based note ownership, hybrid post-quantum
                 confidentiality for supported recipient memos, and classical BLS12-381 spend
                 soundness. BLS12-381 is treated explicitly as an interim classical curve until
                 Solana L1 supports practical single-transaction post-quantum proof verification and

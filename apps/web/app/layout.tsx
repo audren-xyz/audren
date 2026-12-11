@@ -65,7 +65,7 @@ const SITE_JSON_LD = JSON.stringify({
       description:
         'Open-source, permissionless, zero-crank Multi-Asset Shielded Pool (MASP) protocol on Solana for private transfers with 1-tx hybrid PQ X-Wing memos, audren-bearer/v2 claim links, atomic shielded DeFi swaps, optional audren-gateway/v1 fee-payers, selective disclosure receipts, and Mode 3 live BLS12-381 ZK proofs of holdings.',
       publisher: { '@id': 'https://audren.xyz/#organization' },
-      dateModified: '2026-12-10',
+      dateModified: '2026-12-11',
       inLanguage: 'en-US',
     },
     {
@@ -104,7 +104,7 @@ const SITE_JSON_LD = JSON.stringify({
       name: 'Audren Gateway v1 (audren-gateway/v1)',
       version: '2.0.20',
       description:
-        'Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core@2.0.20 (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher) for optional Solana privacy fee-payer Gateways.',
+        'Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core@2.0.21 (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher) for optional Solana privacy fee-payer Gateways.',
       codeRepository: AUDREN.githubGateway,
       url: 'https://audren.xyz/gateways/',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',

@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "2.0.24",
+  "version": "2.0.25",
   "type": "module",
   "sideEffects": false,
   "description": "TypeScript SDK for Audren — hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. Core, WASM prover (@audren-xyz/sdk/prover), worker (@audren-xyz/sdk/worker), and IDLs (@audren-xyz/sdk/idl).",
