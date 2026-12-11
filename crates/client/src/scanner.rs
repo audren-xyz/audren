@@ -113,6 +113,105 @@ pub fn decode_tree_header(data: &[u8]) -> Result<TreeStateHeader, ClientError> {
     TreeStateHeader::decode(data).ok_or(ClientError::InvalidEncoding("invalid TreeState account"))
 }
 
+/// Decode `TreeStateHeader` strictly for `live` fields (including canonical `live_peaks`
+/// and bijective `digits <-> live_peaks` + `subroot_count` checks) while clearing any damaged
+/// `stable` snapshot fields (`stable_bundle_index > next_bundle_index`, non-canonical
+/// `stable_peaks`, `stable_digits[h] > 2`, or broken `stable_digits <-> stable_peaks` bijection)
+/// to `0` so sync, verification, page planning, and Mode 3 witness selection match TypeScript's
+/// `decodeTreeStateWithOptionalStable` parity.
+pub fn decode_tree_header_with_optional_stable(data: &[u8]) -> Result<TreeStateHeader, ClientError> {
+    use audren_core::layout::{
+        TREE_MAGIC, TREE_STATE_LEN, TR_OFF_BUMP, TR_OFF_DIGITS,
+        TR_OFF_LIVE_PEAKS, TR_OFF_MAGIC, TR_OFF_NEXT_BUNDLE, TR_OFF_NEXT_KEM, TR_OFF_NEXT_MEMO,
+        TR_OFF_NEXT_SIBLING, TR_OFF_NF_COUNT, TR_OFF_POOL_ID, TR_OFF_RENT_BUMP,
+        TR_OFF_STABLE_BUNDLE_INDEX, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_EPOCH_ID,
+        TR_OFF_STABLE_PEAKS, TR_OFF_SUBROOT_COUNT, TR_OFF_VERSION,
+    };
+    use crate::store::SUBROOT_CHUNK_LEVELS;
+    if data.len() != TREE_STATE_LEN
+        || data[TR_OFF_MAGIC..TR_OFF_MAGIC + 8] != TREE_MAGIC
+        || data[TR_OFF_VERSION] != PROTOCOL_VERSION
+    {
+        return Err(ClientError::InvalidEncoding("invalid TreeState account"));
+    }
+    let next_bundle_index = read_u64(data, TR_OFF_NEXT_BUNDLE);
+    if next_bundle_index > audren_core::MAX_BUNDLES {
+        return Err(ClientError::InvalidEncoding("invalid TreeState account"));
+    }
+    let subroot_count = read_u64(data, TR_OFF_SUBROOT_COUNT);
+    let mut stable_bundle_index = read_u64(data, TR_OFF_STABLE_BUNDLE_INDEX);
+    let mut stable_epoch_id = read_u64(data, TR_OFF_STABLE_EPOCH_ID);
+    let mut digits = [0u8; audren_core::FOREST_HEIGHT];
+    let mut stable_digits = [0u8; audren_core::FOREST_HEIGHT];
+    let mut stable_valid = stable_bundle_index <= next_bundle_index;
+
+    let mut computed_live = 0u64;
+    let mut computed_stable = 0u64;
+    let mut computed_subroots = 0u64;
+    for h in 0..audren_core::FOREST_HEIGHT {
+        let d = data[TR_OFF_DIGITS + h];
+        if d > 2 {
+            return Err(ClientError::InvalidEncoding("invalid TreeState account"));
+        }
+        digits[h] = d;
+        computed_live += (d as u64) << h;
+        if h >= SUBROOT_CHUNK_LEVELS {
+            computed_subroots += (d as u64) << (h - SUBROOT_CHUNK_LEVELS);
+        }
+        let sd = data[TR_OFF_STABLE_DIGITS + h];
+        stable_digits[h] = sd;
+        if sd > 2 {
+            stable_valid = false;
+        } else if stable_valid {
+            computed_stable += (sd as u64) << h;
+        }
+        for slot in 0..2usize {
+            let idx = 2 * h + slot;
+            let lp = read_32(data, TR_OFF_LIVE_PEAKS + idx * 32);
+            if !audren_core::is_canonical_fr(&lp) {
+                return Err(ClientError::InvalidFieldElement);
+            }
+            if (slot < d as usize) != (lp != [0u8; 32]) {
+                return Err(ClientError::InvalidEncoding(
+                    "TreeState live_digits disagrees with occupied live_peaks",
+                ));
+            }
+            if stable_valid {
+                let sp = read_32(data, TR_OFF_STABLE_PEAKS + idx * 32);
+                if !audren_core::is_canonical_fr(&sp) || (slot < sd as usize) != (sp != [0u8; 32]) {
+                    stable_valid = false;
+                }
+            }
+        }
+    }
+    if computed_live != next_bundle_index || subroot_count != computed_subroots {
+        return Err(ClientError::InvalidEncoding(
+            "TreeState live digits disagree with next_bundle_index/subroot_count",
+        ));
+    }
+    if !stable_valid || computed_stable != stable_bundle_index {
+        stable_bundle_index = 0;
+        stable_epoch_id = 0;
+        stable_digits = [0u8; audren_core::FOREST_HEIGHT];
+    }
+    Ok(TreeStateHeader {
+        version: data[TR_OFF_VERSION],
+        bump: data[TR_OFF_BUMP],
+        rent_bump: data[TR_OFF_RENT_BUMP],
+        pool_id: read_u32(data, TR_OFF_POOL_ID),
+        next_bundle_index,
+        next_sibling_index: read_u64(data, TR_OFF_NEXT_SIBLING),
+        next_memo_index: read_u64(data, TR_OFF_NEXT_MEMO),
+        next_kem_index: read_u64(data, TR_OFF_NEXT_KEM),
+        nf_count: read_u64(data, TR_OFF_NF_COUNT),
+        subroot_count,
+        stable_bundle_index,
+        stable_epoch_id,
+        digits,
+        stable_digits,
+    })
+}
+
 pub fn decode_root_checkpoint(data: &[u8]) -> Result<RootCheckpoint, ClientError> {
     RootCheckpoint::decode(data)
         .ok_or(ClientError::InvalidEncoding("invalid RootCheckpoint account"))
@@ -496,7 +595,7 @@ where
         .and_then(|o| o.clone())
         .ok_or(ClientError::WitnessNotFound("GlobalRootHistory account missing"))?;
 
-    let tree_hdr = decode_tree_header(&tree_raw)?;
+    let mut tree_hdr = decode_tree_header_with_optional_stable(&tree_raw)?;
     if tree_hdr.pool_id != pool_id {
         return Err(ClientError::InvalidEncoding("TreeState pool_id mismatch"));
     }
@@ -526,7 +625,13 @@ where
             "VerifyingKey gamma_abc_g1 length mismatch",
         ));
     }
-    let (live_snap_head, _) = CompactWalletStore::snapshots_from_tree_and_roots(&tree_raw, &root_history)?;
+    let (live_snap_head, stable_snap_head) =
+        CompactWalletStore::snapshots_for_witness_selection(&tree_raw, &root_history)?;
+    if stable_snap_head.is_none() {
+        tree_hdr.stable_bundle_index = 0;
+        tree_hdr.stable_epoch_id = 0;
+        tree_hdr.stable_digits = [0u8; audren_core::FOREST_HEIGHT];
+    }
     let expected_subroot_count: u64 = live_snap_head.digits
         [crate::store::SUBROOT_CHUNK_LEVELS..audren_core::FOREST_HEIGHT]
         .iter()

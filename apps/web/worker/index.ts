@@ -66,6 +66,7 @@ import {
   TRANSACT_FLAG_NEXT_MEMO,
   TRANSACT_FLAG_NEXT_NF,
   TRANSACT_FLAG_NEXT_SIBLING,
+  VK_ID_DEFAULT,
   WITHDRAW_FLAG_UNWRAP_WSOL,
   WSOL_MINT,
   XWING_CT_LEN,
@@ -77,6 +78,7 @@ import {
   buildOpenPageInstruction,
   bytesEqual,
   compileV1Message,
+  computeAGlobalCompressed,
   computeDepositBundle,
   computeDepositUserPre,
   computePageRollovers,
@@ -1861,7 +1863,7 @@ async function fetchPoolSnapshot(
 
   // Fetch [poolPda, rootsPda, treePda, wsolVaultAta] atomically in ONE batched RPC call
   const head = await solanaRpc<{
-    value: Array<{ data: [string, string]; lamports: number } | null>
+    value?: unknown[]
   }>(env, cluster, 'getMultipleAccounts', [
     [poolPda, rootsPda, treePda, wsolVaultAta],
     { encoding: 'base64', commitment: 'confirmed' },
@@ -1870,11 +1872,47 @@ async function fetchPoolSnapshot(
   if (!Array.isArray(head?.value) || head.value.length !== 4) {
     throw new WorkerHttpError(502, 'Solana RPC getMultipleAccounts returned unexpected Pool #0 response', 'RPC_UNAVAILABLE')
   }
-  const poolAcc = head.value[0]
-  const rootsAcc = head.value[1]
-  const treeAcc = head.value[2]
-  const wsolVaultLamports = readSplTokenAmount(head.value[3]?.data?.[0]).toString()
-  if (!poolAcc?.data?.[0]) {
+  const parsePoolRpcRow = (
+    row: unknown,
+    label: string,
+  ): { data: [string, 'base64']; owner: string; lamports?: number | string } | null => {
+    if (row === null) return null
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      Array.isArray(row) ||
+      !Array.isArray((row as { data?: unknown }).data) ||
+      (row as { data: unknown[] }).data.length !== 2 ||
+      typeof (row as { data: unknown[] }).data[0] !== 'string' ||
+      (row as { data: unknown[] }).data[1] !== 'base64' ||
+      !isValidPubkeyStr((row as { owner?: unknown }).owner)
+    ) {
+      throw new WorkerHttpError(502, `Solana RPC returned malformed ${label} account row`, 'RPC_UNAVAILABLE')
+    }
+    return row as { data: [string, 'base64']; owner: string; lamports?: number | string }
+  }
+  const poolAcc = parsePoolRpcRow(head.value[0], 'PoolState')
+  const rootsAcc = parsePoolRpcRow(head.value[1], 'GlobalRootHistory')
+  const treeAcc = parsePoolRpcRow(head.value[2], 'TreeState')
+  const wsolVaultAcc = parsePoolRpcRow(head.value[3], 'WSOL vault')
+  if (wsolVaultAcc) {
+    if (wsolVaultAcc.owner !== CLASSIC_TOKEN_PROGRAM_ID || wsolVaultAcc.data[0].length === 0) {
+      throw new WorkerHttpError(502, 'Solana RPC returned invalid WSOL vault account', 'RPC_UNAVAILABLE')
+    }
+    const wsolBytes = fromBase64(wsolVaultAcc.data[0])
+    if (wsolBytes.byteLength < 165) {
+      throw new WorkerHttpError(502, 'Solana RPC returned truncated WSOL vault account', 'RPC_UNAVAILABLE')
+    }
+  }
+  const wsolVaultLamports = readSplTokenAmount(wsolVaultAcc?.data[0]).toString()
+  if (poolAcc === null) {
+    if (rootsAcc !== null || treeAcc !== null) {
+      throw new WorkerHttpError(
+        503,
+        'Solana RPC returned incomplete Pool #0 state (missing PoolState while TreeState/GlobalRootHistory exist)',
+        'RPC_UNAVAILABLE',
+      )
+    }
     return {
       initialized: false,
       cluster,
@@ -1890,8 +1928,14 @@ async function fetchPoolSnapshot(
       wsolVaultLamports,
     }
   }
+  if (poolAcc.owner !== AUDREN_PROGRAM_ID || poolAcc.data[0].length === 0) {
+    throw new WorkerHttpError(502, 'Solana RPC returned invalid PoolState owner or empty data', 'RPC_UNAVAILABLE')
+  }
 
   const pool = decodePoolState(fromBase64(poolAcc.data[0]))
+  if (pool.poolId !== poolId) {
+    throw new WorkerHttpError(502, 'Solana RPC returned PoolState with mismatched pool_id', 'RPC_UNAVAILABLE')
+  }
   const [epochInfo, page10kRentRaw, memoRentRaw, kemRentRaw] = await Promise.all([
     solanaRpc<{ epoch: number; absoluteSlot: number }>(env, cluster, 'getEpochInfo', [
       { commitment: 'confirmed' },
@@ -1936,21 +1980,52 @@ async function fetchPoolSnapshot(
     kemRent,
   })
 
-  if (!treeAcc?.data?.[0]) {
+  if (treeAcc === null) {
     throw new WorkerHttpError(
       503,
       'Solana RPC returned incomplete Pool #0 state (missing TreeState account)',
       'RPC_UNAVAILABLE',
     )
   }
-  if (!rootsAcc?.data?.[0]) {
+  if (rootsAcc === null) {
     throw new WorkerHttpError(
       503,
       'Solana RPC returned incomplete Pool #0 state (missing GlobalRootHistory account)',
       'RPC_UNAVAILABLE',
     )
   }
+  if (
+    treeAcc.owner !== AUDREN_PROGRAM_ID ||
+    treeAcc.data[0].length === 0 ||
+    rootsAcc.owner !== AUDREN_PROGRAM_ID ||
+    rootsAcc.data[0].length === 0
+  ) {
+    throw new WorkerHttpError(
+      502,
+      'Solana RPC returned invalid TreeState or GlobalRootHistory owner or empty data',
+      'RPC_UNAVAILABLE',
+    )
+  }
   const tr = decodeTreeStateWithOptionalStable(fromBase64(treeAcc.data[0]))
+  const rh = decodeGlobalRootHistory(fromBase64(rootsAcc.data[0]))
+  const latestSlotEntry = rh.slotRing[rh.slotCursor]
+  if (tr.poolId !== poolId || rh.poolId !== poolId || !latestSlotEntry) {
+    throw new WorkerHttpError(
+      502,
+      'Solana RPC returned inconsistent Pool #0 TreeState / GlobalRootHistory header',
+      'RPC_UNAVAILABLE',
+    )
+  }
+  if (rh.vkId === VK_ID_DEFAULT) {
+    const computedAGlobal = computeAGlobalCompressed(tr.livePeaks.map((p) => frFromBeBytesStrict(p)))
+    if (!bytesEqual(computedAGlobal, latestSlotEntry.aGlobal)) {
+      throw new WorkerHttpError(
+        502,
+        'Solana RPC returned inconsistent Pool #0 TreeState / GlobalRootHistory snapshot (live A_global mismatch)',
+        'RPC_UNAVAILABLE',
+      )
+    }
+  }
   const tree: InitializedPoolSnapshot['tree'] = {
     nextBundleIndex: tr.nextBundleIndex.toString(),
     nextSiblingIndex: tr.nextSiblingIndex.toString(),
@@ -1962,8 +2037,6 @@ async function fetchPoolSnapshot(
     stableEpochId: (tr.stable ? tr.stableEpochId : 0n).toString(),
   }
 
-  const rh = decodeGlobalRootHistory(fromBase64(rootsAcc.data[0]))
-  const latestSlotEntry = rh.slotRing[rh.slotCursor]
   const stableEpochEntry = rh.epochRing[rh.epochCursor]
   const rootHistory: PoolRootHistorySummary = {
     vkId: rh.vkId,
@@ -1975,7 +2048,7 @@ async function fetchPoolSnapshot(
     stableSlot: rh.stableSlot.toString(),
     stableEpochId: rh.stableEpochId.toString(),
     epochInterval: rh.epochInterval.toString(),
-    latestAGlobalHex: latestSlotEntry ? toHex(latestSlotEntry.aGlobal) : '',
+    latestAGlobalHex: toHex(latestSlotEntry.aGlobal),
     stableAGlobalHex: stableEpochEntry ? toHex(stableEpochEntry.aGlobal) : '',
     latestSha256RootHex: toHex(rh.latestSha256Root),
     stableSha256RootHex: stableEpochEntry ? toHex(stableEpochEntry.sha256Root) : '',
@@ -3645,6 +3718,9 @@ async function handleSwapQuote(request: Request, env: Env): Promise<Response> {
 
   if (body.maxAccounts !== undefined && (typeof body.maxAccounts !== 'number' || !Number.isFinite(body.maxAccounts))) {
     return jsonResponse({ error: 'maxAccounts must be a finite integer' }, 400)
+  }
+  if (body.onlyDirectRoutes !== undefined && typeof body.onlyDirectRoutes !== 'boolean') {
+    return jsonResponse({ error: 'onlyDirectRoutes must be a boolean' }, 400)
   }
   const rawMaxAccounts = body.maxAccounts === undefined ? 28 : body.maxAccounts
   const clampedMaxAccounts = Math.min(46, Math.max(12, Math.trunc(rawMaxAccounts)))

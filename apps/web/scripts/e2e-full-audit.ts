@@ -97,8 +97,10 @@ import {
   RT_OFF_POOL_ID,
   RT_OFF_SLOT_COUNT,
   RT_OFF_SLOT_CURSOR,
+  RT_OFF_SLOT_RING,
   RT_OFF_VERSION,
   base58Encode,
+  computeAGlobalCompressed,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
   selectInputNotes,
@@ -5331,85 +5333,156 @@ async function main() {
           rv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true)
           rv.setUint16(RT_OFF_EPOCH_COUNT, 1, true)
           rv.setUint32(RT_OFF_EPOCH_INTERVAL, 64, true)
+          const rootsBadAGlobalB64 = Buffer.from(rootsBuf).toString('base64')
+          const livePeaksForAGlobal = Array.from({ length: 52 }, (_, i) =>
+            frFromBeBytesStrict(treeBuf.subarray(TR_OFF_LIVE_PEAKS + i * 32, TR_OFF_LIVE_PEAKS + (i + 1) * 32)),
+          )
+          const validLiveAGlobal = computeAGlobalCompressed(livePeaksForAGlobal)
+          rootsBuf.set(validLiveAGlobal, RT_OFF_SLOT_RING)
           const poolB64 = Buffer.from(poolBuf).toString('base64')
           const treeB64 = Buffer.from(treeBuf).toString('base64')
           const rootsB64 = Buffer.from(rootsBuf).toString('base64')
 
-          // (b) R38 #6: /api/pool MUST return 503 when PoolState exists but TreeState is null
-          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
-            if (rpcBody.method === 'getGenesisHash') {
-              return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+          // (b) R38 #6 + R39 #2/#3/#4: /api/pool MUST fail closed on missing TreeState (503),
+          // missing PoolState with intact TreeState/Roots (503), empty "" PoolState (502),
+          // missing owner metadata (502), and mismatched/zero live A_global (502)!
+          const runPoolCase = async (
+            rpcLabel: string,
+            rows: unknown[],
+            expectedStatus: number,
+          ) => {
+            globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+              const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+              if (rpcBody.method === 'getGenesisHash') {
+                return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
+              }
+              if (rpcBody.method === 'getMultipleAccounts') {
+                return Response.json({ jsonrpc: '2.0', id: 1, result: { value: rows } })
+              }
+              if (rpcBody.method === 'getEpochInfo') {
+                return Response.json({ jsonrpc: '2.0', id: 1, result: { epoch: 990, absoluteSlot: 480_000_000 } })
+              }
+              return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
+            }) as typeof fetch
+            const res = await webWorker.fetch(
+              new Request('https://audren.xyz/api/pool?cluster=mainnet&poolId=0'),
+              { ...dummyEnv, MAINNET_RPC_URL: `https://${rpcLabel}.example.invalid` },
+            )
+            if (res.status !== expectedStatus) {
+              throw new Error(
+                `Pool regression ${rpcLabel}: expected HTTP ${expectedStatus}, got ${res.status}: ${await res.text()}`,
+              )
             }
-            if (rpcBody.method === 'getMultipleAccounts') {
-              return Response.json({
-                jsonrpc: '2.0',
-                id: 1,
-                result: {
-                  value: [
-                    { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
-                    { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
-                    null,
-                    null,
-                  ],
-                },
-              })
-            }
-            if (rpcBody.method === 'getEpochInfo') {
-              return Response.json({ jsonrpc: '2.0', id: 1, result: { epoch: 990, absoluteSlot: 480_000_000 } })
-            }
-            return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
-          }) as typeof fetch
-          const missingTreeRes = await webWorker.fetch(
-            new Request('https://audren.xyz/api/pool?cluster=mainnet&poolId=0'),
-            { ...dummyEnv, MAINNET_RPC_URL: 'https://r38-missing-tree.example.invalid' },
-          )
-          if (missingTreeRes.status !== 503) {
-            throw new Error(`Codex R38 #6 regression: /api/pool missing TreeState must return 503, got ${missingTreeRes.status}`)
+            return res
           }
+          await runPoolCase(
+            'r38-missing-tree',
+            [
+              { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              null,
+              null,
+            ],
+            503,
+          )
+          await runPoolCase(
+            'r39-missing-pool-with-tree',
+            [
+              null,
+              { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              null,
+            ],
+            503,
+          )
+          await runPoolCase(
+            'r39-empty-pool-data',
+            [
+              { data: ['', 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              null,
+            ],
+            502,
+          )
+          await runPoolCase(
+            'r39-missing-owner',
+            [
+              { data: [poolB64, 'base64'], lamports: 1_000_000 },
+              { data: [rootsB64, 'base64'], lamports: 1_000_000 },
+              { data: [treeB64, 'base64'], lamports: 1_000_000 },
+              null,
+            ],
+            502,
+          )
+          await runPoolCase(
+            'r39-bad-aglobal',
+            [
+              { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [rootsBadAGlobalB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              null,
+            ],
+            502,
+          )
 
-          // (c) R38 #3: /api/pool MUST return 200 with live counters when only a stable peak is zeroed
-          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
-            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
-            if (rpcBody.method === 'getGenesisHash') {
-              return Response.json({ jsonrpc: '2.0', id: 1, result: MAINNET_GEN })
-            }
-            if (rpcBody.method === 'getMultipleAccounts') {
-              return Response.json({
-                jsonrpc: '2.0',
-                id: 1,
-                result: {
-                  value: [
-                    { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
-                    { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
-                    { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
-                    null,
-                  ],
-                },
-              })
-            }
-            if (rpcBody.method === 'getEpochInfo') {
-              return Response.json({ jsonrpc: '2.0', id: 1, result: { epoch: 990, absoluteSlot: 480_000_000 } })
-            }
-            return Response.json({ jsonrpc: '2.0', id: 1, result: 10_000_000 })
-          }) as typeof fetch
-          const damagedStablePoolRes = await webWorker.fetch(
-            new Request('https://audren.xyz/api/pool?cluster=mainnet&poolId=0'),
-            { ...dummyEnv, MAINNET_RPC_URL: 'https://r38-damaged-stable.example.invalid' },
+          // (c) R38 #3 + R39 #2: /api/pool MUST return 200 with verified live A_global & live counters
+          // when only an occupied stable peak is zeroed
+          const damagedStablePoolRes = await runPoolCase(
+            'r38-damaged-stable',
+            [
+              { data: [poolB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [rootsB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              { data: [treeB64, 'base64'], owner: AUDREN_PROGRAM_ID, lamports: 1_000_000 },
+              null,
+            ],
+            200,
           )
           const damagedStablePoolJson = (await damagedStablePoolRes.json()) as {
             initialized?: boolean
             totalBundles?: string
             totalNullifiers?: string
+            rootHistory?: { latestAGlobalHex?: string }
           }
           if (
-            damagedStablePoolRes.status !== 200 ||
             damagedStablePoolJson.initialized !== true ||
             damagedStablePoolJson.totalBundles !== '3' ||
-            damagedStablePoolJson.totalNullifiers !== '7'
+            damagedStablePoolJson.totalNullifiers !== '7' ||
+            damagedStablePoolJson.rootHistory?.latestAGlobalHex !== Buffer.from(validLiveAGlobal).toString('hex')
           ) {
             throw new Error(
-              `Codex R38 #3 regression: /api/pool damaged stable peak failed: ${damagedStablePoolRes.status} ${JSON.stringify(damagedStablePoolJson)}`,
+              `Codex R38 #3 / R39 #2 regression: /api/pool damaged stable peak failed: ${JSON.stringify(damagedStablePoolJson)}`,
+            )
+          }
+
+          // (c2) Claude R39 F3: POST /api/swap/quote MUST reject non-boolean onlyDirectRoutes with 400
+          const badQuoteDirectRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/swap/quote', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                origin: 'https://audren.xyz',
+                'sec-fetch-site': 'same-origin',
+              },
+              body: JSON.stringify({
+                cluster: 'mainnet',
+                provider: 'jupiter',
+                inputMint: WSOL_MINT,
+                outputMint: 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v',
+                amount: '1000',
+                onlyDirectRoutes: 'true',
+              }),
+            }),
+            {
+              ...dummyEnv,
+              JUPITER_API_URL: 'https://jup-r39.example.invalid',
+              JUPITER_API_KEY: 'test-key',
+              MAINNET_RPC_URL: 'https://r39-quote-direct.example.invalid',
+            },
+          )
+          if (badQuoteDirectRes.status !== 400) {
+            throw new Error(
+              `Claude R39 F3 regression: /api/swap/quote non-boolean onlyDirectRoutes must return 400, got ${badQuoteDirectRes.status}`,
             )
           }
 

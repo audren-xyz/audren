@@ -2090,9 +2090,8 @@ impl CompactWalletStore {
                 "VerifyingKey gamma_abc_g1 length mismatch",
             ));
         }
-        let tree_hdr = TreeStateHeader::decode(tree_raw)
-            .ok_or(ClientError::InvalidEncoding("invalid TreeState header"))?;
-        let (live_snap, _) = Self::snapshots_from_tree_and_roots(tree_raw, roots)?;
+        let tree_hdr = crate::scanner::decode_tree_header_with_optional_stable(tree_raw)?;
+        let (live_snap, _) = Self::snapshots_for_witness_selection(tree_raw, roots)?;
         let expected_subroot_count: u64 = live_snap.digits[SUBROOT_CHUNK_LEVELS..FOREST_HEIGHT]
             .iter()
             .enumerate()
@@ -2294,8 +2293,7 @@ impl CompactWalletStore {
         roots: &GlobalRootHistory,
         vk: &ark_groth16::VerifyingKey<ark_bls12_381::Bls12_381>,
     ) -> Result<usize, ClientError> {
-        let tree_hdr = TreeStateHeader::decode(tree_raw)
-            .ok_or(ClientError::InvalidEncoding("invalid TreeState header"))?;
+        let tree_hdr = crate::scanner::decode_tree_header_with_optional_stable(tree_raw)?;
         if tree_hdr.nf_count < self.verified_nf_horizon {
             return Err(ClientError::InvalidEncoding(
                 "TreeState nf_count lags store verified_nf_horizon (cannot rewind verified spends)",
@@ -2876,7 +2874,7 @@ impl CompactWalletStore {
     /// `live` `slot_ring` for freshly created notes, pruned pre-seal frontier leaves, or tampered
     /// `stable` peaks whose `A_global` disagrees with `GlobalRootHistory`), cryptographically verify
     /// all 52 peaks against `A_global` under `vk`, and build verified `ForestMerklePath`s for every note.
-    fn snapshots_for_witness_selection(
+    pub fn snapshots_for_witness_selection(
         tree_raw: &[u8],
         roots: &GlobalRootHistory,
     ) -> Result<(RootSnapshotChoice, Option<RootSnapshotChoice>), ClientError> {
@@ -5480,5 +5478,54 @@ mod tests {
         assert_eq!(large_st.next_nf_index, 2_457_602);
         assert!(large_st.unspent_notes(None).is_empty());
         assert_eq!(large_st.notes[0].spent_nf_index, Some(0));
+
+        // Codex R39 #1 / Claude R39 F1: Rust verify_forest, authenticate_notes, AND
+        // sync_compact_store_with_batch MUST succeed via live fallback when an occupied stable
+        // peak is zeroed (or stable_digits > 2), matching TypeScript parity!
+        let mut tree_zero_stable = tree_nf1.clone();
+        tree_zero_stable[TR_OFF_STABLE_PEAKS + (2 * 10) * 32..TR_OFF_STABLE_PEAKS + (2 * 10 + 1) * 32]
+            .fill(0);
+        let mut st_zero_stable = store.clone();
+        assert!(
+            st_zero_stable
+                .verify_forest_against_tree_and_vk(&tree_zero_stable, &roots_nf1, vk)
+                .is_ok(),
+            "R39 #1: verify_forest_against_tree_and_vk must accept zeroed stable peak"
+        );
+        st_zero_stable.next_nf_index = 1;
+        st_zero_stable.verified_nf_horizon = 1;
+        assert!(
+            st_zero_stable
+                .authenticate_notes_with_fvk(&fvk, &tree_zero_stable, &roots_nf1, vk)
+                .is_ok(),
+            "R39 #1: authenticate_notes_with_fvk must accept zeroed stable peak"
+        );
+        let mut st_zero_sync = store.clone();
+        let sync_zero_res = crate::scanner::sync_compact_store_with_batch(
+            &mut st_zero_sync,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda {
+                            Some(tree_zero_stable.clone())
+                        } else if *a == roots_pda {
+                            Some(roots_nf1_raw.clone())
+                        } else if *a == nf0_pda {
+                            Some(p0_cnt1_trunc.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .expect("R39 #1: sync_compact_store_with_batch must succeed when only stable peak is zeroed");
+        assert!(sync_zero_res.fully_caught_up);
+        assert_eq!(sync_zero_res.tree_header.stable_bundle_index, 0);
+        assert_eq!(st_zero_sync.unspent_notes(None).len(), 1);
     }
 }

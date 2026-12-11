@@ -98,8 +98,8 @@ use audren_client::{
     },
     scanner::{
         decode_global_root_history_boxed, decode_kem_key_registry, decode_pool_guardian,
-        decode_pool_state, decode_root_checkpoint, decode_tree_header, decode_vault_guard,
-        try_select_hrw_page_decoys,
+        decode_pool_state, decode_root_checkpoint, decode_tree_header,
+        decode_tree_header_with_optional_stable, decode_vault_guard, try_select_hrw_page_decoys,
     },
     store::{
         plan_multi_note_spend_with_fee_excluding, CompactWalletStore, NoteSelectionStrategy,
@@ -2959,7 +2959,7 @@ pub fn compute_page_rollovers_ffi(
     added_nfs: u64,
     include_burst_lookahead: bool,
 ) -> Result<FfiPageRolloverPlan, AudrenFfiError> {
-    let hdr = decode_tree_header(&tree_account_data)?;
+    let hdr = decode_tree_header_with_optional_stable(&tree_account_data)?;
     let to_usize = |v: u64, lbl: &str| -> Result<usize, AudrenFfiError> {
         usize::try_from(v).map_err(|_| AudrenFfiError::InvalidArgument {
             msg: format!("{lbl} exceeds usize"),
@@ -3003,7 +3003,7 @@ pub fn plan_auto_open_pages_ffi(
     existing_page_pdas: Vec<String>,
 ) -> Result<Vec<FfiOpenPageSpec>, AudrenFfiError> {
     let pid = parse_addr(&program_id, "program_id")?;
-    let hdr = decode_tree_header(&tree_account_data)?;
+    let hdr = decode_tree_header_with_optional_stable(&tree_account_data)?;
     let mut existing = BTreeSet::new();
     for a in &existing_page_pdas {
         existing.insert(parse_addr(a, "existing_page_pda")?);

@@ -2318,7 +2318,9 @@ export function DevnetDemoExperience() {
                         style={{ marginTop: '0.6rem' }}
                       >
                         {receiptValid === 'valid'
-                          ? `Valid · Receipt matches the on-chain commitment (${receiptSourceNote ?? 'verified'})`
+                          ? sandboxNote?.isLiveDevnet
+                            ? `Valid · Receipt matches the on-chain commitment (${receiptSourceNote ?? 'verified'})`
+                            : `Valid · Receipt matches the local offline bundle commitment (${receiptSourceNote ?? 'verified offline'})`
                           : receiptValid === 'unavailable'
                             ? `Verification unavailable · ${receiptSourceNote ?? 'RPC verification temporarily unavailable; retry shortly.'}`
                             : receiptTampered

@@ -1913,6 +1913,11 @@ export function Mode3HoldingsPanel({
                     }
                     for (let a = 0; a < checkedAdj.accounts.length && resolvedSiblingIdx === null; a++) {
                       const aRaw = checkedAdj.accounts[a]
+                      if (aRaw === '' && checkedAdj.owners[a] === AUDREN_PROGRAM_ID) {
+                        setMode1Verdict('unavailable')
+                        setMode1Detail('RPC returned empty adjacent MemoPage data; retry shortly.')
+                        return
+                      }
                       if (!aRaw || checkedAdj.owners[a] !== AUDREN_PROGRAM_ID) continue
                       const amp = decodeMemoPage(fromBase64(aRaw))
                       const mAdj = amp.entries.find(

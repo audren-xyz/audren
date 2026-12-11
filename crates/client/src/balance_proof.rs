@@ -641,7 +641,7 @@ pub fn prove_threshold_balance_from_store_with_rng<R: RngCore + CryptoRng>(
         .into_iter()
         .cloned()
         .collect();
-    let tree_hdr = crate::scanner::decode_tree_header(tree_raw)?;
+    let tree_hdr = crate::scanner::decode_tree_header_with_optional_stable(tree_raw)?;
     let plan = plan_threshold_balance_proof_excluding(
         &notes_for_mint,
         min_threshold,
