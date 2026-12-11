@@ -97,6 +97,7 @@ import {
   formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
   resolveGatewayEffectiveMaxBatchPairs,
+  resolveKaminoInputSideFeePreview,
   simulateKaminoConsolidatedSelection,
   solveExecMaxAcrossBudgets,
 } from '../lib/max-fee-solver'
@@ -3611,12 +3612,15 @@ async function main() {
         }
       }
 
-      // R24 #1: 12-note wallet ([100,80,79..70]*1M) with 20M 1-out fee, 30M 2-out fee, 15% cap:
-      // doomed 2-output-rejected candidates (159M..151M) MUST be filtered in pure arithmetic so
-      // `MAX_LIVE_STEP_CHECKS` is never exhausted before exact zero-change 150M (`150M + 20M = 170M`).
+      // R24 #1 + R30 #1: 12-note wallet ([100,80,79..70]*1M) with 20M 1-out fee, 30M 2-out fee, 15% cap:
+      // With R30 #1 expanded 1-output zero-change reconciliation in both Max and submission, `160M`
+      // (`160M + 20M = 180M`, `12.5% <= 15%`, expanded to `[100M, 80M] = 180M`) is executable even
+      // though 2-output (`30M / 160M = 18.75% > 15%`) rejects, and unreachable intermediate pairs in
+      // `achievableTotals` are filtered in pure arithmetic without exhausting `MAX_LIVE_STEP_CHECKS`.
       {
-        const flatFeeClient = (reject2Out: boolean) => ({
+        const flatFeeClient = (reject2Out: boolean, counter?: { calls: number }) => ({
           async getFeeQuote(req: { amount?: string; outputCount?: number }) {
+            if (counter) counter.calls += 1
             const outCnt = req.outputCount ?? 2
             if (reject2Out && outCnt === 2) {
               const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
@@ -3657,8 +3661,9 @@ async function main() {
               strategy: 'privacy_consolidate',
               stableBundleIndex: 1000n,
             })?.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n) ?? 180_000_000n
+          const counter = { calls: 0 }
           const res12 = await solveExecMaxAcrossBudgets({
-            client: flatFeeClient(reject2) as never,
+            client: flatFeeClient(reject2, counter) as never,
             cluster: 'mainnet',
             mint: WSOL_MINT,
             feeModel: 'onchain',
@@ -3679,8 +3684,11 @@ async function main() {
             ],
             isCurrent: () => true,
           })
-          if (res12.bestAmt !== 150_000_000n) {
-            throw new Error(`R24 #1 regression (${label}): expected 150000000, got ${res12.bestAmt}`)
+          if (res12.bestAmt !== 160_000_000n) {
+            throw new Error(`R24 #1 + R30 #1 regression (${label}): expected 160000000, got ${res12.bestAmt}`)
+          }
+          if (counter.calls > 8) {
+            throw new Error(`R24 #1 regression (${label}): expected <= 8 quote calls, got ${counter.calls}`)
           }
         }
       }
@@ -4058,6 +4066,135 @@ async function main() {
           const liveVaultKamMerged = await readFile(resolve('components/LiveWalletVault.tsx'), 'utf8')
           if (!liveVaultKamMerged.includes('createKaminoMergedBudgetSpec({')) {
             throw new Error('R29 #1 regression: LiveWalletVault.tsx must build Kamino merged budgets via createKaminoMergedBudgetSpec(...)')
+          }
+          if (!liveVaultKamMerged.includes('resolveKaminoInputSideFeePreview({')) {
+            throw new Error('R30 #2 regression: LiveWalletVault.tsx must resolve input-side Kamino preview via resolveKaminoInputSideFeePreview(...)')
+          }
+
+          // Codex R30 #1 & #2: `[25M, 25M, 25M, 1M]` (`kaminoMaxPair = 50M`, `bestMergedBudget = 76M`)
+          // with output-dependent hybrid tariff (`fee1 = 1_671_590`, `fee2 = 2_579_932`):
+          // - Max MUST consolidate `cand + fee1 = 76M` and return `74_328_410n` (not `73_420_067n`).
+          // - Preview MUST approve `74_328_410n` as 1-output (`fee = 1_671_590`, `totalIn = 76M`, zero change)
+          //   and MUST reject `74_000_000n` (`null`), because `74M + 1_671_590 = 75_671_590 < 76M` leaves
+          //   positive change (`328_410`) requiring 2 outputs (`74M + 2_579_932 > 76M`).
+          const kamNotesR30 = [25_000_000n, 25_000_000n, 25_000_000n, 1_000_000n].map((amt, i) =>
+            mkR27Note(amt, i, BigInt(i + 1)),
+          )
+          const kamOptR30 = {
+            notes: kamNotesR30,
+            bestMergedBudget: computeBestKaminoMergedBudget(kamNotesR30, 0n),
+            kaminoMaxPair: 50_000_000n,
+            perMergeFee: 0n,
+            maxPairsPerRound: 1,
+            economyMode: false,
+            stableBundleIndex: 100n,
+          }
+          const kamMaxR30 = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [createKaminoMergedBudgetSpec(kamOptR30)],
+            isCurrent: () => true,
+          })
+          if (kamMaxR30.bestAmt !== 74_328_410n) {
+            throw new Error(`R30 #1 Kamino Max regression: expected 74328410n, got ${kamMaxR30.bestAmt}`)
+          }
+          const pickR30 = (ns: readonly OwnedNote[], amt: bigint) =>
+            selectInputNotes(ns, amt, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })
+          const prev74 = await resolveKaminoInputSideFeePreview({
+            rawUnits: 74_000_000n,
+            economyMode: false,
+            selectDirect: (v) => pickR30(kamNotesR30, v),
+            resolveConsolidated: async (v) =>
+              simulateKaminoConsolidatedSelection({ ...kamOptR30, targetAmount: v }),
+            canConsolidate: true,
+            quoteOnce: (out) =>
+              hybClient.getFeeQuote({ amount: '74000000', outputCount: out }),
+            isActive: () => true,
+          })
+          if (prev74 !== null) {
+            throw new Error(`R30 #2 Kamino preview regression: 74M must be rejected, got out=${prev74.outputCount} fee=${prev74.relayerFee}`)
+          }
+          const prev74328 = await resolveKaminoInputSideFeePreview({
+            rawUnits: 74_328_410n,
+            economyMode: false,
+            selectDirect: (v) => pickR30(kamNotesR30, v),
+            resolveConsolidated: async (v) =>
+              simulateKaminoConsolidatedSelection({ ...kamOptR30, targetAmount: v }),
+            canConsolidate: true,
+            quoteOnce: (out) =>
+              hybClient.getFeeQuote({ amount: '74328410', outputCount: out }),
+            isActive: () => true,
+          })
+          if (
+            !prev74328 ||
+            prev74328.outputCount !== 1 ||
+            prev74328.relayerFee !== 1_671_590n ||
+            prev74328.totalIn !== 76_000_000n
+          ) {
+            throw new Error(`R30 #1/#2 Kamino preview 74328410 regression: ${JSON.stringify(prev74328, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+          }
+          // Exact-2-output zero-change guard: `[10M, 10M, 10M, 10M]` at `29M` with `f1=600k, f2=1M`
+          // lands on `totalIn = 30M === 29M + 1M` under 2-output quote and MUST NOT downgrade to `f1=600k`
+          // (which leaves `400k` positive change requiring 2 outputs).
+          const trapNotes = [10_000_000n, 10_000_000n, 10_000_000n, 10_000_000n].map((amt, i) =>
+            mkR27Note(amt, i, BigInt(i + 1)),
+          )
+          const trapPrev = await resolveKaminoInputSideFeePreview({
+            rawUnits: 29_000_000n,
+            economyMode: false,
+            selectDirect: (v) => pickR30(trapNotes, v),
+            resolveConsolidated: async (v) =>
+              simulateKaminoConsolidatedSelection({
+                notes: trapNotes,
+                targetAmount: v,
+                perMergeFee: 0n,
+                maxPairsPerRound: 1,
+                economyMode: false,
+                stableBundleIndex: 100n,
+              }),
+            canConsolidate: true,
+            quoteOnce: async (out) => ({
+              billingMode: 'self_paying',
+              relayerFee: out === 1 ? '600000' : '1000000',
+            }),
+            isActive: () => true,
+          })
+          if (!trapPrev || trapPrev.outputCount !== 2 || trapPrev.relayerFee !== 1_000_000n) {
+            throw new Error(`R30 #2 exact-2-out trap regression: expected out=2 fee=1000000, got ${JSON.stringify(trapPrev, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+          }
+          // Direct 3-note sibling regression (`[50M, 49M, 50M]`): initial selection `[50M, 49M] = 99M`,
+          // 2-output exceeds `100M`, expanded 1-output `[50M, 50M] = 100M === 98_328_410 + 1_671_590`.
+          const direct3Notes = [50_000_000n, 49_000_000n, 50_000_000n].map((amt, i) =>
+            mkR27Note(amt, i, BigInt(i + 1)),
+          )
+          const direct3Max = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [
+              {
+                budget: 100_000_000n,
+                omitNf1: false,
+                selectedTotalFor: (v) => (pickR30(direct3Notes, v) ?? []).reduce((s, n) => s + n.amount, 0n),
+                omitNf1For: () => false,
+                achievableTotals: collectAchievableSpendTotals(direct3Notes, 100_000_000n),
+                findPositiveChangeBelow: createExactPositiveChangeFinder(direct3Notes, {
+                  economyMode: false,
+                  stableBundleIndex: 100n,
+                }),
+              },
+            ],
+            isCurrent: () => true,
+          })
+          if (direct3Max.bestAmt !== 98_328_410n) {
+            throw new Error(`R30 #1 direct 3-note sibling regression: expected 98328410n, got ${direct3Max.bestAmt}`)
           }
         }
       }

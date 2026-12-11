@@ -1105,6 +1105,10 @@ def inspect_macho_object(buf):
             platforms.add(7 if arch in ("x86_64", "x86_64h", "i386") else 2)
         elif cmd == 0x24 and cmdsize >= 16:  # LC_VERSION_MIN_MACOSX
             platforms.add(1)
+        elif cmd == 0x2F and cmdsize >= 16:  # LC_VERSION_MIN_TVOS
+            platforms.add(3)
+        elif cmd == 0x30 and cmdsize >= 16:  # LC_VERSION_MIN_WATCHOS
+            platforms.add(4)
         elif cmd == 0x19 and is_64 and cmdsize >= 72:  # LC_SEGMENT_64
             nsects = struct.unpack_from("<I", buf, off + 64)[0]
             soff = off + 72
@@ -1165,20 +1169,37 @@ def inspect_ar_archive(ar_bytes, expected_plat, lib_label):
             size = int(hdr[48:58].decode("ascii", errors="replace").strip())
         except ValueError:
             sys.exit(f"Error: `{lib_label}` has invalid ar member size at offset {pos}.")
+        if size < 0:
+            sys.exit(f"Error: `{lib_label}` has negative ar member size ({size}) at offset {pos}.")
         data_start = pos + 60
         data_end = data_start + size
         if data_end > len(ar_bytes):
             sys.exit(f"Error: `{lib_label}` has truncated ar member `{name}`.")
         member = ar_bytes[data_start:data_end]
         if name.startswith("#1/"):
-            ext_len = int(name[3:])
+            try:
+                ext_len = int(name[3:])
+            except ValueError:
+                sys.exit(f"Error: `{lib_label}` has invalid BSD extended member name `{name}`.")
+            if ext_len < 0 or ext_len > size:
+                sys.exit(f"Error: `{lib_label}` BSD extended name length {ext_len} exceeds member size {size}.")
             mname = member[:ext_len].rstrip(b"\x00").decode("ascii", errors="replace")
             payload = member[ext_len:]
         else:
             mname = name
             payload = member
         pos = data_end + (size & 1)
-        if mname in ("__.SYMDEF", "__.SYMDEF SORTED", "/", "//"):
+        # Codex R30 #3: Allow all standard BSD & SysV static archive symbol/string tables
+        # (including Apple `libtool -static -toc64` `__.SYMDEF_64` / `__.SYMDEF_64 SORTED` and `/SYM64/`).
+        if mname in (
+            "__.SYMDEF",
+            "__.SYMDEF SORTED",
+            "__.SYMDEF_64",
+            "__.SYMDEF_64 SORTED",
+            "/",
+            "/SYM64/",
+            "//",
+        ):
             continue
         obj_count += 1
         arch, plats, exp_syms, consts = inspect_macho_object(payload)
@@ -1189,7 +1210,10 @@ def inspect_ar_archive(ar_bytes, expected_plat, lib_label):
                 f"expected [{expected_plat}] ({'IOS' if expected_plat == 2 else 'IOSSIMULATOR'})."
             )
         all_exported.update(exp_syms)
-        all_consts.update(consts)
+        for ck, cv in consts.items():
+            if ck in all_consts and all_consts[ck] != cv:
+                sys.exit(f"Error: `{lib_label}` ({arch}) has conflicting definitions for `{ck}` ({all_consts[ck]} vs {cv}).")
+            all_consts[ck] = cv
     if obj_count == 0 or len(obj_archs) != 1:
         sys.exit(f"Error: `{lib_label}` ar slice must contain >= 1 Mach-O objects of a single arch (found objs={obj_count}, archs={sorted(obj_archs)}).")
     return next(iter(obj_archs)), all_exported, all_consts

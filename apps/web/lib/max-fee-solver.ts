@@ -1036,7 +1036,8 @@ export async function solveExecMaxAcrossBudgets(params: {
     if (cand <= 0n || cand > b.budget || cand > U64_MAX) return { ok: false }
     let totalIn = b.selectedTotalFor(cand)
     if (totalIn < cand) return { ok: false }
-    let quotedOmitNf1 = b.omitNf1For(cand)
+    let curSelOmit = b.omitNf1For(cand)
+    let quotedOmitNf1 = curSelOmit
     let quotedOut: 1 | 2 = totalIn > cand ? 2 : 1
     let lastRevealing: LiveVerifyOutcome = { ok: false }
 
@@ -1048,62 +1049,85 @@ export async function solveExecMaxAcrossBudgets(params: {
       return { fq, fee }
     }
 
-    try {
-      let current: { fq: Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>; fee: bigint } | null = null
+    // Codex R30 #1: Reconcile a 2-output quote down to 1-output exact zero-change against either
+    // the current `totalIn` OR (when `allowExpand` is true, e.g. 2-output fails or exceeds budget)
+    // the exact selection for `cand + q1.fee` (matching consolidated Kamino & direct multi-note submit).
+    const tryZeroChangeOneOutput = async (
+      allowExpand: boolean,
+    ): Promise<{ fee: bigint } | null> => {
       try {
-        current = await fetchLiveQuote(quotedOut, quotedOmitNf1)
+        const q1 = await fetchLiveQuote(1, quotedOmitNf1)
+        if (!q1) return null
+        const need1 = cand + q1.fee
+        if (totalIn === need1) {
+          quotedOut = 1
+          return { fee: q1.fee }
+        }
+        if (!allowExpand || need1 > b.budget) return null
+        const exp1Total = b.selectedTotalFor(need1)
+        if (exp1Total !== need1) return null
+        const exp1Omit = b.omitNf1For(need1)
+        if (exp1Omit === quotedOmitNf1) {
+          totalIn = exp1Total
+          curSelOmit = exp1Omit
+          quotedOut = 1
+          return { fee: q1.fee }
+        }
+        const q1b = await fetchLiveQuote(1, exp1Omit)
+        if (!q1b) return null
+        const need1b = cand + q1b.fee
+        if (need1b <= b.budget && b.selectedTotalFor(need1b) === need1b && b.omitNf1For(need1b) === exp1Omit) {
+          totalIn = need1b
+          curSelOmit = exp1Omit
+          quotedOmitNf1 = exp1Omit
+          quotedOut = 1
+          return { fee: q1b.fee }
+        }
+        return null
+      } catch {
+        return null
+      }
+    }
+
+    try {
+      let fee = 0n
+      try {
+        const current = await fetchLiveQuote(quotedOut, quotedOmitNf1)
+        if (!current) return { ok: false }
+        fee = current.fee
       } catch (firstErr) {
-        // Codex R18 #1: If a 2-output quote rejects (e.g. AMOUNT_TOO_SMALL under maxFeeBps),
-        // still test exact zero-change 1-output when `totalIn` can match `cand + fee1`.
+        // Codex R18 #1 + R30 #1: If a 2-output quote rejects (e.g. AMOUNT_TOO_SMALL under maxFeeBps),
+        // still test exact zero-change 1-output against current or expanded `cand + fee1`.
         if (quotedOut === 2 && isAmountTooSmallErr(firstErr)) {
-          const q1 = await fetchLiveQuote(1, quotedOmitNf1)
-          if (!q1) return { ok: false }
-          if (totalIn === cand + q1.fee) {
-            current = q1
-            quotedOut = 1
-          } else {
-            return lastRevealing
-          }
+          const rescued = await tryZeroChangeOneOutput(true)
+          if (!rescued) return lastRevealing
+          fee = rescued.fee
         } else {
           throw firstErr
         }
       }
-      if (!current) return { ok: false }
-      let fee = current.fee
 
       // Codex R18 #1: Zero-change 1-output reconciliation before failing or expanding, mirroring
-      // `LiveWalletVault.tsx:10942-10955` exactly.
+      // `LiveWalletVault.tsx` submission exactly.
       if (quotedOut === 2 && totalIn <= cand + fee) {
-        try {
-          const q1 = await fetchLiveQuote(1, quotedOmitNf1)
-          if (!q1) return { ok: false }
-          if (totalIn === cand + q1.fee) {
-            fee = q1.fee
-            quotedOut = 1
-          }
-        } catch {
-          // keep 2-output quote and continue to expansion/rejection
-        }
+        const z1 = await tryZeroChangeOneOutput(false)
+        if (!params.isCurrent()) return { ok: false }
+        if (z1) fee = z1.fee
       }
 
-      // Codex R18 #2: Mirror submission's exact 4-pass input expansion & requote convergence loop
-      // (`LiveWalletVault.tsx:10958-11018`) so expanded inputs that flip to sponsored (with change)
-      // or settle at 1-output zero-change converge identically to submission.
+      // Codex R18 #2 + R30 #1: Mirror submission's exact 4-pass input expansion & requote
+      // convergence loop, including expanded 1-output zero-change reconciliation when 2-output
+      // expansion exceeds budget or cannot be covered.
       for (let pass = 0; pass < 4; pass++) {
         const requiredWithFee = cand + fee
         if (totalIn < requiredWithFee) {
           if (requiredWithFee > b.budget) {
             if (quotedOut === 2) {
-              try {
-                const q1 = await fetchLiveQuote(1, quotedOmitNf1)
-                if (!q1) return { ok: false }
-                if (totalIn === cand + q1.fee) {
-                  fee = q1.fee
-                  quotedOut = 1
-                  break
-                }
-              } catch {
-                // fall through to failure
+              const z1 = await tryZeroChangeOneOutput(true)
+              if (!params.isCurrent()) return { ok: false }
+              if (z1) {
+                fee = z1.fee
+                break
               }
             }
             return lastRevealing
@@ -1111,36 +1135,25 @@ export async function solveExecMaxAcrossBudgets(params: {
           const expandedTotal = b.selectedTotalFor(requiredWithFee)
           if (expandedTotal < requiredWithFee) {
             if (quotedOut === 2) {
-              try {
-                const q1 = await fetchLiveQuote(1, quotedOmitNf1)
-                if (!q1) return { ok: false }
-                if (totalIn === cand + q1.fee) {
-                  fee = q1.fee
-                  quotedOut = 1
-                  break
-                }
-              } catch {
-                // fall through to failure
+              const z1 = await tryZeroChangeOneOutput(true)
+              if (!params.isCurrent()) return { ok: false }
+              if (z1) {
+                fee = z1.fee
+                break
               }
             }
             return lastRevealing
           }
           totalIn = expandedTotal
+          curSelOmit = b.omitNf1For(requiredWithFee)
         }
-        const nextOmitNf1 = b.omitNf1For(totalIn)
+        const nextOmitNf1 = curSelOmit
         const neededOut: 1 | 2 = totalIn > cand + fee ? 2 : 1
         if (nextOmitNf1 === quotedOmitNf1 && neededOut <= quotedOut) {
           if (neededOut < quotedOut && totalIn <= cand + fee) {
-            try {
-              const q1 = await fetchLiveQuote(neededOut, nextOmitNf1)
-              if (!q1) return { ok: false }
-              if (totalIn === cand + q1.fee) {
-                fee = q1.fee
-                quotedOut = neededOut
-              }
-            } catch {
-              // keep current quote
-            }
+            const z1 = await tryZeroChangeOneOutput(false)
+            if (!params.isCurrent()) return { ok: false }
+            if (z1) fee = z1.fee
           }
           if (totalIn >= cand + fee) break
         }
@@ -1157,6 +1170,7 @@ export async function solveExecMaxAcrossBudgets(params: {
       const meetsMinFloor = b.minSpendPlusFee === undefined || finalTotalNeeded > b.minSpendPlusFee
       const convergedOk =
         totalIn >= finalTotalNeeded &&
+        !(quotedOut === 1 && totalIn > finalTotalNeeded) &&
         finalTotalNeeded <= b.budget &&
         fee * 100n <= cand * 15n &&
         meetsMinFloor
@@ -1415,10 +1429,19 @@ export async function solveExecMaxAcrossBudgets(params: {
           const t2Eval = evaluateTariffForCandidate(candStep, t2.quotedAmt, t2.fq, params.mint, true)
           if (t2Eval.accepted) {
             const expandedNeed = candStep + t2Eval.fee
-            landsOnStepTotal =
-              expandedNeed > initialSel &&
-              expandedNeed <= stepTotal &&
-              b.selectedTotalFor(expandedNeed) === stepTotal
+            const expandedSel =
+              expandedNeed <= b.budget ? b.selectedTotalFor(expandedNeed) : 0n
+            if (expandedNeed > b.budget || expandedSel < expandedNeed) {
+              // Codex R30 #1: 2-output expansion fails -> falls back to 1-output zero-change `stepTotal`.
+              landsOnStepTotal = b.selectedTotalFor(stepTotal) === stepTotal
+            } else {
+              landsOnStepTotal =
+                expandedNeed > initialSel &&
+                expandedNeed <= stepTotal &&
+                expandedSel === stepTotal
+            }
+          } else {
+            landsOnStepTotal = b.selectedTotalFor(stepTotal) === stepTotal
           }
         }
         if (
@@ -2022,4 +2045,173 @@ export function createKaminoMergedBudgetSpec(params: {
     achievableTotals: thresholdsDesc,
     findPositiveChangeBelow,
   }
+}
+
+// Codex R30 #2: Exact input-side Kamino fee preview convergence engine mirroring
+// `solveExecMaxAcrossBudgets` (`verifyExactCandidate`) and `handleKaminoDefiExec` 1-for-1.
+// Never downgrades `2 -> 1` output without exact zero-change (`selectedTotal === rawUnits + fee1`),
+// never prematurely exits before verifying `totalIn >= rawUnits + fee` & `!(out === 1 && change > 0)`,
+// and handles expanded 1-output zero-change rescue across both direct and consolidated selections.
+export async function resolveKaminoInputSideFeePreview<
+  TQuote extends { billingMode?: string; relayerFee?: string },
+>(params: {
+  rawUnits: bigint
+  economyMode: boolean
+  selectDirect: (targetAmt: bigint) => readonly OwnedNote[] | null
+  resolveConsolidated: (
+    targetAmt: bigint,
+  ) => Promise<{ selectedTotal: bigint; selectedCount: number; covered: boolean } | null>
+  canConsolidate: boolean
+  quoteOnce: (outputCount: 1 | 2, omitNf1: boolean) => Promise<TQuote>
+  isActive: () => boolean
+}): Promise<{ fq: TQuote; outputCount: 1 | 2; relayerFee: bigint; totalIn: bigint } | null> {
+  const {
+    rawUnits,
+    economyMode,
+    selectDirect,
+    resolveConsolidated,
+    canConsolidate,
+    quoteOnce,
+    isActive,
+  } = params
+
+  const parseFqFee = (q: TQuote): bigint =>
+    q.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(q.relayerFee || '0') ?? 0n)
+
+  const selectPreviewTarget = async (
+    targetAmt: bigint,
+  ): Promise<{ selectedTotal: bigint; omitNf1: boolean } | null> => {
+    const direct = selectDirect(targetAmt)
+    if (direct) {
+      return {
+        selectedTotal: direct.reduce((s, n) => s + n.amount, 0n),
+        omitNf1: economyMode && direct.length <= 1,
+      }
+    }
+    if (!canConsolidate) return null
+    const sim = await resolveConsolidated(targetAmt)
+    if (!isActive() || !sim || !sim.covered || sim.selectedTotal < targetAmt) return null
+    return {
+      selectedTotal: sim.selectedTotal,
+      omitNf1: economyMode && sim.selectedCount <= 1,
+    }
+  }
+
+  const initTarget = await selectPreviewTarget(rawUnits)
+  if (!isActive() || !initTarget || initTarget.selectedTotal < rawUnits) return null
+
+  let totalIn = initTarget.selectedTotal
+  let curSelOmit = initTarget.omitNf1
+  let curOmit = curSelOmit
+  let curOut: 1 | 2 = totalIn > rawUnits ? 2 : 1
+  let fq: TQuote
+  let curFee = 0n
+
+  const tryZeroChangeOneOutput = async (allowExpand: boolean): Promise<boolean> => {
+    try {
+      const q1 = await quoteOnce(1, curOmit)
+      if (!isActive()) return false
+      const f1 = parseFqFee(q1)
+      const need1 = rawUnits + f1
+      if (totalIn === need1) {
+        fq = q1
+        curFee = f1
+        curOut = 1
+        return true
+      }
+      if (!allowExpand) return false
+      const exp1 = await selectPreviewTarget(need1)
+      if (!isActive() || !exp1 || exp1.selectedTotal !== need1) return false
+      if (exp1.omitNf1 === curOmit) {
+        totalIn = exp1.selectedTotal
+        curSelOmit = exp1.omitNf1
+        fq = q1
+        curFee = f1
+        curOut = 1
+        return true
+      }
+      const q1b = await quoteOnce(1, exp1.omitNf1)
+      if (!isActive()) return false
+      const f1b = parseFqFee(q1b)
+      const need1b = rawUnits + f1b
+      const exp1b = await selectPreviewTarget(need1b)
+      if (!isActive() || !exp1b || exp1b.selectedTotal !== need1b || exp1b.omitNf1 !== exp1.omitNf1) {
+        return false
+      }
+      totalIn = exp1b.selectedTotal
+      curSelOmit = exp1b.omitNf1
+      curOmit = exp1b.omitNf1
+      fq = q1b
+      curFee = f1b
+      curOut = 1
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  try {
+    fq = await quoteOnce(curOut, curOmit)
+    if (!isActive()) return null
+    curFee = parseFqFee(fq)
+  } catch (firstErr) {
+    if (curOut === 2) {
+      const rescued = await tryZeroChangeOneOutput(true)
+      if (!isActive()) return null
+      if (!rescued) throw firstErr
+    } else {
+      throw firstErr
+    }
+  }
+
+  if (curOut === 2 && totalIn <= rawUnits + curFee) {
+    await tryZeroChangeOneOutput(false)
+    if (!isActive()) return null
+  }
+
+  for (let pass = 0; pass < 4; pass++) {
+    const needed = rawUnits + curFee
+    if (totalIn < needed) {
+      const expTarget = await selectPreviewTarget(needed)
+      if (!isActive()) return null
+      if (!expTarget || expTarget.selectedTotal < needed) {
+        if (curOut === 2) {
+          const rescued = await tryZeroChangeOneOutput(true)
+          if (!isActive()) return null
+          if (rescued) break
+        }
+        return null
+      }
+      totalIn = expTarget.selectedTotal
+      curSelOmit = expTarget.omitNf1
+    }
+    const nextOmit = curSelOmit
+    const nextOut: 1 | 2 = totalIn > rawUnits + curFee ? 2 : 1
+    if (nextOmit === curOmit && nextOut <= curOut) {
+      if (nextOut < curOut && totalIn <= rawUnits + curFee) {
+        await tryZeroChangeOneOutput(false)
+        if (!isActive()) return null
+      }
+      if (totalIn >= rawUnits + curFee) break
+    }
+    curOmit = nextOmit
+    curOut = nextOut
+    try {
+      fq = await quoteOnce(curOut, curOmit)
+      if (!isActive()) return null
+      curFee = parseFqFee(fq)
+    } catch (nextErr) {
+      if (curOut === 2) {
+        const rescued = await tryZeroChangeOneOutput(true)
+        if (!isActive()) return null
+        if (rescued) break
+      }
+      throw nextErr
+    }
+  }
+
+  if (totalIn < rawUnits + curFee || (curOut === 1 && totalIn > rawUnits + curFee)) {
+    return null
+  }
+  return { fq: fq!, outputCount: curOut, relayerFee: curFee, totalIn }
 }

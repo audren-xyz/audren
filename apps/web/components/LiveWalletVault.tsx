@@ -196,6 +196,7 @@ import {
   maxAutoConsolidationMerges,
   resolveGatewayBatchMergeConfig,
   resolveGatewayEffectiveMaxBatchPairs,
+  resolveKaminoInputSideFeePreview,
   simulateKaminoConsolidatedSelection,
   solveExecMaxAcrossBudgets,
   type ExecMaxBudgetSpec,
@@ -9519,26 +9520,71 @@ export function LiveWalletVault({
           needsSwapFeeAtaSetup = q.needsFeeAtaSetup
         }
 
+        const trySwapZeroChangeOneOutput = async (
+          allowExpand: boolean,
+        ): Promise<boolean> => {
+          try {
+            const q1 = await quoteExecFee(omitNf1, 1)
+            if (!isPreSubmitActive()) return false
+            const need1 = amountIn + q1.fee
+            if (totalIn === need1) {
+              applyExecFee(q1)
+              quotedOutputCount = 1
+              return true
+            }
+            if (!allowExpand) return false
+            const expanded1 = selectInputNotesForMint(workingNotes, need1, {
+              economyMode,
+              preferredNote: manualPreferredNote,
+              stableBundleIndex,
+            })
+            if (!expanded1) return false
+            const exp1Total = expanded1.reduce((s, n) => s + n.amount, 0n)
+            if (exp1Total !== need1) return false
+            const exp1Omit = expanded1.length === 1 && economyMode
+            if (exp1Omit === omitNf1) {
+              inputNotes = expanded1
+              totalIn = exp1Total
+              applyExecFee(q1)
+              quotedOutputCount = 1
+              return true
+            }
+            const q1b = await quoteExecFee(exp1Omit, 1)
+            if (!isPreSubmitActive()) return false
+            const need1b = amountIn + q1b.fee
+            const expanded1b = selectInputNotesForMint(workingNotes, need1b, {
+              economyMode,
+              preferredNote: manualPreferredNote,
+              stableBundleIndex,
+            })
+            if (
+              expanded1b &&
+              expanded1b.reduce((s, n) => s + n.amount, 0n) === need1b &&
+              (expanded1b.length === 1 && economyMode) === exp1Omit
+            ) {
+              inputNotes = expanded1b
+              totalIn = need1b
+              omitNf1 = exp1Omit
+              applyExecFee(q1b)
+              quotedOutputCount = 1
+              return true
+            }
+            return false
+          } catch {
+            return false
+          }
+        }
+
         let quotedOutputCount = computeSwapOutputCount(totalIn, 0n)
         try {
           applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
         } catch (firstErr) {
-          // Codex R13 #3: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
-          // on an input-side swap, retry with 1 output (zero change) matching Swap Max before failing.
+          // Codex R13 #3 + R30 #1: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
+          // on an input-side swap, retry with 1 output (zero change) against current or expanded `amount + fee1`.
           if (!effectiveSwapFeeOnOutput && quotedOutputCount === 2) {
-            let q1: Awaited<ReturnType<typeof quoteExecFee>> | null = null
-            try {
-              q1 = await quoteExecFee(omitNf1, 1)
-            } catch {
-              q1 = null
-            }
+            const rescued = await trySwapZeroChangeOneOutput(true)
             if (!isPreSubmitActive()) return
-            if (q1 && totalIn === amountIn + q1.fee) {
-              applyExecFee(q1)
-              quotedOutputCount = 1
-            } else {
-              throw firstErr
-            }
+            if (!rescued) throw firstErr
           } else {
             throw firstErr
           }
@@ -9694,10 +9740,10 @@ export function LiveWalletVault({
               })
               if (!expanded) {
                 if (quotedOutputCount === 2) {
-                  const q1 = await quoteExecFee(omitNf1, 1)
-                  if (totalIn === amountIn + q1.fee) {
-                    applyExecFee(q1)
-                    quotedOutputCount = 1
+                  const rescued = await trySwapZeroChangeOneOutput(true)
+                  if (!isPreSubmitActive()) return
+                  if (rescued) {
+                    quotedOmitNf1 = omitNf1
                     break
                   }
                 }
@@ -10590,7 +10636,7 @@ export function LiveWalletVault({
           null
         const resolveConsolidatedPreview = async (
           targetAmt: bigint,
-        ): Promise<{ selectedTotal: bigint; covered: boolean } | null> => {
+        ): Promise<{ selectedTotal: bigint; selectedCount: number; covered: boolean } | null> => {
           if (kaminoNotes.length <= 2) return null
           if (!cachedMergeParams) {
             const privMode = await resolvePrivateTransferAccess('mainnet', relayUrl, info)
@@ -10645,7 +10691,9 @@ export function LiveWalletVault({
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
-          return sim ? { selectedTotal: sim.selectedTotal, covered: sim.covered } : null
+          return sim
+            ? { selectedTotal: sim.selectedTotal, selectedCount: sim.selectedCount, covered: sim.covered }
+            : null
         }
         if (feeOnOutput) {
           const initSel = selectForNeed(rawUnits)
@@ -10666,145 +10714,24 @@ export function LiveWalletVault({
           const omitOut = initSel ? (!economyMode ? false : initSel.length <= 1) : false
           fq = await quotePreviewOnce(outCntOut, omitOut)
         } else {
-          const initSel = selectForNeed(rawUnits)
-          let totalIn: bigint
-          if (initSel) {
-            totalIn = initSel.reduce((s, n) => s + n.amount, 0n)
-          } else {
-            const simIn = await resolveConsolidatedPreview(rawUnits)
-            if (!active) return
-            if (!simIn || !simIn.covered || simIn.selectedTotal < rawUnits) {
-              setKaminoFeePreview(null)
-              return
-            }
-            totalIn = simIn.selectedTotal
-          }
-          let curOmit = initSel ? (!economyMode ? false : initSel.length <= 1) : false
-          let curOut: 1 | 2 = totalIn > rawUnits ? 2 : 1
-          const parseFqFee = (q: Awaited<ReturnType<typeof rc.getFeeQuote>>) =>
-            q.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(q.relayerFee || '0') ?? 0n)
-          try {
-            fq = await quotePreviewOnce(curOut, curOmit)
-          } catch (firstErr) {
-            if (curOut === 2) {
-              const q1 = await quotePreviewOnce(1, curOmit)
-              const f1 = parseFqFee(q1)
-              if (totalIn === rawUnits + f1) {
-                fq = q1
-                curOut = 1
-              } else {
-                throw firstErr
-              }
-            } else {
-              throw firstErr
-            }
-          }
+          // Codex R30 #2: Use the unified exact Kamino input-side preview convergence engine so
+          // preview never downgrades 2 -> 1 without zero change, never breaks early, and mirrors
+          // `solveExecMaxAcrossBudgets` & `handleKaminoDefiExec` across direct and consolidated flows.
+          const previewRes = await resolveKaminoInputSideFeePreview({
+            rawUnits,
+            economyMode,
+            selectDirect: selectForNeed,
+            resolveConsolidated: resolveConsolidatedPreview,
+            canConsolidate: kaminoNotes.length > 2,
+            quoteOnce: quotePreviewOnce,
+            isActive: () => active,
+          })
           if (!active) return
-          let curFee = parseFqFee(fq)
-          if (curOut === 2 && totalIn <= rawUnits + curFee) {
-            try {
-              const q1 = await quotePreviewOnce(1, curOmit)
-              if (!active) return
-              if (totalIn === rawUnits + parseFqFee(q1)) {
-                fq = q1
-                curFee = parseFqFee(q1)
-                curOut = 1
-              }
-            } catch {
-              // keep 2-output quote
-            }
-          }
-          for (let pass = 0; pass < 4; pass++) {
-            const needed = rawUnits + curFee
-            if (needed > kaminoMaxPair && kaminoNotes.length > 2) {
-              // Entering multi-note consolidation: use exact post-merge net total (`omitNf1 = false`)
-              // and apply submission's exact zero-change 1-output reconciliation.
-              const simNeeded = await resolveConsolidatedPreview(needed)
-              if (!active) return
-              if (!simNeeded || simNeeded.selectedTotal < rawUnits) {
-                setKaminoFeePreview(null)
-                return
-              }
-              totalIn = simNeeded.selectedTotal
-              const mergedOut: 1 | 2 = totalIn > needed ? 2 : 1
-              if (curOmit || curOut !== mergedOut) {
-                curOmit = false
-                curOut = mergedOut
-                try {
-                  const mergedQ = await quotePreviewOnce(curOut, false)
-                  if (!active) return
-                  fq = mergedQ
-                  curFee = parseFqFee(mergedQ)
-                } catch (mergeErr) {
-                  if (curOut === 2) {
-                    const q1 = await quotePreviewOnce(1, false)
-                    if (!active) return
-                    const f1 = parseFqFee(q1)
-                    if (totalIn === rawUnits + f1) {
-                      fq = q1
-                      curFee = f1
-                      curOut = 1
-                    } else {
-                      throw mergeErr
-                    }
-                  } else {
-                    throw mergeErr
-                  }
-                }
-              }
-              if (curOut === 2 && totalIn <= rawUnits + curFee) {
-                try {
-                  const q1 = await quotePreviewOnce(1, false)
-                  if (!active) return
-                  if (totalIn === rawUnits + parseFqFee(q1)) {
-                    fq = q1
-                    curFee = parseFqFee(q1)
-                    curOut = 1
-                  }
-                } catch {
-                  // keep 2-output quote
-                }
-              }
-              break
-            }
-            if (totalIn < needed) {
-              const expSel = selectForNeed(needed)
-              if (!expSel) break
-              const expTotal = expSel.reduce((s, n) => s + n.amount, 0n)
-              if (expTotal < needed) break
-              totalIn = expTotal
-            }
-            const nextSel = selectForNeed(totalIn)
-            const nextOmit = nextSel ? (!economyMode ? false : nextSel.length <= 1) : false
-            const nextOut: 1 | 2 = totalIn > rawUnits + curFee ? 2 : 1
-            if (nextOmit === curOmit && nextOut <= curOut) {
-              if (nextOut < curOut && totalIn <= rawUnits + curFee) {
-                try {
-                  const q1 = await quotePreviewOnce(nextOut, nextOmit)
-                  if (!active) return
-                  if (totalIn === rawUnits + parseFqFee(q1)) {
-                    fq = q1
-                    curFee = parseFqFee(q1)
-                    curOut = nextOut
-                  }
-                } catch {
-                  // keep current quote
-                }
-              }
-              if (totalIn >= rawUnits + curFee) break
-            }
-            curOmit = nextOmit
-            curOut = nextOut
-            fq = await quotePreviewOnce(curOut, curOmit)
-            if (!active) return
-            curFee = parseFqFee(fq)
-          }
-          // Codex R22 #7: Do not publish a fee preview when neither direct nor consolidated notes
-          // can cover `rawUnits + curFee`.
-          if (totalIn < rawUnits + curFee) {
+          if (!previewRes) {
             setKaminoFeePreview(null)
             return
           }
+          fq = previewRes.fq
         }
         if (!active) return
         if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
@@ -11396,22 +11323,70 @@ export function LiveWalletVault({
         let quotedOutputCount = computeKaminoOutCount(totalIn, 0n)
         let quotedOmitNf1 = omitNf1
         let q: Awaited<ReturnType<typeof quoteKaminoFee>>
+
+        const tryKaminoZeroChangeOneOutput = async (
+          allowExpand: boolean,
+        ): Promise<Awaited<ReturnType<typeof quoteKaminoFee>> | null> => {
+          try {
+            const q1 = await quoteKaminoFee(omitNf1, 1)
+            if (!isVaultActive()) return null
+            const need1 = amountIn + q1.fee
+            if (totalIn === need1) {
+              quotedOutputCount = 1
+              return q1
+            }
+            if (!allowExpand) return null
+            const expanded1 = selectInputNotesForMint(workingKaminoNotes, need1, {
+              economyMode,
+              preferredNote: kaminoEffectivePreferredNote,
+              stableBundleIndex,
+            })
+            if (!expanded1) return null
+            const exp1Total = expanded1.reduce((s, n) => s + n.amount, 0n)
+            if (exp1Total !== need1) return null
+            const exp1Omit = expanded1.length === 1 && economyMode
+            if (exp1Omit === omitNf1) {
+              inputNotes = expanded1
+              totalIn = exp1Total
+              quotedOutputCount = 1
+              return q1
+            }
+            const q1b = await quoteKaminoFee(exp1Omit, 1)
+            if (!isVaultActive()) return null
+            const need1b = amountIn + q1b.fee
+            const expanded1b = selectInputNotesForMint(workingKaminoNotes, need1b, {
+              economyMode,
+              preferredNote: kaminoEffectivePreferredNote,
+              stableBundleIndex,
+            })
+            if (
+              expanded1b &&
+              expanded1b.reduce((s, n) => s + n.amount, 0n) === need1b &&
+              (expanded1b.length === 1 && economyMode) === exp1Omit
+            ) {
+              inputNotes = expanded1b
+              totalIn = need1b
+              omitNf1 = exp1Omit
+              quotedOmitNf1 = exp1Omit
+              quotedOutputCount = 1
+              return q1b
+            }
+            return null
+          } catch {
+            return null
+          }
+        }
+
         try {
           q = await quoteKaminoFee(omitNf1, quotedOutputCount)
         } catch (firstErr) {
-          // Codex R13 #3: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
-          // on an input-side Kamino op, retry with 1 output (zero change) matching Kamino Max before failing.
+          // Codex R13 #3 + R30 #1: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
+          // on an input-side Kamino op, retry with 1 output (zero change) against current or expanded `amount + fee1`.
           if (!plan.feeOnOutput && quotedOutputCount === 2) {
-            let q1: Awaited<ReturnType<typeof quoteKaminoFee>> | null = null
-            try {
-              q1 = await quoteKaminoFee(omitNf1, 1)
-            } catch {
-              q1 = null
-            }
+            const q1 = await tryKaminoZeroChangeOneOutput(true)
             if (!isVaultActive()) return
-            if (q1 && totalIn === amountIn + q1.fee) {
+            if (q1) {
               q = q1
-              quotedOutputCount = 1
             } else {
               throw firstErr
             }
@@ -11452,13 +11427,12 @@ export function LiveWalletVault({
               })
               if (!expanded) {
                 if (quotedOutputCount === 2) {
-                  const q1 = await quoteKaminoFee(omitNf1, 1)
+                  const q1 = await tryKaminoZeroChangeOneOutput(true)
                   if (!isVaultActive()) return
-                  if (totalIn === amountIn + q1.fee) {
+                  if (q1) {
                     relayerFeeAmount = q1.fee
                     relayerFeeRecipient = q1.feeRecipient
                     needsFeeAtaSetup = q1.needsFeeAtaSetup
-                    quotedOutputCount = 1
                     break
                   }
                 }
