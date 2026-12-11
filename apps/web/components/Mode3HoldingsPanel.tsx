@@ -15,7 +15,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { validateCheckedRpcAccountsAndOwners } from '@/lib/max-fee-solver'
+import {
+  extractRpcProxyError,
+  validateCheckedRpcAccountsAndOwners,
+} from '@/lib/max-fee-solver'
 import {
   AUDREN_PROGRAM_ID,
   AudrenBalanceProofError,
@@ -34,7 +37,7 @@ import {
   decodeBundlePage,
   decodeMemoPage,
   decodeSiblingPage,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   deriveBalanceProofRpcAccounts,
   deriveBundlePdaSync,
   deriveGatewayHoldingsChallenge,
@@ -990,20 +993,15 @@ export function Mode3HoldingsPanel({
                 owners?: Array<string | null>
                 error?: string
               }
-              if (
-                !res.ok ||
-                !Array.isArray(json.accounts) ||
-                !Array.isArray(json.owners) ||
-                json.owners.length !== json.accounts.length ||
-                json.accounts.length !== slice.length
-              ) {
+              const checkedSlice = validateCheckedRpcAccountsAndOwners(res.ok, json, slice.length)
+              if (!checkedSlice) {
                 throw new AudrenBalanceProofError(
                   'RPC_ERROR',
-                  json.error ?? `Solana RPC proxy returned HTTP ${res.status}`,
+                  extractRpcProxyError(json) ?? `Solana RPC proxy returned HTTP ${res.status}`,
                 )
               }
-              allAccounts.push(...json.accounts)
-              allOwners.push(...json.owners)
+              allAccounts.push(...checkedSlice.accounts)
+              allOwners.push(...checkedSlice.owners)
             }
             for (let mIdx = 0; mIdx < extraMintsToResolve.length; mIdx++) {
               const slotIdx = addresses.length + mIdx
@@ -1744,7 +1742,7 @@ export function Mode3HoldingsPanel({
       const checkedInit = validateCheckedRpcAccountsAndOwners(res.ok, json, queryAddrs.length)
       if (!checkedInit) {
         setMode1Verdict('unavailable')
-        setMode1Detail(json.error ?? `RPC lookup failed (HTTP ${res.status}); retry shortly.`)
+        setMode1Detail(extractRpcProxyError(json) ?? `RPC lookup failed (HTTP ${res.status}); retry shortly.`)
         return
       }
       if (!checkedInit.accounts[0]) {
@@ -1795,7 +1793,7 @@ export function Mode3HoldingsPanel({
         // resolve exact siblingIndex via O(log N) binary search over monotonically ordered MemoPage metadata.
         const treeRawB64 = checkedInit.accounts[1]
         if (treeRawB64 && checkedInit.owners[1] === AUDREN_PROGRAM_ID) {
-          const liveTree = decodeTreeState(fromBase64(treeRawB64))
+          const liveTree = decodeTreeStateWithOptionalStable(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
             let lo = 0n
             let hi = (liveTree.nextMemoIndex - 1n) / BigInt(MEMO_NOTES_PER_PAGE)

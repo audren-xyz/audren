@@ -1089,10 +1089,11 @@ async function syncCompactWalletStoreUnlocked(
     });
   }
 
-  // Freeze any pre-existing owned notes in newly sealed chunks whose BundlePages weren't in frontier
+  // Freeze ANY pre-existing owned notes (spent or unspent) in newly sealed chunks whose
+  // BundlePages weren't in frontier so `authenticateNotesWithFvk` can always verify every note.
   const unfrozenChunks = new Set<bigint>();
   for (const n of working.notes) {
-    if (!n.spent && n.frozenIntraSiblings === null) {
+    if (n.frozenIntraSiblings === null) {
       const c = n.bundleIndex / SUBROOT_CHUNK_BUNDLES;
       if (Number(c) < working.finalizedSubroots.length) unfrozenChunks.add(c);
     }
@@ -1179,7 +1180,6 @@ async function syncCompactWalletStoreUnlocked(
       }
       for (const note of working.notes) {
         if (
-          !note.spent &&
           note.frozenIntraSiblings === null &&
           note.bundleIndex / SUBROOT_CHUNK_BUNDLES === c
         ) {

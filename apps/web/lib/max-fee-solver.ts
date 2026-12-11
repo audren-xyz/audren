@@ -2,6 +2,7 @@ import {
   AudrenGatewayError,
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
+  base58Decode,
   computeToken2022NetAmount,
   planConsolidationPairs,
   planMultiNoteSpend,
@@ -147,30 +148,49 @@ export function decodeCheckedRpcAccountsChunk(
   return out
 }
 
+export function extractRpcProxyError(json: unknown): string | null {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return null
+  const err = (json as { error?: unknown }).error
+  return typeof err === 'string' && err.trim().length > 0 ? err : null
+}
+
 export function validateCheckedRpcAccountsAndOwners(
   resOk: boolean,
-  json: { accounts?: unknown; owners?: unknown; error?: string },
+  json: unknown,
   expectedLength: number,
 ): { accounts: Array<string | null>; owners: Array<string | null> } | null {
+  if (!resOk || !json || typeof json !== 'object' || Array.isArray(json)) {
+    return null
+  }
+  const rec = json as { accounts?: unknown; owners?: unknown }
   if (
-    !resOk ||
-    !Array.isArray(json.accounts) ||
-    json.accounts.length !== expectedLength ||
-    !Array.isArray(json.owners) ||
-    json.owners.length !== expectedLength
+    !Array.isArray(rec.accounts) ||
+    rec.accounts.length !== expectedLength ||
+    !Array.isArray(rec.owners) ||
+    rec.owners.length !== expectedLength
   ) {
     return null
   }
   for (let i = 0; i < expectedLength; i++) {
-    const a = json.accounts[i]
-    const o = json.owners[i]
-    if ((a !== null && typeof a !== 'string') || (o !== null && typeof o !== 'string')) {
+    const a = rec.accounts[i]
+    const o = rec.owners[i]
+    if (a === null) {
+      if (o !== null) return null
+    } else if (typeof a === 'string') {
+      // Every existing Solana account (including 0-byte "" accounts) must carry a canonical 32-byte base58 owner pubkey.
+      if (typeof o !== 'string' || o.length < 32 || o.length > 44) return null
+      try {
+        if (base58Decode(o).byteLength !== 32) return null
+      } catch {
+        return null
+      }
+    } else {
       return null
     }
   }
   return {
-    accounts: json.accounts as Array<string | null>,
-    owners: json.owners as Array<string | null>,
+    accounts: rec.accounts as Array<string | null>,
+    owners: rec.owners as Array<string | null>,
   }
 }
 

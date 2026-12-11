@@ -196,6 +196,59 @@ function collectCandidateIntermediateMints(
   return Array.from(out);
 }
 
+/**
+ * Extract ONLY explicitly declared intermediate mints from route leg / hop structures in a quote
+ * or refreshed quote (never seeding `COMMON_BRIDGE_MINTS`), so `onlyDirectRoutes=true` catches
+ * multi-hop routes even when the swap instruction omits an intermediate escrow ATA.
+ */
+function extractDeclaredRouteIntermediateMints(
+  quoteResponse: unknown,
+  inputMint: string,
+  outputMint: string,
+): string[] {
+  if (!quoteResponse || typeof quoteResponse !== 'object') return [];
+  const out = new Set<string>();
+  const add = (val: unknown) => {
+    if (typeof val === 'string' && val.length >= 32 && val.length <= 44) {
+      out.add(val);
+    }
+  };
+  const walkRouteContainer = (node: unknown, inHopOrLeg: boolean, depth: number) => {
+    if (depth > 10 || !node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walkRouteContainer(item, inHopOrLeg, depth + 1);
+      return;
+    }
+    const rec = node as Record<string, unknown>;
+    if (inHopOrLeg) {
+      add(rec.inputMint);
+      add(rec.outputMint);
+      add(rec.inMint);
+      add(rec.outMint);
+      add(rec.mint);
+      add(rec.fromTokenAddress);
+      add(rec.toTokenAddress);
+      add(rec.tokenContractAddress);
+      if (rec.fromToken) walkRouteContainer(rec.fromToken, true, depth + 1);
+      if (rec.toToken) walkRouteContainer(rec.toToken, true, depth + 1);
+      if (rec.swapInfo) walkRouteContainer(rec.swapInfo, true, depth + 1);
+    }
+    if (rec.routePlan) walkRouteContainer(rec.routePlan, true, depth + 1);
+    if (rec.hops) walkRouteContainer(rec.hops, true, depth + 1);
+    if (rec.steps) walkRouteContainer(rec.steps, true, depth + 1);
+    if (rec.routeSteps) walkRouteContainer(rec.routeSteps, true, depth + 1);
+    if (rec.legs) walkRouteContainer(rec.legs, true, depth + 1);
+    if (rec.dexRouterList) walkRouteContainer(rec.dexRouterList, true, depth + 1);
+    if (rec.subRouterList) walkRouteContainer(rec.subRouterList, true, depth + 1);
+    if (rec.route) walkRouteContainer(rec.route, inHopOrLeg, depth + 1);
+    if (rec.routerResult) walkRouteContainer(rec.routerResult, inHopOrLeg, depth + 1);
+  };
+  walkRouteContainer(quoteResponse, false, 0);
+  out.delete(inputMint);
+  out.delete(outputMint);
+  return Array.from(out);
+}
+
 function assertOnlyDirectRouteSatisfied(
   providerLabel: string,
   inputMint: string,
@@ -316,6 +369,7 @@ export interface SwapAdapterInstructionsRequest {
   escrowPubkey: string;
   inputMint: string;
   outputMint: string;
+  onlyDirectRoutes?: boolean;
   feeAccountAta?: string;
   feeOwnerWallet?: string;
   platformFeeBps?: number;
@@ -3015,7 +3069,9 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         savedParams.maxAccounts > 0
           ? Math.min(Math.max(Math.trunc(savedParams.maxAccounts), 1), 64)
           : 28;
-      const onlyDirectRoutes = savedParams?.onlyDirectRoutes === true;
+      const onlyDirectRoutes = Boolean(
+        req.onlyDirectRoutes || savedParams?.onlyDirectRoutes === true,
+      );
       const savedJit = typeof savedParams?.jit === 'boolean' ? savedParams.jit : false;
       const savedMaxPaths =
         typeof savedParams?.maxPaths === 'number' &&
@@ -4309,6 +4365,28 @@ export class AudrenSwapRouter {
           });
           return;
         }
+        if (entry.adapterReq.onlyDirectRoutes) {
+          try {
+            assertOnlyDirectRouteSatisfied(
+              id,
+              entry.adapterReq.inputMint,
+              entry.adapterReq.outputMint,
+              normalizedCandidate.routePlan,
+              extractDeclaredRouteIntermediateMints(
+                normalizedCandidate.rawQuote,
+                entry.adapterReq.inputMint,
+                entry.adapterReq.outputMint,
+              ),
+            );
+          } catch (directErr) {
+            candidates.push({
+              provider: id,
+              latencyMs: normalizedCandidate.latencyMs,
+              error: directErr instanceof Error ? directErr.message : String(directErr),
+            });
+            return;
+          }
+        }
         const badVenue =
           entry.effectiveExcluded.length > 0
             ? findExcludedCpiVenue(normalizedCandidate, entry.effectiveExcluded)
@@ -4377,6 +4455,7 @@ export class AudrenSwapRouter {
       escrowPubkey: req.escrowPubkey,
       inputMint: req.inputMint,
       outputMint: req.outputMint,
+      onlyDirectRoutes: req.onlyDirectRoutes,
       feeAccountAta: req.feeAccountAta,
       feeOwnerWallet: req.feeOwnerWallet,
       platformFeeBps: req.platformFeeBps,
@@ -4434,10 +4513,44 @@ export class AudrenSwapRouter {
         ) &&
         (mergedQuoteForAtaDiscovery as { _audrenQuoteParams: { onlyDirectRoutes?: unknown } })
           ._audrenQuoteParams.onlyDirectRoutes === true);
-    if (quotePinnedDirectOnly && intermediateEscrowAtas.length > 0) {
-      throw new Error(
-        `Aggregator "${providerId}" swap-instructions returned intermediate escrow ATA(s) (${intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
+    if (quotePinnedDirectOnly) {
+      const updatedHasRouteFields =
+        isPlainObject(built.updatedQuote) &&
+        (built.updatedQuote.routePlan !== undefined ||
+          built.updatedQuote.hops !== undefined ||
+          built.updatedQuote.steps !== undefined ||
+          built.updatedQuote.routeSteps !== undefined ||
+          built.updatedQuote.legs !== undefined ||
+          built.updatedQuote.dexRouterList !== undefined ||
+          built.updatedQuote.subRouterList !== undefined ||
+          built.updatedQuote.route !== undefined ||
+          built.updatedQuote.routerResult !== undefined);
+      const directRouteTarget = updatedHasRouteFields
+        ? built.updatedQuote
+        : mergedQuoteForAtaDiscovery;
+      const routeIntermediateMints = extractDeclaredRouteIntermediateMints(
+        directRouteTarget,
+        req.inputMint,
+        req.outputMint,
       );
+      const targetRoutePlan =
+        isPlainObject(directRouteTarget) && Array.isArray(directRouteTarget.routePlan)
+          ? (directRouteTarget.routePlan as {
+              swapInfo?: { inputMint?: string; outputMint?: string };
+            }[])
+          : [];
+      assertOnlyDirectRouteSatisfied(
+        `${providerId} swap-instructions`,
+        req.inputMint,
+        req.outputMint,
+        targetRoutePlan,
+        routeIntermediateMints,
+      );
+      if (intermediateEscrowAtas.length > 0) {
+        throw new Error(
+          `Aggregator "${providerId}" swap-instructions returned intermediate escrow ATA(s) (${intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
+        );
+      }
     }
 
     return {
@@ -4704,6 +4817,16 @@ export class AudrenSwapRouter {
       if (!routerAccountPubkeys.has(prepared.escrowOutAta)) {
         throw new Error(
           `${effectiveQuote.provider} swap instruction accounts missing canonical escrowOutAta (${prepared.escrowOutAta})`,
+        );
+      }
+
+      if (enforceDirectOnly) {
+        assertOnlyDirectRouteSatisfied(
+          `${candQuote.provider} plan`,
+          req.inputMint,
+          req.outputMint,
+          effectiveQuote.routePlan,
+          instructions.intermediateEscrowAtas?.map((a) => a.mint) ?? [],
         );
       }
 

@@ -921,11 +921,12 @@ where
         )?;
     }
 
-    // Freeze any pre-existing owned notes in newly sealed chunks whose BundlePages weren't in frontier.
+    // Freeze ANY pre-existing owned notes (spent or unspent) in newly sealed chunks whose
+    // BundlePages weren't in frontier so `authenticate_notes_with_fvk` can always verify every note.
     let unfrozen_chunks: BTreeSet<u64> = working
         .notes
         .iter()
-        .filter(|n| !n.spent && n.frozen_intra_siblings.is_none())
+        .filter(|n| n.frozen_intra_siblings.is_none())
         .map(|n| n.bundle_index / SUBROOT_CHUNK_BUNDLES)
         .filter(|&c| (c as usize) < working.finalized_subroots.len())
         .collect();
@@ -1021,8 +1022,7 @@ where
                 ));
             }
             for note in &mut working.notes {
-                if !note.spent
-                    && note.frozen_intra_siblings.is_none()
+                if note.frozen_intra_siblings.is_none()
                     && note.bundle_index / SUBROOT_CHUNK_BUNDLES == c
                 {
                     let offset = (note.bundle_index - start_bi) as usize;

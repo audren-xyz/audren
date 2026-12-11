@@ -108,6 +108,7 @@ import {
   buildOpenPageInstruction,
   buildRegisterKemKeyInstruction,
   buildSetPausedInstruction,
+  buildThresholdBalanceWitnesses,
   buildTransactInstruction,
   buildTripSoundnessCanaryInstruction,
   buildUpdatePoolInstruction,
@@ -6790,6 +6791,70 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
   assert.equal(zeroStableFallback.ringKind, ROOT_RING_SLOT, 'Codex R36 #8: zeroed occupied stable peak must fall back to live');
   assert.equal(zeroStablePaths[0].peakHeight, 18);
 
+  // Codex R37 #2 / Claude R37 #1: Public buildThresholdBalanceWitnesses MUST also succeed via live fallback!
+  const mode3Fallback = buildThresholdBalanceWitnesses({
+    spendSk: keys.spendSk,
+    store,
+    treeRaw: treeZeroStable,
+    rootHistory: rootsTamperedStable,
+    programId: AUDREN_PROGRAM_ID,
+    mint: WSOL_MINT,
+    minThreshold: 1n,
+    verifierDomain: 'audren.xyz',
+    challenge: new Uint8Array(32).fill(0x11),
+    expiresAtUnix: 1_900_000_000,
+  });
+  assert.equal(mode3Fallback.chunks.length, 1);
+  assert.equal(
+    mode3Fallback.chunks[0].snapshot.ringKind,
+    ROOT_RING_SLOT,
+    'Codex R37 #2: buildThresholdBalanceWitnesses must fall back to live ring when stable peak is zeroed',
+  );
+
+  // Codex R37 #3: Restored serialized checkpoint with a SPENT note missing frozenIntraSiblings in sealed chunk 0
+  // MUST recover BundlePage 0, freeze siblings, authenticate, and finish sync cleanly!
+  const spentUnfrozenSeed = store.clone();
+  spentUnfrozenSeed.notes[0].spent = true;
+  spentUnfrozenSeed.notes[0].spentNfIndex = 0n;
+  spentUnfrozenSeed.notes[0].authenticated = false;
+  spentUnfrozenSeed.notes[0].frozenIntraSiblings = null;
+  spentUnfrozenSeed.nextNfIndex = 1n;
+  spentUnfrozenSeed.verifiedNfHorizon = 1n;
+  const spentRestored = CompactWalletStore.fromJSON(spentUnfrozenSeed.toJsonString());
+  const makeBundlePage = (seq) => {
+    const bp = new Uint8Array(BUNDLE_PAGE_LEN);
+    const view = new DataView(bp.buffer);
+    bp.set(ascii.encode(BUNDLE_MAGIC), PG_OFF_MAGIC);
+    bp[PG_OFF_VERSION] = PROTOCOL_VERSION;
+    view.setUint32(PG_OFF_POOL_ID, 0, true);
+    view.setBigUint64(PG_OFF_PAGE_SEQ, BigInt(seq), true);
+    view.setUint16(PG_OFF_COUNT, seq === 0 ? 256 : 1, true);
+    if (seq === 0) {
+      for (let i = 0; i < 256; i++) {
+        bp.set(frToBeBytes(chunk0Leaves[i]), BN_OFF_BUNDLES + i * 32);
+      }
+    }
+    return bp;
+  };
+  const totalBpPages = Math.floor((1026 * 256) / 318) + 1;
+  const bpPdaToSeq = new Map();
+  for (let s = 0; s < totalBpPages; s++) {
+    bpPdaToSeq.set(deriveBundlePdaSync(0, BigInt(s)).address, s);
+  }
+  const spentRestoreRes = await syncCompactWalletStore(spentRestored, fvk, async (addrs) =>
+    addrs.map((a) => {
+      if (a === treePda) return treeNf1;
+      if (a === rootsPda) return rootsNf1Raw;
+      if (a === nf0Pda) return spentNfPage;
+      const bpSeq = bpPdaToSeq.get(a);
+      return bpSeq !== undefined ? makeBundlePage(bpSeq) : null;
+    }),
+  );
+  assert.equal(spentRestoreRes.fullyCaughtUp, true, 'Codex R37 #3: restored spent unfrozen note must sync cleanly');
+  assert.equal(spentRestored.notes[0].spent, true);
+  assert.equal(spentRestored.notes[0].authenticated, true);
+  assert.notEqual(spentRestored.notes[0].frozenIntraSiblings, null);
+
   // Codex R36 #9: Valid stable snapshot MUST NOT hide tampered live A_global in standalone selector!
   const treeBadLiveOnly = treeNf1.slice();
   treeBadLiveOnly[TR_OFF_LIVE_PEAKS + 2 * 9 * 32 + 31] ^= 1;
@@ -6915,8 +6980,10 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
     assert.equal(sRec.nextNfIndex, 0n);
   }
 
-  // Codex R36 #2: Large catch-up (> 2,456,400 gap) MUST still catch fork change at prior tip index 0!
-  const largeHead = 2_456_402;
+  // Codex R36 #2 & R37 #7: Large catch-up exceeding the 4,096-page cap (4,097 pages = 2,457,602 nullifiers)
+  // MUST reject truncated non-final page 4,095 without advancing cursor, then complete cleanly in 2 passes
+  // while reconciling prior tip index 0!
+  const largeHead = 2_457_602;
   const { tree: treeLargeNf, rootsRaw: rootsLargeNfRaw } = buildTreeAndRoots(largeHead, false);
   const largeStore = store.clone();
   largeStore.nextNfIndex = 1n;
@@ -6927,13 +6994,13 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
     0,
     Array.from({ length: NF_PER_PAGE }, (_, i) => (i === 0 ? nfPrefix0 : dummyPrefix)),
   );
-  const endSeqLarge = Math.floor((largeHead - 1) / NF_PER_PAGE); // 4094
+  const endSeqLarge = Math.floor((largeHead - 1) / NF_PER_PAGE); // 4096 (4,097 pages total)
   const tailCountLarge = largeHead - endSeqLarge * NF_PER_PAGE; // 2
   const pdaToSeq = new Map();
   for (let s = 0; s <= endSeqLarge; s++) {
     pdaToSeq.set(deriveNfPagePdaSync(0, BigInt(s)).address, s);
   }
-  const resLarge = await syncCompactWalletStore(largeStore, fvk, async (addrs) =>
+  const makeLargeBatch = (truncatePage4095) => async (addrs) =>
     addrs.map((a) => {
       if (a === treePda) return treeLargeNf;
       if (a === rootsPda) return rootsLargeNfRaw;
@@ -6943,12 +7010,28 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
       const page = fullOther600.slice();
       const pv = new DataView(page.buffer);
       pv.setBigUint64(PG_OFF_PAGE_SEQ, BigInt(seq), true);
-      if (seq === endSeqLarge) pv.setUint16(PG_OFF_COUNT, tailCountLarge, true);
+      if (truncatePage4095 && seq === 4095) {
+        pv.setUint16(PG_OFF_COUNT, NF_PER_PAGE - 1, true);
+      } else if (seq === endSeqLarge) {
+        pv.setUint16(PG_OFF_COUNT, tailCountLarge, true);
+      }
       return page;
-    }),
+    });
+  await assert.rejects(
+    () => syncCompactWalletStore(largeStore, fvk, makeLargeBatch(true)),
+    /truncated/i,
+    'Codex R37 #7: truncated non-final page 4095 must fail closed without advancing cursor',
   );
-  assert.equal(resLarge.fullyCaughtUp, true);
-  assert.equal(largeStore.unspentNotes().length, 0, 'Codex R36 #2: large catch-up must reconcile prior tip index 0');
+  assert.equal(largeStore.nextNfIndex, 1n);
+  const resLarge1 = await syncCompactWalletStore(largeStore, fvk, makeLargeBatch(false));
+  assert.equal(resLarge1.fullyCaughtUp, false, 'Codex R37 #7: pass 1 stops at exact 4,096-page cap');
+  assert.equal(largeStore.nextNfIndex, 2_457_600n);
+  assert.equal(largeStore.unspentNotes().length, 0, 'Codex R36 #2: pass 1 must reconcile prior tip index 0');
+  assert.equal(largeStore.notes[0].spentNfIndex, 0n);
+  const resLarge2 = await syncCompactWalletStore(largeStore, fvk, makeLargeBatch(false));
+  assert.equal(resLarge2.fullyCaughtUp, true, 'Codex R37 #7: pass 2 finishes page 4096');
+  assert.equal(largeStore.nextNfIndex, 2_457_602n);
+  assert.equal(largeStore.unspentNotes().length, 0);
   assert.equal(largeStore.notes[0].spentNfIndex, 0n);
 
   // Codex R36 #10: Jupiter swapInstructions returning intermediate escrow ATA MUST fail when onlyDirectRoutes=true,
@@ -7052,6 +7135,202 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
       }),
     /intermediate escrow ATA.*onlyDirectRoutes=true/i,
     'Codex R36 #10: planPrivateSwap must reject Jupiter intermediate escrow ATA when onlyDirectRoutes=true',
+  );
+
+  // Codex R37 #1a: 1-leg Bedrock quote fetched WITHOUT onlyDirectRoutes, then buildSwapInstructions({ onlyDirectRoutes: true })
+  // MUST send onlyDirectRoutes=true & maxHops=1 upstream AND reject a returned 2-leg route even with no intermediate escrow ATA!
+  let observedBedrockDirectBody = null;
+  const brBuildDirect = createBedrockSwapAdapter({
+    apiKey: 'test-key',
+    apiUrl: 'https://bedrock.example.test',
+    fetchImpl: async (url, init) => {
+      const u = String(url);
+      if (u.includes('/quote')) {
+        return new Response(
+          JSON.stringify({
+            inputMint: WSOL_MINT,
+            outputMint: USDC_MINT,
+            inAmount: '1000',
+            outAmount: '2000',
+            otherAmountThreshold: '1980',
+            slippageBps: 100,
+            routePlan: [
+              {
+                swapInfo: {
+                  label: 'Whirlpool',
+                  inputMint: WSOL_MINT,
+                  outputMint: USDC_MINT,
+                  inAmount: '1000',
+                  outAmount: '2000',
+                },
+                percent: 100,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      observedBedrockDirectBody = JSON.parse(String(init?.body ?? '{}'));
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: '1000',
+          outAmount: '2000',
+          otherAmountThreshold: '1980',
+          slippageBps: 100,
+          routePlan: [
+            {
+              swapInfo: {
+                label: 'Whirlpool',
+                inputMint: WSOL_MINT,
+                outputMint: JUP_USDT_MINT,
+                inAmount: '1000',
+                outAmount: '1000',
+              },
+            },
+            {
+              swapInfo: {
+                label: 'Raydium',
+                inputMint: JUP_USDT_MINT,
+                outputMint: USDC_MINT,
+                inAmount: '1000',
+                outAmount: '2000',
+              },
+            },
+          ],
+          swapInstruction: {
+            programId: JUP_PROG,
+            accounts: [
+              { pubkey: ESCROW0, isSigner: true, isWritable: true },
+              {
+                pubkey: deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+                isSigner: false,
+                isWritable: true,
+              },
+              {
+                pubkey: deriveAssociatedTokenAddressSync(ESCROW0, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address,
+                isSigner: false,
+                isWritable: true,
+              },
+            ],
+            data: Buffer.from([1, 2, 3]).toString('base64'),
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    },
+  });
+  const brBuildRouter = new AudrenSwapRouter({ customAdapters: [brBuildDirect] });
+  const br1LegQuote = await brBuildRouter.quote({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '1000',
+    slippageBps: 100,
+  });
+  await assert.rejects(
+    () =>
+      brBuildRouter.buildSwapInstructions({
+        provider: 'bedrock',
+        quoteResponse: br1LegQuote.winner.rawQuote,
+        escrowPubkey: ESCROW0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+    'Codex R37 #1a: buildSwapInstructions must enforce onlyDirectRoutes=true even when quote was fetched without it',
+  );
+  assert.equal(observedBedrockDirectBody?.onlyDirectRoutes, true);
+  assert.equal(observedBedrockDirectBody?.maxHops, 1);
+
+  // Codex R37 #1b: Custom adapter returning a 2-leg routePlan with opaque rawQuote, no updatedQuote,
+  // and no intermediate escrow ATA MUST be rejected by planPrivateSwap({ onlyDirectRoutes: true })!
+  const customTwoLegAdapter = {
+    id: 'custom-two-leg',
+    displayName: 'CustomTwoLeg',
+    capabilities: {
+      nativeProgramAuthoritySupport: true,
+      supportsExcludeDexes: false,
+      supportsMaxAccounts: false,
+      supportsPlatformFee: false,
+    },
+    isConfigured: () => true,
+    quote: async (req) => ({
+      provider: 'custom-two-leg',
+      inputMint: req.inputMint,
+      outputMint: req.outputMint,
+      inAmount: String(req.amount),
+      outAmount: '2000',
+      otherAmountThreshold: '1980',
+      slippageBps: req.slippageBps ?? 100,
+      routePlan: [
+        {
+          swapInfo: {
+            label: 'Whirlpool',
+            inputMint: req.inputMint,
+            outputMint: JUP_USDT_MINT,
+            inAmount: String(req.amount),
+            outAmount: '1000',
+          },
+        },
+        {
+          swapInfo: {
+            label: 'Raydium',
+            inputMint: JUP_USDT_MINT,
+            outputMint: req.outputMint,
+            inAmount: '1000',
+            outAmount: '2000',
+          },
+        },
+      ],
+      rawQuote: {},
+      latencyMs: 1,
+    }),
+    swapInstructions: async (req) => ({
+      provider: 'custom-two-leg',
+      swapInstruction: {
+        programId: JUP_PROG,
+        accounts: [
+          { pubkey: req.escrowPubkey, isSigner: true, isWritable: true },
+          {
+            pubkey: deriveAssociatedTokenAddressSync(req.escrowPubkey, req.inputMint, CLASSIC_TOKEN_PROGRAM_ID).address,
+            isSigner: false,
+            isWritable: true,
+          },
+          {
+            pubkey: deriveAssociatedTokenAddressSync(req.escrowPubkey, req.outputMint, CLASSIC_TOKEN_PROGRAM_ID).address,
+            isSigner: false,
+            isWritable: true,
+          },
+        ],
+        data: 'AQID',
+      },
+      setupInstructions: [],
+      cleanupInstruction: null,
+      addressLookupTableAddresses: [],
+    }),
+  };
+  const customTwoLegRouter = new AudrenSwapRouter({ customAdapters: [customTwoLegAdapter] });
+  await assert.rejects(
+    () =>
+      customTwoLegRouter.planPrivateSwap({
+        provider: 'custom-two-leg',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '1000',
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+    'Codex R37 #1b: custom adapter 2-leg routePlan without intermediate ATA must reject under onlyDirectRoutes=true',
   );
 
   assert.equal(rootsNf1.vkId, VK_ID_DEFAULT);

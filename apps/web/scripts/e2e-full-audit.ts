@@ -99,6 +99,7 @@ import {
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
   decodeCheckedRpcAccountsChunk,
+  extractRpcProxyError,
   validateCheckedRpcAccountsAndOwners,
   extractSwapRouteIntermediateMints,
   formatKaminoMaxButtonLabel,
@@ -5195,13 +5196,36 @@ async function main() {
             'Codex R35 #5 / R36 #11 regression: valid accounts batch (including 0-byte "") decoded unexpectedly',
           )
         }
-        // Codex R36 #12: Mode 1 & pending-send status checks MUST fail closed (return null) on
-        // empty/short accounts or owners arrays instead of turning missing rows into valid/invalid verdicts.
+        // Codex R36 #12 + R37 #4/#6: Mode 1 & pending-send status checks MUST fail closed (return null)
+        // on empty/short arrays, JSON `null` bodies, non-null owner for missing account, or empty/null/malformed
+        // owner paired with a 0-byte account!
         if (validateCheckedRpcAccountsAndOwners(true, { accounts: [], owners: [] }, 2) !== null) {
           throw new Error('Codex R36 #12 regression: empty accounts array must be rejected for expectedLength=2')
         }
         if (validateCheckedRpcAccountsAndOwners(true, { accounts: [''], owners: [] }, 1) !== null) {
           throw new Error('Codex R36 #12 regression: mismatched owners length must be rejected')
+        }
+        if (validateCheckedRpcAccountsAndOwners(true, null, 2) !== null) {
+          throw new Error('Codex R37 #6 regression: JSON null response body must fail closed without throwing')
+        }
+        if (extractRpcProxyError(null) !== null) {
+          throw new Error('Codex R37 #6 regression: extractRpcProxyError(null) must return null')
+        }
+        for (const badOwner of ['', null, 17, 'not-a-pubkey']) {
+          if (validateCheckedRpcAccountsAndOwners(true, { accounts: [''], owners: [badOwner] }, 1) !== null) {
+            throw new Error(`Codex R37 #4 regression: malformed owner ${String(badOwner)} on 0-byte account must fail closed`)
+          }
+        }
+        if (validateCheckedRpcAccountsAndOwners(true, { accounts: [null], owners: [AUDREN.programId] }, 1) !== null) {
+          throw new Error('Codex R37 #4 regression: non-null owner for null account must fail closed')
+        }
+        const checkedMissing = validateCheckedRpcAccountsAndOwners(
+          true,
+          { accounts: [null], owners: [null] },
+          1,
+        )
+        if (!checkedMissing || checkedMissing.accounts[0] !== null || checkedMissing.owners[0] !== null) {
+          throw new Error('Codex R37 #4 regression: valid missing account failed validation')
         }
         const checkedEmpty = validateCheckedRpcAccountsAndOwners(
           true,

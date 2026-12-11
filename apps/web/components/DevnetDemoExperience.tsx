@@ -27,6 +27,7 @@ import { LiveWalletVault } from '@/components/LiveWalletVault'
 import { Mode3HoldingsPanel } from '@/components/Mode3HoldingsPanel'
 import {
   decodeCheckedRpcAccountsChunk,
+  extractRpcProxyError,
   validateCheckedRpcAccountsAndOwners,
 } from '@/lib/max-fee-solver'
 import {
@@ -99,7 +100,7 @@ import {
   computeTransactCtxHash,
   decodeBundlePage,
   decodeGlobalRootHistory,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   deriveAssetId,
   deriveBalanceProofRpcAccounts,
   deriveBundlePdaSync,
@@ -357,12 +358,12 @@ function createDevnetBatchFetcher(
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ cluster: 'devnet', addresses: chunk, commitment }),
       })
-      const json = (await res.json().catch(() => ({}))) as { accounts?: unknown; error?: string }
+      const json = (await res.json().catch(() => ({}))) as unknown
       if (!res.ok) {
-        throw new Error(json.error ?? `Devnet RPC batch fetch HTTP ${res.status}`)
+        throw new Error(extractRpcProxyError(json) ?? `Devnet RPC batch fetch HTTP ${res.status}`)
       }
       const decodedChunk = decodeCheckedRpcAccountsChunk(
-        json.accounts,
+        json && typeof json === 'object' ? (json as { accounts?: unknown }).accounts : undefined,
         chunk.length,
         fromBase64,
         'Devnet RPC batch fetch',
@@ -449,7 +450,7 @@ export function DevnetDemoExperience() {
   const [pendingTransferSig, setPendingTransferSig] = useState<string | null>(null)
   const [proofArtifact, setProofArtifact] = useState<SandboxProofArtifact | null>(null)
   const [receiptTampered, setReceiptTampered] = useState(false)
-  const [receiptValid, setReceiptValid] = useState<boolean | null>(null)
+  const [receiptValid, setReceiptValid] = useState<'valid' | 'invalid' | 'unavailable' | null>(null)
   const [receiptSourceNote, setReceiptSourceNote] = useState<string | null>(null)
   const [verifyingReceipt, setVerifyingReceipt] = useState(false)
   const [sandboxMode3Proving, setSandboxMode3Proving] = useState(false)
@@ -975,7 +976,7 @@ export function DevnetDemoExperience() {
         activeNote.rootHistory,
       )
       const notePath = paths[0]!
-      const treeState = decodeTreeState(activeNote.treeRaw)
+      const treeState = decodeTreeStateWithOptionalStable(activeNote.treeRaw)
 
       const mintBytes = WSOL_MINT_BYTES
       const transferPid = sandboxMemoText.trim() ? encodePaymentId(sandboxMemoText.trim()) : undefined
@@ -1193,31 +1194,40 @@ export function DevnetDemoExperience() {
         const bundleSeq = sandboxNote.bundleIndex / BigInt(BUNDLES_PER_PAGE)
         const offset = Number(sandboxNote.bundleIndex % BigInt(BUNDLES_PER_PAGE))
         const pda = deriveBundlePdaSync(0, bundleSeq, AUDREN_PROGRAM_ID).address
-        const rpcRes = await fetch('/api/rpc/accounts', {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ cluster: 'devnet', addresses: [pda] }),
-        })
-        if (sandboxEpochRef.current !== startEpoch) return
-        const rpcJson = (await rpcRes.json().catch(() => ({}))) as {
-          accounts?: Array<string | null>
-          owners?: Array<string | null>
-          error?: string
+        let rpcRes: Response
+        try {
+          rpcRes = await fetch('/api/rpc/accounts', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ cluster: 'devnet', addresses: [pda] }),
+          })
+        } catch {
+          if (sandboxEpochRef.current === startEpoch) {
+            setReceiptValid('unavailable')
+            setReceiptSourceNote('Devnet RPC network request failed; retry shortly.')
+          }
+          return
         }
+        if (sandboxEpochRef.current !== startEpoch) return
+        const rpcJson = (await rpcRes.json().catch(() => ({}))) as unknown
         if (sandboxEpochRef.current !== startEpoch) return
         const checkedRpc = validateCheckedRpcAccountsAndOwners(rpcRes.ok, rpcJson, 1)
         if (!checkedRpc) {
-          throw new Error(rpcJson.error ?? `RPC BundlePage fetch HTTP ${rpcRes.status}`)
+          setReceiptValid('unavailable')
+          setReceiptSourceNote(
+            extractRpcProxyError(rpcJson) ?? `RPC BundlePage fetch failed (HTTP ${rpcRes.status}); retry shortly.`,
+          )
+          return
         }
         const rawB64 = checkedRpc.accounts[0]
         const owner = checkedRpc.owners[0]
         if (!rawB64) {
-          setReceiptValid(false)
+          setReceiptValid('invalid')
           setReceiptSourceNote(`On-chain BundlePage ${shortHash(pda, 6, 4)} not found on Devnet`)
           return
         }
         if (owner !== AUDREN_PROGRAM_ID) {
-          setReceiptValid(false)
+          setReceiptValid('invalid')
           setReceiptSourceNote(
             `Account owner mismatch on ${shortHash(pda, 6, 4)}: expected Audren program ${shortHash(AUDREN_PROGRAM_ID, 6, 4)}`,
           )
@@ -1225,7 +1235,7 @@ export function DevnetDemoExperience() {
         }
         const page = decodeBundlePage(fromBase64(rawB64))
         if (page.poolId !== 0 || page.pageSeq !== bundleSeq) {
-          setReceiptValid(false)
+          setReceiptValid('invalid')
           setReceiptSourceNote(
             `BundlePage header mismatch on ${shortHash(pda, 6, 4)} (got pool=${page.poolId}, seq=${page.pageSeq.toString()})`,
           )
@@ -1233,23 +1243,25 @@ export function DevnetDemoExperience() {
         }
         const leaf = offset < page.count ? page.bundles[offset] : undefined
         if (!leaf) {
-          setReceiptValid(false)
+          setReceiptValid('invalid')
           setReceiptSourceNote(
             `Bundle #${sandboxNote.bundleIndex.toString()} out of range on Devnet BundlePage ${shortHash(pda, 6, 4)}`,
           )
           return
         }
-        setReceiptValid(verifySelectiveDisclosureAgainstOnchainBundle(sdp, leaf, null))
+        setReceiptValid(verifySelectiveDisclosureAgainstOnchainBundle(sdp, leaf, null) ? 'valid' : 'invalid')
         setReceiptSourceNote(`Verified against live Devnet BundlePage ${shortHash(pda, 6, 4)}`)
       } else {
         setReceiptValid(
-          verifySelectiveDisclosureAgainstOnchainBundle(sdp, sandboxNote.ownedNote.bundleLeaf, null),
+          verifySelectiveDisclosureAgainstOnchainBundle(sdp, sandboxNote.ownedNote.bundleLeaf, null)
+            ? 'valid'
+            : 'invalid',
         )
         setReceiptSourceNote('Verified against local offline BundlePage entry')
       }
     } catch (err) {
       if (sandboxEpochRef.current === startEpoch) {
-        setReceiptValid(false)
+        setReceiptValid('unavailable')
         setReceiptSourceNote(err instanceof Error ? err.message : String(err))
       }
     } finally {
@@ -1377,34 +1389,25 @@ export function DevnetDemoExperience() {
           commitment: 'confirmed',
         }),
       })
-      const json = (await res.json().catch(() => ({}))) as {
-        accounts?: Array<string | null>
-        owners?: Array<string | null>
-        error?: string
-      }
-      if (
-        !res.ok ||
-        !Array.isArray(json.accounts) ||
-        !Array.isArray(json.owners) ||
-        json.accounts.length !== queryAddrs.length ||
-        json.owners.length !== json.accounts.length
-      ) {
+      const json = (await res.json().catch(() => ({}))) as unknown
+      const checkedMode3 = validateCheckedRpcAccountsAndOwners(res.ok, json, queryAddrs.length)
+      if (!checkedMode3) {
         throw new AudrenBalanceProofError(
           'RPC_ERROR',
-          json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
+          extractRpcProxyError(json) ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
         )
       }
-      const rootsB64 = json.accounts[0]
-      if (!rootsB64 || json.owners[0] !== summary.programId) {
+      const rootsB64 = checkedMode3.accounts[0]
+      if (!rootsB64 || checkedMode3.owners[0] !== summary.programId) {
         throw new AudrenBalanceProofError('RPC_ERROR', 'Devnet GlobalRootHistory account missing')
       }
       const cpLen = rpcSpec.checkpointPdas.length
-      const checkpointsRaw = json.accounts
+      const checkpointsRaw = checkedMode3.accounts
         .slice(1, 1 + cpLen)
-        .map((b64, idx) => (b64 && json.owners![1 + idx] === summary.programId ? fromBase64(b64) : null))
-      const nullifiersOwnedByProgram = json.accounts
+        .map((b64, idx) => (b64 && checkedMode3.owners[1 + idx] === summary.programId ? fromBase64(b64) : null))
+      const nullifiersOwnedByProgram = checkedMode3.accounts
         .slice(1 + cpLen)
-        .map((b64, idx) => Boolean(b64 !== null && json.owners![1 + cpLen + idx] === summary.programId))
+        .map((b64, idx) => Boolean(b64 !== null && checkedMode3.owners[1 + cpLen + idx] === summary.programId))
       verifyBalanceProofOnChainState({
         summary,
         rootsRaw: fromBase64(rootsB64),
@@ -1956,7 +1959,13 @@ export function DevnetDemoExperience() {
                         </div>
                         {sandboxMode3Verdict && !proofArtifact?.transactDevnetSig && (
                           <div
-                            className={`lv-receipt-verdict ${sandboxMode3Verdict.kind === 'valid' ? 'is-valid' : 'is-forged'}`}
+                            className={`lv-receipt-verdict ${
+                              sandboxMode3Verdict.kind === 'valid'
+                                ? 'is-valid'
+                                : sandboxMode3Verdict.kind === 'error'
+                                  ? 'is-unavailable'
+                                  : 'is-forged'
+                            }`}
                             style={{ marginTop: '0.6rem' }}
                           >
                             {sandboxMode3Verdict.kind === 'valid'
@@ -2025,21 +2034,12 @@ export function DevnetDemoExperience() {
                                     addresses: [nfPda],
                                   }),
                                 })
-                                const json = (await res.json().catch(() => ({}))) as {
-                                  accounts?: Array<string | null>
-                                  owners?: Array<string | null>
-                                  error?: string
-                                }
+                                const json = (await res.json().catch(() => ({}))) as unknown
                                 if (sandboxEpochRef.current !== startEpoch) return
-                                if (
-                                  !res.ok ||
-                                  !Array.isArray(json.accounts) ||
-                                  !Array.isArray(json.owners) ||
-                                  json.accounts.length !== 1 ||
-                                  json.owners.length !== 1
-                                ) {
+                                const checkedNf = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
+                                if (!checkedNf) {
                                   throw new Error(
-                                    json.error ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
+                                    extractRpcProxyError(json) ?? `Devnet RPC accounts proxy HTTP ${res.status}`,
                                   )
                                 }
                                 // First verify the pending signature itself at confirmed commitment before attributing the spend.
@@ -2055,11 +2055,11 @@ export function DevnetDemoExperience() {
                                   confirmed?: boolean
                                   failed?: boolean
                                   error?: string
-                                }
+                                } | null
                                 if (sandboxEpochRef.current !== startEpoch) return
-                                if (!statusRes.ok) {
+                                if (!statusRes.ok || !statusJson || typeof statusJson !== 'object') {
                                   throw new Error(
-                                    statusJson.error ?? `Devnet tx-status proxy HTTP ${statusRes.status}`,
+                                    extractRpcProxyError(statusJson) ?? `Devnet tx-status proxy HTTP ${statusRes.status}`,
                                   )
                                 }
                                 if (statusJson.confirmed && !statusJson.failed) {
@@ -2070,7 +2070,7 @@ export function DevnetDemoExperience() {
                                 }
                                 // NullifierPDA is a 0-byte program-owned account (data === "", owner === AUDREN_PROGRAM_ID)
                                 const isSpent = Boolean(
-                                  json.accounts[0] !== null && json.owners[0] === AUDREN_PROGRAM_ID,
+                                  checkedNf.accounts[0] !== null && checkedNf.owners[0] === AUDREN_PROGRAM_ID,
                                 )
                                 if (isSpent) {
                                   // Nullifier is spent on-chain, but pendingTransferSig is NOT yet confirmed as the winning tx.
@@ -2210,7 +2210,13 @@ export function DevnetDemoExperience() {
                             </div>
                             {sandboxMode3Artifact?.isLiveDevnet && sandboxMode3Verdict && (
                               <div
-                                className={`lv-receipt-verdict ${sandboxMode3Verdict.kind === 'valid' ? 'is-valid' : 'is-forged'}`}
+                                className={`lv-receipt-verdict ${
+                                  sandboxMode3Verdict.kind === 'valid'
+                                    ? 'is-valid'
+                                    : sandboxMode3Verdict.kind === 'error'
+                                      ? 'is-unavailable'
+                                      : 'is-forged'
+                                }`}
                               >
                                 {sandboxMode3Verdict.kind === 'valid'
                                   ? `Valid · ${sandboxMode3Verdict.detail}`
@@ -2294,14 +2300,22 @@ export function DevnetDemoExperience() {
                     </div>
                     {receiptValid !== null && (
                       <div
-                        className={`lv-receipt-verdict ${receiptValid ? 'is-valid' : 'is-forged'}`}
+                        className={`lv-receipt-verdict ${
+                          receiptValid === 'valid'
+                            ? 'is-valid'
+                            : receiptValid === 'unavailable'
+                              ? 'is-unavailable'
+                              : 'is-forged'
+                        }`}
                         style={{ marginTop: '0.6rem' }}
                       >
-                        {receiptValid
+                        {receiptValid === 'valid'
                           ? `Valid · Receipt matches the on-chain commitment (${receiptSourceNote ?? 'verified'})`
-                          : receiptTampered
-                            ? `Rejected · Changing the amount by 1 lamport broke the receipt check (${receiptSourceNote ?? 'mismatch'})`
-                            : `Invalid · ${receiptSourceNote ?? 'Commitment mismatch'}`}
+                          : receiptValid === 'unavailable'
+                            ? `Verification unavailable · ${receiptSourceNote ?? 'RPC verification temporarily unavailable; retry shortly.'}`
+                            : receiptTampered
+                              ? `Rejected · Changing the amount by 1 lamport broke the receipt check (${receiptSourceNote ?? 'mismatch'})`
+                              : `Invalid · ${receiptSourceNote ?? 'Commitment mismatch'}`}
                       </div>
                     )}
                   </div>

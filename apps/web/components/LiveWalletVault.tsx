@@ -88,7 +88,7 @@ import {
   decodeMemoPage,
   decodePoolState,
   decodeSiblingPage,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   deriveAssetId,
   deriveAssociatedTokenAddressSync,
   deriveBundlePdaSync,
@@ -162,6 +162,7 @@ import {
   type SwapAggregatorId,
   type Token2022TransferFee,
   type TreeState,
+  type TreeStateWithOptionalStable,
 } from '@/lib/audren-crypto'
 import {
   captureVaultClearToken,
@@ -194,6 +195,7 @@ import {
   createKaminoMergedBudgetSpec,
   computeSwapGrossMinOut,
   decodeCheckedRpcAccountsChunk,
+  extractRpcProxyError,
   validateCheckedRpcAccountsAndOwners,
   extractSwapRouteIntermediateMints,
   findLargestUnacceptableCandidate,
@@ -1123,7 +1125,7 @@ async function resolveMintOnChain(
   }
   const checkedMint = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
   if (!checkedMint) {
-    throw new Error(json.error ?? `Failed to inspect mint ${mintStr}`)
+    throw new Error(extractRpcProxyError(json) ?? `Failed to inspect mint ${mintStr}`)
   }
   const owner = checkedMint.owners[0]
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID
@@ -1204,12 +1206,12 @@ function createWorkerBatchFetcher(
           commitment,
         }),
       })
-      const json = (await res.json().catch(() => ({}))) as { accounts?: unknown; error?: string }
+      const json = (await res.json().catch(() => ({}))) as unknown
       if (!res.ok) {
-        throw new Error(json.error ?? `RPC batch fetch HTTP ${res.status}`)
+        throw new Error(extractRpcProxyError(json) ?? `RPC batch fetch HTTP ${res.status}`)
       }
       const decodedChunk = decodeCheckedRpcAccountsChunk(
-        json.accounts,
+        json && typeof json === 'object' ? (json as { accounts?: unknown }).accounts : undefined,
         chunk.length,
         fromBase64,
         'RPC batch fetch',
@@ -1522,39 +1524,44 @@ async function ensurePoolPagesPreIxs(params: {
         dataSlice: { offset: 0, length: 64 },
       }),
     })
-    const body = (await resp.json().catch(() => ({}))) as {
-      accounts?: Array<string | null>
-      owners?: Array<string | null>
-      lamports?: Array<number | string | null>
-    }
+    const body = (await resp.json().catch(() => ({}))) as unknown
     const parseLamp = (raw: number | string | null | undefined): bigint => {
       if (typeof raw === 'string' && /^\d+$/.test(raw)) return BigInt(raw)
       if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return BigInt(raw)
       return 0n
     }
+    const bodyObj =
+      body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as {
+            accounts?: Array<string | null>
+            owners?: Array<string | null>
+            lamports?: Array<number | string | null>
+          })
+        : null
     if (
       resp.ok &&
-      Array.isArray(body.accounts) &&
-      body.accounts.length === candidates.length + 1 &&
-      Array.isArray(body.owners) &&
-      body.owners.length === candidates.length + 1 &&
-      Array.isArray(body.lamports) &&
-      body.lamports.length === candidates.length + 1
+      bodyObj !== null &&
+      Array.isArray(bodyObj.accounts) &&
+      bodyObj.accounts.length === candidates.length + 1 &&
+      Array.isArray(bodyObj.owners) &&
+      bodyObj.owners.length === candidates.length + 1 &&
+      Array.isArray(bodyObj.lamports) &&
+      bodyObj.lamports.length === candidates.length + 1
     ) {
       for (let i = 0; i < candidates.length; i++) {
-        const b64 = body.accounts[i]
-        const owner = body.owners?.[i]
+        const b64 = bodyObj.accounts[i]
+        const owner = bodyObj.owners?.[i]
         const decodedLen = b64 ? fromBase64(b64).byteLength : 0
         if (owner === AUDREN_PROGRAM_ID && decodedLen >= 64) {
           existingPages.add(candidates[i]!.pda)
         } else {
-          const prefunded = parseLamp(body.lamports?.[i])
+          const prefunded = parseLamp(bodyObj.lamports?.[i])
           if (prefunded > 0n) {
             pagePrefundedLamports.set(candidates[i]!.pda, prefunded)
           }
         }
       }
-      const rawVaultLamports = parseLamp(body.lamports?.[candidates.length])
+      const rawVaultLamports = parseLamp(bodyObj.lamports?.[candidates.length])
       vaultAvail =
         rawVaultLamports > liveRent.rentVaultReserve
           ? rawVaultLamports - liveRent.rentVaultReserve
@@ -7002,7 +7009,7 @@ export function LiveWalletVault({
     notesToSpend: readonly OwnedNote[],
   ): Promise<{
     treeRaw: Uint8Array
-    tree: TreeState
+    tree: TreeStateWithOptionalStable
     rootHistory: GlobalRootHistory
     fetcher: AccountBatchFetcher
   }> => {
@@ -7012,7 +7019,7 @@ export function LiveWalletVault({
     const fetchConfirmed = createWorkerBatchFetcher(targetCluster, 'confirmed')
     let fetcher = fetchFinalized
     let [treeRaw, rootsRaw] = await fetchFinalized([treePda, rootsPda])
-    let tree = treeRaw ? decodeTreeState(treeRaw) : null
+    let tree = treeRaw ? decodeTreeStateWithOptionalStable(treeRaw) : null
     const needsConfirmed =
       !tree ||
       !rootsRaw ||
@@ -7020,7 +7027,7 @@ export function LiveWalletVault({
     if (needsConfirmed) {
       fetcher = fetchConfirmed
       ;[treeRaw, rootsRaw] = await fetchConfirmed([treePda, rootsPda])
-      tree = treeRaw ? decodeTreeState(treeRaw) : null
+      tree = treeRaw ? decodeTreeStateWithOptionalStable(treeRaw) : null
     }
     if (!treeRaw || !tree || !rootsRaw) {
       throw new Error(`Pool #0 TreeState or GlobalRootHistory unavailable on ${targetCluster}`)
@@ -7266,7 +7273,7 @@ export function LiveWalletVault({
       const [poolRaw, treeRaw] = await fetcher([AUDREN.pool0Pda, treePda])
       if (!poolRaw || !treeRaw) throw new Error(`Pool #0 is not initialized on ${targetCluster} yet`)
       const pool = decodePoolState(poolRaw)
-      const liveTree = decodeTreeState(treeRaw)
+      const liveTree = decodeTreeStateWithOptionalStable(treeRaw)
       if (pool.paused) {
         throw new Error(
           pool.paused === PAUSE_HARD_FREEZE
@@ -12907,7 +12914,7 @@ export function LiveWalletVault({
       const fetcher = createWorkerBatchFetcher(targetCluster)
       const [treeRaw] = await fetcher([deriveTreePdaSync(0, AUDREN_PROGRAM_ID).address])
       if (!treeRaw) throw new Error('Pool #0 TreeState is unavailable right now')
-      const liveTree = decodeTreeState(treeRaw)
+      const liveTree = decodeTreeStateWithOptionalStable(treeRaw)
       const roll = computePageRollovers({
         tree: liveTree,
         numBundles: 1,
@@ -13171,7 +13178,7 @@ export function LiveWalletVault({
       if (!checkedBundle) {
         setReceiptVerdict('unavailable')
         setReceiptVerdictDetail(
-          rpcJson.error ?? `RPC BundlePage fetch failed (HTTP ${rpcRes.status}); retry shortly.`,
+          extractRpcProxyError(rpcJson) ?? `RPC BundlePage fetch failed (HTTP ${rpcRes.status}); retry shortly.`,
         )
         return
       }
@@ -13215,7 +13222,7 @@ export function LiveWalletVault({
         // binary search over monotonically ordered `MemoPage` metadata, then fetch the exact `SiblingPage`.
         const treeRawB64 = checkedBundle.accounts[1]
         if (treeRawB64 && checkedBundle.owners[1] === AUDREN_PROGRAM_ID) {
-          const liveTree = decodeTreeState(fromBase64(treeRawB64))
+          const liveTree = decodeTreeStateWithOptionalStable(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
             let lo = 0n
             let hi = (liveTree.nextMemoIndex - 1n) / BigInt(MEMO_NOTES_PER_PAGE)
@@ -16284,7 +16291,7 @@ export function LiveWalletVault({
                                   if (!isStillSamePending()) return
                                   const checkedNf = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
                                   if (!checkedNf) {
-                                    throw new Error(json.error ?? `RPC status check failed (HTTP ${res.status})`)
+                                    throw new Error(extractRpcProxyError(json) ?? `RPC status check failed (HTTP ${res.status})`)
                                   }
                                   const nfSpentOnChain =
                                     checkedNf.accounts[0] !== null &&

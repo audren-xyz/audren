@@ -435,6 +435,33 @@ def main() -> None:
     layout_tsx = (ROOT / "apps" / "web" / "app" / "layout.tsx").read_text(encoding="utf-8")
     if "version: AUDREN.gatewayCoreVersion" not in layout_tsx:
         sys.exit("apps/web/app/layout.tsx #gateway version must bind to AUDREN.gatewayCoreVersion")
+    devs_tsx = (ROOT / "apps" / "web" / "components" / "DevelopersExperience.tsx").read_text(encoding="utf-8")
+    if "@audren-xyz/sdk@${AUDREN.publishedSdkVersion}" not in devs_tsx:
+        if "@audren-xyz/sdk@{AUDREN.publishedSdkVersion}" not in devs_tsx:
+            sys.exit(
+                "apps/web/components/DevelopersExperience.tsx must bind @audren-xyz/sdk to AUDREN.publishedSdkVersion"
+            )
+    if "@audren-xyz/gateway-core@${AUDREN.gatewayCoreVersion}" not in devs_tsx:
+        if "@audren-xyz/gateway-core@{AUDREN.gatewayCoreVersion}" not in devs_tsx:
+            sys.exit(
+                "apps/web/components/DevelopersExperience.tsx must bind @audren-xyz/gateway-core to AUDREN.gatewayCoreVersion"
+            )
+    for web_src in sorted(
+        list((ROOT / "apps" / "web" / "components").glob("*.tsx"))
+        + list((ROOT / "apps" / "web" / "app").rglob("*.tsx"))
+    ):
+        wtxt = web_src.read_text(encoding="utf-8")
+        rel_w = web_src.relative_to(ROOT)
+        bad_w_sdk = [v for v in re.findall(r"@audren-xyz/sdk@(\d+\.\d+\.\d+)", wtxt) if v != sdk_ver]
+        if bad_w_sdk:
+            sys.exit(f"{rel_w} has stale @audren-xyz/sdk version(s) {bad_w_sdk} (expected {sdk_ver})")
+        bad_w_gw = [
+            v
+            for v in re.findall(r"@audren-xyz/gateway-(?:core|conformance|screening-publisher|\*)@(\d+\.\d+\.\d+)", wtxt)
+            if v != gw_ver
+        ]
+        if bad_w_gw:
+            sys.exit(f"{rel_w} has stale @audren-xyz/gateway-* version(s) {bad_w_gw} (expected {gw_ver})")
     for sdk_doc_rel in (
         "README.md",
         "SECURITY.md",

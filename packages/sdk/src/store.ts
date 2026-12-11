@@ -1615,7 +1615,6 @@ export class CompactWalletStore {
       if (chunkEnd > stableBundleIndex || chunkIdx >= this.finalizedSubroots.length) break;
       const hasUnfrozen = this.notes.some(
         (n) =>
-          !n.spent &&
           n.bundleIndex >= chunkStart &&
           n.bundleIndex < chunkEnd &&
           n.frozenIntraSiblings === null,

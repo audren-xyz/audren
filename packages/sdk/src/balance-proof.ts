@@ -26,7 +26,7 @@ import { validateRootRing } from './instructions.js';
 import {
   decodeGlobalRootHistory,
   decodeRootCheckpoint,
-  decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   type GlobalRootHistory,
   type RootCheckpoint,
 } from './layout.js';
@@ -1007,11 +1007,11 @@ export function buildThresholdBalanceWitnesses(
   const expiresAtUnix = params.expiresAtUnix ?? 0;
   const maxSub = params.maxSubProofs ?? MAX_BALANCE_PROOF_SUB_PROOFS;
 
-  const treeHdr = decodeTreeState(params.treeRaw);
+  const treeHdr = decodeTreeStateWithOptionalStable(params.treeRaw);
   const notesForMint = params.store.unspentNotes(mintBytes);
   const plan = planThresholdBalanceProof(notesForMint, params.minThreshold, {
     maxSubProofs: maxSub,
-    stableBundleIndex: treeHdr.stableBundleIndex,
+    stableBundleIndex: treeHdr.stable?.stableBundleIndex ?? 0n,
     excludeNullifiers: params.excludeNullifiers,
   });
   if (!plan) {

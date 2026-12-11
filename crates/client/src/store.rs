@@ -1567,8 +1567,7 @@ impl CompactWalletStore {
                 break;
             }
             let has_unfrozen = self.notes.iter().any(|n| {
-                !n.spent
-                    && n.bundle_index >= chunk_start
+                n.bundle_index >= chunk_start
                     && n.bundle_index < chunk_end
                     && n.frozen_intra_siblings.is_none()
             });
@@ -5324,8 +5323,77 @@ mod tests {
             assert_eq!(s2.next_nf_index, 0);
         }
 
-        // #2: Large catch-up (> 2,456,400 gap) MUST still catch fork change at prior tip index 0!
-        let large_head: u64 = 2_456_402;
+        // Codex R37 #3: Restored serialized checkpoint containing a SPENT note without
+        // `frozen_intra_siblings` in sealed chunk 0 MUST recover BundlePage 0, freeze siblings,
+        // authenticate, and complete sync cleanly!
+        let mut spent_unfrozen_seed = store.clone();
+        spent_unfrozen_seed.notes[0].spent = true;
+        spent_unfrozen_seed.notes[0].spent_nf_index = Some(0);
+        spent_unfrozen_seed.notes[0].authenticated = false;
+        spent_unfrozen_seed.notes[0].frozen_intra_siblings = None;
+        spent_unfrozen_seed.next_nf_index = 1;
+        spent_unfrozen_seed.verified_nf_horizon = 1;
+        let mut spent_restored =
+            CompactWalletStore::from_json_bytes(&spent_unfrozen_seed.to_json_bytes().unwrap())
+                .unwrap();
+        let make_bp = |seq: u64| -> Vec<u8> {
+            let mut bp = vec![0u8; BUNDLE_PAGE_LEN];
+            bp[0..8].copy_from_slice(&BUNDLE_MAGIC);
+            bp[PG_OFF_VERSION] = PROTOCOL_VERSION;
+            bp[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8].copy_from_slice(&seq.to_le_bytes());
+            if seq == 0 {
+                bp[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&256u16.to_le_bytes());
+                for (i, leaf) in chunk0_fr.iter().enumerate() {
+                    bp[BN_OFF_BUNDLES + i * 32..BN_OFF_BUNDLES + (i + 1) * 32]
+                        .copy_from_slice(&fr_to_be_bytes(leaf));
+                }
+            } else {
+                bp[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+            }
+            bp
+        };
+        let total_bp_pages = ((1u64 << 13) - 1) / (BUNDLES_PER_PAGE as u64) + 1;
+        let bp_pda_to_seq: HashMap<solana_address::Address, u64> = (0..total_bp_pages)
+            .map(|s| (crate::pda::derive_bundle_pda(&program_id, 0, s).0, s))
+            .collect();
+        let spent_nf_page0 = make_nf_page(0, &[nf0_prefix], 0);
+        let spent_restore_res = crate::scanner::sync_compact_store_with_batch(
+            &mut spent_restored,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda {
+                            Some(tree_nf1.clone())
+                        } else if *a == roots_pda {
+                            Some(roots_nf1_raw.clone())
+                        } else if *a == nf0_pda {
+                            Some(spent_nf_page0.clone())
+                        } else if let Some(&bp_seq) = bp_pda_to_seq.get(a) {
+                            Some(make_bp(bp_seq))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .unwrap();
+        assert!(
+            spent_restore_res.fully_caught_up,
+            "Codex R37 #3: restored spent unfrozen note must sync cleanly"
+        );
+        assert!(spent_restored.notes[0].spent);
+        assert!(spent_restored.notes[0].authenticated);
+        assert!(spent_restored.notes[0].frozen_intra_siblings.is_some());
+
+        // Codex R36 #2 & R37 #7: Large catch-up exceeding the 4,096-page cap (4,097 pages = 2,457,602
+        // nullifiers) MUST reject truncated non-final page 4,095 without advancing cursor, then complete
+        // cleanly in 2 passes while reconciling prior tip index 0!
+        let large_head: u64 = 2_457_602;
         let (tree_large_nf, _) = build_snapshot_accounts(12, &subroots[..31], &frontier, large_head);
         let mut large_st = store.clone();
         large_st.next_nf_index = 1;
@@ -5334,16 +5402,18 @@ mod tests {
         large_st.notes[0].spent_nf_index = None;
         let mut p0_fork_spent0 = full_other_600.clone();
         p0_fork_spent0[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].copy_from_slice(&nf0_prefix);
-        let end_seq_large = (large_head - 1) / (NF_PER_PAGE as u64);
-        let tail_cnt_large = (large_head - end_seq_large * (NF_PER_PAGE as u64)) as u16;
+        let end_seq_large = (large_head - 1) / (NF_PER_PAGE as u64); // 4096 (4,097 pages)
+        let tail_cnt_large = (large_head - end_seq_large * (NF_PER_PAGE as u64)) as u16; // 2
         let pda_to_seq: HashMap<solana_address::Address, u64> = (0..=end_seq_large)
             .map(|s| (crate::pda::derive_nf_page_pda(&program_id, 0, s).0, s))
             .collect();
-        let large_res = crate::scanner::sync_compact_store_with_batch(
-            &mut large_st,
-            &fvk,
-            &program_id,
-            |addrs| {
+        let make_large_batch = |truncate_4095: bool| {
+            let tree_large_nf = tree_large_nf.clone();
+            let roots_nf1_raw = roots_nf1_raw.clone();
+            let p0_fork_spent0 = p0_fork_spent0.clone();
+            let full_other_600 = full_other_600.clone();
+            let pda_to_seq = pda_to_seq.clone();
+            move |addrs: &[solana_address::Address]| -> Vec<Option<Vec<u8>>> {
                 addrs
                     .iter()
                     .map(|a| {
@@ -5358,7 +5428,10 @@ mod tests {
                                 let mut p = full_other_600.clone();
                                 p[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8]
                                     .copy_from_slice(&seq.to_le_bytes());
-                                if seq == end_seq_large {
+                                if truncate_4095 && seq == 4095 {
+                                    p[PG_OFF_COUNT..PG_OFF_COUNT + 2]
+                                        .copy_from_slice(&((NF_PER_PAGE - 1) as u16).to_le_bytes());
+                                } else if seq == end_seq_large {
                                     p[PG_OFF_COUNT..PG_OFF_COUNT + 2]
                                         .copy_from_slice(&tail_cnt_large.to_le_bytes());
                                 }
@@ -5369,11 +5442,42 @@ mod tests {
                         }
                     })
                     .collect()
-            },
+            }
+        };
+        assert!(
+            crate::scanner::sync_compact_store_with_batch(
+                &mut large_st,
+                &fvk,
+                &program_id,
+                make_large_batch(true),
+                crate::scanner::SyncOptions::default(),
+            )
+            .is_err(),
+            "Codex R37 #7: truncated non-final page 4095 must fail closed without advancing cursor"
+        );
+        assert_eq!(large_st.next_nf_index, 1);
+        let large_res1 = crate::scanner::sync_compact_store_with_batch(
+            &mut large_st,
+            &fvk,
+            &program_id,
+            make_large_batch(false),
             crate::scanner::SyncOptions::default(),
         )
         .unwrap();
-        assert!(large_res.fully_caught_up);
+        assert!(!large_res1.fully_caught_up);
+        assert_eq!(large_st.next_nf_index, 2_457_600);
+        assert!(large_st.unspent_notes(None).is_empty());
+        assert_eq!(large_st.notes[0].spent_nf_index, Some(0));
+        let large_res2 = crate::scanner::sync_compact_store_with_batch(
+            &mut large_st,
+            &fvk,
+            &program_id,
+            make_large_batch(false),
+            crate::scanner::SyncOptions::default(),
+        )
+        .unwrap();
+        assert!(large_res2.fully_caught_up);
+        assert_eq!(large_st.next_nf_index, 2_457_602);
         assert!(large_st.unspent_notes(None).is_empty());
         assert_eq!(large_st.notes[0].spent_nf_index, Some(0));
     }
