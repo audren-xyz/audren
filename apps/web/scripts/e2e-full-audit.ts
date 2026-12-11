@@ -90,6 +90,8 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  maxAutoConsolidationMerges,
+  resolveGatewayEffectiveMaxBatchPairs,
   simulateKaminoConsolidatedSelection,
   solveExecMaxAcrossBudgets,
 } from '../lib/max-fee-solver'
@@ -2628,8 +2630,11 @@ async function main() {
     }
     // Serialized readwrite transaction queue matching the IndexedDB specification
     let rwChain = Promise.resolve()
+    let failNextReadonlyTx = false
+    let idbOpenCount = 0
     const fakeIndexedDB = {
       open() {
+        idbOpenCount += 1
         const req: Record<string, unknown> = { result: null, error: null }
         if (failNextOpen) {
           failNextOpen = false
@@ -2652,6 +2657,8 @@ async function main() {
               onabort: null,
               error: null,
             }
+            const shouldFailTx = mode === 'readonly' && failNextReadonlyTx
+            if (shouldFailTx) failNextReadonlyTx = false
             const ops: Array<() => void> = []
             let scheduled = false
             const flush = () => {
@@ -2659,6 +2666,9 @@ async function main() {
               scheduled = true
               const run = () => {
                 try {
+                  if (shouldFailTx) {
+                    throw new Error('UnknownError')
+                  }
                   while (ops.length > 0) {
                     ops.shift()!()
                   }
@@ -2875,66 +2885,163 @@ async function main() {
         throw new Error(`R20 #1 regression: simultaneous 3-tab save yielded ${simLoaded?.birthdaySlot ?? 'null'}`)
       }
 
-      // R21 #3: IDB-only mid-decryption clear + final IDB open UnknownError fails closed (null / {})
-      for (const mode of ['store', 'mint'] as const) {
-        if (mode === 'store') {
-          await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(321n), 'r21-failclosed')
-        } else {
-          await saveEncryptedMintMeta(
-            vKeys,
-            'mainnet',
-            0,
-            {
-              EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: {
-                symbol: 'USDC',
-                name: 'USD Coin',
-                decimals: 6,
-                tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-              },
-            },
-            'r21-failclosed',
-          )
+      // R23 #2: Rejected save (`idbOpenFailedAtStart: true` after IDB recovers) in either another
+      // tab OR the same tab MUST NOT bump IDB `writeSeq` or same-tab `saveSeqBySlot` and cancel an
+      // earlier valid in-flight save.
+      for (const sameTab of [false, true]) {
+        const scope = sameTab ? 'r23-reject-same' : 'r23-reject-cross'
+        await tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(500n), scope)
+        failNextOpen = true
+        const badToken = await (sameTab ? tA : tB).captureVaultClearToken(
+          vKeys.spendPkBytes,
+          'mainnet',
+          0,
+          scope,
+        )
+        if (!badToken.idbOpenFailedAtStart) {
+          throw new Error(`R23 #2 setup error: expected idbOpenFailedAtStart=true (sameTab=${sameTab})`)
         }
-        let releaseDec!: () => void
-        let enteredDec!: () => void
-        const enteredP = new Promise<void>((r) => {
-          enteredDec = r
+        let enteredValidEncrypt!: () => void
+        const enteredValidP = new Promise<void>((r) => {
+          enteredValidEncrypt = r
         })
-        let intercepted = false
-        ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = async (
+        let releaseValidEncrypt!: () => void
+        let hookedValid = false
+        ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = async (
           ...args
         ) => {
-          if (!intercepted) {
-            intercepted = true
-            enteredDec()
+          if (!hookedValid) {
+            hookedValid = true
+            enteredValidEncrypt()
             await new Promise<void>((r) => {
-              releaseDec = r
+              releaseValidEncrypt = r
             })
           }
-          return origDecrypt(...args)
+          return origEncrypt(...args)
         }
-        const loadP =
-          mode === 'store'
-            ? loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-failclosed')
-            : loadEncryptedMintMeta(vKeys, 'mainnet', 0, 'r21-failclosed')
-        await enteredP
-        suppressBc = true
-        // Clear from a separate tab instance (`tB`) with BC suppressed so ONLY the final IDB
-        // clear-generation check runs and encounters `failNextOpen = true` (`UnknownError`).
-        await tB.clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r21-failclosed')
-        suppressBc = false
-        failNextOpen = true
-        releaseDec()
-        const out = await loadP
-        ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = origDecrypt
-        if (failNextOpen) {
-          throw new Error(`R21 #3 test setup error: final IDB open was not exercised for mode=${mode}`)
+        const validSaveP = tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(501n), scope)
+        await enteredValidP
+        // Now while `tA` holds its valid write ticket mid-encrypt, a rejected save arrives with `badToken`
+        await (sameTab ? tA : tB).saveEncryptedCompactStore(
+          vKeys,
+          'mainnet',
+          0,
+          makeSt(499n),
+          scope,
+          badToken,
+        )
+        releaseValidEncrypt()
+        await validSaveP
+        ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = origEncrypt
+        const persisted = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope)
+        if (!persisted || persisted.birthdaySlot !== 501n) {
+          throw new Error(
+            `R23 #2 regression (sameTab=${sameTab}): rejected save cancelled valid pending save (got ${persisted?.birthdaySlot ?? 'null'})`,
+          )
         }
-        if (mode === 'store' && out !== null) {
-          throw new Error('R21 #3 regression: compact store loader failed open on final IDB error')
+      }
+
+      // R23 #3: `loadEncryptedCompactStore` opens IndexedDB ONCE (reusing `openDb` for pre-decrypt
+      // read and post-decrypt clear-seq verify), so a transient failure on any second open never
+      // makes a present wallet cache appear empty (`314n, 314n, 314n`).
+      {
+        const scope = 'r23-single-open'
+        await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(314n), scope)
+        const opensBefore = idbOpenCount
+        const before = (await loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope))?.birthdaySlot ?? null
+        const opensPerLoad = idbOpenCount - opensBefore
+        if (before !== 314n || opensPerLoad !== 1) {
+          throw new Error(
+            `R23 #3 regression: expected 1 IDB open & slot 314n, got opens=${opensPerLoad} slot=${before}`,
+          )
         }
-        if (mode === 'mint' && Object.keys(out as Record<string, unknown>).length !== 0) {
-          throw new Error('R21 #3 regression: mint meta loader failed open on final IDB error')
+        const origOpen = fakeIndexedDB.open.bind(fakeIndexedDB)
+        let callNum = 0
+        fakeIndexedDB.open = () => {
+          if (++callNum === 2) failNextOpen = true
+          return origOpen()
+        }
+        const middle = (await loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope))?.birthdaySlot ?? null
+        fakeIndexedDB.open = origOpen
+        const after = (await loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope))?.birthdaySlot ?? null
+        if (middle !== 314n || after !== 314n) {
+          throw new Error(
+            `R23 #3 regression: redundant 2nd open emptied present cache (got ${before}, ${middle}, ${after})`,
+          )
+        }
+      }
+
+      // R21 #3: IDB-only mid-decryption peer clear AND post-decryption IDB transaction error both
+      // fail closed (null / {}) on the single reused IndexedDB handle.
+      for (const mode of ['store', 'mint'] as const) {
+        for (const scenario of ['peer_clear', 'post_tx_error'] as const) {
+          const scope = `r21-failclosed-${scenario}`
+          if (mode === 'store') {
+            await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(321n), scope)
+          } else {
+            await saveEncryptedMintMeta(
+              vKeys,
+              'mainnet',
+              0,
+              {
+                EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: {
+                  symbol: 'USDC',
+                  name: 'USD Coin',
+                  decimals: 6,
+                  tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+                },
+              },
+              scope,
+            )
+          }
+          let releaseDec!: () => void
+          let enteredDec!: () => void
+          const enteredP = new Promise<void>((r) => {
+            enteredDec = r
+          })
+          let intercepted = false
+          ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = async (
+            ...args
+          ) => {
+            if (!intercepted) {
+              intercepted = true
+              enteredDec()
+              await new Promise<void>((r) => {
+                releaseDec = r
+              })
+            }
+            return origDecrypt(...args)
+          }
+          const loadP =
+            mode === 'store'
+              ? loadEncryptedCompactStore(vKeys, 'mainnet', 0, scope)
+              : loadEncryptedMintMeta(vKeys, 'mainnet', 0, scope)
+          await enteredP
+          if (scenario === 'peer_clear') {
+            suppressBc = true
+            await tB.clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, scope)
+            suppressBc = false
+          } else {
+            failNextReadonlyTx = true
+          }
+          releaseDec()
+          const out = await loadP
+          ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = origDecrypt
+          if (scenario === 'post_tx_error' && failNextReadonlyTx) {
+            throw new Error(
+              `R21 #3 test setup error: post-decryption IDB readonly tx was not exercised for mode=${mode}`,
+            )
+          }
+          if (mode === 'store' && out !== null) {
+            throw new Error(
+              `R21 #3 regression (${scenario}): compact store loader failed open on post-decryption check`,
+            )
+          }
+          if (mode === 'mint' && Object.keys(out as Record<string, unknown>).length !== 0) {
+            throw new Error(
+              `R21 #3 regression (${scenario}): mint meta loader failed open on post-decryption check`,
+            )
+          }
         }
       }
 
@@ -3265,6 +3372,255 @@ async function main() {
     })
     if (max6 !== 236_000_000n || !sim6 || sim6.selectedTotal !== 236_000_000n) {
       throw new Error(`Codex R21 #11 regression: 6-note consolidation max=${max6}, sim=${sim6?.selectedTotal}`)
+    }
+
+    // R23 #4: 5-note wallet ([94M, 58M, 18M] settled + [180M, 34M] unsettled, rejectTwoOutputs=true)
+    // lands on 198M at spend=180M (fee=18M exact zero-change) even though select(198M)=274M.
+    {
+      const mkDistinctNotes = (amounts: readonly bigint[], settledCount = amounts.length) =>
+        amounts.map((amt, i) => {
+          const n = makeOwned(amt, i, BigInt(i < settledCount ? i + 1 : 1001 + i))
+          new DataView(n.commitment.buffer).setUint32(0, i + 1)
+          new DataView(n.nullifier.buffer).setUint32(0, i + 1)
+          return n
+        })
+      const r23FiveNotes = mkDistinctNotes(
+        [94_000_000n, 58_000_000n, 18_000_000n, 180_000_000n, 34_000_000n],
+        3,
+      )
+      const pickFive = (need: bigint) =>
+        selectInputNotes(r23FiveNotes, need, {
+          strategy: 'privacy_consolidate',
+          stableBundleIndex: 1000n,
+        })?.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n) ?? 274_000_000n
+      for (const totals of [
+        collectAchievableSpendTotals(r23FiveNotes, 274_000_000n),
+        undefined,
+      ]) {
+        const resFive = await solveExecMaxAcrossBudgets({
+          client: makeTariffClient(true) as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'onchain',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 274_000_000n,
+              omitNf1: false,
+              selectedTotalFor: pickFive,
+              omitNf1For: () => false,
+              ...(totals ? { achievableTotals: totals } : {}),
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (resFive.bestAmt !== 180_000_000n) {
+          throw new Error(
+            `R23 #4 regression (hasTotals=${Boolean(totals)}): expected 180000000, got ${resFive.bestAmt}`,
+          )
+        }
+      }
+
+      // R23 #5: 257 distinct note amounts -> must find 117_272_730n (129_000_003 - 11_727_273)
+      // both with collectAchievableSpendTotals, with a truncated achievableTotals list, and without.
+      const r23ManyNotes = mkDistinctNotes([
+        80_000_002n,
+        ...Array.from({ length: 255 }, (_, i) => 49_999_999n - 11n * BigInt(i)),
+        49_000_001n,
+      ])
+      const pickMany = (need: bigint) =>
+        selectInputNotes(r23ManyNotes, need, {
+          strategy: 'privacy_consolidate',
+          stableBundleIndex: 1000n,
+        })?.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n) ?? 130_000_001n
+      const fullManyTotals = collectAchievableSpendTotals(r23ManyNotes, 130_000_001n)
+      const deliberatelyTruncatedTotals = fullManyTotals.filter((t) => t !== 129_000_003n)
+      for (const [label, totals] of [
+        ['collected', fullManyTotals],
+        ['truncated_fallback', deliberatelyTruncatedTotals],
+        ['none', undefined],
+      ] as const) {
+        const resMany = await solveExecMaxAcrossBudgets({
+          client: makeTariffClient(false) as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'onchain',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 130_000_001n,
+              omitNf1: false,
+              selectedTotalFor: pickMany,
+              omitNf1For: () => false,
+              ...(totals ? { achievableTotals: totals } : {}),
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (resMany.bestAmt !== 117_272_730n) {
+          throw new Error(`R23 #5 regression (${label}): expected 117272730, got ${resMany.bestAmt}`)
+        }
+      }
+
+      // R23 #6: Kamino Max consolidation cap matches execution (`maxAutoConsolidationMerges`) for
+      // both Direct Self-Pay / 2-pair free gateways (34 notes max, 33 with preferred) and 1-pair
+      // gateways (18 notes max).
+      const notes35 = mkDistinctNotes(Array.from({ length: 35 }, () => 1_000_000n))
+      const directMax35 = computeBestKaminoMergedBudget(
+        notes35,
+        0n,
+        null,
+        maxAutoConsolidationMerges(2, false),
+      )
+      const simDirect34 = simulateKaminoConsolidatedSelection({
+        notes: notes35,
+        targetAmount: directMax35,
+        perMergeFee: 0n,
+        maxPairsPerRound: 2,
+        economyMode: false,
+        stableBundleIndex: 1000n,
+      })
+      const simDirect35 = simulateKaminoConsolidatedSelection({
+        notes: notes35,
+        targetAmount: 35_000_000n,
+        perMergeFee: 0n,
+        maxPairsPerRound: 2,
+        economyMode: false,
+        stableBundleIndex: 1000n,
+      })
+      if (
+        directMax35 !== 34_000_000n ||
+        !simDirect34?.covered ||
+        simDirect34.selectedTotal !== 34_000_000n ||
+        simDirect35?.covered !== false
+      ) {
+        throw new Error(
+          `R23 #6 Direct 35-note regression: max=${directMax35} sim34=${simDirect34?.covered}/${simDirect34?.selectedTotal} sim35=${simDirect35?.covered}`,
+        )
+      }
+      const prefMax35 = computeBestKaminoMergedBudget(
+        notes35,
+        0n,
+        notes35[0],
+        maxAutoConsolidationMerges(2, true),
+      )
+      const simPref33 = simulateKaminoConsolidatedSelection({
+        notes: notes35,
+        targetAmount: prefMax35,
+        perMergeFee: 0n,
+        maxPairsPerRound: 2,
+        economyMode: false,
+        preferredNote: notes35[0],
+        stableBundleIndex: 1000n,
+      })
+      const simPref34 = simulateKaminoConsolidatedSelection({
+        notes: notes35,
+        targetAmount: 34_000_000n,
+        perMergeFee: 0n,
+        maxPairsPerRound: 2,
+        economyMode: false,
+        preferredNote: notes35[0],
+        stableBundleIndex: 1000n,
+      })
+      if (
+        prefMax35 !== 33_000_000n ||
+        !simPref33?.covered ||
+        simPref34?.covered !== false
+      ) {
+        throw new Error(
+          `R23 #6 Preferred-note 35-note regression: max=${prefMax35} sim33=${simPref33?.covered} sim34=${simPref34?.covered}`,
+        )
+      }
+      const notes19 = mkDistinctNotes(Array.from({ length: 19 }, () => 1_000_000n))
+      const max19Pairs2 = computeBestKaminoMergedBudget(
+        notes19,
+        0n,
+        null,
+        maxAutoConsolidationMerges(2, false),
+      )
+      const max19Pairs1 = computeBestKaminoMergedBudget(
+        notes19,
+        0n,
+        null,
+        maxAutoConsolidationMerges(1, false),
+      )
+      const sim19Pairs2 = simulateKaminoConsolidatedSelection({
+        notes: notes19,
+        targetAmount: max19Pairs2,
+        perMergeFee: 0n,
+        maxPairsPerRound: 2,
+        economyMode: false,
+        stableBundleIndex: 1000n,
+      })
+      const sim19Pairs1At18 = simulateKaminoConsolidatedSelection({
+        notes: notes19,
+        targetAmount: max19Pairs1,
+        perMergeFee: 0n,
+        maxPairsPerRound: 1,
+        economyMode: false,
+        stableBundleIndex: 1000n,
+      })
+      const sim19Pairs1At19 = simulateKaminoConsolidatedSelection({
+        notes: notes19,
+        targetAmount: 19_000_000n,
+        perMergeFee: 0n,
+        maxPairsPerRound: 1,
+        economyMode: false,
+        stableBundleIndex: 1000n,
+      })
+      if (
+        max19Pairs2 !== 19_000_000n ||
+        !sim19Pairs2?.covered ||
+        max19Pairs1 !== 18_000_000n ||
+        !sim19Pairs1At18?.covered ||
+        sim19Pairs1At19?.covered !== false
+      ) {
+        throw new Error(
+          `R23 #6 19-note regression: p2=${max19Pairs2}/${sim19Pairs2?.covered} p1=${max19Pairs1}/${sim19Pairs1At18?.covered} p1@19=${sim19Pairs1At19?.covered}`,
+        )
+      }
+
+      // R23 #7 / Claude R23 #1: `resolveGatewayEffectiveMaxBatchPairs` MUST read
+      // `supportedOperations.transfer.maxBatchSize` & `batch-private` capability (never bogus
+      // top-level `maxBatchSize` or `allowPublicOnboardingSubsidy`).
+      const baseGw = {
+        feeModel: 'free' as const,
+        capabilities: ['batch-private'],
+        supportedOperations: { transfer: { enabled: true, maxBatchSize: 1 } },
+      } as unknown as Parameters<typeof resolveGatewayEffectiveMaxBatchPairs>[0]
+      if (resolveGatewayEffectiveMaxBatchPairs(baseGw, 0n) !== 1) {
+        throw new Error('R23 #7 regression: free gateway with maxBatchSize=1 returned >1 pairs')
+      }
+      const noCapGw = {
+        feeModel: 'free' as const,
+        capabilities: [],
+        maxBatchSize: 2,
+      } as unknown as Parameters<typeof resolveGatewayEffectiveMaxBatchPairs>[0]
+      if (resolveGatewayEffectiveMaxBatchPairs(noCapGw, 0n) !== 1) {
+        throw new Error('R23 #7 regression: free gateway without batch-private returned >1 pairs')
+      }
+      const batchFreeGw = {
+        feeModel: 'free' as const,
+        capabilities: ['batch-private'],
+        supportedOperations: { transfer: { enabled: true, maxBatchSize: 2 } },
+      } as unknown as Parameters<typeof resolveGatewayEffectiveMaxBatchPairs>[0]
+      if (resolveGatewayEffectiveMaxBatchPairs(batchFreeGw, 0n) !== 2) {
+        throw new Error('R23 #7 regression: free gateway with maxBatchSize=2 did not return 2 pairs')
+      }
+      if (resolveGatewayEffectiveMaxBatchPairs(batchFreeGw, 1_000n) !== 1) {
+        throw new Error('R23 #7 regression: paid merge must stay capped at 1 pair')
+      }
+      const hybridSubsidyGw = {
+        feeModel: 'hybrid' as const,
+        capabilities: ['batch-private'],
+        supportedOperations: { transfer: { enabled: true, maxBatchSize: 2 } },
+        policy: { allowPublicOnboardingSubsidy: true },
+      } as unknown as Parameters<typeof resolveGatewayEffectiveMaxBatchPairs>[0]
+      if (resolveGatewayEffectiveMaxBatchPairs(hybridSubsidyGw, 0n) !== 1) {
+        throw new Error('R23 #7 regression: hybrid gateway zero-fee merge must stay capped at 1 pair')
+      }
     }
   }
 

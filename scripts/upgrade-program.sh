@@ -1119,9 +1119,27 @@ EOF
   fi
 
   if gh release view "$tag" --repo "$REPO_OWNER_NAME" >/dev/null 2>&1; then
-    local existing_rel_target=""
-    existing_rel_target="$(gh api "repos/${REPO_OWNER_NAME}/releases/tags/${tag}" --jq '.target_commitish // ""' 2>/dev/null || true)"
-    if [[ -n "$existing_rel_target" && "$existing_rel_target" != "$commit" && "${ALLOW_RELEASE_RETARGET:-0}" != "1" ]]; then
+    # Codex R23 #12: Fetch the existing release metadata once and fail closed on any `gh api`
+    # failure or malformed payload instead of falling through with empty target/asset lists.
+    local existing_rel_json=""
+    if ! existing_rel_json="$(gh api "repos/${REPO_OWNER_NAME}/releases/tags/${tag}")"; then
+      echo "Error: failed to fetch existing GitHub Release ${tag} metadata on ${REPO_OWNER_NAME}; refusing to edit or upload assets." >&2
+      exit 1
+    fi
+    local existing_rel_target="" existing_rel_id="" existing_asset_names=""
+    existing_rel_target="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); t=d.get("target_commitish"); assert isinstance(t,str) and t.strip(); print(t.strip())' <<<"$existing_rel_json")" || {
+      echo "Error: existing GitHub Release ${tag} metadata missing target_commitish; refusing to edit." >&2
+      exit 1
+    }
+    existing_rel_id="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); i=d.get("id"); assert isinstance(i,int) and i>0; print(i)' <<<"$existing_rel_json")" || {
+      echo "Error: existing GitHub Release ${tag} metadata missing numeric id; refusing to edit." >&2
+      exit 1
+    }
+    existing_asset_names="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); a=d.get("assets"); assert isinstance(a,list); print("\n".join(x["name"] for x in a if isinstance(x,dict) and isinstance(x.get("name"),str)))' <<<"$existing_rel_json")" || {
+      echo "Error: existing GitHub Release ${tag} metadata missing valid assets array; refusing to upload assets." >&2
+      exit 1
+    }
+    if [[ "$existing_rel_target" != "$commit" && "${ALLOW_RELEASE_RETARGET:-0}" != "1" ]]; then
       echo "Error: GitHub Release ${tag} already targets ${existing_rel_target}, refusing to retarget to ${commit}. Cut a new patch version (or set ALLOW_RELEASE_RETARGET=1 explicitly)." >&2
       exit 1
     fi
@@ -1133,12 +1151,7 @@ EOF
         --title "Audren ${tag}" \
         --notes-file "$notes_file"
     else
-      local rel_id patch_json
-      rel_id="$(gh api "repos/${REPO_OWNER_NAME}/releases/tags/${tag}" --jq '.id')"
-      [[ "$rel_id" =~ ^[0-9]+$ ]] || {
-        echo "Error: failed to resolve numeric GitHub release ID for ${tag} (got '${rel_id}')." >&2
-        exit 1
-      }
+      local rel_id="$existing_rel_id" patch_json
       patch_json="${tmp_dir}/release-patch.json"
       python3 - "$notes_file" "$tag" "$commit" "$patch_json" <<'PY'
 import json, pathlib, sys
@@ -1148,13 +1161,11 @@ pathlib.Path(sys.argv[4]).write_text(json.dumps(payload), encoding="utf-8")
 PY
       gh api -X PATCH "repos/${REPO_OWNER_NAME}/releases/${rel_id}" --input "$patch_json" >/dev/null
     fi
-    # Codex R22 #9: Never pass `--clobber` on already-present frozen binary/ceremony assets
+    # Codex R22 #9 + R23 #12: Never pass `--clobber` on already-present frozen binary/ceremony assets
     # (`audren.so`, `audren.so.sha256`, `audren_joinsplit.pk`, `audren_joinsplit.upk`,
     # `transcript.json`) when updating an existing Release, because `gh release upload --clobber`
     # deletes an existing asset before uploading its replacement. Upload any missing assets cleanly
     # without `--clobber`, and only `--clobber` the 3 refreshable IDL/security metadata assets.
-    local existing_asset_names=""
-    existing_asset_names="$(gh api "repos/${REPO_OWNER_NAME}/releases/tags/${tag}" --jq '.assets[].name' 2>/dev/null || true)"
     local missing_assets=()
     local refresh_meta_assets=()
     local asset_path asset_base
@@ -1805,7 +1816,7 @@ const fetchRentGateSnapshot = async (minContextSlot) => {
         throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
       const raw = Uint8Array.from(Buffer.from(acc.data[0], 'base64'));
-      if (raw.length < 9 || (raw[0] !== 0 && raw[0] !== 1)) {
+      if (raw.length !== 9 || (raw[0] !== 0 && raw[0] !== 1)) {
         throw new Error(
           `Malformed FeatureGate account bytes for SIMD-0437 feature gate #${i} (len=${raw.length}, tag=${raw[0] ?? 'missing'})`,
         );
@@ -1975,17 +1986,34 @@ async function main() {
     receipt.archiveRoot?.checkpointPda ?? derivePoolPdaSync(0, programId).address,
     ...MAINNET_VAULT_GUARD_POLICY.map((p) => deriveVaultGuardPdaSync(0, p.mint, programId).address),
   ];
-  const vals = (await rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'finalized' }]))?.value ?? [];
-  const dec = (a, label) => {
-    if (!a || a.owner !== programId || !a.data?.[0]) throw new Error(`${label} missing on Mainnet`);
+  const vals = (await rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'finalized' }]))?.value;
+  if (!Array.isArray(vals) || vals.length !== addrs.length) {
+    throw new Error(
+      `Truncated getMultipleAccounts response for Mainnet Pool/Guard accounts (expected ${addrs.length}, got ${Array.isArray(vals) ? vals.length : 'non-array'})`,
+    );
+  }
+  const decodeStrictBase64Data = (a, label) => {
+    if (
+      !a ||
+      typeof a !== 'object' ||
+      !Array.isArray(a.data) ||
+      a.data.length !== 2 ||
+      typeof a.data[0] !== 'string' ||
+      a.data[1] !== 'base64'
+    ) {
+      throw new Error(`${label} missing or malformed base64 account tuple on Mainnet`);
+    }
     return Uint8Array.from(Buffer.from(a.data[0], 'base64'));
+  };
+  const dec = (a, label) => {
+    if (!a || a.owner !== programId) throw new Error(`${label} missing on Mainnet`);
+    return decodeStrictBase64Data(a, label);
   };
   const ps = decodePoolState(dec(vals[0], 'PoolState(0)'));
   const ts = decodeTreeState(dec(vals[1], 'TreeState(0)'));
   const gd = decodePoolGuardian(dec(vals[2], 'PoolGuardian(0)'));
   const rt = decodeGlobalRootHistory(dec(vals[3], 'GlobalRootHistory(0)'));
-  if (!vals[4]?.data?.[0]) throw new Error('ProgramData account missing on Mainnet');
-  const pdRaw = Uint8Array.from(Buffer.from(vals[4].data[0], 'base64'));
+  const pdRaw = decodeStrictBase64Data(vals[4], 'ProgramData');
   const deployedSlot = readU64Le(pdRaw, 4);
   if (BigInt(receipt.programDataLastDeployedSlot ?? '0') !== deployedSlot) {
     throw new Error(
@@ -2317,11 +2345,11 @@ async function main() {
     const candidateBundlePdas = [privIx.ixAccounts[7]];
     const privPageAccs = (
       await rpc('getMultipleAccounts', [candidateBundlePdas, { encoding: 'base64', commitment: 'finalized' }])
-    )?.value ?? [];
-    if (!privPageAccs[0]?.data?.[0]) {
-      throw new Error(`PrivateTransfer BundlePage ${candidateBundlePdas[0]} missing finalized on-chain`);
+    )?.value;
+    if (!Array.isArray(privPageAccs) || privPageAccs.length !== candidateBundlePdas.length) {
+      throw new Error(`Truncated getMultipleAccounts response for PrivateTransfer BundlePage ${candidateBundlePdas[0]}`);
     }
-    const startPage = decodeBundlePage(Uint8Array.from(Buffer.from(privPageAccs[0].data[0], 'base64')));
+    const startPage = decodeBundlePage(decodeStrictBase64Data(privPageAccs[0], `PrivateTransfer BundlePage ${candidateBundlePdas[0]}`));
     const totalPagesToScan = Number(startPage.pageSeq) + 2;
     const maxPageSeq = Math.min(totalPagesToScan, Number(ts.nextBundleIndex / BigInt(BUNDLES_PER_PAGE)) + 1);
     const frontier = Array.from({ length: SHA256_TREE_DEPTH_4ARY }, () => [
@@ -2340,11 +2368,16 @@ async function main() {
       }
       const batchVals = (
         await rpc('getMultipleAccounts', [batchPdas, { encoding: 'base64', commitment: 'finalized' }])
-      )?.value ?? [];
+      )?.value;
+      if (!Array.isArray(batchVals) || batchVals.length !== batchPdas.length) {
+        throw new Error(
+          `Truncated getMultipleAccounts response for BundlePage batch (${baseSeq}..${endSeq}, expected ${batchPdas.length}, got ${Array.isArray(batchVals) ? batchVals.length : 'non-array'})`,
+        );
+      }
       for (let j = 0; j < batchVals.length && !cpMatchedAtOrAfterPriv; j++) {
         const acc = batchVals[j];
-        if (!acc || acc.owner !== programId || !acc.data?.[0]) break;
-        const page = decodeBundlePage(Uint8Array.from(Buffer.from(acc.data[0], 'base64')));
+        if (!acc || acc.owner !== programId) break;
+        const page = decodeBundlePage(decodeStrictBase64Data(acc, `BundlePage(${baseSeq + j})`));
         for (let k = 0; k < page.bundles.length; k++) {
           const leaf = page.bundles[k];
           if (privBundleIdx === null && eqBytes(leaf, privBundleCm)) {

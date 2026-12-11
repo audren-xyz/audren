@@ -190,6 +190,9 @@ import {
   findLargestUnacceptableCandidate,
   grossUpT22Fee,
   invertGrossUpT22Fee,
+  maxAutoConsolidationMerges,
+  resolveGatewayBatchMergeConfig,
+  resolveGatewayEffectiveMaxBatchPairs,
   simulateKaminoConsolidatedSelection,
   solveExecMaxAcrossBudgets,
   type ExecMaxBudgetSpec,
@@ -3430,6 +3433,14 @@ export function LiveWalletVault({
           0,
           scope,
         )
+        // Codex R23 #1: Always re-check `isCurrent()` AFTER awaiting `isVaultClearTokenCurrent`
+        // so a cluster/session switch during the async IndexedDB check can never repopulate state
+        // from the superseded cluster's scan.
+        const isSyncValid = async (): Promise<boolean> => {
+          if (!isCurrent()) return false
+          if (!(await isVaultClearTokenCurrent(clearToken))) return false
+          return isCurrent()
+        }
         if (!isCurrent()) return
         let curStore = options?.resetStore ? null : existingStore
         if (!curStore && !options?.resetStore) {
@@ -3466,14 +3477,14 @@ export function LiveWalletVault({
           curStore.birthdaySlot = effectiveBirthdaySlot
         }
         if (isMasterSubaccount) {
-          // Codex R22 #2: Validate the durable clear token BEFORE mutating React birthday state so
-          // a peer clear with delayed/suppressed notifications can never reappear on screen.
-          if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
+          // Codex R22 #2 + R23 #1: Validate durable clear token AND post-await session freshness
+          // before mutating React birthday state so cleared or cross-cluster state never reappears.
+          if (!(await isSyncValid())) return
           setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: effectiveBirthdaySlot }))
         }
 
         const savedMintMeta = await loadEncryptedMintMeta(activeKeys, targetCluster, 0, scope)
-        if (!isCurrent()) return
+        if (!(await isSyncValid())) return
         if (Object.keys(savedMintMeta).length > 0) {
           setTokenMeta((prev) => {
             let changed = false
@@ -3543,7 +3554,7 @@ export function LiveWalletVault({
             // Non-fatal local cache quota error; in-memory synced wallet remains usable
           }
           if (newlySetBirthdaySlot !== null) {
-            if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
+            if (!(await isSyncValid())) return
             setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: newlySetBirthdaySlot! }))
           }
         } catch (syncErr) {
@@ -3552,7 +3563,7 @@ export function LiveWalletVault({
         } finally {
           zeroFvk(fvk)
         }
-        if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
+        if (!(await isSyncValid())) return
 
         const unspent = curStore.unspentNotes()
         const everyNote = [...curStore.notes]
@@ -3574,7 +3585,7 @@ export function LiveWalletVault({
           if (curPendingSend.signature) {
             try {
               const txStatus = await checkTxStatusViaWorker(targetCluster, curPendingSend.signature)
-              if (!isCurrent()) return
+              if (!(await isSyncValid())) return
               if (txStatus.confirmed && !txStatus.failed) {
                 setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
                 setSendAmount('')
@@ -5221,11 +5232,13 @@ export function LiveWalletVault({
     try {
       const info = await getCachedRelayInfo(targetCluster, relayUrl)
       if (!isCurrent()) return
-      // Fail closed when `/v1/info` is unavailable (matching Send useEffect): never call
-      // `/v1/fee-quote` with an omitted mint (which would return `feeDecimals: 0` on sponsored
-      // relays or WSOL lamport fees on FVK relays and poison `sendAmount`/`sendFeePreview`).
+      // Codex R23 #9: Fail closed when `/v1/info` is unavailable instead of filling gross
+      // `maxSpendableNotePair` (which fails submission on any paid gateway).
       if (!info) {
-        setSendAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+        setSendFeePreview(null)
+        setErrorMsg(
+          'Gateway /v1/info is currently unavailable; cannot quote maximum relayed send. Retry or uncheck "Use Audren Gateway" for Direct Self-Pay.',
+        )
         return
       }
       const transferMode = await resolvePrivateTransferAccess(targetCluster, relayUrl, info)
@@ -5296,9 +5309,12 @@ export function LiveWalletVault({
       })
       const netMax = maxSpendableNotePair > fee ? maxSpendableNotePair - fee : 0n
       setSendAmount(formatUnitsExact(netMax, resolvedDecimals))
-    } catch {
+    } catch (err) {
       if (!isCurrent()) return
-      setSendAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+      // Codex R23 #9: Never fill gross `maxSpendableNotePair` when a paid quote fails (e.g. HTTP 503);
+      // clear stale fee preview and surface the error clearly instead (matching Swap/Kamino Max).
+      setSendFeePreview(null)
+      setErrorMsg(formatUserActionError(err))
     } finally {
       if (maxSendSeqRef.current === mySeq) {
         setQuotingMaxSend(false)
@@ -5917,9 +5933,12 @@ export function LiveWalletVault({
         feeRecipient: finalBillingMode === 'self_paying' ? finalFeeRecipient : null,
       })
       setWithdrawAmount(netMaxStr)
-    } catch {
+    } catch (err) {
       if (!isCurrent()) return
-      setWithdrawAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+      // Codex R23 #9: Never fill gross `maxSpendableNotePair` when a paid quote fails (e.g. HTTP 503);
+      // clear stale fee preview and surface the error clearly instead (matching Swap/Kamino Max).
+      setWithdrawFeePreview(null)
+      setErrorMsg(formatUserActionError(err))
     } finally {
       if (maxWithdrawSeqRef.current === mySeq) {
         setQuotingMaxWithdraw(false)
@@ -8231,20 +8250,11 @@ export function LiveWalletVault({
           throw new Error(`Gateway at ${relayUrl} has no fee payer configured for ${targetCluster}`)
         }
         // Respect `supportedOperations.transfer.maxBatchSize` & `capabilities` advertised by `/v1/info`
-        // (up to 2 free merges in 1 Transaction v1 when `batch-private` is advertised; paid merges execute 1 per tx).
-        const supportsBatchPrivate =
-          (typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
-            relayInfo.supportedOperations.transfer.maxBatchSize > 1) ||
-          (Array.isArray(relayInfo.capabilities) && relayInfo.capabilities.includes('batch-private'))
-        gatewayAllowsZeroFeeBatch =
-          supportsBatchPrivate && (relayInfo.feeModel === 'free' || relayInfo.feeModel === 'offchain')
-        const relayMaxBatch =
-          typeof relayInfo.supportedOperations?.transfer?.maxBatchSize === 'number' &&
-          relayInfo.supportedOperations.transfer.maxBatchSize >= 1
-            ? Math.trunc(relayInfo.supportedOperations.transfer.maxBatchSize)
-            : relayInfo.relayerShieldedAddress || gatewayAllowsZeroFeeBatch
-              ? MAX_PARALLEL_MERGE_IXS
-              : 1
+        // via shared `resolveGatewayBatchMergeConfig` (up to 2 free merges in 1 Transaction v1 when
+        // `batch-private` is advertised; paid merges execute 1 per tx).
+        const batchCfg = resolveGatewayBatchMergeConfig(relayInfo)
+        gatewayAllowsZeroFeeBatch = batchCfg.gatewayAllowsZeroFeeBatch
+        const relayMaxBatch = batchCfg.relayMaxBatch
         if (candidateMaxBatch > relayMaxBatch) {
           candidateMaxBatch = relayMaxBatch
           if (relayMaxBatch === 1) {
@@ -10513,10 +10523,12 @@ export function LiveWalletVault({
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
-        // Codex R20 #5 + R21 #6 / Claude R21 #2 + Codex R22 #5/#6/#7: Mirror `handleKaminoMax` and
-        // `handleBatchMergeNotes` verbatim (`outputCount: 2, kemCount: 1, omitNf1: false`), fail closed
-        // if the paid-merge quote fails or lacks a shielded fee address, and never publish a fee
-        // preview for an unfundable consolidated redemption or deposit.
+        // Codex R20 #5 + R21 #6 / Claude R21 #2 + Codex R22 #5/#6/#7 + Claude/Codex R23 #7/#8:
+        // Mirror `handleBatchMergeNotes` verbatim via `resolvePrivateTransferAccess` (including
+        // authenticated fee exemptions) + `resolveGatewayEffectiveMaxBatchPairs` (reading
+        // `supportedOperations.transfer.maxBatchSize` & `batch-private` capability), fail closed if
+        // the paid-merge quote fails or lacks a shielded fee address, and never publish a preview
+        // for an unfundable consolidated redemption or deposit.
         let cachedMergeParams: { perMergeFee: bigint; maxPairsPerRound: number } | 'unavailable' | null =
           null
         const resolveConsolidatedPreview = async (
@@ -10524,25 +10536,18 @@ export function LiveWalletVault({
         ): Promise<{ selectedTotal: bigint; covered: boolean } | null> => {
           if (kaminoNotes.length <= 2) return null
           if (!cachedMergeParams) {
-            const privMode = resolveGatewayPrivateTransferMode(info)
-            if (!privMode || privMode.kind === 'unsupported') {
+            const privMode = await resolvePrivateTransferAccess('mainnet', relayUrl, info)
+            if (!active) return null
+            if (privMode.kind === 'unsupported') {
               cachedMergeParams = 'unavailable'
               return null
             }
-            const allowsZeroFeeBatch =
-              info.feeModel === 'free' ||
-              info.feeModel === 'offchain' ||
-              Boolean(info.allowPublicOnboardingSubsidy)
-            const rawMaxBatch =
-              typeof info.maxBatchSize === 'number' && Number.isFinite(info.maxBatchSize)
-                ? Math.trunc(info.maxBatchSize)
-                : 2
-            const candidateMaxBatch = Math.max(1, Math.min(2, rawMaxBatch))
             let perMergeFee = 0n
-            if (!(privMode.kind === 'zero_fee' && info.feeModel !== 'hybrid')) {
+            if (privMode.kind === 'fvk_quote') {
               try {
                 const mergeFq = await rc.getFeeQuote({
                   cluster: 'mainnet',
+                  poolId: 0,
                   op: 'transfer',
                   mint: kaminoInMint,
                   outputCount: 2,
@@ -10570,8 +10575,7 @@ export function LiveWalletVault({
                 return null
               }
             }
-            const maxPairsPerRound =
-              perMergeFee > 0n ? 1 : allowsZeroFeeBatch ? candidateMaxBatch : 1
+            const maxPairsPerRound = resolveGatewayEffectiveMaxBatchPairs(info, perMergeFee)
             cachedMergeParams = { perMergeFee, maxPairsPerRound }
           }
           if (cachedMergeParams === 'unavailable') return null
@@ -10612,7 +10616,7 @@ export function LiveWalletVault({
           } else {
             const simIn = await resolveConsolidatedPreview(rawUnits)
             if (!active) return
-            if (!simIn || simIn.selectedTotal < rawUnits) {
+            if (!simIn || !simIn.covered || simIn.selectedTotal < rawUnits) {
               setKaminoFeePreview(null)
               return
             }
@@ -10803,6 +10807,7 @@ export function LiveWalletVault({
     kaminoPinnedKey,
     getCachedRelayInfo,
     createRelayClient,
+    resolvePrivateTransferAccess,
     gatewayAuthEpoch,
   ])
 
@@ -10815,13 +10820,24 @@ export function LiveWalletVault({
 
   const handleClickMaxKamino = async () => {
     if (kaminoPinnedKey && !kaminoPreferredNote) return
-    const grossMax = kaminoNotes.length > 2 ? kaminoTotal : kaminoMaxPair
-    if (kaminoNotes.length === 0 || grossMax <= 0n) return
+    // Codex R23 #6: Direct Self-Pay auto-consolidation runs at most `MAX_AUTO_CONSOLIDATION_ROUNDS`
+    // rounds of `MAX_PARALLEL_MERGE_IXS` (2) merges, so cap Direct Max to the exact reachable
+    // merged budget (`maxAutoConsolidationMerges(2, hasPreferredNote)`), never raw `kaminoTotal`.
+    const directMaxMerges = maxAutoConsolidationMerges(
+      MAX_PARALLEL_MERGE_IXS,
+      Boolean(kaminoPreferredNote),
+    )
+    const directMergedMax =
+      kaminoNotes.length > 2
+        ? computeBestKaminoMergedBudget(kaminoNotes, 0n, kaminoPreferredNote, directMaxMerges)
+        : 0n
+    const directReachableMax = directMergedMax > kaminoMaxPair ? directMergedMax : kaminoMaxPair
+    if (kaminoNotes.length === 0 || directReachableMax <= 0n) return
     const mySeq = ++maxKaminoSeqRef.current
     const feeOnOutput = kaminoAction === 'klend_redeem' || kaminoAction === 'kvault_withdraw'
     if (!useRelayer || (feeOnOutput && kaminoNotes.length <= 2)) {
       setQuotingMaxKamino(false)
-      setKaminoAmount(formatUnitsExact(grossMax, 6))
+      setKaminoAmount(formatUnitsExact(useRelayer ? kaminoMaxPair : directReachableMax, 6))
       return
     }
     const targetAction = kaminoAction
@@ -10899,16 +10915,22 @@ export function LiveWalletVault({
       }
       let perMergeFee = 0n
       let mergeAllowed = false
-      // Codex R19 #2 / Claude R19 #2: Check whether this gateway can actually relay private
-      // consolidation merges before counting a merged >2-note budget.
-      if (kaminoNotes.length > 2) {
-        const privMode = info ? resolveGatewayPrivateTransferMode(info) : null
-        if (privMode?.kind === 'zero_fee' && info?.feeModel !== 'hybrid') {
+      let mergeMaxPairsPerRound = 1
+      // Codex R19 #2 / Claude R19 #2 + Codex R23 #6/#7/#8: Check whether this gateway can actually
+      // relay private consolidation merges (including authenticated fee exemptions via
+      // `resolvePrivateTransferAccess`) and derive the exact per-round merge cap via
+      // `resolveGatewayEffectiveMaxBatchPairs` matching `handleBatchMergeNotes` verbatim.
+      if (kaminoNotes.length > 2 && info) {
+        const privMode = await resolvePrivateTransferAccess('mainnet', relayUrl, info)
+        if (!isCurrent()) return
+        if (privMode.kind === 'zero_fee') {
+          perMergeFee = 0n
           mergeAllowed = true
-        } else if (privMode && privMode.kind !== 'unsupported') {
+        } else if (privMode.kind === 'fvk_quote') {
           try {
             const mergeFq = await rc.getFeeQuote({
               cluster: 'mainnet',
+              poolId: 0,
               op: 'transfer',
               mint: kaminoInMint,
               outputCount: 2,
@@ -10937,11 +10959,24 @@ export function LiveWalletVault({
             mergeAllowed = false
           }
         }
+        if (mergeAllowed) {
+          mergeMaxPairsPerRound = resolveGatewayEffectiveMaxBatchPairs(info, perMergeFee)
+        }
       }
-      // Codex R17 #2 & #4 + R18 #4 + R19 #2: Optimal partial-consolidation budget over all top-k
-      // subsets (k=3..N) ONLY when consolidation is genuinely executable on this gateway.
+      // Codex R17 #2 & #4 + R18 #4 + R19 #2 + R23 #6: Optimal partial-consolidation budget over
+      // top-k subsets reachable within `MAX_AUTO_CONSOLIDATION_ROUNDS` at `mergeMaxPairsPerRound`
+      // ONLY when consolidation is genuinely executable on this gateway.
+      const relayMaxMerges = maxAutoConsolidationMerges(
+        mergeMaxPairsPerRound,
+        Boolean(kaminoPreferredNote),
+      )
       const bestMergedBudget = mergeAllowed
-        ? computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
+        ? computeBestKaminoMergedBudget(
+            kaminoNotes,
+            perMergeFee,
+            kaminoPreferredNote,
+            relayMaxMerges,
+          )
         : 0n
       if (feeOnOutput) {
         if (!isCurrent()) return

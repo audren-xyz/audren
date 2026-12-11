@@ -303,9 +303,11 @@ function openPeerSyncWatcher(
   isPeerSuperseded: () => boolean
   hasUnackedPeerStart: () => boolean
   getPeerSavedCount: () => number
+  announceSaveStart: () => void
   close: () => void
 } {
   let peerCleared = false
+  let announced = announceStart
   const receivedStartFrom = new Set<string>()
   const mutualTiePeers = new Set<string>()
   const causallyNewerPeers = new Set<string>()
@@ -348,7 +350,7 @@ function openPeerSyncWatcher(
           if (!seenByPeer.has(msg.opId)) {
             seenByPeer.set(msg.opId, new Set<string>())
           }
-          if (announceStart && bc) {
+          if (announced && bc) {
             try {
               const mySeen = Array.from(receivedStartFrom)
               bc.postMessage({
@@ -380,7 +382,7 @@ function openPeerSyncWatcher(
           if (msg.targetOpId === opId) {
             if (receivedStartFrom.has(msg.opId)) {
               mutualTiePeers.add(msg.opId)
-            } else if (announceStart && bc) {
+            } else if (announced && bc) {
               // Codex R20 #1: We never received `msg.opId`'s `save_start`, meaning we opened strictly
               // after `msg.opId` broadcast its start (e.g., backwards-clock newer tab). Notify `msg.opId`
               // explicitly so it yields to us without forcing unacked symmetric peers to all yield.
@@ -414,7 +416,7 @@ function openPeerSyncWatcher(
           peerSavedCount += 1
         }
       }
-      if (announceStart) {
+      if (announced) {
         bc.postMessage({ type: 'save_start', key, opId })
       }
     }
@@ -468,6 +470,28 @@ function openPeerSyncWatcher(
       return false
     },
     getPeerSavedCount: () => peerSavedCount,
+    announceSaveStart: () => {
+      if (announced) return
+      announced = true
+      if (!bc) return
+      try {
+        bc.postMessage({ type: 'save_start', key, opId })
+        if (receivedStartFrom.size > 0) {
+          const mySeen = Array.from(receivedStartFrom)
+          for (const peerId of receivedStartFrom) {
+            bc.postMessage({
+              type: 'save_start_ack',
+              key,
+              opId,
+              targetOpId: peerId,
+              seen: mySeen,
+            })
+          }
+        }
+      } catch {
+        // ignore closed channel
+      }
+    },
     close: () => {
       try {
         bc?.close()
@@ -655,6 +679,10 @@ const walletClearGenByScope = new Map<string, number>()
 // older overlapping `saveEncryptedCompactStore` / `saveEncryptedMintMeta` whose async WebCrypto
 // or IndexedDB work finishes late can NEVER stamp a higher revision over a newer snapshot.
 const saveSeqBySlot = new Map<string, number>()
+// Codex R23 #2: Monotonic entry counter for compact-store saves so an invalid/rejected
+// `expectedClearToken` call can check eligibility BEFORE advancing `saveSeqBySlot` or
+// `claimIdbWriteSeq`, without ever losing strict ordering against concurrent valid saves.
+let compactStoreSaveEntryCounter = 0
 
 function walletClearScopeKey(
   spendPkBytes: Uint8Array,
@@ -748,9 +776,65 @@ function hasWorkingLocalStorage(): boolean {
   }
 }
 
-// Codex R14 #6 + R16 Storage #1 + R21 #3: Read `clearSeq`, `clearClock`, current envelope `revision`,
-// `savedAtMs`, and `raw` atomically inside one readonly IndexedDB transaction. Resolves `null` on
-// open/transaction error so callers performing post-decryption clear verification fail closed.
+// Codex R14 #6 + R16 Storage #1 + R21 #3 + R23 #3: Read `clearSeq`, `clearClock`, current envelope
+// `revision`, `savedAtMs`, and `raw` atomically inside one readonly IndexedDB transaction on an
+// existing handle (reused across pre-decrypt read and post-decrypt clear-generation verification so
+// `loadEncryptedCompactStore` / `loadEncryptedMintMeta` never perform redundant IndexedDB opens).
+async function readIdbStartStateOnDb(
+  db: IDBDatabase,
+  key: string,
+): Promise<{
+  clearSeq: number
+  clearClock: number
+  revision: number
+  savedAtMs: number
+  raw: string | null
+} | null> {
+  return await new Promise<{
+    clearSeq: number
+    clearClock: number
+    revision: number
+    savedAtMs: number
+    raw: string | null
+  } | null>((resolve) => {
+    let clearSeq = 0
+    let clearClock = 0
+    let revision = -1
+    let savedAtMs = -1
+    let raw: string | null = null
+    let settled = false
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      resolve(ok ? { clearSeq, clearClock, revision, savedAtMs, raw } : null)
+    }
+    try {
+      const tx = db.transaction(IDB_STORE, 'readonly')
+      const store = tx.objectStore(IDB_STORE)
+      const seqReq = store.get(clearSeqStorageKey(key))
+      seqReq.onsuccess = () => {
+        clearSeq = parseClearClockValue(seqReq.result)
+      }
+      const ccReq = store.get(clearClockStorageKey(key))
+      ccReq.onsuccess = () => {
+        clearClock = parseClearClockValue(ccReq.result)
+      }
+      const valReq = store.get(key)
+      valReq.onsuccess = () => {
+        raw = typeof valReq.result === 'string' ? valReq.result : null
+        const ord = extractEnvelopeOrder(raw)
+        revision = ord.revision
+        savedAtMs = ord.savedAtMs
+      }
+      tx.oncomplete = () => finish(true)
+      tx.onerror = () => finish(false)
+      tx.onabort = () => finish(false)
+    } catch {
+      finish(false)
+    }
+  })
+}
+
 async function readIdbStartState(key: string): Promise<{
   clearSeq: number
   clearClock: number
@@ -761,49 +845,7 @@ async function readIdbStartState(key: string): Promise<{
   const db = await openVaultDb()
   if (!db) return null
   try {
-    return await new Promise<{
-      clearSeq: number
-      clearClock: number
-      revision: number
-      savedAtMs: number
-      raw: string | null
-    } | null>((resolve) => {
-      let clearSeq = 0
-      let clearClock = 0
-      let revision = -1
-      let savedAtMs = -1
-      let raw: string | null = null
-      let settled = false
-      const finish = (ok: boolean) => {
-        if (settled) return
-        settled = true
-        resolve(ok ? { clearSeq, clearClock, revision, savedAtMs, raw } : null)
-      }
-      try {
-        const tx = db.transaction(IDB_STORE, 'readonly')
-        const store = tx.objectStore(IDB_STORE)
-        const seqReq = store.get(clearSeqStorageKey(key))
-        seqReq.onsuccess = () => {
-          clearSeq = parseClearClockValue(seqReq.result)
-        }
-        const ccReq = store.get(clearClockStorageKey(key))
-        ccReq.onsuccess = () => {
-          clearClock = parseClearClockValue(ccReq.result)
-        }
-        const valReq = store.get(key)
-        valReq.onsuccess = () => {
-          raw = typeof valReq.result === 'string' ? valReq.result : null
-          const ord = extractEnvelopeOrder(raw)
-          revision = ord.revision
-          savedAtMs = ord.savedAtMs
-        }
-        tx.oncomplete = () => finish(true)
-        tx.onerror = () => finish(false)
-        tx.onabort = () => finish(false)
-      } catch {
-        finish(false)
-      }
-    })
+    return await readIdbStartStateOnDb(db, key)
   } finally {
     try {
       db.close()
@@ -1003,37 +1045,48 @@ export interface ClearCacheResult {
   unavailableBackends: Array<'indexedDB' | 'localStorage'>
 }
 
-async function idbGet(key: string): Promise<string | null> {
+async function idbGet(
+  key: string,
+  prefetchedIdb?: { value: string | null; clearClock: number; clearSeq: number },
+): Promise<string | null> {
   const clearEpochAtStart = clearEpochByKey.get(key) ?? 0
   const initialFallbackRes = readLocalStorageRawDetailed(key)
   const initialFallbackVal = initialFallbackRes.ok ? initialFallbackRes.value : null
-  const db = await openVaultDb()
-  if (!db) {
-    if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
-    // Codex R9 #17: Re-read localStorage AFTER awaiting `openVaultDb()` so a cross-tab clear
-    // that landed while IndexedDB was opening is never resurrected from a stale pre-await snapshot.
-    const latestFallbackRes = readLocalStorageRawDetailed(key)
-    const chosen = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
-    const cc = readPersistedClearClock(key)
-    if (chosen !== null && cc > 0) {
-      const ord = extractEnvelopeOrder(chosen)
-      if (ord.savedAtMs > 0 && ord.savedAtMs <= cc) return null
-    }
-    return chosen
-  }
   let idbVal: string | null = null
   let idbClearClock = 0
   let idbClearSeq = 0
-  try {
-    const read = await readIdbRawWithClearClock(db, key)
-    idbVal = read.value
-    idbClearClock = read.clearClock
-    idbClearSeq = read.clearSeq
-  } finally {
+  if (prefetchedIdb) {
+    // Codex R23 #3: Reuse the ciphertext, clearClock, and clearSeq already read atomically in the
+    // caller's first IndexedDB transaction rather than opening IndexedDB a second time.
+    idbVal = prefetchedIdb.value
+    idbClearClock = prefetchedIdb.clearClock
+    idbClearSeq = prefetchedIdb.clearSeq
+  } else {
+    const db = await openVaultDb()
+    if (!db) {
+      if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart) return null
+      // Codex R9 #17: Re-read localStorage AFTER awaiting `openVaultDb()` so a cross-tab clear
+      // that landed while IndexedDB was opening is never resurrected from a stale pre-await snapshot.
+      const latestFallbackRes = readLocalStorageRawDetailed(key)
+      const chosen = latestFallbackRes.ok ? latestFallbackRes.value : initialFallbackVal
+      const cc = readPersistedClearClock(key)
+      if (chosen !== null && cc > 0) {
+        const ord = extractEnvelopeOrder(chosen)
+        if (ord.savedAtMs > 0 && ord.savedAtMs <= cc) return null
+      }
+      return chosen
+    }
     try {
-      db.close()
-    } catch {
-      // ignore
+      const read = await readIdbRawWithClearClock(db, key)
+      idbVal = read.value
+      idbClearClock = read.clearClock
+      idbClearSeq = read.clearSeq
+    } finally {
+      try {
+        db.close()
+      } catch {
+        // ignore
+      }
     }
   }
   // Codex R7 #5: If `idbDelete(key)` ran while this read was in flight, abort immediately
@@ -1171,6 +1224,7 @@ async function idbSet(
     opId?: string
     isPeerSuperseded?: () => boolean
     fallbackDelta?: { opId: string; payload: string }
+    forbidIdbRecovery?: boolean
   },
 ): Promise<IdbSetResult> {
   const expectedClearEpoch = options?.clearEpoch ?? (clearEpochByKey.get(key) ?? 0)
@@ -1189,7 +1243,7 @@ async function idbSet(
   const preFallbackVal = readLocalStorageRaw(key)
   const preFallbackOrder = extractEnvelopeOrder(preFallbackVal)
   const db = await openVaultDb()
-  if (isStaleClear()) {
+  if (isStaleClear() || (options?.forbidIdbRecovery && db !== null)) {
     try {
       db?.close()
     } catch {
@@ -1528,6 +1582,9 @@ async function idbDelete(key: string): Promise<ClearCacheResult> {
       for (const dk of deltaKeys) {
         localStorageRef.removeItem(dk)
       }
+      // Retry persisting the clear clock AFTER freeing the cached store/delta bytes so near-exact
+      // localStorage quota exhaustion cannot drop the `:cleared` marker while deleting the cache.
+      writePersistedClearClock(key, clearedAtMs)
       clearedLocalStorage = true
     } catch (err) {
       localStorageDeleteErr = err
@@ -1781,17 +1838,34 @@ export async function loadEncryptedCompactStore(
   if (typeof window === 'undefined') return null
   const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
   const peerWatcher = openPeerSyncWatcher(hashedKey, makeVaultSyncOpId(), false)
+  let openDb: IDBDatabase | null = null
   try {
     const clearEpochAtStart = clearEpochByKey.get(hashedKey) ?? 0
     const lsClearClock = readLocalStorageClearClock(hashedKey)
-    const startState = await readIdbStartState(hashedKey)
+    openDb = await openVaultDb()
+    if (openDb) {
+      openDb.onversionchange = () => {
+        try {
+          openDb?.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const startState = openDb ? await readIdbStartStateOnDb(openDb, hashedKey) : null
     const idbClearSeq = startState?.clearSeq ?? 0
-    // Codex R22 #1: When the initial `readIdbStartState` failed (`startState === null`), NEVER open
-    // IndexedDB a second time via `idbGet` without a pre-decryption `clearSeq` baseline; read only
-    // from the `localStorage` fallback (strictly filtered by clear clock).
+    // Codex R22 #1 + R23 #3:
+    // - When `startState !== null`, pass the already-read `{ raw, clearClock, clearSeq }` directly
+    //   into `idbGet` (zero redundant second IndexedDB open).
+    // - When `startState === null`, NEVER open IndexedDB a second time via `idbGet` without a
+    //   pre-decryption `clearSeq` baseline; read only from the clear-clock-filtered `localStorage` fallback.
     let raw: string | null = null
     if (startState !== null) {
-      raw = await idbGet(hashedKey)
+      raw = await idbGet(hashedKey, {
+        value: startState.raw,
+        clearClock: startState.clearClock,
+        clearSeq: startState.clearSeq,
+      })
     } else {
       const lsCandidate = readLocalStorageRaw(hashedKey)
       if (lsCandidate !== null) {
@@ -1814,7 +1888,7 @@ export async function loadEncryptedCompactStore(
       return null
     }
     if (startState !== null) {
-      const endState = await readIdbStartState(hashedKey)
+      const endState = openDb ? await readIdbStartStateOnDb(openDb, hashedKey) : null
       // Codex R21 #3: Fail closed when the post-decryption IndexedDB clear-generation check fails.
       if (endState === null || endState.clearSeq > idbClearSeq) {
         return null
@@ -1824,6 +1898,11 @@ export async function loadEncryptedCompactStore(
   } catch {
     return null
   } finally {
+    try {
+      openDb?.close()
+    } catch {
+      // ignore
+    }
     peerWatcher.close()
   }
 }
@@ -1983,13 +2062,24 @@ export async function loadEncryptedMintMeta(
   if (typeof window === 'undefined') return {}
   const key = mintMetaKey(keys.spendPkBytes, cluster, poolId, walletScope)
   const peerWatcher = openPeerSyncWatcher(key, makeVaultSyncOpId(), false)
+  let openDb: IDBDatabase | null = null
   try {
-    // Codex R18 #7 & #10: Never overwrite IndexedDB with a single-backend lazy migration during
-    // mint metadata load. Instead, read ALL usable sources (IndexedDB + localStorage main +
-    // localStorage CRDT `${key}:delta:*` entries), decrypt & merge oldest -> newest, and only
-    // migrate the merged ciphertext back to IndexedDB without discarding earlier IDB mints.
+    // Codex R18 #7 & #10 + R23 #3: Never overwrite IndexedDB with a single-backend lazy migration
+    // during mint metadata load, and reuse one IndexedDB handle across the pre-decrypt read and
+    // post-decrypt clear-generation verification so transient reopen failures never falsely empty
+    // an already-opened mint cache.
     const clearEpochAtStart = clearEpochByKey.get(key) ?? 0
-    const startState = await readIdbStartState(key)
+    openDb = await openVaultDb()
+    if (openDb) {
+      openDb.onversionchange = () => {
+        try {
+          openDb?.close()
+        } catch {
+          // ignore
+        }
+      }
+    }
+    const startState = openDb ? await readIdbStartStateOnDb(openDb, key) : null
     if ((clearEpochByKey.get(key) ?? 0) !== clearEpochAtStart || peerWatcher.isPeerCleared()) return {}
     const lsClearClock = readLocalStorageClearClock(key)
     const idbClearClock = startState?.clearClock ?? 0
@@ -2105,7 +2195,7 @@ export async function loadEncryptedMintMeta(
       return {}
     }
     if (startState !== null) {
-      const endState = await readIdbStartState(key)
+      const endState = openDb ? await readIdbStartStateOnDb(openDb, key) : null
       // Codex R21 #3: Fail closed when the post-decryption IndexedDB clear-generation check fails.
       if (endState === null || endState.clearSeq > idbClearSeq) {
         return {}
@@ -2115,6 +2205,11 @@ export async function loadEncryptedMintMeta(
   } catch {
     return {}
   } finally {
+    try {
+      openDb?.close()
+    } catch {
+      // ignore
+    }
     peerWatcher.close()
   }
 }
@@ -2387,22 +2482,40 @@ export async function saveEncryptedCompactStore(
   const wClearGen = expectedClearToken
     ? expectedClearToken.walletClearGen
     : (walletClearGenByScope.get(wClearKey) ?? 0)
-  const saveSlot = `${wClearKey}:store`
-  const mySaveSeq = (saveSeqBySlot.get(saveSlot) ?? 0) + 1
-  saveSeqBySlot.set(saveSlot, mySaveSeq)
   const hashedKey = hashedStoreKey(cluster, poolId, keys.spendPkBytes, walletScope)
-  const opId = makeVaultSyncOpId()
   const currentLsClearClock = readLocalStorageClearClock(hashedKey)
+  // Codex R23 #2: Reject synchronously-invalid clear tokens BEFORE advancing `saveSeqBySlot`,
+  // announcing BroadcastChannel `save_start`, or claiming an IndexedDB `writeSeq` ticket so a
+  // rejected save can never cancel a concurrent valid save in the same or another tab.
+  if (expectedClearToken) {
+    if ((walletClearGenByScope.get(wClearKey) ?? 0) !== expectedClearToken.walletClearGen) return
+    if (currentLsClearClock > expectedClearToken.lsClearClock) return
+    if (expectedClearToken.idbOpenFailedAtStart && !hasWorkingLocalStorage()) return
+  }
+  const saveSlot = `${wClearKey}:store`
+  const mySaveSeq = ++compactStoreSaveEntryCounter
+  const needsAsyncTokenCheck = Boolean(
+    expectedClearToken &&
+      (expectedClearToken.idbAvailableAtStart || expectedClearToken.idbOpenFailedAtStart),
+  )
+  let claimedLocalSlot = false
+  if (!needsAsyncTokenCheck) {
+    saveSeqBySlot.set(saveSlot, mySaveSeq)
+    claimedLocalSlot = true
+  }
+  const opId = makeVaultSyncOpId()
   const entryLsClearClock = expectedClearToken
     ? Math.min(currentLsClearClock, expectedClearToken.lsClearClock)
     : currentLsClearClock
-  // Codex R17 #7 & #10 + R18 #9 + R19 #11: Open Lamport causal BroadcastChannel watcher BEFORE awaiting
-  // lock/IDB so any newer peer save supersedes an older in-flight save even across backwards
-  // clock jumps, while N >= 2 overlapping starts tie-break deterministically via DAG maximal set.
-  const peerWatcher = openPeerSyncWatcher(hashedKey, opId, true)
+  // Codex R17 #7 & #10 + R18 #9 + R19 #11 + R23 #2: Open BroadcastChannel watcher before awaiting
+  // lock/IDB so clears are observed immediately, but defer `save_start` announcement until async
+  // clear-token eligibility passes so rejected saves never supersede valid peer saves.
+  const peerWatcher = openPeerSyncWatcher(hashedKey, opId, !needsAsyncTokenCheck)
   const isClearedOrLocalSuperseded = (): boolean =>
     (walletClearGenByScope.get(wClearKey) ?? 0) !== wClearGen ||
-    (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq ||
+    (claimedLocalSlot
+      ? (saveSeqBySlot.get(saveSlot) ?? 0) !== mySaveSeq
+      : (saveSeqBySlot.get(saveSlot) ?? 0) > mySaveSeq) ||
     readLocalStorageClearClock(hashedKey) > entryLsClearClock ||
     peerWatcher.isPeerCleared()
   try {
@@ -2411,12 +2524,38 @@ export async function saveEncryptedCompactStore(
       const lsOrder = extractEnvelopeOrder(readLocalStorageRaw(hashedKey))
       const tokenIdbClearSeq =
         expectedClearToken?.idbAvailableAtStart ? expectedClearToken.idbClearSeq : undefined
-      // Codex R21 #2 / Claude R21 #1: Atomically claim a monotonic IDB write ticket before async
-      // encryption. Fall back to readonly `readIdbStartState` only if `claimIdbWriteSeq` fails
-      // (e.g., quota failure or IDB unavailable), so real storage write failures still propagate.
-      const claimedState = await claimIdbWriteSeq(hashedKey, tokenIdbClearSeq)
+      if (needsAsyncTokenCheck) {
+        // Codex R23 #2: Verify durable IDB token eligibility with a readonly transaction FIRST so
+        // an ineligible save (e.g. `idbOpenFailedAtStart` after IDB recovered, or stale
+        // `idbClearSeq`) aborts WITHOUT advancing `saveSeqBySlot`, BroadcastChannel, or `writeSeq`.
+        const preState = await readIdbStartState(hashedKey)
+        if (isClearedOrLocalSuperseded()) return
+        if (
+          expectedClearToken?.idbAvailableAtStart &&
+          (preState === null || preState.clearSeq !== expectedClearToken.idbClearSeq)
+        ) {
+          return
+        }
+        if (
+          expectedClearToken?.idbOpenFailedAtStart &&
+          (preState !== null || !hasWorkingLocalStorage())
+        ) {
+          return
+        }
+        if ((saveSeqBySlot.get(saveSlot) ?? 0) > mySaveSeq) return
+        saveSeqBySlot.set(saveSlot, mySaveSeq)
+        claimedLocalSlot = true
+        peerWatcher.announceSaveStart()
+      }
+      // Codex R21 #2 / Claude R21 #1 / Codex R23 #2: Claim a monotonic IDB write ticket ONLY after
+      // token eligibility is verified (and never when `idbOpenFailedAtStart` requires localStorage-only).
+      const claimedState = expectedClearToken?.idbOpenFailedAtStart
+        ? null
+        : await claimIdbWriteSeq(hashedKey, tokenIdbClearSeq)
       if (claimedState?.cleared) return
-      const startState = claimedState ?? (await readIdbStartState(hashedKey))
+      const startState = expectedClearToken?.idbOpenFailedAtStart
+        ? null
+        : (claimedState ?? (await readIdbStartState(hashedKey)))
       if (isClearedOrLocalSuperseded()) return
       // Codex R21 #1 + R22 #1 / Claude R22 #1: If a clear token captured before an async wallet
       // scan saw IDB active, fail closed if IDB is now unavailable or `clearSeq` advanced. If IDB
@@ -2472,6 +2611,7 @@ export async function saveEncryptedCompactStore(
         saveSlot,
         saveSeq: mySaveSeq,
         opId,
+        forbidIdbRecovery: Boolean(expectedClearToken?.idbOpenFailedAtStart),
         isPeerSuperseded: hasIdbWriteTicket
           ? peerWatcher.isPeerCleared
           : peerWatcher.isPeerSuperseded,
@@ -2502,7 +2642,7 @@ export async function clearEncryptedCompactStore(
   // async delete work so concurrent in-flight saves immediately abort before committing.
   const wClearKey = walletClearScopeKey(spendPkBytes, cluster, poolId, walletScope)
   walletClearGenByScope.set(wClearKey, (walletClearGenByScope.get(wClearKey) ?? 0) + 1)
-  saveSeqBySlot.set(`${wClearKey}:store`, (saveSeqBySlot.get(`${wClearKey}:store`) ?? 0) + 1)
+  saveSeqBySlot.set(`${wClearKey}:store`, ++compactStoreSaveEntryCounter)
   saveSeqBySlot.set(`${wClearKey}:mints`, (saveSeqBySlot.get(`${wClearKey}:mints`) ?? 0) + 1)
   pendingMintMetaBySlot.delete(`${wClearKey}:mints`)
   flushedSaveSeqBySlot.delete(`${wClearKey}:mints`)

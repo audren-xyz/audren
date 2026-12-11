@@ -464,7 +464,7 @@ async function fetchRentGateSnapshot(minContextSlot) {
         throw new Error(`Malformed FeatureGate account data tuple for SIMD-0437 feature gate #${i}`);
       }
       const raw = Buffer.from(acc.data[0], 'base64');
-      if (raw.length < 9 || (raw[0] !== 0 && raw[0] !== 1)) {
+      if (raw.length !== 9 || (raw[0] !== 0 && raw[0] !== 1)) {
         throw new Error(
           `Malformed FeatureGate account bytes for SIMD-0437 feature gate #${i} (len=${raw.length}, tag=${raw[0] ?? 'missing'})`,
         );
@@ -1011,13 +1011,38 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     rpc('getMultipleAccounts', [addrs, { encoding: 'base64', commitment: 'confirmed' }]),
     getRentExemptLamports(RENT_VAULT_SENTINEL_DATA_LEN, callRentCache),
   ]);
-  const vals = res?.value ?? [];
-  const vaultLamports = BigInt(vals[0]?.lamports ?? 0);
+  const vals = res?.value;
+  // Codex R23 #10: Fail closed on truncated/malformed getMultipleAccounts batches or wrong-encoding
+  // account data tuples so an incomplete snapshot never emits spurious/omitted OpenPage instructions.
+  if (!Array.isArray(vals) || vals.length !== addrs.length) {
+    throw new Error(
+      `Truncated getMultipleAccounts response for auto-open pages (expected ${addrs.length}, got ${Array.isArray(vals) ? vals.length : 'non-array'})`,
+    );
+  }
+  const vaultAcc = vals[0];
+  if (vaultAcc !== null && typeof vaultAcc !== 'object') {
+    throw new Error('Malformed getMultipleAccounts entry for RentVault');
+  }
+  const vaultLamports = BigInt(vaultAcc?.lamports ?? 0);
   let vaultAvail = vaultLamports > sentinelReserve ? vaultLamports - sentinelReserve : 0n;
   const out = [];
   for (let i = 0; i < candidates.length; i++) {
     const pageAcc = vals[i + 1];
-    const pageDataLen = pageAcc?.data?.[0] ? Buffer.from(pageAcc.data[0], 'base64').length : 0;
+    if (pageAcc !== null && typeof pageAcc !== 'object') {
+      throw new Error(`Malformed getMultipleAccounts entry for candidate page #${i}`);
+    }
+    let pageDataLen = 0;
+    if (pageAcc && pageAcc.owner === PROGRAM_ID) {
+      if (
+        !Array.isArray(pageAcc.data) ||
+        pageAcc.data.length !== 2 ||
+        typeof pageAcc.data[0] !== 'string' ||
+        pageAcc.data[1] !== 'base64'
+      ) {
+        throw new Error(`Malformed base64 account data tuple for candidate page #${i}`);
+      }
+      pageDataLen = Buffer.from(pageAcc.data[0], 'base64').length;
+    }
     if (pageAcc && pageAcc.owner === PROGRAM_ID && pageDataLen >= 64) continue; // already initialized on-chain
     const c = candidates[i];
     const targetDataLen = PAGE_DATA_LEN_BY_KIND[c.pageKind] ?? BUNDLE_PAGE_LEN;

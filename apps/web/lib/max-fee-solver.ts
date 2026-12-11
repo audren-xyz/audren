@@ -8,15 +8,76 @@ import {
   selectInputNotes,
   type AudrenGatewayClient,
   type OwnedNote,
+  type RelayInfoResponse,
   type Token2022TransferFee,
 } from '@audren-xyz/sdk'
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn
 
-// Codex R21 #11: Shared cap for both automatic multi-round consolidation (`handleAutoConsolidateAndRun`)
-// and `computeBestKaminoMergedBudget` so Kamino Max never advertises an amount that auto-consolidation
-// stops short of reaching (even on paid gateways executing 1 merge pair per Tx v1).
+// Codex R21 #11 + R23 #6/#7: Shared auto-consolidation and gateway batch-merge policy helpers used
+// identically by execution (`handleAutoConsolidateAndRun` / `handleBatchMergeNotes`), Kamino fee
+// preview, and Kamino Max so all three agree on reachable note counts and per-round pair limits.
 export const MAX_AUTO_CONSOLIDATION_ROUNDS = 16
+export const MAX_PARALLEL_MERGE_PAIRS = 2
+
+export function maxAutoConsolidationMerges(
+  maxPairsPerRound: number,
+  hasPreferredNote = false,
+  maxRounds: number = MAX_AUTO_CONSOLIDATION_ROUNDS,
+): number {
+  const rounds = Math.max(0, Math.trunc(maxRounds))
+  const pairs = Math.max(1, Math.min(MAX_PARALLEL_MERGE_PAIRS, Math.trunc(maxPairsPerRound)))
+  if (rounds <= 0) return 0
+  if (pairs <= 1) return rounds
+  // With 2 merges/round:
+  // - No preferred note: reducing `k -> 2` notes cuts 2 notes/round all the way (`4 -> 2`), so
+  //   up to `2 * rounds` merges fit (32 merges -> 34 notes).
+  // - With preferred note: reducing `m -> 1` other note can only do 1 merge on the final `2 -> 1`
+  //   round, so at most `2 * rounds - 1` merges fit (31 merges -> 32 others + 1 preferred = 33 notes).
+  return hasPreferredNote ? Math.max(1, rounds * pairs - 1) : rounds * pairs
+}
+
+export function resolveGatewayBatchMergeConfig(
+  info: RelayInfoResponse | null | undefined,
+): {
+  gatewayAllowsZeroFeeBatch: boolean
+  candidateMaxBatch: number
+  relayMaxBatch: number
+} {
+  if (!info) {
+    return { gatewayAllowsZeroFeeBatch: false, candidateMaxBatch: 1, relayMaxBatch: 1 }
+  }
+  const rawMaxBatch = info.supportedOperations?.transfer?.maxBatchSize
+  const advertisedMaxBatch =
+    typeof rawMaxBatch === 'number' && Number.isFinite(rawMaxBatch) && rawMaxBatch >= 1
+      ? Math.trunc(rawMaxBatch)
+      : null
+  const supportsBatchPrivate =
+    (advertisedMaxBatch !== null && advertisedMaxBatch > 1) ||
+    (Array.isArray(info.capabilities) && info.capabilities.includes('batch-private'))
+  const gatewayAllowsZeroFeeBatch =
+    supportsBatchPrivate && (info.feeModel === 'free' || info.feeModel === 'offchain')
+  const relayMaxBatch =
+    advertisedMaxBatch !== null
+      ? advertisedMaxBatch
+      : info.relayerShieldedAddress || gatewayAllowsZeroFeeBatch
+        ? MAX_PARALLEL_MERGE_PAIRS
+        : 1
+  return {
+    gatewayAllowsZeroFeeBatch,
+    candidateMaxBatch: Math.max(1, Math.min(MAX_PARALLEL_MERGE_PAIRS, relayMaxBatch)),
+    relayMaxBatch,
+  }
+}
+
+export function resolveGatewayEffectiveMaxBatchPairs(
+  info: RelayInfoResponse | null | undefined,
+  perMergeFee: bigint,
+): number {
+  if (perMergeFee > 0n) return 1
+  const { gatewayAllowsZeroFeeBatch, candidateMaxBatch } = resolveGatewayBatchMergeConfig(info)
+  return gatewayAllowsZeroFeeBatch ? candidateMaxBatch : 1
+}
 
 export interface MaxFeeQuoteLike {
   billingMode?: string | null
@@ -648,9 +709,8 @@ export function collectAchievableSpendTotals(
       const c = counts.get(n.amount) ?? 0
       if (c < 2) counts.set(n.amount, c + 1)
     }
-    const distinctDesc = Array.from(counts.keys())
-      .sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
-      .slice(0, 256)
+    const allDistinctDesc = Array.from(counts.keys()).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+    const distinctDesc = allDistinctDesc.slice(0, 256)
     const compact: bigint[] = []
     for (const amt of distinctDesc) {
       const c = counts.get(amt) ?? 1
@@ -663,6 +723,20 @@ export function collectAchievableSpendTotals(
       for (let j = i + 1; j < compact.length; j++) {
         const s = a + compact[j]!
         if (s > 0n && s <= maxBudget) totals.add(s)
+      }
+    }
+    // Codex R23 #5: When a wallet holds >256 distinct note amounts, include every smaller distinct
+    // single note and its pairings with the top 4 distinct notes in O(D) without quadratic blowup
+    // (while `solveExecMaxAcrossBudgets` also runs fallback search over any uncovered gap).
+    if (allDistinctDesc.length > 256) {
+      const anchors = distinctDesc.slice(0, 4)
+      for (let k = 256; k < allDistinctDesc.length; k++) {
+        const tailAmt = allDistinctDesc[k]!
+        totals.add(tailAmt)
+        for (const anchor of anchors) {
+          const s = anchor + tailAmt
+          if (s > 0n && s <= maxBudget) totals.add(s)
+        }
       }
     }
   }
@@ -1214,11 +1288,17 @@ export async function solveExecMaxAcrossBudgets(params: {
         )
         const candStep = solvedStep.amount > U64_MAX ? U64_MAX : solvedStep.amount
         // Pure-arithmetic filter (0 RPC calls): only live-verify totals whose 1-output tariff
-        // produces an exact zero-change match AND whose note selector selects `stepTotal` exactly.
+        // produces an exact zero-change match AND whose note selector lands on `stepTotal` under
+        // submission's exact two-phase rule (Codex R23 #4: either `selectedTotalFor(candStep) === stepTotal`
+        // directly, OR `selectedTotalFor(candStep) < stepTotal` and expansion `selectedTotalFor(stepTotal) === stepTotal`).
+        const initialSel = b.selectedTotalFor(candStep)
+        const landsOnStepTotal =
+          initialSel === stepTotal ||
+          (initialSel < stepTotal && b.selectedTotalFor(stepTotal) === stepTotal)
         if (
           candStep <= bestAmt ||
           solvedStep.amount + solvedStep.fee !== stepTotal ||
-          b.selectedTotalFor(stepTotal) !== stepTotal
+          !landsOnStepTotal
         ) {
           return false
         }
@@ -1365,9 +1445,10 @@ export async function solveExecMaxAcrossBudgets(params: {
           await tryExactZeroChangeTotal(total)
           if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
         }
-        // If a wallet had >256 distinct note amounts and `achievableTotals` missed a smaller valid pair,
-        // still run the black-box fallback when `bestAmt === 0n`.
-        if (bestAmt === 0n && liveStepChecks < MAX_LIVE_STEP_CHECKS) {
+        // Codex R23 #5: Even when `achievableTotals` found a positive candidate, still run the
+        // local black-box fallback over any remaining `(bestAmt, b.budget)` gap (skipping already-
+        // tested totals in O(1) with 0 extra RPC calls unless a strictly higher valid candidate is found).
+        if (b.budget > bestAmt + 1n && liveStepChecks < MAX_LIVE_STEP_CHECKS) {
           await runFallbackSearch()
           if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
         }
