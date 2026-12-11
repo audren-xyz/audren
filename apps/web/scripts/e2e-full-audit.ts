@@ -90,6 +90,7 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  createExactPositiveChangeFinder,
   formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
   resolveGatewayEffectiveMaxBatchPairs,
@@ -3767,6 +3768,193 @@ async function main() {
         })
         if (rTier.bestAmt !== 49_999_979n) {
           throw new Error(`R26 #1 regression (settled/pending tier): expected 49999979n, got ${rTier.bestAmt}`)
+        }
+
+        // Claude/Codex R27 #1: Dense wallets where `achievableTotals` includes unselectable non-anchor
+        // pairs or interior pending notes MUST return the exact largest sponsored 2-output spend BOTH
+        // via direct black-box `solveExecMaxAcrossBudgets` (up to depth 1,024) AND via
+        // `createExactPositiveChangeFinder` (unbounded depth, e.g. 3,020 notes with hole at k=2,500).
+        const mkR27Note = (amt: bigint, i: number, bundleIdx: bigint): OwnedNote => {
+          const n = makeOwned(amt, i, bundleIdx)
+          n.commitment = new Uint8Array(32)
+          n.commitment[0] = 1
+          n.commitment[1] = (i >> 8) & 0xff
+          n.commitment[2] = i & 0xff
+          n.nullifier = new Uint8Array(32)
+          n.nullifier[0] = 2
+          n.nullifier[1] = (i >> 8) & 0xff
+          n.nullifier[2] = i & 0xff
+          return n
+        }
+        // 1) Claude R27 #1: 61 notes (25_000_005 + 25_000_000 - k, missing k=19), real selectInputNotes
+        const claude61 = [
+          25_000_005n,
+          ...Array.from({ length: 61 }, (_, k) => k)
+            .filter((k) => k !== 19)
+            .map((k) => 25_000_000n - BigInt(k)),
+        ].map((amt, i) => mkR27Note(amt, i, BigInt(i + 1)))
+        const claude61Budget = 50_000_005n
+        const claude61Sel = (x: bigint) =>
+          selectInputNotes(claude61, x, { strategy: 'privacy_consolidate' })?.reduce(
+            (s, n) => s + n.amount,
+            0n,
+          ) ?? 0n
+        for (const [label, withTot, withFinder] of [
+          ['claude61_with_totals', true, false],
+          ['claude61_no_totals', false, false],
+          ['claude61_with_finder', true, true],
+        ] as const) {
+          const r = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [
+              {
+                budget: claude61Budget,
+                omitNf1: false,
+                omitNf1For: () => false,
+                selectedTotalFor: claude61Sel,
+                ...(withTot
+                  ? { achievableTotals: collectAchievableSpendTotals(claude61, claude61Budget, null) }
+                  : {}),
+                ...(withFinder
+                  ? { findPositiveChangeBelow: createExactPositiveChangeFinder(claude61) }
+                  : {}),
+              },
+            ],
+            isCurrent: () => true,
+          })
+          if (r.bestAmt !== 49_999_986n) {
+            throw new Error(`R27 #1 regression (${label}): expected 49999986n, got ${r.bestAmt}`)
+          }
+        }
+        // 2) Codex R27 #1: 515 notes with single interior pending note i=21 -> MUST return 49_999_980n
+        //    under production totals, truncated totals, reversed totals, no totals, and finder!
+        const codex515 = Array.from({ length: 515 }, (_, i) =>
+          mkR27Note(i === 0 ? 30_000_000n : 20_000_001n - BigInt(i), i, BigInt(i === 21 ? 1000 : i)),
+        )
+        const codex515Sel = (x: bigint) =>
+          selectInputNotes(codex515, x, { stableBundleIndex: 1000n })?.reduce(
+            (s, n) => s + n.amount,
+            0n,
+          ) ?? 0n
+        const codex515Tot = collectAchievableSpendTotals(codex515, 50_000_000n)
+        for (const [label, ach, withFinder] of [
+          ['codex515_prod_totals', codex515Tot, false],
+          ['codex515_trunc_totals', codex515Tot.slice(0, 200), false],
+          ['codex515_reversed_totals', [...codex515Tot].reverse(), false],
+          ['codex515_no_totals', undefined, false],
+          ['codex515_exact_finder', codex515Tot, true],
+        ] as const) {
+          const r = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [
+              {
+                budget: 50_000_000n,
+                omitNf1: false,
+                omitNf1For: () => false,
+                selectedTotalFor: codex515Sel,
+                ...(ach ? { achievableTotals: ach } : {}),
+                ...(withFinder
+                  ? {
+                      findPositiveChangeBelow: createExactPositiveChangeFinder(codex515, {
+                        stableBundleIndex: 1000n,
+                      }),
+                    }
+                  : {}),
+              },
+            ],
+            isCurrent: () => true,
+          })
+          if (r.bestAmt !== 49_999_980n) {
+            throw new Error(`R27 #1 regression (${label}): expected 49999980n, got ${r.bestAmt}`)
+          }
+        }
+        // 3) Deep 3,020-note wallet with single missing note at k=2,500 (past 1,024 linear prefix)
+        //    using exact white-box `createExactPositiveChangeFinder` (used by Web Vault Swap/Kamino Max)
+        const deep3020 = [
+          25_000_005n,
+          ...Array.from({ length: 3020 }, (_, k) => k)
+            .filter((k) => k !== 2500)
+            .map((k) => 25_000_000n - BigInt(k)),
+        ].map((amt, i) => mkR27Note(amt, i, BigInt(i + 1)))
+        const deep3020Finder = createExactPositiveChangeFinder(deep3020)
+        if (deep3020Finder(50_000_005n, 48_000_000n) !== 49_997_505n) {
+          throw new Error(
+            `R27 #1 regression (3020-note k=2500 finder): expected 49997505n, got ${deep3020Finder(50_000_005n, 48_000_000n)}`,
+          )
+        }
+        // 4) Differential parity: `createExactPositiveChangeFinder` matches brute-force `selectInputNotes`
+        //    across all 3 strategies, preferredNote, and stableBundleIndex.
+        const diffNotes = [
+          mkR27Note(100n, 0, 1n),
+          mkR27Note(99n, 1, 2n),
+          mkR27Note(98n, 2, 100n),
+          mkR27Note(97n, 3, 3n),
+          mkR27Note(95n, 4, 4n),
+          mkR27Note(50n, 5, 100n),
+          mkR27Note(10n, 6, 5n),
+        ]
+        for (const strategy of ['privacy_consolidate', 'economy', 'largest_first'] as const) {
+          for (const pref of [null, diffNotes[2]!, diffNotes[4]!]) {
+            for (const sbi of [null, 50n]) {
+              const finder = createExactPositiveChangeFinder(diffNotes, {
+                strategy,
+                preferredNote: pref,
+                stableBundleIndex: sbi,
+              })
+              for (let hi = 200n; hi >= 1n; hi -= 7n) {
+                const got = finder(hi, 0n)
+                let expected = 0n
+                for (let c = hi; c > 0n; c--) {
+                  const sel = selectInputNotes(diffNotes, c, {
+                    strategy,
+                    preferredNote: pref,
+                    stableBundleIndex: sbi,
+                  })
+                  const sum = sel ? sel.reduce((s, n) => s + n.amount, 0n) : 0n
+                  if (sum > c) {
+                    expected = c
+                    break
+                  }
+                }
+                if (got !== expected) {
+                  throw new Error(
+                    `R27 #1 differential mismatch (${strategy} pref=${pref?.amount ?? 'none'} sbi=${sbi} hi=${hi}): got ${got}, expected ${expected}`,
+                  )
+                }
+              }
+            }
+          }
+        }
+        // 5) 40,001-value contiguous-run control (black-box, no finder) -> 49_959_999n
+        const r40k = await solveExecMaxAcrossBudgets({
+          client: hybClient as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'hybrid',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 50_000_000n,
+              omitNf1: false,
+              omitNf1For: () => false,
+              selectedTotalFor: (need: bigint) => (need >= 49_960_000n ? need : 49_960_000n),
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (r40k.bestAmt !== 49_959_999n) {
+          throw new Error(`R27 #1 regression (40001 contiguous): expected 49959999n, got ${r40k.bestAmt}`)
         }
       }
 

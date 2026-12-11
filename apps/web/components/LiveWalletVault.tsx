@@ -187,6 +187,7 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  createExactPositiveChangeFinder,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
   grossUpT22Fee,
@@ -5455,6 +5456,11 @@ export function LiveWalletVault({
         maxSpendableNotePair,
         manualPreferredNote,
       )
+      const swapPositiveChangeFinder = createExactPositiveChangeFinder(activeMintNotes, {
+        economyMode,
+        preferredNote: manualPreferredNote,
+        stableBundleIndex,
+      })
       const swapBudgets: ExecMaxBudgetSpec[] = [
         {
           budget: maxSpendableNotePair,
@@ -5462,6 +5468,7 @@ export function LiveWalletVault({
           selectedTotalFor: selectedTotalForSwap,
           omitNf1For: omitNf1ForAmount,
           achievableTotals: swapAchievableTotals,
+          findPositiveChangeBelow: swapPositiveChangeFinder,
         },
       ]
       // Codex R16 #5: When economyMode + >=2 notes causes pair spending to use 2 nullifiers (`omitNf1=false`),
@@ -5478,6 +5485,7 @@ export function LiveWalletVault({
             selectedTotalFor: selectedTotalForSwap,
             omitNf1For: omitNf1ForAmount,
             achievableTotals: swapAchievableTotals.filter((t) => t <= topSingleNote),
+            findPositiveChangeBelow: swapPositiveChangeFinder,
           })
         }
       }
@@ -11049,12 +11057,18 @@ export function LiveWalletVault({
           kaminoMaxPair,
           kaminoPreferredNote,
         )
+        const kaminoPositiveChangeFinder = createExactPositiveChangeFinder(kaminoNotes, {
+          economyMode,
+          preferredNote: kaminoPreferredNote,
+          stableBundleIndex,
+        })
         kaminoBudgets.push({
           budget: kaminoMaxPair,
           omitNf1: pairOmit,
           selectedTotalFor: selectedTotalForKaminoDirect,
           omitNf1For: omitNf1ForKaminoAmt,
           achievableTotals: kaminoDirectTotals,
+          findPositiveChangeBelow: kaminoPositiveChangeFinder,
         })
         if (kaminoNotes.length >= 2 && !pairOmit) {
           const topSingleKamino = kaminoNotes.reduce(
@@ -11068,6 +11082,7 @@ export function LiveWalletVault({
               selectedTotalFor: selectedTotalForKaminoDirect,
               omitNf1For: omitNf1ForKaminoAmt,
               achievableTotals: kaminoDirectTotals.filter((t) => t <= topSingleKamino),
+              findPositiveChangeBelow: kaminoPositiveChangeFinder,
             })
           }
         }

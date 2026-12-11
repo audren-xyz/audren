@@ -893,6 +893,12 @@ export interface ExecMaxBudgetSpec {
    * Optional exact distinct achievable 1-note and 2-note totals `<= budget` sorted descending.
    */
   achievableTotals?: readonly bigint[]
+  /**
+   * Optional white-box exact finder (e.g., `createExactPositiveChangeFinder`) returning the largest
+   * integer `c` with `floorExclusive < c <= upperCand` whose actual note selection retains positive
+   * change (`selectedTotalFor(c) > c`), or `0n` if none exists.
+   */
+  findPositiveChangeBelow?: (upperCand: bigint, floorExclusive: bigint) => bigint
 }
 
 // Codex R16 #1-#6 + R17 #1/#5: Unified exact ExecViaEscrow Max solver shared by Swap Max and Kamino Max.
@@ -1158,10 +1164,15 @@ export async function solveExecMaxAcrossBudgets(params: {
   let bestAmt = 0n
   let hydrated = false
 
-  // Codex R25 #1 + R26 #1: Find the largest candidate `<= upperCand` strictly above `floorExclusive`
-  // whose note selection retains >= 1 unit of change (`selectedTotalFor(c) > c`, triggering
-  // `outputCount = 2`), with zero hard decrement cap: O(1) fast path -> O(log M) contiguous-run
-  // skip over `achievableTotals` -> unbounded O(log N) exponential backoff + binary search.
+  // Codex R25 #1 + R26 #1 + Claude/Codex R27 #1: Find the largest candidate `<= upperCand`
+  // strictly above `floorExclusive` whose note selection retains >= 1 unit of change
+  // (`selectedTotalFor(c) > c`, triggering `outputCount = 2`):
+  // 0) Exact white-box `findPositiveChangeBelow` when supplied (O(log N) over exact selectable
+  //    matches for any wallet size / pending-note depth, verified via `selectedTotalFor`).
+  // 1) Exact 1,024-step linear prefix scan (never fooled by non-selectable superset pairs in
+  //    `achievableTotals` or interior pending notes within depth 1,024).
+  // 2) Only past 1,024 consecutive exact integers: verified-descending `achievableTotals` O(log M)
+  //    run skip -> unbounded O(log N) exponential backoff + plateau jump + binary search.
   const findLargestPositiveChangeBelow = (
     b: ExecMaxBudgetSpec,
     upperCand: bigint,
@@ -1171,9 +1182,19 @@ export async function solveExecMaxAcrossBudgets(params: {
     const lo = floorExclusive + 1n
     if (hi < lo) return 0n
 
-    // Fast path: check top 16 integers directly (handles typical wallets in 1-2 calls).
+    if (b.findPositiveChangeBelow) {
+      const exactCand = b.findPositiveChangeBelow(hi, floorExclusive)
+      if (exactCand === 0n) return 0n
+      if (exactCand >= lo && exactCand <= hi && b.selectedTotalFor(exactCand) > exactCand) {
+        return exactCand
+      }
+    }
+
+    // Exact linear prefix scan: checks up to 1,024 consecutive integers downward before any skip
+    // heuristic so interior gaps (e.g., non-anchor pairs in `achievableTotals` or isolated pending
+    // notes in dense wallets) are never skipped.
     let cur = hi
-    const linearLimit = hi - 15n > lo ? hi - 15n : lo
+    const linearLimit = hi - 1023n > lo ? hi - 1023n : lo
     while (cur >= linearLimit) {
       if (b.selectedTotalFor(cur) > cur) return cur
       cur -= 1n
@@ -1210,9 +1231,10 @@ export async function solveExecMaxAcrossBudgets(params: {
       return bsLo
     }
 
-    // Exact O(log M) contiguous-run skip over `achievableTotals` (distinct, sorted descending).
+    // Past 1,024 consecutive exact integers: O(log M) contiguous-run skip over `achievableTotals`
+    // (only when verified descending so reversed/ascending inputs cannot misfire).
     const totals = b.achievableTotals
-    if (totals && totals.length > 0) {
+    if (totals && totals.length > 0 && (totals.length === 1 || totals[0]! > totals[totals.length - 1]!)) {
       let scanCur = cur
       for (let hops = 0; hops < 64 && scanCur >= lo; hops++) {
         if (b.selectedTotalFor(scanCur) > scanCur) return scanCur
@@ -1235,6 +1257,10 @@ export async function solveExecMaxAcrossBudgets(params: {
           else runHi = m - 1
         }
         const runEndVal = totals[runLo]!
+        if (runEndVal > scanCur) {
+          cur = scanCur
+          break
+        }
         const checkVal = runEndVal < lo ? lo : runEndVal
         if (checkVal < scanCur) {
           const checkSel = b.selectedTotalFor(checkVal)
@@ -1253,8 +1279,8 @@ export async function solveExecMaxAcrossBudgets(params: {
       if (cur < lo) return 0n
     }
 
-    // Unbounded O(log N) fallback when `achievableTotals` is absent or truncated:
-    // exponential backoff downward from `cur` until a positive-change point is located, then refine.
+    // Unbounded O(log N) fallback for massive contiguous exact plateaus (e.g. 40,000+ values or
+    // U64_MAX ranges): exponential backoff downward from `cur`, then refine upper boundary.
     let prevExact = cur
     if (b.selectedTotalFor(prevExact) > prevExact) return prevExact
     let stride = 1n
@@ -1687,4 +1713,236 @@ export function formatKaminoMaxButtonLabel(params: {
   if (params.useRelayer && params.noteCount > 2) return 'Max'
   const shown = params.useRelayer ? params.formattedPairMax : params.formattedDirectReachableMax
   return `Max (${shown} ${params.symbol})`
+}
+
+// Claude/Codex R27 #1: Exact O(N log N) pre-indexed finder matching `selectInputNotes`
+// (`packages/sdk/src/wallet-planner.ts:233-357`) across all three strategies (`privacy_consolidate`,
+// `economy`, `largest_first`), `preferredNote`, and `stableBundleIndex`.
+// Computes the EXACT set of amounts `x` where `sum(selectInputNotes(notes, x, opts)) === x` from
+// the complete O(N) anchor-based candidate family, enabling O(log N) exact positive-change lookup
+// at ANY wallet size (e.g. 50,000 notes) and ANY interior gap or pending-note depth.
+export function createExactPositiveChangeFinder(
+  sameMintNotes: readonly OwnedNote[],
+  options: {
+    strategy?: 'privacy_consolidate' | 'economy' | 'largest_first'
+    economyMode?: boolean
+    preferredNote?: OwnedNote | null
+    stableBundleIndex?: bigint | null
+  } = {},
+): (upperCand: bigint, floorExclusive: bigint) => bigint {
+  const strategy: 'privacy_consolidate' | 'economy' | 'largest_first' =
+    options.strategy ?? (options.economyMode ? 'economy' : 'privacy_consolidate')
+  const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+    if (a.byteLength !== b.byteLength) return false
+    for (let i = 0; i < a.byteLength; i++) {
+      if (a[i] !== b[i]) return false
+    }
+    return true
+  }
+  const sameNote = (a: OwnedNote, b: OwnedNote): boolean =>
+    a.poolId === b.poolId &&
+    a.bundleIndex === b.bundleIndex &&
+    a.slotInBundle === b.slotInBundle &&
+    sameBytes(a.commitment, b.commitment) &&
+    sameBytes(a.nullifier, b.nullifier)
+
+  const seen = new Set<string>()
+  const normalized: OwnedNote[] = []
+  for (const n of sameMintNotes) {
+    if (n.spent || !n.authenticated || n.amount <= 0n) continue
+    const key = `${n.poolId}:${n.bundleIndex}:${n.slotInBundle}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    normalized.push(n)
+  }
+  if (normalized.length === 0) return () => 0n
+
+  const cmpAsc = (a: OwnedNote, b: OwnedNote): number => {
+    if (a.amount !== b.amount) return a.amount < b.amount ? -1 : 1
+    if (a.bundleIndex !== b.bundleIndex) return a.bundleIndex < b.bundleIndex ? -1 : 1
+    return a.slotInBundle - b.slotInBundle
+  }
+  const cmpDesc = (a: OwnedNote, b: OwnedNote): number => {
+    if (a.amount !== b.amount) return a.amount > b.amount ? -1 : 1
+    if (a.bundleIndex !== b.bundleIndex) return a.bundleIndex < b.bundleIndex ? -1 : 1
+    return a.slotInBundle - b.slotInBundle
+  }
+  const isSettled = (n: OwnedNote): boolean =>
+    options.stableBundleIndex === null || options.stableBundleIndex === undefined
+      ? true
+      : n.bundleIndex < options.stableBundleIndex
+
+  const asc = [...normalized].sort(cmpAsc)
+  const desc = [...normalized].sort(cmpDesc)
+  const settledAsc = asc.filter(isSettled)
+  const settledDesc = desc.filter(isSettled)
+  const preferred = options.preferredNote
+    ? (normalized.find((n) => sameNote(n, options.preferredNote!)) ?? null)
+    : null
+  if (options.preferredNote && !preferred) return () => 0n
+
+  const maxCoverable = (() => {
+    if (normalized.length === 1) return asc[0]!.amount
+    if (preferred) {
+      const largestOther = desc[0] === preferred ? desc[1] : desc[0]
+      return largestOther ? preferred.amount + largestOther.amount : preferred.amount
+    }
+    return desc[0]!.amount + desc[1]!.amount
+  })()
+
+  const lowerBound = (arr: readonly OwnedNote[], minAmt: bigint, skip?: OwnedNote | null): OwnedNote | null => {
+    let l = 0
+    let r = arr.length
+    while (l < r) {
+      const m = (l + r) >>> 1
+      if (arr[m]!.amount < minAmt) l = m + 1
+      else r = m
+    }
+    if (l < arr.length && skip && arr[l] === skip) l += 1
+    return l < arr.length ? arr[l]! : null
+  }
+  const firstOther = (arr: readonly OwnedNote[], skip: OwnedNote): OwnedNote | null => {
+    if (arr.length === 0) return null
+    if (arr[0] !== skip) return arr[0]!
+    return arr.length > 1 ? arr[1]! : null
+  }
+
+  // Exact O(log N) mirror of `selectInputNotes` (`packages/sdk/src/wallet-planner.ts:256-357`).
+  const fastSelectedTotal = (requiredAmount: bigint): bigint => {
+    if (normalized.length === 1) {
+      const only = asc[0]!
+      return requiredAmount <= 0n || only.amount >= requiredAmount ? only.amount : 0n
+    }
+    if (strategy === 'economy') {
+      if (preferred) {
+        if (requiredAmount <= 0n || preferred.amount >= requiredAmount) return preferred.amount
+        const deficit = requiredAmount - preferred.amount
+        const settledPartner = lowerBound(settledAsc, deficit, preferred)
+        if (settledPartner) return preferred.amount + settledPartner.amount
+        const partner = lowerBound(asc, deficit, preferred)
+        if (partner) return preferred.amount + partner.amount
+        return 0n
+      }
+      if (requiredAmount <= 0n) return (settledDesc[0] ?? desc[0]!).amount
+      const smallestSettled = lowerBound(settledAsc, requiredAmount)
+      if (smallestSettled) return smallestSettled.amount
+      const smallestAny = lowerBound(asc, requiredAmount)
+      if (smallestAny) return smallestAny.amount
+      if (settledDesc.length >= 2 && settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount) {
+        return settledDesc[0]!.amount + settledDesc[1]!.amount
+      }
+      if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
+        return desc[0]!.amount + desc[1]!.amount
+      }
+      return 0n
+    }
+    if (strategy === 'largest_first') {
+      const primary = preferred ?? settledDesc[0] ?? desc[0]!
+      if (requiredAmount <= 0n || primary.amount >= requiredAmount) return primary.amount
+      const deficit = requiredAmount - primary.amount
+      const topSettledOther = firstOther(settledDesc, primary)
+      if (topSettledOther && topSettledOther.amount >= deficit) return primary.amount + topSettledOther.amount
+      const topOther = firstOther(desc, primary)
+      if (topOther && topOther.amount >= deficit) return primary.amount + topOther.amount
+      if (preferred) return 0n
+      if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
+        return desc[0]!.amount + desc[1]!.amount
+      }
+      return 0n
+    }
+    // `privacy_consolidate`
+    const primary =
+      preferred ??
+      (requiredAmount > 0n
+        ? (lowerBound(settledAsc, requiredAmount) ??
+          lowerBound(asc, requiredAmount) ??
+          settledDesc[0] ??
+          desc[0]!)
+        : (settledDesc[0] ?? desc[0]!))
+    const primarySettled = isSettled(primary)
+    if (requiredAmount <= 0n || primary.amount >= requiredAmount) {
+      const canPair = (partner: OwnedNote): boolean => {
+        const changeAmt =
+          requiredAmount > 0n
+            ? primary.amount + partner.amount - requiredAmount
+            : primary.amount + partner.amount
+        return changeAmt <= U64_MAX
+      }
+      const sOther = firstOther(settledAsc, primary)
+      if (sOther && canPair(sOther)) return primary.amount + sOther.amount
+      const anyOther = !primarySettled ? firstOther(asc, primary) : null
+      if (anyOther && canPair(anyOther)) return primary.amount + anyOther.amount
+      return primary.amount
+    }
+    const deficit = requiredAmount - primary.amount
+    const bestSettled = lowerBound(settledAsc, deficit, primary)
+    if (bestSettled) return primary.amount + bestSettled.amount
+    const bestAny = lowerBound(asc, deficit, primary)
+    if (bestAny) return primary.amount + bestAny.amount
+    if (preferred) return 0n
+    if (settledDesc.length >= 2 && settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount) {
+      return settledDesc[0]!.amount + settledDesc[1]!.amount
+    }
+    if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
+      return desc[0]!.amount + desc[1]!.amount
+    }
+    return 0n
+  }
+
+  // Complete O(N) candidate superset covering every possible return of `selectInputNotes`.
+  const candidates = new Set<bigint>()
+  const addAnchorSums = (anchor: OwnedNote | undefined | null) => {
+    if (!anchor) return
+    for (const n of normalized) {
+      if (n === anchor) continue
+      const s = anchor.amount + n.amount
+      if (s > 0n && s <= maxCoverable) candidates.add(s)
+    }
+  }
+  for (const n of normalized) {
+    if (n.amount > 0n && n.amount <= maxCoverable) candidates.add(n.amount)
+  }
+  addAnchorSums(preferred)
+  addAnchorSums(settledDesc[0])
+  addAnchorSums(desc[0])
+  addAnchorSums(settledAsc[0])
+  addAnchorSums(asc[0])
+  if (settledAsc.length >= 2) candidates.add(settledAsc[0]!.amount + settledAsc[1]!.amount)
+  if (asc.length >= 2) candidates.add(asc[0]!.amount + asc[1]!.amount)
+  if (settledDesc.length >= 2) candidates.add(settledDesc[0]!.amount + settledDesc[1]!.amount)
+  if (desc.length >= 2) candidates.add(desc[0]!.amount + desc[1]!.amount)
+
+  const exactTotalsDesc: bigint[] = []
+  for (const c of candidates) {
+    if (c > 0n && c <= maxCoverable && fastSelectedTotal(c) === c) {
+      exactTotalsDesc.push(c)
+    }
+  }
+  exactTotalsDesc.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+
+  return (upperCand: bigint, floorExclusive: bigint): bigint => {
+    const cappedHi = upperCand > U64_MAX ? U64_MAX : upperCand
+    const hi = cappedHi > maxCoverable ? maxCoverable : cappedHi
+    const lo = floorExclusive + 1n
+    if (hi < lo) return 0n
+    let l = 0
+    let r = exactTotalsDesc.length
+    while (l < r) {
+      const m = (l + r) >>> 1
+      if (exactTotalsDesc[m]! > hi) l = m + 1
+      else r = m
+    }
+    if (l >= exactTotalsDesc.length || exactTotalsDesc[l]! !== hi) {
+      return hi
+    }
+    let runLo = l
+    let runHi = exactTotalsDesc.length - 1
+    while (runLo < runHi) {
+      const m = (runLo + runHi + 1) >>> 1
+      if (exactTotalsDesc[m]! === hi - BigInt(m - l)) runLo = m
+      else runHi = m - 1
+    }
+    const gap = exactTotalsDesc[runLo]! - 1n
+    return gap >= lo ? gap : 0n
+  }
 }

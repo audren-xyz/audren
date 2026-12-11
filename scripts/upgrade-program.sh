@@ -261,7 +261,16 @@ start = raw.find("{")
 if start == -1:
     sys.exit(f"Error: on-chain '{seed}' fetch did not return JSON:\n{raw}")
 actual = json.loads(raw[start:])
-if actual != expected:
+# Codex R27 #3: Type-strict JSON comparison so Python `False == 0` / `True == 1` cannot match.
+def json_exact_equal(a, b) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(json_exact_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(json_exact_equal(x, y) for x, y in zip(a, b))
+    return a == b
+if not json_exact_equal(actual, expected):
     sys.exit(f"Error: on-chain Program Metadata '{seed}' does not match {expected_path}")
 print(f"Verified on-chain Program Metadata '{seed}' matches {expected_path} (canonical JSON parity).")
 PY
@@ -911,7 +920,8 @@ except Exception:
     sys.exit(1)
 commit, exec_hash = sys.argv[2], sys.argv[3]
 ok = (
-    bool(data.get("is_verified"))
+    isinstance(data, dict)
+    and data.get("is_verified") is True
     and data.get("commit") == commit
     and data.get("on_chain_hash") == exec_hash
     and data.get("executable_hash") == exec_hash
@@ -957,7 +967,7 @@ PY
   # Validate XCFramework structure (Info.plist + device & simulator static libs) and ABI against target commit BEFORE pushing an immutable v* tag!
   if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
     if ! python3 - "$ROOT" "$commit" "$xc_zip" <<'PY'
-import re, shutil, subprocess, sys, tempfile, zipfile
+import glob, os, plistlib, re, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 root, commit, xc_zip = sys.argv[1], sys.argv[2], sys.argv[3]
 def norm_decls(hdr: str) -> set[str]:
@@ -973,19 +983,54 @@ if not expected_decls or not expected_syms:
     sys.exit("Error: expected non-empty UniFFI declaration set in committed audren_ffiFFI.h")
 with zipfile.ZipFile(xc_zip) as zf:
     names = [n for n in zf.namelist() if not n.startswith("__MACOSX/") and "/._" not in n]
+    name_set = set(names)
     plist_members = [n for n in names if n == "Info.plist" or n.endswith("/Info.plist")]
-    if not plist_members:
-        sys.exit("Error: AudrenFFI.xcframework.zip missing Info.plist.")
-    lib_members = [n for n in names if n.endswith(".a") and zf.getinfo(n).file_size > 0]
-    has_device = any("ios-arm64/" in n and "simulator" not in n for n in lib_members)
-    has_sim = any("simulator" in n for n in lib_members)
+    if len(plist_members) != 1:
+        sys.exit(f"Error: AudrenFFI.xcframework.zip must contain exactly one Info.plist (found {plist_members}).")
+    plist_member = plist_members[0]
+    try:
+        plist = plistlib.loads(zf.read(plist_member))
+    except Exception as exc:
+        sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist is unreadable or invalid: {exc}")
+    if (
+        not isinstance(plist, dict)
+        or plist.get("CFBundlePackageType") != "XFWK"
+        or not isinstance(plist.get("XCFrameworkFormatVersion"), str)
+        or not plist["XCFrameworkFormatVersion"].strip()
+    ):
+        sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist is not a valid XFWK manifest.")
+    avail = plist.get("AvailableLibraries")
+    if not isinstance(avail, list) or len(avail) < 2 or not all(isinstance(entry, dict) for entry in avail):
+        sys.exit("Error: AudrenFFI.xcframework.zip Info.plist AvailableLibraries must list >= 2 slices.")
+    xc_prefix = plist_member[:-len("Info.plist")]
+    has_device = False
+    has_sim = False
+    lib_members = []
+    hdr_members = []
+    for entry in avail:
+        lib_id = entry.get("LibraryIdentifier")
+        lib_rel = entry.get("LibraryPath")
+        hdr_rel = entry.get("HeadersPath")
+        platform = entry.get("SupportedPlatform")
+        variant = entry.get("SupportedPlatformVariant")
+        if not all(isinstance(v, str) and v.strip() for v in (lib_id, lib_rel, hdr_rel, platform)):
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice missing required fields: {entry!r}")
+        lib_path = f"{xc_prefix}{lib_id}/{lib_rel}"
+        if lib_path not in name_set or not lib_path.endswith(".a") or zf.getinfo(lib_path).file_size <= 0:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip missing non-empty static library `{lib_path}` referenced by Info.plist.")
+        hdr_path = f"{xc_prefix}{lib_id}/{hdr_rel.rstrip('/')}/audren_ffiFFI.h"
+        if hdr_path not in name_set:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip missing slice header `{hdr_path}` referenced by Info.plist.")
+        lib_members.append(lib_path)
+        hdr_members.append(hdr_path)
+        if platform == "ios" and not variant:
+            has_device = True
+        elif platform == "ios" and variant == "simulator":
+            has_sim = True
     if not (has_device and has_sim):
         sys.exit(
-            f"Error: AudrenFFI.xcframework.zip must contain both iOS device and simulator static libraries (.a); found {lib_members}"
+            f"Error: AudrenFFI.xcframework.zip Info.plist must declare both iOS device and simulator slices; found {avail!r}"
         )
-    hdr_members = [n for n in names if n == "audren_ffiFFI.h" or n.endswith("/audren_ffiFFI.h")]
-    if len(hdr_members) < 2:
-        sys.exit(f"Error: AudrenFFI.xcframework.zip expected >= 2 slice audren_ffiFFI.h headers, found {hdr_members}")
     for member in hdr_members:
         slice_decls = norm_decls(zf.read(member).decode("utf-8", errors="ignore"))
         if slice_decls != expected_decls:
@@ -997,21 +1042,51 @@ with zipfile.ZipFile(xc_zip) as zf:
                 f"missing={len(missing)}, extra={len(extra)}). Rebuild with `./scripts/build-mobile-sdks.sh ios` "
                 f"or remove packages/swift/AudrenFFI.xcframework before tagging."
             )
-    nm_bin = shutil.which("nm")
-    if nm_bin:
-        with tempfile.TemporaryDirectory() as td:
-            for lib in lib_members:
-                out_lib = Path(td) / Path(lib).name
-                out_lib.write_bytes(zf.read(lib))
-                nm_out = subprocess.check_output([nm_bin, "-gU", str(out_lib)], text=True, errors="ignore")
-                # Match both Apple Mach-O (`_uniffi_...`) and ELF (`uniffi_...`) exported symbols.
-                lib_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?(uniffi_audren_ffi_fn_func_\w+)\b", nm_out))
-                if not expected_syms.issubset(lib_syms):
-                    missing = sorted(expected_syms - lib_syms)
-                    sys.exit(
-                        f"Error: stale static library `{lib}` missing {len(missing)} UniFFI symbols for commit {commit[:10]} "
-                        f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
-                    )
+    # Codex R27 #4: Stock Apple nm (LLVM 21) fails on Rust 1.97.1 (LLVM 22) `.llvmbc` bitcode
+    # attributes (`Unknown attribute kind (105)`) unless `--no-llvm-bc` or LLVM 22 `llvm-nm` is used.
+    nm_candidates: list[str] = []
+    def add_nm(path: str | None) -> None:
+        if path and os.path.isfile(path) and os.access(path, os.X_OK) and path not in nm_candidates:
+            nm_candidates.append(path)
+    add_nm(os.environ.get("AUDREN_NM_BIN"))
+    add_nm(shutil.which("llvm-nm"))
+    try:
+        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True, stderr=subprocess.DEVNULL).strip()
+        for p in sorted(glob.glob(f"{sysroot}/lib/rustlib/*/bin/llvm-nm")):
+            add_nm(p)
+    except Exception:
+        pass
+    for pat in ("/opt/homebrew/opt/llvm*/bin/llvm-nm", "/usr/local/opt/llvm*/bin/llvm-nm"):
+        for p in sorted(glob.glob(pat), reverse=True):
+            add_nm(p)
+    add_nm(shutil.which("nm"))
+    if not nm_candidates:
+        sys.exit("Error: no `nm` or `llvm-nm` binary found to verify AudrenFFI.xcframework exported symbols.")
+    with tempfile.TemporaryDirectory() as td:
+        for idx, lib in enumerate(lib_members):
+            out_lib = Path(td) / f"{idx}_{Path(lib).name}"
+            out_lib.write_bytes(zf.read(lib))
+            nm_out = None
+            last_err = ""
+            for cand in nm_candidates:
+                for flags in (["--no-llvm-bc", "-gU"], ["-gU"]):
+                    proc = subprocess.run([cand, *flags, str(out_lib)], capture_output=True, text=True, errors="ignore")
+                    if proc.returncode == 0:
+                        nm_out = proc.stdout
+                        break
+                    last_err = f"{cand} {' '.join(flags)}: {(proc.stderr or proc.stdout).strip()[:200]}"
+                if nm_out is not None:
+                    break
+            if nm_out is None:
+                sys.exit(f"Error: unable to inspect static library `{lib}` symbols ({last_err}).")
+            # Match both Apple Mach-O (`_uniffi_...`) and ELF (`uniffi_...`) exported symbols.
+            lib_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?(uniffi_audren_ffi_fn_func_\w+)\b", nm_out))
+            if not expected_syms.issubset(lib_syms):
+                missing = sorted(expected_syms - lib_syms)
+                sys.exit(
+                    f"Error: stale static library `{lib}` missing {len(missing)} UniFFI symbols for commit {commit[:10]} "
+                    f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
+                )
 print(
     f"Verified AudrenFFI.xcframework ABI ({len(lib_members)} static libs, {len(hdr_members)} slice headers, "
     f"{len(expected_decls)} UniFFI decls match {commit[:10]})"
@@ -1484,7 +1559,7 @@ expected_tag = sys.argv[3]
 so_path = pathlib.Path(sys.argv[4])
 local_exec_hash = sys.argv[5].strip()
 print(json.dumps(data, indent=2))
-if not data.get("is_verified"):
+if not isinstance(data, dict) or data.get("is_verified") is not True:
     sys.exit("Compliance check incomplete: Mainnet Verified Build is not yet verified (run build-verifiable + mainnet upgrade).")
 exec_hash = re.search(r"\bexecutableHash:\s*'([0-9a-f]{64})'", proto).group(1)
 verified_commit = re.search(r"\bverifiedCommit:\s*'([0-9a-f]{40})'", proto).group(1)

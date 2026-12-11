@@ -40,11 +40,12 @@ jobs:
           bash -n scripts/build-mobile-sdks.sh
           python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib, re, sys
           text = pathlib.Path("scripts/upgrade-program.sh").read_text()
           blocks = re.findall(r"<<'PY'\n(.*?)\nPY", text, flags=re.S)
           blocks += re.findall(r"python3 -c '\n(.*?)\n'", text, flags=re.S)
-          assert len(blocks) >= 5, f"expected >= 5 inline Python blocks in upgrade-program.sh, found {len(blocks)}"
+          if len(blocks) < 5:
+              sys.exit(f"expected >= 5 inline Python blocks in upgrade-program.sh, found {len(blocks)}")
           for idx, src in enumerate(blocks):
               compile(src, f"upgrade-program.sh#py-{idx}", "exec")
           print(f"Verified syntax of {len(blocks)} inline Python blocks in scripts/upgrade-program.sh")
@@ -234,7 +235,10 @@ jobs:
           import glob, re, sys
           html_files = sorted(glob.glob('apps/web/out/**/*.html', recursive=True))
           css_files = sorted(glob.glob('apps/web/out/**/*.css', recursive=True))
-          assert len(html_files) >= 10, f'expected >= 10 html files, got {len(html_files)}'
+          if len(html_files) < 10:
+              sys.exit(f'expected >= 10 html files, got {len(html_files)}')
+          if len(css_files) < 1:
+              sys.exit(f'expected >= 1 css bundle, got {len(css_files)}')
           for f in html_files:
               s = open(f, encoding='utf-8').read()
               if '<strong' in s.lower():
