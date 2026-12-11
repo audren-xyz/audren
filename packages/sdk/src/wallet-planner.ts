@@ -351,15 +351,6 @@ export function selectInputNotes(
     return null;
   }
 
-  // In `privacy_consolidate` mode, an exact 2-note zero-change pair achieves maximum UTXO
-  // consolidation (`2 -> 0`, net `-2` notes) and avoids a 2nd output fee / change UTXO.
-  if (!preferred && requiredAmount > 0n) {
-    const exactSettledPair = findExactNotePair(settledAsc, requiredAmount);
-    if (exactSettledPair) return exactSettledPair;
-    const exactPair = findExactNotePair(asc, requiredAmount);
-    if (exactPair) return exactPair;
-  }
-
   const primary =
     preferred ??
     (requiredAmount > 0n
