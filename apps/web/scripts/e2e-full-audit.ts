@@ -90,12 +90,14 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  convergeInputSideExecFeeQuote,
   createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
   formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
+  resolveExecInputSideFeePreview,
   resolveGatewayEffectiveMaxBatchPairs,
   resolveKaminoInputSideFeePreview,
   simulateKaminoConsolidatedSelection,
@@ -4195,6 +4197,248 @@ async function main() {
           })
           if (direct3Max.bestAmt !== 98_328_410n) {
             throw new Error(`R30 #1 direct 3-note sibling regression: expected 98328410n, got ${direct3Max.bestAmt}`)
+          }
+
+          // Codex R31 #1: Swap/Kamino preview for directly fundable `[50M, 49M, 50M]` at `98_328_410`
+          // MUST settle direct 1-output (`fee=1_671_590`, `consolidationTarget: null`), never forcing consolidation.
+          const direct3Prev = await resolveExecInputSideFeePreview({
+            rawUnits: 98_328_410n,
+            economyMode: false,
+            selectDirect: (v) => pickR30(direct3Notes, v),
+            selectFromNotes: (ns, v) => pickR30(ns, v),
+            resolveConsolidated: async (v) =>
+              simulateKaminoConsolidatedSelection({
+                notes: direct3Notes,
+                targetAmount: v,
+                perMergeFee: 0n,
+                maxPairsPerRound: 1,
+                economyMode: false,
+                stableBundleIndex: 100n,
+              }),
+            canConsolidate: true,
+            quoteOnce: (out) => hybClient.getFeeQuote({ amount: '98328410', outputCount: out }),
+            isActive: () => true,
+          })
+          if (
+            !direct3Prev ||
+            direct3Prev.consolidationTarget !== null ||
+            direct3Prev.outputCount !== 1 ||
+            direct3Prev.relayerFee !== 1_671_590n
+          ) {
+            throw new Error(`R31 #1 direct preview consolidation regression: ${JSON.stringify(direct3Prev, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+          }
+
+          // Codex R31 #2: Economy mode `[201_000_000, 1_789_975]` at `200_000_000` (pinned & unpinned):
+          // expanding from 1-note to 2-note flips `omitNf1` (`true -> false`), raising 1-output fee from
+          // `2_362_608` to `2_789_975` (`200M + 2_789_975 = 202_789_975` exact zero change).
+          for (const pinLarger of [false, true]) {
+            const r31Notes2 = [201_000_000n, 1_789_975n].map((amt, i) => mkR27Note(amt, i, BigInt(i + 1)))
+            const pref2 = pinLarger ? r31Notes2[0]! : null
+            const pickEco2 = (ns: readonly OwnedNote[], v: bigint) =>
+              selectInputNotes(ns, v, { strategy: 'economy', preferredNote: pref2, stableBundleIndex: 100n })
+            const r31Fees2 = [2_362_608n, 2_789_975n, 3_407_201n, 3_834_569n]
+            const r31Client2 = {
+              async getFeeQuote(req: { outputCount?: number; omitNf1?: boolean }) {
+                const outCnt = req.outputCount ?? 2
+                const f = r31Fees2[(outCnt - 1) * 2 + (req.omitNf1 ? 0 : 1)]!
+                return {
+                  billingMode: 'self_paying' as const,
+                  feeMint: WSOL_MINT,
+                  relayerFee: f.toString(),
+                  minFlatFeeUnits: f.toString(),
+                  feeBps: 25,
+                  maxFeeBps: 450,
+                }
+              },
+            }
+            const budgets2 = [202_789_975n, 201_000_000n].map((b) => ({
+              budget: b,
+              omitNf1: b === 201_000_000n,
+              selectedTotalFor: (v: bigint) => (pickEco2(r31Notes2, v) ?? []).reduce((s, n) => s + n.amount, 0n),
+              omitNf1For: (v: bigint) => (pickEco2(r31Notes2, v)?.length ?? 2) <= 1,
+              achievableTotals: collectAchievableSpendTotals(r31Notes2, b, pref2),
+              findPositiveChangeBelow: createExactPositiveChangeFinder(r31Notes2, {
+                economyMode: true,
+                preferredNote: pref2,
+                stableBundleIndex: 100n,
+              }),
+            }))
+            const r31Max2 = await solveExecMaxAcrossBudgets({
+              client: r31Client2 as never,
+              cluster: 'mainnet',
+              mint: WSOL_MINT,
+              feeModel: 'hybrid',
+              missingAtaCount: 1,
+              extraAtaMints: [WSOL_MINT],
+              budgets: budgets2,
+              isCurrent: () => true,
+            })
+            const r31Prev2 = await resolveKaminoInputSideFeePreview({
+              rawUnits: 200_000_000n,
+              economyMode: true,
+              selectDirect: (v) => pickEco2(r31Notes2, v),
+              selectFromNotes: pickEco2,
+              resolveConsolidated: async () => null,
+              canConsolidate: false,
+              quoteOnce: (out, om) => r31Client2.getFeeQuote({ outputCount: out, omitNf1: om }),
+              isActive: () => true,
+            })
+            const r31Sub2 = await convergeInputSideExecFeeQuote({
+              amount: 200_000_000n,
+              selectForNeed: (v) => {
+                const s = pickEco2(r31Notes2, v)
+                return s ? { totalIn: s.reduce((a, n) => a + n.amount, 0n), omitNf1: s.length <= 1, selection: s } : null
+              },
+              quoteOnce: (out, om) => r31Client2.getFeeQuote({ outputCount: out, omitNf1: om }),
+              parseFee: (q) => BigInt(q.relayerFee),
+              isActive: () => true,
+            })
+            if (
+              r31Max2.bestAmt !== 200_000_000n ||
+              !r31Prev2 ||
+              r31Prev2.outputCount !== 1 ||
+              r31Prev2.omitNf1 !== false ||
+              r31Prev2.relayerFee !== 2_789_975n ||
+              r31Sub2.status !== 'ok' ||
+              r31Sub2.result.fee !== 2_789_975n
+            ) {
+              throw new Error(`R31 #2 omitNf1-flip regression (pinned=${pinLarger}): max=${r31Max2.bestAmt}`)
+            }
+          }
+
+          // Codex R31 #3: `[40M, 1.6M]` economy mode with `450 bps` cap (`1.8M` ceiling): post-expansion
+          // 2-output re-quote (`1.98M`) throws `AMOUNT_TOO_SMALL`; Max, Preview, and Submit MUST all
+          // reconcile cleanly to 2-input 1-output (`1.6M`, zero change) at `40M`.
+          {
+            const r31Notes3 = [40_000_000n, 1_600_000n].map((amt, i) => mkR27Note(amt, i, BigInt(i + 1)))
+            const pickEco3 = (ns: readonly OwnedNote[], v: bigint) =>
+              selectInputNotes(ns, v, { strategy: 'economy', stableBundleIndex: 100n })
+            const r31Fees3 = [1_000_000n, 1_600_000n, 1_380_000n, 1_980_000n]
+            const r31Client3 = {
+              async getFeeQuote(req: { amount?: string; outputCount?: number; omitNf1?: boolean }) {
+                const a = BigInt(req.amount ?? '1000000000')
+                const outCnt = req.outputCount ?? 2
+                const f = r31Fees3[(outCnt - 1) * 2 + (req.omitNf1 ? 0 : 1)]!
+                if (f * 10_000n > a * 450n) {
+                  const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+                  e.code = 'AMOUNT_TOO_SMALL'
+                  e.status = 400
+                  throw e
+                }
+                return {
+                  billingMode: 'self_paying' as const,
+                  feeMint: WSOL_MINT,
+                  relayerFee: f.toString(),
+                  minFlatFeeUnits: f.toString(),
+                  feeBps: 0,
+                  maxFeeBps: 450,
+                }
+              },
+            }
+            const budgets3 = [41_600_000n, 40_000_000n].map((b) => ({
+              budget: b,
+              omitNf1: b === 40_000_000n,
+              selectedTotalFor: (v: bigint) => (pickEco3(r31Notes3, v) ?? []).reduce((s, n) => s + n.amount, 0n),
+              omitNf1For: (v: bigint) => (pickEco3(r31Notes3, v)?.length ?? 2) <= 1,
+              achievableTotals: collectAchievableSpendTotals(r31Notes3, b),
+              findPositiveChangeBelow: createExactPositiveChangeFinder(r31Notes3, {
+                economyMode: true,
+                stableBundleIndex: 100n,
+              }),
+            }))
+            const r31Max3 = await solveExecMaxAcrossBudgets({
+              client: r31Client3 as never,
+              cluster: 'mainnet',
+              mint: WSOL_MINT,
+              feeModel: 'onchain',
+              missingAtaCount: 0,
+              extraAtaMints: [],
+              budgets: budgets3,
+              isCurrent: () => true,
+            })
+            const r31Prev3 = await resolveKaminoInputSideFeePreview({
+              rawUnits: 40_000_000n,
+              economyMode: true,
+              selectDirect: (v) => pickEco3(r31Notes3, v),
+              selectFromNotes: pickEco3,
+              resolveConsolidated: async () => null,
+              canConsolidate: false,
+              quoteOnce: (out, om) =>
+                r31Client3.getFeeQuote({ amount: '40000000', outputCount: out, omitNf1: om }),
+              isActive: () => true,
+            })
+            const r31Sub3 = await convergeInputSideExecFeeQuote({
+              amount: 40_000_000n,
+              selectForNeed: (v) => {
+                const s = pickEco3(r31Notes3, v)
+                return s ? { totalIn: s.reduce((a, n) => a + n.amount, 0n), omitNf1: s.length <= 1, selection: s } : null
+              },
+              quoteOnce: (out, om) =>
+                r31Client3.getFeeQuote({ amount: '40000000', outputCount: out, omitNf1: om }),
+              parseFee: (q) => BigInt(q.relayerFee),
+              isActive: () => true,
+            })
+            if (
+              r31Max3.bestAmt !== 40_000_000n ||
+              !r31Prev3 ||
+              r31Prev3.outputCount !== 1 ||
+              r31Prev3.relayerFee !== 1_600_000n ||
+              r31Sub3.status !== 'ok' ||
+              r31Sub3.result.fee !== 1_600_000n
+            ) {
+              throw new Error(`R31 #3 post-expansion AMOUNT_TOO_SMALL regression: max=${r31Max3.bestAmt}`)
+            }
+          }
+
+          // Claude R31 #1: Economy-mode consolidated Kamino preview MUST replay post-merge note selection
+          // so preview displays the exact submit-time fee (`172_474`, `out=1`, `omitNf1=true`) alongside
+          // the required `consolidationTarget` (`54_415_489`).
+          {
+            const clNotes1 = [26_615_489n, 27_000_000n, 21_000_000n, 20_000_000n, 5_000_000n, 26_000_000n].map(
+              (amt, i) => mkR27Note(amt, i, BigInt(i + 1)),
+            )
+            const pickCl1 = (ns: readonly OwnedNote[], v: bigint) =>
+              selectInputNotes(ns, v, { strategy: 'economy', stableBundleIndex: 100n })
+            const clPrev1 = await resolveKaminoInputSideFeePreview({
+              rawUnits: 52_443_015n,
+              economyMode: true,
+              selectDirect: (v) => pickCl1(clNotes1, v),
+              selectFromNotes: pickCl1,
+              resolveConsolidated: async (v) =>
+                simulateKaminoConsolidatedSelection({
+                  notes: clNotes1,
+                  targetAmount: v,
+                  perMergeFee: 0n,
+                  maxPairsPerRound: 1,
+                  economyMode: true,
+                  stableBundleIndex: 100n,
+                }),
+              canConsolidate: true,
+              quoteOnce: async (out) => ({
+                billingMode: 'self_paying',
+                relayerFee: out === 1 ? '172474' : '1972474',
+              }),
+              isActive: () => true,
+            })
+            if (
+              !clPrev1 ||
+              clPrev1.outputCount !== 1 ||
+              clPrev1.omitNf1 !== true ||
+              clPrev1.relayerFee !== 172_474n ||
+              clPrev1.consolidationTarget !== 54_415_489n
+            ) {
+              throw new Error(`Claude R31 #1 post-merge preview parity regression: ${JSON.stringify(clPrev1, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+            }
+          }
+
+          // Codex R31 #1 & #4 wiring guards in LiveWalletVault.tsx
+          if (
+            !liveVaultKamMerged.includes('convergeInputSideExecFeeQuote({') ||
+            !liveVaultKamMerged.includes('resolveExecInputSideFeePreview({') ||
+            !liveVaultKamMerged.includes('isKaminoFeeUnfundable') ||
+            !liveVaultKamMerged.includes('isSwapFeeUnfundable')
+          ) {
+            throw new Error('R31 wiring regression: LiveWalletVault.tsx must share convergeInputSideExecFeeQuote, resolveExecInputSideFeePreview, and unfundable button/consolidation guards')
           }
         }
       }

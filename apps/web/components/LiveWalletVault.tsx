@@ -187,6 +187,7 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  convergeInputSideExecFeeQuote,
   createExactPositiveChangeFinder,
   createKaminoMergedBudgetSpec,
   findLargestUnacceptableCandidate,
@@ -194,6 +195,7 @@ import {
   grossUpT22Fee,
   invertGrossUpT22Fee,
   maxAutoConsolidationMerges,
+  resolveExecInputSideFeePreview,
   resolveGatewayBatchMergeConfig,
   resolveGatewayEffectiveMaxBatchPairs,
   resolveKaminoInputSideFeePreview,
@@ -1785,7 +1787,10 @@ export function LiveWalletVault({
     feeRecipient: string | null
     billingMode: 'self_paying' | 'sponsored'
     reason: string
+    consolidationTarget?: bigint | null
   } | null>(null)
+  const [kaminoFeeUnfundableKey, setKaminoFeeUnfundableKey] = useState<string | null>(null)
+  const [kaminoFeeResolvedKey, setKaminoFeeResolvedKey] = useState<string | null>(null)
   const [kaminoEscrowShard, setKaminoEscrowShard] = useState<number>(() =>
     pickRandomEscrowShard(NUM_ESCROW_SHARDS),
   )
@@ -2017,7 +2022,9 @@ export function LiveWalletVault({
     feeRecipient: string | null
     billingMode: 'self_paying' | 'sponsored'
     reason: string
+    consolidationTarget?: bigint | null
   } | null>(null)
+  const [swapFeeUnfundableKey, setSwapFeeUnfundableKey] = useState<string | null>(null)
   const [quotingMaxSwap, setQuotingMaxSwap] = useState(false)
   const [mergeFeeApproval, setMergeFeeApproval] = useState<{
     scope: string
@@ -2721,6 +2728,7 @@ export function LiveWalletVault({
     setSwapQuoteKey(null)
     setSwapQuoteMintMeta(null)
     setSwapFeePreview(null)
+    setSwapFeeUnfundableKey(null)
     setSwapQuoteLoading(false)
   }, [])
 
@@ -2754,6 +2762,8 @@ export function LiveWalletVault({
     setKaminoQuote(null)
     setKaminoQuoteError(null)
     setKaminoFeePreview(null)
+    setKaminoFeeUnfundableKey(null)
+    setKaminoFeeResolvedKey(null)
   }, [clearSwapQuoteState])
 
   const clearGatewayAuthState = useCallback((opts?: { holdingsOnly?: boolean }) => {
@@ -2870,6 +2880,7 @@ export function LiveWalletVault({
     setShowBackupRawSeed(false)
     setMergeFeeApproval(null)
     setSwapFeePreview(null)
+    setSwapFeeUnfundableKey(null)
     setSyncIncomplete(false)
     setUnspentNotes([])
     setSelectedMintStr(WSOL_MINT)
@@ -4583,7 +4594,8 @@ export function LiveWalletVault({
     useRelayer && !swapOutFeeMintSupported && swapInFeeMintSupported
   const effectiveSwapFeeOnOutput = swapFeeOnOutput && !swapFeeOnOutputForcedOff
 
-  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${effectiveSwapFeeOnOutput}`
+  const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${effectiveSwapFeeOnOutput}|${economyMode}|${manualNoteKey}`
+  const isSwapFeeUnfundable = Boolean(useRelayer && swapFeeUnfundableKey === currentSwapQuoteKey)
 
   // Detect when user entered an amount covered by total shielded balance but requiring >2 notes
   const needsBatchConsolidation = useMemo(() => {
@@ -4591,19 +4603,27 @@ export function LiveWalletVault({
     const rawStr = tab === 'send' ? sendAmount : tab === 'withdraw' ? withdrawAmount : tab === 'swap' ? swapAmount : ''
     const req = parseUnits(rawStr, activeMintDecimals)
     if (!req || req <= 0n) return false
+    if (tab === 'swap' && useRelayer) {
+      // Codex R31 #1 & #4: Use the exact converged Swap fee preview (`consolidationTarget`) so
+      // directly fundable 1-output spends never trigger consolidation, and unfundable / pending
+      // relayed swaps never substitute `fee = 0n` to initiate wasted paid merges.
+      if (isSwapFeeUnfundable) return false
+      if (swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey) {
+        if (swapFeePreview.consolidationTarget !== undefined) {
+          return swapFeePreview.consolidationTarget !== null
+        }
+        const swapFee = !effectiveSwapFeeOnOutput && !swapFeePreview.feeOnOutput ? swapFeePreview.relayerFee : 0n
+        const totalSwapReq = req + swapFee
+        return totalSwapReq > maxSpendableNotePair && totalSwapReq <= activeMintTotal
+      }
+      return false
+    }
     const fee =
       tab === 'send' && activeSendFeePreview
         ? activeSendFeePreview.relayerFee
         : tab === 'withdraw' && activeWithdrawFeePreview
           ? activeWithdrawFeePreview.relayerFee
-          : tab === 'swap' &&
-              useRelayer &&
-              !effectiveSwapFeeOnOutput &&
-              swapFeePreview &&
-              swapFeePreview.quoteKey === currentSwapQuoteKey &&
-              !swapFeePreview.feeOnOutput
-            ? swapFeePreview.relayerFee
-            : 0n
+          : 0n
     const totalReq = req + fee
     return totalReq > maxSpendableNotePair && totalReq <= activeMintTotal
   }, [
@@ -4617,6 +4637,7 @@ export function LiveWalletVault({
     activeWithdrawFeePreview,
     useRelayer,
     effectiveSwapFeeOnOutput,
+    isSwapFeeUnfundable,
     swapFeePreview,
     currentSwapQuoteKey,
     maxSpendableNotePair,
@@ -4662,6 +4683,10 @@ export function LiveWalletVault({
       feeOnOutput: boolean,
       providerChoice: 'auto' | SwapAggregatorId,
       quoteKey: string,
+      notesSnap: readonly OwnedNote[],
+      economySnap: boolean,
+      preferredSnap: OwnedNote | null,
+      stableBundleSnap: bigint | null,
     ) => {
       swapQuoteAbortRef.current?.abort()
       const seq = ++swapQuoteSeqRef.current
@@ -4818,26 +4843,182 @@ export function LiveWalletVault({
           const pinnedRelayer =
             pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
           const feeMint = feeOnOutput ? outMint : inMint
+          const isSwapQuoteStillActive = () =>
+            seq === swapQuoteSeqRef.current && !controller.signal.aborted
           try {
             const client = createRelayClient(activeRelay)
-            const fq = await client.getFeeQuote({
-              cluster: targetCluster,
-              op: 'exec_escrow',
-              mint: feeMint,
-              amount: feeOnOutput ? outAmt : rawAmt.toString(),
-              feeOnOutput,
-              outputCount: 2,
-              omitNf1: false,
-              ...(quoteTargetProgramId ? { targetProgramId: quoteTargetProgramId } : {}),
-              ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
-            })
-            if (seq !== swapQuoteSeqRef.current || controller.signal.aborted) return
+            const info = await getCachedRelayInfo(targetCluster, activeRelay)
+            if (!isSwapQuoteStillActive()) return
+            const quoteSwapPreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) => {
+              try {
+                return await client.getFeeQuote({
+                  cluster: targetCluster,
+                  op: 'exec_escrow',
+                  mint: feeMint,
+                  amount: feeOnOutput ? outAmt : rawAmt.toString(),
+                  feeOnOutput,
+                  outputCount: outCnt,
+                  omitNf1,
+                  ...(quoteTargetProgramId ? { targetProgramId: quoteTargetProgramId } : {}),
+                  ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+                })
+              } catch (err) {
+                if (
+                  (info?.feeModel === 'free' || info?.feeModel === 'offchain') &&
+                  err instanceof AudrenGatewayError &&
+                  (err.status === 404 || err.code === 'NOT_FOUND')
+                ) {
+                  return {
+                    billingMode: 'sponsored' as const,
+                    feeMint,
+                    relayerFee: '0',
+                    minFlatFeeUnits: '0',
+                    feeBps: 0,
+                    maxFeeBps: null,
+                    reason: 'Zero-fee gateway (optional /v1/fee-quote not enabled).',
+                  } as unknown as Awaited<ReturnType<typeof client.getFeeQuote>>
+                }
+                throw err
+              }
+            }
+            const selectSwapFrom = (ns: readonly OwnedNote[], need: bigint) =>
+              selectInputNotesForMint(ns, need, {
+                economyMode: economySnap,
+                preferredNote: preferredSnap,
+                stableBundleIndex: stableBundleSnap,
+              })
+            let cachedSwapMerge: { perMergeFee: bigint; maxPairsPerRound: number } | 'unavailable' | null =
+              null
+            const resolveSwapConsolidatedPreview = async (targetAmt: bigint) => {
+              if (notesSnap.length <= 2 || !info?.relayerPubkey) return null
+              if (!cachedSwapMerge) {
+                const privMode = await resolvePrivateTransferAccess(targetCluster, activeRelay, info)
+                if (!isSwapQuoteStillActive()) return null
+                if (privMode.kind === 'unsupported') {
+                  cachedSwapMerge = 'unavailable'
+                  return null
+                }
+                let perMergeFee = 0n
+                if (privMode.kind === 'fvk_quote') {
+                  try {
+                    const mergeFq = await client.getFeeQuote({
+                      cluster: targetCluster,
+                      poolId: 0,
+                      op: 'transfer',
+                      mint: inMint,
+                      outputCount: 2,
+                      kemCount: 1,
+                      omitNf1: false,
+                      ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+                    })
+                    if (!isSwapQuoteStillActive()) return null
+                    if (mergeFq.billingMode === 'sponsored') {
+                      perMergeFee = 0n
+                    } else {
+                      const parsedMerge = parseBigIntSafe(mergeFq.relayerFee || '0')
+                      if (
+                        parsedMerge === null ||
+                        (parsedMerge > 0n && !mergeFq.feeShieldedAddress)
+                      ) {
+                        cachedSwapMerge = 'unavailable'
+                        return null
+                      }
+                      perMergeFee = parsedMerge
+                    }
+                  } catch {
+                    cachedSwapMerge = 'unavailable'
+                    return null
+                  }
+                }
+                cachedSwapMerge = {
+                  perMergeFee,
+                  maxPairsPerRound: resolveGatewayEffectiveMaxBatchPairs(info, perMergeFee),
+                }
+              }
+              if (cachedSwapMerge === 'unavailable') return null
+              const sim = simulateKaminoConsolidatedSelection({
+                notes: notesSnap,
+                targetAmount: targetAmt,
+                perMergeFee: cachedSwapMerge.perMergeFee,
+                maxPairsPerRound: cachedSwapMerge.maxPairsPerRound,
+                economyMode: economySnap,
+                preferredNote: preferredSnap,
+                stableBundleIndex: stableBundleSnap,
+              })
+              return sim
+                ? {
+                    selectedTotal: sim.selectedTotal,
+                    selectedCount: sim.selectedCount,
+                    covered: sim.covered,
+                    postMergeNotes: sim.postMergeNotes,
+                  }
+                : null
+            }
+
+            let fq: Awaited<ReturnType<typeof client.getFeeQuote>>
+            let resolvedFee: bigint
+            let swapConsolidationTarget: bigint | null = null
+            if (feeOnOutput) {
+              const initSel = selectSwapFrom(notesSnap, rawAmt)
+              let postSel = initSel
+              if (!initSel) {
+                const simOut = await resolveSwapConsolidatedPreview(rawAmt)
+                if (!isSwapQuoteStillActive()) return
+                if (!simOut || !simOut.covered) {
+                  setSwapFeePreview(null)
+                  setSwapFeeUnfundableKey(quoteKey)
+                  return
+                }
+                postSel = selectSwapFrom(simOut.postMergeNotes, rawAmt)
+                if (!postSel) {
+                  setSwapFeePreview(null)
+                  setSwapFeeUnfundableKey(quoteKey)
+                  return
+                }
+                swapConsolidationTarget = rawAmt
+              }
+              const totalInOut = postSel!.reduce((s, n) => s + n.amount, 0n)
+              const outCntOut: 1 | 2 = totalInOut > rawAmt ? 2 : 1
+              const omitOut = economySnap && postSel!.length <= 1
+              fq = await quoteSwapPreviewOnce(outCntOut, omitOut)
+              if (!isSwapQuoteStillActive()) return
+              resolvedFee =
+                fq.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(fq.relayerFee || '0') ?? 0n)
+            } else {
+              // Codex R31 #1-#3 + Claude R31 #1: Use the unified exact input-side convergence
+              // preview so direct 1-output zero-change spends never trigger consolidation,
+              // consolidated previews match post-merge submission 1-for-1, and unfundable spends
+              // disable submission cleanly.
+              const previewRes = await resolveExecInputSideFeePreview({
+                rawUnits: rawAmt,
+                economyMode: economySnap,
+                selectDirect: (v) => selectSwapFrom(notesSnap, v),
+                selectFromNotes: selectSwapFrom,
+                preferredNote: preferredSnap,
+                stableBundleIndex: stableBundleSnap,
+                resolveConsolidated: resolveSwapConsolidatedPreview,
+                canConsolidate: notesSnap.length > 2,
+                quoteOnce: quoteSwapPreviewOnce,
+                isActive: isSwapQuoteStillActive,
+              })
+              if (!isSwapQuoteStillActive()) return
+              if (!previewRes) {
+                setSwapFeePreview(null)
+                setSwapFeeUnfundableKey(quoteKey)
+                return
+              }
+              fq = previewRes.fq
+              resolvedFee = previewRes.relayerFee
+              swapConsolidationTarget = previewRes.consolidationTarget
+            }
+            if (!isSwapQuoteStillActive()) return
             if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
               setSwapQuoteRelayerPubkey(fq.relayerPubkey)
               pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
             }
             if (fq.feeMint && fq.feeMint !== feeMint) {
               setSwapFeePreview(null)
+              setSwapFeeUnfundableKey(null)
             } else {
               const knownMeta = tokenMetaRef.current[feeMint]
               const canonicalFeeDec =
@@ -4848,20 +5029,23 @@ export function LiveWalletVault({
                 (feeOnOutput
                   ? (hydratedOutDec ?? parseValidDecimals(fq.feeDecimals) ?? 6)
                   : inDecimals)
+              setSwapFeeUnfundableKey(null)
               setSwapFeePreview({
                 quoteKey,
-                relayerFee: BigInt(fq.relayerFee || '0'),
+                relayerFee: resolvedFee,
                 feeMint,
                 feeDecimals: feeDec,
                 feeOnOutput,
                 feeRecipient: fq.feeRecipient ?? null,
                 billingMode: fq.billingMode,
                 reason: fq.reason,
+                consolidationTarget: swapConsolidationTarget,
               })
             }
           } catch (err) {
-            if (seq === swapQuoteSeqRef.current && !controller.signal.aborted) {
+            if (isSwapQuoteStillActive()) {
               setSwapFeePreview(null)
+              setSwapFeeUnfundableKey(null)
               if (
                 err instanceof AudrenGatewayError &&
                 (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
@@ -4884,7 +5068,7 @@ export function LiveWalletVault({
         }
       }
     },
-    [clearSwapQuoteState, createRelayClient, hydrateMintMeta],
+    [clearSwapQuoteState, createRelayClient, getCachedRelayInfo, hydrateMintMeta, resolvePrivateTransferAccess],
   )
 
   useEffect(() => {
@@ -4923,6 +5107,10 @@ export function LiveWalletVault({
         effectiveSwapFeeOnOutput,
         swapProviderChoice,
         currentSwapQuoteKey,
+        activeMintNotes,
+        economyMode,
+        manualPreferredNote,
+        stableBundleIndex,
       )
     }, 350)
     return () => {
@@ -4946,6 +5134,10 @@ export function LiveWalletVault({
     useRelayer,
     swapEscrowShard,
     currentSwapQuoteKey,
+    activeMintNotes,
+    economyMode,
+    manualPreferredNote,
+    stableBundleIndex,
     fetchSwapQuote,
     clearSwapQuoteState,
   ])
@@ -9520,74 +9712,50 @@ export function LiveWalletVault({
           needsSwapFeeAtaSetup = q.needsFeeAtaSetup
         }
 
-        const trySwapZeroChangeOneOutput = async (
-          allowExpand: boolean,
-        ): Promise<boolean> => {
-          try {
-            const q1 = await quoteExecFee(omitNf1, 1)
-            if (!isPreSubmitActive()) return false
-            const need1 = amountIn + q1.fee
-            if (totalIn === need1) {
-              applyExecFee(q1)
-              quotedOutputCount = 1
-              return true
-            }
-            if (!allowExpand) return false
-            const expanded1 = selectInputNotesForMint(workingNotes, need1, {
-              economyMode,
-              preferredNote: manualPreferredNote,
-              stableBundleIndex,
-            })
-            if (!expanded1) return false
-            const exp1Total = expanded1.reduce((s, n) => s + n.amount, 0n)
-            if (exp1Total !== need1) return false
-            const exp1Omit = expanded1.length === 1 && economyMode
-            if (exp1Omit === omitNf1) {
-              inputNotes = expanded1
-              totalIn = exp1Total
-              applyExecFee(q1)
-              quotedOutputCount = 1
-              return true
-            }
-            const q1b = await quoteExecFee(exp1Omit, 1)
-            if (!isPreSubmitActive()) return false
-            const need1b = amountIn + q1b.fee
-            const expanded1b = selectInputNotesForMint(workingNotes, need1b, {
-              economyMode,
-              preferredNote: manualPreferredNote,
-              stableBundleIndex,
-            })
-            if (
-              expanded1b &&
-              expanded1b.reduce((s, n) => s + n.amount, 0n) === need1b &&
-              (expanded1b.length === 1 && economyMode) === exp1Omit
-            ) {
-              inputNotes = expanded1b
-              totalIn = need1b
-              omitNf1 = exp1Omit
-              applyExecFee(q1b)
-              quotedOutputCount = 1
-              return true
-            }
-            return false
-          } catch {
-            return false
+        const runSwapInputSideConvergence = async () => {
+          const outcome = await convergeInputSideExecFeeQuote({
+            amount: amountIn,
+            selectForNeed: (need) => {
+              const sel = selectInputNotesForMint(workingNotes, need, {
+                economyMode,
+                preferredNote: manualPreferredNote,
+                stableBundleIndex,
+              })
+              if (!sel) return null
+              return {
+                totalIn: sel.reduce((s, n) => s + n.amount, 0n),
+                omitNf1: economyMode && sel.length <= 1,
+                selection: sel,
+              }
+            },
+            quoteOnce: (outCnt, curOmit) => quoteExecFee(curOmit, outCnt),
+            parseFee: (q) => q.fee,
+            isActive: isPreSubmitActive,
+          })
+          if (outcome.status === 'aborted') return false
+          if (outcome.status === 'error') throw outcome.error
+          if (outcome.status === 'insufficient') {
+            const shownFee = outcome.lastFee ?? relayerFeeAmount
+            throw new Error(
+              `Insufficient note balance for swap + input fee (${formatUnits(shownFee, inDec)} ${inSym})`,
+            )
           }
+          const r = outcome.result
+          if (r.selection) inputNotes = r.selection
+          totalIn = r.totalIn
+          omitNf1 = r.omitNf1
+          quotedOutputCount = r.outputCount
+          applyExecFee(r.quote)
+          return true
         }
 
         let quotedOutputCount = computeSwapOutputCount(totalIn, 0n)
-        try {
+        if (effectiveSwapFeeOnOutput) {
           applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
-        } catch (firstErr) {
-          // Codex R13 #3 + R30 #1: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
-          // on an input-side swap, retry with 1 output (zero change) against current or expanded `amount + fee1`.
-          if (!effectiveSwapFeeOnOutput && quotedOutputCount === 2) {
-            const rescued = await trySwapZeroChangeOneOutput(true)
-            if (!isPreSubmitActive()) return
-            if (!rescued) throw firstErr
-          } else {
-            throw firstErr
-          }
+          if (!isPreSubmitActive()) return
+        } else {
+          const ok = await runSwapInputSideConvergence()
+          if (!ok) return
         }
 
         // Gateways enforce two hard anti-griefing rules on intermediate-hop escrow ATAs:
@@ -9698,7 +9866,13 @@ export function LiveWalletVault({
                     relaySetupAtas = directSetupAtas
                     baseMissingAtaCount = relaySetupAtas.length
                     baseExtraAtaMints = relaySetupAtas.map((a) => a.mint)
-                    applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+                    if (effectiveSwapFeeOnOutput) {
+                      applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+                      if (!isPreSubmitActive()) return
+                    } else {
+                      const ok = await runSwapInputSideConvergence()
+                      if (!ok) return
+                    }
                   }
                 }
               }
@@ -9709,103 +9883,6 @@ export function LiveWalletVault({
           if (countIntermediateSetupAtas(relaySetupAtas) > 2) {
             throw new Error(
               'This multi-hop swap route requires creating more than 2 intermediate escrow token accounts, which exceeds Gateway submission limits. Uncheck "Use Audren Gateway" for Direct Self-Pay or select another aggregator.',
-            )
-          }
-        }
-
-        // Codex R12 #11: Zero-change 1-output reconciliation applies in BOTH default and economy
-        // modes whenever an initial 2-output fee quote leaves zero change (`totalIn <= amountIn + fee`),
-        // matching Swap Max (`outputCount: 1`) so submission never rejects a valid Max amount.
-        if (
-          !effectiveSwapFeeOnOutput &&
-          quotedOutputCount === 2 &&
-          totalIn <= amountIn + relayerFeeAmount
-        ) {
-          const q1 = await quoteExecFee(omitNf1, 1)
-          if (totalIn === amountIn + q1.fee) {
-            applyExecFee(q1)
-            quotedOutputCount = 1
-          }
-        }
-
-        if (!effectiveSwapFeeOnOutput) {
-          let quotedOmitNf1 = omitNf1
-          for (let pass = 0; pass < 4; pass++) {
-            const requiredWithFee = amountIn + relayerFeeAmount
-            if (totalIn < requiredWithFee) {
-              const expanded = selectInputNotesForMint(workingNotes, requiredWithFee, {
-                economyMode,
-                preferredNote: manualPreferredNote,
-                stableBundleIndex,
-              })
-              if (!expanded) {
-                if (quotedOutputCount === 2) {
-                  const rescued = await trySwapZeroChangeOneOutput(true)
-                  if (!isPreSubmitActive()) return
-                  if (rescued) {
-                    quotedOmitNf1 = omitNf1
-                    break
-                  }
-                }
-                throw new Error(
-                  `Insufficient note balance for swap + input fee (${formatUnits(relayerFeeAmount, inDec)} ${inSym})`,
-                )
-              }
-              inputNotes = expanded
-              totalIn = inputNotes.reduce((s, n) => s + n.amount, 0n)
-            }
-
-            const nextOmitNf1 = inputNotes.length === 1 && economyMode
-            omitNf1 = nextOmitNf1
-            const neededOutputCount = computeSwapOutputCount(totalIn, relayerFeeAmount)
-            const needsRequote =
-              nextOmitNf1 !== quotedOmitNf1 || neededOutputCount > quotedOutputCount
-
-            if (!needsRequote) {
-              if (
-                neededOutputCount < quotedOutputCount &&
-                totalIn <= amountIn + relayerFeeAmount
-              ) {
-                const q1 = await quoteExecFee(omitNf1, neededOutputCount)
-                if (totalIn === amountIn + q1.fee) {
-                  applyExecFee(q1)
-                  quotedOutputCount = neededOutputCount
-                }
-              }
-              if (totalIn >= amountIn + relayerFeeAmount) {
-                break
-              }
-              continue
-            }
-
-            quotedOmitNf1 = nextOmitNf1
-            const nextQ = await quoteExecFee(omitNf1, neededOutputCount)
-            applyExecFee(nextQ)
-            quotedOutputCount = neededOutputCount
-
-            if (
-              quotedOutputCount === 2 &&
-              totalIn <= amountIn + relayerFeeAmount
-            ) {
-              const q1 = await quoteExecFee(omitNf1, 1)
-              if (totalIn === amountIn + q1.fee) {
-                applyExecFee(q1)
-                quotedOutputCount = 1
-              }
-            }
-
-            if (
-              totalIn >= amountIn + relayerFeeAmount &&
-              computeSwapOutputCount(totalIn, relayerFeeAmount) <= quotedOutputCount &&
-              (inputNotes.length === 1 && economyMode) === quotedOmitNf1
-            ) {
-              break
-            }
-          }
-
-          if (totalIn < amountIn + relayerFeeAmount) {
-            throw new Error(
-              `Insufficient note balance for swap + input fee (${formatUnits(relayerFeeAmount, inDec)} ${inSym})`,
             )
           }
         }
@@ -10370,23 +10447,51 @@ export function LiveWalletVault({
     useRelayer && kaminoFeePreview && currentKaminoFeeKey && kaminoFeePreview.key === currentKaminoFeeKey
       ? kaminoFeePreview
       : null
+  const isKaminoFeeUnfundable = Boolean(
+    useRelayer && currentKaminoFeeKey && kaminoFeeUnfundableKey === currentKaminoFeeKey,
+  )
   const kaminoQuoteMatches = Boolean(
     kaminoQuote &&
       kaminoQuote.action === kaminoAction &&
       (!kaminoAmount.trim() ||
         (currentKaminoUnits !== null && kaminoQuote.amountIn === currentKaminoUnits.toString())),
   )
+  const isKaminoFeePending = Boolean(
+    useRelayer &&
+      currentKaminoFeeKey &&
+      kaminoQuoteMatches &&
+      kaminoFeeResolvedKey !== currentKaminoFeeKey &&
+      !activeKaminoFeePreview &&
+      !isKaminoFeeUnfundable,
+  )
   const needsKaminoBatchConsolidation = useMemo(() => {
     if (kaminoNotes.length < 3) return false
     const req = parseUnits(kaminoAmount, 6)
     if (!req || req <= 0n) return false
-    const fee =
-      useRelayer && activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
-        ? activeKaminoFeePreview.relayerFee
-        : 0n
-    const totalReq = req + fee
-    return totalReq > kaminoMaxPair && totalReq <= kaminoTotal
-  }, [kaminoNotes.length, kaminoAmount, useRelayer, activeKaminoFeePreview, kaminoMaxPair, kaminoTotal])
+    if (useRelayer) {
+      // Codex R31 #4 + Claude R31 #1: Never substitute `fee = 0n` when relayed preview proved
+      // the spend unfundable or is still loading; when loaded, follow exact `consolidationTarget`.
+      if (isKaminoFeeUnfundable) return false
+      if (activeKaminoFeePreview) {
+        if (activeKaminoFeePreview.consolidationTarget !== undefined) {
+          return activeKaminoFeePreview.consolidationTarget !== null
+        }
+        const fee = !activeKaminoFeePreview.feeOnOutput ? activeKaminoFeePreview.relayerFee : 0n
+        const totalReq = req + fee
+        return totalReq > kaminoMaxPair && totalReq <= kaminoTotal
+      }
+      return false
+    }
+    return req > kaminoMaxPair && req <= kaminoTotal
+  }, [
+    kaminoNotes.length,
+    kaminoAmount,
+    useRelayer,
+    isKaminoFeeUnfundable,
+    activeKaminoFeePreview,
+    kaminoMaxPair,
+    kaminoTotal,
+  ])
 
   const handleAutoConsolidateAndRun = async (params: {
     mintStr: string
@@ -10535,12 +10640,17 @@ export function LiveWalletVault({
     if (!useRelayer || !kaminoAmount.trim() || !rawUnits || rawUnits <= 0n || !parsedExpectedOut || parsedExpectedOut <= 0n) {
       let active = true
       void Promise.resolve().then(() => {
-        if (active) setKaminoFeePreview(null)
+        if (active) {
+          setKaminoFeePreview(null)
+          setKaminoFeeUnfundableKey(null)
+          setKaminoFeeResolvedKey(null)
+        }
       })
       return () => {
         active = false
       }
     }
+    const feeKey = `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
     let active = true
     void (async () => {
       try {
@@ -10605,27 +10715,49 @@ export function LiveWalletVault({
         // Claude R19 #1: Mirror submission's exact note-selection, zero-change 1-output, input
         // expansion, and consolidation (`omitNf1 = false`) pricing so `needsKaminoBatchConsolidation`
         // and the preview fee ALWAYS match `solveExecMaxAcrossBudgets` and `handleKaminoDefiExec`.
-        const quotePreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) =>
-          await rc.getFeeQuote({
-            cluster: 'mainnet',
-            op: 'exec_escrow',
-            mint: feeMint,
-            amount: feeAmt.toString(),
-            feeOnOutput,
-            outputCount: outCnt,
-            omitNf1,
-            missingAtaCount: probedAtas.missingCount,
-            extraAtaMints: probedAtas.extraAtaMints,
-            targetProgramId,
-            relayerPubkey: pinned,
-          })
+        const quotePreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) => {
+          try {
+            return await rc.getFeeQuote({
+              cluster: 'mainnet',
+              op: 'exec_escrow',
+              mint: feeMint,
+              amount: feeAmt.toString(),
+              feeOnOutput,
+              outputCount: outCnt,
+              omitNf1,
+              missingAtaCount: probedAtas.missingCount,
+              extraAtaMints: probedAtas.extraAtaMints,
+              targetProgramId,
+              relayerPubkey: pinned,
+            })
+          } catch (err) {
+            if (
+              (info.feeModel === 'free' || info.feeModel === 'offchain') &&
+              err instanceof AudrenGatewayError &&
+              (err.status === 404 || err.code === 'NOT_FOUND')
+            ) {
+              return {
+                billingMode: 'sponsored' as const,
+                feeMint,
+                relayerFee: '0',
+                minFlatFeeUnits: '0',
+                feeBps: 0,
+                maxFeeBps: null,
+                reason: 'Zero-fee gateway (optional /v1/fee-quote not enabled).',
+              } as unknown as Awaited<ReturnType<typeof rc.getFeeQuote>>
+            }
+            throw err
+          }
+        }
         let fq: Awaited<ReturnType<typeof rc.getFeeQuote>>
-        const selectForNeed = (need: bigint) =>
-          selectInputNotesForMint(kaminoNotes, need, {
+        let resolvedConsolidationTarget: bigint | null = null
+        const selectFromKaminoNotes = (ns: readonly OwnedNote[], need: bigint) =>
+          selectInputNotesForMint(ns, need, {
             economyMode,
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
+        const selectForNeed = (need: bigint) => selectFromKaminoNotes(kaminoNotes, need)
         // Codex R20 #5 + R21 #6 / Claude R21 #2 + Codex R22 #5/#6/#7 + Claude/Codex R23 #7/#8:
         // Mirror `handleBatchMergeNotes` verbatim via `resolvePrivateTransferAccess` (including
         // authenticated fee exemptions) + `resolveGatewayEffectiveMaxBatchPairs` (reading
@@ -10636,7 +10768,12 @@ export function LiveWalletVault({
           null
         const resolveConsolidatedPreview = async (
           targetAmt: bigint,
-        ): Promise<{ selectedTotal: bigint; selectedCount: number; covered: boolean } | null> => {
+        ): Promise<{
+          selectedTotal: bigint
+          selectedCount: number
+          covered: boolean
+          postMergeNotes: readonly OwnedNote[]
+        } | null> => {
           if (kaminoNotes.length <= 2) return null
           if (!cachedMergeParams) {
             const privMode = await resolvePrivateTransferAccess('mainnet', relayUrl, info)
@@ -10692,35 +10829,49 @@ export function LiveWalletVault({
             stableBundleIndex,
           })
           return sim
-            ? { selectedTotal: sim.selectedTotal, selectedCount: sim.selectedCount, covered: sim.covered }
+            ? {
+                selectedTotal: sim.selectedTotal,
+                selectedCount: sim.selectedCount,
+                covered: sim.covered,
+                postMergeNotes: sim.postMergeNotes,
+              }
             : null
         }
         if (feeOnOutput) {
           const initSel = selectForNeed(rawUnits)
-          let totalInOut: bigint
-          if (initSel) {
-            totalInOut = initSel.reduce((s, n) => s + n.amount, 0n)
-          } else {
+          let postSel = initSel
+          if (!initSel) {
             const simOut = await resolveConsolidatedPreview(rawUnits)
             if (!active) return
-            // Codex R22 #7: Do not publish a fee preview when consolidated notes cannot fund `rawUnits`.
+            // Codex R22 #7 + R31 #4: Mark unfundable when consolidated notes cannot fund `rawUnits`.
             if (!simOut || !simOut.covered) {
               setKaminoFeePreview(null)
+              setKaminoFeeUnfundableKey(feeKey)
               return
             }
-            totalInOut = simOut.selectedTotal
+            postSel = selectFromKaminoNotes(simOut.postMergeNotes, rawUnits)
+            if (!postSel) {
+              setKaminoFeePreview(null)
+              setKaminoFeeUnfundableKey(feeKey)
+              return
+            }
+            resolvedConsolidationTarget = rawUnits
           }
+          const totalInOut = postSel!.reduce((s, n) => s + n.amount, 0n)
           const outCntOut: 1 | 2 = totalInOut > rawUnits ? 2 : 1
-          const omitOut = initSel ? (!economyMode ? false : initSel.length <= 1) : false
+          const omitOut = economyMode && postSel!.length <= 1
           fq = await quotePreviewOnce(outCntOut, omitOut)
         } else {
-          // Codex R30 #2: Use the unified exact Kamino input-side preview convergence engine so
-          // preview never downgrades 2 -> 1 without zero change, never breaks early, and mirrors
-          // `solveExecMaxAcrossBudgets` & `handleKaminoDefiExec` across direct and consolidated flows.
+          // Codex R30 #2 + R31 #2/#3/#4 + Claude R31 #1: Use the unified exact Kamino input-side
+          // preview engine with post-merge replay so displayed fee, outputCount, omitNf1, and
+          // `consolidationTarget` match `handleKaminoDefiExec` 1-for-1 and mark unfundable amounts.
           const previewRes = await resolveKaminoInputSideFeePreview({
             rawUnits,
             economyMode,
             selectDirect: selectForNeed,
+            selectFromNotes: selectFromKaminoNotes,
+            preferredNote: kaminoPreferredNote,
+            stableBundleIndex,
             resolveConsolidated: resolveConsolidatedPreview,
             canConsolidate: kaminoNotes.length > 2,
             quoteOnce: quotePreviewOnce,
@@ -10729,9 +10880,11 @@ export function LiveWalletVault({
           if (!active) return
           if (!previewRes) {
             setKaminoFeePreview(null)
+            setKaminoFeeUnfundableKey(feeKey)
             return
           }
           fq = previewRes.fq
+          resolvedConsolidationTarget = previewRes.consolidationTarget
         }
         if (!active) return
         if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
@@ -10742,8 +10895,9 @@ export function LiveWalletVault({
           setKaminoFeePreview(null)
           return
         }
+        setKaminoFeeUnfundableKey(null)
         setKaminoFeePreview({
-          key: `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
+          key: feeKey,
           relayerFee: parsedFee,
           feeMint: fq.feeMint || feeMint,
           feeDecimals: 6,
@@ -10751,6 +10905,7 @@ export function LiveWalletVault({
           feeRecipient: fq.feeRecipient ?? null,
           billingMode: fq.billingMode,
           reason: fq.reason,
+          consolidationTarget: resolvedConsolidationTarget,
         })
       } catch (err) {
         if (active) {
@@ -10765,6 +10920,8 @@ export function LiveWalletVault({
             setKaminoQuoteError(formatUserActionError(err))
           }
         }
+      } finally {
+        if (active) setKaminoFeeResolvedKey(feeKey)
       }
     })()
     return () => {
@@ -11320,163 +11477,61 @@ export function LiveWalletVault({
         const computeKaminoOutCount = (curTotalIn: bigint, curFee: bigint) =>
           1 + (curTotalIn > amountIn + (plan.feeOnOutput ? 0n : curFee) ? 1 : 0)
 
-        let quotedOutputCount = computeKaminoOutCount(totalIn, 0n)
-        let quotedOmitNf1 = omitNf1
-        let q: Awaited<ReturnType<typeof quoteKaminoFee>>
-
-        const tryKaminoZeroChangeOneOutput = async (
-          allowExpand: boolean,
-        ): Promise<Awaited<ReturnType<typeof quoteKaminoFee>> | null> => {
-          try {
-            const q1 = await quoteKaminoFee(omitNf1, 1)
-            if (!isVaultActive()) return null
-            const need1 = amountIn + q1.fee
-            if (totalIn === need1) {
-              quotedOutputCount = 1
-              return q1
-            }
-            if (!allowExpand) return null
-            const expanded1 = selectInputNotesForMint(workingKaminoNotes, need1, {
-              economyMode,
-              preferredNote: kaminoEffectivePreferredNote,
-              stableBundleIndex,
-            })
-            if (!expanded1) return null
-            const exp1Total = expanded1.reduce((s, n) => s + n.amount, 0n)
-            if (exp1Total !== need1) return null
-            const exp1Omit = expanded1.length === 1 && economyMode
-            if (exp1Omit === omitNf1) {
-              inputNotes = expanded1
-              totalIn = exp1Total
-              quotedOutputCount = 1
-              return q1
-            }
-            const q1b = await quoteKaminoFee(exp1Omit, 1)
-            if (!isVaultActive()) return null
-            const need1b = amountIn + q1b.fee
-            const expanded1b = selectInputNotesForMint(workingKaminoNotes, need1b, {
-              economyMode,
-              preferredNote: kaminoEffectivePreferredNote,
-              stableBundleIndex,
-            })
-            if (
-              expanded1b &&
-              expanded1b.reduce((s, n) => s + n.amount, 0n) === need1b &&
-              (expanded1b.length === 1 && economyMode) === exp1Omit
-            ) {
-              inputNotes = expanded1b
-              totalIn = need1b
-              omitNf1 = exp1Omit
-              quotedOmitNf1 = exp1Omit
-              quotedOutputCount = 1
-              return q1b
-            }
-            return null
-          } catch {
-            return null
-          }
-        }
-
-        try {
-          q = await quoteKaminoFee(omitNf1, quotedOutputCount)
-        } catch (firstErr) {
-          // Codex R13 #3 + R30 #1: If a 2-output quote fails (e.g. AMOUNT_TOO_SMALL at the gateway fee cap)
-          // on an input-side Kamino op, retry with 1 output (zero change) against current or expanded `amount + fee1`.
-          if (!plan.feeOnOutput && quotedOutputCount === 2) {
-            const q1 = await tryKaminoZeroChangeOneOutput(true)
-            if (!isVaultActive()) return
-            if (q1) {
-              q = q1
-            } else {
-              throw firstErr
-            }
-          } else {
-            throw firstErr
-          }
-        }
-        if (!isVaultActive()) return
-        relayerFeeAmount = q.fee
-        relayerFeeRecipient = q.feeRecipient
-        needsFeeAtaSetup = q.needsFeeAtaSetup
-
-        // Codex R12 #11: Zero-change 1-output reconciliation before failing or expanding, matching
-        // Kamino Max (`outputCount: 1`) in both default and economy modes.
-        if (
-          !plan.feeOnOutput &&
-          quotedOutputCount === 2 &&
-          totalIn <= amountIn + relayerFeeAmount
-        ) {
-          const q1 = await quoteKaminoFee(omitNf1, 1)
+        if (plan.feeOnOutput) {
+          const q = await quoteKaminoFee(omitNf1, computeKaminoOutCount(totalIn, 0n))
           if (!isVaultActive()) return
-          if (totalIn === amountIn + q1.fee) {
-            relayerFeeAmount = q1.fee
-            relayerFeeRecipient = q1.feeRecipient
-            needsFeeAtaSetup = q1.needsFeeAtaSetup
-            quotedOutputCount = 1
-          }
-        }
-
-        if (!plan.feeOnOutput) {
-          for (let pass = 0; pass < 4; pass++) {
-            const requiredWithFee = amountIn + relayerFeeAmount
-            if (totalIn < requiredWithFee) {
-              const expanded = selectInputNotesForMint(workingKaminoNotes, requiredWithFee, {
+          relayerFeeAmount = q.fee
+          relayerFeeRecipient = q.feeRecipient
+          needsFeeAtaSetup = q.needsFeeAtaSetup
+        } else {
+          // Codex R31 #2-#3: Share exact input-side convergence engine with Max, Preview, and Swap.
+          const outcome = await convergeInputSideExecFeeQuote({
+            amount: amountIn,
+            selectForNeed: (need) => {
+              const sel = selectInputNotesForMint(workingKaminoNotes, need, {
                 economyMode,
                 preferredNote: kaminoEffectivePreferredNote,
                 stableBundleIndex,
               })
-              if (!expanded) {
-                if (quotedOutputCount === 2) {
-                  const q1 = await tryKaminoZeroChangeOneOutput(true)
-                  if (!isVaultActive()) return
-                  if (q1) {
-                    relayerFeeAmount = q1.fee
-                    relayerFeeRecipient = q1.feeRecipient
-                    needsFeeAtaSetup = q1.needsFeeAtaSetup
-                    break
-                  }
-                }
-                setKaminoFeePreview({
-                  key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
-                  relayerFee: relayerFeeAmount,
-                  feeMint: inMintStr,
-                  feeDecimals: 6,
-                  feeOnOutput: false,
-                  feeRecipient: relayerFeeRecipient,
-                  billingMode: 'self_paying',
-                  reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
-                })
-                throw new Error(
-                  `Insufficient shielded ${inSym} for amount + gateway fee (${formatUnits(relayerFeeAmount, 6)} ${inSym})`,
-                )
+              if (!sel) return null
+              return {
+                totalIn: sel.reduce((s, n) => s + n.amount, 0n),
+                omitNf1: economyMode && sel.length <= 1,
+                selection: sel,
               }
-              inputNotes = expanded
-              totalIn = inputNotes.reduce((s, n) => s + n.amount, 0n)
-            }
-            const nextOmitNf1 = inputNotes.length === 1 && economyMode
-            omitNf1 = nextOmitNf1
-            const neededOutputCount = computeKaminoOutCount(totalIn, relayerFeeAmount)
-            if (nextOmitNf1 === quotedOmitNf1 && neededOutputCount <= quotedOutputCount) {
-              if (neededOutputCount < quotedOutputCount && totalIn <= amountIn + relayerFeeAmount) {
-                const q1 = await quoteKaminoFee(omitNf1, neededOutputCount)
-                if (!isVaultActive()) return
-                if (totalIn === amountIn + q1.fee) {
-                  relayerFeeAmount = q1.fee
-                  relayerFeeRecipient = q1.feeRecipient
-                  needsFeeAtaSetup = q1.needsFeeAtaSetup
-                  quotedOutputCount = neededOutputCount
-                }
-              }
-              if (totalIn >= amountIn + relayerFeeAmount) break
-            }
-            quotedOmitNf1 = nextOmitNf1
-            quotedOutputCount = neededOutputCount
-            q = await quoteKaminoFee(omitNf1, quotedOutputCount)
-            if (!isVaultActive()) return
-            relayerFeeAmount = q.fee
-            relayerFeeRecipient = q.feeRecipient
-            needsFeeAtaSetup = q.needsFeeAtaSetup
+            },
+            quoteOnce: (outCnt, curOmit) => quoteKaminoFee(curOmit, outCnt),
+            parseFee: (q) => q.fee,
+            isActive: isVaultActive,
+          })
+          if (outcome.status === 'aborted') return
+          if (outcome.status === 'error') throw outcome.error
+          if (outcome.status === 'insufficient') {
+            const shownFee = outcome.lastFee ?? relayerFeeAmount
+            const shownRecipient = outcome.lastQuote?.feeRecipient ?? relayerFeeRecipient
+            const failKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
+            setKaminoFeeUnfundableKey(failKey)
+            setKaminoFeePreview({
+              key: failKey,
+              relayerFee: shownFee,
+              feeMint: inMintStr,
+              feeDecimals: 6,
+              feeOnOutput: false,
+              feeRecipient: shownRecipient,
+              billingMode: 'self_paying',
+              reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
+            })
+            throw new Error(
+              `Insufficient shielded ${inSym} for amount + gateway fee (${formatUnits(shownFee, 6)} ${inSym})`,
+            )
           }
+          const r = outcome.result
+          if (r.selection) inputNotes = r.selection
+          totalIn = r.totalIn
+          omitNf1 = r.omitNf1
+          relayerFeeAmount = r.quote.fee
+          relayerFeeRecipient = r.quote.feeRecipient
+          needsFeeAtaSetup = r.quote.needsFeeAtaSetup
         }
 
         if (relayerFeeAmount > 0n) {
@@ -15801,12 +15856,17 @@ export function LiveWalletVault({
                                   </div>
                                 </div>
                                 {useRelayer && (
-                                  <p className="lv-quote-loading mono">
-                                    {matchingSwapFee
-                                      ? matchingSwapFee.relayerFee > 0n
-                                        ? `Gateway fee (${effectiveSwapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnitsExact(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${effectiveSwapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
-                                        : 'Gateway fee: 0 (sponsored micro-swap)'
-                                      : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
+                                  <p
+                                    className="lv-quote-loading mono"
+                                    style={isSwapFeeUnfundable ? { color: '#9c2d19' } : undefined}
+                                  >
+                                    {isSwapFeeUnfundable
+                                      ? `Insufficient shielded ${activeMintMeta.symbol} for this swap plus gateway fee. Lower the amount or click Max.`
+                                      : matchingSwapFee
+                                        ? matchingSwapFee.relayerFee > 0n
+                                          ? `Gateway fee (${effectiveSwapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnitsExact(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${effectiveSwapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
+                                          : 'Gateway fee: 0 (sponsored micro-swap)'
+                                        : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
                                   </p>
                                 )}
                               </>
@@ -15864,9 +15924,17 @@ export function LiveWalletVault({
                           activeMintNotes.length === 0 ||
                           !activeMintMeta.decimalsKnown ||
                           !swapOutMeta.decimalsKnown ||
-                          !swapQuoteMatches
+                          !swapQuoteMatches ||
+                          isSwapFeeUnfundable
                         }
                         onClick={() => {
+                          if (isSwapFeeUnfundable) {
+                            setStatusMsg(null)
+                            setErrorMsg(
+                              `Insufficient shielded ${activeMintMeta.symbol} for this swap plus gateway fee. Lower the amount or click Max.`,
+                            )
+                            return
+                          }
                           const parsedOutAtClick = parseBigIntSafe(swapQuoteOut)
                           const safeSlipAtClick = clampSlippageBps(swapSlippageBps)
                           const grossMinAtClickRaw =
@@ -15903,12 +15971,13 @@ export function LiveWalletVault({
                             const swapInputFee =
                               useRelayer &&
                               !effectiveSwapFeeOnOutput &&
-                              swapFeePreview &&
-                              swapFeePreview.quoteKey === currentSwapQuoteKey &&
-                              !swapFeePreview.feeOnOutput
-                                ? swapFeePreview.relayerFee
+                              matchingSwapFeeAtClick &&
+                              !matchingSwapFeeAtClick.feeOnOutput
+                                ? matchingSwapFeeAtClick.relayerFee
                                 : 0n
-                            const reqAmt = (parseUnits(swapAmount, activeMintDecimals) ?? 0n) + swapInputFee
+                            const reqAmt =
+                              matchingSwapFeeAtClick?.consolidationTarget ??
+                              ((parseUnits(swapAmount, activeMintDecimals) ?? 0n) + swapInputFee)
                             void handleAutoConsolidateAndRun({
                               mintStr: activeMintStr,
                               targetAmount: reqAmt,
@@ -16376,6 +16445,15 @@ export function LiveWalletVault({
                       </div>
                     )}
 
+                    {isKaminoFeeUnfundable && (
+                      <div className="lv-notice-bar is-warn">
+                        <AlertCircle size={14} />
+                        <span style={{ flex: 1 }}>
+                          Insufficient shielded {getTokenMeta(kaminoInMint).symbol} for this amount plus gateway fee. Lower the amount or click Max.
+                        </span>
+                      </div>
+                    )}
+
                     {needsKaminoBatchConsolidation && (
                       <div className="lv-notice-bar is-warn">
                         <AlertCircle size={14} />
@@ -16396,9 +16474,18 @@ export function LiveWalletVault({
                         cluster !== 'mainnet' ||
                         kaminoNotes.length === 0 ||
                         !kaminoAmount.trim() ||
-                        !kaminoQuoteMatches
+                        !kaminoQuoteMatches ||
+                        isKaminoFeeUnfundable ||
+                        isKaminoFeePending
                       }
                       onClick={() => {
+                        if (isKaminoFeeUnfundable) {
+                          setStatusMsg(null)
+                          setErrorMsg(
+                            `Insufficient shielded ${getTokenMeta(kaminoInMint).symbol} for this amount plus gateway fee. Lower the amount or click Max.`,
+                          )
+                          return
+                        }
                         const expectedBigAtClick =
                           kaminoQuote && kaminoQuoteMatches
                             ? parseBigIntSafe(kaminoQuote.expectedOut)
@@ -16424,10 +16511,11 @@ export function LiveWalletVault({
                             : undefined
                         if (needsKaminoBatchConsolidation) {
                           const reqAmt =
-                            (parseUnits(kaminoAmount, 6) ?? 0n) +
-                            (useRelayer && activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
-                              ? activeKaminoFeePreview.relayerFee
-                              : 0n)
+                            activeKaminoFeePreview?.consolidationTarget ??
+                            ((parseUnits(kaminoAmount, 6) ?? 0n) +
+                              (useRelayer && activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
+                                ? activeKaminoFeePreview.relayerFee
+                                : 0n))
                           void handleAutoConsolidateAndRun({
                             mintStr: kaminoInMint,
                             targetAmount: reqAmt,
