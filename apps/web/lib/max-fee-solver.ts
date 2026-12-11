@@ -932,12 +932,10 @@ export async function solveExecMaxAcrossBudgets(params: {
         true,
       )
       const cand1 = solved1.amount > U64_MAX ? U64_MAX : solved1.amount
-      if (
-        cand1 > bestAmt &&
-        solved1.exactZeroChange &&
-        b.selectedTotalFor(solved1.amount + solved1.fee) === b.budget &&
-        b.omitNf1For(solved1.amount + solved1.fee) === b.omitNf1
-      ) {
+      // Codex R19 #1: Do not require `selectedTotal === b.budget` — a slightly smaller valid pair
+      // (e.g. `b.budget - 1`) can satisfy exact zero-change (`selectedTotal === cand1 + fee1`).
+      // `verifyAndCommitCandidate` live-verifies exact note selection, `omitNf1`, and `outputCount`.
+      if (cand1 > bestAmt && solved1.amount + solved1.fee <= b.budget) {
         await verifyAndCommitCandidate(cand1, b, twoOutBudget, true)
       }
     }
@@ -981,8 +979,9 @@ export async function solveExecMaxAcrossBudgets(params: {
     const cand2 = solved2.amount > U64_MAX ? U64_MAX : solved2.amount
     if (cand2 > bestAmt && cand2 <= twoOutBudget) {
       const total2 = cand2 + solved2.fee
-      const sel2 = b.selectedTotalFor(total2)
-      if (total2 <= b.budget && sel2 > total2 && b.omitNf1For(total2) === twoOutOmit) {
+      // Codex R19 #1: Route directly through `verifyAndCommitCandidate` without discarding exact
+      // zero-change pairs (`sel2 === total2`) or expanded-input selections.
+      if (total2 <= b.budget) {
         await verifyAndCommitCandidate(cand2, b, twoOutBudget, true)
       }
     }

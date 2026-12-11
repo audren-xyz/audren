@@ -13,9 +13,9 @@ import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from './au
 
 export const AUDREN = {
   version: '2.0.0',
-  sdkVersion: '2.0.19',
+  sdkVersion: '2.0.20',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
-  publishedSdkVersion: '2.0.19',
+  publishedSdkVersion: '2.0.20',
   protocolVersion: 2,
   releaseTag: 'v2.0.0',
   // Verified on Solana Mainnet at commit 92dac860c69c (OtterSec remote attestation).

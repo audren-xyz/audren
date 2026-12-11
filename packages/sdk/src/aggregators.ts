@@ -2590,7 +2590,7 @@ interface BedrockQuoteRaw extends Record<string, unknown> {
   priceImpactPct?: string;
   contextSlot?: number;
   fee?: { amount?: string; feeBps?: number; mint?: string; treasury?: string } | null;
-  platformFee?: { amount?: string; feeBps?: number } | null;
+  platformFee?: { amount?: string; feeBps?: number; mint?: string } | null;
   routePlan?: JupRoutePlanItem[];
   _audrenQuoteParams?: {
     onlyDirectRoutes?: boolean;
@@ -2789,7 +2789,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
           ? {
               amount: feeObj.amount,
               feeBps: feeObj.feeBps ?? req.platformFeeBps ?? 0,
-              mint: raw.fee?.mint ?? req.outputMint,
+              mint: raw.fee?.mint ?? raw.platformFee?.mint ?? req.outputMint,
             }
           : null,
         routePlan,
@@ -3021,12 +3021,30 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
             'Bedrock swap-instructions HTTP 409: live output fell below quoted minimumOut; re-quote and retry',
           );
         }
+        // Codex R19 #13: When Bedrock echoes an unchanged `outAmount` (and omits
+        // `otherAmountThreshold`), inherit the already-approved tighter `origMinOut` unless a
+        // tighter `payload.slippageBps` requires an even higher floor.
+        const effectiveLiveThreshold = (() => {
+          if (payload.otherAmountThreshold !== undefined) return payload.otherAmountThreshold;
+          if (builtOut !== origOutBi) return undefined;
+          const slipVal =
+            payload.slippageBps === undefined
+              ? slippageBps
+              : typeof payload.slippageBps === 'number'
+                ? payload.slippageBps
+                : typeof payload.slippageBps === 'string' && /^\d+$/.test(payload.slippageBps.trim())
+                  ? Number(payload.slippageBps.trim())
+                  : NaN;
+          if (!Number.isInteger(slipVal) || slipVal < 0 || slipVal >= 10_000) return undefined;
+          const computedMin = (builtOut * BigInt(10_000 - slipVal)) / 10_000n;
+          return (origMinOut >= computedMin ? origMinOut : computedMin).toString();
+        })();
         const checkedLive = validateQuotedSlippageAndMinOut(
           'Bedrock swap-instructions',
           builtOut,
           slippageBps,
           payload.slippageBps,
-          payload.otherAmountThreshold,
+          effectiveLiveThreshold,
         );
         if (checkedLive.thresholdBi < origMinOut) {
           throw new Error(
@@ -3140,16 +3158,17 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
                 : origRaw?.contextSlot !== undefined
                   ? { contextSlot: origRaw.contextSlot }
                   : {}),
-              ...(payload.fee !== undefined
-                ? { fee: payload.fee }
-                : origRaw?.fee !== undefined
-                  ? { fee: origRaw.fee }
-                  : {}),
-              ...(payload.platformFee !== undefined
-                ? { platformFee: payload.platformFee }
-                : origRaw?.platformFee !== undefined
-                  ? { platformFee: origRaw.platformFee }
-                  : {}),
+              // Codex R19 #15 / Claude R19 #7: If the refresh supplied either `fee` or `platformFee`,
+              // forward ONLY the refreshed alias(es) so an older `origRaw.fee` never shadows a newer `payload.platformFee`.
+              ...(payload.fee !== undefined || payload.platformFee !== undefined
+                ? {
+                    ...(payload.fee !== undefined ? { fee: payload.fee } : {}),
+                    ...(payload.platformFee !== undefined ? { platformFee: payload.platformFee } : {}),
+                  }
+                : {
+                    ...(origRaw?.fee !== undefined ? { fee: origRaw.fee } : {}),
+                    ...(origRaw?.platformFee !== undefined ? { platformFee: origRaw.platformFee } : {}),
+                  }),
             }
           : undefined;
 
@@ -4307,15 +4326,29 @@ export class AudrenSwapRouter {
           throw new Error(`Aggregator "${candQuote.provider}" returned invalid updatedQuote outAmount`);
         }
         const maxAllowedSlippage = Math.min(req.slippageBps, candQuote.slippageBps);
-        // Codex R18 #16: When a metadata-only refresh omits `otherAmountThreshold` while leaving
-        // `outAmount` unchanged, inherit the approved `candQuote.otherAmountThreshold` instead of
-        // synthesizing a looser default that fails the `>= origApprovedMinOut` guard.
-        const effectiveUpdatedThreshold =
-          uq.otherAmountThreshold !== undefined
-            ? uq.otherAmountThreshold
-            : uq.outAmount === undefined || updatedOutBi.toString() === candQuote.outAmount
-              ? candQuote.otherAmountThreshold
-              : undefined;
+        // Codex R18 #16 + R19 #14 / Claude R19 #8: When a refresh omits `otherAmountThreshold` while
+        // keeping `outAmount` unchanged, preserve `max(origApprovedMinOut, floor(out * (10000 - effSlip) / 10000))`
+        // so tighter approved thresholds survive metadata-only refreshes AND tighter `slippageBps` refreshes succeed.
+        const effectiveUpdatedThreshold = (() => {
+          if (uq.otherAmountThreshold !== undefined) return uq.otherAmountThreshold;
+          if (uq.outAmount !== undefined && updatedOutBi.toString() !== candQuote.outAmount) {
+            return undefined;
+          }
+          if (origApprovedMinOut === null) return undefined;
+          const slipVal =
+            uq.slippageBps === undefined
+              ? maxAllowedSlippage
+              : typeof uq.slippageBps === 'number'
+                ? uq.slippageBps
+                : typeof uq.slippageBps === 'string' && /^\d+$/.test(uq.slippageBps.trim())
+                  ? Number(uq.slippageBps.trim())
+                  : NaN;
+          if (!Number.isInteger(slipVal) || slipVal < 0 || slipVal > maxAllowedSlippage) {
+            return undefined;
+          }
+          const computedMin = (updatedOutBi * BigInt(10_000 - slipVal)) / 10_000n;
+          return (origApprovedMinOut >= computedMin ? origApprovedMinOut : computedMin).toString();
+        })();
         const checkedUpdated = validateQuotedSlippageAndMinOut(
           `${candQuote.provider} updatedQuote`,
           updatedOutBi,
@@ -4526,7 +4559,24 @@ export class AudrenSwapRouter {
             signal: req.signal,
           });
           const { effectiveQuote, prepared } = prepareForCandidate(candQuote, instructions);
-          return { effectiveQuote, candidates, instructions, prepared };
+          // Codex R19 #16: Also discover intermediate escrow ATAs from the normalized
+          // `effectiveQuote.routePlan` when a custom adapter uses an opaque `rawQuote`.
+          const finalIntermediateAtas =
+            effectiveQuote.routePlan.length > 0
+              ? discoverIntermediateEscrowAtas({
+                  escrowPubkey,
+                  inputMint: req.inputMint,
+                  outputMint: req.outputMint,
+                  swapInstruction: instructions.swapInstruction,
+                  quoteResponse: { routePlan: effectiveQuote.routePlan },
+                  prebuiltEscrowAtas: instructions.intermediateEscrowAtas,
+                })
+              : (instructions.intermediateEscrowAtas ?? []);
+          const finalInstructions: NormalizedSwapInstructions =
+            finalIntermediateAtas.length > 0
+              ? { ...instructions, intermediateEscrowAtas: finalIntermediateAtas }
+              : instructions;
+          return { effectiveQuote, candidates, instructions: finalInstructions, prepared };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const candEntry = candidates.find((c) => c.provider === candQuote.provider);

@@ -221,13 +221,13 @@ export type AudrenGatewayErrorCode =
   | 'UNEXPECTED_REDIRECT';
 
 export interface RelayLimitsInfo {
-  maxBodyBytes?: number;
-  maxTxOutflowLamports?: string;
-  maxPriorityFeeLamports?: string;
-  sponsoredPerIpPerHour?: number;
-  sponsoredPerIpPerDay?: number;
-  sponsoredCooldownSec?: number;
-  selfPayPerIpPer10m?: number;
+  maxBodyBytes: number;
+  maxTxOutflowLamports: string;
+  maxPriorityFeeLamports: string;
+  sponsoredPerIpPerHour: number;
+  sponsoredPerIpPerDay: number;
+  sponsoredCooldownSec: number;
+  selfPayPerIpPer10m: number;
   [key: string]: unknown;
 }
 
@@ -278,9 +278,9 @@ export interface RelayAdminRefillResponse {
 
 export interface RelayRentSchedule {
   nullifierRentLamports: string;
-  nfPageRentPerNfLamports?: string;
-  noteRentPerLeafLamports?: string;
-  kemRentPerCapsuleLamports?: string;
+  nfPageRentPerNfLamports: string;
+  noteRentPerLeafLamports: string;
+  kemRentPerCapsuleLamports: string;
   ataRentLamports: string;
   swapBaselineLamports: string;
 }
@@ -299,9 +299,9 @@ export interface RelayRootHistoryInfo {
 }
 
 export interface RelayAuthInfo {
-  mode?: 'none' | 'apikey' | 'jwt' | 'either' | string;
-  required?: boolean;
-  infoRequiresAuth?: boolean;
+  mode: 'none' | 'apikey' | 'jwt' | 'either' | string;
+  required: boolean;
+  infoRequiresAuth: boolean;
   [key: string]: unknown;
 }
 
@@ -1120,7 +1120,9 @@ export class AudrenGatewayClient {
     ]);
     if (
       !Array.isArray(info.capabilities) ||
-      !info.capabilities.every((c) => typeof c === 'string' && ALLOWED_CAPABILITIES.has(c))
+      !info.capabilities.every((c) => typeof c === 'string' && ALLOWED_CAPABILITIES.has(c)) ||
+      (info.configured === true &&
+        (!info.capabilities.includes('auto-open-page') || !info.capabilities.includes('v1-tx')))
     ) {
       throw new AudrenGatewayError('Gateway discovery response has invalid or missing capabilities', {
         status: 502,
@@ -1574,6 +1576,17 @@ export class AudrenGatewayClient {
       BigInt(feeRaw) > U64_MAX
     ) {
       throw new AudrenGatewayError('Gateway returned invalid relayerFee in fee quote', {
+        status: 502,
+        code: 'INVALID_FEE_QUOTE',
+      });
+    }
+    if (
+      quote.billingMode === 'self_paying' &&
+      quote.feeSide === 'shielded_cm2' &&
+      BigInt(feeRaw) > 0n &&
+      quote.feeShieldedAddress === null
+    ) {
+      throw new AudrenGatewayError('Gateway returned paid shielded_cm2 fee quote with null feeShieldedAddress', {
         status: 502,
         code: 'INVALID_FEE_QUOTE',
       });

@@ -1735,6 +1735,10 @@ async function main() {
     const origWindow = (globalThis as { window?: unknown }).window
     ;(globalThis as { window?: unknown }).window = {
       localStorage: {
+        get length() {
+          return memStorage.size
+        },
+        key: (i: number) => Array.from(memStorage.keys())[i] ?? null,
         getItem: (k: string) => memStorage.get(k) ?? null,
         setItem: (k: string, v: string) => {
           memStorage.set(k, v)
@@ -1769,6 +1773,16 @@ async function main() {
       const reloadMetaNoView = await loadEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
       if (!reloadNoView || JSON.stringify(reloadNoView.toJSON()) !== v2Json || reloadMetaNoView.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
         throw new Error('v2 save/load with nkBytes failed')
+      }
+      // Codex R19 #34: Exercise CRDT delta-only recovery by deleting main key while retaining `${metaKey}:delta:*`
+      memStorage.delete(metaKey)
+      const deltaKeysPresent = Array.from(memStorage.keys()).filter((k) => k.startsWith(`${metaKey}:delta:`))
+      if (deltaKeysPresent.length === 0) {
+        throw new Error('Expected CRDT localStorage delta key during IndexedDB-unavailable save')
+      }
+      const reloadMetaFromDelta = await loadEncryptedMintMeta({ spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }, 'mainnet', 0, 'local')
+      if (reloadMetaFromDelta.EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v?.decimals !== 6) {
+        throw new Error('CRDT delta-only recovery failed when main localStorage key was absent')
       }
     } finally {
       if (origWindow === undefined) {

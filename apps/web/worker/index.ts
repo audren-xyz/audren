@@ -3824,7 +3824,9 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
           swapInstruction: built.swapInstruction,
           quoteResponse: body.quoteResponse as Record<string, unknown>,
         })
-  for (const mid of intermediateAtas.slice(0, 2)) {
+  // Codex R19 #30: Preserve all discovered intermediate escrow ATAs (not truncated to 2) so
+  // 4-hop routes with 3 intermediate mints include every required ATA setup entry.
+  for (const mid of intermediateAtas) {
     requiredAtaCandidates.push({
       label: `escrowIntermediateAta:${shortMint(mid.mint)}`,
       ata: mid.ata,
@@ -3898,7 +3900,12 @@ async function handleSwapInstructions(request: Request, env: Env): Promise<Respo
     computeUnitLimit: built.computeUnitLimit,
     ...(built.heapSize !== undefined ? { heapSize: built.heapSize } : {}),
     ...(built.updatedQuote !== undefined ? { updatedQuote: built.updatedQuote } : {}),
-    excludedDexes: JUPITER_CPI_EXCLUDED_DEXES,
+    // Codex R19 #31: Report the actual exclusion policy applied for `built.provider`
+    // (providers with `nativeProgramAuthoritySupport`, e.g. Bedrock, use `[]` by default).
+    excludedDexes: router.listProviders().find((p) => p.id === built.provider)?.capabilities
+      .nativeProgramAuthoritySupport
+      ? []
+      : JUPITER_CPI_EXCLUDED_DEXES,
   })
 }
 

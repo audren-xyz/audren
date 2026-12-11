@@ -174,6 +174,7 @@ import {
   proveJoinsplitInBrowser,
   saveEncryptedCompactStore,
   saveEncryptedMintMeta,
+  subscribeVaultStorageClear,
   warmBrowserWasmProver,
   type AudrenEncryptedBackupFile,
   type JoinSplitInputWitness,
@@ -2619,6 +2620,18 @@ export function LiveWalletVault({
     [],
   )
 
+  // Codex R19 #7 / Claude R19 outside-scope #2: Subscribe to cross-tab cache clears so open
+  // peer tabs immediately reset in-memory `tokenMeta` + `store` instead of re-persisting cleared mints.
+  useEffect(() => {
+    if (!keys) return
+    return subscribeVaultStorageClear(keys.spendPkBytes, cluster, 0, walletScope, () => {
+      setStore(null)
+      setMintMetaHydratedScope(null)
+      setTokenMeta(INITIAL_TOKEN_META)
+      tokenMetaRef.current = INITIAL_TOKEN_META
+    })
+  }, [keys, cluster, walletScope])
+
   // Persist learned non-well-known mint metadata encrypted in IndexedDB under this vault's key.
   // Gated on `mintMetaHydratedScope` so stale `tokenMeta` from a previous cluster/vault can never
   // overwrite the target vault/cluster's IndexedDB cache before `loadEncryptedMintMeta` completes.
@@ -2637,7 +2650,17 @@ export function LiveWalletVault({
       }
     }
     if (Object.keys(toPersist).length === 0) return
-    void saveEncryptedMintMeta(keys, cluster, 0, toPersist, walletScope).catch(() => {})
+    const startEpoch = vaultEpochRef.current
+    const targetCluster = cluster
+    // Codex R19 #9 / Claude R19 #6: Surface persistence exhaustion/quota failures to the user
+    // instead of silently swallowing the rejection.
+    void saveEncryptedMintMeta(keys, cluster, 0, toPersist, walletScope).catch((err) => {
+      if (vaultEpochRef.current === startEpoch && clusterRef.current === targetCluster) {
+        setBackupStatus(
+          `Custom token cache could not be saved (${formatUserActionError(err)}). On-chain balances remain unaffected.`,
+        )
+      }
+    })
   }, [keys, cluster, walletScope, tokenMeta, mintMetaHydratedScope])
 
   const handleResolveMintDecimals = async (mintStr: string) => {
@@ -5424,7 +5447,9 @@ export function LiveWalletVault({
         )
         return
       }
-      setSwapAmount(formatUnitsExact(maxSpendableNotePair, activeMintDecimals))
+      // Codex R19 #3: Never overwrite the swap amount with unchecked gross pair balance when a
+      // gateway quote fails (e.g. HTTP 503/502/429); surface the error clearly instead.
+      setErrorMsg(formatUserActionError(outerErr))
     } finally {
       if (maxSwapSeqRef.current === mySeq) {
         setQuotingMaxSwap(false)
@@ -8274,6 +8299,13 @@ export function LiveWalletVault({
         return { ready: false, pairs: buildValidPairs(feePerIx, maxPairs) }
       }
 
+      // Codex R19 #17: Reject paid shielded consolidation if the gateway omitted a valid
+      // shielded fee address instead of silently treating the fee as 0.
+      if (useRelayer && relayerFeePerIx > 0n && !feeShieldedAddr) {
+        throw new Error(
+          'Gateway returned a paid shielded consolidation fee without a valid shielded fee address. Choose another gateway or switch to Direct Self-Pay.',
+        )
+      }
       const effectiveShieldedFee = useRelayer && feeShieldedAddr ? relayerFeePerIx : 0n
       // Each paid consolidation merge attaches a 1,120 B X-Wing cm2 fee capsule; 2 paid merges
       // exceed Solana Tx v1's 4,096 B wire ceiling (~4,182 B), so paid merges execute 1 pair per tx.
@@ -10382,19 +10414,116 @@ export function LiveWalletVault({
             kaminoAtaProbeCacheRef.current[ataProbeKey] = probedAtas
           }
         }
-        const fq = await rc.getFeeQuote({
-          cluster: 'mainnet',
-          op: 'exec_escrow',
-          mint: feeMint,
-          amount: feeAmt.toString(),
-          feeOnOutput,
-          outputCount: 2,
-          omitNf1: previewOmitNf1,
-          missingAtaCount: probedAtas.missingCount,
-          extraAtaMints: probedAtas.extraAtaMints,
-          targetProgramId,
-          relayerPubkey: pinned,
-        })
+        // Claude R19 #1: Mirror submission's exact note-selection, zero-change 1-output, input
+        // expansion, and consolidation (`omitNf1 = false`) pricing so `needsKaminoBatchConsolidation`
+        // and the preview fee ALWAYS match `solveExecMaxAcrossBudgets` and `handleKaminoDefiExec`.
+        const quotePreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) =>
+          await rc.getFeeQuote({
+            cluster: 'mainnet',
+            op: 'exec_escrow',
+            mint: feeMint,
+            amount: feeAmt.toString(),
+            feeOnOutput,
+            outputCount: outCnt,
+            omitNf1,
+            missingAtaCount: probedAtas.missingCount,
+            extraAtaMints: probedAtas.extraAtaMints,
+            targetProgramId,
+            relayerPubkey: pinned,
+          })
+        let fq: Awaited<ReturnType<typeof rc.getFeeQuote>>
+        if (feeOnOutput) {
+          fq = await quotePreviewOnce(2, previewOmitNf1)
+        } else {
+          const selectForNeed = (need: bigint) =>
+            selectInputNotesForMint(kaminoNotes, need, {
+              economyMode,
+              preferredNote: kaminoPreferredNote,
+              stableBundleIndex,
+            })
+          const initSel = selectForNeed(rawUnits)
+          let totalIn = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : kaminoMaxPair
+          let curOmit = initSel ? (!economyMode ? false : initSel.length <= 1) : false
+          let curOut: 1 | 2 = initSel && totalIn > rawUnits ? 2 : 1
+          const parseFqFee = (q: Awaited<ReturnType<typeof rc.getFeeQuote>>) =>
+            q.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(q.relayerFee || '0') ?? 0n)
+          try {
+            fq = await quotePreviewOnce(curOut, curOmit)
+          } catch (firstErr) {
+            if (curOut === 2 && initSel) {
+              const q1 = await quotePreviewOnce(1, curOmit)
+              const f1 = parseFqFee(q1)
+              if (totalIn === rawUnits + f1) {
+                fq = q1
+                curOut = 1
+              } else {
+                throw firstErr
+              }
+            } else {
+              throw firstErr
+            }
+          }
+          if (!active) return
+          let curFee = parseFqFee(fq)
+          if (curOut === 2 && initSel && totalIn <= rawUnits + curFee) {
+            try {
+              const q1 = await quotePreviewOnce(1, curOmit)
+              if (!active) return
+              if (totalIn === rawUnits + parseFqFee(q1)) {
+                fq = q1
+                curFee = parseFqFee(q1)
+                curOut = 1
+              }
+            } catch {
+              // keep 2-output quote
+            }
+          }
+          for (let pass = 0; pass < 4; pass++) {
+            const needed = rawUnits + curFee
+            if (needed > kaminoMaxPair && kaminoNotes.length > 2) {
+              // Entering multi-note consolidation: merged spend always uses 2 notes (`omitNf1 = false`).
+              if (curOmit) {
+                curOmit = false
+                const mergedQ = await quotePreviewOnce(curOut, false)
+                if (!active) return
+                fq = mergedQ
+                curFee = parseFqFee(mergedQ)
+              }
+              break
+            }
+            if (totalIn < needed) {
+              const expSel = selectForNeed(needed)
+              if (!expSel) break
+              const expTotal = expSel.reduce((s, n) => s + n.amount, 0n)
+              if (expTotal < needed) break
+              totalIn = expTotal
+            }
+            const nextSel = selectForNeed(totalIn)
+            const nextOmit = nextSel ? (!economyMode ? false : nextSel.length <= 1) : false
+            const nextOut: 1 | 2 = totalIn > rawUnits + curFee ? 2 : 1
+            if (nextOmit === curOmit && nextOut <= curOut) {
+              if (nextOut < curOut && totalIn <= rawUnits + curFee) {
+                try {
+                  const q1 = await quotePreviewOnce(nextOut, nextOmit)
+                  if (!active) return
+                  if (totalIn === rawUnits + parseFqFee(q1)) {
+                    fq = q1
+                    curFee = parseFqFee(q1)
+                    curOut = nextOut
+                  }
+                } catch {
+                  // keep current quote
+                }
+              }
+              if (totalIn >= rawUnits + curFee) break
+            }
+            curOmit = nextOmit
+            curOut = nextOut
+            fq = await quotePreviewOnce(curOut, curOmit)
+            if (!active) return
+            curFee = parseFqFee(fq)
+          }
+        }
         if (!active) return
         if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
           pinnedRelayerRef.current = { scope: relayScope, pubkey: fq.relayerPubkey }
@@ -10446,6 +10575,10 @@ export function LiveWalletVault({
     kaminoInMint,
     kaminoOutMint,
     kaminoPreviewOmitNf1,
+    kaminoNotes,
+    kaminoPreferredNote,
+    stableBundleIndex,
+    kaminoMaxPair,
     kaminoPinnedKey,
     getCachedRelayInfo,
     createRelayClient,
@@ -10457,7 +10590,7 @@ export function LiveWalletVault({
       maxKaminoSeqRef.current += 1
       setQuotingMaxKamino(false)
     }
-  }, [kaminoAction, useRelayer, relayUrl, cluster, economyMode])
+  }, [kaminoAction, useRelayer, relayUrl, cluster, economyMode, gatewayAuthEpoch, kaminoPinnedKey, kaminoEscrowShard])
 
   const handleClickMaxKamino = async () => {
     if (kaminoPinnedKey && !kaminoPreferredNote) return
@@ -10544,36 +10677,51 @@ export function LiveWalletVault({
         return sel ? sel.reduce((s, n) => s + n.amount, 0n) : kaminoMaxPair
       }
       let perMergeFee = 0n
-      let mergeFeeQuoteFailed = false
-      // Account for shielded consolidation fees when > 2 notes must be merged on a paid gateway
-      if (kaminoNotes.length > 2 && info?.relayerShieldedAddress) {
-        try {
-          const mergeFq = await rc.getFeeQuote({
-            cluster: 'mainnet',
-            op: 'transfer',
-            mint: kaminoInMint,
-            outputCount: 2,
-            kemCount: 1,
-            omitNf1: false,
-            ...(pinned ? { relayerPubkey: pinned } : {}),
-          })
-          if (!isCurrent()) return
-          perMergeFee =
-            mergeFq.billingMode === 'self_paying' ? (parseBigIntSafe(mergeFq.relayerFee || '0') ?? 0n) : 0n
-        } catch {
-          // Codex R18 #4: Re-check freshness before proceeding AND never assume free merges
-          // on a paid gateway when the merge fee quote fails.
-          if (!isCurrent()) return
-          mergeFeeQuoteFailed = true
+      let mergeAllowed = false
+      // Codex R19 #2 / Claude R19 #2: Check whether this gateway can actually relay private
+      // consolidation merges before counting a merged >2-note budget.
+      if (kaminoNotes.length > 2) {
+        const privMode = info ? resolveGatewayPrivateTransferMode(info) : null
+        if (privMode?.kind === 'zero_fee' && info?.feeModel !== 'hybrid') {
+          mergeAllowed = true
+        } else if (privMode && privMode.kind !== 'unsupported') {
+          try {
+            const mergeFq = await rc.getFeeQuote({
+              cluster: 'mainnet',
+              op: 'transfer',
+              mint: kaminoInMint,
+              outputCount: 2,
+              kemCount: 1,
+              omitNf1: false,
+              ...(pinned ? { relayerPubkey: pinned } : {}),
+            })
+            if (!isCurrent()) return
+            if (mergeFq.billingMode === 'sponsored') {
+              perMergeFee = 0n
+              mergeAllowed = true
+            } else {
+              const parsedMergeFee = parseBigIntSafe(mergeFq.relayerFee || '0')
+              if (
+                parsedMergeFee !== null &&
+                (parsedMergeFee === 0n || Boolean(mergeFq.feeShieldedAddress))
+              ) {
+                perMergeFee = parsedMergeFee
+                mergeAllowed = true
+              }
+            }
+          } catch {
+            // Codex R18 #4 + R19 #2: Re-check freshness before proceeding AND never assume free
+            // merges when the merge quote fails or is unsupported.
+            if (!isCurrent()) return
+            mergeAllowed = false
+          }
         }
       }
-      // Codex R17 #2 & #4 + R18 #4: Optimal partial-consolidation budget over all top-k subsets
-      // (k=3..N), honoring any pinned note identically to `planMultiNoteSpend`. On a paid gateway
-      // whose merge quote failed, fall back safely to the direct 2-note pair (`bestMergedBudget = 0n`).
-      const bestMergedBudget =
-        mergeFeeQuoteFailed && info?.feeModel !== 'free'
-          ? 0n
-          : computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
+      // Codex R17 #2 & #4 + R18 #4 + R19 #2: Optimal partial-consolidation budget over all top-k
+      // subsets (k=3..N) ONLY when consolidation is genuinely executable on this gateway.
+      const bestMergedBudget = mergeAllowed
+        ? computeBestKaminoMergedBudget(kaminoNotes, perMergeFee, kaminoPreferredNote)
+        : 0n
       if (feeOnOutput) {
         if (!isCurrent()) return
         const feeOnOutMax = bestMergedBudget > kaminoMaxPair ? bestMergedBudget : kaminoMaxPair
@@ -10651,11 +10799,9 @@ export function LiveWalletVault({
         )
         return
       }
-      const fallbackFee =
-        activeKaminoFeePreview && !activeKaminoFeePreview.feeOnOutput
-          ? activeKaminoFeePreview.relayerFee
-          : 0n
-      setKaminoAmount(formatUnitsExact(grossMax > fallbackFee ? grossMax - fallbackFee : grossMax, 6))
+      // Codex R19 #3 / Claude R19 #14: Never overwrite Kamino amount with unchecked grossMax when
+      // a gateway quote fails (e.g. HTTP 503/502/429); surface the error clearly instead.
+      setErrorMsg(formatUserActionError(outerErr))
     } finally {
       if (maxKaminoSeqRef.current === mySeq) {
         setQuotingMaxKamino(false)
@@ -12403,9 +12549,11 @@ export function LiveWalletVault({
     maxSendSeqRef.current += 1
     maxWithdrawSeqRef.current += 1
     maxSwapSeqRef.current += 1
+    maxKaminoSeqRef.current += 1
     setQuotingMaxSend(false)
     setQuotingMaxWithdraw(false)
     setQuotingMaxSwap(false)
+    setQuotingMaxKamino(false)
     lastQuotedMaxWithdrawRef.current = null
     relayInfoSeqRef.current += 1
     relayInfoCacheRef.current = null
@@ -12417,6 +12565,7 @@ export function LiveWalletVault({
     setGatewayTestResult(null)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
+    setKaminoFeePreview(null)
     setMergeFeeApproval(null)
     setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
     setRelayDraft(activeDefaultRelay)
@@ -12547,9 +12696,11 @@ export function LiveWalletVault({
     maxSendSeqRef.current += 1
     maxWithdrawSeqRef.current += 1
     maxSwapSeqRef.current += 1
+    maxKaminoSeqRef.current += 1
     setQuotingMaxSend(false)
     setQuotingMaxWithdraw(false)
     setQuotingMaxSwap(false)
+    setQuotingMaxKamino(false)
     lastQuotedMaxWithdrawRef.current = null
     relayInfoSeqRef.current += 1
     relayInfoCacheRef.current = null
@@ -12561,6 +12712,7 @@ export function LiveWalletVault({
     setGatewayTestResult(null)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
+    setKaminoFeePreview(null)
     setMergeFeeApproval(null)
 
     setGatewayAuthMode(commitAuthMode)

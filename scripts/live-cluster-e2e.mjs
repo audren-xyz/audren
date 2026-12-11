@@ -522,23 +522,34 @@ async function makeSlotRentFloorResolver(txSlot) {
     liveRent0 = await getRentExemptFloor(0);
   }
   const slotLpb = evalRentLpbAtSlot(snap.active, txSlot);
-  const hasLaterActivation = snap.active.some((tier) => tier.activatedAt > txSlot);
   const isKnownAgaveRentTier = KNOWN_RENT_FLOORS_0.has(liveRent0);
-  if (liveRent0 === 128n * contextLpb || isKnownAgaveRentTier || hasLaterActivation) {
+  // Codex R19 #26: Only apply the Agave v4.5.0 feature-gate formula when `liveRent0` matches the
+  // known Agave v4.5.0 tier table (never bypass on `hasLaterActivation` if the live rate is unfamiliar).
+  if (liveRent0 === 128n * contextLpb || isKnownAgaveRentTier) {
     return async (dataLen) => {
       const calc = (BigInt(dataLen) + 128n) * slotLpb;
       return calc === 0n ? 1n : calc;
     };
   }
-  // Codex R18 #26: Only query live RPC rent directly on a zero-rent custom cluster (no active
-  // known SIMD-0437/0438 gates) or when the feature-gate snapshot is at `txSlot` itself. If an
-  // unrecognized post-v4.5.0 tier is active at `context.slot > txSlot`, fail closed rather than
-  // silently repricing a historical receipt at present-day rent.
-  if ((liveRent0 === 1n && snap.active.length === 0) || snap.contextSlot <= txSlot) {
-    return async (dataLen) => await getRentExemptFloor(dataLen);
+  // Codex R18 #26 + R19 #25: For a zero-rent custom cluster (no active SIMD-0437/0438 gates),
+  // return constant `1n`. For an unrecognized rate at `context.slot <= txSlot`, verify the tip
+  // slot did not advance during `getRentExemptFloor(0)` and compute deterministically from the
+  // pinned `liveRent0 / 128n` rate instead of issuing a second unpinned RPC read.
+  if (liveRent0 === 1n && snap.active.length === 0) {
+    return async () => 1n;
+  }
+  if (snap.contextSlot <= txSlot && liveRent0 > 0n && liveRent0 % 128n === 0n) {
+    const confirmSnap = await fetchFreshRentGateSnapshotForSlot(txSlot);
+    if (confirmSnap.contextSlot <= txSlot) {
+      const tipLpb = liveRent0 / 128n;
+      return async (dataLen) => {
+        const calc = (BigInt(dataLen) + 128n) * tipLpb;
+        return calc === 0n ? 1n : calc;
+      };
+    }
   }
   throw new Error(
-    `Unrecognized post-v4.5.0 rent tier liveRent0=${liveRent0} at finalized context.slot=${snap.contextSlot} > txSlot=${txSlot}; cannot safely resolve historical rent floor without updating SIMD_0437_TIERS`,
+    `Unrecognized post-v4.5.0 rent tier liveRent0=${liveRent0} at finalized context.slot=${snap.contextSlot} for txSlot=${txSlot}; cannot safely resolve historical rent floor without updating SIMD_0437_TIERS`,
   );
 }
 

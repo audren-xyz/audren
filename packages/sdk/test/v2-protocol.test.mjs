@@ -2185,7 +2185,7 @@ test('Round 4 SDK regressions: H1 memo-discovery rewind, L4 missing poolId, L5 l
     feeOwner: WSOL_MINT,
     feeModel: 'hybrid',
     acceptedFeeMints: [WSOL_MINT],
-    capabilities: ['fee-quote'],
+    capabilities: ['fee-quote', 'v1-tx', 'auto-open-page'],
     auth: { mode: 'none', required: false, infoRequiresAuth: false },
     limits: {
       maxBodyBytes: 32768,
@@ -5554,4 +5554,335 @@ test('26. Round 18 swap refresh parity & gateway discovery/quote hardening', asy
   assert.equal(validQuote.feeShieldedAddress, validAudAddr);
   const validFullQuote = await makeQuoteClient(validAudFullAddr).getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: USDC });
   assert.equal(validFullQuote.feeShieldedAddress, validAudFullAddr);
+});
+
+test('27. Round 19 swap adapter/planner refresh parity & gateway discovery/quote hardening', async () => {
+  const {
+    AUDREN_PROGRAM_ID,
+    WSOL_MINT,
+    AudrenGatewayClient,
+    AudrenSwapRouter,
+    createBedrockSwapAdapter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+    deriveRootsPdaSync,
+  } = await import('../dist/index.js');
+
+  const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const JLP = '27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4';
+  const JUP_PROG = 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0, AUDREN_PROGRAM_ID).address;
+  const ESCROW0_WSOL_ATA = deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT).address;
+  const ESCROW0_USDC_ATA = deriveAssociatedTokenAddressSync(ESCROW0, USDC).address;
+  const ESCROW0_JLP_ATA = deriveAssociatedTokenAddressSync(ESCROW0, JLP).address;
+  const validSwapIx = {
+    programId: JUP_PROG,
+    accounts: [
+      { pubkey: ESCROW0, isSigner: true, isWritable: true },
+      { pubkey: ESCROW0_WSOL_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_USDC_ATA, isSigner: false, isWritable: true },
+      { pubkey: ESCROW0_JLP_ATA, isSigner: false, isWritable: true },
+    ],
+    data: Buffer.from([1, 2, 3]).toString('base64'),
+  };
+  const jsonRes = (body, status = 200) =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    });
+
+  // 1) Claude R19 outside #1: Bedrock quote() preserves platformFee.mint when fee is absent
+  const brFeeMintAdapter = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async () =>
+      jsonRes({
+        inputMint: WSOL_MINT,
+        outputMint: USDC,
+        inAmount: '1000',
+        outAmount: '500',
+        otherAmountThreshold: '495',
+        platformFee: { amount: '5', feeBps: 10, mint: WSOL_MINT },
+      }),
+  });
+  const brFeeMintQuote = await brFeeMintAdapter.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+  });
+  assert.equal(
+    brFeeMintQuote.platformFee?.mint,
+    WSOL_MINT,
+    'R19 outside #1: Bedrock quote must preserve platformFee.mint instead of overwriting with outputMint',
+  );
+
+  // 2) Codex R19 #13: Bedrock swapInstructions echoing unchanged outAmount without otherAmountThreshold
+  // inherits tighter origMinOut (499) instead of recomputing looser slippage threshold (495) and throwing 409
+  const brEchoAdapter = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/quote')) {
+        return jsonRes({
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '499',
+          slippageBps: 100,
+        });
+      }
+      return jsonRes({
+        outAmount: '500',
+        slippageBps: 100,
+        swapInstruction: validSwapIx,
+      });
+    },
+  });
+  const brEchoQuote = await brEchoAdapter.quote({
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+  });
+  const brEchoBuilt = await brEchoAdapter.swapInstructions({
+    quoteResponse: brEchoQuote.rawQuote,
+    escrowPubkey: ESCROW0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+  });
+  assert.equal(
+    brEchoBuilt.updatedQuote?.otherAmountThreshold,
+    '499',
+    'R19 #13: Bedrock echo refresh without otherAmountThreshold must preserve tighter origMinOut=499',
+  );
+
+  // 3) Codex R19 #15 / Claude R19 #7: Bedrock build refresh with platformFee replaces stale origRaw.fee
+  const brFeeRefreshAdapter = createBedrockSwapAdapter({
+    apiKey: 'k',
+    apiUrl: 'https://bedrock.test',
+    fetchImpl: async (url) => {
+      if (String(url).includes('/quote')) {
+        return jsonRes({
+          inputMint: WSOL_MINT,
+          outputMint: USDC,
+          inAmount: '1000',
+          outAmount: '500',
+          otherAmountThreshold: '495',
+          fee: { amount: '1', feeBps: 5, mint: USDC },
+        });
+      }
+      return jsonRes({
+        outAmount: '500',
+        otherAmountThreshold: '495',
+        platformFee: { amount: '3', feeBps: 15, mint: USDC },
+        swapInstruction: validSwapIx,
+      });
+    },
+  });
+  const brFeeRouter = new AudrenSwapRouter({ customAdapters: [brFeeRefreshAdapter] });
+  const brFeePlan = await brFeeRouter.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(
+    brFeePlan.quote.platformFee?.amount,
+    '3',
+    'R19 #15: Bedrock refreshed platformFee must override stale origRaw.fee',
+  );
+  assert.equal(brFeePlan.quote.platformFee?.feeBps, 15);
+
+  // 4) Codex R19 #14 / Claude R19 #8: planPrivateSwap tightened slippage-only refresh (100 -> 50 bps)
+  // computes floor(500 * 9950 / 10000) = 497 >= origMinOut (495) and succeeds
+  const tightenedSlipAdapter = {
+    id: 'bedrock',
+    name: 'TightenedSlip',
+    isConfigured: () => true,
+    capabilities: { nativeProgramAuthoritySupport: true },
+    quote: async () => ({
+      provider: 'bedrock',
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '495',
+      slippageBps: 100,
+      priceImpactPct: null,
+      platformFee: null,
+      routePlan: [],
+      contextSlot: 100,
+      latencyMs: 1,
+      rawQuote: { opaque: true },
+    }),
+    swapInstructions: async () => ({
+      provider: 'bedrock',
+      swapInstruction: validSwapIx,
+      addressLookupTableAddresses: [],
+      computeUnitLimit: 300_000,
+      updatedQuote: {
+        slippageBps: 50,
+      },
+    }),
+  };
+  const tightRouter = new AudrenSwapRouter({ customAdapters: [tightenedSlipAdapter] });
+  const tightPlan = await tightRouter.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.equal(tightPlan.quote.slippageBps, 50);
+  assert.equal(
+    tightPlan.quote.otherAmountThreshold,
+    '497',
+    'R19 #14: tightened slippage-only refresh must lift otherAmountThreshold to 497 without false 409',
+  );
+
+  // 5) Codex R19 #16: Custom adapter with opaque rawQuote + 2-hop normalized routePlan + slot-only refresh
+  // still discovers intermediate JLP escrow ATA from effectiveQuote.routePlan
+  const opaqueHopAdapter = {
+    id: 'bedrock',
+    name: 'OpaqueHop',
+    isConfigured: () => true,
+    capabilities: { nativeProgramAuthoritySupport: true },
+    quote: async () => ({
+      provider: 'bedrock',
+      inputMint: WSOL_MINT,
+      outputMint: USDC,
+      inAmount: '1000',
+      outAmount: '500',
+      otherAmountThreshold: '495',
+      slippageBps: 100,
+      priceImpactPct: null,
+      platformFee: null,
+      routePlan: [
+        { label: 'Raydium', inputMint: WSOL_MINT, outputMint: JLP, inAmount: '1000', outAmount: '10', percent: 100 },
+        { label: 'Raydium', inputMint: JLP, outputMint: USDC, inAmount: '10', outAmount: '500', percent: 100 },
+      ],
+      contextSlot: 100,
+      latencyMs: 1,
+      rawQuote: { opaque: true },
+    }),
+    swapInstructions: async () => ({
+      provider: 'bedrock',
+      swapInstruction: validSwapIx,
+      addressLookupTableAddresses: [],
+      computeUnitLimit: 300_000,
+      updatedQuote: {
+        contextSlot: 101,
+      },
+    }),
+  };
+  const opaqueRouter = new AudrenSwapRouter({ customAdapters: [opaqueHopAdapter] });
+  const opaquePlan = await opaqueRouter.planPrivateSwap({
+    provider: 'bedrock',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC,
+    amount: '1000',
+    slippageBps: 100,
+    allowedRouterPrograms: [JUP_PROG],
+  });
+  assert.ok(
+    opaquePlan.instructions.intermediateEscrowAtas?.some((a) => a.mint === JLP && a.ata === ESCROW0_JLP_ATA),
+    'R19 #16: custom adapter with opaque rawQuote must still discover JLP intermediate escrow ATA from routePlan',
+  );
+
+  // 6) Codex R19 #17: getFeeQuote rejects paid self_paying shielded_cm2 quote with feeShieldedAddress: null
+  const nullPaidCm2Client = new AudrenGatewayClient('https://gw.example.test', {
+    fetch: async () =>
+      jsonRes({
+        ok: true,
+        cluster: 'devnet',
+        op: 'transfer',
+        relayerPubkey: WSOL_MINT,
+        feeOwner: WSOL_MINT,
+        billingMode: 'self_paying',
+        feeSide: 'shielded_cm2',
+        feeMint: USDC,
+        feeTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+        feeDecimals: 6,
+        feeRecipient: WSOL_MINT,
+        feeShieldedAddress: null,
+        feeRecipientExists: true,
+        needsFeeAtaSetup: false,
+        relayerFee: '1',
+        minFlatFeeUnits: '1',
+        feeBps: 0,
+        maxFeeBps: null,
+        estimatedRelayCostLamports: '5000',
+        estimatedRelayCostUsd: null,
+        validUntilUnix: Math.floor(Date.now() / 1000) + 60,
+        reason: 'Missing feeShieldedAddress',
+      }),
+  });
+  await assert.rejects(
+    () => nullPaidCm2Client.getFeeQuote({ cluster: 'devnet', op: 'transfer', mint: USDC }),
+    /feeShieldedAddress/i,
+    'R19 #17: paid self_paying shielded_cm2 quote with null feeShieldedAddress must be rejected',
+  );
+
+  // 7) Codex R19 #21: getInfo requires v1-tx & auto-open-page when configured === true (and allows empty when false)
+  const rootsPda0 = deriveRootsPdaSync(0, AUDREN_PROGRAM_ID).address;
+  const makeCapClient = (configured, capabilities) =>
+    new AudrenGatewayClient('https://gw.example.test', {
+      fetch: async () =>
+        jsonRes({
+          spec: 'audren-gateway/v1',
+          configured,
+          protocolVersion: 2,
+          cluster: 'devnet',
+          programId: AUDREN_PROGRAM_ID,
+          rootsPda: rootsPda0,
+          allowedPoolIds: [0],
+          relayerPubkey: configured ? WSOL_MINT : null,
+          feeOwner: configured ? WSOL_MINT : null,
+          feeModel: 'free',
+          acceptedFeeMints: [],
+          balanceSol: null,
+          lowBalance: false,
+          auth: { mode: 'none', required: false, infoRequiresAuth: false },
+          limits: {
+            maxBodyBytes: 65536,
+            maxTxOutflowLamports: '1000000000',
+            maxPriorityFeeLamports: '1000000',
+            sponsoredPerIpPerHour: 10,
+            sponsoredPerIpPerDay: 50,
+            sponsoredCooldownSec: 5,
+            selfPayPerIpPer10m: 40,
+          },
+          policy: {
+            geoRestricted: false,
+            screeningEnabled: false,
+            allowPublicOnboardingSubsidy: false,
+            allowMicroSubsidy: false,
+            allowedTargetPrograms: [],
+          },
+          capabilities,
+        }),
+    });
+  await assert.rejects(
+    () => makeCapClient(true, ['fee-quote']).getInfo(),
+    /capabilities/i,
+    'R19 #21: configured=true without v1-tx and auto-open-page must be rejected',
+  );
+  await assert.rejects(
+    () => makeCapClient(true, ['v1-tx']).getInfo(),
+    /capabilities/i,
+    'R19 #21: configured=true without auto-open-page must be rejected',
+  );
+  const unconfiguredInfo = await makeCapClient(false, []).getInfo();
+  assert.equal(unconfiguredInfo.configured, false);
 });
