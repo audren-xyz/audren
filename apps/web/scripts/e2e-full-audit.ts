@@ -74,6 +74,8 @@ import {
   base58Encode,
   deriveAssociatedTokenAddressSync,
   deriveEscrowPdaSync,
+  selectInputNotes,
+  type OwnedNote,
 } from '@audren-xyz/sdk'
 import {
   AudrenWasmProver,
@@ -84,15 +86,25 @@ import {
   type JoinSplitOutputWitness,
   type JoinSplitWitness,
 } from '../lib/audren-prover'
+import {
+  MAX_AUTO_CONSOLIDATION_ROUNDS,
+  collectAchievableSpendTotals,
+  computeBestKaminoMergedBudget,
+  simulateKaminoConsolidatedSelection,
+  solveExecMaxAcrossBudgets,
+} from '../lib/max-fee-solver'
 import { AUDREN } from '../lib/protocol'
 import { compileKitV0Transaction, verifySignedTransactionMessageIntegrity } from '../lib/solana-wallet'
 import {
+  captureVaultClearToken,
+  clearEncryptedCompactStore,
   decryptCompactStoreEnvelope,
   decryptMintMetaEnvelope,
   encryptCompactStoreEnvelope,
   encryptMintMetaEnvelope,
   exportEncryptedVaultBackup,
   importEncryptedVaultBackup,
+  isVaultClearTokenCurrent,
   loadEncryptedCompactStore,
   loadEncryptedMintMeta,
   saveEncryptedCompactStore,
@@ -2560,12 +2572,542 @@ async function main() {
     }
   }
 
+  // Round 20 & Round 21 committed regression suite:
+  //   1. vault-storage: clearToken delayed cross-tab scan (#1), staggered backwards-clock 3-tab
+  //      + simultaneous 3-tab w/ 100ms delayed acks (#2), IDB-only mid-decryption clear fail-closed
+  //      on final IDB open UnknownError (#3), and QuotaExceededError propagation (#12).
+  //   2. max-fee-solver: non-monotone settlement boundary (#4), >16 unsolvable pair step-down (#5),
+  //      Kamino post-merge preview parity (#6 / Claude #2), and 16-round consolidation Max parity (#11).
+  {
+    const idbStores = new Map<string, Map<string, unknown>>()
+    const getStoreMap = (name: string) => {
+      let m = idbStores.get(name)
+      if (!m) {
+        m = new Map()
+        idbStores.set(name, m)
+      }
+      return m
+    }
+    let ackDelayMs = 0
+    let failNextOpen = false
+    let failPutQuota = false
+    let suppressBc = false
+    let channels: Array<{
+      name: string
+      onmessage: ((ev: { data: unknown }) => void) | null
+      closed: boolean
+    }> = []
+    class MockBC {
+      name: string
+      onmessage: ((ev: { data: unknown }) => void) | null = null
+      closed = false
+      constructor(name: string) {
+        this.name = name
+        channels.push(this)
+      }
+      postMessage(data: unknown) {
+        if (this.closed || suppressBc) return
+        const msg = data as { type?: string }
+        const delay = msg?.type === 'save_start_ack' ? ackDelayMs : 0
+        const targets = channels.filter((c) => c !== this && !c.closed && c.name === this.name)
+        for (const t of targets) {
+          if (delay > 0) {
+            setTimeout(() => {
+              if (!t.closed) t.onmessage?.({ data })
+            }, delay)
+          } else {
+            queueMicrotask(() => {
+              if (!t.closed) t.onmessage?.({ data })
+            })
+          }
+        }
+      }
+      close() {
+        this.closed = true
+        channels = channels.filter((c) => c !== this)
+      }
+    }
+    // Serialized readwrite transaction queue matching the IndexedDB specification
+    let rwChain = Promise.resolve()
+    const fakeIndexedDB = {
+      open() {
+        const req: Record<string, unknown> = { result: null, error: null }
+        if (failNextOpen) {
+          failNextOpen = false
+          queueMicrotask(() => {
+            req.error = new Error('UnknownError')
+            ;(req.onerror as (() => void) | null)?.()
+          })
+          return req
+        }
+        const db = {
+          objectStoreNames: { contains: (s: string) => idbStores.has(s) },
+          createObjectStore: (s: string) => {
+            getStoreMap(s)
+            return {}
+          },
+          transaction: (_stores: string | string[], mode = 'readonly') => {
+            const tx: Record<string, unknown> = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              error: null,
+            }
+            const ops: Array<() => void> = []
+            let scheduled = false
+            const flush = () => {
+              if (scheduled) return
+              scheduled = true
+              const run = () => {
+                try {
+                  while (ops.length > 0) {
+                    ops.shift()!()
+                  }
+                  ;(tx.oncomplete as (() => void) | null)?.()
+                } catch (err) {
+                  tx.error = err
+                  ;(tx.onerror as (() => void) | null)?.()
+                }
+              }
+              if (mode === 'readwrite') {
+                rwChain = rwChain.then(
+                  () =>
+                    new Promise<void>((r) => {
+                      queueMicrotask(() => {
+                        run()
+                        r()
+                      })
+                    }),
+                )
+              } else {
+                queueMicrotask(run)
+              }
+            }
+            tx.objectStore = (s: string) => {
+              const map = getStoreMap(s)
+              return {
+                get: (k: string) => {
+                  const r: Record<string, unknown> = { result: undefined }
+                  ops.push(() => {
+                    r.result = map.get(k)
+                    ;(r.onsuccess as (() => void) | null)?.()
+                  })
+                  flush()
+                  return r
+                },
+                put: (val: unknown, k: string) => {
+                  const r: Record<string, unknown> = { result: k }
+                  ops.push(() => {
+                    if (failPutQuota) {
+                      const e = new Error('QuotaExceededError')
+                      e.name = 'QuotaExceededError'
+                      throw e
+                    }
+                    map.set(k, val)
+                    ;(r.onsuccess as (() => void) | null)?.()
+                  })
+                  flush()
+                  return r
+                },
+                delete: (k: string) => {
+                  const r: Record<string, unknown> = {}
+                  ops.push(() => {
+                    map.delete(k)
+                    ;(r.onsuccess as (() => void) | null)?.()
+                  })
+                  flush()
+                  return r
+                },
+              }
+            }
+            return tx
+          },
+          close: () => {},
+        }
+        queueMicrotask(() => {
+          req.result = db
+          ;(req.onupgradeneeded as ((e: unknown) => void) | null)?.({ target: req })
+          ;(req.onsuccess as (() => void) | null)?.()
+        })
+        return req
+      },
+    }
+
+    const origWindow = (globalThis as Record<string, unknown>).window
+    const origBC = (globalThis as Record<string, unknown>).BroadcastChannel
+    const origIdb = (globalThis as Record<string, unknown>).indexedDB
+    const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const origDateNow = Date.now
+    const origDecrypt = crypto.subtle.decrypt.bind(crypto.subtle)
+    const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle)
+    try {
+      ;(globalThis as Record<string, unknown>).BroadcastChannel = MockBC
+      ;(globalThis as Record<string, unknown>).indexedDB = fakeIndexedDB
+      ;(globalThis as Record<string, unknown>).window = {
+        localStorage: {
+          length: 0,
+          key: () => null,
+          getItem: () => null,
+          setItem: () => {
+            const e = new Error('QuotaExceededError')
+            e.name = 'QuotaExceededError'
+            throw e
+          },
+          removeItem: () => {},
+        },
+        indexedDB: fakeIndexedDB,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }
+      Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true })
+
+      const vKeys = { spendPkBytes: keys.spendPkBytes, nkBytes: keys.nkBytes }
+      const makeSt = (slot: bigint) => {
+        const s = new CompactWalletStore(0, slot)
+        return s
+      }
+
+      // R21 #1: Clear token captured at scan start aborts persistence even with BC suppressed
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan')
+      const scanToken = await captureVaultClearToken(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
+      suppressBc = true
+      await clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r21-scan')
+      suppressBc = false
+      await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(123n), 'r21-scan', scanToken)
+      if (await isVaultClearTokenCurrent(scanToken)) {
+        throw new Error('R21 #1 regression: clearToken stayed current after peer clear')
+      }
+      const afterDelayedClear = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-scan')
+      if (afterDelayedClear !== null) {
+        throw new Error('R21 #1 regression: scan save resurrected cleared snapshot')
+      }
+
+      // R21 #2 / Claude R21 #1: Backwards clock + 100ms delayed ack + oldest encrypt released first -> newest wins
+      type VaultMod = typeof import('../lib/vault-storage')
+      const loadTabMod = async (tag: string): Promise<VaultMod> => {
+        const url = new URL(`../lib/vault-storage.ts?r21tab=${tag}`, import.meta.url).href
+        const m = (await import(url)) as VaultMod & { default?: VaultMod }
+        return m.default ?? m
+      }
+      const [tA, tB, tC] = await Promise.all([loadTabMod('1'), loadTabMod('2'), loadTabMod('3')])
+      idbStores.clear()
+      ackDelayMs = 100
+      let fakeNow = 30_000
+      Date.now = () => fakeNow
+      const gates: Array<() => void> = []
+      ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = async (
+        ...args
+      ) => {
+        await new Promise<void>((r) => gates.push(r))
+        return origEncrypt(...args)
+      }
+      const p101 = tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(101n), 'r21-stagger')
+      await new Promise((r) => setTimeout(r, 10))
+      fakeNow = 20_000
+      const p102 = tB.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(102n), 'r21-stagger')
+      await new Promise((r) => setTimeout(r, 10))
+      fakeNow = 10_000
+      const p103 = tC.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(103n), 'r21-stagger')
+      await new Promise((r) => setTimeout(r, 10))
+      while (gates.length < 3) await new Promise((r) => setTimeout(r, 5))
+      // Release oldest first (101, then 102, then 103)
+      gates[0]!()
+      await new Promise((r) => setTimeout(r, 15))
+      gates[1]!()
+      await new Promise((r) => setTimeout(r, 15))
+      gates[2]!()
+      await Promise.all([p101, p102, p103])
+      ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = origEncrypt
+      Date.now = origDateNow
+      ackDelayMs = 0
+      const staggeredLoaded = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-stagger')
+      if (!staggeredLoaded || staggeredLoaded.birthdaySlot !== 103n) {
+        throw new Error(
+          `R21 #2 regression: expected newest backwards-clock tab 103, got ${staggeredLoaded?.birthdaySlot ?? 'null'}`,
+        )
+      }
+
+      // R20 #1: Simultaneous 3-tab save with 100ms delayed acks persists >= 1 snapshot (never 0 writes)
+      ackDelayMs = 100
+      await Promise.all([
+        tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(201n), 'r21-sim'),
+        tB.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(202n), 'r21-sim'),
+        tC.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(203n), 'r21-sim'),
+      ])
+      ackDelayMs = 0
+      const simLoaded = await loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-sim')
+      if (!simLoaded || ![201n, 202n, 203n].includes(simLoaded.birthdaySlot)) {
+        throw new Error(`R20 #1 regression: simultaneous 3-tab save yielded ${simLoaded?.birthdaySlot ?? 'null'}`)
+      }
+
+      // R21 #3: IDB-only mid-decryption clear + final IDB open UnknownError fails closed (null / {})
+      for (const mode of ['store', 'mint'] as const) {
+        if (mode === 'store') {
+          await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(321n), 'r21-failclosed')
+        } else {
+          await saveEncryptedMintMeta(
+            vKeys,
+            'mainnet',
+            0,
+            {
+              EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v: {
+                symbol: 'USDC',
+                name: 'USD Coin',
+                decimals: 6,
+                tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+              },
+            },
+            'r21-failclosed',
+          )
+        }
+        let releaseDec!: () => void
+        let enteredDec!: () => void
+        const enteredP = new Promise<void>((r) => {
+          enteredDec = r
+        })
+        let intercepted = false
+        ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = async (
+          ...args
+        ) => {
+          if (!intercepted) {
+            intercepted = true
+            enteredDec()
+            await new Promise<void>((r) => {
+              releaseDec = r
+            })
+          }
+          return origDecrypt(...args)
+        }
+        const loadP =
+          mode === 'store'
+            ? loadEncryptedCompactStore(vKeys, 'mainnet', 0, 'r21-failclosed')
+            : loadEncryptedMintMeta(vKeys, 'mainnet', 0, 'r21-failclosed')
+        await enteredP
+        suppressBc = true
+        // Clear from a separate tab instance (`tB`) with BC suppressed so ONLY the final IDB
+        // clear-generation check runs and encounters `failNextOpen = true` (`UnknownError`).
+        await tB.clearEncryptedCompactStore(vKeys.spendPkBytes, 'mainnet', 0, 'r21-failclosed')
+        suppressBc = false
+        failNextOpen = true
+        releaseDec()
+        const out = await loadP
+        ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = origDecrypt
+        if (failNextOpen) {
+          throw new Error(`R21 #3 test setup error: final IDB open was not exercised for mode=${mode}`)
+        }
+        if (mode === 'store' && out !== null) {
+          throw new Error('R21 #3 regression: compact store loader failed open on final IDB error')
+        }
+        if (mode === 'mint' && Object.keys(out as Record<string, unknown>).length !== 0) {
+          throw new Error('R21 #3 regression: mint meta loader failed open on final IDB error')
+        }
+      }
+
+      // R21 #12: saveEncryptedCompactStore propagates QuotaExceededError when both backends fail
+      failPutQuota = true
+      let quotaThrew = false
+      try {
+        await saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(456n), 'r21-quota')
+      } catch {
+        quotaThrew = true
+      } finally {
+        failPutQuota = false
+      }
+      if (!quotaThrew) {
+        throw new Error('R21 #12 regression: saveEncryptedCompactStore swallowed QuotaExceededError')
+      }
+    } finally {
+      Date.now = origDateNow
+      ;(crypto.subtle as unknown as { decrypt: typeof crypto.subtle.decrypt }).decrypt = origDecrypt
+      ;(crypto.subtle as unknown as { encrypt: typeof crypto.subtle.encrypt }).encrypt = origEncrypt
+      ;(globalThis as Record<string, unknown>).BroadcastChannel = origBC
+      ;(globalThis as Record<string, unknown>).indexedDB = origIdb
+      if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc)
+      if (origWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window
+      } else {
+        ;(globalThis as Record<string, unknown>).window = origWindow
+      }
+    }
+
+    // R21 #4 & #5: max-fee-solver non-monotone settlement boundary + 21-note >16-step exact solver
+    const wsolBytes = base58Decode(WSOL_MINT)
+    const makeOwned = (amt: bigint, idx: number, bundleIndex: bigint): OwnedNote => ({
+      poolId: 0,
+      bundleIndex,
+      slotInBundle: 0,
+      bundleKind: 0,
+      memoIndex: BigInt(idx),
+      mint: wsolBytes,
+      amount: amt,
+      tweak: new Uint8Array(32).fill(idx + 1),
+      blinding: new Uint8Array(32).fill(idx + 2),
+      stealthOwner: new Uint8Array(32).fill(idx + 3),
+      commitment: new Uint8Array(32).fill(idx + 11),
+      bundleLeaf: new Uint8Array(32).fill(idx + 12),
+      nullifier: new Uint8Array(32).fill(idx + 21),
+      sibA: new Uint8Array(32),
+      sibB: new Uint8Array(32),
+      sibC: new Uint8Array(32),
+      producerNf0: new Uint8Array(32),
+      execOtherOutAmount: 0n,
+      execOtherRfdAmount: 0n,
+      paymentId: new Uint8Array(32),
+      isDynamic: false,
+      isRefund: false,
+      spent: false,
+      authenticated: true,
+      frozenIntraSiblings: null,
+    })
+    const makeTariffClient = (reject2Out = false) => ({
+      async getFeeQuote(req: { amount?: string; outputCount?: number }) {
+        const amt = BigInt(req.amount ?? '100000000')
+        const outCnt = req.outputCount ?? 2
+        if (reject2Out && outCnt === 2) {
+          const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+          e.code = 'AMOUNT_TOO_SMALL'
+          e.status = 400
+          throw e
+        }
+        const pct = (amt * 1000n) / 10000n
+        const floor = outCnt === 1 ? 1_000_000n : 16_000_000n
+        const fee = pct > floor ? pct : floor
+        if (fee > (amt * 1500n) / 10000n) {
+          const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+          e.code = 'AMOUNT_TOO_SMALL'
+          e.status = 400
+          throw e
+        }
+        return {
+          billingMode: 'self_paying' as const,
+          feeMint: WSOL_MINT,
+          relayerFee: fee.toString(),
+          feeBps: 1000,
+          maxFeeBps: 1500,
+          minFlatFeeUnits: floor.toString(),
+          lamportsPerSol: '1000000000',
+        }
+      },
+    })
+
+    // R21 #4: [44M (settled), 65M (unsettled), 29M (unsettled)] -> 66_363_637n both w/ and w/o achievableTotals & t2=null
+    const r4Notes = [makeOwned(44_000_000n, 0, 10n), makeOwned(65_000_000n, 1, 200n), makeOwned(29_000_000n, 2, 201n)]
+    const r4Sel = (need: bigint) =>
+      selectInputNotes(r4Notes, need, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })?.reduce(
+        (s: bigint, n: OwnedNote) => s + n.amount,
+        0n,
+      ) ?? 109_000_000n
+    for (const [withTotals, reject2] of [
+      [false, false],
+      [false, true],
+      [true, false],
+    ] as const) {
+      const res4 = await solveExecMaxAcrossBudgets({
+        client: makeTariffClient(reject2) as never,
+        cluster: 'mainnet',
+        mint: WSOL_MINT,
+        feeModel: 'onchain',
+        missingAtaCount: 0,
+        extraAtaMints: [],
+        budgets: [
+          {
+            budget: 109_000_000n,
+            omitNf1: false,
+            selectedTotalFor: r4Sel,
+            omitNf1For: () => false,
+            ...(withTotals ? { achievableTotals: collectAchievableSpendTotals(r4Notes, 109_000_000n) } : {}),
+          },
+        ],
+        isCurrent: () => true,
+      })
+      if (res4.bestAmt !== 66_363_637n) {
+        throw new Error(`R21 #4 regression (withTotals=${withTotals}, t2Null=${reject2}): expected 66363637, got ${res4.bestAmt}`)
+      }
+    }
+
+    // R21 #5: 60M + 19 notes (49_999_999 - 11k) + 45M -> 95_454_546n (beyond old 16-step cap!)
+    const r5Notes = [
+      makeOwned(60_000_000n, 0, 10n),
+      ...Array.from({ length: 19 }, (_, k) => makeOwned(49_999_999n - BigInt(k) * 11n, k + 1, 11n + BigInt(k))),
+      makeOwned(45_000_000n, 20, 31n),
+    ]
+    const r5Sel = (need: bigint) =>
+      selectInputNotes(r5Notes, need, { strategy: 'privacy_consolidate', stableBundleIndex: 100n })?.reduce(
+        (s: bigint, n: OwnedNote) => s + n.amount,
+        0n,
+      ) ?? 109_999_999n
+    for (const reject2 of [false, true]) {
+      const res5 = await solveExecMaxAcrossBudgets({
+        client: makeTariffClient(reject2) as never,
+        cluster: 'mainnet',
+        mint: WSOL_MINT,
+        feeModel: 'onchain',
+        missingAtaCount: 0,
+        extraAtaMints: [],
+        budgets: [{ budget: 109_999_999n, omitNf1: false, selectedTotalFor: r5Sel, omitNf1For: () => false }],
+        isCurrent: () => true,
+      })
+      if (res5.bestAmt !== 95_454_546n) {
+        throw new Error(`R21 #5 regression (t2Null=${reject2}): expected 95454546, got ${res5.bestAmt}`)
+      }
+    }
+
+    // R21 #6 & Claude R21 #2: Post-merge simulation parity for Kamino preview
+    const claude2Sim = simulateKaminoConsolidatedSelection({
+      notes: [makeOwned(10_000_000n, 0, 1n), makeOwned(10_000_000n, 1, 2n), makeOwned(10_000_000n, 2, 3n)],
+      targetAmount: 29_000_000n,
+      perMergeFee: 1_000_000n,
+      maxPairsPerRound: 1,
+      economyMode: false,
+    })
+    if (!claude2Sim || claude2Sim.selectedTotal !== 29_000_000n) {
+      throw new Error(`Claude R21 #2 regression: expected post-merge total 29000000, got ${claude2Sim?.selectedTotal}`)
+    }
+    const codex6Sim = simulateKaminoConsolidatedSelection({
+      notes: [makeOwned(40_000_000n, 0, 1n), makeOwned(40_000_000n, 1, 2n), makeOwned(40_000_000n, 2, 3n)],
+      targetAmount: 100_000_000n,
+      perMergeFee: 10_000_000n,
+      maxPairsPerRound: 1,
+      economyMode: false,
+    })
+    if (!codex6Sim || codex6Sim.selectedTotal !== 110_000_000n) {
+      throw new Error(`Codex R21 #6 regression: expected post-merge total 110000000, got ${codex6Sim?.selectedTotal}`)
+    }
+
+    // R21 #11: 6x 40M notes w/ 1M paid merge fee -> 236M reachable within MAX_AUTO_CONSOLIDATION_ROUNDS
+    const sixNotes = Array.from({ length: 6 }, (_, i) => makeOwned(40_000_000n, i, BigInt(i + 1)))
+    const max6 = computeBestKaminoMergedBudget(sixNotes, 1_000_000n)
+    const sim6 = simulateKaminoConsolidatedSelection({
+      notes: sixNotes,
+      targetAmount: max6,
+      perMergeFee: 1_000_000n,
+      maxPairsPerRound: 1,
+      economyMode: false,
+      maxRounds: MAX_AUTO_CONSOLIDATION_ROUNDS,
+    })
+    if (max6 !== 236_000_000n || !sim6 || sim6.selectedTotal !== 236_000_000n) {
+      throw new Error(`Codex R21 #11 regression: 6-note consolidation max=${max6}, sim=${sim6?.selectedTotal}`)
+    }
+  }
+
   console.log(
     `Audren full BLS12-381 + X-Wing + RedundantForest + Bech32m + Tx v1 (${v0Wire.byteLength} B) + Worker CSRF/headers/OpenPage22/Layer1-Screening/Lighthouse/Kamino-DeFi/6-Aggregator-Router + VaultStorage-nkPq1 + WASM prover audit PASSED (192 B BLS12-381 Groth16 in ${ms} ms)`,
   )
 }
 
-main().catch((err) => {
-  console.error(err)
-  process.exit(1)
+let auditCompleted = false
+process.on('beforeExit', () => {
+  if (!auditCompleted) {
+    console.error('FATAL: e2e-full-audit event loop drained before completing all assertions')
+    process.exit(1)
+  }
 })
+
+main()
+  .then(() => {
+    auditCompleted = true
+  })
+  .catch((err) => {
+    console.error(err)
+    process.exit(1)
+  })

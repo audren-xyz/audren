@@ -448,15 +448,33 @@ async function fetchRentGateSnapshot(minContextSlot) {
   const active = [];
   for (let i = 0; i < SIMD_0437_TIERS.length; i++) {
     const acc = vals[i];
-    if (acc && acc.owner === FEATURE_GATE_PROGRAM_ID && acc.data?.[0]) {
+    if (acc === null) continue;
+    if (typeof acc !== 'object') {
+      throw new Error(`Malformed getMultipleAccounts entry for SIMD-0437 feature gate #${i}`);
+    }
+    if (acc.owner === FEATURE_GATE_PROGRAM_ID) {
+      // Codex R21 #10: Fail closed on malformed FeatureGate account data (Solana Feature::size_of()
+      // is bincode Option<Slot> = 9 bytes: tag 0=None | 1=Some + u64 LE slot).
+      if (!Array.isArray(acc.data) || typeof acc.data[0] !== 'string') {
+        throw new Error(`Malformed FeatureGate account data for SIMD-0437 feature gate #${i}`);
+      }
       const raw = Buffer.from(acc.data[0], 'base64');
-      if (raw.length >= 9 && raw[0] === 1) {
+      if (raw.length < 9 || (raw[0] !== 0 && raw[0] !== 1)) {
+        throw new Error(
+          `Malformed FeatureGate account bytes for SIMD-0437 feature gate #${i} (len=${raw.length}, tag=${raw[0] ?? 'missing'})`,
+        );
+      }
+      if (raw[0] === 1) {
         active.push({
           order: SIMD_0437_TIERS[i].order,
           lpb: SIMD_0437_TIERS[i].lpb,
           activatedAt: raw.readBigUInt64LE(1),
         });
       }
+    } else if (acc.owner !== '11111111111111111111111111111111') {
+      throw new Error(
+        `Unexpected owner ${String(acc.owner)} on SIMD-0437 feature gate #${i}`,
+      );
     }
   }
   return { contextSlot, active };

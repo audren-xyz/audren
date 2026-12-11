@@ -164,11 +164,13 @@ import {
   type TreeState,
 } from '@/lib/audren-crypto'
 import {
+  captureVaultClearToken,
   clearEncryptedCompactStore,
   dummyInputWitness,
   dummyOutputWitness,
   exportEncryptedVaultBackup,
   importEncryptedVaultBackup,
+  isVaultClearTokenCurrent,
   loadEncryptedCompactStore,
   loadEncryptedMintMeta,
   proveJoinsplitInBrowser,
@@ -182,10 +184,13 @@ import {
   type PersistedMintMeta,
 } from '@/lib/audren-prover'
 import {
+  MAX_AUTO_CONSOLIDATION_ROUNDS,
+  collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
   findLargestUnacceptableCandidate,
   grossUpT22Fee,
   invertGrossUpT22Fee,
+  simulateKaminoConsolidatedSelection,
   solveExecMaxAcrossBudgets,
   type ExecMaxBudgetSpec,
 } from '@/lib/max-fee-solver'
@@ -3416,6 +3421,16 @@ export function LiveWalletVault({
       setErrorMsg(null)
       setSyncError(null)
       try {
+        // Codex R21 #1: Capture durable clear generations (in-memory, localStorage, and IndexedDB
+        // clearSeq) BEFORE loading/scanning so a cross-tab peer clear whose notifications are
+        // delayed or suppressed can never be undone when this in-flight scan finishes.
+        const clearToken = await captureVaultClearToken(
+          activeKeys.spendPkBytes,
+          targetCluster,
+          0,
+          scope,
+        )
+        if (!isCurrent()) return
         let curStore = options?.resetStore ? null : existingStore
         if (!curStore && !options?.resetStore) {
           curStore = await loadEncryptedCompactStore(activeKeys, targetCluster, 0, scope)
@@ -3509,14 +3524,27 @@ export function LiveWalletVault({
             effectiveBirthdaySlot = preScanSlot
             setBirthdayByCluster((prev) => ({ ...prev, [targetCluster]: preScanSlot }))
           }
-          await saveEncryptedCompactStore(activeKeys, targetCluster, 0, curStore, scope)
+          // Codex R21 #1 + #12: Pass the pre-scan durable clear token so delayed cross-tab clears
+          // abort persistence atomically, and handle local storage quota errors non-fatally in UI.
+          try {
+            await saveEncryptedCompactStore(
+              activeKeys,
+              targetCluster,
+              0,
+              curStore,
+              scope,
+              clearToken,
+            )
+          } catch {
+            // Non-fatal local cache quota error; in-memory synced wallet remains usable
+          }
         } catch (syncErr) {
           if (!isCurrent()) return
           syncWarning = formatUserActionError(syncErr)
         } finally {
           zeroFvk(fvk)
         }
-        if (!isCurrent()) return
+        if (!isCurrent() || !(await isVaultClearTokenCurrent(clearToken))) return
 
         const unspent = curStore.unspentNotes()
         const everyNote = [...curStore.notes]
@@ -5387,17 +5415,18 @@ export function LiveWalletVault({
       }
       const resolvedDecimals = WELL_KNOWN_TOKENS[targetMint]?.decimals ?? activeMintDecimals
       const pairOmitNf1 = omitNf1ForAmount(maxSpendableNotePair)
-      const swapBudgets: Array<{
-        budget: bigint
-        omitNf1: boolean
-        selectedTotalFor: (spendPlusFee: bigint) => bigint
-        omitNf1For: (spendPlusFee: bigint) => boolean
-      }> = [
+      const swapAchievableTotals = collectAchievableSpendTotals(
+        activeMintNotes,
+        maxSpendableNotePair,
+        manualPreferredNote,
+      )
+      const swapBudgets: ExecMaxBudgetSpec[] = [
         {
           budget: maxSpendableNotePair,
           omitNf1: pairOmitNf1,
           selectedTotalFor: selectedTotalForSwap,
           omitNf1For: omitNf1ForAmount,
+          achievableTotals: swapAchievableTotals,
         },
       ]
       // Codex R16 #5: When economyMode + >=2 notes causes pair spending to use 2 nullifiers (`omitNf1=false`),
@@ -5413,6 +5442,7 @@ export function LiveWalletVault({
             omitNf1: true,
             selectedTotalFor: selectedTotalForSwap,
             omitNf1For: omitNf1ForAmount,
+            achievableTotals: swapAchievableTotals.filter((t) => t <= topSingleNote),
           })
         }
       }
@@ -10263,7 +10293,13 @@ export function LiveWalletVault({
       }
       const pinnedNote = params.preferredNote ?? null
       let curNotes: readonly OwnedNote[] = params.initialNotes
-      for (let round = 0; round < 3; round++) {
+      // Codex R21 #11: Scale auto-consolidation rounds to `MAX_AUTO_CONSOLIDATION_ROUNDS` (matching
+      // `computeBestKaminoMergedBudget`) so paid 1-merge-per-tx gateways can reach the displayed Max.
+      const maxRounds = Math.min(
+        MAX_AUTO_CONSOLIDATION_ROUNDS,
+        Math.max(3, params.initialNotes.length - 2),
+      )
+      for (let round = 0; round < maxRounds; round++) {
         const curTotal = curNotes.reduce((s, n) => s + n.amount, 0n)
         if (curTotal < params.targetAmount) {
           throw new Error(
@@ -10291,6 +10327,10 @@ export function LiveWalletVault({
         })
         if (!nextNotes) {
           return
+        }
+        if (nextNotes.length >= curNotes.length) {
+          curNotes = nextNotes
+          break
         }
         curNotes = nextNotes
       }
@@ -10465,18 +10505,75 @@ export function LiveWalletVault({
             preferredNote: kaminoPreferredNote,
             stableBundleIndex,
           })
-        // Codex R20 #5: Mirror submission's exact `computeKaminoOutCount` (`1 + (totalIn > amountIn ? 1 : 0)`)
-        // for BOTH `feeOnOutput` (`klend_redeem` / `kvault_withdraw`) AND consolidated deposits (`initSel === null`).
-        const consolidatedPreviewTotal = kaminoNotes.reduce((s, n) => s + n.amount, 0n)
+        // Codex R20 #5 + R21 #6 / Claude R21 #2: Simulate exact post-merge note totals (net of
+        // gateway merge fees, matching `handleAutoConsolidateAndRun`) whenever Kamino preview needs
+        // multi-note consolidation, and apply submission's exact zero-change 1-output reconciliation.
+        const grossConsolidatedFallback = kaminoNotes.reduce((s, n) => s + n.amount, 0n)
+        let cachedMergeParams: { perMergeFee: bigint; maxPairsPerRound: number } | null = null
+        const resolveConsolidatedPreviewTotal = async (targetAmt: bigint): Promise<bigint> => {
+          if (kaminoNotes.length <= 2) return grossConsolidatedFallback
+          if (!cachedMergeParams) {
+            let perMergeFee = 0n
+            const allowsZeroFeeBatch =
+              info.feeModel === 'free' ||
+              info.feeModel === 'offchain' ||
+              Boolean(info.allowPublicOnboardingSubsidy)
+            const rawMaxBatch =
+              typeof info.maxBatchSize === 'number' && Number.isFinite(info.maxBatchSize)
+                ? Math.trunc(info.maxBatchSize)
+                : 2
+            const candidateMaxBatch = Math.max(1, Math.min(2, rawMaxBatch))
+            if (info.feeModel !== 'free' && info.feeModel !== 'offchain') {
+              try {
+                const mergeFq = await rc.getFeeQuote({
+                  cluster: 'mainnet',
+                  op: 'transfer',
+                  mint: kaminoInMint,
+                  amount: '1',
+                  outputCount: 1,
+                  omitNf1: false,
+                  relayerPubkey: pinned,
+                })
+                if (mergeFq.billingMode !== 'sponsored') {
+                  const parsedMerge = parseBigIntSafe(mergeFq.relayerFee || '0')
+                  if (parsedMerge !== null && parsedMerge > 0n) {
+                    perMergeFee = parsedMerge
+                  }
+                }
+              } catch {
+                // Keep 0n fallback if transfer merge quote fails during preview
+              }
+            }
+            const maxPairsPerRound =
+              perMergeFee > 0n ? 1 : allowsZeroFeeBatch ? candidateMaxBatch : 1
+            cachedMergeParams = { perMergeFee, maxPairsPerRound }
+          }
+          const sim = simulateKaminoConsolidatedSelection({
+            notes: kaminoNotes,
+            targetAmount: targetAmt,
+            perMergeFee: cachedMergeParams.perMergeFee,
+            maxPairsPerRound: cachedMergeParams.maxPairsPerRound,
+            economyMode,
+            preferredNote: kaminoPreferredNote,
+            stableBundleIndex,
+          })
+          return sim ? sim.selectedTotal : grossConsolidatedFallback
+        }
         if (feeOnOutput) {
           const initSel = selectForNeed(rawUnits)
-          const totalInOut = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : consolidatedPreviewTotal
+          const totalInOut = initSel
+            ? initSel.reduce((s, n) => s + n.amount, 0n)
+            : await resolveConsolidatedPreviewTotal(rawUnits)
+          if (!active) return
           const outCntOut: 1 | 2 = totalInOut > rawUnits ? 2 : 1
           const omitOut = initSel ? (!economyMode ? false : initSel.length <= 1) : false
           fq = await quotePreviewOnce(outCntOut, omitOut)
         } else {
           const initSel = selectForNeed(rawUnits)
-          let totalIn = initSel ? initSel.reduce((s, n) => s + n.amount, 0n) : consolidatedPreviewTotal
+          let totalIn = initSel
+            ? initSel.reduce((s, n) => s + n.amount, 0n)
+            : await resolveConsolidatedPreviewTotal(rawUnits)
+          if (!active) return
           let curOmit = initSel ? (!economyMode ? false : initSel.length <= 1) : false
           let curOut: 1 | 2 = totalIn > rawUnits ? 2 : 1
           const parseFqFee = (q: Awaited<ReturnType<typeof rc.getFeeQuote>>) =>
@@ -10515,17 +10612,48 @@ export function LiveWalletVault({
           for (let pass = 0; pass < 4; pass++) {
             const needed = rawUnits + curFee
             if (needed > kaminoMaxPair && kaminoNotes.length > 2) {
-              // Entering multi-note consolidation: merged spend uses consolidated notes (`omitNf1 = false`)
-              // and produces 2 outputs whenever consolidated total exceeds `rawUnits + curFee` (exact 1-output otherwise).
-              totalIn = consolidatedPreviewTotal
+              // Entering multi-note consolidation: use exact post-merge net total (`omitNf1 = false`)
+              // and apply submission's exact zero-change 1-output reconciliation.
+              totalIn = await resolveConsolidatedPreviewTotal(needed)
+              if (!active) return
               const mergedOut: 1 | 2 = totalIn > needed ? 2 : 1
               if (curOmit || curOut !== mergedOut) {
                 curOmit = false
                 curOut = mergedOut
-                const mergedQ = await quotePreviewOnce(curOut, false)
-                if (!active) return
-                fq = mergedQ
-                curFee = parseFqFee(mergedQ)
+                try {
+                  const mergedQ = await quotePreviewOnce(curOut, false)
+                  if (!active) return
+                  fq = mergedQ
+                  curFee = parseFqFee(mergedQ)
+                } catch (mergeErr) {
+                  if (curOut === 2) {
+                    const q1 = await quotePreviewOnce(1, false)
+                    if (!active) return
+                    const f1 = parseFqFee(q1)
+                    if (totalIn === rawUnits + f1) {
+                      fq = q1
+                      curFee = f1
+                      curOut = 1
+                    } else {
+                      throw mergeErr
+                    }
+                  } else {
+                    throw mergeErr
+                  }
+                }
+              }
+              if (curOut === 2 && totalIn <= rawUnits + curFee) {
+                try {
+                  const q1 = await quotePreviewOnce(1, false)
+                  if (!active) return
+                  if (totalIn === rawUnits + parseFqFee(q1)) {
+                    fq = q1
+                    curFee = parseFqFee(q1)
+                    curOut = 1
+                  }
+                } catch {
+                  // keep 2-output quote
+                }
               }
               break
             }
@@ -10781,11 +10909,17 @@ export function LiveWalletVault({
       }
       if (kaminoMaxPair > 0n) {
         const pairOmit = omitNf1ForKaminoAmt(kaminoMaxPair)
+        const kaminoDirectTotals = collectAchievableSpendTotals(
+          kaminoNotes,
+          kaminoMaxPair,
+          kaminoPreferredNote,
+        )
         kaminoBudgets.push({
           budget: kaminoMaxPair,
           omitNf1: pairOmit,
           selectedTotalFor: selectedTotalForKaminoDirect,
           omitNf1For: omitNf1ForKaminoAmt,
+          achievableTotals: kaminoDirectTotals,
         })
         if (kaminoNotes.length >= 2 && !pairOmit) {
           const topSingleKamino = kaminoNotes.reduce(
@@ -10798,6 +10932,7 @@ export function LiveWalletVault({
               omitNf1: true,
               selectedTotalFor: selectedTotalForKaminoDirect,
               omitNf1For: omitNf1ForKaminoAmt,
+              achievableTotals: kaminoDirectTotals.filter((t) => t <= topSingleKamino),
             })
           }
         }

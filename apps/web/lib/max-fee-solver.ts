@@ -3,11 +3,20 @@ import {
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
   computeToken2022NetAmount,
+  planConsolidationPairs,
+  planMultiNoteSpend,
+  selectInputNotes,
   type AudrenGatewayClient,
+  type OwnedNote,
   type Token2022TransferFee,
 } from '@audren-xyz/sdk'
 
 const U64_MAX = 0xffff_ffff_ffff_ffffn
+
+// Codex R21 #11: Shared cap for both automatic multi-round consolidation (`handleAutoConsolidateAndRun`)
+// and `computeBestKaminoMergedBudget` so Kamino Max never advertises an amount that auto-consolidation
+// stops short of reaching (even on paid gateways executing 1 merge pair per Tx v1).
+export const MAX_AUTO_CONSOLIDATION_ROUNDS = 16
 
 export interface MaxFeeQuoteLike {
   billingMode?: string | null
@@ -557,8 +566,11 @@ export function computeBestKaminoMergedBudget<T extends { amount: bigint }>(
   notes: readonly T[],
   perMergeFee: bigint,
   preferredNote?: T | null,
+  maxMerges: number = MAX_AUTO_CONSOLIDATION_ROUNDS,
 ): bigint {
   if (notes.length <= 2) return 0n
+  const effectiveMaxMerges = Math.max(0, Math.trunc(maxMerges))
+  if (effectiveMaxMerges <= 0) return 0n
   if (preferredNote) {
     const othersDesc = notes
       .filter((n) => n !== preferredNote)
@@ -566,7 +578,8 @@ export function computeBestKaminoMergedBudget<T extends { amount: bigint }>(
     const directPair = preferredNote.amount + (othersDesc[0]?.amount ?? 0n)
     let accOthers = 0n
     let best = 0n
-    for (let i = 0; i < othersDesc.length; i++) {
+    const maxOthers = Math.min(othersDesc.length, effectiveMaxMerges + 1)
+    for (let i = 0; i < maxOthers; i++) {
       const n = othersDesc[i]!
       accOthers += n.amount
       const k = i + 1
@@ -590,7 +603,8 @@ export function computeBestKaminoMergedBudget<T extends { amount: bigint }>(
   const maxTwoNotes = U64_MAX * 2n
   let runningSum = pairSum
   let best = 0n
-  for (let k = 3; k <= sortedDesc.length; k++) {
+  const maxK = Math.min(sortedDesc.length, effectiveMaxMerges + 2)
+  for (let k = 3; k <= maxK; k++) {
     const n = sortedDesc[k - 1]!
     runningSum += n.amount
     const totalMergeFees = perMergeFee * BigInt(k - 2)
@@ -607,6 +621,141 @@ export function computeBestKaminoMergedBudget<T extends { amount: bigint }>(
   return best
 }
 
+// Codex R21 #4 & #5: Collect all distinct achievable 1-note and 2-note totals `<= maxBudget`
+// sorted strictly descending so `solveExecMaxAcrossBudgets` tests exact zero-change sums directly
+// without depending on `selectedTotalFor` monotonicity or a small search-step limit.
+export function collectAchievableSpendTotals(
+  notes: readonly { amount: bigint }[],
+  maxBudget: bigint,
+  preferredNote?: { amount: bigint } | null,
+): bigint[] {
+  if (notes.length === 0 || maxBudget <= 0n) return []
+  const totals = new Set<bigint>()
+  if (preferredNote) {
+    if (preferredNote.amount > 0n && preferredNote.amount <= maxBudget) {
+      totals.add(preferredNote.amount)
+    }
+    for (const n of notes) {
+      if (n === preferredNote) continue
+      const sum = preferredNote.amount + n.amount
+      if (sum > 0n && sum <= maxBudget) totals.add(sum)
+    }
+  } else {
+    const top = [...notes]
+      .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+      .slice(0, 64)
+    for (let i = 0; i < top.length; i++) {
+      const a = top[i]!.amount
+      if (a > 0n && a <= maxBudget) totals.add(a)
+      for (let j = i + 1; j < top.length; j++) {
+        const s = a + top[j]!.amount
+        if (s > 0n && s <= maxBudget) totals.add(s)
+      }
+    }
+  }
+  return Array.from(totals).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+}
+
+// Codex R21 #6 / Claude R21 #2: Simulate exact post-merge notes for Kamino fee preview using the
+// same `selectInputNotesForMint` + `planConsolidationPairs` rules as `handleAutoConsolidateAndRun`
+// so preview quotes the exact post-merge net total and `outputCount` as submission.
+export function simulateKaminoConsolidatedSelection(params: {
+  notes: readonly OwnedNote[]
+  targetAmount: bigint
+  perMergeFee: bigint
+  maxPairsPerRound: number
+  economyMode: boolean
+  preferredNote?: OwnedNote | null
+  stableBundleIndex?: bigint | null
+  maxRounds?: number
+}): { selectedTotal: bigint; postMergeNotes: OwnedNote[] } | null {
+  const {
+    notes,
+    targetAmount,
+    perMergeFee,
+    maxPairsPerRound,
+    economyMode,
+    preferredNote = null,
+    stableBundleIndex,
+    maxRounds = MAX_AUTO_CONSOLIDATION_ROUNDS,
+  } = params
+  let curNotes: OwnedNote[] = [...notes]
+  const rounds = Math.min(maxRounds, Math.max(0, curNotes.length - 2))
+  let syntheticIdx = 0
+  const strategy = economyMode ? 'economy' : 'privacy_consolidate'
+  for (let r = 0; r <= rounds; r++) {
+    const sel = selectInputNotes(curNotes, targetAmount, {
+      strategy,
+      preferredNote,
+      stableBundleIndex,
+    })
+    if (sel) {
+      return {
+        selectedTotal: sel.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n),
+        postMergeNotes: curNotes,
+      }
+    }
+    if (r === rounds || curNotes.length < 3) break
+    const plan = planMultiNoteSpend(curNotes, targetAmount, {
+      strategy,
+      preferredNote,
+      stableBundleIndex,
+      maxBatchPairs: Math.max(1, maxPairsPerRound),
+      consolidationFeePerTx: perMergeFee,
+    })
+    let pairs: Array<[OwnedNote, OwnedNote]>
+    if (plan.status === 'needs_consolidation' && plan.mergePairs.length > 0) {
+      pairs = plan.mergePairs
+    } else {
+      const mergePool = preferredNote ? curNotes.filter((n) => n !== preferredNote) : curNotes
+      pairs = planConsolidationPairs(mergePool, Math.max(1, maxPairsPerRound), {
+        stableBundleIndex,
+      }).filter(([a, b]) => a.amount + b.amount > perMergeFee)
+    }
+    if (pairs.length === 0) break
+    const consumed = new Set<OwnedNote>()
+    const created: OwnedNote[] = []
+    for (const [a, b] of pairs) {
+      const mergedAmt = a.amount + b.amount - perMergeFee
+      if (mergedAmt <= 0n) continue
+      consumed.add(a)
+      consumed.add(b)
+      syntheticIdx += 1
+      created.push({
+        ...a,
+        amount: mergedAmt,
+        bundleIndex: BigInt(1_000_000_000 + syntheticIdx),
+        slotInBundle: 0,
+      })
+    }
+    if (created.length === 0) break
+    curNotes = [...curNotes.filter((n) => !consumed.has(n)), ...created]
+  }
+  // Fallback: if exact `targetAmount` exceeds post-merge max pair (e.g., 2-output fee pushed
+  // target above post-merge net while 1-output zero-change fits post-merge net), return the
+  // largest 2-note post-merge pair so preview can run zero-change 1-output reconciliation.
+  if (curNotes.length >= 2) {
+    if (preferredNote) {
+      const others = curNotes
+        .filter((n) => n !== preferredNote)
+        .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+      if (others.length > 0) {
+        return {
+          selectedTotal: preferredNote.amount + others[0]!.amount,
+          postMergeNotes: curNotes,
+        }
+      }
+    } else {
+      const desc = [...curNotes].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+      return {
+        selectedTotal: desc[0]!.amount + desc[1]!.amount,
+        postMergeNotes: curNotes,
+      }
+    }
+  }
+  return null
+}
+
 export interface ExecMaxBudgetSpec {
   budget: bigint
   omitNf1: boolean
@@ -617,6 +766,10 @@ export interface ExecMaxBudgetSpec {
    * so a merged budget never accepts an amount that submission would route directly without merging.
    */
   minSpendPlusFee?: bigint
+  /**
+   * Optional exact distinct achievable 1-note and 2-note totals `<= budget` sorted descending.
+   */
+  achievableTotals?: readonly bigint[]
 }
 
 // Codex R16 #1-#6 + R17 #1/#5: Unified exact ExecViaEscrow Max solver shared by Swap Max and Kamino Max.
@@ -1012,35 +1165,28 @@ export async function solveExecMaxAcrossBudgets(params: {
       }
     }
 
-    // Codex R20 #4: When a smaller achievable note-pair/single-note total `< b.budget` can fund an
-    // exact 1-output zero-change spend (e.g., 2-output fee floor exceeds maxFeeBps while 1-output fits
-    // the 2nd-largest pair `[60M, 45M] = 105M` -> `95_454_546 + 9_545_454`), step down through
-    // distinct achievable `selectedTotalFor` totals using the already-fetched 1-output tariff `t1`.
+    // Codex R20 #4 + R21 #4/#5: When a smaller achievable note-pair/single-note total `< b.budget`
+    // can fund an exact 1-output zero-change spend (including past >16 unsolvable larger pairs or
+    // across non-monotone settlement-tier boundaries in `selectInputNotesForMint`), evaluate exact
+    // zero-change candidates using pure integer arithmetic against `t1` (0 extra RPC calls unless a
+    // candidate satisfies exact zero-change and beats `bestAmt`).
     if (t1 && b.budget > bestAmt + 1n) {
-      let upper = b.budget
-      for (let step = 0; step < 16 && upper > bestAmt + 1n; step++) {
-        let stepTotal = 0n
-        const directBelow = b.selectedTotalFor(upper - 1n)
-        if (directBelow > 0n && directBelow < upper) {
-          stepTotal = directBelow
-        } else {
-          let lo = bestAmt + 1n
-          let hi = upper - 1n
-          let found = 0n
-          while (lo <= hi) {
-            const mid = (lo + hi) >> 1n
-            const st = b.selectedTotalFor(mid)
-            if (st > 0n && st < upper) {
-              found = st
-              lo = mid + 1n
-            } else {
-              hi = mid - 1n
-            }
-          }
-          stepTotal = found
+      const testedTotals = new Set<bigint>()
+      let liveStepChecks = 0
+      const MAX_LIVE_STEP_CHECKS = 8
+      const tryExactZeroChangeTotal = async (stepTotal: bigint): Promise<boolean> => {
+        if (
+          stepTotal <= bestAmt ||
+          stepTotal >= b.budget ||
+          testedTotals.has(stepTotal) ||
+          liveStepChecks >= MAX_LIVE_STEP_CHECKS
+        ) {
+          return false
         }
-        if (stepTotal <= bestAmt || stepTotal >= upper) break
-        if (b.minSpendPlusFee !== undefined && stepTotal <= b.minSpendPlusFee) break
+        if (b.minSpendPlusFee !== undefined && stepTotal <= b.minSpendPlusFee) {
+          return false
+        }
+        testedTotals.add(stepTotal)
         const solvedStep = solveInputSideMaxDetailedFromQuote(
           stepTotal,
           t1.quotedAmt,
@@ -1049,11 +1195,110 @@ export async function solveExecMaxAcrossBudgets(params: {
           true,
         )
         const candStep = solvedStep.amount > U64_MAX ? U64_MAX : solvedStep.amount
-        if (candStep > bestAmt && solvedStep.amount + solvedStep.fee <= stepTotal) {
-          await verifyAndCommitCandidate(candStep, b, twoOutBudget, true)
+        // Pure-arithmetic filter (0 RPC calls): only live-verify totals whose 1-output tariff
+        // produces an exact zero-change match AND whose note selector selects `stepTotal` exactly.
+        if (
+          candStep <= bestAmt ||
+          solvedStep.amount + solvedStep.fee !== stepTotal ||
+          b.selectedTotalFor(stepTotal) !== stepTotal
+        ) {
+          return false
+        }
+        liveStepChecks += 1
+        await verifyAndCommitCandidate(candStep, b, twoOutBudget, true)
+        return true
+      }
+
+      if (b.achievableTotals && b.achievableTotals.length > 0) {
+        for (const total of b.achievableTotals) {
+          if (total <= bestAmt || liveStepChecks >= MAX_LIVE_STEP_CHECKS) break
+          if (total >= b.budget) continue
+          await tryExactZeroChangeTotal(total)
           if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
         }
-        upper = stepTotal
+      } else {
+        // 1) Monotone descending step-down (up to 256 pure-math steps, 0 RPC calls on unsolvable sums)
+        let upper = b.budget
+        for (
+          let step = 0;
+          step < 256 && upper > bestAmt + 1n && liveStepChecks < MAX_LIVE_STEP_CHECKS;
+          step++
+        ) {
+          let stepTotal = 0n
+          const directBelow = b.selectedTotalFor(upper - 1n)
+          if (directBelow > 0n && directBelow < upper) {
+            stepTotal = directBelow
+          } else {
+            let lo = bestAmt + 1n
+            let hi = upper - 1n
+            let found = 0n
+            while (lo <= hi) {
+              const mid = (lo + hi) >> 1n
+              const st = b.selectedTotalFor(mid)
+              if (st > 0n && st < upper) {
+                found = st
+                lo = mid + 1n
+              } else {
+                hi = mid - 1n
+              }
+            }
+            stepTotal = found
+          }
+          if (stepTotal <= bestAmt || stepTotal >= upper) break
+          if (b.minSpendPlusFee !== undefined && stepTotal <= b.minSpendPlusFee) break
+          await tryExactZeroChangeTotal(stepTotal)
+          if (!params.isCurrent()) return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
+          upper = stepTotal
+        }
+
+        // 2) Largest-width-first interval exploration (up to 128 pure-local probes) to discover
+        //    any smaller achievable total hidden behind a non-monotone settlement-tier jump
+        //    where `selectedTotalFor(mid) >= upper` masks a lower fixed-point total to the right.
+        if (b.budget > bestAmt + 1n && liveStepChecks < MAX_LIVE_STEP_CHECKS) {
+          const minLo =
+            b.minSpendPlusFee !== undefined && b.minSpendPlusFee > bestAmt
+              ? b.minSpendPlusFee + 1n
+              : bestAmt + 1n
+          if (minLo < b.budget) {
+            const discovered = new Set<bigint>()
+            const queue: Array<[bigint, bigint]> = [[minLo, b.budget - 1n]]
+            let probes = 0
+            const MAX_PROBES = 128
+            while (queue.length > 0 && probes < MAX_PROBES) {
+              // Pop widest interval (ties broken by highest upper bound)
+              let bestIdx = 0
+              for (let i = 1; i < queue.length; i++) {
+                const cur = queue[i]!
+                const top = queue[bestIdx]!
+                const wCur = cur[1] - cur[0]
+                const wTop = top[1] - top[0]
+                if (wCur > wTop || (wCur === wTop && cur[1] > top[1])) {
+                  bestIdx = i
+                }
+              }
+              const [lo, hi] = queue.splice(bestIdx, 1)[0]!
+              if (hi <= bestAmt || lo > hi) continue
+              const mid = (lo + hi) >> 1n
+              const st = b.selectedTotalFor(mid)
+              probes += 1
+              if (st > bestAmt && st < b.budget && !testedTotals.has(st)) {
+                discovered.add(st)
+              }
+              if (mid + 1n <= hi) queue.push([mid + 1n, hi])
+              if (lo <= mid - 1n) queue.push([lo, mid - 1n])
+            }
+            const sortedDiscovered = Array.from(discovered).sort((a, c) =>
+              a > c ? -1 : a < c ? 1 : 0,
+            )
+            for (const s of sortedDiscovered) {
+              if (s <= bestAmt || liveStepChecks >= MAX_LIVE_STEP_CHECKS) break
+              await tryExactZeroChangeTotal(s)
+              if (!params.isCurrent()) {
+                return { bestAmt: 0n, feeMintMismatch: false, sawAmountTooSmall }
+              }
+            }
+          }
+        }
       }
     }
   }
