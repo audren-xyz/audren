@@ -10,6 +10,7 @@
 //!   `Transact` slots `0..=2`, `ExecViaEscrow` slots `0..=3`)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ark_bls12_381::Fr;
 use audren_circuits::{
@@ -22,7 +23,7 @@ use audren_circuits::{
         compute_transact_eff_blinding, derive_asset_id, derive_stealth_owner,
     },
     poseidon::{domain_fr, fr_from_be_bytes_strict, fr_to_be_bytes, poseidon2_hash3},
-    solana_export::compute_a_global_compressed,
+    solana_export::{compute_a_global_compressed, g1_to_zcash_be_compressed},
 };
 use audren_core::{
     instruction::{
@@ -45,6 +46,7 @@ use audren_core::{
     TOTAL_PEAKS, XWING_CT_LEN,
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
 
 use crate::{
@@ -58,6 +60,214 @@ use crate::{
 /// Height of one sealed `SubrootPage` chunk (`2^8 = 256` bundles).
 pub const SUBROOT_CHUNK_LEVELS: usize = 8;
 const MAX_SUBROOTS: u64 = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
+/// Number of upper Poseidon2 binary levels above height-8 subroots (`h = 9..=25` -> `17` levels).
+const UPPER_SUBROOT_LEVELS: usize = FOREST_HEIGHT - SUBROOT_CHUNK_LEVELS - 1;
+/// Hard bounds on the process-wide public subroot Merkle cache (shared cleanly across repeated
+/// Rust calls and Swift/Kotlin UniFFI JSON round-trips; stores ONLY public on-chain subroot hashes).
+const MAX_SUBROOT_CACHE_ENTRIES: usize = 2;
+const MAX_SUBROOT_CACHE_TOTAL_LEAVES: usize = 400_000;
+const MAX_AGLOBAL_CACHE_ENTRIES: usize = 8;
+
+/// Immutable, byte-verified upper Poseidon2 binary tree built over public `finalized_subroots`.
+///
+/// Every height `h >= 8` peak in ANY valid Regular Redundant Binary Forest snapshot (`live` or
+/// `stable`) starts at an exact multiple of `2^(h - 8)` inside `finalized_subroots`, so:
+/// - peak `(h > 8, sr_start)` == `upper_layers[h - 9][sr_start >> (h - 8)]`, and
+/// - witness sibling at height `h > 8` == `upper_layers[h - 9][(sr_idx >> (h - 8)) ^ 1]`.
+///
+/// Tamper safety: every lookup validates exact byte equality against `level0_bytes` (`memcmp`),
+/// so any in-place mutation, replacement, truncation, or untrusted JSON change invalidates
+/// immediately and recomputes honestly.
+#[derive(Clone)]
+struct SubrootTreeData {
+    level0_bytes: Vec<[u8; 32]>,
+    /// `upper_layers[l]` stores all complete nodes at forest height `9 + l` (`l = 0..17`).
+    upper_layers: [Vec<Fr>; UPPER_SUBROOT_LEVELS],
+}
+
+impl SubrootTreeData {
+    fn empty() -> Self {
+        Self {
+            level0_bytes: Vec::new(),
+            upper_layers: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    fn extend_from(&mut self, subroots: &[[u8; 32]]) -> Result<(), ClientError> {
+        let old_len = self.level0_bytes.len();
+        debug_assert!(subroots.len() >= old_len);
+        // Validate every newly appended subroot as a canonical BLS12-381 scalar first.
+        let mut new_frs = Vec::with_capacity(subroots.len() - old_len);
+        for raw in &subroots[old_len..] {
+            new_frs.push(fr_from_be_bytes_strict(raw).ok_or(ClientError::InvalidFieldElement)?);
+        }
+        self.level0_bytes.extend_from_slice(&subroots[old_len..]);
+        let d_node = domain_fr(&DOMAIN_NODE);
+        // Level 0 (`h = 9`): pair newly completed leaves from `level0_bytes`.
+        let mut k = self.upper_layers[0].len();
+        let total_l0 = self.level0_bytes.len();
+        if total_l0 / 2 > k {
+            self.upper_layers[0].reserve(total_l0 / 2 - k);
+        }
+        while 2 * k + 1 < total_l0 {
+            let left_idx = 2 * k;
+            let right_idx = left_idx + 1;
+            let left = if left_idx >= old_len {
+                new_frs[left_idx - old_len]
+            } else {
+                fr_from_be_bytes_strict(&self.level0_bytes[left_idx])
+                    .ok_or(ClientError::InvalidFieldElement)?
+            };
+            let right = if right_idx >= old_len {
+                new_frs[right_idx - old_len]
+            } else {
+                fr_from_be_bytes_strict(&self.level0_bytes[right_idx])
+                    .ok_or(ClientError::InvalidFieldElement)?
+            };
+            self.upper_layers[0].push(poseidon2_hash3(left, right, d_node));
+            k += 1;
+        }
+        // Upper levels `l = 1..UPPER_SUBROOT_LEVELS` (`h = 10..=25`).
+        for l in 1..UPPER_SUBROOT_LEVELS {
+            let prev_len = self.upper_layers[l - 1].len();
+            let cur_len = self.upper_layers[l].len();
+            if prev_len / 2 <= cur_len {
+                break;
+            }
+            let to_add = prev_len / 2 - cur_len;
+            let mut next_nodes = Vec::with_capacity(to_add);
+            for j in cur_len..(prev_len / 2) {
+                let left = self.upper_layers[l - 1][2 * j];
+                let right = self.upper_layers[l - 1][2 * j + 1];
+                next_nodes.push(poseidon2_hash3(left, right, d_node));
+            }
+            self.upper_layers[l].extend(next_nodes);
+        }
+        Ok(())
+    }
+}
+
+fn global_subroot_cache() -> &'static Mutex<Vec<Arc<SubrootTreeData>>> {
+    static CACHE: OnceLock<Mutex<Vec<Arc<SubrootTreeData>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn get_or_build_subroot_tree(subroots: &[[u8; 32]]) -> Result<Arc<SubrootTreeData>, ClientError> {
+    if subroots.is_empty() {
+        return Ok(Arc::new(SubrootTreeData::empty()));
+    }
+    let prefix_base: Option<Arc<SubrootTreeData>> = {
+        let mut guard = global_subroot_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // 1. Exact or prefix hit (zero hashing, zero allocation; never evicts a longer matching tree).
+        if let Some(pos) = guard.iter().position(|entry| {
+            entry.level0_bytes.len() >= subroots.len()
+                && entry.level0_bytes[..subroots.len()] == *subroots
+        }) {
+            let hit = Arc::clone(&guard[pos]);
+            if pos + 1 < guard.len() {
+                let item = guard.remove(pos);
+                guard.push(item);
+            }
+            return Ok(hit);
+        }
+        // 2. Longest strict prefix hit for O(delta + log N) incremental extension outside lock.
+        guard
+            .iter()
+            .filter(|entry| {
+                entry.level0_bytes.len() < subroots.len()
+                    && subroots[..entry.level0_bytes.len()] == entry.level0_bytes[..]
+            })
+            .max_by_key(|entry| entry.level0_bytes.len())
+            .cloned()
+    };
+
+    let mut built = match prefix_base {
+        Some(base) => (*base).clone(),
+        None => SubrootTreeData::empty(),
+    };
+    built.extend_from(subroots)?;
+    let arc = Arc::new(built);
+
+    if subroots.len() <= MAX_SUBROOT_CACHE_TOTAL_LEAVES {
+        let mut guard = global_subroot_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // If another thread already cached an equal or longer matching tree while we worked, keep it.
+        if guard.iter().any(|entry| {
+            entry.level0_bytes.len() >= subroots.len()
+                && entry.level0_bytes[..subroots.len()] == *subroots
+        }) {
+            return Ok(arc);
+        }
+        // Replace any strict prefix superseded by this extension.
+        guard.retain(|entry| {
+            !(entry.level0_bytes.len() <= subroots.len()
+                && subroots[..entry.level0_bytes.len()] == entry.level0_bytes[..])
+        });
+        while guard.len() >= MAX_SUBROOT_CACHE_ENTRIES
+            || guard.iter().map(|e| e.level0_bytes.len()).sum::<usize>() + subroots.len()
+                > MAX_SUBROOT_CACHE_TOTAL_LEAVES
+        {
+            if guard.is_empty() {
+                break;
+            }
+            guard.remove(0);
+        }
+        guard.push(Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+type AGlobalCacheEntry = ([u8; 32], [u8; 48]);
+
+fn global_a_global_cache() -> &'static Mutex<Vec<AGlobalCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Vec<AGlobalCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn compute_a_global_cached(
+    vk: &ark_groth16::VerifyingKey<ark_bls12_381::Bls12_381>,
+    peaks_be: &[[u8; 32]; TOTAL_PEAKS],
+    peaks_fr: &[Fr],
+) -> [u8; 48] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"audren/cache/a_global/v1");
+    for pt in &vk.gamma_abc_g1[..1 + TOTAL_PEAKS] {
+        hasher.update(g1_to_zcash_be_compressed(pt));
+    }
+    for pk in peaks_be {
+        hasher.update(pk);
+    }
+    let key: [u8; 32] = hasher.finalize().into();
+
+    {
+        let mut guard = global_a_global_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+            let val = guard[pos].1;
+            if pos + 1 < guard.len() {
+                let item = guard.remove(pos);
+                guard.push(item);
+            }
+            return val;
+        }
+    }
+
+    let computed = compute_a_global_compressed(vk, peaks_fr);
+    let mut guard = global_a_global_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+        guard.remove(pos);
+    } else if guard.len() >= MAX_AGLOBAL_CACHE_ENTRIES {
+        guard.remove(0);
+    }
+    guard.push((key, computed));
+    computed
+}
 
 fn parse_canonical_u64_str(s: &str) -> Result<u64, String> {
     let bytes = s.as_bytes();
@@ -1820,7 +2030,7 @@ impl CompactWalletStore {
             ));
         }
         let peaks_fr = live_snap.peaks_fr()?;
-        if compute_a_global_compressed(vk, &peaks_fr) != live_snap.a_global {
+        if compute_a_global_cached(vk, &live_snap.peaks, &peaks_fr) != live_snap.a_global {
             return Err(ClientError::WitnessNotFound(
                 "TreeState live peaks A_global disagrees with GlobalRootHistory under active VK",
             ));
@@ -1850,6 +2060,11 @@ impl CompactWalletStore {
             .frontier_bundle_start
             .checked_add(self.frontier_bundles.len() as u64)
             .ok_or(ClientError::InvalidEncoding("frontier_end overflow"))?;
+        let subroot_tree = if !self.finalized_subroots.is_empty() {
+            Some(get_or_build_subroot_tree(&self.finalized_subroots)?)
+        } else {
+            None
+        };
         let mut cursor = 0u64;
         for h in (0..FOREST_HEIGHT).rev() {
             let size = 1u64 << h;
@@ -1883,20 +2098,18 @@ impl CompactWalletStore {
                     let first_sr = (cursor / SUBROOT_CHUNK_BUNDLES) as usize;
                     let num_sr = (size / SUBROOT_CHUNK_BUNDLES) as usize;
                     if first_sr + num_sr <= self.finalized_subroots.len() {
-                        let mut layer: Vec<Fr> = self.finalized_subroots[first_sr..first_sr + num_sr]
-                            .iter()
-                            .map(|b| {
-                                fr_from_be_bytes_strict(b).ok_or(ClientError::InvalidFieldElement)
-                            })
-                            .collect::<Result<_, _>>()?;
-                        while layer.len() > 1 {
-                            let mut next = Vec::with_capacity(layer.len() / 2);
-                            for pair in layer.chunks_exact(2) {
-                                next.push(poseidon2_hash3(pair[0], pair[1], d_node));
-                            }
-                            layer = next;
-                        }
-                        if layer[0] != expected_peak {
+                        debug_assert_eq!(first_sr & (num_sr - 1), 0);
+                        let peak_val = if h == SUBROOT_CHUNK_LEVELS {
+                            fr_from_be_bytes_strict(&self.finalized_subroots[first_sr])
+                                .ok_or(ClientError::InvalidFieldElement)?
+                        } else {
+                            let tree = subroot_tree.as_ref().ok_or(ClientError::InvalidEncoding(
+                                "missing subroot cache for upper peak",
+                            ))?;
+                            tree.upper_layers[h - SUBROOT_CHUNK_LEVELS - 1]
+                                [first_sr >> (h - SUBROOT_CHUNK_LEVELS)]
+                        };
+                        if peak_val != expected_peak {
                             return Err(ClientError::InvalidEncoding(
                                 "SubrootPage entries disagree with TreeState live peak",
                             ));
@@ -2392,20 +2605,25 @@ impl CompactWalletStore {
             if sr_start + sr_count > self.finalized_subroots.len() {
                 return Err(ClientError::WitnessNotFound("missing finalized subroots"));
             }
-            let mut layer: Vec<Fr> = self.finalized_subroots[sr_start..sr_start + sr_count]
-                .iter()
-                .map(|b| fr_from_be_bytes_strict(b).ok_or(ClientError::InvalidFieldElement))
-                .collect::<Result<_, _>>()?;
-            let mut pos = ((note.bundle_index - start) / SUBROOT_CHUNK_BUNDLES) as usize;
-            for h in SUBROOT_CHUNK_LEVELS..peak_h {
-                dirs[h] = (pos & 1) == 1;
-                siblings[h] = layer[pos ^ 1];
-                let mut next = Vec::with_capacity(layer.len() / 2);
-                for pair in layer.chunks_exact(2) {
-                    next.push(poseidon2_hash3(pair[0], pair[1], d_node));
+            if peak_h == SUBROOT_CHUNK_LEVELS {
+                fr_from_be_bytes_strict(&self.finalized_subroots[sr_start])
+                    .ok_or(ClientError::InvalidFieldElement)?;
+            } else {
+                debug_assert_eq!(sr_start & (sr_count - 1), 0);
+                let subroot_tree = get_or_build_subroot_tree(&self.finalized_subroots)?;
+                let sr_idx = (note.bundle_index / SUBROOT_CHUNK_BUNDLES) as usize;
+                for h in SUBROOT_CHUNK_LEVELS..peak_h {
+                    let level_shift = h - SUBROOT_CHUNK_LEVELS;
+                    let node_idx = sr_idx >> level_shift;
+                    dirs[h] = (node_idx & 1) == 1;
+                    let sib_idx = node_idx ^ 1;
+                    siblings[h] = if level_shift == 0 {
+                        fr_from_be_bytes_strict(&self.finalized_subroots[sib_idx])
+                            .ok_or(ClientError::InvalidFieldElement)?
+                    } else {
+                        subroot_tree.upper_layers[level_shift - 1][sib_idx]
+                    };
                 }
-                layer = next;
-                pos >>= 1;
             }
         }
 
@@ -2559,6 +2777,29 @@ fn normalize_same_mint_notes_excluding(
     out
 }
 
+/// O(N) two-pointer exact 2-note match on an ascending-sorted note slice.
+/// Returns `[larger, smaller]` whose amounts sum to `target` exactly, or `None` if none exists.
+fn find_exact_note_pair(sorted_asc: &[OwnedNote], target: u64) -> Option<Vec<OwnedNote>> {
+    if sorted_asc.len() < 2 {
+        return None;
+    }
+    let target128 = target as u128;
+    let mut l = 0usize;
+    let mut r = sorted_asc.len() - 1;
+    while l < r {
+        let sum = (sorted_asc[l].amount as u128) + (sorted_asc[r].amount as u128);
+        if sum == target128 {
+            return Some(vec![sorted_asc[r].clone(), sorted_asc[l].clone()]);
+        }
+        if sum < target128 {
+            l += 1;
+        } else {
+            r -= 1;
+        }
+    }
+    None
+}
+
 pub fn select_input_notes_excluding(
     same_mint_notes: &[OwnedNote],
     required_amount: u64,
@@ -2627,17 +2868,45 @@ pub fn select_input_notes_excluding(
             if required_amount == 0 {
                 return Some(vec![settled_desc.first().unwrap_or(&desc[0]).clone()]);
             }
+            // 1. Exact single-note zero-change match (1 nullifier, 1 output, zero change)
+            if let Some(n) = settled_asc.iter().find(|n| n.amount == required_amount) {
+                return Some(vec![n.clone()]);
+            }
+            if let Some(n) = asc.iter().find(|n| n.amount == required_amount) {
+                return Some(vec![n.clone()]);
+            }
+            // 2. Exact 2-note zero-change match (2 nullifiers, 1 output, zero change; parity with TS SDK)
+            if let Some(pair) = find_exact_note_pair(&settled_asc, required_amount) {
+                return Some(pair);
+            }
+            if let Some(pair) = find_exact_note_pair(&asc, required_amount) {
+                return Some(pair);
+            }
+            // 3. Smallest single covering note (1 nullifier, 2 outputs)
             if let Some(n) = settled_asc.iter().find(|n| n.amount >= required_amount) {
                 return Some(vec![n.clone()]);
             }
             if let Some(n) = asc.iter().find(|n| n.amount >= required_amount) {
                 return Some(vec![n.clone()]);
             }
+            // 4. 2-note covering pair: largest primary + smallest partner covering the deficit
             if settled_desc.len() >= 2 && pair_covers(&settled_desc[0], &settled_desc[1]) {
-                return Some(vec![settled_desc[0].clone(), settled_desc[1].clone()]);
+                let primary = &settled_desc[0];
+                let deficit = required_amount.saturating_sub(primary.amount);
+                let partner = settled_asc
+                    .iter()
+                    .find(|n| !same_owned_note(n, primary) && n.amount >= deficit)
+                    .unwrap_or(&settled_desc[1]);
+                return Some(vec![primary.clone(), partner.clone()]);
             }
             if pair_covers(&desc[0], &desc[1]) {
-                return Some(vec![desc[0].clone(), desc[1].clone()]);
+                let primary = &desc[0];
+                let deficit = required_amount.saturating_sub(primary.amount);
+                let partner = asc
+                    .iter()
+                    .find(|n| !same_owned_note(n, primary) && n.amount >= deficit)
+                    .unwrap_or(&desc[1]);
+                return Some(vec![primary.clone(), partner.clone()]);
             }
             None
         }
@@ -4068,5 +4337,297 @@ mod tests {
             }
             other => panic!("expected InsufficientBalance(deficit=4), got {other:?}"),
         }
+
+        // 3. Codex R34 #7: Native economy coin selection matches TS SDK exact 2-note & smallest-partner parity.
+        let r34_notes = [mk(1, 8), mk(2, 7), mk(3, 2)];
+        let sel_exact_pair = select_input_notes(&r34_notes, 10, NoteSelectionStrategy::Economy, None, None)
+            .expect("exact 2-note economy match");
+        assert_eq!(
+            sel_exact_pair.iter().map(|n| n.amount).collect::<Vec<_>>(),
+            vec![8, 2],
+            "economy must pick exact zero-change pair [8, 2] over [8, 7]"
+        );
+        // Exact single note beats exact pair; settled pair beats unsettled pair.
+        let r34_settled = [mk(1, 8), mk(2, 2), mk(50, 6), mk(51, 4)];
+        let sel_settled_pair = select_input_notes(&r34_settled, 10, NoteSelectionStrategy::Economy, None, Some(10))
+            .expect("settled exact pair");
+        assert_eq!(
+            sel_settled_pair.iter().map(|n| (n.bundle_index, n.amount)).collect::<Vec<_>>(),
+            vec![(1, 8), (2, 2)]
+        );
+        // Covering pair chooses smallest partner covering deficit (not blindly desc[1]).
+        let r34_cover = [mk(1, 10), mk(2, 8), mk(3, 5)];
+        let sel_cover = select_input_notes(&r34_cover, 14, NoteSelectionStrategy::Economy, None, None)
+            .expect("smallest-partner economy pair");
+        assert_eq!(
+            sel_cover.iter().map(|n| n.amount).collect::<Vec<_>>(),
+            vec![10, 5],
+            "economy covering pair must pick [10, 5] over [10, 8]"
+        );
+        // u64::MAX sum overflow safety.
+        let r34_overflow = [mk(1, u64::MAX - 1), mk(2, 10), mk(3, 1)];
+        let sel_max = select_input_notes(&r34_overflow, u64::MAX, NoteSelectionStrategy::Economy, None, None)
+            .expect("exact pair summing to u64::MAX");
+        assert_eq!(
+            sel_max.iter().map(|n| n.amount).collect::<Vec<_>>(),
+            vec![u64::MAX - 1, 1]
+        );
+    }
+
+    #[test]
+    fn subroot_merkle_cache_parity_tamper_reorg_and_constant_root_spend() {
+        use crate::keys::AudrenKeys;
+        use crate::prover::AudrenProver;
+        use audren_core::layout::{
+            ROOTS_MAGIC, ROOT_HISTORY_LEN, RT_OFF_EPOCH_COUNT, RT_OFF_EPOCH_CURSOR,
+            RT_OFF_EPOCH_INTERVAL, RT_OFF_EPOCH_RING, RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SLOT,
+            RT_OFF_POOL_ID, RT_OFF_SLOT_COUNT, RT_OFF_SLOT_CURSOR, RT_OFF_SLOT_RING,
+            RT_OFF_STABLE_EPOCH_ID, RT_OFF_STABLE_SLOT, RT_OFF_VERSION, RT_OFF_VK_ID, TREE_MAGIC,
+            TR_OFF_DIGITS, TR_OFF_NEXT_BUNDLE, TR_OFF_NEXT_MEMO, TR_OFF_NF_COUNT, TR_OFF_POOL_ID,
+            TR_OFF_STABLE_BUNDLE_INDEX, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_EPOCH_ID,
+            TR_OFF_SUBROOT_COUNT, TR_OFF_VERSION,
+        };
+
+        let keys = AudrenKeys::from_seed(&[0x77u8; 32]).unwrap();
+        let fvk = keys.full_viewing_key();
+        let prover = AudrenProver::from_canonical_pk();
+        let vk = &prover.vk;
+        let mint = [0x42u8; 32];
+        let asset_id = derive_asset_id(&mint);
+        let d_node = domain_fr(&DOMAIN_NODE);
+
+        let fill_leaf = |seed: u64| -> [u8; 32] {
+            let mut h = Sha256::new();
+            h.update(b"rust-subroot-cache-test-");
+            h.update(seed.to_le_bytes());
+            let mut out: [u8; 32] = h.finalize().into();
+            out[0] &= 0x3f;
+            out
+        };
+
+        // Construct a realistic h = 12 (2^13 - 1 = 8,191 bundles, 31 subroots, 255 frontier bundles)
+        // store with one owned Deposit note at bundle 0.
+        let tweak_fr = Fr::from(101u64);
+        let blind_fr = Fr::from(202u64);
+        let stealth_fr = derive_stealth_owner(keys.spend_pk_fr().unwrap(), tweak_fr);
+        let amount = 10_000_000u64;
+        let leaf0_fr = compute_deposit_bundle(
+            compute_deposit_user_pre(stealth_fr, blind_fr),
+            asset_id,
+            amount,
+            0,
+        );
+        let leaf0_be = fr_to_be_bytes(&leaf0_fr);
+        let mut chunk0_fr = Vec::with_capacity(256);
+        chunk0_fr.push(leaf0_fr);
+        for i in 1..256u64 {
+            chunk0_fr.push(fr_from_be_bytes_strict(&fill_leaf(10_000 + i)).unwrap());
+        }
+        let (chunk0_root, chunk0_sibs) = compute_binary_chunk_256_root_and_siblings(&chunk0_fr, 0);
+        let mut frozen_sibs = [[0u8; 32]; SUBROOT_CHUNK_LEVELS];
+        for i in 0..SUBROOT_CHUNK_LEVELS {
+            frozen_sibs[i] = fr_to_be_bytes(&chunk0_sibs[i]);
+        }
+        let cm = compute_note_commitment(stealth_fr, asset_id, amount, blind_fr);
+        let nf = compute_real_nullifier(keys.nk_fr().unwrap(), leaf0_fr, 0);
+        let note0 = OwnedNote {
+            pool_id: 0,
+            bundle_index: 0,
+            slot_in_bundle: 0,
+            bundle_kind: BUNDLE_KIND_DEPOSIT,
+            memo_index: 0,
+            mint,
+            amount,
+            tweak: fr_to_be_bytes(&tweak_fr),
+            blinding: fr_to_be_bytes(&blind_fr),
+            stealth_owner: fr_to_be_bytes(&stealth_fr),
+            commitment: fr_to_be_bytes(&cm),
+            bundle_leaf: leaf0_be,
+            nullifier: fr_to_be_bytes(&nf),
+            sib_a: [0u8; 32],
+            sib_b: [0u8; 32],
+            sib_c: [0u8; 32],
+            producer_nf0: [0u8; 32],
+            exec_other_out_amount: 0,
+            exec_other_rfd_amount: 0,
+            payment_id: [0u8; 14],
+            is_dynamic: false,
+            is_refund: false,
+            spent: false,
+            spent_nf_index: None,
+            authenticated: false,
+            frozen_intra_siblings: Some(frozen_sibs),
+        };
+
+        let reduce_naive = |items: &[[u8; 32]]| -> [u8; 32] {
+            let mut layer: Vec<Fr> = items
+                .iter()
+                .map(|b| fr_from_be_bytes_strict(b).unwrap())
+                .collect();
+            while layer.len() > 1 {
+                let mut next = Vec::with_capacity(layer.len() / 2);
+                for pair in layer.chunks_exact(2) {
+                    next.push(poseidon2_hash3(pair[0], pair[1], d_node));
+                }
+                layer = next;
+            }
+            fr_to_be_bytes(&layer[0])
+        };
+
+        let build_snapshot_accounts = |h_top: usize,
+                                       subroots: &[[u8; 32]],
+                                       frontier: &[[u8; 32]],
+                                       nf_count: u64|
+         -> (Vec<u8>, GlobalRootHistory) {
+            let n_bundles: u64 = (1u64 << (h_top + 1)) - 1;
+            let sub_n = (n_bundles >> 8) as usize;
+            let frontier_start = n_bundles - 255;
+            let mut tree = vec![0u8; TREE_STATE_LEN];
+            tree[0..8].copy_from_slice(&TREE_MAGIC);
+            tree[TR_OFF_VERSION] = PROTOCOL_VERSION;
+            tree[TR_OFF_POOL_ID..TR_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+            tree[TR_OFF_NEXT_BUNDLE..TR_OFF_NEXT_BUNDLE + 8].copy_from_slice(&n_bundles.to_le_bytes());
+            tree[TR_OFF_NEXT_MEMO..TR_OFF_NEXT_MEMO + 8].copy_from_slice(&n_bundles.to_le_bytes());
+            tree[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&nf_count.to_le_bytes());
+            tree[TR_OFF_SUBROOT_COUNT..TR_OFF_SUBROOT_COUNT + 8]
+                .copy_from_slice(&(sub_n as u64).to_le_bytes());
+            tree[TR_OFF_STABLE_EPOCH_ID..TR_OFF_STABLE_EPOCH_ID + 8]
+                .copy_from_slice(&10u64.to_le_bytes());
+            tree[TR_OFF_STABLE_BUNDLE_INDEX..TR_OFF_STABLE_BUNDLE_INDEX + 8]
+                .copy_from_slice(&n_bundles.to_le_bytes());
+
+            let mut peaks_fr = [Fr::from(0u64); TOTAL_PEAKS];
+            let mut offset = 0usize;
+            for j in (0..=h_top).rev() {
+                let size = 1usize << j;
+                let pk = if j >= 8 {
+                    let start = offset / 256;
+                    reduce_naive(&subroots[start..start + size / 256])
+                } else {
+                    let start = offset - (frontier_start as usize);
+                    reduce_naive(&frontier[start..start + size])
+                };
+                tree[TR_OFF_DIGITS + j] = 1;
+                tree[TR_OFF_STABLE_DIGITS + j] = 1;
+                tree[TR_OFF_LIVE_PEAKS + j * 64..TR_OFF_LIVE_PEAKS + j * 64 + 32]
+                    .copy_from_slice(&pk);
+                tree[TR_OFF_STABLE_PEAKS + j * 64..TR_OFF_STABLE_PEAKS + j * 64 + 32]
+                    .copy_from_slice(&pk);
+                peaks_fr[j * 2] = fr_from_be_bytes_strict(&pk).unwrap();
+                offset += size;
+            }
+            let ag = compute_a_global_compressed(vk, &peaks_fr);
+            let mut rt = vec![0u8; ROOT_HISTORY_LEN];
+            rt[0..8].copy_from_slice(&ROOTS_MAGIC);
+            rt[RT_OFF_VERSION] = PROTOCOL_VERSION;
+            rt[RT_OFF_VK_ID] = 0;
+            rt[RT_OFF_POOL_ID..RT_OFF_POOL_ID + 4].copy_from_slice(&0u32.to_le_bytes());
+            rt[RT_OFF_SLOT_CURSOR..RT_OFF_SLOT_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+            rt[RT_OFF_EPOCH_CURSOR..RT_OFF_EPOCH_CURSOR + 2].copy_from_slice(&0u16.to_le_bytes());
+            rt[RT_OFF_SLOT_COUNT..RT_OFF_SLOT_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+            rt[RT_OFF_EPOCH_COUNT..RT_OFF_EPOCH_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+            rt[RT_OFF_LATEST_SLOT..RT_OFF_LATEST_SLOT + 8].copy_from_slice(&500u64.to_le_bytes());
+            rt[RT_OFF_STABLE_EPOCH_ID..RT_OFF_STABLE_EPOCH_ID + 8]
+                .copy_from_slice(&10u64.to_le_bytes());
+            rt[RT_OFF_STABLE_SLOT..RT_OFF_STABLE_SLOT + 8].copy_from_slice(&480u64.to_le_bytes());
+            rt[RT_OFF_EPOCH_INTERVAL..RT_OFF_EPOCH_INTERVAL + 8]
+                .copy_from_slice(&32u64.to_le_bytes());
+            rt[RT_OFF_LATEST_SHA256_ROOT..RT_OFF_LATEST_SHA256_ROOT + 32].copy_from_slice(&[0x55u8; 32]);
+            rt[RT_OFF_SLOT_RING..RT_OFF_SLOT_RING + 48].copy_from_slice(&ag);
+            rt[RT_OFF_SLOT_RING + 48..RT_OFF_SLOT_RING + 56].copy_from_slice(&500u64.to_le_bytes());
+            rt[RT_OFF_EPOCH_RING..RT_OFF_EPOCH_RING + 48].copy_from_slice(&ag);
+            rt[RT_OFF_EPOCH_RING + 48..RT_OFF_EPOCH_RING + 80].copy_from_slice(&[0x55u8; 32]);
+            rt[RT_OFF_EPOCH_RING + 80..RT_OFF_EPOCH_RING + 88]
+                .copy_from_slice(&480u64.to_le_bytes());
+            let roots = GlobalRootHistory::decode(&rt).unwrap();
+            (tree, roots)
+        };
+
+        let mut subroots: Vec<[u8; 32]> = (0..63u64)
+            .map(|i| if i == 0 { fr_to_be_bytes(&chunk0_root) } else { fill_leaf(20_000 + i) })
+            .collect();
+        let frontier: Vec<[u8; 32]> = (0..255u64).map(|i| fill_leaf(30_000 + i)).collect();
+
+        // 1. Warm h = 12 (31 subroots), verify witness, then extend incrementally to h = 13 (63 subroots).
+        let (tree12, roots12) = build_snapshot_accounts(12, &subroots[..31], &frontier, 0);
+        let mut store = CompactWalletStore::new(0, 0);
+        store.finalized_subroots = subroots[..31].to_vec();
+        store.frontier_bundle_start = (1u64 << 13) - 1 - 255;
+        store.frontier_bundles = frontier.clone();
+        store.next_memo_index = (1u64 << 13) - 1;
+        store.notes = vec![note0.clone()];
+
+        assert_eq!(store.authenticate_notes_with_fvk(&fvk, &tree12, &roots12, vk).unwrap(), 1);
+        assert!(store.notes[0].authenticated && !store.notes[0].spent);
+
+        // Repeat on JSON-reloaded store (simulates Swift/Kotlin UniFFI cross-call cache hit).
+        let mut reloaded = CompactWalletStore::from_json_bytes(&store.to_json_bytes().unwrap()).unwrap();
+        assert_eq!(reloaded.authenticate_notes_with_fvk(&fvk, &tree12, &roots12, vk).unwrap(), 0);
+        let (snap12, paths12) = reloaded
+            .build_witnesses_from_tree_and_roots(&[&reloaded.notes[0]], &tree12, &roots12)
+            .unwrap();
+        assert_eq!(paths12[0].peak_height, 12);
+        assert_eq!(
+            paths12[0].compute_peak(leaf0_fr),
+            fr_from_be_bytes_strict(&snap12.peaks[paths12[0].peak_index()]).unwrap()
+        );
+
+        // 2. Unchanged root / changed nullifier count (Full Public Exit spending note0).
+        let (tree12_spent, roots12_same) = build_snapshot_accounts(12, &subroots[..31], &frontier, 1);
+        assert_eq!(
+            roots12_same.try_latest_entry().unwrap().a_global,
+            roots12.try_latest_entry().unwrap().a_global
+        );
+        let mut nf_page = vec![0u8; NF_PAGE_LEN];
+        nf_page[0..8].copy_from_slice(&NF_PAGE_MAGIC);
+        nf_page[8] = PROTOCOL_VERSION;
+        nf_page[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&1u16.to_le_bytes());
+        nf_page[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN]
+            .copy_from_slice(&reloaded.notes[0].nullifier[..NF_PREFIX_LEN]);
+        assert_eq!(reloaded.ingest_nullifier_pages(&[(0, nf_page.as_slice())], Some(1)).unwrap(), 1);
+        assert_eq!(reloaded.authenticate_notes_with_fvk(&fvk, &tree12_spent, &roots12_same, vk).unwrap(), 0);
+        assert!(reloaded.notes[0].spent);
+        assert!(reloaded.unspent_notes(None).is_empty());
+
+        // 3. Incremental extension from 31 -> 63 subroots (h = 12 -> h = 13) + prefix hit back on 31.
+        let (tree13, roots13) = build_snapshot_accounts(13, &subroots, &frontier, 0);
+        let mut store13 = store.clone();
+        store13.finalized_subroots = subroots.clone();
+        store13.frontier_bundle_start = (1u64 << 14) - 1 - 255;
+        store13.next_memo_index = (1u64 << 14) - 1;
+        assert_eq!(store13.authenticate_notes_with_fvk(&fvk, &tree13, &roots13, vk).unwrap(), 0);
+        let (_, paths13) = store13
+            .build_witnesses_from_tree_and_roots(&[&store13.notes[0]], &tree13, &roots13)
+            .unwrap();
+        assert_eq!(paths13[0].peak_height, 13);
+        // Shorter 31-subroot store still hits prefix cleanly without invalidating 63-subroot tree.
+        assert!(store.verify_forest_against_tree_and_vk(&tree12, &roots12, vk).is_ok());
+
+        // 4. Tamper detection: in-place bit flip, middle replacement, truncation, wrong VK!
+        let mut tampered_inplace = store13.clone();
+        tampered_inplace.finalized_subroots[0][31] ^= 1;
+        assert!(
+            tampered_inplace.verify_forest_against_tree_and_vk(&tree13, &roots13, vk).is_err(),
+            "in-place subroot bit flip must bypass cache and fail peak check"
+        );
+        let mut tampered_mid = store13.clone();
+        subroots[17][31] ^= 1;
+        tampered_mid.finalized_subroots = subroots.clone();
+        assert!(
+            tampered_mid.verify_forest_against_tree_and_vk(&tree13, &roots13, vk).is_err(),
+            "mid-array subroot mutation must fail peak check"
+        );
+        let mut truncated = store13.clone();
+        truncated.finalized_subroots.truncate(16);
+        assert!(
+            truncated.build_witnesses_from_tree_and_roots(&[&truncated.notes[0]], &tree13, &roots13).is_err(),
+            "truncated subroot cache must fail witness construction"
+        );
+        let mut bad_vk = vk.clone();
+        bad_vk.gamma_abc_g1[1] = bad_vk.gamma_abc_g1[2];
+        assert!(
+            store13.verify_forest_against_tree_and_vk(&tree13, &roots13, &bad_vk).is_err(),
+            "altered verifying key must miss A_global cache and reject"
+        );
     }
 }

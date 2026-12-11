@@ -4695,8 +4695,90 @@ async function main() {
             }
           }
 
-          // Round 31, 32 & 33 wiring guards in LiveWalletVault.tsx
+          // (g) Codex R34 #2 & #3: Adding a note matching exact `2-in/1-out` fee (`202_789_975`) or
+          //     exact `1-in/2-out` fee (`203_407_201`) MUST still settle at `1-out` `2_789_975` under
+          //     BOTH `3_000_000` and `5_000_000` caps (never fail AMOUNT_TOO_SMALL or overpay 617,226).
+          {
+            for (const extra of [202_789_975n, 203_407_201n, 0n]) {
+              for (const cap34 of [3_000_000n, 5_000_000n]) {
+                const amts34 = extra > 0n
+                  ? [extra, 110_000_000n, 92_789_975n]
+                  : [110_000_000n, 92_789_975n]
+                const notes34 = amts34.map((a, idx) => mkR27Note(a, idx, BigInt(idx + 1)))
+                const res34 = await resolveExecInputSideFeePreview({
+                  rawUnits: 200_000_000n,
+                  economyMode: true,
+                  selectDirect: (v) => selectInputNotes(notes34, v, { strategy: 'economy' }),
+                  canConsolidate: false,
+                  resolveConsolidated: async () => null,
+                  isActive: () => true,
+                  quoteOnce: async (outCnt, omitNf1) => {
+                    const fee = [2_362_608n, 2_789_975n, 3_407_201n, 3_834_569n][
+                      2 * (outCnt - 1) + (omitNf1 ? 0 : 1)
+                    ]!
+                    if (fee > cap34) {
+                      const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+                      e.code = 'AMOUNT_TOO_SMALL'
+                      e.status = 400
+                      throw e
+                    }
+                    return { relayerFee: fee.toString() }
+                  },
+                })
+                if (
+                  !res34 ||
+                  res34.relayerFee !== 2_789_975n ||
+                  res34.outputCount !== 1 ||
+                  res34.omitNf1 !== false
+                ) {
+                  throw new Error(
+                    `Codex R34 #2/#3 regression (extra=${extra}, cap=${cap34}): expected 1-out fee=2789975, got ${res34?.relayerFee ?? 'null'} (out=${res34?.outputCount})`,
+                  )
+                }
+              }
+            }
+          }
+
+          // (h) Codex R34 #4: `extractSwapRouteIntermediateMints` MUST surface SDK `rawQuote.intermediateMints`
+          //     AND MUST NOT mark synthetic Titan/bloXroute placeholder legs (`instructions` without `steps`) as explicit direct routes.
+          {
+            const validPk = (s: string) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)
+            const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+            const usdtMint = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB'
+            const titanWithPrebuiltMints = extractSwapRouteIntermediateMints({
+              inMint: usdcMint,
+              outMint: usdtMint,
+              routePlan: [{ swapInfo: { inputMint: usdcMint, outputMint: usdtMint } }],
+              rawQuote: {
+                routeStepsSynthetic: true,
+                intermediateMints: [WSOL_MINT],
+                route: { instructions: [{ p: 'p', a: [], d: 'AQID' }] },
+              },
+              isValidPubkey: validPk,
+            })
+            const titanWithoutStepsOrMints = extractSwapRouteIntermediateMints({
+              inMint: usdcMint,
+              outMint: usdtMint,
+              routePlan: [{ swapInfo: { inputMint: usdcMint, outputMint: usdtMint } }],
+              rawQuote: {
+                route: { instructions: [{ p: 'p', a: [], d: 'AQID' }] },
+              },
+              isValidPubkey: validPk,
+            })
+            if (
+              !titanWithPrebuiltMints.hasExplicitRoute ||
+              titanWithPrebuiltMints.intermediateMints.length !== 1 ||
+              titanWithPrebuiltMints.intermediateMints[0] !== WSOL_MINT ||
+              titanWithoutStepsOrMints.hasExplicitRoute
+            ) {
+              throw new Error('Codex R34 #4 extractSwapRouteIntermediateMints synthetic Titan regression')
+            }
+          }
+
+          // Round 31, 32, 33 & 34 wiring guards in LiveWalletVault.tsx
           if (
+            liveVaultKamMerged.includes('fetcher(flatAddrs).catch(() => flatAddrs.map(() => null))') ||
+            !liveVaultKamMerged.includes('RPC returned incomplete escrow/vault ATA probe response') ||
             !liveVaultKamMerged.includes('convergeInputSideExecFeeQuote({') ||
             !liveVaultKamMerged.includes('resolveExecInputSideFeePreview({') ||
             !liveVaultKamMerged.includes('probeSwapMissingAtas({') ||
@@ -4712,7 +4794,7 @@ async function main() {
             !liveVaultKamMerged.includes('isSwapFeeBlocked') ||
             !liveVaultKamMerged.includes('rerouteForInsufficient')
           ) {
-            throw new Error('R31-R33 wiring regression: LiveWalletVault.tsx missing required fee-convergence, ATA-probe, direct-before-consolidation, T22-zero-output, 15%-ceiling, note-fingerprint, AMOUNT_TOO_SMALL, or early-reroute guards')
+            throw new Error('R31-R34 wiring regression: LiveWalletVault.tsx missing required fee-convergence, fail-closed ATA-probe, direct-before-consolidation, T22-zero-output, 15%-ceiling, note-fingerprint, AMOUNT_TOO_SMALL, or early-reroute guards')
           }
         }
       }

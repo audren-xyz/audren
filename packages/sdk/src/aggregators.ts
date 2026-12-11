@@ -196,6 +196,29 @@ function collectCandidateIntermediateMints(
   return Array.from(out);
 }
 
+function assertOnlyDirectRouteSatisfied(
+  providerLabel: string,
+  inputMint: string,
+  outputMint: string,
+  routePlan: readonly { swapInfo?: { inputMint?: string; outputMint?: string } }[],
+  intermediateMints: readonly string[] = [],
+): void {
+  if (intermediateMints.length > 0) {
+    throw new Error(
+      `Aggregator "${providerLabel}" returned a multi-hop route (${intermediateMints.join(', ')}) despite onlyDirectRoutes=true`,
+    );
+  }
+  for (const leg of routePlan) {
+    const legIn = leg.swapInfo?.inputMint;
+    const legOut = leg.swapInfo?.outputMint;
+    if ((legIn && legIn !== inputMint) || (legOut && legOut !== outputMint)) {
+      throw new Error(
+        `Aggregator "${providerLabel}" returned a multi-hop route (${String(legIn)} -> ${String(legOut)}) despite onlyDirectRoutes=true`,
+      );
+    }
+  }
+}
+
 /**
  * Deterministically discover any intermediate-hop canonical `escrow`-owned ATAs referenced as
  * writable inside a multi-hop DEX `swapInstruction` (e.g. `escrow` WSOL ATA in a 2-hop
@@ -1476,6 +1499,9 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         raw.slippageBps,
         raw.otherAmountThreshold,
       );
+      if (req.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied('jupiter', req.inputMint, req.outputMint, routePlan);
+      }
 
       return {
         provider: 'jupiter',
@@ -1700,6 +1726,9 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         raw.slippageBps,
         raw.minOutAmount ?? raw.otherAmountThreshold,
       );
+      if (req.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied('dflow', req.inputMint, req.outputMint, routePlan);
+      }
       const effectiveSlippageBps = primaryCheck.effectiveSlippageBps;
       const thresholdBi = primaryCheck.thresholdBi;
       if (
@@ -1896,6 +1925,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         rr: NonNullable<OkxSwapIxData['routerResult']>;
         outBi: bigint;
         swapIx: RouterSwapInstruction;
+        strippedEscrowAtas: RequiredEscrowAta[];
       }> => {
         const qs = new URLSearchParams({
           chainIndex: OKX_CHAIN_INDEX,
@@ -1948,8 +1978,12 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           }
           prebuiltIxs.push(rawIx);
         }
-        const { swapIx } = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'OKX');
-        return { entry, rr: entry.routerResult, outBi, swapIx };
+        const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
+          prebuiltIxs,
+          escrowPubkey,
+          'OKX',
+        );
+        return { entry, rr: entry.routerResult, outBi, swapIx, strippedEscrowAtas };
       };
 
       let candidate: Awaited<ReturnType<typeof fetchOkxCandidate>>;
@@ -1962,7 +1996,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           throw err;
         }
       }
-      const { entry, rr, outBi, swapIx } = candidate;
+      const { entry, rr, outBi, swapIx, strippedEscrowAtas } = candidate;
       const outAmount = outBi.toString();
       const { thresholdBi } = validateQuotedSlippageAndMinOut(
         'OKX',
@@ -2026,7 +2060,8 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           pushDexProtocols(h.dexProtocol, fromMint, toMint);
         }
       }
-      if (routePlan.length === 0) {
+      const routeStepsSynthetic = routePlan.length === 0;
+      if (routeStepsSynthetic) {
         routePlan.push({
           swapInfo: {
             label: 'OKX Aggregator',
@@ -2037,6 +2072,27 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           },
           percent: 100,
         });
+      }
+      const discoveredIntermediateMints = Array.from(
+        new Set(
+          discoverIntermediateEscrowAtas({
+            escrowPubkey: req.escrowPubkey,
+            inputMint: req.inputMint,
+            outputMint: req.outputMint,
+            swapInstruction: swapIx,
+            quoteResponse: { routerResult: rr },
+            prebuiltEscrowAtas: strippedEscrowAtas,
+          }).map((a) => a.mint),
+        ),
+      );
+      if (req.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied(
+          'okx',
+          req.inputMint,
+          req.outputMint,
+          routePlan,
+          discoveredIntermediateMints,
+        );
       }
 
       const feeApplied = Boolean(req.platformFeeBps && req.platformFeeBps > 0 && req.feeOwnerWallet);
@@ -2092,6 +2148,8 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
           routerResult: rr,
           instructionLists: entry.instructionLists ?? [],
           addressLookupTableAccount: entry.addressLookupTableAccount ?? [],
+          intermediateMints: discoveredIntermediateMints,
+          routeStepsSynthetic,
           platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
         },
       };
@@ -2286,6 +2344,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         route: TitanRouteJson;
         routeOut: bigint;
         swapIx: RouterSwapInstruction;
+        intermediateMints: string[];
         effectiveSlippageBps: number;
         thresholdBi: bigint;
       }> => {
@@ -2416,7 +2475,11 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
               cand.route.slippageBps,
               undefined,
             );
-            const { swapIx } = validatePrebuiltEscrowInstructionBounds(prebuiltIxs, escrowPubkey, 'Titan');
+            const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
+              prebuiltIxs,
+              escrowPubkey,
+              'Titan',
+            );
             if (allowedRouters && !allowedRouters.includes(swapIx.programId)) {
               if (firstErr === null) {
                 firstErr = new Error(
@@ -2425,12 +2488,42 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
               }
               continue;
             }
+            const candSteps = Array.isArray(cand.route.steps)
+              ? cand.route.steps.filter((s): s is NonNullable<typeof s> => Boolean(s && typeof s === 'object'))
+              : [];
+            const candIntermediates = Array.from(
+              new Set(
+                discoverIntermediateEscrowAtas({
+                  escrowPubkey,
+                  inputMint: req.inputMint,
+                  outputMint: req.outputMint,
+                  swapInstruction: swapIx,
+                  quoteResponse: { route: cand.route },
+                  prebuiltEscrowAtas: strippedEscrowAtas,
+                }).map((a) => a.mint),
+              ),
+            );
+            if (req.onlyDirectRoutes) {
+              assertOnlyDirectRouteSatisfied(
+                'titan',
+                req.inputMint,
+                req.outputMint,
+                candSteps.map((s) => ({
+                  swapInfo: {
+                    inputMint: s.inputMint ?? req.inputMint,
+                    outputMint: s.outputMint ?? req.outputMint,
+                  },
+                })),
+                candIntermediates,
+              );
+            }
             return {
               decoded,
               winnerKey: cand.key,
               route: cand.route,
               routeOut: cand.out,
               swapIx,
+              intermediateMints: candIntermediates,
               effectiveSlippageBps,
               thresholdBi,
             };
@@ -2454,7 +2547,16 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           throw err;
         }
       }
-      const { decoded, winnerKey, route, routeOut, swapIx, effectiveSlippageBps, thresholdBi } = chosen;
+      const {
+        decoded,
+        winnerKey,
+        route,
+        routeOut,
+        swapIx,
+        intermediateMints: discoveredTitanIntermediates,
+        effectiveSlippageBps,
+        thresholdBi,
+      } = chosen;
       if (decoded.inputMint !== undefined && decoded.inputMint !== req.inputMint) {
         throw new Error(`Titan returned mismatched inputMint (${String(decoded.inputMint)})`);
       }
@@ -2519,6 +2621,8 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
           escrowPubkey: req.escrowPubkey,
           routerProgramId: swapIx.programId,
           route,
+          intermediateMints: discoveredTitanIntermediates,
+          routeStepsSynthetic: steps.length === 0,
           platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
         },
       };
@@ -2754,6 +2858,9 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         raw.slippageBps,
         raw.otherAmountThreshold,
       );
+      if (req.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied('bedrock', req.inputMint, req.outputMint, routePlan);
+      }
       // Codex R12 #28 + R13 #4 + R17 #13: Persist the validated mint pair, `inAmount`,
       // `otherAmountThreshold`, and bounded `slippageBps` onto `rawQuote` so `swapInstructions`
       // always reconciles the original mint pair even when optional mint args are omitted.
@@ -3445,6 +3552,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         minOutBi: bigint;
         setupInstructions: RouterSwapInstruction[];
         swapIx: RouterSwapInstruction;
+        strippedEscrowAtas: RequiredEscrowAta[];
       }> => {
         const qs = new URLSearchParams({
           inputMint: req.inputMint,
@@ -3539,13 +3647,13 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
           }
           setupInstructions.push(rawIx);
         }
-        const { swapIx } = validatePrebuiltEscrowInstructionBounds(
+        const { swapIx, strippedEscrowAtas } = validatePrebuiltEscrowInstructionBounds(
           [...setupInstructions, decoded.swapInstruction],
           escrowPubkey,
           'bloXroute',
         );
         assertOnlyEscrowSigns(swapIx, escrowPubkey, 'bloXroute');
-        return { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx };
+        return { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx, strippedEscrowAtas };
       };
 
       let candidate: Awaited<ReturnType<typeof fetchCandidate>>;
@@ -3563,7 +3671,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         }
       }
 
-      const { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx } = candidate;
+      const { decoded, inBi, outBi, minOutBi, setupInstructions, swapIx, strippedEscrowAtas } = candidate;
       const outAmount = outBi.toString();
       const rawSteps = Array.isArray(decoded.routeSteps)
         ? decoded.routeSteps.filter((s): s is BloxrouteRouteStepJson => isPlainObject(s))
@@ -3605,6 +3713,28 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
                 percent: 100,
               },
             ];
+
+      const discoveredBloxrouteIntermediates = Array.from(
+        new Set(
+          discoverIntermediateEscrowAtas({
+            escrowPubkey,
+            inputMint: req.inputMint,
+            outputMint: req.outputMint,
+            swapInstruction: swapIx,
+            quoteResponse: { routeSteps: rawSteps },
+            prebuiltEscrowAtas: strippedEscrowAtas,
+          }).map((a) => a.mint),
+        ),
+      );
+      if (req.onlyDirectRoutes) {
+        assertOnlyDirectRouteSatisfied(
+          'bloxroute',
+          req.inputMint,
+          req.outputMint,
+          routePlan,
+          discoveredBloxrouteIntermediates,
+        );
+      }
 
       if (excludeDexes.length > 0) {
         const badVenue = findExcludedCpiVenue({ routePlan }, excludeDexes);
@@ -3672,6 +3802,8 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
           swapInstruction: swapIx,
           transactionConfig: isPlainObject(decoded.transactionConfig) ? decoded.transactionConfig : null,
           routeSteps: rawSteps,
+          intermediateMints: discoveredBloxrouteIntermediates,
+          routeStepsSynthetic: rawSteps.length === 0,
           platformFee,
         },
       };

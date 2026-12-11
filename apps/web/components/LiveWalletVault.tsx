@@ -4825,7 +4825,12 @@ export function LiveWalletVault({
         }
       }
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const ataRes = await fetcher(flatAddrs).catch(() => flatAddrs.map(() => null))
+      // Codex R34 #5: NEVER convert an RPC failure into all-null (which falsely reports every
+      // existing escrow/vault ATA as missing and inflates gateway fee quotes by +0.90+ USDC).
+      const ataRes = await fetcher(flatAddrs)
+      if (ataRes.length !== flatAddrs.length) {
+        throw new Error('RPC returned incomplete escrow/vault ATA probe response')
+      }
       const extraAtaMints: string[] = []
       let intermediateMissingCount = 0
       for (const entry of probeEntries) {
@@ -5025,6 +5030,29 @@ export function LiveWalletVault({
         })
         setSwapQuoteKey(quoteKey)
         const swapUiKey = `${quoteKey}|${buildNotesFingerprint(notesSnap, stableBundleSnap)}`
+        // Codex R33 #2 + Codex R34 #6: Enforce Token-2022 net-output > 0 UNCONDITIONALLY BEFORE
+        // querying the gateway fee endpoint (covering relayed input-side, relayed output-side,
+        // sponsored, gateway-unavailable, AND Direct Self-Pay swaps alike) so a failed gateway fee
+        // lookup can NEVER clear an already-proven zero-net-output block.
+        const initialOutBig = activeOutAmt ? parseBigIntSafe(activeOutAmt) : null
+        if (initialOutBig !== null) {
+          const initialGrossMinRaw = (initialOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
+          const initialGrossMin =
+            initialOutBig > 0n && initialGrossMinRaw === 0n ? 1n : initialGrossMinRaw
+          if (computeToken2022NetAmount(initialGrossMin, hydratedOutTransferFee) <= 0n) {
+            setSwapFeePreview(null)
+            setSwapFeeBlock({
+              uiKey: swapUiKey,
+              kind: 'zero_net_output',
+              message:
+                'Swap output after slippage and Token-2022 transfer fee is 0 base units. Raise the amount or click Max.',
+            })
+            if (relayed) {
+              setSwapFeeResolvedUiKey(swapUiKey)
+            }
+            return
+          }
+        }
         if (relayed && activeOutAmt && parseBigIntSafe(activeOutAmt) !== null) {
           const relayScope = `${targetCluster}|${activeRelay}`
           const pinnedRelayer =
@@ -5565,7 +5593,26 @@ export function LiveWalletVault({
           } catch (err) {
             if (isSwapQuoteStillActive()) {
               setSwapFeePreview(null)
-              if (isAmountTooSmallGatewayError(err)) {
+              const curOutBig = activeOutAmt ? parseBigIntSafe(activeOutAmt) : null
+              const curGrossMinRaw =
+                curOutBig !== null ? (curOutBig * BigInt(10_000 - safeSlippage)) / 10_000n : null
+              const curGrossMin =
+                curOutBig !== null && curGrossMinRaw !== null
+                  ? curOutBig > 0n && curGrossMinRaw === 0n
+                    ? 1n
+                    : curGrossMinRaw
+                  : null
+              if (
+                curGrossMin !== null &&
+                computeToken2022NetAmount(curGrossMin, hydratedOutTransferFee) <= 0n
+              ) {
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'zero_net_output',
+                  message:
+                    'Swap output after slippage and Token-2022 transfer fee is 0 base units. Raise the amount or click Max.',
+                })
+              } else if (isAmountTooSmallGatewayError(err)) {
                 // Claude R32 #1 + Codex R32 #5: Block BOTH input-side and output-side AMOUNT_TOO_SMALL
                 // with accurate "Raise the amount" guidance instead of enabling submit or blaming balance.
                 setSwapFeeBlock({
@@ -5593,22 +5640,7 @@ export function LiveWalletVault({
             }
           }
         } else if (!relayed && activeOutAmt && parseBigIntSafe(activeOutAmt) !== null) {
-          // Codex R33 #2: Also block Direct Self-Pay swaps whose Token-2022 net minimum output is 0.
-          const parsedOutBig = parseBigIntSafe(activeOutAmt)!
-          const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
-          const previewGrossMin =
-            parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
-          const netAfterT22 = computeToken2022NetAmount(previewGrossMin, hydratedOutTransferFee)
-          if (netAfterT22 <= 0n) {
-            setSwapFeeBlock({
-              uiKey: swapUiKey,
-              kind: 'zero_net_output',
-              message:
-                'Swap output after slippage and Token-2022 transfer fee is 0 base units. Raise the amount or click Max.',
-            })
-          } else {
-            setSwapFeeBlock(null)
-          }
+          setSwapFeeBlock(null)
         }
       } catch (err) {
         if (seq !== swapQuoteSeqRef.current || controller.signal.aborted) return

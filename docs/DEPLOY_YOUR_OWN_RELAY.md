@@ -52,7 +52,7 @@ npx --yes @audren-xyz/gateway-conformance \
   --cluster mainnet
 ```
 
-## Connect `@audren-xyz/sdk@2.0.23`
+## Connect `@audren-xyz/sdk@2.0.24`
 
 ```ts
 import {

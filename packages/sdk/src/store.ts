@@ -114,6 +114,213 @@ import { computeKemId } from './xwing.js';
 const asciiDecoder = new TextDecoder('ascii');
 const MAX_SUBROOTS = MAX_BUNDLES / SUBROOT_CHUNK_BUNDLES;
 const U64_MAX = 0xffff_ffff_ffff_ffffn;
+const UPPER_SUBROOT_LEVELS = FOREST_HEIGHT - SUBROOT_CHUNK_LEVELS - 1; // 17 levels: h = 9..25
+const MAX_SUBROOT_CACHE_ENTRIES = 2;
+const MAX_SUBROOT_CACHE_TOTAL_LEAVES = 400_000;
+const MAX_AGLOBAL_CACHE_ENTRIES = 8;
+const MAX_FRONTIER_CACHE_ENTRIES = 8;
+
+/**
+ * Immutable, byte-verified upper Poseidon2 binary tree over public on-chain `finalizedSubroots`.
+ *
+ * Every height `h >= 8` peak in any valid Regular Redundant Binary Forest snapshot (`live` or
+ * `stable`) starts at an exact multiple of `2^(h - 8)` inside `finalizedSubroots`. Every cache
+ * hit verifies exact byte equality against `level0Bytes` so any in-place mutation, replacement,
+ * or truncation invalidates immediately. Stores ONLY public on-chain subroot hashes (zero keys).
+ */
+interface SubrootTreeCacheEntry {
+  count: number;
+  level0Bytes: Uint8Array;
+  /** `upperLayers[l]` holds all complete nodes at forest height `9 + l` (`l = 0..16`). */
+  upperLayers: bigint[][];
+}
+
+const subrootTreeCache: SubrootTreeCacheEntry[] = [];
+const aGlobalCache: Array<{ key: Uint8Array; value: Uint8Array }> = [];
+const verifiedFrontierCache: Uint8Array[] = [];
+
+function subrootsMatchPrefix(
+  subroots: readonly Uint8Array[],
+  level0Bytes: Uint8Array,
+  count: number,
+): boolean {
+  for (let i = 0; i < count; i++) {
+    const s = subroots[i]!;
+    if (!(s instanceof Uint8Array) || s.byteLength !== 32) return false;
+    const off = i * 32;
+    for (let j = 0; j < 32; j++) {
+      if (s[j] !== level0Bytes[off + j]) return false;
+    }
+  }
+  return true;
+}
+
+function buildOrExtendSubrootTree(
+  base: SubrootTreeCacheEntry | null,
+  subroots: readonly Uint8Array[],
+): SubrootTreeCacheEntry {
+  const oldLen = base ? base.count : 0;
+  const newLen = subroots.length;
+  const newFrs = new Array<bigint>(newLen - oldLen);
+  for (let i = oldLen; i < newLen; i++) {
+    newFrs[i - oldLen] = frFromBeBytesStrict(subroots[i]!);
+  }
+  const level0Bytes = new Uint8Array(newLen * 32);
+  if (base && oldLen > 0) {
+    level0Bytes.set(base.level0Bytes.subarray(0, oldLen * 32), 0);
+  }
+  for (let i = oldLen; i < newLen; i++) {
+    level0Bytes.set(subroots[i]!, i * 32);
+  }
+  const upperLayers: bigint[][] = base
+    ? base.upperLayers.map((layer) => layer.slice())
+    : Array.from({ length: UPPER_SUBROOT_LEVELS }, () => []);
+
+  const l0 = upperLayers[0]!;
+  let k = l0.length;
+  while (2 * k + 1 < newLen) {
+    const leftIdx = 2 * k;
+    const rightIdx = leftIdx + 1;
+    const left =
+      leftIdx >= oldLen
+        ? newFrs[leftIdx - oldLen]!
+        : frFromBeBytesStrict(level0Bytes.subarray(leftIdx * 32, leftIdx * 32 + 32));
+    const right =
+      rightIdx >= oldLen
+        ? newFrs[rightIdx - oldLen]!
+        : frFromBeBytesStrict(level0Bytes.subarray(rightIdx * 32, rightIdx * 32 + 32));
+    l0.push(poseidon2Node(left, right));
+    k += 1;
+  }
+  for (let l = 1; l < UPPER_SUBROOT_LEVELS; l++) {
+    const prev = upperLayers[l - 1]!;
+    const cur = upperLayers[l]!;
+    const targetLen = prev.length >>> 1;
+    for (let j = cur.length; j < targetLen; j++) {
+      cur.push(poseidon2Node(prev[2 * j]!, prev[2 * j + 1]!));
+    }
+  }
+  return { count: newLen, level0Bytes, upperLayers };
+}
+
+function getOrBuildSubrootTree(subroots: readonly Uint8Array[]): SubrootTreeCacheEntry {
+  const n = subroots.length;
+  if (n === 0) {
+    return {
+      count: 0,
+      level0Bytes: new Uint8Array(0),
+      upperLayers: Array.from({ length: UPPER_SUBROOT_LEVELS }, () => []),
+    };
+  }
+  // 1. Exact or prefix hit (0 Poseidon2 hashes; never evicts a longer matching tree).
+  for (let i = subrootTreeCache.length - 1; i >= 0; i--) {
+    const entry = subrootTreeCache[i]!;
+    if (entry.count >= n && subrootsMatchPrefix(subroots, entry.level0Bytes, n)) {
+      if (i !== subrootTreeCache.length - 1) {
+        subrootTreeCache.splice(i, 1);
+        subrootTreeCache.push(entry);
+      }
+      return entry;
+    }
+  }
+  // 2. Longest strict prefix hit for O(delta + log N) incremental extension.
+  let bestPrefix: SubrootTreeCacheEntry | null = null;
+  for (const entry of subrootTreeCache) {
+    if (
+      entry.count < n &&
+      (!bestPrefix || entry.count > bestPrefix.count) &&
+      subrootsMatchPrefix(subroots, entry.level0Bytes, entry.count)
+    ) {
+      bestPrefix = entry;
+    }
+  }
+  const built = buildOrExtendSubrootTree(bestPrefix, subroots);
+  if (n <= MAX_SUBROOT_CACHE_TOTAL_LEAVES) {
+    // Drop any strict prefix superseded by this extension.
+    for (let i = subrootTreeCache.length - 1; i >= 0; i--) {
+      const entry = subrootTreeCache[i]!;
+      if (entry.count <= n && subrootsMatchPrefix(subroots, entry.level0Bytes, entry.count)) {
+        subrootTreeCache.splice(i, 1);
+      }
+    }
+    let totalLeaves = subrootTreeCache.reduce((sum, e) => sum + e.count, 0);
+    while (
+      subrootTreeCache.length > 0 &&
+      (subrootTreeCache.length >= MAX_SUBROOT_CACHE_ENTRIES ||
+        totalLeaves + n > MAX_SUBROOT_CACHE_TOTAL_LEAVES)
+    ) {
+      const evicted = subrootTreeCache.shift()!;
+      totalLeaves -= evicted.count;
+    }
+    subrootTreeCache.push(built);
+  }
+  return built;
+}
+
+/**
+ * Pure-function byte-exact cache for `computeAGlobalCompressed` over the frozen VK (`vkId = 0`).
+ * Keys on all 52 × 32 B canonical live peak bytes (`1,664 B`) so any single-bit change forces
+ * full BLS12-381 G1 recomputation. Stores only public peak/accumulator bytes.
+ */
+export function computeAGlobalCompressedCached(peaksBe: readonly Uint8Array[]): Uint8Array {
+  const key = new Uint8Array(peaksBe.length * 32);
+  for (let i = 0; i < peaksBe.length; i++) {
+    const p = peaksBe[i]!;
+    if (!(p instanceof Uint8Array) || p.byteLength !== 32) {
+      throw new RangeError(`Expected 32-byte peak at index ${i}`);
+    }
+    key.set(p, i * 32);
+  }
+  for (let i = aGlobalCache.length - 1; i >= 0; i--) {
+    const hit = aGlobalCache[i]!;
+    if (bytesEqual(hit.key, key)) {
+      if (i !== aGlobalCache.length - 1) {
+        aGlobalCache.splice(i, 1);
+        aGlobalCache.push(hit);
+      }
+      return copyOwnedBytes(hit.value);
+    }
+  }
+  const peaksFr = peaksBe.map((b) => frFromBeBytesStrict(b));
+  const computed = computeAGlobalCompressed(peaksFr);
+  if (aGlobalCache.length >= MAX_AGLOBAL_CACHE_ENTRIES) {
+    aGlobalCache.shift();
+  }
+  aGlobalCache.push({ key, value: copyOwnedBytes(computed) });
+  return computed;
+}
+
+function buildFrontierVerificationKey(
+  frontierBundleStart: bigint,
+  expectedSubrootCount: bigint,
+  frontierBundles: readonly Uint8Array[],
+  digits: Uint8Array,
+  peaks: readonly Uint8Array[],
+): Uint8Array | null {
+  if (frontierBundles.length > 512) return null;
+  const headerLen = 16 + SUBROOT_CHUNK_LEVELS + SUBROOT_CHUNK_LEVELS * 2 * 32;
+  const key = new Uint8Array(headerLen + frontierBundles.length * 32);
+  const view = new DataView(key.buffer);
+  view.setBigUint64(0, frontierBundleStart, true);
+  view.setBigUint64(8, expectedSubrootCount, true);
+  let off = 16;
+  for (let h = 0; h < SUBROOT_CHUNK_LEVELS; h++) {
+    key[off++] = digits[h]!;
+  }
+  for (let i = 0; i < SUBROOT_CHUNK_LEVELS * 2; i++) {
+    const p = peaks[i]!;
+    if (!(p instanceof Uint8Array) || p.byteLength !== 32) return null;
+    key.set(p, off);
+    off += 32;
+  }
+  for (let i = 0; i < frontierBundles.length; i++) {
+    const b = frontierBundles[i]!;
+    if (!(b instanceof Uint8Array) || b.byteLength !== 32) return null;
+    key.set(b, off);
+    off += 32;
+  }
+  return key;
+}
 
 export interface RootSnapshotChoice {
   ringKind: number;
@@ -853,6 +1060,23 @@ export class CompactWalletStore {
     return c;
   }
 
+  /**
+   * Internal sync staging clone that avoids allocating hundreds of thousands of copies of
+   * immutable 32-byte `finalizedSubroots` entries while keeping rollback atomicity intact.
+   * (`ingestSubrootPages` never mutates existing subroot elements in place.)
+   */
+  cloneForSync(): CompactWalletStore {
+    const c = new CompactWalletStore(this.poolId, this.birthdaySlot);
+    c.finalizedSubroots = this.finalizedSubroots.slice();
+    c.frontierBundleStart = this.frontierBundleStart;
+    c.frontierBundles = this.frontierBundles.slice();
+    c.nextMemoIndex = this.nextMemoIndex;
+    c.nextNfIndex = this.nextNfIndex;
+    c.verifiedNfHorizon = this.verifiedNfHorizon;
+    c.notes = this.notes.map(cloneNote);
+    return c;
+  }
+
   reset(birthdaySlot = 0n): void {
     const nextBirthday = parseStrictU64(birthdaySlot, 'birthdaySlot');
     for (const n of this.notes) {
@@ -1239,7 +1463,7 @@ export class CompactWalletStore {
       }
     }
 
-    const staged = this.clone();
+    const staged = this.cloneForSync();
     for (const leaf of toAppend) staged.frontierBundles.push(leaf);
     staged.freezeCompleteFrontierChunks();
     this.adopt(staged);
@@ -1649,7 +1873,7 @@ export class CompactWalletStore {
       }
     }
 
-    const staged = this.clone();
+    const staged = this.cloneForSync();
     for (const note of newNotes) staged.notes.push(note);
     staged.nextMemoIndex = pendingNextMemo;
     if (newNotes.length > 0 && staged.nextNfIndex > staged.verifiedNfHorizon) {
@@ -1710,8 +1934,7 @@ export class CompactWalletStore {
     if (treeHdr.subrootCount !== expectedSubrootCount) {
       throw new Error('TreeState subrootCount disagrees with live peak digits');
     }
-    const peaksFr = liveSnap.peaks.map((b) => frFromBeBytesStrict(b));
-    const computedAGlobal = computeAGlobalCompressed(peaksFr);
+    const computedAGlobal = computeAGlobalCompressedCached(liveSnap.peaks);
     if (!bytesEqual(computedAGlobal, liveSnap.aGlobal)) {
       throw new Error('TreeState live peaks A_global disagrees with GlobalRootHistory under active VK');
     }
@@ -1720,15 +1943,37 @@ export class CompactWalletStore {
       throw new Error('frontierBundleStart leaves an unverified gap past finalizedSubroots');
     }
     const frontierEnd = this.frontierBundleStart + BigInt(this.frontierBundles.length);
+    const subrootTree =
+      this.finalizedSubroots.length > 0 ? getOrBuildSubrootTree(this.finalizedSubroots) : null;
+    const frontierKey = buildFrontierVerificationKey(
+      this.frontierBundleStart,
+      expectedSubrootCount,
+      this.frontierBundles,
+      liveSnap.digits,
+      liveSnap.peaks,
+    );
+    let frontierVerifiedHit = false;
+    if (frontierKey) {
+      for (let i = verifiedFrontierCache.length - 1; i >= 0; i--) {
+        if (bytesEqual(verifiedFrontierCache[i]!, frontierKey)) {
+          frontierVerifiedHit = true;
+          if (i !== verifiedFrontierCache.length - 1) {
+            const [item] = verifiedFrontierCache.splice(i, 1);
+            verifiedFrontierCache.push(item!);
+          }
+          break;
+        }
+      }
+    }
     let cursor = 0n;
     for (let h = FOREST_HEIGHT - 1; h >= 0; h--) {
       const size = 1n << BigInt(h);
       const d = liveSnap.digits[h]!;
       for (let slot = 0; slot < d; slot++) {
         const end = cursor + size;
-        const expectedPeak = peaksFr[2 * h + slot]!;
+        const expectedPeak = frFromBeBytesStrict(liveSnap.peaks[2 * h + slot]!);
         if (h < SUBROOT_CHUNK_LEVELS) {
-          if (cursor >= this.frontierBundleStart && end <= frontierEnd) {
+          if (!frontierVerifiedHit && cursor >= this.frontierBundleStart && end <= frontierEnd) {
             const lo = Number(cursor - this.frontierBundleStart);
             const hi = lo + Number(size);
             let layer = this.frontierBundles.slice(lo, hi).map((b) => frFromBeBytesStrict(b));
@@ -1747,23 +1992,25 @@ export class CompactWalletStore {
           const firstSr = Number(cursor / SUBROOT_CHUNK_BUNDLES);
           const numSr = Number(size / SUBROOT_CHUNK_BUNDLES);
           if (firstSr + numSr <= this.finalizedSubroots.length) {
-            let layer = this.finalizedSubroots
-              .slice(firstSr, firstSr + numSr)
-              .map((b) => frFromBeBytesStrict(b));
-            while (layer.length > 1) {
-              const next: bigint[] = [];
-              for (let i = 0; i < layer.length; i += 2) {
-                next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
-              }
-              layer = next;
-            }
-            if (layer[0] !== expectedPeak) {
+            const peakVal =
+              h === SUBROOT_CHUNK_LEVELS
+                ? frFromBeBytesStrict(this.finalizedSubroots[firstSr]!)
+                : subrootTree!.upperLayers[h - SUBROOT_CHUNK_LEVELS - 1]![
+                    firstSr >>> (h - SUBROOT_CHUNK_LEVELS)
+                  ]!;
+            if (peakVal !== expectedPeak) {
               throw new Error('SubrootPage entries disagree with TreeState live peak');
             }
           }
         }
         cursor = end;
       }
+    }
+    if (frontierKey && !frontierVerifiedHit) {
+      if (verifiedFrontierCache.length >= MAX_FRONTIER_CACHE_ENTRIES) {
+        verifiedFrontierCache.shift();
+      }
+      verifiedFrontierCache.push(frontierKey);
     }
     return liveSnap;
   }
@@ -1797,7 +2044,10 @@ export class CompactWalletStore {
     }
     const spk = frFromBeBytesStrict(fvk.spendPk);
     const nk = frFromBeBytesStrict(fvk.nk);
-    const staged = this.clone();
+    // `authenticateNotesWithFvk` only mutates `notes`, `nextNfIndex`, and `verifiedNfHorizon`;
+    // shallow-staging the immutable `finalizedSubroots` & `frontierBundles` arrays avoids copying
+    // tens of megabytes of subroot buffers on every warm sync while keeping atomic rollback intact.
+    const staged = this.cloneForSync();
     let promoted = 0;
     for (const note of staged.notes) {
       if (note.bundleIndex >= treeHdr.nextBundleIndex) {
@@ -2050,19 +2300,21 @@ export class CompactWalletStore {
       if (srStart + srCount > this.finalizedSubroots.length) {
         throw new Error('missing finalized subroots');
       }
-      let layer = this.finalizedSubroots
-        .slice(srStart, srStart + srCount)
-        .map((b) => frFromBeBytesStrict(b));
-      let pos = Number((note.bundleIndex - start) / SUBROOT_CHUNK_BUNDLES);
-      for (let h = SUBROOT_CHUNK_LEVELS; h < peakH; h++) {
-        dirs[h] = (pos & 1) === 1;
-        siblings[h] = layer[pos ^ 1]!;
-        const next: bigint[] = [];
-        for (let i = 0; i < layer.length; i += 2) {
-          next.push(poseidon2Node(layer[i]!, layer[i + 1]!));
+      if (peakH === SUBROOT_CHUNK_LEVELS) {
+        frFromBeBytesStrict(this.finalizedSubroots[srStart]!);
+      } else {
+        const subrootTree = getOrBuildSubrootTree(this.finalizedSubroots);
+        const srIdx = Number(note.bundleIndex / SUBROOT_CHUNK_BUNDLES);
+        for (let h = SUBROOT_CHUNK_LEVELS; h < peakH; h++) {
+          const levelShift = h - SUBROOT_CHUNK_LEVELS;
+          const nodeIdx = srIdx >>> levelShift;
+          dirs[h] = (nodeIdx & 1) === 1;
+          const sibIdx = nodeIdx ^ 1;
+          siblings[h] =
+            levelShift === 0
+              ? frFromBeBytesStrict(this.finalizedSubroots[sibIdx]!)
+              : subrootTree.upperLayers[levelShift - 1]![sibIdx]!;
         }
-        layer = next;
-        pos >>>= 1;
       }
     }
 

@@ -78,8 +78,7 @@ import {
   frFromBeBytesStrict,
   frToBeBytes,
 } from './poseidon.js';
-import { CompactWalletStore, type PageInput } from './store.js';
-import { computeAGlobalCompressed } from './vk-constants.js';
+import { CompactWalletStore, computeAGlobalCompressedCached, type PageInput } from './store.js';
 
 export const RPC_BATCH_CHUNK = 100;
 export const STRICT_DECOY_PAGE_TARGET = 8;
@@ -789,8 +788,7 @@ async function syncCompactWalletStoreUnlocked(
   if (treeHdr.subrootCount !== expectedSubrootCount) {
     throw new Error('TreeState subrootCount disagrees with live peak digits');
   }
-  const headPeaksFr = liveSnapHead.peaks.map((b) => frFromBeBytesStrict(b));
-  if (!bytesEqual(computeAGlobalCompressed(headPeaksFr), liveSnapHead.aGlobal)) {
+  if (!bytesEqual(computeAGlobalCompressedCached(liveSnapHead.peaks), liveSnapHead.aGlobal)) {
     throw new Error('TreeState live peaks A_global disagrees with GlobalRootHistory under active VK');
   }
 
@@ -812,7 +810,7 @@ async function syncCompactWalletStoreUnlocked(
   // Fresh CSPRNG 32-byte decoy key per sync call across ALL passes (incl. freeze pass):
   // neither recomputable by the RPC from public TreeState nor linkable across sessions via wallet nk.
   const ephemeralSyncDecoyKey = generateEphemeralSyncDecoyKey();
-  const working = store.clone();
+  const working = store.cloneForSync();
   let highestScannedBundleIndex: bigint | null = null;
 
   // Pass 1A: Sync finalized height-8 SubrootPages

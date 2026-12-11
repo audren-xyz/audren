@@ -6017,3 +6017,340 @@ test('28. Round 20 SDK regression: partial slippage-only refresh preserves provi
   assert.equal(rebuilt.swapInstruction.programId, JUP_PROG);
   assert.equal(buildCalls, 2);
 });
+
+test('29. Round 35 scaling & aggregator regressions: SubrootMerkleCache, constant-root spend, tamper rejection, strict onlyDirectRoutes & Titan intermediate discovery', async () => {
+  const {
+    AUDREN_AUDITED_SWAP_ROUTERS,
+    CLASSIC_TOKEN_PROGRAM_ID,
+    CompactWalletStore,
+    NF_PAGE_LEN,
+    NF_PAGE_MAGIC,
+    ROOT_HISTORY_LEN,
+    ROOTS_MAGIC,
+    TREE_MAGIC,
+    TREE_STATE_LEN,
+    TR_OFF_NF_COUNT,
+    WSOL_MINT,
+    base58Decode,
+    buildVerifiedOwnedNote,
+    computeAGlobalCompressed,
+    computeBinaryChunk256RootAndSiblings,
+    createBloxrouteSwapAdapter,
+    createJupiterSwapAdapter,
+    createTitanSwapAdapter,
+    deriveAssociatedTokenAddressSync,
+    deriveEscrowPdaSync,
+    deriveKeysFromSeed,
+    deriveNfPagePdaSync,
+    deriveRootsPdaSync,
+    deriveStealthOwner,
+    deriveTreePdaSync,
+    exportFullViewingKey,
+    frFromBeBytesStrict,
+    frToBeBytes,
+    poseidon2Node,
+    syncCompactWalletStore,
+  } = await import('../dist/index.js');
+  const { createHash } = await import('node:crypto');
+
+  // 1) SubrootMerkleCache: warm sync, incremental extension, prefix reuse, constant-root spend,
+  //    in-place subroot tamper, frontier tamper, and truncation rejection.
+  const fill = (i) => {
+    const h = createHash('sha256').update(`sdk-cache-r35-${i}`).digest();
+    h[0] &= 0x3f;
+    return new Uint8Array(h);
+  };
+  const reduce = (vals) => {
+    let layer = vals.map((b) => frFromBeBytesStrict(b));
+    while (layer.length > 1) {
+      const next = [];
+      for (let i = 0; i < layer.length; i += 2) next.push(poseidon2Node(layer[i], layer[i + 1]));
+      layer = next;
+    }
+    return frToBeBytes(layer[0]);
+  };
+  const enc = (s) => new TextEncoder().encode(s);
+  const seed = new Uint8Array(32).fill(0x5a);
+  const keys = deriveKeysFromSeed(seed);
+  const fvk = exportFullViewingKey(keys);
+  const mintBytes = base58Decode(WSOL_MINT);
+  const { computeDepositBundle, computeDepositUserPre, deriveAssetId } = await import('../dist/index.js');
+  const assetId = deriveAssetId(mintBytes);
+  const stealthFr = deriveStealthOwner(keys.spendPk, 101n);
+  const leaf0 = frToBeBytes(
+    computeDepositBundle(computeDepositUserPre(stealthFr, 202n), assetId, 10_000_000n, 0n),
+  );
+  const chunk0 = computeBinaryChunk256RootAndSiblings(
+    [frFromBeBytesStrict(leaf0), ...Array.from({ length: 255 }, (_, i) => frFromBeBytesStrict(fill(1000 + i)))],
+    0,
+  );
+  const note0 = buildVerifiedOwnedNote({
+    poolId: 0,
+    fvk,
+    memoIndex: 0n,
+    meta: { bundleIndex: 0, bundleKind: 0, slotInBundle: 0 },
+    dec: {
+      tweak: frToBeBytes(101n),
+      blinding: frToBeBytes(202n),
+      mint: mintBytes,
+      amount: 10_000_000n,
+      stealthOwner: frToBeBytes(stealthFr),
+      isDynamic: false,
+      isRefund: false,
+      paymentId: new Uint8Array(14),
+    },
+    bundleLeafBe: leaf0,
+    siblingRecord: null,
+  });
+  note0.frozenIntraSiblings = chunk0.siblings.map(frToBeBytes);
+  note0.authenticated = true;
+
+  const subroots63 = Array.from({ length: 63 }, (_, i) => (i === 0 ? frToBeBytes(chunk0.root) : fill(2000 + i)));
+  const frontier255 = Array.from({ length: 255 }, (_, i) => fill(3000 + i));
+  const buildHeads = (hTop, subroots, frontier, nfCount = 0n) => {
+    const N = (1n << BigInt(hTop + 1)) - 1n;
+    const subN = Number(N >> 8n);
+    const fStart = N - 255n;
+    const tree = new Uint8Array(TREE_STATE_LEN);
+    const rt = new Uint8Array(ROOT_HISTORY_LEN);
+    tree.set(enc(TREE_MAGIC), 0);
+    tree[8] = 2;
+    rt.set(enc(ROOTS_MAGIC), 0);
+    rt[8] = 2;
+    const tv = new DataView(tree.buffer);
+    const rv = new DataView(rt.buffer);
+    for (const off of [16, 32, 72]) tv.setBigUint64(off, N, true);
+    tv.setBigUint64(TR_OFF_NF_COUNT, nfCount, true);
+    tv.setBigUint64(56, BigInt(subN), true);
+    tv.setBigUint64(64, 10n, true);
+    const peaks = Array(52).fill(0n);
+    let offset = 0;
+    for (let j = hTop; j >= 0; j--) {
+      const size = 2 ** j;
+      const pk = reduce(
+        j >= 8
+          ? subroots.slice(offset / 256, offset / 256 + size / 256)
+          : frontier.slice(offset - Number(fStart), offset - Number(fStart) + size),
+      );
+      tree[80 + j] = tree[106 + j] = 1;
+      tree.set(pk, 144 + j * 64);
+      tree.set(pk, 1808 + j * 64);
+      peaks[j * 2] = frFromBeBytesStrict(pk);
+      offset += size;
+    }
+    const ag = computeAGlobalCompressed(peaks);
+    rt.set(ag, 96);
+    rt.set(ag, 5920);
+    rt.set(fill(9000), 64);
+    rt.set(fill(9000), 5920 + 48);
+    rv.setUint16(20, 1, true);
+    rv.setUint16(22, 1, true);
+    for (const [off, val] of [
+      [32, 500n],
+      [40, 10n],
+      [48, 480n],
+      [56, 32n],
+      [96 + 48, 500n],
+      [5920 + 80, 480n],
+    ]) {
+      rv.setBigUint64(off, val, true);
+    }
+    return { tree, rt, N, fStart };
+  };
+
+  const h12 = buildHeads(12, subroots63.slice(0, 31), frontier255, 0n);
+  const store12 = new CompactWalletStore(0);
+  store12.finalizedSubroots = subroots63.slice(0, 31).map((b) => new Uint8Array(b));
+  store12.frontierBundleStart = h12.fStart;
+  store12.frontierBundles = frontier255.map((b) => new Uint8Array(b));
+  store12.nextMemoIndex = h12.N;
+  store12.notes = [note0];
+
+  const fetch12 = async (addrs) => {
+    assert.deepEqual(addrs, [deriveTreePdaSync(0).address, deriveRootsPdaSync(0).address]);
+    return [h12.tree.slice(), h12.rt.slice()];
+  };
+  const s1 = await syncCompactWalletStore(store12, fvk, fetch12);
+  assert.equal(s1.fullyCaughtUp, true);
+  assert.equal(store12.notes[0].spent, false);
+  const s2 = await syncCompactWalletStore(store12, fvk, fetch12);
+  assert.equal(s2.fullyCaughtUp, true);
+
+  // Constant-root spend: identical GlobalRootHistory & peaks, nfCount advances 0 -> 1.
+  const h12Spent = buildHeads(12, subroots63.slice(0, 31), frontier255, 1n);
+  assert.deepEqual(h12Spent.rt, h12.rt);
+  const nfPage = new Uint8Array(NF_PAGE_LEN);
+  nfPage.set(enc(NF_PAGE_MAGIC), 0);
+  nfPage[8] = 2;
+  new DataView(nfPage.buffer).setUint16(10, 1, true);
+  nfPage.set(store12.notes[0].nullifier.subarray(0, 16), 64);
+  const fetch12Spent = async (addrs) => {
+    if (addrs.length === 2) return [h12Spent.tree.slice(), h12Spent.rt.slice()];
+    assert.deepEqual(addrs, [deriveNfPagePdaSync(0, 0n).address]);
+    return [nfPage.slice()];
+  };
+  const sSpent = await syncCompactWalletStore(store12, fvk, fetch12Spent);
+  assert.equal(sSpent.fullyCaughtUp, true);
+  assert.equal(sSpent.markedSpent, 1);
+  assert.equal(store12.notes[0].spent, true);
+  assert.equal(store12.nextNfIndex, 1n);
+  const sSpentAgain = await syncCompactWalletStore(store12, fvk, fetch12Spent);
+  assert.equal(sSpentAgain.markedSpent, 0);
+  assert.equal(store12.notes[0].spent, true);
+
+  // Incremental extension 31 -> 63 subroots + in-place tamper rejection (subroot & frontier).
+  const h13 = buildHeads(13, subroots63, frontier255, 0n);
+  const store13 = CompactWalletStore.fromJSON(store12.toJSON());
+  store13.notes[0].spent = false;
+  store13.notes[0].spentNfIndex = null;
+  store13.nextNfIndex = 0n;
+  store13.verifiedNfHorizon = 0n;
+  store13.finalizedSubroots = subroots63.map((b) => new Uint8Array(b));
+  store13.frontierBundleStart = h13.fStart;
+  store13.nextMemoIndex = h13.N;
+  const fetch13 = async () => [h13.tree.slice(), h13.rt.slice()];
+  const s13 = await syncCompactWalletStore(store13, fvk, fetch13);
+  assert.equal(s13.fullyCaughtUp, true);
+
+  // Flip 1 bit in-place in finalizedSubroots[0] -> MUST invalidate cache & throw!
+  const tamperedSubroot = store13.clone();
+  tamperedSubroot.finalizedSubroots[0][31] ^= 1;
+  await assert.rejects(
+    () => syncCompactWalletStore(tamperedSubroot, fvk, fetch13),
+    /disagree with TreeState live peak/i,
+  );
+  // Flip 1 bit in-place in frontierBundles[0] -> MUST invalidate frontier cache & throw!
+  const tamperedFrontier = store13.clone();
+  tamperedFrontier.frontierBundles[0][31] ^= 1;
+  await assert.rejects(
+    () => syncCompactWalletStore(tamperedFrontier, fvk, fetch13),
+    /disagree with TreeState live peak/i,
+  );
+
+  // 2) Codex R34 #1: bloXroute & Jupiter MUST reject multi-hop routes when onlyDirectRoutes=true.
+  const JUP_MINT = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN';
+  const USDC_MINT = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+  const JITOSOL_MINT = 'J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn';
+  const USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+  const ESCROW0 = deriveEscrowPdaSync(0, 0).address;
+  const bloxAdapter = createBloxrouteSwapAdapter({
+    apiUrl: 'https://bloxroute.example.test',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputAmount: '100000000',
+          outputAmount: '1500000',
+          outputAmountMin: '1492500',
+          routeSteps: [
+            { platform: 'Whirlpool', inputMint: JUP_MINT, outputMint: USDC_MINT, inputAmount: '100000000', outputAmount: '50000000' },
+            { platform: 'Raydium', inputMint: USDC_MINT, outputMint: JITOSOL_MINT, inputAmount: '50000000', outputAmount: '1500000' },
+          ],
+          swapInstruction: {
+            programId: AUDREN_AUDITED_SWAP_ROUTERS[0],
+            accounts: [
+              { pubkey: ESCROW0, isSigner: true, isWritable: false },
+              { pubkey: deriveAssociatedTokenAddressSync(ESCROW0, JUP_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+              { pubkey: deriveAssociatedTokenAddressSync(ESCROW0, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+              { pubkey: deriveAssociatedTokenAddressSync(ESCROW0, JITOSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+            ],
+            data: 'AQID',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      bloxAdapter.quote({
+        inputMint: JUP_MINT,
+        outputMint: JITOSOL_MINT,
+        amount: '100000000',
+        slippageBps: 50,
+        escrowPubkey: ESCROW0,
+        onlyDirectRoutes: true,
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+    'Codex R34 #1: bloXroute must reject 2-hop route when onlyDirectRoutes=true',
+  );
+  const jupAdapter = createJupiterSwapAdapter({
+    apiUrl: 'https://jup.example.test',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: JUP_MINT,
+          outputMint: JITOSOL_MINT,
+          inAmount: '100000000',
+          outAmount: '1500000',
+          otherAmountThreshold: '1492500',
+          slippageBps: 50,
+          routePlan: [
+            { swapInfo: { label: 'Orca', inputMint: JUP_MINT, outputMint: USDC_MINT, inAmount: '100000000', outAmount: '50000000' }, percent: 100 },
+            { swapInfo: { label: 'Meteora', inputMint: USDC_MINT, outputMint: JITOSOL_MINT, inAmount: '50000000', outAmount: '1500000' }, percent: 100 },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      jupAdapter.quote({
+        inputMint: JUP_MINT,
+        outputMint: JITOSOL_MINT,
+        amount: '100000000',
+        slippageBps: 50,
+        escrowPubkey: ESCROW0,
+        onlyDirectRoutes: true,
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+  );
+
+  // 3) Codex R34 #4: Titan quote omitting `steps` still surfaces intermediate WSOL escrow ATA
+  //    on `rawQuote.intermediateMints` AND rejects when `onlyDirectRoutes=true`.
+  const titanAccounts = [
+    { pubkey: ESCROW0, isSigner: true, isWritable: false },
+    ...[USDC_MINT, WSOL_MINT, USDT_MINT].map((m) => ({
+      pubkey: deriveAssociatedTokenAddressSync(ESCROW0, m, CLASSIC_TOKEN_PROGRAM_ID).address,
+      isSigner: false,
+      isWritable: true,
+    })),
+  ];
+  const titanAdapter = createTitanSwapAdapter({
+    apiUrl: 'https://titan.example.test',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: USDC_MINT,
+          outputMint: USDT_MINT,
+          quotes: {
+            orca: {
+              inAmount: '100',
+              outAmount: '100',
+              instructions: [{ p: AUDREN_AUDITED_SWAP_ROUTERS[3], a: titanAccounts, d: 'AQID' }],
+            },
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  const titanQ = await titanAdapter.quote({
+    inputMint: USDC_MINT,
+    outputMint: USDT_MINT,
+    amount: '100',
+    slippageBps: 50,
+    escrowPubkey: ESCROW0,
+  });
+  assert.deepEqual(titanQ.rawQuote.intermediateMints, [WSOL_MINT]);
+  assert.equal(titanQ.rawQuote.routeStepsSynthetic, true);
+  await assert.rejects(
+    () =>
+      titanAdapter.quote({
+        inputMint: USDC_MINT,
+        outputMint: USDT_MINT,
+        amount: '100',
+        slippageBps: 50,
+        escrowPubkey: ESCROW0,
+        onlyDirectRoutes: true,
+      }),
+    /multi-hop route.*onlyDirectRoutes=true/i,
+  );
+});

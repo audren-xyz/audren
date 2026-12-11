@@ -994,11 +994,24 @@ export function extractSwapRouteIntermediateMints(params: {
       mints.add(v)
     }
   }
-  const walk = (node: unknown, depth: number) => {
+  const rawRec =
+    rawQuote && typeof rawQuote === 'object' && !Array.isArray(rawQuote)
+      ? (rawQuote as Record<string, unknown>)
+      : null
+  const routeStepsSynthetic = rawRec?.routeStepsSynthetic === true
+  const hasExplicitPrebuiltIntermediates = Array.isArray(rawRec?.intermediateMints)
+  if (hasExplicitPrebuiltIntermediates) {
+    // Codex R34 #4: Prebuilt SDK adapters (Titan, OKX, bloXroute) run `discoverIntermediateEscrowAtas`
+    // directly on the actual swap instruction at quote time and publish authoritative `intermediateMints`.
+    hasExplicitRoute = true
+    for (const m of rawRec!.intermediateMints as unknown[]) addMint(m)
+  }
+
+  const walk = (node: unknown, depth: number, countAsExplicit: boolean) => {
     if (depth > 10 || !node || typeof node !== 'object') return
     if (Array.isArray(node)) {
-      if (node.length > 0) hasExplicitRoute = true
-      for (const item of node) walk(item, depth + 1)
+      if (node.length > 0 && countAsExplicit) hasExplicitRoute = true
+      for (const item of node) walk(item, depth + 1, countAsExplicit)
       return
     }
     const rec = node as Record<string, unknown>
@@ -1010,29 +1023,53 @@ export function extractSwapRouteIntermediateMints(params: {
     addMint(rec.toTokenAddress)
     addMint(rec.tokenContractAddress)
     if (rec.swapInfo) {
-      hasExplicitRoute = true
-      walk(rec.swapInfo, depth + 1)
+      if (countAsExplicit) hasExplicitRoute = true
+      walk(rec.swapInfo, depth + 1, countAsExplicit)
     }
-    if (rec.routePlan) walk(rec.routePlan, depth + 1)
-    if (rec.route) walk(rec.route, depth + 1)
-    if (rec.routerResult) walk(rec.routerResult, depth + 1)
-    if (rec.steps) walk(rec.steps, depth + 1)
-    if (rec.routeSteps) walk(rec.routeSteps, depth + 1)
-    if (rec.legs) walk(rec.legs, depth + 1)
-    if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1)
-    if (rec.subRouterList) walk(rec.subRouterList, depth + 1)
-    if (rec.fromToken) walk(rec.fromToken, depth + 1)
-    if (rec.toToken) walk(rec.toToken, depth + 1)
-    if (Array.isArray(rec.instructions) && rec.instructions.length > 0) {
-      hasExplicitRoute = true
-    }
+    if (rec.routePlan) walk(rec.routePlan, depth + 1, countAsExplicit)
+    if (rec.route) walk(rec.route, depth + 1, countAsExplicit)
+    if (rec.routerResult) walk(rec.routerResult, depth + 1, countAsExplicit)
+    if (rec.steps) walk(rec.steps, depth + 1, true)
+    if (rec.routeSteps) walk(rec.routeSteps, depth + 1, true)
+    if (rec.legs) walk(rec.legs, depth + 1, true)
+    if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1, true)
+    if (rec.subRouterList) walk(rec.subRouterList, depth + 1, true)
+    if (rec.fromToken) walk(rec.fromToken, depth + 1, countAsExplicit)
+    if (rec.toToken) walk(rec.toToken, depth + 1, countAsExplicit)
   }
 
+  // Codex R34 #4: Detect raw prebuilt quotes lacking real step arrays (e.g. Titan `route.instructions`
+  // with omitted `steps`, bloXroute with empty `routeSteps`, or OKX with empty `dexRouterList`) so a
+  // synthesized 1-leg `routePlan` fallback never masks missing WSOL intermediates when `intermediateMints`
+  // was not already populated by the SDK adapter.
+  const rawRouteObj =
+    rawRec?.route && typeof rawRec.route === 'object' && !Array.isArray(rawRec.route)
+      ? (rawRec.route as Record<string, unknown>)
+      : null
+  const rawRouterResult =
+    rawRec?.routerResult &&
+    typeof rawRec.routerResult === 'object' &&
+    !Array.isArray(rawRec.routerResult)
+      ? (rawRec.routerResult as Record<string, unknown>)
+      : null
+  const lacksRealPrebuiltSteps =
+    !hasExplicitPrebuiltIntermediates &&
+    (routeStepsSynthetic ||
+      (rawRouteObj !== null &&
+        Array.isArray(rawRouteObj.instructions) &&
+        (!Array.isArray(rawRouteObj.steps) || rawRouteObj.steps.length === 0)) ||
+      (rawRec !== null &&
+        rawRec.swapInstruction !== undefined &&
+        (!Array.isArray(rawRec.routeSteps) || rawRec.routeSteps.length === 0)) ||
+      (rawRouterResult !== null &&
+        (!Array.isArray(rawRouterResult.dexRouterList) ||
+          rawRouterResult.dexRouterList.length === 0)))
+
   if (Array.isArray(routePlan) && routePlan.length > 0) {
-    walk(routePlan, 0)
+    walk(routePlan, 0, !lacksRealPrebuiltSteps)
   }
-  if (rawQuote && typeof rawQuote === 'object') {
-    walk(rawQuote, 0)
+  if (rawRec) {
+    walk(rawRec, 0, !lacksRealPrebuiltSteps)
   }
   return { intermediateMints: Array.from(mints), hasExplicitRoute }
 }
@@ -1157,7 +1194,14 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     if (maxBudget !== undefined && need1 > maxBudget) {
       return { matched: false }
     }
-    if (totalIn === need1 && curSelOmit === omit) {
+    // Codex R34 #2: A 1-note selection (`selOmit === true`) can validly execute as `omit === false`
+    // (1 real note + 1 dummy nullifier, matching default privacy mode), whereas a 2-note selection
+    // (`selOmit === false`) can NEVER run as `omit === true`. Accepting `!omit || selOmit` lets
+    // `[202_789_975, 110M, 92_789_975]` settle at exact `1-out / omitNf1=false` fee `2_789_975`
+    // instead of failing `AMOUNT_TOO_SMALL` or overpaying `2-out` `3_834_569`.
+    const canRunWithOmit = (selOmit: boolean) => !omit || selOmit
+    if (totalIn === need1 && canRunWithOmit(curSelOmit)) {
+      curSelOmit = omit
       curOmit = omit
       curQuote = q1.q
       curFee = q1.fee
@@ -1165,7 +1209,7 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
       return { matched: true }
     }
     if (!allowExpand) return { matched: false }
-    if (hintExp && hintExp.totalIn === need1 && hintExp.omitNf1 === omit) {
+    if (hintExp && hintExp.totalIn === need1 && canRunWithOmit(hintExp.omitNf1)) {
       totalIn = hintExp.totalIn
       curSel = hintExp.selection
       curSelOmit = omit
@@ -1177,7 +1221,7 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     }
     const exp1 = await selectForNeed(need1)
     if (!isActive() || !exp1) return { matched: false, exp: null }
-    if (exp1.totalIn === need1 && exp1.omitNf1 === omit) {
+    if (exp1.totalIn === need1 && canRunWithOmit(exp1.omitNf1)) {
       totalIn = exp1.totalIn
       curSel = exp1.selection
       curSelOmit = omit
@@ -1244,15 +1288,18 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     }
   }
 
-  if (curOut === 2 && totalIn <= amount + curFee) {
-    await tryZeroChangeOneOutput(false)
-    if (!isActive()) return { status: 'aborted' }
-  } else if (curOut === 2 && totalIn > amount + curFee && allowOmitNf1 === true) {
-    // Economy mode (Codex R33 #3): Even when a large single note covers `amount + fee(2)` with
-    // change (e.g. `[250M, 110M, 92_789_975]` at `200M`), check whether a strictly cheaper exact
-    // 1-output zero-change selection exists (1-note or 2-note) before settling for 2 outputs.
-    await tryZeroChangeOneOutput(true, curFee)
-    if (!isActive()) return { status: 'aborted' }
+  if (curOut === 2) {
+    if (allowOmitNf1 === true && totalIn >= amount + curFee) {
+      // Economy mode (Codex R33 #3 + Codex R34 #3): Check whether a strictly cheaper exact
+      // 1-output zero-change selection exists (1-note or 2-note) BOTH when `totalIn > amount + curFee`
+      // AND at exact equality `totalIn === amount + curFee` (e.g. `[203_407_201, 110M, 92_789_975]`).
+      await tryZeroChangeOneOutput(true, curFee)
+      if (!isActive()) return { status: 'aborted' }
+    }
+    if (curOut === 2 && totalIn <= amount + curFee) {
+      await tryZeroChangeOneOutput(false)
+      if (!isActive()) return { status: 'aborted' }
+    }
   }
 
   for (let pass = 0; pass < 4; pass++) {
@@ -1286,7 +1333,11 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     const nextOmit = curSelOmit
     const nextOut: 1 | 2 = totalIn > amount + curFee ? 2 : 1
     if (nextOmit === curOmit && nextOut <= curOut) {
-      if (nextOut < curOut && totalIn <= amount + curFee) {
+      if (curOut === 2 && allowOmitNf1 === true && totalIn >= amount + curFee) {
+        await tryZeroChangeOneOutput(true, curFee)
+        if (!isActive()) return { status: 'aborted' }
+      }
+      if (curOut === 2 && nextOut < curOut && totalIn <= amount + curFee) {
         await tryZeroChangeOneOutput(false)
         if (!isActive()) return { status: 'aborted' }
       }
