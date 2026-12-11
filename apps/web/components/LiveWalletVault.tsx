@@ -192,6 +192,7 @@ import {
   convergeInputSideExecFeeQuote,
   createExactPositiveChangeFinder,
   createKaminoMergedBudgetSpec,
+  extractSwapRouteIntermediateMints,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
   grossUpT22Fee,
@@ -2035,7 +2036,7 @@ export function LiveWalletVault({
   } | null>(null)
   const [swapFeeBlock, setSwapFeeBlock] = useState<{
     uiKey: string
-    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded'
+    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded' | 'zero_net_output'
     message: string
   } | null>(null)
   const [swapFeeResolvedUiKey, setSwapFeeResolvedUiKey] = useState<string | null>(null)
@@ -4624,7 +4625,11 @@ export function LiveWalletVault({
   const activeSwapFeePreview =
     useRelayer && swapFeePreview && swapFeePreview.uiKey === currentSwapUiKey ? swapFeePreview : null
   const activeSwapFeeBlock =
-    useRelayer && swapFeeBlock && swapFeeBlock.uiKey === currentSwapUiKey ? swapFeeBlock : null
+    swapFeeBlock &&
+    swapFeeBlock.uiKey === currentSwapUiKey &&
+    (useRelayer || swapFeeBlock.kind === 'zero_net_output')
+      ? swapFeeBlock
+      : null
   const isSwapFeeBlocked = Boolean(activeSwapFeeBlock)
 
   // Detect when user entered an amount covered by total shielded balance but requiring >2 notes
@@ -4633,11 +4638,11 @@ export function LiveWalletVault({
     const rawStr = tab === 'send' ? sendAmount : tab === 'withdraw' ? withdrawAmount : tab === 'swap' ? swapAmount : ''
     const req = parseUnits(rawStr, activeMintDecimals)
     if (!req || req <= 0n) return false
+    if (tab === 'swap' && isSwapFeeBlocked) return false
     if (tab === 'swap' && useRelayer) {
-      // Codex R31 #1 & #4 + R32 #3/#4: Use the exact note-fingerprinted Swap fee preview
+      // Codex R31 #1 & #4 + R32 #3/#4 + R33 #2: Use the exact note-fingerprinted Swap fee preview
       // (`consolidationTarget`) so directly fundable spends never consolidate, and blocked /
       // stale / pending relayed swaps never dispatch wasted paid merges.
-      if (isSwapFeeBlocked) return false
       if (activeSwapFeePreview) {
         if (activeSwapFeePreview.consolidationTarget !== undefined) {
           return activeSwapFeePreview.consolidationTarget !== null
@@ -4708,8 +4713,12 @@ export function LiveWalletVault({
       !isSwapFeeBlocked,
   )
 
-  // Codex R32 #1: Shared on-chain ATA existence probe matching `worker/index.ts` (`/api/swap/instructions`)
-  // so Swap Preview and Swap Max include exact missing vault/escrow/intermediate ATA setup fees.
+  // Codex R32 #1 + R33 #4/#5: Shared on-chain ATA existence probe matching `worker/index.ts`
+  // (`/api/swap/instructions`) and `discoverIntermediateEscrowAtas` across all 6 aggregators:
+  // - Walks Jupiter `routePlan`, Titan `route.steps`/`route.instructions`, OKX `dexRouterList`, etc.
+  // - Only falls back to conservative WSOL intermediate when NO explicit route is known yet.
+  // - Probes BOTH Classic and Token-2022 escrow ATAs in the same RPC batch for uncached intermediate
+  //   mints so an initialized Token-2022 intermediate ATA is never miscounted as missing.
   const probeSwapMissingAtas = useCallback(
     async (params: {
       targetCluster: SolanaCluster
@@ -4719,6 +4728,7 @@ export function LiveWalletVault({
       outTokenProgram?: string
       shardId: number
       routePlan?: readonly unknown[]
+      rawQuote?: unknown
       conservativeWsolIntermediate?: boolean
     }): Promise<{
       missingAtaCount: number
@@ -4733,6 +4743,7 @@ export function LiveWalletVault({
         outTokenProgram,
         shardId,
         routePlan = [],
+        rawQuote,
         conservativeWsolIntermediate = false,
       } = params
       const inTp =
@@ -4748,66 +4759,80 @@ export function LiveWalletVault({
         CLASSIC_TOKEN_PROGRAM_ID
       const vaultAuth = deriveVaultAuthPdaSync(0).address
       const escrowPda = deriveEscrowPdaSync(0, shardId).address
-      const ataAddrs: string[] = []
-      const ataMints: string[] = []
-      const ataIsIntermediate: boolean[] = []
-      const seenAtaAddrs = new Set<string>()
-      const pushAtaProbe = (addr: string, mintStr: string, isIntermediate = false) => {
-        if (seenAtaAddrs.has(addr)) return
-        seenAtaAddrs.add(addr)
-        ataAddrs.push(addr)
-        ataMints.push(mintStr)
-        ataIsIntermediate.push(isIntermediate)
+      const probeEntries: Array<{ addrs: string[]; mint: string; isIntermediate: boolean }> = []
+      const seenKey = new Set<string>()
+      const pushEntry = (addrs: string[], mintStr: string, isIntermediate = false) => {
+        const deduped = Array.from(new Set(addrs))
+        const key = deduped.join('|')
+        if (!key || seenKey.has(key)) return
+        seenKey.add(key)
+        probeEntries.push({ addrs: deduped, mint: mintStr, isIntermediate })
       }
-      pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, inMint, inTp).address, inMint)
+      pushEntry([deriveAssociatedTokenAddressSync(vaultAuth, inMint, inTp).address], inMint)
       if (outMint && outMint !== inMint) {
-        pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, outMint, outTp).address, outMint)
-        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, outMint, outTp).address, outMint)
+        pushEntry([deriveAssociatedTokenAddressSync(vaultAuth, outMint, outTp).address], outMint)
+        pushEntry([deriveAssociatedTokenAddressSync(escrowPda, outMint, outTp).address], outMint)
       }
-      pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, inMint, inTp).address, inMint)
-      const intermediateMints = new Set<string>()
-      for (const legRaw of routePlan) {
-        if (!legRaw || typeof legRaw !== 'object') continue
-        const leg = legRaw as {
-          inputMint?: unknown
-          outputMint?: unknown
-          swapInfo?: { inputMint?: unknown; outputMint?: unknown }
-        }
-        for (const m of [
-          leg.swapInfo?.inputMint,
-          leg.swapInfo?.outputMint,
-          leg.inputMint,
-          leg.outputMint,
-        ]) {
-          if (typeof m === 'string' && isValidSolanaPubkey(m) && m !== inMint && m !== outMint) {
-            intermediateMints.add(m)
-          }
-        }
-      }
+      pushEntry([deriveAssociatedTokenAddressSync(escrowPda, inMint, inTp).address], inMint)
+
+      const { intermediateMints, hasExplicitRoute } = extractSwapRouteIntermediateMints({
+        inMint,
+        outMint,
+        routePlan,
+        rawQuote,
+        isValidPubkey: isValidSolanaPubkey,
+      })
+      const targetIntermediates = [...intermediateMints]
       if (
-        intermediateMints.size === 0 &&
+        targetIntermediates.length === 0 &&
+        !hasExplicitRoute &&
         conservativeWsolIntermediate &&
         outMint &&
         inMint !== WSOL_MINT &&
         outMint !== WSOL_MINT
       ) {
-        intermediateMints.add(WSOL_MINT)
+        targetIntermediates.push(WSOL_MINT)
       }
-      for (const midMint of intermediateMints) {
-        const midTp =
-          tokenMetaRef.current[midMint]?.tokenProgram ??
-          WELL_KNOWN_TOKENS[midMint]?.tokenProgram ??
-          CLASSIC_TOKEN_PROGRAM_ID
-        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, midMint, midTp).address, midMint, true)
+      for (const midMint of targetIntermediates) {
+        const knownMidTp =
+          tokenMetaRef.current[midMint]?.tokenProgram ?? WELL_KNOWN_TOKENS[midMint]?.tokenProgram
+        if (knownMidTp) {
+          pushEntry(
+            [deriveAssociatedTokenAddressSync(escrowPda, midMint, knownMidTp).address],
+            midMint,
+            true,
+          )
+        } else {
+          // Uncached intermediate mint: check BOTH Classic & Token-2022 escrow ATAs in one batch.
+          pushEntry(
+            [
+              deriveAssociatedTokenAddressSync(escrowPda, midMint, CLASSIC_TOKEN_PROGRAM_ID).address,
+              deriveAssociatedTokenAddressSync(escrowPda, midMint, TOKEN_2022_PROGRAM_ID).address,
+            ],
+            midMint,
+            true,
+          )
+        }
+      }
+      const flatAddrs: string[] = []
+      const addrIndex = new Map<string, number>()
+      for (const entry of probeEntries) {
+        for (const addr of entry.addrs) {
+          if (!addrIndex.has(addr)) {
+            addrIndex.set(addr, flatAddrs.length)
+            flatAddrs.push(addr)
+          }
+        }
       }
       const fetcher = createWorkerBatchFetcher(targetCluster)
-      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => null))
+      const ataRes = await fetcher(flatAddrs).catch(() => flatAddrs.map(() => null))
       const extraAtaMints: string[] = []
       let intermediateMissingCount = 0
-      for (let i = 0; i < ataAddrs.length; i++) {
-        if (!ataRes[i]) {
-          extraAtaMints.push(ataMints[i]!)
-          if (ataIsIntermediate[i]) intermediateMissingCount += 1
+      for (const entry of probeEntries) {
+        const exists = entry.addrs.some((addr) => Boolean(ataRes[addrIndex.get(addr)!]))
+        if (!exists) {
+          extraAtaMints.push(entry.mint)
+          if (entry.isIntermediate) intermediateMissingCount += 1
         }
       }
       return {
@@ -5027,62 +5052,78 @@ export function LiveWalletVault({
                 outTokenProgram: hydratedOutTp,
                 shardId,
                 routePlan: activeRawPlan,
-                conservativeWsolIntermediate: activeRawPlan.length === 0,
+                rawQuote: activePayloadQuote,
+                conservativeWsolIntermediate: true,
               }),
             ])
             if (!isSwapQuoteStillActive()) return
             let probedSwapAtas = initialProbedAtas
-            let attemptedDirectReroute = false
-            const tryAdoptDirectSwapRoute = async (maxAllowedIntermediates: number): Promise<boolean> => {
-              if (attemptedDirectReroute) return false
-              attemptedDirectReroute = true
-              try {
-                const directRes = await fetch('/api/swap/quote', {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  signal: controller.signal,
-                  body: JSON.stringify({
-                    cluster: targetCluster,
-                    provider: providerChoice,
-                    poolId: 0,
-                    shardId,
-                    inputMint: inMint,
-                    outputMint: outMint,
-                    amount: rawAmt.toString(),
-                    slippageBps: safeSlippage,
-                    onlyDirectRoutes: true,
-                  }),
-                })
-                const directQ = (await directRes.json().catch(() => ({}))) as Record<string, unknown>
-                if (!isSwapQuoteStillActive()) return false
-                if (
-                  directRes.ok &&
-                  typeof directQ.outAmount === 'string' &&
-                  parseBigIntSafe(directQ.outAmount) !== null
-                ) {
-                  const directPayload =
-                    directQ.rawQuote &&
-                    typeof directQ.rawQuote === 'object' &&
-                    !Array.isArray(directQ.rawQuote)
-                      ? (directQ.rawQuote as Record<string, unknown>)
-                      : directQ
-                  const directPlan = Array.isArray(directQ.routePlan)
-                    ? (directQ.routePlan as unknown[])
-                    : Array.isArray(directPayload.routePlan)
-                      ? (directPayload.routePlan as unknown[])
-                      : []
-                  const directProbed = await probeSwapMissingAtas({
-                    targetCluster,
-                    inMint,
-                    inTokenProgram: hydratedInTp,
-                    outMint,
-                    outTokenProgram: hydratedOutTp,
-                    shardId,
-                    routePlan: directPlan,
-                    conservativeWsolIntermediate: false,
+            type DirectSwapCandidate = {
+              outAmt: string
+              provider: SwapAggregatorId
+              venue: string | null
+              payloadQuote: Record<string, unknown>
+              targetProgramId: string | undefined
+              rawPlan: unknown[]
+              probedAtas: {
+                missingAtaCount: number
+                extraAtaMints: string[]
+                intermediateMissingCount: number
+              }
+            }
+            let cachedDirectCandidate: DirectSwapCandidate | null | undefined = undefined
+            const probeDirectSwapCandidate = async (
+              maxAllowedIntermediates: number,
+            ): Promise<DirectSwapCandidate | null> => {
+              if (cachedDirectCandidate === undefined) {
+                cachedDirectCandidate = null
+                try {
+                  const directRes = await fetch('/api/swap/quote', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    signal: controller.signal,
+                    body: JSON.stringify({
+                      cluster: targetCluster,
+                      provider: providerChoice,
+                      poolId: 0,
+                      shardId,
+                      inputMint: inMint,
+                      outputMint: outMint,
+                      amount: rawAmt.toString(),
+                      slippageBps: safeSlippage,
+                      onlyDirectRoutes: true,
+                    }),
                   })
-                  if (!isSwapQuoteStillActive()) return false
-                  if (directProbed.intermediateMissingCount <= maxAllowedIntermediates) {
+                  const directQ = (await directRes.json().catch(() => ({}))) as Record<string, unknown>
+                  if (!isSwapQuoteStillActive()) return null
+                  if (
+                    directRes.ok &&
+                    typeof directQ.outAmount === 'string' &&
+                    parseBigIntSafe(directQ.outAmount) !== null
+                  ) {
+                    const directPayload =
+                      directQ.rawQuote &&
+                      typeof directQ.rawQuote === 'object' &&
+                      !Array.isArray(directQ.rawQuote)
+                        ? (directQ.rawQuote as Record<string, unknown>)
+                        : directQ
+                    const directPlan = Array.isArray(directQ.routePlan)
+                      ? (directQ.routePlan as unknown[])
+                      : Array.isArray(directPayload.routePlan)
+                        ? (directPayload.routePlan as unknown[])
+                        : []
+                    const directProbed = await probeSwapMissingAtas({
+                      targetCluster,
+                      inMint,
+                      inTokenProgram: hydratedInTp,
+                      outMint,
+                      outTokenProgram: hydratedOutTp,
+                      shardId,
+                      routePlan: directPlan,
+                      rawQuote: directPayload,
+                      conservativeWsolIntermediate: false,
+                    })
+                    if (!isSwapQuoteStillActive()) return null
                     const directProvider = (
                       typeof directQ.provider === 'string' &&
                       (directQ.provider === 'jupiter' ||
@@ -5106,25 +5147,49 @@ export function LiveWalletVault({
                       directPayload.routerProgramId.length > 0
                         ? directPayload.routerProgramId
                         : undefined
-                    activeOutAmt = directQ.outAmount
-                    activeResolvedProvider = directProvider
-                    activeFirstVenue = directVenue
-                    activePayloadQuote = directPayload
-                    activeQuoteTargetProgramId =
-                      directRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[directProvider]
-                    activeRawPlan = directPlan
-                    probedSwapAtas = directProbed
-                    setSwapQuoteOut(activeOutAmt)
-                    setSwapQuoteProvider(activeResolvedProvider)
-                    setSwapQuoteVenue(activeFirstVenue)
-                    setSwapQuoteRaw(activePayloadQuote)
-                    return true
+                    cachedDirectCandidate = {
+                      outAmt: directQ.outAmount,
+                      provider: directProvider,
+                      venue: directVenue,
+                      payloadQuote: directPayload,
+                      targetProgramId: directRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[directProvider],
+                      rawPlan: directPlan,
+                      probedAtas: directProbed,
+                    }
                   }
+                } catch {
+                  cachedDirectCandidate = null
                 }
-              } catch {
-                // Keep original quote if direct probe fails
               }
-              return false
+              if (
+                cachedDirectCandidate &&
+                cachedDirectCandidate.probedAtas.intermediateMissingCount <= maxAllowedIntermediates
+              ) {
+                return cachedDirectCandidate
+              }
+              return null
+            }
+            const commitDirectSwapCandidate = (cand: DirectSwapCandidate) => {
+              activeOutAmt = cand.outAmt
+              activeResolvedProvider = cand.provider
+              activeFirstVenue = cand.venue
+              activePayloadQuote = cand.payloadQuote
+              activeQuoteTargetProgramId = cand.targetProgramId
+              activeRawPlan = cand.rawPlan
+              probedSwapAtas = cand.probedAtas
+              setSwapQuoteOut(activeOutAmt)
+              setSwapQuoteProvider(activeResolvedProvider)
+              setSwapQuoteVenue(activeFirstVenue)
+              setSwapQuoteRaw(activePayloadQuote)
+            }
+            let committedDirectRoute = false
+            const tryAdoptDirectSwapRoute = async (maxAllowedIntermediates: number): Promise<boolean> => {
+              if (committedDirectRoute) return false
+              const cand = await probeDirectSwapCandidate(maxAllowedIntermediates)
+              if (!cand || !isSwapQuoteStillActive()) return false
+              committedDirectRoute = true
+              commitDirectSwapCandidate(cand)
+              return true
             }
             // Codex R32 #1 + #6: If the initial multi-hop route needs >2 missing intermediate
             // escrow ATAs (which Gateways reject 400 FIREWALL_REJECTED), immediately try the
@@ -5143,42 +5208,74 @@ export function LiveWalletVault({
                 return
               }
             }
-            const quoteSwapPreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) => {
-              try {
-                return await client.getFeeQuote({
-                  cluster: targetCluster,
-                  op: 'exec_escrow',
-                  mint: feeMint,
-                  amount: feeOnOutput ? activeOutAmt! : rawAmt.toString(),
-                  feeOnOutput,
-                  outputCount: outCnt,
-                  missingAtaCount: probedSwapAtas.missingAtaCount,
-                  ...(probedSwapAtas.extraAtaMints.length > 0
-                    ? { extraAtaMints: probedSwapAtas.extraAtaMints }
-                    : {}),
-                  omitNf1,
-                  ...(activeQuoteTargetProgramId ? { targetProgramId: activeQuoteTargetProgramId } : {}),
-                  ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
-                })
-              } catch (err) {
-                if (
-                  (info?.feeModel === 'free' || info?.feeModel === 'offchain') &&
-                  err instanceof AudrenGatewayError &&
-                  (err.status === 404 || err.code === 'NOT_FOUND')
-                ) {
-                  return {
-                    billingMode: 'sponsored' as const,
-                    feeMint,
-                    relayerFee: '0',
-                    minFlatFeeUnits: '0',
-                    feeBps: 0,
-                    maxFeeBps: null,
-                    reason: 'Zero-fee gateway (optional /v1/fee-quote not enabled).',
-                  } as unknown as Awaited<ReturnType<typeof client.getFeeQuote>>
+            const makeQuoteSwapOnce =
+              (
+                routeOutAmt: string,
+                routeProbed: { missingAtaCount: number; extraAtaMints: string[] },
+                routeTargetProgramId: string | undefined,
+              ) =>
+              async (outCnt: 1 | 2, omitNf1: boolean) => {
+                try {
+                  return await client.getFeeQuote({
+                    cluster: targetCluster,
+                    op: 'exec_escrow',
+                    mint: feeMint,
+                    amount: feeOnOutput ? routeOutAmt : rawAmt.toString(),
+                    feeOnOutput,
+                    outputCount: outCnt,
+                    missingAtaCount: routeProbed.missingAtaCount,
+                    ...(routeProbed.extraAtaMints.length > 0
+                      ? { extraAtaMints: routeProbed.extraAtaMints }
+                      : {}),
+                    omitNf1,
+                    ...(routeTargetProgramId ? { targetProgramId: routeTargetProgramId } : {}),
+                    ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
+                  })
+                } catch (err) {
+                  if (
+                    (info?.feeModel === 'free' || info?.feeModel === 'offchain') &&
+                    err instanceof AudrenGatewayError &&
+                    (err.status === 404 || err.code === 'NOT_FOUND')
+                  ) {
+                    return {
+                      billingMode: 'sponsored' as const,
+                      feeMint,
+                      relayerFee: '0',
+                      minFlatFeeUnits: '0',
+                      feeBps: 0,
+                      maxFeeBps: null,
+                      reason: 'Zero-fee gateway (optional /v1/fee-quote not enabled).',
+                    } as unknown as Awaited<ReturnType<typeof client.getFeeQuote>>
+                  }
+                  throw err
                 }
-                throw err
               }
+            const evalSwapSafetyCeiling = (routeOutAmt: string, feeAmt: bigint) => {
+              const parsedOutBig = parseBigIntSafe(routeOutAmt)!
+              const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
+              const previewGrossMin =
+                parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
+              let verdict = checkExecFeeSafetyCeiling({
+                relayerFee: feeAmt,
+                feeOnOutput,
+                amountIn: rawAmt,
+                grossMinOut: previewGrossMin,
+              })
+              // Codex R33 #2: Match `handleShieldedSwap` unconditionally — check Token-2022 net
+              // output > 0 on BOTH input-side AND output-side AND sponsored (fee = 0) swaps!
+              if (verdict === 'ok') {
+                const afterFeePreview =
+                  feeOnOutput && feeAmt > 0n ? previewGrossMin - feeAmt : previewGrossMin
+                const netAfterT22 = computeToken2022NetAmount(afterFeePreview, hydratedOutTransferFee)
+                if (netAfterT22 <= 0n) verdict = 'exceeds_output'
+              }
+              return verdict
             }
+            const quoteSwapPreviewOnce = (outCnt: 1 | 2, omitNf1: boolean) =>
+              makeQuoteSwapOnce(activeOutAmt!, probedSwapAtas, activeQuoteTargetProgramId)(
+                outCnt,
+                omitNf1,
+              )
             const selectSwapFrom = (ns: readonly OwnedNote[], need: bigint) =>
               selectInputNotesForMint(ns, need, {
                 economyMode: economySnap,
@@ -5287,19 +5384,43 @@ export function LiveWalletVault({
                   fq.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(fq.relayerFee || '0') ?? 0n)
                 return true
               }
-              // Codex R31 #1-#3 + Claude R31 #1 + R32 #1/#2: Unified exact input-side convergence.
-              const previewRes = await resolveExecInputSideFeePreview({
-                rawUnits: rawAmt,
-                economyMode: economySnap,
-                selectDirect: (v) => selectSwapFrom(notesSnap, v),
-                selectFromNotes: selectSwapFrom,
-                preferredNote: preferredSnap,
-                stableBundleIndex: stableBundleSnap,
-                resolveConsolidated: resolveSwapConsolidatedPreview,
-                canConsolidate: notesSnap.length > 2,
-                quoteOnce: quoteSwapPreviewOnce,
-                isActive: isSwapQuoteStillActive,
-              })
+              // Codex R31 #1-#3 + Claude R31 #1 + R32 #1/#2 + R33 #1: Unified exact input-side
+              // convergence, trying a direct 1-hop route BEFORE falling back to unfundable OR paid
+              // consolidation when missing intermediate ATAs inflated the multi-hop setup fee.
+              let previewRes: Awaited<
+                ReturnType<
+                  typeof resolveExecInputSideFeePreview<Awaited<ReturnType<typeof client.getFeeQuote>>>
+                >
+              >
+              try {
+                previewRes = await resolveExecInputSideFeePreview({
+                  rawUnits: rawAmt,
+                  economyMode: economySnap,
+                  selectDirect: (v) => selectSwapFrom(notesSnap, v),
+                  selectFromNotes: selectSwapFrom,
+                  preferredNote: preferredSnap,
+                  stableBundleIndex: stableBundleSnap,
+                  resolveConsolidated: resolveSwapConsolidatedPreview,
+                  canConsolidate: notesSnap.length > 2,
+                  quoteOnce: quoteSwapPreviewOnce,
+                  isActive: isSwapQuoteStillActive,
+                })
+              } catch (err) {
+                if (
+                  isAmountTooSmallGatewayError(err) &&
+                  probedSwapAtas.intermediateMissingCount > 0 &&
+                  !committedDirectRoute
+                ) {
+                  const adopted = await tryAdoptDirectSwapRoute(
+                    probedSwapAtas.intermediateMissingCount - 1,
+                  )
+                  if (!isSwapQuoteStillActive()) return false
+                  if (adopted) {
+                    return resolveActiveSwapFee()
+                  }
+                }
+                throw err
+              }
               if (!isSwapQuoteStillActive()) return false
               if (!previewRes) {
                 if (probedSwapAtas.intermediateMissingCount > 0) {
@@ -5312,6 +5433,57 @@ export function LiveWalletVault({
                 setSwapFeePreview(null)
                 setSwapFeeBlock({ uiKey: swapUiKey, kind: 'insufficient', message: insufficientSwapMsg })
                 return false
+              }
+              // Codex R33 #1: Before approving a paid consolidation on a route with missing
+              // intermediate ATAs, test whether a direct 1-hop route fits the existing notes directly!
+              if (
+                previewRes.consolidationTarget !== null &&
+                probedSwapAtas.intermediateMissingCount > 0 &&
+                !committedDirectRoute
+              ) {
+                const directCand = await probeDirectSwapCandidate(
+                  probedSwapAtas.intermediateMissingCount - 1,
+                )
+                if (!isSwapQuoteStillActive()) return false
+                if (directCand) {
+                  try {
+                    const directPreview = await resolveExecInputSideFeePreview({
+                      rawUnits: rawAmt,
+                      economyMode: economySnap,
+                      selectDirect: (v) => selectSwapFrom(notesSnap, v),
+                      selectFromNotes: selectSwapFrom,
+                      preferredNote: preferredSnap,
+                      stableBundleIndex: stableBundleSnap,
+                      resolveConsolidated: async () => null,
+                      canConsolidate: false,
+                      quoteOnce: makeQuoteSwapOnce(
+                        directCand.outAmt,
+                        directCand.probedAtas,
+                        directCand.targetProgramId,
+                      ),
+                      isActive: isSwapQuoteStillActive,
+                    })
+                    if (!isSwapQuoteStillActive()) return false
+                    if (
+                      directPreview &&
+                      directPreview.consolidationTarget === null &&
+                      !(
+                        directPreview.relayerFee === 0n &&
+                        directCand.probedAtas.intermediateMissingCount > 0
+                      ) &&
+                      evalSwapSafetyCeiling(directCand.outAmt, directPreview.relayerFee) === 'ok'
+                    ) {
+                      committedDirectRoute = true
+                      commitDirectSwapCandidate(directCand)
+                      fq = directPreview.fq
+                      resolvedFee = directPreview.relayerFee
+                      swapConsolidationTarget = null
+                      return true
+                    }
+                  } catch {
+                    // Keep original consolidated route if direct quote fails
+                  }
+                }
               }
               fq = previewRes.fq
               resolvedFee = previewRes.relayerFee
@@ -5358,26 +5530,10 @@ export function LiveWalletVault({
                   ? (hydratedOutDec ?? parseValidDecimals(fq.feeDecimals) ?? 6)
                   : inDecimals)
               const feeSym = feeOnOutput ? outSymLabel : inSymLabel
-              const parsedOutBig = parseBigIntSafe(activeOutAmt!)!
-              const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
-              const previewGrossMin =
-                parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
-              // Codex R32 #3: Enforce the exact 15% wallet safety ceiling & output coverage in preview
-              // BEFORE publishing `swapFeePreview` so preview never dispatches a paid merge for a
-              // fee that `handleShieldedSwap` will reject.
-              let ceilingVerdict = checkExecFeeSafetyCeiling({
-                relayerFee: resolvedFee,
-                feeOnOutput,
-                amountIn: rawAmt,
-                grossMinOut: previewGrossMin,
-              })
-              if (ceilingVerdict === 'ok' && feeOnOutput && resolvedFee > 0n) {
-                const netAfterT22 = computeToken2022NetAmount(
-                  previewGrossMin - resolvedFee,
-                  hydratedOutTransferFee,
-                )
-                if (netAfterT22 <= 0n) ceilingVerdict = 'exceeds_output'
-              }
+              // Codex R32 #3 + R33 #2: Enforce the exact 15% wallet safety ceiling & unconditional
+              // Token-2022 net-output coverage BEFORE publishing `swapFeePreview` so preview never
+              // dispatches a paid merge for a swap that `handleShieldedSwap` will reject.
+              const ceilingVerdict = evalSwapSafetyCeiling(activeOutAmt!, resolvedFee)
               if (ceilingVerdict !== 'ok') {
                 setSwapFeePreview(null)
                 setSwapFeeBlock({
@@ -5385,7 +5541,9 @@ export function LiveWalletVault({
                   kind: 'fee_cap_exceeded',
                   message:
                     ceilingVerdict === 'exceeds_output'
-                      ? `Swap output after slippage is too small to cover the gateway fee (${formatUnits(resolvedFee, feeDec)} ${feeSym}). Raise the amount, click Max, or switch to Direct Self-Pay.`
+                      ? feeOnOutput && resolvedFee > 0n
+                        ? `Swap output after slippage is too small to cover the gateway fee (${formatUnits(resolvedFee, feeDec)} ${feeSym}). Raise the amount, click Max, or switch to Direct Self-Pay.`
+                        : 'Swap output after slippage and Token-2022 transfer fee is 0 base units. Raise the amount or click Max.'
                       : `Gateway swap fee (${formatUnits(resolvedFee, feeDec)} ${feeSym}) exceeds this wallet's 15% safety ceiling. Raise the amount, click Max, or switch to Direct Self-Pay.`,
                 })
                 return
@@ -5433,6 +5591,23 @@ export function LiveWalletVault({
             if (isSwapQuoteStillActive()) {
               setSwapFeeResolvedUiKey(swapUiKey)
             }
+          }
+        } else if (!relayed && activeOutAmt && parseBigIntSafe(activeOutAmt) !== null) {
+          // Codex R33 #2: Also block Direct Self-Pay swaps whose Token-2022 net minimum output is 0.
+          const parsedOutBig = parseBigIntSafe(activeOutAmt)!
+          const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
+          const previewGrossMin =
+            parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
+          const netAfterT22 = computeToken2022NetAmount(previewGrossMin, hydratedOutTransferFee)
+          if (netAfterT22 <= 0n) {
+            setSwapFeeBlock({
+              uiKey: swapUiKey,
+              kind: 'zero_net_output',
+              message:
+                'Swap output after slippage and Token-2022 transfer fee is 0 base units. Raise the amount or click Max.',
+            })
+          } else {
+            setSwapFeeBlock(null)
           }
         }
       } catch (err) {
@@ -5942,9 +6117,10 @@ export function LiveWalletVault({
           ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider ?? 'jupiter']
           : KNOWN_ROUTER_BY_PROVIDER[swapProviderChoice]
 
-      // Codex R11 #5 + R12 #13 + R32 #1: Share the exact on-chain ATA existence probe with Swap
-      // Preview (including intermediate-hop mints or conservative WSOL fallback when no route is
-      // loaded yet), failing conservatively on batch RPC error.
+      // Codex R11 #5 + R12 #13 + R32 #1 + R33 #4/#5: Share the exact multi-aggregator on-chain
+      // ATA probe with Swap Preview (walking Jupiter `routePlan`, Titan `route.steps`, OKX, etc.,
+      // omitting WSOL fallback on confirmed direct routes, and probing both Classic & Token-2022
+      // ATAs for uncached intermediate mints).
       const targetShard = swapQuoteShard ?? swapEscrowShard ?? 0
       const rawPlanItems =
         swapQuoteRaw &&
@@ -5958,6 +6134,7 @@ export function LiveWalletVault({
         outMint: targetOutMint,
         shardId: targetShard,
         routePlan: rawPlanItems,
+        rawQuote: swapQuoteRaw,
         conservativeWsolIntermediate: true,
       })
       if (!isCurrent()) return
@@ -16310,7 +16487,7 @@ export function LiveWalletVault({
                                     </span>
                                   </div>
                                 </div>
-                                {useRelayer && (
+                                {(useRelayer || activeSwapFeeBlock) && (
                                   <p
                                     className="lv-quote-loading mono"
                                     style={activeSwapFeeBlock ? { color: '#9c2d19' } : undefined}

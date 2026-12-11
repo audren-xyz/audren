@@ -962,13 +962,79 @@ export function buildNotesFingerprint(
       const isStable =
         stableBundleIndex !== undefined &&
         stableBundleIndex !== null &&
-        n.bundleIndex <= stableBundleIndex
+        n.bundleIndex < stableBundleIndex
           ? 1
           : 0
       return `${n.bundleIndex.toString()}.${n.slotInBundle}:${n.amount.toString()}:${isStable}`
     })
     .sort()
   return `${notes.length}:${entries.join(',')}`
+}
+
+/**
+ * Multi-aggregator intermediate-mint extractor matching `packages/sdk/src/aggregators.ts`
+ * (`collectCandidateIntermediateMints`) across Jupiter (`routePlan`), Titan (`route.steps` /
+ * `route.instructions`), OKX (`routerResult.dexRouterList`), DFlow, Bedrock, and bloXroute.
+ * Also reports `hasExplicitRoute` so known direct routes never add a phantom WSOL fallback ATA
+ * (Codex R33 #4).
+ */
+export function extractSwapRouteIntermediateMints(params: {
+  inMint: string
+  outMint: string
+  routePlan?: readonly unknown[]
+  rawQuote?: unknown
+  isValidPubkey: (s: string) => boolean
+}): { intermediateMints: string[]; hasExplicitRoute: boolean } {
+  const { inMint, outMint, routePlan, rawQuote, isValidPubkey } = params
+  const mints = new Set<string>()
+  let hasExplicitRoute = false
+
+  const addMint = (v: unknown) => {
+    if (typeof v === 'string' && isValidPubkey(v) && v !== inMint && v !== outMint) {
+      mints.add(v)
+    }
+  }
+  const walk = (node: unknown, depth: number) => {
+    if (depth > 10 || !node || typeof node !== 'object') return
+    if (Array.isArray(node)) {
+      if (node.length > 0) hasExplicitRoute = true
+      for (const item of node) walk(item, depth + 1)
+      return
+    }
+    const rec = node as Record<string, unknown>
+    addMint(rec.inputMint)
+    addMint(rec.outputMint)
+    addMint(rec.inMint)
+    addMint(rec.outMint)
+    addMint(rec.fromTokenAddress)
+    addMint(rec.toTokenAddress)
+    addMint(rec.tokenContractAddress)
+    if (rec.swapInfo) {
+      hasExplicitRoute = true
+      walk(rec.swapInfo, depth + 1)
+    }
+    if (rec.routePlan) walk(rec.routePlan, depth + 1)
+    if (rec.route) walk(rec.route, depth + 1)
+    if (rec.routerResult) walk(rec.routerResult, depth + 1)
+    if (rec.steps) walk(rec.steps, depth + 1)
+    if (rec.routeSteps) walk(rec.routeSteps, depth + 1)
+    if (rec.legs) walk(rec.legs, depth + 1)
+    if (rec.dexRouterList) walk(rec.dexRouterList, depth + 1)
+    if (rec.subRouterList) walk(rec.subRouterList, depth + 1)
+    if (rec.fromToken) walk(rec.fromToken, depth + 1)
+    if (rec.toToken) walk(rec.toToken, depth + 1)
+    if (Array.isArray(rec.instructions) && rec.instructions.length > 0) {
+      hasExplicitRoute = true
+    }
+  }
+
+  if (Array.isArray(routePlan) && routePlan.length > 0) {
+    walk(routePlan, 0)
+  }
+  if (rawQuote && typeof rawQuote === 'object') {
+    walk(rawQuote, 0)
+  }
+  return { intermediateMints: Array.from(mints), hasExplicitRoute }
 }
 
 /**
@@ -1180,6 +1246,12 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
 
   if (curOut === 2 && totalIn <= amount + curFee) {
     await tryZeroChangeOneOutput(false)
+    if (!isActive()) return { status: 'aborted' }
+  } else if (curOut === 2 && totalIn > amount + curFee && allowOmitNf1 === true) {
+    // Economy mode (Codex R33 #3): Even when a large single note covers `amount + fee(2)` with
+    // change (e.g. `[250M, 110M, 92_789_975]` at `200M`), check whether a strictly cheaper exact
+    // 1-output zero-change selection exists (1-note or 2-note) before settling for 2 outputs.
+    await tryZeroChangeOneOutput(true, curFee)
     if (!isActive()) return { status: 'aborted' }
   }
 
@@ -2036,7 +2108,23 @@ export function createExactPositiveChangeFinder(
     return arr.length > 1 ? arr[1]! : null
   }
 
-  // Exact O(log N) mirror of `selectInputNotes` (`packages/sdk/src/wallet-planner.ts:256-357`).
+  const hasExactNotePair = (arr: readonly OwnedNote[], target: bigint): boolean => {
+    let l = 0
+    let r = arr.length - 1
+    while (l < r) {
+      const sum = arr[l]!.amount + arr[r]!.amount
+      if (sum === target) return true
+      if (sum < target) l += 1
+      else r -= 1
+    }
+    return false
+  }
+  const hasExactSingle = (arr: readonly OwnedNote[], target: bigint): boolean => {
+    const hit = lowerBound(arr, target)
+    return hit !== null && hit.amount === target
+  }
+
+  // Exact mirror of `selectInputNotes` (`packages/sdk/src/wallet-planner.ts:256-380`).
   const fastSelectedTotal = (requiredAmount: bigint): bigint => {
     if (normalized.length === 1) {
       const only = asc[0]!
@@ -2053,15 +2141,27 @@ export function createExactPositiveChangeFinder(
         return 0n
       }
       if (requiredAmount <= 0n) return (settledDesc[0] ?? desc[0]!).amount
+      if (hasExactSingle(settledAsc, requiredAmount) || hasExactSingle(asc, requiredAmount)) {
+        return requiredAmount
+      }
+      if (hasExactNotePair(settledAsc, requiredAmount) || hasExactNotePair(asc, requiredAmount)) {
+        return requiredAmount
+      }
       const smallestSettled = lowerBound(settledAsc, requiredAmount)
       if (smallestSettled) return smallestSettled.amount
       const smallestAny = lowerBound(asc, requiredAmount)
       if (smallestAny) return smallestAny.amount
       if (settledDesc.length >= 2 && settledDesc[0]!.amount + settledDesc[1]!.amount >= requiredAmount) {
-        return settledDesc[0]!.amount + settledDesc[1]!.amount
+        const primary = settledDesc[0]!
+        const deficit = requiredAmount - primary.amount
+        const partner = lowerBound(settledAsc, deficit, primary)
+        return primary.amount + (partner ?? settledDesc[1]!).amount
       }
       if (desc[0]!.amount + desc[1]!.amount >= requiredAmount) {
-        return desc[0]!.amount + desc[1]!.amount
+        const primary = desc[0]!
+        const deficit = requiredAmount - primary.amount
+        const partner = lowerBound(asc, deficit, primary)
+        return primary.amount + (partner ?? desc[1]!).amount
       }
       return 0n
     }
@@ -2118,28 +2218,53 @@ export function createExactPositiveChangeFinder(
     return 0n
   }
 
-  // Complete O(N) candidate superset covering every possible return of `selectInputNotes`.
-  const candidates = new Set<bigint>()
-  const addAnchorSums = (anchor: OwnedNote | undefined | null) => {
-    if (!anchor) return
-    for (const n of normalized) {
-      if (n === anchor) continue
-      const s = anchor.amount + n.amount
-      if (s > 0n && s <= maxCoverable) candidates.add(s)
+  // Exact positive-change finder matching `selectInputNotes` for every wallet size:
+  // - In `economy` mode with `N <= 256`, include all pair sums (`<= 32,640`, < 2 ms) for O(log K) lookup;
+  //   for `economy` with `N > 256`, step down directly with O(N) `fastSelectedTotal(c)`.
+  // - In `privacy_consolidate` / `largest_first`, the O(N) anchor-sum superset is already complete.
+  if (strategy === 'economy' && normalized.length > 256) {
+    return (upperCand: bigint, floorExclusive: bigint): bigint => {
+      let c = upperCand > maxCoverable ? maxCoverable : upperCand
+      while (c > floorExclusive) {
+        if (fastSelectedTotal(c) > c) return c
+        c -= 1n
+      }
+      return 0n
     }
   }
-  for (const n of normalized) {
-    if (n.amount > 0n && n.amount <= maxCoverable) candidates.add(n.amount)
+
+  const candidates = new Set<bigint>()
+  if (strategy === 'economy') {
+    for (let i = 0; i < normalized.length; i++) {
+      const a = normalized[i]!.amount
+      if (a > 0n && a <= maxCoverable) candidates.add(a)
+      for (let j = i + 1; j < normalized.length; j++) {
+        const s = a + normalized[j]!.amount
+        if (s > 0n && s <= maxCoverable) candidates.add(s)
+      }
+    }
+  } else {
+    const addAnchorSums = (anchor: OwnedNote | undefined | null) => {
+      if (!anchor) return
+      for (const n of normalized) {
+        if (n === anchor) continue
+        const s = anchor.amount + n.amount
+        if (s > 0n && s <= maxCoverable) candidates.add(s)
+      }
+    }
+    for (const n of normalized) {
+      if (n.amount > 0n && n.amount <= maxCoverable) candidates.add(n.amount)
+    }
+    addAnchorSums(preferred)
+    addAnchorSums(settledDesc[0])
+    addAnchorSums(desc[0])
+    addAnchorSums(settledAsc[0])
+    addAnchorSums(asc[0])
+    if (settledAsc.length >= 2) candidates.add(settledAsc[0]!.amount + settledAsc[1]!.amount)
+    if (asc.length >= 2) candidates.add(asc[0]!.amount + asc[1]!.amount)
+    if (settledDesc.length >= 2) candidates.add(settledDesc[0]!.amount + settledDesc[1]!.amount)
+    if (desc.length >= 2) candidates.add(desc[0]!.amount + desc[1]!.amount)
   }
-  addAnchorSums(preferred)
-  addAnchorSums(settledDesc[0])
-  addAnchorSums(desc[0])
-  addAnchorSums(settledAsc[0])
-  addAnchorSums(asc[0])
-  if (settledAsc.length >= 2) candidates.add(settledAsc[0]!.amount + settledAsc[1]!.amount)
-  if (asc.length >= 2) candidates.add(asc[0]!.amount + asc[1]!.amount)
-  if (settledDesc.length >= 2) candidates.add(settledDesc[0]!.amount + settledDesc[1]!.amount)
-  if (desc.length >= 2) candidates.add(desc[0]!.amount + desc[1]!.amount)
 
   const exactTotalsDesc: bigint[] = []
   for (const c of candidates) {

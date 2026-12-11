@@ -97,6 +97,7 @@ import {
   createExactPositiveChangeFinder,
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
+  extractSwapRouteIntermediateMints,
   formatKaminoMaxButtonLabel,
   isAmountTooSmallGatewayError,
   maxAutoConsolidationMerges,
@@ -4393,23 +4394,27 @@ async function main() {
             }
           }
 
-          // Claude R31 #1: Economy-mode consolidated Kamino preview MUST replay post-merge note selection
-          // so preview displays the exact submit-time fee (`172_474`, `out=1`, `omitNf1=true`) alongside
-          // the required `consolidationTarget` (`54_415_489`).
+          // Claude R31 #1 + Codex R33 #3:
+          // (a) With SDK 2.0.23 exact 2-note economy matching, `[26_615_489, 27M, 21M, 20M, 5M, 26M]`
+          //     settles `[26_615_489, 26M] = 52_615_489` DIRECTLY without consolidation (`consolidationTarget: null`).
+          // (b) When direct spend is genuinely impossible (`[26M, 26_615_489, 27M]` with `f(1,true)=172_474`,
+          //     `f(1,false)=1_500_000`, `f(2,false)=1_972_474`), Step B.2 replays exact post-merge note
+          //     selection (`[52_615_489, 27M]`) so preview displays `out=1`, `omitNf1=true`, `fee=172_474`
+          //     alongside `consolidationTarget=54_415_489`.
           {
-            const clNotes1 = [26_615_489n, 27_000_000n, 21_000_000n, 20_000_000n, 5_000_000n, 26_000_000n].map(
+            const clNotesDirect = [26_615_489n, 27_000_000n, 21_000_000n, 20_000_000n, 5_000_000n, 26_000_000n].map(
               (amt, i) => mkR27Note(amt, i, BigInt(i + 1)),
             )
             const pickCl1 = (ns: readonly OwnedNote[], v: bigint) =>
               selectInputNotes(ns, v, { strategy: 'economy', stableBundleIndex: 100n })
-            const clPrev1 = await resolveKaminoInputSideFeePreview({
+            const clPrevDirect = await resolveKaminoInputSideFeePreview({
               rawUnits: 52_443_015n,
               economyMode: true,
-              selectDirect: (v) => pickCl1(clNotes1, v),
+              selectDirect: (v) => pickCl1(clNotesDirect, v),
               selectFromNotes: pickCl1,
               resolveConsolidated: async (v) =>
                 simulateKaminoConsolidatedSelection({
-                  notes: clNotes1,
+                  notes: clNotesDirect,
                   targetAmount: v,
                   perMergeFee: 0n,
                   maxPairsPerRound: 1,
@@ -4424,13 +4429,47 @@ async function main() {
               isActive: () => true,
             })
             if (
-              !clPrev1 ||
-              clPrev1.outputCount !== 1 ||
-              clPrev1.omitNf1 !== true ||
-              clPrev1.relayerFee !== 172_474n ||
-              clPrev1.consolidationTarget !== 54_415_489n
+              !clPrevDirect ||
+              clPrevDirect.outputCount !== 1 ||
+              clPrevDirect.omitNf1 !== false ||
+              clPrevDirect.relayerFee !== 172_474n ||
+              clPrevDirect.consolidationTarget !== null
             ) {
-              throw new Error(`Claude R31 #1 post-merge preview parity regression: ${JSON.stringify(clPrev1, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+              throw new Error(`Claude R31 #1 / Codex R33 #3 direct exact-pair regression: ${JSON.stringify(clPrevDirect, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
+            }
+
+            const clNotesMerged = [26_000_000n, 26_615_489n, 27_000_000n].map(
+              (amt, i) => mkR27Note(amt, i, BigInt(i + 1)),
+            )
+            const clPrevMerged = await resolveKaminoInputSideFeePreview({
+              rawUnits: 52_443_015n,
+              economyMode: true,
+              selectDirect: (v) => pickCl1(clNotesMerged, v),
+              selectFromNotes: pickCl1,
+              resolveConsolidated: async (v) =>
+                simulateKaminoConsolidatedSelection({
+                  notes: clNotesMerged,
+                  targetAmount: v,
+                  perMergeFee: 0n,
+                  maxPairsPerRound: 1,
+                  economyMode: true,
+                  stableBundleIndex: 100n,
+                }),
+              canConsolidate: true,
+              quoteOnce: async (out, omitNf1) => ({
+                billingMode: 'self_paying',
+                relayerFee: out === 1 ? (omitNf1 ? '172474' : '1500000') : '1972474',
+              }),
+              isActive: () => true,
+            })
+            if (
+              !clPrevMerged ||
+              clPrevMerged.outputCount !== 1 ||
+              clPrevMerged.omitNf1 !== true ||
+              clPrevMerged.relayerFee !== 172_474n ||
+              clPrevMerged.consolidationTarget !== 54_415_489n
+            ) {
+              throw new Error(`Claude R31 #1 post-merge preview parity regression: ${JSON.stringify(clPrevMerged, (_k, v) => (typeof v === 'bigint' ? v.toString() : v))}`)
             }
           }
 
@@ -4560,24 +4599,111 @@ async function main() {
             throw new Error('Codex R32 #3 checkExecFeeSafetyCeiling invariant regression')
           }
 
-          // (d) Codex R32 #4: `buildNotesFingerprint` MUST change synchronously on added note OR stability transition.
+          // (d) Codex R32 #4 + Claude R33 #1: `buildNotesFingerprint` MUST use strict `<`
+          //     matching `isEpochSettled` (`wallet-planner.ts:177`, `LiveWalletVault.tsx:1230`),
+          //     changing synchronously on added note OR `stableBundleIndex` crossing `b -> b+1`.
           {
             const fpOld = Array.from({ length: 16 }, (_, i) => mkR27Note(1_600_000n, i, BigInt(i + 1)))
             const fpFresh = [...fpOld, mkR27Note(21_000_000n, 16, 17n)]
             if (
               buildNotesFingerprint(fpOld, 100n) === buildNotesFingerprint(fpFresh, 100n) ||
               buildNotesFingerprint(fpOld, 100n) !== buildNotesFingerprint([...fpOld].reverse(), 100n) ||
-              buildNotesFingerprint(fpFresh, 16n) === buildNotesFingerprint(fpFresh, 17n)
+              buildNotesFingerprint(fpFresh, 17n) === buildNotesFingerprint(fpFresh, 18n) ||
+              buildNotesFingerprint(fpFresh, 18n) !== buildNotesFingerprint(fpFresh, 19n)
             ) {
-              throw new Error('Codex R32 #4 buildNotesFingerprint regression')
+              throw new Error('Codex R32 #4 / Claude R33 #1 buildNotesFingerprint strict-< regression')
             }
           }
 
-          // Round 31 & 32 wiring guards in LiveWalletVault.tsx
+          // (e) Codex R33 #3: Exact 2-note economy selection (`[110M, 100M, 92_789_975]` and
+          //     `[250M, 110M, 100M, 92_789_975]` at `200M`) MUST select `[110M, 92_789_975]`
+          //     (`fee=2_789_975`, `out=1`) under both `3M` cap and `5M` cap.
+          {
+            const r33Fees = [2_362_608n, 2_789_975n, 3_407_201n, 3_834_569n]
+            for (const amts of [
+              [110_000_000n, 100_000_000n, 92_789_975n],
+              [250_000_000n, 110_000_000n, 100_000_000n, 92_789_975n],
+            ]) {
+              const ns33 = amts.map((a, i) => mkR27Note(a, i, BigInt(i + 1)))
+              const pick33 = (xs: readonly OwnedNote[], v: bigint) =>
+                selectInputNotes(xs, v, { strategy: 'economy', stableBundleIndex: 100n })
+              for (const cap33 of [3_000_000n, 5_000_000n]) {
+                const res33 = await resolveExecInputSideFeePreview({
+                  rawUnits: 200_000_000n,
+                  economyMode: true,
+                  selectDirect: (v) => pick33(ns33, v),
+                  selectFromNotes: pick33,
+                  resolveConsolidated: async () => null,
+                  canConsolidate: true,
+                  quoteOnce: async (o, m) => {
+                    const f = r33Fees[(o - 1) * 2 + (m ? 0 : 1)]!
+                    if (f > cap33) {
+                      const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+                      e.code = 'AMOUNT_TOO_SMALL'
+                      e.status = 400
+                      throw e
+                    }
+                    return { billingMode: 'self_paying' as const, relayerFee: f.toString() }
+                  },
+                  isActive: () => true,
+                })
+                if (
+                  !res33 ||
+                  res33.relayerFee !== 2_789_975n ||
+                  res33.outputCount !== 1 ||
+                  res33.consolidationTarget !== null
+                ) {
+                  throw new Error(`Codex R33 #3 exact 2-note economy regression (n=${amts.length}, cap=${cap33}): got ${res33?.relayerFee ?? 'null'}`)
+                }
+              }
+            }
+          }
+
+          // (f) Codex R33 #4: `extractSwapRouteIntermediateMints` MUST detect confirmed direct routes
+          //     (`hasExplicitRoute=true`, 0 intermediates) AND walk Titan `route.steps`.
+          {
+            const validPk = (s: string) => /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)
+            const usdcMint = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v'
+            const directEx = extractSwapRouteIntermediateMints({
+              inMint: usdcMint,
+              outMint: WSOL_MINT,
+              routePlan: [{ swapInfo: { inputMint: usdcMint, outputMint: WSOL_MINT } }],
+              isValidPubkey: validPk,
+            })
+            const titanMid = 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'
+            const titanEx = extractSwapRouteIntermediateMints({
+              inMint: usdcMint,
+              outMint: WSOL_MINT,
+              rawQuote: {
+                route: {
+                  steps: [
+                    { inputMint: usdcMint, outputMint: titanMid },
+                    { inputMint: titanMid, outputMint: WSOL_MINT },
+                  ],
+                },
+              },
+              isValidPubkey: validPk,
+            })
+            if (
+              !directEx.hasExplicitRoute ||
+              directEx.intermediateMints.length !== 0 ||
+              !titanEx.hasExplicitRoute ||
+              titanEx.intermediateMints.length !== 1 ||
+              titanEx.intermediateMints[0] !== titanMid
+            ) {
+              throw new Error('Codex R33 #4 extractSwapRouteIntermediateMints regression')
+            }
+          }
+
+          // Round 31, 32 & 33 wiring guards in LiveWalletVault.tsx
           if (
             !liveVaultKamMerged.includes('convergeInputSideExecFeeQuote({') ||
             !liveVaultKamMerged.includes('resolveExecInputSideFeePreview({') ||
             !liveVaultKamMerged.includes('probeSwapMissingAtas({') ||
+            !liveVaultKamMerged.includes('extractSwapRouteIntermediateMints({') ||
+            !liveVaultKamMerged.includes('probeDirectSwapCandidate(') ||
+            !liveVaultKamMerged.includes('evalSwapSafetyCeiling(') ||
+            !liveVaultKamMerged.includes("kind: 'zero_net_output'") ||
             !liveVaultKamMerged.includes('checkExecFeeSafetyCeiling({') ||
             !liveVaultKamMerged.includes('isAmountTooSmallGatewayError(') ||
             !liveVaultKamMerged.includes('kaminoNotesFingerprint') ||
@@ -4586,7 +4712,7 @@ async function main() {
             !liveVaultKamMerged.includes('isSwapFeeBlocked') ||
             !liveVaultKamMerged.includes('rerouteForInsufficient')
           ) {
-            throw new Error('R31/R32 wiring regression: LiveWalletVault.tsx missing required fee-convergence, ATA-probe, 15%-ceiling, note-fingerprint, AMOUNT_TOO_SMALL, or early-reroute guards')
+            throw new Error('R31-R33 wiring regression: LiveWalletVault.tsx missing required fee-convergence, ATA-probe, direct-before-consolidation, T22-zero-output, 15%-ceiling, note-fingerprint, AMOUNT_TOO_SMALL, or early-reroute guards')
           }
         }
       }
