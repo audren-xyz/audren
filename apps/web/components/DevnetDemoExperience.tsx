@@ -26,6 +26,10 @@ import { SiteFooter } from '@/components/SiteFooter'
 import { LiveWalletVault } from '@/components/LiveWalletVault'
 import { Mode3HoldingsPanel } from '@/components/Mode3HoldingsPanel'
 import {
+  decodeCheckedRpcAccountsChunk,
+  validateCheckedRpcAccountsAndOwners,
+} from '@/lib/max-fee-solver'
+import {
   ASSET_MODE_PRIVATE,
   AUDREN_PROGRAM_ID,
   BALANCE_PROOF_HTTP_HEADER,
@@ -354,21 +358,17 @@ function createDevnetBatchFetcher(
         body: JSON.stringify({ cluster: 'devnet', addresses: chunk, commitment }),
       })
       const json = (await res.json().catch(() => ({}))) as { accounts?: unknown; error?: string }
-      if (!res.ok || !Array.isArray(json.accounts) || json.accounts.length !== chunk.length) {
-        throw new Error(
-          json.error ??
-            `Devnet RPC batch fetch HTTP ${res.status} (${Array.isArray(json.accounts) ? json.accounts.length : 'invalid'} of ${chunk.length} accounts)`,
-        )
+      if (!res.ok) {
+        throw new Error(json.error ?? `Devnet RPC batch fetch HTTP ${res.status}`)
       }
+      const decodedChunk = decodeCheckedRpcAccountsChunk(
+        json.accounts,
+        chunk.length,
+        fromBase64,
+        'Devnet RPC batch fetch',
+      )
       for (let i = 0; i < chunk.length; i++) {
-        const b64 = json.accounts[i]
-        if (b64 === null) {
-          out[off + i] = null
-        } else if (typeof b64 === 'string' && b64.length > 0) {
-          out[off + i] = fromBase64(b64)
-        } else {
-          throw new Error(`Devnet RPC batch fetch returned invalid account entry at index ${i}`)
-        }
+        out[off + i] = decodedChunk[i]!
       }
     }
     return out
@@ -1205,11 +1205,12 @@ export function DevnetDemoExperience() {
           error?: string
         }
         if (sandboxEpochRef.current !== startEpoch) return
-        if (!rpcRes.ok || !Array.isArray(rpcJson.accounts) || rpcJson.accounts.length !== 1) {
+        const checkedRpc = validateCheckedRpcAccountsAndOwners(rpcRes.ok, rpcJson, 1)
+        if (!checkedRpc) {
           throw new Error(rpcJson.error ?? `RPC BundlePage fetch HTTP ${rpcRes.status}`)
         }
-        const rawB64 = rpcJson.accounts[0]
-        const owner = rpcJson.owners?.[0] ?? null
+        const rawB64 = checkedRpc.accounts[0]
+        const owner = checkedRpc.owners[0]
         if (!rawB64) {
           setReceiptValid(false)
           setReceiptSourceNote(`On-chain BundlePage ${shortHash(pda, 6, 4)} not found on Devnet`)

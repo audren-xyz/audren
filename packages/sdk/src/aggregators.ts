@@ -378,6 +378,7 @@ export interface AudrenBuildSwapInstructionsRequest {
   escrowPubkey: string;
   inputMint: string;
   outputMint: string;
+  onlyDirectRoutes?: boolean;
   feeAccountAta?: string;
   feeOwnerWallet?: string;
   platformFeeBps?: number;
@@ -587,6 +588,27 @@ const U64_MAX = 0xffff_ffff_ffff_ffffn;
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function attachAudrenQuoteParams<T extends Record<string, unknown>>(
+  raw: T,
+  onlyDirectRoutes: boolean | undefined,
+): T {
+  if (!onlyDirectRoutes) return raw;
+  const existing = isPlainObject(raw._audrenQuoteParams) ? raw._audrenQuoteParams : {};
+  return {
+    ...raw,
+    _audrenQuoteParams: { ...existing, onlyDirectRoutes: true },
+  };
+}
+
+function stripAudrenQuoteParams(quoteResponse: unknown): unknown {
+  if (!isPlainObject(quoteResponse) || !('_audrenQuoteParams' in quoteResponse)) {
+    return quoteResponse;
+  }
+  const copy: Record<string, unknown> = { ...quoteResponse };
+  delete copy._audrenQuoteParams;
+  return copy;
 }
 
 function defaultFetchImpl(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
@@ -1522,7 +1544,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         routePlan,
         contextSlot: raw.contextSlot ?? null,
         latencyMs: Date.now() - t0,
-        rawQuote: raw,
+        rawQuote: attachAudrenQuoteParams(raw as Record<string, unknown>, req.onlyDirectRoutes),
       };
     },
 
@@ -1531,7 +1553,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         throw new Error('Jupiter adapter not configured (set apiKey or apiUrl)');
       }
       const body: Record<string, unknown> = {
-        quoteResponse: req.quoteResponse,
+        quoteResponse: stripAudrenQuoteParams(req.quoteResponse),
         userPublicKey: req.escrowPubkey,
         wrapAndUnwrapSol: false,
         useSharedAccounts: false,
@@ -1770,7 +1792,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         routePlan,
         contextSlot: raw.contextSlot ?? null,
         latencyMs: Date.now() - t0,
-        rawQuote: raw,
+        rawQuote: attachAudrenQuoteParams(raw as Record<string, unknown>, req.onlyDirectRoutes),
       };
     },
 
@@ -1787,7 +1809,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
           headers: makeHeaders(),
           body: JSON.stringify({
             userPublicKey: req.escrowPubkey,
-            quoteResponse: req.quoteResponse,
+            quoteResponse: stripAudrenQuoteParams(req.quoteResponse),
             wrapAndUnwrapSol: false,
             transactionVersion: 'v1',
             ...(req.feeAccountAta ? { feeAccount: req.feeAccountAta } : {}),
@@ -2142,16 +2164,19 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         routePlan,
         contextSlot: null,
         latencyMs: Date.now() - t0,
-        rawQuote: {
-          escrowPubkey: req.escrowPubkey,
-          routerProgramId: swapIx.programId,
-          routerResult: rr,
-          instructionLists: entry.instructionLists ?? [],
-          addressLookupTableAccount: entry.addressLookupTableAccount ?? [],
-          intermediateMints: discoveredIntermediateMints,
-          routeStepsSynthetic,
-          platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
-        },
+        rawQuote: attachAudrenQuoteParams(
+          {
+            escrowPubkey: req.escrowPubkey,
+            routerProgramId: swapIx.programId,
+            routerResult: rr,
+            instructionLists: entry.instructionLists ?? [],
+            addressLookupTableAccount: entry.addressLookupTableAccount ?? [],
+            intermediateMints: discoveredIntermediateMints,
+            routeStepsSynthetic,
+            platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
+          },
+          req.onlyDirectRoutes,
+        ),
       };
     },
 
@@ -2616,15 +2641,18 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         routePlan,
         contextSlot: route.contextSlot ?? null,
         latencyMs: Date.now() - t0,
-        rawQuote: {
-          winner: winnerKey,
-          escrowPubkey: req.escrowPubkey,
-          routerProgramId: swapIx.programId,
-          route,
-          intermediateMints: discoveredTitanIntermediates,
-          routeStepsSynthetic: steps.length === 0,
-          platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
-        },
+        rawQuote: attachAudrenQuoteParams(
+          {
+            winner: winnerKey,
+            escrowPubkey: req.escrowPubkey,
+            routerProgramId: swapIx.programId,
+            route,
+            intermediateMints: discoveredTitanIntermediates,
+            routeStepsSynthetic: steps.length === 0,
+            platformFee: feeApplied ? { feeBps: req.platformFeeBps! } : null,
+          },
+          req.onlyDirectRoutes,
+        ),
       };
     },
 
@@ -3807,17 +3835,20 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
         routePlan,
         contextSlot: null,
         latencyMs: Date.now() - t0,
-        rawQuote: {
-          escrowPubkey,
-          routerProgramId: swapIx.programId,
-          setupInstructions,
-          swapInstruction: swapIx,
-          transactionConfig: isPlainObject(decoded.transactionConfig) ? decoded.transactionConfig : null,
-          routeSteps: rawSteps,
-          intermediateMints: discoveredBloxrouteIntermediates,
-          routeStepsSynthetic: rawSteps.length === 0,
-          platformFee,
-        },
+        rawQuote: attachAudrenQuoteParams(
+          {
+            escrowPubkey,
+            routerProgramId: swapIx.programId,
+            setupInstructions,
+            swapInstruction: swapIx,
+            transactionConfig: isPlainObject(decoded.transactionConfig) ? decoded.transactionConfig : null,
+            routeSteps: rawSteps,
+            intermediateMints: discoveredBloxrouteIntermediates,
+            routeStepsSynthetic: rawSteps.length === 0,
+            platformFee,
+          },
+          req.onlyDirectRoutes,
+        ),
       };
     },
 
@@ -4396,12 +4427,13 @@ export class AudrenSwapRouter {
       prebuiltEscrowAtas: built.intermediateEscrowAtas,
     });
     const quotePinnedDirectOnly =
-      isPlainObject(mergedQuoteForAtaDiscovery) &&
-      isPlainObject(
-        (mergedQuoteForAtaDiscovery as { _audrenQuoteParams?: unknown })._audrenQuoteParams,
-      ) &&
-      (mergedQuoteForAtaDiscovery as { _audrenQuoteParams: { onlyDirectRoutes?: unknown } })
-        ._audrenQuoteParams.onlyDirectRoutes === true;
+      Boolean(req.onlyDirectRoutes) ||
+      (isPlainObject(mergedQuoteForAtaDiscovery) &&
+        isPlainObject(
+          (mergedQuoteForAtaDiscovery as { _audrenQuoteParams?: unknown })._audrenQuoteParams,
+        ) &&
+        (mergedQuoteForAtaDiscovery as { _audrenQuoteParams: { onlyDirectRoutes?: unknown } })
+          ._audrenQuoteParams.onlyDirectRoutes === true);
     if (quotePinnedDirectOnly && intermediateEscrowAtas.length > 0) {
       throw new Error(
         `Aggregator "${providerId}" swap-instructions returned intermediate escrow ATA(s) (${intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
@@ -4447,6 +4479,7 @@ export class AudrenSwapRouter {
     const prepareForCandidate = (
       candQuote: NormalizedSwapQuote,
       instructions: NormalizedSwapInstructions,
+      enforceDirectOnly: boolean,
     ): { effectiveQuote: NormalizedSwapQuote; prepared: PreparedExecAction } => {
       // Claude R15 M1 + Codex R15 #3: Validate ANY adapter's refreshed `updatedQuote` against the
       // caller's slippage limit AND original approved floor so no refreshed quote can return
@@ -4539,18 +4572,13 @@ export class AudrenSwapRouter {
                 };
               })
           : candQuote.routePlan;
-        if (req.onlyDirectRoutes) {
+        if (enforceDirectOnly) {
           assertOnlyDirectRouteSatisfied(
             `${candQuote.provider} updatedQuote`,
             req.inputMint,
             req.outputMint,
             refreshedRoutePlan,
           );
-          if (instructions.intermediateEscrowAtas && instructions.intermediateEscrowAtas.length > 0) {
-            throw new Error(
-              `Aggregator "${candQuote.provider}" updatedQuote required intermediate escrow ATA(s) (${instructions.intermediateEscrowAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
-            );
-          }
         }
         // Codex R18 #13: Respect adapter's `nativeProgramAuthoritySupport` default exclusion policy
         // identically to initial quote selection (`quote()` line 3898).
@@ -4719,6 +4747,7 @@ export class AudrenSwapRouter {
       const ranked = rankedQuotes && rankedQuotes.length > 0 ? rankedQuotes : [winner];
       let firstErr: unknown = null;
       let overflowErr: unknown = null;
+      const effectiveOnlyDirect = Boolean(shape.onlyDirectRoutes || req.onlyDirectRoutes);
       for (const candQuote of ranked) {
         if (req.signal?.aborted) {
           throw firstErr ?? new Error('Swap planning aborted');
@@ -4730,6 +4759,7 @@ export class AudrenSwapRouter {
             escrowPubkey,
             inputMint: req.inputMint,
             outputMint: req.outputMint,
+            onlyDirectRoutes: effectiveOnlyDirect || undefined,
             feeAccountAta: req.feeAccountAta,
             feeOwnerWallet: req.feeOwnerWallet,
             platformFeeBps: req.platformFeeBps,
@@ -4739,7 +4769,11 @@ export class AudrenSwapRouter {
             timeoutMs: req.timeoutMs,
             signal: req.signal,
           });
-          const { effectiveQuote, prepared } = prepareForCandidate(candQuote, instructions);
+          const { effectiveQuote, prepared } = prepareForCandidate(
+            candQuote,
+            instructions,
+            effectiveOnlyDirect,
+          );
           // Codex R19 #16: Also discover intermediate escrow ATAs from the normalized
           // `effectiveQuote.routePlan` when a custom adapter uses an opaque `rawQuote`.
           const finalIntermediateAtas =
@@ -4753,6 +4787,11 @@ export class AudrenSwapRouter {
                   prebuiltEscrowAtas: instructions.intermediateEscrowAtas,
                 })
               : (instructions.intermediateEscrowAtas ?? []);
+          if (effectiveOnlyDirect && finalIntermediateAtas.length > 0) {
+            throw new Error(
+              `Aggregator "${candQuote.provider}" swap-instructions required intermediate escrow ATA(s) (${finalIntermediateAtas.map((a) => a.mint).join(', ')}) despite onlyDirectRoutes=true`,
+            );
+          }
           const finalInstructions: NormalizedSwapInstructions =
             finalIntermediateAtas.length > 0
               ? { ...instructions, intermediateEscrowAtas: finalIntermediateAtas }

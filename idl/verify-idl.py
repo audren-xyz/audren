@@ -422,8 +422,57 @@ def main() -> None:
     if not (len(sdk_parts) == 3 and sdk_parts[:2] == prog_parts[:2] and sdk_parts[2] >= prog_parts[2]):
         sys.exit(f"packages/sdk/package.json version {sdk_pkg['version']} incompatible with {prog_version}")
     idl_readme = (ROOT / "idl" / "README.md").read_text(encoding="utf-8")
-    if f"`{sdk_pkg['version']}` published `@audren-xyz/sdk`" not in idl_readme:
-        sys.exit(f"idl/README.md SDK version drifted from packages/sdk/package.json ({sdk_pkg['version']})")
+    sdk_ver = sdk_pkg["version"]
+    if f"`{sdk_ver}` published `@audren-xyz/sdk`" not in idl_readme:
+        sys.exit(f"idl/README.md SDK version drifted from packages/sdk/package.json ({sdk_ver})")
+    proto_ts = (ROOT / "apps" / "web" / "lib" / "protocol.ts").read_text(encoding="utf-8")
+    gw_ver_m = re.search(r"gatewayCoreVersion:\s*'(\d+\.\d+\.\d+)'", proto_ts)
+    if not gw_ver_m:
+        sys.exit("apps/web/lib/protocol.ts missing AUDREN.gatewayCoreVersion")
+    gw_ver = gw_ver_m.group(1)
+    if f"sdkVersion: '{sdk_ver}'" not in proto_ts or f"publishedSdkVersion: '{sdk_ver}'" not in proto_ts:
+        sys.exit(f"apps/web/lib/protocol.ts SDK version drifted from {sdk_ver}")
+    layout_tsx = (ROOT / "apps" / "web" / "app" / "layout.tsx").read_text(encoding="utf-8")
+    if "version: AUDREN.gatewayCoreVersion" not in layout_tsx:
+        sys.exit("apps/web/app/layout.tsx #gateway version must bind to AUDREN.gatewayCoreVersion")
+    for sdk_doc_rel in (
+        "README.md",
+        "SECURITY.md",
+        "AGENTS.md",
+        "docs/CRYPTOGRAPHIC_RESPONSE.md",
+        "docs/DEPLOY_YOUR_OWN_RELAY.md",
+        "docs/DEPLOYMENTS.md",
+        "docs/ENGINEERING_REVIEW.md",
+        "packages/sdk/README.md",
+        "packages/sdk/AGENTS.md",
+        "apps/web/README.md",
+        "apps/web/app/developers/page.tsx",
+        "apps/web/public/llms.txt",
+        "apps/web/public/llms-full.txt",
+    ):
+        txt = (ROOT / sdk_doc_rel).read_text(encoding="utf-8")
+        sdk_hits = re.findall(r"@audren-xyz/sdk@(\d+\.\d+\.\d+)", txt)
+        if not sdk_hits:
+            sys.exit(f"{sdk_doc_rel} missing @audren-xyz/sdk@{sdk_ver} reference")
+        bad_sdk = [v for v in sdk_hits if v != sdk_ver]
+        if bad_sdk:
+            sys.exit(f"{sdk_doc_rel} has stale @audren-xyz/sdk version(s) {bad_sdk} (expected {sdk_ver})")
+    for gw_doc_rel in (
+        "README.md",
+        "ARCHITECTURE.md",
+        "docs/CRYPTOGRAPHIC_RESPONSE.md",
+        "docs/DEPLOY_YOUR_OWN_RELAY.md",
+        "docs/ENGINEERING_REVIEW.md",
+        "apps/web/public/llms.txt",
+        "apps/web/public/llms-full.txt",
+    ):
+        txt = (ROOT / gw_doc_rel).read_text(encoding="utf-8")
+        gw_hits = re.findall(r"@audren-xyz/gateway-(?:core|\*)@(\d+\.\d+\.\d+)", txt)
+        if not gw_hits:
+            sys.exit(f"{gw_doc_rel} missing @audren-xyz/gateway-core@{gw_ver} reference")
+        bad_gw = [v for v in gw_hits if v != gw_ver]
+        if bad_gw:
+            sys.exit(f"{gw_doc_rel} has stale @audren-xyz/gateway-core version(s) {bad_gw} (expected {gw_ver})")
     web_pkg = json.loads((ROOT / "apps" / "web" / "package.json").read_text(encoding="utf-8"))
     if not (web_pkg["version"] == prog_version):
         sys.exit(f"apps/web/package.json version {web_pkg['version']} != {prog_version}")

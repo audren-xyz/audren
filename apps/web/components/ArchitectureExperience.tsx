@@ -205,7 +205,7 @@ const QUANTUM_MATRIX = [
     status: 'Hybrid PQ live today',
     tone: 'safe',
     detail:
-      'Served across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS, TLS 1.3 minimum, X25519MLKEM768 preferred for supporting clients, and a non-P-256 P-384 CA chain clearing Chrome’s March 15, 2027 P-256 CA cutoff. Server leaf keys remain Cloudflare-managed automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates.',
+      'Served across audren.xyz, www.audren.xyz, gateway.audren.xyz, and devnet-gateway.audren.xyz with Always Use HTTPS, TLS 1.3 minimum, X25519MLKEM768 preferred for supporting clients, and a non-P-256 P-384 CA chain clearing the February 23, 2027 (Windows) and March 15, 2027 (Chrome & Edge) P-256 CA cutoffs. Server leaf keys remain Cloudflare-managed automated 90-day ECDSA P-256 until Cloudflare rolls out P-384 or Merkle Tree Certificates.',
   },
   {
     surface: 'Past Groth16 proof privacy',

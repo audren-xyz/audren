@@ -102,9 +102,9 @@ const SITE_JSON_LD = JSON.stringify({
       '@type': 'SoftwareSourceCode',
       '@id': 'https://audren.xyz/#gateway',
       name: 'Audren Gateway v1 (audren-gateway/v1)',
-      version: '2.0.20',
+      version: AUDREN.gatewayCoreVersion,
       description:
-        'Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core@2.0.21 (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher) for optional Solana privacy fee-payer Gateways.',
+        `Standalone open-source Cloudflare Workers reference implementation, @audren-xyz/gateway-core@${AUDREN.gatewayCoreVersion} (Node/Bun/Deno), language-agnostic OpenAPI 3.1 specification, 24-check conformance CLI (@audren-xyz/gateway-conformance), and Ed25519 OFAC screening publisher (@audren-xyz/gateway-screening-publisher) for optional Solana privacy fee-payer Gateways.`,
       codeRepository: AUDREN.githubGateway,
       url: 'https://audren.xyz/gateways/',
       license: 'https://www.apache.org/licenses/LICENSE-2.0',

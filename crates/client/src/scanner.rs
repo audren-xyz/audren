@@ -1057,69 +1057,40 @@ where
     if memos_caught_up {
         working.prune_frontier(tree_hdr.stable_bundle_index);
 
-        // Pass 2: Stream all new NullifierPages up to `tree_hdr.nf_count` AND reconcile a trailing
-        // reorg lookback window (up to 1 full NullifierPage = 600 nullifiers) whenever the wallet
-        // owns notes near the tip, so equal-count fork swaps / rollbacks update spend status cleanly.
-        let nf_gap = tree_hdr.nf_count.saturating_sub(working.next_nf_index);
-        let lookback_cap =
-            (MAX_SYNC_PAGES_PER_CALL.saturating_sub(2).max(1) as u64) * (NF_PER_PAGE as u64);
-        let needs_reorg_lookback = !working.notes.is_empty()
-            && working.next_nf_index > 0
-            && tree_hdr.nf_count > 0
-            && nf_gap <= lookback_cap;
-        if tree_hdr.nf_count > working.next_nf_index || needs_reorg_lookback {
+        // Pass 2: Stream all new NullifierPages up to `tree_hdr.nf_count` AND unconditionally
+        // reconcile a trailing 1-page (600-nullifier) reorg lookback window whenever
+        // `tree_hdr.nf_count > 0` — independent of wallet note count (zero RPC ownership oracle)
+        // and independent of catch-up gap — pinning exact `recheck_from` so older spends stay untouched.
+        if tree_hdr.nf_count > 0 {
             let end_nf = (tree_hdr.nf_count - 1) / (NF_PER_PAGE as u64);
-            if needs_reorg_lookback {
-                let recheck_from = working.next_nf_index.saturating_sub(NF_PER_PAGE as u64);
-                let start_nf = recheck_from / (NF_PER_PAGE as u64);
-                let window_start = start_nf * (NF_PER_PAGE as u64);
-                let seqs: Vec<u64> = (start_nf..=end_nf).take(MAX_SYNC_PAGES_PER_CALL).collect();
-                let pdas: Vec<Address> = seqs
-                    .iter()
-                    .map(|&s| derive_nf_page_pda(program_id, pool_id, s).0)
-                    .collect();
-                let fetched = fetch_batched(&mut fetch_batch, &pdas)?;
-                let mut nf_pages: Vec<(u64, Vec<u8>)> = Vec::with_capacity(seqs.len());
-                for (&seq, opt) in seqs.iter().zip(fetched) {
-                    let raw = opt.ok_or(ClientError::WitnessNotFound("NullifierPage missing"))?;
-                    nf_pages.push((seq, raw));
-                }
-                let refs: Vec<(u64, &[u8])> =
-                    nf_pages.iter().map(|(s, b)| (*s, b.as_slice())).collect();
-                marked_spent = working.reconcile_nullifier_pages(
-                    &refs,
-                    window_start,
-                    Some(tree_hdr.nf_count),
-                )?;
-                if seqs.last() == Some(&end_nf) && working.next_nf_index < tree_hdr.nf_count {
-                    return Err(ClientError::InvalidEncoding(
-                        "tail NullifierPage truncated below TreeState.nf_count",
-                    ));
-                }
-                working.verified_nf_horizon = working.next_nf_index;
-            } else {
-                let start_nf = working.next_nf_index / (NF_PER_PAGE as u64);
-                let seqs: Vec<u64> = (start_nf..=end_nf).take(MAX_SYNC_PAGES_PER_CALL).collect();
-                let pdas: Vec<Address> = seqs
-                    .iter()
-                    .map(|&s| derive_nf_page_pda(program_id, pool_id, s).0)
-                    .collect();
-                let fetched = fetch_batched(&mut fetch_batch, &pdas)?;
-                let mut nf_pages: Vec<(u64, Vec<u8>)> = Vec::with_capacity(seqs.len());
-                for (&seq, opt) in seqs.iter().zip(fetched) {
-                    let raw = opt.ok_or(ClientError::WitnessNotFound("NullifierPage missing"))?;
-                    nf_pages.push((seq, raw));
-                }
-                let refs: Vec<(u64, &[u8])> =
-                    nf_pages.iter().map(|(s, b)| (*s, b.as_slice())).collect();
-                marked_spent = working.ingest_nullifier_pages(&refs, Some(tree_hdr.nf_count))?;
-                if seqs.last() == Some(&end_nf) && working.next_nf_index < tree_hdr.nf_count {
-                    return Err(ClientError::InvalidEncoding(
-                        "tail NullifierPage truncated below TreeState.nf_count",
-                    ));
-                }
-                working.verified_nf_horizon = working.next_nf_index;
+            let recheck_from = working.next_nf_index.saturating_sub(NF_PER_PAGE as u64);
+            let start_nf = recheck_from / (NF_PER_PAGE as u64);
+            let seqs: Vec<u64> = (start_nf..=end_nf).take(MAX_SYNC_PAGES_PER_CALL).collect();
+            let pdas: Vec<Address> = seqs
+                .iter()
+                .map(|&s| derive_nf_page_pda(program_id, pool_id, s).0)
+                .collect();
+            let fetched = fetch_batched(&mut fetch_batch, &pdas)?;
+            let mut nf_pages: Vec<(u64, Vec<u8>)> = Vec::with_capacity(seqs.len());
+            for (&seq, opt) in seqs.iter().zip(fetched) {
+                let raw = opt.ok_or(ClientError::WitnessNotFound("NullifierPage missing"))?;
+                nf_pages.push((seq, raw));
             }
+            let refs: Vec<(u64, &[u8])> =
+                nf_pages.iter().map(|(s, b)| (*s, b.as_slice())).collect();
+            let last_seq = *seqs.last().unwrap();
+            let expected_pass_end = if last_seq == end_nf {
+                tree_hdr.nf_count
+            } else {
+                (last_seq + 1) * (NF_PER_PAGE as u64)
+            };
+            marked_spent = working.reconcile_nullifier_pages_checked(
+                &refs,
+                recheck_from,
+                Some(tree_hdr.nf_count),
+                Some(expected_pass_end),
+            )?;
+            working.verified_nf_horizon = working.next_nf_index;
         }
     }
 

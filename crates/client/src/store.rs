@@ -39,8 +39,10 @@ use audren_core::{
         MM_OFF_VIEW_TAGS, NF_OFF_PREFIXES, NF_PAGE_LEN, NF_PAGE_MAGIC, NF_PER_PAGE, NF_PREFIX_LEN,
         PG_OFF_COUNT, PG_OFF_MAGIC, PG_OFF_PAGE_SEQ, PG_OFF_POOL_ID, PG_OFF_VERSION,
         SB_OFF_RECORDS, SIBLINGS_PER_PAGE, SIBLING_MAGIC, SIBLING_PAGE_LEN, SR_OFF_ROOTS,
-        SUBROOTS_PER_PAGE, SUBROOT_CHUNK_BUNDLES, SUBROOT_MAGIC, SUBROOT_PAGE_LEN,
-        TREE_STATE_LEN, TR_OFF_LIVE_PEAKS, TR_OFF_STABLE_PEAKS,
+        SUBROOTS_PER_PAGE, SUBROOT_CHUNK_BUNDLES, SUBROOT_MAGIC, SUBROOT_PAGE_LEN, TREE_MAGIC,
+        TREE_STATE_LEN, TR_OFF_DIGITS, TR_OFF_LIVE_PEAKS, TR_OFF_MAGIC, TR_OFF_NEXT_BUNDLE,
+        TR_OFF_POOL_ID, TR_OFF_STABLE_BUNDLE_INDEX, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_PEAKS,
+        TR_OFF_SUBROOT_COUNT, TR_OFF_VERSION,
     },
     DOMAIN_NODE, FOREST_HEIGHT, MAX_BUNDLES, PROTOCOL_VERSION, ROOT_RING_EPOCH, ROOT_RING_SLOT,
     TOTAL_PEAKS, XWING_CT_LEN,
@@ -1717,21 +1719,31 @@ impl CompactWalletStore {
             }
         }
 
-        // Deduplicate `memo_pages` ONLY when overlapping prefix entries agree byte-for-byte!
-        let mut sorted_raw: Vec<(u64, &[u8])> = memo_pages.to_vec();
-        sorted_raw.sort_by_key(|&(seq, _)| seq);
+        // Validate EVERY MemoPage header BEFORE sorting/deduplicating so validation is strictly
+        // order-independent even when duplicate page sequences appear in the same batch.
+        let mut sorted_raw: Vec<(u64, &[u8], usize)> = Vec::with_capacity(memo_pages.len());
+        for &(seq, raw) in memo_pages {
+            if raw.len() != MEMO_PAGE_LEN
+                || raw[PG_OFF_MAGIC..PG_OFF_MAGIC + 8] != MEMO_MAGIC
+                || raw[PG_OFF_VERSION] != PROTOCOL_VERSION
+                || read_u32(raw, PG_OFF_POOL_ID) != self.pool_id
+                || read_u64(raw, PG_OFF_PAGE_SEQ) != seq
+            {
+                return Err(ClientError::InvalidEncoding("invalid MemoPage"));
+            }
+            let cnt = read_u16(raw, PG_OFF_COUNT) as usize;
+            if cnt > MEMO_NOTES_PER_PAGE {
+                return Err(ClientError::InvalidEncoding("MemoPage count out of range"));
+            }
+            sorted_raw.push((seq, raw, cnt));
+        }
+        sorted_raw.sort_by_key(|&(seq, _, _)| seq);
         let mut sorted_memos: Vec<(u64, &[u8])> = Vec::with_capacity(sorted_raw.len());
-        for (seq, raw) in sorted_raw {
+        let mut sorted_memo_counts: Vec<usize> = Vec::with_capacity(sorted_raw.len());
+        for (seq, raw, c1) in sorted_raw {
             if let Some(&(prev_seq, prev_raw)) = sorted_memos.last() {
                 if prev_seq == seq {
-                    if prev_raw.len() != MEMO_PAGE_LEN || raw.len() != MEMO_PAGE_LEN {
-                        return Err(ClientError::InvalidEncoding("invalid duplicate MemoPage length"));
-                    }
-                    let c0 = read_u16(prev_raw, PG_OFF_COUNT) as usize;
-                    let c1 = read_u16(raw, PG_OFF_COUNT) as usize;
-                    if c0 > MEMO_NOTES_PER_PAGE || c1 > MEMO_NOTES_PER_PAGE {
-                        return Err(ClientError::InvalidEncoding("MemoPage count out of range"));
-                    }
+                    let c0 = *sorted_memo_counts.last().unwrap();
                     let overlap = c0.min(c1);
                     if prev_raw[MM_OFF_VIEW_TAGS..MM_OFF_VIEW_TAGS + overlap * 2]
                         != raw[MM_OFF_VIEW_TAGS..MM_OFF_VIEW_TAGS + overlap * 2]
@@ -1748,11 +1760,13 @@ impl CompactWalletStore {
                     }
                     if c1 > c0 {
                         *sorted_memos.last_mut().unwrap() = (seq, raw);
+                        *sorted_memo_counts.last_mut().unwrap() = c1;
                     }
                     continue;
                 }
             }
             sorted_memos.push((seq, raw));
+            sorted_memo_counts.push(c1);
         }
 
         // Public sealed-chunk authentication BEFORE memo decryption!
@@ -2348,35 +2362,33 @@ impl CompactWalletStore {
         Ok(promoted)
     }
 
-    /// Stream `NullifierPage`s (`9,664 B`, 600 × 16 B prefixes) contiguously, marking matching
-    /// owned notes `spent = true` and discarding all stranger prefixes.
-    pub fn ingest_nullifier_pages(
-        &mut self,
-        nf_pages: &[(u64, &[u8])],
-        max_nf_index: Option<u64>,
-    ) -> Result<usize, ClientError> {
-        if nf_pages.is_empty() {
-            return Ok(0);
+    fn validate_and_dedup_nullifier_pages<'a>(
+        &self,
+        nf_pages: &[(u64, &'a [u8])],
+    ) -> Result<Vec<(u64, &'a [u8])>, ClientError> {
+        let mut validated: Vec<(u64, &'a [u8])> = Vec::with_capacity(nf_pages.len());
+        for &(seq, raw) in nf_pages {
+            if raw.len() != NF_PAGE_LEN
+                || raw[PG_OFF_MAGIC..PG_OFF_MAGIC + 8] != NF_PAGE_MAGIC
+                || raw[PG_OFF_VERSION] != PROTOCOL_VERSION
+                || read_u32(raw, PG_OFF_POOL_ID) != self.pool_id
+                || read_u64(raw, PG_OFF_PAGE_SEQ) != seq
+            {
+                return Err(ClientError::InvalidEncoding("invalid NullifierPage"));
+            }
+            let cnt = read_u16(raw, PG_OFF_COUNT) as usize;
+            if cnt > NF_PER_PAGE {
+                return Err(ClientError::InvalidEncoding("NullifierPage count out of range"));
+            }
+            validated.push((seq, raw));
         }
-        // Deduplicate ONLY when overlapping prefix entries agree byte-for-byte!
-        let mut sorted_raw: Vec<(u64, &[u8])> = nf_pages.to_vec();
-        sorted_raw.sort_by_key(|&(seq, _)| seq);
-        let mut sorted: Vec<(u64, &[u8])> = Vec::with_capacity(sorted_raw.len());
-        for (seq, raw) in sorted_raw {
+        validated.sort_by_key(|&(seq, _)| seq);
+        let mut sorted: Vec<(u64, &'a [u8])> = Vec::with_capacity(validated.len());
+        for (seq, raw) in validated {
             if let Some(&(prev_seq, prev_raw)) = sorted.last() {
                 if prev_seq == seq {
-                    if prev_raw.len() != NF_PAGE_LEN || raw.len() != NF_PAGE_LEN {
-                        return Err(ClientError::InvalidEncoding(
-                            "invalid duplicate NullifierPage length",
-                        ));
-                    }
                     let c0 = read_u16(prev_raw, PG_OFF_COUNT) as usize;
                     let c1 = read_u16(raw, PG_OFF_COUNT) as usize;
-                    if c0 > NF_PER_PAGE || c1 > NF_PER_PAGE {
-                        return Err(ClientError::InvalidEncoding(
-                            "NullifierPage count out of range",
-                        ));
-                    }
                     let overlap = c0.min(c1);
                     if prev_raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
                         != raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
@@ -2393,6 +2405,20 @@ impl CompactWalletStore {
             }
             sorted.push((seq, raw));
         }
+        Ok(sorted)
+    }
+
+    /// Stream `NullifierPage`s (`9,664 B`, 600 × 16 B prefixes) contiguously, marking matching
+    /// owned notes `spent = true` and discarding all stranger prefixes.
+    pub fn ingest_nullifier_pages(
+        &mut self,
+        nf_pages: &[(u64, &[u8])],
+        max_nf_index: Option<u64>,
+    ) -> Result<usize, ClientError> {
+        if nf_pages.is_empty() {
+            return Ok(0);
+        }
+        let sorted = self.validate_and_dedup_nullifier_pages(nf_pages)?;
 
         let mut prefix_to_notes: HashMap<[u8; NF_PREFIX_LEN], Vec<usize>> = HashMap::new();
         for (i, n) in self.notes.iter().enumerate() {
@@ -2408,18 +2434,7 @@ impl CompactWalletStore {
         let mut to_mark: Vec<(usize, u64)> = Vec::new();
 
         for (seq, raw) in sorted {
-            if raw.len() != NF_PAGE_LEN
-                || raw[PG_OFF_MAGIC..PG_OFF_MAGIC + 8] != NF_PAGE_MAGIC
-                || raw[PG_OFF_VERSION] != PROTOCOL_VERSION
-                || read_u32(raw, PG_OFF_POOL_ID) != self.pool_id
-                || read_u64(raw, PG_OFF_PAGE_SEQ) != seq
-            {
-                return Err(ClientError::InvalidEncoding("invalid NullifierPage"));
-            }
             let cnt = read_u16(raw, PG_OFF_COUNT) as usize;
-            if cnt > NF_PER_PAGE {
-                return Err(ClientError::InvalidEncoding("NullifierPage count out of range"));
-            }
             let page_base = seq
                 .checked_mul(NF_PER_PAGE as u64)
                 .ok_or(ClientError::InvalidEncoding("NullifierPage seq overflow"))?;
@@ -2464,49 +2479,57 @@ impl CompactWalletStore {
     /// `NullifierPage`s so equal-count fork changes (where `TreeState.nf_count` does not advance,
     /// or a recent unfinalized spend is rolled back / reordered on a fork) both mark newly present
     /// spends AND clear rolled-back spends whose `spent_nf_index` fell inside the re-checked window.
+    ///
+    /// Rejects `window_start > self.next_nf_index` (cannot skip unread pages), preserves spends
+    /// recorded strictly before `window_start`, and validates every page header before deduplication.
     pub fn reconcile_nullifier_pages(
         &mut self,
         nf_pages: &[(u64, &[u8])],
         window_start: u64,
         max_nf_index: Option<u64>,
     ) -> Result<usize, ClientError> {
-        if nf_pages.is_empty() {
-            return Ok(0);
+        self.reconcile_nullifier_pages_checked(nf_pages, window_start, max_nf_index, None)
+    }
+
+    /// Like [`Self::reconcile_nullifier_pages`], additionally failing closed before mutating any
+    /// note or cursor if the supplied pages fail to contiguously cover `[window_start, min_scanned_end)`.
+    pub fn reconcile_nullifier_pages_checked(
+        &mut self,
+        nf_pages: &[(u64, &[u8])],
+        window_start: u64,
+        max_nf_index: Option<u64>,
+        min_scanned_end: Option<u64>,
+    ) -> Result<usize, ClientError> {
+        if window_start > self.next_nf_index {
+            return Err(ClientError::InvalidEncoding(
+                "NullifierPage reconciliation window_start exceeds next_nf_index",
+            ));
         }
-        let mut sorted_raw: Vec<(u64, &[u8])> = nf_pages.to_vec();
-        sorted_raw.sort_by_key(|(seq, _)| *seq);
-        let mut sorted: Vec<(u64, &[u8])> = Vec::with_capacity(sorted_raw.len());
-        for (seq, raw) in sorted_raw {
-            if let Some(&(prev_seq, prev_raw)) = sorted.last() {
-                if prev_seq == seq {
-                    if prev_raw.len() != NF_PAGE_LEN || raw.len() != NF_PAGE_LEN {
-                        return Err(ClientError::InvalidEncoding(
-                            "invalid duplicate NullifierPage length",
-                        ));
-                    }
-                    let c0 = read_u16(prev_raw, PG_OFF_COUNT) as usize;
-                    let c1 = read_u16(raw, PG_OFF_COUNT) as usize;
-                    if c0 > NF_PER_PAGE || c1 > NF_PER_PAGE {
-                        return Err(ClientError::InvalidEncoding(
-                            "NullifierPage count out of range",
-                        ));
-                    }
-                    let overlap = c0.min(c1);
-                    if prev_raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
-                        != raw[NF_OFF_PREFIXES..NF_OFF_PREFIXES + overlap * NF_PREFIX_LEN]
-                    {
-                        return Err(ClientError::InvalidEncoding(
-                            "conflicting duplicate NullifierPage in batch",
-                        ));
-                    }
-                    if c1 > c0 {
-                        *sorted.last_mut().unwrap() = (seq, raw);
-                    }
-                    continue;
+        let cap_nf = max_nf_index.unwrap_or(u64::MAX);
+        if cap_nf < window_start {
+            return Err(ClientError::InvalidEncoding(
+                "NullifierPage reconciliation max_nf_index precedes window_start",
+            ));
+        }
+        if let Some(min_end) = min_scanned_end {
+            if min_end > cap_nf {
+                return Err(ClientError::InvalidEncoding(
+                    "NullifierPage reconciliation min_scanned_end exceeds max_nf_index",
+                ));
+            }
+        }
+        if nf_pages.is_empty() {
+            if let Some(min_end) = min_scanned_end {
+                if window_start < min_end {
+                    return Err(ClientError::InvalidEncoding(
+                        "tail NullifierPage truncated below expected reconciliation end",
+                    ));
                 }
             }
-            sorted.push((seq, raw));
+            return Ok(0);
         }
+
+        let sorted = self.validate_and_dedup_nullifier_pages(nf_pages)?;
 
         let mut prefix_to_notes: HashMap<[u8; NF_PREFIX_LEN], Vec<usize>> = HashMap::new();
         for (i, n) in self.notes.iter().enumerate() {
@@ -2515,23 +2538,11 @@ impl CompactWalletStore {
             prefix_to_notes.entry(p).or_default().push(i);
         }
 
-        let cap_nf = max_nf_index.unwrap_or(u64::MAX);
         let mut cursor = window_start;
         let mut found_in_window: HashMap<usize, u64> = HashMap::new();
 
         for (seq, raw) in sorted {
-            if raw.len() != NF_PAGE_LEN
-                || raw[PG_OFF_MAGIC..PG_OFF_MAGIC + 8] != NF_PAGE_MAGIC
-                || raw[PG_OFF_VERSION] != PROTOCOL_VERSION
-                || read_u32(raw, PG_OFF_POOL_ID) != self.pool_id
-                || read_u64(raw, PG_OFF_PAGE_SEQ) != seq
-            {
-                return Err(ClientError::InvalidEncoding("invalid NullifierPage"));
-            }
             let cnt = read_u16(raw, PG_OFF_COUNT) as usize;
-            if cnt > NF_PER_PAGE {
-                return Err(ClientError::InvalidEncoding("NullifierPage count out of range"));
-            }
             let page_base = seq
                 .checked_mul(NF_PER_PAGE as u64)
                 .ok_or(ClientError::InvalidEncoding("NullifierPage seq overflow"))?;
@@ -2560,8 +2571,20 @@ impl CompactWalletStore {
             }
         }
 
+        if let Some(min_end) = min_scanned_end {
+            if cursor < min_end {
+                return Err(ClientError::InvalidEncoding(
+                    "tail NullifierPage truncated below expected reconciliation end",
+                ));
+            }
+        }
+
         let mut marked = 0usize;
         for (ni, note) in self.notes.iter_mut().enumerate() {
+            // Preserve spends verified strictly before `window_start` (never rewrite `spent_nf_index`).
+            if note.spent && note.spent_nf_index.is_none_or(|idx| idx < window_start) {
+                continue;
+            }
             if let Some(&found_idx) = found_in_window.get(&ni) {
                 if !note.spent {
                     note.spent = true;
@@ -2607,11 +2630,19 @@ impl CompactWalletStore {
                 return Err(ClientError::InvalidFieldElement);
             }
         }
-        // Bijectively bind `digits` to non-zero peak slots so verifying `A_global` cryptographically
-        // authenticates `digits`, `subroot_count`, AND `next_bundle_index`!
+        // Bijectively bind `digits` to non-zero peak slots AND reconcile counters so verifying
+        // `A_global` cryptographically authenticates `digits`, `subroot_count`, and `bundle_index`!
+        let mut computed_live = 0u64;
+        let mut computed_stable = 0u64;
+        let mut computed_subroots = 0u64;
         for h in 0..FOREST_HEIGHT {
             if hdr.digits[h] > 2 || hdr.stable_digits[h] > 2 {
                 return Err(ClientError::InvalidEncoding("TreeState digit exceeds 2"));
+            }
+            computed_live += (hdr.digits[h] as u64) << h;
+            computed_stable += (hdr.stable_digits[h] as u64) << h;
+            if h >= SUBROOT_CHUNK_LEVELS {
+                computed_subroots += (hdr.digits[h] as u64) << (h - SUBROOT_CHUNK_LEVELS);
             }
             for slot in 0..2usize {
                 let idx = 2 * h + slot;
@@ -2626,6 +2657,16 @@ impl CompactWalletStore {
                     ));
                 }
             }
+        }
+        if computed_live != hdr.next_bundle_index || computed_stable != hdr.stable_bundle_index {
+            return Err(ClientError::InvalidEncoding(
+                "TreeState digits do not reconcile with bundle counters",
+            ));
+        }
+        if hdr.subroot_count != computed_subroots {
+            return Err(ClientError::InvalidEncoding(
+                "TreeState subroot_count disagrees with live digits",
+            ));
         }
         let latest_entry = roots
             .try_latest_entry()
@@ -2836,6 +2877,116 @@ impl CompactWalletStore {
     /// `live` `slot_ring` for freshly created notes, pruned pre-seal frontier leaves, or tampered
     /// `stable` peaks whose `A_global` disagrees with `GlobalRootHistory`), cryptographically verify
     /// all 52 peaks against `A_global` under `vk`, and build verified `ForestMerklePath`s for every note.
+    fn snapshots_for_witness_selection(
+        tree_raw: &[u8],
+        roots: &GlobalRootHistory,
+    ) -> Result<(RootSnapshotChoice, Option<RootSnapshotChoice>), ClientError> {
+        if tree_raw.len() != TREE_STATE_LEN
+            || tree_raw[TR_OFF_MAGIC..TR_OFF_MAGIC + 8] != TREE_MAGIC
+            || tree_raw[TR_OFF_VERSION] != PROTOCOL_VERSION
+        {
+            return Err(ClientError::InvalidEncoding("invalid TreeState account"));
+        }
+        let pool_id = read_u32(tree_raw, TR_OFF_POOL_ID);
+        if pool_id != roots.pool_id {
+            return Err(ClientError::InvalidEncoding(
+                "TreeState / GlobalRootHistory pool_id mismatch",
+            ));
+        }
+        let next_bundle_index = read_u64(tree_raw, TR_OFF_NEXT_BUNDLE);
+        if next_bundle_index > MAX_BUNDLES {
+            return Err(ClientError::InvalidEncoding("TreeState next_bundle_index out of bounds"));
+        }
+        let subroot_count = read_u64(tree_raw, TR_OFF_SUBROOT_COUNT);
+        let stable_bundle_index = read_u64(tree_raw, TR_OFF_STABLE_BUNDLE_INDEX);
+        let mut digits = [0u8; FOREST_HEIGHT];
+        let mut stable_digits = [0u8; FOREST_HEIGHT];
+        let mut live_peaks = [[0u8; 32]; TOTAL_PEAKS];
+        let mut stable_peaks = [[0u8; 32]; TOTAL_PEAKS];
+        let mut stable_valid = stable_bundle_index <= next_bundle_index;
+
+        for i in 0..TOTAL_PEAKS {
+            live_peaks[i] = read_32(tree_raw, TR_OFF_LIVE_PEAKS + i * 32);
+            if !audren_core::is_canonical_fr(&live_peaks[i]) {
+                return Err(ClientError::InvalidFieldElement);
+            }
+            stable_peaks[i] = read_32(tree_raw, TR_OFF_STABLE_PEAKS + i * 32);
+            if !audren_core::is_canonical_fr(&stable_peaks[i]) {
+                stable_valid = false;
+            }
+        }
+
+        let mut computed_live = 0u64;
+        let mut computed_stable = 0u64;
+        let mut computed_subroots = 0u64;
+        for h in 0..FOREST_HEIGHT {
+            let d = tree_raw[TR_OFF_DIGITS + h];
+            if d > 2 {
+                return Err(ClientError::InvalidEncoding("TreeState live digit exceeds 2"));
+            }
+            digits[h] = d;
+            computed_live += (d as u64) << h;
+            if h >= SUBROOT_CHUNK_LEVELS {
+                computed_subroots += (d as u64) << (h - SUBROOT_CHUNK_LEVELS);
+            }
+            let sd = tree_raw[TR_OFF_STABLE_DIGITS + h];
+            stable_digits[h] = sd;
+            if sd > 2 {
+                stable_valid = false;
+            } else if stable_valid {
+                computed_stable += (sd as u64) << h;
+            }
+            for slot in 0..2usize {
+                let idx = 2 * h + slot;
+                if (slot < d as usize) != (live_peaks[idx] != [0u8; 32]) {
+                    return Err(ClientError::InvalidEncoding(
+                        "TreeState live_digits disagrees with occupied live_peaks slots",
+                    ));
+                }
+                if stable_valid && (slot < sd as usize) != (stable_peaks[idx] != [0u8; 32]) {
+                    stable_valid = false;
+                }
+            }
+        }
+        if computed_live != next_bundle_index || subroot_count != computed_subroots {
+            return Err(ClientError::InvalidEncoding(
+                "TreeState live digits disagree with bundle/subroot counters",
+            ));
+        }
+        if stable_valid && computed_stable != stable_bundle_index {
+            stable_valid = false;
+        }
+
+        let latest_entry = roots
+            .try_latest_entry()
+            .ok_or(ClientError::InvalidEncoding("GlobalRootHistory slot cursor out of bounds"))?;
+        let live = RootSnapshotChoice {
+            ring_kind: ROOT_RING_SLOT,
+            ring_idx: roots.slot_cursor as u8,
+            slot: latest_entry.slot,
+            a_global: latest_entry.a_global,
+            sha256_root: roots.latest_sha256_root,
+            bundle_count: next_bundle_index,
+            digits,
+            peaks: live_peaks,
+        };
+        let stable = if stable_valid {
+            roots.try_stable_entry().map(|stable_entry| RootSnapshotChoice {
+                ring_kind: ROOT_RING_EPOCH,
+                ring_idx: roots.epoch_cursor as u8,
+                slot: stable_entry.slot,
+                a_global: stable_entry.a_global,
+                sha256_root: stable_entry.sha256_root,
+                bundle_count: stable_bundle_index,
+                digits: stable_digits,
+                peaks: stable_peaks,
+            })
+        } else {
+            None
+        };
+        Ok((live, stable))
+    }
+
     pub fn build_witnesses_from_tree_and_roots_with_vk(
         &self,
         notes: &[&OwnedNote],
@@ -2851,35 +3002,39 @@ impl CompactWalletStore {
                 "VerifyingKey gamma_abc_g1 length mismatch",
             ));
         }
-        let (live, stable) = Self::snapshots_from_tree_and_roots(tree_raw, roots)?;
-        let all_in_stable = notes.iter().all(|n| n.bundle_index < stable.bundle_count);
-        if all_in_stable && stable.bundle_count > 0 {
-            let stable_a_global_ok = stable
-                .peaks_fr()
-                .map(|p_fr| compute_a_global_cached(vk, &stable.peaks, &p_fr) == stable.a_global)
-                .unwrap_or(false);
-            if stable_a_global_ok {
-                let mut paths = Vec::with_capacity(notes.len());
-                let mut ok = true;
-                for n in notes {
-                    match self.build_witness_for_note(n, &stable) {
-                        Ok(p) => paths.push(p),
-                        Err(_) => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if ok {
-                    return Ok((stable, paths));
-                }
-            }
-        }
+        let (live, stable_opt) = Self::snapshots_for_witness_selection(tree_raw, roots)?;
+        // Always authenticate the live TreeState head against GlobalRootHistory first so a valid
+        // stable snapshot can never mask a tampered live head in standalone selector calls.
         let live_peaks_fr = live.peaks_fr()?;
         if compute_a_global_cached(vk, &live.peaks, &live_peaks_fr) != live.a_global {
             return Err(ClientError::WitnessNotFound(
                 "TreeState live peaks A_global disagrees with GlobalRootHistory under active VK",
             ));
+        }
+        if let Some(stable) = stable_opt {
+            let all_in_stable = notes.iter().all(|n| n.bundle_index < stable.bundle_count);
+            if all_in_stable && stable.bundle_count > 0 {
+                let stable_a_global_ok = stable
+                    .peaks_fr()
+                    .map(|p_fr| compute_a_global_cached(vk, &stable.peaks, &p_fr) == stable.a_global)
+                    .unwrap_or(false);
+                if stable_a_global_ok {
+                    let mut paths = Vec::with_capacity(notes.len());
+                    let mut ok = true;
+                    for n in notes {
+                        match self.build_witness_for_note(n, &stable) {
+                            Ok(p) => paths.push(p),
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Ok((stable, paths));
+                    }
+                }
+            }
         }
         let mut paths = Vec::with_capacity(notes.len());
         for n in notes {
@@ -4097,6 +4252,8 @@ mod tests {
         tree_raw[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&1u64.to_le_bytes());
         tree_raw[TR_OFF_SUBROOT_COUNT..TR_OFF_SUBROOT_COUNT + 8]
             .copy_from_slice(&0u64.to_le_bytes());
+        tree_raw[TR_OFF_STABLE_BUNDLE_INDEX..TR_OFF_STABLE_BUNDLE_INDEX + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
         tree_raw[TR_OFF_DIGITS] = 1;
         tree_raw[TR_OFF_STABLE_DIGITS] = 1;
         tree_raw[TR_OFF_LIVE_PEAKS..TR_OFF_LIVE_PEAKS + 32].copy_from_slice(&bundle_leaf);
@@ -4280,6 +4437,8 @@ mod tests {
         tree_raw[TR_OFF_NEXT_MEMO..TR_OFF_NEXT_MEMO + 8].copy_from_slice(&2u64.to_le_bytes());
         tree_raw[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&0u64.to_le_bytes());
         tree_raw[TR_OFF_SUBROOT_COUNT..TR_OFF_SUBROOT_COUNT + 8].copy_from_slice(&0u64.to_le_bytes());
+        tree_raw[TR_OFF_STABLE_BUNDLE_INDEX..TR_OFF_STABLE_BUNDLE_INDEX + 8]
+            .copy_from_slice(&2u64.to_le_bytes());
         tree_raw[TR_OFF_DIGITS + 1] = 1;
         tree_raw[TR_OFF_STABLE_DIGITS + 1] = 1;
         tree_raw[TR_OFF_LIVE_PEAKS + 2 * 32..TR_OFF_LIVE_PEAKS + 3 * 32].copy_from_slice(&peak_bytes);
@@ -4456,6 +4615,8 @@ mod tests {
         tree1[TR_OFF_NEXT_BUNDLE..TR_OFF_NEXT_BUNDLE + 8].copy_from_slice(&1u64.to_le_bytes());
         tree1[TR_OFF_NEXT_MEMO..TR_OFF_NEXT_MEMO + 8].copy_from_slice(&1u64.to_le_bytes());
         tree1[TR_OFF_NF_COUNT..TR_OFF_NF_COUNT + 8].copy_from_slice(&1u64.to_le_bytes());
+        tree1[TR_OFF_STABLE_BUNDLE_INDEX..TR_OFF_STABLE_BUNDLE_INDEX + 8]
+            .copy_from_slice(&1u64.to_le_bytes());
         tree1[TR_OFF_DIGITS] = 1;
         tree1[TR_OFF_STABLE_DIGITS] = 1;
         tree1[TR_OFF_LIVE_PEAKS..TR_OFF_LIVE_PEAKS + 32].copy_from_slice(&fr_to_be_bytes(&leaves[0]));
@@ -4956,5 +5117,264 @@ mod tests {
         let s_a2 = sync_fork(&mut fork_store, &nf_page_other);
         assert!(s_a2.fully_caught_up);
         assert_eq!(fork_store.unspent_notes(None).len(), 1);
+
+        // 7. Codex R36 #8 & #9: Zeroed occupied stable peak falls back to live; valid stable
+        //    MUST NOT hide a tampered live A_global!
+        let mut tree13_zero_stable = tree13.clone();
+        tree13_zero_stable[TR_OFF_STABLE_PEAKS + (2 * 11) * 32..TR_OFF_STABLE_PEAKS + (2 * 11 + 1) * 32]
+            .fill(0);
+        let (zero_fb_snap, zero_fb_paths) = store13
+            .build_witnesses_from_tree_and_roots(&[&store13.notes[0]], &tree13_zero_stable, &roots13)
+            .expect("zeroed occupied stable peak must fall back cleanly to valid live");
+        assert_eq!(zero_fb_snap.ring_kind, ROOT_RING_SLOT);
+        assert_eq!(zero_fb_paths[0].peak_height, 13);
+
+        let mut tree13_bad_live_only = tree13.clone();
+        tree13_bad_live_only[TR_OFF_LIVE_PEAKS + (2 * 11) * 32 + 31] ^= 1;
+        assert!(
+            store13
+                .build_witnesses_from_tree_and_roots(&[&store13.notes[0]], &tree13_bad_live_only, &roots13)
+                .is_err(),
+            "Codex R36 #9: valid stable snapshot must not hide tampered live A_global"
+        );
+
+        // 8. Codex R36 #1-#7: Nullifier reconciliation invariants + zero RPC ownership oracle
+        let make_nf_page = |seq: u64, prefixes: &[[u8; NF_PREFIX_LEN]], pool_id: u32| -> Vec<u8> {
+            let mut p = vec![0u8; NF_PAGE_LEN];
+            p[0..8].copy_from_slice(&NF_PAGE_MAGIC);
+            p[PG_OFF_VERSION] = PROTOCOL_VERSION;
+            p[PG_OFF_POOL_ID..PG_OFF_POOL_ID + 4].copy_from_slice(&pool_id.to_le_bytes());
+            p[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8].copy_from_slice(&seq.to_le_bytes());
+            p[PG_OFF_COUNT..PG_OFF_COUNT + 2].copy_from_slice(&(prefixes.len() as u16).to_le_bytes());
+            for (i, pref) in prefixes.iter().enumerate() {
+                p[NF_OFF_PREFIXES + i * NF_PREFIX_LEN..NF_OFF_PREFIXES + (i + 1) * NF_PREFIX_LEN]
+                    .copy_from_slice(pref);
+            }
+            p
+        };
+        let mut nf0_prefix = [0u8; NF_PREFIX_LEN];
+        nf0_prefix.copy_from_slice(&store.notes[0].nullifier[..NF_PREFIX_LEN]);
+        let dummy_prefix = [0xddu8; NF_PREFIX_LEN];
+
+        // #1: Truncated equal-count tail MUST fail closed!
+        let (tree_nf2, _) = build_snapshot_accounts(12, &subroots[..31], &frontier, 2);
+        let p0_cnt2_unspent = make_nf_page(0, &[dummy_prefix, dummy_prefix], 0);
+        let p0_cnt2_spent1 = make_nf_page(0, &[dummy_prefix, nf0_prefix], 0);
+        let p0_cnt1_trunc = make_nf_page(0, &[dummy_prefix], 0);
+        let mut r36_st = store.clone();
+        crate::scanner::sync_compact_store_with_batch(
+            &mut r36_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda { Some(tree_nf2.clone()) }
+                        else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                        else if *a == nf0_pda { Some(p0_cnt2_unspent.clone()) }
+                        else { None }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(r36_st.next_nf_index, 2);
+        assert!(
+            crate::scanner::sync_compact_store_with_batch(
+                &mut r36_st,
+                &fvk,
+                &program_id,
+                |addrs| {
+                    addrs
+                        .iter()
+                        .map(|a| {
+                            if *a == tree_pda { Some(tree_nf2.clone()) }
+                            else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                            else if *a == nf0_pda { Some(p0_cnt1_trunc.clone()) }
+                            else { None }
+                        })
+                        .collect()
+                },
+                crate::scanner::SyncOptions::default(),
+            )
+            .is_err(),
+            "Codex R36 #1: truncated equal-count tail must reject"
+        );
+        crate::scanner::sync_compact_store_with_batch(
+            &mut r36_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda { Some(tree_nf2.clone()) }
+                        else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                        else if *a == nf0_pda { Some(p0_cnt2_spent1.clone()) }
+                        else { None }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .unwrap();
+        assert!(r36_st.unspent_notes(None).is_empty());
+        assert_eq!(r36_st.notes[0].spent_nf_index, Some(1));
+
+        // #6: Empty store vs note-owning store MUST issue identical RPC batch sequences!
+        let mut empty_st = store.clone();
+        empty_st.notes.clear();
+        empty_st.next_nf_index = 2;
+        empty_st.verified_nf_horizon = 2;
+        let mut note_st = r36_st.clone();
+        let mut empty_batches: Vec<Vec<solana_address::Address>> = Vec::new();
+        let mut note_batches: Vec<Vec<solana_address::Address>> = Vec::new();
+        crate::scanner::sync_compact_store_with_batch(
+            &mut empty_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                empty_batches.push(addrs.to_vec());
+                addrs.iter().map(|a| {
+                    if *a == tree_pda { Some(tree_nf2.clone()) }
+                    else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                    else if *a == nf0_pda { Some(p0_cnt2_spent1.clone()) }
+                    else { None }
+                }).collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        ).unwrap();
+        crate::scanner::sync_compact_store_with_batch(
+            &mut note_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                note_batches.push(addrs.to_vec());
+                addrs.iter().map(|a| {
+                    if *a == tree_pda { Some(tree_nf2.clone()) }
+                    else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                    else if *a == nf0_pda { Some(p0_cnt2_spent1.clone()) }
+                    else { None }
+                }).collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        ).unwrap();
+        assert_eq!(empty_batches, note_batches, "Codex R36 #6: strict mode must emit identical RPC batches");
+
+        // #3: Non-aligned 600-entry lookback (1199 -> recheck_from=599) MUST NOT clear spent_nf_index=0!
+        let full_other_600 = make_nf_page(0, &vec![dummy_prefix; NF_PER_PAGE], 0);
+        let page1_599 = make_nf_page(1, &vec![dummy_prefix; 599], 0);
+        let (nf1_pda, _) = crate::pda::derive_nf_page_pda(&program_id, 0, 1);
+        let (tree_nf1199, _) = build_snapshot_accounts(12, &subroots[..31], &frontier, 1199);
+        let mut old_spend_st = store.clone();
+        old_spend_st.next_nf_index = 1199;
+        old_spend_st.verified_nf_horizon = 1199;
+        old_spend_st.notes[0].spent = true;
+        old_spend_st.notes[0].spent_nf_index = Some(0);
+        crate::scanner::sync_compact_store_with_batch(
+            &mut old_spend_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs.iter().map(|a| {
+                    if *a == tree_pda { Some(tree_nf1199.clone()) }
+                    else if *a == roots_pda { Some(roots_nf1_raw.clone()) }
+                    else if *a == nf0_pda { Some(full_other_600.clone()) }
+                    else if *a == nf1_pda { Some(page1_599.clone()) }
+                    else { None }
+                }).collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        ).unwrap();
+        assert!(old_spend_st.notes[0].spent && old_spend_st.notes[0].spent_nf_index == Some(0));
+
+        // #4: Aligned window [600, 601) MUST NOT overwrite older spent_nf_index=0!
+        let mut align_st = store.clone();
+        align_st.next_nf_index = 600;
+        align_st.notes[0].spent = true;
+        align_st.notes[0].spent_nf_index = Some(0);
+        let page1_match = make_nf_page(1, &[nf0_prefix], 0);
+        let page1_nomatch = make_nf_page(1, &[dummy_prefix], 0);
+        align_st.reconcile_nullifier_pages(&[(1, page1_match.as_slice())], 600, Some(601)).unwrap();
+        assert_eq!(align_st.notes[0].spent_nf_index, Some(0));
+        align_st.reconcile_nullifier_pages(&[(1, page1_nomatch.as_slice())], 600, Some(601)).unwrap();
+        assert!(align_st.notes[0].spent && align_st.notes[0].spent_nf_index == Some(0));
+
+        // #5: Public reconcile_nullifier_pages MUST reject window_start > next_nf_index!
+        let mut zero_st = store.clone();
+        zero_st.next_nf_index = 0;
+        assert!(zero_st.reconcile_nullifier_pages(&[(1, page1_nomatch.as_slice())], 600, Some(601)).is_err());
+        assert_eq!(zero_st.next_nf_index, 0);
+
+        // #7: Order-independent duplicate-page header validation in BOTH ingest & reconcile!
+        let bad_pool_p0 = make_nf_page(0, &[dummy_prefix], 99);
+        for pair in [
+            [(0u64, p0_cnt1_trunc.as_slice()), (0u64, bad_pool_p0.as_slice())],
+            [(0u64, bad_pool_p0.as_slice()), (0u64, p0_cnt1_trunc.as_slice())],
+        ] {
+            let mut s1 = store.clone();
+            s1.next_nf_index = 0;
+            assert!(s1.ingest_nullifier_pages(&pair, Some(1)).is_err());
+            assert_eq!(s1.next_nf_index, 0);
+            let mut s2 = store.clone();
+            s2.next_nf_index = 0;
+            assert!(s2.reconcile_nullifier_pages(&pair, 0, Some(1)).is_err());
+            assert_eq!(s2.next_nf_index, 0);
+        }
+
+        // #2: Large catch-up (> 2,456,400 gap) MUST still catch fork change at prior tip index 0!
+        let large_head: u64 = 2_456_402;
+        let (tree_large_nf, _) = build_snapshot_accounts(12, &subroots[..31], &frontier, large_head);
+        let mut large_st = store.clone();
+        large_st.next_nf_index = 1;
+        large_st.verified_nf_horizon = 1;
+        large_st.notes[0].spent = false;
+        large_st.notes[0].spent_nf_index = None;
+        let mut p0_fork_spent0 = full_other_600.clone();
+        p0_fork_spent0[NF_OFF_PREFIXES..NF_OFF_PREFIXES + NF_PREFIX_LEN].copy_from_slice(&nf0_prefix);
+        let end_seq_large = (large_head - 1) / (NF_PER_PAGE as u64);
+        let tail_cnt_large = (large_head - end_seq_large * (NF_PER_PAGE as u64)) as u16;
+        let pda_to_seq: HashMap<solana_address::Address, u64> = (0..=end_seq_large)
+            .map(|s| (crate::pda::derive_nf_page_pda(&program_id, 0, s).0, s))
+            .collect();
+        let large_res = crate::scanner::sync_compact_store_with_batch(
+            &mut large_st,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda {
+                            Some(tree_large_nf.clone())
+                        } else if *a == roots_pda {
+                            Some(roots_nf1_raw.clone())
+                        } else if let Some(&seq) = pda_to_seq.get(a) {
+                            if seq == 0 {
+                                Some(p0_fork_spent0.clone())
+                            } else {
+                                let mut p = full_other_600.clone();
+                                p[PG_OFF_PAGE_SEQ..PG_OFF_PAGE_SEQ + 8]
+                                    .copy_from_slice(&seq.to_le_bytes());
+                                if seq == end_seq_large {
+                                    p[PG_OFF_COUNT..PG_OFF_COUNT + 2]
+                                        .copy_from_slice(&tail_cnt_large.to_le_bytes());
+                                }
+                                Some(p)
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .unwrap();
+        assert!(large_res.fully_caught_up);
+        assert!(large_st.unspent_notes(None).is_empty());
+        assert_eq!(large_st.notes[0].spent_nf_index, Some(0));
     }
 }

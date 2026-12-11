@@ -15,6 +15,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
+import { validateCheckedRpcAccountsAndOwners } from '@/lib/max-fee-solver'
 import {
   AUDREN_PROGRAM_ID,
   AudrenBalanceProofError,
@@ -1740,24 +1741,25 @@ export function Mode3HoldingsPanel({
         error?: string
       }
       if (mode1SeqRef.current !== mySeq) return
-      if (!res.ok || !Array.isArray(json.accounts)) {
+      const checkedInit = validateCheckedRpcAccountsAndOwners(res.ok, json, queryAddrs.length)
+      if (!checkedInit) {
         setMode1Verdict('unavailable')
         setMode1Detail(json.error ?? `RPC lookup failed (HTTP ${res.status}); retry shortly.`)
         return
       }
-      if (!json.accounts[0]) {
+      if (!checkedInit.accounts[0]) {
         setMode1Verdict('invalid')
         setMode1Detail(
           `BundlePage not found on Solana ${activeCluster === 'mainnet' ? 'Mainnet' : 'Devnet'} (check cluster selection).`,
         )
         return
       }
-      if (!Array.isArray(json.owners) || json.owners[0] !== AUDREN_PROGRAM_ID) {
+      if (checkedInit.owners[0] !== AUDREN_PROGRAM_ID) {
         setMode1Verdict('invalid')
         setMode1Detail('BundlePage account is not owned by the canonical Audren program.')
         return
       }
-      const page = decodeBundlePage(fromBase64(json.accounts[0]))
+      const page = decodeBundlePage(fromBase64(checkedInit.accounts[0]))
       if (page.poolId !== poolId || page.pageSeq !== bundlePageSeq) {
         setMode1Verdict('invalid')
         setMode1Detail('BundlePage header does not match receipt poolId / pageSeq.')
@@ -1770,12 +1772,12 @@ export function Mode3HoldingsPanel({
       }
       let siblingRecord: SiblingRecord | null = null
       if (siblingIndex !== null && sibPageSeq !== null) {
-        if (!json.accounts[2] || json.owners[2] !== AUDREN_PROGRAM_ID) {
+        if (!checkedInit.accounts[2] || checkedInit.owners[2] !== AUDREN_PROGRAM_ID) {
           setMode1Verdict('invalid')
           setMode1Detail('SiblingPage referenced by this receipt was not found on-chain.')
           return
         }
-        const sibPage = decodeSiblingPage(fromBase64(json.accounts[2]))
+        const sibPage = decodeSiblingPage(fromBase64(checkedInit.accounts[2]))
         if (sibPage.poolId !== poolId || sibPage.pageSeq !== sibPageSeq || sibSlot >= sibPage.count) {
           setMode1Verdict('invalid')
           setMode1Detail('SiblingRecord not present in on-chain SiblingPage.')
@@ -1791,8 +1793,8 @@ export function Mode3HoldingsPanel({
       if (!ok && siblingIndex === null) {
         // Non-deposit (Transact / ExecViaEscrow) bundle without an explicit siblingIndex:
         // resolve exact siblingIndex via O(log N) binary search over monotonically ordered MemoPage metadata.
-        const treeRawB64 = json.accounts[1]
-        if (treeRawB64 && json.owners[1] === AUDREN_PROGRAM_ID) {
+        const treeRawB64 = checkedInit.accounts[1]
+        if (treeRawB64 && checkedInit.owners[1] === AUDREN_PROGRAM_ID) {
           const liveTree = decodeTreeState(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
             let lo = 0n
@@ -1824,13 +1826,14 @@ export function Mode3HoldingsPanel({
                 owners?: Array<string | null>
               }
               if (mode1SeqRef.current !== mySeq) return
-              if (!mRes.ok) {
+              const checkedMemo = validateCheckedRpcAccountsAndOwners(mRes.ok, mJson, 1)
+              if (!checkedMemo) {
                 setMode1Verdict('unavailable')
                 setMode1Detail(`RPC MemoPage fetch failed (HTTP ${mRes.status}); retry shortly.`)
                 return
               }
-              const mRaw = mJson.accounts?.[0]
-              if (!mRaw || mJson.owners?.[0] !== AUDREN_PROGRAM_ID) break
+              const mRaw = checkedMemo.accounts[0]
+              if (!mRaw || checkedMemo.owners[0] !== AUDREN_PROGRAM_ID) break
               const mp = decodeMemoPage(fromBase64(mRaw))
               if (mp.entries.length === 0) break
               const firstBi = BigInt(mp.entries[0]!.meta.bundleIndex)
@@ -1871,19 +1874,24 @@ export function Mode3HoldingsPanel({
                       return
                     }
                     if (mode1SeqRef.current !== mySeq) return
-                    if (!adjRes.ok) {
-                      setMode1Verdict('unavailable')
-                      setMode1Detail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
-                      return
-                    }
                     const adjJson = (await adjRes.json().catch(() => ({}))) as {
                       accounts?: Array<string | null>
                       owners?: Array<string | null>
                     }
                     if (mode1SeqRef.current !== mySeq) return
-                    for (let a = 0; a < (adjJson.accounts?.length ?? 0) && resolvedSiblingIdx === null; a++) {
-                      const aRaw = adjJson.accounts?.[a]
-                      if (!aRaw || adjJson.owners?.[a] !== AUDREN_PROGRAM_ID) continue
+                    const checkedAdj = validateCheckedRpcAccountsAndOwners(
+                      adjRes.ok,
+                      adjJson,
+                      adjAddrs.length,
+                    )
+                    if (!checkedAdj) {
+                      setMode1Verdict('unavailable')
+                      setMode1Detail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
+                      return
+                    }
+                    for (let a = 0; a < checkedAdj.accounts.length && resolvedSiblingIdx === null; a++) {
+                      const aRaw = checkedAdj.accounts[a]
+                      if (!aRaw || checkedAdj.owners[a] !== AUDREN_PROGRAM_ID) continue
                       const amp = decodeMemoPage(fromBase64(aRaw))
                       const mAdj = amp.entries.find(
                         (e) =>
@@ -1926,13 +1934,14 @@ export function Mode3HoldingsPanel({
                 owners?: Array<string | null>
               }
               if (mode1SeqRef.current !== mySeq) return
-              if (!sibRes.ok) {
+              const checkedSib = validateCheckedRpcAccountsAndOwners(sibRes.ok, sibJson, 1)
+              if (!checkedSib) {
                 setMode1Verdict('unavailable')
                 setMode1Detail(`RPC SiblingPage fetch failed (HTTP ${sibRes.status}); retry shortly.`)
                 return
               }
-              const sRaw = sibJson.accounts?.[0]
-              if (sRaw && sibJson.owners?.[0] === AUDREN_PROGRAM_ID) {
+              const sRaw = checkedSib.accounts[0]
+              if (sRaw && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
                 const sp = decodeSiblingPage(fromBase64(sRaw))
                 const rec = rSibSlot < sp.records.length ? sp.records[rSibSlot] : undefined
                 if (rec) {

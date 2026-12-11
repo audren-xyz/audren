@@ -137,13 +137,41 @@ export function decodeCheckedRpcAccountsChunk(
     const entry = accounts[i]
     if (entry === null) {
       out[i] = null
-    } else if (typeof entry === 'string' && entry.length > 0) {
-      out[i] = decodeBase64(entry)
+    } else if (typeof entry === 'string') {
+      // Valid 0-byte Solana accounts (System accounts, NullifierPDA, escrow shards) base64-encode as "".
+      out[i] = entry.length === 0 ? new Uint8Array(0) : decodeBase64(entry)
     } else {
       throw new Error(`${contextLabel} returned invalid account entry at index ${i}`)
     }
   }
   return out
+}
+
+export function validateCheckedRpcAccountsAndOwners(
+  resOk: boolean,
+  json: { accounts?: unknown; owners?: unknown; error?: string },
+  expectedLength: number,
+): { accounts: Array<string | null>; owners: Array<string | null> } | null {
+  if (
+    !resOk ||
+    !Array.isArray(json.accounts) ||
+    json.accounts.length !== expectedLength ||
+    !Array.isArray(json.owners) ||
+    json.owners.length !== expectedLength
+  ) {
+    return null
+  }
+  for (let i = 0; i < expectedLength; i++) {
+    const a = json.accounts[i]
+    const o = json.owners[i]
+    if ((a !== null && typeof a !== 'string') || (o !== null && typeof o !== 'string')) {
+      return null
+    }
+  }
+  return {
+    accounts: json.accounts as Array<string | null>,
+    owners: json.owners as Array<string | null>,
+  }
 }
 
 // Exact parity with Gateway v1 `pricing.ts:grossUpToken2022Amount` (2 hops)

@@ -80,6 +80,7 @@ import {
   decodeMemoMeta,
   decodeSiblingRecord,
   decodeTreeState,
+  decodeTreeStateWithOptionalStable,
   type GlobalRootHistory,
   type MemoMeta,
   type SiblingRecord,
@@ -127,9 +128,11 @@ const MAX_FRONTIER_CACHE_ENTRIES = 8;
 /**
  * Immutable, byte-verified upper Poseidon2 binary tree over public on-chain `finalizedSubroots`,
  * stored in packed 32-byte slabs (`1,024` nodes = `32 KiB` per slab) so:
- * - Total retained memory stays `<= 25.6 MB` at the `400,000`-subroot cap (zero boxed `bigint` bloat),
+ * - Packed slab buffers stay `<= 25.60 MB` (`~25.71–25.80 MB` total retained RAM including
+ *   V8 object/typed-array headers in Node 25 at the `400,000`-subroot cap, zero boxed `bigint` bloat),
  * - Incremental `+delta` extensions share all complete prior slabs by reference (copying at most
- *   the single `<= 32 KiB` partial tail slab per growing level + `O(delta + log N)` hashes), and
+ *   one `<= 32 KiB` partial tail slab per growing level, e.g., `228,832 B` across 15 growing levels
+ *   on the `32,767 -> 32,768` power-of-two carry, plus `O(delta + log N)` hashes), and
  * - Every lookup verifies exact byte equality (`O(N)` `memcmp`) against `level0Slabs` so any
  *   in-place mutation, replacement, or truncation invalidates immediately.
  *
@@ -1740,25 +1743,36 @@ export class CompactWalletStore {
       }
     }
 
-    // Deduplicate MemoPages ONLY when overlapping entries agree byte-for-byte
+    // Validate EVERY MemoPage header BEFORE sorting/deduplicating so header validation is
+    // strictly order-independent even when duplicate pageSeqs appear in the same batch.
     const sortedRaw = params.memoPages
-      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
+      .map((p) => {
+        const seq = toBigSeq(p.pageSeq);
+        const raw = p.data;
+        if (!(raw instanceof Uint8Array) || raw.byteLength !== MEMO_PAGE_LEN) {
+          throw new Error('invalid MemoPage length');
+        }
+        const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (
+          readMagic(raw) !== MEMO_MAGIC ||
+          raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+          v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+          v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+        ) {
+          throw new Error('invalid MemoPage header');
+        }
+        const cnt = v.getUint16(PG_OFF_COUNT, true);
+        if (cnt > MEMO_NOTES_PER_PAGE) {
+          throw new Error('MemoPage count out of range');
+        }
+        return { seq, raw, cnt };
+      })
       .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
-    const sortedMemos: Array<{ seq: bigint; raw: Uint8Array }> = [];
+    const sortedMemos: Array<{ seq: bigint; raw: Uint8Array; cnt: number }> = [];
     for (const item of sortedRaw) {
       const last = sortedMemos[sortedMemos.length - 1];
       if (last && last.seq === item.seq) {
-        if (last.raw.byteLength !== MEMO_PAGE_LEN || item.raw.byteLength !== MEMO_PAGE_LEN) {
-          throw new Error('invalid duplicate MemoPage length');
-        }
-        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
-        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
-        const c0 = v0.getUint16(PG_OFF_COUNT, true);
-        const c1 = v1.getUint16(PG_OFF_COUNT, true);
-        if (c0 > MEMO_NOTES_PER_PAGE || c1 > MEMO_NOTES_PER_PAGE) {
-          throw new Error('MemoPage count out of range');
-        }
-        const overlap = Math.min(c0, c1);
+        const overlap = Math.min(last.cnt, item.cnt);
         if (
           !sliceEqual(last.raw, MM_OFF_VIEW_TAGS, item.raw, MM_OFF_VIEW_TAGS, overlap * 2) ||
           !sliceEqual(last.raw, MM_OFF_EPHEMERAL_PKS, item.raw, MM_OFF_EPHEMERAL_PKS, overlap * 32) ||
@@ -1767,7 +1781,7 @@ export class CompactWalletStore {
         ) {
           throw new Error('conflicting duplicate MemoPage in batch');
         }
-        if (c1 > c0) sortedMemos[sortedMemos.length - 1] = item;
+        if (item.cnt > last.cnt) sortedMemos[sortedMemos.length - 1] = item;
         continue;
       }
       sortedMemos.push(item);
@@ -2151,35 +2165,52 @@ export class CompactWalletStore {
     return promoted;
   }
 
-  /** Stream `NullifierPage`s (`9,664 B`, 600 × 16 B prefixes) contiguously and atomically. */
-  ingestNullifierPages(nfPages: readonly PageInput[], maxNfIndex?: bigint | null): number {
-    if (nfPages.length === 0) return 0;
-    const sortedRaw = nfPages
-      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
+  private validateAndDeduplicateNullifierPages(
+    nfPages: readonly PageInput[],
+  ): Array<{ seq: bigint; raw: Uint8Array; cnt: number }> {
+    const validated = nfPages
+      .map((p) => {
+        const seq = toBigSeq(p.pageSeq);
+        const raw = p.data;
+        if (!(raw instanceof Uint8Array) || raw.byteLength !== NF_PAGE_LEN) {
+          throw new Error('invalid NullifierPage length');
+        }
+        const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        if (
+          readMagic(raw) !== NF_PAGE_MAGIC ||
+          raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
+          v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
+          v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
+        ) {
+          throw new Error('invalid NullifierPage header');
+        }
+        const cnt = v.getUint16(PG_OFF_COUNT, true);
+        if (cnt > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+        return { seq, raw, cnt };
+      })
       .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
-    const sorted: Array<{ seq: bigint; raw: Uint8Array }> = [];
-    for (const item of sortedRaw) {
+    const sorted: Array<{ seq: bigint; raw: Uint8Array; cnt: number }> = [];
+    for (const item of validated) {
       const last = sorted[sorted.length - 1];
       if (last && last.seq === item.seq) {
-        if (last.raw.byteLength !== NF_PAGE_LEN || item.raw.byteLength !== NF_PAGE_LEN) {
-          throw new Error('invalid duplicate NullifierPage length');
-        }
-        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
-        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
-        const c0 = v0.getUint16(PG_OFF_COUNT, true);
-        const c1 = v1.getUint16(PG_OFF_COUNT, true);
-        if (c0 > NF_PER_PAGE || c1 > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
-        const overlap = Math.min(c0, c1);
+        const overlap = Math.min(last.cnt, item.cnt);
         if (
           !sliceEqual(last.raw, NF_OFF_PREFIXES, item.raw, NF_OFF_PREFIXES, overlap * NF_PREFIX_LEN)
         ) {
           throw new Error('conflicting duplicate NullifierPage in batch');
         }
-        if (c1 > c0) sorted[sorted.length - 1] = item;
+        if (item.cnt > last.cnt) sorted[sorted.length - 1] = item;
         continue;
       }
       sorted.push(item);
     }
+    return sorted;
+  }
+
+  /** Stream `NullifierPage`s (`9,664 B`, 600 × 16 B prefixes) contiguously and atomically. */
+  ingestNullifierPages(nfPages: readonly PageInput[], maxNfIndex?: bigint | null): number {
+    if (nfPages.length === 0) return 0;
+    const sorted = this.validateAndDeduplicateNullifierPages(nfPages);
 
     const prefixToNotes = new Map<string, number[]>();
     for (let i = 0; i < this.notes.length; i++) {
@@ -2196,19 +2227,7 @@ export class CompactWalletStore {
     let pendingNextNf = this.nextNfIndex;
     const toMark: Array<{ ni: number; nfIdx: bigint }> = [];
 
-    for (const { seq, raw } of sorted) {
-      if (raw.byteLength !== NF_PAGE_LEN) throw new Error('invalid NullifierPage length');
-      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-      if (
-        readMagic(raw) !== NF_PAGE_MAGIC ||
-        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
-        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
-        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
-      ) {
-        throw new Error('invalid NullifierPage header');
-      }
-      const cnt = v.getUint16(PG_OFF_COUNT, true);
-      if (cnt > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+    for (const { seq, raw, cnt } of sorted) {
       const pageBase = seq * BigInt(NF_PER_PAGE);
       if (pageBase > pendingNextNf) {
         throw new Error('NullifierPage sequence gap exceeds nextNfIndex');
@@ -2247,40 +2266,45 @@ export class CompactWalletStore {
    * so equal-count fork changes (where `TreeState.nfCount` does not advance, or a recent spend is
    * rolled back / reordered on a fork) both mark newly present spends AND unmark rolled-back spends
    * whose `spentNfIndex` fell inside the re-checked window.
+   *
+   * Security invariants:
+   * - `windowStart` must never exceed `this.nextNfIndex` (cannot skip unread pages).
+   * - If `minScannedEnd` is supplied, the supplied pages must contiguously cover `[windowStart, minScannedEnd)`
+   *   before any note state or cursor is mutated.
+   * - Notes already marked spent strictly before `windowStart` (or with unknown index) are never overwritten or cleared.
    */
   reconcileNullifierPages(
     nfPages: readonly PageInput[],
     windowStart: bigint,
     maxNfIndex?: bigint | null,
+    minScannedEnd?: bigint | null,
   ): number {
-    if (nfPages.length === 0) return 0;
     const startIdx = parseStrictU64(windowStart, 'windowStart');
-    const sortedRaw = nfPages
-      .map((p) => ({ seq: toBigSeq(p.pageSeq), raw: p.data }))
-      .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0));
-    const sorted: Array<{ seq: bigint; raw: Uint8Array }> = [];
-    for (const item of sortedRaw) {
-      const last = sorted[sorted.length - 1];
-      if (last && last.seq === item.seq) {
-        if (last.raw.byteLength !== NF_PAGE_LEN || item.raw.byteLength !== NF_PAGE_LEN) {
-          throw new Error('invalid duplicate NullifierPage length');
-        }
-        const v0 = new DataView(last.raw.buffer, last.raw.byteOffset, last.raw.byteLength);
-        const v1 = new DataView(item.raw.buffer, item.raw.byteOffset, item.raw.byteLength);
-        const c0 = v0.getUint16(PG_OFF_COUNT, true);
-        const c1 = v1.getUint16(PG_OFF_COUNT, true);
-        if (c0 > NF_PER_PAGE || c1 > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
-        const overlap = Math.min(c0, c1);
-        if (
-          !sliceEqual(last.raw, NF_OFF_PREFIXES, item.raw, NF_OFF_PREFIXES, overlap * NF_PREFIX_LEN)
-        ) {
-          throw new Error('conflicting duplicate NullifierPage in batch');
-        }
-        if (c1 > c0) sorted[sorted.length - 1] = item;
-        continue;
-      }
-      sorted.push(item);
+    if (startIdx > this.nextNfIndex) {
+      throw new Error('NullifierPage reconciliation windowStart exceeds nextNfIndex');
     }
+    const capNf =
+      maxNfIndex !== undefined && maxNfIndex !== null
+        ? parseStrictU64(maxNfIndex, 'maxNfIndex')
+        : U64_MAX;
+    if (capNf < startIdx) {
+      throw new Error('NullifierPage reconciliation maxNfIndex precedes windowStart');
+    }
+    const minEnd =
+      minScannedEnd !== undefined && minScannedEnd !== null
+        ? parseStrictU64(minScannedEnd, 'minScannedEnd')
+        : null;
+    if (minEnd !== null && minEnd > capNf) {
+      throw new Error('NullifierPage reconciliation minScannedEnd exceeds maxNfIndex');
+    }
+    if (nfPages.length === 0) {
+      if (minEnd !== null && startIdx < minEnd) {
+        throw new Error('tail NullifierPage truncated below expected reconciliation end');
+      }
+      return 0;
+    }
+
+    const sorted = this.validateAndDeduplicateNullifierPages(nfPages);
 
     const prefixToNotes = new Map<string, number[]>();
     for (let i = 0; i < this.notes.length; i++) {
@@ -2290,25 +2314,10 @@ export class CompactWalletStore {
       else prefixToNotes.set(key, [i]);
     }
 
-    const capNf = maxNfIndex !== undefined && maxNfIndex !== null
-      ? parseStrictU64(maxNfIndex, 'maxNfIndex')
-      : U64_MAX;
     let cursor = startIdx;
     const foundInWindow = new Map<number, bigint>();
 
-    for (const { seq, raw } of sorted) {
-      if (raw.byteLength !== NF_PAGE_LEN) throw new Error('invalid NullifierPage length');
-      const v = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-      if (
-        readMagic(raw) !== NF_PAGE_MAGIC ||
-        raw[PG_OFF_VERSION] !== PROTOCOL_VERSION ||
-        v.getUint32(PG_OFF_POOL_ID, true) !== this.poolId ||
-        v.getBigUint64(PG_OFF_PAGE_SEQ, true) !== seq
-      ) {
-        throw new Error('invalid NullifierPage header');
-      }
-      const cnt = v.getUint16(PG_OFF_COUNT, true);
-      if (cnt > NF_PER_PAGE) throw new Error('NullifierPage count out of range');
+    for (const { seq, raw, cnt } of sorted) {
       const pageBase = seq * BigInt(NF_PER_PAGE);
       if (pageBase > cursor) {
         throw new Error('NullifierPage sequence gap exceeds reconciliation window');
@@ -2332,9 +2341,20 @@ export class CompactWalletStore {
       }
     }
 
+    if (minEnd !== null && cursor < minEnd) {
+      throw new Error('tail NullifierPage truncated below expected reconciliation end');
+    }
+
     let marked = 0;
     for (let ni = 0; ni < this.notes.length; ni++) {
       const note = this.notes[ni]!;
+      // Preserve spends verified strictly prior to `windowStart` (never rewrite their spentNfIndex).
+      if (
+        note.spent &&
+        (note.spentNfIndex === null || note.spentNfIndex === undefined || note.spentNfIndex < startIdx)
+      ) {
+        continue;
+      }
       const foundIdx = foundInWindow.get(ni);
       if (foundIdx !== undefined) {
         if (!note.spent) {
@@ -2520,14 +2540,54 @@ export class CompactWalletStore {
     return path;
   }
 
+  private static snapshotsForWitnessSelection(
+    treeRaw: Uint8Array,
+    roots: GlobalRootHistory,
+  ): { live: RootSnapshotChoice; stable: RootSnapshotChoice | null } {
+    const hdr = decodeTreeStateWithOptionalStable(treeRaw);
+    if (hdr.poolId !== roots.poolId) {
+      throw new Error('TreeState / GlobalRootHistory poolId mismatch');
+    }
+    const latestEntry = roots.slotRing[roots.slotCursor];
+    if (!latestEntry) {
+      throw new Error('GlobalRootHistory slotCursor out of bounds');
+    }
+    const stableEntry = roots.epochRing[roots.epochCursor];
+    return {
+      live: {
+        ringKind: ROOT_RING_SLOT,
+        ringIdx: roots.slotCursor,
+        slot: latestEntry.slot,
+        aGlobal: copyOwnedBytes(latestEntry.aGlobal),
+        sha256Root: copyOwnedBytes(roots.latestSha256Root),
+        bundleCount: hdr.nextBundleIndex,
+        digits: copyOwnedBytes(hdr.digits),
+        peaks: hdr.livePeaks.map((p) => copyOwnedBytes(p)),
+      },
+      stable:
+        hdr.stable && stableEntry
+          ? {
+              ringKind: ROOT_RING_EPOCH,
+              ringIdx: roots.epochCursor,
+              slot: stableEntry.slot,
+              aGlobal: copyOwnedBytes(stableEntry.aGlobal),
+              sha256Root: copyOwnedBytes(stableEntry.sha256Root),
+              bundleCount: hdr.stable.stableBundleIndex,
+              digits: copyOwnedBytes(hdr.stable.stableDigits),
+              peaks: hdr.stable.stablePeaks.map((p) => copyOwnedBytes(p)),
+            }
+          : null,
+    };
+  }
+
   /**
    * Select ONE shared snapshot (preferring `stable` `epochRing`, falling back atomically to `live`
-   * `slotRing` for freshly created notes or when `stable` peaks disagree with `stable.aGlobal`) and
-   * build verified `ForestMerklePath`s for every note.
+   * `slotRing` for freshly created notes or when `stable` peaks/digits are corrupted or disagree
+   * with `stable.aGlobal`) and build verified `ForestMerklePath`s for every note.
    *
-   * Cryptographically verifies that ALL 52 peaks of the returned snapshot accumulate to its
-   * `GlobalRootHistory.aGlobal` under the active VK so tampered peaks outside a note's Merkle path
-   * are never returned to callers or provers.
+   * Always cryptographically verifies that ALL 52 `live` peaks accumulate to `live.aGlobal` under
+   * the active VK first, and also verifies all 52 `stable` peaks against `stable.aGlobal` before
+   * returning `stable`, so neither tampered `live` heads nor tampered `stable` peaks are ever accepted.
    */
   buildWitnessesFromTreeAndRoots(
     notes: readonly OwnedNote[],
@@ -2545,9 +2605,15 @@ export class CompactWalletStore {
               'buildWitnessesFromTreeAndRoots requires options.computeAGlobal after VK rotation (vkId != 0)',
             );
           })());
-    const { live, stable } = CompactWalletStore.snapshotsFromTreeAndRoots(treeRaw, roots);
-    const allInStable = notes.every((n) => n.bundleIndex < stable.bundleCount);
-    if (allInStable && stable.bundleCount > 0n) {
+    const { live, stable } = CompactWalletStore.snapshotsForWitnessSelection(treeRaw, roots);
+    // Always authenticate the live TreeState head against GlobalRootHistory first so a valid
+    // stable snapshot can never mask a tampered live head in standalone selector calls.
+    if (!bytesEqual(aGlobalFn(live.peaks), live.aGlobal)) {
+      throw new Error(
+        'TreeState live peaks A_global disagrees with GlobalRootHistory under active VK',
+      );
+    }
+    if (stable !== null && stable.bundleCount > 0n && notes.every((n) => n.bundleIndex < stable.bundleCount)) {
       try {
         if (!bytesEqual(aGlobalFn(stable.peaks), stable.aGlobal)) {
           throw new Error('TreeState stable peaks A_global disagrees with GlobalRootHistory');
@@ -2555,13 +2621,8 @@ export class CompactWalletStore {
         const paths = notes.map((n) => this.buildWitnessForNote(n, stable));
         return { snapshot: stable, paths };
       } catch {
-        // Fall through cleanly to `live`
+        // Fall through cleanly to already-verified `live`
       }
-    }
-    if (!bytesEqual(aGlobalFn(live.peaks), live.aGlobal)) {
-      throw new Error(
-        'TreeState live peaks A_global disagrees with GlobalRootHistory under active VK',
-      );
     }
     const paths = notes.map((n) => this.buildWitnessForNote(n, live));
     return { snapshot: live, paths };

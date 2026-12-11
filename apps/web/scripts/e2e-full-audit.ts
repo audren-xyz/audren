@@ -99,6 +99,7 @@ import {
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
   decodeCheckedRpcAccountsChunk,
+  validateCheckedRpcAccountsAndOwners,
   extractSwapRouteIntermediateMints,
   formatKaminoMaxButtonLabel,
   isAmountTooSmallGatewayError,
@@ -5179,9 +5180,36 @@ async function main() {
         if (!shortThrew) {
           throw new Error('Codex R35 #5 regression: short accounts batch must throw instead of padding null')
         }
-        const okChunk = decodeCheckedRpcAccountsChunk(['AA==', null], 2, (s) => Buffer.from(s, 'base64'))
-        if (okChunk.length !== 2 || okChunk[0]?.byteLength !== 1 || okChunk[1] !== null) {
-          throw new Error('Codex R35 #5 regression: valid accounts batch decoded unexpectedly')
+        const okChunk = decodeCheckedRpcAccountsChunk(
+          ['', null, 'AA=='],
+          3,
+          (s) => Buffer.from(s, 'base64'),
+        )
+        if (
+          okChunk.length !== 3 ||
+          okChunk[0]?.byteLength !== 0 ||
+          okChunk[1] !== null ||
+          okChunk[2]?.byteLength !== 1
+        ) {
+          throw new Error(
+            'Codex R35 #5 / R36 #11 regression: valid accounts batch (including 0-byte "") decoded unexpectedly',
+          )
+        }
+        // Codex R36 #12: Mode 1 & pending-send status checks MUST fail closed (return null) on
+        // empty/short accounts or owners arrays instead of turning missing rows into valid/invalid verdicts.
+        if (validateCheckedRpcAccountsAndOwners(true, { accounts: [], owners: [] }, 2) !== null) {
+          throw new Error('Codex R36 #12 regression: empty accounts array must be rejected for expectedLength=2')
+        }
+        if (validateCheckedRpcAccountsAndOwners(true, { accounts: [''], owners: [] }, 1) !== null) {
+          throw new Error('Codex R36 #12 regression: mismatched owners length must be rejected')
+        }
+        const checkedEmpty = validateCheckedRpcAccountsAndOwners(
+          true,
+          { accounts: [''], owners: [AUDREN.programId] },
+          1,
+        )
+        if (!checkedEmpty || checkedEmpty.accounts[0] !== '' || checkedEmpty.owners[0] !== AUDREN.programId) {
+          throw new Error('Codex R36 #11/#12 regression: valid 0-byte program-owned account failed validation')
         }
       }
     }

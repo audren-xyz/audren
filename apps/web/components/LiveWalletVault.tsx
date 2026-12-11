@@ -194,6 +194,7 @@ import {
   createKaminoMergedBudgetSpec,
   computeSwapGrossMinOut,
   decodeCheckedRpcAccountsChunk,
+  validateCheckedRpcAccountsAndOwners,
   extractSwapRouteIntermediateMints,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
@@ -1120,18 +1121,14 @@ async function resolveMintOnChain(
     owners?: Array<string | null>
     error?: string
   }
-  if (
-    !res.ok ||
-    !Array.isArray(json.accounts) ||
-    json.accounts.length !== 1 ||
-    (Array.isArray(json.owners) && json.owners.length !== 1)
-  ) {
+  const checkedMint = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
+  if (!checkedMint) {
     throw new Error(json.error ?? `Failed to inspect mint ${mintStr}`)
   }
-  const owner = json.owners?.[0] ?? null
+  const owner = checkedMint.owners[0]
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID
   const isValidMintOwner = isToken2022 || owner === CLASSIC_TOKEN_PROGRAM_ID
-  const rawData = isValidMintOwner && json.accounts[0] ? fromBase64(json.accounts[0]) : null
+  const rawData = isValidMintOwner && checkedMint.accounts[0] ? fromBase64(checkedMint.accounts[0]) : null
   // Codex R7 #17: Strictly validate SPL / Token-2022 initialized Mint layout (matching
   // `program/src/custody.rs:436` & `token2022.ts:280`) so a 165-byte Token Account can never
   // be misread as a trusted Mint with a random owner byte as decimals.
@@ -1535,7 +1532,15 @@ async function ensurePoolPagesPreIxs(params: {
       if (typeof raw === 'number' && Number.isSafeInteger(raw) && raw > 0) return BigInt(raw)
       return 0n
     }
-    if (resp.ok && Array.isArray(body.accounts) && body.accounts.length === candidates.length + 1) {
+    if (
+      resp.ok &&
+      Array.isArray(body.accounts) &&
+      body.accounts.length === candidates.length + 1 &&
+      Array.isArray(body.owners) &&
+      body.owners.length === candidates.length + 1 &&
+      Array.isArray(body.lamports) &&
+      body.lamports.length === candidates.length + 1
+    ) {
       for (let i = 0; i < candidates.length; i++) {
         const b64 = body.accounts[i]
         const owner = body.owners?.[i]
@@ -13162,15 +13167,16 @@ export function LiveWalletVault({
         error?: string
       }
       if (!isCurrent()) return
-      if (!rpcRes.ok || !rpcJson.accounts) {
+      const checkedBundle = validateCheckedRpcAccountsAndOwners(rpcRes.ok, rpcJson, 2)
+      if (!checkedBundle) {
         setReceiptVerdict('unavailable')
         setReceiptVerdictDetail(
           rpcJson.error ?? `RPC BundlePage fetch failed (HTTP ${rpcRes.status}); retry shortly.`,
         )
         return
       }
-      const rawB64 = rpcJson.accounts[0]
-      const owner = rpcJson.owners?.[0] ?? null
+      const rawB64 = checkedBundle.accounts[0]
+      const owner = checkedBundle.owners[0]
       if (!rawB64) {
         setReceiptVerdict('invalid')
         setReceiptVerdictDetail(
@@ -13207,8 +13213,8 @@ export function LiveWalletVault({
       if (!ok) {
         // Non-deposit (Transact / ExecViaEscrow) bundle: resolve exact `siblingIndex` via O(log N)
         // binary search over monotonically ordered `MemoPage` metadata, then fetch the exact `SiblingPage`.
-        const treeRawB64 = rpcJson.accounts[1]
-        if (treeRawB64 && rpcJson.owners?.[1] === AUDREN_PROGRAM_ID) {
+        const treeRawB64 = checkedBundle.accounts[1]
+        if (treeRawB64 && checkedBundle.owners[1] === AUDREN_PROGRAM_ID) {
           const liveTree = decodeTreeState(fromBase64(treeRawB64))
           if (liveTree.nextMemoIndex > 0n) {
             let lo = 0n
@@ -13236,13 +13242,14 @@ export function LiveWalletVault({
                 owners?: Array<string | null>
               }
               if (!isCurrent()) return
-              if (!mRes.ok) {
+              const checkedMemo = validateCheckedRpcAccountsAndOwners(mRes.ok, mJson, 1)
+              if (!checkedMemo) {
                 setReceiptVerdict('unavailable')
                 setReceiptVerdictDetail(`RPC MemoPage fetch failed (HTTP ${mRes.status}); retry shortly.`)
                 return
               }
-              const mRaw = mJson.accounts?.[0]
-              if (!mRaw || mJson.owners?.[0] !== AUDREN_PROGRAM_ID) break
+              const mRaw = checkedMemo.accounts[0]
+              if (!mRaw || checkedMemo.owners[0] !== AUDREN_PROGRAM_ID) break
               const mp = decodeMemoPage(fromBase64(mRaw))
               if (mp.entries.length === 0) break
               const firstBi = BigInt(mp.entries[0]!.meta.bundleIndex)
@@ -13280,19 +13287,24 @@ export function LiveWalletVault({
                       return
                     }
                     if (!isCurrent()) return
-                    if (!adjRes.ok) {
-                      setReceiptVerdict('unavailable')
-                      setReceiptVerdictDetail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
-                      return
-                    }
                     const adjJson = (await adjRes.json().catch(() => ({}))) as {
                       accounts?: Array<string | null>
                       owners?: Array<string | null>
                     }
                     if (!isCurrent()) return
-                    for (let a = 0; a < (adjJson.accounts?.length ?? 0) && resolvedSiblingIdx === null; a++) {
-                      const aRaw = adjJson.accounts?.[a]
-                      if (!aRaw || adjJson.owners?.[a] !== AUDREN_PROGRAM_ID) continue
+                    const checkedAdj = validateCheckedRpcAccountsAndOwners(
+                      adjRes.ok,
+                      adjJson,
+                      adjAddrs.length,
+                    )
+                    if (!checkedAdj) {
+                      setReceiptVerdict('unavailable')
+                      setReceiptVerdictDetail(`RPC adjacent MemoPage fetch failed (HTTP ${adjRes.status}); retry shortly.`)
+                      return
+                    }
+                    for (let a = 0; a < checkedAdj.accounts.length && resolvedSiblingIdx === null; a++) {
+                      const aRaw = checkedAdj.accounts[a]
+                      if (!aRaw || checkedAdj.owners[a] !== AUDREN_PROGRAM_ID) continue
                       const amp = decodeMemoPage(fromBase64(aRaw))
                       const mAdj = amp.entries.find(
                         (e) =>
@@ -13331,13 +13343,14 @@ export function LiveWalletVault({
                 owners?: Array<string | null>
               }
               if (!isCurrent()) return
-              if (!sibRes.ok) {
+              const checkedSib = validateCheckedRpcAccountsAndOwners(sibRes.ok, sibJson, 1)
+              if (!checkedSib) {
                 setReceiptVerdict('unavailable')
                 setReceiptVerdictDetail(`RPC SiblingPage fetch failed (HTTP ${sibRes.status}); retry shortly.`)
                 return
               }
-              const sRaw = sibJson.accounts?.[0]
-              if (sRaw && sibJson.owners?.[0] === AUDREN_PROGRAM_ID) {
+              const sRaw = checkedSib.accounts[0]
+              if (sRaw && checkedSib.owners[0] === AUDREN_PROGRAM_ID) {
                 const sp = decodeSiblingPage(fromBase64(sRaw))
                 const rec = sibSlot < sp.records.length ? sp.records[sibSlot] : undefined
                 if (rec) {
@@ -16269,13 +16282,13 @@ export function LiveWalletVault({
                                     error?: string
                                   }
                                   if (!isStillSamePending()) return
-                                  if (!res.ok || !Array.isArray(json.accounts)) {
+                                  const checkedNf = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
+                                  if (!checkedNf) {
                                     throw new Error(json.error ?? `RPC status check failed (HTTP ${res.status})`)
                                   }
                                   const nfSpentOnChain =
-                                    json.accounts[0] !== null &&
-                                    json.accounts[0] !== undefined &&
-                                    json.owners?.[0] === AUDREN_PROGRAM_ID
+                                    checkedNf.accounts[0] !== null &&
+                                    checkedNf.owners[0] === AUDREN_PROGRAM_ID
                                   if (nfSpentOnChain) {
                                     setPendingInvoiceSend({ ...pending, conflict: true })
                                     setErrorMsg(

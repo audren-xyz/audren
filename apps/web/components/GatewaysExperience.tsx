@@ -2971,9 +2971,9 @@ ${optionLines.join('\n')}
                   supporting clients (classical X25519 TLS 1.3 fallback permitted for TLS 1.3
                   clients without PQ support; TLS 1.2 <code>kRSA</code> disabled, Always Use HTTPS
                   enabled) over a non-P-256 P-384 CA chain (Let&apos;s Encrypt <code>YE2</code> via
-                  Workers Routes, clearing Chrome&apos;s March 15, 2027 P-256 CA distrust
-                  deadline), protecting connections negotiating <code>X25519MLKEM768</code> against
-                  harvest-now-decrypt-later eavesdropping.
+                  Workers Routes, clearing the February 23, 2027 (Windows) and March 15, 2027
+                  (Chrome &amp; Edge) P-256 CA distrust deadlines), protecting connections negotiating{' '}
+                  <code>X25519MLKEM768</code> against harvest-now-decrypt-later eavesdropping.
                 </li>
                 <li>
                   Core firewall enforces per-mint <code>VaultGuard</code> PDA bindings on every

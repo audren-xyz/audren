@@ -28,6 +28,7 @@ import {
   NF_OFF_PREFIXES,
   NF_PAGE_LEN,
   NF_PAGE_MAGIC,
+  NF_PER_PAGE,
   NF_PREFIX_LEN,
   OPEN_PAGE_KIND_BUNDLE,
   OPEN_PAGE_KIND_KEM,
@@ -6605,24 +6606,82 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
     return { tree, rootsRaw, roots: decodeGlobalRootHistory(rootsRaw) };
   };
 
-  const makeNfPage0 = (prefix16) => {
+  const makeNfPage = (seq, prefixes, poolId = 0) => {
     const page = new Uint8Array(NF_PAGE_LEN);
     const pv = new DataView(page.buffer);
     page.set(ascii.encode(NF_PAGE_MAGIC), PG_OFF_MAGIC);
     page[PG_OFF_VERSION] = PROTOCOL_VERSION;
-    pv.setUint32(PG_OFF_POOL_ID, 0, true);
-    pv.setBigUint64(PG_OFF_PAGE_SEQ, 0n, true);
-    pv.setUint16(PG_OFF_COUNT, 1, true);
-    page.set(prefix16, NF_OFF_PREFIXES);
+    pv.setUint32(PG_OFF_POOL_ID, poolId, true);
+    pv.setBigUint64(PG_OFF_PAGE_SEQ, BigInt(seq), true);
+    pv.setUint16(PG_OFF_COUNT, prefixes.length, true);
+    for (let i = 0; i < prefixes.length; i++) {
+      page.set(prefixes[i], NF_OFF_PREFIXES + i * NF_PREFIX_LEN);
+    }
     return page;
+  };
+  const makeNfPage0 = (prefix16) => makeNfPage(0, [prefix16]);
+
+  // Codex R36 #14: Actually warm the slab-shared cache at 1,023 subroots -> seal 1,024 -> cross to 1,026!
+  const buildTreeForSubroots = (count, nfCount = 0) => {
+    const livePeaks = Array.from({ length: 52 }, () => new Uint8Array(32));
+    const digits = new Uint8Array(26);
+    let cursor = 0;
+    for (let bit = 17; bit >= 0; bit--) {
+      if ((count & (1 << bit)) !== 0) {
+        const size = 1 << bit;
+        const h = bit + 8;
+        digits[h] = 1;
+        livePeaks[2 * h] = reduceLevel(subroots.slice(cursor, cursor + size));
+        cursor += size;
+      }
+    }
+    digits[0] = 1;
+    livePeaks[0] = frontierLeaf;
+    const aGlobalLive = computeAGlobalCompressed(livePeaks.map((p) => frFromBeBytesStrict(p)));
+    const totalBundles = BigInt(count * 256 + 1);
+    const tree = new Uint8Array(TREE_STATE_LEN);
+    const tv = new DataView(tree.buffer);
+    tree.set(ascii.encode(TREE_MAGIC), TR_OFF_MAGIC);
+    tree[TR_OFF_VERSION] = PROTOCOL_VERSION;
+    tv.setUint32(TR_OFF_POOL_ID, 0, true);
+    tv.setBigUint64(TR_OFF_NEXT_BUNDLE, totalBundles, true);
+    tv.setBigUint64(TR_OFF_SUBROOT_COUNT, BigInt(count), true);
+    tv.setBigUint64(TR_OFF_NEXT_MEMO, totalBundles, true);
+    tv.setBigUint64(TR_OFF_NF_COUNT, BigInt(nfCount), true);
+    tv.setBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, totalBundles, true);
+    tv.setBigUint64(TR_OFF_STABLE_EPOCH_ID, 1n, true);
+    for (let h = 0; h < 26; h++) {
+      tree[TR_OFF_DIGITS + h] = digits[h];
+      tree[TR_OFF_STABLE_DIGITS + h] = digits[h];
+    }
+    for (let i = 0; i < 52; i++) {
+      tree.set(livePeaks[i], TR_OFF_LIVE_PEAKS + i * 32);
+      tree.set(livePeaks[i], TR_OFF_STABLE_PEAKS + i * 32);
+    }
+    const rootsRaw = new Uint8Array(ROOT_HISTORY_LEN);
+    const rv = new DataView(rootsRaw.buffer);
+    rootsRaw.set(ascii.encode(ROOTS_MAGIC), RT_OFF_MAGIC);
+    rootsRaw[RT_OFF_VERSION] = PROTOCOL_VERSION;
+    rv.setUint32(RT_OFF_POOL_ID, 0, true);
+    rootsRaw[RT_OFF_VK_ID] = VK_ID_DEFAULT;
+    rv.setUint16(RT_OFF_SLOT_CURSOR, 0, true);
+    rv.setUint16(RT_OFF_SLOT_COUNT, 1, true);
+    rv.setUint16(RT_OFF_EPOCH_CURSOR, 0, true);
+    rv.setUint16(RT_OFF_EPOCH_COUNT, 1, true);
+    rv.setUint32(RT_OFF_EPOCH_INTERVAL, 64, true);
+    rv.setBigUint64(RT_OFF_LATEST_SLOT, 500n, true);
+    rv.setBigUint64(RT_OFF_STABLE_SLOT, 500n, true);
+    rv.setBigUint64(RT_OFF_STABLE_EPOCH_ID, 1n, true);
+    rootsRaw.set(aGlobalLive, RT_OFF_SLOT_RING);
+    rv.setBigUint64(RT_OFF_SLOT_RING + 48, 500n, true);
+    rootsRaw.set(aGlobalLive, RT_OFF_EPOCH_RING);
+    rootsRaw.fill(0x33, RT_OFF_EPOCH_RING + 48, RT_OFF_EPOCH_RING + 80);
+    rv.setBigUint64(RT_OFF_EPOCH_RING + 80, 500n, true);
+    rootsRaw.fill(0x33, RT_OFF_LATEST_SHA256_ROOT, RT_OFF_LATEST_SHA256_ROOT + 32);
+    return { tree, rootsRaw, roots: decodeGlobalRootHistory(rootsRaw) };
   };
 
   const store = new CompactWalletStore(0, 0n);
-  store.finalizedSubroots = subroots.slice(0, 1024).map((s) => s.slice());
-  // Trigger initial slab build at exact 1,024 boundary, then extend across boundary to 1,026!
-  store.frontierBundleStart = BigInt(1026 * 256);
-  store.frontierBundles = [frontierLeaf.slice()];
-  store.nextMemoIndex = BigInt(1026 * 256 + 1);
   const note0 = buildVerifiedOwnedNote({
     poolId: 0,
     fvk,
@@ -6643,7 +6702,31 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
   });
   note0.frozenIntraSiblings = chunk0.siblings.map((s) => frToBeBytes(s));
   store.notes = [note0];
-  store.finalizedSubroots = subroots.map((s) => s.slice());
+  // Step 1: Warm slab 0 partial at 1,023 subroots -> verify forest & h=17 witness
+  store.finalizedSubroots = subroots.slice(0, 1023).map((s) => s.slice());
+  store.frontierBundleStart = BigInt(1023 * 256);
+  store.frontierBundles = [frontierLeaf.slice()];
+  store.nextMemoIndex = BigInt(1023 * 256 + 1);
+  const t1023 = buildTreeForSubroots(1023, 0);
+  store.verifyForestAgainstTreeAndVk(t1023.tree, t1023.roots);
+  const w1023 = store.buildWitnessesFromTreeAndRoots([store.notes[0]], t1023.tree, t1023.roots);
+  assert.equal(w1023.paths[0].peakHeight, 17);
+  // Step 2: Incrementally extend 1,023 -> 1,024 (seals exact 32 KiB slab 0) -> verify h=18 witness
+  store.finalizedSubroots.push(subroots[1023].slice());
+  store.frontierBundleStart = BigInt(1024 * 256);
+  store.nextMemoIndex = BigInt(1024 * 256 + 1);
+  const t1024 = buildTreeForSubroots(1024, 0);
+  store.verifyForestAgainstTreeAndVk(t1024.tree, t1024.roots);
+  const w1024 = store.buildWitnessesFromTreeAndRoots([store.notes[0]], t1024.tree, t1024.roots);
+  assert.equal(w1024.paths[0].peakHeight, 18);
+  // Step 3: Incrementally cross boundary 1,024 -> 1,026 (allocates slab 1 while sharing slab 0)
+  store.finalizedSubroots.push(subroots[1024].slice(), subroots[1025].slice());
+  store.frontierBundleStart = BigInt(1026 * 256);
+  store.nextMemoIndex = BigInt(1026 * 256 + 1);
+  const t1026Check = buildTreeForSubroots(1026, 0);
+  store.verifyForestAgainstTreeAndVk(t1026Check.tree, t1026Check.roots);
+  const w1026 = store.buildWitnessesFromTreeAndRoots([store.notes[0]], t1026Check.tree, t1026Check.roots);
+  assert.equal(w1026.paths[0].peakHeight, 18);
 
   const treePda = deriveTreePdaSync(0).address;
   const rootsPda = deriveRootsPdaSync(0).address;
@@ -6696,13 +6779,280 @@ test('Round 36 regressions: equal-count fork reconciliation, tampered stable A_g
   );
   assert.equal(fallbackPaths[0].peakHeight, 18);
 
-  // Tampered live peak too -> MUST reject cleanly!
+  // Codex R36 #8: Zeroed occupied stable peak outside note0's path MUST fall back cleanly to valid live!
+  const treeZeroStable = treeTamperedStable.slice();
+  treeZeroStable.fill(0, TR_OFF_STABLE_PEAKS + 2 * 9 * 32, TR_OFF_STABLE_PEAKS + (2 * 9 + 1) * 32);
+  const { snapshot: zeroStableFallback, paths: zeroStablePaths } = store.buildWitnessesFromTreeAndRoots(
+    [store.notes[0]],
+    treeZeroStable,
+    rootsTamperedStable,
+  );
+  assert.equal(zeroStableFallback.ringKind, ROOT_RING_SLOT, 'Codex R36 #8: zeroed occupied stable peak must fall back to live');
+  assert.equal(zeroStablePaths[0].peakHeight, 18);
+
+  // Codex R36 #9: Valid stable snapshot MUST NOT hide tampered live A_global in standalone selector!
+  const treeBadLiveOnly = treeNf1.slice();
+  treeBadLiveOnly[TR_OFF_LIVE_PEAKS + 2 * 9 * 32 + 31] ^= 1;
+  assert.throws(
+    () => store.buildWitnessesFromTreeAndRoots([store.notes[0]], treeBadLiveOnly, rootsNf1),
+    /live peaks A_global disagrees/i,
+    'Codex R36 #9: valid stable must not mask tampered live A_global',
+  );
+
+  // Tampered live peak + tampered stable -> MUST reject cleanly!
   const treeBothTampered = treeTamperedStable.slice();
   treeBothTampered[TR_OFF_LIVE_PEAKS + 2 * 9 * 32 + 31] ^= 1;
   assert.throws(
     () => store.buildWitnessesFromTreeAndRoots([store.notes[0]], treeBothTampered, rootsTamperedStable),
     /A_global disagrees/i,
   );
-  // Suppress unused variable warning for rootsNf1
+
+  // Codex R36 #1: Truncated equal-count tail MUST fail closed instead of leaving spent note spendable!
+  const dummyPrefix = new Uint8Array(NF_PREFIX_LEN).fill(0xdd);
+  const nfPrefix0 = nf0Be.subarray(0, NF_PREFIX_LEN);
+  const { tree: treeNf2, rootsRaw: rootsNf2Raw } = buildTreeAndRoots(2, false);
+  const page0Count2Unspent = makeNfPage(0, [dummyPrefix, dummyPrefix]);
+  const page0Count2SpentAt1 = makeNfPage(0, [dummyPrefix, nfPrefix0]);
+  const page0TruncatedCount1 = makeNfPage(0, [dummyPrefix]);
+  const r36Store = store.clone();
+  await syncCompactWalletStore(r36Store, fvk, async (addrs) =>
+    addrs.map((a) => (a === treePda ? treeNf2 : a === rootsPda ? rootsNf2Raw : a === nf0Pda ? page0Count2Unspent : null)),
+  );
+  assert.equal(r36Store.nextNfIndex, 2n);
+  assert.equal(r36Store.unspentNotes().length, 1);
+  await assert.rejects(
+    () =>
+      syncCompactWalletStore(r36Store, fvk, async (addrs) =>
+        addrs.map((a) => (a === treePda ? treeNf2 : a === rootsPda ? rootsNf2Raw : a === nf0Pda ? page0TruncatedCount1 : null)),
+      ),
+    /truncated/i,
+    'Codex R36 #1: truncated equal-count tail must throw fail-closed',
+  );
+  await syncCompactWalletStore(r36Store, fvk, async (addrs) =>
+    addrs.map((a) => (a === treePda ? treeNf2 : a === rootsPda ? rootsNf2Raw : a === nf0Pda ? page0Count2SpentAt1 : null)),
+  );
+  assert.equal(r36Store.unspentNotes().length, 0);
+  assert.equal(r36Store.notes[0].spentNfIndex, 1n);
+
+  // Codex R36 #6: Strict-mode RPC request shapes MUST be identical for empty vs note-owning stores!
+  const emptyStore = store.clone();
+  emptyStore.notes = [];
+  emptyStore.nextNfIndex = 2n;
+  emptyStore.verifiedNfHorizon = 2n;
+  const noteStore = r36Store.clone();
+  const emptyCalls = [];
+  const noteCalls = [];
+  await syncCompactWalletStore(emptyStore, fvk, async (addrs) => {
+    emptyCalls.push([...addrs]);
+    return addrs.map((a) => (a === treePda ? treeNf2 : a === rootsPda ? rootsNf2Raw : a === nf0Pda ? page0Count2SpentAt1 : null));
+  });
+  await syncCompactWalletStore(noteStore, fvk, async (addrs) => {
+    noteCalls.push([...addrs]);
+    return addrs.map((a) => (a === treePda ? treeNf2 : a === rootsPda ? rootsNf2Raw : a === nf0Pda ? page0Count2SpentAt1 : null));
+  });
+  assert.deepEqual(emptyCalls, noteCalls, 'Codex R36 #6: empty and note-owning stores must emit identical RPC batches');
+
+  // Codex R36 #3: Non-aligned 600-entry lookback (1199 -> recheckFrom=599) MUST NOT clear spend at index 0!
+  const fullOther600 = makeNfPage(
+    0,
+    Array.from({ length: NF_PER_PAGE }, () => dummyPrefix),
+  );
+  const page1Count599 = makeNfPage(
+    1,
+    Array.from({ length: 599 }, () => dummyPrefix),
+  );
+  const nf1Pda = deriveNfPagePdaSync(0, 1n).address;
+  const { tree: treeNf1199, rootsRaw: rootsNf1199Raw } = buildTreeAndRoots(1199, false);
+  const oldSpendStore = store.clone();
+  oldSpendStore.nextNfIndex = 1199n;
+  oldSpendStore.verifiedNfHorizon = 1199n;
+  oldSpendStore.notes[0].spent = true;
+  oldSpendStore.notes[0].spentNfIndex = 0n;
+  await syncCompactWalletStore(oldSpendStore, fvk, async (addrs) =>
+    addrs.map((a) =>
+      a === treePda ? treeNf1199 : a === rootsPda ? rootsNf1199Raw : a === nf0Pda ? fullOther600 : a === nf1Pda ? page1Count599 : null,
+    ),
+  );
+  assert.equal(oldSpendStore.notes[0].spent, true, 'Codex R36 #3: lookback starting at 599 must not clear spentNfIndex=0');
+  assert.equal(oldSpendStore.notes[0].spentNfIndex, 0n);
+
+  // Codex R36 #4: Aligned window [600, 601) with matching prefix MUST NOT overwrite older spentNfIndex=0!
+  const alignStore = store.clone();
+  alignStore.nextNfIndex = 600n;
+  alignStore.notes[0].spent = true;
+  alignStore.notes[0].spentNfIndex = 0n;
+  const page1WithMatch = makeNfPage(1, [nfPrefix0]);
+  const page1WithoutMatch = makeNfPage(1, [dummyPrefix]);
+  alignStore.reconcileNullifierPages([{ pageSeq: 1n, data: page1WithMatch }], 600n, 601n);
+  assert.equal(alignStore.notes[0].spentNfIndex, 0n, 'Codex R36 #4: must not overwrite older spentNfIndex');
+  alignStore.reconcileNullifierPages([{ pageSeq: 1n, data: page1WithoutMatch }], 600n, 601n);
+  assert.equal(alignStore.notes[0].spent, true, 'Codex R36 #4: subsequent check must not unspend older note');
+  assert.equal(alignStore.notes[0].spentNfIndex, 0n);
+
+  // Codex R36 #5: Public reconcileNullifierPages MUST reject windowStart > nextNfIndex!
+  const zeroCursorStore = store.clone();
+  zeroCursorStore.nextNfIndex = 0n;
+  assert.throws(
+    () => zeroCursorStore.reconcileNullifierPages([{ pageSeq: 1n, data: page1WithoutMatch }], 600n, 601n),
+    /exceeds nextNfIndex/i,
+    'Codex R36 #5: windowStart > nextNfIndex must reject',
+  );
+  assert.equal(zeroCursorStore.nextNfIndex, 0n);
+
+  // Codex R36 #7: Duplicate-page header validation MUST be order-independent in BOTH ingest and reconcile!
+  const badPoolPage0 = makeNfPage(0, [dummyPrefix], 99);
+  for (const pair of [
+    [{ pageSeq: 0n, data: page0TruncatedCount1 }, { pageSeq: 0n, data: badPoolPage0 }],
+    [{ pageSeq: 0n, data: badPoolPage0 }, { pageSeq: 0n, data: page0TruncatedCount1 }],
+  ]) {
+    const sIng = store.clone();
+    sIng.nextNfIndex = 0n;
+    assert.throws(() => sIng.ingestNullifierPages(pair, 1n), /invalid NullifierPage header/i);
+    assert.equal(sIng.nextNfIndex, 0n);
+    const sRec = store.clone();
+    sRec.nextNfIndex = 0n;
+    assert.throws(() => sRec.reconcileNullifierPages(pair, 0n, 1n), /invalid NullifierPage header/i);
+    assert.equal(sRec.nextNfIndex, 0n);
+  }
+
+  // Codex R36 #2: Large catch-up (> 2,456,400 gap) MUST still catch fork change at prior tip index 0!
+  const largeHead = 2_456_402;
+  const { tree: treeLargeNf, rootsRaw: rootsLargeNfRaw } = buildTreeAndRoots(largeHead, false);
+  const largeStore = store.clone();
+  largeStore.nextNfIndex = 1n;
+  largeStore.verifiedNfHorizon = 1n;
+  largeStore.notes[0].spent = false;
+  largeStore.notes[0].spentNfIndex = null;
+  const page0ForkSpentAt0 = makeNfPage(
+    0,
+    Array.from({ length: NF_PER_PAGE }, (_, i) => (i === 0 ? nfPrefix0 : dummyPrefix)),
+  );
+  const endSeqLarge = Math.floor((largeHead - 1) / NF_PER_PAGE); // 4094
+  const tailCountLarge = largeHead - endSeqLarge * NF_PER_PAGE; // 2
+  const pdaToSeq = new Map();
+  for (let s = 0; s <= endSeqLarge; s++) {
+    pdaToSeq.set(deriveNfPagePdaSync(0, BigInt(s)).address, s);
+  }
+  const resLarge = await syncCompactWalletStore(largeStore, fvk, async (addrs) =>
+    addrs.map((a) => {
+      if (a === treePda) return treeLargeNf;
+      if (a === rootsPda) return rootsLargeNfRaw;
+      const seq = pdaToSeq.get(a);
+      if (seq === undefined) return null;
+      if (seq === 0) return page0ForkSpentAt0;
+      const page = fullOther600.slice();
+      const pv = new DataView(page.buffer);
+      pv.setBigUint64(PG_OFF_PAGE_SEQ, BigInt(seq), true);
+      if (seq === endSeqLarge) pv.setUint16(PG_OFF_COUNT, tailCountLarge, true);
+      return page;
+    }),
+  );
+  assert.equal(resLarge.fullyCaughtUp, true);
+  assert.equal(largeStore.unspentNotes().length, 0, 'Codex R36 #2: large catch-up must reconcile prior tip index 0');
+  assert.equal(largeStore.notes[0].spentNfIndex, 0n);
+
+  // Codex R36 #10: Jupiter swapInstructions returning intermediate escrow ATA MUST fail when onlyDirectRoutes=true,
+  // AND `_audrenQuoteParams` MUST be stripped before POSTing to Jupiter `/swap-instructions`!
+  const JUP_USDT_MINT = 'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB';
+  const ESCROW0_USDT_ATA = deriveAssociatedTokenAddressSync(ESCROW0, JUP_USDT_MINT, CLASSIC_TOKEN_PROGRAM_ID).address;
+  let observedJupSwapBody = null;
+  const jupDirectRouter = new AudrenSwapRouter({
+    providers: ['jupiter'],
+    jupiter: {
+      apiUrl: 'https://jup.example.test',
+      apiKey: 'test-key',
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        if (u.includes('/quote')) {
+          return new Response(
+            JSON.stringify({
+              inputMint: WSOL_MINT,
+              outputMint: USDC_MINT,
+              inAmount: '1000',
+              outAmount: '2000',
+              otherAmountThreshold: '1980',
+              slippageBps: 100,
+              routePlan: [
+                {
+                  swapInfo: {
+                    label: 'Whirlpool',
+                    inputMint: WSOL_MINT,
+                    outputMint: USDC_MINT,
+                    inAmount: '1000',
+                    outAmount: '2000',
+                  },
+                  percent: 100,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        observedJupSwapBody = JSON.parse(String(init?.body ?? '{}'));
+        return new Response(
+          JSON.stringify({
+            swapInstruction: {
+              programId: JUP_PROG,
+              accounts: [
+                { pubkey: ESCROW0, isSigner: true, isWritable: true },
+                { pubkey: deriveAssociatedTokenAddressSync(ESCROW0, WSOL_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+                { pubkey: ESCROW0_USDT_ATA, isSigner: false, isWritable: true },
+                { pubkey: deriveAssociatedTokenAddressSync(ESCROW0, USDC_MINT, CLASSIC_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+              ],
+              data: Buffer.from([1, 2, 3]).toString('base64'),
+            },
+            addressLookupTableAddresses: [],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    },
+  });
+  const jupDirectQuote = await jupDirectRouter.quote({
+    provider: 'jupiter',
+    poolId: 0,
+    shardId: 0,
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: '1000',
+    slippageBps: 100,
+    onlyDirectRoutes: true,
+  });
+  assert.equal(jupDirectQuote.winner.rawQuote._audrenQuoteParams?.onlyDirectRoutes, true);
+  await assert.rejects(
+    () =>
+      jupDirectRouter.buildSwapInstructions({
+        provider: 'jupiter',
+        quoteResponse: jupDirectQuote.winner.rawQuote,
+        escrowPubkey: ESCROW0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /intermediate escrow ATA.*onlyDirectRoutes=true/i,
+    'Codex R36 #10: buildSwapInstructions must reject Jupiter intermediate escrow ATA on direct-only quote',
+  );
+  assert.equal(
+    '_audrenQuoteParams' in (observedJupSwapBody?.quoteResponse ?? {}),
+    false,
+    'Codex R36 #10: _audrenQuoteParams must be stripped before POSTing to upstream Jupiter API',
+  );
+  await assert.rejects(
+    () =>
+      jupDirectRouter.planPrivateSwap({
+        provider: 'jupiter',
+        poolId: 0,
+        shardId: 0,
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: '1000',
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+        allowedRouterPrograms: [JUP_PROG],
+      }),
+    /intermediate escrow ATA.*onlyDirectRoutes=true/i,
+    'Codex R36 #10: planPrivateSwap must reject Jupiter intermediate escrow ATA when onlyDirectRoutes=true',
+  );
+
   assert.equal(rootsNf1.vkId, VK_ID_DEFAULT);
 });

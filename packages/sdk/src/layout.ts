@@ -529,6 +529,121 @@ export function decodeTreeState(data: Uint8Array): TreeState {
   };
 }
 
+export interface TreeStateWithOptionalStable {
+  version: number;
+  bump: number;
+  rentBump: number;
+  poolId: number;
+  nextBundleIndex: bigint;
+  nextSiblingIndex: bigint;
+  nextMemoIndex: bigint;
+  nextKemIndex: bigint;
+  nfCount: bigint;
+  subrootCount: bigint;
+  stableEpochId: bigint;
+  digits: Uint8Array;
+  livePeaks: Uint8Array[];
+  stable: {
+    stableBundleIndex: bigint;
+    stableDigits: Uint8Array;
+    stablePeaks: Uint8Array[];
+  } | null;
+}
+
+/**
+ * Decode `TreeState` strictly for `live` snapshot fields while treating any `stable` snapshot
+ * corruption (out-of-bounds counter/digit, non-canonical peak, or occupied-slot mismatch) as
+ * `stable: null` so witness selection can verify and fall back cleanly to valid `live` data.
+ */
+export function decodeTreeStateWithOptionalStable(data: Uint8Array): TreeStateWithOptionalStable {
+  if (!(data instanceof Uint8Array) || data.byteLength !== TREE_STATE_LEN) {
+    throw new Error(`Invalid TreeState length: expected ${TREE_STATE_LEN}, got ${data?.byteLength}`);
+  }
+  if (readMagic(data, TR_OFF_MAGIC) !== TREE_MAGIC) {
+    throw new Error(`Invalid TreeState magic: expected ${TREE_MAGIC}`);
+  }
+  const version = data[TR_OFF_VERSION]!;
+  if (version !== PROTOCOL_VERSION) {
+    throw new Error(`Unsupported TreeState version: ${version}`);
+  }
+  const v = dv(data);
+  const nextBundleIndex = v.getBigUint64(TR_OFF_NEXT_BUNDLE, true);
+  if (nextBundleIndex > MAX_BUNDLES) {
+    throw new Error('TreeState bundle counts out of bounds');
+  }
+  const stableBundleIndex = v.getBigUint64(TR_OFF_STABLE_BUNDLE_INDEX, true);
+  const digits = copySlice(data, TR_OFF_DIGITS, TR_OFF_DIGITS + FOREST_HEIGHT);
+  const stableDigits = copySlice(data, TR_OFF_STABLE_DIGITS, TR_OFF_STABLE_DIGITS + FOREST_HEIGHT);
+  const livePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
+  const stablePeaks: Uint8Array[] = new Array(TOTAL_PEAKS);
+  let stableValid = stableBundleIndex <= nextBundleIndex;
+  for (let i = 0; i < TOTAL_PEAKS; i++) {
+    const lp = copySlice(data, TR_OFF_LIVE_PEAKS + i * 32, TR_OFF_LIVE_PEAKS + (i + 1) * 32);
+    if (!isCanonicalFr(lp)) {
+      throw new Error(`Non-canonical BLS12-381 scalar at TreeState live peak ${i}`);
+    }
+    livePeaks[i] = lp;
+    const sp = copySlice(data, TR_OFF_STABLE_PEAKS + i * 32, TR_OFF_STABLE_PEAKS + (i + 1) * 32);
+    if (!isCanonicalFr(sp)) {
+      stableValid = false;
+    }
+    stablePeaks[i] = sp;
+  }
+  let computedLive = 0n;
+  let computedStable = 0n;
+  let computedSubroots = 0n;
+  for (let h = 0; h < FOREST_HEIGHT; h++) {
+    const d = digits[h]!;
+    if (d > 2) throw new Error(`TreeState live digit exceeds 2 at height ${h}`);
+    computedLive += BigInt(d) << BigInt(h);
+    if (h >= 8) {
+      computedSubroots += BigInt(d) << BigInt(h - 8);
+    }
+    const sd = stableDigits[h]!;
+    if (sd > 2) {
+      stableValid = false;
+    } else if (stableValid) {
+      computedStable += BigInt(sd) << BigInt(h);
+    }
+    for (let slot = 0; slot < 2; slot++) {
+      const idx = 2 * h + slot;
+      if ((slot < d) !== !isZeroSlice(livePeaks[idx]!, 0, 32)) {
+        throw new Error(`TreeState live_digits disagrees with occupied live_peaks at h=${h}, slot=${slot}`);
+      }
+      if (stableValid && (slot < sd) !== !isZeroSlice(stablePeaks[idx]!, 0, 32)) {
+        stableValid = false;
+      }
+    }
+  }
+  const subrootCount = v.getBigUint64(TR_OFF_SUBROOT_COUNT, true);
+  if (computedLive !== nextBundleIndex) {
+    throw new Error('TreeState live digits do not reconcile with nextBundleIndex');
+  }
+  if (subrootCount !== computedSubroots) {
+    throw new Error(`TreeState subrootCount (${subrootCount}) disagrees with live digits (${computedSubroots})`);
+  }
+  if (stableValid && computedStable !== stableBundleIndex) {
+    stableValid = false;
+  }
+
+  return {
+    version,
+    bump: data[TR_OFF_BUMP]!,
+    rentBump: data[TR_OFF_RENT_BUMP]!,
+    poolId: v.getUint32(TR_OFF_POOL_ID, true),
+    nextBundleIndex,
+    nextSiblingIndex: v.getBigUint64(TR_OFF_NEXT_SIBLING, true),
+    nextMemoIndex: v.getBigUint64(TR_OFF_NEXT_MEMO, true),
+    nextKemIndex: v.getBigUint64(TR_OFF_NEXT_KEM, true),
+    nfCount: v.getBigUint64(TR_OFF_NF_COUNT, true),
+    subrootCount,
+    stableEpochId: v.getBigUint64(TR_OFF_STABLE_EPOCH_ID, true),
+    digits,
+    livePeaks,
+    stable: stableValid ? { stableBundleIndex, stableDigits, stablePeaks } : null,
+  };
+}
+
 export interface SlotRootEntry {
   aGlobal: Uint8Array; // 48 B compressed G1
   slot: bigint;
