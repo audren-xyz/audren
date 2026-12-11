@@ -93,6 +93,7 @@ import {
   createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
   createExactPositiveChangeFinderFromTotals,
+  createKaminoMergedBudgetSpec,
   formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
   resolveGatewayEffectiveMaxBatchPairs,
@@ -4009,6 +4010,55 @@ async function main() {
         })
         if (r40k.bestAmt !== 49_959_999n) {
           throw new Error(`R27 #1 regression (40001 contiguous): expected 49959999n, got ${r40k.bestAmt}`)
+        }
+
+        // Codex R29 #1: Kamino Max merged-budget MUST simulate actual multi-note consolidation
+        // stop-points (`createKaminoMergedBudgetSpec`): with `[15M, 15M, 15M, 1]` (`kaminoMaxPair = 30M`,
+        // `bestMergedBudget = 45_000_001`) and hybrid tariff, consolidation stops at 45_000_000 (1-out
+        // paid fee = 1_671_590 > balance), so Max MUST return sponsored 2-output `44_999_999n` (NOT
+        // `45_000_000n` which fee preview rejects!).
+        {
+          const kamNotes4 = [15_000_000n, 15_000_000n, 15_000_000n, 1n].map((amt, i) =>
+            mkR27Note(amt, i, BigInt(i + 1)),
+          )
+          const kamBestMerged = computeBestKaminoMergedBudget(kamNotes4, 0n)
+          const kamSpec = createKaminoMergedBudgetSpec({
+            notes: kamNotes4,
+            bestMergedBudget: kamBestMerged,
+            kaminoMaxPair: 30_000_000n,
+            perMergeFee: 0n,
+            maxPairsPerRound: 1,
+            economyMode: false,
+            stableBundleIndex: 100n,
+          })
+          const kamRes = await solveExecMaxAcrossBudgets({
+            client: hybClient as never,
+            cluster: 'mainnet',
+            mint: WSOL_MINT,
+            feeModel: 'hybrid',
+            missingAtaCount: 0,
+            extraAtaMints: [],
+            budgets: [kamSpec],
+            isCurrent: () => true,
+          })
+          if (kamRes.bestAmt !== 44_999_999n) {
+            throw new Error(`R29 #1 Kamino merged-budget regression: expected 44999999n, got ${kamRes.bestAmt}`)
+          }
+          const kamSim = simulateKaminoConsolidatedSelection({
+            notes: kamNotes4,
+            targetAmount: kamRes.bestAmt,
+            perMergeFee: 0n,
+            maxPairsPerRound: 1,
+            economyMode: false,
+            stableBundleIndex: 100n,
+          })
+          if (!kamSim?.covered || kamSim.selectedTotal !== 45_000_000n) {
+            throw new Error(`R29 #1 Kamino preview consistency failed: ${JSON.stringify(kamSim)}`)
+          }
+          const liveVaultKamMerged = await readFile(resolve('components/LiveWalletVault.tsx'), 'utf8')
+          if (!liveVaultKamMerged.includes('createKaminoMergedBudgetSpec({')) {
+            throw new Error('R29 #1 regression: LiveWalletVault.tsx must build Kamino merged budgets via createKaminoMergedBudgetSpec(...)')
+          }
         }
       }
 

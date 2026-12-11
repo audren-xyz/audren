@@ -187,8 +187,8 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
-  createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
+  createKaminoMergedBudgetSpec,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
   grossUpT22Fee,
@@ -11043,14 +11043,19 @@ export function LiveWalletVault({
       // always leaves 2 notes (`omitNf1 = false`), AND consolidation only triggers when `spend + fee`
       // strictly exceeds `kaminoMaxPair` (`minSpendPlusFee: kaminoMaxPair`).
       if (bestMergedBudget > kaminoMaxPair) {
-        kaminoBudgets.push({
-          budget: bestMergedBudget,
-          omitNf1: false,
-          selectedTotalFor: () => bestMergedBudget,
-          omitNf1For: () => false,
-          minSpendPlusFee: kaminoMaxPair,
-          findPositiveChangeBelow: createConstantBudgetPositiveChangeFinder(bestMergedBudget),
-        })
+        kaminoBudgets.push(
+          createKaminoMergedBudgetSpec({
+            notes: kaminoNotes,
+            bestMergedBudget,
+            kaminoMaxPair,
+            perMergeFee,
+            maxPairsPerRound: mergeMaxPairsPerRound,
+            economyMode,
+            preferredNote: kaminoPreferredNote,
+            stableBundleIndex,
+            maxRounds: MAX_AUTO_CONSOLIDATION_ROUNDS,
+          }),
+        )
       }
       if (kaminoMaxPair > 0n) {
         const pairOmit = omitNf1ForKaminoAmt(kaminoMaxPair)

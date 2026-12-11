@@ -787,7 +787,7 @@ export function simulateKaminoConsolidatedSelection(params: {
   preferredNote?: OwnedNote | null
   stableBundleIndex?: bigint | null
   maxRounds?: number
-}): { selectedTotal: bigint; postMergeNotes: OwnedNote[]; covered: boolean } | null {
+}): { selectedTotal: bigint; selectedCount: number; postMergeNotes: OwnedNote[]; covered: boolean } | null {
   const {
     notes,
     targetAmount,
@@ -811,6 +811,7 @@ export function simulateKaminoConsolidatedSelection(params: {
     if (sel) {
       return {
         selectedTotal: sel.reduce((s: bigint, n: OwnedNote) => s + n.amount, 0n),
+        selectedCount: sel.length,
         postMergeNotes: curNotes,
         covered: true,
       }
@@ -863,6 +864,7 @@ export function simulateKaminoConsolidatedSelection(params: {
       if (others.length > 0) {
         return {
           selectedTotal: preferredNote.amount + others[0]!.amount,
+          selectedCount: 2,
           postMergeNotes: curNotes,
           covered: false,
         }
@@ -871,6 +873,7 @@ export function simulateKaminoConsolidatedSelection(params: {
       const desc = [...curNotes].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
       return {
         selectedTotal: desc[0]!.amount + desc[1]!.amount,
+        selectedCount: 2,
         postMergeNotes: curNotes,
         covered: false,
       }
@@ -1849,4 +1852,174 @@ export function createExactPositiveChangeFinder(
     }
   }
   return createExactPositiveChangeFinderFromTotals(exactTotalsDesc, maxCoverable)
+}
+
+// Codex R29 #1: Exact `ExecMaxBudgetSpec` builder for Kamino multi-note consolidation budgets.
+// Mirrors `simulateKaminoConsolidatedSelection` (and `handleAutoConsolidateAndRun`) instead of
+// assuming constant `selectedTotal === bestMergedBudget`: consolidation stops as soon as 2 notes
+// cover `targetAmount`, so intermediate totals (e.g. 45,000,000 from [15M, 15M, 15M, 1]) are
+// exact zero-change 1-output spends rather than 2-output spends with change.
+export function createKaminoMergedBudgetSpec(params: {
+  notes: readonly OwnedNote[]
+  bestMergedBudget: bigint
+  kaminoMaxPair: bigint
+  perMergeFee: bigint
+  maxPairsPerRound: number
+  economyMode: boolean
+  preferredNote?: OwnedNote | null
+  stableBundleIndex?: bigint | null
+  maxRounds?: number
+}): ExecMaxBudgetSpec {
+  const {
+    notes,
+    bestMergedBudget,
+    kaminoMaxPair,
+    perMergeFee,
+    maxPairsPerRound,
+    economyMode,
+    preferredNote = null,
+    stableBundleIndex = null,
+    maxRounds = MAX_AUTO_CONSOLIDATION_ROUNDS,
+  } = params
+
+  const simCache = new Map<bigint, ReturnType<typeof simulateKaminoConsolidatedSelection>>()
+  const simFor = (amt: bigint) => {
+    const cached = simCache.get(amt)
+    if (cached !== undefined) return cached
+    const res = simulateKaminoConsolidatedSelection({
+      notes,
+      targetAmount: amt,
+      perMergeFee,
+      maxPairsPerRound,
+      economyMode,
+      preferredNote,
+      stableBundleIndex,
+      maxRounds,
+    })
+    if (simCache.size < 512) simCache.set(amt, res)
+    return res
+  }
+
+  // Precompute all prefix-count consolidation thresholds T_k (sorted strictly descending) where
+  // `planMultiNoteSpend`'s `neededCount` changes (at most `maxAutoConsolidationMerges + 2 <= 34`).
+  const effectiveMaxMerges = maxAutoConsolidationMerges(
+    Math.max(1, maxPairsPerRound),
+    Boolean(preferredNote),
+    maxRounds,
+  )
+  const thresholdSet = new Set<bigint>()
+  if (kaminoMaxPair > 0n) thresholdSet.add(kaminoMaxPair)
+  if (bestMergedBudget > 0n) thresholdSet.add(bestMergedBudget)
+  const maxTwoNotes = U64_MAX * 2n
+  if (preferredNote) {
+    const othersDesc = notes
+      .filter((n) => n !== preferredNote)
+      .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+    let accOthers = 0n
+    const maxK = Math.min(othersDesc.length, effectiveMaxMerges + 1)
+    for (let k = 1; k <= maxK; k++) {
+      const n = othersDesc[k - 1]!
+      accOthers += n.amount
+      if (k === 1) {
+        const pairAmt = preferredNote.amount + accOthers
+        if (pairAmt > 0n && pairAmt <= bestMergedBudget) thresholdSet.add(pairAmt)
+      } else {
+        const fees = perMergeFee * BigInt(k - 1)
+        if (preferredNote.amount + accOthers > fees && n.amount > perMergeFee) {
+          const rawNet = preferredNote.amount + accOthers - fees
+          const net = rawNet > maxTwoNotes ? maxTwoNotes : rawNet
+          if (net > kaminoMaxPair && net <= bestMergedBudget) thresholdSet.add(net)
+        } else {
+          break
+        }
+      }
+    }
+  } else {
+    const sortedDesc = [...notes].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0))
+    let runningSum = 0n
+    const maxK = Math.min(sortedDesc.length, effectiveMaxMerges + 2)
+    for (let k = 1; k <= maxK; k++) {
+      const n = sortedDesc[k - 1]!
+      runningSum += n.amount
+      if (k >= 3) {
+        const fees = perMergeFee * BigInt(k - 2)
+        if (runningSum > fees && n.amount > perMergeFee) {
+          const rawNet = runningSum - fees
+          const net = rawNet > maxTwoNotes ? maxTwoNotes : rawNet
+          if (net > kaminoMaxPair && net <= bestMergedBudget) thresholdSet.add(net)
+        } else {
+          break
+        }
+      }
+    }
+  }
+  const thresholdsDesc = Array.from(thresholdSet).sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
+
+  const selectedTotalFor = (amt: bigint): bigint => {
+    const sim = simFor(amt)
+    return sim && sim.covered ? sim.selectedTotal : 0n
+  }
+
+  const omitNf1For = (amt: bigint): boolean => {
+    if (!economyMode) return false
+    const sim = simFor(amt)
+    return Boolean(sim && sim.covered && sim.selectedCount <= 1)
+  }
+
+  const findPositiveChangeBelow = (upperCand: bigint, floorExclusive: bigint): bigint => {
+    const cappedHi = upperCand > U64_MAX ? U64_MAX : upperCand
+    let cur = cappedHi > bestMergedBudget ? bestMergedBudget : cappedHi
+    const minAllowedFloor = floorExclusive > kaminoMaxPair ? floorExclusive : kaminoMaxPair
+    if (cur <= minAllowedFloor) return 0n
+
+    for (let iter = 0; iter < 64 && cur > minAllowedFloor; iter++) {
+      const sim = simFor(cur)
+      if (!sim || !sim.covered) {
+        const nextThresh = thresholdsDesc.find((t) => t < cur) ?? 0n
+        if (nextThresh <= minAllowedFloor) return 0n
+        cur = nextThresh
+        continue
+      }
+      if (sim.selectedTotal > cur) {
+        return cur
+      }
+      // `cur` is an exact zero-change consolidation spend (`sim.selectedTotal === cur`).
+      // Bound the exact search over `sim.postMergeNotes` above the next lower prefix threshold `T_j`
+      // so consolidation round/prefix boundaries are never skipped.
+      const prevThresh = thresholdsDesc.find((t) => t < cur) ?? 0n
+      const subFloor = prevThresh > minAllowedFloor ? prevThresh : minAllowedFloor
+      const postFinder = createExactPositiveChangeFinder(sim.postMergeNotes, {
+        economyMode,
+        preferredNote,
+        stableBundleIndex,
+      })
+      const cand = postFinder(cur - 1n, subFloor)
+      if (cand > subFloor) {
+        const simCand = simFor(cand)
+        if (simCand && simCand.covered && simCand.selectedTotal > cand) {
+          return cand
+        }
+        // `cand` switched to an earlier consolidation round / prefix: continue from `cand`.
+        cur = cand
+        continue
+      }
+      // No positive-change candidate strictly above `subFloor`: step to `prevThresh` if above floor.
+      if (prevThresh > minAllowedFloor) {
+        cur = prevThresh
+        continue
+      }
+      return 0n
+    }
+    return 0n
+  }
+
+  return {
+    budget: bestMergedBudget,
+    omitNf1: omitNf1For(bestMergedBudget),
+    selectedTotalFor,
+    omitNf1For,
+    minSpendPlusFee: kaminoMaxPair,
+    achievableTotals: thresholdsDesc,
+    findPositiveChangeBelow,
+  }
 }

@@ -967,26 +967,27 @@ PY
   # Validate XCFramework structure (Info.plist + device & simulator static libs) and ABI against target commit BEFORE pushing an immutable v* tag!
   if [[ -n "$xc_zip" && -f "$xc_zip" ]]; then
     if ! python3 - "$ROOT" "$commit" "$xc_zip" <<'PY'
-import glob, os, plistlib, re, shutil, subprocess, sys, tempfile, zipfile
+import plistlib, re, shutil, struct, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 root, commit, xc_zip = sys.argv[1], sys.argv[2], sys.argv[3]
-# Claude R28 #1 + Codex R28 #2-#4: Keep Python 3.9+ compatible (no PEP 604 `|` union annotations),
-# validate full XFWK Info.plist schema (format version 1.0/1.1 + SupportedArchitectures + modulemap),
-# verify every advertised CPU architecture independently via lipo + `nm --arch=<arch>`, and check
-# ALL UniFFI C ABI symbols (fn_func_*, checksum_func_*, and ffi_audren_ffi_* runtime helpers).
+# Claude R28 #1 / R29 #1 + Codex R28 #2-#4 / R29 #2-#6:
+# 100% Python 3.9+ standard-library Mach-O Fat + BSD ar + LC_BUILD_VERSION/LC_VERSION_MIN +
+# LC_SYMTAB + machine-code constant verifier (no external lipo/nm/otool/objdump dependency):
+# - Exact byte parity for committed audren_ffiFFI.h (struct layouts + all 323 C ABI decls) & module.modulemap
+# - Strict Info.plist schema (XFWK, format 1.0/1.1, SupportedArchitectures, no duplicate targets)
+# - Exact CPU-architecture inventory per slice even when `lipo` is absent (plus lipo defense-in-depth)
+# - Exact Mach-O target platform per .o member (IOS=2 on device, IOSSIMULATOR=7 on simulator)
+# - Exact all 323 external defined non-private (n_type==0x0F) UniFFI ABI symbols per architecture
+# - Exact all 135 UniFFI API checksums + contract version verified against committed AudrenSDK.swift
 def strip_c_directives(hdr):
     return "\n".join(
         line for line in hdr.splitlines()
         if not line.lstrip().startswith("#") and not line.lstrip().startswith("//")
     )
-def norm_decls(hdr):
-    clean = strip_c_directives(hdr)
-    raw = re.findall(r"[^;]*\b(?:uniffi|ffi)_audren_ffi_\w+\([^;]*\);", clean)
-    return {re.sub(r"\s+", " ", d).strip() for d in raw}
-ref_header = subprocess.check_output(
+ref_header_bytes = subprocess.check_output(
     ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenFFI/include/audren_ffiFFI.h"],
-    text=True,
 )
+ref_header = ref_header_bytes.decode("utf-8")
 ref_modulemap = subprocess.check_output(
     ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenFFI/include/module.modulemap"],
 )
@@ -995,13 +996,233 @@ ref_swift = subprocess.check_output(
     text=True,
 )
 clean_ref_header = strip_c_directives(ref_header)
-expected_decls = norm_decls(ref_header)
 expected_syms = set(re.findall(r"\b((?:uniffi|ffi)_audren_ffi_\w+)\s*\(", clean_ref_header))
 swift_used_syms = set(re.findall(r"\b((?:uniffi|ffi)_audren_ffi_\w+)\b", ref_swift))
-if not expected_decls or not expected_syms:
+if not expected_syms:
     sys.exit("Error: expected non-empty UniFFI declaration set in committed audren_ffiFFI.h")
 if not swift_used_syms.issubset(expected_syms):
     sys.exit(f"Error: AudrenSDK.swift references symbols absent from audren_ffiFFI.h: {sorted(swift_used_syms - expected_syms)[:5]}")
+cv_m = re.search(r"\blet\s+bindings_contract_version\s*=\s*(\d+)", ref_swift)
+if not cv_m:
+    sys.exit("Error: could not parse bindings_contract_version from committed AudrenSDK.swift")
+expected_const_vals = {
+    sym: int(val)
+    for sym, val in re.findall(r"if\s*\(?\s*(uniffi_audren_ffi_checksum_\w+)\(\)\s*!=\s*(\d+)\s*\)?", ref_swift)
+}
+expected_const_vals["ffi_audren_ffi_uniffi_contract_version"] = int(cv_m.group(1))
+expected_checksum_syms = {s for s in expected_syms if s.startswith("uniffi_audren_ffi_checksum_")}
+if set(expected_const_vals.keys()) != (expected_checksum_syms | {"ffi_audren_ffi_uniffi_contract_version"}):
+    sys.exit(
+        f"Error: AudrenSDK.swift checksum assertions ({len(expected_const_vals)}) do not match audren_ffiFFI.h checksum symbols ({len(expected_checksum_syms) + 1})."
+    )
+target_const_macho = {"_" + k: k for k in expected_const_vals}
+
+def cpu_name(cputype, cpusubtype):
+    sub = cpusubtype & 0x00FFFFFF
+    if cputype == 0x0100000C:
+        return "arm64e" if sub == 2 else "arm64"
+    if cputype == 0x01000007:
+        return "x86_64h" if sub == 8 else "x86_64"
+    if cputype == 0x00000007:
+        return "i386"
+    if cputype == 0x0000000C:
+        return "armv7s" if sub == 11 else "armv7"
+    return f"cpu_{cputype:#x}_{sub:#x}"
+
+def decode_const_return(arch, code):
+    if arch in ("arm64", "arm64e"):
+        if len(code) < 8:
+            return None
+        off = 0
+        w0 = struct.unpack_from("<I", code, off)[0]
+        if w0 == 0xD503245F:  # bti c
+            off += 4
+            if len(code) < off + 8:
+                return None
+            w0 = struct.unpack_from("<I", code, off)[0]
+        w1 = struct.unpack_from("<I", code, off + 4)[0]
+        # MOVZ W0, #imm16 + RET
+        if (w0 & 0xFFE0001F) == 0x52800000 and w1 == 0xD65F03C0:
+            return (w0 >> 5) & 0xFFFF
+        # MOVZ W0, #lo16 + MOVK W0, #hi16, LSL #16 + RET
+        if (w0 & 0xFFE0001F) == 0x52800000 and (w1 & 0xFFE0001F) == 0x72A00000 and len(code) >= off + 12:
+            if struct.unpack_from("<I", code, off + 8)[0] == 0xD65F03C0:
+                return ((w0 >> 5) & 0xFFFF) | (((w1 >> 5) & 0xFFFF) << 16)
+        # MOV W0, WZR + RET
+        if w0 == 0x2A1F03E0 and w1 == 0xD65F03C0:
+            return 0
+        return None
+    if arch in ("x86_64", "x86_64h"):
+        off = 0
+        if code[off:off + 4] == b"\xf3\x0f\x1e\xfa":  # endbr64
+            off += 4
+        has_fp = False
+        if code[off:off + 4] == b"\x55\x48\x89\xe5":  # push rbp; mov rbp, rsp
+            has_fp = True
+            off += 4
+        if off + 5 <= len(code) and code[off] == 0xB8:  # mov eax, imm32
+            val = struct.unpack_from("<I", code, off + 1)[0]
+            off += 5
+        elif off + 2 <= len(code) and code[off:off + 2] == b"\x31\xc0":  # xor eax, eax
+            val = 0
+            off += 2
+        else:
+            return None
+        if has_fp:
+            return val if code[off:off + 2] == b"\x5d\xc3" else None
+        return val if code[off:off + 1] == b"\xc3" else None
+    return None
+
+def inspect_macho_object(buf):
+    if len(buf) < 28:
+        sys.exit("Error: truncated object member inside XCFramework static library.")
+    magic = struct.unpack_from("<I", buf, 0)[0]
+    if magic == 0xFEEDFACF:  # 64-bit little-endian Mach-O
+        if len(buf) < 32:
+            sys.exit("Error: truncated 64-bit Mach-O object header.")
+        cputype, cpusubtype, _ft, ncmds, _sizeofcmds = struct.unpack_from("<IIIII", buf, 4)
+        off = 32
+        is_64 = True
+    elif magic == 0xFEEDFACE:  # 32-bit little-endian Mach-O
+        cputype, cpusubtype, _ft, ncmds, _sizeofcmds = struct.unpack_from("<IIIII", buf, 4)
+        off = 28
+        is_64 = False
+    else:
+        sys.exit(f"Error: non-Mach-O object member (magic={magic:#x}) inside XCFramework static library.")
+    arch = cpu_name(cputype, cpusubtype)
+    platforms = set()
+    sections = []
+    symtab = None
+    for _ in range(ncmds):
+        if off + 8 > len(buf):
+            sys.exit("Error: truncated Mach-O load command table.")
+        cmd, cmdsize = struct.unpack_from("<II", buf, off)
+        if cmdsize < 8 or off + cmdsize > len(buf):
+            sys.exit("Error: malformed Mach-O load command size.")
+        if cmd == 0x32 and cmdsize >= 24:  # LC_BUILD_VERSION
+            platforms.add(struct.unpack_from("<I", buf, off + 8)[0])
+        elif cmd == 0x25 and cmdsize >= 16:  # LC_VERSION_MIN_IPHONEOS
+            platforms.add(7 if arch in ("x86_64", "x86_64h", "i386") else 2)
+        elif cmd == 0x24 and cmdsize >= 16:  # LC_VERSION_MIN_MACOSX
+            platforms.add(1)
+        elif cmd == 0x19 and is_64 and cmdsize >= 72:  # LC_SEGMENT_64
+            nsects = struct.unpack_from("<I", buf, off + 64)[0]
+            soff = off + 72
+            for _ in range(nsects):
+                if soff + 80 > off + cmdsize:
+                    break
+                addr, size, foff = struct.unpack_from("<QQI", buf, soff + 32)
+                sections.append((addr, size, foff))
+                soff += 80
+        elif cmd == 0x02 and cmdsize >= 24:  # LC_SYMTAB
+            symtab = struct.unpack_from("<IIII", buf, off + 8)
+        off += cmdsize
+    exported = set()
+    consts = {}
+    if symtab and is_64:
+        symoff, nsyms, stroff, strsize = symtab
+        if symoff + nsyms * 16 > len(buf) or stroff + strsize > len(buf):
+            sys.exit("Error: truncated Mach-O LC_SYMTAB table.")
+        strtab = buf[stroff:stroff + strsize]
+        for i in range(nsyms):
+            n_strx, n_type, n_sect, _n_desc, n_value = struct.unpack_from("<IBBHQ", buf, symoff + i * 16)
+            # Require exact external defined non-private section symbol (`N_SECT | N_EXT`, N_STAB=0, N_PEXT=0)
+            if n_type != 0x0F or n_sect == 0 or n_sect > len(sections):
+                continue
+            end = strtab.find(b"\x00", n_strx)
+            if end < 0:
+                continue
+            raw_sym = strtab[n_strx:end].decode("ascii", errors="ignore")
+            if raw_sym.startswith(("_uniffi_audren_ffi_", "_ffi_audren_ffi_")):
+                exported.add(raw_sym[1:])
+                if raw_sym in target_const_macho:
+                    s_addr, s_size, s_foff = sections[n_sect - 1]
+                    if n_value < s_addr or n_value >= s_addr + s_size:
+                        sys.exit(f"Error: symbol `{raw_sym}` address out of section bounds.")
+                    code_off = s_foff + (n_value - s_addr)
+                    val = decode_const_return(arch, buf[code_off:code_off + 24])
+                    if val is None:
+                        sys.exit(
+                            f"Error: could not decode constant return for `{raw_sym}` ({arch}, bytes={buf[code_off:code_off + 12].hex()})."
+                        )
+                    consts[target_const_macho[raw_sym]] = val
+    return arch, platforms, exported, consts
+
+def inspect_ar_archive(ar_bytes, expected_plat, lib_label):
+    if not ar_bytes.startswith(b"!<arch>\n"):
+        sys.exit(f"Error: `{lib_label}` slice is not a valid ar static archive.")
+    pos = 8
+    obj_archs = set()
+    all_exported = set()
+    all_consts = {}
+    obj_count = 0
+    while pos + 60 <= len(ar_bytes):
+        hdr = ar_bytes[pos:pos + 60]
+        if hdr[58:60] != b"`\n":
+            sys.exit(f"Error: `{lib_label}` has malformed ar member header at offset {pos}.")
+        name = hdr[0:16].decode("ascii", errors="replace").strip()
+        try:
+            size = int(hdr[48:58].decode("ascii", errors="replace").strip())
+        except ValueError:
+            sys.exit(f"Error: `{lib_label}` has invalid ar member size at offset {pos}.")
+        data_start = pos + 60
+        data_end = data_start + size
+        if data_end > len(ar_bytes):
+            sys.exit(f"Error: `{lib_label}` has truncated ar member `{name}`.")
+        member = ar_bytes[data_start:data_end]
+        if name.startswith("#1/"):
+            ext_len = int(name[3:])
+            mname = member[:ext_len].rstrip(b"\x00").decode("ascii", errors="replace")
+            payload = member[ext_len:]
+        else:
+            mname = name
+            payload = member
+        pos = data_end + (size & 1)
+        if mname in ("__.SYMDEF", "__.SYMDEF SORTED", "/", "//"):
+            continue
+        obj_count += 1
+        arch, plats, exp_syms, consts = inspect_macho_object(payload)
+        obj_archs.add(arch)
+        if plats != {expected_plat}:
+            sys.exit(
+                f"Error: `{lib_label}` ({arch}) object `{mname}` built for Mach-O platform {sorted(plats)!r}, "
+                f"expected [{expected_plat}] ({'IOS' if expected_plat == 2 else 'IOSSIMULATOR'})."
+            )
+        all_exported.update(exp_syms)
+        all_consts.update(consts)
+    if obj_count == 0 or len(obj_archs) != 1:
+        sys.exit(f"Error: `{lib_label}` ar slice must contain >= 1 Mach-O objects of a single arch (found objs={obj_count}, archs={sorted(obj_archs)}).")
+    return next(iter(obj_archs)), all_exported, all_consts
+
+def inspect_macho_static_lib(raw, expected_plat, lib_label):
+    per_arch = {}
+    if len(raw) >= 8 and struct.unpack_from(">I", raw, 0)[0] in (0xCAFEBABE, 0xCAFEBABF):
+        magic, nfat = struct.unpack_from(">II", raw, 0)
+        is_fat64 = (magic == 0xCAFEBABF)
+        entry_sz = 32 if is_fat64 else 20
+        if nfat == 0 or 8 + nfat * entry_sz > len(raw):
+            sys.exit(f"Error: `{lib_label}` has invalid Mach-O fat header (nfat={nfat}).")
+        off = 8
+        for _ in range(nfat):
+            if is_fat64:
+                cputype, cpusubtype, foff, fsize, _align, _res = struct.unpack_from(">IIQQII", raw, off)
+            else:
+                cputype, cpusubtype, foff, fsize, _align = struct.unpack_from(">IIIII", raw, off)
+            off += entry_sz
+            if foff + fsize > len(raw):
+                sys.exit(f"Error: `{lib_label}` fat slice out of bounds.")
+            fat_arch = cpu_name(cputype, cpusubtype)
+            if fat_arch in per_arch:
+                sys.exit(f"Error: `{lib_label}` contains duplicate fat architecture `{fat_arch}`.")
+            obj_arch, exp_syms, consts = inspect_ar_archive(raw[foff:foff + fsize], expected_plat, f"{lib_label}:{fat_arch}")
+            if obj_arch != fat_arch:
+                sys.exit(f"Error: `{lib_label}` fat header declares `{fat_arch}` but objects are `{obj_arch}`.")
+            per_arch[fat_arch] = (exp_syms, consts)
+        return per_arch
+    obj_arch, exp_syms, consts = inspect_ar_archive(raw, expected_plat, lib_label)
+    per_arch[obj_arch] = (exp_syms, consts)
+    return per_arch
+
 ARCH_RE = re.compile(r"^[a-z0-9_]+\Z")
 with zipfile.ZipFile(xc_zip) as zf:
     names = [n for n in zf.namelist() if not n.startswith("__MACOSX/") and "/._" not in n]
@@ -1030,6 +1251,7 @@ with zipfile.ZipFile(xc_zip) as zf:
     has_device = False
     has_sim = False
     seen_ids = set()
+    seen_targets = set()
     slice_specs = []
     hdr_members = []
     for entry in avail:
@@ -1058,107 +1280,78 @@ with zipfile.ZipFile(xc_zip) as zf:
             or len(set(archs)) != len(archs)
         ):
             sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice `{lib_id}` has missing or invalid SupportedArchitectures: {archs!r}")
+        # Codex R29 #5: Reject duplicate platform/variant target definitions across distinct LibraryIdentifiers.
+        target_key = (platform, variant or "")
+        if target_key in seen_targets:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist declares duplicate target {target_key!r} (slice `{lib_id}`).")
+        seen_targets.add(target_key)
         lib_path = f"{xc_prefix}{lib_id}/{lib_rel}"
         if lib_path not in name_set or not lib_path.endswith(".a") or zf.getinfo(lib_path).file_size <= 0:
             sys.exit(f"Error: AudrenFFI.xcframework.zip missing non-empty static library `{lib_path}` referenced by Info.plist.")
         hdr_dir = f"{xc_prefix}{lib_id}/{hdr_rel.rstrip('/')}"
         hdr_path = f"{hdr_dir}/audren_ffiFFI.h"
         mm_path = f"{hdr_dir}/module.modulemap"
-        if hdr_path not in name_set:
-            sys.exit(f"Error: AudrenFFI.xcframework.zip missing slice header `{hdr_path}` referenced by Info.plist.")
+        if hdr_path not in name_set or zf.read(hdr_path) != ref_header_bytes:
+            sys.exit(
+                f"Error: AudrenFFI.xcframework.zip missing or mismatched `{hdr_path}` against commit {commit[:10]} "
+                f"(exact C ABI header & RustBuffer layout parity required). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
+            )
         if mm_path not in name_set or zf.read(mm_path) != ref_modulemap:
             sys.exit(f"Error: AudrenFFI.xcframework.zip missing or mismatched `{mm_path}` against commit {commit[:10]}.")
-        slice_specs.append((lib_id, lib_path, list(archs)))
-        hdr_members.append(hdr_path)
-        if platform == "ios" and not variant:
+        if platform == "ios" and variant is None:
             if "arm64" not in archs:
                 sys.exit(f"Error: AudrenFFI.xcframework.zip iOS device slice `{lib_id}` must include 'arm64' (got {archs!r}).")
+            expected_macho_plat = 2  # PLATFORM_IOS
             has_device = True
         elif platform == "ios" and variant == "simulator":
             if not {"arm64", "x86_64"}.issubset(set(archs)):
                 sys.exit(f"Error: AudrenFFI.xcframework.zip iOS simulator slice `{lib_id}` must include both 'arm64' and 'x86_64' (got {archs!r}).")
+            expected_macho_plat = 7  # PLATFORM_IOSSIMULATOR
             has_sim = True
+        else:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip contains unsupported slice platform/variant ({platform!r}, {variant!r}) in `{lib_id}`.")
+        slice_specs.append((lib_id, lib_path, list(archs), expected_macho_plat))
+        hdr_members.append(hdr_path)
     if not (has_device and has_sim):
         sys.exit(
             f"Error: AudrenFFI.xcframework.zip Info.plist must declare both iOS device and simulator slices; found {avail!r}"
         )
-    for member in hdr_members:
-        slice_decls = norm_decls(zf.read(member).decode("utf-8", errors="ignore"))
-        if slice_decls != expected_decls:
-            missing = sorted(expected_decls - slice_decls)
-            extra = sorted(slice_decls - expected_decls)
-            sys.exit(
-                f"Error: stale AudrenFFI.xcframework slice `{member}` ABI mismatch against commit {commit[:10]} "
-                f"(slice has {len(slice_decls)} decls, commit requires {len(expected_decls)}; "
-                f"missing={len(missing)}, extra={len(extra)}). Rebuild with `./scripts/build-mobile-sdks.sh ios` "
-                f"or remove packages/swift/AudrenFFI.xcframework before tagging."
-            )
-    # Codex R27 #4 + R28 #3/#4: Stock Apple nm (LLVM 21) fails on Rust 1.97.1 (LLVM 22) `.llvmbc`
-    # attributes unless `--no-llvm-bc` or LLVM 22 `llvm-nm` is used. Inspect EVERY advertised arch
-    # independently via lipo + `nm --arch=<arch>` against all 323 UniFFI C ABI symbols.
-    nm_candidates = []
-    def add_nm(path):
-        if path and os.path.isfile(path) and os.access(path, os.X_OK) and path not in nm_candidates:
-            nm_candidates.append(path)
-    add_nm(os.environ.get("AUDREN_NM_BIN"))
-    add_nm(shutil.which("llvm-nm"))
-    try:
-        sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True, stderr=subprocess.DEVNULL).strip()
-        for p in sorted(glob.glob(f"{sysroot}/lib/rustlib/*/bin/llvm-nm")):
-            add_nm(p)
-    except Exception:
-        pass
-    for pat in ("/opt/homebrew/opt/llvm*/bin/llvm-nm", "/usr/local/opt/llvm*/bin/llvm-nm"):
-        for p in sorted(glob.glob(pat), reverse=True):
-            add_nm(p)
-    add_nm(shutil.which("nm"))
-    if not nm_candidates:
-        sys.exit("Error: no `nm` or `llvm-nm` binary found to verify AudrenFFI.xcframework exported symbols.")
     lipo_bin = shutil.which("lipo")
     with tempfile.TemporaryDirectory() as td:
-        for idx, (lib_id, lib, archs) in enumerate(slice_specs):
-            out_lib = Path(td) / f"{idx}_{Path(lib).name}"
-            out_lib.write_bytes(zf.read(lib))
+        for idx, (lib_id, lib, archs, expected_macho_plat) in enumerate(slice_specs):
+            raw_lib = zf.read(lib)
+            per_arch = inspect_macho_static_lib(raw_lib, expected_macho_plat, lib)
+            if set(per_arch.keys()) != set(archs):
+                sys.exit(
+                    f"Error: static library `{lib}` architectures ({sorted(per_arch.keys())!r}) do not match Info.plist {archs!r}."
+                )
             if lipo_bin:
-                for arch in archs:
-                    vp = subprocess.run([lipo_bin, str(out_lib), "-verify_arch", arch], capture_output=True, text=True)
-                    if vp.returncode != 0:
-                        sys.exit(
-                            f"Error: static library `{lib}` missing advertised architecture `{arch}` "
-                            f"(`lipo -verify_arch` failed: {(vp.stderr or vp.stdout).strip()[:200]})."
-                        )
+                out_lib = Path(td) / f"{idx}_{Path(lib).name}"
+                out_lib.write_bytes(raw_lib)
                 ap = subprocess.run([lipo_bin, "-archs", str(out_lib)], capture_output=True, text=True)
                 if ap.returncode != 0 or set(ap.stdout.split()) != set(archs):
                     sys.exit(
-                        f"Error: static library `{lib}` architectures ({ap.stdout.strip()!r}) do not match Info.plist {archs!r}."
+                        f"Error: `lipo -archs` on `{lib}` ({ap.stdout.strip()!r}) disagrees with Info.plist {archs!r}."
                     )
             for arch in archs:
-                nm_out = None
-                last_err = ""
-                for cand in nm_candidates:
-                    for flags in (["--no-llvm-bc", f"--arch={arch}", "-gU"], [f"--arch={arch}", "-gU"]):
-                        proc = subprocess.run([cand, *flags, str(out_lib)], capture_output=True, text=True, errors="ignore")
-                        if proc.returncode == 0:
-                            nm_out = proc.stdout
-                            break
-                        last_err = f"{cand} {' '.join(flags)}: {(proc.stderr or proc.stdout).strip()[:200]}"
-                    if nm_out is not None:
-                        break
-                if nm_out is None:
-                    sys.exit(
-                        f"Error: unable to inspect static library `{lib}` for advertised arch `{arch}` ({last_err})."
-                    )
-                # Match both Apple Mach-O (`_uniffi_...` / `_ffi_...`) and ELF (`uniffi_...` / `ffi_...`) exports.
-                arch_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?((?:uniffi|ffi)_audren_ffi_\w+)\b", nm_out))
+                arch_syms, arch_consts = per_arch[arch]
                 if not expected_syms.issubset(arch_syms):
                     missing = sorted(expected_syms - arch_syms)
                     sys.exit(
                         f"Error: stale static library `{lib}` ({arch}) missing {len(missing)} UniFFI ABI symbols for commit {commit[:10]} "
                         f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
                     )
+                for csym, exp_val in expected_const_vals.items():
+                    got_val = arch_consts.get(csym)
+                    if got_val != exp_val:
+                        sys.exit(
+                            f"Error: stale static library `{lib}` ({arch}) UniFFI checksum/version mismatch on `{csym}` "
+                            f"(binary returns {got_val!r}, commit {commit[:10]} AudrenSDK.swift requires {exp_val}). "
+                            f"Rebuild with `./scripts/build-mobile-sdks.sh ios`."
+                        )
 print(
-    f"Verified AudrenFFI.xcframework ABI ({len(slice_specs)} static libs, {len(hdr_members)} slice headers, "
-    f"{len(expected_decls)} UniFFI ABI decls / {len(expected_syms)} symbols per arch match {commit[:10]})"
+    f"Verified AudrenFFI.xcframework ABI ({len(slice_specs)} static libs, {len(hdr_members)} exact headers, "
+    f"{len(expected_syms)} symbols & {len(expected_const_vals)} UniFFI checksums per arch match {commit[:10]})"
 )
 PY
     then
