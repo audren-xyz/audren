@@ -185,6 +185,8 @@ import {
 } from '@/lib/audren-prover'
 import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
+  buildNotesFingerprint,
+  checkExecFeeSafetyCeiling,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
   convergeInputSideExecFeeQuote,
@@ -194,6 +196,7 @@ import {
   formatKaminoMaxButtonLabel,
   grossUpT22Fee,
   invertGrossUpT22Fee,
+  isAmountTooSmallGatewayError,
   maxAutoConsolidationMerges,
   resolveExecInputSideFeePreview,
   resolveGatewayBatchMergeConfig,
@@ -1780,6 +1783,7 @@ export function LiveWalletVault({
   const [kaminoQuoteError, setKaminoQuoteError] = useState<string | null>(null)
   const [kaminoFeePreview, setKaminoFeePreview] = useState<{
     key: string
+    uiKey: string
     relayerFee: bigint
     feeMint: string
     feeDecimals: number
@@ -1789,8 +1793,12 @@ export function LiveWalletVault({
     reason: string
     consolidationTarget?: bigint | null
   } | null>(null)
-  const [kaminoFeeUnfundableKey, setKaminoFeeUnfundableKey] = useState<string | null>(null)
-  const [kaminoFeeResolvedKey, setKaminoFeeResolvedKey] = useState<string | null>(null)
+  const [kaminoFeeBlock, setKaminoFeeBlock] = useState<{
+    uiKey: string
+    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded'
+    message: string
+  } | null>(null)
+  const [kaminoFeeResolvedUiKey, setKaminoFeeResolvedUiKey] = useState<string | null>(null)
   const [kaminoEscrowShard, setKaminoEscrowShard] = useState<number>(() =>
     pickRandomEscrowShard(NUM_ESCROW_SHARDS),
   )
@@ -2015,6 +2023,7 @@ export function LiveWalletVault({
   } | null>(null)
   const [swapFeePreview, setSwapFeePreview] = useState<{
     quoteKey: string
+    uiKey: string
     relayerFee: bigint
     feeMint: string
     feeDecimals: number
@@ -2024,7 +2033,12 @@ export function LiveWalletVault({
     reason: string
     consolidationTarget?: bigint | null
   } | null>(null)
-  const [swapFeeUnfundableKey, setSwapFeeUnfundableKey] = useState<string | null>(null)
+  const [swapFeeBlock, setSwapFeeBlock] = useState<{
+    uiKey: string
+    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded'
+    message: string
+  } | null>(null)
+  const [swapFeeResolvedUiKey, setSwapFeeResolvedUiKey] = useState<string | null>(null)
   const [quotingMaxSwap, setQuotingMaxSwap] = useState(false)
   const [mergeFeeApproval, setMergeFeeApproval] = useState<{
     scope: string
@@ -2716,6 +2730,12 @@ export function LiveWalletVault({
     }
   }
 
+  const clearKaminoFeeState = useCallback(() => {
+    setKaminoFeePreview(null)
+    setKaminoFeeBlock(null)
+    setKaminoFeeResolvedUiKey(null)
+  }, [])
+
   const clearSwapQuoteState = useCallback(() => {
     setSwapQuoteOut(null)
     setSwapQuoteRaw(null)
@@ -2728,7 +2748,8 @@ export function LiveWalletVault({
     setSwapQuoteKey(null)
     setSwapQuoteMintMeta(null)
     setSwapFeePreview(null)
-    setSwapFeeUnfundableKey(null)
+    setSwapFeeBlock(null)
+    setSwapFeeResolvedUiKey(null)
     setSwapQuoteLoading(false)
   }, [])
 
@@ -2761,10 +2782,8 @@ export function LiveWalletVault({
     setKaminoAmount('')
     setKaminoQuote(null)
     setKaminoQuoteError(null)
-    setKaminoFeePreview(null)
-    setKaminoFeeUnfundableKey(null)
-    setKaminoFeeResolvedKey(null)
-  }, [clearSwapQuoteState])
+    clearKaminoFeeState()
+  }, [clearKaminoFeeState, clearSwapQuoteState])
 
   const clearGatewayAuthState = useCallback((opts?: { holdingsOnly?: boolean }) => {
     const holdingsOnly = opts?.holdingsOnly === true
@@ -2880,7 +2899,9 @@ export function LiveWalletVault({
     setShowBackupRawSeed(false)
     setMergeFeeApproval(null)
     setSwapFeePreview(null)
-    setSwapFeeUnfundableKey(null)
+    setSwapFeeBlock(null)
+    setSwapFeeResolvedUiKey(null)
+    clearKaminoFeeState()
     setSyncIncomplete(false)
     setUnspentNotes([])
     setSelectedMintStr(WSOL_MINT)
@@ -2890,7 +2911,7 @@ export function LiveWalletVault({
     setErrorMsg(null)
     setSyncError(null)
     setStatusMsg(nextStatusMsg)
-  }, [clearGatewayAuthState, setDepositPaymentRequest, setPendingInvoiceSend])
+  }, [clearGatewayAuthState, clearKaminoFeeState, setDepositPaymentRequest, setPendingInvoiceSend])
 
   useEffect(() => {
     let active = true
@@ -4594,8 +4615,17 @@ export function LiveWalletVault({
     useRelayer && !swapOutFeeMintSupported && swapInFeeMintSupported
   const effectiveSwapFeeOnOutput = swapFeeOnOutput && !swapFeeOnOutputForcedOff
 
+  const activeMintNotesFingerprint = useMemo(
+    () => buildNotesFingerprint(activeMintNotes, stableBundleIndex),
+    [activeMintNotes, stableBundleIndex],
+  )
   const currentSwapQuoteKey = `${cluster}|${swapProviderChoice}|${swapEscrowShard ?? ''}|${useRelayer}|${useRelayer ? relayUrl : ''}|${useRelayer ? gatewayAuthEpoch : 0}|${activeMintStr}|${activeMintDecimals}|${swapOutMint}|${swapAmount}|${swapSlippageBps}|${effectiveSwapFeeOnOutput}|${economyMode}|${manualNoteKey}`
-  const isSwapFeeUnfundable = Boolean(useRelayer && swapFeeUnfundableKey === currentSwapQuoteKey)
+  const currentSwapUiKey = `${currentSwapQuoteKey}|${activeMintNotesFingerprint}`
+  const activeSwapFeePreview =
+    useRelayer && swapFeePreview && swapFeePreview.uiKey === currentSwapUiKey ? swapFeePreview : null
+  const activeSwapFeeBlock =
+    useRelayer && swapFeeBlock && swapFeeBlock.uiKey === currentSwapUiKey ? swapFeeBlock : null
+  const isSwapFeeBlocked = Boolean(activeSwapFeeBlock)
 
   // Detect when user entered an amount covered by total shielded balance but requiring >2 notes
   const needsBatchConsolidation = useMemo(() => {
@@ -4604,15 +4634,18 @@ export function LiveWalletVault({
     const req = parseUnits(rawStr, activeMintDecimals)
     if (!req || req <= 0n) return false
     if (tab === 'swap' && useRelayer) {
-      // Codex R31 #1 & #4: Use the exact converged Swap fee preview (`consolidationTarget`) so
-      // directly fundable 1-output spends never trigger consolidation, and unfundable / pending
-      // relayed swaps never substitute `fee = 0n` to initiate wasted paid merges.
-      if (isSwapFeeUnfundable) return false
-      if (swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey) {
-        if (swapFeePreview.consolidationTarget !== undefined) {
-          return swapFeePreview.consolidationTarget !== null
+      // Codex R31 #1 & #4 + R32 #3/#4: Use the exact note-fingerprinted Swap fee preview
+      // (`consolidationTarget`) so directly fundable spends never consolidate, and blocked /
+      // stale / pending relayed swaps never dispatch wasted paid merges.
+      if (isSwapFeeBlocked) return false
+      if (activeSwapFeePreview) {
+        if (activeSwapFeePreview.consolidationTarget !== undefined) {
+          return activeSwapFeePreview.consolidationTarget !== null
         }
-        const swapFee = !effectiveSwapFeeOnOutput && !swapFeePreview.feeOnOutput ? swapFeePreview.relayerFee : 0n
+        const swapFee =
+          !effectiveSwapFeeOnOutput && !activeSwapFeePreview.feeOnOutput
+            ? activeSwapFeePreview.relayerFee
+            : 0n
         const totalSwapReq = req + swapFee
         return totalSwapReq > maxSpendableNotePair && totalSwapReq <= activeMintTotal
       }
@@ -4637,9 +4670,8 @@ export function LiveWalletVault({
     activeWithdrawFeePreview,
     useRelayer,
     effectiveSwapFeeOnOutput,
-    isSwapFeeUnfundable,
-    swapFeePreview,
-    currentSwapQuoteKey,
+    isSwapFeeBlocked,
+    activeSwapFeePreview,
     maxSpendableNotePair,
     activeMintTotal,
   ])
@@ -4667,6 +4699,124 @@ export function LiveWalletVault({
       swapQuoteOut &&
       swapQuoteKey === currentSwapQuoteKey &&
       !swapQuoteLoading,
+  )
+  const isSwapFeePending = Boolean(
+    useRelayer &&
+      swapQuoteMatches &&
+      swapFeeResolvedUiKey !== currentSwapUiKey &&
+      !activeSwapFeePreview &&
+      !isSwapFeeBlocked,
+  )
+
+  // Codex R32 #1: Shared on-chain ATA existence probe matching `worker/index.ts` (`/api/swap/instructions`)
+  // so Swap Preview and Swap Max include exact missing vault/escrow/intermediate ATA setup fees.
+  const probeSwapMissingAtas = useCallback(
+    async (params: {
+      targetCluster: SolanaCluster
+      inMint: string
+      inTokenProgram?: string
+      outMint: string
+      outTokenProgram?: string
+      shardId: number
+      routePlan?: readonly unknown[]
+      conservativeWsolIntermediate?: boolean
+    }): Promise<{
+      missingAtaCount: number
+      extraAtaMints: string[]
+      intermediateMissingCount: number
+    }> => {
+      const {
+        targetCluster,
+        inMint,
+        inTokenProgram,
+        outMint,
+        outTokenProgram,
+        shardId,
+        routePlan = [],
+        conservativeWsolIntermediate = false,
+      } = params
+      const inTp =
+        inTokenProgram ??
+        tokenMetaRef.current[inMint]?.tokenProgram ??
+        WELL_KNOWN_TOKENS[inMint]?.tokenProgram ??
+        CLASSIC_TOKEN_PROGRAM_ID
+      const outTp =
+        outTokenProgram ??
+        (outMint
+          ? tokenMetaRef.current[outMint]?.tokenProgram ?? WELL_KNOWN_TOKENS[outMint]?.tokenProgram
+          : undefined) ??
+        CLASSIC_TOKEN_PROGRAM_ID
+      const vaultAuth = deriveVaultAuthPdaSync(0).address
+      const escrowPda = deriveEscrowPdaSync(0, shardId).address
+      const ataAddrs: string[] = []
+      const ataMints: string[] = []
+      const ataIsIntermediate: boolean[] = []
+      const seenAtaAddrs = new Set<string>()
+      const pushAtaProbe = (addr: string, mintStr: string, isIntermediate = false) => {
+        if (seenAtaAddrs.has(addr)) return
+        seenAtaAddrs.add(addr)
+        ataAddrs.push(addr)
+        ataMints.push(mintStr)
+        ataIsIntermediate.push(isIntermediate)
+      }
+      pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, inMint, inTp).address, inMint)
+      if (outMint && outMint !== inMint) {
+        pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, outMint, outTp).address, outMint)
+        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, outMint, outTp).address, outMint)
+      }
+      pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, inMint, inTp).address, inMint)
+      const intermediateMints = new Set<string>()
+      for (const legRaw of routePlan) {
+        if (!legRaw || typeof legRaw !== 'object') continue
+        const leg = legRaw as {
+          inputMint?: unknown
+          outputMint?: unknown
+          swapInfo?: { inputMint?: unknown; outputMint?: unknown }
+        }
+        for (const m of [
+          leg.swapInfo?.inputMint,
+          leg.swapInfo?.outputMint,
+          leg.inputMint,
+          leg.outputMint,
+        ]) {
+          if (typeof m === 'string' && isValidSolanaPubkey(m) && m !== inMint && m !== outMint) {
+            intermediateMints.add(m)
+          }
+        }
+      }
+      if (
+        intermediateMints.size === 0 &&
+        conservativeWsolIntermediate &&
+        outMint &&
+        inMint !== WSOL_MINT &&
+        outMint !== WSOL_MINT
+      ) {
+        intermediateMints.add(WSOL_MINT)
+      }
+      for (const midMint of intermediateMints) {
+        const midTp =
+          tokenMetaRef.current[midMint]?.tokenProgram ??
+          WELL_KNOWN_TOKENS[midMint]?.tokenProgram ??
+          CLASSIC_TOKEN_PROGRAM_ID
+        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, midMint, midTp).address, midMint, true)
+      }
+      const fetcher = createWorkerBatchFetcher(targetCluster)
+      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => null))
+      const extraAtaMints: string[] = []
+      let intermediateMissingCount = 0
+      for (let i = 0; i < ataAddrs.length; i++) {
+        if (!ataRes[i]) {
+          extraAtaMints.push(ataMints[i]!)
+          if (ataIsIntermediate[i]) intermediateMissingCount += 1
+        }
+      }
+      return {
+        missingAtaCount: extraAtaMints.length,
+        extraAtaMints,
+        intermediateMissingCount,
+      }
+    },
+    [],
   )
 
   const fetchSwapQuote = useCallback(
@@ -4820,11 +4970,22 @@ export function LiveWalletVault({
             ? payloadQuote.routerProgramId
             : undefined
         const quoteTargetProgramId = prebuiltRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[resolvedProvider]
-        setSwapQuoteOut(outAmt)
-        setSwapQuoteProvider(resolvedProvider)
-        setSwapQuoteVenue(firstVenue)
+        let activeOutAmt = outAmt
+        let activeResolvedProvider = resolvedProvider
+        let activeFirstVenue = firstVenue
+        let activePayloadQuote = payloadQuote
+        let activeQuoteTargetProgramId = quoteTargetProgramId
+        let activeRawPlan =
+          rawPlan.length > 0
+            ? rawPlan
+            : Array.isArray(payloadQuote.routePlan)
+              ? (payloadQuote.routePlan as unknown[])
+              : []
+        setSwapQuoteOut(activeOutAmt)
+        setSwapQuoteProvider(activeResolvedProvider)
+        setSwapQuoteVenue(activeFirstVenue)
         setSwapQuoteRelayerPubkey(null)
-        setSwapQuoteRaw(payloadQuote)
+        setSwapQuoteRaw(activePayloadQuote)
         setSwapQuoteShard(shardId)
         setSwapQuoteNetIn(
           netInHeader ?? (typeof quote.inAmount === 'string' ? quote.inAmount : rawAmt.toString()),
@@ -4838,28 +4999,165 @@ export function LiveWalletVault({
           outputTransferFee: hydratedOutTransferFee,
         })
         setSwapQuoteKey(quoteKey)
-        if (relayed && outAmt && parseBigIntSafe(outAmt) !== null) {
+        const swapUiKey = `${quoteKey}|${buildNotesFingerprint(notesSnap, stableBundleSnap)}`
+        if (relayed && activeOutAmt && parseBigIntSafe(activeOutAmt) !== null) {
           const relayScope = `${targetCluster}|${activeRelay}`
           const pinnedRelayer =
             pinnedRelayerRef.current?.scope === relayScope ? pinnedRelayerRef.current.pubkey : undefined
           const feeMint = feeOnOutput ? outMint : inMint
+          const inSymLabel =
+            WELL_KNOWN_TOKENS[inMint]?.symbol ??
+            tokenMetaRef.current[inMint]?.symbol ??
+            shortHash(inMint, 4, 4)
+          const outSymLabel =
+            WELL_KNOWN_TOKENS[outMint]?.symbol ??
+            tokenMetaRef.current[outMint]?.symbol ??
+            shortHash(outMint, 4, 4)
           const isSwapQuoteStillActive = () =>
             seq === swapQuoteSeqRef.current && !controller.signal.aborted
           try {
             const client = createRelayClient(activeRelay)
-            const info = await getCachedRelayInfo(targetCluster, activeRelay)
+            const [info, initialProbedAtas] = await Promise.all([
+              getCachedRelayInfo(targetCluster, activeRelay),
+              probeSwapMissingAtas({
+                targetCluster,
+                inMint,
+                inTokenProgram: hydratedInTp,
+                outMint,
+                outTokenProgram: hydratedOutTp,
+                shardId,
+                routePlan: activeRawPlan,
+                conservativeWsolIntermediate: activeRawPlan.length === 0,
+              }),
+            ])
             if (!isSwapQuoteStillActive()) return
+            let probedSwapAtas = initialProbedAtas
+            let attemptedDirectReroute = false
+            const tryAdoptDirectSwapRoute = async (maxAllowedIntermediates: number): Promise<boolean> => {
+              if (attemptedDirectReroute) return false
+              attemptedDirectReroute = true
+              try {
+                const directRes = await fetch('/api/swap/quote', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  signal: controller.signal,
+                  body: JSON.stringify({
+                    cluster: targetCluster,
+                    provider: providerChoice,
+                    poolId: 0,
+                    shardId,
+                    inputMint: inMint,
+                    outputMint: outMint,
+                    amount: rawAmt.toString(),
+                    slippageBps: safeSlippage,
+                    onlyDirectRoutes: true,
+                  }),
+                })
+                const directQ = (await directRes.json().catch(() => ({}))) as Record<string, unknown>
+                if (!isSwapQuoteStillActive()) return false
+                if (
+                  directRes.ok &&
+                  typeof directQ.outAmount === 'string' &&
+                  parseBigIntSafe(directQ.outAmount) !== null
+                ) {
+                  const directPayload =
+                    directQ.rawQuote &&
+                    typeof directQ.rawQuote === 'object' &&
+                    !Array.isArray(directQ.rawQuote)
+                      ? (directQ.rawQuote as Record<string, unknown>)
+                      : directQ
+                  const directPlan = Array.isArray(directQ.routePlan)
+                    ? (directQ.routePlan as unknown[])
+                    : Array.isArray(directPayload.routePlan)
+                      ? (directPayload.routePlan as unknown[])
+                      : []
+                  const directProbed = await probeSwapMissingAtas({
+                    targetCluster,
+                    inMint,
+                    inTokenProgram: hydratedInTp,
+                    outMint,
+                    outTokenProgram: hydratedOutTp,
+                    shardId,
+                    routePlan: directPlan,
+                    conservativeWsolIntermediate: false,
+                  })
+                  if (!isSwapQuoteStillActive()) return false
+                  if (directProbed.intermediateMissingCount <= maxAllowedIntermediates) {
+                    const directProvider = (
+                      typeof directQ.provider === 'string' &&
+                      (directQ.provider === 'jupiter' ||
+                        directQ.provider === 'dflow' ||
+                        directQ.provider === 'okx' ||
+                        directQ.provider === 'titan' ||
+                        directQ.provider === 'bedrock' ||
+                        directQ.provider === 'bloxroute')
+                        ? directQ.provider
+                        : activeResolvedProvider
+                    ) as SwapAggregatorId
+                    const directVenue =
+                      directPlan.length > 0 &&
+                      directPlan[0] &&
+                      typeof directPlan[0] === 'object' &&
+                      typeof (directPlan[0] as { swapInfo?: { label?: unknown } }).swapInfo?.label === 'string'
+                        ? (directPlan[0] as { swapInfo: { label: string } }).swapInfo.label
+                        : null
+                    const directRouterProg =
+                      typeof directPayload.routerProgramId === 'string' &&
+                      directPayload.routerProgramId.length > 0
+                        ? directPayload.routerProgramId
+                        : undefined
+                    activeOutAmt = directQ.outAmount
+                    activeResolvedProvider = directProvider
+                    activeFirstVenue = directVenue
+                    activePayloadQuote = directPayload
+                    activeQuoteTargetProgramId =
+                      directRouterProg ?? KNOWN_ROUTER_BY_PROVIDER[directProvider]
+                    activeRawPlan = directPlan
+                    probedSwapAtas = directProbed
+                    setSwapQuoteOut(activeOutAmt)
+                    setSwapQuoteProvider(activeResolvedProvider)
+                    setSwapQuoteVenue(activeFirstVenue)
+                    setSwapQuoteRaw(activePayloadQuote)
+                    return true
+                  }
+                }
+              } catch {
+                // Keep original quote if direct probe fails
+              }
+              return false
+            }
+            // Codex R32 #1 + #6: If the initial multi-hop route needs >2 missing intermediate
+            // escrow ATAs (which Gateways reject 400 FIREWALL_REJECTED), immediately try the
+            // direct 1-hop route; if none fits, block before allowing any paid consolidation.
+            if (probedSwapAtas.intermediateMissingCount > 2) {
+              await tryAdoptDirectSwapRoute(2)
+              if (!isSwapQuoteStillActive()) return
+              if (probedSwapAtas.intermediateMissingCount > 2) {
+                setSwapFeePreview(null)
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'fee_cap_exceeded',
+                  message:
+                    'This multi-hop swap route requires creating more than 2 intermediate escrow token accounts, which exceeds Gateway submission limits. Uncheck "Use Audren Gateway" for Direct Self-Pay or select another aggregator.',
+                })
+                return
+              }
+            }
             const quoteSwapPreviewOnce = async (outCnt: 1 | 2, omitNf1: boolean) => {
               try {
                 return await client.getFeeQuote({
                   cluster: targetCluster,
                   op: 'exec_escrow',
                   mint: feeMint,
-                  amount: feeOnOutput ? outAmt : rawAmt.toString(),
+                  amount: feeOnOutput ? activeOutAmt! : rawAmt.toString(),
                   feeOnOutput,
                   outputCount: outCnt,
+                  missingAtaCount: probedSwapAtas.missingAtaCount,
+                  ...(probedSwapAtas.extraAtaMints.length > 0
+                    ? { extraAtaMints: probedSwapAtas.extraAtaMints }
+                    : {}),
                   omitNf1,
-                  ...(quoteTargetProgramId ? { targetProgramId: quoteTargetProgramId } : {}),
+                  ...(activeQuoteTargetProgramId ? { targetProgramId: activeQuoteTargetProgramId } : {}),
                   ...(pinnedRelayer ? { relayerPubkey: pinnedRelayer } : {}),
                 })
               } catch (err) {
@@ -4955,40 +5253,41 @@ export function LiveWalletVault({
                 : null
             }
 
-            let fq: Awaited<ReturnType<typeof client.getFeeQuote>>
-            let resolvedFee: bigint
+            let fq!: Awaited<ReturnType<typeof client.getFeeQuote>>
+            let resolvedFee = 0n
             let swapConsolidationTarget: bigint | null = null
-            if (feeOnOutput) {
-              const initSel = selectSwapFrom(notesSnap, rawAmt)
-              let postSel = initSel
-              if (!initSel) {
-                const simOut = await resolveSwapConsolidatedPreview(rawAmt)
-                if (!isSwapQuoteStillActive()) return
-                if (!simOut || !simOut.covered) {
-                  setSwapFeePreview(null)
-                  setSwapFeeUnfundableKey(quoteKey)
-                  return
+            const insufficientSwapMsg = `Insufficient shielded ${inSymLabel} for this swap plus gateway fee. Lower the amount or click Max.`
+            const resolveActiveSwapFee = async (): Promise<boolean> => {
+              swapConsolidationTarget = null
+              if (feeOnOutput) {
+                const initSel = selectSwapFrom(notesSnap, rawAmt)
+                let postSel = initSel
+                if (!initSel) {
+                  const simOut = await resolveSwapConsolidatedPreview(rawAmt)
+                  if (!isSwapQuoteStillActive()) return false
+                  if (!simOut || !simOut.covered) {
+                    setSwapFeePreview(null)
+                    setSwapFeeBlock({ uiKey: swapUiKey, kind: 'insufficient', message: insufficientSwapMsg })
+                    return false
+                  }
+                  postSel = selectSwapFrom(simOut.postMergeNotes, rawAmt)
+                  if (!postSel) {
+                    setSwapFeePreview(null)
+                    setSwapFeeBlock({ uiKey: swapUiKey, kind: 'insufficient', message: insufficientSwapMsg })
+                    return false
+                  }
+                  swapConsolidationTarget = rawAmt
                 }
-                postSel = selectSwapFrom(simOut.postMergeNotes, rawAmt)
-                if (!postSel) {
-                  setSwapFeePreview(null)
-                  setSwapFeeUnfundableKey(quoteKey)
-                  return
-                }
-                swapConsolidationTarget = rawAmt
+                const totalInOut = postSel!.reduce((s, n) => s + n.amount, 0n)
+                const outCntOut: 1 | 2 = totalInOut > rawAmt ? 2 : 1
+                const omitOut = economySnap && postSel!.length <= 1
+                fq = await quoteSwapPreviewOnce(outCntOut, omitOut)
+                if (!isSwapQuoteStillActive()) return false
+                resolvedFee =
+                  fq.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(fq.relayerFee || '0') ?? 0n)
+                return true
               }
-              const totalInOut = postSel!.reduce((s, n) => s + n.amount, 0n)
-              const outCntOut: 1 | 2 = totalInOut > rawAmt ? 2 : 1
-              const omitOut = economySnap && postSel!.length <= 1
-              fq = await quoteSwapPreviewOnce(outCntOut, omitOut)
-              if (!isSwapQuoteStillActive()) return
-              resolvedFee =
-                fq.billingMode === 'sponsored' ? 0n : (parseBigIntSafe(fq.relayerFee || '0') ?? 0n)
-            } else {
-              // Codex R31 #1-#3 + Claude R31 #1: Use the unified exact input-side convergence
-              // preview so direct 1-output zero-change spends never trigger consolidation,
-              // consolidated previews match post-merge submission 1-for-1, and unfundable spends
-              // disable submission cleanly.
+              // Codex R31 #1-#3 + Claude R31 #1 + R32 #1/#2: Unified exact input-side convergence.
               const previewRes = await resolveExecInputSideFeePreview({
                 rawUnits: rawAmt,
                 economyMode: economySnap,
@@ -5001,15 +5300,44 @@ export function LiveWalletVault({
                 quoteOnce: quoteSwapPreviewOnce,
                 isActive: isSwapQuoteStillActive,
               })
-              if (!isSwapQuoteStillActive()) return
+              if (!isSwapQuoteStillActive()) return false
               if (!previewRes) {
+                if (probedSwapAtas.intermediateMissingCount > 0) {
+                  const adopted = await tryAdoptDirectSwapRoute(probedSwapAtas.intermediateMissingCount - 1)
+                  if (!isSwapQuoteStillActive()) return false
+                  if (adopted) {
+                    return resolveActiveSwapFee()
+                  }
+                }
                 setSwapFeePreview(null)
-                setSwapFeeUnfundableKey(quoteKey)
-                return
+                setSwapFeeBlock({ uiKey: swapUiKey, kind: 'insufficient', message: insufficientSwapMsg })
+                return false
               }
               fq = previewRes.fq
               resolvedFee = previewRes.relayerFee
               swapConsolidationTarget = previewRes.consolidationTarget
+              return true
+            }
+            const resolvedOk = await resolveActiveSwapFee()
+            if (!resolvedOk || !isSwapQuoteStillActive()) return
+            // Match `handleShieldedSwap` sponsored micro-swap intermediate-ATA guard in preview too.
+            if (resolvedFee === 0n && probedSwapAtas.intermediateMissingCount > 0) {
+              const adopted = await tryAdoptDirectSwapRoute(0)
+              if (!isSwapQuoteStillActive()) return
+              if (adopted) {
+                const reResolvedOk = await resolveActiveSwapFee()
+                if (!reResolvedOk || !isSwapQuoteStillActive()) return
+              }
+              if (resolvedFee === 0n && probedSwapAtas.intermediateMissingCount > 0) {
+                setSwapFeePreview(null)
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'fee_cap_exceeded',
+                  message:
+                    'This multi-hop swap requires creating an intermediate escrow token account (ATA rent), which gateways cannot sponsor on 0-fee micro-swaps. Increase the swap amount, pick an aggregator with a direct pool, or switch to Direct Self-Pay.',
+                })
+                return
+              }
             }
             if (!isSwapQuoteStillActive()) return
             if (typeof fq.relayerPubkey === 'string' && fq.relayerPubkey) {
@@ -5018,7 +5346,7 @@ export function LiveWalletVault({
             }
             if (fq.feeMint && fq.feeMint !== feeMint) {
               setSwapFeePreview(null)
-              setSwapFeeUnfundableKey(null)
+              setSwapFeeBlock(null)
             } else {
               const knownMeta = tokenMetaRef.current[feeMint]
               const canonicalFeeDec =
@@ -5029,9 +5357,43 @@ export function LiveWalletVault({
                 (feeOnOutput
                   ? (hydratedOutDec ?? parseValidDecimals(fq.feeDecimals) ?? 6)
                   : inDecimals)
-              setSwapFeeUnfundableKey(null)
+              const feeSym = feeOnOutput ? outSymLabel : inSymLabel
+              const parsedOutBig = parseBigIntSafe(activeOutAmt!)!
+              const previewGrossMinRaw = (parsedOutBig * BigInt(10_000 - safeSlippage)) / 10_000n
+              const previewGrossMin =
+                parsedOutBig > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
+              // Codex R32 #3: Enforce the exact 15% wallet safety ceiling & output coverage in preview
+              // BEFORE publishing `swapFeePreview` so preview never dispatches a paid merge for a
+              // fee that `handleShieldedSwap` will reject.
+              let ceilingVerdict = checkExecFeeSafetyCeiling({
+                relayerFee: resolvedFee,
+                feeOnOutput,
+                amountIn: rawAmt,
+                grossMinOut: previewGrossMin,
+              })
+              if (ceilingVerdict === 'ok' && feeOnOutput && resolvedFee > 0n) {
+                const netAfterT22 = computeToken2022NetAmount(
+                  previewGrossMin - resolvedFee,
+                  hydratedOutTransferFee,
+                )
+                if (netAfterT22 <= 0n) ceilingVerdict = 'exceeds_output'
+              }
+              if (ceilingVerdict !== 'ok') {
+                setSwapFeePreview(null)
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'fee_cap_exceeded',
+                  message:
+                    ceilingVerdict === 'exceeds_output'
+                      ? `Swap output after slippage is too small to cover the gateway fee (${formatUnits(resolvedFee, feeDec)} ${feeSym}). Raise the amount, click Max, or switch to Direct Self-Pay.`
+                      : `Gateway swap fee (${formatUnits(resolvedFee, feeDec)} ${feeSym}) exceeds this wallet's 15% safety ceiling. Raise the amount, click Max, or switch to Direct Self-Pay.`,
+                })
+                return
+              }
+              setSwapFeeBlock(null)
               setSwapFeePreview({
                 quoteKey,
+                uiKey: swapUiKey,
                 relayerFee: resolvedFee,
                 feeMint,
                 feeDecimals: feeDec,
@@ -5045,16 +5407,31 @@ export function LiveWalletVault({
           } catch (err) {
             if (isSwapQuoteStillActive()) {
               setSwapFeePreview(null)
-              setSwapFeeUnfundableKey(null)
-              if (
-                err instanceof AudrenGatewayError &&
-                (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
-                  err.code === 'INVALID_HOLDINGS_PROOF' ||
-                  err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
-                  err.code === 'AUTH_REQUIRED')
-              ) {
-                setSwapQuoteError(formatUserActionError(err))
+              if (isAmountTooSmallGatewayError(err)) {
+                // Claude R32 #1 + Codex R32 #5: Block BOTH input-side and output-side AMOUNT_TOO_SMALL
+                // with accurate "Raise the amount" guidance instead of enabling submit or blaming balance.
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'amount_too_small',
+                  message:
+                    "Amount is too small for this gateway's fee floor (maxFeeBps cap). Raise the amount, click Max, or switch to Direct Self-Pay.",
+                })
+              } else {
+                setSwapFeeBlock(null)
+                if (
+                  err instanceof AudrenGatewayError &&
+                  (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
+                    err.code === 'INVALID_HOLDINGS_PROOF' ||
+                    err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
+                    err.code === 'AUTH_REQUIRED')
+                ) {
+                  setSwapQuoteError(formatUserActionError(err))
+                }
               }
+            }
+          } finally {
+            if (isSwapQuoteStillActive()) {
+              setSwapFeeResolvedUiKey(swapUiKey)
             }
           }
         }
@@ -5068,7 +5445,14 @@ export function LiveWalletVault({
         }
       }
     },
-    [clearSwapQuoteState, createRelayClient, getCachedRelayInfo, hydrateMintMeta, resolvePrivateTransferAccess],
+    [
+      clearSwapQuoteState,
+      createRelayClient,
+      getCachedRelayInfo,
+      hydrateMintMeta,
+      probeSwapMissingAtas,
+      resolvePrivateTransferAccess,
+    ],
   )
 
   useEffect(() => {
@@ -5558,72 +5942,26 @@ export function LiveWalletVault({
           ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider ?? 'jupiter']
           : KNOWN_ROUTER_BY_PROVIDER[swapProviderChoice]
 
-      // Codex R11 #5 + R12 #13: Probe missing vault/escrow ATAs for the active swap pair, shard,
-      // AND any known intermediate-hop mints (plus WSOL when neither endpoint is WSOL and multi-hop
-      // routing through WSOL is possible), failing conservatively (`false`) on batch RPC error so
-      // Swap Max never undercounts ATA setup rent vs submission.
+      // Codex R11 #5 + R12 #13 + R32 #1: Share the exact on-chain ATA existence probe with Swap
+      // Preview (including intermediate-hop mints or conservative WSOL fallback when no route is
+      // loaded yet), failing conservatively on batch RPC error.
       const targetShard = swapQuoteShard ?? swapEscrowShard ?? 0
-      const inMeta = getTokenMeta(targetMint)
-      const inTp = inMeta.tokenProgram ?? WELL_KNOWN_TOKENS[targetMint]?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
-      const outMeta = targetOutMint ? getTokenMeta(targetOutMint) : null
-      const outTp =
-        (targetOutMint
-          ? outMeta?.tokenProgram ?? WELL_KNOWN_TOKENS[targetOutMint]?.tokenProgram
-          : undefined) ?? CLASSIC_TOKEN_PROGRAM_ID
-      const vaultAuth = deriveVaultAuthPdaSync(0).address
-      const escrowPda = deriveEscrowPdaSync(0, targetShard).address
-      const ataAddrs: string[] = []
-      const ataMints: string[] = []
-      const seenAtaAddrs = new Set<string>()
-      const pushAtaProbe = (addr: string, mintStr: string) => {
-        if (seenAtaAddrs.has(addr)) return
-        seenAtaAddrs.add(addr)
-        ataAddrs.push(addr)
-        ataMints.push(mintStr)
-      }
-      if (targetOutMint && targetOutMint !== targetMint) {
-        pushAtaProbe(deriveAssociatedTokenAddressSync(vaultAuth, targetOutMint, outTp).address, targetOutMint)
-        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, targetOutMint, outTp).address, targetOutMint)
-      }
-      pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, targetMint, inTp).address, targetMint)
       const rawPlanItems =
         swapQuoteRaw &&
         typeof swapQuoteRaw === 'object' &&
         Array.isArray((swapQuoteRaw as { routePlan?: unknown }).routePlan)
-          ? ((swapQuoteRaw as { routePlan: unknown[] }).routePlan as Array<{
-              swapInfo?: { inputMint?: unknown; outputMint?: unknown }
-            }>)
+          ? ((swapQuoteRaw as { routePlan: unknown[] }).routePlan as unknown[])
           : []
-      const intermediateMints = new Set<string>()
-      for (const leg of rawPlanItems) {
-        for (const m of [leg?.swapInfo?.inputMint, leg?.swapInfo?.outputMint]) {
-          if (typeof m === 'string' && isValidSolanaPubkey(m) && m !== targetMint && m !== targetOutMint) {
-            intermediateMints.add(m)
-          }
-        }
-      }
-      if (
-        intermediateMints.size === 0 &&
-        targetOutMint &&
-        targetMint !== WSOL_MINT &&
-        targetOutMint !== WSOL_MINT
-      ) {
-        // Common Solana 2-hop pairs (e.g. USDC -> WSOL -> JLP) route through an intermediate WSOL escrow ATA.
-        intermediateMints.add(WSOL_MINT)
-      }
-      for (const midMint of intermediateMints) {
-        const midMeta = getTokenMeta(midMint)
-        const midTp = midMeta.tokenProgram ?? WELL_KNOWN_TOKENS[midMint]?.tokenProgram ?? CLASSIC_TOKEN_PROGRAM_ID
-        pushAtaProbe(deriveAssociatedTokenAddressSync(escrowPda, midMint, midTp).address, midMint)
-      }
-      const fetcher = createWorkerBatchFetcher(targetCluster)
-      const ataRes = await fetcher(ataAddrs).catch(() => ataAddrs.map(() => false))
+      const probedMaxAtas = await probeSwapMissingAtas({
+        targetCluster,
+        inMint: targetMint,
+        outMint: targetOutMint,
+        shardId: targetShard,
+        routePlan: rawPlanItems,
+        conservativeWsolIntermediate: true,
+      })
       if (!isCurrent()) return
-      const extraAtaMints: string[] = []
-      for (let i = 0; i < ataAddrs.length; i++) {
-        if (!ataRes[i]) extraAtaMints.push(ataMints[i]!)
-      }
-      const missingAtaCount = extraAtaMints.length
+      const { missingAtaCount, extraAtaMints } = probedMaxAtas
       // Codex R12 #12: Compute `omitNf1` from the actual selected input notes for each candidate
       // amount (matching `handleSwap`'s `selectInputNotesForMint`) instead of total mint note count.
       const omitNf1ForAmount = (amt: bigint): boolean => {
@@ -5693,6 +6031,7 @@ export function LiveWalletVault({
         extraAtaMints,
         targetProgramId: maxTargetProgramId,
         pinnedRelayer,
+        economyMode,
         budgets: swapBudgets,
         isCurrent,
         onHydrateQuote: (fq) => hydrateMintMeta(fq.feeMint || targetMint, undefined, fq.feeTokenProgram),
@@ -9712,9 +10051,12 @@ export function LiveWalletVault({
           needsSwapFeeAtaSetup = q.needsFeeAtaSetup
         }
 
-        const runSwapInputSideConvergence = async () => {
+        const runSwapInputSideConvergence = async (
+          allowSoftInsufficient = false,
+        ): Promise<{ status: 'ok' | 'aborted' | 'insufficient'; lastFee?: bigint }> => {
           const outcome = await convergeInputSideExecFeeQuote({
             amount: amountIn,
+            allowOmitNf1: economyMode,
             selectForNeed: (need) => {
               const sel = selectInputNotesForMint(workingNotes, need, {
                 economyMode,
@@ -9731,11 +10073,15 @@ export function LiveWalletVault({
             quoteOnce: (outCnt, curOmit) => quoteExecFee(curOmit, outCnt),
             parseFee: (q) => q.fee,
             isActive: isPreSubmitActive,
+            isRetryableTwoOutError: isAmountTooSmallGatewayError,
           })
-          if (outcome.status === 'aborted') return false
+          if (outcome.status === 'aborted') return { status: 'aborted' }
           if (outcome.status === 'error') throw outcome.error
           if (outcome.status === 'insufficient') {
             const shownFee = outcome.lastFee ?? relayerFeeAmount
+            if (allowSoftInsufficient) {
+              return { status: 'insufficient', lastFee: shownFee }
+            }
             throw new Error(
               `Insufficient note balance for swap + input fee (${formatUnits(shownFee, inDec)} ${inSym})`,
             )
@@ -9746,30 +10092,51 @@ export function LiveWalletVault({
           omitNf1 = r.omitNf1
           quotedOutputCount = r.outputCount
           applyExecFee(r.quote)
-          return true
+          return { status: 'ok' }
         }
 
         let quotedOutputCount = computeSwapOutputCount(totalIn, 0n)
+        const initialInterCount = countIntermediateSetupAtas(relaySetupAtas)
+        // Codex R32 #6: Gateways ALWAYS reject >2 intermediate setup ATAs (`firewall.ts:1033`), so
+        // skip initial convergence on doomed >2-intermediate routes and attempt direct 1-hop reroute
+        // first. Likewise, when 1-2 missing intermediate ATAs inflate an input-side fee above the
+        // user's balance, attempt a cheaper direct 1-hop route before throwing `Insufficient note balance`.
+        let convergedOnActiveRoute = false
+        let rerouteForInsufficient = false
+        let initialInsufficientFee = 0n
         if (effectiveSwapFeeOnOutput) {
-          applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
-          if (!isPreSubmitActive()) return
-        } else {
-          const ok = await runSwapInputSideConvergence()
-          if (!ok) return
+          if (initialInterCount <= 2) {
+            applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
+            if (!isPreSubmitActive()) return
+            convergedOnActiveRoute = true
+          }
+        } else if (initialInterCount <= 2) {
+          const conv = await runSwapInputSideConvergence(initialInterCount > 0)
+          if (conv.status === 'aborted') return
+          if (conv.status === 'ok') {
+            convergedOnActiveRoute = true
+          } else {
+            rerouteForInsufficient = true
+            initialInsufficientFee = conv.lastFee ?? 0n
+          }
         }
 
         // Gateways enforce two hard anti-griefing rules on intermediate-hop escrow ATAs:
         // (1) 0-fee sponsored micro-swaps cannot create ANY intermediate escrow ATA;
         // (2) paid relayed swaps allow AT MOST 2 intermediate escrow setupAtas (`firewall.ts:1033`).
-        // Re-route via direct 1-hop pools BEFORE generating a Groth16 proof whenever either limit is exceeded.
+        // Re-route via direct 1-hop pools BEFORE generating a Groth16 proof whenever either limit is
+        // exceeded or intermediate ATA setup rent made the multi-hop route unfundable.
+        const rerouteForSponsoredMicro =
+          convergedOnActiveRoute && relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)
         const needsIntermediateReroute =
-          (relayerFeeAmount === 0n && hasIntermediateSetupAta(relaySetupAtas)) ||
-          countIntermediateSetupAtas(relaySetupAtas) > 2
+          rerouteForSponsoredMicro || initialInterCount > 2 || rerouteForInsufficient
         if (needsIntermediateReroute) {
           setStatusMsg(
-            relayerFeeAmount === 0n
+            rerouteForSponsoredMicro
               ? 'Re-routing via direct 1-hop pool for sponsored micro-swap…'
-              : 'Re-routing via shorter pool path to stay within Gateway intermediate-ATA limit…',
+              : rerouteForInsufficient
+                ? 'Re-routing via direct 1-hop pool to reduce swap setup fee…'
+                : 'Re-routing via shorter pool path to stay within Gateway intermediate-ATA limit…',
           )
           const directQuoteRes = await fetch('/api/swap/quote', {
             method: 'POST',
@@ -9834,8 +10201,11 @@ export function LiveWalletVault({
                   tokenProgram: m.tokenProgram,
                 }))
                 const directInterCount = countIntermediateSetupAtas(directSetupAtas)
-                const directInterAllowed =
-                  relayerFeeAmount === 0n ? directInterCount === 0 : directInterCount <= 2
+                const directInterAllowed = rerouteForSponsoredMicro
+                  ? directInterCount === 0
+                  : rerouteForInsufficient
+                    ? directInterCount < initialInterCount
+                    : directInterCount <= 2
                 if (directInterAllowed) {
                   const directUpdatedOut =
                     directBuilt.updatedQuote &&
@@ -9869,9 +10239,11 @@ export function LiveWalletVault({
                     if (effectiveSwapFeeOnOutput) {
                       applyExecFee(await quoteExecFee(omitNf1, quotedOutputCount))
                       if (!isPreSubmitActive()) return
+                      convergedOnActiveRoute = true
                     } else {
-                      const ok = await runSwapInputSideConvergence()
-                      if (!ok) return
+                      const convDirect = await runSwapInputSideConvergence(false)
+                      if (convDirect.status === 'aborted') return
+                      convergedOnActiveRoute = true
                     }
                   }
                 }
@@ -9883,6 +10255,11 @@ export function LiveWalletVault({
           if (countIntermediateSetupAtas(relaySetupAtas) > 2) {
             throw new Error(
               'This multi-hop swap route requires creating more than 2 intermediate escrow token accounts, which exceeds Gateway submission limits. Uncheck "Use Audren Gateway" for Direct Self-Pay or select another aggregator.',
+            )
+          }
+          if (!convergedOnActiveRoute) {
+            throw new Error(
+              `Insufficient note balance for swap + input fee (${formatUnits(initialInsufficientFee, inDec)} ${inSym})`,
             )
           }
         }
@@ -9997,8 +10374,12 @@ export function LiveWalletVault({
             matchingPreview.feeRecipient !== relayerFeeRecipient) ||
           relayerFeeAmount > computeMaxAllowedRelayerFee(matchingPreview.relayerFee, feeDec)
         if (previewMismatch) {
+          const submitSwapUiKey = `${currentSwapQuoteKey}|${buildNotesFingerprint(workingNotes, stableBundleIndex)}`
+          setSwapFeeBlock(null)
+          setSwapFeeResolvedUiKey(submitSwapUiKey)
           setSwapFeePreview({
             quoteKey: currentSwapQuoteKey,
+            uiKey: submitSwapUiKey,
             relayerFee: relayerFeeAmount,
             feeMint: effectiveFeeOnOutput ? swapOutMint : inMintStr,
             feeDecimals: feeDec,
@@ -10021,8 +10402,12 @@ export function LiveWalletVault({
       }
       if (opts?.approvedNetMinOut !== undefined && netMinOut < opts.approvedNetMinOut) {
         if (useRelayer && relayerFeeAmount > 0n) {
+          const submitSwapUiKey = `${currentSwapQuoteKey}|${buildNotesFingerprint(workingNotes, stableBundleIndex)}`
+          setSwapFeeBlock(null)
+          setSwapFeeResolvedUiKey(submitSwapUiKey)
           setSwapFeePreview({
             quoteKey: currentSwapQuoteKey,
+            uiKey: submitSwapUiKey,
             relayerFee: relayerFeeAmount,
             feeMint: effectiveFeeOnOutput ? swapOutMint : inMintStr,
             feeDecimals: effectiveFeeOnOutput ? outDec : inDec,
@@ -10426,11 +10811,18 @@ export function LiveWalletVault({
     const merged = computeBestKaminoMergedBudget(kaminoNotes, 0n, kaminoPreferredNote, maxMerges)
     return merged > kaminoMaxPair ? merged : kaminoMaxPair
   }, [kaminoNotes, kaminoMaxPair, kaminoPinnedKey, kaminoPreferredNote])
+  const kaminoNotesFingerprint = useMemo(
+    () => buildNotesFingerprint(kaminoNotes, stableBundleIndex),
+    [kaminoNotes, stableBundleIndex],
+  )
   const currentKaminoUnits = parseUnits(kaminoAmount.trim(), 6)
   const currentKaminoFeeKey =
     currentKaminoUnits && currentKaminoUnits > 0n
       ? `${kaminoAction}|${currentKaminoUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
       : ''
+  const currentKaminoFeeUiKey = currentKaminoFeeKey
+    ? `${currentKaminoFeeKey}|${kaminoNotesFingerprint}`
+    : ''
   const kaminoPreviewOmitNf1 = useMemo(() => {
     if (!economyMode) return false
     if (!currentKaminoUnits || currentKaminoUnits <= 0n) {
@@ -10444,12 +10836,20 @@ export function LiveWalletVault({
     return (sel?.length ?? Math.min(2, kaminoNotes.length)) <= 1
   }, [economyMode, currentKaminoUnits, kaminoNotes, kaminoPreferredNote, stableBundleIndex])
   const activeKaminoFeePreview =
-    useRelayer && kaminoFeePreview && currentKaminoFeeKey && kaminoFeePreview.key === currentKaminoFeeKey
+    useRelayer &&
+    kaminoFeePreview &&
+    currentKaminoFeeUiKey &&
+    kaminoFeePreview.uiKey === currentKaminoFeeUiKey
       ? kaminoFeePreview
       : null
-  const isKaminoFeeUnfundable = Boolean(
-    useRelayer && currentKaminoFeeKey && kaminoFeeUnfundableKey === currentKaminoFeeKey,
-  )
+  const activeKaminoFeeBlock =
+    useRelayer &&
+    kaminoFeeBlock &&
+    currentKaminoFeeUiKey &&
+    kaminoFeeBlock.uiKey === currentKaminoFeeUiKey
+      ? kaminoFeeBlock
+      : null
+  const isKaminoFeeBlocked = Boolean(activeKaminoFeeBlock)
   const kaminoQuoteMatches = Boolean(
     kaminoQuote &&
       kaminoQuote.action === kaminoAction &&
@@ -10458,20 +10858,20 @@ export function LiveWalletVault({
   )
   const isKaminoFeePending = Boolean(
     useRelayer &&
-      currentKaminoFeeKey &&
+      currentKaminoFeeUiKey &&
       kaminoQuoteMatches &&
-      kaminoFeeResolvedKey !== currentKaminoFeeKey &&
+      kaminoFeeResolvedUiKey !== currentKaminoFeeUiKey &&
       !activeKaminoFeePreview &&
-      !isKaminoFeeUnfundable,
+      !isKaminoFeeBlocked,
   )
   const needsKaminoBatchConsolidation = useMemo(() => {
     if (kaminoNotes.length < 3) return false
     const req = parseUnits(kaminoAmount, 6)
     if (!req || req <= 0n) return false
     if (useRelayer) {
-      // Codex R31 #4 + Claude R31 #1: Never substitute `fee = 0n` when relayed preview proved
-      // the spend unfundable or is still loading; when loaded, follow exact `consolidationTarget`.
-      if (isKaminoFeeUnfundable) return false
+      // Codex R31 #4 + Claude R31 #1 + Codex R32 #3/#4: Never substitute `fee = 0n` when relayed
+      // preview is blocked or pending after a note-set change; follow exact `consolidationTarget`.
+      if (isKaminoFeeBlocked) return false
       if (activeKaminoFeePreview) {
         if (activeKaminoFeePreview.consolidationTarget !== undefined) {
           return activeKaminoFeePreview.consolidationTarget !== null
@@ -10487,7 +10887,7 @@ export function LiveWalletVault({
     kaminoNotes.length,
     kaminoAmount,
     useRelayer,
-    isKaminoFeeUnfundable,
+    isKaminoFeeBlocked,
     activeKaminoFeePreview,
     kaminoMaxPair,
     kaminoTotal,
@@ -10610,7 +11010,7 @@ export function LiveWalletVault({
         const parsedExpectedOut = parseBigIntSafe(json.expectedOut)
         if (!res.ok || parsedExpectedOut === null || parsedExpectedOut <= 0n) {
           setKaminoQuote(null)
-          setKaminoFeePreview(null)
+          clearKaminoFeeState()
           setKaminoQuoteError(json.error ?? 'Failed to fetch live Kamino quote')
           return
         }
@@ -10618,7 +11018,7 @@ export function LiveWalletVault({
       } catch (err) {
         if (!active || controller.signal.aborted) return
         setKaminoQuote(null)
-        setKaminoFeePreview(null)
+        clearKaminoFeeState()
         setKaminoQuoteError(formatUserActionError(err))
       } finally {
         if (active) setKaminoQuoteLoading(false)
@@ -10629,7 +11029,7 @@ export function LiveWalletVault({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [tab, cluster, kaminoAction, kaminoAmount])
+  }, [tab, cluster, kaminoAction, kaminoAmount, clearKaminoFeeState])
 
   // Effect 2: Gateway fee preview for Kamino ExecViaEscrow (runs only once the matching Kamino quote
   // is ready and the user entered an explicit positive amount).
@@ -10641,9 +11041,7 @@ export function LiveWalletVault({
       let active = true
       void Promise.resolve().then(() => {
         if (active) {
-          setKaminoFeePreview(null)
-          setKaminoFeeUnfundableKey(null)
-          setKaminoFeeResolvedKey(null)
+          clearKaminoFeeState()
         }
       })
       return () => {
@@ -10651,12 +11049,25 @@ export function LiveWalletVault({
       }
     }
     const feeKey = `${kaminoAction}|${rawUnits.toString()}|${kaminoEscrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
+    const feeUiKey = `${feeKey}|${kaminoNotesFingerprint}`
+    const kaminoInSym =
+      WELL_KNOWN_TOKENS[kaminoInMint]?.symbol ??
+      tokenMetaRef.current[kaminoInMint]?.symbol ??
+      shortHash(kaminoInMint, 4, 4)
+    const kaminoOutSym =
+      WELL_KNOWN_TOKENS[kaminoOutMint]?.symbol ??
+      tokenMetaRef.current[kaminoOutMint]?.symbol ??
+      shortHash(kaminoOutMint, 4, 4)
+    const insufficientKaminoMsg = `Insufficient shielded ${kaminoInSym} for this amount plus gateway fee. Lower the amount or click Max.`
     let active = true
     void (async () => {
       try {
         const info = await getCachedRelayInfo('mainnet', relayUrl)
         if (!active || !info?.relayerPubkey) {
-          if (active) setKaminoFeePreview(null)
+          if (active) {
+            setKaminoFeePreview(null)
+            setKaminoFeeBlock(null)
+          }
           return
         }
         const rc = createRelayClient(relayUrl)
@@ -10846,13 +11257,13 @@ export function LiveWalletVault({
             // Codex R22 #7 + R31 #4: Mark unfundable when consolidated notes cannot fund `rawUnits`.
             if (!simOut || !simOut.covered) {
               setKaminoFeePreview(null)
-              setKaminoFeeUnfundableKey(feeKey)
+              setKaminoFeeBlock({ uiKey: feeUiKey, kind: 'insufficient', message: insufficientKaminoMsg })
               return
             }
             postSel = selectFromKaminoNotes(simOut.postMergeNotes, rawUnits)
             if (!postSel) {
               setKaminoFeePreview(null)
-              setKaminoFeeUnfundableKey(feeKey)
+              setKaminoFeeBlock({ uiKey: feeUiKey, kind: 'insufficient', message: insufficientKaminoMsg })
               return
             }
             resolvedConsolidationTarget = rawUnits
@@ -10862,9 +11273,8 @@ export function LiveWalletVault({
           const omitOut = economyMode && postSel!.length <= 1
           fq = await quotePreviewOnce(outCntOut, omitOut)
         } else {
-          // Codex R30 #2 + R31 #2/#3/#4 + Claude R31 #1: Use the unified exact Kamino input-side
-          // preview engine with post-merge replay so displayed fee, outputCount, omitNf1, and
-          // `consolidationTarget` match `handleKaminoDefiExec` 1-for-1 and mark unfundable amounts.
+          // Codex R30 #2 + R31 #2/#3/#4 + Claude R31 #1 + R32 #1/#2: Unified Kamino input-side
+          // preview with post-merge replay and exact AMOUNT_TOO_SMALL propagation.
           const previewRes = await resolveKaminoInputSideFeePreview({
             rawUnits,
             economyMode,
@@ -10880,7 +11290,7 @@ export function LiveWalletVault({
           if (!active) return
           if (!previewRes) {
             setKaminoFeePreview(null)
-            setKaminoFeeUnfundableKey(feeKey)
+            setKaminoFeeBlock({ uiKey: feeUiKey, kind: 'insufficient', message: insufficientKaminoMsg })
             return
           }
           fq = previewRes.fq
@@ -10893,11 +11303,38 @@ export function LiveWalletVault({
         const parsedFee = parseBigIntSafe(fq.relayerFee || '0')
         if (parsedFee === null || parsedFee < 0n) {
           setKaminoFeePreview(null)
+          setKaminoFeeBlock(null)
           return
         }
-        setKaminoFeeUnfundableKey(null)
+        // Codex R32 #3: Enforce the exact 15% wallet safety ceiling & output coverage in preview
+        // BEFORE publishing `kaminoFeePreview` so preview never dispatches a paid merge for a fee
+        // that `handleKaminoDefiExec` will reject.
+        const previewGrossMinRaw = (parsedExpectedOut * 9_850n) / 10_000n
+        const previewGrossMin =
+          parsedExpectedOut > 0n && previewGrossMinRaw === 0n ? 1n : previewGrossMinRaw
+        const ceilingVerdict = checkExecFeeSafetyCeiling({
+          relayerFee: parsedFee,
+          feeOnOutput,
+          amountIn: rawUnits,
+          grossMinOut: previewGrossMin,
+        })
+        if (ceilingVerdict !== 'ok') {
+          const feeSym = feeOnOutput ? kaminoOutSym : kaminoInSym
+          setKaminoFeePreview(null)
+          setKaminoFeeBlock({
+            uiKey: feeUiKey,
+            kind: 'fee_cap_exceeded',
+            message:
+              ceilingVerdict === 'exceeds_output'
+                ? `Expected Kamino output after slippage is too small to cover the gateway fee (${formatUnits(parsedFee, 6)} ${feeSym}). Raise the amount, click Max, or switch to Direct Self-Pay.`
+                : `Gateway fee (${formatUnits(parsedFee, 6)} ${feeSym}) exceeds this wallet's 15% safety ceiling. Raise the amount, click Max, or switch to Direct Self-Pay.`,
+          })
+          return
+        }
+        setKaminoFeeBlock(null)
         setKaminoFeePreview({
           key: feeKey,
+          uiKey: feeUiKey,
           relayerFee: parsedFee,
           feeMint: fq.feeMint || feeMint,
           feeDecimals: 6,
@@ -10910,18 +11347,30 @@ export function LiveWalletVault({
       } catch (err) {
         if (active) {
           setKaminoFeePreview(null)
-          if (
-            err instanceof AudrenGatewayError &&
-            (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
-              err.code === 'INVALID_HOLDINGS_PROOF' ||
-              err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
-              err.code === 'AUTH_REQUIRED')
-          ) {
-            setKaminoQuoteError(formatUserActionError(err))
+          if (isAmountTooSmallGatewayError(err)) {
+            // Claude R32 #1 + Codex R32 #5: Block BOTH input-side and output-side AMOUNT_TOO_SMALL
+            // with accurate "Raise the amount" guidance instead of enabling submit or blaming balance.
+            setKaminoFeeBlock({
+              uiKey: feeUiKey,
+              kind: 'amount_too_small',
+              message:
+                "Amount is too small for this gateway's fee floor (maxFeeBps cap). Raise the amount, click Max, or switch to Direct Self-Pay.",
+            })
+          } else {
+            setKaminoFeeBlock(null)
+            if (
+              err instanceof AudrenGatewayError &&
+              (err.code === 'HOLDINGS_PROOF_REQUIRED' ||
+                err.code === 'INVALID_HOLDINGS_PROOF' ||
+                err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
+                err.code === 'AUTH_REQUIRED')
+            ) {
+              setKaminoQuoteError(formatUserActionError(err))
+            }
           }
         }
       } finally {
-        if (active) setKaminoFeeResolvedKey(feeKey)
+        if (active) setKaminoFeeResolvedUiKey(feeUiKey)
       }
     })()
     return () => {
@@ -10942,10 +11391,12 @@ export function LiveWalletVault({
     kaminoOutMint,
     kaminoPreviewOmitNf1,
     kaminoNotes,
+    kaminoNotesFingerprint,
     kaminoPreferredNote,
     stableBundleIndex,
     kaminoMaxPair,
     kaminoPinnedKey,
+    clearKaminoFeeState,
     getCachedRelayInfo,
     createRelayClient,
     resolvePrivateTransferAccess,
@@ -10983,7 +11434,7 @@ export function LiveWalletVault({
       if (!isCurrent()) return
       // Codex R24 #2: Fail closed when `/v1/info` is unavailable instead of quoting with unknown feeModel/batch policy.
       if (!info) {
-        setKaminoFeePreview(null)
+        clearKaminoFeeState()
         setErrorMsg(
           'Gateway /v1/info is currently unavailable; cannot quote maximum relayed Kamino action. Retry or uncheck "Use Audren Gateway" for Direct Self-Pay.',
         )
@@ -11188,6 +11639,7 @@ export function LiveWalletVault({
         extraAtaMints: probedAtas?.extraAtaMints ?? [],
         targetProgramId,
         pinnedRelayer: pinned ?? undefined,
+        economyMode,
         budgets: kaminoBudgets,
         isCurrent,
       })
@@ -11484,9 +11936,10 @@ export function LiveWalletVault({
           relayerFeeRecipient = q.feeRecipient
           needsFeeAtaSetup = q.needsFeeAtaSetup
         } else {
-          // Codex R31 #2-#3: Share exact input-side convergence engine with Max, Preview, and Swap.
+          // Codex R31 #2-#3 + R32 #2: Share exact input-side convergence engine with Max, Preview, and Swap.
           const outcome = await convergeInputSideExecFeeQuote({
             amount: amountIn,
+            allowOmitNf1: economyMode,
             selectForNeed: (need) => {
               const sel = selectInputNotesForMint(workingKaminoNotes, need, {
                 economyMode,
@@ -11503,24 +11956,21 @@ export function LiveWalletVault({
             quoteOnce: (outCnt, curOmit) => quoteKaminoFee(curOmit, outCnt),
             parseFee: (q) => q.fee,
             isActive: isVaultActive,
+            isRetryableTwoOutError: isAmountTooSmallGatewayError,
           })
           if (outcome.status === 'aborted') return
           if (outcome.status === 'error') throw outcome.error
           if (outcome.status === 'insufficient') {
             const shownFee = outcome.lastFee ?? relayerFeeAmount
-            const shownRecipient = outcome.lastQuote?.feeRecipient ?? relayerFeeRecipient
             const failKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
-            setKaminoFeeUnfundableKey(failKey)
-            setKaminoFeePreview({
-              key: failKey,
-              relayerFee: shownFee,
-              feeMint: inMintStr,
-              feeDecimals: 6,
-              feeOnOutput: false,
-              feeRecipient: shownRecipient,
-              billingMode: 'self_paying',
-              reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
+            const failUiKey = `${failKey}|${buildNotesFingerprint(workingKaminoNotes, stableBundleIndex)}`
+            setKaminoFeePreview(null)
+            setKaminoFeeBlock({
+              uiKey: failUiKey,
+              kind: 'insufficient',
+              message: `Insufficient shielded ${inSym} for this amount plus gateway fee (${formatUnits(shownFee, 6)} ${inSym}). Lower the amount or click Max.`,
             })
+            setKaminoFeeResolvedUiKey(failUiKey)
             throw new Error(
               `Insufficient shielded ${inSym} for amount + gateway fee (${formatUnits(shownFee, 6)} ${inSym})`,
             )
@@ -11559,16 +12009,15 @@ export function LiveWalletVault({
       const changeAmt = totalIn - amountIn - inFee
       if (changeAmt < 0n) {
         if (useRelayer && inFee > 0n) {
-          setKaminoFeePreview({
-            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
-            relayerFee: inFee,
-            feeMint: inMintStr,
-            feeDecimals: 6,
-            feeOnOutput: false,
-            feeRecipient: relayerFeeRecipient,
-            billingMode: 'self_paying',
-            reason: 'Updated submit-time gateway fee; reduce amount or click Max.',
+          const failKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
+          const failUiKey = `${failKey}|${buildNotesFingerprint(workingKaminoNotes, stableBundleIndex)}`
+          setKaminoFeePreview(null)
+          setKaminoFeeBlock({
+            uiKey: failUiKey,
+            kind: 'insufficient',
+            message: `Insufficient shielded ${inSym} for this amount plus gateway fee (${formatUnits(inFee, 6)} ${inSym}). Lower the amount or click Max.`,
           })
+          setKaminoFeeResolvedUiKey(failUiKey)
         }
         throw new Error(`Insufficient shielded ${inSym} balance for input + gateway fee`)
       }
@@ -11605,8 +12054,12 @@ export function LiveWalletVault({
             matchingPreview.feeRecipient !== relayerFeeRecipient) ||
           relayerFeeAmount > computeMaxAllowedRelayerFee(matchingPreview.relayerFee, 6)
         if (previewMismatch) {
+          const submitUiKey = `${feePreviewKey}|${buildNotesFingerprint(workingKaminoNotes, stableBundleIndex)}`
+          setKaminoFeeBlock(null)
+          setKaminoFeeResolvedUiKey(submitUiKey)
           setKaminoFeePreview({
             key: feePreviewKey,
+            uiKey: submitUiKey,
             relayerFee: relayerFeeAmount,
             feeMint: effectiveFeeOnOutput ? outMintStr : inMintStr,
             feeDecimals: 6,
@@ -11628,8 +12081,13 @@ export function LiveWalletVault({
       }
       if (opts?.approvedNetMinOut !== undefined && minOut < opts.approvedNetMinOut) {
         if (useRelayer && relayerFeeAmount > 0n) {
+          const submitKey = `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`
+          const submitUiKey = `${submitKey}|${buildNotesFingerprint(workingKaminoNotes, stableBundleIndex)}`
+          setKaminoFeeBlock(null)
+          setKaminoFeeResolvedUiKey(submitUiKey)
           setKaminoFeePreview({
-            key: `${kaminoAction}|${amountIn.toString()}|${escrowShard}|${relayUrl}|${gatewayAuthEpoch}|${economyMode}|${kaminoPinnedKey}`,
+            key: submitKey,
+            uiKey: submitUiKey,
             relayerFee: relayerFeeAmount,
             feeMint: effectiveFeeOnOutput ? outMintStr : inMintStr,
             feeDecimals: 6,
@@ -11932,7 +12390,7 @@ export function LiveWalletVault({
         }
         setKaminoAmount('')
         setKaminoQuote(null)
-        setKaminoFeePreview(null)
+        clearKaminoFeeState()
       }
       kaminoAtaProbeCacheRef.current = {}
       setKaminoEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
@@ -12924,7 +13382,7 @@ export function LiveWalletVault({
     setGatewayTestResult(null)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
-    setKaminoFeePreview(null)
+    clearKaminoFeeState()
     setMergeFeeApproval(null)
     setCustomRelayByCluster((prev) => ({ ...prev, [cluster]: null }))
     setRelayDraft(activeDefaultRelay)
@@ -13071,7 +13529,7 @@ export function LiveWalletVault({
     setGatewayTestResult(null)
     setSendFeePreview(null)
     setWithdrawFeePreview(null)
-    setKaminoFeePreview(null)
+    clearKaminoFeeState()
     setMergeFeeApproval(null)
 
     setGatewayAuthMode(commitAuthMode)
@@ -15810,10 +16268,7 @@ export function LiveWalletVault({
                             const minGuaranteedGrossRaw = (parsedOut * BigInt(10_000 - safeSlip)) / 10_000n
                             const minGuaranteedGross =
                               parsedOut > 0n && minGuaranteedGrossRaw === 0n ? 1n : minGuaranteedGrossRaw
-                            const matchingSwapFee =
-                              useRelayer && swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey
-                                ? swapFeePreview
-                                : null
+                            const matchingSwapFee = activeSwapFeePreview
                             const outputFeeDeduction =
                               matchingSwapFee && effectiveSwapFeeOnOutput ? matchingSwapFee.relayerFee : 0n
                             const minAfterRelayerFee =
@@ -15858,15 +16313,17 @@ export function LiveWalletVault({
                                 {useRelayer && (
                                   <p
                                     className="lv-quote-loading mono"
-                                    style={isSwapFeeUnfundable ? { color: '#9c2d19' } : undefined}
+                                    style={activeSwapFeeBlock ? { color: '#9c2d19' } : undefined}
                                   >
-                                    {isSwapFeeUnfundable
-                                      ? `Insufficient shielded ${activeMintMeta.symbol} for this swap plus gateway fee. Lower the amount or click Max.`
-                                      : matchingSwapFee
-                                        ? matchingSwapFee.relayerFee > 0n
-                                          ? `Gateway fee (${effectiveSwapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnitsExact(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${effectiveSwapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
-                                          : 'Gateway fee: 0 (sponsored micro-swap)'
-                                        : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
+                                    {activeSwapFeeBlock
+                                      ? activeSwapFeeBlock.message
+                                      : isSwapFeePending
+                                        ? 'Quoting gateway fee…'
+                                        : matchingSwapFee
+                                          ? matchingSwapFee.relayerFee > 0n
+                                            ? `Gateway fee (${effectiveSwapFeeOnOutput ? 'deducted from output' : 'deducted from input'}): ${formatUnitsExact(matchingSwapFee.relayerFee, matchingSwapFee.feeDecimals)} ${effectiveSwapFeeOnOutput ? swapOutMeta.symbol : activeMintMeta.symbol}`
+                                            : 'Gateway fee: 0 (sponsored micro-swap)'
+                                          : 'Gateway fee preview unavailable; submit will require explicit confirmation if non-zero.'}
                                   </p>
                                 )}
                               </>
@@ -15925,14 +16382,13 @@ export function LiveWalletVault({
                           !activeMintMeta.decimalsKnown ||
                           !swapOutMeta.decimalsKnown ||
                           !swapQuoteMatches ||
-                          isSwapFeeUnfundable
+                          isSwapFeeBlocked ||
+                          isSwapFeePending
                         }
                         onClick={() => {
-                          if (isSwapFeeUnfundable) {
+                          if (activeSwapFeeBlock) {
                             setStatusMsg(null)
-                            setErrorMsg(
-                              `Insufficient shielded ${activeMintMeta.symbol} for this swap plus gateway fee. Lower the amount or click Max.`,
-                            )
+                            setErrorMsg(activeSwapFeeBlock.message)
                             return
                           }
                           const parsedOutAtClick = parseBigIntSafe(swapQuoteOut)
@@ -15945,10 +16401,7 @@ export function LiveWalletVault({
                             grossMinAtClickRaw !== null && parsedOutAtClick !== null && parsedOutAtClick > 0n && grossMinAtClickRaw === 0n
                               ? 1n
                               : grossMinAtClickRaw
-                          const matchingSwapFeeAtClick =
-                            useRelayer && swapFeePreview && swapFeePreview.quoteKey === currentSwapQuoteKey
-                              ? swapFeePreview
-                              : null
+                          const matchingSwapFeeAtClick = activeSwapFeePreview
                           const outFeeAtClick =
                             matchingSwapFeeAtClick && effectiveSwapFeeOnOutput
                               ? matchingSwapFeeAtClick.relayerFee
@@ -16302,7 +16755,7 @@ export function LiveWalletVault({
                             setKaminoAmount('')
                             setKaminoQuote(null)
                             setKaminoQuoteError(null)
-                            setKaminoFeePreview(null)
+                            clearKaminoFeeState()
                             setErrorMsg(null)
                           }}
                         >
@@ -16399,12 +16852,19 @@ export function LiveWalletVault({
                               </div>
                             </div>
                             {useRelayer && kaminoAmount.trim() && (
-                              <p className="lv-quote-loading mono">
-                                {activeKaminoFeePreview
-                                  ? activeKaminoFeePreview.relayerFee > 0n
-                                    ? `Gateway fee (${activeKaminoFeePreview.feeOnOutput ? 'from received USDC' : 'from input USDC'}): ${formatUnits(activeKaminoFeePreview.relayerFee, 6)} USDC`
-                                    : 'Gateway fee: 0 (sponsored micro-tx)'
-                                  : 'Gateway fee quoted automatically on submit.'}
+                              <p
+                                className="lv-quote-loading mono"
+                                style={activeKaminoFeeBlock ? { color: '#9c2d19' } : undefined}
+                              >
+                                {activeKaminoFeeBlock
+                                  ? 'Gateway fee check blocked (see notice below).'
+                                  : isKaminoFeePending
+                                    ? 'Quoting gateway fee…'
+                                    : activeKaminoFeePreview
+                                      ? activeKaminoFeePreview.relayerFee > 0n
+                                        ? `Gateway fee (${activeKaminoFeePreview.feeOnOutput ? 'from received USDC' : 'from input USDC'}): ${formatUnits(activeKaminoFeePreview.relayerFee, 6)} USDC`
+                                        : 'Gateway fee: 0 (sponsored micro-tx)'
+                                      : 'Gateway fee quoted automatically on submit.'}
                               </p>
                             )}
                           </>
@@ -16435,7 +16895,7 @@ export function LiveWalletVault({
                               setKaminoAmount('')
                               setKaminoQuote(null)
                               setKaminoQuoteError(null)
-                              setKaminoFeePreview(null)
+                              clearKaminoFeeState()
                               setErrorMsg(null)
                             }
                           }}
@@ -16445,12 +16905,10 @@ export function LiveWalletVault({
                       </div>
                     )}
 
-                    {isKaminoFeeUnfundable && (
+                    {activeKaminoFeeBlock && (
                       <div className="lv-notice-bar is-warn">
                         <AlertCircle size={14} />
-                        <span style={{ flex: 1 }}>
-                          Insufficient shielded {getTokenMeta(kaminoInMint).symbol} for this amount plus gateway fee. Lower the amount or click Max.
-                        </span>
+                        <span style={{ flex: 1 }}>{activeKaminoFeeBlock.message}</span>
                       </div>
                     )}
 
@@ -16475,15 +16933,13 @@ export function LiveWalletVault({
                         kaminoNotes.length === 0 ||
                         !kaminoAmount.trim() ||
                         !kaminoQuoteMatches ||
-                        isKaminoFeeUnfundable ||
+                        isKaminoFeeBlocked ||
                         isKaminoFeePending
                       }
                       onClick={() => {
-                        if (isKaminoFeeUnfundable) {
+                        if (activeKaminoFeeBlock) {
                           setStatusMsg(null)
-                          setErrorMsg(
-                            `Insufficient shielded ${getTokenMeta(kaminoInMint).symbol} for this amount plus gateway fee. Lower the amount or click Max.`,
-                          )
+                          setErrorMsg(activeKaminoFeeBlock.message)
                           return
                         }
                         const expectedBigAtClick =

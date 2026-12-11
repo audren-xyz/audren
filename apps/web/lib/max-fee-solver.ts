@@ -916,13 +916,70 @@ export type ConvergeInputSideExecOutcome<TQuote, TSelection = unknown> =
     }
   | { status: 'aborted' }
 
+/** Shared gateway `AMOUNT_TOO_SMALL` / `maxFeeBps` rejection detector across Max, Preview, and Submit. */
+export function isAmountTooSmallGatewayError(err: unknown): boolean {
+  return (
+    (err instanceof AudrenGatewayError &&
+      (err.code === 'AMOUNT_TOO_SMALL' ||
+        (err.status === 400 && /too small|maxFeeBps|fee cap/i.test(err.message)))) ||
+    (typeof err === 'object' &&
+      err !== null &&
+      (err as { code?: unknown }).code === 'AMOUNT_TOO_SMALL')
+  )
+}
+
+/**
+ * Shared 15% wallet safety-ceiling & output-coverage guard matching `handleShieldedSwap` and
+ * `handleKaminoDefiExec` verbatim so previews NEVER approve or start paid consolidation for a
+ * fee that submission will reject (Codex R32 #3).
+ */
+export function checkExecFeeSafetyCeiling(params: {
+  relayerFee: bigint
+  feeOnOutput: boolean
+  amountIn: bigint
+  grossMinOut: bigint
+}): 'ok' | 'exceeds_output' | 'exceeds_15pct' {
+  const { relayerFee, feeOnOutput, amountIn, grossMinOut } = params
+  if (relayerFee <= 0n) return 'ok'
+  if (feeOnOutput && grossMinOut <= relayerFee) return 'exceeds_output'
+  const feeDenom = feeOnOutput ? grossMinOut : amountIn
+  if (feeDenom <= 0n || relayerFee * 100n > feeDenom * 15n) return 'exceeds_15pct'
+  return 'ok'
+}
+
+/**
+ * Deterministic fingerprint of a wallet's spendable note set (including each note's stability
+ * relative to `stableBundleIndex`), used to invalidate Swap/Kamino fee previews and consolidation
+ * targets synchronously whenever incoming/spent notes change (Codex R32 #4).
+ */
+export function buildNotesFingerprint(
+  notes: readonly OwnedNote[],
+  stableBundleIndex?: bigint | null,
+): string {
+  if (notes.length === 0) return '0'
+  const entries = notes
+    .map((n) => {
+      const isStable =
+        stableBundleIndex !== undefined &&
+        stableBundleIndex !== null &&
+        n.bundleIndex <= stableBundleIndex
+          ? 1
+          : 0
+      return `${n.bundleIndex.toString()}.${n.slotInBundle}:${n.amount.toString()}:${isStable}`
+    })
+    .sort()
+  return `${notes.length}:${entries.join(',')}`
+}
+
 /**
  * Canonical input-side ExecViaEscrow fee-quote convergence engine shared by Swap Max, Kamino Max,
- * Swap Fee Preview, Kamino Fee Preview, Swap Submit, and Kamino Submit (Codex R31 #1-#3).
+ * Swap Fee Preview, Kamino Fee Preview, Swap Submit, and Kamino Submit (Codex R31 #1-#3, R32 #2).
  *
- * Guarantees identical state transitions across all 5 callers:
- * - Zero-change 1-output reconciliation against current `totalIn` OR expanded `selectForNeed(amount + f1)`,
- *   including `omitNf1` flips (e.g. economy mode 1-note -> 2-note adding the 2nd nullifier fee).
+ * Guarantees identical state transitions across all 6 callers:
+ * - Zero-change 1-output reconciliation against current `totalIn` OR expanded `selectForNeed(amount + f1)`
+ *   across BOTH `omitNf1 = true` and `omitNf1 = false` when economy mode is enabled, including
+ *   checking cheaper 1-output zero-change alternatives BEFORE expanding to 2-output change spends.
+ * - 4-entry per-`(outputCount, omitNf1)` quote cache so convergence performs at most 4 quotes.
  * - 4-pass input expansion & re-quote convergence loop with `AMOUNT_TOO_SMALL` 2->1 zero-change rescue
  *   on BOTH initial quotes AND post-expansion re-quotes.
  * - Strict post-loop invariant: `totalIn >= amount + fee`, `!(outputCount === 1 && totalIn > amount + fee)`,
@@ -931,6 +988,8 @@ export type ConvergeInputSideExecOutcome<TQuote, TSelection = unknown> =
 export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown>(params: {
   amount: bigint
   maxBudget?: bigint
+  /** When `true`, economy mode allows `omitNf1 = true` (1-nullifier) spends; `false` disables probing `omitNf1 = true`. */
+  allowOmitNf1?: boolean
   selectForNeed: (
     need: bigint,
   ) =>
@@ -946,11 +1005,12 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
   const {
     amount,
     maxBudget,
+    allowOmitNf1,
     selectForNeed,
     quoteOnce,
     parseFee,
     isActive,
-    isRetryableTwoOutError = () => true,
+    isRetryableTwoOutError = isAmountTooSmallGatewayError,
     onQuoteFetched,
   } = params
 
@@ -975,16 +1035,32 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
   let lastOutputCount: 1 | 2 | undefined
   let lastOmitNf1: boolean | undefined
 
+  // At most 4 distinct (outputCount, omitNf1) pairs exist for a fixed `amount`.
+  const qCache = new Map<string, { ok: true; q: TQuote; fee: bigint } | { ok: false; err: unknown }>()
+
   const fetchQ = async (outCnt: 1 | 2, omitNf1: boolean): Promise<{ q: TQuote; fee: bigint } | null> => {
-    const q = await quoteOnce(outCnt, omitNf1)
-    if (!isActive()) return null
-    const fee = parseFee(q)
-    lastQuote = q
-    lastFee = fee
-    lastOutputCount = outCnt
-    lastOmitNf1 = omitNf1
-    onQuoteFetched?.(q, outCnt, omitNf1)
-    return { q, fee }
+    const key = `${outCnt}|${omitNf1 ? 1 : 0}`
+    const cached = qCache.get(key)
+    if (cached) {
+      if (!isActive()) return null
+      if (!cached.ok) throw cached.err
+      return { q: cached.q, fee: cached.fee }
+    }
+    try {
+      const q = await quoteOnce(outCnt, omitNf1)
+      if (!isActive()) return null
+      const fee = parseFee(q)
+      qCache.set(key, { ok: true, q, fee })
+      lastQuote = q
+      lastFee = fee
+      lastOutputCount = outCnt
+      lastOmitNf1 = omitNf1
+      onQuoteFetched?.(q, outCnt, omitNf1)
+      return { q, fee }
+    } catch (err) {
+      if (isActive()) qCache.set(key, { ok: false, err })
+      throw err
+    }
   }
 
   const insufficient = (): ConvergeInputSideExecOutcome<TQuote, TSelection> => ({
@@ -995,67 +1071,90 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     lastOmitNf1,
   })
 
-  const tryZeroChangeOneOutput = async (allowExpand: boolean): Promise<boolean> => {
+  const tryOneOutForOmit = async (
+    omit: boolean,
+    allowExpand: boolean,
+    maxAcceptedFee?: bigint,
+    hintExp?: InputSideExecSelection<TSelection> | null,
+  ): Promise<{ matched: boolean; exp?: InputSideExecSelection<TSelection> | null; threw?: boolean }> => {
+    let q1: { q: TQuote; fee: bigint } | null
     try {
-      const q1 = await fetchQ(1, curOmit)
-      if (!q1) return false
-      const need1 = amount + q1.fee
-      if (totalIn === need1) {
-        curQuote = q1.q
-        curFee = q1.fee
-        curOut = 1
-        return true
-      }
-      if (!allowExpand) return false
-      if (maxBudget !== undefined && need1 > maxBudget) return false
-      const exp1 = await selectForNeed(need1)
-      if (!isActive() || !exp1) return false
-      if (exp1.totalIn === need1 && exp1.omitNf1 === curOmit) {
-        totalIn = exp1.totalIn
-        curSel = exp1.selection
-        curSelOmit = exp1.omitNf1
-        curQuote = q1.q
-        curFee = q1.fee
-        curOut = 1
-        return true
-      }
-      // Codex R31 #2: Expanding from 1 note to 2 notes in economy mode flips `omitNf1`
-      // (`true -> false`), raising the 1-output fee by the 2nd-nullifier cost. Always re-quote
-      // 1-output at `exp1.omitNf1` before rejecting `exp1.totalIn !== need1`!
-      if (exp1.omitNf1 !== curOmit) {
-        const altOmit = exp1.omitNf1
-        const q1b = await fetchQ(1, altOmit)
-        if (!q1b) return false
-        const need1b = amount + q1b.fee
-        if (exp1.totalIn === need1b && (maxBudget === undefined || need1b <= maxBudget)) {
-          totalIn = exp1.totalIn
-          curSel = exp1.selection
-          curSelOmit = altOmit
-          curOmit = altOmit
-          curQuote = q1b.q
-          curFee = q1b.fee
-          curOut = 1
-          return true
-        }
-        if (maxBudget === undefined || need1b <= maxBudget) {
-          const exp1b = await selectForNeed(need1b)
-          if (!isActive()) return false
-          if (exp1b && exp1b.totalIn === need1b && exp1b.omitNf1 === altOmit) {
-            totalIn = exp1b.totalIn
-            curSel = exp1b.selection
-            curSelOmit = altOmit
-            curOmit = altOmit
-            curQuote = q1b.q
-            curFee = q1b.fee
-            curOut = 1
-            return true
-          }
-        }
-      }
-      return false
+      q1 = await fetchQ(1, omit)
     } catch {
-      return false
+      return { matched: false, threw: true }
     }
+    if (!q1) return { matched: false }
+    if (maxAcceptedFee !== undefined && q1.fee > maxAcceptedFee) {
+      return { matched: false }
+    }
+    const need1 = amount + q1.fee
+    if (maxBudget !== undefined && need1 > maxBudget) {
+      return { matched: false }
+    }
+    if (totalIn === need1 && curSelOmit === omit) {
+      curOmit = omit
+      curQuote = q1.q
+      curFee = q1.fee
+      curOut = 1
+      return { matched: true }
+    }
+    if (!allowExpand) return { matched: false }
+    if (hintExp && hintExp.totalIn === need1 && hintExp.omitNf1 === omit) {
+      totalIn = hintExp.totalIn
+      curSel = hintExp.selection
+      curSelOmit = omit
+      curOmit = omit
+      curQuote = q1.q
+      curFee = q1.fee
+      curOut = 1
+      return { matched: true }
+    }
+    const exp1 = await selectForNeed(need1)
+    if (!isActive() || !exp1) return { matched: false, exp: null }
+    if (exp1.totalIn === need1 && exp1.omitNf1 === omit) {
+      totalIn = exp1.totalIn
+      curSel = exp1.selection
+      curSelOmit = omit
+      curOmit = omit
+      curQuote = q1.q
+      curFee = q1.fee
+      curOut = 1
+      return { matched: true, exp: exp1 }
+    }
+    return { matched: false, exp: exp1 }
+  }
+
+  const tryZeroChangeOneOutput = async (
+    allowExpand: boolean,
+    maxAcceptedFee?: bigint,
+  ): Promise<boolean> => {
+    if (!allowExpand) {
+      const r = await tryOneOutForOmit(curSelOmit, false, maxAcceptedFee)
+      return r.matched
+    }
+    if (allowOmitNf1 === false) {
+      const r = await tryOneOutForOmit(false, true, maxAcceptedFee)
+      return r.matched
+    }
+    // Try cheaper 1-nullifier (`omitNf1 = true`) first when economy mode is known enabled;
+    // otherwise try `curOmit` first and fall back to `!curOmit` whenever economy expansion can
+    // hit an exact zero-change 2-note or 1-note spend (Codex R31 #2, Codex R32 #2a/#2b).
+    const firstOmit = allowOmitNf1 === true ? true : curOmit
+    const firstRes = await tryOneOutForOmit(firstOmit, true, maxAcceptedFee)
+    if (!isActive()) return false
+    if (firstRes.matched) return true
+
+    const shouldTryAlt =
+      allowOmitNf1 === true ||
+      firstOmit === true ||
+      firstRes.exp?.omitNf1 === true ||
+      firstRes.threw === true
+    if (shouldTryAlt) {
+      const secondRes = await tryOneOutForOmit(!firstOmit, true, maxAcceptedFee, firstRes.exp)
+      if (!isActive()) return false
+      if (secondRes.matched) return true
+    }
+    return false
   }
 
   try {
@@ -1065,7 +1164,10 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
     curFee = first.fee
   } catch (firstErr) {
     if (!isActive()) return { status: 'aborted' }
-    if (curOut === 2 && isRetryableTwoOutError(firstErr)) {
+    if (
+      (curOut === 2 || (curOut === 1 && !curOmit && allowOmitNf1 !== false)) &&
+      isRetryableTwoOutError(firstErr)
+    ) {
       const rescued = await tryZeroChangeOneOutput(true)
       if (!isActive()) return { status: 'aborted' }
       if (!rescued) {
@@ -1084,22 +1186,24 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
   for (let pass = 0; pass < 4; pass++) {
     const needed = amount + curFee
     if (totalIn < needed) {
+      // Codex R32 #2b: Before expanding to a higher-fee 2-output spend (e.g. `[201M, 202.362608M]`
+      // at `200M`), check whether an exact zero-change 1-output selection exists at fee <= `curFee`.
+      const cheaperOneOut = await tryZeroChangeOneOutput(true, curFee)
+      if (!isActive()) return { status: 'aborted' }
+      if (cheaperOneOut) break
+
       if (maxBudget !== undefined && needed > maxBudget) {
-        if (curOut === 2) {
-          const rescued = await tryZeroChangeOneOutput(true)
-          if (!isActive()) return { status: 'aborted' }
-          if (rescued) break
-        }
+        const rescued = await tryZeroChangeOneOutput(true)
+        if (!isActive()) return { status: 'aborted' }
+        if (rescued) break
         return insufficient()
       }
       const exp = await selectForNeed(needed)
       if (!isActive()) return { status: 'aborted' }
       if (!exp || exp.totalIn < needed) {
-        if (curOut === 2) {
-          const rescued = await tryZeroChangeOneOutput(true)
-          if (!isActive()) return { status: 'aborted' }
-          if (rescued) break
-        }
+        const rescued = await tryZeroChangeOneOutput(true)
+        if (!isActive()) return { status: 'aborted' }
+        if (rescued) break
         return insufficient()
       }
       totalIn = exp.totalIn
@@ -1126,9 +1230,12 @@ export async function convergeInputSideExecFeeQuote<TQuote, TSelection = unknown
       curFee = nextQ.fee
     } catch (nextErr) {
       if (!isActive()) return { status: 'aborted' }
-      // Codex R31 #3: When a post-expansion re-quote to 2-output fails (e.g. AMOUNT_TOO_SMALL
-      // under maxFeeBps), reconcile against 1-output zero-change before propagating the error.
-      if (curOut === 2 && isRetryableTwoOutError(nextErr)) {
+      // Codex R31 #3: When a post-expansion re-quote fails (e.g. AMOUNT_TOO_SMALL under maxFeeBps),
+      // reconcile against 1-output zero-change (including economy 1-note rescue) before propagating.
+      if (
+        (curOut === 2 || (curOut === 1 && !curOmit && allowOmitNf1 !== false)) &&
+        isRetryableTwoOutError(nextErr)
+      ) {
         const rescued = await tryZeroChangeOneOutput(true)
         if (!isActive()) return { status: 'aborted' }
         if (rescued) break
@@ -1198,6 +1305,7 @@ export async function solveExecMaxAcrossBudgets(params: {
   extraAtaMints: string[]
   targetProgramId?: string
   pinnedRelayer?: string
+  economyMode?: boolean
   budgets: ExecMaxBudgetSpec[]
   isCurrent: () => boolean
   onHydrateQuote?: (fq: Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>) => void
@@ -1206,12 +1314,7 @@ export async function solveExecMaxAcrossBudgets(params: {
   feeMintMismatch: boolean
   sawAmountTooSmall: boolean
 }> {
-  const isAmountTooSmallErr = (e: unknown): boolean =>
-    (e instanceof AudrenGatewayError &&
-      (e.code === 'AMOUNT_TOO_SMALL' || (e.status === 400 && /too small|maxFeeBps|fee cap/i.test(e.message)))) ||
-    (typeof e === 'object' &&
-      e !== null &&
-      (e as { code?: unknown }).code === 'AMOUNT_TOO_SMALL')
+  const isAmountTooSmallErr = isAmountTooSmallGatewayError
 
   const isOptionalZeroFeeQuoteNotFound = (err: unknown): boolean => {
     if (params.feeModel !== 'free' && params.feeModel !== 'offchain') return false
@@ -1316,6 +1419,7 @@ export async function solveExecMaxAcrossBudgets(params: {
     const out = await convergeInputSideExecFeeQuote({
       amount: cand,
       maxBudget: b.budget,
+      allowOmitNf1: params.economyMode,
       selectForNeed: (need) => {
         const totalIn = b.selectedTotalFor(need)
         if (totalIn < need) return null
@@ -2274,12 +2378,7 @@ export async function resolveKaminoInputSideFeePreview<
       err.code === 'HOLDINGS_VERIFICATION_UNAVAILABLE' ||
       err.code === 'AUTH_REQUIRED')
 
-  const isAmountTooSmallErr = (err: unknown): boolean =>
-    (err instanceof AudrenGatewayError &&
-      (err.code === 'AMOUNT_TOO_SMALL' || (err.status === 400 && /too small|maxFeeBps|fee cap/i.test(err.message)))) ||
-    (typeof err === 'object' &&
-      err !== null &&
-      (err as { code?: unknown }).code === 'AMOUNT_TOO_SMALL')
+  const isAmountTooSmallErr = isAmountTooSmallGatewayError
 
   // Cache per-(outputCount, omitNf1) quotes for this fixed `rawUnits` so Step A + B.1 + B.2 never
   // issue duplicate HTTP quote calls (at most 4 total quotes across the entire resolution).
@@ -2313,6 +2412,7 @@ export async function resolveKaminoInputSideFeePreview<
   // Step A: Direct 1-or-2-note spend WITHOUT consolidation (Codex R31 #1)
   const directOutcome = await convergeInputSideExecFeeQuote({
     amount: rawUnits,
+    allowOmitNf1: economyMode,
     selectForNeed: (need) => {
       const sel = selectDirect(need)
       if (!sel) return null
@@ -2325,6 +2425,7 @@ export async function resolveKaminoInputSideFeePreview<
     quoteOnce: cachedQuoteOnce,
     parseFee: parseFqFee,
     isActive,
+    isRetryableTwoOutError: isAmountTooSmallErr,
   })
   if (directOutcome.status === 'aborted') return null
   if (directOutcome.status === 'ok') {
@@ -2338,10 +2439,15 @@ export async function resolveKaminoInputSideFeePreview<
       consolidationTarget: null,
     }
   }
+  // Claude R32 #1: NEVER swallow `AMOUNT_TOO_SMALL` into `null` (which callers interpret as
+  // "Insufficient balance — lower the amount"). If direct selection hit `AMOUNT_TOO_SMALL` and
+  // consolidation cannot rescue an exact 1-output spend, propagate the `AMOUNT_TOO_SMALL` error.
+  let directAmountTooSmallErr: unknown = null
   if (directOutcome.status === 'error') {
     if (isAuthOrHoldingsErr(directOutcome.error)) throw directOutcome.error
-    if (!canConsolidate || !isAmountTooSmallErr(directOutcome.error)) {
-      if (isAmountTooSmallErr(directOutcome.error)) return null
+    if (canConsolidate && isAmountTooSmallErr(directOutcome.error)) {
+      directAmountTooSmallErr = directOutcome.error
+    } else {
       throw directOutcome.error
     }
   }
@@ -2351,6 +2457,7 @@ export async function resolveKaminoInputSideFeePreview<
   // Step B.1: Multi-note consolidation convergence to compute exact `consolidationTarget`.
   const simOutcome = await convergeInputSideExecFeeQuote({
     amount: rawUnits,
+    allowOmitNf1: economyMode,
     selectForNeed: async (need) => {
       const direct = selectDirect(need)
       if (direct) {
@@ -2371,14 +2478,16 @@ export async function resolveKaminoInputSideFeePreview<
     quoteOnce: cachedQuoteOnce,
     parseFee: parseFqFee,
     isActive,
+    isRetryableTwoOutError: isAmountTooSmallErr,
   })
   if (simOutcome.status === 'aborted') return null
   if (simOutcome.status === 'error') {
-    if (isAuthOrHoldingsErr(simOutcome.error)) throw simOutcome.error
-    if (isAmountTooSmallErr(simOutcome.error)) return null
     throw simOutcome.error
   }
-  if (simOutcome.status !== 'ok') return null
+  if (simOutcome.status !== 'ok') {
+    if (directAmountTooSmallErr !== null) throw directAmountTooSmallErr
+    return null
+  }
 
   const consolidationTarget = rawUnits + simOutcome.result.fee
   // Step B.2 (Claude R31 #1): Replay exact post-merge `handleKaminoDefiExec`/`handleShieldedSwap`
@@ -2387,12 +2496,14 @@ export async function resolveKaminoInputSideFeePreview<
   const finalSim = await resolveConsolidated(consolidationTarget)
   if (!isActive()) return null
   if (!finalSim || !finalSim.covered || finalSim.selectedTotal < consolidationTarget) {
+    if (directAmountTooSmallErr !== null) throw directAmountTooSmallErr
     return null
   }
   if (finalSim.postMergeNotes) {
     const postNotes = finalSim.postMergeNotes
     const postOutcome = await convergeInputSideExecFeeQuote({
       amount: rawUnits,
+      allowOmitNf1: economyMode,
       selectForNeed: (need) => {
         const sel = pickNotes(postNotes, need)
         if (!sel) return null
@@ -2405,14 +2516,16 @@ export async function resolveKaminoInputSideFeePreview<
       quoteOnce: cachedQuoteOnce,
       parseFee: parseFqFee,
       isActive,
+      isRetryableTwoOutError: isAmountTooSmallErr,
     })
     if (postOutcome.status === 'aborted') return null
     if (postOutcome.status === 'error') {
-      if (isAuthOrHoldingsErr(postOutcome.error)) throw postOutcome.error
-      if (isAmountTooSmallErr(postOutcome.error)) return null
       throw postOutcome.error
     }
-    if (postOutcome.status !== 'ok') return null
+    if (postOutcome.status !== 'ok') {
+      if (directAmountTooSmallErr !== null) throw directAmountTooSmallErr
+      return null
+    }
     const pr = postOutcome.result
     return {
       fq: pr.quote,

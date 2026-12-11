@@ -88,6 +88,8 @@ import {
 } from '../lib/audren-prover'
 import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
+  buildNotesFingerprint,
+  checkExecFeeSafetyCeiling,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
   convergeInputSideExecFeeQuote,
@@ -96,6 +98,7 @@ import {
   createExactPositiveChangeFinderFromTotals,
   createKaminoMergedBudgetSpec,
   formatKaminoMaxButtonLabel,
+  isAmountTooSmallGatewayError,
   maxAutoConsolidationMerges,
   resolveExecInputSideFeePreview,
   resolveGatewayEffectiveMaxBatchPairs,
@@ -4431,14 +4434,159 @@ async function main() {
             }
           }
 
-          // Codex R31 #1 & #4 wiring guards in LiveWalletVault.tsx
+          // Round 32 regression suite (Claude R32 #1 + Codex R32 #1-#6):
+          // (a) Claude R32 #1: `resolveKaminoInputSideFeePreview` / `resolveExecInputSideFeePreview`
+          //     MUST propagate `AMOUNT_TOO_SMALL` instead of returning `null` (which blamed insufficient balance).
+          for (const noteCnt of [2, 3]) {
+            const r32SmallNotes = Array.from({ length: noteCnt }, (_, i) =>
+              mkR27Note(100_000_000n, i, BigInt(i + 1)),
+            )
+            const pickSmall = (ns: readonly OwnedNote[], v: bigint) =>
+              selectInputNotes(ns, v, { strategy: 'economy', stableBundleIndex: 100n })
+            let caughtErr: unknown = null
+            try {
+              await resolveKaminoInputSideFeePreview({
+                rawUnits: 1_000n,
+                economyMode: true,
+                selectDirect: (v) => pickSmall(r32SmallNotes, v),
+                selectFromNotes: pickSmall,
+                resolveConsolidated: async (v) =>
+                  simulateKaminoConsolidatedSelection({
+                    notes: r32SmallNotes,
+                    targetAmount: v,
+                    perMergeFee: 0n,
+                    maxPairsPerRound: 1,
+                    economyMode: true,
+                    stableBundleIndex: 100n,
+                  }),
+                canConsolidate: noteCnt > 2,
+                quoteOnce: async () => {
+                  const e = new Error('Fee exceeds maxFeeBps cap') as Error & { code?: string; status?: number }
+                  e.code = 'AMOUNT_TOO_SMALL'
+                  e.status = 400
+                  throw e
+                },
+                isActive: () => true,
+              })
+            } catch (err) {
+              caughtErr = err
+            }
+            if (!isAmountTooSmallGatewayError(caughtErr)) {
+              throw new Error(`Claude R32 #1 AMOUNT_TOO_SMALL propagation regression (notes=${noteCnt}): got ${String(caughtErr)}`)
+            }
+          }
+
+          // (b) Codex R32 #2a & #2b + 3-note exact single-note economy rescue:
+          //     - `[202.5M, 289_975]` at `200M` (unpinned & pinned larger) -> `2_789_975`, 1-out, `omitNf1=false`
+          //     - `[201M, 202_362_608]` at `200M` (unpinned) -> `2_362_608`, 1-out, `omitNf1=true` (not `3_834_569`!)
+          //     - `[100M, 100M, 202_362_608]` at `200M` -> `2_362_608`, 1-out, `omitNf1=true`
+          {
+            const r32Fees1 = [2_362_608n, 2_789_975n, 3_407_201n, 3_834_569n]
+            const quoteR32 = async (outCnt: 1 | 2, omitNf1: boolean) => ({
+              billingMode: 'self_paying' as const,
+              relayerFee: r32Fees1[(outCnt - 1) * 2 + (omitNf1 ? 0 : 1)]!.toString(),
+            })
+            const r32NotesA = [202_500_000n, 289_975n].map((a, i) => mkR27Note(a, i, BigInt(i + 1)))
+            for (const pin of [-1, 0, 1]) {
+              const pickA = (ns: readonly OwnedNote[], v: bigint) =>
+                selectInputNotes(ns, v, {
+                  strategy: 'economy',
+                  preferredNote: pin >= 0 ? r32NotesA[pin]! : null,
+                  stableBundleIndex: 100n,
+                })
+              const resA = await resolveExecInputSideFeePreview({
+                rawUnits: 200_000_000n,
+                economyMode: true,
+                selectDirect: (v) => pickA(r32NotesA, v),
+                selectFromNotes: pickA,
+                resolveConsolidated: async () => null,
+                canConsolidate: false,
+                quoteOnce: quoteR32,
+                isActive: () => true,
+              })
+              if (!resA || resA.relayerFee !== 2_789_975n || resA.outputCount !== 1 || resA.omitNf1 !== false) {
+                throw new Error(`Codex R32 #2a regression (pin=${pin}): got ${resA?.relayerFee ?? 'null'}`)
+              }
+            }
+            const r32NotesB = [201_000_000n, 202_362_608n].map((a, i) => mkR27Note(a, i, BigInt(i + 1)))
+            const pickB = (ns: readonly OwnedNote[], v: bigint) =>
+              selectInputNotes(ns, v, { strategy: 'economy', stableBundleIndex: 100n })
+            const resB = await resolveExecInputSideFeePreview({
+              rawUnits: 200_000_000n,
+              economyMode: true,
+              selectDirect: (v) => pickB(r32NotesB, v),
+              selectFromNotes: pickB,
+              resolveConsolidated: async () => null,
+              canConsolidate: false,
+              quoteOnce: quoteR32,
+              isActive: () => true,
+            })
+            if (!resB || resB.relayerFee !== 2_362_608n || resB.outputCount !== 1 || resB.omitNf1 !== true) {
+              throw new Error(`Codex R32 #2b one-note zero-change regression: got ${resB?.relayerFee ?? 'null'}`)
+            }
+            const r32NotesC = [100_000_000n, 100_000_000n, 202_362_608n].map((a, i) =>
+              mkR27Note(a, i, BigInt(i + 1)),
+            )
+            const resC = await resolveExecInputSideFeePreview({
+              rawUnits: 200_000_000n,
+              economyMode: true,
+              selectDirect: (v) => pickB(r32NotesC, v),
+              selectFromNotes: pickB,
+              resolveConsolidated: async () => null,
+              canConsolidate: true,
+              quoteOnce: async (outCnt, omitNf1) => {
+                const f = r32Fees1[(outCnt - 1) * 2 + (omitNf1 ? 0 : 1)]!
+                if (f > 2_500_000n) {
+                  const e = new Error('AMOUNT_TOO_SMALL') as Error & { code?: string; status?: number }
+                  e.code = 'AMOUNT_TOO_SMALL'
+                  e.status = 400
+                  throw e
+                }
+                return { billingMode: 'self_paying' as const, relayerFee: f.toString() }
+              },
+              isActive: () => true,
+            })
+            if (!resC || resC.relayerFee !== 2_362_608n || resC.outputCount !== 1 || resC.omitNf1 !== true || resC.consolidationTarget !== null) {
+              throw new Error(`R32 3-note exact single-note economy rescue (under maxFeeBps cap) regression: got ${resC?.relayerFee ?? 'null'}`)
+            }
+          }
+
+          // (c) Codex R32 #3: 15% safety ceiling & output coverage guard MUST reject 16M on 90M (17.78%).
+          if (
+            checkExecFeeSafetyCeiling({ relayerFee: 16_000_000n, feeOnOutput: false, amountIn: 90_000_000n, grossMinOut: 90_000_000n }) !== 'exceeds_15pct' ||
+            checkExecFeeSafetyCeiling({ relayerFee: 13_500_000n, feeOnOutput: false, amountIn: 90_000_000n, grossMinOut: 90_000_000n }) !== 'ok' ||
+            checkExecFeeSafetyCeiling({ relayerFee: 10_000_000n, feeOnOutput: true, amountIn: 90_000_000n, grossMinOut: 10_000_000n }) !== 'exceeds_output'
+          ) {
+            throw new Error('Codex R32 #3 checkExecFeeSafetyCeiling invariant regression')
+          }
+
+          // (d) Codex R32 #4: `buildNotesFingerprint` MUST change synchronously on added note OR stability transition.
+          {
+            const fpOld = Array.from({ length: 16 }, (_, i) => mkR27Note(1_600_000n, i, BigInt(i + 1)))
+            const fpFresh = [...fpOld, mkR27Note(21_000_000n, 16, 17n)]
+            if (
+              buildNotesFingerprint(fpOld, 100n) === buildNotesFingerprint(fpFresh, 100n) ||
+              buildNotesFingerprint(fpOld, 100n) !== buildNotesFingerprint([...fpOld].reverse(), 100n) ||
+              buildNotesFingerprint(fpFresh, 16n) === buildNotesFingerprint(fpFresh, 17n)
+            ) {
+              throw new Error('Codex R32 #4 buildNotesFingerprint regression')
+            }
+          }
+
+          // Round 31 & 32 wiring guards in LiveWalletVault.tsx
           if (
             !liveVaultKamMerged.includes('convergeInputSideExecFeeQuote({') ||
             !liveVaultKamMerged.includes('resolveExecInputSideFeePreview({') ||
-            !liveVaultKamMerged.includes('isKaminoFeeUnfundable') ||
-            !liveVaultKamMerged.includes('isSwapFeeUnfundable')
+            !liveVaultKamMerged.includes('probeSwapMissingAtas({') ||
+            !liveVaultKamMerged.includes('checkExecFeeSafetyCeiling({') ||
+            !liveVaultKamMerged.includes('isAmountTooSmallGatewayError(') ||
+            !liveVaultKamMerged.includes('kaminoNotesFingerprint') ||
+            !liveVaultKamMerged.includes('activeMintNotesFingerprint') ||
+            !liveVaultKamMerged.includes('isKaminoFeeBlocked') ||
+            !liveVaultKamMerged.includes('isSwapFeeBlocked') ||
+            !liveVaultKamMerged.includes('rerouteForInsufficient')
           ) {
-            throw new Error('R31 wiring regression: LiveWalletVault.tsx must share convergeInputSideExecFeeQuote, resolveExecInputSideFeePreview, and unfundable button/consolidation guards')
+            throw new Error('R31/R32 wiring regression: LiveWalletVault.tsx missing required fee-convergence, ATA-probe, 15%-ceiling, note-fingerprint, AMOUNT_TOO_SMALL, or early-reroute guards')
           }
         }
       }
