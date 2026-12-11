@@ -5302,6 +5302,7 @@ async function main() {
           const poolBuf = new Uint8Array(POOL_STATE_LEN)
           poolBuf.set(encAscii.encode(POOL_MAGIC), 0)
           poolBuf[8] = PROTOCOL_VERSION
+          new DataView(poolBuf.buffer).setBigUint64(16, 64n, true) // PL_OFF_ROOT_EPOCH_INTERVAL
           const treeBuf = new Uint8Array(TREE_STATE_LEN)
           const tv = new DataView(treeBuf.buffer)
           treeBuf.set(encAscii.encode(TREE_MAGIC), TR_OFF_MAGIC)
@@ -5479,10 +5480,11 @@ async function main() {
               MAINNET_RPC_URL: 'https://r38-bedrock.example.invalid',
             },
           )
+          const observedBody = observedWorkerBedrockBody as Record<string, unknown> | null
           if (
             workerDirectRes.status !== 502 ||
-            observedWorkerBedrockBody?.onlyDirectRoutes !== true ||
-            observedWorkerBedrockBody?.maxHops !== 1
+            observedBody?.onlyDirectRoutes !== true ||
+            observedBody?.maxHops !== 1
           ) {
             throw new Error(
               `Codex R38 #2 regression: /api/swap/instructions did not forward onlyDirectRoutes=true/maxHops=1 (${workerDirectRes.status}, body=${JSON.stringify(observedWorkerBedrockBody)})`,
