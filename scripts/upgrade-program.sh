@@ -970,17 +970,39 @@ PY
 import glob, os, plistlib, re, shutil, subprocess, sys, tempfile, zipfile
 from pathlib import Path
 root, commit, xc_zip = sys.argv[1], sys.argv[2], sys.argv[3]
-def norm_decls(hdr: str) -> set[str]:
-    raw = re.findall(r"[^;]*\buniffi_audren_ffi_fn_func_\w+\([^;]*\);", hdr)
+# Claude R28 #1 + Codex R28 #2-#4: Keep Python 3.9+ compatible (no PEP 604 `|` union annotations),
+# validate full XFWK Info.plist schema (format version 1.0/1.1 + SupportedArchitectures + modulemap),
+# verify every advertised CPU architecture independently via lipo + `nm --arch=<arch>`, and check
+# ALL UniFFI C ABI symbols (fn_func_*, checksum_func_*, and ffi_audren_ffi_* runtime helpers).
+def strip_c_directives(hdr):
+    return "\n".join(
+        line for line in hdr.splitlines()
+        if not line.lstrip().startswith("#") and not line.lstrip().startswith("//")
+    )
+def norm_decls(hdr):
+    clean = strip_c_directives(hdr)
+    raw = re.findall(r"[^;]*\b(?:uniffi|ffi)_audren_ffi_\w+\([^;]*\);", clean)
     return {re.sub(r"\s+", " ", d).strip() for d in raw}
 ref_header = subprocess.check_output(
     ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenFFI/include/audren_ffiFFI.h"],
     text=True,
 )
+ref_modulemap = subprocess.check_output(
+    ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenFFI/include/module.modulemap"],
+)
+ref_swift = subprocess.check_output(
+    ["git", "-C", root, "show", f"{commit}:packages/swift/Sources/AudrenSDK/AudrenSDK.swift"],
+    text=True,
+)
+clean_ref_header = strip_c_directives(ref_header)
 expected_decls = norm_decls(ref_header)
-expected_syms = set(re.findall(r"\buniffi_audren_ffi_fn_func_\w+\b", ref_header))
+expected_syms = set(re.findall(r"\b((?:uniffi|ffi)_audren_ffi_\w+)\s*\(", clean_ref_header))
+swift_used_syms = set(re.findall(r"\b((?:uniffi|ffi)_audren_ffi_\w+)\b", ref_swift))
 if not expected_decls or not expected_syms:
     sys.exit("Error: expected non-empty UniFFI declaration set in committed audren_ffiFFI.h")
+if not swift_used_syms.issubset(expected_syms):
+    sys.exit(f"Error: AudrenSDK.swift references symbols absent from audren_ffiFFI.h: {sorted(swift_used_syms - expected_syms)[:5]}")
+ARCH_RE = re.compile(r"^[a-z0-9_]+\Z")
 with zipfile.ZipFile(xc_zip) as zf:
     names = [n for n in zf.namelist() if not n.startswith("__MACOSX/") and "/._" not in n]
     name_set = set(names)
@@ -995,37 +1017,66 @@ with zipfile.ZipFile(xc_zip) as zf:
     if (
         not isinstance(plist, dict)
         or plist.get("CFBundlePackageType") != "XFWK"
-        or not isinstance(plist.get("XCFrameworkFormatVersion"), str)
-        or not plist["XCFrameworkFormatVersion"].strip()
+        or plist.get("XCFrameworkFormatVersion") not in ("1.0", "1.1")
     ):
-        sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist is not a valid XFWK manifest.")
+        sys.exit(
+            f"Error: AudrenFFI.xcframework.zip Info.plist must have CFBundlePackageType='XFWK' "
+            f"and XCFrameworkFormatVersion in ('1.0', '1.1') (got {plist.get('CFBundlePackageType')!r} / {plist.get('XCFrameworkFormatVersion')!r})."
+        )
     avail = plist.get("AvailableLibraries")
     if not isinstance(avail, list) or len(avail) < 2 or not all(isinstance(entry, dict) for entry in avail):
         sys.exit("Error: AudrenFFI.xcframework.zip Info.plist AvailableLibraries must list >= 2 slices.")
     xc_prefix = plist_member[:-len("Info.plist")]
     has_device = False
     has_sim = False
-    lib_members = []
+    seen_ids = set()
+    slice_specs = []
     hdr_members = []
     for entry in avail:
         lib_id = entry.get("LibraryIdentifier")
         lib_rel = entry.get("LibraryPath")
+        bin_rel = entry.get("BinaryPath")
         hdr_rel = entry.get("HeadersPath")
         platform = entry.get("SupportedPlatform")
         variant = entry.get("SupportedPlatformVariant")
+        archs = entry.get("SupportedArchitectures")
         if not all(isinstance(v, str) and v.strip() for v in (lib_id, lib_rel, hdr_rel, platform)):
             sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice missing required fields: {entry!r}")
+        if "/" in lib_id or "\\" in lib_id or lib_id in (".", "..") or lib_id in seen_ids:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist has invalid or duplicate LibraryIdentifier {lib_id!r}.")
+        if ".." in Path(lib_rel).parts or lib_rel.startswith("/") or ".." in Path(hdr_rel).parts or hdr_rel.startswith("/"):
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice `{lib_id}` has invalid LibraryPath/HeadersPath.")
+        if variant is not None and (not isinstance(variant, str) or not variant.strip()):
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice `{lib_id}` has invalid SupportedPlatformVariant: {variant!r}.")
+        seen_ids.add(lib_id)
+        if bin_rel is not None and (not isinstance(bin_rel, str) or bin_rel != lib_rel):
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice `{lib_id}` BinaryPath ({bin_rel!r}) != LibraryPath ({lib_rel!r}).")
+        if (
+            not isinstance(archs, list)
+            or not archs
+            or not all(isinstance(a, str) and ARCH_RE.fullmatch(a) is not None for a in archs)
+            or len(set(archs)) != len(archs)
+        ):
+            sys.exit(f"Error: AudrenFFI.xcframework.zip Info.plist slice `{lib_id}` has missing or invalid SupportedArchitectures: {archs!r}")
         lib_path = f"{xc_prefix}{lib_id}/{lib_rel}"
         if lib_path not in name_set or not lib_path.endswith(".a") or zf.getinfo(lib_path).file_size <= 0:
             sys.exit(f"Error: AudrenFFI.xcframework.zip missing non-empty static library `{lib_path}` referenced by Info.plist.")
-        hdr_path = f"{xc_prefix}{lib_id}/{hdr_rel.rstrip('/')}/audren_ffiFFI.h"
+        hdr_dir = f"{xc_prefix}{lib_id}/{hdr_rel.rstrip('/')}"
+        hdr_path = f"{hdr_dir}/audren_ffiFFI.h"
+        mm_path = f"{hdr_dir}/module.modulemap"
         if hdr_path not in name_set:
             sys.exit(f"Error: AudrenFFI.xcframework.zip missing slice header `{hdr_path}` referenced by Info.plist.")
-        lib_members.append(lib_path)
+        if mm_path not in name_set or zf.read(mm_path) != ref_modulemap:
+            sys.exit(f"Error: AudrenFFI.xcframework.zip missing or mismatched `{mm_path}` against commit {commit[:10]}.")
+        slice_specs.append((lib_id, lib_path, list(archs)))
         hdr_members.append(hdr_path)
         if platform == "ios" and not variant:
+            if "arm64" not in archs:
+                sys.exit(f"Error: AudrenFFI.xcframework.zip iOS device slice `{lib_id}` must include 'arm64' (got {archs!r}).")
             has_device = True
         elif platform == "ios" and variant == "simulator":
+            if not {"arm64", "x86_64"}.issubset(set(archs)):
+                sys.exit(f"Error: AudrenFFI.xcframework.zip iOS simulator slice `{lib_id}` must include both 'arm64' and 'x86_64' (got {archs!r}).")
             has_sim = True
     if not (has_device and has_sim):
         sys.exit(
@@ -1042,10 +1093,11 @@ with zipfile.ZipFile(xc_zip) as zf:
                 f"missing={len(missing)}, extra={len(extra)}). Rebuild with `./scripts/build-mobile-sdks.sh ios` "
                 f"or remove packages/swift/AudrenFFI.xcframework before tagging."
             )
-    # Codex R27 #4: Stock Apple nm (LLVM 21) fails on Rust 1.97.1 (LLVM 22) `.llvmbc` bitcode
-    # attributes (`Unknown attribute kind (105)`) unless `--no-llvm-bc` or LLVM 22 `llvm-nm` is used.
-    nm_candidates: list[str] = []
-    def add_nm(path: str | None) -> None:
+    # Codex R27 #4 + R28 #3/#4: Stock Apple nm (LLVM 21) fails on Rust 1.97.1 (LLVM 22) `.llvmbc`
+    # attributes unless `--no-llvm-bc` or LLVM 22 `llvm-nm` is used. Inspect EVERY advertised arch
+    # independently via lipo + `nm --arch=<arch>` against all 323 UniFFI C ABI symbols.
+    nm_candidates = []
+    def add_nm(path):
         if path and os.path.isfile(path) and os.access(path, os.X_OK) and path not in nm_candidates:
             nm_candidates.append(path)
     add_nm(os.environ.get("AUDREN_NM_BIN"))
@@ -1062,34 +1114,51 @@ with zipfile.ZipFile(xc_zip) as zf:
     add_nm(shutil.which("nm"))
     if not nm_candidates:
         sys.exit("Error: no `nm` or `llvm-nm` binary found to verify AudrenFFI.xcframework exported symbols.")
+    lipo_bin = shutil.which("lipo")
     with tempfile.TemporaryDirectory() as td:
-        for idx, lib in enumerate(lib_members):
+        for idx, (lib_id, lib, archs) in enumerate(slice_specs):
             out_lib = Path(td) / f"{idx}_{Path(lib).name}"
             out_lib.write_bytes(zf.read(lib))
-            nm_out = None
-            last_err = ""
-            for cand in nm_candidates:
-                for flags in (["--no-llvm-bc", "-gU"], ["-gU"]):
-                    proc = subprocess.run([cand, *flags, str(out_lib)], capture_output=True, text=True, errors="ignore")
-                    if proc.returncode == 0:
-                        nm_out = proc.stdout
+            if lipo_bin:
+                for arch in archs:
+                    vp = subprocess.run([lipo_bin, str(out_lib), "-verify_arch", arch], capture_output=True, text=True)
+                    if vp.returncode != 0:
+                        sys.exit(
+                            f"Error: static library `{lib}` missing advertised architecture `{arch}` "
+                            f"(`lipo -verify_arch` failed: {(vp.stderr or vp.stdout).strip()[:200]})."
+                        )
+                ap = subprocess.run([lipo_bin, "-archs", str(out_lib)], capture_output=True, text=True)
+                if ap.returncode != 0 or set(ap.stdout.split()) != set(archs):
+                    sys.exit(
+                        f"Error: static library `{lib}` architectures ({ap.stdout.strip()!r}) do not match Info.plist {archs!r}."
+                    )
+            for arch in archs:
+                nm_out = None
+                last_err = ""
+                for cand in nm_candidates:
+                    for flags in (["--no-llvm-bc", f"--arch={arch}", "-gU"], [f"--arch={arch}", "-gU"]):
+                        proc = subprocess.run([cand, *flags, str(out_lib)], capture_output=True, text=True, errors="ignore")
+                        if proc.returncode == 0:
+                            nm_out = proc.stdout
+                            break
+                        last_err = f"{cand} {' '.join(flags)}: {(proc.stderr or proc.stdout).strip()[:200]}"
+                    if nm_out is not None:
                         break
-                    last_err = f"{cand} {' '.join(flags)}: {(proc.stderr or proc.stdout).strip()[:200]}"
-                if nm_out is not None:
-                    break
-            if nm_out is None:
-                sys.exit(f"Error: unable to inspect static library `{lib}` symbols ({last_err}).")
-            # Match both Apple Mach-O (`_uniffi_...`) and ELF (`uniffi_...`) exported symbols.
-            lib_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?(uniffi_audren_ffi_fn_func_\w+)\b", nm_out))
-            if not expected_syms.issubset(lib_syms):
-                missing = sorted(expected_syms - lib_syms)
-                sys.exit(
-                    f"Error: stale static library `{lib}` missing {len(missing)} UniFFI symbols for commit {commit[:10]} "
-                    f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
-                )
+                if nm_out is None:
+                    sys.exit(
+                        f"Error: unable to inspect static library `{lib}` for advertised arch `{arch}` ({last_err})."
+                    )
+                # Match both Apple Mach-O (`_uniffi_...` / `_ffi_...`) and ELF (`uniffi_...` / `ffi_...`) exports.
+                arch_syms = set(re.findall(r"(?<![A-Za-z0-9_])_?((?:uniffi|ffi)_audren_ffi_\w+)\b", nm_out))
+                if not expected_syms.issubset(arch_syms):
+                    missing = sorted(expected_syms - arch_syms)
+                    sys.exit(
+                        f"Error: stale static library `{lib}` ({arch}) missing {len(missing)} UniFFI ABI symbols for commit {commit[:10]} "
+                        f"(first missing: {missing[:3]}). Rebuild with `./scripts/build-mobile-sdks.sh ios`."
+                    )
 print(
-    f"Verified AudrenFFI.xcframework ABI ({len(lib_members)} static libs, {len(hdr_members)} slice headers, "
-    f"{len(expected_decls)} UniFFI decls match {commit[:10]})"
+    f"Verified AudrenFFI.xcframework ABI ({len(slice_specs)} static libs, {len(hdr_members)} slice headers, "
+    f"{len(expected_decls)} UniFFI ABI decls / {len(expected_syms)} symbols per arch match {commit[:10]})"
 )
 PY
     then

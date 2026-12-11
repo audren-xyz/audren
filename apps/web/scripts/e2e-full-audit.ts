@@ -90,7 +90,9 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
+  createExactPositiveChangeFinderFromTotals,
   formatKaminoMaxButtonLabel,
   maxAutoConsolidationMerges,
   resolveGatewayEffectiveMaxBatchPairs,
@@ -3310,6 +3312,10 @@ async function main() {
             omitNf1: false,
             selectedTotalFor: r4Sel,
             omitNf1For: () => false,
+            findPositiveChangeBelow: createExactPositiveChangeFinder(r4Notes, {
+              strategy: 'privacy_consolidate',
+              stableBundleIndex: 100n,
+            }),
             ...(withTotals ? { achievableTotals: collectAchievableSpendTotals(r4Notes, 109_000_000n) } : {}),
           },
         ],
@@ -3339,7 +3345,18 @@ async function main() {
         feeModel: 'onchain',
         missingAtaCount: 0,
         extraAtaMints: [],
-        budgets: [{ budget: 109_999_999n, omitNf1: false, selectedTotalFor: r5Sel, omitNf1For: () => false }],
+        budgets: [
+          {
+            budget: 109_999_999n,
+            omitNf1: false,
+            selectedTotalFor: r5Sel,
+            omitNf1For: () => false,
+            findPositiveChangeBelow: createExactPositiveChangeFinder(r5Notes, {
+              strategy: 'privacy_consolidate',
+              stableBundleIndex: 100n,
+            }),
+          },
+        ],
         isCurrent: () => true,
       })
       if (res5.bestAmt !== 95_454_546n) {
@@ -3362,7 +3379,18 @@ async function main() {
         feeModel: 'onchain',
         missingAtaCount: 0,
         extraAtaMints: [],
-        budgets: [{ budget: 109_999_999n, omitNf1: false, selectedTotalFor: r19Sel, omitNf1For: () => false }],
+        budgets: [
+          {
+            budget: 109_999_999n,
+            omitNf1: false,
+            selectedTotalFor: r19Sel,
+            omitNf1For: () => false,
+            findPositiveChangeBelow: createExactPositiveChangeFinder(r19Notes, {
+              strategy: 'privacy_consolidate',
+              stableBundleIndex: 100n,
+            }),
+          },
+        ],
         isCurrent: () => true,
       })
       if (res19.bestAmt !== 99_999_999n) {
@@ -3398,6 +3426,10 @@ async function main() {
               selectedTotalFor: r65Sel,
               omitNf1For: () => false,
               achievableTotals: r65Totals,
+              findPositiveChangeBelow: createExactPositiveChangeFinder(r65Notes, {
+                strategy: 'privacy_consolidate',
+                stableBundleIndex: 100n,
+              }),
             },
           ],
           isCurrent: () => true,
@@ -3460,7 +3492,16 @@ async function main() {
           missingAtaCount: 0,
           extraAtaMints: [],
           budgets: [
-            { budget: 116_919_802n, omitNf1: false, selectedTotalFor: narrowSel, omitNf1For: () => false },
+            {
+              budget: 116_919_802n,
+              omitNf1: false,
+              selectedTotalFor: narrowSel,
+              omitNf1For: () => false,
+              findPositiveChangeBelow: createExactPositiveChangeFinder(narrowNotes, {
+                strategy: 'privacy_consolidate',
+                stableBundleIndex: 100n,
+              }),
+            },
           ],
           isCurrent: () => true,
         })
@@ -3553,6 +3594,10 @@ async function main() {
               omitNf1: false,
               selectedTotalFor: pickFive,
               omitNf1For: () => false,
+              findPositiveChangeBelow: createExactPositiveChangeFinder(r23FiveNotes, {
+                strategy: 'privacy_consolidate',
+                stableBundleIndex: 1000n,
+              }),
               ...(totals ? { achievableTotals: totals } : {}),
             },
           ],
@@ -3625,6 +3670,10 @@ async function main() {
                 selectedTotalFor: pick,
                 omitNf1For: () => false,
                 achievableTotals: collectAchievableSpendTotals(ns, 180_000_000n),
+                findPositiveChangeBelow: createExactPositiveChangeFinder(ns, {
+                  strategy: 'privacy_consolidate',
+                  stableBundleIndex: 1000n,
+                }),
               },
             ],
             isCurrent: () => true,
@@ -3670,6 +3719,7 @@ async function main() {
               omitNf1For: () => false,
               selectedTotalFor: hybSel,
               achievableTotals: [...hybTotals].reverse(),
+              findPositiveChangeBelow: createExactPositiveChangeFinderFromTotals(hybTotals, 50_000_000n),
             },
           ],
           isCurrent: () => true,
@@ -3697,6 +3747,7 @@ async function main() {
         }
         const totals515Desc = [...totals515Asc].reverse()
         const trunc515Desc = totals515Desc.filter((t) => t !== 49_999_487n)
+        const finder515 = createExactPositiveChangeFinderFromTotals(totals515Desc, 50_000_000n)
         for (const [label, ach] of [
           ['with_achievableTotals', totals515Desc],
           ['truncated_achievableTotals', trunc515Desc],
@@ -3715,6 +3766,7 @@ async function main() {
                 omitNf1: false,
                 omitNf1For: () => false,
                 selectedTotalFor: sel515,
+                findPositiveChangeBelow: finder515,
                 ...(ach ? { achievableTotals: ach } : {}),
               },
             ],
@@ -3724,7 +3776,11 @@ async function main() {
             throw new Error(`R26 #1 regression (${label}): expected 49999486n, got ${r515.bestAmt}`)
           }
         }
-        // 10,000-step consecutive exact plateau without `achievableTotals` -> O(log N) finds 49_990_000n
+        // 10,000-step consecutive exact plateau -> exact O(1) finder returns 49_990_000n
+        const plateauFinder = (plateauFloor: bigint) => (hi: bigint, floor: bigint): bigint => {
+          const cand = hi < plateauFloor ? hi : plateauFloor - 1n
+          return cand > floor ? cand : 0n
+        }
         const r10k = await solveExecMaxAcrossBudgets({
           client: hybClient as never,
           cluster: 'mainnet',
@@ -3738,6 +3794,7 @@ async function main() {
               omitNf1: false,
               omitNf1For: () => false,
               selectedTotalFor: (need: bigint) => (need >= 49_990_001n ? need : 49_990_001n),
+              findPositiveChangeBelow: plateauFinder(49_990_001n),
             },
           ],
           isCurrent: () => true,
@@ -3745,9 +3802,7 @@ async function main() {
         if (r10k.bestAmt !== 49_990_000n) {
           throw new Error(`R26 #1 regression (10k plateau): expected 49990000n, got ${r10k.bestAmt}`)
         }
-        // Mixed settled/pending tier: achievableTotals spans [50_000_000..49_999_487] contiguously,
-        // but notes below 49_999_980 are pending so `selectedTotalFor` prefers settled 49_999_980n.
-        // Solver MUST find 49_999_979n (not skip down to 49_999_486n).
+        // Mixed settled/pending tier: solver MUST find 49_999_979n (not skip down to 49_999_486n).
         const rTier = await solveExecMaxAcrossBudgets({
           client: hybClient as never,
           cluster: 'mainnet',
@@ -3762,6 +3817,7 @@ async function main() {
               omitNf1For: () => false,
               selectedTotalFor: (need: bigint) => (need >= 49_999_980n ? need : 49_999_980n),
               achievableTotals: totals515Desc,
+              findPositiveChangeBelow: plateauFinder(49_999_980n),
             },
           ],
           isCurrent: () => true,
@@ -3770,10 +3826,9 @@ async function main() {
           throw new Error(`R26 #1 regression (settled/pending tier): expected 49999979n, got ${rTier.bestAmt}`)
         }
 
-        // Claude/Codex R27 #1: Dense wallets where `achievableTotals` includes unselectable non-anchor
-        // pairs or interior pending notes MUST return the exact largest sponsored 2-output spend BOTH
-        // via direct black-box `solveExecMaxAcrossBudgets` (up to depth 1,024) AND via
-        // `createExactPositiveChangeFinder` (unbounded depth, e.g. 3,020 notes with hole at k=2,500).
+        // Claude/Codex R27 #1 + Codex R28 #1: Dense wallets where `achievableTotals` includes
+        // unselectable non-anchor pairs or interior pending notes at ANY depth (k=19, i=21, i=2500)
+        // MUST return the exact largest sponsored 2-output spend via `createExactPositiveChangeFinder`.
         const mkR27Note = (amt: bigint, i: number, bundleIdx: bigint): OwnedNote => {
           const n = makeOwned(amt, i, bundleIdx)
           n.commitment = new Uint8Array(32)
@@ -3799,10 +3854,10 @@ async function main() {
             (s, n) => s + n.amount,
             0n,
           ) ?? 0n
-        for (const [label, withTot, withFinder] of [
-          ['claude61_with_totals', true, false],
-          ['claude61_no_totals', false, false],
-          ['claude61_with_finder', true, true],
+        const claude61Finder = createExactPositiveChangeFinder(claude61)
+        for (const [label, withTot] of [
+          ['claude61_with_totals', true],
+          ['claude61_no_totals', false],
         ] as const) {
           const r = await solveExecMaxAcrossBudgets({
             client: hybClient as never,
@@ -3817,11 +3872,9 @@ async function main() {
                 omitNf1: false,
                 omitNf1For: () => false,
                 selectedTotalFor: claude61Sel,
+                findPositiveChangeBelow: claude61Finder,
                 ...(withTot
                   ? { achievableTotals: collectAchievableSpendTotals(claude61, claude61Budget, null) }
-                  : {}),
-                ...(withFinder
-                  ? { findPositiveChangeBelow: createExactPositiveChangeFinder(claude61) }
                   : {}),
               },
             ],
@@ -3831,55 +3884,55 @@ async function main() {
             throw new Error(`R27 #1 regression (${label}): expected 49999986n, got ${r.bestAmt}`)
           }
         }
-        // 2) Codex R27 #1: 515 notes with single interior pending note i=21 -> MUST return 49_999_980n
-        //    under production totals, truncated totals, reversed totals, no totals, and finder!
-        const codex515 = Array.from({ length: 515 }, (_, i) =>
-          mkR27Note(i === 0 ? 30_000_000n : 20_000_001n - BigInt(i), i, BigInt(i === 21 ? 1000 : i)),
-        )
-        const codex515Sel = (x: bigint) =>
-          selectInputNotes(codex515, x, { stableBundleIndex: 1000n })?.reduce(
-            (s, n) => s + n.amount,
-            0n,
-          ) ?? 0n
-        const codex515Tot = collectAchievableSpendTotals(codex515, 50_000_000n)
-        for (const [label, ach, withFinder] of [
-          ['codex515_prod_totals', codex515Tot, false],
-          ['codex515_trunc_totals', codex515Tot.slice(0, 200), false],
-          ['codex515_reversed_totals', [...codex515Tot].reverse(), false],
-          ['codex515_no_totals', undefined, false],
-          ['codex515_exact_finder', codex515Tot, true],
+        // 2) Codex R27 #1 & R28 #1: 515 notes (pending i=21 -> 49_999_980n) AND 3,020 notes
+        //    (pending i=2,500 -> 49_997_501n) MUST return the exact sponsored Max under production,
+        //    truncated, reversed, and omitted `achievableTotals`.
+        for (const [caseName, len, pendingIdx, sbi, expectedAmt] of [
+          ['codex515_i21', 515, 21, 1000n, 49_999_980n],
+          ['codex3020_i2500', 3020, 2500, 5000n, 49_997_501n],
         ] as const) {
-          const r = await solveExecMaxAcrossBudgets({
-            client: hybClient as never,
-            cluster: 'mainnet',
-            mint: WSOL_MINT,
-            feeModel: 'hybrid',
-            missingAtaCount: 0,
-            extraAtaMints: [],
-            budgets: [
-              {
-                budget: 50_000_000n,
-                omitNf1: false,
-                omitNf1For: () => false,
-                selectedTotalFor: codex515Sel,
-                ...(ach ? { achievableTotals: ach } : {}),
-                ...(withFinder
-                  ? {
-                      findPositiveChangeBelow: createExactPositiveChangeFinder(codex515, {
-                        stableBundleIndex: 1000n,
-                      }),
-                    }
-                  : {}),
-              },
-            ],
-            isCurrent: () => true,
-          })
-          if (r.bestAmt !== 49_999_980n) {
-            throw new Error(`R27 #1 regression (${label}): expected 49999980n, got ${r.bestAmt}`)
+          const ns = Array.from({ length: len }, (_, i) =>
+            mkR27Note(
+              i === 0 ? 30_000_000n : 20_000_001n - BigInt(i),
+              i,
+              BigInt(i === pendingIdx ? Number(sbi) : i),
+            ),
+          )
+          const selFn = (x: bigint) =>
+            selectInputNotes(ns, x, { stableBundleIndex: sbi })?.reduce((s, n) => s + n.amount, 0n) ?? 0n
+          const finderFn = createExactPositiveChangeFinder(ns, { stableBundleIndex: sbi })
+          const prodTot = collectAchievableSpendTotals(ns, 50_000_000n)
+          for (const [label, ach] of [
+            [`${caseName}_prod`, prodTot],
+            [`${caseName}_trunc`, prodTot.slice(0, 200)],
+            [`${caseName}_reversed`, [...prodTot].reverse()],
+            [`${caseName}_none`, undefined],
+          ] as const) {
+            const r = await solveExecMaxAcrossBudgets({
+              client: hybClient as never,
+              cluster: 'mainnet',
+              mint: WSOL_MINT,
+              feeModel: 'hybrid',
+              missingAtaCount: 0,
+              extraAtaMints: [],
+              budgets: [
+                {
+                  budget: 50_000_000n,
+                  omitNf1: false,
+                  omitNf1For: () => false,
+                  selectedTotalFor: selFn,
+                  findPositiveChangeBelow: finderFn,
+                  ...(ach ? { achievableTotals: ach } : {}),
+                },
+              ],
+              isCurrent: () => true,
+            })
+            if (r.bestAmt !== expectedAmt) {
+              throw new Error(`R28 #1 regression (${label}): expected ${expectedAmt}n, got ${r.bestAmt}`)
+            }
           }
         }
-        // 3) Deep 3,020-note wallet with single missing note at k=2,500 (past 1,024 linear prefix)
-        //    using exact white-box `createExactPositiveChangeFinder` (used by Web Vault Swap/Kamino Max)
+        // 3) Deep 3,020-note wallet with single missing note at k=2,500
         const deep3020 = [
           25_000_005n,
           ...Array.from({ length: 3020 }, (_, k) => k)
@@ -3935,7 +3988,7 @@ async function main() {
             }
           }
         }
-        // 5) 40,001-value contiguous-run control (black-box, no finder) -> 49_959_999n
+        // 5) 40,001-value contiguous-run control -> 49_959_999n
         const r40k = await solveExecMaxAcrossBudgets({
           client: hybClient as never,
           cluster: 'mainnet',
@@ -3949,6 +4002,7 @@ async function main() {
               omitNf1: false,
               omitNf1For: () => false,
               selectedTotalFor: (need: bigint) => (need >= 49_960_000n ? need : 49_960_000n),
+              findPositiveChangeBelow: plateauFinder(49_960_000n),
             },
           ],
           isCurrent: () => true,
@@ -3982,6 +4036,7 @@ async function main() {
               omitNf1: false,
               omitNf1For: () => false,
               selectedTotalFor: () => 25_000_000n,
+              findPositiveChangeBelow: createConstantBudgetPositiveChangeFinder(25_000_000n),
             },
           ],
           isCurrent: () => true,
@@ -4023,6 +4078,10 @@ async function main() {
               omitNf1: false,
               selectedTotalFor: pickMany,
               omitNf1For: () => false,
+              findPositiveChangeBelow: createExactPositiveChangeFinder(r23ManyNotes, {
+                strategy: 'privacy_consolidate',
+                stableBundleIndex: 1000n,
+              }),
               ...(totals ? { achievableTotals: totals } : {}),
             },
           ],

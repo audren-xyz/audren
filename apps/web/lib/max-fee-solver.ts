@@ -894,11 +894,13 @@ export interface ExecMaxBudgetSpec {
    */
   achievableTotals?: readonly bigint[]
   /**
-   * Optional white-box exact finder (e.g., `createExactPositiveChangeFinder`) returning the largest
-   * integer `c` with `floorExclusive < c <= upperCand` whose actual note selection retains positive
-   * change (`selectedTotalFor(c) > c`), or `0n` if none exists.
+   * Required exact finder returning the largest integer `c` with `floorExclusive < c <= upperCand`
+   * whose actual note selection retains positive change (`selectedTotalFor(c) > c`), or `0n` if
+   * none exists. Use `createExactPositiveChangeFinder(notes, opts)` for `OwnedNote[]` wallets,
+   * `createConstantBudgetPositiveChangeFinder(budget)` for constant/merged budgets, or
+   * `createExactPositiveChangeFinderFromTotals(exactTotals, maxCoverable)` for sorted exact sets.
    */
-  findPositiveChangeBelow?: (upperCand: bigint, floorExclusive: bigint) => bigint
+  findPositiveChangeBelow: (upperCand: bigint, floorExclusive: bigint) => bigint
 }
 
 // Codex R16 #1-#6 + R17 #1/#5: Unified exact ExecViaEscrow Max solver shared by Swap Max and Kamino Max.
@@ -1164,135 +1166,19 @@ export async function solveExecMaxAcrossBudgets(params: {
   let bestAmt = 0n
   let hydrated = false
 
-  // Codex R25 #1 + R26 #1 + Claude/Codex R27 #1: Find the largest candidate `<= upperCand`
-  // strictly above `floorExclusive` whose note selection retains >= 1 unit of change
-  // (`selectedTotalFor(c) > c`, triggering `outputCount = 2`):
-  // 0) Exact white-box `findPositiveChangeBelow` when supplied (O(log N) over exact selectable
-  //    matches for any wallet size / pending-note depth, verified via `selectedTotalFor`).
-  // 1) Exact 1,024-step linear prefix scan (never fooled by non-selectable superset pairs in
-  //    `achievableTotals` or interior pending notes within depth 1,024).
-  // 2) Only past 1,024 consecutive exact integers: verified-descending `achievableTotals` O(log M)
-  //    run skip -> unbounded O(log N) exponential backoff + plateau jump + binary search.
+  // Codex R25 #1 + R26 #1 + Claude/Codex R27 #1 + Codex R28 #1: Delegate directly to the budget's
+  // exact `findPositiveChangeBelow` oracle (zero finite step caps or heuristic skips) and verify
+  // the returned candidate against `b.selectedTotalFor(cand) > cand`.
   const findLargestPositiveChangeBelow = (
     b: ExecMaxBudgetSpec,
     upperCand: bigint,
     floorExclusive: bigint,
   ): bigint => {
     const hi = upperCand > U64_MAX ? U64_MAX : upperCand
-    const lo = floorExclusive + 1n
-    if (hi < lo) return 0n
-
-    if (b.findPositiveChangeBelow) {
-      const exactCand = b.findPositiveChangeBelow(hi, floorExclusive)
-      if (exactCand === 0n) return 0n
-      if (exactCand >= lo && exactCand <= hi && b.selectedTotalFor(exactCand) > exactCand) {
-        return exactCand
-      }
-    }
-
-    // Exact linear prefix scan: checks up to 1,024 consecutive integers downward before any skip
-    // heuristic so interior gaps (e.g., non-anchor pairs in `achievableTotals` or isolated pending
-    // notes in dense wallets) are never skipped.
-    let cur = hi
-    const linearLimit = hi - 1023n > lo ? hi - 1023n : lo
-    while (cur >= linearLimit) {
-      if (b.selectedTotalFor(cur) > cur) return cur
-      cur -= 1n
-    }
-    if (cur < lo) return 0n
-
-    // Given `foundPos` with `selectedTotalFor(foundPos) === foundSel > foundPos` and an upper
-    // bound `exactBound > foundPos` where `selectedTotalFor(exactBound) <= exactBound`, binary-
-    // search (with plateau jumps `sel - 1`) for the largest positive-change candidate below it.
-    const refineUpperBoundary = (foundPos: bigint, foundSel: bigint, exactBound: bigint): bigint => {
-      let bsLo = foundPos
-      let bsHi = exactBound - 1n
-      if (foundSel - 1n > bsLo && foundSel - 1n <= bsHi) {
-        const jumpCand = foundSel - 1n
-        if (b.selectedTotalFor(jumpCand) > jumpCand) {
-          bsLo = jumpCand
-        }
-      }
-      while (bsLo < bsHi) {
-        const mid = (bsLo + bsHi + 1n) >> 1n
-        const sel = b.selectedTotalFor(mid)
-        if (sel > mid) {
-          bsLo = mid
-          if (sel - 1n > bsLo && sel - 1n <= bsHi) {
-            const jumpCand = sel - 1n
-            if (b.selectedTotalFor(jumpCand) > jumpCand) {
-              bsLo = jumpCand
-            }
-          }
-        } else {
-          bsHi = mid - 1n
-        }
-      }
-      return bsLo
-    }
-
-    // Past 1,024 consecutive exact integers: O(log M) contiguous-run skip over `achievableTotals`
-    // (only when verified descending so reversed/ascending inputs cannot misfire).
-    const totals = b.achievableTotals
-    if (totals && totals.length > 0 && (totals.length === 1 || totals[0]! > totals[totals.length - 1]!)) {
-      let scanCur = cur
-      for (let hops = 0; hops < 64 && scanCur >= lo; hops++) {
-        if (b.selectedTotalFor(scanCur) > scanCur) return scanCur
-        let l = 0
-        let r = totals.length
-        while (l < r) {
-          const m = (l + r) >>> 1
-          if (totals[m]! > scanCur) l = m + 1
-          else r = m
-        }
-        if (l >= totals.length || totals[l]! !== scanCur) {
-          cur = scanCur
-          break
-        }
-        let runLo = l
-        let runHi = totals.length - 1
-        while (runLo < runHi) {
-          const m = (runLo + runHi + 1) >>> 1
-          if (totals[m]! === scanCur - BigInt(m - l)) runLo = m
-          else runHi = m - 1
-        }
-        const runEndVal = totals[runLo]!
-        if (runEndVal > scanCur) {
-          cur = scanCur
-          break
-        }
-        const checkVal = runEndVal < lo ? lo : runEndVal
-        if (checkVal < scanCur) {
-          const checkSel = b.selectedTotalFor(checkVal)
-          if (checkSel > checkVal) {
-            return refineUpperBoundary(checkVal, checkSel, scanCur)
-          }
-        }
-        const nextGap = runEndVal - 1n
-        if (nextGap < lo) return 0n
-        if (b.selectedTotalFor(nextGap) > nextGap) {
-          return nextGap
-        }
-        scanCur = nextGap - 1n
-        cur = scanCur
-      }
-      if (cur < lo) return 0n
-    }
-
-    // Unbounded O(log N) fallback for massive contiguous exact plateaus (e.g. 40,000+ values or
-    // U64_MAX ranges): exponential backoff downward from `cur`, then refine upper boundary.
-    let prevExact = cur
-    if (b.selectedTotalFor(prevExact) > prevExact) return prevExact
-    let stride = 1n
-    while (prevExact > lo) {
-      const probe = prevExact - stride >= lo ? prevExact - stride : lo
-      const sel = b.selectedTotalFor(probe)
-      if (sel > probe) {
-        return refineUpperBoundary(probe, sel, prevExact)
-      }
-      prevExact = probe
-      if (probe === lo) break
-      stride <<= 1n
+    if (hi <= floorExclusive) return 0n
+    const exactCand = b.findPositiveChangeBelow(hi, floorExclusive)
+    if (exactCand > floorExclusive && exactCand <= hi && b.selectedTotalFor(exactCand) > exactCand) {
+      return exactCand
     }
     return 0n
   }
@@ -1715,6 +1601,50 @@ export function formatKaminoMaxButtonLabel(params: {
   return `Max (${shown} ${params.symbol})`
 }
 
+export function createConstantBudgetPositiveChangeFinder(
+  budget: bigint,
+): (upperCand: bigint, floorExclusive: bigint) => bigint {
+  return (upperCand: bigint, floorExclusive: bigint): bigint => {
+    const hi = upperCand > U64_MAX ? U64_MAX : upperCand
+    const maxPos = budget > 0n ? budget - 1n : 0n
+    const cand = hi < maxPos ? hi : maxPos
+    return cand > floorExclusive ? cand : 0n
+  }
+}
+
+export function createExactPositiveChangeFinderFromTotals(
+  exactTotals: readonly bigint[],
+  maxCoverable: bigint,
+): (upperCand: bigint, floorExclusive: bigint) => bigint {
+  const cap = maxCoverable > U64_MAX ? U64_MAX : maxCoverable
+  const uniqueDesc = Array.from(new Set(exactTotals.filter((t) => t > 0n && t <= cap))).sort(
+    (a, b) => (a > b ? -1 : a < b ? 1 : 0),
+  )
+  return (upperCand: bigint, floorExclusive: bigint): bigint => {
+    const cappedHi = upperCand > U64_MAX ? U64_MAX : upperCand
+    const hi = cappedHi > cap ? cap : cappedHi
+    const lo = floorExclusive + 1n
+    if (hi < lo) return 0n
+    let l = 0
+    let r = uniqueDesc.length
+    while (l < r) {
+      const m = (l + r) >>> 1
+      if (uniqueDesc[m]! > hi) l = m + 1
+      else r = m
+    }
+    if (l >= uniqueDesc.length || uniqueDesc[l]! !== hi) return hi
+    let runLo = l
+    let runHi = uniqueDesc.length - 1
+    while (runLo < runHi) {
+      const m = (runLo + runHi + 1) >>> 1
+      if (uniqueDesc[m]! === hi - BigInt(m - l)) runLo = m
+      else runHi = m - 1
+    }
+    const gap = uniqueDesc[runLo]! - 1n
+    return gap >= lo ? gap : 0n
+  }
+}
+
 // Claude/Codex R27 #1: Exact O(N log N) pre-indexed finder matching `selectInputNotes`
 // (`packages/sdk/src/wallet-planner.ts:233-357`) across all three strategies (`privacy_consolidate`,
 // `economy`, `largest_first`), `preferredNote`, and `stableBundleIndex`.
@@ -1918,31 +1848,5 @@ export function createExactPositiveChangeFinder(
       exactTotalsDesc.push(c)
     }
   }
-  exactTotalsDesc.sort((a, b) => (a > b ? -1 : a < b ? 1 : 0))
-
-  return (upperCand: bigint, floorExclusive: bigint): bigint => {
-    const cappedHi = upperCand > U64_MAX ? U64_MAX : upperCand
-    const hi = cappedHi > maxCoverable ? maxCoverable : cappedHi
-    const lo = floorExclusive + 1n
-    if (hi < lo) return 0n
-    let l = 0
-    let r = exactTotalsDesc.length
-    while (l < r) {
-      const m = (l + r) >>> 1
-      if (exactTotalsDesc[m]! > hi) l = m + 1
-      else r = m
-    }
-    if (l >= exactTotalsDesc.length || exactTotalsDesc[l]! !== hi) {
-      return hi
-    }
-    let runLo = l
-    let runHi = exactTotalsDesc.length - 1
-    while (runLo < runHi) {
-      const m = (runLo + runHi + 1) >>> 1
-      if (exactTotalsDesc[m]! === hi - BigInt(m - l)) runLo = m
-      else runHi = m - 1
-    }
-    const gap = exactTotalsDesc[runLo]! - 1n
-    return gap >= lo ? gap : 0n
-  }
+  return createExactPositiveChangeFinderFromTotals(exactTotalsDesc, maxCoverable)
 }

@@ -187,6 +187,7 @@ import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   collectAchievableSpendTotals,
   computeBestKaminoMergedBudget,
+  createConstantBudgetPositiveChangeFinder,
   createExactPositiveChangeFinder,
   findLargestUnacceptableCandidate,
   formatKaminoMaxButtonLabel,
@@ -11048,6 +11049,7 @@ export function LiveWalletVault({
           selectedTotalFor: () => bestMergedBudget,
           omitNf1For: () => false,
           minSpendPlusFee: kaminoMaxPair,
+          findPositiveChangeBelow: createConstantBudgetPositiveChangeFinder(bestMergedBudget),
         })
       }
       if (kaminoMaxPair > 0n) {
