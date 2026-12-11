@@ -1481,10 +1481,15 @@ async function idbSet(
       }
     })
   } catch (idbWriteErr) {
-    try {
-      db.close()
-    } catch {
-      // ignore
+    // Codex R25 #2: Never close a caller-owned `existingDb` handle on write/abort error, or the
+    // loader's subsequent post-decryption clear-generation check will hit InvalidStateError and
+    // falsely treat an intact cache as empty.
+    if (ownsDb) {
+      try {
+        db.close()
+      } catch {
+        // ignore
+      }
     }
     if (isStaleClear()) {
       return { status: 'cleared' }

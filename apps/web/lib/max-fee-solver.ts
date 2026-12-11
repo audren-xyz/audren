@@ -924,25 +924,55 @@ export async function solveExecMaxAcrossBudgets(params: {
       e !== null &&
       (e as { code?: unknown }).code === 'AMOUNT_TOO_SMALL')
 
+  const isOptionalZeroFeeQuoteNotFound = (err: unknown): boolean => {
+    if (params.feeModel !== 'free' && params.feeModel !== 'offchain') return false
+    if (err instanceof AudrenGatewayError) {
+      return err.status === 404 || err.code === 'NOT_FOUND'
+    }
+    if (typeof err === 'object' && err !== null) {
+      const e = err as { status?: unknown; code?: unknown }
+      return e.status === 404 || e.code === 'NOT_FOUND'
+    }
+    return false
+  }
+
   const callQuote = async (
     amount: bigint | undefined,
     outputCount: 1 | 2,
     omitNf1: boolean,
-  ) =>
-    await params.client.getFeeQuote({
-      cluster: params.cluster,
-      op: 'exec_escrow',
-      mint: params.mint,
-      ...(amount !== undefined ? { amount: amount.toString() } : {}),
-      feeOnOutput: false,
-      outputCount,
-      omitNf1,
-      ...(params.missingAtaCount > 0
-        ? { missingAtaCount: params.missingAtaCount, extraAtaMints: params.extraAtaMints }
-        : {}),
-      ...(params.targetProgramId ? { targetProgramId: params.targetProgramId } : {}),
-      ...(params.pinnedRelayer ? { relayerPubkey: params.pinnedRelayer } : {}),
-    })
+  ): Promise<Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>> => {
+    try {
+      return await params.client.getFeeQuote({
+        cluster: params.cluster,
+        op: 'exec_escrow',
+        mint: params.mint,
+        ...(amount !== undefined ? { amount: amount.toString() } : {}),
+        feeOnOutput: false,
+        outputCount,
+        omitNf1,
+        ...(params.missingAtaCount > 0
+          ? { missingAtaCount: params.missingAtaCount, extraAtaMints: params.extraAtaMints }
+          : {}),
+        ...(params.targetProgramId ? { targetProgramId: params.targetProgramId } : {}),
+        ...(params.pinnedRelayer ? { relayerPubkey: params.pinnedRelayer } : {}),
+      })
+    } catch (err) {
+      // Codex R25 #3: Mirror Swap/Kamino submission (`gateway-v1.md:48`): `/v1/fee-quote` is
+      // optional on `free` and `offchain` gateways; a 404/`NOT_FOUND` means zero on-chain fee.
+      if (isOptionalZeroFeeQuoteNotFound(err)) {
+        return {
+          billingMode: 'sponsored',
+          feeMint: params.mint,
+          relayerFee: '0',
+          minFlatFeeUnits: '0',
+          feeBps: 0,
+          maxFeeBps: null,
+          reason: 'Zero-fee gateway (optional /v1/fee-quote not enabled).',
+        } as unknown as Awaited<ReturnType<AudrenGatewayClient['getFeeQuote']>>
+      }
+      throw err
+    }
+  }
 
   let sawAmountTooSmall = false
   const fetchTariff = async (
@@ -1128,6 +1158,22 @@ export async function solveExecMaxAcrossBudgets(params: {
   let bestAmt = 0n
   let hydrated = false
 
+  // Codex R25 #1: Find the largest candidate `<= upperCand` strictly above `floorExclusive` whose
+  // note selection retains >= 1 unit of change (`selectedTotalFor(c) > c`, triggering `outputCount = 2`)
+  // so hybrid micro-subsidy 2-output spends never miss a sponsored candidate 1 unit below an exact pair.
+  const findLargestPositiveChangeBelow = (
+    b: ExecMaxBudgetSpec,
+    upperCand: bigint,
+    floorExclusive: bigint,
+  ): bigint => {
+    let cur = upperCand > U64_MAX ? U64_MAX : upperCand
+    for (let steps = 0; steps < 512 && cur > floorExclusive; steps++) {
+      if (b.selectedTotalFor(cur) > cur) return cur
+      cur -= 1n
+    }
+    return 0n
+  }
+
   // Codex R17 #1 + R18 #1/#2/#5: Verify any extrapolated candidate live; clamp to U64_MAX; if a
   // flat-floor probe hid a flat toll, re-solve from the revealing live quote and live-verify that too!
   const verifyAndCommitCandidate = async (
@@ -1167,6 +1213,12 @@ export async function solveExecMaxAcrossBudgets(params: {
       const refinedSpCand = refinedSp > U64_MAX ? U64_MAX : refinedSp
       if (refinedSpCand > bestAmt && refinedSpCand !== cand) {
         await verifyAndCommitCandidate(refinedSpCand, b, twoOutBudget, false)
+        if (b.selectedTotalFor(refinedSpCand) === refinedSpCand && refinedSpCand > bestAmt + 1n) {
+          const refPosChange = findLargestPositiveChangeBelow(b, refinedSpCand - 1n, bestAmt)
+          if (refPosChange > bestAmt) {
+            await verifyAndCommitCandidate(refPosChange, b, twoOutBudget, false)
+          }
+        }
       }
     }
   }
@@ -1237,11 +1289,19 @@ export async function solveExecMaxAcrossBudgets(params: {
       if (
         t2.fq.billingMode === 'sponsored' &&
         !t2.usedFallback &&
-        b.selectedTotalFor(probe2Amt) > probe2Amt &&
         (b.minSpendPlusFee === undefined || probe2Amt > b.minSpendPlusFee)
       ) {
-        if (probe2Amt > bestAmt) bestAmt = probe2Amt
-        continue
+        if (b.selectedTotalFor(probe2Amt) > probe2Amt) {
+          if (probe2Amt > bestAmt) bestAmt = probe2Amt
+          continue
+        }
+        // Codex R25 #1: `probe2Amt` itself matched an exact note/pair total (0 change -> 1-output),
+        // so probe the largest `c < probe2Amt` with positive change (`selectedTotalFor(c) > c`),
+        // which triggers 2-output hybrid micro-sponsorship at zero fee.
+        const posChangeSponsored = findLargestPositiveChangeBelow(b, probe2Amt - 1n, bestAmt)
+        if (posChangeSponsored > bestAmt) {
+          await verifyAndCommitCandidate(posChangeSponsored, b, twoOutBudget, true)
+        }
       }
 
       // 2a) Paid 2-output max <= min(twoOutBudget, U64_MAX) (live-verified + refined if flat-floor hid toll)
@@ -1275,10 +1335,16 @@ export async function solveExecMaxAcrossBudgets(params: {
           ? solveMaxSponsoredInputFromQuote(b.budget, t1.quotedAmt, t1.fq, params.mint)
           : 0n
         const spCand1 = rawSp1 > U64_MAX ? U64_MAX : rawSp1
-        const spCandidates: bigint[] = []
-        if (spCand2 > bestAmt) spCandidates.push(spCand2)
-        if (spCand1 > bestAmt && spCand1 !== spCand2) spCandidates.push(spCand1)
-        spCandidates.sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
+        const spCandSet = new Set<bigint>()
+        if (spCand2 > bestAmt) {
+          spCandSet.add(spCand2)
+          if (b.selectedTotalFor(spCand2) === spCand2 && spCand2 > bestAmt + 1n) {
+            const pos2 = findLargestPositiveChangeBelow(b, spCand2 - 1n, bestAmt)
+            if (pos2 > bestAmt) spCandSet.add(pos2)
+          }
+        }
+        if (spCand1 > bestAmt) spCandSet.add(spCand1)
+        const spCandidates = Array.from(spCandSet).sort((a, c) => (a > c ? -1 : a < c ? 1 : 0))
         for (const spCand of spCandidates) {
           if (spCand <= bestAmt) break
           // Codex R18 #2/#3: Always verify hybrid candidates through `verifyAndCommitCandidate` so

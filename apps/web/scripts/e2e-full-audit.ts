@@ -2644,6 +2644,7 @@ async function main() {
           })
           return req
         }
+        let dbClosed = false
         const db = {
           objectStoreNames: { contains: (s: string) => idbStores.has(s) },
           createObjectStore: (s: string) => {
@@ -2651,6 +2652,13 @@ async function main() {
             return {}
           },
           transaction: (_stores: string | string[], mode = 'readonly') => {
+            // Codex R25 #2: Mirror real IndexedDB / fake-indexeddb@6.2.9 — opening a transaction on
+            // a closed IDBDatabase handle MUST throw InvalidStateError so premature close bugs fail loudly.
+            if (dbClosed) {
+              const e = new Error('InvalidStateError: The database connection is closing.')
+              e.name = 'InvalidStateError'
+              throw e
+            }
             const tx: Record<string, unknown> = {
               oncomplete: null,
               onerror: null,
@@ -2731,7 +2739,9 @@ async function main() {
             }
             return tx
           },
-          close: () => {},
+          close: () => {
+            dbClosed = true
+          },
         }
         queueMicrotask(() => {
           req.result = db
@@ -3024,6 +3034,48 @@ async function main() {
           if (calls !== 1 || addedRecords < 1 || loadedVal !== expected || idbOnlyVal !== expected) {
             throw new Error(
               `R24 #5 regression (${kind}): calls=${calls} added=${addedRecords} loaded=${String(loadedVal)} idbOnly=${String(idbOnlyVal)}`,
+            )
+          }
+
+          // R25 #2: Aborting the lazy-migration write (`failPutQuota = true`) MUST NOT close the
+          // loader's shared `openDb` handle; intact wallet data must still load cleanly on that call!
+          const abortScope = `r25-abort-mig-${kind}`
+          writableLsMap.clear()
+          ;(globalThis.window as { indexedDB?: unknown }).indexedDB = undefined
+          ;(globalThis as { indexedDB?: unknown }).indexedDB = undefined
+          if (kind === 'store') {
+            await tA.saveEncryptedCompactStore(vKeys, 'mainnet', 0, makeSt(826n), abortScope)
+          } else {
+            await tA.saveEncryptedMintMeta(
+              vKeys,
+              'mainnet',
+              0,
+              {
+                [usdcMint]: {
+                  symbol: 'USDC',
+                  name: 'USDC',
+                  decimals: 6,
+                  tokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+                },
+              },
+              abortScope,
+            )
+          }
+          ;(globalThis.window as { indexedDB?: unknown }).indexedDB = fakeIndexedDB
+          ;(globalThis as { indexedDB?: unknown }).indexedDB = fakeIndexedDB
+          failPutQuota = true
+          let abortedLoadVal: unknown
+          try {
+            abortedLoadVal =
+              kind === 'store'
+                ? (await tA.loadEncryptedCompactStore(vKeys, 'mainnet', 0, abortScope))?.birthdaySlot
+                : (await tA.loadEncryptedMintMeta(vKeys, 'mainnet', 0, abortScope))[usdcMint]?.symbol
+          } finally {
+            failPutQuota = false
+          }
+          if (abortedLoadVal !== expected) {
+            throw new Error(
+              `R25 #2 regression (${kind}): aborted lazy migration closed shared IDB handle (got ${String(abortedLoadVal)}, expected ${String(expected)})`,
             )
           }
         }
@@ -3578,6 +3630,83 @@ async function main() {
           if (res12.bestAmt !== 150_000_000n) {
             throw new Error(`R24 #1 regression (${label}): expected 150000000, got ${res12.bestAmt}`)
           }
+        }
+      }
+
+      // R25 #1: Hybrid Swap Max with [30M, 20M, 19_999_999] (1-out floor 1_671_590, 2-out floor
+      // 2_579_932, 450 bps cap, micro-subsidy enabled) MUST find sponsored 2-output 49_999_998n
+      // (1 lamport below exact pair 49_999_999n) instead of falling back to paid 1-output 48_328_410n.
+      {
+        const hybTotals = [19_999_999n, 20_000_000n, 30_000_000n, 39_999_999n, 49_999_999n, 50_000_000n]
+        const hybSel = (a: bigint) => hybTotals.find((t) => t >= a) ?? 0n
+        const hybClient = {
+          async getFeeQuote(req: { amount?: string; outputCount?: number }) {
+            const floor = (req.outputCount ?? 2) === 1 ? 1_671_590n : 2_579_932n
+            const amt = BigInt(req.amount ?? '50000000')
+            const paid = floor <= (amt * 450n) / 10_000n
+            return {
+              feeMint: WSOL_MINT,
+              billingMode: paid ? ('self_paying' as const) : ('sponsored' as const),
+              relayerFee: String(paid ? floor : 0n),
+              minFlatFeeUnits: String(paid ? floor : 0n),
+              feeBps: 0,
+              maxFeeBps: 450,
+            }
+          },
+        }
+        const resHyb = await solveExecMaxAcrossBudgets({
+          client: hybClient as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: 'hybrid',
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 50_000_000n,
+              omitNf1: false,
+              omitNf1For: () => false,
+              selectedTotalFor: hybSel,
+              achievableTotals: [...hybTotals].reverse(),
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (resHyb.bestAmt !== 49_999_998n) {
+          throw new Error(`R25 #1 regression: expected 49999998n, got ${resHyb.bestAmt}`)
+        }
+      }
+
+      // R25 #3: Compliant `free` and `offchain` gateways returning 404/NOT_FOUND on optional
+      // `/v1/fee-quote` (`gateway-v1.md:48`) MUST succeed with full zero-fee max in Swap/Kamino Max.
+      for (const fm of ['free', 'offchain'] as const) {
+        const disabledQuoteClient = {
+          async getFeeQuote() {
+            const e = new Error('Fee quotes disabled.') as Error & { code?: string; status?: number }
+            e.code = 'NOT_FOUND'
+            e.status = 404
+            throw e
+          },
+        }
+        const resFree = await solveExecMaxAcrossBudgets({
+          client: disabledQuoteClient as never,
+          cluster: 'mainnet',
+          mint: WSOL_MINT,
+          feeModel: fm,
+          missingAtaCount: 0,
+          extraAtaMints: [],
+          budgets: [
+            {
+              budget: 25_000_000n,
+              omitNf1: false,
+              omitNf1For: () => false,
+              selectedTotalFor: () => 25_000_000n,
+            },
+          ],
+          isCurrent: () => true,
+        })
+        if (resFree.bestAmt !== 25_000_000n) {
+          throw new Error(`R25 #3 regression (${fm} 404): expected 25000000n, got ${resFree.bestAmt}`)
         }
       }
 

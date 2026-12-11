@@ -108,7 +108,13 @@ import {
   dummyOutputWitness,
 } from '../packages/sdk/dist/prover-entry.js';
 
-const fromBase64 = (s) => new Uint8Array(Buffer.from(s, 'base64'));
+const STRICT_BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+const fromBase64 = (s, label = 'base64') => {
+  if (typeof s !== 'string' || s.length % 4 !== 0 || !STRICT_BASE64_RE.test(s)) {
+    throw new Error(`Malformed base64 payload for ${label}`);
+  }
+  return new Uint8Array(Buffer.from(s, 'base64'));
+};
 const toBase64 = (b) => Buffer.from(b).toString('base64');
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MAINNET_GENESIS_HASH = '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d';
@@ -294,7 +300,7 @@ async function getAccountRaw(pubkey, commitment = 'confirmed') {
     throw new Error(`RPC getAccountInfo returned malformed account row for ${pubkey}`);
   }
   return {
-    data: fromBase64(res.value.data[0]),
+    data: fromBase64(res.value.data[0], `account(${pubkey})`),
     owner: res.value.owner,
     lamports: toExactBigInt(res.value.lamports, `account(${pubkey}).lamports`),
   };
@@ -1023,22 +1029,29 @@ async function buildFundedAutoOpenPages(treeHeader, counts) {
     );
   }
   const STRICT_B64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+  const BASE58_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
+  const U64_MAX = 0xffff_ffff_ffff_ffffn;
   const parseRpcAccountRecord = (acc, label) => {
     if (acc === null) return null;
     if (typeof acc !== 'object' || Array.isArray(acc)) {
       throw new Error(`Malformed getMultipleAccounts entry for ${label}`);
     }
-    if (typeof acc.owner !== 'string' || acc.owner.length === 0) {
+    // Codex R25 #6: Reject whitespace/non-Base58 owners and out-of-u64 lamports fail-closed.
+    if (
+      typeof acc.owner !== 'string' ||
+      !BASE58_RE.test(acc.owner) ||
+      (acc.owner !== PROGRAM_ID && (acc.owner.length < 32 || acc.owner.length > 44))
+    ) {
       throw new Error(`Missing or malformed owner on getMultipleAccounts entry for ${label}`);
     }
     const rawLamp = acc.lamports;
     let lamports;
-    if (typeof rawLamp === 'bigint' && rawLamp >= 0n) {
+    if (typeof rawLamp === 'bigint' && rawLamp >= 0n && rawLamp <= U64_MAX) {
       lamports = rawLamp;
     } else if (typeof rawLamp === 'number' && Number.isSafeInteger(rawLamp) && rawLamp >= 0) {
       lamports = BigInt(rawLamp);
     } else {
-      throw new Error(`Missing or malformed lamports on getMultipleAccounts entry for ${label}`);
+      throw new Error(`Missing or malformed u64 lamports on getMultipleAccounts entry for ${label}`);
     }
     if (
       !Array.isArray(acc.data) ||

@@ -10278,10 +10278,11 @@ export function LiveWalletVault({
     () => kaminoNotes.reduce((s, n) => s + n.amount, 0n),
     [kaminoNotes],
   )
-  // Codex R23 #6 + R24 #6: Compute the exact maximum amount reachable within
-  // `MAX_AUTO_CONSOLIDATION_ROUNDS` (at up to 2 merges/round, respecting any pinned note) once and
-  // share it between the Max button label and `handleClickMaxKamino` so the button never advertises
-  // more than clicking it can fill.
+  // Codex R23 #6 + R24 #6 + Claude/Codex R25 #4: Compute the exact maximum amount reachable in
+  // Direct Self-Pay within `MAX_AUTO_CONSOLIDATION_ROUNDS` (at up to 2 merges/round, respecting any
+  // pinned note) and share it between the Direct Max button label and `handleClickMaxKamino`.
+  // In Gateway mode (`useRelayer && kaminoNotes.length > 2`), consolidation limits and fees depend
+  // on live `/v1/info` + `/v1/fee-quote`, so the button displays plain `Max` instead of overstating.
   const kaminoDirectReachableMax = useMemo(() => {
     if (kaminoPinnedKey && !kaminoPreferredNote) return 0n
     if (kaminoNotes.length <= 2) return kaminoMaxPair
@@ -16259,7 +16260,9 @@ export function LiveWalletVault({
                           >
                             {quotingMaxKamino
                               ? 'Quoting max…'
-                              : `Max (${formatUnits(kaminoDirectReachableMax, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
+                              : useRelayer && kaminoNotes.length > 2
+                                ? 'Max'
+                                : `Max (${formatUnits(useRelayer ? kaminoMaxPair : kaminoDirectReachableMax, 6)} ${getTokenMeta(kaminoInMint).symbol})`}
                           </button>
                         )}
                       </div>

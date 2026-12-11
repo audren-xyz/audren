@@ -1127,15 +1127,17 @@ EOF
       exit 1
     fi
     local existing_rel_target="" existing_rel_id="" existing_asset_names=""
-    existing_rel_target="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); t=d.get("target_commitish"); assert isinstance(t,str) and t.strip(); print(t.strip())' <<<"$existing_rel_json")" || {
+    # Codex R24 #8 + R25 #7: Use explicit `sys.exit(1)` checks (never `assert`, which Python `-O`
+    # / `PYTHONOPTIMIZE` strips) and reject booleans / malformed asset records fail-closed.
+    existing_rel_target="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); t=d.get("target_commitish") if isinstance(d,dict) else None; (isinstance(t,str) and t.strip()) or sys.exit(1); print(t.strip())' <<<"$existing_rel_json")" || {
       echo "Error: existing GitHub Release ${tag} metadata missing target_commitish; refusing to edit." >&2
       exit 1
     }
-    existing_rel_id="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); i=d.get("id"); assert isinstance(i,int) and not isinstance(i,bool) and i>0; print(i)' <<<"$existing_rel_json")" || {
+    existing_rel_id="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); i=d.get("id") if isinstance(d,dict) else None; (isinstance(i,int) and not isinstance(i,bool) and i>0) or sys.exit(1); print(i)' <<<"$existing_rel_json")" || {
       echo "Error: existing GitHub Release ${tag} metadata missing numeric id; refusing to edit." >&2
       exit 1
     }
-    existing_asset_names="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); a=d.get("assets"); assert isinstance(a,list) and all(isinstance(x,dict) and isinstance(x.get("name"),str) and x["name"].strip() for x in a); print("\n".join(x["name"] for x in a))' <<<"$existing_rel_json")" || {
+    existing_asset_names="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); a=d.get("assets") if isinstance(d,dict) else None; (isinstance(a,list) and all(isinstance(x,dict) and isinstance(x.get("name"),str) and x["name"].strip() for x in a)) or sys.exit(1); print("\n".join(x["name"] for x in a))' <<<"$existing_rel_json")" || {
       echo "Error: existing GitHub Release ${tag} metadata missing valid assets array; refusing to upload assets." >&2
       exit 1
     }
@@ -1304,7 +1306,9 @@ const requireOwnedBytes = (acc, label, addr) => {
     !Array.isArray(acc.data) ||
     acc.data.length !== 2 ||
     typeof acc.data[0] !== 'string' ||
-    acc.data[1] !== 'base64'
+    acc.data[1] !== 'base64' ||
+    acc.data[0].length % 4 !== 0 ||
+    !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(acc.data[0])
   ) {
     throw new Error(`${label} (${addr}) is not initialized or has invalid base64 RPC data on ${cluster}`);
   }
@@ -2206,10 +2210,10 @@ async function main() {
       const pDelta = postBals[pIdx] - preBals[pIdx];
       if (pDelta === 0n) continue;
       const pageAccRes = await rpc('getAccountInfo', [pagePda, { encoding: 'base64', commitment: 'finalized' }]);
-      if (!pageAccRes?.value?.data?.[0]) {
-        throw new Error(`Withdrawal ${wd.signature} created OpenPage PDA ${pagePda} missing on-chain`);
-      }
-      const pageLen = Buffer.from(pageAccRes.value.data[0], 'base64').length;
+      const pageLen = decodeStrictBase64Data(
+        pageAccRes?.value,
+        `Withdrawal ${wd.signature} created OpenPage PDA ${pagePda}`,
+      ).length;
       const expectedPageRent = await rentFloorAtSlot(pageLen);
       const expectedPageDeficit = preBals[pIdx] < expectedPageRent ? expectedPageRent - preBals[pIdx] : 0n;
       if (postBals[pIdx] !== preBals[pIdx] + expectedPageDeficit) {
