@@ -5152,7 +5152,7 @@ async function main() {
       {
         const { computeToken2022NetAmount } = await import('@audren-xyz/sdk')
         const grossMin = computeSwapGrossMinOut(2n, 50, '2')
-        const netAfterT22 = computeToken2022NetAmount(grossMin, { bps: 100n, maxFee: 1n })
+        const netAfterT22 = computeToken2022NetAmount(grossMin, { epoch: 0n, bps: 100n, maxFee: 1n })
         if (grossMin !== 2n || netAfterT22 !== 1n) {
           throw new Error(
             `Codex R35 #4 regression: expected grossMin=2n & netAfterT22=1n, got grossMin=${grossMin} net=${netAfterT22}`,
