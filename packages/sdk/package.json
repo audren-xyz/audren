@@ -59,8 +59,8 @@
     "./idl/anchor.json": "./idl/audren.anchor.json"
   },
   "dependencies": {
-    "@noble/curves": "^2.4.0",
-    "@noble/hashes": "^2.4.0",
+    "@noble/curves": "^2.5.0",
+    "@noble/hashes": "^2.5.0",
     "@noble/post-quantum": "^0.8.0"
   },
   "scripts": {
