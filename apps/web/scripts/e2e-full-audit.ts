@@ -12,6 +12,7 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
   checkGatewayExecRouteCompatibility,
+  decidePendingSubmissionResolution,
   ensureAllowedEscrowShard,
   getAllowedGatewayEscrowShards,
   parsePersistedPendingSubmission,
@@ -5655,9 +5656,15 @@ async function main() {
       cluster: 'mainnet',
       nf0Pda: '11111111111111111111111111111111',
       conflict: false,
+      spentUnconfirmed: false,
     })
     const parsedWithdraw = parsePersistedPendingSubmission(persistedWithdraw, 'mainnet')
-    if (!parsedWithdraw || parsedWithdraw.state.mode !== 'withdraw' || parsedWithdraw.needsRewrite) {
+    if (
+      !parsedWithdraw ||
+      parsedWithdraw.state.mode !== 'withdraw' ||
+      parsedWithdraw.state.spentUnconfirmed !== false ||
+      parsedWithdraw.needsRewrite
+    ) {
       throw new Error('Round 43 #1: failed to round-trip withdraw pending submission state')
     }
     const parsedLegacy = parsePersistedPendingSubmission(
@@ -5737,6 +5744,84 @@ async function main() {
       confirmedAfterConflict.summary.includes('Conflict detected')
     ) {
       throw new Error('Round 43 #1: confirmed resolution after conflict must clear conflict text cleanly')
+    }
+
+    // Round 44 #1: Unconfirmed/missing signature + spent note must stay visibly pending (NEVER Failed on Solana)
+    for (const mode of ['send', 'withdraw'] as const) {
+      for (const txStatus of [
+        { found: false, confirmed: false, failed: false },
+        { found: true, confirmed: false, failed: false },
+      ]) {
+        const decision = decidePendingSubmissionResolution({ txStatus, nfSpentOnChain: true })
+        if (decision !== 'spent_unconfirmed') {
+          throw new Error(
+            `Round 44 #1: expected spent_unconfirmed for ${mode} ${JSON.stringify(txStatus)}, got ${decision}`,
+          )
+        }
+        const pendingRec = {
+          kind: mode === 'send' ? 'Transact Private Transfer (0x14)' : 'Transact Withdraw (0x14)',
+          category: mode,
+          signature: 'SigP4444444444444444444444444444444444444444',
+          cluster: 'mainnet' as const,
+          relayed: true,
+          pending: true,
+          failed: false,
+          settledSummary: mode === 'send' ? 'Sent 0.1 SOL privately' : 'Withdrew 0.1 SOL as native SOL',
+          summary: 'Broadcast outcome is pending confirmation…',
+        }
+        const intermediate = reconcileReceiptWithPendingOutcome(
+          pendingRec,
+          pendingRec.signature,
+          decision,
+          mode,
+        )
+        if (!intermediate || !intermediate.pending || intermediate.failed) {
+          throw new Error(`Round 44 #1: ${mode} spent_unconfirmed receipt must stay pending=true, failed=false`)
+        }
+        if (/failed|another transaction|no funds/i.test(intermediate.summary)) {
+          throw new Error(`Round 44 #1: ${mode} spent_unconfirmed must not attribute failure/conflict`)
+        }
+        const laterDecision = decidePendingSubmissionResolution({
+          txStatus: { found: true, confirmed: true, failed: false },
+          nfSpentOnChain: true,
+        })
+        if (laterDecision !== 'confirmed') {
+          throw new Error('Round 44 #1: subsequent confirmed status must resolve to confirmed')
+        }
+        const settled = reconcileReceiptWithPendingOutcome(
+          intermediate,
+          pendingRec.signature,
+          laterDecision,
+          mode,
+        )
+        if (!settled || settled.pending || settled.failed || settled.summary !== pendingRec.settledSummary) {
+          throw new Error(`Round 44 #1: ${mode} confirmation after spent_unconfirmed must restore settledSummary`)
+        }
+      }
+      if (
+        decidePendingSubmissionResolution({
+          txStatus: { found: true, confirmed: true, failed: true },
+          nfSpentOnChain: false,
+        }) !== 'failed'
+      ) {
+        throw new Error('Round 44 #1: explicit failure with unspent note must resolve to failed')
+      }
+      if (
+        decidePendingSubmissionResolution({
+          txStatus: { found: true, confirmed: true, failed: true },
+          nfSpentOnChain: true,
+        }) !== 'conflict'
+      ) {
+        throw new Error('Round 44 #1: explicit failure with spent note must resolve to conflict')
+      }
+      if (
+        decidePendingSubmissionResolution({
+          txStatus: { found: false, confirmed: false, failed: false },
+          nfSpentOnChain: false,
+        }) !== 'still_pending'
+      ) {
+        throw new Error('Round 44 #1: unconfirmed status with unspent note must remain still_pending')
+      }
     }
     const newerReceipt = {
       ...pendingSendReceipt,

@@ -165,15 +165,17 @@ const preIxCheck = checkGatewayPreIxCompatibility(info, optionalPreInstructions)
 
 // Explicitly choose Gateway vs Direct Self-Pay BEFORE binding ctx_hash (Direct Self-Pay
 // uses your connected wallet as the public Solana fee payer):
-const useGateway = targetAllowed && preIxCheck.compatible && Boolean(info.relayerPubkey);
+let gatewayIncompatReason: string | null = null;
+if (!info.relayerPubkey) {
+  gatewayIncompatReason = 'Gateway missing fee payer for cluster.';
+} else if (!targetAllowed) {
+  gatewayIncompatReason = 'Gateway policy excludes target program.';
+} else if (!preIxCheck.compatible) {
+  gatewayIncompatReason = \`Gateway policy rejected required pre-ix: \${preIxCheck.reason}\`;
+}
+const useGateway = gatewayIncompatReason === null;
 if (!useGateway && !directSelfPayWalletPubkey) {
-  throw new Error(
-    !info.relayerPubkey
-      ? 'Gateway missing fee payer for cluster; pick another Gateway or enable Direct Self-Pay.'
-      : !targetAllowed
-        ? 'Gateway policy excludes target program; pick another Gateway or enable Direct Self-Pay.'
-        : \`Gateway policy rejected required pre-ix: \${preIxCheck.reason}\`,
-  );
+  throw new Error(\`\${gatewayIncompatReason} Pick another Gateway or enable Direct Self-Pay.\`);
 }
 const effectivePayer = useGateway ? info.relayerPubkey! : directSelfPayWalletPubkey!;
 
@@ -386,9 +388,19 @@ if (gate && gate.challengeBucketSec) {
   const authedGateway = new AudrenGatewayClient('https://gateway.myapp.example', {
     holdingsProof: encodeBalanceProofHeader(gwProof),
   });
-  // Verify the Gateway accepts the Mode 3 proof header on an authenticated call:
-  const authedInfo = await authedGateway.getInfo();
-  console.log('VIP gateway accepted proof · feeModel:', authedInfo.feeModel);
+  // Discovery (/v1/info) omits the proof header; send a policy-evaluated request (such as
+  // /v1/fee-quote or /v1/relay/submit) to confirm the Gateway accepted your Mode 3 proof:
+  const vipQuote = await authedGateway.getFeeQuote({
+    cluster: 'mainnet',
+    op: 'transfer',
+    mint: gate.mint,
+  });
+  console.log(
+    'VIP gateway evaluated Mode 3 proof on /v1/fee-quote · billingMode:',
+    vipQuote.billingMode,
+    'relayerFee:',
+    vipQuote.relayerFee,
+  );
 }`,
   },
   bearer: {

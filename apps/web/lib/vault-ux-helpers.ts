@@ -21,10 +21,50 @@ export interface PendingSubmissionState {
   signature: string | null
   cluster: VaultCluster
   nf0Pda: string
+  /** True ONLY when the submitted signature explicitly failed on-chain while the input note was spent by another tx. */
   conflict?: boolean
+  /** True when the input note is already observed spent on-chain while our tx status is still unconfirmed or missing a signature. */
+  spentUnconfirmed?: boolean
 }
 
-export type PendingResolutionOutcome = 'confirmed' | 'failed' | 'conflict'
+export type PendingResolutionOutcome = 'confirmed' | 'failed' | 'conflict' | 'spent_unconfirmed'
+export type PendingCheckDecision = PendingResolutionOutcome | 'still_pending'
+
+export interface PendingTxStatusLike {
+  found?: boolean
+  confirmed: boolean
+  failed: boolean
+}
+
+/**
+ * Determine how to reconcile a pending Send or Withdraw given RPC signature status
+ * and whether `nf0Pda` is observed spent on-chain.
+ *
+ * Critical invariant:
+ * - Observing `nf0Pda` spent while `txStatus` is missing (`found: false`) or still
+ *   unconfirmed (`confirmed: false, failed: false`) does NOT prove our transaction
+ *   failed or was beat by another spend. It returns `'spent_unconfirmed'` so the
+ *   retry guard stays active AND the receipt remains visibly pending (never
+ *   mislabeled as "Failed on Solana").
+ * - `'conflict'` is returned ONLY when our transaction explicitly failed on-chain
+ *   (`txStatus.failed === true`) while the input note was spent by another transaction.
+ */
+export function decidePendingSubmissionResolution(params: {
+  txStatus?: PendingTxStatusLike | null
+  nfSpentOnChain: boolean
+}): PendingCheckDecision {
+  const { txStatus, nfSpentOnChain } = params
+  if (txStatus && txStatus.confirmed && !txStatus.failed) {
+    return 'confirmed'
+  }
+  if (txStatus && txStatus.failed) {
+    return nfSpentOnChain ? 'conflict' : 'failed'
+  }
+  if (nfSpentOnChain) {
+    return 'spent_unconfirmed'
+  }
+  return 'still_pending'
+}
 
 /**
  * Serialize ONLY minimal reconciliation identifiers (zero plaintext recipient,
@@ -38,6 +78,7 @@ export function serializePersistedPendingSubmission(state: PendingSubmissionStat
     cluster: state.cluster,
     nf0Pda: state.nf0Pda,
     conflict: Boolean(state.conflict),
+    spentUnconfirmed: Boolean(state.spentUnconfirmed),
   })
 }
 
@@ -60,10 +101,20 @@ export function parsePersistedPendingSubmission(
       cluster: expectedCluster,
       nf0Pda: parsed.nf0Pda,
       conflict: Boolean(parsed.conflict),
+      spentUnconfirmed: Boolean(parsed.spentUnconfirmed),
     }
-    const allowedKeys = new Set(['mode', 'signature', 'cluster', 'nf0Pda', 'conflict'])
+    const allowedKeys = new Set([
+      'mode',
+      'signature',
+      'cluster',
+      'nf0Pda',
+      'conflict',
+      'spentUnconfirmed',
+    ])
     const needsRewrite =
-      rawMode === undefined || Object.keys(parsed).some((k) => !allowedKeys.has(k))
+      rawMode === undefined ||
+      parsed.spentUnconfirmed === undefined ||
+      Object.keys(parsed).some((k) => !allowedKeys.has(k))
     return { state, needsRewrite }
   } catch {
     return null
@@ -79,8 +130,9 @@ export function parsePersistedPendingSubmission(
  *   leaves the newer receipt completely untouched.
  * - Confirmed outcomes flip `pending: false, failed: false` and restore `settledSummary`
  *   when captured at broadcast time.
- * - Failed and conflict outcomes flip `pending: false, failed: true` so a failed
- *   transaction is never mislabeled as confirmed.
+ * - `'spent_unconfirmed'` keeps `pending: true, failed: false` so an unresolved tx
+ *   whose note is observed spent is NEVER mislabeled as "Failed on Solana".
+ * - Explicit `'failed'` and `'conflict'` outcomes flip `pending: false, failed: true`.
  */
 export function reconcileReceiptWithPendingOutcome(
   currentReceipt: StoryboardReceipt | null,
@@ -105,12 +157,20 @@ export function reconcileReceiptWithPendingOutcome(
       summary: currentReceipt.settledSummary ?? fallbackSummary,
     }
   }
+  if (outcome === 'spent_unconfirmed') {
+    return {
+      ...currentReceipt,
+      pending: true,
+      failed: false,
+      summary: `The input note is already marked spent on-chain while confirmation for this ${actionLabel} is still pending on RPC. Keep waiting before retrying; verify on Solscan and sync again shortly.`,
+    }
+  }
   if (outcome === 'conflict') {
     return {
       ...currentReceipt,
       pending: false,
       failed: true,
-      summary: `Conflict detected: this ${actionLabel} transaction did not confirm, while its input note was spent by another transaction. Sync your vault and ${verifyTarget} before retrying.`,
+      summary: `Conflict detected: this ${actionLabel} transaction failed on Solana, while its input note was spent by another transaction. Sync your vault and ${verifyTarget} before retrying.`,
     }
   }
   return {

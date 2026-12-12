@@ -187,6 +187,7 @@ import {
 } from '@/lib/audren-prover'
 import {
   checkGatewayExecRouteCompatibility,
+  decidePendingSubmissionResolution,
   ensureAllowedEscrowShard,
   getAllowedGatewayEscrowShards,
   parsePersistedPendingSubmission,
@@ -3714,7 +3715,11 @@ export function LiveWalletVault({
             try {
               const txStatus = await checkTxStatusViaWorker(targetCluster, curPendingSend.signature)
               if (!(await isSyncValid())) return
-              if (txStatus.confirmed && !txStatus.failed) {
+              const resolution = decidePendingSubmissionResolution({
+                txStatus,
+                nfSpentOnChain: nfSpentInStore,
+              })
+              if (resolution === 'confirmed') {
                 setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
                 setLastReceipt((prev) =>
                   reconcileReceiptWithPendingOutcome(
@@ -3735,34 +3740,19 @@ export function LiveWalletVault({
                   setPaymentRequestBanner(null)
                   paymentRequestRef.current = null
                 }
-              } else if (txStatus.failed) {
-                if (nfSpentInStore) {
-                  setPendingInvoiceSend(
-                    { ...curPendingSend, conflict: true },
-                    { vaultAddress: activeKeys.address },
-                  )
-                  setLastReceipt((prev) =>
-                    reconcileReceiptWithPendingOutcome(
-                      prev,
-                      curPendingSend.signature,
-                      'conflict',
-                      curPendingSend.mode,
-                    ),
-                  )
-                } else {
-                  setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
-                  setLastReceipt((prev) =>
-                    reconcileReceiptWithPendingOutcome(
-                      prev,
-                      curPendingSend.signature,
-                      'failed',
-                      curPendingSend.mode,
-                    ),
-                  )
-                }
-              } else if (nfSpentInStore) {
+              } else if (resolution === 'failed') {
+                setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
+                setLastReceipt((prev) =>
+                  reconcileReceiptWithPendingOutcome(
+                    prev,
+                    curPendingSend.signature,
+                    'failed',
+                    curPendingSend.mode,
+                  ),
+                )
+              } else if (resolution === 'conflict') {
                 setPendingInvoiceSend(
-                  { ...curPendingSend, conflict: true },
+                  { ...curPendingSend, conflict: true, spentUnconfirmed: false },
                   { vaultAddress: activeKeys.address },
                 )
                 setLastReceipt((prev) =>
@@ -3773,6 +3763,19 @@ export function LiveWalletVault({
                     curPendingSend.mode,
                   ),
                 )
+              } else if (resolution === 'spent_unconfirmed') {
+                setPendingInvoiceSend(
+                  { ...curPendingSend, conflict: false, spentUnconfirmed: true },
+                  { vaultAddress: activeKeys.address },
+                )
+                setLastReceipt((prev) =>
+                  reconcileReceiptWithPendingOutcome(
+                    prev,
+                    curPendingSend.signature,
+                    'spent_unconfirmed',
+                    curPendingSend.mode,
+                  ),
+                )
               }
             } catch {
               // Codex R24 #4: Re-check session + clear-token validity on error so a failed
@@ -3780,9 +3783,9 @@ export function LiveWalletVault({
               if (!(await isSyncValid())) return
               // Keep pending guard intact until signature status is confirmed on-chain
             }
-          } else if (nfSpentInStore && !curPendingSend.conflict) {
+          } else if (nfSpentInStore && !curPendingSend.spentUnconfirmed) {
             setPendingInvoiceSend(
-              { ...curPendingSend, conflict: true },
+              { ...curPendingSend, conflict: false, spentUnconfirmed: true },
               { vaultAddress: activeKeys.address },
             )
           }
@@ -14179,7 +14182,12 @@ export function LiveWalletVault({
                   : 'verify with the recipient'
               if (pendingInvoiceSend.conflict) {
                 return pendingInvoiceSend.signature
-                  ? `Conflict detected: the input note was spent on-chain, but ${actionNoun} tx ${shortHash(pendingInvoiceSend.signature, 8, 6)} is not confirmed as the winning transaction (another device or spend may have consumed it). Sync your vault and ${confirmTarget} before ${retryVerb}.`
+                  ? `Conflict detected: ${actionNoun} tx ${shortHash(pendingInvoiceSend.signature, 8, 6)} failed on Solana, while the input note was spent by another transaction. Sync your vault and ${confirmTarget} before ${retryVerb}.`
+                  : `The input note was spent on-chain, and the ${actionNoun} transaction signature was lost during a network timeout. Sync your vault and ${confirmTarget} before ${retryVerb}.`
+              }
+              if (pendingInvoiceSend.spentUnconfirmed) {
+                return pendingInvoiceSend.signature
+                  ? `The input note is already marked spent on-chain while confirmation for ${actionNoun} tx ${shortHash(pendingInvoiceSend.signature, 8, 6)} is still pending on RPC. Keep this guard active, check Solscan, and check status again shortly before ${retryVerb}.`
                   : `The input note was spent on-chain, but the ${actionNoun} transaction signature was lost during a network timeout. Sync your vault and ${confirmTarget} before ${retryVerb}.`
               }
               return pendingInvoiceSend.signature
@@ -14219,8 +14227,9 @@ export function LiveWalletVault({
               setCheckingPendingInvoice(true)
               setErrorMsg(null)
               try {
+                let txStatus: { found: boolean; confirmed: boolean; failed: boolean } | null = null
                 if (pending.signature) {
-                  const txStatus = await checkTxStatusViaWorker(pending.cluster, pending.signature)
+                  txStatus = await checkTxStatusViaWorker(pending.cluster, pending.signature)
                   if (!isStillSamePending()) return
                   if (txStatus.confirmed && !txStatus.failed) {
                     setPendingInvoiceSend(null)
@@ -14251,24 +14260,6 @@ export function LiveWalletVault({
                     }
                     return
                   }
-                  if (txStatus.failed) {
-                    setPendingInvoiceSend(null)
-                    setLastReceipt((prev) =>
-                      reconcileReceiptWithPendingOutcome(
-                        prev,
-                        pending.signature,
-                        'failed',
-                        pending.mode,
-                      ),
-                    )
-                    setStatusMsg(
-                      `Previous ${actionNoun} (${shortHash(pending.signature, 8, 6)}) failed on-chain. Syncing balance; safe to retry once synced.`,
-                    )
-                    if (keys && store) {
-                      void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
-                    }
-                    return
-                  }
                 }
                 const res = await fetch('/api/rpc/accounts', {
                   method: 'POST',
@@ -14292,8 +14283,28 @@ export function LiveWalletVault({
                 }
                 const nfSpentOnChain =
                   checkedNf.accounts[0] !== null && checkedNf.owners[0] === AUDREN_PROGRAM_ID
-                if (nfSpentOnChain) {
-                  setPendingInvoiceSend({ ...pending, conflict: true })
+                const resolution = decidePendingSubmissionResolution({
+                  txStatus,
+                  nfSpentOnChain,
+                })
+                if (resolution === 'failed' && pending.signature) {
+                  setPendingInvoiceSend(null)
+                  setLastReceipt((prev) =>
+                    reconcileReceiptWithPendingOutcome(
+                      prev,
+                      pending.signature,
+                      'failed',
+                      pending.mode,
+                    ),
+                  )
+                  setStatusMsg(
+                    `Previous ${actionNoun} (${shortHash(pending.signature, 8, 6)}) failed on-chain. Syncing balance; safe to retry once synced.`,
+                  )
+                  if (keys && store) {
+                    void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                  }
+                } else if (resolution === 'conflict') {
+                  setPendingInvoiceSend({ ...pending, conflict: true, spentUnconfirmed: false })
                   setLastReceipt((prev) =>
                     reconcileReceiptWithPendingOutcome(
                       prev,
@@ -14304,7 +14315,25 @@ export function LiveWalletVault({
                   )
                   setErrorMsg(
                     pending.signature
-                      ? `Conflict: the input note was spent on-chain, but ${actionNoun} tx ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain. Another device or spend may have consumed it; sync your vault and verify before retrying.`
+                      ? `Conflict: ${actionNoun} tx ${shortHash(pending.signature, 8, 6)} failed on-chain while the input note was spent by another transaction. Sync your vault and verify before retrying.`
+                      : `The input note was spent on-chain after a lost network response during ${actionNoun}. Sync your vault and verify before retrying.`,
+                  )
+                  if (keys && store) {
+                    void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                  }
+                } else if (resolution === 'spent_unconfirmed') {
+                  setPendingInvoiceSend({ ...pending, conflict: false, spentUnconfirmed: true })
+                  setLastReceipt((prev) =>
+                    reconcileReceiptWithPendingOutcome(
+                      prev,
+                      pending.signature,
+                      'spent_unconfirmed',
+                      pending.mode,
+                    ),
+                  )
+                  setStatusMsg(
+                    pending.signature
+                      ? `The input note is already marked spent on-chain while confirmation for ${actionNoun} tx ${shortHash(pending.signature, 8, 6)} is still pending on RPC. Keep this guard active, check Solscan, and check status again shortly.`
                       : `The input note was spent on-chain after a lost network response during ${actionNoun}. Sync your vault and verify before retrying.`,
                   )
                   if (keys && store) {
@@ -14338,13 +14367,13 @@ export function LiveWalletVault({
             onClick={() => {
               const cleared = pendingInvoiceSend
               setPendingInvoiceSend(null)
-              if (cleared?.signature) {
+              if (cleared?.signature && !cleared.conflict && !cleared.spentUnconfirmed) {
                 setLastReceipt((prev) =>
                   prev && prev.signature === cleared.signature && prev.pending
                     ? reconcileReceiptWithPendingOutcome(
                         prev,
                         cleared.signature,
-                        cleared.conflict ? 'conflict' : 'failed',
+                        'failed',
                         cleared.mode,
                       )
                     : prev,
@@ -14355,7 +14384,7 @@ export function LiveWalletVault({
               )
             }}
           >
-            {pendingInvoiceSend.conflict || !pendingInvoiceSend.signature
+            {pendingInvoiceSend.conflict || pendingInvoiceSend.spentUnconfirmed || !pendingInvoiceSend.signature
               ? 'Verified manually · clear guard'
               : 'Confirmed failed on Solscan · unlock'}
           </button>
