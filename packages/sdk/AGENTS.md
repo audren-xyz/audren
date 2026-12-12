@@ -7,7 +7,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
 - **Engines & lockfile pin:** Requires **Node `>= 22`** and **`pnpm 10`** (all relative ESM imports in `src/` use `.js` specifiers). Use `CI=1 npx --yes pnpm@10 ...` when updating lockfiles on hosts with pnpm 11.
 - **Pure BLS12-381 + X-Wing Dependencies:** All off-chain curve and KEM operations use `@noble/curves/bls12-381` and `@noble/post-quantum` (`ml_kem768` for X-Wing `draft-connolly-cfrg-xwing-kem-11`), enforced mechanically by `python3 idl/verify-idl.py`.
 - **Published npm package & local `dist/` consumers:**
-  - Published publicly on npm as [`@audren-xyz/sdk@2.0.28`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
+  - Published publicly on npm as [`@audren-xyz/sdk@2.0.29`](https://www.npmjs.com/package/@audren-xyz/sdk) (org `@audren-xyz`, Apache-2.0).
   - Downstream apps — **`apps/web`**, standalone **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**, and **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** — consume the **published** `@audren-xyz/sdk` from npm.
   - Local repo scripts (`scripts/upgrade-program.sh`, `scripts/live-cluster-e2e.mjs`) and `cross_sdk_litesvm` import local `packages/sdk/dist/*.js` directly, so always run `CI=1 npx --yes pnpm@10 --dir packages/sdk build` first.
 - **Tree-shaking boundary:** Keep `"sideEffects": false` in `package.json` and keep `AUDREN_CODAMA_IDL` / `AUDREN_ANCHOR_IDL` on `@audren-xyz/sdk/idl` (NOT re-exported from `src/index.ts`).
@@ -23,6 +23,7 @@ Read the root [`AGENTS.md`](../../AGENTS.md) first. On-chain wire layouts and co
   - `wasm/audren_joinsplit.upk` (`16,210,224 B`, SHA-256 `4a4eb5d8...`) MUST stay byte-identical to `apps/web/public/wasm/audren_joinsplit.upk`.
   - `src/vk-constants.ts` (`18,398 B`) MUST keep all decoded BLS12-381 G1/G2 verifying-key constants byte-for-byte identical to `program/src/vk_generated.rs` (`41,718 B`: 52 peaks + 17 direct scalars + alpha/beta/gamma/delta/ic0, checked by `idl/verify-idl.py`).
 - **WASM memory hygiene:** Always zeroize witness & seed slices inside WASM linear memory in `finally` blocks (`src/prover.ts`, `src/prover-worker.ts`) and keep `verifyWasmHash: true` / `verifyPkHash: true` defaults.
+- **Mature-pool caching & 2027 Solana PQ touchpoints:** `CompactWalletStore` maintains an in-memory, byte-verified slab-shared `SubrootMerkleCache` (`<= 2` entries, `<= 400k` subroots, `<= 25.60 MB` packed slabs, never persisted to JSON) plus a pure `A_global` cache (`~600–700x` warm sync speedup at `8.39M` bundles; see `docs/ENGINEERING_REVIEW.md` §4.5). `src/tx-v1.ts` (`maxWireSize`, default `4_096 B`) and `src/relayer.ts` (`isValidSolanaTxId`) isolate Solana's upcoming `SIMD-0742` (`8,192 B`) and `SIMD-0759` (typed signers / tx-ID evolution) touchpoints cleanly.
 
 ## 3. Publishing & Upgrading `@audren-xyz/sdk` on npm
 
@@ -36,7 +37,7 @@ CI=1 npx --yes pnpm@10 --dir packages/sdk test
 (cd packages/sdk && npm pack --dry-run)
 npm whoami
 (cd packages/sdk && npm publish --access public)
-npm view @audren-xyz/sdk@2.0.28 name version dist.tarball license
+npm view @audren-xyz/sdk@2.0.29 name version dist.tarball license
 ```
 
 Then upgrade downstream consumers using pinned **`pnpm 10`**:

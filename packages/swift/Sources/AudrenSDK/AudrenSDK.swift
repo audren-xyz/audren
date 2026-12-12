@@ -3783,6 +3783,128 @@ public func FfiConverterTypeFfiPoolState_lower(_ value: FfiPoolState) -> RustBuf
 }
 
 
+/**
+ * Protocol-neutral parameters for normalizing any arbitrary Solana CPI target (AMM, CLOB,
+ * lending market, yield vault, staking, treasury, invoice) for `ExecViaEscrow` (`Tag 0x15`).
+ */
+public struct FfiPrepareExecActionParams: Equatable, Hashable {
+    public var programId: String
+    public var poolId: UInt32
+    public var shardId: UInt8
+    public var targetProgram: String
+    public var inputMint: String
+    public var outputMint: String?
+    public var inputTokenProgram: String
+    public var outputTokenProgram: String?
+    public var feeOnOutput: Bool
+    public var refundLeftover: Bool
+    public var zeroOutput: Bool
+    public var nativeSolIn: Bool
+    public var nativeSolOut: Bool
+    public var separateHookAccounts: Bool
+    public var actionAccounts: [FfiAccountMeta]
+    public var payer: String?
+    public var relayerFeeRecipient: String?
+    public var extraWritable: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(programId: String, poolId: UInt32, shardId: UInt8, targetProgram: String, inputMint: String, outputMint: String?, inputTokenProgram: String, outputTokenProgram: String?, feeOnOutput: Bool, refundLeftover: Bool, zeroOutput: Bool, nativeSolIn: Bool, nativeSolOut: Bool, separateHookAccounts: Bool, actionAccounts: [FfiAccountMeta], payer: String?, relayerFeeRecipient: String?, extraWritable: [String]) {
+        self.programId = programId
+        self.poolId = poolId
+        self.shardId = shardId
+        self.targetProgram = targetProgram
+        self.inputMint = inputMint
+        self.outputMint = outputMint
+        self.inputTokenProgram = inputTokenProgram
+        self.outputTokenProgram = outputTokenProgram
+        self.feeOnOutput = feeOnOutput
+        self.refundLeftover = refundLeftover
+        self.zeroOutput = zeroOutput
+        self.nativeSolIn = nativeSolIn
+        self.nativeSolOut = nativeSolOut
+        self.separateHookAccounts = separateHookAccounts
+        self.actionAccounts = actionAccounts
+        self.payer = payer
+        self.relayerFeeRecipient = relayerFeeRecipient
+        self.extraWritable = extraWritable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPrepareExecActionParams: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPrepareExecActionParams: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPrepareExecActionParams {
+        return
+            try FfiPrepareExecActionParams(
+                programId: FfiConverterString.read(from: &buf), 
+                poolId: FfiConverterUInt32.read(from: &buf), 
+                shardId: FfiConverterUInt8.read(from: &buf), 
+                targetProgram: FfiConverterString.read(from: &buf), 
+                inputMint: FfiConverterString.read(from: &buf), 
+                outputMint: FfiConverterOptionString.read(from: &buf), 
+                inputTokenProgram: FfiConverterString.read(from: &buf), 
+                outputTokenProgram: FfiConverterOptionString.read(from: &buf), 
+                feeOnOutput: FfiConverterBool.read(from: &buf), 
+                refundLeftover: FfiConverterBool.read(from: &buf), 
+                zeroOutput: FfiConverterBool.read(from: &buf), 
+                nativeSolIn: FfiConverterBool.read(from: &buf), 
+                nativeSolOut: FfiConverterBool.read(from: &buf), 
+                separateHookAccounts: FfiConverterBool.read(from: &buf), 
+                actionAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf), 
+                payer: FfiConverterOptionString.read(from: &buf), 
+                relayerFeeRecipient: FfiConverterOptionString.read(from: &buf), 
+                extraWritable: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPrepareExecActionParams, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.poolId, into: &buf)
+        FfiConverterUInt8.write(value.shardId, into: &buf)
+        FfiConverterString.write(value.targetProgram, into: &buf)
+        FfiConverterString.write(value.inputMint, into: &buf)
+        FfiConverterOptionString.write(value.outputMint, into: &buf)
+        FfiConverterString.write(value.inputTokenProgram, into: &buf)
+        FfiConverterOptionString.write(value.outputTokenProgram, into: &buf)
+        FfiConverterBool.write(value.feeOnOutput, into: &buf)
+        FfiConverterBool.write(value.refundLeftover, into: &buf)
+        FfiConverterBool.write(value.zeroOutput, into: &buf)
+        FfiConverterBool.write(value.nativeSolIn, into: &buf)
+        FfiConverterBool.write(value.nativeSolOut, into: &buf)
+        FfiConverterBool.write(value.separateHookAccounts, into: &buf)
+        FfiConverterSequenceTypeFfiAccountMeta.write(value.actionAccounts, into: &buf)
+        FfiConverterOptionString.write(value.payer, into: &buf)
+        FfiConverterOptionString.write(value.relayerFeeRecipient, into: &buf)
+        FfiConverterSequenceString.write(value.extraWritable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPrepareExecActionParams_lift(_ buf: RustBuffer) throws -> FfiPrepareExecActionParams {
+    return try FfiConverterTypeFfiPrepareExecActionParams.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPrepareExecActionParams_lower(_ value: FfiPrepareExecActionParams) -> RustBuffer {
+    return FfiConverterTypeFfiPrepareExecActionParams.lower(value)
+}
+
+
 public struct FfiPreparedBearerNote: Equatable, Hashable {
     public var stealthOwner: Data
     public var tweak: Data
@@ -3928,6 +4050,83 @@ public func FfiConverterTypeFfiPreparedDynamicBearerDeposit_lift(_ buf: RustBuff
 #endif
 public func FfiConverterTypeFfiPreparedDynamicBearerDeposit_lower(_ value: FfiPreparedDynamicBearerDeposit) -> RustBuffer {
     return FfiConverterTypeFfiPreparedDynamicBearerDeposit.lower(value)
+}
+
+
+/**
+ * Normalized accounts and canonical PDAs/ATAs returned by `prepare_exec_via_escrow_action_ffi`.
+ */
+public struct FfiPreparedExecAction: Equatable, Hashable {
+    public var escrowPda: String
+    public var vaultAuth: String
+    public var vaultInAta: String
+    public var vaultOutAta: String
+    public var escrowInAta: String?
+    public var escrowOutAta: String?
+    public var routerAccounts: [FfiAccountMeta]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(escrowPda: String, vaultAuth: String, vaultInAta: String, vaultOutAta: String, escrowInAta: String?, escrowOutAta: String?, routerAccounts: [FfiAccountMeta]) {
+        self.escrowPda = escrowPda
+        self.vaultAuth = vaultAuth
+        self.vaultInAta = vaultInAta
+        self.vaultOutAta = vaultOutAta
+        self.escrowInAta = escrowInAta
+        self.escrowOutAta = escrowOutAta
+        self.routerAccounts = routerAccounts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPreparedExecAction: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPreparedExecAction: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPreparedExecAction {
+        return
+            try FfiPreparedExecAction(
+                escrowPda: FfiConverterString.read(from: &buf), 
+                vaultAuth: FfiConverterString.read(from: &buf), 
+                vaultInAta: FfiConverterString.read(from: &buf), 
+                vaultOutAta: FfiConverterString.read(from: &buf), 
+                escrowInAta: FfiConverterOptionString.read(from: &buf), 
+                escrowOutAta: FfiConverterOptionString.read(from: &buf), 
+                routerAccounts: FfiConverterSequenceTypeFfiAccountMeta.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPreparedExecAction, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.escrowPda, into: &buf)
+        FfiConverterString.write(value.vaultAuth, into: &buf)
+        FfiConverterString.write(value.vaultInAta, into: &buf)
+        FfiConverterString.write(value.vaultOutAta, into: &buf)
+        FfiConverterOptionString.write(value.escrowInAta, into: &buf)
+        FfiConverterOptionString.write(value.escrowOutAta, into: &buf)
+        FfiConverterSequenceTypeFfiAccountMeta.write(value.routerAccounts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedExecAction_lift(_ buf: RustBuffer) throws -> FfiPreparedExecAction {
+    return try FfiConverterTypeFfiPreparedExecAction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreparedExecAction_lower(_ value: FfiPreparedExecAction) -> RustBuffer {
+    return FfiConverterTypeFfiPreparedExecAction.lower(value)
 }
 
 
@@ -6623,6 +6822,17 @@ public func parseToken2022TransferHookFfi(mintData: Data) -> String?  {
     )
 })
 }
+/**
+ * Sample an unbiased uniform `ExecViaEscrow` escrow shard ID in `0..num_shards` (`1..=16`).
+ */
+public func pickRandomEscrowShardFfi(numShards: UInt8)throws  -> UInt8  {
+    return try  FfiConverterUInt8.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_pick_random_escrow_shard_ffi(
+        FfiConverterUInt8.lower(numShards),uniffiCallStatus
+    )
+})
+}
 public func planAutoOpenPagesFfi(programId: String, poolId: UInt32, treeAccountData: Data, addedBundles: UInt64, addedSiblings: UInt64, addedMemos: UInt64, addedKems: UInt64, addedNfs: UInt64, existingPagePdas: [String])throws  -> [FfiOpenPageSpec]  {
     return try  FfiConverterSequenceTypeFfiOpenPageSpec.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -6740,6 +6950,31 @@ public func prepareDynamicSelfNoteMemo(fvk: FfiFullViewingKey)throws  -> FfiDyna
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_prepare_dynamic_self_note_memo(
         FfiConverterTypeFfiFullViewingKey_lower(fvk),uniffiCallStatus
+    )
+})
+}
+/**
+ * Strip `is_signer` on `escrow_address` and promote `is_writable` across the transaction-wide
+ * writability union so on-chain `hash_router_accounts_arena` matches `ctx_hash` bit-for-bit.
+ */
+public func prepareEscrowAccountsForAudrenFfi(actionAccounts: [FfiAccountMeta], escrowAddress: String, extraWritable: [String])throws  -> [FfiAccountMeta]  {
+    return try  FfiConverterSequenceTypeFfiAccountMeta.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prepare_escrow_accounts_for_audren_ffi(
+        FfiConverterSequenceTypeFfiAccountMeta.lower(actionAccounts),
+        FfiConverterString.lower(escrowAddress),
+        FfiConverterSequenceString.lower(extraWritable),uniffiCallStatus
+    )
+})
+}
+/**
+ * Validate and normalize ANY arbitrary external Solana program CPI for `ExecViaEscrow` (`Tag 0x15`).
+ */
+public func prepareExecViaEscrowActionFfi(params: FfiPrepareExecActionParams)throws  -> FfiPreparedExecAction  {
+    return try  FfiConverterTypeFfiPreparedExecAction_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_prepare_exec_via_escrow_action_ffi(
+        FfiConverterTypeFfiPrepareExecActionParams_lower(params),uniffiCallStatus
     )
 })
 }
@@ -7296,6 +7531,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() != 58623) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_pick_random_escrow_shard_ffi() != 39287) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_plan_auto_open_pages_ffi() != 65018) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7327,6 +7565,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_prepare_dynamic_self_note_memo() != 32702) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_prepare_escrow_accounts_for_audren_ffi() != 50463) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_prepare_exec_via_escrow_action_ffi() != 30527) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_protocol_version() != 56252) {

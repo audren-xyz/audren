@@ -77,7 +77,11 @@ import {
   buildAudrenPaymentUri,
   buildBearerClaimUri,
   buildOpenPageInstruction,
+  buildExecViaEscrowInstruction,
+  checkGatewayPreIxCompatibility,
+  compileV1Message,
   computeAGlobalCompressed,
+  isValidSolanaTxId,
   computeBalanceProofCtxHash,
   computeDepositBundle,
   computeDepositUserPre,
@@ -808,4 +812,173 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   const tamperedPk = pkCompressed.slice();
   tamperedPk[100] ^= 0xff;
   await assert.rejects(() => AudrenWasmProver.init({ pkCompressed: tamperedPk }), /SHA-256 mismatch/);
+});
+
+test('ExecViaEscrow flag validation, SIMD-0742/0759 helpers, and Gateway pre-ix preflight', () => {
+  const customProg = base58Encode(new Uint8Array(32).fill(0x77));
+  const mint = WSOL_MINT;
+  const payer = base58Encode(new Uint8Array(32).fill(0x11));
+  const zero32 = new Uint8Array(32);
+  const nz32 = new Uint8Array(32).fill(1);
+
+  // zeroOutput + minAmountOut > 0 must fail closed before proving and during build
+  assert.throws(
+    () =>
+      computeExecCtxHash({
+        programId: AUDREN_PROGRAM_ID,
+        poolId: 0,
+        vkId: VK_ID_DEFAULT,
+        escrowShard: 0,
+        changeMask: 0,
+        options: { zeroOutput: true },
+        assetIn: nz32,
+        amountIn: 1_000n,
+        assetOut: nz32,
+        minAmountOut: 1n,
+        routerProgram: customProg,
+        routerAccounts: [],
+        outStealthOwner: nz32,
+        outBlinding: nz32,
+        dynMemoHead: new Uint8Array(DYN_MEMO_HEAD_LEN),
+        dynMask72: new Uint8Array(MEMO_CT_LEN),
+        routerIxData: new Uint8Array([1, 2, 3, 4]),
+        changeMemos: new Uint8Array(0),
+      }),
+    /zeroOutput requires minAmountOut == 0/,
+  );
+
+  // feeOnOutput with relayerFeeAmount == 0 must fail closed
+  assert.throws(
+    () =>
+      buildExecViaEscrowInstruction({
+        programId: AUDREN_PROGRAM_ID,
+        payer,
+        poolId: 0,
+        vkId: VK_ID_DEFAULT,
+        escrowShard: 0,
+        changeMask: 0,
+        options: { feeOnOutput: true },
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        proof192: new Uint8Array(192),
+        nf0: nz32,
+        nf1: zero32,
+        cm0: zero32,
+        cm1: zero32,
+        execPre: nz32,
+        outPre: nz32,
+        rfdPre: nz32,
+        amountIn: 1_000n,
+        minAmountOut: 100n,
+        relayerFeeAmount: 0n,
+        outStealthOwner: nz32,
+        outBlinding: nz32,
+        dynMemoHead: new Uint8Array(DYN_MEMO_HEAD_LEN),
+        dynMask72: new Uint8Array(MEMO_CT_LEN),
+        routerIxData: new Uint8Array([1, 2, 3, 4]),
+        changeMemos: new Uint8Array(0),
+        bundleSeq: 0n,
+        siblingSeq: 0n,
+        subrootSeq: 0n,
+        memoSeq: 0n,
+        nfPageSeq: 0n,
+        mintIn: mint,
+        mintOut: mint,
+        routerProgram: customProg,
+        routerAccounts: [],
+      }),
+    /feeOnOutput requires relayerFeeAmount > 0/,
+  );
+
+  // isValidSolanaTxId validates canonical 64-byte base58 signatures
+  assert.equal(isValidSolanaTxId(base58Encode(new Uint8Array(64).fill(0x22))), true);
+  assert.equal(isValidSolanaTxId(base58Encode(new Uint8Array(32).fill(0x22))), false);
+  assert.equal(isValidSolanaTxId('not-valid!'), false);
+
+  // checkGatewayPreIxCompatibility rejects disallowed pre-ix BEFORE proving
+  const preIx = {
+    programId: customProg,
+    accounts: [],
+    data: Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0x01]).toString('base64'),
+  };
+  const stockInfo = {
+    spec: 'audren-gateway/v1',
+    configured: true,
+    protocolVersion: PROTOCOL_VERSION,
+    cluster: 'mainnet',
+    programId: AUDREN_PROGRAM_ID,
+    allowedPoolIds: [0],
+    relayerPubkey: payer,
+    feeOwner: payer,
+    rootsPda: payer,
+    balanceSol: null,
+    feeModel: 'hybrid',
+    acceptedFeeMints: [],
+    capabilities: [],
+    auth: { mode: 'none', required: false, infoRequiresAuth: false },
+    limits: {
+      maxBodyBytes: 131072,
+      maxTxOutflowLamports: '100000000',
+      maxPriorityFeeLamports: '50000',
+      sponsoredPerIpPerHour: 6,
+      sponsoredPerIpPerDay: 12,
+      sponsoredCooldownSec: 15,
+      selfPayPerIpPer10m: 30,
+    },
+    policy: {
+      geoRestricted: false,
+      screeningEnabled: false,
+      allowPublicOnboardingSubsidy: true,
+      allowMicroSubsidy: true,
+      allowedTargetPrograms: null,
+      allowedPreIxRules: [],
+    },
+  };
+  const incompatible = checkGatewayPreIxCompatibility(stockInfo, [preIx]);
+  assert.equal(incompatible.compatible, false);
+
+  const compatible = checkGatewayPreIxCompatibility(
+    {
+      ...stockInfo,
+      policy: {
+        ...stockInfo.policy,
+        allowedPreIxRules: [{ programId: customProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 8 }],
+      },
+    },
+    [preIx],
+  );
+  assert.equal(compatible.compatible, true);
+
+  // compileV1Message enforces maxWireSize override cleanly (SIMD-0742 opt-in up to 8192 B)
+  assert.throws(
+    () =>
+      compileV1Message({
+        feePayer: new Uint8Array(32).fill(1),
+        recentBlockhash: new Uint8Array(32).fill(2),
+        instructions: [
+          {
+            programId: new Uint8Array(32).fill(3),
+            accounts: [],
+            data: new Uint8Array(1_200),
+          },
+        ],
+        config: { computeUnitLimit: 200_000 },
+        maxWireSize: 1_232,
+      }),
+    /exceeds 1232 B limit/,
+  );
+  const compiled8k = compileV1Message({
+    feePayer: new Uint8Array(32).fill(1),
+    recentBlockhash: new Uint8Array(32).fill(2),
+    instructions: [
+      {
+        programId: new Uint8Array(32).fill(3),
+        accounts: [],
+        data: new Uint8Array(4_500),
+      },
+    ],
+    config: { computeUnitLimit: 200_000 },
+    maxWireSize: 8_192,
+  });
+  assert.ok(compiled8k.messageBytes.byteLength > 4_096);
 });

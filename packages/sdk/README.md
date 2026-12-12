@@ -1,21 +1,21 @@
-# `@audren-xyz/sdk` (`v2.0.28`) — Audren TypeScript SDK
+# `@audren-xyz/sdk` (`v2.0.29`) — Audren TypeScript SDK
 
 Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, Program ID `AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3`). Zero runtime dependencies beyond `@noble/curves`, `@noble/hashes`, and `@noble/post-quantum`; works in Browsers, Node `22+`, Bun, Deno, and Cloudflare Workers.
 
-> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md).
+> **Cryptographic Posture:** Hash-based note ownership, hybrid post-quantum confidentiality for supported recipient memos, and classical BLS12-381 spend soundness. See [`docs/CRYPTOGRAPHIC_RESPONSE.md`](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md) and [`docs/ENGINEERING_REVIEW.md`](https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md).
 
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.28
+npm install @audren-xyz/sdk@2.0.29
 ```
 
 ## Subpath Exports
 
 | Export | Contents |
 |---|---|
-| `@audren-xyz/sdk` | Zero-WASM (`"sideEffects": false`) core: hash-based keys, hybrid PQ **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`), dual Bech32m `audpq1...` / `aud1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer links with PQ-symmetric memos, HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` `RedundantForest`, all 18 `audren_pq1_*` PDAs & 14 `AUDQ*` decoders, 10 instruction builders (`0x10..=0x19`), `CompactWalletStore` + `syncCompactWalletStoreRpc`, `AudrenSwapRouter` (6 DEX aggregators), `AudrenGatewayClient`, Solana Tx v1 (`0x81`) compiler (`compileV1Message`, `serializeV1Transaction`), Token-2022 helpers (`inspectToken2022SelfPaySafety`), and pure-JS `@noble/curves/bls12-381` Mode 3 verifiers (zero WASM). |
-| `@audren-xyz/sdk/prover` | Single-threaded BLS12-381 WASM Groth16 prover (`audren_circuits.wasm` `880 KB` / `880,349 B` + uncompressed `audren_joinsplit.upk` `16.2 MB` or compressed `.pk` `8.1 MB`, ~3.7 s warm / 104.6 MiB peak linear memory measured, SHA-256 verification enabled by default, automatic WASM linear-memory zeroization). |
+| `@audren-xyz/sdk` | Zero-WASM (`"sideEffects": false`) core: hash-based keys, hybrid PQ **X-Wing** (`draft-connolly-cfrg-xwing-kem-11`), dual Bech32m `audpq1...` / `aud1...` addresses, `audren:` URIs, `audren-bearer/v2` portable bearer links with PQ-symmetric memos, HorizenLabs `Poseidon2(t=3)` over BLS12-381 `Fr`, unified `H = 26` `RedundantForest`, all 18 `audren_pq1_*` PDAs & 14 `AUDQ*` decoders, 10 instruction builders (`0x10..=0x19`), `CompactWalletStore` (with bounded slab-shared `SubrootMerkleCache` <= `25.60 MB` for `< 10 ms` warm sync/witnesses at `8.39M–67.1M` bundles) + `syncCompactWalletStoreRpc`, protocol-neutral `prepareExecViaEscrowAction` (`SolanaAccountMeta` / `SolanaInstructionPayload`), optional `AudrenSwapRouter` (6 DEX aggregators), `AudrenGatewayClient` (with `checkGatewayPreIxCompatibility` & `isValidSolanaTxId`), Solana Tx v1 (`0x81`) compiler (`compileV1Message`, `serializeV1Transaction` with optional `maxWireSize` up to `8,192 B` for `SIMD-0742`), Token-2022 helpers (`inspectToken2022SelfPaySafety`), and pure-JS `@noble/curves/bls12-381` Mode 3 verifiers (zero WASM). |
+| `@audren-xyz/sdk/prover` | Single-threaded BLS12-381 WASM Groth16 prover (`audren_circuits.wasm` `880 KB` / `880,349 B` + uncompressed `audren_joinsplit.upk` `16.2 MB` or compressed `.pk` `8.1 MB`, ~3.7–3.9 s warm / ~260–320 ms `.upk` load / 104.6 MiB peak linear memory measured, SHA-256 verification enabled by default, automatic WASM linear-memory zeroization). |
 | `@audren-xyz/sdk/worker` | Dedicated browser Web Worker prover client (`createBrowserProverClient`). |
 | `@audren-xyz/sdk/idl` | Auto-generated `AUDREN_CODAMA_IDL` (Codama v1.8.0) and `AUDREN_ANCHOR_IDL` (Anchor v0.31+). |
 | `@audren-xyz/sdk/prover-worker.js` | Bundled browser Web Worker script for self-hosted apps. |
@@ -131,24 +131,48 @@ try {
 }
 ```
 
-### 4. Multi-Aggregator Shielded Swaps (`AudrenSwapRouter`) & Token-2022 Rules
+### 4. Arbitrary Solana Program Composability (`ExecViaEscrow 0x15`) & Reference DeFi Adapters
 
-- **6 built-in DEX aggregators:** Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute (`provider: 'auto'` races all configured adapters and filters PDA-incompatible venues).
-- **Token-2022 custody rules:** `TransferFeeConfig` (net vault delta) and `TransferHook` (sanitized extra accounts) are supported; `PermanentDelegate` mints are rejected on-chain (`AudrenError::InvalidTokenAccount`); `NonTransferable` mints are rejected by Token-2022 and SDK preflight (`inspectToken2022SelfPaySafety`).
+Audren's `ExecViaEscrow` (`0x15`) is **protocol-neutral** — it executes any compatible Solana program (custom AMMs, CLOBs, lending markets, yield vaults, staking contracts, treasuries, or payment routers) through 16 isolated escrow shards in one atomic transaction, with zero custom ZK circuits required:
 
 ```ts
 import {
-  AudrenSwapRouter,
-  inspectToken2022SelfPaySafety,
+  AudrenGatewayClient,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  WSOL_MINT,
+  buildExecViaEscrowInstruction,
+  checkGatewayPreIxCompatibility,
+  computeExecCtxHash,
+  pickRandomEscrowShard,
   prepareExecViaEscrowAction,
+  type SolanaAccountMeta,
 } from '@audren-xyz/sdk';
 
-const router = AudrenSwapRouter.fromEnv(process.env);
-const safety = inspectToken2022SelfPaySafety(mintAccountData);
-if (!safety.safe) throw new Error(safety.reason);
-// Quote & build ExecViaEscrow (0x15) via router.quote(...) + router.buildSwapInstructions(...)
-// or wrap any custom DeFi CPI instruction via prepareExecViaEscrowAction(...).
+// 1. Normalize ANY arbitrary Solana program's instruction accounts for ExecViaEscrow:
+//    strips escrow isSigner, promotes tx-wide writability union, blocks forbidden Audren PDAs.
+const shardId = pickRandomEscrowShard();
+const prepared = prepareExecViaEscrowAction({
+  poolId: 0,
+  shardId,
+  targetProgram: myCustomProtocolProgramId,
+  inputMint: WSOL_MINT,
+  outputMint: myOutputMint, // omit when options.zeroOutput = true
+  inputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+  options: { refundLeftover: true }, // or { zeroOutput: true } for one-way deposits/repayments
+  actionAccounts: myCustomAccounts as SolanaAccountMeta[],
+  payer: payerPubkey,
+});
+
+// 2. If using an Audren Gateway with preparatory instructions, preflight BEFORE proving:
+const gateway = new AudrenGatewayClient(gatewayUrl);
+const info = await gateway.getInfo('mainnet');
+const preIxCheck = checkGatewayPreIxCompatibility(info, myPreInstructions);
+if (!preIxCheck.compatible) throw new Error(preIxCheck.reason);
+// 3. Compute ctxHash (computeExecCtxHash), prove locally, buildExecViaEscrowInstruction, and submit.
 ```
+
+- **Reference DEX aggregator router (`AudrenSwapRouter`):** Optional built-in adapter over 6 aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute; `provider: 'auto'` races all configured adapters and filters PDA-incompatible venues; supports `customAdapters`).
+- **Token-2022 custody rules:** `TransferFeeConfig` (net vault delta) and `TransferHook` (sanitized extra accounts) are supported; `PermanentDelegate` mints (such as Mainnet `PYUSD`) are rejected on-chain (`AudrenError::InvalidTokenAccount`) to protect shared-vault solvency; `NonTransferable` mints are rejected by Token-2022 and SDK preflight (`inspectToken2022SelfPaySafety`).
 
 ### 5. Mode 3 Live ZK Proof of Holdings (`audren-balance-proof/v2`)
 

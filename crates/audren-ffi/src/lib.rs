@@ -93,8 +93,10 @@ use audren_client::{
     prover::{prove_joinsplit_from_store_os_rng, AudrenProver, StoreJoinSplitOutputSpec},
     router::{
         compute_exec_router_input_amount, inspect_token2022_unsafe_self_pay,
-        parse_token2022_transfer_hook, DEFAULT_DEVNET_GATEWAY_URL, DEFAULT_GATEWAY_URL,
-        JUPITER_CPI_EXCLUDED_DEXES,
+        parse_token2022_transfer_hook, pick_random_escrow_shard as rust_pick_random_escrow_shard,
+        prepare_escrow_accounts_for_audren as rust_prepare_escrow_accounts_for_audren,
+        prepare_exec_via_escrow_action as rust_prepare_exec_via_escrow_action,
+        DEFAULT_DEVNET_GATEWAY_URL, DEFAULT_GATEWAY_URL, JUPITER_CPI_EXCLUDED_DEXES,
     },
     scanner::{
         decode_global_root_history_boxed, decode_kem_key_registry, decode_pool_guardian,
@@ -4127,4 +4129,156 @@ pub fn verify_bearer_note_from_accounts_ffi(
         blinding: res.owned_note.blinding.to_vec(),
         owned_note_json,
     })
+}
+
+/// Protocol-neutral parameters for normalizing any arbitrary Solana CPI target (AMM, CLOB,
+/// lending market, yield vault, staking, treasury, invoice) for `ExecViaEscrow` (`Tag 0x15`).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiPrepareExecActionParams {
+    pub program_id: String,
+    pub pool_id: u32,
+    pub shard_id: u8,
+    pub target_program: String,
+    pub input_mint: String,
+    pub output_mint: Option<String>,
+    pub input_token_program: String,
+    pub output_token_program: Option<String>,
+    pub fee_on_output: bool,
+    pub refund_leftover: bool,
+    pub zero_output: bool,
+    pub native_sol_in: bool,
+    pub native_sol_out: bool,
+    pub separate_hook_accounts: bool,
+    pub action_accounts: Vec<FfiAccountMeta>,
+    pub payer: Option<String>,
+    pub relayer_fee_recipient: Option<String>,
+    pub extra_writable: Vec<String>,
+}
+
+/// Normalized accounts and canonical PDAs/ATAs returned by `prepare_exec_via_escrow_action_ffi`.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiPreparedExecAction {
+    pub escrow_pda: String,
+    pub vault_auth: String,
+    pub vault_in_ata: String,
+    pub vault_out_ata: String,
+    pub escrow_in_ata: Option<String>,
+    pub escrow_out_ata: Option<String>,
+    pub router_accounts: Vec<FfiAccountMeta>,
+}
+
+/// Strip `is_signer` on `escrow_address` and promote `is_writable` across the transaction-wide
+/// writability union so on-chain `hash_router_accounts_arena` matches `ctx_hash` bit-for-bit.
+#[uniffi::export]
+pub fn prepare_escrow_accounts_for_audren_ffi(
+    action_accounts: Vec<FfiAccountMeta>,
+    escrow_address: String,
+    extra_writable: Vec<String>,
+) -> Result<Vec<FfiAccountMeta>, AudrenFfiError> {
+    let escrow = parse_addr(&escrow_address, "escrow_address")?;
+    let mut rust_accs = Vec::with_capacity(action_accounts.len());
+    for a in &action_accounts {
+        rust_accs.push(AudrenAccountMeta {
+            pubkey: parse_addr(&a.pubkey, "action_account")?.to_bytes(),
+            is_signer: a.is_signer,
+            is_writable: a.is_writable,
+        });
+    }
+    let mut extras = Vec::with_capacity(extra_writable.len());
+    for e in &extra_writable {
+        extras.push(parse_addr(e, "extra_writable")?);
+    }
+    Ok(rust_prepare_escrow_accounts_for_audren(&rust_accs, &escrow, &extras)
+        .into_iter()
+        .map(|m| FfiAccountMeta {
+            pubkey: Address::new_from_array(m.pubkey).to_string(),
+            is_signer: m.is_signer,
+            is_writable: m.is_writable,
+        })
+        .collect())
+}
+
+/// Validate and normalize ANY arbitrary external Solana program CPI for `ExecViaEscrow` (`Tag 0x15`).
+#[uniffi::export]
+pub fn prepare_exec_via_escrow_action_ffi(
+    params: FfiPrepareExecActionParams,
+) -> Result<FfiPreparedExecAction, AudrenFfiError> {
+    let pid = parse_addr(&params.program_id, "program_id")?;
+    let target = parse_addr(&params.target_program, "target_program")?;
+    let in_mint = parse_addr(&params.input_mint, "input_mint")?;
+    let out_mint = match params.output_mint.as_deref() {
+        Some(s) => Some(parse_addr(s, "output_mint")?),
+        None => None,
+    };
+    let in_tok = parse_addr(&params.input_token_program, "input_token_program")?;
+    let out_tok = match params.output_token_program.as_deref() {
+        Some(s) => Some(parse_addr(s, "output_token_program")?),
+        None => None,
+    };
+    let payer = match params.payer.as_deref() {
+        Some(s) => Some(parse_addr(s, "payer")?),
+        None => None,
+    };
+    let fee_recip = match params.relayer_fee_recipient.as_deref() {
+        Some(s) => Some(parse_addr(s, "relayer_fee_recipient")?),
+        None => None,
+    };
+    let mut rust_accs = Vec::with_capacity(params.action_accounts.len());
+    for a in &params.action_accounts {
+        rust_accs.push(AudrenAccountMeta {
+            pubkey: parse_addr(&a.pubkey, "action_account")?.to_bytes(),
+            is_signer: a.is_signer,
+            is_writable: a.is_writable,
+        });
+    }
+    let mut extras = Vec::with_capacity(params.extra_writable.len());
+    for e in &params.extra_writable {
+        extras.push(parse_addr(e, "extra_writable")?);
+    }
+    let opts = ExecViaEscrowOptions {
+        fee_on_output: params.fee_on_output,
+        refund_leftover: params.refund_leftover,
+        zero_output: params.zero_output,
+        native_sol_in: params.native_sol_in,
+        native_sol_out: params.native_sol_out,
+        separate_hook_accounts: params.separate_hook_accounts,
+    };
+    let res = rust_prepare_exec_via_escrow_action(
+        &pid,
+        params.pool_id,
+        params.shard_id,
+        &target,
+        &in_mint,
+        out_mint.as_ref(),
+        &in_tok,
+        out_tok.as_ref(),
+        opts,
+        &rust_accs,
+        payer.as_ref(),
+        fee_recip.as_ref(),
+        &extras,
+    )?;
+    Ok(FfiPreparedExecAction {
+        escrow_pda: res.escrow_pda.to_string(),
+        vault_auth: res.vault_auth.to_string(),
+        vault_in_ata: res.vault_in_ata.to_string(),
+        vault_out_ata: res.vault_out_ata.to_string(),
+        escrow_in_ata: res.escrow_in_ata.map(|a| a.to_string()),
+        escrow_out_ata: res.escrow_out_ata.map(|a| a.to_string()),
+        router_accounts: res
+            .router_accounts
+            .into_iter()
+            .map(|m| FfiAccountMeta {
+                pubkey: Address::new_from_array(m.pubkey).to_string(),
+                is_signer: m.is_signer,
+                is_writable: m.is_writable,
+            })
+            .collect(),
+    })
+}
+
+/// Sample an unbiased uniform `ExecViaEscrow` escrow shard ID in `0..num_shards` (`1..=16`).
+#[uniffi::export]
+pub fn pick_random_escrow_shard_ffi(num_shards: u8) -> Result<u8, AudrenFfiError> {
+    Ok(rust_pick_random_escrow_shard(num_shards)?)
 }

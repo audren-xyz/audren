@@ -415,6 +415,12 @@ export function isGatewayVerifierDomainAllowed(
   return gwHost.endsWith(`.${domain}`);
 }
 
+export interface RelayAllowedPreIxRule {
+  programId: string;
+  discriminatorPrefixHex: string;
+  maxDataLen: number;
+}
+
 export interface RelayInfoResponse {
   spec: 'audren-gateway/v1';
   configured: boolean;
@@ -458,6 +464,8 @@ export interface RelayInfoResponse {
     allowMicroSubsidy: boolean;
     customTargetAllowlist?: boolean;
     allowedTargetPrograms: string[] | null;
+    /** Advertised zero-signer preparatory instruction allowlist (empty array means none permitted). */
+    allowedPreIxRules?: RelayAllowedPreIxRule[];
     /** Advertised Mode 3 ZK holdings gate / VIP fee-sponsorship policy (when enabled on the Gateway). */
     holdingsGate?: HoldingsGatePolicyInfo;
     [key: string]: unknown;
@@ -694,6 +702,111 @@ const HEALTH_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
 const NON_PROOF_ROUTE_OMIT_DEFAULT_HEADERS: ReadonlySet<string> = new Set([
   HOLDINGS_PROOF_HEADER_LOWER,
 ]);
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+const B64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function decodeBase64Strict(b64: string): Uint8Array {
+  if (typeof b64 !== 'string' || b64.length === 0 || b64.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) {
+    throw new Error('Invalid base64 string');
+  }
+  const pad = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  const out = new Uint8Array((b64.length / 4) * 3 - pad);
+  let oi = 0;
+  for (let i = 0; i < b64.length; i += 4) {
+    const c0 = B64_ALPHABET.indexOf(b64[i]!);
+    const c1 = B64_ALPHABET.indexOf(b64[i + 1]!);
+    const c2 = b64[i + 2] === '=' ? 0 : B64_ALPHABET.indexOf(b64[i + 2]!);
+    const c3 = b64[i + 3] === '=' ? 0 : B64_ALPHABET.indexOf(b64[i + 3]!);
+    const n = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    out[oi++] = (n >>> 16) & 0xff;
+    if (oi < out.length) out[oi++] = (n >>> 8) & 0xff;
+    if (oi < out.length) out[oi++] = n & 0xff;
+  }
+  return out;
+}
+
+/**
+ * Validate a canonical Solana transaction identifier string.
+ *
+ * Currently enforces 64-byte Base58 Ed25519 transaction signatures (live Solana Mainnet/Devnet).
+ * Isolated here as a single upgrade point if a future Solana SIMD adopts 32-byte message-hash
+ * transaction identifiers alongside typed PQ signers (`SIMD-0759` discussion).
+ */
+export function isValidSolanaTxId(txId: unknown): txId is string {
+  if (typeof txId !== 'string' || txId.length === 0 || txId !== txId.trim() || txId.length > 128) {
+    return false;
+  }
+  try {
+    return base58Decode(txId, 128).byteLength === 64;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Preflight preparatory instructions (`preInstructions`) against a Gateway's advertised
+ * `info.policy.allowedPreIxRules` BEFORE generating a client Groth16 proof so incompatible
+ * Gateways fail fast with zero wasted proving time.
+ *
+ * Returns `{ compatible: true }` when `preInstructions` is empty, when the Gateway does not
+ * advertise `allowedPreIxRules` (older Gateway versions), or when every instruction matches a
+ * rule within its `maxCount` cap.
+ */
+export function checkGatewayPreIxCompatibility(
+  info: RelayInfoResponse | null | undefined,
+  preInstructions: readonly RouterSwapInstruction[] | undefined,
+): { compatible: true } | { compatible: false; reason: string; programId: string } {
+  if (!preInstructions || preInstructions.length === 0) return { compatible: true };
+  if (preInstructions.length > 2) {
+    return {
+      compatible: false,
+      programId: preInstructions[0]!.programId,
+      reason: `Gateway v1 permits at most 2 preparatory instructions (got ${preInstructions.length}).`,
+    };
+  }
+  const rules = info?.policy?.allowedPreIxRules;
+  if (!Array.isArray(rules)) return { compatible: true };
+  for (const ix of preInstructions) {
+    let dataBytes: Uint8Array;
+    try {
+      dataBytes = decodeBase64Strict(ix.data);
+    } catch {
+      return {
+        compatible: false,
+        programId: ix.programId,
+        reason: `Malformed base64 preparatory instruction data for program ${ix.programId}.`,
+      };
+    }
+    const dataHex = bytesToHex(dataBytes);
+    const matched = rules.some(
+      (r) =>
+        r.programId === ix.programId &&
+        typeof r.discriminatorPrefixHex === 'string' &&
+        r.discriminatorPrefixHex.length > 0 &&
+        dataHex.startsWith(r.discriminatorPrefixHex.toLowerCase()) &&
+        dataBytes.byteLength <= r.maxDataLen,
+    );
+    if (!matched) {
+      return {
+        compatible: false,
+        programId: ix.programId,
+        reason:
+          rules.length === 0
+            ? `This gateway's policy does not allow preparatory instructions (needed by ${ix.programId}). Switch to Direct Self-Pay or choose a gateway with ALLOWED_PRE_IX_RULES_JSON configured.`
+            : `This gateway's policy does not allow the preparatory instruction for program ${ix.programId}. Switch to Direct Self-Pay or choose another gateway.`,
+      };
+    }
+  }
+  return { compatible: true };
+}
 
 export class AudrenGatewayClient {
   readonly baseUrl: string;
@@ -1768,22 +1881,15 @@ export class AudrenGatewayClient {
         details: resp as unknown as Record<string, unknown>,
       });
     }
-    let sigBytes: Uint8Array;
-    try {
-      sigBytes = base58Decode(resp.signature, 128);
-    } catch {
-      throw new AudrenGatewayError('Gateway returned malformed base58 signature in submit response', {
-        status: 502,
-        code: 'INVALID_SUBMIT_RESPONSE',
-        details: resp as unknown as Record<string, unknown>,
-      });
-    }
-    if (sigBytes.byteLength !== 64) {
-      throw new AudrenGatewayError('Gateway returned signature with invalid byte length in submit response', {
-        status: 502,
-        code: 'INVALID_SUBMIT_RESPONSE',
-        details: resp as unknown as Record<string, unknown>,
-      });
+    if (!isValidSolanaTxId(resp.signature)) {
+      throw new AudrenGatewayError(
+        'Gateway returned malformed base58 or invalid byte length signature in submit response',
+        {
+          status: 502,
+          code: 'INVALID_SUBMIT_RESPONSE',
+          details: resp as unknown as Record<string, unknown>,
+        },
+      );
     }
     if (resp.ok !== true) {
       throw new AudrenGatewayError('Gateway submit response omitted ok: true', {

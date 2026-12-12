@@ -114,11 +114,20 @@ export function compileV1Message(params: {
   recentBlockhash: Uint8Array;
   instructions: V1Instruction[];
   config: V1TransactionConfig;
+  /**
+   * Optional wire-size cap override (defaults to live Mainnet `SOLANA_TX_V1_MAX_SIZE = 4_096`).
+   * Up to `8_192` bytes can be opted in once Solana `SIMD-0742` activates on the target cluster.
+   */
+  maxWireSize?: number;
 }): CompiledV1Message {
   if (!params || typeof params !== 'object') {
     throw new RangeError('compileV1Message params must be an object');
   }
   const { feePayer, recentBlockhash, instructions, config } = params;
+  const maxWireSize = params.maxWireSize ?? SOLANA_TX_V1_MAX_SIZE;
+  if (!Number.isInteger(maxWireSize) || maxWireSize < 1_232 || maxWireSize > 8_192) {
+    throw new RangeError(`maxWireSize must be an integer in 1232..=8192, got ${String(maxWireSize)}`);
+  }
   if (!(feePayer instanceof Uint8Array) || feePayer.byteLength !== 32) {
     throw new RangeError(
       `feePayer must be a 32-byte Uint8Array, got ${feePayer instanceof Uint8Array ? feePayer.byteLength : String(feePayer)}`,
@@ -286,9 +295,10 @@ export function compileV1Message(params: {
     ...ixPayloads,
   );
 
+  // Ed25519 Tx v1 signature footer (`64 B` per signer); SIMD-0759 will add a separate v2 typed-signer envelope.
   const wireLen = messageBytes.byteLength + numRequiredSignatures * 64;
-  if (wireLen > SOLANA_TX_V1_MAX_SIZE) {
-    throw new Error(`Compiled V1 transaction size ${wireLen} B exceeds ${SOLANA_TX_V1_MAX_SIZE} B limit`);
+  if (wireLen > maxWireSize) {
+    throw new Error(`Compiled V1 transaction size ${wireLen} B exceeds ${maxWireSize} B limit`);
   }
 
   return {
@@ -305,7 +315,12 @@ export function compileV1Message(params: {
 export function serializeV1Transaction(
   compiled: CompiledV1Message,
   signatures: Uint8Array[],
+  options?: { maxWireSize?: number },
 ): Uint8Array {
+  const maxWireSize = options?.maxWireSize ?? SOLANA_TX_V1_MAX_SIZE;
+  if (!Number.isInteger(maxWireSize) || maxWireSize < 1_232 || maxWireSize > 8_192) {
+    throw new RangeError(`maxWireSize must be an integer in 1232..=8192, got ${String(maxWireSize)}`);
+  }
   if (!compiled || typeof compiled !== 'object') {
     throw new RangeError('compiled must be a CompiledV1Message object');
   }
@@ -348,8 +363,8 @@ export function serializeV1Transaction(
     }
   }
   const wireBytes = concatBytes(compiled.messageBytes, ...signatures);
-  if (wireBytes.byteLength > SOLANA_TX_V1_MAX_SIZE) {
-    throw new Error(`V1 transaction size ${wireBytes.byteLength} B exceeds ${SOLANA_TX_V1_MAX_SIZE} B limit`);
+  if (wireBytes.byteLength > maxWireSize) {
+    throw new Error(`V1 transaction size ${wireBytes.byteLength} B exceeds ${maxWireSize} B limit`);
   }
   return wireBytes;
 }

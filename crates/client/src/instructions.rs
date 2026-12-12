@@ -1021,6 +1021,19 @@ pub fn try_compute_exec_ctx_hash(
     if (change_mask & !0b11) != 0 {
         return Err(ClientError::InvalidEncoding("change_mask must be in 0..=3"));
     }
+    if amount_in == 0 {
+        return Err(ClientError::InvalidEncoding("amount_in must be > 0"));
+    }
+    if options.fee_on_output && (relayer_fee_amount == 0 || options.zero_output) {
+        return Err(ClientError::InvalidEncoding(
+            "fee_on_output requires relayer_fee_amount > 0 and zero_output == false",
+        ));
+    }
+    if options.zero_output && (min_amount_out != 0 || options.native_sol_out || has_out_kem) {
+        return Err(ClientError::InvalidEncoding(
+            "zero_output requires min_amount_out == 0, native_sol_out == false, and no out_kem_ct",
+        ));
+    }
     if relayer_fee_amount == 0 && relayer_fee_key != &[0u8; 32] {
         return Err(ClientError::InvalidEncoding(
             "relayer_fee_key must be zero when relayer_fee_amount == 0",
@@ -1807,9 +1820,20 @@ pub fn try_build_exec_via_escrow(params: &ExecViaEscrowParams) -> Result<AudrenI
     let router_ix_len_u16 = u16::try_from(params.router_ix_data.len())
         .map_err(|_| ClientError::InvalidEncoding("router_ix_data exceeds u16"))?;
     let has_out_kem = params.out_kem_ct.is_some();
-    if params.options.zero_output && has_out_kem {
+    if params.amount_in == 0 {
+        return Err(ClientError::InvalidEncoding("amount_in must be > 0"));
+    }
+    if params.options.fee_on_output && (params.relayer_fee_amount == 0 || params.options.zero_output)
+    {
         return Err(ClientError::InvalidEncoding(
-            "out_kem_ct is forbidden when zero_output is set",
+            "fee_on_output requires relayer_fee_amount > 0 and zero_output == false",
+        ));
+    }
+    if params.options.zero_output
+        && (params.min_amount_out != 0 || params.options.native_sol_out || has_out_kem)
+    {
+        return Err(ClientError::InvalidEncoding(
+            "zero_output requires min_amount_out == 0, native_sol_out == false, and no out_kem_ct",
         ));
     }
     if params.next_kem_seq.is_some() && !has_out_kem {
@@ -2438,5 +2462,132 @@ mod tests {
                 .any(|s| s.page_kind == OPEN_PAGE_KIND_SUBROOT && s.page_seq == 1 && !s.mandatory),
             "must schedule proactive SubrootPage[1] once pre-append subroot_count=286 >= 286"
         );
+    }
+
+    #[test]
+    fn exec_via_escrow_rejects_unusable_zero_output_and_fee_on_output_combinations() {
+        let prog = Address::new_from_array([7u8; 32]);
+        let router = Address::new_from_array([9u8; 32]);
+        let payer = Address::new_from_array([1u8; 32]);
+        let mint = Address::new_from_array([2u8; 32]);
+        let wctx = ExecCtxWritableAccounts::default();
+        let zero_opts = ExecViaEscrowOptions {
+            zero_output: true,
+            ..Default::default()
+        };
+        // zero_output + min_amount_out > 0 must fail closed before proving
+        assert!(try_compute_exec_ctx_hash(
+            &prog,
+            0,
+            0,
+            0,
+            0,
+            zero_opts,
+            false,
+            &[0x01u8; 32],
+            1_000,
+            0,
+            &[0u8; 32],
+            &[0x01u8; 32],
+            1,
+            &router,
+            &[],
+            &wctx,
+            &[0x02u8; 32],
+            &[0x03u8; 32],
+            &[0u8; 32],
+            &[0x04u8; DYN_MEMO_HEAD_LEN],
+            &[0x05u8; MEMO_CT_LEN],
+            &[1, 2, 3, 4],
+            &[],
+        )
+        .is_err());
+
+        // fee_on_output with relayer_fee_amount == 0 must fail closed
+        assert!(try_compute_exec_ctx_hash(
+            &prog,
+            0,
+            0,
+            0,
+            0,
+            ExecViaEscrowOptions {
+                fee_on_output: true,
+                ..Default::default()
+            },
+            false,
+            &[0x01u8; 32],
+            1_000,
+            0,
+            &[0u8; 32],
+            &[0x02u8; 32],
+            100,
+            &router,
+            &[],
+            &wctx,
+            &[0x02u8; 32],
+            &[0x03u8; 32],
+            &crate::keys::derive_refund_blinding(&[0x03u8; 32]),
+            &[0x04u8; DYN_MEMO_HEAD_LEN],
+            &[0x05u8; MEMO_CT_LEN],
+            &[1, 2, 3, 4],
+            &[],
+        )
+        .is_err());
+
+        // try_build_exec_via_escrow must also reject zero_output + min_amount_out > 0
+        let bad_params = ExecViaEscrowParams {
+            program_id: prog,
+            payer,
+            pool_id: 0,
+            vk_id: 0,
+            escrow_shard: 0,
+            change_mask: 0,
+            options: zero_opts,
+            root_ring_kind: ROOT_RING_SLOT,
+            root_ring_idx: 0,
+            proof_192: [0u8; 192],
+            nf0: [1u8; 32],
+            nf1: [0u8; 32],
+            cm0: [0u8; 32],
+            cm1: [0u8; 32],
+            exec_pre: [2u8; 32],
+            out_pre: [3u8; 32],
+            rfd_pre: [4u8; 32],
+            amount_in: 1_000,
+            min_amount_out: 1,
+            relayer_fee_amount: 0,
+            out_stealth_owner: [5u8; 32],
+            out_blinding: [6u8; 32],
+            dyn_memo_head: [7u8; DYN_MEMO_HEAD_LEN],
+            dyn_mask_72: [8u8; MEMO_CT_LEN],
+            router_ix_data: vec![1, 2, 3, 4],
+            change_memos: vec![],
+            out_kem_ct: None,
+            bundle_seq: 0,
+            sibling_seq: 0,
+            subroot_seq: 0,
+            memo_seq: 0,
+            kem_seq: None,
+            nf_page_seq: 0,
+            next_bundle_seq: None,
+            next_sibling_seq: None,
+            next_memo_seq: None,
+            next_kem_seq: None,
+            next_nf_seq: None,
+            mint_in: mint,
+            vault_in_ata: mint,
+            escrow_in_slot: mint,
+            token_prog_in: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID),
+            fee_in_ata: None,
+            mint_out: mint,
+            vault_out_ata: mint,
+            escrow_out_slot: mint,
+            token_prog_out: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID),
+            fee_out_ata: None,
+            router_program: router,
+            router_accounts: vec![],
+            hook_accounts: vec![],
+        };
+        assert!(try_build_exec_via_escrow(&bad_params).is_err());
     }
 }

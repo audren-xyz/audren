@@ -58,6 +58,12 @@ export interface RouterSwapInstruction {
   data: string; // base64
 }
 
+/** Protocol-neutral alias for `RouterAccountMeta` (arbitrary `ExecViaEscrow` / pre-instruction accounts). */
+export type SolanaAccountMeta = RouterAccountMeta;
+
+/** Protocol-neutral alias for `RouterSwapInstruction` (arbitrary Solana instruction payload). */
+export type SolanaInstructionPayload = RouterSwapInstruction;
+
 /**
  * Strip the external signer bit on `escrowAddress` AND promote `isWritable: true` on any
  * account whose pubkey is `escrowAddress`, listed in `extraWritablePubkeys`, or appears

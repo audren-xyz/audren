@@ -1232,6 +1232,17 @@ export function computeExecCtxHash(params: {
   assertU64(params.minAmountOut, 'minAmountOut');
   const relayerFeeAmount = params.relayerFeeAmount ?? 0n;
   assertU64(relayerFeeAmount, 'relayerFeeAmount');
+  const opts = params.options ?? {};
+  const hasOutKem = Boolean(params.hasOutKem);
+  if (params.amountIn === 0n) {
+    throw new RangeError('amountIn must be > 0');
+  }
+  if (opts.feeOnOutput && (relayerFeeAmount === 0n || opts.zeroOutput)) {
+    throw new RangeError('feeOnOutput requires relayerFeeAmount > 0 and zeroOutput == false');
+  }
+  if (opts.zeroOutput && (params.minAmountOut !== 0n || opts.nativeSolOut || hasOutKem)) {
+    throw new RangeError('zeroOutput requires minAmountOut == 0, nativeSolOut == false, and no outKemCt');
+  }
   const relayerFeeKey = params.relayerFeeKey ? toPubkeyBytes(params.relayerFeeKey) : new Uint8Array(32);
 
   if (relayerFeeAmount === 0n && !isAllZero32(relayerFeeKey)) {
@@ -1240,7 +1251,6 @@ export function computeExecCtxHash(params: {
   if (relayerFeeAmount > 0n && isAllZero32(relayerFeeKey)) {
     throw new RangeError('relayerFeeKey must be non-zero when relayerFeeAmount > 0');
   }
-  const opts = params.options ?? {};
   const expectedRfdBlinding =
     opts.zeroOutput && !opts.refundLeftover
       ? new Uint8Array(32)
@@ -2006,8 +2016,14 @@ export function buildExecViaEscrowInstruction(params: {
   const outKemCt = params.outKemCt ?? null;
   if (outKemCt !== null) assertLen(outKemCt, XWING_CT_LEN, 'outKemCt');
   const hasOutKem = outKemCt !== null;
-  if (opts.zeroOutput && hasOutKem) {
-    throw new RangeError('outKemCt is forbidden when zeroOutput is set');
+  if (params.amountIn === 0n) {
+    throw new RangeError('amountIn must be > 0');
+  }
+  if (opts.feeOnOutput && (relayerFeeAmount === 0n || opts.zeroOutput)) {
+    throw new RangeError('feeOnOutput requires relayerFeeAmount > 0 and zeroOutput == false');
+  }
+  if (opts.zeroOutput && (params.minAmountOut !== 0n || opts.nativeSolOut || hasOutKem)) {
+    throw new RangeError('zeroOutput requires minAmountOut == 0, nativeSolOut == false, and no outKemCt');
   }
   if (params.nextKemSeq != null && !hasOutKem) {
     throw new RangeError('nextKemSeq requires outKemCt');

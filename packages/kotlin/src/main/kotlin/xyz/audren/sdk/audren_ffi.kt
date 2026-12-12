@@ -880,6 +880,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_pick_random_escrow_shard_ffi(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_plan_auto_open_pages_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_plan_bearer_inspect_nullifiers_ffi(
@@ -901,6 +903,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_note_memo(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_prepare_dynamic_self_note_memo(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_prepare_escrow_accounts_for_audren_ffi(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_prepare_exec_via_escrow_action_ffi(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_protocol_version(
     ): Int
@@ -1165,6 +1171,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_parse_token2022_transfer_hook_ffi(`mintData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_pick_random_escrow_shard_ffi(`numShards`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): Int
     external fun uniffi_audren_ffi_fn_func_plan_auto_open_pages_ffi(`programId`: RustBuffer.ByValue,`poolId`: Int,`treeAccountData`: RustBuffer.ByValue,`addedBundles`: Long,`addedSiblings`: Long,`addedMemos`: Long,`addedKems`: Long,`addedNfs`: Long,`existingPagePdas`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_plan_bearer_inspect_nullifiers_ffi(`encodedNote`: RustBuffer.ByValue,`nullifier`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`decoyNullifierCount`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1186,6 +1194,10 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_prepare_dynamic_note_memo(`recipientFullAddress`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_prepare_dynamic_self_note_memo(`fvk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_prepare_escrow_accounts_for_audren_ffi(`actionAccounts`: RustBuffer.ByValue,`escrowAddress`: RustBuffer.ByValue,`extraWritable`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_prepare_exec_via_escrow_action_ffi(`params`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_protocol_version(uniffi_out_err: UniffiRustCallStatus, 
     ): Int
@@ -1657,6 +1669,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_parse_token2022_transfer_hook_ffi() and 0xFFFF) != 58623) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_pick_random_escrow_shard_ffi() and 0xFFFF) != 39287) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_plan_auto_open_pages_ffi() and 0xFFFF) != 65018) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1688,6 +1703,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_prepare_dynamic_self_note_memo() and 0xFFFF) != 32702) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_prepare_escrow_accounts_for_audren_ffi() and 0xFFFF) != 50463) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_prepare_exec_via_escrow_action_ffi() and 0xFFFF) != 30527) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_protocol_version() and 0xFFFF) != 56252) {
@@ -4795,6 +4816,128 @@ public object FfiConverterTypeFfiPoolState: FfiConverterRustBuffer<FfiPoolState>
 
 
 
+/**
+ * Protocol-neutral parameters for normalizing any arbitrary Solana CPI target (AMM, CLOB,
+ * lending market, yield vault, staking, treasury, invoice) for `ExecViaEscrow` (`Tag 0x15`).
+ */
+data class FfiPrepareExecActionParams (
+    var `programId`: kotlin.String
+    , 
+    var `poolId`: kotlin.UInt
+    , 
+    var `shardId`: kotlin.UByte
+    , 
+    var `targetProgram`: kotlin.String
+    , 
+    var `inputMint`: kotlin.String
+    , 
+    var `outputMint`: kotlin.String?
+    , 
+    var `inputTokenProgram`: kotlin.String
+    , 
+    var `outputTokenProgram`: kotlin.String?
+    , 
+    var `feeOnOutput`: kotlin.Boolean
+    , 
+    var `refundLeftover`: kotlin.Boolean
+    , 
+    var `zeroOutput`: kotlin.Boolean
+    , 
+    var `nativeSolIn`: kotlin.Boolean
+    , 
+    var `nativeSolOut`: kotlin.Boolean
+    , 
+    var `separateHookAccounts`: kotlin.Boolean
+    , 
+    var `actionAccounts`: List<FfiAccountMeta>
+    , 
+    var `payer`: kotlin.String?
+    , 
+    var `relayerFeeRecipient`: kotlin.String?
+    , 
+    var `extraWritable`: List<kotlin.String>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPrepareExecActionParams: FfiConverterRustBuffer<FfiPrepareExecActionParams> {
+    override fun read(buf: ByteBuffer): FfiPrepareExecActionParams {
+        return FfiPrepareExecActionParams(
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiAccountMeta.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPrepareExecActionParams) = (
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`poolId`) +
+            FfiConverterUByte.allocationSize(value.`shardId`) +
+            FfiConverterString.allocationSize(value.`targetProgram`) +
+            FfiConverterString.allocationSize(value.`inputMint`) +
+            FfiConverterOptionalString.allocationSize(value.`outputMint`) +
+            FfiConverterString.allocationSize(value.`inputTokenProgram`) +
+            FfiConverterOptionalString.allocationSize(value.`outputTokenProgram`) +
+            FfiConverterBoolean.allocationSize(value.`feeOnOutput`) +
+            FfiConverterBoolean.allocationSize(value.`refundLeftover`) +
+            FfiConverterBoolean.allocationSize(value.`zeroOutput`) +
+            FfiConverterBoolean.allocationSize(value.`nativeSolIn`) +
+            FfiConverterBoolean.allocationSize(value.`nativeSolOut`) +
+            FfiConverterBoolean.allocationSize(value.`separateHookAccounts`) +
+            FfiConverterSequenceTypeFfiAccountMeta.allocationSize(value.`actionAccounts`) +
+            FfiConverterOptionalString.allocationSize(value.`payer`) +
+            FfiConverterOptionalString.allocationSize(value.`relayerFeeRecipient`) +
+            FfiConverterSequenceString.allocationSize(value.`extraWritable`)
+    )
+
+    override fun write(value: FfiPrepareExecActionParams, buf: ByteBuffer) {
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`poolId`, buf)
+            FfiConverterUByte.write(value.`shardId`, buf)
+            FfiConverterString.write(value.`targetProgram`, buf)
+            FfiConverterString.write(value.`inputMint`, buf)
+            FfiConverterOptionalString.write(value.`outputMint`, buf)
+            FfiConverterString.write(value.`inputTokenProgram`, buf)
+            FfiConverterOptionalString.write(value.`outputTokenProgram`, buf)
+            FfiConverterBoolean.write(value.`feeOnOutput`, buf)
+            FfiConverterBoolean.write(value.`refundLeftover`, buf)
+            FfiConverterBoolean.write(value.`zeroOutput`, buf)
+            FfiConverterBoolean.write(value.`nativeSolIn`, buf)
+            FfiConverterBoolean.write(value.`nativeSolOut`, buf)
+            FfiConverterBoolean.write(value.`separateHookAccounts`, buf)
+            FfiConverterSequenceTypeFfiAccountMeta.write(value.`actionAccounts`, buf)
+            FfiConverterOptionalString.write(value.`payer`, buf)
+            FfiConverterOptionalString.write(value.`relayerFeeRecipient`, buf)
+            FfiConverterSequenceString.write(value.`extraWritable`, buf)
+    }
+}
+
+
+
 data class FfiPreparedBearerNote (
     var `stealthOwner`: kotlin.ByteArray
     , 
@@ -4912,6 +5055,72 @@ public object FfiConverterTypeFfiPreparedDynamicBearerDeposit: FfiConverterRustB
             FfiConverterByteArray.write(value.`dynMemoHead`, buf)
             FfiConverterByteArray.write(value.`dynMask72`, buf)
             FfiConverterByteArray.write(value.`memoInput106`, buf)
+    }
+}
+
+
+
+/**
+ * Normalized accounts and canonical PDAs/ATAs returned by `prepare_exec_via_escrow_action_ffi`.
+ */
+data class FfiPreparedExecAction (
+    var `escrowPda`: kotlin.String
+    , 
+    var `vaultAuth`: kotlin.String
+    , 
+    var `vaultInAta`: kotlin.String
+    , 
+    var `vaultOutAta`: kotlin.String
+    , 
+    var `escrowInAta`: kotlin.String?
+    , 
+    var `escrowOutAta`: kotlin.String?
+    , 
+    var `routerAccounts`: List<FfiAccountMeta>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPreparedExecAction: FfiConverterRustBuffer<FfiPreparedExecAction> {
+    override fun read(buf: ByteBuffer): FfiPreparedExecAction {
+        return FfiPreparedExecAction(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceTypeFfiAccountMeta.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPreparedExecAction) = (
+            FfiConverterString.allocationSize(value.`escrowPda`) +
+            FfiConverterString.allocationSize(value.`vaultAuth`) +
+            FfiConverterString.allocationSize(value.`vaultInAta`) +
+            FfiConverterString.allocationSize(value.`vaultOutAta`) +
+            FfiConverterOptionalString.allocationSize(value.`escrowInAta`) +
+            FfiConverterOptionalString.allocationSize(value.`escrowOutAta`) +
+            FfiConverterSequenceTypeFfiAccountMeta.allocationSize(value.`routerAccounts`)
+    )
+
+    override fun write(value: FfiPreparedExecAction, buf: ByteBuffer) {
+            FfiConverterString.write(value.`escrowPda`, buf)
+            FfiConverterString.write(value.`vaultAuth`, buf)
+            FfiConverterString.write(value.`vaultInAta`, buf)
+            FfiConverterString.write(value.`vaultOutAta`, buf)
+            FfiConverterOptionalString.write(value.`escrowInAta`, buf)
+            FfiConverterOptionalString.write(value.`escrowOutAta`, buf)
+            FfiConverterSequenceTypeFfiAccountMeta.write(value.`routerAccounts`, buf)
     }
 }
 
@@ -8000,6 +8209,21 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
+        /**
+         * Sample an unbiased uniform `ExecViaEscrow` escrow shard ID in `0..num_shards` (`1..=16`).
+         */
+    @Throws(AudrenFfiException::class) fun `pickRandomEscrowShardFfi`(`numShards`: kotlin.UByte): kotlin.UByte {
+            return FfiConverterUByte.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_pick_random_escrow_shard_ffi(
+    
+        
+        FfiConverterUByte.lower(`numShards`),_status)
+}
+    )
+    }
+    
+
     @Throws(AudrenFfiException::class) fun `planAutoOpenPagesFfi`(`programId`: kotlin.String, `poolId`: kotlin.UInt, `treeAccountData`: kotlin.ByteArray, `addedBundles`: kotlin.ULong, `addedSiblings`: kotlin.ULong, `addedMemos`: kotlin.ULong, `addedKems`: kotlin.ULong, `addedNfs`: kotlin.ULong, `existingPagePdas`: List<kotlin.String>): List<FfiOpenPageSpec> {
             return FfiConverterSequenceTypeFfiOpenPageSpec.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -8159,6 +8383,39 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     
         
         FfiConverterTypeFfiFullViewingKey.lower(`fvk`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Strip `is_signer` on `escrow_address` and promote `is_writable` across the transaction-wide
+         * writability union so on-chain `hash_router_accounts_arena` matches `ctx_hash` bit-for-bit.
+         */
+    @Throws(AudrenFfiException::class) fun `prepareEscrowAccountsForAudrenFfi`(`actionAccounts`: List<FfiAccountMeta>, `escrowAddress`: kotlin.String, `extraWritable`: List<kotlin.String>): List<FfiAccountMeta> {
+            return FfiConverterSequenceTypeFfiAccountMeta.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_prepare_escrow_accounts_for_audren_ffi(
+    
+        
+        FfiConverterSequenceTypeFfiAccountMeta.lower(`actionAccounts`),
+        FfiConverterString.lower(`escrowAddress`),
+        FfiConverterSequenceString.lower(`extraWritable`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Validate and normalize ANY arbitrary external Solana program CPI for `ExecViaEscrow` (`Tag 0x15`).
+         */
+    @Throws(AudrenFfiException::class) fun `prepareExecViaEscrowActionFfi`(`params`: FfiPrepareExecActionParams): FfiPreparedExecAction {
+            return FfiConverterTypeFfiPreparedExecAction.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_prepare_exec_via_escrow_action_ffi(
+    
+        
+        FfiConverterTypeFfiPrepareExecActionParams.lower(`params`),_status)
 }
     )
     }

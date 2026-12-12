@@ -57,17 +57,19 @@ use audren_ffi::{
     encrypt_self_change_with_xwing_padding_ffi, encrypt_self_note_memo, export_full_viewing_key,
     export_selective_disclosure_proof_json, export_subaccount_full_viewing_key,
     is_valid_audren_address, is_valid_bearer_note_ffi, jupiter_cpi_excluded_dexes,
-    parse_audren_payment_uri, parse_selective_disclosure_proof_json, plan_auto_open_pages_ffi,
+    parse_audren_payment_uri, parse_selective_disclosure_proof_json, pick_random_escrow_shard_ffi,
+    plan_auto_open_pages_ffi,
     plan_bearer_inspect_nullifiers_ffi, plan_bearer_inspect_pages_ffi,
     plan_bearer_inspect_siblings_ffi, plan_multi_note_spend_ffi, poseidon2_hash3_ffi, poseidon2_perm_t3_ffi,
     prepare_bearer_note_ffi, prepare_dynamic_bearer_deposit_ffi, prepare_dynamic_note_memo,
-    prepare_dynamic_self_note_memo, protocol_version, prove_joinsplit_witness_bytes,
+    prepare_dynamic_self_note_memo, prepare_escrow_accounts_for_audren_ffi,
+    prepare_exec_via_escrow_action_ffi, protocol_version, prove_joinsplit_witness_bytes,
     recommended_cu_limit_ffi, select_hrw_page_decoys_ffi, try_decrypt_memo_entry_ffi,
     verify_selective_disclosure_field_consistency, verify_selective_disclosure_proof,
     verify_threshold_balance_proof_crypto_ffi,
     xwing_decapsulate_ffi, xwing_encapsulate_derand_ffi, FfiAccountMeta,
     FfiBalanceProofExpectation, FfiDepositParams, FfiEncodeBearerNoteParams, FfiExecCtxHashParams,
-    FfiPaymentUriParams, FfiSelectiveDisclosureProof, FfiTransactCtxHashParams, FfiTransactParams,
+    FfiPaymentUriParams, FfiPrepareExecActionParams, FfiSelectiveDisclosureProof, FfiTransactCtxHashParams, FfiTransactParams,
 };
 use serde_json::Value;
 use solana_address::Address;
@@ -1240,6 +1242,90 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
         0,
         vec![],
     )
+    .is_err());
+
+    // Verify arbitrary custom-program ExecViaEscrow FFI helpers (Swift/Kotlin parity)
+    let shard = pick_random_escrow_shard_ffi(16).expect("pick_random_escrow_shard_ffi(16)");
+    assert!(shard < 16);
+    assert!(pick_random_escrow_shard_ffi(0).is_err());
+    assert!(pick_random_escrow_shard_ffi(17).is_err());
+
+    let custom_target = Address::new_from_array([0x77u8; 32]).to_string();
+    let shared_acc = Address::new_from_array([0x55u8; 32]).to_string();
+    let escrow_addr = derive_escrow_pda(pid.clone(), pool_id, 3).unwrap().address;
+    let normalized = prepare_escrow_accounts_for_audren_ffi(
+        vec![
+            FfiAccountMeta {
+                pubkey: escrow_addr.clone(),
+                is_signer: true,
+                is_writable: false,
+            },
+            FfiAccountMeta {
+                pubkey: shared_acc.clone(),
+                is_signer: false,
+                is_writable: false,
+            },
+            FfiAccountMeta {
+                pubkey: shared_acc.clone(),
+                is_signer: false,
+                is_writable: true,
+            },
+        ],
+        escrow_addr.clone(),
+        vec![],
+    )
+    .expect("prepare_escrow_accounts_for_audren_ffi");
+    assert!(!normalized[0].is_signer && normalized[0].is_writable);
+    assert!(normalized[1].is_writable && normalized[2].is_writable);
+
+    let prepared = prepare_exec_via_escrow_action_ffi(FfiPrepareExecActionParams {
+        program_id: pid.clone(),
+        pool_id,
+        shard_id: 3,
+        target_program: custom_target,
+        input_mint: Address::new_from_array(WSOL_MINT).to_string(),
+        output_mint: None,
+        input_token_program: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID).to_string(),
+        output_token_program: None,
+        fee_on_output: false,
+        refund_leftover: false,
+        zero_output: true,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        action_accounts: vec![FfiAccountMeta {
+            pubkey: escrow_addr.clone(),
+            is_signer: true,
+            is_writable: false,
+        }],
+        payer: None,
+        relayer_fee_recipient: None,
+        extra_writable: vec![],
+    })
+    .expect("prepare_exec_via_escrow_action_ffi for arbitrary custom zero-output CPI");
+    assert_eq!(prepared.escrow_pda, escrow_addr);
+    assert!(!prepared.router_accounts[0].is_signer && prepared.router_accounts[0].is_writable);
+
+    assert!(prepare_exec_via_escrow_action_ffi(FfiPrepareExecActionParams {
+        program_id: pid.clone(),
+        pool_id,
+        shard_id: 3,
+        target_program: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID).to_string(),
+        input_mint: Address::new_from_array(WSOL_MINT).to_string(),
+        output_mint: None,
+        input_token_program: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID).to_string(),
+        output_token_program: None,
+        fee_on_output: false,
+        refund_leftover: false,
+        zero_output: true,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        action_accounts: vec![],
+        payer: None,
+        relayer_fee_recipient: None,
+        extra_writable: vec![],
+    })
     .is_err());
 
     assert!(decode_global_root_history_account(vec![0u8; 4]).is_err());
