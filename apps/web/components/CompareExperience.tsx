@@ -200,7 +200,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or DefiSessionKeypair) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Single-tx Transaction v1 arbitrary program CPI (proven live on 6 DEX aggregators, JitoSOL, JLP, Kamino Lending & Vaults; 720k base + route <= 1.4M CU) + inbound #![no_std] audren-cpi + zero-dust DefiSessionKeypair sessions',
+        assets: 'Single-tx Transaction v1 arbitrary program CPI (finalized live on Mainnet for Jupiter/Meteora swaps and 4 Kamino Lending & Vault flows; SDK adapters for 6 DEX aggregators, JitoSOL, and JLP; 720k base + route <= 1.4M CU) + inbound #![no_std] audren-cpi + zero-dust DefiSessionKeypair sessions',
       },
     ],
   },

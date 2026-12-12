@@ -144,34 +144,36 @@ void swapRouter;`,
   deriveKeysFromSeed,
   exportFullViewingKey,
   frToBeBytes,
-  pickRandomEscrowShard,
   prepareDynamicSelfNoteMemo,
   prepareExecViaEscrowAction,
-  type SolanaInstructionPayload,
+  type RouterAccountMeta,
+  type RouterSwapInstruction,
 } from '@audren-xyz/sdk';
 
 // 1. Build ANY Solana program instruction whose authority/owner is the chosen escrow PDA:
-const shardId = pickRandomEscrowShard();
-const customAction: SolanaInstructionPayload = {
-  programId: 'YOUR_CUSTOM_SOLANA_PROGRAM_ID',
-  accounts: [
-    // Escrow ATA(s), protocol pool state, oracle, token program(s)...
-    // Never include audren_pq1_* PDAs or Audren vault ATAs (rejected by Escrow Firewall).
-  ],
-  data: yourProgramCalldataBytes,
-};
+const shardId = crypto.getRandomValues(new Uint8Array(1))[0]! % 16;
+const customProgramId = 'YOUR_CUSTOM_SOLANA_PROGRAM_ID';
+const customAccounts: RouterAccountMeta[] = [
+  // Escrow ATA(s), protocol pool state, oracle, token program(s)...
+  // Never include audren_pq1_* PDAs or Audren vault ATAs (rejected by Escrow Firewall).
+];
 
 // 2. Plan escrow accounts & pre-flight gateway preInstructions BEFORE spending ~4s proving:
+//    Pass any writable accounts touched by optionalPreInstructions into extraWritablePubkeys
+//    so tx-wide writability promotion matches on-chain ctx_hash bit-for-bit.
+const preIxWritableAccounts: string[] = optionalPreInstructions
+  .flatMap((ix: RouterSwapInstruction) => ix.accounts.filter((a) => a.isWritable).map((a) => a.pubkey));
 const prepared = prepareExecViaEscrowAction({
   poolId: 0,
   shardId,
-  targetProgram: customAction.programId,
+  targetProgram: customProgramId,
   inputMint: mintIn,
   outputMint: mintOut,
   inputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
   outputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-  actionAccounts: customAction.accounts,
+  actionAccounts: customAccounts,
   payer: feePayerPubkey,
+  extraWritablePubkeys: preIxWritableAccounts,
 });
 
 const gateway = new AudrenGatewayClient('https://your-gateway.example');
@@ -195,13 +197,21 @@ const ctxHash = computeExecCtxHash({
   amountIn,
   assetOut: frToBeBytes(deriveAssetId(base58Decode(mintOut))),
   minAmountOut,
-  routerProgram: customAction.programId,
+  routerProgram: customProgramId,
   routerAccounts: prepared.routerAccounts,
+  writableCtx: {
+    payer: feePayerPubkey,
+    escrowInAta: prepared.escrowInAta,
+    escrowOutAta: prepared.escrowOutAta,
+    vaultInAta: prepared.vaultInAta,
+    vaultOutAta: prepared.vaultOutAta,
+    extraWritable: preIxWritableAccounts,
+  },
   outStealthOwner: dyn.stealthOwner,
   outBlinding: dyn.blinding,
   dynMemoHead: dyn.dynMemoHead,
   dynMask72: dyn.dynMask72,
-  routerIxData: customAction.data,
+  routerIxData: yourProgramCalldataBytes, // raw Uint8Array (NOT base64)
   changeMemos: new Uint8Array(0),
 });
 void buildExecViaEscrowInstruction; // submit via gateway or Direct Self-Pay Tx v1 (<= 4,096 B)
@@ -230,8 +240,8 @@ pub fn shield_protocol_proceeds<'a>(
         &DepositParams {
             pool_id: 0,
             amount,
-            user_pre,
-            memo_or_dynamic_input_106: dynamic_memo_input,
+            user_pre: &user_pre,
+            memo_or_dynamic_input_106: &dynamic_memo_input,
             kem_ct: None,            // or Some(&xwing_ct_1120) for 3rd-party PQ recipients
             native_sol: false,
             fee_from_amount: false,

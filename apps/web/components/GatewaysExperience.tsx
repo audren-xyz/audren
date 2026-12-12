@@ -537,7 +537,28 @@ export function GatewaysExperience() {
     if (!raw) return 'Enter a valid HTTPS price feed URL or uncheck the live price feed.'
     try {
       const u = new URL(raw)
-      return u.protocol === 'https:' ? null : 'PRICE_FEED_URL must use https://.'
+      if (u.protocol !== 'https:') return 'PRICE_FEED_URL must use https://.'
+      if (u.username || u.password) {
+        return 'PRICE_FEED_URL must not contain embedded username/password credentials (use secret headers or a public feed).'
+      }
+      const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '')
+      if (
+        !host ||
+        host === 'localhost' ||
+        host === '0.0.0.0' ||
+        host === '::' ||
+        host === '::1' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        /^(0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) ||
+        host.startsWith('::ffff:') ||
+        /^f[cd][0-9a-f]{0,2}:/.test(host) ||
+        /^fe[89ab][0-9a-f]?:/.test(host)
+      ) {
+        return 'PRICE_FEED_URL must target a public hostname (loopback and private network hosts fail closed with HTTP 503).'
+      }
+      return null
     } catch {
       return 'Invalid HTTPS URL for PRICE_FEED_URL.'
     }

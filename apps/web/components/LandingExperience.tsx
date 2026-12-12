@@ -899,13 +899,14 @@ export function LandingExperience() {
         <section className={styles.defiSection} id="defi-primitives">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>Compose with any Solana program without linking your main wallet.</h2>
+              <h2>Compose with arbitrary Solana DeFi programs from a shared escrow.</h2>
               <p>
                 ExecViaEscrow (0x15) is a protocol-neutral 1-transaction CPI primitive: a shared
-                temporary escrow calls any unmodified Solana contract and seals measured net output
-                straight into a fresh private balance (and Solana programs can CPI inbound via
-                #![no_std] audren-cpi). Below are live Mainnet reference integrations built on that
-                primitive.
+                temporary escrow invokes any compatible external Solana contract (excluding Audren
+                and 5 core system/token/registry programs enforced by the Escrow Firewall) and seals
+                measured net output straight into a fresh private balance (via a Gateway to hide your
+                fee payer, or Direct Self-Pay using your connected wallet). Solana programs can also
+                CPI inbound via #![no_std] audren-cpi. Below are live Mainnet reference integrations.
               </p>
             </div>
 

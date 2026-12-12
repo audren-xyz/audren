@@ -1552,7 +1552,7 @@ export async function sendAndConfirmSignedTransactions(
       if (canonicalSig) {
         err.signature = canonicalSig
       }
-      const confirmedOnChainRevert = sendRes.status === 422 || sendJson.landed === true
+      const confirmedOnChainRevert = sendJson.landed === true
       if (confirmedOnChainRevert) {
         err.landed = true
       } else if (isPreBroadcastRejection || (sendRes.status >= 400 && sendRes.status < 500)) {

@@ -74,6 +74,7 @@ import {
   bytes32ToFrMasked,
   bytesEqual,
   checkGatewayPreIxCompatibility,
+  isValidSolanaTxId,
   computeDepositUserPre,
   computeExecCtxHash,
   computeKemKeyHash,
@@ -567,7 +568,7 @@ function formatUserActionError(err: unknown): string {
       if (err.retryAfterSec) {
         return `${err.message || 'Per-mint VaultGuard rolling outflow cap temporarily reached.'} Retry in ~${err.retryAfterSec}s or withdraw a smaller amount.`
       }
-      return `${err.message || 'Per-mint VaultGuard single-transaction outflow cap exceeded.'} Withdraw a smaller amount (this exceeds the per-transaction VaultGuard ceiling).`
+      return `${err.message || 'Per-mint VaultGuard outflow cap exceeded.'} Check the pool's VaultGuard per-transaction and rolling-window limits (when the pool is open, withdrawing a smaller amount may fit; under soft pause only full exits are permitted).`
     }
     if (err.code === 'POOL_HARD_FROZEN') {
       return err.message || 'Pool #0 is cryptographically paused (hard freeze). All outflows are frozen.'
@@ -8916,26 +8917,32 @@ export function LiveWalletVault({
           'TX_TOO_LARGE',
           'INSUFFICIENT_FEE',
         ])
-        const relayDefinitivelyUnsent =
+        const relayDefinitivelyResolved =
           !mainRelaySubmitted ||
           (err instanceof AudrenGatewayError &&
             (err.details?.broadcasted === false ||
+              err.details?.landed === true ||
               (typeof err.status === 'number' && err.status >= 400 && err.status < 500) ||
               (typeof err.code === 'string' && DEFINITIVE_PRE_BROADCAST_GATEWAY_CODES.has(err.code))))
-        const directDefinitivelyUnsent =
+        const directErrObj =
+          typeof err === 'object' && err !== null
+            ? (err as { definitivelyUnsent?: boolean; landed?: boolean; signature?: unknown })
+            : null
+        const directDefinitivelyResolved =
           !broadcastStarted ||
-          (typeof err === 'object' &&
-            err !== null &&
-            'definitivelyUnsent' in err &&
-            (err as { definitivelyUnsent?: boolean }).definitivelyUnsent === true)
+          directErrObj?.definitivelyUnsent === true ||
+          directErrObj?.landed === true
         const isAmbiguousTransport = useRelayer
-          ? !relayDefinitivelyUnsent
-          : !directDefinitivelyUnsent
+          ? !relayDefinitivelyResolved
+          : !directDefinitivelyResolved
         if (isAmbiguousTransport && provedNf0Pda) {
-          const maybeSig =
-            err instanceof AudrenGatewayError && typeof err.signature === 'string' && err.signature
+          const rawMaybeSig =
+            err instanceof AudrenGatewayError && typeof err.signature === 'string'
               ? err.signature
-              : null
+              : typeof directErrObj?.signature === 'string'
+                ? directErrObj.signature
+                : null
+          const maybeSig = rawMaybeSig && isValidSolanaTxId(rawMaybeSig) ? rawMaybeSig : null
           if (mode === 'send') {
             setPendingInvoiceSend({
               signature: maybeSig,
@@ -17328,6 +17335,29 @@ export function LiveWalletVault({
                             preferredNote: kaminoPreferredNote,
                             requirePinnedNoteKey: kaminoPinnedKey,
                             actionLabel: 'executing Kamino DeFi',
+                            preflightCheck: useRelayer
+                              ? async () => {
+                                  const escrowPda = deriveEscrowPdaSync(0, kaminoEscrowShard).address
+                                  const previewPlan = buildKaminoExecPlan({
+                                    action: kaminoAction,
+                                    escrowPda,
+                                    amountIn: 1n,
+                                    useDisinvestWithdraw: Boolean(kaminoQuote?.useDisinvestWithdraw),
+                                  })
+                                  if (previewPlan.preInstructions.length === 0) return
+                                  const info = await getCachedRelayInfo('mainnet', relayUrl)
+                                  if (!info?.relayerPubkey) {
+                                    throw new Error('Gateway missing fee payer for mainnet')
+                                  }
+                                  const preIxCheck = checkGatewayPreIxCompatibility(
+                                    info,
+                                    previewPlan.preInstructions,
+                                  )
+                                  if (!preIxCheck.compatible) {
+                                    throw new Error(preIxCheck.reason)
+                                  }
+                                }
+                              : undefined,
                             runAction: (freshNotes) =>
                               handleKaminoDefiExec({
                                 overrideNotes: freshNotes,

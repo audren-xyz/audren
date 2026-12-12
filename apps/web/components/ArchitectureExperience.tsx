@@ -907,13 +907,13 @@ export function ArchitectureExperience() {
                     post-quantum STARK verifier.
                   </li>
                   <li>
-                    Solana L1 PQ upgrades (PQ Key Registry / Native Recovery Keys and{' '}
-                    <code>SIMD-0742</code> 8,192 B Tx v1 targeted March 31, 2027, draft{' '}
-                    <code>SIMD-0759</code> typed PQ signers, <code>SIMD-0579</code> Keccak-p[1600],
-                    and <code>Quantumglow</code> end of 2027) protect account signing and consensus;
-                    the on-chain program is already compatible with PDA smart-account authorities
-                    (Squads PQ / Blueshift Vector) and Audren tracks every operator key inventory
-                    for immediate registration once live.
+                    Solana L1 PQ upgrades (PQ Key Registry / Native Recovery Keys targeted March 31,
+                    2027, <code>SIMD-0742</code> 8,192 B Tx v1 merged Nov 30, 2026 with unscheduled
+                    activation, draft <code>SIMD-0759</code> typed PQ signers, <code>SIMD-0579</code>{' '}
+                    Keccak-p[1600], and <code>Quantumglow</code> end of 2027) protect account signing
+                    and consensus; the on-chain program is already compatible with PDA smart-account
+                    authorities (Squads PQ / Blueshift Vector) and Audren tracks every operator key
+                    inventory for immediate registration once live.
                   </li>
                   <li>
                     Upgrade authority stays intentionally mutable until hardware / PQ PDA multisig,
@@ -953,7 +953,7 @@ export function ArchitectureExperience() {
               <p>
                 Call the permissionless program directly via its published Codama and Anchor IDLs,
                 or use our optional Rust, TypeScript (+ BLS12-381 WASM prover), Swift (iOS), or
-                Kotlin (Android) SDK (135 zero-panic UniFFI exports), all four verified byte-for-byte
+                Kotlin (Android) SDK (138 zero-panic UniFFI exports), all four verified byte-for-byte
                 against <code>spec/test-vectors.json</code>.
               </p>
             </div>

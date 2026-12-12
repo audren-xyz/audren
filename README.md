@@ -31,11 +31,11 @@ Audren (`v2.0.0`) is an open-source, self-custodial, zero-indexer shielded proto
 
 | If You Are Building... | Start With | Key Primitives & Reference |
 |---|---|---|
-| **A wallet or payments app (Web / Node / Mobile)** | [`@audren-xyz/sdk@2.0.29`](packages/sdk/README.md) · [`packages/swift`](packages/swift/README.md) · [`packages/kotlin`](packages/kotlin/README.md) | `CompactWalletStore`, `syncWalletFromRpc`, `AudrenWasmProver` / `AudrenFFI`, `buildTransactInstruction`, Direct Tx v1 or `AudrenGatewayClient` |
+| **A wallet or payments app (Web / Node / Mobile)** | [`@audren-xyz/sdk@2.0.30`](packages/sdk/README.md) · [`packages/swift`](packages/swift/README.md) · [`packages/kotlin`](packages/kotlin/README.md) | `CompactWalletStore`, `syncWalletFromRpc`, `AudrenWasmProver` / `AudrenFFI`, `buildTransactInstruction`, Direct Tx v1 or `AudrenGatewayClient` |
 | **A custom Solana DeFi protocol integration (Outbound CPI)** | [`packages/sdk/README.md`](packages/sdk/README.md) · [`crates/client/README.md`](crates/client/README.md) | `prepareExecViaEscrowAction`, `computeExecCtxHash`, `buildExecViaEscrowInstruction`, `checkGatewayPreIxCompatibility`, [`examples/typescript/custom-escrow-cpi`](https://github.com/audren-xyz/examples/tree/main/typescript/custom-escrow-cpi) |
 | **A Solana on-chain program calling Audren (Inbound CPI)** | [`crates/audren-cpi/README.md`](crates/audren-cpi/README.md) · [`idl/README.md`](idl/README.md) | `#![no_std]` zero-alloc `OpenPage`, `Deposit` (`0x10`/`0x20`/`0x40`), `RegisterKemKey`, `Transact`, `ArchiveRoot` + [`examples/rust/custom-escrow-cpi`](https://github.com/audren-xyz/examples/tree/main/rust/custom-escrow-cpi) |
 | **Token-gating, institutional compliance, or audit verifiers** | [`Mode 3 Quickstart`](#mode-3-live-zk-proof-of-holdings-audren-balance-proofv2) · [`docs/CRYPTOGRAPHIC_RESPONSE.md`](docs/CRYPTOGRAPHIC_RESPONSE.md) | `verifyThresholdBalanceProofEndToEnd` (pure JS, 0 WASM, 1 RPC), Mode 1 `SelectiveDisclosureProof`, Mode 2 `FullViewingKey` |
-| **Your own non-custodial fee-payer Gateway** | [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) | `@audren-xyz/gateway-core@2.0.25`, `TRUSTED_TARGET_PROGRAMS`, `ALLOWED_PRE_IX_RULES_JSON`, 24-check `@audren-xyz/gateway-conformance` |
+| **Your own non-custodial fee-payer Gateway** | [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) · [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md) | `@audren-xyz/gateway-core@2.0.26`, `TRUSTED_TARGET_PROGRAMS`, `ALLOWED_PRE_IX_RULES_JSON`, 24-check `@audren-xyz/gateway-conformance` |
 
 ## Why Audren Is Built This Way
 
@@ -96,7 +96,7 @@ const gateway = new AudrenGatewayClient('https://gateway.myapp.com', { holdingsP
 | Repository | Purpose |
 |---|---|
 | **[`audren-xyz/audren`](https://github.com/audren-xyz/audren)** *(this repo)* | Core `#![no_std]` sBPFv3 Solana program (`program/`), BLS12-381 Groth16 circuit & WASM prover, Codama & Anchor IDLs, 4 official Apache-2.0 SDKs (`Rust`, [`@audren-xyz/sdk`](https://www.npmjs.com/package/@audren-xyz/sdk), `Swift`, `Kotlin`), and `audren.xyz` web app + `/gateways/` policy builder |
-| **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec, Cloudflare Workers reference implementation (`@audren-xyz/gateway-core@2.0.25`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher |
+| **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)** | Standalone, non-opinionated **Audren Gateway v1** (`audren-gateway/v1`) spec, Cloudflare Workers reference implementation (`@audren-xyz/gateway-core@2.0.26`), 24-check conformance CLI (`@audren-xyz/gateway-conformance`), and signed OFAC screening publisher |
 | **[`audren-xyz/examples`](https://github.com/audren-xyz/examples)** | Runnable examples across Rust, TypeScript (`@audren-xyz/sdk` + custom `ExecViaEscrow` CPI + `AudrenSwapRouter`), Swift, and Kotlin verified in CI |
 
 ## Official SDKs (4 Languages, 1 Shared Conformance Spec) + `#![no_std]` Program CPI
@@ -107,7 +107,7 @@ All four official Audren SDKs share a 2-tier unopinionated design verified byte-
 |---|---|---|---|---|
 | **Rust** | [`crates/client/`](crates/client/README.md) | Native `audren-circuits` (`ark-groth16` BLS12-381) | Services, CLIs, bots | ~150–285 ms *(measured)* |
 | **Rust Program CPI** | [`crates/audren-cpi/`](crates/audren-cpi/README.md) | `#![no_std]` zero-alloc wire encoders + Pinocchio CPI | Solana sBPFv3 programs | N/A (`OpenPage` / `Deposit` / `RegisterKemKey` / `Transact` / `ArchiveRoot`) |
-| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.29` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KB`, `880,349 B`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7–3.9 s warm / 104.6 MiB linear mem *(measured)* |
+| **TypeScript** | [`packages/sdk/`](packages/sdk/README.md) (`@audren-xyz/sdk@2.0.30` + `/prover` + `/worker` + `/idl`) | Zero-WASM pure-TS Poseidon2 + X-Wing + `audren_circuits.wasm` (`880 KB`, `880,349 B`) + `.upk` | Browsers, Node 22+, Cloudflare Workers | ~3.7–3.9 s warm / 104.6 MiB linear mem *(measured)* |
 | **Swift (iOS / macOS)** | [`packages/swift/`](packages/swift/README.md) (`AudrenSDK`) | UniFFI (`138` zero-panic exports) over `crates/audren-ffi` | iOS 15+, macOS 13+ | Native Rust speed |
 | **Kotlin (Android / JVM)** | [`packages/kotlin/`](packages/kotlin/README.md) (`xyz.audren.sdk`) | UniFFI + JNA (`138` zero-panic exports) over `crates/audren-ffi` | Android API 24+, JVM 21+ | Native Rust speed |
 

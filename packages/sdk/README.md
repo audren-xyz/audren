@@ -7,7 +7,7 @@ Official Apache-2.0 TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 2`, P
 ## Install
 
 ```bash
-npm install @audren-xyz/sdk@2.0.29
+npm install @audren-xyz/sdk@2.0.30
 ```
 
 ## Subpath Exports

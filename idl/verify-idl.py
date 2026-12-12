@@ -1015,6 +1015,7 @@ def main() -> None:
         "packages/swift/README.md",
         "packages/kotlin/README.md",
         "apps/web/public/llms-full.txt",
+        "apps/web/components/ArchitectureExperience.tsx",
     ):
         inv_txt = (ROOT / inv_rel).read_text(encoding="utf-8")
         exp_hits = exp_count_re.findall(inv_txt)
@@ -1024,13 +1025,14 @@ def main() -> None:
         bad_exp = [h for h in exp_hits if h != exp_count_str]
         if bad_exp:
             sys.exit(f"{inv_rel} has stale UniFFI export count(s) {bad_exp} (live={exp_count_str})")
-        red_hits = redacted_count_re.findall(inv_txt)
-        min_red_hits = 2 if inv_rel == "apps/web/public/llms-full.txt" else 1
-        if len(red_hits) < min_red_hits:
-            sys.exit(f"{inv_rel} has {len(red_hits)} <REDACTED> struct count mentions (expected >= {min_red_hits})")
-        bad_red = [h for h in red_hits if h != redacted_count_str]
-        if bad_red:
-            sys.exit(f"{inv_rel} has stale <REDACTED> struct count(s) {bad_red} (live={redacted_count_str})")
+        if inv_rel != "apps/web/components/ArchitectureExperience.tsx":
+            red_hits = redacted_count_re.findall(inv_txt)
+            min_red_hits = 2 if inv_rel == "apps/web/public/llms-full.txt" else 1
+            if len(red_hits) < min_red_hits:
+                sys.exit(f"{inv_rel} has {len(red_hits)} <REDACTED> struct count mentions (expected >= {min_red_hits})")
+            bad_red = [h for h in red_hits if h != redacted_count_str]
+            if bad_red:
+                sys.exit(f"{inv_rel} has stale <REDACTED> struct count(s) {bad_red} (live={redacted_count_str})")
 
     # 17. Post-Quantum Security & Cryptographic Response Guide & llms*.txt parity
     crypto_guide = (ROOT / "docs" / "CRYPTOGRAPHIC_RESPONSE.md").read_text(encoding="utf-8")
