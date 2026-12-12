@@ -26,8 +26,8 @@
     "@solana/wallet-standard-chains": "^1.1.2",
     "@solana/wallet-standard-features": "^1.5.0",
     "@wallet-standard/app": "^1.1.1",
-    "lucide-react": "^1.80.0",
-    "next": "16.4.6",
+    "lucide-react": "^1.89.0",
+    "next": "16.5.1",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },
@@ -37,11 +37,11 @@
     "@types/react": "^19.3.1",
     "@types/react-dom": "^19.2.3",
     "eslint": "^9.39.5",
-    "eslint-config-next": "16.4.6",
+    "eslint-config-next": "16.5.1",
     "tailwindcss": "^4.3.3",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "wrangler": "4.169.0"
+    "wrangler": "4.172.1"
   },
   "pnpm": {
     "overrides": {
