@@ -134,11 +134,18 @@ void swapRouter;`,
     file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} (protocol-neutral outbound DeFi CPI + pre-prove gateway policy check)`,
     code: `import {
   AudrenGatewayClient,
-  EXEC_FLAG_REFUND_LEFTOVER,
+  CLASSIC_TOKEN_PROGRAM_ID,
+  VK_ID_DEFAULT,
+  base58Decode,
   buildExecViaEscrowInstruction,
   checkGatewayPreIxCompatibility,
   computeExecCtxHash,
+  deriveAssetId,
+  deriveKeysFromSeed,
+  exportFullViewingKey,
+  frToBeBytes,
   pickRandomEscrowShard,
+  prepareDynamicSelfNoteMemo,
   prepareExecViaEscrowAction,
   type SolanaInstructionPayload,
 } from '@audren-xyz/sdk';
@@ -154,34 +161,51 @@ const customAction: SolanaInstructionPayload = {
   data: yourProgramCalldataBytes,
 };
 
-// 2. Plan accounts, dynamic AUDQDYN1/AUDQRFD1 memos, and pre-flight gateway preInstructions BEFORE proving:
-const plan = prepareExecViaEscrowAction({
+// 2. Plan escrow accounts & pre-flight gateway preInstructions BEFORE spending ~4s proving:
+const prepared = prepareExecViaEscrowAction({
   poolId: 0,
   shardId,
-  mintIn,
-  mintOut,
-  tokenProgramIn,
-  tokenProgramOut,
-  amountIn,
-  minAmountOut,
-  relayerFeeAmount,
-  flags: EXEC_FLAG_REFUND_LEFTOVER, // lossless shielded refund if custom program leaves input dust
-  routerInstruction: customAction,
-  recipientKeys: keys,
+  targetProgram: customAction.programId,
+  inputMint: mintIn,
+  outputMint: mintOut,
+  inputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+  outputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+  actionAccounts: customAction.accounts,
+  payer: feePayerPubkey,
 });
 
 const gateway = new AudrenGatewayClient('https://your-gateway.example');
 const info = await gateway.getInfo('mainnet');
 const preIxCheck = checkGatewayPreIxCompatibility(info, optionalPreInstructions);
 if (!preIxCheck.compatible) {
-  // Fall back cleanly to Direct Self-Pay Transaction v1 (0x81) BEFORE spending ~4s proving!
+  // Fall back cleanly to Direct Self-Pay Transaction v1 (0x81) BEFORE proving!
   console.warn('Gateway does not allow required pre-ix:', preIxCheck.reason);
 }
 
-// 3. Bind exact custom CPI accounts & calldata into ctx_hash, prove locally, and build 0x15 instruction:
-const ctxHash = computeExecCtxHash(plan.ctxHashInputs);
+// 3. Prepare PQ dynamic output memo, bind ctx_hash, prove locally, and build 0x15 instruction:
+const keys = deriveKeysFromSeed(seed32);
+const dyn = prepareDynamicSelfNoteMemo(exportFullViewingKey(keys), crypto.getRandomValues(new Uint8Array(32)));
+const ctxHash = computeExecCtxHash({
+  poolId: 0,
+  vkId: VK_ID_DEFAULT,
+  escrowShard: shardId,
+  changeMask: 0,
+  options: { refundLeftover: true }, // lossless shielded refund if custom program leaves input dust
+  assetIn: frToBeBytes(deriveAssetId(base58Decode(mintIn))),
+  amountIn,
+  assetOut: frToBeBytes(deriveAssetId(base58Decode(mintOut))),
+  minAmountOut,
+  routerProgram: customAction.programId,
+  routerAccounts: prepared.routerAccounts,
+  outStealthOwner: dyn.stealthOwner,
+  outBlinding: dyn.blinding,
+  dynMemoHead: dyn.dynMemoHead,
+  dynMask72: dyn.dynMask72,
+  routerIxData: customAction.data,
+  changeMemos: new Uint8Array(0),
+});
 void buildExecViaEscrowInstruction; // submit via gateway or Direct Self-Pay Tx v1 (<= 4,096 B)
-console.log('Custom ExecViaEscrow planned on shard', shardId, 'ctxHash bytes:', ctxHash.length);`,
+console.log('Custom ExecViaEscrow planned on shard', shardId, 'ctxHash:', ctxHash.toString(16));`,
   },
   audrenCpi: {
     tab: 'audren-cpi (On-Chain)',
