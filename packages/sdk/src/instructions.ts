@@ -2025,6 +2025,16 @@ export function buildExecViaEscrowInstruction(params: {
   if (opts.zeroOutput && (params.minAmountOut !== 0n || opts.nativeSolOut || hasOutKem)) {
     throw new RangeError('zeroOutput requires minAmountOut == 0, nativeSolOut == false, and no outKemCt');
   }
+  if (
+    bytesEqual32(toPubkeyBytes(params.mintIn), toPubkeyBytes(params.mintOut)) &&
+    Boolean(opts.nativeSolIn) === Boolean(opts.nativeSolOut) &&
+    !opts.zeroOutput &&
+    Boolean(opts.refundLeftover)
+  ) {
+    throw new RangeError(
+      'same-mint ExecViaEscrow with matching native-SOL mode cannot combine positive output with refundLeftover',
+    );
+  }
   if (params.nextKemSeq != null && !hasOutKem) {
     throw new RangeError('nextKemSeq requires outKemCt');
   }

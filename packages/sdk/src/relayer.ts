@@ -775,6 +775,20 @@ export function checkGatewayPreIxCompatibility(
   const rules = info?.policy?.allowedPreIxRules;
   if (!Array.isArray(rules)) return { compatible: true };
   for (const ix of preInstructions) {
+    if (!Array.isArray(ix.accounts) || ix.accounts.length > 24) {
+      return {
+        compatible: false,
+        programId: ix.programId,
+        reason: `Gateway v1 preparatory instructions allow at most 24 accounts (program ${ix.programId} has ${Array.isArray(ix.accounts) ? ix.accounts.length : 0}).`,
+      };
+    }
+    if (ix.accounts.some((a) => a && a.isSigner)) {
+      return {
+        compatible: false,
+        programId: ix.programId,
+        reason: `Gateway v1 preparatory instructions cannot require signers (program ${ix.programId}). Switch to Direct Self-Pay or remove signer requirements.`,
+      };
+    }
     let dataBytes: Uint8Array;
     try {
       dataBytes = decodeBase64Strict(ix.data);
@@ -788,9 +802,13 @@ export function checkGatewayPreIxCompatibility(
     const dataHex = bytesToHex(dataBytes);
     const matched = rules.some(
       (r) =>
+        r !== null &&
+        typeof r === 'object' &&
         r.programId === ix.programId &&
         typeof r.discriminatorPrefixHex === 'string' &&
         r.discriminatorPrefixHex.length > 0 &&
+        typeof r.maxDataLen === 'number' &&
+        Number.isSafeInteger(r.maxDataLen) &&
         dataHex.startsWith(r.discriminatorPrefixHex.toLowerCase()) &&
         dataBytes.byteLength <= r.maxDataLen,
     );
@@ -1035,7 +1053,9 @@ export class AudrenGatewayClient {
             ? Number(retryHeader)
             : undefined;
       const signature =
-        obj && typeof obj.signature === 'string' ? obj.signature : undefined;
+        obj && typeof obj.signature === 'string' && isValidSolanaTxId(obj.signature)
+          ? obj.signature
+          : undefined;
       const responseHeaders: Record<string, string> = {};
       res.headers?.forEach?.((value, key) => {
         responseHeaders[key.toLowerCase()] = value;
@@ -1298,6 +1318,27 @@ export class AudrenGatewayClient {
     if (Array.isArray(info.policy.allowedTargetPrograms)) {
       for (const prog of info.policy.allowedTargetPrograms) {
         assertInfoPubkey('policy.allowedTargetPrograms[]', prog, false);
+      }
+    }
+    if (info.policy.allowedPreIxRules !== undefined) {
+      if (!Array.isArray(info.policy.allowedPreIxRules)) {
+        failInvalidInfo('Gateway discovery response has invalid policy.allowedPreIxRules (expected array)');
+      }
+      for (const rule of info.policy.allowedPreIxRules) {
+        if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+          failInvalidInfo('Gateway discovery response has invalid policy.allowedPreIxRules[] entry');
+        }
+        assertInfoPubkey('policy.allowedPreIxRules[].programId', rule.programId, false);
+        if (
+          typeof rule.discriminatorPrefixHex !== 'string' ||
+          rule.discriminatorPrefixHex.length === 0 ||
+          rule.discriminatorPrefixHex.length % 2 !== 0 ||
+          !/^[0-9a-fA-F]+$/.test(rule.discriminatorPrefixHex) ||
+          !isNonNegSafeInt(rule.maxDataLen) ||
+          rule.maxDataLen <= 0
+        ) {
+          failInvalidInfo('Gateway discovery response has invalid policy.allowedPreIxRules[] fields');
+        }
       }
     }
     // Codex R18 #21: Enforce exact biconditional binding between `capabilities` containing

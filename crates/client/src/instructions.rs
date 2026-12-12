@@ -1836,6 +1836,15 @@ pub fn try_build_exec_via_escrow(params: &ExecViaEscrowParams) -> Result<AudrenI
             "zero_output requires min_amount_out == 0, native_sol_out == false, and no out_kem_ct",
         ));
     }
+    if params.mint_in == params.mint_out
+        && (params.options.native_sol_in == params.options.native_sol_out)
+        && !params.options.zero_output
+        && params.options.refund_leftover
+    {
+        return Err(ClientError::InvalidEncoding(
+            "same-mint ExecViaEscrow with matching native-SOL mode cannot combine positive output with refund_leftover",
+        ));
+    }
     if params.next_kem_seq.is_some() && !has_out_kem {
         return Err(ClientError::InvalidEncoding("next_kem_seq requires out_kem_ct"));
     }

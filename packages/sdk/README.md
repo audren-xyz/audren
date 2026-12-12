@@ -143,24 +143,24 @@ import {
   buildExecViaEscrowInstruction,
   checkGatewayPreIxCompatibility,
   computeExecCtxHash,
-  pickRandomEscrowShard,
   prepareExecViaEscrowAction,
-  type SolanaAccountMeta,
+  type RouterAccountMeta,
 } from '@audren-xyz/sdk';
 
 // 1. Normalize ANY arbitrary Solana program's instruction accounts for ExecViaEscrow:
 //    strips escrow isSigner, promotes tx-wide writability union, blocks forbidden Audren PDAs.
-const shardId = pickRandomEscrowShard();
+const shardId = crypto.getRandomValues(new Uint8Array(1))[0]! % 16;
 const prepared = prepareExecViaEscrowAction({
   poolId: 0,
   shardId,
   targetProgram: myCustomProtocolProgramId,
   inputMint: WSOL_MINT,
-  outputMint: myOutputMint, // omit when options.zeroOutput = true
+  outputMint: myOutputMint, // omit when zeroOutput: true
   inputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
-  options: { refundLeftover: true }, // or { zeroOutput: true } for one-way deposits/repayments
-  actionAccounts: myCustomAccounts as SolanaAccountMeta[],
+  outputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+  actionAccounts: myCustomAccounts as RouterAccountMeta[],
   payer: payerPubkey,
+  extraWritablePubkeys: preIxWritableAccounts, // include any writable accounts touched by preInstructions
 });
 
 // 2. If using an Audren Gateway with preparatory instructions, preflight BEFORE proving:
@@ -168,7 +168,7 @@ const gateway = new AudrenGatewayClient(gatewayUrl);
 const info = await gateway.getInfo('mainnet');
 const preIxCheck = checkGatewayPreIxCompatibility(info, myPreInstructions);
 if (!preIxCheck.compatible) throw new Error(preIxCheck.reason);
-// 3. Compute ctxHash (computeExecCtxHash), prove locally, buildExecViaEscrowInstruction, and submit.
+// 3. Compute ctxHash (computeExecCtxHash with options: { refundLeftover: true }), prove locally, buildExecViaEscrowInstruction, and submit.
 ```
 
 - **Reference DEX aggregator router (`AudrenSwapRouter`):** Optional built-in adapter over 6 aggregators (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute; `provider: 'auto'` races all configured adapters and filters PDA-incompatible venues; supports `customAdapters`).

@@ -9,6 +9,8 @@ import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
+  AudrenGatewayClient,
+  AudrenGatewayError,
   BEARER_NETWORK_MAINNET,
   BUNDLE_KIND_DEPOSIT,
   BUNDLE_KIND_TRANSACT,
@@ -814,7 +816,7 @@ test('TypeScript @audren-xyz/sdk & @audren-xyz/sdk/prover WASM match spec/test-v
   await assert.rejects(() => AudrenWasmProver.init({ pkCompressed: tamperedPk }), /SHA-256 mismatch/);
 });
 
-test('ExecViaEscrow flag validation, SIMD-0742/0759 helpers, and Gateway pre-ix preflight', () => {
+test('ExecViaEscrow flag validation, SIMD-0742/0759 helpers, and Gateway pre-ix preflight', async () => {
   const customProg = base58Encode(new Uint8Array(32).fill(0x77));
   const mint = WSOL_MINT;
   const payer = base58Encode(new Uint8Array(32).fill(0x11));
@@ -914,7 +916,7 @@ test('ExecViaEscrow flag validation, SIMD-0742/0759 helpers, and Gateway pre-ix 
     balanceSol: null,
     feeModel: 'hybrid',
     acceptedFeeMints: [],
-    capabilities: [],
+    capabilities: ['auto-open-page', 'v1-tx'],
     auth: { mode: 'none', required: false, infoRequiresAuth: false },
     limits: {
       maxBodyBytes: 131072,
@@ -948,6 +950,127 @@ test('ExecViaEscrow flag validation, SIMD-0742/0759 helpers, and Gateway pre-ix 
     [preIx],
   );
   assert.equal(compatible.compatible, true);
+
+  // checkGatewayPreIxCompatibility mirrors Gateway firewall account limits & signer ban, and tolerates malformed null rules
+  const signerPreIx = {
+    ...preIx,
+    accounts: [{ pubkey: base58Encode(new Uint8Array(32).fill(0x22)), isSigner: true, isWritable: false }],
+  };
+  assert.equal(
+    checkGatewayPreIxCompatibility(
+      {
+        ...stockInfo,
+        policy: {
+          ...stockInfo.policy,
+          allowedPreIxRules: [{ programId: customProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 8 }],
+        },
+      },
+      [signerPreIx],
+    ).compatible,
+    false,
+  );
+  const tooManyAccountsPreIx = {
+    ...preIx,
+    accounts: Array.from({ length: 25 }, (_, i) => ({
+      pubkey: base58Encode(new Uint8Array(32).fill(i + 1)),
+      isSigner: false,
+      isWritable: false,
+    })),
+  };
+  assert.equal(
+    checkGatewayPreIxCompatibility(
+      {
+        ...stockInfo,
+        policy: {
+          ...stockInfo.policy,
+          allowedPreIxRules: [{ programId: customProg, discriminatorPrefixHex: 'aabbccdd', maxDataLen: 8 }],
+        },
+      },
+      [tooManyAccountsPreIx],
+    ).compatible,
+    false,
+  );
+  assert.equal(
+    checkGatewayPreIxCompatibility(
+      {
+        ...stockInfo,
+        policy: {
+          ...stockInfo.policy,
+          allowedPreIxRules: [null],
+        },
+      },
+      [preIx],
+    ).compatible,
+    false,
+  );
+
+  // AudrenGatewayClient.getInfo rejects malformed null allowedPreIxRules entries and error parser rejects malformed signature
+  const gwMalformed = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          ...stockInfo,
+          policy: { ...stockInfo.policy, allowedPreIxRules: [null] },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  await assert.rejects(() => gwMalformed.getInfo('mainnet'), /allowedPreIxRules/);
+
+  const gwBadSig = new AudrenGatewayClient('https://gateway.example', {
+    fetch: async () =>
+      new Response(JSON.stringify({ error: 'Reverted', code: 'TX_FAILED', signature: 'not-a-valid-sig' }), {
+        status: 422,
+        headers: { 'content-type': 'application/json' },
+      }),
+  });
+  await assert.rejects(
+    () => gwBadSig.getInfo('mainnet'),
+    (err) => err instanceof AudrenGatewayError && err.signature === undefined,
+  );
+
+  // buildExecViaEscrowInstruction rejects same-mint matching-native-mode positive output + refundLeftover (mirrors program/src/lib.rs:2230)
+  assert.throws(
+    () =>
+      buildExecViaEscrowInstruction({
+        programId: AUDREN_PROGRAM_ID,
+        payer,
+        poolId: 0,
+        vkId: VK_ID_DEFAULT,
+        escrowShard: 0,
+        changeMask: 0,
+        options: { refundLeftover: true },
+        rootRingKind: 0,
+        rootRingIdx: 0,
+        proof192: new Uint8Array(192),
+        nf0: nz32,
+        nf1: zero32,
+        cm0: zero32,
+        cm1: zero32,
+        execPre: nz32,
+        outPre: nz32,
+        rfdPre: nz32,
+        amountIn: 1_000n,
+        minAmountOut: 1n,
+        relayerFeeAmount: 0n,
+        outStealthOwner: nz32,
+        outBlinding: nz32,
+        dynMemoHead: new Uint8Array(DYN_MEMO_HEAD_LEN),
+        dynMask72: new Uint8Array(MEMO_CT_LEN),
+        routerIxData: new Uint8Array([1, 2, 3]),
+        changeMemos: [],
+        bundleSeq: 0n,
+        siblingSeq: 0n,
+        subrootSeq: 0n,
+        memoSeq: 0n,
+        nfPageSeq: 0n,
+        mintIn: mint,
+        mintOut: mint,
+        routerProgram: customProg,
+        routerAccounts: [{ pubkey: customProg, isSigner: false, isWritable: false }],
+      }),
+    /same-mint ExecViaEscrow/,
+  );
 
   // compileV1Message enforces maxWireSize override cleanly (SIMD-0742 opt-in up to 8192 B)
   assert.throws(

@@ -7,7 +7,7 @@ use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, ELGAMAL_REGISTRY_PROGRAM_ID,
     NUM_ESCROW_SHARDS, SYSTEM_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT,
 };
-use rand::{rngs::OsRng, Rng};
+use rand::{rngs::OsRng, RngCore};
 use solana_address::Address;
 
 use crate::{
@@ -527,11 +527,21 @@ pub fn compute_exec_router_input_amount(
 }
 
 /// Sample an unbiased uniform `ExecViaEscrow` shard ID in `0..num_shards`, independent of input notes.
+/// Uses fallible OS CSPRNG rejection sampling so no panic path exists even if OS entropy fails.
 pub fn pick_random_escrow_shard(num_shards: u8) -> Result<u8, ClientError> {
     if num_shards == 0 || (num_shards as usize) > NUM_ESCROW_SHARDS {
         return Err(ClientError::InvalidEncoding("num_shards out of range"));
     }
-    Ok(OsRng.gen_range(0..num_shards))
+    let limit = u8::MAX - (u8::MAX % num_shards);
+    let mut buf = [0u8; 1];
+    loop {
+        OsRng
+            .try_fill_bytes(&mut buf)
+            .map_err(|_| ClientError::Crypto("OS CSPRNG unavailable"))?;
+        if buf[0] < limit {
+            return Ok(buf[0] % num_shards);
+        }
+    }
 }
 
 #[cfg(test)]
