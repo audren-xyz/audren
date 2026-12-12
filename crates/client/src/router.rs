@@ -128,6 +128,11 @@ pub fn prepare_exec_via_escrow_action(
             "zero_output and native_sol_out cannot both be enabled",
         ));
     }
+    if options.zero_output && options.fee_on_output {
+        return Err(ClientError::InvalidEncoding(
+            "fee_on_output cannot be combined with zero_output",
+        ));
+    }
     if options.native_sol_in
         && (input_mint.to_bytes() != WSOL_MINT
             || input_token_program.to_bytes() != CLASSIC_TOKEN_PROGRAM_ID)
@@ -151,6 +156,15 @@ pub fn prepare_exec_via_escrow_action(
     {
         return Err(ClientError::InvalidEncoding(
             "native_sol_out requires WSOL_MINT and CLASSIC_TOKEN_PROGRAM_ID",
+        ));
+    }
+    if input_mint == out_mint
+        && (options.native_sol_in == options.native_sol_out)
+        && !options.zero_output
+        && options.refund_leftover
+    {
+        return Err(ClientError::InvalidEncoding(
+            "same-mint ExecViaEscrow with matching native-SOL mode cannot combine positive output with refund_leftover",
         ));
     }
     let tp = target_program.to_bytes();
@@ -870,6 +884,92 @@ mod tests {
             ExecViaEscrowOptions {
                 zero_output: true,
                 native_sol_out: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .is_err());
+
+        // same-mint matching native-SOL mode + positive output + refund_leftover must fail BEFORE proving
+        assert!(prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                refund_leftover: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .is_err());
+
+        // Same-mint with zero_output + refund_leftover OR mixed native_sol_in/native_sol_out remains valid
+        assert!(prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                zero_output: true,
+                refund_leftover: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .is_ok());
+        assert!(prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                native_sol_in: true,
+                native_sol_out: false,
+                refund_leftover: true,
+                ..ExecViaEscrowOptions::default()
+            },
+            &[AudrenAccountMeta::readonly(escrow, true)],
+            None,
+            None,
+            &[],
+        )
+        .is_ok());
+
+        // zero_output + fee_on_output must fail closed
+        assert!(prepare_exec_via_escrow_action(
+            &prog,
+            0,
+            3,
+            &router,
+            &wsol,
+            Some(&wsol),
+            &classic,
+            Some(&classic),
+            ExecViaEscrowOptions {
+                zero_output: true,
+                fee_on_output: true,
                 ..ExecViaEscrowOptions::default()
             },
             &[AudrenAccountMeta::readonly(escrow, true)],

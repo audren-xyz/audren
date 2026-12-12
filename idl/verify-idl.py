@@ -432,6 +432,12 @@ def main() -> None:
     gw_ver = gw_ver_m.group(1)
     if f"sdkVersion: '{sdk_ver}'" not in proto_ts or f"publishedSdkVersion: '{sdk_ver}'" not in proto_ts:
         sys.exit(f"apps/web/lib/protocol.ts SDK version drifted from {sdk_ver}")
+    expected_native_tag = f"sdk-v{sdk_ver}"
+    if f"nativeSdkGitTag: '{expected_native_tag}'" not in proto_ts:
+        sys.exit(f"apps/web/lib/protocol.ts nativeSdkGitTag drifted from {expected_native_tag}")
+    llms_full_txt = (ROOT / "apps" / "web" / "public" / "llms-full.txt").read_text(encoding="utf-8")
+    if expected_native_tag not in llms_full_txt:
+        sys.exit(f"apps/web/public/llms-full.txt missing native SDK tag {expected_native_tag}")
     layout_tsx = (ROOT / "apps" / "web" / "app" / "layout.tsx").read_text(encoding="utf-8")
     if "version: AUDREN.gatewayCoreVersion" not in layout_tsx:
         sys.exit("apps/web/app/layout.tsx #gateway version must bind to AUDREN.gatewayCoreVersion")

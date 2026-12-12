@@ -11,6 +11,16 @@ import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import {
+  checkGatewayExecRouteCompatibility,
+  ensureAllowedEscrowShard,
+  getAllowedGatewayEscrowShards,
+  parsePersistedPendingSubmission,
+  pickAllowedEscrowShard,
+  reconcileReceiptWithPendingOutcome,
+  runMultiPassWalletSync,
+  serializePersistedPendingSubmission,
+} from '../lib/vault-ux-helpers'
+import {
   ASSET_MODE_PRIVATE,
   ASSET_MODE_PUBLIC,
   AUDREN_PROGRAM_ID,
@@ -5633,6 +5643,307 @@ async function main() {
           globalThis.fetch = origFetchR42
         }
       }
+    }
+  }
+
+  // Round 43 regression: Empirical verification of Web Vault UX helpers (Items #1, #2, #3)
+  {
+    // #1: Pending Send & Withdraw guard persistence (minimal identifiers only) + receipt reconciliation
+    const persistedWithdraw = serializePersistedPendingSubmission({
+      mode: 'withdraw',
+      signature: '5'.repeat(88),
+      cluster: 'mainnet',
+      nf0Pda: '11111111111111111111111111111111',
+      conflict: false,
+    })
+    const parsedWithdraw = parsePersistedPendingSubmission(persistedWithdraw, 'mainnet')
+    if (!parsedWithdraw || parsedWithdraw.state.mode !== 'withdraw' || parsedWithdraw.needsRewrite) {
+      throw new Error('Round 43 #1: failed to round-trip withdraw pending submission state')
+    }
+    const parsedLegacy = parsePersistedPendingSubmission(
+      JSON.stringify({
+        signature: null,
+        cluster: 'mainnet',
+        nf0Pda: '11111111111111111111111111111111',
+        recipient: 'SHOULD_BE_SCRUBBED',
+      }),
+      'mainnet',
+    )
+    if (!parsedLegacy || parsedLegacy.state.mode !== 'send' || !parsedLegacy.needsRewrite) {
+      throw new Error('Round 43 #1: legacy pending submission entry must default mode=send and scrub extra fields')
+    }
+    const pendingSendReceipt = {
+      kind: 'Transact Private Transfer (0x14)',
+      category: 'send' as const,
+      signature: 'SigA1111111111111111111111111111111111111111',
+      cluster: 'mainnet' as const,
+      relayed: true,
+      pending: true,
+      failed: false,
+      summary: 'Pending confirmation…',
+      settledSummary: 'Sent 0.25 SOL privately',
+    }
+    const confirmedReceipt = reconcileReceiptWithPendingOutcome(
+      pendingSendReceipt,
+      pendingSendReceipt.signature,
+      'confirmed',
+      'send',
+    )
+    if (!confirmedReceipt || confirmedReceipt.pending || confirmedReceipt.failed || confirmedReceipt.summary !== 'Sent 0.25 SOL privately') {
+      throw new Error('Round 43 #1: confirmed resolution must clear pending and restore settledSummary')
+    }
+    const failedReceipt = reconcileReceiptWithPendingOutcome(
+      pendingSendReceipt,
+      pendingSendReceipt.signature,
+      'failed',
+      'withdraw',
+    )
+    if (!failedReceipt || failedReceipt.pending || !failedReceipt.failed) {
+      throw new Error('Round 43 #1: failed resolution must mark failed=true and never appear confirmed')
+    }
+    const ambiguousWithdrawReceipt = {
+      kind: 'Transact Withdraw (0x14)',
+      category: 'withdraw' as const,
+      signature: 'SigW3333333333333333333333333333333333333333',
+      cluster: 'mainnet' as const,
+      relayed: true,
+      pending: true,
+      failed: false,
+      summary: 'Broadcast outcome is pending confirmation…',
+    }
+    const conflictedWithdraw = reconcileReceiptWithPendingOutcome(
+      ambiguousWithdrawReceipt,
+      ambiguousWithdrawReceipt.signature,
+      'conflict',
+      'withdraw',
+    )
+    if (
+      !conflictedWithdraw ||
+      !conflictedWithdraw.failed ||
+      !conflictedWithdraw.summary.includes('verify destination balances')
+    ) {
+      throw new Error('Round 43 #1: withdraw conflict must mark failed=true and say verify destination balances')
+    }
+    const confirmedAfterConflict = reconcileReceiptWithPendingOutcome(
+      conflictedWithdraw,
+      ambiguousWithdrawReceipt.signature,
+      'confirmed',
+      'withdraw',
+    )
+    if (
+      !confirmedAfterConflict ||
+      confirmedAfterConflict.pending ||
+      confirmedAfterConflict.failed ||
+      confirmedAfterConflict.summary.includes('Conflict detected')
+    ) {
+      throw new Error('Round 43 #1: confirmed resolution after conflict must clear conflict text cleanly')
+    }
+    const newerReceipt = {
+      ...pendingSendReceipt,
+      signature: 'SigB2222222222222222222222222222222222222222',
+      pending: false,
+      summary: 'Newer confirmed payment',
+    }
+    const untouchedReceipt = reconcileReceiptWithPendingOutcome(
+      newerReceipt,
+      pendingSendReceipt.signature,
+      'failed',
+      'send',
+    )
+    if (untouchedReceipt !== newerReceipt) {
+      throw new Error('Round 43 #1: stale status response must leave a newer receipt completely intact')
+    }
+
+    // #2: Multi-pass bounded, cancellable wallet recovery sync
+    const fakeStore: {
+      nextMemoIndex: bigint
+      nextNfIndex: bigint
+      verifiedNfHorizon: bigint
+      frontierBundleStart: bigint
+      frontierBundles: Uint8Array[]
+      finalizedSubroots: Uint8Array[]
+    } = {
+      nextMemoIndex: 511n,
+      nextNfIndex: 0n,
+      verifiedNfHorizon: 0n,
+      frontierBundleStart: 256n,
+      frontierBundles: [],
+      finalizedSubroots: [new Uint8Array(32)],
+    }
+    const seenPasses: number[] = []
+    const catchupRes = await runMultiPassWalletSync({
+      store: fakeStore,
+      isCancelled: () => false,
+      onPassComplete: (p) => {
+        seenPasses.push(p.pass)
+      },
+      syncPass: async () => {
+        const nextMemo = fakeStore.nextMemoIndex + 20_480n
+        const caughtUp = nextMemo >= 50_000n
+        fakeStore.nextMemoIndex = caughtUp ? 50_000n : nextMemo
+        fakeStore.frontierBundleStart += 10_000n
+        return {
+          discoveredNotes: 1,
+          markedSpent: 0,
+          fullyCaughtUp: caughtUp,
+          treeHeader: { nextMemoIndex: 50_000n, nextBundleIndex: 35_000n } as never,
+          treeRaw: new Uint8Array(0),
+          rootHistory: {} as never,
+        }
+      },
+    })
+    if (!catchupRes.fullyCaughtUp || catchupRes.stopReason !== 'caught_up' || catchupRes.passes !== 3 || seenPasses.length !== 3) {
+      throw new Error(`Round 43 #2: expected 3-pass catch-up, got ${JSON.stringify(catchupRes)}`)
+    }
+
+    // Cancel after pass 1 and resume seamlessly from checkpoint
+    const resumableStore: {
+      nextMemoIndex: bigint
+      nextNfIndex: bigint
+      verifiedNfHorizon: bigint
+      frontierBundleStart: bigint
+      frontierBundles: Uint8Array[]
+      finalizedSubroots: Uint8Array[]
+    } = {
+      nextMemoIndex: 0n,
+      nextNfIndex: 0n,
+      verifiedNfHorizon: 0n,
+      frontierBundleStart: 0n,
+      frontierBundles: [],
+      finalizedSubroots: [],
+    }
+    let cancelAfterOne = false
+    const pausedRes = await runMultiPassWalletSync({
+      store: resumableStore,
+      isCancelled: () => cancelAfterOne,
+      onPassComplete: (p) => {
+        if (p.pass === 1) cancelAfterOne = true
+      },
+      syncPass: async () => {
+        resumableStore.nextMemoIndex += 20_480n
+        const done = resumableStore.nextMemoIndex >= 40_960n
+        return {
+          discoveredNotes: 0,
+          markedSpent: 0,
+          fullyCaughtUp: done,
+          treeHeader: { nextMemoIndex: 40_960n, nextBundleIndex: 20_000n } as never,
+          treeRaw: new Uint8Array(0),
+          rootHistory: {} as never,
+        }
+      },
+    })
+    if (pausedRes.fullyCaughtUp || pausedRes.stopReason !== 'cancelled' || resumableStore.nextMemoIndex !== 20_480n) {
+      throw new Error('Round 43 #2: cancellation must stop after pass 1 while preserving checkpointed cursor')
+    }
+    const resumedRes = await runMultiPassWalletSync({
+      store: resumableStore,
+      isCancelled: () => false,
+      syncPass: async () => {
+        resumableStore.nextMemoIndex += 20_480n
+        const done = resumableStore.nextMemoIndex >= 40_960n
+        return {
+          discoveredNotes: 2,
+          markedSpent: 1,
+          fullyCaughtUp: done,
+          treeHeader: { nextMemoIndex: 40_960n, nextBundleIndex: 20_000n } as never,
+          treeRaw: new Uint8Array(0),
+          rootHistory: {} as never,
+        }
+      },
+    })
+    if (!resumedRes.fullyCaughtUp || resumedRes.passes !== 1 || BigInt(resumableStore.nextMemoIndex) !== 40_960n) {
+      throw new Error('Round 43 #2: resumed sync must finish in 1 remaining pass')
+    }
+
+    // Zero-progress and rate-limit stops
+    const stalledStore = {
+      nextMemoIndex: 100n,
+      nextNfIndex: 0n,
+      verifiedNfHorizon: 0n,
+      frontierBundleStart: 50n,
+      frontierBundles: [] as Uint8Array[],
+      finalizedSubroots: [] as Uint8Array[],
+    }
+    const stalledRes = await runMultiPassWalletSync({
+      store: stalledStore,
+      isCancelled: () => false,
+      syncPass: async () => ({
+        discoveredNotes: 0,
+        markedSpent: 0,
+        fullyCaughtUp: false,
+        treeHeader: { nextMemoIndex: 100_000n, nextBundleIndex: 50_000n } as never,
+        treeRaw: new Uint8Array(0),
+        rootHistory: {} as never,
+      }),
+    })
+    if (stalledRes.stopReason !== 'no_progress' || stalledRes.passes !== 1) {
+      throw new Error('Round 43 #2: zero cursor progress must stop cleanly on pass 1')
+    }
+    const rateLimitedRes = await runMultiPassWalletSync({
+      store: stalledStore,
+      isCancelled: () => false,
+      syncPass: async () => {
+        throw new Error('HTTP 429 rate limited')
+      },
+    })
+    if (rateLimitedRes.stopReason !== 'error' || !rateLimitedRes.error) {
+      throw new Error('Round 43 #2: RPC/rate-limit error must stop cleanly with stopReason=error')
+    }
+
+    // #3: Custom Gateway restricted escrowShards [2, 11] & policy.allowedTargetPrograms
+    const restrictedGatewayInfo = {
+      protocolVersion: 2,
+      relayerPubkey: '11111111111111111111111111111111',
+      escrowShards: [2, 11],
+      policy: {
+        allowedTargetPrograms: ['JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4'],
+        allowedPreIxRules: [],
+      },
+    } as never
+    const allowedShards = getAllowedGatewayEscrowShards(restrictedGatewayInfo)
+    if (allowedShards.length !== 2 || allowedShards[0] !== 2 || allowedShards[1] !== 11) {
+      throw new Error(`Round 43 #3: expected [2, 11], got ${JSON.stringify(allowedShards)}`)
+    }
+    for (let i = 0; i < 64; i++) {
+      const picked = pickAllowedEscrowShard(allowedShards, () => i)
+      if (picked !== 2 && picked !== 11) {
+        throw new Error(`Round 43 #3: pickAllowedEscrowShard returned disallowed shard ${picked}`)
+      }
+    }
+    if (ensureAllowedEscrowShard(11, allowedShards) !== 11) {
+      throw new Error('Round 43 #3: already-allowed shard 11 must be preserved')
+    }
+    const replaced = ensureAllowedEscrowShard(7, allowedShards, () => 0)
+    if (replaced !== 2) {
+      throw new Error(`Round 43 #3: disallowed shard 7 must be replaced by allowed shard 2, got ${replaced}`)
+    }
+    const shardReject = checkGatewayExecRouteCompatibility(restrictedGatewayInfo, {
+      escrowShard: 7,
+      targetProgramId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+      targetLabel: 'jupiter',
+    })
+    if (shardReject.compatible || !shardReject.shardMismatch) {
+      throw new Error('Round 43 #3: disallowed shard must fail compatibility check with shardMismatch=true')
+    }
+    const targetReject = checkGatewayExecRouteCompatibility(restrictedGatewayInfo, {
+      escrowShard: 2,
+      targetProgramId: 'KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD',
+      targetLabel: 'Kamino Lending',
+    })
+    if (
+      targetReject.compatible ||
+      !targetReject.reason?.includes('Direct Self-Pay') ||
+      !targetReject.reason?.includes('public Solana fee payer')
+    ) {
+      throw new Error('Round 43 #3: excluded target must reject with Direct Self-Pay fee-payer visibility explanation')
+    }
+    const okRoute = checkGatewayExecRouteCompatibility(restrictedGatewayInfo, {
+      escrowShard: 11,
+      targetProgramId: 'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',
+      targetLabel: 'jupiter',
+    })
+    if (!okRoute.compatible) {
+      throw new Error(`Round 43 #3: allowed shard 11 + allowed target must pass: ${okRoute.reason}`)
     }
   }
 

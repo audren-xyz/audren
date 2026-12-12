@@ -313,6 +313,67 @@ test('All 10 v2 instructions (0x10..=0x19), timelock hashes, constant-shape 2-ca
     `Worst-case 2-capsule X-Wing + 4 OpenPages tx (${wireTx.byteLength} B) exceeded 4,096 B!`,
   );
 
+  // Also pin 3-output + 2-capsule X-Wing (e.g., recipient + self-change + fee output) with priority fee
+  // and 4 or 5 inline OpenPages so the documented 4,096 B margin is protected in CI.
+  const tx3Out2Cap = buildTransactInstruction({
+    payer,
+    poolId: 0,
+    vkId: VK_ID_DEFAULT,
+    rootRingKind: 0,
+    rootRingIdx: 0,
+    bundleSeq: 0n,
+    siblingSeq: 0n,
+    subrootSeq: 0n,
+    memoSeq: 0n,
+    kemSeq: 0n,
+    nfPageSeq: 0n,
+    nextBundleSeq: 1n,
+    nextSiblingSeq: 1n,
+    nextMemoSeq: 1n,
+    nextKemSeq: 1n,
+    nextNfSeq: 1n,
+    outputMask: 0b111,
+    kemMask: 0b011,
+    proof192: new Uint8Array(192).fill(0x11),
+    nf0: new Uint8Array(32).fill(0x21),
+    nf1: new Uint8Array(32).fill(0x22),
+    cm0: new Uint8Array(32).fill(0x31),
+    cm1: new Uint8Array(32).fill(0x32),
+    cm2: new Uint8Array(32).fill(0x33),
+    bInner: new Uint8Array(32).fill(0x41),
+    memos: [encBob.memoEntry, paddedSelf.memoEntry, paddedSelf.memoEntry],
+    kemCts: [encBob.kemCt, paddedSelf.kemCt],
+  });
+  const open5Ixs = [
+    OPEN_PAGE_KIND_BUNDLE,
+    OPEN_PAGE_KIND_SIBLING,
+    OPEN_PAGE_KIND_MEMO,
+    OPEN_PAGE_KIND_KEM,
+    OPEN_PAGE_KIND_NULLIFIER,
+  ].map((k) => buildOpenPageInstruction({ payer, pageKind: k, poolId: 0, pageSeq: 1n, maxPayerDeficit: 0n }));
+  const v1Msg3Out4Open = compileV1Message({
+    feePayer: base58Decode(payer),
+    recentBlockhash: new Uint8Array(32).fill(0x99),
+    instructions: [...open5Ixs.slice(0, 4), tx3Out2Cap].map(toV1Instruction),
+    config: { computeUnitLimit: 820_000, priorityFeeLamports: 10_000n },
+  });
+  const wire3Out4Open = serializeV1Transaction(v1Msg3Out4Open, [new Uint8Array(64).fill(0x77)]);
+  assert.ok(
+    wire3Out4Open.byteLength <= SOLANA_TX_V1_MAX_SIZE,
+    `3-output 2-capsule X-Wing + 4 OpenPages + priorityFee (${wire3Out4Open.byteLength} B) exceeded 4,096 B!`,
+  );
+  const v1Msg3Out5Open = compileV1Message({
+    feePayer: base58Decode(payer),
+    recentBlockhash: new Uint8Array(32).fill(0x99),
+    instructions: [...open5Ixs, tx3Out2Cap].map(toV1Instruction),
+    config: { computeUnitLimit: 820_000, priorityFeeLamports: 10_000n },
+  });
+  const wire3Out5Open = serializeV1Transaction(v1Msg3Out5Open, [new Uint8Array(64).fill(0x77)]);
+  assert.ok(
+    wire3Out5Open.byteLength <= SOLANA_TX_V1_MAX_SIZE,
+    `3-output 2-capsule X-Wing + 5 OpenPages + priorityFee (${wire3Out5Open.byteLength} B) exceeded 4,096 B!`,
+  );
+
   // 0x15 ExecViaEscrow
   const routerProg = mkPubkey(0x55);
   const execIx = buildExecViaEscrowInstruction({
@@ -780,6 +841,61 @@ test('Token-2022 parser, AudrenGatewayClient hardening, Swap adapters & BrowserP
   });
   assert.equal(prepExec.routerAccounts[0].isSigner, false);
   assert.equal(prepExec.routerAccounts[0].isWritable, true);
+
+  // Pre-prove guard: reject same-mint matching native-SOL mode with positive output + refundLeftover
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 2,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: WSOL_MINT,
+        refundLeftover: true,
+        actionAccounts: [{ pubkey: escrow, isSigner: true, isWritable: false }],
+      }),
+    /same-mint ExecViaEscrow with matching native-SOL mode cannot combine positive output with refundLeftover/i,
+  );
+  assert.throws(
+    () =>
+      prepareExecViaEscrowAction({
+        poolId: 0,
+        shardId: 2,
+        targetProgram: routerProg,
+        inputMint: WSOL_MINT,
+        outputMint: WSOL_MINT,
+        zeroOutput: true,
+        feeOnOutput: true,
+        actionAccounts: [{ pubkey: escrow, isSigner: true, isWritable: false }],
+      }),
+    /feeOnOutput cannot be combined with zeroOutput/i,
+  );
+  // Zero-output + refundLeftover and mixed nativeSolIn/nativeSolOut routes remain valid
+  assert.doesNotThrow(() =>
+    prepareExecViaEscrowAction({
+      poolId: 0,
+      shardId: 2,
+      targetProgram: routerProg,
+      inputMint: WSOL_MINT,
+      outputMint: WSOL_MINT,
+      zeroOutput: true,
+      refundLeftover: true,
+      actionAccounts: [{ pubkey: escrow, isSigner: true, isWritable: false }],
+    }),
+  );
+  assert.doesNotThrow(() =>
+    prepareExecViaEscrowAction({
+      poolId: 0,
+      shardId: 2,
+      targetProgram: routerProg,
+      inputMint: WSOL_MINT,
+      outputMint: WSOL_MINT,
+      nativeSolIn: true,
+      nativeSolOut: false,
+      refundLeftover: true,
+      actionAccounts: [{ pubkey: escrow, isSigner: true, isWritable: false }],
+    }),
+  );
 
   // 5. Multi-aggregator adapter instantiation (OKX, Titan, bloXroute) + AudrenSwapRouter
   const okx = createOkxSwapAdapter({

@@ -73,7 +73,6 @@ import {
   buildTransactInstruction,
   bytes32ToFrMasked,
   bytesEqual,
-  checkGatewayPreIxCompatibility,
   isValidSolanaTxId,
   computeDepositUserPre,
   computeExecCtxHash,
@@ -186,6 +185,18 @@ import {
   type JoinSplitOutputWitness,
   type PersistedMintMeta,
 } from '@/lib/audren-prover'
+import {
+  checkGatewayExecRouteCompatibility,
+  ensureAllowedEscrowShard,
+  getAllowedGatewayEscrowShards,
+  parsePersistedPendingSubmission,
+  pickAllowedEscrowShard,
+  reconcileReceiptWithPendingOutcome,
+  runMultiPassWalletSync,
+  serializePersistedPendingSubmission,
+  type PendingSubmissionState,
+  type SyncPassProgress,
+} from '@/lib/vault-ux-helpers'
 import {
   MAX_AUTO_CONSOLIDATION_ROUNDS,
   buildNotesFingerprint,
@@ -1713,12 +1724,7 @@ export function LiveWalletVault({
     memo?: string
     warning?: string | null
   } | null>(null)
-  type PendingInvoiceSendState = {
-    signature: string | null
-    cluster: SolanaCluster
-    nf0Pda: string
-    conflict?: boolean
-  }
+  type PendingInvoiceSendState = PendingSubmissionState
   const keysRef = useRef<AudrenKeys | null>(null)
   const [pendingInvoiceSend, setPendingInvoiceSendState] = useState<PendingInvoiceSendState | null>(null)
   const pendingInvoiceSendRef = useRef<PendingInvoiceSendState | null>(null)
@@ -1740,16 +1746,8 @@ export function LiveWalletVault({
           try {
             if (next) {
               // Persist ONLY minimal reconciliation identifiers (zero plaintext recipient, mint, amount, or memo)
-              // so locking the Vault never leaves private invoice metadata readable in sessionStorage.
-              window.sessionStorage.setItem(
-                storageKey,
-                JSON.stringify({
-                  signature: next.signature,
-                  cluster: next.cluster,
-                  nf0Pda: next.nf0Pda,
-                  conflict: Boolean(next.conflict),
-                }),
-              )
+              // so locking the Vault never leaves private payment metadata readable in sessionStorage.
+              window.sessionStorage.setItem(storageKey, serializePersistedPendingSubmission(next))
             } else {
               window.sessionStorage.removeItem(storageKey)
             }
@@ -1804,6 +1802,8 @@ export function LiveWalletVault({
   const [sweepingSession, setSweepingSession] = useState<boolean>(false)
   const [syncing, setSyncing] = useState(false)
   const [syncIncomplete, setSyncIncomplete] = useState(false)
+  const [syncProgress, setSyncProgress] = useState<SyncPassProgress | null>(null)
+  const syncAbortRef = useRef(false)
   const [perspectiveLens, setPerspectiveLens] = useState<PerspectiveLens>('owner')
   const strangerView = perspectiveLens === 'chain'
   const [kaminoAction, setKaminoAction] = useState<KaminoActionId>('klend_supply')
@@ -1825,7 +1825,7 @@ export function LiveWalletVault({
   } | null>(null)
   const [kaminoFeeBlock, setKaminoFeeBlock] = useState<{
     uiKey: string
-    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded'
+    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded' | 'policy_incompatible'
     message: string
   } | null>(null)
   const [kaminoFeeResolvedUiKey, setKaminoFeeResolvedUiKey] = useState<string | null>(null)
@@ -2039,6 +2039,7 @@ export function LiveWalletVault({
     Array<{ id: string; name: string; enabled: boolean; configured: boolean }>
   >([])
   const [swapQuoteProvider, setSwapQuoteProvider] = useState<SwapAggregatorId | null>(null)
+  const [swapQuoteTargetProgramId, setSwapQuoteTargetProgramId] = useState<string | null>(null)
   const [swapQuoteVenue, setSwapQuoteVenue] = useState<string | null>(null)
   const [swapQuoteRelayerPubkey, setSwapQuoteRelayerPubkey] = useState<string | null>(null)
   const [swapQuoteLoading, setSwapQuoteLoading] = useState(false)
@@ -2066,7 +2067,7 @@ export function LiveWalletVault({
   } | null>(null)
   const [swapFeeBlock, setSwapFeeBlock] = useState<{
     uiKey: string
-    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded' | 'zero_net_output'
+    kind: 'insufficient' | 'amount_too_small' | 'fee_cap_exceeded' | 'zero_net_output' | 'policy_incompatible'
     message: string
   } | null>(null)
   const [swapFeeResolvedUiKey, setSwapFeeResolvedUiKey] = useState<string | null>(null)
@@ -2094,12 +2095,29 @@ export function LiveWalletVault({
   const relayInfoCacheRef = useRef<{ scope: string; fetchedAt: number; info: RelayInfoResponse } | null>(null)
   const relayInfoErrorCacheRef = useRef<{ scope: string; fetchedAt: number; message: string } | null>(null)
   const relayInfoSeqRef = useRef<number>(0)
+  const relayAllowedShardsRef = useRef<number[] | null>(null)
   const relayUrlRef = useRef<string>(relayUrl)
   const useRelayerRef = useRef<boolean>(useRelayer)
   useEffect(() => {
     relayUrlRef.current = relayUrl
     useRelayerRef.current = useRelayer
   }, [relayUrl, useRelayer])
+
+  const pickActiveEscrowShard = useCallback((excludeShard?: number | null): number => {
+    const allowed = useRelayerRef.current ? relayAllowedShardsRef.current : null
+    if (allowed && allowed.length > 0) {
+      const candidates =
+        excludeShard != null && allowed.length > 1
+          ? allowed.filter((s) => s !== excludeShard)
+          : allowed
+      return pickAllowedEscrowShard(candidates)
+    }
+    const candidate = pickAllowedEscrowShard(null)
+    if (excludeShard != null && candidate === excludeShard) {
+      return (excludeShard + 1) % NUM_ESCROW_SHARDS
+    }
+    return candidate
+  }, [])
 
   const validateGatewayHoldingsPolicy = useCallback(
     (rawGate: unknown, targetRelayUrl: string): HoldingsGatePolicyInfo | null => {
@@ -2172,6 +2190,10 @@ export function LiveWalletVault({
       const cached = relayInfoCacheRef.current
       if (cached && cached.scope === scope && Date.now() - cached.fetchedAt < 60_000) {
         if (isCurrentTarget()) {
+          const allowedShards = getAllowedGatewayEscrowShards(cached.info)
+          relayAllowedShardsRef.current = allowedShards
+          setSwapEscrowShard((prev) => (prev === null ? null : ensureAllowedEscrowShard(prev, allowedShards)))
+          setKaminoEscrowShard((prev) => ensureAllowedEscrowShard(prev, allowedShards))
           setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, cached.info))
           setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(cached.info.policy?.holdingsGate, targetRelayUrl))
           setRelayAcceptedFeeMints(Array.isArray(cached.info.acceptedFeeMints) ? cached.info.acceptedFeeMints : null)
@@ -2181,6 +2203,7 @@ export function LiveWalletVault({
       const cachedErr = relayInfoErrorCacheRef.current
       if (cachedErr && cachedErr.scope === scope && Date.now() - cachedErr.fetchedAt < 15_000) {
         if (isCurrentTarget()) {
+          relayAllowedShardsRef.current = null
           setGatewayHoldingsPolicy(null)
           setRelayAcceptedFeeMints(null)
           setGatewayInfoError(cachedErr.message)
@@ -2197,12 +2220,17 @@ export function LiveWalletVault({
         if (!isCurrentTarget()) return null
         relayInfoCacheRef.current = { scope, fetchedAt: Date.now(), info }
         relayInfoErrorCacheRef.current = null
+        const allowedShards = getAllowedGatewayEscrowShards(info)
+        relayAllowedShardsRef.current = allowedShards
+        setSwapEscrowShard((prev) => (prev === null ? null : ensureAllowedEscrowShard(prev, allowedShards)))
+        setKaminoEscrowShard((prev) => ensureAllowedEscrowShard(prev, allowedShards))
         setGatewayInfoError(describeGatewayInfoHealth(targetRelayUrl, targetCluster, info))
         setGatewayHoldingsPolicy(validateGatewayHoldingsPolicy(info.policy?.holdingsGate, targetRelayUrl))
         setRelayAcceptedFeeMints(Array.isArray(info.acceptedFeeMints) ? info.acceptedFeeMints : null)
         return info
       } catch (err) {
         if (isCurrentTarget()) {
+          relayAllowedShardsRef.current = null
           setGatewayHoldingsPolicy(null)
           setRelayAcceptedFeeMints(null)
           const errMsg = formatGatewayInfoError(targetRelayUrl, targetCluster, err)
@@ -2318,41 +2346,19 @@ export function LiveWalletVault({
           return
         }
         if (!raw) return
-        try {
-          const parsed = JSON.parse(raw) as {
-            signature?: unknown
-            cluster?: unknown
-            nf0Pda?: unknown
-            conflict?: unknown
-          }
-          if (
-            parsed &&
-            parsed.cluster === targetCluster &&
-            typeof parsed.nf0Pda === 'string' &&
-            parsed.nf0Pda.length > 0 &&
-            (parsed.signature === null || typeof parsed.signature === 'string')
-          ) {
-            const restored: PendingInvoiceSendState = {
-              signature: parsed.signature,
-              cluster: targetCluster,
-              nf0Pda: parsed.nf0Pda,
-              conflict: Boolean(parsed.conflict),
+        const restoredEntry = parsePersistedPendingSubmission(raw, targetCluster)
+        if (restoredEntry) {
+          if (restoredEntry.needsRewrite) {
+            try {
+              window.sessionStorage.setItem(
+                storageKey,
+                serializePersistedPendingSubmission(restoredEntry.state),
+              )
+            } catch {
+              // Ignore sessionStorage unavailability
             }
-            // Codex M05: scrub any pre-upgrade plaintext metadata fields from sessionStorage immediately on read
-            const hasExtraFields = Object.keys(parsed as Record<string, unknown>).some(
-              (k) => k !== 'signature' && k !== 'cluster' && k !== 'nf0Pda' && k !== 'conflict',
-            )
-            if (hasExtraFields) {
-              try {
-                window.sessionStorage.setItem(storageKey, JSON.stringify(restored))
-              } catch {
-                // Ignore sessionStorage unavailability
-              }
-            }
-            setPendingInvoiceSend(restored, { persist: false })
           }
-        } catch {
-          // ignore corrupted sessionStorage entry
+          setPendingInvoiceSend(restoredEntry.state, { persist: false })
         }
       })
       .catch(() => {})
@@ -2772,6 +2778,7 @@ export function LiveWalletVault({
     setSwapQuoteMinOut(null)
     setSwapQuoteRaw(null)
     setSwapQuoteProvider(null)
+    setSwapQuoteTargetProgramId(null)
     setSwapQuoteVenue(null)
     setSwapQuoteRelayerPubkey(null)
     setSwapQuoteShard(null)
@@ -2852,6 +2859,7 @@ export function LiveWalletVault({
     }
     relayInfoCacheRef.current = null
     relayInfoErrorCacheRef.current = null
+    relayAllowedShardsRef.current = null
     pinnedRelayerRef.current = null
     lastQuotedMaxWithdrawRef.current = null
     if (!holdingsOnly) {
@@ -3488,6 +3496,8 @@ export function LiveWalletVault({
         clusterRef.current === targetCluster &&
         vaultEpochRef.current === startVaultEpoch &&
         (activeSource !== 'wallet' || connectedAddrRef.current === scope)
+      syncAbortRef.current = false
+      setSyncProgress(null)
       setSyncing(true)
       setErrorMsg(null)
       setSyncError(null)
@@ -3583,15 +3593,65 @@ export function LiveWalletVault({
         const fetcher = createWorkerBatchFetcher(targetCluster)
         let syncWarning: string | null = null
         let incompleteSync = false
+        let syncCancelledByUser = false
+        let syncNoProgress = false
+        let syncPassCount = 0
         try {
-          const syncRes = await syncCompactWalletStore(curStore, fvk, fetcher, {
-            privacyMode: 'strict',
-            programId: AUDREN_PROGRAM_ID,
+          const multiRes = await runMultiPassWalletSync({
+            store: curStore,
+            syncPass: () =>
+              syncCompactWalletStore(curStore, fvk, fetcher, {
+                privacyMode: 'strict',
+                programId: AUDREN_PROGRAM_ID,
+              }),
+            isCancelled: () => syncAbortRef.current || !isCurrent(),
+            yieldBetweenPassesMs: 25,
+            onPassComplete: async (progress) => {
+              if (!(await isSyncValid())) return
+              latestTreeRawRef.current = progress.summary.treeRaw
+              latestRootHistoryRef.current = progress.summary.rootHistory
+              setSyncProgress(progress)
+              if (!progress.fullyCaughtUp) {
+                const partialUnspent = curStore.unspentNotes()
+                const partialAll = [...curStore.notes]
+                setStore(curStore)
+                setUnspentNotes(partialUnspent)
+                setAllNotes(partialAll)
+                setSyncIncomplete(true)
+                const memoStatus =
+                  progress.targetMemos > 0n
+                    ? ` (${progress.scannedMemos.toString()} / ${progress.targetMemos.toString()} memos)`
+                    : ''
+                setStatusMsg(
+                  `Syncing pool on ${targetCluster}… pass ${progress.pass}${memoStatus}`,
+                )
+                try {
+                  await saveEncryptedCompactStore(
+                    activeKeys,
+                    targetCluster,
+                    0,
+                    curStore,
+                    scope,
+                    clearToken,
+                  )
+                } catch {
+                  // Non-fatal local cache quota error; continue catch-up in memory
+                }
+              }
+            },
           })
           if (!isCurrent()) return
-          latestTreeRawRef.current = syncRes.treeRaw
-          latestRootHistoryRef.current = syncRes.rootHistory
-          incompleteSync = !syncRes.fullyCaughtUp
+          syncPassCount = multiRes.passes
+          if (multiRes.lastSummary) {
+            latestTreeRawRef.current = multiRes.lastSummary.treeRaw
+            latestRootHistoryRef.current = multiRes.lastSummary.rootHistory
+          }
+          incompleteSync = !multiRes.fullyCaughtUp
+          syncCancelledByUser = multiRes.stopReason === 'cancelled'
+          syncNoProgress = multiRes.stopReason === 'no_progress'
+          if (multiRes.stopReason === 'error' && multiRes.error !== undefined) {
+            syncWarning = formatUserActionError(multiRes.error)
+          }
           // Strict RPC privacy: NEVER query the owner's singleton KemKeyRegistry PDA during sync.
           // Invoices safely default to the zero-RPC full `audpq1...` address until the user
           // explicitly registers their compact `aud1...` handle on-chain.
@@ -3609,17 +3669,19 @@ export function LiveWalletVault({
           }
           // Codex R21 #1 + #12: Pass the pre-scan durable clear token so delayed cross-tab clears
           // abort persistence atomically, and handle local storage quota errors non-fatally in UI.
-          try {
-            await saveEncryptedCompactStore(
-              activeKeys,
-              targetCluster,
-              0,
-              curStore,
-              scope,
-              clearToken,
-            )
-          } catch {
-            // Non-fatal local cache quota error; in-memory synced wallet remains usable
+          if (multiRes.passes > 0 || newlySetBirthdaySlot !== null) {
+            try {
+              await saveEncryptedCompactStore(
+                activeKeys,
+                targetCluster,
+                0,
+                curStore,
+                scope,
+                clearToken,
+              )
+            } catch {
+              // Non-fatal local cache quota error; in-memory synced wallet remains usable
+            }
           }
           if (newlySetBirthdaySlot !== null) {
             if (!(await isSyncValid())) return
@@ -3628,6 +3690,7 @@ export function LiveWalletVault({
         } catch (syncErr) {
           if (!isCurrent()) return
           syncWarning = formatUserActionError(syncErr)
+          incompleteSync = true
         } finally {
           zeroFvk(fvk)
         }
@@ -3640,40 +3703,84 @@ export function LiveWalletVault({
         setAllNotes(everyNote)
         setSyncIncomplete(incompleteSync)
         const curPendingSend = pendingInvoiceSendRef.current
-        if (
-          curPendingSend &&
-          curPendingSend.cluster === targetCluster &&
-          everyNote.some(
+        if (curPendingSend && curPendingSend.cluster === targetCluster) {
+          const nfSpentInStore = everyNote.some(
             (n) =>
               n.spent &&
               deriveNullifierPdaSync(n.poolId, n.nullifier, AUDREN_PROGRAM_ID).address ===
                 curPendingSend.nf0Pda,
           )
-        ) {
           if (curPendingSend.signature) {
             try {
               const txStatus = await checkTxStatusViaWorker(targetCluster, curPendingSend.signature)
               if (!(await isSyncValid())) return
               if (txStatus.confirmed && !txStatus.failed) {
                 setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
-                setSendAmount('')
-                setSendMemoText('')
-                setSendFeePreview(null)
-                setPaymentRequestBanner(null)
-                paymentRequestRef.current = null
-              } else {
+                setLastReceipt((prev) =>
+                  reconcileReceiptWithPendingOutcome(
+                    prev,
+                    curPendingSend.signature,
+                    'confirmed',
+                    curPendingSend.mode,
+                  ),
+                )
+                if (curPendingSend.mode === 'withdraw') {
+                  setWithdrawAmount('')
+                  setWithdrawFeePreview(null)
+                  lastQuotedMaxWithdrawRef.current = null
+                } else {
+                  setSendAmount('')
+                  setSendMemoText('')
+                  setSendFeePreview(null)
+                  setPaymentRequestBanner(null)
+                  paymentRequestRef.current = null
+                }
+              } else if (txStatus.failed) {
+                if (nfSpentInStore) {
+                  setPendingInvoiceSend(
+                    { ...curPendingSend, conflict: true },
+                    { vaultAddress: activeKeys.address },
+                  )
+                  setLastReceipt((prev) =>
+                    reconcileReceiptWithPendingOutcome(
+                      prev,
+                      curPendingSend.signature,
+                      'conflict',
+                      curPendingSend.mode,
+                    ),
+                  )
+                } else {
+                  setPendingInvoiceSend(null, { vaultAddress: activeKeys.address })
+                  setLastReceipt((prev) =>
+                    reconcileReceiptWithPendingOutcome(
+                      prev,
+                      curPendingSend.signature,
+                      'failed',
+                      curPendingSend.mode,
+                    ),
+                  )
+                }
+              } else if (nfSpentInStore) {
                 setPendingInvoiceSend(
                   { ...curPendingSend, conflict: true },
                   { vaultAddress: activeKeys.address },
                 )
+                setLastReceipt((prev) =>
+                  reconcileReceiptWithPendingOutcome(
+                    prev,
+                    curPendingSend.signature,
+                    'conflict',
+                    curPendingSend.mode,
+                  ),
+                )
               }
             } catch {
-              // Codex R24 #4: Re-check session + clear-token validity on error so a failed invoice
+              // Codex R24 #4: Re-check session + clear-token validity on error so a failed
               // status request from a superseded cluster never falls through to current UI setters.
               if (!(await isSyncValid())) return
               // Keep pending guard intact until signature status is confirmed on-chain
             }
-          } else if (!curPendingSend.conflict) {
+          } else if (nfSpentInStore && !curPendingSend.conflict) {
             setPendingInvoiceSend(
               { ...curPendingSend, conflict: true },
               { vaultAddress: activeKeys.address },
@@ -3715,19 +3822,25 @@ export function LiveWalletVault({
         } else if (incompleteSync) {
           setSyncError(null)
           setStatusMsg(
-            `Partial sync (${unspent.length} unspent shielded ${unspent.length === 1 ? 'note' : 'notes'} loaded on ${targetCluster}). Click Sync RPC to finish scanning remaining pages.`,
+            syncCancelledByUser
+              ? `Sync paused after ${syncPassCount} ${syncPassCount === 1 ? 'pass' : 'passes'} (${unspent.length} unspent shielded ${unspent.length === 1 ? 'note' : 'notes'} checkpointed on ${targetCluster}). Click Resume sync to continue.`
+              : syncNoProgress
+                ? `Partial sync stopped because the RPC cursor made no further progress (${unspent.length} unspent ${unspent.length === 1 ? 'note' : 'notes'} loaded on ${targetCluster}). Retry sync shortly.`
+                : `Partial sync (${unspent.length} unspent shielded ${unspent.length === 1 ? 'note' : 'notes'} loaded on ${targetCluster}). Click Sync RPC to finish scanning remaining pages.`,
           )
         } else {
           setSyncError(null)
           const slotNote =
             effectiveBirthdaySlot > 0n ? ` · birthday slot #${effectiveBirthdaySlot.toString()}` : ''
+          const passNote = syncPassCount > 1 ? ` · ${syncPassCount} passes` : ''
           setStatusMsg(
-            `Synced ${unspent.length} unspent shielded ${unspent.length === 1 ? 'note' : 'notes'} on ${targetCluster}${slotNote}`,
+            `Synced ${unspent.length} unspent shielded ${unspent.length === 1 ? 'note' : 'notes'} on ${targetCluster}${slotNote}${passNote}`,
           )
         }
       } finally {
         if (syncSeqRef.current === seq) {
           setSyncing(false)
+          setSyncProgress(null)
         }
       }
     },
@@ -3803,7 +3916,7 @@ export function LiveWalletVault({
       setGatewayAuthTokenDraft(gatewayAuthToken)
       clearGatewayAuthState({ holdingsOnly: true })
     }
-    setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+    setSwapEscrowShard(pickActiveEscrowShard())
     setSwapOutMint(nextCluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
     pubSolLamportsRef.current = 0n
     pubTokensRef.current = []
@@ -5053,6 +5166,7 @@ export function LiveWalletVault({
         setSwapQuoteOut(activeOutAmt)
         setSwapQuoteMinOut(activeMinOutThreshold)
         setSwapQuoteProvider(activeResolvedProvider)
+        setSwapQuoteTargetProgramId(activeQuoteTargetProgramId ?? null)
         setSwapQuoteVenue(activeFirstVenue)
         setSwapQuoteRelayerPubkey(null)
         setSwapQuoteRaw(activePayloadQuote)
@@ -5127,6 +5241,29 @@ export function LiveWalletVault({
               }),
             ])
             if (!isSwapQuoteStillActive()) return
+            if (info) {
+              const allowedShards = getAllowedGatewayEscrowShards(info)
+              if (!allowedShards.includes(shardId)) {
+                clearSwapQuoteState()
+                setSwapEscrowShard(ensureAllowedEscrowShard(shardId, allowedShards))
+                return
+              }
+              const swapPolicyCompat = checkGatewayExecRouteCompatibility(info, {
+                escrowShard: shardId,
+                targetProgramId: activeQuoteTargetProgramId,
+                targetLabel: activeResolvedProvider,
+              })
+              if (!swapPolicyCompat.compatible) {
+                setSwapFeePreview(null)
+                setSwapFeeBlock({
+                  uiKey: swapUiKey,
+                  kind: 'policy_incompatible',
+                  message: swapPolicyCompat.reason ?? 'Active Gateway policy excludes this swap route.',
+                })
+                setSwapFeeResolvedUiKey(swapUiKey)
+                return
+              }
+            }
             let probedSwapAtas = initialProbedAtas
             type DirectSwapCandidate = {
               outAmt: string
@@ -5261,6 +5398,7 @@ export function LiveWalletVault({
               setSwapQuoteOut(activeOutAmt)
               setSwapQuoteMinOut(activeMinOutThreshold)
               setSwapQuoteProvider(activeResolvedProvider)
+              setSwapQuoteTargetProgramId(activeQuoteTargetProgramId ?? null)
               setSwapQuoteVenue(activeFirstVenue)
               setSwapQuoteRaw(activePayloadQuote)
             }
@@ -5279,6 +5417,24 @@ export function LiveWalletVault({
             if (probedSwapAtas.intermediateMissingCount > 2) {
               await tryAdoptDirectSwapRoute(2)
               if (!isSwapQuoteStillActive()) return
+              if (info && committedDirectRoute) {
+                const directPolicyCompat = checkGatewayExecRouteCompatibility(info, {
+                  escrowShard: shardId,
+                  targetProgramId: activeQuoteTargetProgramId,
+                  targetLabel: activeResolvedProvider,
+                })
+                if (!directPolicyCompat.compatible) {
+                  setSwapFeePreview(null)
+                  setSwapFeeBlock({
+                    uiKey: swapUiKey,
+                    kind: 'policy_incompatible',
+                    message:
+                      directPolicyCompat.reason ?? 'Active Gateway policy excludes this swap route.',
+                  })
+                  setSwapFeeResolvedUiKey(swapUiKey)
+                  return
+                }
+              }
               if (probedSwapAtas.intermediateMissingCount > 2) {
                 setSwapFeePreview(null)
                 setSwapFeeBlock({
@@ -8844,6 +9000,10 @@ export function LiveWalletVault({
           return relayUrl
         }
       })()
+      const settledSummaryText =
+        mode === 'send'
+          ? `Sent ${formatUnitsExact(amount, decimals)} ${symbol} privately (${inputNotes.length} ${inputNotes.length === 1 ? 'note' : 'notes'} · 192 B BLS12-381 Groth16 · ${witnessBatch.snapshot.ringKind === ROOT_RING_EPOCH ? 'epoch' : 'slot'} ring #${witnessBatch.snapshot.ringIdx})`
+          : `Withdrew ${formatUnitsExact(amount, decimals)} ${symbol}${isWsolUnwrap ? ' as native SOL' : ''}${inputNotes.length === 2 ? ' (2-note consolidation)' : ''}`
       setLastReceipt({
         kind: mode === 'send' ? 'Transact Private Transfer (0x14)' : 'Transact Withdraw (0x14)',
         category: mode === 'send' ? 'send' : 'withdraw',
@@ -8852,18 +9012,19 @@ export function LiveWalletVault({
         proverMs: elapsedMs,
         relayed: useRelayer,
         pending: receiptPending,
+        failed: false,
         gatewayHost: useRelayer ? receiptGatewayHost : undefined,
         walletAddress: connectedAddrRef.current,
         walletLabel: connected?.name ?? 'connected wallet',
         withdrawRecipient: mode === 'withdraw' ? rawRecipient : undefined,
+        settledSummary: settledSummaryText,
         summary: receiptPending
           ? 'Transaction submitted to Solana; confirmation timed out at the proxy. Check Solscan and click Sync RPC before retrying.'
-          : mode === 'send'
-            ? `Sent ${formatUnitsExact(amount, decimals)} ${symbol} privately (${inputNotes.length} ${inputNotes.length === 1 ? 'note' : 'notes'} · 192 B BLS12-381 Groth16 · ${witnessBatch.snapshot.ringKind === ROOT_RING_EPOCH ? 'epoch' : 'slot'} ring #${witnessBatch.snapshot.ringIdx})`
-            : `Withdrew ${formatUnitsExact(amount, decimals)} ${symbol}${isWsolUnwrap ? ' as native SOL' : ''}${inputNotes.length === 2 ? ' (2-note consolidation)' : ''}`,
+          : settledSummaryText,
       })
-      if (receiptPending && mode === 'send' && provedNf0Pda) {
+      if (receiptPending && provedNf0Pda) {
         setPendingInvoiceSend({
+          mode,
           signature,
           cluster: targetCluster,
           nf0Pda: provedNf0Pda,
@@ -8877,6 +9038,7 @@ export function LiveWalletVault({
           setWithdrawAmount('')
           setWithdrawFeePreview(null)
           lastQuotedMaxWithdrawRef.current = null
+          setPendingInvoiceSend(null)
         } else {
           setSendAmount('')
           setSendMemoText('')
@@ -8943,13 +9105,12 @@ export function LiveWalletVault({
                 ? directErrObj.signature
                 : null
           const maybeSig = rawMaybeSig && isValidSolanaTxId(rawMaybeSig) ? rawMaybeSig : null
-          if (mode === 'send') {
-            setPendingInvoiceSend({
-              signature: maybeSig,
-              cluster: targetCluster,
-              nf0Pda: provedNf0Pda,
-            })
-          }
+          setPendingInvoiceSend({
+            mode,
+            signature: maybeSig,
+            cluster: targetCluster,
+            nf0Pda: provedNf0Pda,
+          })
           if (maybeSig) {
             setLastReceipt({
               kind: mode === 'send' ? 'Transact Private Transfer (0x14)' : 'Transact Withdraw (0x14)',
@@ -8958,6 +9119,7 @@ export function LiveWalletVault({
               cluster: targetCluster,
               relayed: useRelayer,
               pending: true,
+              failed: false,
               walletAddress: connectedAddrRef.current,
               walletLabel: connected?.name ?? 'connected wallet',
               withdrawRecipient: mode === 'withdraw' ? (withdrawRecipient.trim() || undefined) : undefined,
@@ -8970,7 +9132,7 @@ export function LiveWalletVault({
           }
           setStatusMsg(null)
           setErrorMsg(
-            `${formatUserActionError(err)} Payment submission guard is active because the transport timed out after proof generation; check status on-chain and sync before retrying.`,
+            `${formatUserActionError(err)} ${mode === 'withdraw' ? 'Withdrawal' : 'Payment'} submission guard is active because the transport timed out after proof generation; check status on-chain and sync before retrying.`,
           )
           void syncVault(keys, targetCluster, store, walletScope).catch(() => {})
           return
@@ -10011,7 +10173,7 @@ export function LiveWalletVault({
       let totalIn = inputNotes.reduce((s, n) => s + n.amount, 0n)
       let omitNf1 = inputNotes.length === 1 && economyMode
 
-      const escrowShard = swapQuoteShard ?? swapEscrowShard ?? pickRandomEscrowShard(NUM_ESCROW_SHARDS)
+      const escrowShard = swapQuoteShard ?? swapEscrowShard ?? pickActiveEscrowShard()
       const vaultAuth = deriveVaultAuthPdaSync(0, AUDREN_PROGRAM_ID).address
       const escrowPda = deriveEscrowPdaSync(0, escrowShard, AUDREN_PROGRAM_ID).address
 
@@ -10251,6 +10413,20 @@ export function LiveWalletVault({
         )
         if (!isVaultActive()) return
         if (!info.relayerPubkey) throw new Error(`Gateway missing fee payer for ${targetCluster}`)
+        const allowedSwapShards = getAllowedGatewayEscrowShards(info)
+        relayAllowedShardsRef.current = allowedSwapShards
+        const swapRouteCompat = checkGatewayExecRouteCompatibility(info, {
+          escrowShard,
+          targetProgramId: routerProg,
+          targetLabel: winningProvider,
+        })
+        if (!swapRouteCompat.compatible) {
+          if (swapRouteCompat.shardMismatch) {
+            clearSwapQuoteState()
+            setSwapEscrowShard(ensureAllowedEscrowShard(escrowShard, allowedSwapShards))
+          }
+          throw new Error(swapRouteCompat.reason ?? 'Active Gateway policy excludes this swap route.')
+        }
         const activePool = Array.isArray(info.relayerPubkeys) && info.relayerPubkeys.length > 0
           ? info.relayerPubkeys
           : [info.relayerPubkey]
@@ -11050,12 +11226,7 @@ export function LiveWalletVault({
         setSwapAmount('')
         clearSwapQuoteState()
       }
-      const nextShardCandidate = pickRandomEscrowShard(NUM_ESCROW_SHARDS)
-      setSwapEscrowShard(
-        nextShardCandidate === escrowShard
-          ? (escrowShard + 1) % NUM_ESCROW_SHARDS
-          : nextShardCandidate,
-      )
+      setSwapEscrowShard(pickActiveEscrowShard(escrowShard))
       setStatusMsg(
         swapPending
           ? 'Swap broadcast submitted (confirmation pending). Syncing private balance…'
@@ -11398,6 +11569,36 @@ export function LiveWalletVault({
         const feeMint = feeOnOutput ? kaminoOutMint : kaminoInMint
         const feeAmt = feeOnOutput ? parsedExpectedOut : rawUnits
         const targetProgramId = kaminoAction.startsWith('klend_') ? KLEND_PROGRAM_ID : KVAULT_PROGRAM_ID
+        const allowedKaminoShards = getAllowedGatewayEscrowShards(info)
+        if (!allowedKaminoShards.includes(kaminoEscrowShard)) {
+          setKaminoFeePreview(null)
+          setKaminoFeeBlock(null)
+          setKaminoEscrowShard(ensureAllowedEscrowShard(kaminoEscrowShard, allowedKaminoShards))
+          return
+        }
+        const previewEscrowPda = deriveEscrowPdaSync(0, kaminoEscrowShard).address
+        const previewPlan = buildKaminoExecPlan({
+          action: kaminoAction,
+          escrowPda: previewEscrowPda,
+          amountIn: rawUnits > 0n ? rawUnits : 1n,
+          useDisinvestWithdraw: Boolean(kaminoQuote?.useDisinvestWithdraw),
+        })
+        const kaminoRouteCompat = checkGatewayExecRouteCompatibility(info, {
+          escrowShard: kaminoEscrowShard,
+          targetProgramId,
+          targetLabel: kaminoAction.startsWith('klend_') ? 'Kamino Lending' : 'Kamino Vault',
+          preInstructions: previewPlan.preInstructions,
+        })
+        if (!kaminoRouteCompat.compatible) {
+          setKaminoFeePreview(null)
+          setKaminoFeeBlock({
+            uiKey: feeUiKey,
+            kind: 'policy_incompatible',
+            message: kaminoRouteCompat.reason ?? 'Active Gateway policy excludes this Kamino action.',
+          })
+          setKaminoFeeResolvedUiKey(feeUiKey)
+          return
+        }
         const ataProbeKey = `${kaminoAction}|${kaminoEscrowShard}`
         let probedAtas = kaminoAtaProbeCacheRef.current[ataProbeKey]
         if (!probedAtas) {
@@ -12172,9 +12373,19 @@ export function LiveWalletVault({
             ? pinnedRelayerRef.current.pubkey
             : info.relayerPubkey
         pinnedRelayerRef.current = { scope: relayScope, pubkey: payerPubkey }
-        const preIxCheck = checkGatewayPreIxCompatibility(info, plan.preInstructions)
-        if (!preIxCheck.compatible) {
-          throw new Error(preIxCheck.reason)
+        const kaminoExecCompat = checkGatewayExecRouteCompatibility(info, {
+          escrowShard,
+          targetProgramId: plan.routerProg,
+          targetLabel: kaminoAction.startsWith('klend_') ? 'Kamino Lending' : 'Kamino Vault',
+          preInstructions: plan.preInstructions,
+        })
+        if (!kaminoExecCompat.compatible) {
+          if (kaminoExecCompat.shardMismatch) {
+            setKaminoEscrowShard(
+              ensureAllowedEscrowShard(escrowShard, getAllowedGatewayEscrowShards(info)),
+            )
+          }
+          throw new Error(kaminoExecCompat.reason ?? 'Active Gateway policy excludes this Kamino action.')
         }
         const infoFeeOwnerIsCold =
           typeof info.feeOwner === 'string' &&
@@ -12710,7 +12921,7 @@ export function LiveWalletVault({
         clearKaminoFeeState()
       }
       kaminoAtaProbeCacheRef.current = {}
-      setKaminoEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+      setKaminoEscrowShard(pickActiveEscrowShard())
       setStatusMsg(defiPending ? 'Kamino DeFi pending confirmation. Syncing…' : 'Confirmed. Syncing private balance…')
       await syncVault(keys, 'mainnet', store, walletScope)
       if (!isVaultActive()) return
@@ -13635,7 +13846,7 @@ export function LiveWalletVault({
       setBirthdayByCluster(restoredSlots)
       setCluster(restored.cluster)
       setSwapOutMint(restored.cluster === 'devnet' ? USDC_DEVNET_MINT : USDC_MAINNET_MINT)
-      setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+      setSwapEscrowShard(pickActiveEscrowShard())
       const unlockedEpoch = await unlockFromSeed(restored.seed, restored.cluster, 'backup', 'local', {
         birthdaySlot: effectiveBirthday,
         resetStore: true,
@@ -13703,7 +13914,7 @@ export function LiveWalletVault({
     }
     setManualNoteKey('')
     if (rotateEscrowShard) {
-      setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+      setSwapEscrowShard(pickActiveEscrowShard())
     }
     if (nextMint === swapOutMint) {
       setSwapOutMint(
@@ -13729,6 +13940,7 @@ export function LiveWalletVault({
     relayInfoSeqRef.current += 1
     relayInfoCacheRef.current = null
     relayInfoErrorCacheRef.current = null
+    relayAllowedShardsRef.current = null
     pinnedRelayerRef.current = null
     setGatewayHoldingsPolicy(null)
     setGatewayInfoError(null)
@@ -13876,6 +14088,7 @@ export function LiveWalletVault({
     relayInfoSeqRef.current += 1
     relayInfoCacheRef.current = null
     relayInfoErrorCacheRef.current = null
+    relayAllowedShardsRef.current = null
     pinnedRelayerRef.current = null
     setGatewayHoldingsPolicy(null)
     setGatewayInfoError(null)
@@ -13950,6 +14163,205 @@ export function LiveWalletVault({
     )
     setShowRelayConfig(false)
   }
+
+  const pendingSubmissionGuardBanner =
+    pendingInvoiceSend && pendingInvoiceSend.cluster === cluster ? (
+      <div className="lv-notice-bar is-warn" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
+          <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+          <span style={{ flex: 1, fontSize: '13px' }}>
+            {(() => {
+              const actionNoun = pendingInvoiceSend.mode === 'withdraw' ? 'withdrawal' : 'private send'
+              const retryVerb = pendingInvoiceSend.mode === 'withdraw' ? 'retrying' : 'sending again'
+              const confirmTarget =
+                pendingInvoiceSend.mode === 'withdraw'
+                  ? 'verify destination balances'
+                  : 'verify with the recipient'
+              if (pendingInvoiceSend.conflict) {
+                return pendingInvoiceSend.signature
+                  ? `Conflict detected: the input note was spent on-chain, but ${actionNoun} tx ${shortHash(pendingInvoiceSend.signature, 8, 6)} is not confirmed as the winning transaction (another device or spend may have consumed it). Sync your vault and ${confirmTarget} before ${retryVerb}.`
+                  : `The input note was spent on-chain, but the ${actionNoun} transaction signature was lost during a network timeout. Sync your vault and ${confirmTarget} before ${retryVerb}.`
+              }
+              return pendingInvoiceSend.signature
+                ? `Previous ${actionNoun} (${shortHash(pendingInvoiceSend.signature, 8, 6)}) is pending confirmation on Solana. Check on-chain status before ${retryVerb} so you do not double-spend.`
+                : `Previous ${actionNoun} timed out before a transaction signature was returned. Check on-chain status and sync before ${retryVerb} so you do not double-spend.`
+            })()}
+          </span>
+        </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
+          {pendingInvoiceSend.signature && (
+            <a
+              href={solscanTx(pendingInvoiceSend.signature, pendingInvoiceSend.cluster)}
+              target="_blank"
+              rel="noreferrer"
+              className="lv-mini-btn"
+            >
+              View on Solscan <ArrowUpRight size={12} />
+            </a>
+          )}
+          <button
+            type="button"
+            className="lv-mini-btn"
+            disabled={checkingPendingInvoice || busy}
+            onClick={async () => {
+              const pending = pendingInvoiceSend
+              if (!pending) return
+              const actionNoun = pending.mode === 'withdraw' ? 'withdrawal' : 'private send'
+              const myCheckSeq = ++checkPendingInvoiceSeqRef.current
+              const startVaultEpoch = vaultEpochRef.current
+              const startCluster = clusterRef.current
+              const isStillSamePending = () =>
+                checkPendingInvoiceSeqRef.current === myCheckSeq &&
+                vaultEpochRef.current === startVaultEpoch &&
+                clusterRef.current === startCluster &&
+                pendingInvoiceSendRef.current?.nf0Pda === pending.nf0Pda &&
+                pendingInvoiceSendRef.current?.signature === pending.signature
+              setCheckingPendingInvoice(true)
+              setErrorMsg(null)
+              try {
+                if (pending.signature) {
+                  const txStatus = await checkTxStatusViaWorker(pending.cluster, pending.signature)
+                  if (!isStillSamePending()) return
+                  if (txStatus.confirmed && !txStatus.failed) {
+                    setPendingInvoiceSend(null)
+                    setLastReceipt((prev) =>
+                      reconcileReceiptWithPendingOutcome(
+                        prev,
+                        pending.signature,
+                        'confirmed',
+                        pending.mode,
+                      ),
+                    )
+                    if (pending.mode === 'withdraw') {
+                      setWithdrawAmount('')
+                      setWithdrawFeePreview(null)
+                      lastQuotedMaxWithdrawRef.current = null
+                    } else {
+                      setSendAmount('')
+                      setSendMemoText('')
+                      setSendFeePreview(null)
+                      setPaymentRequestBanner(null)
+                      paymentRequestRef.current = null
+                    }
+                    setStatusMsg(
+                      `Previous ${actionNoun} (${shortHash(pending.signature, 8, 6)}) confirmed on-chain. Syncing private balance…`,
+                    )
+                    if (keys && store) {
+                      void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                    }
+                    return
+                  }
+                  if (txStatus.failed) {
+                    setPendingInvoiceSend(null)
+                    setLastReceipt((prev) =>
+                      reconcileReceiptWithPendingOutcome(
+                        prev,
+                        pending.signature,
+                        'failed',
+                        pending.mode,
+                      ),
+                    )
+                    setStatusMsg(
+                      `Previous ${actionNoun} (${shortHash(pending.signature, 8, 6)}) failed on-chain. Syncing balance; safe to retry once synced.`,
+                    )
+                    if (keys && store) {
+                      void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                    }
+                    return
+                  }
+                }
+                const res = await fetch('/api/rpc/accounts', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({
+                    cluster: pending.cluster,
+                    addresses: [pending.nf0Pda],
+                    commitment: 'confirmed',
+                  }),
+                })
+                if (!isStillSamePending()) return
+                const json = (await res.json().catch(() => ({}))) as {
+                  accounts?: Array<string | null>
+                  owners?: Array<string | null>
+                  error?: string
+                }
+                if (!isStillSamePending()) return
+                const checkedNf = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
+                if (!checkedNf) {
+                  throw new Error(extractRpcProxyError(json) ?? `RPC status check failed (HTTP ${res.status})`)
+                }
+                const nfSpentOnChain =
+                  checkedNf.accounts[0] !== null && checkedNf.owners[0] === AUDREN_PROGRAM_ID
+                if (nfSpentOnChain) {
+                  setPendingInvoiceSend({ ...pending, conflict: true })
+                  setLastReceipt((prev) =>
+                    reconcileReceiptWithPendingOutcome(
+                      prev,
+                      pending.signature,
+                      'conflict',
+                      pending.mode,
+                    ),
+                  )
+                  setErrorMsg(
+                    pending.signature
+                      ? `Conflict: the input note was spent on-chain, but ${actionNoun} tx ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain. Another device or spend may have consumed it; sync your vault and verify before retrying.`
+                      : `The input note was spent on-chain after a lost network response during ${actionNoun}. Sync your vault and verify before retrying.`,
+                  )
+                  if (keys && store) {
+                    void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
+                  }
+                } else {
+                  setStatusMsg(
+                    pending.signature
+                      ? `Transaction ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain yet and the input note is still unspent. Check Solscan and retry shortly, or clear the guard only after confirming failure.`
+                      : 'No signature was returned and the input note is still unspent on-chain. Wait a moment and check again, or clear the guard once you are sure the request did not land.',
+                  )
+                }
+              } catch (checkErr) {
+                if (isStillSamePending()) {
+                  setErrorMsg(formatUserActionError(checkErr))
+                }
+              } finally {
+                if (checkPendingInvoiceSeqRef.current === myCheckSeq) {
+                  setCheckingPendingInvoice(false)
+                }
+              }
+            }}
+          >
+            {checkingPendingInvoice ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
+            Check status on-chain
+          </button>
+          <button
+            type="button"
+            className="lv-mini-btn"
+            disabled={checkingPendingInvoice || busy}
+            onClick={() => {
+              const cleared = pendingInvoiceSend
+              setPendingInvoiceSend(null)
+              if (cleared?.signature) {
+                setLastReceipt((prev) =>
+                  prev && prev.signature === cleared.signature && prev.pending
+                    ? reconcileReceiptWithPendingOutcome(
+                        prev,
+                        cleared.signature,
+                        cleared.conflict ? 'conflict' : 'failed',
+                        cleared.mode,
+                      )
+                    : prev,
+                )
+              }
+              setStatusMsg(
+                `Pending ${cleared?.mode === 'withdraw' ? 'withdrawal' : 'send'} guard cleared after manual verification.`,
+              )
+            }}
+          >
+            {pendingInvoiceSend.conflict || !pendingInvoiceSend.signature
+              ? 'Verified manually · clear guard'
+              : 'Confirmed failed on Solscan · unlock'}
+          </button>
+        </div>
+      </div>
+    ) : null
 
   return (
     <div className="lv-shell">
@@ -14083,6 +14495,7 @@ export function LiveWalletVault({
               relayInfoSeqRef.current += 1
               relayInfoCacheRef.current = null
               relayInfoErrorCacheRef.current = null
+              relayAllowedShardsRef.current = null
               pinnedRelayerRef.current = null
               setGatewayHoldingsPolicy(null)
               setGatewayInfoError(null)
@@ -14186,16 +14599,34 @@ export function LiveWalletVault({
         <div className="lv-notice-bar is-warn">
           <AlertCircle size={15} />
           <span style={{ flex: 1 }}>
-            Partial RPC sync: not all pages finished loading on {cluster}. Click Retry sync before spending so your private balances are complete.
+            {syncing && syncProgress
+              ? `Catching up on ${cluster}… pass ${syncProgress.pass}${
+                  syncProgress.targetMemos > 0n
+                    ? ` (${syncProgress.scannedMemos.toString()} / ${syncProgress.targetMemos.toString()} memos)`
+                    : ''
+                }. Balances are partial until sync finishes.`
+              : `Partial RPC sync: not all pages finished loading on ${cluster}. Click Resume sync before spending so your private balances are complete.`}
           </span>
-          <button
-            type="button"
-            className="lv-mini-btn"
-            disabled={syncing || busy || connecting}
-            onClick={() => void syncVault(keys, cluster, store, walletScope)}
-          >
-            <RefreshCw size={12} className={syncing ? 'spin' : ''} /> Retry sync
-          </button>
+          {syncing ? (
+            <button
+              type="button"
+              className="lv-mini-btn"
+              onClick={() => {
+                syncAbortRef.current = true
+              }}
+            >
+              Stop sync
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="lv-mini-btn"
+              disabled={busy || connecting}
+              onClick={() => void syncVault(keys, cluster, store, walletScope)}
+            >
+              <RefreshCw size={12} /> Resume sync
+            </button>
+          )}
         </div>
       )}
 
@@ -14762,8 +15193,23 @@ export function LiveWalletVault({
                   }}
                 >
                   <RefreshCw size={12} className={syncing ? 'spin' : ''} />
-                  {syncing ? 'Syncing…' : 'Sync RPC'}
+                  {syncing
+                    ? syncProgress
+                      ? `Syncing (pass ${syncProgress.pass})…`
+                      : 'Syncing…'
+                    : 'Sync RPC'}
                 </button>
+                {syncing && syncProgress && (
+                  <button
+                    type="button"
+                    className="lv-mini-btn"
+                    onClick={() => {
+                      syncAbortRef.current = true
+                    }}
+                  >
+                    Stop
+                  </button>
+                )}
                 <button
                   type="button"
                   className="lv-mini-btn"
@@ -15533,7 +15979,7 @@ export function LiveWalletVault({
                     setTab(id)
                     setErrorMsg(null)
                     if (id === 'swap') {
-                      setSwapEscrowShard((prev) => prev ?? pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                      setSwapEscrowShard((prev) => prev ?? pickActiveEscrowShard())
                       if (activeMintStr === swapOutMint) {
                         setSwapOutMint(
                           activeMintStr === WSOL_MINT
@@ -16242,152 +16688,7 @@ export function LiveWalletVault({
                           </p>
                         </div>
                       )}
-                      {pendingInvoiceSend && pendingInvoiceSend.cluster === cluster && (
-                        <div className="lv-notice-bar is-warn" style={{ flexDirection: 'column', alignItems: 'stretch', gap: '8px' }}>
-                          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px' }}>
-                            <AlertCircle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
-                            <span style={{ flex: 1, fontSize: '13px' }}>
-                              {pendingInvoiceSend.conflict
-                                ? pendingInvoiceSend.signature
-                                  ? `Conflict detected: the input note was spent on-chain, but tx ${shortHash(pendingInvoiceSend.signature, 8, 6)} is not confirmed as the winning transaction (another device or spend may have consumed it). Sync your vault and verify with the recipient before resending.`
-                                  : 'The input note was spent on-chain, but the transaction signature was lost during a network timeout. Sync your vault and confirm with the recipient whether payment arrived before resending.'
-                                : pendingInvoiceSend.signature
-                                  ? `Previous private send (${shortHash(pendingInvoiceSend.signature, 8, 6)}) is pending confirmation on Solana. Check on-chain status before sending again so you do not double-pay.`
-                                  : 'Previous private send timed out before a transaction signature was returned. Check on-chain status and sync before sending again so you do not double-pay.'}
-                            </span>
-                          </div>
-                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
-                            {pendingInvoiceSend.signature && (
-                              <a
-                                href={solscanTx(pendingInvoiceSend.signature, pendingInvoiceSend.cluster)}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="lv-mini-btn"
-                              >
-                                View on Solscan <ArrowUpRight size={12} />
-                              </a>
-                            )}
-                            <button
-                              type="button"
-                              className="lv-mini-btn"
-                              disabled={checkingPendingInvoice || busy}
-                              onClick={async () => {
-                                const pending = pendingInvoiceSend
-                                if (!pending) return
-                                const myCheckSeq = ++checkPendingInvoiceSeqRef.current
-                                const startVaultEpoch = vaultEpochRef.current
-                                const startCluster = clusterRef.current
-                                const isStillSamePending = () =>
-                                  checkPendingInvoiceSeqRef.current === myCheckSeq &&
-                                  vaultEpochRef.current === startVaultEpoch &&
-                                  clusterRef.current === startCluster &&
-                                  pendingInvoiceSendRef.current?.nf0Pda === pending.nf0Pda &&
-                                  pendingInvoiceSendRef.current?.signature === pending.signature
-                                setCheckingPendingInvoice(true)
-                                setErrorMsg(null)
-                                try {
-                                  if (pending.signature) {
-                                    const txStatus = await checkTxStatusViaWorker(
-                                      pending.cluster,
-                                      pending.signature,
-                                    )
-                                    if (!isStillSamePending()) return
-                                    if (txStatus.confirmed && !txStatus.failed) {
-                                      setPendingInvoiceSend(null)
-                                      setSendAmount('')
-                                      setSendMemoText('')
-                                      setSendFeePreview(null)
-                                      setPaymentRequestBanner(null)
-                                      paymentRequestRef.current = null
-                                      setStatusMsg(
-                                        `Previous private send (${shortHash(pending.signature, 8, 6)}) confirmed on-chain. Syncing private balance…`,
-                                      )
-                                      if (keys && store) {
-                                        void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
-                                      }
-                                      return
-                                    }
-                                    if (txStatus.failed) {
-                                      setPendingInvoiceSend(null)
-                                      setStatusMsg(
-                                        `Previous private send (${shortHash(pending.signature, 8, 6)}) failed on-chain. Syncing balance; safe to retry once synced.`,
-                                      )
-                                      if (keys && store) {
-                                        void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
-                                      }
-                                      return
-                                    }
-                                  }
-                                  const res = await fetch('/api/rpc/accounts', {
-                                    method: 'POST',
-                                    headers: { 'content-type': 'application/json' },
-                                    body: JSON.stringify({
-                                      cluster: pending.cluster,
-                                      addresses: [pending.nf0Pda],
-                                      commitment: 'confirmed',
-                                    }),
-                                  })
-                                  if (!isStillSamePending()) return
-                                  const json = (await res.json().catch(() => ({}))) as {
-                                    accounts?: Array<string | null>
-                                    owners?: Array<string | null>
-                                    error?: string
-                                  }
-                                  if (!isStillSamePending()) return
-                                  const checkedNf = validateCheckedRpcAccountsAndOwners(res.ok, json, 1)
-                                  if (!checkedNf) {
-                                    throw new Error(extractRpcProxyError(json) ?? `RPC status check failed (HTTP ${res.status})`)
-                                  }
-                                  const nfSpentOnChain =
-                                    checkedNf.accounts[0] !== null &&
-                                    checkedNf.owners[0] === AUDREN_PROGRAM_ID
-                                  if (nfSpentOnChain) {
-                                    setPendingInvoiceSend({ ...pending, conflict: true })
-                                    setErrorMsg(
-                                      pending.signature
-                                        ? `Conflict: the input note was spent on-chain, but tx ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain. Another device or spend may have consumed it; sync your vault and check with the recipient before resending.`
-                                        : 'The input note was spent on-chain after a lost network response. Sync your vault and confirm with the recipient whether payment arrived before resending.',
-                                    )
-                                    if (keys && store) {
-                                      void syncVault(keys, pending.cluster, store, walletScope).catch(() => {})
-                                    }
-                                  } else {
-                                    setStatusMsg(
-                                      pending.signature
-                                        ? `Transaction ${shortHash(pending.signature, 8, 6)} is not confirmed on-chain yet and the input note is still unspent. Check Solscan and retry shortly, or clear the guard only after confirming failure.`
-                                        : 'No signature was returned and the input note is still unspent on-chain. Wait a moment and check again, or clear the guard once you are sure the request did not land.',
-                                    )
-                                  }
-                                } catch (checkErr) {
-                                  if (isStillSamePending()) {
-                                    setErrorMsg(formatUserActionError(checkErr))
-                                  }
-                                } finally {
-                                  if (checkPendingInvoiceSeqRef.current === myCheckSeq) {
-                                    setCheckingPendingInvoice(false)
-                                  }
-                                }
-                              }}
-                            >
-                              {checkingPendingInvoice ? <Loader2 size={12} className="spin" /> : <RefreshCw size={12} />}
-                              Check status on-chain
-                            </button>
-                            <button
-                              type="button"
-                              className="lv-mini-btn"
-                              disabled={checkingPendingInvoice || busy}
-                              onClick={() => {
-                                setPendingInvoiceSend(null)
-                                setStatusMsg('Pending send guard cleared after manual verification.')
-                              }}
-                            >
-                              {pendingInvoiceSend.conflict || !pendingInvoiceSend.signature
-                                ? 'Verified manually · clear guard'
-                                : 'Confirmed failed on Solscan · unlock'}
-                            </button>
-                          </div>
-                        </div>
-                      )}
+                      {pendingSubmissionGuardBanner}
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
@@ -16502,7 +16803,7 @@ export function LiveWalletVault({
                                 className={`lv-quick-pill mono ${swapOutMint === p.mint ? 'is-active' : ''}`}
                                 onClick={() => {
                                   setSwapOutMint(p.mint)
-                                  setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                                  setSwapEscrowShard(pickActiveEscrowShard())
                                 }}
                               >
                                 {p.label}
@@ -16517,7 +16818,7 @@ export function LiveWalletVault({
                             const next = e.target.value
                             setSwapOutMint(next)
                             if (isValidSolanaPubkey(next)) {
-                              setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                              setSwapEscrowShard(pickActiveEscrowShard())
                             }
                           }}
                           placeholder="Output Solana token mint"
@@ -16794,6 +17095,40 @@ export function LiveWalletVault({
                               actionLabel: `swapping ${activeMintMeta.symbol}`,
                               preferredNote: manualPreferredNote,
                               requirePinnedNoteKey: manualNoteKey,
+                              preflightCheck: useRelayer
+                                ? async () => {
+                                    const info = await getCachedRelayInfo(cluster, relayUrl)
+                                    if (!info?.relayerPubkey) {
+                                      throw new Error(`Gateway missing fee payer for ${cluster}`)
+                                    }
+                                    const activeShard = swapQuoteShard ?? swapEscrowShard ?? 0
+                                    const targetProg =
+                                      swapQuoteTargetProgramId ??
+                                      (swapQuoteProvider
+                                        ? KNOWN_ROUTER_BY_PROVIDER[swapQuoteProvider]
+                                        : undefined)
+                                    const swapCompat = checkGatewayExecRouteCompatibility(info, {
+                                      escrowShard: activeShard,
+                                      targetProgramId: targetProg,
+                                      targetLabel: swapQuoteProvider ?? 'swap router',
+                                    })
+                                    if (!swapCompat.compatible) {
+                                      if (swapCompat.shardMismatch) {
+                                        clearSwapQuoteState()
+                                        setSwapEscrowShard(
+                                          ensureAllowedEscrowShard(
+                                            activeShard,
+                                            getAllowedGatewayEscrowShards(info),
+                                          ),
+                                        )
+                                      }
+                                      throw new Error(
+                                        swapCompat.reason ??
+                                          'Active Gateway policy excludes this swap route.',
+                                      )
+                                    }
+                                  }
+                                : undefined,
                               runAction: (freshNotes) =>
                                 handleShieldedSwap({
                                   overrideNotes: freshNotes,
@@ -16959,6 +17294,7 @@ export function LiveWalletVault({
                           </p>
                         </div>
                       )}
+                      {pendingSubmissionGuardBanner}
                       <button
                         type="button"
                         className="btn-primary lv-submit-btn"
@@ -16972,7 +17308,8 @@ export function LiveWalletVault({
                           !withdrawRecipient.trim() ||
                           !isValidSolanaPubkey(withdrawRecipient) ||
                           !withdrawAmount.trim() ||
-                          withdrawAmount.includes(',')
+                          withdrawAmount.includes(',') ||
+                          Boolean(pendingInvoiceSend && pendingInvoiceSend.cluster === cluster)
                         }
                         onClick={() => {
                           if (needsBatchConsolidation) {
@@ -17344,17 +17681,31 @@ export function LiveWalletVault({
                                     amountIn: 1n,
                                     useDisinvestWithdraw: Boolean(kaminoQuote?.useDisinvestWithdraw),
                                   })
-                                  if (previewPlan.preInstructions.length === 0) return
                                   const info = await getCachedRelayInfo('mainnet', relayUrl)
                                   if (!info?.relayerPubkey) {
                                     throw new Error('Gateway missing fee payer for mainnet')
                                   }
-                                  const preIxCheck = checkGatewayPreIxCompatibility(
-                                    info,
-                                    previewPlan.preInstructions,
-                                  )
-                                  if (!preIxCheck.compatible) {
-                                    throw new Error(preIxCheck.reason)
+                                  const routeCheck = checkGatewayExecRouteCompatibility(info, {
+                                    escrowShard: kaminoEscrowShard,
+                                    targetProgramId: previewPlan.routerProg,
+                                    targetLabel: kaminoAction.startsWith('klend_')
+                                      ? 'Kamino Lending'
+                                      : 'Kamino Vault',
+                                    preInstructions: previewPlan.preInstructions,
+                                  })
+                                  if (!routeCheck.compatible) {
+                                    if (routeCheck.shardMismatch) {
+                                      setKaminoEscrowShard(
+                                        ensureAllowedEscrowShard(
+                                          kaminoEscrowShard,
+                                          getAllowedGatewayEscrowShards(info),
+                                        ),
+                                      )
+                                    }
+                                    throw new Error(
+                                      routeCheck.reason ??
+                                        'Active Gateway policy excludes this Kamino action.',
+                                    )
                                   }
                                 }
                               : undefined,
@@ -17405,7 +17756,7 @@ export function LiveWalletVault({
                         onClick={() => {
                           setSelectedMintStr(WSOL_MINT)
                           setSwapOutMint(JITOSOL_MAINNET_MINT)
-                          setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                          setSwapEscrowShard(pickActiveEscrowShard())
                           setTab('swap')
                         }}
                       >
@@ -17419,7 +17770,7 @@ export function LiveWalletVault({
                         onClick={() => {
                           setSelectedMintStr(USDC_MAINNET_MINT)
                           setSwapOutMint(JLP_MAINNET_MINT)
-                          setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                          setSwapEscrowShard(pickActiveEscrowShard())
                           setTab('swap')
                         }}
                       >
@@ -17730,7 +18081,7 @@ export function LiveWalletVault({
                                   lastQuotedMaxWithdrawRef.current = null
                                   setMergeFeeApproval(null)
                                   setManualNoteKey(e.target.value)
-                                  setSwapEscrowShard(pickRandomEscrowShard(NUM_ESCROW_SHARDS))
+                                  setSwapEscrowShard(pickActiveEscrowShard())
                                 }}
                                 disabled={activeMintNotes.length === 0}
                               >

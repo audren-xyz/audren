@@ -131,7 +131,7 @@ void swapRouter;`,
   },
   execCpi: {
     tab: 'Custom ExecViaEscrow CPI',
-    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} (protocol-neutral outbound DeFi CPI + pre-prove gateway policy check)`,
+    file: `Planning snippet (@audren-xyz/sdk@${AUDREN.publishedSdkVersion}) · full executable example in audren-xyz/examples/typescript/custom-escrow-cpi/index.mjs`,
     code: `import {
   AudrenGatewayClient,
   CLASSIC_TOKEN_PROGRAM_ID,
@@ -146,23 +146,47 @@ void swapRouter;`,
   frToBeBytes,
   prepareDynamicSelfNoteMemo,
   prepareExecViaEscrowAction,
-  type RouterAccountMeta,
-  type RouterSwapInstruction,
+  type SolanaAccountMeta,
+  type SolanaInstructionPayload,
 } from '@audren-xyz/sdk';
 
-// 1. Build ANY Solana program instruction whose authority/owner is the chosen escrow PDA:
-const shardId = crypto.getRandomValues(new Uint8Array(1))[0]! % 16;
-const customProgramId = 'YOUR_CUSTOM_SOLANA_PROGRAM_ID';
-const customAccounts: RouterAccountMeta[] = [
-  // Escrow ATA(s), protocol pool state, oracle, token program(s)...
-  // Never include audren_pq1_* PDAs or Audren vault ATAs (rejected by Escrow Firewall).
-];
+// 1. Discover Gateway policy FIRST so shard selection, target allowlists, and pre-ix rules
+//    are checked BEFORE spending ~4s generating a local BLS12-381 proof:
+const gateway = new AudrenGatewayClient('https://your-gateway.example');
+const info = await gateway.getInfo('mainnet');
+const allowedShards =
+  Array.isArray(info.escrowShards) && info.escrowShards.length > 0 ? info.escrowShards : [0];
+const shardId = allowedShards[crypto.getRandomValues(new Uint8Array(1))[0]! % allowedShards.length]!;
 
-// 2. Plan escrow accounts & pre-flight gateway preInstructions BEFORE spending ~4s proving:
-//    Pass any writable accounts touched by optionalPreInstructions into extraWritablePubkeys
-//    so tx-wide writability promotion matches on-chain ctx_hash bit-for-bit.
+const customProgramId = 'YOUR_CUSTOM_SOLANA_PROGRAM_ID';
+const allowedTargets = info.policy?.allowedTargetPrograms ?? [];
+const targetAllowed = allowedTargets.length === 0 || allowedTargets.includes(customProgramId);
+const preIxCheck = checkGatewayPreIxCompatibility(info, optionalPreInstructions);
+
+// Explicitly choose Gateway vs Direct Self-Pay BEFORE binding ctx_hash (Direct Self-Pay
+// uses your connected wallet as the public Solana fee payer):
+const useGateway = targetAllowed && preIxCheck.compatible && Boolean(info.relayerPubkey);
+if (!useGateway && !directSelfPayWalletPubkey) {
+  throw new Error(
+    !info.relayerPubkey
+      ? 'Gateway missing fee payer for cluster; pick another Gateway or enable Direct Self-Pay.'
+      : !targetAllowed
+        ? 'Gateway policy excludes target program; pick another Gateway or enable Direct Self-Pay.'
+        : \`Gateway policy rejected required pre-ix: \${preIxCheck.reason}\`,
+  );
+}
+const effectivePayer = useGateway ? info.relayerPubkey! : directSelfPayWalletPubkey!;
+
+// 2. Build ANY Solana program instruction whose authority/owner is the chosen escrow PDA:
+//    Include the active escrow PDA when your program requires its signature
+//    (prepareExecViaEscrowAction strips isSigner so ctx_hash matches on-chain CPI);
+//    never include other audren_pq1_* PDAs or Audren vault ATAs (rejected by Escrow Firewall).
+const customAccounts: SolanaAccountMeta[] = [
+  // { pubkey: escrowPda, isSigner: true, isWritable: false },
+  // Escrow ATA(s), protocol pool state, oracle, token program(s)...
+];
 const preIxWritableAccounts: string[] = optionalPreInstructions
-  .flatMap((ix: RouterSwapInstruction) => ix.accounts.filter((a) => a.isWritable).map((a) => a.pubkey));
+  .flatMap((ix: SolanaInstructionPayload) => ix.accounts.filter((a) => a.isWritable).map((a) => a.pubkey));
 const prepared = prepareExecViaEscrowAction({
   poolId: 0,
   shardId,
@@ -171,18 +195,11 @@ const prepared = prepareExecViaEscrowAction({
   outputMint: mintOut,
   inputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
   outputTokenProgram: CLASSIC_TOKEN_PROGRAM_ID,
+  refundLeftover: true, // validated BEFORE proving (rejects same-mint matching native-SOL mode)
   actionAccounts: customAccounts,
-  payer: feePayerPubkey,
+  payer: effectivePayer,
   extraWritablePubkeys: preIxWritableAccounts,
 });
-
-const gateway = new AudrenGatewayClient('https://your-gateway.example');
-const info = await gateway.getInfo('mainnet');
-const preIxCheck = checkGatewayPreIxCompatibility(info, optionalPreInstructions);
-if (!preIxCheck.compatible) {
-  // Fall back cleanly to Direct Self-Pay Transaction v1 (0x81) BEFORE proving!
-  console.warn('Gateway does not allow required pre-ix:', preIxCheck.reason);
-}
 
 // 3. Prepare PQ dynamic output memo, bind ctx_hash, prove locally, and build 0x15 instruction:
 const keys = deriveKeysFromSeed(seed32);
@@ -200,7 +217,7 @@ const ctxHash = computeExecCtxHash({
   routerProgram: customProgramId,
   routerAccounts: prepared.routerAccounts,
   writableCtx: {
-    payer: feePayerPubkey,
+    payer: effectivePayer,
     escrowInAta: prepared.escrowInAta,
     escrowOutAta: prepared.escrowOutAta,
     vaultInAta: prepared.vaultInAta,
@@ -214,8 +231,8 @@ const ctxHash = computeExecCtxHash({
   routerIxData: yourProgramCalldataBytes, // raw Uint8Array (NOT base64)
   changeMemos: new Uint8Array(0),
 });
-void buildExecViaEscrowInstruction; // submit via gateway or Direct Self-Pay Tx v1 (<= 4,096 B)
-console.log('Custom ExecViaEscrow planned on shard', shardId, 'ctxHash:', ctxHash.toString(16));`,
+void buildExecViaEscrowInstruction; // submit via chosen path (Gateway or Direct Self-Pay Tx v1 <= 4,096 B)
+console.log('Custom ExecViaEscrow planned on shard', shardId, 'via', useGateway ? 'gateway' : 'direct', 'ctxHash:', ctxHash.toString(16));`,
   },
   audrenCpi: {
     tab: 'audren-cpi (On-Chain)',
@@ -343,7 +360,17 @@ const vipGateway = new AudrenGatewayClient('https://gateway.myapp.example');
 const info = await vipGateway.getInfo();
 const gate = info.policy?.holdingsGate;
 if (gate && gate.challengeBucketSec) {
-  const bucket = BigInt(Math.floor(Date.now() / 1000 / gate.challengeBucketSec));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const bucket = BigInt(Math.floor(nowSec / gate.challengeBucketSec));
+  const maxAgeSec =
+    typeof gate.maxProofAgeSec === 'number' && gate.maxProofAgeSec > 0
+      ? gate.maxProofAgeSec
+      : gate.challengeBucketSec;
+  const safetySkewSec = maxAgeSec > 5 ? 5 : 0;
+  const expiresAtUnix = Math.min(
+    nowSec + Math.max(1, maxAgeSec - safetySkewSec),
+    Number(bucket + 2n) * gate.challengeBucketSec,
+  );
   const gwChallenge = deriveGatewayHoldingsChallenge(gate.verifierDomain, gate.mint, bucket);
   const gwProof = prover.proveThresholdBalanceFromStore({
     keys,
@@ -354,12 +381,14 @@ if (gate && gate.challengeBucketSec) {
     minThreshold: BigInt(gate.minThreshold),
     verifierDomain: gate.verifierDomain,
     challenge: gwChallenge,
-    expiresAtUnix: Number(bucket + 2n) * gate.challengeBucketSec,
+    expiresAtUnix,
   });
   const authedGateway = new AudrenGatewayClient('https://gateway.myapp.example', {
     holdingsProof: encodeBalanceProofHeader(gwProof),
   });
-  console.log('Authenticated VIP gateway:', authedGateway);
+  // Verify the Gateway accepts the Mode 3 proof header on an authenticated call:
+  const authedInfo = await authedGateway.getInfo();
+  console.log('VIP gateway accepted proof · feeModel:', authedInfo.feeModel);
 }`,
   },
   bearer: {
@@ -807,7 +836,7 @@ export function DevelopersExperience() {
                   <li>Native BLS12-381 Groth16 proving over the unified H = 26 Regular Redundant Binary Forest</li>
                   <li>All 10 instruction builders (<code>0x10..=0x19</code>) + exact <code>ctx_hash</code> transcripts + <code>#![no_std]</code> <code>audren-cpi</code> crate</li>
                   <li>Full LiteSVM &amp; adversarial DeFi regression test suite included</li>
-                  <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to a release tag, plus <code>solana-address</code></li>
+                  <li>Not on crates.io yet: add <code>audren-client</code> as a git dependency pinned to SDK tag <code>{AUDREN.nativeSdkGitTag}</code> (keep <code>v2.0.0</code> for the frozen on-chain program build), plus <code>solana-address</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
                   <a
@@ -857,7 +886,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Apple Silicon &amp; iPhone ARM64</li>
                   <li>138 zero-panic UniFFI exports (23 <code>&lt;REDACTED&gt;</code> secret types): keys, X-Wing KEM, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving (backed by process-wide slab-shared <code>SubrootMerkleCache</code>), HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>), <code>ExecViaEscrow</code> action planning &amp; all 10 ix builders</li>
-                  <li>Build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code></li>
+                  <li>Build <code>AudrenFFI.xcframework</code> locally from SDK tag <code>{AUDREN.nativeSdkGitTag}</code> with <code>scripts/build-mobile-sdks.sh ios</code> (keep <code>v2.0.0</code> for the frozen on-chain program)</li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -882,7 +911,7 @@ export function DevelopersExperience() {
                 <ul className={styles.dashList}>
                   <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Android ARM64 / x86_64 &amp; JVM 21+</li>
                   <li>Same 138-export FFI surface as Swift: keys, X-Wing KEM, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving (backed by process-wide slab-shared <code>SubrootMerkleCache</code>), HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>), <code>ExecViaEscrow</code> action planning &amp; all 10 ix builders</li>
-                  <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
+                  <li>Build Android <code>jniLibs</code> locally from SDK tag <code>{AUDREN.nativeSdkGitTag}</code> with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
                 <div className={styles.cellFoot}>

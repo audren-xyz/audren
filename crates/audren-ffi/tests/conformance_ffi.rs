@@ -1328,6 +1328,32 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
     })
     .is_err());
 
+    assert!(prepare_exec_via_escrow_action_ffi(FfiPrepareExecActionParams {
+        program_id: pid.clone(),
+        pool_id,
+        shard_id: 3,
+        target_program: Address::new_from_array([0x44u8; 32]).to_string(),
+        input_mint: Address::new_from_array(WSOL_MINT).to_string(),
+        output_mint: Some(Address::new_from_array(WSOL_MINT).to_string()),
+        input_token_program: Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID).to_string(),
+        output_token_program: Some(Address::new_from_array(CLASSIC_TOKEN_PROGRAM_ID).to_string()),
+        fee_on_output: false,
+        refund_leftover: true,
+        zero_output: false,
+        native_sol_in: false,
+        native_sol_out: false,
+        separate_hook_accounts: false,
+        action_accounts: vec![FfiAccountMeta {
+            pubkey: escrow_addr.clone(),
+            is_signer: true,
+            is_writable: false,
+        }],
+        payer: None,
+        relayer_fee_recipient: None,
+        extra_writable: vec![],
+    })
+    .is_err());
+
     assert!(decode_global_root_history_account(vec![0u8; 4]).is_err());
     assert!(decode_pool_guardian_account(vec![0u8; 4]).is_err());
     assert!(decode_vault_guard_account(vec![0u8; 4]).is_err());

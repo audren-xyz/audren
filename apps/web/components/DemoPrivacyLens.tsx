@@ -30,9 +30,11 @@ export interface StoryboardReceipt {
   proverMs?: number
   relayed: boolean
   pending?: boolean
+  failed?: boolean
   isSelfDeposit?: boolean
   isDynamicMemo?: boolean
   summary: string
+  settledSummary?: string
   gatewayHost?: string
   walletAddress?: string | null
   walletLabel?: string
@@ -501,6 +503,7 @@ export function LiveReceiptStoryboard({
     }
     if (receipt.category === 'send' || receipt.category === 'merge') {
       const isPending = Boolean(receipt.pending)
+      const isFailed = Boolean(receipt.failed)
       return {
         nodes: [
           {
@@ -512,22 +515,32 @@ export function LiveReceiptStoryboard({
           {
             step: '2 · Fee payer',
             title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
-            desc: isPending
+            desc: isFailed
               ? receipt.relayed
-                ? `Gateway broadcast this transaction; ${shortWallet} is absent while awaiting confirmation.`
-                : 'Submitted directly with your connected wallet as fee payer; awaiting confirmation.'
-              : receipt.relayed
-                ? `Gateway paid Solana fees & rent; ${shortWallet} is absent from this tx.`
-                : 'Submitted directly with your connected wallet as fee payer.',
+                ? `Gateway submitted this transaction, but it failed on Solana; ${shortWallet} remained absent.`
+                : 'Submitted directly with your connected wallet as fee payer; the transaction failed on Solana.'
+              : isPending
+                ? receipt.relayed
+                  ? `Gateway broadcast this transaction; ${shortWallet} is absent while awaiting confirmation.`
+                  : 'Submitted directly with your connected wallet as fee payer; awaiting confirmation.'
+                : receipt.relayed
+                  ? `Gateway paid Solana fees & rent; ${shortWallet} is absent from this tx.`
+                  : 'Submitted directly with your connected wallet as fee payer.',
             tone: receipt.relayed ? ('normal' as const) : ('public' as const),
           },
           {
             step: '3 · On-chain state',
-            title: isPending ? 'Settlement pending' : 'Nullifiers + sealed memos',
-            desc: isPending
-              ? 'Nullifiers and sealed memos will be recorded once Solana confirms; check Solscan before retrying.'
-              : 'Spent marks recorded; token, amount, and stealth recipient stay hidden.',
-            tone: 'sealed' as const,
+            title: isFailed
+              ? 'Failed on Solana'
+              : isPending
+                ? 'Settlement pending'
+                : 'Nullifiers + sealed memos',
+            desc: isFailed
+              ? 'This transaction did not settle on Solana. Sync your vault and check Solscan before retrying.'
+              : isPending
+                ? 'Nullifiers and sealed memos will be recorded once Solana confirms; check Solscan before retrying.'
+                : 'Spent marks recorded; token, amount, and stealth recipient stay hidden.',
+            tone: isFailed ? ('public' as const) : ('sealed' as const),
           },
         ],
         xray: [
@@ -537,13 +550,23 @@ export function LiveReceiptStoryboard({
             kind: (receipt.relayed ? 'hidden' : 'public') as 'hidden' | 'public',
           },
           { field: 'Token & amount', value: 'Sealed inside 106 B memo', kind: 'hidden' as const },
-          { field: 'Spent source note', value: isPending ? 'Pending confirmation' : 'Unlinkable nullifier', kind: 'hidden' as const },
+          {
+            field: 'Spent source note',
+            value: isFailed
+              ? 'Transaction failed (not settled)'
+              : isPending
+                ? 'Pending confirmation'
+                : 'Unlinkable nullifier',
+            kind: isFailed ? ('public' as const) : ('hidden' as const),
+          },
         ],
-        observerCheck: isPending
-          ? 'Open Solscan to confirm settlement status before retrying. Once confirmed, token, amount, and stealth recipient stay hidden inside encrypted memos.'
-          : receipt.relayed
-            ? `Open Solscan and look for ${shortWallet}, the token, the amount, or the recipient: none of them appear. Only the Gateway fee payer, 192 B proof, nullifiers, and 106 B ciphertexts are on-chain.`
-            : 'Open Solscan: token, amount, and stealth recipient are hidden inside encrypted memos, while your wallet appears as fee payer because Direct Self-Pay was selected.',
+        observerCheck: isFailed
+          ? 'Open Solscan to inspect the failed transaction. No shielded state changed from this transaction; sync your vault before retrying.'
+          : isPending
+            ? 'Open Solscan to confirm settlement status before retrying. Once confirmed, token, amount, and stealth recipient stay hidden inside encrypted memos.'
+            : receipt.relayed
+              ? `Open Solscan and look for ${shortWallet}, the token, the amount, or the recipient: none of them appear. Only the Gateway fee payer, 192 B proof, nullifiers, and 106 B ciphertexts are on-chain.`
+              : 'Open Solscan: token, amount, and stealth recipient are hidden inside encrypted memos, while your wallet appears as fee payer because Direct Self-Pay was selected.',
       }
     }
     if (receipt.category === 'swap' || receipt.category === 'defi') {
@@ -594,36 +617,49 @@ export function LiveReceiptStoryboard({
         receipt.withdrawRecipient === receipt.walletAddress,
     )
     const isPending = Boolean(receipt.pending)
+    const isFailed = Boolean(receipt.failed)
     return {
       nodes: [
         {
           step: '1 · Hidden input',
           title: '192 B Groth16 proof',
-          desc: isPending
-            ? `Submitted a zero-knowledge spend proof${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}; awaiting confirmation on Solana.`
-            : `Spent a shielded note without linking back to its original deposit${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}.`,
+          desc: isFailed
+            ? `Zero-knowledge spend proof was submitted${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}, but the transaction failed on Solana.`
+            : isPending
+              ? `Submitted a zero-knowledge spend proof${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}; awaiting confirmation on Solana.`
+              : `Spent a shielded note without linking back to its original deposit${receipt.proverMs ? ` (${receipt.proverMs} ms)` : ''}.`,
           tone: 'sealed' as const,
         },
         {
           step: '2 · Vault payout',
           title: receipt.relayed ? (receipt.gatewayHost ?? 'Audren Gateway') : shortWallet,
-          desc: isPending
+          desc: isFailed
             ? receipt.relayed
-              ? 'Gateway broadcast the exit transaction; waiting for on-chain settlement from Shared Vault Authority.'
-              : `Your ${receiptWalletLabel} broadcast the exit transaction directly; waiting for on-chain settlement.`
-            : receipt.relayed
-              ? 'Gateway paid transaction fees while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).'
-              : `Your ${receiptWalletLabel} paid Solana fees directly while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).`,
+              ? 'Gateway broadcast the exit transaction, but it failed on Solana before Shared Vault Authority released funds.'
+              : `Your ${receiptWalletLabel} broadcast the exit transaction directly, but it failed on Solana before funds were released.`
+            : isPending
+              ? receipt.relayed
+                ? 'Gateway broadcast the exit transaction; waiting for on-chain settlement from Shared Vault Authority.'
+                : `Your ${receiptWalletLabel} broadcast the exit transaction directly; waiting for on-chain settlement.`
+              : receipt.relayed
+                ? 'Gateway paid transaction fees while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).'
+                : `Your ${receiptWalletLabel} paid Solana fees directly while Shared Vault Authority released exact funds (or atomic WSOL unwrap PDA).`,
           tone: receipt.relayed ? ('normal' as const) : ('public' as const),
         },
         {
           step: '3 · Public exit',
-          title: isPending ? 'Settlement pending' : 'Destination funded',
-          desc: isPending
-            ? 'Destination balance will update once Solana confirms this transaction; verify on Solscan before retrying.'
-            : isSelfWithdraw
-              ? `Recipient matches your connected ${receiptWalletLabel}, so this exit is visibly linked to that public address.`
-              : 'Recipient address, token, and amount are public on Solana as expected on exit.',
+          title: isFailed
+            ? 'Failed on Solana'
+            : isPending
+              ? 'Settlement pending'
+              : 'Destination funded',
+          desc: isFailed
+            ? 'No funds were released by this transaction. Sync your vault and inspect Solscan before retrying.'
+            : isPending
+              ? 'Destination balance will update once Solana confirms this transaction; verify on Solscan before retrying.'
+              : isSelfWithdraw
+                ? `Recipient matches your connected ${receiptWalletLabel}, so this exit is visibly linked to that public address.`
+                : 'Recipient address, token, and amount are public on Solana as expected on exit.',
           tone: 'public' as const,
         },
       ],
@@ -648,18 +684,24 @@ export function LiveReceiptStoryboard({
             ]),
         {
           field: 'Vault payout & exit',
-          value: isPending ? 'Pending confirmation' : 'Public on Solscan',
+          value: isFailed
+            ? 'Failed on Solana'
+            : isPending
+              ? 'Pending confirmation'
+              : 'Public on Solscan',
           kind: 'public' as const,
         },
         { field: 'Change note (if any)', value: 'Encrypted 106 B memo', kind: 'hidden' as const },
       ],
-      observerCheck: isPending
-        ? `Open Solscan to confirm settlement status before retrying. Once confirmed, observers see the shared Audren vault paying the public destination${isSelfWithdraw ? ` (your connected ${receiptWalletLabel})` : ''}, without revealing which prior deposit funded the spent note.`
-        : isSelfWithdraw
-          ? `Open Solscan: because you withdrew to your own connected ${receiptWalletLabel}, observers see the shared Audren vault paying that wallet directly, while the prior shielded funding deposit remains unlinkable.`
-          : receipt.relayed
-            ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying Solana fees and rent, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
-            : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying Solana fees and rent (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
+      observerCheck: isFailed
+        ? 'Open Solscan to inspect the failed withdrawal transaction. No vault payout settled from this transaction; sync your vault before retrying.'
+        : isPending
+          ? `Open Solscan to confirm settlement status before retrying. Once confirmed, observers see the shared Audren vault paying the public destination${isSelfWithdraw ? ` (your connected ${receiptWalletLabel})` : ''}, without revealing which prior deposit funded the spent note.`
+          : isSelfWithdraw
+            ? `Open Solscan: because you withdrew to your own connected ${receiptWalletLabel}, observers see the shared Audren vault paying that wallet directly, while the prior shielded funding deposit remains unlinkable.`
+            : receipt.relayed
+              ? `Open Solscan: you see the shared Audren vault paying the exit destination and the gateway paying Solana fees and rent, with zero on-chain link to your ${receiptWalletLabel} or which prior deposit funded the spent note.`
+              : `Open Solscan: you see the shared Audren vault paying the exit destination and your ${receiptWalletLabel} paying Solana fees and rent (Direct Self-Pay), with zero on-chain link showing which prior deposit funded the spent note.`,
     }
   })()
 
@@ -680,7 +722,12 @@ export function LiveReceiptStoryboard({
       <div className={styles.storyHead}>
         <div className={styles.storyTitleWrap}>
           <span className={styles.storyKicker}>
-            {receipt.pending ? 'Pending confirmation' : 'Confirmed on Solana'} ·{' '}
+            {receipt.failed
+              ? 'Failed on Solana'
+              : receipt.pending
+                ? 'Pending confirmation'
+                : 'Confirmed on Solana'}{' '}
+            ·{' '}
             {receipt.relayed ? 'Zero-signer relayed' : 'Direct self-pay'}
             {receipt.proverMs !== undefined ? ` · ${receipt.proverMs} ms local proof` : ''}
           </span>

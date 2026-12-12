@@ -125,6 +125,8 @@ export function prepareExecViaEscrowAction(params: {
   nativeSolIn?: boolean;
   nativeSolOut?: boolean;
   zeroOutput?: boolean;
+  refundLeftover?: boolean;
+  feeOnOutput?: boolean;
   actionAccounts: readonly RouterAccountMeta[];
   payer?: string | null;
   relayerFeeRecipient?: string | null;
@@ -137,8 +139,13 @@ export function prepareExecViaEscrowAction(params: {
   const nativeSolIn = Boolean(params.nativeSolIn);
   const nativeSolOut = Boolean(params.nativeSolOut);
   const zeroOutput = Boolean(params.zeroOutput);
+  const refundLeftover = Boolean(params.refundLeftover);
+  const feeOnOutput = Boolean(params.feeOnOutput);
   if (zeroOutput && nativeSolOut) {
     throw new RangeError('zeroOutput cannot be combined with nativeSolOut');
+  }
+  if (zeroOutput && feeOnOutput) {
+    throw new RangeError('feeOnOutput cannot be combined with zeroOutput');
   }
   const inputMint = base58Encode(toPubkeyBytes(params.inputMint));
   let outputMint: string;
@@ -151,6 +158,11 @@ export function prepareExecViaEscrowAction(params: {
     outputMint = inputMint;
   } else {
     throw new RangeError('outputMint is required when zeroOutput is false');
+  }
+  if (inputMint === outputMint && nativeSolIn === nativeSolOut && !zeroOutput && refundLeftover) {
+    throw new RangeError(
+      'same-mint ExecViaEscrow with matching native-SOL mode cannot combine positive output with refundLeftover',
+    );
   }
 
   const programId = base58Encode(toPubkeyBytes(params.programId ?? AUDREN_PROGRAM_ID));

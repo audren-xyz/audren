@@ -398,11 +398,11 @@ const FLOWS: FlowDefinition[] = [
       {
         actor: 'Self-paying withdrawal',
         title: 'Withdraw native SOL to any wallet (even 0 SOL)',
-        shortLabel: 'Fees deducted from payout · Full exits bypass soft pause',
+        shortLabel: 'Fees deducted from payout · Full exits stay open during soft pause (within asset limits)',
         packetLabel: 'Direct Native SOL',
         detail:
-          'Withdraw straight to any Solana address, exchange, or brand-new 0-SOL wallet: native SOL unwraps automatically, Gateway fees come right out of the withdrawal, and full 100% withdrawals remain open during operational soft pauses.',
-        cryptoTag: 'Atomic WSOL → SOL unwrap · Soft-pause-immune full exits',
+          'Withdraw straight to any Solana address, exchange, or brand-new 0-SOL wallet: native SOL unwraps automatically, Gateway fees come right out of the withdrawal, and full withdrawals remain open during operational soft pauses within each asset’s VaultGuard per-transaction limit.',
+        cryptoTag: 'Atomic WSOL → SOL unwrap · Soft-pause full exits (within VaultGuard limits)',
       },
       {
         actor: 'Fresh DeFi sessions',
@@ -443,7 +443,7 @@ const FLOWS: FlowDefinition[] = [
         label: 'Permissionless exit',
         visibility: 'verified',
         badge: 'Open during soft pause',
-        value: 'Full withdrawals (including native SOL unwrap) stay executable during PAUSE_SOFT; halted only under PAUSE_HARD_FREEZE',
+        value: 'Full withdrawals (including native SOL unwrap) stay executable during PAUSE_SOFT within each asset’s VaultGuard per-transaction cap; halted only under PAUSE_HARD_FREEZE',
       },
     ],
   },
@@ -495,8 +495,8 @@ const SOUNDNESS_PILLARS: SoundnessItem[] = [
     question: 'Can Audren, a Gateway, or a viewing-key holder take my funds?',
     verdict: 'Keys stay on device · Full exits open',
     answer:
-      'Your spending key never leaves your device. Gateways can only submit the exact transaction you proved (never alter recipients, amounts, or DeFi slippage), viewing keys are strictly read-only, full 100% withdrawals remain open during operational soft pauses, and on-chain VaultGuard outflow rate caps plus a permissionless provably unsatisfiable BLS12-381 soundness canary protect the vault in cryptographic emergencies. Separate risks: token issuers keep normal mint controls (such as USDC freeze authority), and the Solana BPF program upgrade authority is currently held directly by the operator (planned for hardware multisig; selective on-chain timelocks govern Pool #0 admin actions) during pre-audit.',
-    primitive: 'Zero-custody Gateways · Soft-pause-immune full exits',
+      'Your spending key never leaves your device. Gateways can only submit the exact transaction you proved (never alter recipients, amounts, or DeFi slippage), viewing keys are strictly read-only, full withdrawals remain open during operational soft pauses within each asset’s VaultGuard per-transaction cap, and on-chain VaultGuard outflow rate caps plus a permissionless provably unsatisfiable BLS12-381 soundness canary protect the vault in cryptographic emergencies. Separate risks: token issuers keep normal mint controls (such as USDC freeze authority), and the Solana BPF program upgrade authority is currently held directly by the operator (planned for hardware multisig; selective on-chain timelocks govern Pool #0 admin actions) during pre-audit.',
+    primitive: 'Zero-custody Gateways · Soft-pause full exits (within VaultGuard caps)',
   },
   {
     tag: 'DeFi safety',

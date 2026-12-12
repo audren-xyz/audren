@@ -171,7 +171,7 @@ const POOL_CASES: readonly PoolCase[] = [
       },
     ],
     resultText:
-      'Settles in one Solana transaction with hidden sender (when relayed), hidden recipient, hidden token, hidden amount, and an encrypted private note for P2P payments, payroll, or single-address merchant checkout.',
+      'A payment settles in one Solana transaction when up to two notes cover it (larger sets of notes may need a separate consolidation first), with hidden sender (when relayed), hidden recipient, hidden token, hidden amount, and an encrypted private note for P2P payments, payroll, or single-address merchant checkout.',
     hiddenLabel: 'Which deposit paid for it, recipient, token, amount, and encrypted memo (plus sender when using a gateway)',
     publicLabel: 'Transaction timing, pool update, and whoever paid the Solana network fee',
     txHref: solscanTx(AUDREN.mainnet.transferTx),
@@ -184,7 +184,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Live Solana DeFi',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'Spend straight from your private balance into any compatible Solana program via permissionless ExecViaEscrow CPI and reshield the output in the same transaction. Reference Mainnet integrations include 6-aggregator swaps (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute), Kamino Lending (USDC to cUSDC), Kamino Yield Vaults, JitoSOL, and JLP. When using a Gateway, your main wallet never signs the trade (Direct Self-Pay uses your connected wallet as fee payer).',
+      'Spend straight from your private balance into any compatible Solana program via permissionless ExecViaEscrow CPI and reshield the output in the same transaction when up to two notes cover the input (larger sets of notes may need a separate consolidation first). Reference Mainnet integrations include 6-aggregator swaps (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute), Kamino Lending (USDC to cUSDC), Kamino Yield Vaults, JitoSOL, and JLP. When using a Gateway, your main wallet never signs the trade (Direct Self-Pay uses your connected wallet as the public fee payer).',
     steps: [
       {
         phase: 'Enter escrow',
@@ -199,11 +199,11 @@ const POOL_CASES: readonly PoolCase[] = [
       {
         phase: 'Reshield',
         headline: 'Output sealed back in',
-        detail: 'Only you can see or spend what came back',
+        detail: 'The swap and its amounts are public; the output returns to a private note in the same transaction',
       },
     ],
     resultText:
-      'Swap output or yield shares land directly in a fresh private balance in one atomic transaction.',
+      'The swap and its amounts are public; the output or yield shares return to a fresh private note in one atomic transaction (using a gateway keeps your connected wallet off the transaction as fee payer).',
     hiddenLabel: 'Which private balance funded the trade and your main wallet',
     publicLabel: 'The DeFi app used, token pair, traded amounts, timing, and network fee payer',
     txHref: solscanTx(AUDREN.mainnet.swapTx),
@@ -216,7 +216,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Public exit & fresh wallets',
     title: 'Withdraw to any address, or fund a brand-new wallet with zero SOL.',
     detail:
-      'Send SOL or tokens from your private balance out to any regular Solana wallet, exchange, or brand-new wallet that holds 0 SOL. Network and gateway fees are taken directly out of the withdrawal, and 100% full exits remain open during soft pauses (while hard-freeze and VaultGuard caps guard against cryptographic emergencies).',
+      'Send SOL or tokens from your private balance out to any regular Solana wallet, exchange, or brand-new wallet that holds 0 SOL. Network and gateway fees are taken directly out of the withdrawal, and during a soft pause full exits remain open within the asset’s VaultGuard per-transaction limits (while hard-freeze and VaultGuard caps guard against cryptographic emergencies).',
     steps: [
       {
         phase: 'Prove ownership',

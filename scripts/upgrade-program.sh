@@ -978,7 +978,7 @@ root, commit, xc_zip = sys.argv[1], sys.argv[2], sys.argv[3]
 # - Exact CPU-architecture inventory per slice even when `lipo` is absent (plus lipo defense-in-depth)
 # - Exact Mach-O target platform per .o member (IOS=2 on device, IOSSIMULATOR=7 on simulator)
 # - Exact all 323 external defined non-private (n_type==0x0F) UniFFI ABI symbols per architecture
-# - Exact all 135 UniFFI API checksums + contract version verified against committed AudrenSDK.swift
+# - Exact all 138 UniFFI API checksums + contract version verified against committed AudrenSDK.swift
 def strip_c_directives(hdr):
     return "\n".join(
         line for line in hdr.splitlines()
