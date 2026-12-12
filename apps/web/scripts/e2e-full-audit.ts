@@ -5567,6 +5567,72 @@ async function main() {
           globalThis.fetch = origFetchR38
         }
       }
+
+      // Round 42 regression: /api/rpc/send confirmed on-chain revert returns 422 { signature, landed: true }
+      // AND /api/rpc/tx-status uses isValidSolanaTxId (rejects malformed signatures, accepts 64-byte base58).
+      {
+        const origFetchR42 = globalThis.fetch
+        try {
+          globalThis.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+            const rpcBody = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+            if (rpcBody.method === 'getGenesisHash') {
+              return new Response(
+                JSON.stringify({ jsonrpc: '2.0', id: 1, result: '5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d' }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              )
+            }
+            if (rpcBody.method === 'getSignatureStatuses') {
+              return new Response(
+                JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 1,
+                  result: { value: [{ slot: 999_001, err: { InstructionError: [0, { Custom: 6033 }] }, confirmationStatus: 'confirmed' }] },
+                }),
+                { status: 200, headers: { 'content-type': 'application/json' } },
+              )
+            }
+            return new Response(
+              JSON.stringify({ jsonrpc: '2.0', id: 1, result: tx22ExpectedSig }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            )
+          }) as typeof fetch
+          const revertRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/rpc/send', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                origin: 'https://audren.xyz',
+                'sec-fetch-site': 'same-origin',
+              },
+              body: JSON.stringify({ cluster: 'mainnet', transactionB64: Buffer.from(tx22).toString('base64') }),
+            }),
+            envWithDummyRpc,
+          )
+          const revertBody = (await revertRes.json()) as { signature?: string; landed?: boolean; error?: string }
+          if (revertRes.status !== 422 || revertBody.landed !== true || revertBody.signature !== tx22ExpectedSig) {
+            throw new Error(
+              `Round 42 regression: confirmed on-chain revert on /api/rpc/send must return 422 with { landed: true, signature } (got status=${revertRes.status} body=${JSON.stringify(revertBody)})`,
+            )
+          }
+          const badSigRes = await webWorker.fetch(
+            new Request('https://audren.xyz/api/rpc/tx-status', {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                origin: 'https://audren.xyz',
+                'sec-fetch-site': 'same-origin',
+              },
+              body: JSON.stringify({ cluster: 'mainnet', signature: 'not-a-valid-sig' }),
+            }),
+            envWithDummyRpc,
+          )
+          if (badSigRes.status !== 400) {
+            throw new Error(`Round 42 regression: /api/rpc/tx-status must reject malformed signature with 400 (got ${badSigRes.status})`)
+          }
+        } finally {
+          globalThis.fetch = origFetchR42
+        }
+      }
     }
   }
 

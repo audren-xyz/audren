@@ -73,6 +73,7 @@ import {
   buildTransactInstruction,
   bytes32ToFrMasked,
   bytesEqual,
+  checkGatewayPreIxCompatibility,
   computeDepositUserPre,
   computeExecCtxHash,
   computeKemKeyHash,
@@ -563,8 +564,10 @@ function formatUserActionError(err: unknown): string {
         : `${base} Uncheck Use Audren Gateway to submit via Direct Self-Pay, or switch to another gateway.`
     }
     if (err.code === 'OUTFLOW_CAP_EXCEEDED') {
-      const waitHint = err.retryAfterSec ? ` Retry in ~${err.retryAfterSec}s` : ' Retry shortly'
-      return `${err.message || 'Per-mint VaultGuard rolling outflow cap temporarily reached.'}${waitHint} or withdraw a smaller amount.`
+      if (err.retryAfterSec) {
+        return `${err.message || 'Per-mint VaultGuard rolling outflow cap temporarily reached.'} Retry in ~${err.retryAfterSec}s or withdraw a smaller amount.`
+      }
+      return `${err.message || 'Per-mint VaultGuard single-transaction outflow cap exceeded.'} Withdraw a smaller amount (this exceeds the per-transaction VaultGuard ceiling).`
     }
     if (err.code === 'POOL_HARD_FROZEN') {
       return err.message || 'Pool #0 is cryptographically paused (hard freeze). All outflows are frozen.'
@@ -12162,6 +12165,10 @@ export function LiveWalletVault({
             ? pinnedRelayerRef.current.pubkey
             : info.relayerPubkey
         pinnedRelayerRef.current = { scope: relayScope, pubkey: payerPubkey }
+        const preIxCheck = checkGatewayPreIxCompatibility(info, plan.preInstructions)
+        if (!preIxCheck.compatible) {
+          throw new Error(preIxCheck.reason)
+        }
         const infoFeeOwnerIsCold =
           typeof info.feeOwner === 'string' &&
           isValidSolanaPubkey(info.feeOwner) &&

@@ -16,8 +16,8 @@ All addresses below are public on-chain Solana accounts. No private keys or RPC 
 | **TreeState PDA (`audren_pq1_tree`)** | `5ruVXDhuhbnZTeRFYcQKCEvaD6vCvmDqYQavZjfNGFFz` (`4,816 B` `AUDQTR01`, unified `H = 26` forest + `A_global` + 4-ary depth-14 `SHA-256` frontier) |
 | **RentVault PDA (`audren_pq1_rent_vault`)** | `GoMg1s9FCPuybetsGzbhQDdtDPQkV3MXhxHDA1ve2Mhq` (`16 B` `AUDQRV01`) |
 | **Vault Authority PDA (`audren_pq1_vault_auth`)** | `L4q7Lav7xFgpVH6Tr2LhLAD1nGpcLBagUgmzGHVWH3P` |
-| **PoolGuardian PDA (`audren_pq1_guardian`)** | `FfgzoZDVPiVBAxU24wouZMbY6sMqK1eCaWU5z9KLY9Ye` (`64 B` `AUDQGD01`, delegated pause-only signer `LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`, `0 -> 1 -> 2` escalation only) |
-| **Program Upgrade Authority (BPF Loader v3)** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (Solana BPF Loader upgrade authority has no native on-chain timelock; planned hardware multisig + Q1 2027 Solana Native Recovery Keys) |
+| **PoolGuardian PDA (`audren_pq1_guardian`)** | `FfgzoZDVPiVBAxU24wouZMbY6sMqK1eCaWU5z9KLY9Ye` (`64 B` `AUDQGD01`, delegated rapid-response signer `LGTbuMZfJGmLxQ1bTKRhNQ2QzwqcKZgAqKEyhGAgtA2`: `0 -> 1 -> 2` pause escalation + timelock cancellation; auto-revoked on `AcceptAuthority`) |
+| **Program Upgrade Authority (BPF Loader v3)** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (Solana BPF Loader upgrade authority has no native on-chain timelock; planned hardware/PQ PDA multisig + Q1 2027 Solana PQ Key Registry / Native Recovery Keys) |
 | **Pool #0 Governance Authority** | `3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV` (protected by Pool #0 selective on-chain timelock on unpause, VaultGuard loosening, delay reduction, `RotateVk`, guardian changes, and authority transfer) |
 | **Instruction Architecture** | Solana sBPFv3 (`pinocchio 0.12.0`, `#![no_std]`) + Transaction v1 (`0x81`, `4,096 B`) |
 | **ZK Proof Verification** | `192 B` **BLS12-381** Groth16 (`27,166` R1CS, `2^15` FFT, `69` public inputs = `52` pre-accumulated peaks + `17` direct scalars) via native Solana BLS12-381 syscalls |
@@ -38,7 +38,7 @@ All Pool `#0` `VaultGuard` caps use a rolling `216,000`-slot linear refill windo
 | Mainnet | SOL (WSOL) | `So11111111111111111111111111111111111111112` | `5Na4LKkxVAoa2Kaj7AdvxvqrYeX7e3SNkB3DtyKDdZNm` | `500 SOL` | `100 SOL` |
 | Mainnet | USDC | `EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v` | `76pSvw6WNQ6eGNg3i64PN6xFtvPrbsoaY85atH2c1Hpj` | `100,000 USDC` | `25,000 USDC` |
 | Mainnet | USDT | `Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB` | `F4g9xC6LnoT4ZuUvmBWWibXnWJHRoBko7KMhd87zg11f` | `100,000 USDT` | `25,000 USDT` |
-| Mainnet | PYUSD *(T22)* | `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` | `4ryJwyAuSAn5VfHe3yBN3iDHT7HFU5Dd9CsXCqWAQ9if` | `100,000 PYUSD` | `25,000 PYUSD` |
+| Mainnet | PYUSD *(T22 — currently rejected on-chain due to active `PermanentDelegate`)* | `2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo` | `4ryJwyAuSAn5VfHe3yBN3iDHT7HFU5Dd9CsXCqWAQ9if` | `100,000 PYUSD` | `25,000 PYUSD` |
 | Mainnet | EURC | `HzwqbKZw8HxMN6bF2yFZNrht3c2iXXzpKcFu7uBEDKtr` | `7ybsNdTwXskfsNqHUqh4xUGr7UETm3uTRrePwxL3wDRK` | `100,000 EURC` | `25,000 EURC` |
 | Mainnet | JitoSOL | `J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn` | `2MBfK6vX5GNg7ccDFauVrcxq1R6eVmGy91CH7rbTbyyH` | `500 JitoSOL` | `100 JitoSOL` |
 | Mainnet | JLP | `27G8MtK7VtTcCHkpASjSDdkWWYfoqT6ggEuKidVJidD4` | `Cx3o8wmXR5vDSxctCudst92EtqsdLzqifmsCFAiWz681` | `25,000 JLP` | `5,000 JLP` |
@@ -136,7 +136,7 @@ Measured on LiteSVM `0.18.3` against the frozen `303,792 B` production sBPFv3 bi
 python3 idl/generate-idl.py && python3 idl/verify-idl.py
 CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile
 CI=1 npx --yes pnpm@10 --dir packages/sdk build
-# Publish @audren-xyz/sdk@2.0.28 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
+# Publish @audren-xyz/sdk@2.0.29 (and update downstream lockfiles) -> push clean Commit 1 -> wait for 4/4 CI green.
 
 # Build deterministic Linux/Docker sBPFv3 artifact
 ./scripts/upgrade-program.sh build-verifiable

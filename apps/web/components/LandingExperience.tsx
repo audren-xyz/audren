@@ -184,7 +184,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: 'Live Solana DeFi',
     title: 'Swap, lend, and earn yield from private balances in one transaction.',
     detail:
-      'Spend straight from your private balance into live Solana liquidity (DEX swaps across Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute, Kamino Lending from USDC to cUSDC, Kamino Yield Vaults, JitoSOL, or JLP) and shield the output right back in the same transaction. When using a Gateway, your main wallet never signs the trade (Direct Self-Pay uses your connected wallet as fee payer).',
+      'Spend straight from your private balance into any compatible Solana program via permissionless ExecViaEscrow CPI and reshield the output in the same transaction. Reference Mainnet integrations include 6-aggregator swaps (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute), Kamino Lending (USDC to cUSDC), Kamino Yield Vaults, JitoSOL, and JLP. When using a Gateway, your main wallet never signs the trade (Direct Self-Pay uses your connected wallet as fee payer).',
     steps: [
       {
         phase: 'Enter escrow',
@@ -536,7 +536,7 @@ function ProofHandoff() {
           </span>
           <span className={styles.proveLabel}>{step === 0 ? 'Proving…' : 'Proof ready · key stays'}</span>
         </div>
-        <span className={styles.deviceMeta}>100% self-custodial · Phantom, Solflare &amp; Backpack recover your vault on any device (closing your browser never loses funds)</span>
+        <span className={styles.deviceMeta}>100% self-custodial · Recover with Phantom, Solflare &amp; Backpack or export an encrypted portable backup / standalone random-seed vault</span>
       </article>
 
       <div className={styles.proofLink} aria-hidden="true">
@@ -634,12 +634,12 @@ export function LandingExperience() {
         <section>
           <div className={`container ${styles.hero}`}>
           <div className={styles.heroCopy}>
-            <h1>Private payments, private DeFi, and private balance proofs on Solana.</h1>
+            <h1>Composable shielded primitives on Solana: private payments, arbitrary DeFi CPI, and live balance proofs.</h1>
             <p>
-              Use your existing SOL, USDC, and Solana tokens without broadcasting your wallet
-              history to the world. Send privately, swap and earn yield on live Solana DeFi, or
-              prove you hold at least 20 SOL or own a token without ever revealing your wallet or
-              exact balance.
+              Shield your existing SOL, USDC, and Solana tokens in one unified pool with zero
+              wrapper tokens and zero protocol fee. Send privately, compose atomically with any
+              Solana program via ExecViaEscrow or on-chain audren-cpi, or prove holdings without
+              ever revealing your wallet or exact balance.
             </p>
             <div className={styles.actions}>
               <Link href="/demo" className="btn-ink">
@@ -671,7 +671,7 @@ export function LandingExperience() {
               <p className={styles.assetHeading}>Your real Solana tokens. No wrapped IOUs. No protocol fee.</p>
               <p className={styles.assetNote}>
                 Shield native SOL, USDC, and standard Solana tokens directly inside one shared pool.
-                Transactions pay only standard Solana network fees and permanent account rent (~0.001 to 0.015 SOL).
+                Transactions pay only standard Solana network fees and permanent account rent (~0.00037 to 0.0082 SOL under active SIMD-0437-3 rent).
               </p>
             </div>
             <div className={styles.assetTypes}>
@@ -899,12 +899,13 @@ export function LandingExperience() {
         <section className={styles.defiSection} id="defi-primitives">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>Use live Solana DeFi without linking your main wallet.</h2>
+              <h2>Compose with any Solana program without linking your main wallet.</h2>
               <p>
-                Trade, lend, stake, and earn yield directly from your private balance in one
-                transaction. A shared temporary escrow interacts with unmodified Solana protocols
-                and seals what comes back straight into a fresh private balance so your main wallet
-                stays off the trade.
+                ExecViaEscrow (0x15) is a protocol-neutral 1-transaction CPI primitive: a shared
+                temporary escrow calls any unmodified Solana contract and seals measured net output
+                straight into a fresh private balance (and Solana programs can CPI inbound via
+                #![no_std] audren-cpi). Below are live Mainnet reference integrations built on that
+                primitive.
               </p>
             </div>
 
@@ -1033,14 +1034,14 @@ export function LandingExperience() {
             </article>
 
             <article className={`${styles.compareCol} ${styles.compareColAudren}`}>
-              <h3>Live Solana DeFi &amp; open SDKs</h3>
+              <h3>Composable primitives &amp; open SDKs</h3>
               <p className={styles.colLead}>
-                Use the Web Wallet directly with Phantom, Solflare, or Backpack, or integrate privacy
-                and proof-of-holdings into any app with clean 1-call SDKs.
+                Build custom shielded wallets, DeFi protocols, or on-chain CPIs with zero vendor
+                lock-in, or try the live reference Web Vault with Phantom, Solflare, or Backpack.
               </p>
               <ul className={styles.colList}>
-                <li>Live Mainnet swaps, Kamino Lending, and Kamino Yield Vaults in 1 transaction</li>
-                <li>Open-source Rust, TypeScript, Swift (iOS), and Kotlin (Android) SDKs</li>
+                <li>Protocol-neutral ExecViaEscrow (0x15) + #![no_std] audren-cpi, proven live on Mainnet swaps &amp; Kamino</li>
+                <li>Open-source Rust, TypeScript, Swift (iOS), and Kotlin (Android) SDKs (138 UniFFI exports)</li>
                 <li>Verify live balance proofs in ~30 ms + 1 Solana RPC check (pure JS, no WASM)</li>
               </ul>
             </article>
@@ -1169,6 +1170,9 @@ export function LandingExperience() {
                   </a>
                   <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
                     Post-Quantum Security Guide <ArrowUpRight size={13} />
+                  </a>
+                  <a href={AUDREN.engineeringReviewUrl} target="_blank" rel="noreferrer">
+                    Engineering &amp; Scaling Review <ArrowUpRight size={13} />
                   </a>
                 </div>
               </div>

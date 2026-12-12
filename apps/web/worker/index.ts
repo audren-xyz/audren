@@ -113,6 +113,7 @@ import {
   frFromBeBytesStrict,
   frToBeBytes,
   fromBase64,
+  isValidSolanaTxId,
   parseAudrenAddress,
   parseToken2022TransferFeeConfig,
   planAutoOpenPages,
@@ -2405,12 +2406,8 @@ async function handleRpcTxStatus(request: Request, env: Env): Promise<Response> 
   if (!signature || signature.length < 32 || signature.length > 100) {
     return jsonResponse({ error: 'Valid base58 transaction signature is required' }, 400)
   }
-  try {
-    if (base58Decode(signature).byteLength !== 64) {
-      return jsonResponse({ error: 'Invalid transaction signature length' }, 400)
-    }
-  } catch {
-    return jsonResponse({ error: 'Malformed base58 transaction signature' }, 400)
+  if (!isValidSolanaTxId(signature)) {
+    return jsonResponse({ error: 'Malformed or invalid transaction signature length' }, 400)
   }
   const stRes = await solanaRpc<{
     value?: Array<{
@@ -2671,10 +2668,12 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
     cluster?: string
     transactionB64?: string
   }>(request)
+  // Derived from SOLANA_TX_V1_MAX_SIZE (`4,096 B` live Mainnet -> `5,596` base64 chars; scales cleanly under SIMD-0742 `8,192 B`).
+  const maxTxWireB64Len = Math.ceil(SOLANA_TX_V1_MAX_SIZE / 3) * 4 + 128
   if (
     !body?.transactionB64 ||
     typeof body.transactionB64 !== 'string' ||
-    body.transactionB64.length > 5_600
+    body.transactionB64.length > maxTxWireB64Len
   ) {
     return jsonResponse({ error: 'Valid transactionB64 is required' }, 400)
   }
@@ -3365,7 +3364,7 @@ async function handleRpcSend(request: Request, env: Env): Promise<Response> {
       const errMsg = decoded
         ? `${decoded.message} ${decoded.hint}`
         : `On-chain error: ${JSON.stringify(cur.err)}`
-      return jsonResponse({ error: errMsg, signature }, 422)
+      return jsonResponse({ error: errMsg, signature, landed: true }, 422)
     }
     // Codex R10 #1: Require explicit `err === null` and a positive safe-integer `slot`
     // before treating a confirmed status as succeeded (matching Gateway `confirmSignature`).

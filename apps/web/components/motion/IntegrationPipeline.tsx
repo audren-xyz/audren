@@ -21,7 +21,7 @@ const WIRE = [
 ] as const
 
 const CAPTIONS = [
-  'Sync: your app pulls public pages with getMultipleAccounts and keeps its own notes plus compact tree hashes, about 1.28 MB even at 10M pool notes, and drops the raw pages.',
+  'Sync: your app pulls public pages with getMultipleAccounts and keeps its own notes plus compact persisted subroots (~1.28 MB at 10M pool notes) and a bounded <= 25.6 MB in-memory SubrootMerkleCache for sub-10 ms warm syncs, dropping raw pages.',
   'Prove: the Groth16 proof is built locally. The spending key and the note details never go over the network.',
   'Submit: one transaction goes out, signed by your own wallet as fee payer (which shows your wallet) or handed to any relayer you choose.',
   'Settle: once confirmed, the spent marks land on-chain; your next sync marks the inputs spent and picks up the new change note.',

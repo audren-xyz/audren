@@ -9,7 +9,7 @@ import { AUDREN, explorerAddress } from '@/lib/protocol'
 import styles from '@/components/SubpageShell.module.css'
 import { IntegrationPipeline } from '@/components/motion/IntegrationPipeline'
 
-type SnippetId = 'ts' | 'holdings' | 'bearer' | 'rust' | 'swift' | 'kotlin'
+type SnippetId = 'ts' | 'execCpi' | 'audrenCpi' | 'holdings' | 'bearer' | 'rust' | 'swift' | 'kotlin'
 
 const SNIPPETS: Record<SnippetId, { tab: string; file: string; code: string }> = {
   ts: {
@@ -128,6 +128,97 @@ const gateway = new AudrenGatewayClient(AUDREN_DEFAULT_GATEWAY_URL, {
 });
 void inspectToken2022SelfPaySafety; // preflight Token-2022 mints (PermanentDelegate / NonTransferable rejected)
 void swapRouter;`,
+  },
+  execCpi: {
+    tab: 'Custom ExecViaEscrow CPI',
+    file: `packages/sdk · @audren-xyz/sdk@${AUDREN.publishedSdkVersion} (protocol-neutral outbound DeFi CPI + pre-prove gateway policy check)`,
+    code: `import {
+  AudrenGatewayClient,
+  EXEC_FLAG_REFUND_LEFTOVER,
+  buildExecViaEscrowInstruction,
+  checkGatewayPreIxCompatibility,
+  computeExecCtxHash,
+  pickRandomEscrowShard,
+  prepareExecViaEscrowAction,
+  type SolanaInstructionPayload,
+} from '@audren-xyz/sdk';
+
+// 1. Build ANY Solana program instruction whose authority/owner is the chosen escrow PDA:
+const shardId = pickRandomEscrowShard();
+const customAction: SolanaInstructionPayload = {
+  programId: 'YOUR_CUSTOM_SOLANA_PROGRAM_ID',
+  accounts: [
+    // Escrow ATA(s), protocol pool state, oracle, token program(s)...
+    // Never include audren_pq1_* PDAs or Audren vault ATAs (rejected by Escrow Firewall).
+  ],
+  data: yourProgramCalldataBytes,
+};
+
+// 2. Plan accounts, dynamic AUDQDYN1/AUDQRFD1 memos, and pre-flight gateway preInstructions BEFORE proving:
+const plan = prepareExecViaEscrowAction({
+  poolId: 0,
+  shardId,
+  mintIn,
+  mintOut,
+  tokenProgramIn,
+  tokenProgramOut,
+  amountIn,
+  minAmountOut,
+  relayerFeeAmount,
+  flags: EXEC_FLAG_REFUND_LEFTOVER, // lossless shielded refund if custom program leaves input dust
+  routerInstruction: customAction,
+  recipientKeys: keys,
+});
+
+const gateway = new AudrenGatewayClient('https://your-gateway.example');
+const info = await gateway.getInfo('mainnet');
+const preIxCheck = checkGatewayPreIxCompatibility(info, optionalPreInstructions);
+if (!preIxCheck.compatible) {
+  // Fall back cleanly to Direct Self-Pay Transaction v1 (0x81) BEFORE spending ~4s proving!
+  console.warn('Gateway does not allow required pre-ix:', preIxCheck.reason);
+}
+
+// 3. Bind exact custom CPI accounts & calldata into ctx_hash, prove locally, and build 0x15 instruction:
+const ctxHash = computeExecCtxHash(plan.ctxHashInputs);
+void buildExecViaEscrowInstruction; // submit via gateway or Direct Self-Pay Tx v1 (<= 4,096 B)
+console.log('Custom ExecViaEscrow planned on shard', shardId, 'ctxHash bytes:', ctxHash.length);`,
+  },
+  audrenCpi: {
+    tab: 'audren-cpi (On-Chain)',
+    file: 'crates/audren-cpi · #![no_std] zero-allocation Solana program CPI (Pinocchio default or default-features = false)',
+    code: `use audren_cpi::pinocchio_cpi::{
+    deposit, verify_root_checkpoint, DepositAccounts, DepositParams, AUDREN_PROGRAM_ADDRESS,
+};
+
+// Inbound Solana program CPI into Audren Pool #0 (Deposit 0x12 with SEPARATE_RENT_PAYER + DYNAMIC_MEMO):
+// Also supports OpenPage (0x11), RegisterKemKey (0x13), Transact (0x14), and ArchiveRoot (0x19).
+// Works with zero-lamport PDA depositors (separate user rent_payer) and Token-2022 TransferFeeConfig.
+pub fn shield_protocol_proceeds<'a>(
+    deposit_accounts: &DepositAccounts<'a>,
+    amount: u64,
+    user_pre: [u8; 32],
+    dynamic_memo_input: [u8; 106],
+    pda_signer: pinocchio::cpi::Signer<'_, '_>,
+) -> pinocchio::ProgramResult {
+    deposit(
+        &AUDREN_PROGRAM_ADDRESS,
+        deposit_accounts,
+        &DepositParams {
+            pool_id: 0,
+            amount,
+            user_pre,
+            memo_or_dynamic_input_106: dynamic_memo_input,
+            kem_ct: None,            // or Some(&xwing_ct_1120) for 3rd-party PQ recipients
+            native_sol: false,
+            fee_from_amount: false,
+            dynamic_memo: true,      // on-chain AUDQDYN1 stamps exact net post-fee deposit
+        },
+        &[pda_signer],
+    )
+}
+
+// Verify an archived 128 B RootCheckpoint PDA (0x19) on-chain inside your program:
+let _cp = verify_root_checkpoint(&AUDREN_PROGRAM_ADDRESS, cp_acc, 0, &seed_hash, &a_global, &sha256_root, 0)?;`,
   },
   holdings: {
     tab: 'Mode 3 Holdings & Portfolio',
@@ -482,7 +573,7 @@ import Foundation
 let alice   = try deriveKeysFromSeed(seed: seed32)
 let trading = try deriveSubaccountKeys(masterSeed: seed32, index: 1)
 let fvk     = try exportFullViewingKey(seed: seed32)
-let session = try deriveDefiSessionKeypair(seed: seed32, protocolTag: "kamino", sessionNonce: 0)
+let session = try deriveDefiSessionKeypair(seed: seed32, protocolTag: "my-protocol", sessionNonce: 0)
 print(alice.fullAddress)
 
 // 2. Canonical PDAs (18 audren_pq1_* seeds)
@@ -509,7 +600,7 @@ let proof = try compactStoreProveJoinsplitFfi(params: joinSplitParams)`,
 val alice   = deriveKeysFromSeed(seed32)
 val trading = deriveSubaccountKeys(seed32, 1u)
 val fvk     = exportFullViewingKey(seed32)
-val session = deriveDefiSessionKeypair(seed32, "kamino", 0uL)
+val session = deriveDefiSessionKeypair(seed32, "my-protocol", 0uL)
 println(alice.fullAddress)
 
 // 2. Canonical PDAs (18 audren_pq1_* seeds)
@@ -533,7 +624,7 @@ const PIPELINE_STEPS = [
     title: 'CompactWalletStore',
     line1: 'getMultipleAccounts RPC',
     line2: 'Freeze sealed siblings, drop pages',
-    foot: '~1.28 MB kept @ 10M notes',
+    foot: '~1.28 MB disk · <= 25.6 MB warm cache',
   },
   {
     tag: '2. Prove',
@@ -731,7 +822,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Apple Silicon &amp; iPhone ARM64</li>
-                  <li>135 zero-panic UniFFI exports (23 <code>&lt;REDACTED&gt;</code> secret types): keys, X-Wing KEM, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 ix builders</li>
+                  <li>138 zero-panic UniFFI exports (23 <code>&lt;REDACTED&gt;</code> secret types): keys, X-Wing KEM, FVK, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving (backed by process-wide slab-shared <code>SubrootMerkleCache</code>), HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>), <code>ExecViaEscrow</code> action planning &amp; all 10 ix builders</li>
                   <li>Build <code>AudrenFFI.xcframework</code> locally with <code>scripts/build-mobile-sdks.sh ios</code></li>
                   <li>Verified in CI via <code>swift test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -756,7 +847,7 @@ export function DevelopersExperience() {
                 </p>
                 <ul className={styles.dashList}>
                   <li>Native local BLS12-381 Groth16 proving &amp; X-Wing KEM on Android ARM64 / x86_64 &amp; JVM 21+</li>
-                  <li>Same 135-export FFI surface as Swift: keys, X-Wing KEM, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving, HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>) &amp; all 10 ix builders</li>
+                  <li>Same 138-export FFI surface as Swift: keys, X-Wing KEM, <code>isValidAudrenAddress</code>, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos (<code>audb1…</code>), 18 <code>audren_pq1_*</code> PDAs, full <code>CompactWalletStore</code> ingestion/pruning/witness/1-call JoinSplit proving (backed by process-wide slab-shared <code>SubrootMerkleCache</code>), HRW decoys, X-Wing + PQ self-memo &amp; <code>AUDQRFD1</code> decryption, coin-selection, Token-2022 helpers, Mode 1 receipt, native 1-call Mode 3 holdings proving/verification (+ <code>RootCheckpoint</code>), <code>ExecViaEscrow</code> action planning &amp; all 10 ix builders</li>
                   <li>Build Android <code>jniLibs</code> locally with <code>scripts/build-mobile-sdks.sh android</code>; no Maven artifact yet</li>
                   <li>Verified in CI via <code>gradle test</code> against <code>spec/test-vectors.json</code></li>
                 </ul>
@@ -785,13 +876,15 @@ export function DevelopersExperience() {
             <p>
               TypeScript and Rust run the full flow: keys → PDAs → ordinary-RPC{' '}
               <code>CompactWalletStore</code> sync → Mode 1/2/3 disclosure &amp; holdings proofs →
-              local BLS12-381 Groth16 prover. Swift and Kotlin expose 135 zero-panic UniFFI exports including
-              keys, X-Wing hybrid PQ KEM, <code>audren:</code> payment URIs, <code>audren-bearer/v2</code> bearer
-              notes with PQ-symmetric memos, 18 PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness
-              building, and 1-call JoinSplit proving, memo decryption, Mode 1 receipt export &amp;
-              verification, native 1-call Mode 3 holdings proving &amp; verification, all 10 instruction
-              builders, and native proving; only HTTP/RPC transport stays in
-              your app layer.
+              local BLS12-381 Groth16 prover (plus custom outbound <code>ExecViaEscrow</code> CPI
+              and inbound <code>#![no_std]</code> <code>audren-cpi</code>). Swift and Kotlin expose
+              138 zero-panic UniFFI exports including keys, X-Wing hybrid PQ KEM, <code>audren:</code>{' '}
+              payment URIs, <code>audren-bearer/v2</code> bearer notes with PQ-symmetric memos, 18
+              PDAs, full <code>CompactWalletStore</code> page ingestion, pruning, witness building,
+              and 1-call JoinSplit proving, memo decryption, Mode 1 receipt export &amp;
+              verification, native 1-call Mode 3 holdings proving &amp; verification,{' '}
+              <code>ExecViaEscrow</code> planning helpers, all 10 instruction builders, and native
+              proving; only HTTP/RPC transport stays in your app layer.
             </p>
           </div>
 
@@ -978,6 +1071,9 @@ export function DevelopersExperience() {
                   </Link>
                   <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
                     Post-Quantum Security Guide <ArrowUpRight size={13} />
+                  </a>
+                  <a href={AUDREN.engineeringReviewUrl} target="_blank" rel="noreferrer" className={styles.textLink}>
+                    Engineering &amp; Scaling Review <ArrowUpRight size={13} />
                   </a>
                   <Link href="/compare" className={styles.textLink}>
                     Privacy comparison <ArrowRight size={13} />

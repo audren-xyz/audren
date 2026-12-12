@@ -13,10 +13,10 @@ import { CLASSIC_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID, WSOL_MINT } from './au
 
 export const AUDREN = {
   version: '2.0.0',
-  sdkVersion: '2.0.28',
+  sdkVersion: '2.0.29',
   // Live npm package version currently published on npmjs.com (can trail `sdkVersion` on main before publish).
-  publishedSdkVersion: '2.0.28',
-  gatewayCoreVersion: '2.0.24',
+  publishedSdkVersion: '2.0.29',
+  gatewayCoreVersion: '2.0.25',
   protocolVersion: 2,
   releaseTag: 'v2.0.0',
   // Verified on Solana Mainnet at commit 92dac860c69c (OtterSec remote attestation).
@@ -57,6 +57,7 @@ export const AUDREN = {
   githubRelease: 'https://github.com/audren-xyz/audren/releases/tag/v2.0.0',
   githubExamples: 'https://github.com/audren-xyz/examples',
   cryptoResponseUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md',
+  engineeringReviewUrl: 'https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md',
   osecVerifyStatusUrl: 'https://verify.osec.io/status/AUDRBK6kVkQoEGm3EB7swd34SUPqrHZeNEkB5vZWVSv3',
   gatewayUrl: 'https://gateway.audren.xyz',
   devnetGatewayUrl: 'https://devnet-gateway.audren.xyz',

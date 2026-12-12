@@ -225,6 +225,7 @@ export function GatewaysExperience() {
   const [usdcMinUnits, setUsdcMinUnits] = useState('250000')
   const [flatTollLamports, setFlatTollLamports] = useState('0')
   const [enablePriceFeed, setEnablePriceFeed] = useState(false)
+  const [priceFeedUrl, setPriceFeedUrl] = useState('https://api.jup.ag/price/v3')
   const [allowOnboardingSubsidy, setAllowOnboardingSubsidy] = useState(true)
 
   const [blockedCountries, setBlockedCountries] = useState<string[]>([])
@@ -247,6 +248,7 @@ export function GatewaysExperience() {
 
   const [useSendRpc, setUseSendRpc] = useState(false)
   const [allowedTargets, setAllowedTargets] = useState('')
+  const [trustedTargets, setTrustedTargets] = useState('')
   const [allowedEscrowShards, setAllowedEscrowShards] = useState('')
   const [corsOrigins, setCorsOrigins] = useState('*')
   const [corsExtraHeaders, setCorsExtraHeaders] = useState('')
@@ -338,6 +340,7 @@ export function GatewaysExperience() {
     setUsdcMinUnits('250000')
     setFlatTollLamports('0')
     setEnablePriceFeed(false)
+    setPriceFeedUrl('https://api.jup.ag/price/v3')
     setBlockedCountries([])
     setCustomCountries('')
     setBlockedUsStates([])
@@ -357,6 +360,7 @@ export function GatewaysExperience() {
     setJwtKycClaim(false)
     setUseSendRpc(false)
     setAllowedTargets('')
+    setTrustedTargets('')
     setAllowedEscrowShards('')
     setCorsOrigins('*')
     setCorsExtraHeaders('')
@@ -515,6 +519,29 @@ export function GatewaysExperience() {
     const bad = parts.find((p) => !isValidBase58Pubkey(p))
     return bad ? `Invalid Solana program address "${bad}". Check for typos.` : null
   }, [allowedTargets])
+
+  const trustedTargetsError = useMemo(() => {
+    const raw = trustedTargets.trim()
+    if (!raw) return null
+    const parts = raw.split(',').map((s) => s.trim()).filter(Boolean)
+    if (parts.length === 0) return 'Remove stray commas or clear the field to keep the default audited router set.'
+    const bad = parts.find((p) => !isValidBase58Pubkey(p))
+    return bad ? `Invalid trusted Solana program address "${bad}". Check for typos.` : null
+  }, [trustedTargets])
+
+  const priceFeedUrlError = useMemo(() => {
+    if (!(cluster === 'mainnet' && (feeModel === 'onchain' || feeModel === 'hybrid') && enablePriceFeed)) {
+      return null
+    }
+    const raw = priceFeedUrl.trim()
+    if (!raw) return 'Enter a valid HTTPS price feed URL or uncheck the live price feed.'
+    try {
+      const u = new URL(raw)
+      return u.protocol === 'https:' ? null : 'PRICE_FEED_URL must use https://.'
+    } catch {
+      return 'Invalid HTTPS URL for PRICE_FEED_URL.'
+    }
+  }, [cluster, feeModel, enablePriceFeed, priceFeedUrl])
 
   const screeningPubkeyError = useMemo(() => {
     if (!enableScreening) return null
@@ -703,6 +730,8 @@ export function GatewaysExperience() {
       allowedPoolsError,
       feeOwnerError,
       allowedTargetsError,
+      trustedTargetsError,
+      priceFeedUrlError,
       screeningPubkeyError,
       preIxRulesError,
       allowedEscrowShardsError,
@@ -714,6 +743,8 @@ export function GatewaysExperience() {
     allowedPoolsError,
     feeOwnerError,
     allowedTargetsError,
+    trustedTargetsError,
+    priceFeedUrlError,
     screeningPubkeyError,
     preIxRulesError,
     allowedEscrowShardsError,
@@ -837,7 +868,7 @@ export function GatewaysExperience() {
       FEE_OWNER_PUBKEY: feeOwnerPubkey.trim(),
       FEE_SCHEDULE_JSON: JSON.stringify(feeSchedule),
       SELF_PAY_MARGIN_BPS: String(multNum),
-      PRICE_FEED_URL: effectiveEnablePriceFeed ? 'https://api.jup.ag/price/v3' : '',
+      PRICE_FEED_URL: effectiveEnablePriceFeed ? priceFeedUrl.trim() || 'https://api.jup.ag/price/v3' : '',
       ALLOW_PUBLIC_ONBOARDING_SUBSIDY:
         feeModel === 'hybrid' && allowOnboardingSubsidy ? 'true' : 'false',
       ...(feeModel === 'hybrid' ? { ALLOW_MICRO_SUBSIDY: allowMicroSubsidy ? 'true' : 'false' } : {}),
@@ -876,6 +907,7 @@ export function GatewaysExperience() {
           }
         : {}),
       ALLOWED_TARGET_PROGRAMS: allowedTargets.trim(),
+      ...(trustedTargets.trim() ? { TRUSTED_TARGET_PROGRAMS: trustedTargets.trim() } : {}),
       ...(cleanEscrowShards ? { ALLOWED_ESCROW_SHARDS: cleanEscrowShards } : {}),
       ...(allowedPreIxRulesJson.trim()
         ? { ALLOWED_PRE_IX_RULES_JSON: allowedPreIxRulesJson.trim() }
@@ -958,6 +990,8 @@ export function GatewaysExperience() {
     jwtRateLimitPerMin,
     jwtKycClaim,
     allowedTargets,
+    trustedTargets,
+    priceFeedUrl,
     allowedEscrowShards,
     allowedPreIxRulesJson,
     corsOrigins,
@@ -1825,6 +1859,22 @@ ${optionLines.join('\n')}
                             {cluster !== 'mainnet' ? ', Mainnet only' : ''})
                           </span>
                         </label>
+                        {cluster === 'mainnet' && enablePriceFeed && (
+                          <label className={`${styles.field} ${styles.fieldFull}`}>
+                            <span className={styles.fieldLabel}>
+                              Price feed HTTPS URL (any compatible JSON feed)
+                            </span>
+                            <input
+                              className={`${styles.input} mono`}
+                              value={priceFeedUrl}
+                              onChange={(e) => setPriceFeedUrl(e.target.value)}
+                              placeholder="https://api.jup.ag/price/v3"
+                            />
+                            {priceFeedUrlError && (
+                              <span className={styles.errorNote}>{priceFeedUrlError}</span>
+                            )}
+                          </label>
+                        )}
                       </>
                     )}
                     {feeModel === 'hybrid' && (
@@ -1993,6 +2043,26 @@ ${optionLines.join('\n')}
                       />
                       {allowedTargetsError && (
                         <span className={styles.errorNote}>{allowedTargetsError}</span>
+                      )}
+                    </label>
+
+                    <label className={styles.field}>
+                      <span className={styles.fieldLabel}>
+                        Trusted ExecViaEscrow targets (TRUSTED_TARGET_PROGRAMS)
+                      </span>
+                      <input
+                        className={`${styles.input} mono`}
+                        value={trustedTargets}
+                        onChange={(e) => setTrustedTargets(e.target.value)}
+                        placeholder="Empty = default 7 swap routers; list custom programs to avoid untrusted-CPI fee clamp"
+                      />
+                      {trustedTargetsError && (
+                        <span className={styles.errorNote}>{trustedTargetsError}</span>
+                      )}
+                      {allowedTargets.trim() && !trustedTargets.trim() && (
+                        <span className={styles.fieldHint}>
+                          Custom programs listed in Allowed targets are still capped at 5,000 lamports priority fee and sponsored-tier IP limits unless also added here.
+                        </span>
                       )}
                     </label>
 

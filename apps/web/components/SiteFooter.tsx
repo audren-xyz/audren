@@ -22,8 +22,9 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             <span className="brand-name">Audren</span>
           </Link>
           <p className="footer-tagline">
-            Private transfers, shielded DeFi swaps, selective receipts, and live ZK proofs of
-            holdings on Solana. Self-custodial, Apache-2.0 open source.
+            Composable shielded primitives on Solana: private transfers, arbitrary DeFi CPI,
+            on-chain program CPI, and live ZK proofs of holdings. Self-custodial, Apache-2.0 open
+            source.
           </p>
           <a
             href={solscanAddress(AUDREN.programId, 'mainnet')}
@@ -112,6 +113,9 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/architecture#quantum-readiness">Quantum readiness</Link>
           <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
             Post-Quantum Guide <ArrowUpRight size={12} />
+          </a>
+          <a href={AUDREN.engineeringReviewUrl} target="_blank" rel="noreferrer">
+            Engineering Review <ArrowUpRight size={12} />
           </a>
           <a href={`${AUDREN.githubCore}/blob/main/ceremony/transcript.json`} target="_blank" rel="noreferrer">
             Ceremony transcript <ArrowUpRight size={12} />

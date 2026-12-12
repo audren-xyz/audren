@@ -1507,6 +1507,7 @@ export async function sendAndConfirmSignedTransactions(
       slot?: number
       timedOut?: boolean
       broadcasted?: boolean
+      landed?: boolean
       code?: string
       error?: string
     }
@@ -1543,8 +1544,18 @@ export async function sendAndConfirmSignedTransactions(
       if (results.length > 0) {
         throw new PartialBatchSendError(msg, [...results], i)
       }
-      const err = new Error(msg) as Error & { definitivelyUnsent?: boolean }
-      if (isPreBroadcastRejection || (sendRes.status >= 400 && sendRes.status < 500)) {
+      const err = new Error(msg) as Error & {
+        definitivelyUnsent?: boolean
+        signature?: string
+        landed?: boolean
+      }
+      if (canonicalSig) {
+        err.signature = canonicalSig
+      }
+      const confirmedOnChainRevert = sendRes.status === 422 || sendJson.landed === true
+      if (confirmedOnChainRevert) {
+        err.landed = true
+      } else if (isPreBroadcastRejection || (sendRes.status >= 400 && sendRes.status < 500)) {
         err.definitivelyUnsent = true
       }
       throw err

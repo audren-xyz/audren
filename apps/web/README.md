@@ -28,7 +28,7 @@ The homepage, FAQ, and protocol specification distinguish public entry/exit by d
 
 ```text
   Browser (Web UI)
-    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.28`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
+    │  • Client-side BLS12-381 HorizenLabs Poseidon2 + X-Wing KEM + ChaCha20-Poly1305 (`@audren-xyz/sdk@2.0.29`) & WASM Groth16 prover (`@audren-xyz/sdk/prover` + `/wasm/audren_circuits.wasm` + `/wasm/audren_joinsplit.upk` + `/wasm/prover-worker.js`, SHA-256 verified)
     │  • Pure `@solana/kit` Wallet Standard connection (`lib/solana-wallet.ts`: Phantom, Solflare, Backpack)
     │  • Encrypted local IndexedDB vault & mint cache (`lib/vault-storage.ts`, AES-256-GCM) + 25 local `WELL_KNOWN_TOKENS` (`lib/protocol.ts`)
     │

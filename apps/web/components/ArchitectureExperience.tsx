@@ -840,12 +840,16 @@ export function ArchitectureExperience() {
                 <ul className={styles.dashList}>
                   <li>
                     Per-mint <code>VaultGuard</code> PDAs (<code>AUDQVG01</code>, 96 B,
-                    216,000-slot window) cap outflows on configured mints across{' '}
-                    <code>Transact(PUBLIC)</code> and <code>ExecViaEscrow</code> (
-                    <code>OutflowCapExceeded = 6033</code>): WSOL 500 / 100, USDC, USDT, PYUSD
-                    (Token-2022), and EURC 100k / 25k, JitoSOL 500 / 100, and JLP 25k / 5k (window
-                    / single-tx). Tightening is immediate; loosening obeys{' '}
-                    <code>timelock_delay_slots</code>.
+                    216,000-slot window, ~12.8 h at Mainnet&rsquo;s active 200 ms slots) cap
+                    outflows on configured mints across <code>Transact(PUBLIC)</code> and{' '}
+                    <code>ExecViaEscrow</code> (<code>OutflowCapExceeded = 6033</code>): WSOL 500 /
+                    100, USDC, USDT, PYUSD (Token-2022; currently rejected on-chain due to active
+                    PermanentDelegate), and EURC 100k / 25k, JitoSOL 500 / 100, and JLP 25k / 5k
+                    (window / single-tx). Tightening is immediate; loosening obeys{' '}
+                    <code>timelock_delay_slots</code>. Note: a single note exceeding{' '}
+                    <code>max_single_tx</code> cannot split under <code>PAUSE_SOFT</code> or at{' '}
+                    <code>MAX_BUNDLES</code>, so governance never renounces authority while finite
+                    caps remain active.
                   </li>
                   <li>
                     <code>SetPaused</code> supports immediate 1-tx cryptographic hard freeze (
@@ -859,14 +863,15 @@ export function ArchitectureExperience() {
                     >
                       <code>{shortHash(AUDREN.guardianPda, 6, 5)}</code>
                     </a>
-                    , pause-only signer <code>{shortHash(AUDREN.guardianPubkey, 6, 5)}</code>,
-                    escalation 0 → 1 → 2 only).
+                    , rapid-response signer <code>{shortHash(AUDREN.guardianPubkey, 6, 5)}</code>,
+                    pause escalation 0 → 1 → 2 and timelock-queue cancellation only; auto-revoked on{' '}
+                    <code>AcceptAuthority</code>).
                   </li>
                   <li>
-                    <code>TripSoundnessCanary</code> (<code>0x18</code>, 112k to 145k CU) lets any
-                    unprivileged caller with a forged BLS12-381 proof over the unsatisfiable{' '}
-                    <code>audren/pq1/canary</code> statement freeze Pool #0 immediately, even if
-                    authority was renounced.
+                    <code>TripSoundnessCanary</code> (<code>0x18</code>, 4,415 CU fail-closed reject
+                    / ~130k CU full pairing check) lets any unprivileged caller with a forged
+                    BLS12-381 proof over the unsatisfiable <code>audren/pq1/canary</code> statement
+                    freeze Pool #0 immediately, even if authority was renounced.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -902,14 +907,19 @@ export function ArchitectureExperience() {
                     post-quantum STARK verifier.
                   </li>
                   <li>
-                    Solana L1 PQ upgrades (Native Recovery Keys targeted March 31, 2027, Quantumglow
-                    end of 2027) protect account signing and consensus; Audren tracks every operator
-                    key inventory for immediate registration once live.
+                    Solana L1 PQ upgrades (PQ Key Registry / Native Recovery Keys and{' '}
+                    <code>SIMD-0742</code> 8,192 B Tx v1 targeted March 31, 2027, draft{' '}
+                    <code>SIMD-0759</code> typed PQ signers, <code>SIMD-0579</code> Keccak-p[1600],
+                    and <code>Quantumglow</code> end of 2027) protect account signing and consensus;
+                    the on-chain program is already compatible with PDA smart-account authorities
+                    (Squads PQ / Blueshift Vector) and Audren tracks every operator key inventory
+                    for immediate registration once live.
                   </li>
                   <li>
-                    Upgrade authority stays intentionally mutable until hardware multisig, Solana PQ
-                    Recovery Keys, and future STARK cutover. The full guide tracks NSA, NIST, IETF,
-                    Cloudflare, and Solana milestones alongside operator playbooks.
+                    Upgrade authority stays intentionally mutable until hardware / PQ PDA multisig,
+                    Solana PQ Key Registry registration, and rehearsed STARK cutover (retiring
+                    legacy v2 redemptions before v3 claims). The full guides track primary-source
+                    milestones, empirical Agave 4.5 benchmarks, and operator playbooks.
                   </li>
                 </ul>
                 <div className={styles.cellFoot}>
@@ -920,6 +930,14 @@ export function ArchitectureExperience() {
                     className={styles.textLink}
                   >
                     Post-Quantum Security Guide <ArrowUpRight size={13} />
+                  </a>
+                  <a
+                    href={AUDREN.engineeringReviewUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className={styles.textLink}
+                  >
+                    Engineering &amp; Scaling Review <ArrowUpRight size={13} />
                   </a>
                 </div>
               </article>

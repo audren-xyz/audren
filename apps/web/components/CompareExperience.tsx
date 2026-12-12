@@ -109,7 +109,7 @@ const MODE_META: Record<
   'entry-exit': {
     label: 'Deposit & withdraw',
     headline: 'Public entry and exit boundaries, nullifier cost, and pause behavior',
-    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.001 to 0.015 SOL/tx at current rent, tracking SysvarRent), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
+    note: 'Deposits and withdrawals touch ordinary Solana accounts by design. Concealing the spent note on withdrawal does not prevent timing, public amounts, or outside information from creating links. Helius Privacy Rings charges a default 5,000-lamport fee per state tree an instruction updates, and its pause_tree halts withdrawals; Audren charges zero protocol fee, pays permanent nullifier and page rent on-chain (~0.00037 to 0.0082 SOL/tx under active SIMD-0437-3 rent, tracking SysvarRent automatically), and keeps full 100% withdrawals (including atomic WSOL unwrap) available during operational PAUSE_SOFT (subject to per-mint VaultGuard caps; halted under cryptographic PAUSE_HARD_FREEZE).',
     col5Header: 'Assets, rent & pause',
     rows: [
       {
@@ -151,14 +151,14 @@ const MODE_META: Record<
         senderRecipient: { text: 'Depositor wallet and exit recipient public; the exit proof hides which note was spent', state: 'partial' },
         token: { text: 'Public at entry & exit', state: 'public' },
         amount: { text: 'Public at entry & exit (change hidden)', state: 'public' },
-        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain and NonTransferable mints are rejected by Token-2022 and SDK preflight) · permanent rent ~0.001 to 0.015 SOL/tx · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
+        assets: 'SOL (WSOL), classic SPL, transferable Token-2022 · zero protocol fee · issuer freeze / pausable-mint controls apply to the shared vault (Token-2022 PermanentDelegate mints are rejected on-chain and NonTransferable mints are rejected by Token-2022 and SDK preflight) · permanent rent ~0.00037 to 0.0082 SOL/tx (SIMD-0437-3) · full exits incl. atomic WSOL unwrap bypass PAUSE_SOFT (subject to per-mint VaultGuard token-bucket caps; halted under PAUSE_HARD_FREEZE)',
       },
     ],
   },
   swap: {
     label: 'Shielded DeFi',
     headline: 'Composing with live Solana DeFi vs. custom per-app circuits',
-    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (0x15) composes directly with unmodified Mainnet liquidity in one Transaction v1 (720k base budget + router CPI <= 1.4M CU), with decoupled 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, and bloXroute with auto best-price racing) plus Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault support, keeping the external DeFi pair and amount public while hiding which pool note funded it (plus deterministic DefiSessionKeypair session wallets with zero-dust sweeps for stateful borrowing or perps).',
+    note: 'Two architectural paths exist for shielded DeFi on Solana. Helius Privacy Rings requires each app to build custom ZK proofs for private DeFi CPI (where amounts and prices stay hidden), while public withdraw → swap → deposit flows lack a built-in sharded-escrow measured-delta CPI (its public deposit takes a fixed amount and its live default ring exposes wallets). Audren takes the permissionless, protocol-agnostic path: atomic ExecViaEscrow (0x15) composes with any compatible Solana program in one Transaction v1 (720k base budget + router CPI <= 1.4M CU), paired with #![no_std] audren-cpi for inbound Solana program CPIs. Reference Mainnet integrations include 6-aggregator swap routing via AudrenSwapRouter (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute) plus Kamino Lending (USDC ⇄ cUSDC) and Kamino Prime USDC Yield Vault, keeping external DeFi legs public while hiding which pool note funded them (plus zero-dust DefiSessionKeypair sessions for stateful borrowing or perps).',
     col5Header: 'Liquidity & execution',
     rows: [
       {
@@ -200,7 +200,7 @@ const MODE_META: Record<
         senderRecipient: { text: 'Pool proof hides the funding note · shared escrow signs (or DefiSessionKeypair) · fresh stealth note', state: 'partial' },
         token: { text: 'Public external DeFi mints', state: 'public' },
         amount: { text: 'Public external DeFi amounts (optional hidden change)', state: 'public' },
-        assets: 'Single-tx Transaction v1 (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute, JitoSOL, JLP, Kamino Lending & Kamino Vaults; 720k base budget + route <= 1.4M CU) + zero-dust DefiSessionKeypair sessions',
+        assets: 'Single-tx Transaction v1 arbitrary program CPI (proven live on 6 DEX aggregators, JitoSOL, JLP, Kamino Lending & Vaults; 720k base + route <= 1.4M CU) + inbound #![no_std] audren-cpi + zero-dust DefiSessionKeypair sessions',
       },
     ],
   },
@@ -238,7 +238,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Fees, instant spendability & exits',
-        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals. Audren charges zero protocol fee, pays standard Solana storage rent (~0.001 to 0.015 SOL/tx), updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open during operational PAUSE_SOFT (halted only under cryptographic PAUSE_HARD_FREEZE).',
+        text: 'Helius Privacy Rings charges a default 5,000-lamport fee per state tree updated and pausing a tree halts withdrawals (and Helius announced accelerated PQ work on Dec 9, 2026 alongside broader Solana PQ efforts). Audren charges zero protocol fee, pays standard Solana storage rent (~0.00037 to 0.0082 SOL/tx under SIMD-0437-3), ships live BLS12-381 + 1-tx hybrid PQ X-Wing memos today, updates pool roots inline so funds are spendable immediately on confirmation with zero background cranks, and keeps full 100% withdrawals open during operational PAUSE_SOFT (subject to per-mint VaultGuard caps; halted under PAUSE_HARD_FREEZE).',
       },
       {
         label: 'Review & maturity',
@@ -271,7 +271,7 @@ const PEER_COMPARISONS: readonly PeerComparison[] = [
       },
       {
         label: 'Sync & local state',
-        text: 'Audren syncs directly from ordinary Solana RPC over fixed <= 10 KiB pages (keeping ~1.28 MB locally at 10M pool notes) with no dedicated indexer. A cold sync still downloads every memo and nullifier page, so sync bandwidth grows with the pool.',
+        text: 'Audren syncs directly from ordinary Solana RPC over fixed <= 10 KiB pages (~1.28 MB persisted subroots at 10M pool notes, paired with a bounded <= 25.60 MB in-memory SubrootMerkleCache delivering 5.8 to 7.1 ms warm TS sync at 8.39M bundles) with no dedicated indexer. A cold seed-only restore still downloads full history pages (~750 MB at 1M mixed ops), so cold restore bandwidth grows with pool history.',
       },
       {
         label: 'Review & maturity',
