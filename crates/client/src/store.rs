@@ -5527,5 +5527,51 @@ mod tests {
         assert!(sync_zero_res.fully_caught_up);
         assert_eq!(sync_zero_res.tree_header.stable_bundle_index, 0);
         assert_eq!(st_zero_sync.unspent_notes(None).len(), 1);
+
+        // Also cover out-of-range stable_digits[0] = 3 (> 2) across verify, authenticate, and sync
+        let mut tree_bad_stable_digit = tree_nf1.clone();
+        tree_bad_stable_digit[TR_OFF_STABLE_DIGITS] = 3;
+        let mut st_bad_digit = store.clone();
+        assert!(
+            st_bad_digit
+                .verify_forest_against_tree_and_vk(&tree_bad_stable_digit, &roots_nf1, vk)
+                .is_ok(),
+            "R39 #1: verify_forest_against_tree_and_vk must accept stable_digits > 2 via live fallback"
+        );
+        st_bad_digit.next_nf_index = 1;
+        st_bad_digit.verified_nf_horizon = 1;
+        assert!(
+            st_bad_digit
+                .authenticate_notes_with_fvk(&fvk, &tree_bad_stable_digit, &roots_nf1, vk)
+                .is_ok(),
+            "R39 #1: authenticate_notes_with_fvk must accept stable_digits > 2 via live fallback"
+        );
+        let mut st_bad_digit_sync = store.clone();
+        let sync_bad_digit_res = crate::scanner::sync_compact_store_with_batch(
+            &mut st_bad_digit_sync,
+            &fvk,
+            &program_id,
+            |addrs| {
+                addrs
+                    .iter()
+                    .map(|a| {
+                        if *a == tree_pda {
+                            Some(tree_bad_stable_digit.clone())
+                        } else if *a == roots_pda {
+                            Some(roots_nf1_raw.clone())
+                        } else if *a == nf0_pda {
+                            Some(p0_cnt1_trunc.clone())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            },
+            crate::scanner::SyncOptions::default(),
+        )
+        .expect("R39 #1: sync_compact_store_with_batch must accept stable_digits > 2 via live fallback");
+        assert!(sync_bad_digit_res.fully_caught_up);
+        assert_eq!(sync_bad_digit_res.tree_header.stable_bundle_index, 0);
+        assert!(sync_bad_digit_res.tree_header.stable_digits.iter().all(|&d| d == 0));
     }
 }

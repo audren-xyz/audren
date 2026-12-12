@@ -16,7 +16,11 @@ use audren_core::{
         TAG_INIT_POOL, TAG_OPEN_PAGE, TAG_REGISTER_KEM_KEY, TAG_SET_PAUSED, TAG_TRANSACT,
         TAG_TRIP_SOUNDNESS_CANARY, TAG_UPDATE_POOL, VK_ID_DEFAULT,
     },
-    layout::{MEMO_ENTRY_WIRE_LEN, TREE_MAGIC, TREE_STATE_LEN, TR_OFF_NEXT_KEM},
+    layout::{
+        MEMO_ENTRY_WIRE_LEN, TREE_MAGIC, TREE_STATE_LEN, TR_OFF_DIGITS, TR_OFF_LIVE_PEAKS,
+        TR_OFF_NEXT_BUNDLE, TR_OFF_NEXT_KEM, TR_OFF_STABLE_BUNDLE_INDEX, TR_OFF_STABLE_DIGITS,
+        TR_OFF_STABLE_EPOCH_ID, TR_OFF_STABLE_PEAKS,
+    },
     AUDREN_PROGRAM_ID, CLASSIC_TOKEN_PROGRAM_ID, CU_LIMIT_ARCHIVE_ROOT, CU_LIMIT_DEPOSIT,
     CU_LIMIT_DEPOSIT_HOOK, CU_LIMIT_EXEC_VIA_ESCROW_BASE, CU_LIMIT_INIT_POOL, CU_LIMIT_OPEN_PAGE,
     CU_LIMIT_REGISTER_KEM_KEY, CU_LIMIT_ROTATE_VK, CU_LIMIT_TRANSACT_FULL_EXIT,
@@ -1164,6 +1168,80 @@ fn ffi_conformance_vectors_v2_and_zero_panic_guards() {
 
     assert!(decode_pool_state_account(vec![0u8; 4]).is_err());
     assert!(decode_tree_header_account(vec![0u8; 4]).is_err());
+
+    // Codex R40 #1: Public UniFFI `decode_tree_header_account` (plus rollover/open-page planners)
+    // must enforce strict live peak/digit parity while clearing damaged stable metadata to 0,
+    // matching TypeScript `decodeTreeStateWithOptionalStable` and Rust `decode_tree_header_with_optional_stable`.
+    let mut tree_damaged_stable = vec![0u8; TREE_STATE_LEN];
+    tree_damaged_stable[0..8].copy_from_slice(&TREE_MAGIC);
+    tree_damaged_stable[8] = PROTOCOL_VERSION;
+    tree_damaged_stable[TR_OFF_NEXT_BUNDLE..TR_OFF_NEXT_BUNDLE + 8]
+        .copy_from_slice(&3u64.to_le_bytes());
+    tree_damaged_stable[TR_OFF_NEXT_KEM..TR_OFF_NEXT_KEM + 8].copy_from_slice(&8u64.to_le_bytes());
+    tree_damaged_stable[TR_OFF_DIGITS] = 1;
+    tree_damaged_stable[TR_OFF_DIGITS + 1] = 1;
+    // Canonical non-zero Fr scalars (`1` and `2` in big-endian 32-byte representation)
+    tree_damaged_stable[TR_OFF_LIVE_PEAKS + 31] = 1;
+    tree_damaged_stable[TR_OFF_LIVE_PEAKS + (2 * 32) + 31] = 2;
+    // Damaged stable snapshot: stable_bundle_index=3, stable_digits=[1,1,0..], but peak at h=1 zeroed
+    tree_damaged_stable[TR_OFF_STABLE_EPOCH_ID..TR_OFF_STABLE_EPOCH_ID + 8]
+        .copy_from_slice(&7u64.to_le_bytes());
+    tree_damaged_stable[TR_OFF_STABLE_BUNDLE_INDEX..TR_OFF_STABLE_BUNDLE_INDEX + 8]
+        .copy_from_slice(&3u64.to_le_bytes());
+    tree_damaged_stable[TR_OFF_STABLE_DIGITS] = 1;
+    tree_damaged_stable[TR_OFF_STABLE_DIGITS + 1] = 1;
+    tree_damaged_stable[TR_OFF_STABLE_PEAKS + 31] = 1;
+    let decoded_opt = decode_tree_header_account(tree_damaged_stable.clone())
+        .expect("R40 #1: decode_tree_header_account must accept valid live peaks with zeroed stable peak");
+    assert_eq!(decoded_opt.next_bundle_index, 3);
+    assert_eq!(decoded_opt.digits[0], 1);
+    assert_eq!(decoded_opt.digits[1], 1);
+    assert_eq!(decoded_opt.stable_bundle_index, 0);
+    assert!(decoded_opt.stable_digits.iter().all(|&d| d == 0));
+    let roll_opt = compute_page_rollovers_ffi(tree_damaged_stable.clone(), 1, 0, 1, 2, 0, false)
+        .expect("R40 #1: compute_page_rollovers_ffi must succeed on damaged stable metadata");
+    assert_eq!(roll_opt.next_kem_seq, Some(1));
+    assert!(plan_auto_open_pages_ffi(
+        pid.clone(),
+        pool_id,
+        tree_damaged_stable.clone(),
+        1,
+        0,
+        1,
+        2,
+        0,
+        vec![],
+    )
+    .is_ok());
+
+    // Also verify out-of-range stable_digits[0] = 3 (> 2) clears stable fields without failing live decode
+    let mut tree_bad_stable_digit = tree_damaged_stable.clone();
+    tree_bad_stable_digit[TR_OFF_STABLE_PEAKS + (2 * 32) + 31] = 2;
+    tree_bad_stable_digit[TR_OFF_STABLE_DIGITS] = 3;
+    let decoded_bad_digit = decode_tree_header_account(tree_bad_stable_digit)
+        .expect("R40 #1: decode_tree_header_account must clear stable fields when stable_digits > 2");
+    assert_eq!(decoded_bad_digit.next_bundle_index, 3);
+    assert_eq!(decoded_bad_digit.stable_bundle_index, 0);
+    assert!(decoded_bad_digit.stable_digits.iter().all(|&d| d == 0));
+
+    // Damaged LIVE peak occupancy MUST still fail closed across all three FFI entrypoints
+    let mut tree_bad_live = tree_damaged_stable;
+    tree_bad_live[TR_OFF_LIVE_PEAKS + (2 * 32) + 31] = 0;
+    assert!(decode_tree_header_account(tree_bad_live.clone()).is_err());
+    assert!(compute_page_rollovers_ffi(tree_bad_live.clone(), 1, 0, 1, 2, 0, false).is_err());
+    assert!(plan_auto_open_pages_ffi(
+        pid.clone(),
+        pool_id,
+        tree_bad_live,
+        1,
+        0,
+        1,
+        2,
+        0,
+        vec![],
+    )
+    .is_err());
+
     assert!(decode_global_root_history_account(vec![0u8; 4]).is_err());
     assert!(decode_pool_guardian_account(vec![0u8; 4]).is_err());
     assert!(decode_vault_guard_account(vec![0u8; 4]).is_err());

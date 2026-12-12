@@ -98,8 +98,8 @@ use audren_client::{
     },
     scanner::{
         decode_global_root_history_boxed, decode_kem_key_registry, decode_pool_guardian,
-        decode_pool_state, decode_root_checkpoint, decode_tree_header,
-        decode_tree_header_with_optional_stable, decode_vault_guard, try_select_hrw_page_decoys,
+        decode_pool_state, decode_root_checkpoint, decode_tree_header_with_optional_stable,
+        decode_vault_guard, try_select_hrw_page_decoys,
     },
     store::{
         plan_multi_note_spend_with_fee_excluding, CompactWalletStore, NoteSelectionStrategy,
@@ -1806,7 +1806,7 @@ pub fn decode_pool_state_account(data: Vec<u8>) -> Result<FfiPoolState, AudrenFf
 
 #[uniffi::export]
 pub fn decode_tree_header_account(data: Vec<u8>) -> Result<FfiTreeHeader, AudrenFfiError> {
-    let t = decode_tree_header(&data)?;
+    let t = decode_tree_header_with_optional_stable(&data)?;
     Ok(FfiTreeHeader {
         version: t.version,
         bump: t.bump,
