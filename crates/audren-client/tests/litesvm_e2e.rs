@@ -214,8 +214,10 @@ fn prove_via_real_wasm(w: &OptionAWitness, root: DigestKb) -> (Vec<u8>, Vec<u8>)
     buf.extend_from_slice(&digest_to_bytes(&root));
     assert_eq!(buf.len(), 2530);
 
+    static WASM_CALL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call_id = WASM_CALL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let wasm_path = workspace_root().join("target/wasm32-unknown-unknown/release/audren_prover.wasm");
-    let tmp = std::env::temp_dir().join(format!("audren_wasm_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("audren_wasm_{}_{}", std::process::id(), call_id));
     std::fs::create_dir_all(&tmp).unwrap();
     let wp = tmp.join("w.bin");
     let pp = tmp.join("p.bin");
@@ -240,7 +242,9 @@ const fs = require("fs"), crypto = require("crypto");
 "#;
     let out = Command::new("node").arg("-e").arg(script).arg(&wasm_path).arg(&wp).arg(&pp).arg(&pubp).output().expect("node");
     assert!(out.status.success(), "WASM prover failed: {}", String::from_utf8_lossy(&out.stderr));
-    (std::fs::read(&pp).unwrap(), std::fs::read(&pubp).unwrap())
+    let res = (std::fs::read(&pp).unwrap(), std::fs::read(&pubp).unwrap());
+    let _ = std::fs::remove_dir_all(&tmp);
+    res
 }
 
 fn upload_pooled(svm: &mut LiteSVM, gw: &Keypair, pid: Address, buf: Address, payload: &[u8], sid: u32, max_tail: usize) -> (usize, Vec<u8>) {
@@ -1116,5 +1120,359 @@ fn audren_full_clean_slate_e2e_and_adversarial_matrix() {
         m0b.compute_units_consumed,
         m13.compute_units_consumed,
         m14.compute_units_consumed,
+    );
+}
+
+/// Empirically proves against the UNMODIFIED frozen `520,840 B` `audren.so`:
+/// 1. Fresh self-deposit pool WITHOUT `KemPage #0` recovers via `from_pages_verified_optional(&[None])` while `&[]` fails closed.
+/// 2. Classic SPL partial payout & Spending Card funding via `0x0A ExecViaEscrow` (`ZERO_OUTPUT` + SPL `TransferChecked`):
+///    100 USDC -> 5 USDC Card + 95 USDC private change -> 2 USDC 1-TX `CardPay` -> 3 USDC `CardSweepClose` -> 98 USDC seed-recovered!
+/// 3. Native SOL partial withdrawal with private change via `0x0A ExecViaEscrow` (`ZERO_OUTPUT | NATIVE_SOL_IN` + `SystemTransfer`):
+///    0.10 SOL -> 0.02 SOL native SOL straight to a 0-SOL wallet + 0.08 SOL private change seed-recovered!
+#[test]
+fn fresh_pool_and_one_way_escrow_payouts_litesvm() {
+    let mut fs = FeatureSet::all_enabled();
+    fs.deactivate(&agave_feature_set::blake3_syscall_enabled::id());
+    let mut svm = LiteSVM::new().with_feature_set(fs).with_sigverify(true).with_blockhash_check(true);
+    let lr = Rent { lamports_per_byte: LIVE_LPB, ..Default::default() };
+    svm.set_sysvar(&lr);
+
+    let root = workspace_root();
+    let pid = Keypair::new().pubkey();
+    svm.add_program(pid, &std::fs::read(root.join("target/deploy/audren.so")).unwrap()).unwrap();
+
+    let authority = Keypair::new();
+    let gw = Keypair::new();
+    for kp in [&authority, &gw] { svm.airdrop(&kp.pubkey(), 200_000_000_000).unwrap(); }
+
+    let (pool, _) = pool_pda(&pid);
+    let (vault_auth, _) = vault_auth_pda(&pid);
+    let (sol_sink, _) = sol_sink_pda(&pid);
+    let (esc0, esc0_bump) = escrow_pda(&pid, 0);
+    let (lp0, _) = ledger_page_pda(&pid, 0);
+    let (kp0, _) = kem_page_pda(&pid, 0);
+    let ata_prog = Address::new_from_array(audren_core::ASSOCIATED_TOKEN_PROGRAM_ID);
+    let canon_ata = |owner: &Address, tp: &Address, mint: &Address| -> Address {
+        Address::find_program_address(&[owner.as_ref(), tp.as_ref(), mint.as_ref()], &ata_prog).0
+    };
+    let mint_usdc = Keypair::new().pubkey();
+    make_mint(&mut svm, wsol_id(), 9);
+    make_mint(&mut svm, mint_usdc, 6);
+    let vault_usdc = canon_ata(&vault_auth, &spl_id(), &mint_usdc);
+    let vault_wsol = canon_ata(&vault_auth, &spl_id(), &wsol_id());
+    let esc0_usdc = canon_ata(&esc0, &spl_id(), &mint_usdc);
+    let esc0_wsol = canon_ata(&esc0, &spl_id(), &wsol_id());
+    let src_usdc = Keypair::new().pubkey();
+    make_tok(&mut svm, vault_usdc, mint_usdc, vault_auth, 0);
+    make_tok(&mut svm, vault_wsol, wsol_id(), vault_auth, 0);
+    make_tok(&mut svm, esc0_usdc, mint_usdc, esc0, 0);
+    make_tok(&mut svm, esc0_wsol, wsol_id(), esc0, 0);
+    make_tok(&mut svm, src_usdc, mint_usdc, authority.pubkey(), 500_000_000);
+
+    // 1. InitPool + Guards (DELIBERATELY NO OpenPage(KEM, 0)!)
+    ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(authority.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: vec![0x01],
+    }], 100_000).0, "InitPool");
+    for (m, cap) in [(mint_usdc, 10_000_000_000u64), (wsol_id(), 100_000_000_000u64)] {
+        let (vg, vg_bump) = vault_guard_pda(&pid, &m);
+        let mut dg = vec![0x0F];
+        dg.extend_from_slice(m.as_ref());
+        dg.extend_from_slice(&cap.to_le_bytes());
+        dg.extend_from_slice(&(cap * 5).to_le_bytes());
+        dg.push(vg_bump);
+        ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(authority.pubkey(), true), AccountMeta::new(pool, false),
+                AccountMeta::new(vg, false), AccountMeta::new_readonly(sys_id(), false),
+            ],
+            data: dg,
+        }], 80_000).0, "InitVaultGuard");
+    }
+
+    let alice_seed = [0x61u8; 32];
+    let alice = AudrenWallet::from_seed(alice_seed);
+    let usdc_asset = derive_asset_id_kb(mint_usdc.as_array());
+    let wsol_asset = derive_asset_id_kb(&WSOL_MINT);
+
+    // Self-deposit 100 USDC (no KEM) + Self-deposit 0.10 SOL (no KEM) -> KemPage #0 DOES NOT EXIST ON-CHAIN!
+    {
+        let (st, bl, m) = encode_deposit_memo(&alice.view.self_ss, 1u64.to_le_bytes(), &alice.view.spend_pk, &usdc_asset, 100_000_000, None);
+        let mut d = vec![0x02, 0];
+        d.extend_from_slice(&digest_to_bytes(&st));
+        d.extend_from_slice(&bl4_b(&bl));
+        d.extend_from_slice(&100_000_000u64.to_le_bytes());
+        d.extend_from_slice(&m);
+        ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(authority.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new(src_usdc, false),
+                AccountMeta::new_readonly(mint_usdc, false), AccountMeta::new(vault_usdc, false), AccountMeta::new_readonly(spl_id(), false),
+                AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+            ],
+            data: d,
+        }], 300_000).0, "0x02 Self-Deposit 100 USDC (no KemPage #0)");
+    }
+    {
+        let (st, bl, m) = encode_deposit_memo(&alice.view.self_ss, 2u64.to_le_bytes(), &alice.view.spend_pk, &wsol_asset, 100_000_000, None);
+        let mut d = vec![0x02, DEP_FLAG_NATIVE_SOL];
+        d.extend_from_slice(&digest_to_bytes(&st));
+        d.extend_from_slice(&bl4_b(&bl));
+        d.extend_from_slice(&100_000_000u64.to_le_bytes());
+        d.extend_from_slice(&m);
+        ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(authority.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new_readonly(sys_id(), false),
+                AccountMeta::new_readonly(wsol_id(), false), AccountMeta::new(vault_wsol, false), AccountMeta::new_readonly(spl_id(), false),
+                AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+            ],
+            data: d,
+        }], 300_000).0, "0x02 Self-Deposit 0.10 SOL (no KemPage #0)");
+    }
+
+    // Verify KemPage #0 is genuinely absent on-chain; &[None] succeeds while &[] fails closed!
+    assert!(svm.get_account(&kp0).is_none(), "KemPage #0 must not exist yet on fresh self-deposit pool");
+    let pd = svm.get_account(&pool).unwrap().data;
+    let lp0_data = svm.get_account(&lp0).unwrap().data;
+    assert!(GmaLedgerState::from_pages_verified(&pd, &[lp0_data.as_slice()], &[]).is_err(), "Omitted &[] must still fail closed (C2)");
+    let gma1 = GmaLedgerState::from_pages_verified_optional(&pd, &[lp0_data.as_slice()], &[None])
+        .expect("Explicit &[None] MUST recover fresh self-deposit pool cleanly!");
+    let (notes1, _) = alice.view.recover_from_gma(&gma1, &[usdc_asset, wsol_asset]);
+    assert_eq!(notes1.len(), 2);
+
+    // Create reusable 36 KB proof buffer for GW
+    let gw_buf = Keypair::new();
+    let gw_space = 48 + 36_000;
+    let buf_rent = svm.minimum_balance_for_rent_exemption(gw_space);
+    ok(send_v1(&mut svm, &gw, &[&gw_buf], &[sys_create(gw.pubkey(), gw_buf.pubkey(), buf_rent, gw_space as u64, pid)], 50_000).0, "Create ProofBuf");
+
+    // 2. Classic SPL One-Way Escrow Card Funding: 100 USDC -> 5 USDC Card + 95 USDC private change -> 2 USDC CardPay -> 3 USDC CardSweepClose -> 98 USDC recovered!
+    let (card_kp, _, _, rec_hash) = alice.derive_spending_card(0);
+    let (card, _) = card_pda(&pid, &card_kp.root(), &card_kp.lms_i, &rec_hash);
+    let mut d12 = vec![0x12];
+    d12.extend_from_slice(&card_kp.root());
+    d12.extend_from_slice(&card_kp.lms_i);
+    d12.extend_from_slice(&rec_hash);
+    ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(authority.pubkey(), true), AccountMeta::new(card, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d12,
+    }], 60_000).0, "InitCard");
+    let card_usdc = canon_ata(&card, &spl_id(), &mint_usdc);
+    let merchant_usdc = Keypair::new().pubkey();
+    make_tok(&mut svm, card_usdc, mint_usdc, card, 0);
+    make_tok(&mut svm, merchant_usdc, mint_usdc, gw.pubkey(), 0);
+
+    let n_usdc = notes1.iter().find(|n| n.asset_id == usdc_asset).unwrap().clone();
+    let nf0_u = compute_nullifier_kb(&alice.view.nk, &gma1.cm_tree.get(0, n_usdc.leaf_idx as u64), n_usdc.leaf_idx);
+    let chg_u = encode_tx_memo(&alice.view.self_ss, &nf0_u, 0, &alice.view.spend_pk, &usdc_asset, 95_000_000, None);
+    let mut hdr_u = vec![0u8; 183];
+    hdr_u[48..80].copy_from_slice(&digest_to_bytes(&usdc_asset));
+    hdr_u[96..109].copy_from_slice(&chg_u.memo);
+    // SPL TransferChecked(amount = 5_000_000, decimals = 6)
+    let mut rix_u = vec![12u8];
+    rix_u.extend_from_slice(&5_000_000u64.to_le_bytes());
+    rix_u.push(6u8);
+    let r_accs_u = vec![
+        AccountMeta::new(esc0_usdc, false),
+        AccountMeta::new_readonly(mint_usdc, false),
+        AccountMeta::new(card_usdc, false),
+        // `esc0` is writable at fixed account #5 of 0x0A, so Solana runtime marks it writable in `zero_out_h`!
+        AccountMeta::new(esc0, false),
+    ];
+    let mut acc_h_u = [0u8; 32];
+    for a in &r_accs_u {
+        acc_h_u = sha256_slices(&[&acc_h_u, a.pubkey.as_ref(), &[u8::from(a.is_writable)]]);
+    }
+    let zero_h_u = sha256_slices(&[spl_id().as_ref(), &acc_h_u, &rix_u]);
+    let flags_u = ESCROW_FLAG_ZERO_OUTPUT;
+    let ctx_u = sha256_slices(&[DOM_CTX_ESCROW, &[flags_u], &hdr_u, &[0u8; 32], &[], &[0u8; 32], &zero_h_u]);
+
+    let w_u = OptionAWitness {
+        spend_sk: alice.spend_sk, tx_asset_id: usdc_asset,
+        inputs: [
+            InputNoteWitness { eph: n_usdc.eph, amount: n_usdc.amount, blind: n_usdc.blind4, leaf_idx: n_usdc.leaf_idx, merkle_siblings: gma1.cm_tree.path(n_usdc.leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(1); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: chg_u.stealth, amount: 95_000_000, blind: chg_u.raw_blind },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 5_000_000, fee: 0, ctx_hash: ctx_u,
+    };
+    let (prf_u, pub_u) = prove_via_real_wasm(&w_u, gma1.cm_tree.root());
+    let pi_u = compute_public_inputs(&w_u, gma1.cm_tree.root());
+    let (to_u, tb_u) = upload_pooled(&mut svm, &gw, pid, gw_buf.pubkey(), &prf_u, 1, 1000);
+    let (tk_u, tk_u_b) = ticket_pda(&pid, &gw.pubkey(), 1);
+    let mut d08_u = vec![0x08, 2 | FLAG_KEEP_BUFFER_OPEN];
+    d08_u.extend_from_slice(&1u64.to_le_bytes());
+    d08_u.push(tk_u_b);
+    d08_u.extend_from_slice(&[0u8; 32]);
+    d08_u.extend_from_slice(&pub_u);
+    if !tb_u.is_empty() { d08_u.extend_from_slice(&(to_u as u32).to_le_bytes()); d08_u.extend_from_slice(&tb_u); }
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(gw_buf.pubkey(), false), AccountMeta::new(tk_u, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d08_u,
+    }], 1_400_000).0, "0x08 Verify SPL Card Fund");
+
+    let (w0_u, w1_u) = gma1.imt.prepare_pair(digest_to_bytes(&pi_u.nf0), digest_to_bytes(&pi_u.nf1)).unwrap();
+    let (vg_usdc, _) = vault_guard_pda(&pid, &mint_usdc);
+    let (uw_u, _) = unwrap_pda(&pid, &digest_to_bytes(&pi_u.nf0));
+    let mut d0a_u = vec![0x0A, 0, esc0_bump, flags_u, 0, 0, 0];
+    d0a_u.extend_from_slice(&hdr_u);
+    d0a_u.extend_from_slice(&w0_u);
+    d0a_u.extend_from_slice(&w1_u);
+    d0a_u.extend_from_slice(&(rix_u.len() as u16).to_le_bytes());
+    d0a_u.extend_from_slice(&rix_u);
+    let mut accs_u = vec![
+        AccountMeta::new(gw.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new(tk_u, false), AccountMeta::new(gw.pubkey(), false),
+        AccountMeta::new_readonly(vault_auth, false), AccountMeta::new(esc0, false), AccountMeta::new(vault_usdc, false), AccountMeta::new(esc0_usdc, false),
+        AccountMeta::new_readonly(mint_usdc, false), AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(vault_usdc, false), AccountMeta::new(esc0_usdc, false),
+        AccountMeta::new_readonly(mint_usdc, false), AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(vault_usdc, false), AccountMeta::new(vg_usdc, false),
+        AccountMeta::new(uw_u, false), AccountMeta::new(sol_sink, false), AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        AccountMeta::new_readonly(spl_id(), false),
+    ];
+    accs_u.extend(r_accs_u);
+    let m_card_fund = ok(send_v1(&mut svm, &gw, &[], &[Instruction { program_id: pid, accounts: accs_u, data: d0a_u }], 400_000).0, "0x0A One-Way Escrow Card Fund (5 USDC -> Card, 95 USDC Private Change!)");
+    assert_eq!(tok_bal(&svm, &card_usdc), 5_000_000);
+    assert_eq!(tok_bal(&svm, &vault_usdc), 95_000_000);
+
+    // 1-TX CardPay 2 USDC to merchant + CardSweepClose remaining 3 USDC back into Vault!
+    let pay_msg = [DOM_CARD_PAY, card.as_ref(), card_usdc.as_ref(), merchant_usdc.as_ref(), &2_000_000u64.to_le_bytes()].concat();
+    let sig_pay = card_kp.sign(0, &pay_msg, os_seed()).unwrap();
+    let mut d13 = vec![0x13];
+    d13.extend_from_slice(&0u32.to_le_bytes());
+    d13.extend_from_slice(&2_000_000u64.to_le_bytes());
+    d13.extend_from_slice(&sig_pay);
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(card, false), AccountMeta::new(card_usdc, false), AccountMeta::new(merchant_usdc, false), AccountMeta::new_readonly(spl_id(), false)],
+        data: d13,
+    }], 150_000).0, "0x13 1-TX CardPay 2 USDC");
+    assert_eq!(tok_bal(&svm, &merchant_usdc), 2_000_000);
+
+    let (st_sw, bl_sw, m_sw) = encode_deposit_memo(&alice.view.self_ss, 500u64.to_le_bytes(), &alice.view.spend_pk, &usdc_asset, 3_000_000, None);
+    let mut sw_body = vec![1u8, 0u8];
+    sw_body.extend_from_slice(&digest_to_bytes(&st_sw));
+    sw_body.extend_from_slice(&bl4_b(&bl_sw));
+    sw_body.extend_from_slice(&m_sw);
+    let sw_msg = [audren_core::DOM_CARD_SWEEP, card.as_ref(), card_usdc.as_ref(), &sw_body, authority.pubkey().as_ref()].concat();
+    let sig_sw = card_kp.sign(1, &sw_msg, os_seed()).unwrap();
+    let mut d15 = vec![0x15];
+    d15.extend_from_slice(&1u32.to_le_bytes());
+    d15.extend_from_slice(&sw_body);
+    d15.extend_from_slice(&sig_sw);
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(gw.pubkey(), true), AccountMeta::new(card, false), AccountMeta::new(card_usdc, false),
+            AccountMeta::new(pool, false), AccountMeta::new(vault_usdc, false), AccountMeta::new_readonly(spl_id(), false),
+            AccountMeta::new(authority.pubkey(), false), AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d15,
+    }], 400_000).0, "0x15 CardSweepClose 3 USDC -> Vault");
+
+    // 3. Native SOL One-Way Escrow Partial Withdrawal with Private Change:
+    //    0.10 SOL -> 0.02 SOL native SOL straight to brand-new 0-SOL wallet + 0.08 SOL private change!
+    let pd2 = svm.get_account(&pool).unwrap().data;
+    let lp0_d2 = svm.get_account(&lp0).unwrap().data;
+    let gma2 = GmaLedgerState::from_pages_verified_optional(&pd2, &[lp0_d2.as_slice()], &[None]).unwrap();
+    let (notes2, _) = alice.view.recover_from_gma(&gma2, &[usdc_asset, wsol_asset]);
+    let usdc_sum: u64 = notes2.iter().filter(|n| n.asset_id == usdc_asset).map(|n| n.amount).sum();
+    assert_eq!(usdc_sum, 98_000_000, "EXACT 98 USDC recovered from seed (95 private change + 3 card sweep)!");
+
+    let fresh_zero_sol_recipient = Keypair::new().pubkey();
+    assert_eq!(svm.get_balance(&fresh_zero_sol_recipient).unwrap_or(0), 0);
+    let n_sol = notes2.iter().find(|n| n.asset_id == wsol_asset).unwrap().clone();
+    let nf0_s = compute_nullifier_kb(&alice.view.nk, &gma2.cm_tree.get(0, n_sol.leaf_idx as u64), n_sol.leaf_idx);
+    let chg_s = encode_tx_memo(&alice.view.self_ss, &nf0_s, 0, &alice.view.spend_pk, &wsol_asset, 80_000_000, None);
+    let mut hdr_s = vec![0u8; 183];
+    hdr_s[48..80].copy_from_slice(&digest_to_bytes(&wsol_asset));
+    hdr_s[96..109].copy_from_slice(&chg_s.memo);
+    // SystemInstruction::Transfer(20_000_000 lamports)
+    let mut rix_s = vec![2u8, 0, 0, 0];
+    rix_s.extend_from_slice(&20_000_000u64.to_le_bytes());
+    let r_accs_s = vec![
+        AccountMeta::new(esc0, false),
+        AccountMeta::new(fresh_zero_sol_recipient, false),
+    ];
+    let mut acc_h_s = [0u8; 32];
+    for a in &r_accs_s {
+        acc_h_s = sha256_slices(&[&acc_h_s, a.pubkey.as_ref(), &[u8::from(a.is_writable)]]);
+    }
+    let zero_h_s = sha256_slices(&[sys_id().as_ref(), &acc_h_s, &rix_s]);
+    let flags_s = ESCROW_FLAG_ZERO_OUTPUT | audren_core::ESCROW_FLAG_NATIVE_SOL_IN;
+    let ctx_s = sha256_slices(&[DOM_CTX_ESCROW, &[flags_s], &hdr_s, &[0u8; 32], &[], &[0u8; 32], &zero_h_s]);
+
+    let w_s = OptionAWitness {
+        spend_sk: alice.spend_sk, tx_asset_id: wsol_asset,
+        inputs: [
+            InputNoteWitness { eph: n_sol.eph, amount: n_sol.amount, blind: n_sol.blind4, leaf_idx: n_sol.leaf_idx, merkle_siblings: gma2.cm_tree.path(n_sol.leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(1); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: chg_s.stealth, amount: 80_000_000, blind: chg_s.raw_blind },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 20_000_000, fee: 0, ctx_hash: ctx_s,
+    };
+    let (prf_s, pub_s) = prove_via_real_wasm(&w_s, gma2.cm_tree.root());
+    let pi_s = compute_public_inputs(&w_s, gma2.cm_tree.root());
+    let (to_s, tb_s) = upload_pooled(&mut svm, &gw, pid, gw_buf.pubkey(), &prf_s, 2, 1000);
+    let (tk_s, tk_s_b) = ticket_pda(&pid, &gw.pubkey(), 2);
+    let mut d08_s = vec![0x08, 2 | FLAG_KEEP_BUFFER_OPEN];
+    d08_s.extend_from_slice(&2u64.to_le_bytes());
+    d08_s.push(tk_s_b);
+    d08_s.extend_from_slice(&[0u8; 32]);
+    d08_s.extend_from_slice(&pub_s);
+    if !tb_s.is_empty() { d08_s.extend_from_slice(&(to_s as u32).to_le_bytes()); d08_s.extend_from_slice(&tb_s); }
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(gw_buf.pubkey(), false), AccountMeta::new(tk_s, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d08_s,
+    }], 1_400_000).0, "0x08 Verify Native SOL Partial Withdrawal");
+
+    let (w0_s, w1_s) = gma2.imt.prepare_pair(digest_to_bytes(&pi_s.nf0), digest_to_bytes(&pi_s.nf1)).unwrap();
+    let (vg_wsol, _) = vault_guard_pda(&pid, &wsol_id());
+    let (uw_s, _) = unwrap_pda(&pid, &digest_to_bytes(&pi_s.nf0));
+    let mut d0a_s = vec![0x0A, 0, esc0_bump, flags_s, 0, 0, 0];
+    d0a_s.extend_from_slice(&hdr_s);
+    d0a_s.extend_from_slice(&w0_s);
+    d0a_s.extend_from_slice(&w1_s);
+    d0a_s.extend_from_slice(&(rix_s.len() as u16).to_le_bytes());
+    d0a_s.extend_from_slice(&rix_s);
+    let mut accs_s = vec![
+        AccountMeta::new(gw.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new(tk_s, false), AccountMeta::new(gw.pubkey(), false),
+        AccountMeta::new_readonly(vault_auth, false), AccountMeta::new(esc0, false), AccountMeta::new(vault_wsol, false), AccountMeta::new(esc0_wsol, false),
+        AccountMeta::new_readonly(wsol_id(), false), AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(vault_wsol, false), AccountMeta::new(esc0_wsol, false),
+        AccountMeta::new_readonly(wsol_id(), false), AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(vault_wsol, false), AccountMeta::new(vg_wsol, false),
+        AccountMeta::new(uw_s, false), AccountMeta::new(sol_sink, false), AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        AccountMeta::new_readonly(sys_id(), false),
+    ];
+    accs_s.extend(r_accs_s);
+    let m_sol_part = ok(send_v1(&mut svm, &gw, &[], &[Instruction { program_id: pid, accounts: accs_s, data: d0a_s }], 400_000).0, "0x0A Native SOL Partial Withdrawal (0.02 SOL -> 0-SOL wallet, 0.08 SOL Private Change!)");
+
+    // Verify 0-SOL native wallet received EXACT 0.02 SOL AND cold seed recovery finds EXACT 0.08 SOL + 98 USDC!
+    assert_eq!(svm.get_balance(&fresh_zero_sol_recipient).unwrap(), 20_000_000, "0-SOL wallet received EXACT 0.02 native SOL!");
+    let pd3 = svm.get_account(&pool).unwrap().data;
+    let lp0_d3 = svm.get_account(&lp0).unwrap().data;
+    let gma3 = GmaLedgerState::from_pages_verified_optional(&pd3, &[lp0_d3.as_slice()], &[None]).unwrap();
+    let (notes3, _) = AudrenWallet::from_seed(alice_seed).view.recover_from_gma(&gma3, &[usdc_asset, wsol_asset]);
+    let final_usdc: u64 = notes3.iter().filter(|n| n.asset_id == usdc_asset).map(|n| n.amount).sum();
+    let final_sol: u64 = notes3.iter().filter(|n| n.asset_id == wsol_asset).map(|n| n.amount).sum();
+    assert_eq!(final_usdc, 98_000_000);
+    assert_eq!(final_sol, 80_000_000);
+    assert_eq!(tok_bal(&svm, &vault_usdc), 98_000_000);
+    assert_eq!(tok_bal(&svm, &vault_wsol), 80_000_000);
+    println!(
+        "\n[EMPIRICAL ONE-WAY ESCROW PROOF PASSED!] Fresh-pool KemPage#0=None OK | SPL Card Fund={} CU (98 USDC exact) | Native SOL Partial Exit={} CU (0.02 SOL -> 0-SOL wallet, 0.08 SOL private change!)",
+        m_card_fund.compute_units_consumed,
+        m_sol_part.compute_units_consumed,
     );
 }

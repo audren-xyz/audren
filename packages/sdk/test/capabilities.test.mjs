@@ -1,0 +1,589 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  AUDREN_ERROR,
+  AudrenWallet,
+  CommitmentTree,
+  ContactChannelBook,
+  DEFAULT_PROGRAM_ID,
+  GmaLedgerState,
+  IndexedNullifierTree,
+  MAX_PROOF_ENVELOPE_BYTES,
+  PAGE_HDR_LEN,
+  PAGE_LEN,
+  PAUSE_STATE,
+  POOL_LEN,
+  POOL_OFF,
+  PermissionProofVerifier,
+  SPL_TOKEN_PROGRAM_ID,
+  SYSTEM_PROGRAM_ID,
+  USDC_MINT,
+  WSOL_MINT,
+  WalletPermissionController,
+  bytesToHex,
+  computeNullifierKb,
+  createOperationId,
+  createPaymentReceipt,
+  decodeDepositMemo,
+  decryptVaultBackup,
+  deriveAssetIdKb,
+  deserializeThresholdProof,
+  digestToBytes,
+  encodeDepositMemo,
+  encryptVaultBackup,
+  explainAudrenError,
+  generateMode3ThresholdProof,
+  kemPagePda,
+  ledgerPagePda,
+  parseProofEnvelope,
+  planPaymentRoute,
+  poolPda,
+  prepareOneWayEscrowPayout,
+  reconcilePendingOperations,
+  selectNextSafeCardIndex,
+  selectSpendableNotes,
+  serializePaymentReceiptEnvelope,
+  serializeThresholdProof,
+  verifyMode3ThresholdProof,
+  verifyMode3ThresholdProofAgainstRpc,
+  verifyPaymentReceipt,
+  zeroDigestAt,
+} from "../dist/index.js";
+import { AudrenWasmProver, randomDummyInput } from "../dist/prover-entry.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const wasmBytes = new Uint8Array(fs.readFileSync(path.join(__dirname, "../wasm/audren_prover.wasm")));
+
+function buildPoolAndDepositPage(wallet, mint, amount, nonceByte = 1) {
+  const z0 = zeroDigestAt(0);
+  const assetId = deriveAssetIdKb(mint);
+  const cmTree = new CommitmentTree();
+  const imt = new IndexedNullifierTree();
+  const d0 = encodeDepositMemo(
+    wallet.view.selfSs,
+    new Uint8Array([nonceByte, 0, 0, 0, 0, 0, 0, 0]),
+    wallet.view.spendPk,
+    assetId,
+    amount,
+  );
+  const bidx = cmTree.appendBundle(d0.commitment, z0, z0);
+  const pool = new Uint8Array(POOL_LEN);
+  pool.set(new TextEncoder().encode("AUDRPOOL"), 0);
+  const pdv = new DataView(pool.buffer);
+  pdv.setBigUint64(POOL_OFF.NEXT_BUNDLE, 1n, true);
+  pool.set(cmTree.rootBytes(), POOL_OFF.CM_ROOT);
+  pool.set(imt.root(), POOL_OFF.NF_ROOT);
+  const lp = new Uint8Array(PAGE_LEN);
+  lp.set(new TextEncoder().encode("AUDRLEDG"), 0);
+  const ldv = new DataView(lp.buffer);
+  ldv.setUint16(PAGE_HDR_LEN, 54, true);
+  lp[PAGE_HDR_LEN + 2] = 1;
+  lp.set(digestToBytes(d0.commitment), PAGE_HDR_LEN + 3);
+  lp.set(d0.memo, PAGE_HDR_LEN + 35);
+  ldv.setUint32(12, PAGE_HDR_LEN + 56, true);
+  return { pool, lp, d0, bidx, cmTree, imt, assetId };
+}
+
+test("Warm gMA sync handles uninitialized fresh KemPage #0, 0-page fast-path, delta catch-up & reorg fallback", async () => {
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x31));
+  let state = buildPoolAndDepositPage(alice, USDC_MINT, 100_000_000n, 1);
+  let gmaCalls = 0;
+  const pda = poolPda(DEFAULT_PROGRAM_ID).address;
+  const lp0 = ledgerPagePda(DEFAULT_PROGRAM_ID, 0).address;
+  const kp0 = kemPagePda(DEFAULT_PROGRAM_ID, 0).address;
+
+  const mockRpc = {
+    async getAccountInfo(addr) {
+      if (addr === pda) return { data: state.pool, lamports: 1_000_000n, owner: DEFAULT_PROGRAM_ID };
+      return null;
+    },
+    async getMultipleAccounts(addrs) {
+      gmaCalls++;
+      return addrs.map((a) => {
+        if (a === lp0) return state.lp;
+        if (a === kp0) return null; // Fresh self-deposit pool: KemPage #0 never created on-chain!
+        return null;
+      });
+    },
+  };
+
+  // 1. Cold sync on fresh self-deposit pool (KemPage #0 == null) succeeds & recovers 100 USDC!
+  const s1 = await GmaLedgerState.syncFromRpc(mockRpc);
+  assert.equal(s1.incremental, false);
+  assert.equal(s1.pagesFetched, 2);
+  const rec1 = alice.view.recoverFromGma(s1.ledger, [deriveAssetIdKb(USDC_MINT)]);
+  assert.equal(rec1.unspent.length, 1);
+  assert.equal(rec1.unspent[0].amount, 100_000_000n);
+
+  // 2. Warm incremental sync with unchanged PoolState does ZERO getMultipleAccounts fetches!
+  const callsBefore = gmaCalls;
+  const s2 = await GmaLedgerState.syncIncrementalFromRpc(s1, mockRpc);
+  assert.equal(s2.incremental, true);
+  assert.equal(s2.pagesFetched, 0);
+  assert.equal(gmaCalls, callsBefore);
+
+  // 3. Reorg (different root at same bundle count) triggers automatic verified cold rescan!
+  state = buildPoolAndDepositPage(alice, USDC_MINT, 250_000_000n, 9);
+  const s3 = await GmaLedgerState.syncIncrementalFromRpc(s2, mockRpc);
+  const rec3 = alice.view.recoverFromGma(s3.ledger, [deriveAssetIdKb(USDC_MINT)]);
+  assert.equal(rec3.unspent[0].amount, 250_000_000n);
+});
+
+test("Intelligent Payment Planner: note selection, contact reuse, one-way SPL & native SOL escrow payouts, and error translator", async () => {
+  const prover = await AudrenWasmProver.fromBytes(wasmBytes, true);
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x42));
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const solAsset = deriveAssetIdKb(WSOL_MINT);
+
+  const mkNote = (leafIdx, amount, assetId) => ({
+    leafIdx,
+    amount,
+    eph: zeroDigestAt(0),
+    blind4: new Uint32Array([1, 2, 3, 4]),
+    assetId,
+    nullifier: new Uint8Array(32),
+  });
+  const notes = [
+    mkNote(0, 10_000_000n, usdcAsset),
+    mkNote(4, 25_000_000n, usdcAsset),
+    mkNote(8, 100_000_000n, usdcAsset),
+  ];
+
+  // Exact match
+  const exact = selectSpendableNotes(notes, usdcAsset, 25_000_000n);
+  assert.equal(exact.ok, true);
+  assert.equal(exact.exactMatch, true);
+  assert.equal(exact.selected.length, 1);
+
+  // Smallest sufficient single note
+  const single = selectSpendableNotes(notes, usdcAsset, 15_000_000n);
+  assert.equal(single.ok, true);
+  assert.equal(single.selected[0].amount, 25_000_000n);
+  assert.equal(single.change, 10_000_000n);
+
+  // 2-note pair
+  const pair = selectSpendableNotes(notes, usdcAsset, 120_000_000n);
+  assert.equal(pair.ok, true);
+  assert.equal(pair.selected.length, 2);
+  assert.equal(pair.totalSelected, 125_000_000n);
+
+  // 3-note fragmented balance asks for explicit consolidation (never silently merges!)
+  const frag = selectSpendableNotes(notes, usdcAsset, 130_000_000n);
+  assert.equal(frag.ok, false);
+  assert.equal(frag.needsConsolidation, true);
+  assert.ok(frag.recommendedMergePair);
+
+  // Route planner NEVER downgrades private_recipient to a public Card!
+  const privFirst = planPaymentRoute({
+    intent: "private_recipient",
+    mint: USDC_MINT,
+    amount: 20_000_000n,
+    notes,
+    hasSavedContactChannel: false,
+    expectedPurchaseCount: 5,
+  });
+  assert.equal(privFirst.route, "transact_first_contact");
+  assert.equal(privFirst.visibility, "fully_shielded");
+  assert.equal(privFirst.kemCount, 1);
+
+  const privRepeat = planPaymentRoute({
+    intent: "private_recipient",
+    mint: USDC_MINT,
+    amount: 20_000_000n,
+    notes,
+    hasSavedContactChannel: true,
+  });
+  assert.equal(privRepeat.route, "transact_repeat_channel");
+  assert.equal(privRepeat.kemCount, 0);
+
+  // Public payout: exact note -> Full Exit; partial amount -> One-Way Escrow Payout; 2+ purchases -> Card!
+  assert.equal(
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 25_000_000n, notes }).route,
+    "full_exit",
+  );
+  assert.equal(
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 5_000_000n, notes }).route,
+    "one_way_escrow_payout",
+  );
+  assert.equal(
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 5_000_000n, notes, expectedPurchaseCount: 3 }).route,
+    "fund_card_then_tap",
+  );
+  assert.equal(
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 5_000_000n, notes, poolPauseState: PAUSE_STATE.SOFT }).route,
+    "full_exit",
+  );
+
+  // ContactChannelBook persistence & counter advance
+  const book = new ContactChannelBook();
+  const bobPkHex = "aa".repeat(32);
+  book.save({ spendPkHex: bobPkHex, channelSs: new Uint8Array(32).fill(0x55), address: "aud1test", label: "Bob" });
+  assert.equal(book.get(bobPkHex)?.nextCounter, 1);
+  assert.equal(book.advanceCounter(bobPkHex), 2);
+  const restoredBook = ContactChannelBook.fromJSON(JSON.parse(JSON.stringify(book.toJSON())));
+  assert.equal(restoredBook.get(bobPkHex)?.nextCounter, 2);
+
+  // One-Way Escrow Payout (SPL USDC AND Native SOL) -> real WASM proof verifies!
+  for (const nativeSolOut of [false, true]) {
+    const mint = nativeSolOut ? WSOL_MINT : USDC_MINT;
+    const dec = nativeSolOut ? 9 : 6;
+    const amtIn = nativeSolOut ? 100_000_000n : 100_000_000n;
+    const payoutAmt = nativeSolOut ? 20_000_000n : 2_000_000n;
+    const fixture = buildPoolAndDepositPage(alice, mint, amtIn, nativeSolOut ? 3 : 2);
+    const decoded = decodeDepositMemo(
+      alice.view.selfSs,
+      alice.view.spendPk,
+      digestToBytes(fixture.d0.commitment),
+      fixture.d0.memo,
+      [deriveAssetIdKb(mint)],
+      true,
+    );
+    assert.ok(decoded);
+    const prepared = prepareOneWayEscrowPayout({
+      wallet: alice,
+      mint,
+      decimals: dec,
+      nativeSolOut,
+      destinationAddress: DEFAULT_PROGRAM_ID,
+      amount: payoutAmt,
+      feeAmt: 0n,
+      shard: 3,
+      ledgerSeq: 0,
+      executor: DEFAULT_PROGRAM_ID,
+      ticket: DEFAULT_PROGRAM_ID,
+      ticketOwner: DEFAULT_PROGRAM_ID,
+      inputs: [
+        {
+          eph: decoded.eph,
+          amount: decoded.amount,
+          blind4: decoded.blind4,
+          leafIdx: 0,
+          merkleSiblings: fixture.cmTree.path(0),
+          isDummy: false,
+        },
+        randomDummyInput(),
+      ],
+      cmTree: fixture.cmTree,
+      imt: fixture.imt,
+    });
+    assert.equal(prepared.privateChange, amtIn - payoutAmt);
+    assert.equal(prepared.routerProgramId, nativeSolOut ? SYSTEM_PROGRAM_ID : SPL_TOKEN_PROGRAM_ID);
+    const proved = prover.prove(prepared.proveParams);
+    assert.equal(prover.verify(proved.proofBytes, proved.pubInputsBytes, 2), true);
+    const ix = prepared.buildSettlementIx(proved);
+    assert.equal(ix.programId, DEFAULT_PROGRAM_ID);
+    assert.equal(ix.data[0], 0x0a); // ExecViaEscrow
+  }
+
+  // Error translator covers all 25 AudrenError codes + Gateway 503
+  for (const [name, code] of Object.entries(AUDREN_ERROR)) {
+    const exp = explainAudrenError(`Transaction simulation failed: custom program error: 0x${code.toString(16)}`);
+    assert.equal(exp.code, code);
+    assert.equal(exp.name, name);
+    assert.ok(exp.nextAction.length > 10);
+  }
+  assert.equal(explainAudrenError("Gateway POST failed (503): BUFFERS_BUSY").name, "GatewayBuffersBusy");
+  assert.ok(solAsset.length === 8);
+});
+
+test("Encrypted Vault Backup, Pending Op Reconciliation, Mode 1 Post-Spend Receipt, Historical Snapshot & Durable Permissions", async () => {
+  const prover = await AudrenWasmProver.fromBytes(wasmBytes, true);
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x77));
+
+  // 1. Encrypted Vault Backup round-trip + wrong passphrase / tampering fail closed
+  const opId = createOperationId("tx");
+  const backup = await encryptVaultBackup(
+    {
+      seedHex: "77".repeat(32),
+      contacts: [
+        {
+          spendPkHex: "bb".repeat(32),
+          channelSsHex: "cc".repeat(32),
+          nextCounter: 4,
+          label: "Merchant",
+          createdAtMs: 1000,
+          updatedAtMs: 2000,
+        },
+      ],
+      cardNextIndex: { card0: 7 },
+      pendingOps: [
+        {
+          operationId: opId,
+          cluster: "mainnet-beta",
+          kind: "transact",
+          label: "Pay 5 USDC",
+          mint: USDC_MINT,
+          amountAtomic: "5000000",
+          nullifier0Hex: "aa".repeat(32),
+          status: "uploading",
+          signatures: [],
+          createdAtMs: 1000,
+          updatedAtMs: 1000,
+        },
+      ],
+      history: [],
+    },
+    "correct horse battery staple",
+    100_000,
+  );
+  const restored = await decryptVaultBackup(JSON.stringify(backup), "correct horse battery staple");
+  assert.equal(restored.seedHex, "77".repeat(32));
+  assert.equal(restored.contacts[0].nextCounter, 4);
+  assert.equal(restored.cardNextIndex.card0, 7);
+  await assert.rejects(() => decryptVaultBackup(backup, "wrong passphrase here"), /wrong passphrase|corrupted/i);
+
+  // Card safe index tracker respects both on-chain bitmap and local reserved index
+  const bm = new Uint8Array(128);
+  bm[0] = 0b0000_0111; // indices 0,1,2 used on-chain
+  assert.equal(selectNextSafeCardIndex(bm, 0), 3);
+  assert.equal(selectNextSafeCardIndex(bm, 5), 5);
+
+  // 2. Mode 1 Payment Receipt survives spending + Historical Statement passes while Live check fails!
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const f = buildPoolAndDepositPage(alice, USDC_MINT, 250_000_000n, 5);
+  const dec = decodeDepositMemo(
+    alice.view.selfSs,
+    alice.view.spendPk,
+    digestToBytes(f.d0.commitment),
+    f.d0.memo,
+    [usdcAsset],
+    true,
+  );
+  assert.ok(dec);
+  const gmaBefore = GmaLedgerState.fromPagesVerified(f.pool, [f.lp], [null]);
+  const receipt = createPaymentReceipt({
+    cluster: "mainnet-beta",
+    bidx: 0n,
+    slot: 0,
+    mint: USDC_MINT,
+    amount: 250_000_000n,
+    recipientStealth: f.d0.stealth,
+    blind4: dec.blind4,
+    cmTree: gmaBefore.cmTree,
+    txSignature: "5ZRd4MZiKjfE5ijsPwx5wgTKi6NiowD1yaXZ27fGidwKhh5RRwehYYVKyJ2A7GwpVcNmjDMUX3CAa9pvdHizK57W",
+  });
+
+  // Historical snapshot before spending (recordCount = 1)
+  const histSnap = gmaBefore.reconstructHistoricalSnapshot(1, 481_823_100n);
+
+  // Simulate spending that note (insert its nullifier into IMT + append Exit record)
+  const nf0 = digestToBytes(computeNullifierKb(alice.view.nk, f.d0.commitment, 0));
+  const nf1 = new Uint8Array(32).fill(0xee);
+  f.imt.insert(nf0);
+  f.imt.insert(nf1);
+  gmaBefore.imt.insert(nf0);
+  gmaBefore.imt.insert(nf1);
+  gmaBefore.spentNfs.add(bytesToHex(nf0));
+  gmaBefore.records.push({ kind: "exit", nf0, nf1 });
+
+  // Mode 1 Payment Receipt STILL verifies after spend!
+  const recEnv = serializePaymentReceiptEnvelope(receipt);
+  const parsedRecEnv = parseProofEnvelope(JSON.stringify(recEnv));
+  assert.equal(parsedRecEnv.kind, "payment_receipt");
+  const rv = verifyPaymentReceipt(parsedRecEnv.receipt, {
+    ledger: gmaBefore,
+    expectedMint: USDC_MINT,
+    expectedMinAmount: 250_000_000n,
+  });
+  assert.equal(rv.ok, true);
+  assert.equal(rv.survivedSpend, true);
+
+  // Historical proof (>= 240 USDC) passes against histSnap, FAILS against live post-spend IMT!
+  const histProof = generateMode3ThresholdProof({
+    prover,
+    spendSk: alice.spendSk,
+    txAssetId: usdcAsset,
+    inputs: [
+      {
+        eph: dec.eph,
+        amount: dec.amount,
+        blind4: dec.blind4,
+        leafIdx: 0,
+        merkleSiblings: histSnap.cmTree.path(0),
+        isDummy: false,
+      },
+      randomDummyInput(),
+    ],
+    cmRoot: histSnap.cmTree.root(),
+    imt: histSnap.imt,
+    threshold: 240_000_000n,
+    challenge: new Uint8Array(32).fill(0x99),
+  });
+  const envJson = JSON.stringify(
+    serializeThresholdProof({
+      proof: histProof,
+      mint: USDC_MINT,
+      snapshotKind: "historical",
+      snapshotSlot: histSnap.slot,
+      cmRoot: histSnap.cmRoot,
+      nfRoot: histSnap.nfRoot,
+    }),
+  );
+  const parsedEnv = parseProofEnvelope(envJson);
+  assert.equal(parsedEnv.kind, "threshold_balance");
+  const rebuiltProof = deserializeThresholdProof(parsedEnv.body);
+  assert.equal(
+    verifyMode3ThresholdProof({
+      prover,
+      proof: rebuiltProof,
+      expectedCmRoot: histSnap.cmRoot,
+      expectedNfRoot: histSnap.nfRoot,
+    }).ok,
+    true,
+  );
+  assert.equal(
+    verifyMode3ThresholdProof({
+      prover,
+      proof: rebuiltProof,
+      expectedCmRoot: gmaBefore.cmTree.rootBytes(),
+      expectedNfRoot: gmaBefore.imt.root(),
+    }).ok,
+    false,
+  );
+
+  // Oversized proof envelope rejected BEFORE JSON.parse!
+  assert.throws(() => parseProofEnvelope("x".repeat(MAX_PROOF_ENVELOPE_BYTES + 1)), /exceeds maximum allowed size/i);
+
+  // Automatic RPC verifier fetches finalized PoolState directly (never trusts proof-supplied roots!)
+  const rpcSnapPool = f.pool.slice();
+  rpcSnapPool.set(histSnap.cmRoot, POOL_OFF.CM_ROOT);
+  rpcSnapPool.set(histSnap.nfRoot, POOL_OFF.NF_ROOT);
+  const rpcCheck = await verifyMode3ThresholdProofAgainstRpc({
+    rpc: {
+      async getAccountInfo() {
+        return { data: rpcSnapPool, lamports: 1n, owner: DEFAULT_PROGRAM_ID };
+      },
+    },
+    prover,
+    proof: rebuiltProof,
+  });
+  assert.equal(rpcCheck.ok, true);
+
+  // Pending operation reconciliation detects confirmed op via spentNfs AND Gateway getOperation!
+  const reconciled = await reconcilePendingOperations(
+    [
+      {
+        operationId: "op_spent",
+        cluster: "mainnet-beta",
+        kind: "exit",
+        label: "Exit 250 USDC",
+        mint: USDC_MINT,
+        amountAtomic: "250000000",
+        nullifier0Hex: bytesToHex(nf0),
+        status: "uploading",
+        signatures: [],
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      },
+      {
+        operationId: "op_gw",
+        cluster: "mainnet-beta",
+        kind: "transact",
+        label: "Send 10 USDC",
+        mint: USDC_MINT,
+        amountAtomic: "10000000",
+        status: "uploading",
+        signatures: [],
+        createdAtMs: 1,
+        updatedAtMs: 1,
+      },
+    ],
+    gmaBefore,
+    {
+      async getOperation(id) {
+        if (id === "op_gw") {
+          return {
+            ok: true,
+            operationId: id,
+            kind: "transact",
+            status: "confirmed",
+            signatures: ["sigA", "sigB"],
+            finalSignature: "sigB",
+            slot: 481_900_000,
+            createdAtMs: 1,
+            updatedAtMs: 2,
+          };
+        }
+        return null;
+      },
+    },
+  );
+  assert.equal(reconciled[0].status, "confirmed");
+  assert.equal(reconciled[1].status, "confirmed");
+  assert.equal(reconciled[1].finalSignature, "sigB");
+
+  // Durable Proof Permission persistence survives restart (consumed nonce & revocation preserved!)
+  const ctrl = new WalletPermissionController();
+  const ver = new PermissionProofVerifier();
+  const T = 1_765_800_000;
+  const grant = ctrl.approveGrant({
+    recipient: "Audit Desk",
+    purpose: "Reserves",
+    mint: USDC_MINT,
+    minAmount: 240_000_000n,
+    validFromSec: T,
+    validUntilSec: T + 86_400,
+    proofTtlSec: 300,
+    singleUse: true,
+  });
+  ver.registerGrant(grant);
+  const req = ver.issueRequest({
+    grantId: grant.grantId,
+    nowSec: T,
+    snapshot: { slot: histSnap.slot, cmRoot: histSnap.cmRoot, nfRoot: histSnap.nfRoot },
+  });
+  const ans = ctrl.answerRequest({
+    grantId: grant.grantId,
+    request: req,
+    nowSec: T,
+    prover,
+    spendSk: alice.spendSk,
+    inputs: [
+      {
+        eph: dec.eph,
+        amount: dec.amount,
+        blind4: dec.blind4,
+        leafIdx: 0,
+        merkleSiblings: histSnap.cmTree.path(0),
+        isDummy: false,
+      },
+      randomDummyInput(),
+    ],
+    cmTree: histSnap.cmTree,
+    imt: histSnap.imt,
+    currentSnapshot: { slot: histSnap.slot, cmRoot: histSnap.cmRoot, nfRoot: histSnap.nfRoot },
+  });
+  assert.equal(ans.ok, true);
+  assert.equal(
+    ver.verifyPresentation({
+      presentation: ans.presentation,
+      prover,
+      expectedRecipient: "Audit Desk",
+      expectedPurpose: "Reserves",
+      nowSec: T + 10,
+      trustedSnapshot: { slot: histSnap.slot, cmRoot: histSnap.cmRoot, nfRoot: histSnap.nfRoot },
+    }).ok,
+    true,
+  );
+  // Simulate full server/browser restart via JSON exportState/importState!
+  const verRestarted = PermissionProofVerifier.importState(JSON.parse(JSON.stringify(ver.exportState())));
+  const replayAfterRestart = verRestarted.verifyPresentation({
+    presentation: ans.presentation,
+    prover,
+    expectedRecipient: "Audit Desk",
+    expectedPurpose: "Reserves",
+    nowSec: T + 15,
+    trustedSnapshot: { slot: histSnap.slot, cmRoot: histSnap.cmRoot, nfRoot: histSnap.nfRoot },
+  });
+  assert.equal(replayAfterRestart.ok, false);
+  assert.equal(replayAfterRestart.code, "already_used");
+
+  const ctrlRestarted = WalletPermissionController.importState(JSON.parse(JSON.stringify(ctrl.exportState())));
+  assert.equal(ctrlRestarted.issuedCount(grant.grantId), 1);
+  ctrlRestarted.revokeGrant(grant.grantId, T + 20);
+  const ctrlAfterRevoke = WalletPermissionController.importState(JSON.parse(JSON.stringify(ctrlRestarted.exportState())));
+  assert.equal(ctrlAfterRevoke.getGrant(grant.grantId)?.revokedAtSec, T + 20);
+});

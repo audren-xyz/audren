@@ -6,6 +6,7 @@
 import {
   COMPACT_DEP_MEMO_LEN,
   COMPACT_TX_MEMO_LEN,
+  DEFAULT_PROGRAM_ID,
   DOM,
   IMT_DEPTH,
   IMT_WITNESS_LEN,
@@ -29,7 +30,18 @@ import {
   deriveKb4,
   deriveKb8,
 } from "./memos.js";
-import { bytesEqual, bytesToHex, deriveAssetIdKb, kemIdFromPk, pubkeyBytes, sha256Slices, utf8 } from "./pda.js";
+import {
+  bytesEqual,
+  bytesToHex,
+  deriveAssetIdKb,
+  kemIdFromPk,
+  kemPagePda,
+  ledgerPagePda,
+  poolPda,
+  pubkeyBytes,
+  sha256Slices,
+  utf8,
+} from "./pda.js";
 import {
   computeNoteCmKb,
   computeNullifierKb,
@@ -341,6 +353,34 @@ export interface RecoveredNote {
   nullifier: Uint8Array;
 }
 
+export interface GmaRpcAccountReader {
+  getAccountInfo(address: string, commitment?: string): Promise<{ data: Uint8Array; lamports: bigint; owner: string } | null>;
+  getMultipleAccounts(addresses: string[], commitment?: string): Promise<Array<Uint8Array | null>>;
+}
+
+export interface GmaSyncResult {
+  ledger: GmaLedgerState;
+  poolPda: string;
+  poolData: Uint8Array;
+  ledgerPages: Uint8Array[];
+  kemPages: Array<Uint8Array | null>;
+  ledgerPageSeq: number;
+  kemPageSeq: number;
+  nextBundleIdx: bigint;
+  incremental: boolean;
+  pagesFetched: number;
+}
+
+export interface HistoricalLedgerSnapshot {
+  slot: bigint;
+  recordCount: number;
+  cmRoot: Uint8Array;
+  nfRoot: Uint8Array;
+  cmTree: CommitmentTree;
+  imt: IndexedNullifierTree;
+  spentNfs: Set<string>;
+}
+
 export class GmaLedgerState {
   constructor(
     readonly records: LedgerRecord[],
@@ -350,10 +390,21 @@ export class GmaLedgerState {
     readonly spentNfs: Set<string>,
   ) {}
 
+  /**
+   * Reconstruct and root-verify pool state from raw `PoolState`, `CompactLedgerPage #0..=ledgerSeq`,
+   * and `KemPage #0..=kemSeq` account buffers.
+   *
+   * Fresh-pool vs missing-RPC distinction:
+   * - Passing `[]` when the pool already has bundles fails closed so callers cannot silently skip querying `KemPage #0`.
+   * - Passing `[null]` (exact slot count `kemSeq + 1 === 1` with `null` in slot 0) when `kemSeq === 0` and zero
+   *   ledger `Transact` records reference a KEM capsule succeeds cleanly — representing a fresh self-deposit pool
+   *   where Solana RPC explicitly confirmed `KemPage #0` has never been created on-chain yet.
+   * - Any `null` slot when `kemSeq > 0`, `expSeq > 0`, or `minExpectedKems > 0` fails closed immediately.
+   */
   static fromPagesVerified(
     poolData: Uint8Array,
-    ledgerPages: Uint8Array[],
-    kemPages: Uint8Array[],
+    ledgerPages: ReadonlyArray<Uint8Array>,
+    kemPages: ReadonlyArray<Uint8Array | null | undefined>,
   ): GmaLedgerState {
     if (poolData.length < POOL_LEN || !bytesEqual(poolData.subarray(0, 8), utf8(MAGIC.POOL))) {
       throw new Error("Invalid PoolState");
@@ -451,12 +502,19 @@ export class GmaLedgerState {
 
     if ((expectedBundles > 0n || expectedKemSeq > 0 || minExpectedKems > 0) && kemPages.length !== expectedKemSeq + 1) {
       throw new Error(
-        `Incomplete KemPage sequence: expected ${expectedKemSeq + 1} pages (0..=${expectedKemSeq}), got ${kemPages.length}`,
+        `Incomplete KemPage sequence: expected ${expectedKemSeq + 1} slot(s) (0..=${expectedKemSeq}), got ${kemPages.length}. Query KemPage #0 from RPC and pass null in slot 0 if uninitialized on-chain.`,
       );
     }
     const kems: KemEntry[] = [];
     for (let expSeq = 0; expSeq < kemPages.length; expSeq++) {
       const d = kemPages[expSeq];
+      if (d == null) {
+        if (expSeq === 0 && expectedKemSeq === 0 && minExpectedKems === 0) {
+          // Confirmed absent on-chain on a fresh pool that has not emitted any X-Wing capsule yet.
+          continue;
+        }
+        throw new Error(`Missing KemPage #${expSeq}: expected initialized KemPage account`);
+      }
       if (d.length !== PAGE_LEN || !bytesEqual(d.subarray(0, 8), utf8(MAGIC.KEM_PAGE))) {
         throw new Error(`Invalid KemPage #${expSeq}`);
       }
@@ -485,6 +543,202 @@ export class GmaLedgerState {
     }
 
     return new GmaLedgerState(records, kems, cmTree, imt, spentNfs);
+  }
+
+  /**
+   * Direct zero-indexer cold sync from any ordinary Solana RPC (`getMultipleAccounts`).
+   * Works cleanly on both fresh self-deposit pools (uninitialized `KemPage #0`) and populated pools.
+   */
+  static async syncFromRpc(
+    rpc: GmaRpcAccountReader,
+    programId: string = DEFAULT_PROGRAM_ID,
+    commitment = "confirmed",
+  ): Promise<GmaSyncResult> {
+    const pda = poolPda(programId).address;
+    const poolAcc = await rpc.getAccountInfo(pda, commitment);
+    if (!poolAcc || poolAcc.data.length < POOL_LEN) {
+      throw new Error(`Pool #0 (${pda}) is not initialized.`);
+    }
+    const pdv = new DataView(poolAcc.data.buffer, poolAcc.data.byteOffset, poolAcc.data.byteLength);
+    const nextBundleIdx = pdv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true);
+    const ledgerPageSeq = pdv.getUint32(POOL_OFF.LEDGER_SEQ, true);
+    const kemPageSeq = pdv.getUint32(POOL_OFF.KEM_SEQ, true);
+
+    const lAddrs = Array.from({ length: ledgerPageSeq + 1 }, (_, i) => ledgerPagePda(programId, i).address);
+    const kAddrs = Array.from({ length: kemPageSeq + 1 }, (_, i) => kemPagePda(programId, i).address);
+    const allAddrs = [...lAddrs, ...kAddrs];
+    const allRaw: Array<Uint8Array | null> = [];
+    for (let i = 0; i < allAddrs.length; i += 100) {
+      const chunk = await rpc.getMultipleAccounts(allAddrs.slice(i, i + 100), commitment);
+      allRaw.push(...chunk);
+    }
+
+    const ledgerPages: Uint8Array[] = [];
+    for (let i = 0; i < lAddrs.length; i++) {
+      const raw = allRaw[i];
+      if (!raw) {
+        if (i === 0 && ledgerPageSeq === 0 && nextBundleIdx === 0n) continue;
+        throw new Error(`Incomplete pool sync: CompactLedgerPage #${i} missing from RPC.`);
+      }
+      ledgerPages.push(raw);
+    }
+    const kemPages: Array<Uint8Array | null> = allRaw.slice(lAddrs.length, lAddrs.length + kAddrs.length);
+    const ledger = GmaLedgerState.fromPagesVerified(poolAcc.data, ledgerPages, kemPages);
+    return {
+      ledger,
+      poolPda: pda,
+      poolData: poolAcc.data,
+      ledgerPages,
+      kemPages,
+      ledgerPageSeq,
+      kemPageSeq,
+      nextBundleIdx,
+      incremental: false,
+      pagesFetched: allAddrs.length,
+    };
+  }
+
+  /**
+   * Warm / incremental `gMA` sync: fetches ONLY `PoolState` plus the active and newly rolled pages
+   * since `prev`, verifies BOTH consensus roots against on-chain `PoolState`, and automatically
+   * falls back to a full cold rescan on reorg or root divergence.
+   */
+  static async syncIncrementalFromRpc(
+    prev: GmaSyncResult | null,
+    rpc: GmaRpcAccountReader,
+    programId: string = DEFAULT_PROGRAM_ID,
+    commitment = "confirmed",
+  ): Promise<GmaSyncResult> {
+    if (!prev || prev.poolData.length < POOL_LEN) {
+      return GmaLedgerState.syncFromRpc(rpc, programId, commitment);
+    }
+    const pda = poolPda(programId).address;
+    const poolAcc = await rpc.getAccountInfo(pda, commitment);
+    if (!poolAcc || poolAcc.data.length < POOL_LEN) {
+      throw new Error(`Pool #0 (${pda}) is not initialized.`);
+    }
+    const pdv = new DataView(poolAcc.data.buffer, poolAcc.data.byteOffset, poolAcc.data.byteLength);
+    const nextBundleIdx = pdv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true);
+    const ledgerPageSeq = pdv.getUint32(POOL_OFF.LEDGER_SEQ, true);
+    const kemPageSeq = pdv.getUint32(POOL_OFF.KEM_SEQ, true);
+
+    // Fast path: identical roots and counters -> 0 page fetches!
+    if (
+      nextBundleIdx === prev.nextBundleIdx &&
+      ledgerPageSeq === prev.ledgerPageSeq &&
+      kemPageSeq === prev.kemPageSeq &&
+      bytesEqual(
+        poolAcc.data.subarray(POOL_OFF.CM_ROOT, POOL_OFF.CM_ROOT + 32),
+        prev.poolData.subarray(POOL_OFF.CM_ROOT, POOL_OFF.CM_ROOT + 32),
+      ) &&
+      bytesEqual(
+        poolAcc.data.subarray(POOL_OFF.NF_ROOT, POOL_OFF.NF_ROOT + 32),
+        prev.poolData.subarray(POOL_OFF.NF_ROOT, POOL_OFF.NF_ROOT + 32),
+      )
+    ) {
+      return { ...prev, poolData: poolAcc.data, incremental: true, pagesFetched: 0 };
+    }
+
+    // Reorg / rollback check -> full cold rescan.
+    if (
+      nextBundleIdx < prev.nextBundleIdx ||
+      ledgerPageSeq < prev.ledgerPageSeq ||
+      kemPageSeq < prev.kemPageSeq ||
+      prev.ledgerPages.length === 0
+    ) {
+      return GmaLedgerState.syncFromRpc(rpc, programId, commitment);
+    }
+
+    const startLedger = Math.max(0, prev.ledgerPages.length - 1);
+    const startKem = Math.max(0, prev.kemPages.length - 1);
+    const lAddrs = Array.from(
+      { length: ledgerPageSeq - startLedger + 1 },
+      (_, idx) => ledgerPagePda(programId, startLedger + idx).address,
+    );
+    const kAddrs = Array.from(
+      { length: kemPageSeq - startKem + 1 },
+      (_, idx) => kemPagePda(programId, startKem + idx).address,
+    );
+    const fetchAddrs = [...lAddrs, ...kAddrs];
+    const fetched: Array<Uint8Array | null> = [];
+    for (let i = 0; i < fetchAddrs.length; i += 100) {
+      fetched.push(...(await rpc.getMultipleAccounts(fetchAddrs.slice(i, i + 100), commitment)));
+    }
+
+    const mergedLedger = prev.ledgerPages.slice(0, startLedger);
+    for (let i = 0; i < lAddrs.length; i++) {
+      const raw = fetched[i];
+      if (!raw) return GmaLedgerState.syncFromRpc(rpc, programId, commitment);
+      mergedLedger.push(raw);
+    }
+    const mergedKem: Array<Uint8Array | null> = prev.kemPages.slice(0, startKem);
+    for (let i = 0; i < kAddrs.length; i++) {
+      mergedKem.push(fetched[lAddrs.length + i] ?? null);
+    }
+
+    try {
+      const ledger = GmaLedgerState.fromPagesVerified(poolAcc.data, mergedLedger, mergedKem);
+      return {
+        ledger,
+        poolPda: pda,
+        poolData: poolAcc.data,
+        ledgerPages: mergedLedger,
+        kemPages: mergedKem,
+        ledgerPageSeq,
+        kemPageSeq,
+        nextBundleIdx,
+        incremental: true,
+        pagesFetched: fetchAddrs.length,
+      };
+    } catch {
+      // Any inconsistency triggers an automatic full cold verification rescan.
+      return GmaLedgerState.syncFromRpc(rpc, programId, commitment);
+    }
+  }
+
+  /**
+   * Reconstruct the exact historical `(cmRoot, nfRoot, cmTree, imt)` after the first `recordCount`
+   * verified ledger records — enabling zero-TX historical balance proofs against an agreed finalized
+   * snapshot even after the underlying notes have since been spent.
+   */
+  reconstructHistoricalSnapshot(recordCount: number, slot = 0n): HistoricalLedgerSnapshot {
+    if (!Number.isInteger(recordCount) || recordCount < 0 || recordCount > this.records.length) {
+      throw new RangeError(`recordCount must be in 0..=${this.records.length}, got ${recordCount}`);
+    }
+    const cmTree = new CommitmentTree();
+    const imt = new IndexedNullifierTree();
+    const spentNfs = new Set<string>();
+    const z0 = zeroDigestAt(0);
+    for (let i = 0; i < recordCount; i++) {
+      const r = this.records[i];
+      if (r.kind === "deposit") {
+        cmTree.appendBundle(digestFromBytes(r.cm0)!, z0, z0);
+      } else if (r.kind === "transact") {
+        imt.insert(r.nf0);
+        imt.insert(r.nf1);
+        spentNfs.add(bytesToHex(r.nf0));
+        spentNfs.add(bytesToHex(r.nf1));
+        cmTree.appendBundle(
+          r.nOut >= 1 ? digestFromBytes(r.cms[0])! : z0,
+          r.nOut >= 2 ? digestFromBytes(r.cms[1])! : z0,
+          r.nOut >= 3 ? digestFromBytes(r.cms[2])! : z0,
+        );
+      } else {
+        imt.insert(r.nf0);
+        imt.insert(r.nf1);
+        spentNfs.add(bytesToHex(r.nf0));
+        spentNfs.add(bytesToHex(r.nf1));
+      }
+    }
+    return {
+      slot,
+      recordCount,
+      cmRoot: cmTree.rootBytes(),
+      nfRoot: imt.root(),
+      cmTree,
+      imt,
+      spentNfs,
+    };
   }
 }
 

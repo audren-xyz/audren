@@ -17,11 +17,16 @@
  */
 
 import { DEFAULT_PROGRAM_ID } from "./constants.js";
-import { generateMode3ThresholdProof, verifyMode3ThresholdProof, type ThresholdBalanceProof } from "./disclosure.js";
+import {
+  fetchFinalizedPoolSnapshot,
+  generateMode3ThresholdProof,
+  verifyMode3ThresholdProof,
+  type ThresholdBalanceProof,
+} from "./disclosure.js";
 import { base58Decode, bytesEqual, bytesToHex, deriveAssetIdKb, hexToBytes, poolPda, sha256Slices, utf8 } from "./pda.js";
 import { digestToBytes, type DigestKb } from "./poseidon2.js";
 import type { AudrenWasmProver, WasmInputWitness } from "./prover-entry.js";
-import type { CommitmentTree, IndexedNullifierTree } from "./trees.js";
+import type { CommitmentTree, GmaRpcAccountReader, IndexedNullifierTree } from "./trees.js";
 
 export const DOM_PERMISSION_CHALLENGE = "audren/pq/disclose_perm/v1|";
 
@@ -436,6 +441,36 @@ export class WalletPermissionController {
       },
     };
   }
+
+  /** Export durable JSON-safe snapshot of all wallet permission grants, issued counters, and revocations. */
+  exportState(): SerializedPermissionControllerState {
+    return {
+      version: "audren-permission-store/v1",
+      grants: Array.from(this.grants.values()).map(serializeGrant),
+      issuedCounts: Object.fromEntries(this.issuedCounts.entries()),
+      issuedPeriods: Array.from(this.issuedPeriods.values()),
+    };
+  }
+
+  /** Restore a `WalletPermissionController` cleanly across page reloads or process restarts. */
+  static importState(raw: unknown): WalletPermissionController {
+    const ctrl = new WalletPermissionController();
+    if (!raw || typeof raw !== "object") return ctrl;
+    const st = raw as SerializedPermissionControllerState;
+    if (st.version !== "audren-permission-store/v1" || !Array.isArray(st.grants)) return ctrl;
+    for (const sg of st.grants) {
+      const g = deserializeGrant(sg);
+      const key = bytesToHex(g.grantId);
+      ctrl.grants.set(key, g);
+      ctrl.issuedCounts.set(key, Number(st.issuedCounts?.[key] ?? 0));
+    }
+    if (Array.isArray(st.issuedPeriods)) {
+      for (const p of st.issuedPeriods) {
+        if (typeof p === "string") ctrl.issuedPeriods.add(p);
+      }
+    }
+    return ctrl;
+  }
 }
 
 /**
@@ -573,6 +608,163 @@ export class PermissionProofVerifier {
     this.consumedCounts.set(key, used + 1);
     return { ok: true };
   }
+
+  /**
+   * Fetch live finalized Solana `PoolState` roots directly from RPC and verify a live permission presentation
+   * without ever trusting roots embedded in the presentation!
+   */
+  async verifyPresentationAgainstRpc(params: {
+    rpc: Pick<GmaRpcAccountReader, "getAccountInfo">;
+    presentation: PermissionedHoldingsProof;
+    prover: AudrenWasmProver;
+    expectedRecipient: string;
+    expectedPurpose?: string;
+    nowSec?: number;
+    commitment?: string;
+  }): Promise<PermissionVerdict> {
+    const grant = this.grants.get(bytesToHex(params.presentation.grantId));
+    if (!grant) return { ok: false, code: "unknown_grant", reason: "Unknown permission grant" };
+    const snap = await fetchFinalizedPoolSnapshot(params.rpc, {
+      cluster: grant.cluster,
+      programId: grant.programId,
+      commitment: params.commitment ?? "finalized",
+    });
+    return this.verifyPresentation({
+      presentation: params.presentation,
+      prover: params.prover,
+      expectedRecipient: params.expectedRecipient,
+      expectedPurpose: params.expectedPurpose,
+      nowSec: params.nowSec ?? Math.floor(Date.now() / 1000),
+      trustedSnapshot: {
+        slot: params.presentation.request.snapshot.slot,
+        cmRoot: snap.cmRoot,
+        nfRoot: snap.nfRoot,
+      },
+    });
+  }
+
+  /** Export durable JSON-safe snapshot of registered grants, consumed one-time nonces, and cadence periods. */
+  exportState(): SerializedPermissionVerifierState {
+    return {
+      version: "audren-permission-verifier/v1",
+      grants: Array.from(this.grants.values()).map(serializeGrant),
+      consumedNonces: Array.from(this.consumedNonces.values()),
+      consumedPeriods: Array.from(this.consumedPeriods.values()),
+      consumedCounts: Object.fromEntries(this.consumedCounts.entries()),
+    };
+  }
+
+  /** Restore a `PermissionProofVerifier` across process restarts without ever forgetting redeemed nonces or revocations! */
+  static importState(raw: unknown): PermissionProofVerifier {
+    const ver = new PermissionProofVerifier();
+    if (!raw || typeof raw !== "object") return ver;
+    const st = raw as SerializedPermissionVerifierState;
+    if (st.version !== "audren-permission-verifier/v1" || !Array.isArray(st.grants)) return ver;
+    for (const sg of st.grants) {
+      const g = deserializeGrant(sg);
+      const key = bytesToHex(g.grantId);
+      ver.grants.set(key, g);
+      ver.consumedCounts.set(key, Number(st.consumedCounts?.[key] ?? 0));
+    }
+    if (Array.isArray(st.consumedNonces)) {
+      for (const n of st.consumedNonces) if (typeof n === "string") ver.consumedNonces.add(n);
+    }
+    if (Array.isArray(st.consumedPeriods)) {
+      for (const p of st.consumedPeriods) if (typeof p === "string") ver.consumedPeriods.add(p);
+    }
+    return ver;
+  }
+}
+
+export interface SerializedPermissionGrant {
+  grantIdHex: string;
+  cluster: string;
+  programId: string;
+  poolPda: string;
+  recipient: string;
+  purpose: string;
+  mint: string;
+  minAmountAtomic: string;
+  validFromSec: number;
+  validUntilSec: number | null;
+  cadenceSec: number;
+  maxUses: number | null;
+  proofTtlSec: number;
+  snapshotKind: SnapshotKind;
+  historicalSnapshot?: { slot: string; cmRootHex: string; nfRootHex: string };
+  singleUse: boolean;
+  revokedAtSec: number | null;
+}
+
+export interface SerializedPermissionControllerState {
+  version: "audren-permission-store/v1";
+  grants: SerializedPermissionGrant[];
+  issuedCounts: Record<string, number>;
+  issuedPeriods: string[];
+}
+
+export interface SerializedPermissionVerifierState {
+  version: "audren-permission-verifier/v1";
+  grants: SerializedPermissionGrant[];
+  consumedNonces: string[];
+  consumedPeriods: string[];
+  consumedCounts: Record<string, number>;
+}
+
+function serializeGrant(g: ProofPermissionGrant): SerializedPermissionGrant {
+  return {
+    grantIdHex: bytesToHex(g.grantId),
+    cluster: g.cluster,
+    programId: g.programId,
+    poolPda: g.poolPda,
+    recipient: g.recipient,
+    purpose: g.purpose,
+    mint: g.mint,
+    minAmountAtomic: g.minAmount.toString(),
+    validFromSec: g.validFromSec,
+    validUntilSec: g.validUntilSec,
+    cadenceSec: g.cadenceSec,
+    maxUses: g.maxUses,
+    proofTtlSec: g.proofTtlSec,
+    snapshotKind: g.snapshotKind,
+    historicalSnapshot: g.historicalSnapshot
+      ? {
+          slot: g.historicalSnapshot.slot.toString(),
+          cmRootHex: bytesToHex(g.historicalSnapshot.cmRoot),
+          nfRootHex: bytesToHex(g.historicalSnapshot.nfRoot),
+        }
+      : undefined,
+    singleUse: g.singleUse,
+    revokedAtSec: g.revokedAtSec,
+  };
+}
+
+function deserializeGrant(s: SerializedPermissionGrant): ProofPermissionGrant {
+  return {
+    grantId: hexToGrantId(s.grantIdHex),
+    cluster: s.cluster,
+    programId: s.programId,
+    poolPda: s.poolPda,
+    recipient: s.recipient,
+    purpose: s.purpose,
+    mint: s.mint,
+    minAmount: BigInt(s.minAmountAtomic),
+    validFromSec: s.validFromSec,
+    validUntilSec: s.validUntilSec,
+    cadenceSec: s.cadenceSec,
+    maxUses: s.maxUses,
+    proofTtlSec: s.proofTtlSec,
+    snapshotKind: s.snapshotKind,
+    historicalSnapshot: s.historicalSnapshot
+      ? {
+          slot: BigInt(s.historicalSnapshot.slot),
+          cmRoot: hexToBytes(s.historicalSnapshot.cmRootHex),
+          nfRoot: hexToBytes(s.historicalSnapshot.nfRootHex),
+        }
+      : undefined,
+    singleUse: s.singleUse,
+    revokedAtSec: s.revokedAtSec,
+  };
 }
 
 export function hexToGrantId(hex: string): Uint8Array {

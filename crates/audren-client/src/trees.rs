@@ -239,13 +239,26 @@ impl GmaLedgerState {
         ledger_pages: &[&[u8]],
         kem_pages: &[&[u8]],
     ) -> Result<Self, &'static str> {
+        let opt_kems: Vec<Option<&[u8]>> = kem_pages.iter().copied().map(Some).collect();
+        Self::from_pages_inner(pool_data, ledger_pages, &opt_kems, true)
+    }
+
+    /// Reconstruct full state when `KemPage` slots come directly from RPC `getMultipleAccounts` (`Option<&[u8]>`).
+    /// Distinguishes an uninitialized `KemPage #0` (`&[None]` when `kem_seq == 0 && min_expected_kems == 0`)
+    /// from an accidentally omitted page (`&[]`), while failing closed on any missing page when `kem_seq > 0`
+    /// or any ledger `Transact` record references a KEM capsule.
+    pub fn from_pages_verified_optional(
+        pool_data: &[u8],
+        ledger_pages: &[&[u8]],
+        kem_pages: &[Option<&[u8]>],
+    ) -> Result<Self, &'static str> {
         Self::from_pages_inner(pool_data, ledger_pages, kem_pages, true)
     }
 
     fn from_pages_inner(
         pool_data: &[u8],
         ledger_pages: &[&[u8]],
-        kem_pages: &[&[u8]],
+        kem_pages: &[Option<&[u8]>],
         require_kems: bool,
     ) -> Result<Self, &'static str> {
         if pool_data.len() < POOL_LEN || pool_data[0..8] != MAGIC_POOL {
@@ -355,7 +368,14 @@ impl GmaLedgerState {
             return Err("incomplete KemPage sequence");
         }
         let mut kems = Vec::new();
-        for (expected_seq, d) in kem_pages.iter().enumerate() {
+        for (expected_seq, opt_d) in kem_pages.iter().enumerate() {
+            let Some(d) = opt_d else {
+                if expected_seq == 0 && expected_kem_seq == 0 && min_expected_kems == 0 {
+                    // Explicitly confirmed uninitialized on-chain on a fresh self-deposit pool.
+                    continue;
+                }
+                return Err("missing KemPage account");
+            };
             if d.len() != PAGE_LEN || d[0..8] != MAGIC_KEM_PAGE {
                 return Err("invalid KemPage");
             }

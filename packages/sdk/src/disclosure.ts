@@ -7,11 +7,33 @@
  * `ctx_hash` PLUS Depth-30 SHA-256 IMT non-membership witnesses verified against live `PoolState`!
  */
 
-import { DOM, IMT_WITNESS_LEN, PUB_INPUT_LEN, SW_MODE } from "./constants.js";
-import { bytesEqual, concatBytes, sha256Slices, utf8 } from "./pda.js";
-import { digestToBytes, type DigestKb } from "./poseidon2.js";
+import {
+  DEFAULT_PROGRAM_ID,
+  DOM,
+  IMT_WITNESS_LEN,
+  MAGIC,
+  POOL_LEN,
+  POOL_OFF,
+  PUB_INPUT_LEN,
+  SW_MODE,
+  TREE_DEPTH,
+} from "./constants.js";
+import { bytesEqual, bytesToHex, concatBytes, deriveAssetIdKb, hexToBytes, poolPda, sha256Slices, utf8 } from "./pda.js";
+import {
+  computeNoteCmKb,
+  digestFromBytes,
+  digestToBytes,
+  merkleCompressKb,
+  type DigestKb,
+} from "./poseidon2.js";
 import type { AudrenWasmProver, WasmInputWitness } from "./prover-entry.js";
-import { IndexedNullifierTree, verifyImtNonMembership } from "./trees.js";
+import {
+  CommitmentTree,
+  IndexedNullifierTree,
+  verifyImtNonMembership,
+  type GmaLedgerState,
+  type GmaRpcAccountReader,
+} from "./trees.js";
 
 export interface ThresholdBalanceProof {
   proofBytes: Uint8Array;
@@ -152,3 +174,367 @@ export function verifyMode3ThresholdProof(params: {
 }
 
 export { concatBytes };
+
+// =============================================================================
+// Mode 1 Portable Payment Receipt (`audren-receipt/v1`) — SURVIVES SPENDING!
+// =============================================================================
+
+export const PAYMENT_RECEIPT_VERSION = "audren-receipt/v1" as const;
+export const PROOF_ENVELOPE_VERSION = "audren-proof-envelope/v1" as const;
+export const MAX_PROOF_ENVELOPE_BYTES = 256 * 1024; // 256 KiB hard pre-parse cap
+
+export interface PaymentReceiptEnvelope {
+  version: typeof PAYMENT_RECEIPT_VERSION;
+  cluster: string;
+  programId: string;
+  poolPda: string;
+  bidx: string;
+  slot: 0 | 1 | 2;
+  leafIdx: number;
+  mint: string;
+  assetIdHex: string;
+  amountAtomic: string;
+  recipientStealthHex: string;
+  blind4: [number, number, number, number];
+  commitmentHex: string;
+  merklePathHex: string[];
+  cmRootHex: string;
+  txSignature?: string;
+  createdAtMs: number;
+}
+
+export interface PaymentReceiptVerdict {
+  ok: boolean;
+  /** True when checked against a live ledger where the note's commitment remains immutable even if spent. */
+  survivedSpend: boolean;
+  reason?: string;
+}
+
+/**
+ * Create a portable Mode 1 payment receipt proving that one exact output commitment settled
+ * inside the Commitment Tree for `(mint, amountAtomic)` — remains verifiable even after the
+ * recipient has spent or swept the note, without revealing any spending or viewing keys!
+ *
+ * Boundary: proves settled on-chain value for this specific output; does not by itself prove
+ * payer/payee real-world identity or an external invoice number.
+ */
+export function createPaymentReceipt(params: {
+  cluster?: string;
+  programId?: string;
+  bidx: bigint;
+  slot: 0 | 1 | 2;
+  mint: string;
+  amount: bigint;
+  recipientStealth: DigestKb;
+  blind4: Uint32Array;
+  cmTree: CommitmentTree;
+  txSignature?: string;
+  nowMs?: number;
+}): PaymentReceiptEnvelope {
+  if (params.blind4.length !== 4) throw new RangeError("blind4 must have 4 u32 limbs");
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const leafIdx = Number(params.bidx) * 4 + params.slot;
+  const assetId = deriveAssetIdKb(params.mint);
+  const cm = computeNoteCmKb(params.recipientStealth, assetId, params.amount, params.blind4);
+  const cmBytes = digestToBytes(cm);
+  const onTree = digestToBytes(params.cmTree.get(0, BigInt(leafIdx)));
+  if (!bytesEqual(cmBytes, onTree)) {
+    throw new Error(`Computed output commitment does not match CommitmentTree leaf #${leafIdx}`);
+  }
+  const path = params.cmTree.path(leafIdx).map((d) => bytesToHex(digestToBytes(d)));
+  return {
+    version: PAYMENT_RECEIPT_VERSION,
+    cluster: params.cluster ?? "mainnet-beta",
+    programId: pid,
+    poolPda: poolPda(pid).address,
+    bidx: params.bidx.toString(),
+    slot: params.slot,
+    leafIdx,
+    mint: params.mint,
+    assetIdHex: bytesToHex(digestToBytes(assetId)),
+    amountAtomic: params.amount.toString(),
+    recipientStealthHex: bytesToHex(digestToBytes(params.recipientStealth)),
+    blind4: [params.blind4[0] >>> 0, params.blind4[1] >>> 0, params.blind4[2] >>> 0, params.blind4[3] >>> 0],
+    commitmentHex: bytesToHex(cmBytes),
+    merklePathHex: path,
+    cmRootHex: bytesToHex(params.cmTree.rootBytes()),
+    txSignature: params.txSignature,
+    createdAtMs: params.nowMs ?? Date.now(),
+  };
+}
+
+/**
+ * Verify a portable Mode 1 payment receipt against EITHER:
+ * - a verified `GmaLedgerState` (confirms exact on-chain ledger record inclusion at `(bidx, slot)` —
+ *   succeeds even if the recipient later spent or swept the note!), OR
+ * - an independently trusted finalized `cmRoot` (stateless Depth-31 `Poseidon2-KB` Merkle inclusion check).
+ */
+export function verifyPaymentReceipt(
+  receipt: PaymentReceiptEnvelope,
+  trust: {
+    ledger?: GmaLedgerState;
+    trustedCmRoot?: Uint8Array;
+    expectedMint?: string;
+    expectedMinAmount?: bigint;
+    expectedCluster?: string;
+    expectedProgramId?: string;
+  },
+): PaymentReceiptVerdict {
+  if (!receipt || receipt.version !== PAYMENT_RECEIPT_VERSION) {
+    return { ok: false, survivedSpend: false, reason: "Unsupported receipt version" };
+  }
+  if (trust.expectedCluster && receipt.cluster !== trust.expectedCluster) {
+    return { ok: false, survivedSpend: false, reason: `Cluster mismatch (${receipt.cluster} != ${trust.expectedCluster})` };
+  }
+  if (trust.expectedProgramId && receipt.programId !== trust.expectedProgramId) {
+    return { ok: false, survivedSpend: false, reason: "Program ID mismatch" };
+  }
+  if (trust.expectedMint && receipt.mint !== trust.expectedMint) {
+    return { ok: false, survivedSpend: false, reason: "Mint mismatch" };
+  }
+  let amount: bigint;
+  let bidx: bigint;
+  try {
+    amount = BigInt(receipt.amountAtomic);
+    bidx = BigInt(receipt.bidx);
+  } catch {
+    return { ok: false, survivedSpend: false, reason: "Invalid integer fields in receipt" };
+  }
+  if (amount <= 0n) return { ok: false, survivedSpend: false, reason: "Receipt amount must be > 0" };
+  if (trust.expectedMinAmount !== undefined && amount < trust.expectedMinAmount) {
+    return { ok: false, survivedSpend: false, reason: `Receipt amount (${amount}) below minimum (${trust.expectedMinAmount})` };
+  }
+  if (receipt.slot !== 0 && receipt.slot !== 1 && receipt.slot !== 2) {
+    return { ok: false, survivedSpend: false, reason: "Invalid bundle slot" };
+  }
+  if (receipt.leafIdx !== Number(bidx) * 4 + receipt.slot) {
+    return { ok: false, survivedSpend: false, reason: "leafIdx does not match bidx * 4 + slot" };
+  }
+
+  const expectedAsset = deriveAssetIdKb(receipt.mint);
+  if (bytesToHex(digestToBytes(expectedAsset)) !== receipt.assetIdHex.toLowerCase()) {
+    return { ok: false, survivedSpend: false, reason: "Asset ID does not match mint" };
+  }
+  const stealth = digestFromBytes(hexToBytes(receipt.recipientStealthHex));
+  if (!stealth || !Array.isArray(receipt.blind4) || receipt.blind4.length !== 4) {
+    return { ok: false, survivedSpend: false, reason: "Invalid stealth key or blinding limbs" };
+  }
+  const cm = computeNoteCmKb(stealth, expectedAsset, amount, new Uint32Array(receipt.blind4));
+  const cmBytes = digestToBytes(cm);
+  if (bytesToHex(cmBytes) !== receipt.commitmentHex.toLowerCase()) {
+    return { ok: false, survivedSpend: false, reason: "Commitment preimage mismatch" };
+  }
+
+  // Verify Depth-31 Merkle proof up to `receipt.cmRootHex` (and against trustedCmRoot if supplied)
+  if (!Array.isArray(receipt.merklePathHex) || receipt.merklePathHex.length !== TREE_DEPTH) {
+    return { ok: false, survivedSpend: false, reason: `Expected ${TREE_DEPTH} Merkle siblings` };
+  }
+  let cur: DigestKb = cm;
+  let idx = BigInt(receipt.leafIdx);
+  for (let lvl = 0; lvl < TREE_DEPTH; lvl++) {
+    const sib = digestFromBytes(hexToBytes(receipt.merklePathHex[lvl]));
+    if (!sib) return { ok: false, survivedSpend: false, reason: `Invalid Merkle sibling at level ${lvl}` };
+    cur = (idx & 1n) === 0n ? merkleCompressKb(cur, sib) : merkleCompressKb(sib, cur);
+    idx >>= 1n;
+  }
+  const computedRoot = digestToBytes(cur);
+  if (bytesToHex(computedRoot) !== receipt.cmRootHex.toLowerCase()) {
+    return { ok: false, survivedSpend: false, reason: "Merkle inclusion path does not match receipt cmRootHex" };
+  }
+
+  if (trust.ledger) {
+    const match = trust.ledger.records.find(
+      (r) =>
+        (r.kind === "deposit" && r.bidx === bidx && receipt.slot === 0 && bytesEqual(r.cm0, cmBytes)) ||
+        (r.kind === "transact" &&
+          r.bidx === bidx &&
+          receipt.slot < r.nOut &&
+          bytesEqual(r.cms[receipt.slot], cmBytes)),
+    );
+    if (!match) {
+      return { ok: false, survivedSpend: false, reason: "Output commitment not found at (bidx, slot) in verified ledger" };
+    }
+    return { ok: true, survivedSpend: true };
+  }
+
+  if (trust.trustedCmRoot) {
+    if (!bytesEqual(computedRoot, trust.trustedCmRoot)) {
+      return { ok: false, survivedSpend: false, reason: "Receipt Merkle root does not match trusted on-chain cmRoot" };
+    }
+    return { ok: true, survivedSpend: true };
+  }
+
+  return {
+    ok: false,
+    survivedSpend: false,
+    reason: "Supply either a verified `ledger` or an independently trusted `trustedCmRoot` to verify inclusion",
+  };
+}
+
+// =============================================================================
+// Automatic Finalized RPC Pool Observation & Current-State Mode 3 Verifier
+// =============================================================================
+
+export interface FinalizedPoolSnapshot {
+  cluster: string;
+  programId: string;
+  poolPda: string;
+  nextBundleIdx: bigint;
+  cmRoot: Uint8Array;
+  nfRoot: Uint8Array;
+}
+
+/**
+ * Fetch an authoritative `PoolState` snapshot directly from Solana RPC (defaults to `"finalized"`).
+ * Verifiers should ALWAYS call this instead of trusting roots embedded inside an untrusted proof!
+ */
+export async function fetchFinalizedPoolSnapshot(
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
+  opts?: { cluster?: string; programId?: string; commitment?: string },
+): Promise<FinalizedPoolSnapshot> {
+  const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const pda = poolPda(pid).address;
+  const acc = await rpc.getAccountInfo(pda, opts?.commitment ?? "finalized");
+  if (!acc || acc.data.length < POOL_LEN || !bytesEqual(acc.data.subarray(0, 8), utf8(MAGIC.POOL))) {
+    throw new Error(`PoolState account (${pda}) missing or invalid on RPC`);
+  }
+  const dv = new DataView(acc.data.buffer, acc.data.byteOffset, acc.data.byteLength);
+  return {
+    cluster: opts?.cluster ?? "mainnet-beta",
+    programId: pid,
+    poolPda: pda,
+    nextBundleIdx: dv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true),
+    cmRoot: acc.data.slice(POOL_OFF.CM_ROOT, POOL_OFF.CM_ROOT + 32),
+    nfRoot: acc.data.slice(POOL_OFF.NF_ROOT, POOL_OFF.NF_ROOT + 32),
+  };
+}
+
+/** Fetch finalized Solana roots directly from RPC and verify a Mode 3 Threshold Balance Proof against live chain state. */
+export async function verifyMode3ThresholdProofAgainstRpc(params: {
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">;
+  prover: AudrenWasmProver;
+  proof: ThresholdBalanceProof;
+  cluster?: string;
+  programId?: string;
+  commitment?: string;
+}): Promise<{ ok: boolean; snapshot: FinalizedPoolSnapshot; reason?: string }> {
+  const snapshot = await fetchFinalizedPoolSnapshot(params.rpc, {
+    cluster: params.cluster,
+    programId: params.programId,
+    commitment: params.commitment ?? "finalized",
+  });
+  const res = verifyMode3ThresholdProof({
+    prover: params.prover,
+    proof: params.proof,
+    expectedCmRoot: snapshot.cmRoot,
+    expectedNfRoot: snapshot.nfRoot,
+  });
+  return { ...res, snapshot };
+}
+
+// =============================================================================
+// Portable Versioned Proof Envelope (`audren-proof-envelope/v1`) — Body/File Transport
+// =============================================================================
+
+function bytesToB64(b: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s);
+}
+
+function b64ToBytes(s: string): Uint8Array {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export interface SerializedThresholdProofBody {
+  cluster: string;
+  programId: string;
+  poolPda: string;
+  mint: string;
+  snapshotKind: "live" | "historical";
+  snapshotSlot: string;
+  cmRootHex: string;
+  nfRootHex: string;
+  thresholdAtomic: string;
+  assetIdHex: string;
+  challengeHex: string;
+  proofBase64: string;
+  pubInputsBase64: string;
+  imtWitness0Base64: string;
+  imtWitness1Base64: string;
+}
+
+export type PortableProofEnvelope =
+  | { version: typeof PROOF_ENVELOPE_VERSION; kind: "payment_receipt"; receipt: PaymentReceiptEnvelope }
+  | { version: typeof PROOF_ENVELOPE_VERSION; kind: "threshold_balance"; body: SerializedThresholdProofBody };
+
+export function serializeThresholdProof(params: {
+  proof: ThresholdBalanceProof;
+  mint: string;
+  cluster?: string;
+  programId?: string;
+  snapshotKind?: "live" | "historical";
+  snapshotSlot?: bigint;
+  cmRoot: Uint8Array;
+  nfRoot: Uint8Array;
+}): PortableProofEnvelope {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  return {
+    version: PROOF_ENVELOPE_VERSION,
+    kind: "threshold_balance",
+    body: {
+      cluster: params.cluster ?? "mainnet-beta",
+      programId: pid,
+      poolPda: poolPda(pid).address,
+      mint: params.mint,
+      snapshotKind: params.snapshotKind ?? "live",
+      snapshotSlot: (params.snapshotSlot ?? 0n).toString(),
+      cmRootHex: bytesToHex(params.cmRoot),
+      nfRootHex: bytesToHex(params.nfRoot),
+      thresholdAtomic: params.proof.threshold.toString(),
+      assetIdHex: bytesToHex(params.proof.assetId),
+      challengeHex: bytesToHex(params.proof.challenge),
+      proofBase64: bytesToB64(params.proof.proofBytes),
+      pubInputsBase64: bytesToB64(params.proof.pubInputsBytes),
+      imtWitness0Base64: bytesToB64(params.proof.imtWitness0),
+      imtWitness1Base64: bytesToB64(params.proof.imtWitness1),
+    },
+  };
+}
+
+export function deserializeThresholdProof(body: SerializedThresholdProofBody): ThresholdBalanceProof {
+  return {
+    proofBytes: b64ToBytes(body.proofBase64),
+    pubInputsBytes: b64ToBytes(body.pubInputsBase64),
+    imtWitness0: b64ToBytes(body.imtWitness0Base64),
+    imtWitness1: b64ToBytes(body.imtWitness1Base64),
+    threshold: BigInt(body.thresholdAtomic),
+    assetId: hexToBytes(body.assetIdHex),
+    challenge: hexToBytes(body.challengeHex),
+  };
+}
+
+export function serializePaymentReceiptEnvelope(receipt: PaymentReceiptEnvelope): PortableProofEnvelope {
+  return { version: PROOF_ENVELOPE_VERSION, kind: "payment_receipt", receipt };
+}
+
+/** Parse and validate a portable proof envelope JSON string, enforcing `MAX_PROOF_ENVELOPE_BYTES` BEFORE `JSON.parse`. */
+export function parseProofEnvelope(jsonText: string): PortableProofEnvelope {
+  if (typeof jsonText !== "string" || jsonText.length === 0) {
+    throw new Error("Empty proof envelope");
+  }
+  if (jsonText.length > MAX_PROOF_ENVELOPE_BYTES) {
+    throw new Error(`Proof envelope (${jsonText.length} bytes) exceeds maximum allowed size (${MAX_PROOF_ENVELOPE_BYTES} bytes)`);
+  }
+  const parsed = JSON.parse(jsonText) as PortableProofEnvelope;
+  if (!parsed || parsed.version !== PROOF_ENVELOPE_VERSION) {
+    throw new Error(`Unsupported proof envelope version (expected ${PROOF_ENVELOPE_VERSION})`);
+  }
+  if (parsed.kind !== "payment_receipt" && parsed.kind !== "threshold_balance") {
+    throw new Error("Unknown proof envelope kind");
+  }
+  return parsed;
+}

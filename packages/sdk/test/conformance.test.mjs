@@ -363,10 +363,13 @@ test("H1 regression: GmaLedgerState cold-recovers packed (nOut | nKem<<2) for 2-
     const expectedSum = nOut === 3 ? 850_000_000n : 600_000_000n;
     const sum = bobRec.unspent.reduce((acc, n) => acc + n.amount, 0n);
     assert.equal(sum, expectedSum, `Failed cold gMA recovery for (${nOut} out, ${nKem} KEM)`);
-    // C2 regression: omitting KemPage #0 even when kemSeq == 0 MUST fail closed when ledger carries nKem > 0!
+    // C2 regression: omitting KemPage #0 (passing []) when ledger carries nKem > 0 MUST fail closed,
+    // AND passing [null] when nKem > 0 MUST ALSO fail closed!
     assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], []), /Incomplete KemPage|Incomplete KEM/i);
+    assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], [null]), /Missing KemPage #0/i);
   }
-  // C2 regression: deposit-only pool with KemPage #0 omitted MUST also fail closed (matching Gateway gma-sync.ts!)
+  // Fresh self-deposit pool: omitted [] STILL fails closed (prevents accidental omission),
+  // while explicit [null] (RPC confirmed KemPage #0 uninitialized on-chain) cleanly recovers!
   {
     const depTree = new CommitmentTree();
     const depImt = new IndexedNullifierTree();
@@ -386,6 +389,12 @@ test("H1 regression: GmaLedgerState cold-recovers packed (nOut | nKem<<2) for 2-
     lp.set(d0.memo, PAGE_HDR_LEN + 35);
     ldv.setUint32(12, PAGE_HDR_LEN + 56, true);
     assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], []), /Incomplete KemPage/i);
+    const freshNullKemGma = GmaLedgerState.fromPagesVerified(pool, [lp], [null]);
+    assert.equal(freshNullKemGma.records.length, 1);
+    assert.equal(freshNullKemGma.kems.length, 0);
+    const recoveredFresh = alice.view.recoverFromGma(freshNullKemGma, [wsol]);
+    assert.equal(recoveredFresh.unspent.length, 1);
+    assert.equal(recoveredFresh.unspent[0].amount, 1_000_000_000n);
     const kp0 = new Uint8Array(PAGE_LEN);
     kp0.set(new TextEncoder().encode("AUDRKEMP"), 0);
     new DataView(kp0.buffer).setUint32(12, PAGE_HDR_LEN, true);

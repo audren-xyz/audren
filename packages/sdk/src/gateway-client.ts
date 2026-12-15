@@ -44,6 +44,8 @@ export interface GatewayQuoteResponse {
 }
 
 export interface GatewayRelayVaultRequest {
+  /** Optional client-generated idempotency key (`4..96` URL-safe ASCII) for safe retry & status lookup. */
+  operationId?: string;
   kind: "transact" | "escrow" | "exit";
   mode: number;
   proofBase64: string;
@@ -63,6 +65,8 @@ export interface GatewayRelayVaultRequest {
 }
 
 export interface GatewayRelayCardRequest {
+  /** Optional client-generated idempotency key (`4..96` URL-safe ASCII) for safe retry & status lookup. */
+  operationId?: string;
   /** Raw `CardPay`/`CardSwap` instruction bytes when `accounts` is set (operator-signed relay). */
   instructionBase64?: string;
   /** Pre-signed serialized Solana tx (legacy or v1), or raw instruction bytes. */
@@ -74,11 +78,27 @@ export interface GatewayRelayCardRequest {
 
 export interface GatewayRelayResponse {
   ok: true;
-  status: "confirmed" | "submitted";
+  operationId?: string;
+  idempotentReplay?: boolean;
+  status: "confirmed" | "submitted" | "in_progress";
   signatures: string[];
   finalSignature: string;
   slot?: number;
   uploadTxCount?: number;
+}
+
+export interface GatewayOperationStatus {
+  ok: true;
+  operationId: string;
+  kind: "transact" | "escrow" | "exit" | "card";
+  status: "in_progress" | "submitted" | "confirmed" | "failed";
+  signatures: string[];
+  finalSignature?: string;
+  slot?: number;
+  uploadTxCount?: number;
+  error?: string;
+  createdAtMs: number;
+  updatedAtMs: number;
 }
 
 export interface GatewayWitnessResponse {
@@ -143,5 +163,19 @@ export class AudrenGatewayClient {
 
   relayCard(body: GatewayRelayCardRequest): Promise<GatewayRelayResponse> {
     return this.req("POST", "/v1/relay/card", body);
+  }
+
+  /** Fetch the status of a previously submitted idempotent `operationId`, or `null` if unknown (404). */
+  async getOperation(operationId: string): Promise<GatewayOperationStatus | null> {
+    const resp = await this.fetchImpl(
+      `${this.baseUrl}/v1/operations/${encodeURIComponent(operationId)}`,
+      { method: "GET", headers: this.headers },
+    );
+    if (resp.status === 404) return null;
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(`Gateway GET /v1/operations/${operationId} failed (${resp.status}): ${txt}`);
+    }
+    return (await resp.json()) as GatewayOperationStatus;
   }
 }

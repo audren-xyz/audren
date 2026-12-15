@@ -2,11 +2,14 @@
  * Protocol-Agnostic DeFi Adapters (`AudrenSwapRouter` + `KaminoPrivateClient`).
  *
  * Works seamlessly with BOTH:
- * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `83.6%` CU free for Jupiter/Kamino)
+ * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `83.6%` CU free for DEX/lending routers)
  * - `0x14 CardSwap` (1-TX `$0.001` Everyday PQ Spending Card DeFi CPI, `93%` CU free!)
  *
- * Supports all 6 Solana DEX aggregators (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`)
- * plus Kamino Lending & Vaults without coupling core protocol invariants to any single venue.
+ * Radical honesty on adapter maturity:
+ * - `jupiter` is empirically verified end-to-end on Solana Mainnet (`SOL -> USDC` via `0x0A ExecViaEscrow`).
+ * - `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`, and `KaminoPrivateClient` provide quote/integration
+ *   templates only; integrators must empirically verify full execution & withdrawal lifecycles before
+ *   exposing them in production wallets.
  */
 
 import { JUPITER_CPI_EXCLUDED_DEXES, NUM_ESCROW_SHARDS } from "./constants.js";
