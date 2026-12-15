@@ -17,7 +17,7 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 
 ## SDK & Package Distribution
 
-- **TypeScript SDK:** `@audren-xyz/sdk@1.10.2` (`.`, `/prover`, `/idl`, `/worker`) — optional npm registry & monorepo source
+- **TypeScript SDK:** `@audren-xyz/sdk@1.10.3` (`.`, `/prover`, `/idl`, `/worker`) — optional npm registry & monorepo source
 - **Rust Workspace Crates:** `audren-core`, `audren-stark-core`, `audren-prover`, `audren-cpi`, `audren-client`, `audren-ffi` — git workspace / Cargo git dependency (`github.com/audren-xyz/audren`)
 - **Swift SDK:** `AudrenSDK` (`packages/swift/`, UniFFI bridge over `audren-ffi`)
 - **Kotlin SDK:** `xyz.audren.sdk` (`packages/kotlin/`, UniFFI bridge over `audren-ffi`)

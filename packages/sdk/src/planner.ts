@@ -621,7 +621,21 @@ export function planPaymentRoute(params: {
 
   // Rule 0: Emergency HARD FREEZE blocks ALL Vault deposits, merges, transfers, escrow payouts, AND exits on-chain!
   // Check BEFORE any note reads/selection so fragmented wallets never get told to approve a merge that will fail on-chain.
+  // Note: Already-funded Spending Cards (`0x13 CardPay`) operate on their own LMS account without a pool pause check.
   if (paused >= PAUSE_STATE.HARD_FREEZE) {
+    if (params.intent === "everyday_card" && params.cardAlreadyFunded) {
+      const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
+      return {
+        route: "fund_card_then_tap",
+        visibility: "public_card_taps_private_vault",
+        estimatedTxCount: purchases,
+        selection: emptySelection,
+        kemCount: 0,
+        summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap; already-funded Cards keep working even during Vault hard freeze).`,
+        privacyNote:
+          "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
+      };
+    }
     return {
       route: "blocked",
       visibility: "fully_shielded",

@@ -370,6 +370,8 @@ export function DemoExperience() {
     ticketAddress?: string;
     fundingSubmitted: boolean;
     fundingConfirmed: boolean;
+    fundingSubmittedAtMs?: number;
+    createdAtMs?: number;
     lamports: bigint | null;
     bufferOpen: boolean | null;
     ticketOpen: boolean | null;
@@ -636,6 +638,8 @@ export function DemoExperience() {
             ticketAddress?: string;
             fundingSubmitted?: boolean;
             fundingConfirmed?: boolean;
+            fundingSubmittedAtMs?: number;
+            createdAtMs?: number;
           };
           if (parsed?.secretHex && parsed.pubkey && parsed.owner) {
             setPendingDirectBurner({
@@ -648,6 +652,8 @@ export function DemoExperience() {
               ticketAddress: parsed.ticketAddress,
               fundingSubmitted: parsed.fundingSubmitted ?? true,
               fundingConfirmed: parsed.fundingConfirmed ?? false,
+              fundingSubmittedAtMs: parsed.fundingSubmittedAtMs,
+              createdAtMs: parsed.createdAtMs,
               lamports: null,
               bufferOpen: null,
               ticketOpen: parsed.ticketAddress ? null : false,
@@ -831,6 +837,8 @@ export function DemoExperience() {
                 ticketAddress?: string;
                 fundingSubmitted?: boolean;
                 fundingConfirmed?: boolean;
+                fundingSubmittedAtMs?: number;
+                createdAtMs?: number;
               };
               if (parsed?.pubkey && parsed.secretHex && parsed.owner && (parsed.cluster ?? "mainnet-beta") === targetCluster) {
                 const bufAddr = parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", pid);
@@ -851,12 +859,14 @@ export function DemoExperience() {
                 if (gen !== syncGenRef.current) return false;
                 const fundingSubmitted = parsed.fundingSubmitted ?? true;
                 const fundingConfirmed = parsed.fundingConfirmed ?? false;
+                // NEVER auto-delete during sync unless funding was confirmed AND live RPC confirmed
+                // balance <= 5,000 lamports AND both buffer and ticket accounts are gone!
                 const verifiedEmpty =
+                  fundingConfirmed &&
                   rem !== null &&
                   rem <= 5_000n &&
                   bufOpen === false &&
-                  tktOpen === false &&
-                  (!fundingSubmitted || fundingConfirmed);
+                  tktOpen === false;
                 if (verifiedEmpty) {
                   window.localStorage.removeItem("audren_demo_direct_burner_v1");
                   setPendingDirectBurner(null);
@@ -870,6 +880,8 @@ export function DemoExperience() {
                     ticketAddress: tktAddr,
                     fundingSubmitted,
                     fundingConfirmed,
+                    fundingSubmittedAtMs: parsed.fundingSubmittedAtMs,
+                    createdAtMs: parsed.createdAtMs,
                     lamports: rem,
                     bufferOpen: bufOpen,
                     ticketOpen: tktOpen,
@@ -1635,15 +1647,17 @@ export function DemoExperience() {
   /**
    * Executes a Solana Legacy transaction via either the local browser keypair OR the connected
    * extension wallet (Phantom / Solflare / Backpack).
+   * Calls `onBeforeBroadcast()` AFTER wallet signing succeeds and BEFORE network broadcast
+   * (or immediately before `signAndSendTransaction`) so a lost 504 / dropped reply NEVER forgets a broadcast!
    */
   async function signAndSendLegacyWithConnectedWallet(
     rpc: SolanaRpcClient,
     instructions: Parameters<typeof compileLegacyMessage>[0]["instructions"],
-    onSubmitted?: (signature: string) => void,
+    onBeforeBroadcast?: (usedSignAndSendOnly: boolean) => void,
   ): Promise<string> {
     if (localSigner) {
+      onBeforeBroadcast?.(false);
       const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions });
-      onSubmitted?.(sent.signature);
       return sent.signature;
     }
     if (!connectedPubkey) throw new Error("Connect a Solana wallet first.");
@@ -1658,12 +1672,15 @@ export function DemoExperience() {
     let sig: string;
     if (inj.provider.signTransaction) {
       const signed = await inj.provider.signTransaction(txShim);
+      // Persist broadcast intent AFTER user signs and STRICTLY BEFORE sendRawTransaction!
+      onBeforeBroadcast?.(false);
       sig = await rpc.sendRawTransaction(signed.serialize());
     } else {
+      // Wallet combines signing + broadcast; persist BEFORE calling so a dropped reply never loses the key!
+      onBeforeBroadcast?.(true);
       const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
       sig = sent.signature;
     }
-    onSubmitted?.(sig);
     await rpc.confirmTransaction(sig, { commitment: "confirmed" });
     return sig;
   }
@@ -1683,6 +1700,12 @@ export function DemoExperience() {
     // 1. Reclaim any open 36 KB proof buffer (~0.0932 SOL rent!) BEFORE sweeping SOL!
     const bufInfo = await rpc.getAccountInfo(bufferAddress, "confirmed");
     if (bufInfo !== null && bufInfo.owner === pid) {
+      const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
+      if (preBal < 6_000n) {
+        throw new Error(
+          `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open 36 KB proof buffer (~0.0932 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full ~0.094 SOL.`,
+        );
+      }
       await rpc.sendAndConfirmV1({
         feePayer: burnerSigner,
         instructions: [createCloseProofBufIx(burnerSigner.publicKey, bufferAddress, pid)],
@@ -1695,6 +1718,12 @@ export function DemoExperience() {
     if (ticketAddress) {
       const tktInfo = await rpc.getAccountInfo(ticketAddress, "confirmed");
       if (tktInfo !== null && tktInfo.owner === pid) {
+        const preTktBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
+        if (preTktBal < 6_000n) {
+          throw new Error(
+            `Temporary session key ${burnerSigner.publicKey} needs ~0.00001 SOL to close its open verification ticket. Send 0.001 SOL to ${burnerSigner.publicKey} and retry recovery.`,
+          );
+        }
         await rpc.sendAndConfirmV1({
           feePayer: burnerSigner,
           instructions: [createCloseTicketIx(burnerSigner.publicKey, ticketAddress, burnerSigner.publicKey, pid)],
@@ -1730,6 +1759,55 @@ export function DemoExperience() {
       bufferOpen: afterBuf !== null,
       ticketOpen: afterTkt !== null,
     };
+  }
+
+  async function handleClearEmptyDirectBurner() {
+    if (!pendingDirectBurner) return;
+    const submittedRefMs = pendingDirectBurner.fundingSubmittedAtMs ?? pendingDirectBurner.createdAtMs ?? 0;
+    const elapsedMs = Date.now() - submittedRefMs;
+    if (!pendingDirectBurner.fundingConfirmed && elapsedMs < 90_000) {
+      const waitSec = Math.max(1, Math.ceil((90_000 - elapsedMs) / 1000));
+      setLiveError(
+        `Funding transaction may still be in flight. Wait ~${waitSec}s (past Solana's blockhash expiry window) or click "Recover SOL & close buffer" to check live balance before clearing.`,
+      );
+      return;
+    }
+    setSweepingBurner(true);
+    setLiveError(null);
+    try {
+      // ALWAYS perform a fresh live RPC verification before deleting the recovery key!
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(pendingDirectBurner.cluster));
+      const [liveBal, liveBuf, liveTkt] = await Promise.all([
+        rpc.getBalance(pendingDirectBurner.pubkey, "confirmed"),
+        rpc.getAccountInfo(pendingDirectBurner.bufferAddress, "confirmed"),
+        pendingDirectBurner.ticketAddress
+          ? rpc.getAccountInfo(pendingDirectBurner.ticketAddress, "confirmed")
+          : Promise.resolve(null),
+      ]);
+      if (liveBal > 5_000n || liveBuf !== null || liveTkt !== null) {
+        setPendingDirectBurner({
+          ...pendingDirectBurner,
+          lamports: liveBal,
+          bufferOpen: liveBuf !== null,
+          ticketOpen: liveTkt !== null,
+        });
+        setLiveError(
+          `Funds or open accounts were detected on live RPC (${formatTokenAmount(liveBal, 9, 5)} SOL${liveBuf !== null ? " + open 36 KB proof buffer" : ""}). Refused to clear — click "Recover SOL & close buffer" instead.`,
+        );
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.localStorage.removeItem("audren_demo_direct_burner_v1");
+      }
+      setPendingDirectBurner(null);
+      setLiveStatus("Verified 0 SOL and no open buffer on live RPC — cleared Direct Self-Pay recovery entry.");
+    } catch (err) {
+      setLiveError(
+        `Could not verify empty state on Solana RPC (${err instanceof Error ? err.message : String(err)}). Recovery key kept safely saved.`,
+      );
+    } finally {
+      setSweepingBurner(false);
+    }
   }
 
   /**
@@ -1827,6 +1905,8 @@ export function DemoExperience() {
             ticketAddress?: string;
             fundingSubmitted?: boolean;
             fundingConfirmed?: boolean;
+            fundingSubmittedAtMs?: number;
+            createdAtMs?: number;
           };
           if (prev?.secretHex && prev.pubkey && prev.owner) {
             setPendingDirectBurner({
@@ -1838,6 +1918,8 @@ export function DemoExperience() {
               ticketAddress: prev.ticketAddress,
               fundingSubmitted: prev.fundingSubmitted ?? true,
               fundingConfirmed: prev.fundingConfirmed ?? false,
+              fundingSubmittedAtMs: prev.fundingSubmittedAtMs,
+              createdAtMs: prev.createdAtMs,
               lamports: null,
               bufferOpen: null,
               ticketOpen: prev.ticketAddress ? null : false,
@@ -1865,6 +1947,8 @@ export function DemoExperience() {
       ticketAddress?: string;
       fundingSubmitted: boolean;
       fundingConfirmed: boolean;
+      fundingSubmittedAtMs?: number;
+      createdAtMs: number;
     } = {
       secretHex,
       pubkey: ephemeral.publicKey,
@@ -1873,6 +1957,7 @@ export function DemoExperience() {
       bufferAddress,
       fundingSubmitted: false,
       fundingConfirmed: false,
+      createdAtMs: Date.now(),
     };
     const savePersisted = () => {
       if (typeof window !== "undefined") {
@@ -1884,18 +1969,40 @@ export function DemoExperience() {
     // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.003 SOL per new ATA
     const fundLamports = 102_000_000n + BigInt(Math.max(0, extraAtaCount)) * 3_000_000n;
     let sweptClean = false;
+    let usedSignAndSendOnly = false;
+    let definitePreBroadcastReject = false;
     try {
       setLiveStatus(
         `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
       );
-      await signAndSendLegacyWithConnectedWallet(
-        rpc,
-        [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
-        () => {
-          persisted.fundingSubmitted = true;
-          savePersisted();
-        },
-      );
+      try {
+        await signAndSendLegacyWithConnectedWallet(
+          rpc,
+          [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
+          (signAndSendOnly) => {
+            usedSignAndSendOnly = signAndSendOnly;
+            persisted.fundingSubmitted = true;
+            persisted.fundingSubmittedAtMs = Date.now();
+            savePersisted();
+          },
+        );
+      } catch (fundErr) {
+        // ONLY mark definitely-unbroadcast when signTransaction failed BEFORE onBeforeBroadcast
+        // OR signAndSendTransaction returned an explicit user rejection (e.g. code 4001)!
+        // Lost 504 / dropped reply / unknown error keeps fundingSubmitted=true so the key is NEVER deleted!
+        const isExplicitUserReject =
+          (fundErr !== null &&
+            typeof fundErr === "object" &&
+            "code" in fundErr &&
+            (fundErr as { code?: unknown }).code === 4001) ||
+          /user rejected|rejected the request|user denied|user cancelled|user canceled|declined/i.test(
+            fundErr instanceof Error ? fundErr.message : String(fundErr ?? ""),
+          );
+        if (!persisted.fundingSubmitted || (usedSignAndSendOnly && isExplicitUserReject)) {
+          definitePreBroadcastReject = true;
+        }
+        throw fundErr;
+      }
       persisted.fundingSubmitted = true;
       persisted.fundingConfirmed = true;
       savePersisted();
@@ -1912,7 +2019,7 @@ export function DemoExperience() {
         },
       });
     } finally {
-      if (!persisted.fundingSubmitted) {
+      if (definitePreBroadcastReject) {
         // Wallet rejected signing BEFORE any transaction was broadcast: zero SOL was ever sent!
         sweptClean = true;
       } else {
@@ -2497,21 +2604,23 @@ export function DemoExperience() {
       let quotedOp: "exit" | "swap" =
         initialPlan.route === "one_way_escrow_payout" ? "swap" : "exit";
 
+      const fetchWithdrawalQuote = async (op: "exit" | "swap") => {
+        const q = await gw!.quote({
+          operation: op,
+          mint: exitMint,
+          createRecipientAta: dstAtaMissing,
+          createEscrowAta: op === "swap" && !unwrapSol,
+        });
+        return { op, feeAmt: BigInt(q.totalFeeAtomic), feeAta: q.feeAta, quoteId: q.quoteId };
+      };
+
       if (!isDirect) {
         gw = new AudrenGatewayClient(activeGatewayUrl);
-        const [info, quote] = await Promise.all([
-          gw.info(),
-          gw.quote({
-            operation: quotedOp,
-            mint: exitMint,
-            createRecipientAta: dstAtaMissing,
-            createEscrowAta: quotedOp === "swap" && !unwrapSol,
-          }),
-        ]);
+        const [info, q] = await Promise.all([gw.info(), fetchWithdrawalQuote(quotedOp)]);
         feePayerAddr = info.feePayer;
-        feeAmt = BigInt(quote.totalFeeAtomic);
-        feeAta = quote.feeAta;
-        quoteId = quote.quoteId;
+        feeAmt = q.feeAmt;
+        feeAta = q.feeAta;
+        quoteId = q.quoteId;
       }
 
       // Re-plan with the LIVE relay fee so planner & execution agree 100% on every multi-note / net-exact / soft-pause edge case!
@@ -2524,30 +2633,68 @@ export function DemoExperience() {
         poolPauseState: validLiveSync.poolPauseState,
       });
 
-      // If live fee turned a partial request (e.g. 99 + 1 fee = 100 note) into an exact Full Exit,
-      // refresh the quote with operation="exit" so gateway quote scope matches `0x0B Exit` 100%!
-      if (!isDirect && gw && finalPlan.route === "full_exit" && quotedOp !== "exit") {
-        const exitQuote = await gw.quote({
-          operation: "exit",
-          mint: exitMint,
-          createRecipientAta: dstAtaMissing,
-          createEscrowAta: false,
-        });
-        const exitFee = BigInt(exitQuote.totalFeeAtomic);
-        const rechecked = planPaymentRoute({
-          intent: "public_payout",
-          mint: exitMint,
-          amount: targetAmt,
-          feeAtomic: exitFee,
-          notes: validLiveSync.notes,
-          poolPauseState: validLiveSync.poolPauseState,
-        });
-        if (rechecked.route === "full_exit") {
-          feeAmt = exitFee;
-          feeAta = exitQuote.feeAta;
-          quoteId = exitQuote.quoteId;
-          quotedOp = "exit";
-          finalPlan = rechecked;
+      // Bidirectional quote <-> route reconciliation so quotedOp ALWAYS matches the executed instruction!
+      let forceEscrowWithSwapQuote = false;
+      if (!isDirect && gw) {
+        if (
+          quotedOp !== "exit" &&
+          (finalPlan.route === "full_exit" ||
+            finalPlan.route === "insufficient_balance" ||
+            (finalPlan.route === "blocked" && validLiveSync.poolPauseState === PAUSE_STATE.SOFT))
+        ) {
+          // Check whether the lower `exit` fee yields an exact Full Exit (`0x0B Exit`)
+          const exitQ = await fetchWithdrawalQuote("exit");
+          const rechecked = planPaymentRoute({
+            intent: "public_payout",
+            mint: exitMint,
+            amount: targetAmt,
+            feeAtomic: exitQ.feeAmt,
+            notes: validLiveSync.notes,
+            poolPauseState: validLiveSync.poolPauseState,
+          });
+          if (rechecked.route === "full_exit") {
+            feeAmt = exitQ.feeAmt;
+            feeAta = exitQ.feeAta;
+            quoteId = exitQ.quoteId;
+            quotedOp = "exit";
+            finalPlan = rechecked;
+          } else if (finalPlan.route === "full_exit") {
+            // `amount + swapFee === note`, while `exitFee < swapFee` made `amount + exitFee < note`:
+            // stay on the already-fetched `"swap"` quote and execute `0x0A ExecViaEscrow` (change = 0) when pool is open!
+            if (validLiveSync.poolPauseState === PAUSE_STATE.SOFT) {
+              throw new Error(rechecked.summary);
+            }
+            forceEscrowWithSwapQuote = true;
+          }
+        } else if (quotedOp !== "swap" && finalPlan.route === "one_way_escrow_payout") {
+          // Example: notes `[0.01, 100]`, requested `0.01 <= exitFee`, so live fee shifted exact note -> escrow on `[100]`:
+          // fetch a matching `"swap"` quote so `0x0A ExecViaEscrow` never submits an `"exit"` quote!
+          const swapQ = await fetchWithdrawalQuote("swap");
+          const rechecked = planPaymentRoute({
+            intent: "public_payout",
+            mint: exitMint,
+            amount: targetAmt,
+            feeAtomic: swapQ.feeAmt,
+            notes: validLiveSync.notes,
+            poolPauseState: validLiveSync.poolPauseState,
+          });
+          if (rechecked.route === "one_way_escrow_payout") {
+            feeAmt = swapQ.feeAmt;
+            feeAta = swapQ.feeAta;
+            quoteId = swapQ.quoteId;
+            quotedOp = "swap";
+            finalPlan = rechecked;
+          } else if (rechecked.route === "full_exit" && !rechecked.feeDeductedFromExit) {
+            // `amount + swapFee === totalSelected`: execute `0x0A ExecViaEscrow` (change = 0) under `swapQ`
+            feeAmt = swapQ.feeAmt;
+            feeAta = swapQ.feeAta;
+            quoteId = swapQ.quoteId;
+            quotedOp = "swap";
+            finalPlan = rechecked;
+            forceEscrowWithSwapQuote = true;
+          } else {
+            finalPlan = rechecked;
+          }
         }
       }
 
@@ -2560,7 +2707,7 @@ export function DemoExperience() {
         throw new Error(finalPlan.summary);
       }
 
-      const usePartialEscrow = finalPlan.route === "one_way_escrow_payout";
+      const usePartialEscrow = forceEscrowWithSwapQuote || finalPlan.route === "one_way_escrow_payout";
       const hasFee = feeAmt > 0n;
 
       if (!usePartialEscrow) {
@@ -3689,13 +3836,8 @@ export function DemoExperience() {
                         <button
                           type="button"
                           className="lv-mini-btn"
-                          onClick={() => {
-                            if (typeof window !== "undefined") {
-                              window.localStorage.removeItem("audren_demo_direct_burner_v1");
-                            }
-                            setPendingDirectBurner(null);
-                            setLiveStatus("Cleared verified-empty Direct Self-Pay recovery entry.");
-                          }}
+                          disabled={sweepingBurner}
+                          onClick={() => void handleClearEmptyDirectBurner()}
                         >
                           Clear empty entry
                         </button>

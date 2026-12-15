@@ -48,7 +48,7 @@ Audren delivers three independent capabilities derived deterministically from **
 | [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
 | [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
 | [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
-| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.10.2`, `/prover`, `/idl`, `/worker`, dynamic wallet & pool asset discovery for any SPL/Token-2022, Direct Self-Pay Vault settlement, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Contact Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, Proof Permissions, Jupiter + DeFi templates) |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.10.3`, `/prover`, `/idl`, `/worker`, dynamic wallet & pool asset discovery for any SPL/Token-2022, Direct Self-Pay Vault settlement, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Contact Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, Proof Permissions, Jupiter + DeFi templates) |
 | [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
 | [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
 | [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |
