@@ -2,69 +2,303 @@
 
 import { useState } from "react";
 import Link from "next/link";
-import { ArrowLeft, ArrowUpRight, Check, Copy } from "lucide-react";
+import {
+  ArrowLeft,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import {
+  AudrenGatewayClient,
+  generateEd25519Signer,
+  getWellKnownTokens,
+  shortMintLabel,
+  SolanaRpcClient,
+  WSOL_MINT,
+  type GatewayHealth,
+  type GatewayInfo,
+  type GatewayQuoteResponse,
+} from "@audren-xyz/sdk";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { AUDREN } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
+interface CustomRateRow {
+  mint: string;
+  usdPrice: string;
+}
+
+interface ProbeCheck {
+  label: string;
+  ok: boolean;
+  detail: string;
+  fix?: string;
+}
+
+const INPUT_STYLE = {
+  padding: "10px 12px",
+  border: "1px solid var(--rule)",
+  borderRadius: 4,
+  background: "var(--paper)",
+  fontFamily: "var(--font-mono)",
+  fontSize: 13,
+  width: "100%",
+} as const;
+
 export function GatewaysExperience() {
   const [cluster, setCluster] = useState<"mainnet-beta" | "devnet">("mainnet-beta");
-  const [rpcUrl, setRpcUrl] = useState("https://api.mainnet-beta.solana.com");
-  const [feePayer, setFeePayer] = useState("11111111111111111111111111111111");
-  const [feeAtaWsol, setFeeAtaWsol] = useState("<YOUR_WSOL_FEE_ATA>");
-  const [feeAtaUsdc, setFeeAtaUsdc] = useState("<YOUR_USDC_FEE_ATA>");
-  const [corsOrigins, setCorsOrigins] = useState("*");
-  const [poolBuffers, setPoolBuffers] = useState(4);
-  const [customBuffers, setCustomBuffers] = useState("");
-  const [copied, setCopied] = useState(false);
+  const [pricingMode, setPricingMode] = useState<"cost-recovery" | "subsidized">("cost-recovery");
+  const [mintPolicy, setMintPolicy] = useState<"any" | "allowlist">("any");
+  const [selectedMints, setSelectedMints] = useState<string[]>([
+    WSOL_MINT,
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+  ]);
+  const [customMintInput, setCustomMintInput] = useState("");
 
-  const bufferList = customBuffers
+  // Step 1: Optional in-browser operator keypair (strictly local memory — NEVER in config preview, URL, or localStorage!)
+  const [generatedKey, setGeneratedKey] = useState<{
+    publicKey: string;
+    secretJson: string;
+    savedAck: boolean;
+  } | null>(null);
+  const [operatorBalanceSol, setOperatorBalanceSol] = useState<string | null>(null);
+  const [checkingBal, setCheckingBal] = useState(false);
+
+  // Advanced overrides (all optional — only written to generated config when non-default!)
+  const [feeOwner, setFeeOwner] = useState("");
+  const [marginPct, setMarginPct] = useState("5");
+  const [bufferCount, setBufferCount] = useState(2);
+  const [manualBuffers, setManualBuffers] = useState("");
+  const [priceOracle, setPriceOracle] = useState<"jupiter" | "static">("jupiter");
+  const [staticSolUsd, setStaticSolUsd] = useState("");
+  const [dailyCapSol, setDailyCapSol] = useState("0.25");
+  const [corsOrigins, setCorsOrigins] = useState("*");
+  const [customRates, setCustomRates] = useState<CustomRateRow[]>([]);
+  const [rateMintInput, setRateMintInput] = useState("");
+  const [rateUsdInput, setRateUsdInput] = useState("1.00");
+
+  // Output tabs & copy state
+  const [outputTab, setOutputTab] = useState<"wrangler" | "cli" | "node">("wrangler");
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  // Live Gateway Readiness Tester
+  const [testUrl, setTestUrl] = useState<string>(AUDREN.mainnetGatewayUrl);
+  const [probing, setProbing] = useState(false);
+  const [probeChecks, setProbeChecks] = useState<ProbeCheck[] | null>(null);
+  const [probeInfo, setProbeInfo] = useState<GatewayInfo | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
+
+  const clusterTokens = getWellKnownTokens(cluster);
+  const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
+  const manualBufferList = manualBuffers
     .split(",")
     .map((x) => x.trim())
     .filter(Boolean);
-  const effectiveBuffers =
-    bufferList.length > 0
-      ? bufferList.join(",")
-      : Array.from({ length: poolBuffers }, (_, i) => `<POOLED_BUFFER_${i + 1}_PUBKEY>`).join(",");
-  const clusterFlag = cluster === "devnet" ? "devnet" : "mainnet";
+  const effectiveBufferCount = manualBufferList.length > 0 ? manualBufferList.length : bufferCount;
+  const approxBufferRentSol = (effectiveBufferCount * 0.0932).toFixed(3);
+  const suggestedStartSol = (effectiveBufferCount * 0.0932 + 0.06).toFixed(2);
 
-  const wranglerConfig = `{
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "my-audren-gateway",
-  "main": "src/index.ts",
-  "compatibility_date": "2026-11-01",
-  "minify": true,
-  "workers_dev": true,
-  "triggers": { "crons": ["*/2 * * * *"] },
-  "vars": {
-    "CLUSTER": "${cluster}",
-    "SOLANA_RPC_URL": "${rpcUrl}",
-    "PROGRAM_ID": "${AUDREN.programId}",
-    "FEE_PAYER": "${feePayer}",
-    "FEE_ATA_WSOL": "${feeAtaWsol}",
-    "FEE_ATA_USDC": "${feeAtaUsdc}",
-    "POOLED_BUFFERS": "${effectiveBuffers}",
-    "SOL_PRICE_USD": "180",
-    "CORS_ORIGINS": "${corsOrigins}"
-  }
-}
-// 1. Pre-create ${poolBuffers} pooled 36,048 B ProofBuffers owned by your relayer keypair:
-//    node scripts/bootstrap-cluster.mjs --cluster ${clusterFlag} --buffers ${poolBuffers}
-// 2. Paste the printed POOLED_BUFFERS pubkeys into POOLED_BUFFERS above (required for /v1/relay/vault).
-// 3. Attach your hot operator signer + private RPC as Wrangler secrets (never commit them):
-//    npx wrangler secret put RELAYER_SECRET_KEY
-//    npx wrangler secret put SOLANA_RPC_URL
-// 4. Deploy & verify live conformance:
-//    npx wrangler deploy --config wrangler.prod.jsonc && npx @audren-xyz/gateway-conformance https://<your-gateway>`;
-
-  async function copyConfig() {
+  async function copyText(id: string, text: string) {
     try {
-      await navigator.clipboard.writeText(wranglerConfig);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
     } catch {
-      // clipboard unavailable in restricted context
+      // clipboard unavailable
+    }
+  }
+
+  function handleGenerateKeypair() {
+    const { signer, secretKey64 } = generateEd25519Signer();
+    setGeneratedKey({
+      publicKey: signer.publicKey,
+      secretJson: JSON.stringify(Array.from(secretKey64)),
+      savedAck: false,
+    });
+    setOperatorBalanceSol(null);
+  }
+
+  function handleDownloadKeypair() {
+    if (!generatedKey) return;
+    const blob = new Blob([generatedKey.secretJson], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `audren-gateway-operator-${generatedKey.publicKey.slice(0, 6)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setGeneratedKey((prev) => (prev ? { ...prev, savedAck: true } : null));
+  }
+
+  async function handleCheckOperatorBalance() {
+    if (!generatedKey) return;
+    setCheckingBal(true);
+    try {
+      const rpcUrl = cluster === "devnet" ? "/api/rpc/devnet" : "/api/rpc/mainnet";
+      const rpc = new SolanaRpcClient(rpcUrl);
+      const lamports = await rpc.getBalance(generatedKey.publicKey, "confirmed");
+      setOperatorBalanceSol((Number(lamports) / 1e9).toFixed(4));
+    } catch {
+      setOperatorBalanceSol("RPC check failed");
+    } finally {
+      setCheckingBal(false);
+    }
+  }
+
+  function toggleAllowlistMint(mint: string) {
+    setSelectedMints((prev) => (prev.includes(mint) ? prev.filter((m) => m !== mint) : [...prev, mint]));
+  }
+
+  function addCustomAllowlistMint() {
+    const m = customMintInput.trim();
+    if (m.length < 32 || m.length > 48) return;
+    if (!selectedMints.includes(m)) setSelectedMints((prev) => [...prev, m]);
+    setCustomMintInput("");
+  }
+
+  function addCustomRate() {
+    const mint = rateMintInput.trim();
+    const usd = Number(rateUsdInput);
+    if (mint.length < 32 || !Number.isFinite(usd) || usd <= 0) return;
+    setCustomRates((prev) => [...prev.filter((r) => r.mint !== mint), { mint, usdPrice: String(usd) }]);
+    setRateMintInput("");
+  }
+
+  // Build minimal vars object — ONLY include values that differ from built-in zero-config defaults!
+  const vars: Record<string, string> = {
+    CLUSTER: cluster,
+    PRICING_MODE: pricingMode,
+    MINT_POLICY: mintPolicy,
+  };
+  if (bufferCount !== 2 && manualBufferList.length === 0) vars.POOL_BUFFER_COUNT = String(bufferCount);
+  if (manualBufferList.length > 0) vars.POOLED_BUFFERS = manualBufferList.join(",");
+  if (mintPolicy === "allowlist" && selectedMints.length > 0) vars.SUPPORTED_MINTS = selectedMints.join(",");
+  if (feeOwner.trim().length >= 32) vars.FEE_OWNER = feeOwner.trim();
+  if (pricingMode === "cost-recovery" && marginBps !== 500) vars.MARGIN_BPS = String(marginBps);
+  if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle !== "jupiter") {
+    vars.PRICE_ORACLE = priceOracle;
+  }
+  if (pricingMode === "cost-recovery" && staticSolUsd.trim()) vars.SOL_PRICE_USD = staticSolUsd.trim();
+  if (pricingMode === "subsidized" && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
+    vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
+  }
+  if (customRates.length > 0) {
+    const rateObj: Record<string, { usdPrice: number }> = {};
+    for (const r of customRates) rateObj[r.mint] = { usdPrice: Number(r.usdPrice) };
+    vars.MINT_RATES_JSON = JSON.stringify(rateObj);
+  }
+  if (corsOrigins.trim() && corsOrigins.trim() !== "*") vars.CORS_ORIGINS = corsOrigins.trim();
+
+  const wranglerConfig = JSON.stringify(
+    {
+      $schema: "node_modules/wrangler/config-schema.json",
+      name: cluster === "devnet" ? "my-audren-gateway-devnet" : "my-audren-gateway",
+      main: "src/index.ts",
+      compatibility_date: "2026-11-01",
+      minify: true,
+      workers_dev: true,
+      triggers: { crons: ["*/2 * * * *"] },
+      vars,
+    },
+    null,
+    2,
+  );
+
+  const cliCommands = `# 1. Clone the standalone Audren Gateway repo and build
+git clone https://github.com/audren-xyz/gateway.git
+cd gateway && pnpm install && pnpm -r build
+cd cloudflare
+
+# 2. Save the wrangler.prod.jsonc shown in Tab 1, then attach your secrets
+#    (Pool PDA, fee-payer address, SPL & Token-2022 fee ATAs, and 36 KB buffers derive automatically!)
+npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
+npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
+
+# 3. Deploy to Cloudflare Workers and verify live conformance
+npx wrangler deploy --config wrangler.prod.jsonc
+npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
+
+  const nodeEnv = [
+    ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
+    `SOLANA_RPC_URL=${cluster === "devnet" ? "https://api.devnet.solana.com" : "https://<your-mainnet-rpc>"}`,
+    `RELAYER_SECRET_KEY=<paste-64-byte-keypair-json-locally>`,
+    `PORT=8787`,
+    "",
+    "# Start self-hosted Node 22+ gateway:",
+    "# git clone https://github.com/audren-xyz/gateway.git && cd gateway",
+    "# pnpm install && pnpm -r build && node node/dist/server.js",
+  ].join("\n");
+
+  const activeSnippet = outputTab === "wrangler" ? wranglerConfig : outputTab === "cli" ? cliCommands : nodeEnv;
+
+  async function runLiveProbe(targetUrl?: string) {
+    const raw = (targetUrl ?? testUrl).trim().replace(/\/+$/, "");
+    if (!/^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(raw)) {
+      setProbeError("Enter a valid https:// gateway URL (or http://localhost for local testing).");
+      setProbeChecks(null);
+      setProbeInfo(null);
+      return;
+    }
+    setProbing(true);
+    setProbeError(null);
+    setProbeChecks(null);
+    setProbeInfo(null);
+    const results: ProbeCheck[] = [];
+    try {
+      const client = new AudrenGatewayClient(raw);
+      const info: GatewayInfo = await client.info();
+      setProbeInfo(info);
+      results.push({
+        label: "Protocol & zero-indexer gMA",
+        ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
+        detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
+        fix: "Deploy from audren-xyz/gateway (v1.4.0+).",
+      });
+      results.push({
+        label: "Audren Program ID match",
+        ok: info.programId === AUDREN.programId,
+        detail: info.programId === AUDREN.programId ? `Matches ${shortMintLabel(info.programId)}` : `Found ${info.programId}`,
+        fix: `Remove custom PROGRAM_ID override or set it to ${AUDREN.programId}.`,
+      });
+      const health: GatewayHealth = await client.health();
+      const balSol =
+        health.operatorBalanceLamports !== undefined
+          ? `${(Number(health.operatorBalanceLamports) / 1e9).toFixed(4)} SOL`
+          : "unchecked";
+      const isReady = health.ready !== undefined ? health.ready : health.ok && info.relayMode === "operator-signed";
+      results.push({
+        label: "Operator signer, balance & buffers",
+        ok: Boolean(isReady),
+        detail: isReady
+          ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · ${info.pooledBuffersAvailable}/${info.pooledBuffersTotal ?? info.pooledBuffersAvailable} buffers · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"})`
+          : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
+        fix: "Attach RELAYER_SECRET_KEY via `wrangler secret put` and fund >= 0.20 SOL.",
+      });
+      const quoteMint = info.supportedMints[0] ?? WSOL_MINT;
+      const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
+      results.push({
+        label: "Multi-asset quote & automatic fee ATA",
+        ok: Boolean(q.quoteId && q.feeAta),
+        detail: `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
+        fix: "Verify SOLANA_RPC_URL is reachable from the Worker.",
+      });
+      setProbeChecks(results);
+    } catch (err) {
+      setProbeError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbing(false);
     }
   }
 
@@ -78,202 +312,495 @@ export function GatewaysExperience() {
               <Link href="/" className={s.backLink}>
                 <ArrowLeft size={14} aria-hidden="true" /> Overview
               </Link>
-              <h1>Gateways are 100% optional—and anyone can run one with zero database.</h1>
+              <h1>Run an Audren Gateway in three steps.</h1>
               <p className={s.heroLead}>
-                Users and developers can always talk directly to Solana without any gateway. When you want sponsored
-                fees or clean 0-SOL exits, anyone can deploy an independent, non-custodial Gateway on Cloudflare Workers
-                or Node 22+—reading directly from ordinary Solana RPC with zero user keys or custody risk.
+                Gateways are 100% optional—users can always submit directly to Solana without a gateway. When you want
+                sponsored fees, 0-SOL exits, or custom compliance policies, deploy an independent multi-asset Gateway on
+                Cloudflare Workers or Node 22+ with zero database and zero manual ATA setup.
               </p>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 20 }}>
+                <a href="#builder" className="btn-ink">
+                  Create my gateway
+                </a>
+                <a href="#tester" className="btn-secondary">
+                  Test a live gateway
+                </a>
+              </div>
             </div>
             <div className={s.heroMetaStrip}>
               <div className={s.heroMetaCell}>
-                <span>API Contract</span>
-                <code>{AUDREN.gatewayApiVersion}</code>
+                <span>Required Inputs</span>
+                <span>1 Keypair + SOL</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>External Database</span>
-                <span>None (ordinary Solana RPC)</span>
+                <span>ATAs &amp; Proof Buffers</span>
+                <span>Auto-derived &amp; auto-created</span>
+              </div>
+              <div className={s.heroMetaCell}>
+                <span>Asset Support</span>
+                <span>Any SPL &amp; Token-2022 mint</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>74.87 KiB raw · ~27.5 KiB gzipped</span>
-              </div>
-              <div className={s.heroMetaCell}>
-                <span>Custody Risk</span>
-                <span>Zero (proofs bind outputs)</span>
+                <span>106.03 KiB raw · ~36.6 KiB gzipped</span>
               </div>
             </div>
           </div>
         </section>
 
-        <section className={s.section} id="cloudflare">
+        <section className={s.section} id="builder">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Configure your Cloudflare Workers Gateway.</h2>
+              <h2>Zero-manual-ATA Gateway Builder.</h2>
               <p>
-                Customize your cluster, RPC endpoint, fee-payer address, and pooled proof buffer count to generate a
-                ready-to-deploy <code>wrangler.prod.jsonc</code>.
+                Pool PDA, fee-payer pubkey, Classic SPL &amp; Token-2022 fee token accounts, and deterministic 36 KB
+                proof buffers are derived and created automatically from <code>RELAYER_SECRET_KEY</code>.
               </p>
             </div>
 
             <div className={s.ledger2}>
+              {/* LEFT: Calm 3-Step Builder */}
               <div className={s.ledgerCell}>
-                <span className={s.cellIndex}>Policy Inputs</span>
-                <h3>Gateway settings</h3>
-                <div style={{ display: "flex", flexDirection: "column", gap: 16, marginTop: 8 }}>
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>Solana Cluster</span>
-                    <div style={{ display: "flex", gap: 8 }}>
-                      {(["mainnet-beta", "devnet"] as const).map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          className={cluster === c ? "btn-ink" : "btn-secondary"}
-                          onClick={() => {
-                            setCluster(c);
-                            setRpcUrl(c === "devnet" ? "https://api.devnet.solana.com" : "https://api.mainnet-beta.solana.com");
-                          }}
-                        >
-                          {c}
-                        </button>
-                      ))}
+                <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+                  {/* STEP 1: Operator Keypair */}
+                  <div>
+                    <span className={s.cellIndex}>Step 1 · Operator key &amp; funding</span>
+                    <h3 style={{ marginTop: 4 }}>Generate or reuse a Solana operator keypair</h3>
+                    <p style={{ fontSize: 13.5, color: "var(--ink-muted)", marginTop: 6, lineHeight: 1.55 }}>
+                      Keys generated here stay strictly in browser memory—never written into the config preview, URL, or
+                      localStorage.
+                    </p>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 12 }}>
+                      <button type="button" className="btn-ink" onClick={handleGenerateKeypair}>
+                        <KeyRound size={14} /> {generatedKey ? "Generate another keypair" : "Generate operator keypair"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => copyText("cli-keygen", "solana-keygen new -o operator-keypair.json")}
+                      >
+                        {copiedId === "cli-keygen" ? <Check size={13} /> : <Copy size={13} />} Or use Solana CLI
+                      </button>
                     </div>
-                  </label>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>Solana HTTPS RPC URL</span>
-                    <input
-                      type="text"
-                      value={rpcUrl}
-                      onChange={(e) => setRpcUrl(e.target.value)}
+                    {generatedKey && (
+                      <div
+                        style={{
+                          marginTop: 12,
+                          padding: 14,
+                          border: "1px solid var(--rule)",
+                          borderRadius: 6,
+                          background: "var(--paper-alt, #f8f7f4)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 10,
+                        }}
+                      >
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => {
+                              copyText("secret-json", generatedKey.secretJson);
+                              setGeneratedKey((p) => (p ? { ...p, savedAck: true } : null));
+                            }}
+                          >
+                            {copiedId === "secret-json" ? <Check size={13} /> : <Copy size={13} />} Copy secret JSON (for wrangler secret)
+                          </button>
+                          <button type="button" className="btn-secondary" onClick={handleDownloadKeypair}>
+                            <Download size={13} /> Download keypair .json
+                          </button>
+                        </div>
+
+                        {generatedKey.savedAck ? (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
+                            <span className={s.compareLabel}>Fund this operator address with ~{suggestedStartSol} SOL ({cluster})</span>
+                            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <code style={{ fontSize: 12, wordBreak: "break-all" }}>{generatedKey.publicKey}</code>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ padding: "4px 8px", fontSize: 12 }}
+                                onClick={() => copyText("op-pub", generatedKey.publicKey)}
+                              >
+                                {copiedId === "op-pub" ? "Copied" : "Copy address"}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ padding: "4px 8px", fontSize: 12 }}
+                                onClick={handleCheckOperatorBalance}
+                                disabled={checkingBal}
+                              >
+                                <RefreshCw size={12} /> {checkingBal ? "Checking…" : operatorBalanceSol ? `${operatorBalanceSol} SOL` : "Check balance"}
+                              </button>
+                            </div>
+                            <span style={{ fontSize: 12.5, color: "var(--ink-subtle)" }}>
+                              Covers ~{approxBufferRentSol} SOL refundable rent for {effectiveBufferCount} auto-provisioned 36 KB buffers + gas liquidity.
+                            </span>
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }}>
+                            Copy or download the secret JSON above first to reveal the deposit address safely.
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div
                       style={{
+                        marginTop: 12,
                         padding: "10px 12px",
                         border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
+                        borderRadius: 6,
                         fontSize: 13,
+                        color: "var(--ink-muted)",
+                        display: "flex",
+                        gap: 8,
+                        alignItems: "flex-start",
                       }}
-                    />
-                  </label>
+                    >
+                      <Sparkles size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+                      <span>
+                        <strong>Zero manual ATAs or buffers:</strong> Your Gateway automatically derives and creates
+                        fee token accounts (Classic SPL &amp; Token-2022) and 36 KB proof buffers on first use.
+                      </span>
+                    </div>
+                  </div>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>Hot Fee-Payer Public Key</span>
-                    <input
-                      type="text"
-                      value={feePayer}
-                      onChange={(e) => setFeePayer(e.target.value)}
-                      style={{
-                        padding: "10px 12px",
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 13,
-                      }}
-                    />
-                  </label>
+                  {/* STEP 2: Network & Pricing */}
+                  <div>
+                    <span className={s.cellIndex}>Step 2 · Network &amp; pricing</span>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 8 }}>
+                      <div>
+                        <span className={s.compareLabel}>Solana Cluster</span>
+                        <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                          {(["mainnet-beta", "devnet"] as const).map((c) => (
+                            <button
+                              key={c}
+                              type="button"
+                              className={cluster === c ? "btn-ink" : "btn-secondary"}
+                              onClick={() => {
+                                setCluster(c);
+                                setSelectedMints(
+                                  c === "devnet"
+                                    ? [WSOL_MINT, "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"]
+                                    : [
+                                        WSOL_MINT,
+                                        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+                                        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+                                      ],
+                                );
+                                if (c === "devnet") setPriceOracle("static");
+                              }}
+                            >
+                              {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>WSOL Fee Token Account (ATA)</span>
-                    <input
-                      type="text"
-                      value={feeAtaWsol}
-                      onChange={(e) => setFeeAtaWsol(e.target.value)}
-                      style={{
-                        padding: "10px 12px",
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 13,
-                      }}
-                    />
-                  </label>
+                      <div>
+                        <span className={s.compareLabel}>Fee Policy</span>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 6 }}>
+                          <button
+                            type="button"
+                            onClick={() => setPricingMode("cost-recovery")}
+                            style={{
+                              textAlign: "left",
+                              padding: 12,
+                              borderRadius: 6,
+                              border: pricingMode === "cost-recovery" ? "1.5px solid var(--ink)" : "1px solid var(--rule)",
+                              background: pricingMode === "cost-recovery" ? "var(--paper-alt, #f8f7f4)" : "var(--paper)",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <div style={{ fontWeight: 600, fontSize: 13.5 }}>Recover costs + {marginPct}%</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4, lineHeight: 1.45 }}>
+                              Recommended. Prices SOL, USDC, USDT, USDS &amp; liquid tokens; rejects underpaid proofs before upload.
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPricingMode("subsidized")}
+                            style={{
+                              textAlign: "left",
+                              padding: 12,
+                              borderRadius: 6,
+                              border: pricingMode === "subsidized" ? "1.5px solid var(--ink)" : "1px solid var(--rule)",
+                              background: pricingMode === "subsidized" ? "var(--paper-alt, #f8f7f4)" : "var(--paper)",
+                              cursor: "pointer",
+                            }}
+                          >
+                            <div style={{ fontWeight: 600, fontSize: 13.5 }}>Free / Subsidized ($0)</div>
+                            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 4, lineHeight: 1.45 }}>
+                              Relays any compatible SPL or Token-2022 mint at $0 user fee with a {dailyCapSol} SOL/day safety cap.
+                            </div>
+                          </button>
+                        </div>
+                      </div>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>USDC Fee Token Account (ATA)</span>
-                    <input
-                      type="text"
-                      value={feeAtaUsdc}
-                      onChange={(e) => setFeeAtaUsdc(e.target.value)}
-                      style={{
-                        padding: "10px 12px",
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 13,
-                      }}
-                    />
-                  </label>
+                      <div>
+                        <span className={s.compareLabel}>Accepted Assets</span>
+                        <div style={{ display: "flex", gap: 8, marginTop: 6 }}>
+                          <button
+                            type="button"
+                            className={mintPolicy === "any" ? "btn-ink" : "btn-secondary"}
+                            onClick={() => setMintPolicy("any")}
+                          >
+                            Any SPL &amp; Token-2022 token (Recommended)
+                          </button>
+                          <button
+                            type="button"
+                            className={mintPolicy === "allowlist" ? "btn-ink" : "btn-secondary"}
+                            onClick={() => setMintPolicy("allowlist")}
+                          >
+                            Selected tokens only
+                          </button>
+                        </div>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>Allowed CORS Origins</span>
-                    <input
-                      type="text"
-                      value={corsOrigins}
-                      onChange={(e) => setCorsOrigins(e.target.value)}
-                      style={{
-                        padding: "10px 12px",
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 13,
-                      }}
-                    />
-                  </label>
+                        {mintPolicy === "allowlist" && (
+                          <div style={{ marginTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                            <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                              {clusterTokens.slice(0, 10).map((tok) => {
+                                const on = selectedMints.includes(tok.mint);
+                                return (
+                                  <button
+                                    key={tok.mint}
+                                    type="button"
+                                    onClick={() => toggleAllowlistMint(tok.mint)}
+                                    className={on ? "btn-ink" : "btn-secondary"}
+                                    style={{ padding: "5px 10px", fontSize: 12 }}
+                                  >
+                                    {on ? "✓ " : ""}
+                                    {tok.symbol}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <input
+                                type="text"
+                                value={customMintInput}
+                                onChange={(e) => setCustomMintInput(e.target.value)}
+                                placeholder="Add any SPL or Token-2022 mint address…"
+                                style={INPUT_STYLE}
+                              />
+                              <button type="button" className="btn-secondary" onClick={addCustomAllowlistMint}>
+                                <Plus size={14} /> Add
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  </div>
 
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 14 }}>
-                    <span className={s.compareLabel}>Pooled 36 KB Proof Buffers ({bufferList.length || poolBuffers} concurrent uploads)</span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={16}
-                      value={poolBuffers}
-                      onChange={(e) => setPoolBuffers(Number(e.target.value))}
-                    />
-                    <input
-                      type="text"
-                      value={customBuffers}
-                      onChange={(e) => setCustomBuffers(e.target.value)}
-                      placeholder="Paste comma-separated ProofBuffer pubkeys from bootstrap-cluster.mjs"
+                  {/* ADVANCED OVERRIDES (Collapsed by default; every derived default reachable!) */}
+                  <details style={{ borderTop: "1px solid var(--rule)", paddingTop: 14 }}>
+                    <summary
                       style={{
-                        padding: "10px 12px",
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 12,
+                        cursor: "pointer",
+                        fontSize: 13.5,
+                        fontWeight: 600,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        listStyle: "none",
                       }}
-                    />
-                    <span style={{ fontSize: 13, color: "var(--ink-subtle)" }}>
-                      Required for operator-signed Vault relaying. Refundable rent: ~{((bufferList.length || poolBuffers) * 0.0932).toFixed(4)} SOL ({bufferList.length || poolBuffers} × 36,048 B; reclaimed anytime via <code>CloseProofBuf</code>).
-                    </span>
-                  </label>
+                    >
+                      <SlidersHorizontal size={14} /> Advanced overrides (optional — all defaults auto-derived)
+                    </summary>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 14 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                        <span className={s.compareLabel}>Cold Fee Wallet (`FEE_OWNER` — defaults to relayer key)</span>
+                        <input
+                          type="text"
+                          value={feeOwner}
+                          onChange={(e) => setFeeOwner(e.target.value)}
+                          placeholder="Auto-derived from RELAYER_SECRET_KEY (ATAs still derive automatically)"
+                          style={INPUT_STYLE}
+                        />
+                      </label>
+
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                        {pricingMode === "cost-recovery" ? (
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                            <span className={s.compareLabel}>Operator Margin (%)</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={50}
+                              step={0.5}
+                              value={marginPct}
+                              onChange={(e) => setMarginPct(e.target.value)}
+                              style={INPUT_STYLE}
+                            />
+                          </label>
+                        ) : (
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                            <span className={s.compareLabel}>Daily Sponsorship Cap (SOL/day)</span>
+                            <input
+                              type="number"
+                              min={0.01}
+                              step={0.05}
+                              value={dailyCapSol}
+                              onChange={(e) => setDailyCapSol(e.target.value)}
+                              style={INPUT_STYLE}
+                            />
+                          </label>
+                        )}
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                          <span className={s.compareLabel}>Concurrent 36 KB Buffers ({bufferCount})</span>
+                          <input
+                            type="range"
+                            min={1}
+                            max={16}
+                            value={bufferCount}
+                            onChange={(e) => setBufferCount(Number(e.target.value))}
+                          />
+                        </label>
+                      </div>
+
+                      {pricingMode === "cost-recovery" && (
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                            <span className={s.compareLabel}>Live Price Source (`PRICE_ORACLE`)</span>
+                            <select
+                              value={priceOracle}
+                              onChange={(e) => setPriceOracle(e.target.value as "jupiter" | "static")}
+                              style={INPUT_STYLE}
+                            >
+                              <option value="jupiter">Live Jupiter Price API (Mainnet liquid tokens)</option>
+                              <option value="static">Static rates only (SOL + stables + custom)</option>
+                            </select>
+                          </label>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                            <span className={s.compareLabel}>Static SOL/USD Fallback (optional)</span>
+                            <input
+                              type="number"
+                              min={1}
+                              value={staticSolUsd}
+                              onChange={(e) => setStaticSolUsd(e.target.value)}
+                              placeholder="Live oracle when blank"
+                              style={INPUT_STYLE}
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {pricingMode === "cost-recovery" && (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <span className={s.compareLabel}>Custom Fixed Token Rates (`MINT_RATES_JSON`)</span>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <input
+                              type="text"
+                              value={rateMintInput}
+                              onChange={(e) => setRateMintInput(e.target.value)}
+                              placeholder="SPL / Token-2022 mint"
+                              style={INPUT_STYLE}
+                            />
+                            <input
+                              type="number"
+                              step="0.01"
+                              value={rateUsdInput}
+                              onChange={(e) => setRateUsdInput(e.target.value)}
+                              placeholder="USD price"
+                              style={{ ...INPUT_STYLE, width: 110 }}
+                            />
+                            <button type="button" className="btn-secondary" onClick={addCustomRate}>
+                              <Plus size={14} />
+                            </button>
+                          </div>
+                          {customRates.map((r) => (
+                            <div
+                              key={r.mint}
+                              style={{ display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12.5 }}
+                            >
+                              <code>
+                                {shortMintLabel(r.mint)} = ${r.usdPrice}
+                              </code>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ padding: "3px 6px" }}
+                                onClick={() => setCustomRates((prev) => prev.filter((x) => x.mint !== r.mint))}
+                              >
+                                <Trash2 size={12} />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                        <span className={s.compareLabel}>Allowed CORS Origins (`CORS_ORIGINS`)</span>
+                        <input
+                          type="text"
+                          value={corsOrigins}
+                          onChange={(e) => setCorsOrigins(e.target.value)}
+                          placeholder="* or https://app.example.com"
+                          style={INPUT_STYLE}
+                        />
+                      </label>
+
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                        <span className={s.compareLabel}>Explicit `POOLED_BUFFERS` Override (optional)</span>
+                        <input
+                          type="text"
+                          value={manualBuffers}
+                          onChange={(e) => setManualBuffers(e.target.value)}
+                          placeholder="Leave blank to auto-derive & auto-provision via CreateAccountWithSeed"
+                          style={INPUT_STYLE}
+                        />
+                      </label>
+                    </div>
+                  </details>
                 </div>
               </div>
 
+              {/* RIGHT: Sticky Ready-to-Deploy Output */}
               <div className={s.ledgerCell}>
+                <span className={s.cellIndex}>Step 3 · Deploy</span>
+                <div style={{ display: "flex", gap: 6, marginTop: 8, marginBottom: 12, flexWrap: "wrap" }}>
+                  {(
+                    [
+                      ["wrangler", "wrangler.prod.jsonc"],
+                      ["cli", "Deploy in 3 commands"],
+                      ["node", "Node 22+ (.env)"],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={outputTab === id ? "btn-ink" : "btn-secondary"}
+                      style={{ padding: "6px 11px", fontSize: 12.5 }}
+                      onClick={() => setOutputTab(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
                 <div className={s.codePanel}>
                   <div className={s.codeBar}>
-                    <span>wrangler.prod.jsonc</span>
-                    <button type="button" className={s.copyBtn} onClick={copyConfig}>
-                      {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
+                    <span>{outputTab === "wrangler" ? "cloudflare/wrangler.prod.jsonc" : outputTab === "cli" ? "Terminal" : ".env (Node 22+)"}</span>
+                    <button type="button" className={s.copyBtn} onClick={() => copyText("snippet", activeSnippet)}>
+                      {copiedId === "snippet" ? <Check size={13} /> : <Copy size={13} />}{" "}
+                      {copiedId === "snippet" ? "Copied" : "Copy"}
                     </button>
                   </div>
                   <pre className={s.codePre}>
-                    <code>{wranglerConfig}</code>
+                    <code>{activeSnippet}</code>
                   </pre>
                 </div>
 
-                <div style={{ marginTop: 20, display: "flex", flexWrap: "wrap", gap: 12 }}>
+                <div style={{ marginTop: 18, display: "flex", flexWrap: "wrap", gap: 10 }}>
                   <a href={AUDREN.cloudflareDeployGatewayUrl} target="_blank" rel="noreferrer" className="btn-ink">
-                    Deploy to Cloudflare Workers <ArrowUpRight size={14} />
+                    Deploy Starter on Cloudflare <ArrowUpRight size={14} />
                   </a>
                   <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer" className="btn-secondary">
-                    View Gateway Repository <ArrowUpRight size={14} />
+                    Gateway Source <ArrowUpRight size={14} />
                   </a>
                 </div>
               </div>
@@ -281,11 +808,114 @@ export function GatewaysExperience() {
           </div>
         </section>
 
-        <section className={s.sectionAlt}>
+        {/* LIVE GATEWAY READINESS TESTER */}
+        <section className={s.sectionAlt} id="tester">
+          <div className="container">
+            <div className={s.sectionIntro}>
+              <h2>Verify any live Gateway &amp; open it in the Web Vault.</h2>
+              <p>
+                Paste your deployed Worker URL (or test our live Mainnet / Devnet reference gateways) to check protocol
+                parity, operator funding, buffer readiness, and dynamic multi-asset quoting.
+              </p>
+            </div>
+
+            <div className={s.ledgerCell} style={{ maxWidth: 820 }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                <input
+                  type="url"
+                  value={testUrl}
+                  onChange={(e) => setTestUrl(e.target.value)}
+                  placeholder="https://my-audren-gateway.workers.dev"
+                  style={{ ...INPUT_STYLE, flex: "1 1 320px" }}
+                />
+                <button type="button" className="btn-ink" onClick={() => runLiveProbe()} disabled={probing}>
+                  <ShieldCheck size={14} /> {probing ? "Checking…" : "Run readiness check"}
+                </button>
+              </div>
+              <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => {
+                    setTestUrl(AUDREN.mainnetGatewayUrl);
+                    runLiveProbe(AUDREN.mainnetGatewayUrl);
+                  }}
+                >
+                  Check Mainnet Gateway
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "4px 10px", fontSize: 12 }}
+                  onClick={() => {
+                    setTestUrl(AUDREN.devnetGatewayUrl);
+                    runLiveProbe(AUDREN.devnetGatewayUrl);
+                  }}
+                >
+                  Check Devnet Gateway
+                </button>
+              </div>
+
+              {probeError && (
+                <div style={{ marginTop: 14, padding: 12, border: "1px solid #d9534f", borderRadius: 6, fontSize: 13, color: "#9c2b28" }}>
+                  <strong>Could not reach gateway:</strong> {probeError}
+                </div>
+              )}
+
+              {probeChecks && (
+                <div style={{ marginTop: 16, display: "flex", flexDirection: "column", gap: 10 }}>
+                  {probeChecks.map((c) => (
+                    <div
+                      key={c.label}
+                      style={{
+                        display: "flex",
+                        gap: 10,
+                        alignItems: "flex-start",
+                        padding: "10px 12px",
+                        border: "1px solid var(--rule)",
+                        borderRadius: 6,
+                        background: "var(--paper)",
+                      }}
+                    >
+                      {c.ok ? (
+                        <CheckCircle2 size={16} color="#1a7f4b" style={{ flexShrink: 0, marginTop: 2 }} />
+                      ) : (
+                        <XCircle size={16} color="#c0392b" style={{ flexShrink: 0, marginTop: 2 }} />
+                      )}
+                      <div style={{ fontSize: 13 }}>
+                        <div style={{ fontWeight: 600 }}>{c.label}</div>
+                        <div style={{ color: "var(--ink-muted)", marginTop: 2 }}>{c.detail}</div>
+                        {!c.ok && c.fix && (
+                          <div style={{ color: "#9c2b28", marginTop: 4 }}>
+                            <strong>Fix:</strong> {c.fix}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {probeInfo && probeChecks.every((c) => c.ok) && (
+                    <div style={{ marginTop: 6 }}>
+                      <Link
+                        href={`/demo/?gateway=${encodeURIComponent(testUrl.trim())}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
+                        className="btn-ink"
+                      >
+                        Open in Web Vault <ArrowUpRight size={14} />
+                      </Link>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* API CONTRACT REFERENCE (Last, per usefulness-first rule #5!) */}
+        <section className={s.section}>
           <div className="container">
             <div className={s.sectionIntro}>
               <h2>Standard <code>audren-gateway/v1</code> HTTP endpoints.</h2>
-              <p>Every community gateway implements the same six routes and passes the open-source conformance suite.</p>
+              <p>Every independent gateway implements the same seven routes and passes <code>@audren-xyz/gateway-conformance</code>.</p>
             </div>
             <div className={s.tableWrap}>
               <table className={s.table}>
@@ -298,27 +928,31 @@ export function GatewaysExperience() {
                 <tbody>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/info</code></td>
-                    <td>Advertises cluster, program ID, pool PDA, supported mints, and available pooled proof buffers.</td>
+                    <td>Advertises cluster, program ID, pool PDA, <code>mintPolicy</code>, <code>pricingMode</code>, auto-ATA/buffer flags, and pooled buffers.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/health</code></td>
-                    <td>Syncs directly from Solana RPC and returns verified commitment &amp; nullifier roots plus page fill percentages.</td>
+                    <td>Syncs directly from Solana RPC and returns verified roots, operator SOL balance, and <code>ready / blockers[]</code>.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/quote</code></td>
-                    <td>Returns transparent base fee + amortized page-rollover rent (`0` ledger rent for Spending Card taps).</td>
+                    <td>Inspects any SPL or Token-2022 mint on-chain, derives per-mint fee ATAs automatically, and quotes fees + one-time ATA rent.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/witness</code></td>
-                    <td>Supplies a fresh 1,040 B Depth-30 nullifier witness pair (always cross-verified locally by wallets).</td>
+                    <td>Supplies a fresh 1,040 B Depth-30 nullifier witness pair (cross-verified locally by wallets).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/vault</code></td>
-                    <td>Leases a pooled proof buffer, uploads chunks, and submits the user-bound settlement instruction.</td>
+                    <td>Enforces fee policy before chunk 0, auto-provisions buffers &amp; missing ATAs atomically, and confirms settlement (supports idempotent <code>operationId</code>).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/card</code></td>
-                    <td>Relays a signed 1-TX Everyday Spending Card transaction with ~$0.001 execution cost.</td>
+                    <td>Relays a signed 1-TX Everyday Spending Card transaction (Classic SPL) at ~$0.001 execution cost.</td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}><code>GET /v1/operations/:id</code></td>
+                    <td>Recovers confirmed or in-progress status and transaction signatures after a network drop.</td>
                   </tr>
                 </tbody>
               </table>

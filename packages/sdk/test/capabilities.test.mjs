@@ -12,6 +12,7 @@ import {
   GmaLedgerState,
   IndexedNullifierTree,
   MAX_PROOF_ENVELOPE_BYTES,
+  MAX_VAULT_BACKUP_BYTES,
   PAGE_HDR_LEN,
   PAGE_LEN,
   PAUSE_STATE,
@@ -20,11 +21,22 @@ import {
   PermissionProofVerifier,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
   WalletPermissionController,
+  SolanaRpcClient,
+  associatedTokenAddress,
+  base58Decode,
   bytesToHex,
+  computeGrossForToken2022Net,
   computeNullifierKb,
+  computeToken2022TransferFee,
+  formatTokenAmount,
+  parseMetaplexMetadataAccount,
+  parseMintAccountData,
+  parseTokenAmount,
+  vaultAuthPda,
   createOperationId,
   createPaymentReceipt,
   decodeDepositMemo,
@@ -586,4 +598,212 @@ test("Encrypted Vault Backup, Pending Op Reconciliation, Mode 1 Post-Spend Recei
   ctrlRestarted.revokeGrant(grant.grantId, T + 20);
   const ctrlAfterRevoke = WalletPermissionController.importState(JSON.parse(JSON.stringify(ctrlRestarted.exportState())));
   assert.equal(ctrlAfterRevoke.getGrant(grant.grantId)?.revokedAtSec, T + 20);
+});
+
+test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FREEZE blocked, UTF-8 ceilings, Token-2022 TLV/double-hop, unknownMintHints, pool/wallet discovery", async () => {
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x5a));
+  const f = buildPoolAndDepositPage(alice, USDC_MINT, 100_000_000n, 3);
+  const f2 = buildPoolAndDepositPage(alice, USDC_MINT, 100_000_000n, 4);
+
+  // 1. Codex v7 Blocker #1: Warm incremental sync MUST reject truncated RPC getMultipleAccounts (C2 invariant)!
+  const coldOk = await GmaLedgerState.syncFromRpc({
+    async getAccountInfo() {
+      return { data: f.pool };
+    },
+    async getMultipleAccounts(ks) {
+      return ks.map((_, idx) => (idx === 0 ? f.lp : null));
+    },
+  });
+  await assert.rejects(
+    () =>
+      GmaLedgerState.syncIncrementalFromRpc(coldOk, {
+        async getAccountInfo() {
+          return { data: f2.pool };
+        },
+        async getMultipleAccounts() {
+          return [f2.lp];
+        },
+      }),
+    /Incomplete RPC getMultipleAccounts/,
+  );
+
+  // 2. Codex v7 Blocker #2: PAUSE_HARD_FREEZE = 2 returns route="blocked" (NEVER offers public exit)!
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const sampleNotes = [
+    { leafIdx: 0, amount: 100_000_000n, eph: new Uint32Array(8), blind4: new Uint32Array(4), assetId: usdcAsset, nullifier: new Uint8Array(32) },
+  ];
+  const hardFreezePlan = planPaymentRoute({
+    intent: "private_recipient",
+    mint: USDC_MINT,
+    amount: 50_000_000n,
+    notes: sampleNotes,
+    poolPauseState: PAUSE_STATE.HARD_FREEZE,
+  });
+  assert.equal(hardFreezePlan.route, "blocked");
+  const softPausePlan = planPaymentRoute({
+    intent: "private_recipient",
+    mint: USDC_MINT,
+    amount: 50_000_000n,
+    notes: sampleNotes,
+    poolPauseState: PAUSE_STATE.SOFT,
+  });
+  assert.equal(softPausePlan.route, "full_exit");
+
+  // 3. Codex v7 UTF-8 byte ceiling (multi-byte UTF-8 chars > byte cap MUST reject even if string.length < cap!)
+  const multibyteBackup = "€".repeat(Math.floor(MAX_VAULT_BACKUP_BYTES / 3) + 10);
+  assert.ok(multibyteBackup.length < MAX_VAULT_BACKUP_BYTES);
+  await assert.rejects(() => decryptVaultBackup(multibyteBackup, "correct horse battery staple"), /UTF-8 bytes/);
+
+  const multibyteEnv = "€".repeat(Math.floor(MAX_PROOF_ENVELOPE_BYTES / 3) + 10);
+  assert.ok(multibyteEnv.length < MAX_PROOF_ENVELOPE_BYTES);
+  assert.throws(() => parseProofEnvelope(multibyteEnv), /UTF-8 bytes/);
+
+  // 4. Exact BigInt decimal parsing & formatting (zero float drift, 0-decimal, u64 cap)
+  assert.equal(parseTokenAmount("0.3", 9), 300_000_000n);
+  assert.equal(parseTokenAmount("123456.789012", 6), 123_456_789_012n);
+  assert.equal(parseTokenAmount("42", 0), 42n);
+  assert.throws(() => parseTokenAmount("42.5", 0), /0 decimals/);
+  assert.throws(() => parseTokenAmount("1.0000001", 6), /6 decimal places/);
+  assert.throws(() => parseTokenAmount("999999999999999999999", 0), /u64/);
+  assert.equal(formatTokenAmount(300_000_000n, 9), "0.3");
+  assert.equal(formatTokenAmount(1_000_000n, 6), "1");
+
+  // 5. Token-2022 TLV parser (PermanentDelegate blocked, TransferFee + TokenMetadata parsed!) & Metaplex parser
+  const pdBuf = new Uint8Array(166 + 4 + 32);
+  pdBuf[44] = 6;
+  pdBuf[45] = 1;
+  pdBuf[165] = 1;
+  new DataView(pdBuf.buffer).setUint16(166, 12, true);
+  new DataView(pdBuf.buffer).setUint16(168, 32, true);
+  pdBuf[170] = 9;
+  const parsedPd = parseMintAccountData("2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo", TOKEN_2022_PROGRAM_ID, pdBuf);
+  assert.equal(parsedPd.hasPermanentDelegate, true);
+  assert.equal(parsedPd.isCardSupported, false);
+  assert.ok(parsedPd.unsupportedReason?.includes("permanent delegate"));
+
+  const t22MetaBuf = new Uint8Array(166 + 4 + 108 + 4 + 90);
+  t22MetaBuf[44] = 6;
+  t22MetaBuf[45] = 1;
+  t22MetaBuf[165] = 1;
+  const mdv = new DataView(t22MetaBuf.buffer);
+  mdv.setUint16(166, 1, true);
+  mdv.setUint16(168, 108, true);
+  mdv.setBigUint64(170 + 98, 1_000_000_000n, true);
+  mdv.setUint16(170 + 106, 500, true);
+  const metaOff = 166 + 4 + 108;
+  mdv.setUint16(metaOff, 19, true);
+  mdv.setUint16(metaOff + 2, 90, true);
+  const nameB = new TextEncoder().encode("Acme Token");
+  const symB = new TextEncoder().encode("ACME");
+  mdv.setUint32(metaOff + 4 + 64, nameB.length, true);
+  t22MetaBuf.set(nameB, metaOff + 4 + 68);
+  mdv.setUint32(metaOff + 4 + 68 + nameB.length, symB.length, true);
+  t22MetaBuf.set(symB, metaOff + 4 + 72 + nameB.length);
+  const parsedT22 = parseMintAccountData("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb", TOKEN_2022_PROGRAM_ID, t22MetaBuf);
+  assert.equal(parsedT22.transferFeeBps, 500);
+  assert.equal(parsedT22.embeddedName, "Acme Token");
+  assert.equal(parsedT22.embeddedSymbol, "ACME");
+  assert.equal(parsedT22.isCardSupported, false);
+  assert.equal(computeToken2022TransferFee(400_000n, 500, 1_000_000_000n), 20_000n);
+  assert.ok(computeGrossForToken2022Net(380_000n, 500, 1_000_000_000n) >= 400_000n);
+
+  const mp = new Uint8Array(100);
+  mp[0] = 4;
+  const mpdv = new DataView(mp.buffer);
+  mpdv.setUint32(65, 5, true);
+  mp.set(new TextEncoder().encode("Hello"), 69);
+  mpdv.setUint32(74, 3, true);
+  mp.set(new TextEncoder().encode("HLO"), 78);
+  assert.deepEqual(parseMetaplexMetadataAccount(mp), { name: "Hello", symbol: "HLO" });
+
+  // 6. Token-2022 double-hop partial exit (400,000 -> routerTransferAmount=380,000 -> recipientNetAmount=361,000)!
+  const gma = GmaLedgerState.fromPagesVerified(f.pool, [f.lp], [null]);
+  const prepT22 = prepareOneWayEscrowPayout({
+    wallet: alice,
+    mint: USDC_MINT,
+    decimals: 6,
+    tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    transferFeeBps: 500,
+    transferFeeMax: 1_000_000_000n,
+    destinationAddress: WSOL_MINT,
+    amount: 400_000n,
+    ledgerSeq: 0,
+    executor: WSOL_MINT,
+    ticket: WSOL_MINT,
+    ticketOwner: WSOL_MINT,
+    inputs: [
+      { eph: new Uint32Array(8), amount: 1_000_000n, blind4: new Uint32Array(4), leafIdx: 0, merkleSiblings: gma.cmTree.path(0), isDummy: false },
+      randomDummyInput(),
+    ],
+    cmTree: gma.cmTree,
+    imt: gma.imt,
+  });
+  assert.equal(prepT22.grossVaultOut, 400_000n);
+  assert.equal(prepT22.routerTransferAmount, 380_000n);
+  assert.equal(prepT22.recipientNetAmount, 361_000n);
+  assert.equal(prepT22.setupInstructions.length, 2);
+  assert.equal(prepT22.ensureAtas.length, 2);
+  assert.throws(
+    () =>
+      prepareOneWayEscrowPayout({
+        wallet: alice,
+        mint: USDC_MINT,
+        decimals: 6,
+        tokenProgramId: TOKEN_2022_PROGRAM_ID,
+        hasTransferHook: true,
+        destinationAddress: WSOL_MINT,
+        amount: 400_000n,
+        ledgerSeq: 0,
+        executor: WSOL_MINT,
+        ticket: WSOL_MINT,
+        ticketOwner: WSOL_MINT,
+        inputs: [
+          { eph: new Uint32Array(8), amount: 1_000_000n, blind4: new Uint32Array(4), leafIdx: 0, merkleSiblings: gma.cmTree.path(0), isDummy: false },
+          randomDummyInput(),
+        ],
+        cmTree: gma.cmTree,
+        imt: gma.imt,
+      }),
+    /TransferHook/,
+  );
+
+  // 7. unknownMintHints surfaces unrecognized private notes instead of silently hiding them!
+  const recMissingMint = alice.recoverAllFromGma(gma, [WSOL_MINT], 1);
+  assert.equal(recMissingMint.unspent.length, 0);
+  assert.equal(recMissingMint.unknownMintHints.length, 1);
+
+  // 8. discoverPoolMints keeps 0-balance canonical Vault ATAs
+  const va = vaultAuthPda(DEFAULT_PROGRAM_ID).address;
+  const zeroVaultUsdcAta = associatedTokenAddress(va, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const tokAccBytes = new Uint8Array(165);
+  tokAccBytes.set(base58Decode(USDC_MINT), 0);
+  tokAccBytes[108] = 1;
+  const mockRpc = new SolanaRpcClient("https://mock.local", async (_u, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (body.method === "getTokenAccountsByOwner") {
+      const prog = body.params?.[1]?.programId;
+      if (prog === SPL_TOKEN_PROGRAM_ID) {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              value: [
+                {
+                  pubkey: zeroVaultUsdcAta,
+                  account: { owner: SPL_TOKEN_PROGRAM_ID, data: [Buffer.from(tokAccBytes).toString("base64"), "base64"] },
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [] } }), { status: 200 });
+    }
+    throw new Error(`unexpected rpc ${body.method}`);
+  });
+  const poolDisc = await mockRpc.discoverPoolMints(DEFAULT_PROGRAM_ID);
+  assert.ok(poolDisc.mints.includes(USDC_MINT));
+  assert.ok(poolDisc.classicSplMints.includes(USDC_MINT));
 });

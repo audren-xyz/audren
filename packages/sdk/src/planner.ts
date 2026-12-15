@@ -19,21 +19,38 @@ import {
 import {
   buildExecViaEscrowHeader183,
   computeEscrowCtxHash,
+  createCloseProofBufIx,
+  createCloseTicketIx,
   createExecViaEscrowIx,
+  createInitOrResetBufIx,
+  createVerifyAndMintTicketIx,
+  createWriteChunkIx,
 } from "./instructions.js";
 import { encodeTxMemo } from "./memos.js";
 import {
   associatedTokenAddress,
   bytesEqual,
   bytesToHex,
+  concatBytes,
   deriveAssetIdKb,
   escrowPda,
   hexToBytes,
+  ticketPda,
   vaultAuthPda,
 } from "./pda.js";
 import { computeNullifierKb, digestToBytes, zeroDigestAt, type DigestKb } from "./poseidon2.js";
 import type { WasmInputWitness, WasmJoinSplitRequest, WasmJoinSplitResult } from "./prover-entry.js";
-import type { AccountMeta, SolanaInstruction } from "./solana-tx.js";
+import {
+  buildCreateAccountWithSeedIx,
+  buildCreateAtaIdempotentIx,
+  deriveAddressWithSeed,
+  type AccountMeta,
+  type Ed25519Signer,
+  type SolanaInstruction,
+  type SolanaRpcClient,
+} from "./solana-tx.js";
+import { computeToken2022TransferFee } from "./tokens.js";
+import type { GatewayEnsureAtaSpec } from "./gateway-client.js";
 import type { AudrenWallet, CommitmentTree, IndexedNullifierTree, RecoveredNote } from "./trees.js";
 
 // =============================================================================
@@ -298,6 +315,16 @@ export interface PrepareOneWayEscrowPayoutParams {
   inputs: [WasmInputWitness, WasmInputWitness];
   cmTree: CommitmentTree;
   imt: IndexedNullifierTree;
+  /** Optional Token-2022 transfer fee basis points (`0..10_000`) for exact double-hop calculation! */
+  transferFeeBps?: number;
+  /** Optional Token-2022 transfer fee maximum atomic units per hop. */
+  transferFeeMax?: bigint;
+  /** Set true if the mint has an active Token-2022 TransferHook (must pass `routerHookAccounts` or use Full Exit). */
+  hasTransferHook?: boolean;
+  /** Optional extra accounts required by a Token-2022 TransferHook during the router transfer. */
+  routerHookAccounts?: AccountMeta[];
+  /** Optional payer for `setupInstructions` (defaults to `executor`). */
+  ataPayer?: string;
   mode?: number;
   flags2?: number;
   programId?: string;
@@ -308,6 +335,12 @@ export interface PreparedOneWayEscrowPayout {
   escrowAddress: string;
   escrowInAta: string;
   destinationTokenOrWallet: string;
+  /** Gross amount debited from Vault into Escrow (`pubOut`). */
+  grossVaultOut: bigint;
+  /** Exact amount forwarded by `escrow -> recipient` after first-hop Token-2022 transfer fee (equals `amount` for Classic SPL). */
+  routerTransferAmount: bigint;
+  /** Exact net amount credited to recipient after second-hop Token-2022 transfer fee (equals `amount` for Classic SPL). */
+  recipientNetAmount: bigint;
   privateChange: bigint;
   feeAmt: bigint;
   flags: number;
@@ -317,6 +350,10 @@ export interface PreparedOneWayEscrowPayout {
   routerProgramId: string;
   routerIxData: Uint8Array;
   routerAccounts: AccountMeta[];
+  /** Typed ATA specs to pass to `gateway.relayVault({ ensureAtas })` for atomic post-verify creation. */
+  ensureAtas: GatewayEnsureAtaSpec[];
+  /** Idempotent `CreateAssociatedTokenAccountIdempotent` instructions for Direct Self-Pay callers. */
+  setupInstructions: SolanaInstruction[];
   proveParams: WasmJoinSplitRequest;
   buildSettlementIx(proved: WasmJoinSplitResult): SolanaInstruction;
 }
@@ -383,6 +420,11 @@ export function prepareOneWayEscrowPayout(
   let routerIxData: Uint8Array;
   let routerAccounts: AccountMeta[];
   let destinationTokenOrWallet: string;
+  let routerTransferAmount = params.amount;
+  let recipientNetAmount = params.amount;
+  const ensureAtas: GatewayEnsureAtaSpec[] = [];
+  const setupInstructions: SolanaInstruction[] = [];
+  const ataPayer = params.ataPayer ?? params.executor;
 
   if (nativeSolOut) {
     destinationTokenOrWallet = params.destinationAddress;
@@ -393,10 +435,25 @@ export function prepareOneWayEscrowPayout(
       { pubkey: params.destinationAddress, isSigner: false, isWritable: true },
     ];
   } else {
+    if (params.hasTransferHook && (!params.routerHookAccounts || params.routerHookAccounts.length === 0)) {
+      throw new Error(
+        "Token-2022 mints with an active TransferHook require resolved routerHookAccounts for partial escrow payouts; use Full Exit (0x0B) or pass routerHookAccounts.",
+      );
+    }
+    const feeBps = params.transferFeeBps ?? 0;
+    const feeMax = params.transferFeeMax ?? 0n;
+    const firstHopFee = computeToken2022TransferFee(params.amount, feeBps, feeMax);
+    routerTransferAmount = params.amount - firstHopFee;
+    if (routerTransferAmount <= 0n) {
+      throw new Error("Transfer amount is fully consumed by the Token-2022 transfer fee on the first hop.");
+    }
+    const secondHopFee = computeToken2022TransferFee(routerTransferAmount, feeBps, feeMax);
+    recipientNetAmount = routerTransferAmount - secondHopFee;
+
     destinationTokenOrWallet =
       params.destinationAta ?? associatedTokenAddress(params.destinationAddress, params.mint, tokenProg).address;
     routerProgramId = tokenProg;
-    routerIxData = buildSplTransferCheckedData(params.amount, params.decimals);
+    routerIxData = buildSplTransferCheckedData(routerTransferAmount, params.decimals);
     routerAccounts = [
       { pubkey: escrowInAta, isSigner: false, isWritable: true },
       { pubkey: params.mint, isSigner: false, isWritable: false },
@@ -404,7 +461,25 @@ export function prepareOneWayEscrowPayout(
       // Note: `escrow` is writable at fixed account #5 of `0x0A ExecViaEscrow`, so Solana runtime marks
       // every occurrence writable (`a.is_writable() == true`) when computing `zero_out_h` on-chain!
       { pubkey: esc.address, isSigner: false, isWritable: true },
+      ...(params.routerHookAccounts ?? []),
     ];
+
+    ensureAtas.push({ owner: esc.address, mint: params.mint, tokenProgram: tokenProg });
+    setupInstructions.push(
+      buildCreateAtaIdempotentIx({ payer: ataPayer, owner: esc.address, mint: params.mint, tokenProgramId: tokenProg })
+        .instruction,
+    );
+    if (!params.destinationAta) {
+      ensureAtas.push({ owner: params.destinationAddress, mint: params.mint, tokenProgram: tokenProg });
+      setupInstructions.push(
+        buildCreateAtaIdempotentIx({
+          payer: ataPayer,
+          owner: params.destinationAddress,
+          mint: params.mint,
+          tokenProgramId: tokenProg,
+        }).instruction,
+      );
+    }
   }
 
   const ctxHash = computeEscrowCtxHash(
@@ -439,6 +514,9 @@ export function prepareOneWayEscrowPayout(
     escrowAddress: esc.address,
     escrowInAta,
     destinationTokenOrWallet,
+    grossVaultOut: params.amount,
+    routerTransferAmount,
+    recipientNetAmount,
     privateChange,
     feeAmt,
     flags,
@@ -448,6 +526,8 @@ export function prepareOneWayEscrowPayout(
     routerProgramId,
     routerIxData,
     routerAccounts,
+    ensureAtas,
+    setupInstructions,
     proveParams,
     buildSettlementIx(proved: WasmJoinSplitResult): SolanaInstruction {
       const piNf0 = proved.pubInputsBytes.subarray(32, 64);
@@ -496,6 +576,7 @@ export type PlannedRouteKind =
   | "one_way_escrow_payout"
   | "fund_card_then_tap"
   | "consolidate_first"
+  | "blocked"
   | "insufficient_balance";
 
 export type PrivacyVisibility =
@@ -558,17 +639,31 @@ export function planPaymentRoute(params: {
     };
   }
 
+  // Rule 0: Emergency HARD FREEZE blocks ALL Vault deposits, transfers, escrow payouts, AND exits on-chain!
+  if (paused >= PAUSE_STATE.HARD_FREEZE) {
+    return {
+      route: "blocked",
+      visibility: "fully_shielded",
+      estimatedTxCount: 0,
+      selection,
+      kemCount: 0,
+      summary:
+        "Pool is in emergency hard freeze (PAUSE_HARD_FREEZE = 2): all Vault transfers, swaps, and exits are blocked until governance reopens or lowers to soft pause (PAUSE_SOFT = 1).",
+      privacyNote: "No transaction prepared; your shielded notes remain untouched in custody.",
+    };
+  }
+
   // Rule 1: A requested private recipient transfer is NEVER downgraded to a public Card payment!
   if (params.intent === "private_recipient") {
-    if (paused !== PAUSE_STATE.OPEN) {
+    if (paused === PAUSE_STATE.SOFT) {
       return {
         route: "full_exit",
         visibility: "public_full_exit",
-        estimatedTxCount: 9,
+        estimatedTxCount: 10,
         selection,
         kemCount: 0,
         summary:
-          "Pool is in soft-pause mode: private transfers are paused, while full exits remain open.",
+          "Pool is in soft-pause mode (PAUSE_SOFT = 1): private transfers are paused, while Full Exits remain open.",
         privacyNote: "Full exit exposes destination and amount; wait for pool resume for private sends.",
       };
     }
@@ -583,7 +678,9 @@ export function planPaymentRoute(params: {
         ? "Repeat private transfer over saved contact channel (13 B memo, zero X-Wing capsule — saves ~86% on relay fees)."
         : "First-contact private transfer with 1,120 B post-quantum X-Wing handshake (future transfers to this contact skip the capsule).",
       privacyNote:
-        "Recipient, asset, amount, and private change remain hidden on Solana; transaction timing and relay fee payer stay public.",
+        fee > 0n
+          ? "Recipient, transfer amount, and private change stay hidden on Solana; because a token relay fee is paid on-chain, the asset mint, fee amount, and relay fee account are public."
+          : "Recipient, asset, amount, and private change remain hidden on Solana; only transaction timing and fee payer stay public.",
     };
   }
 
@@ -772,8 +869,10 @@ const ERROR_CATALOG: Record<number, Omit<ExplainedAudrenError, "code">> = {
   [AUDREN_ERROR.UnsupportedMintOrAliasing]: {
     name: "UnsupportedMintOrAliasing",
     title: "Mint or account configuration blocked",
-    explanation: "The mint has an unsupported extension (e.g. permanent delegate) or aliased custody accounts.",
-    nextAction: "Use a supported classic SPL or allowlisted Token-2022 mint with distinct destination ATAs.",
+    explanation:
+      "The Vault accepts any Classic SPL or Token-2022 mint permissionlessly except Token-2022 mints with PermanentDelegate (or aliased custody accounts). Spending Cards accept Classic SPL mints only.",
+    nextAction:
+      "Use any Classic SPL mint (or a Token-2022 mint without PermanentDelegate in the Vault) with distinct destination token accounts.",
     retryable: false,
   },
   [AUDREN_ERROR.VaultGuardRequiredOrExceeded]: {
@@ -882,6 +981,15 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
       retryable: true,
     };
   }
+  if (/UNPRICED_MINT|422/i.test(raw)) {
+    return {
+      name: "UnpricedMint",
+      title: "Gateway cannot price this token",
+      explanation: "This cost-recovery gateway has no live rate to collect relay fees in this token.",
+      nextAction: "Switch to Direct Self-Pay (zero gateway needed) or pick a subsidized gateway.",
+      retryable: false,
+    };
+  }
   return {
     name: "UnknownError",
     title: "Transaction or sync error",
@@ -889,4 +997,254 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
     nextAction: "Review the message, verify your connection and balances, and retry.",
     retryable: true,
   };
+}
+
+// =============================================================================
+// 6. Direct Self-Pay Vault Executor (Zero Gateway, Auto-Seeded Buffer & Rent Reclamation!)
+// =============================================================================
+
+export interface DirectSelfPayVaultParams {
+  rpc: SolanaRpcClient;
+  signer: Ed25519Signer;
+  kind: "transact" | "escrow" | "exit";
+  mode: number;
+  proofBytes: Uint8Array;
+  pubInputsBytes: Uint8Array;
+  auxBytes?: Uint8Array;
+  /**
+   * Callback building the final settlement instruction once `bufferAddress` and `ticketAddress` are known.
+   * For `exit`, `ticketAddress` is unused (`""`).
+   * Remember to pass `keepBufferOpen: false` (default) so 100% of the `36,048 B` buffer rent returns automatically!
+   */
+  buildSettlementIx: (ctx: {
+    payer: string;
+    bufferAddress: string;
+    ticketAddress: string;
+    tailOffset?: number;
+    tailBytes?: Uint8Array;
+  }) => SolanaInstruction;
+  /** Optional `CreateAssociatedTokenAccountIdempotent` setup instructions prepended atomically to settlement. */
+  setupInstructions?: SolanaInstruction[];
+  computeUnitLimit?: number;
+  priorityFeeLamports?: bigint;
+  programId?: string;
+  onProgress?: (stage: string) => void;
+}
+
+export interface DirectSelfPayVaultResult {
+  signatures: string[];
+  finalSignature: string;
+  slot: number;
+  bufferAddress: string;
+  uploadTxCount: number;
+}
+
+/**
+ * Executes a full SmallWood+GKR Vault transaction (`0x09 Transact`, `0x0A ExecViaEscrow`, or fused `0x0B Exit`)
+ * 100% directly on Solana with ZERO Gateway:
+ * - Creates a temporary deterministic `36,048 B` `CreateAccountWithSeed` buffer atomically with `0x04 InitOrResetBuf`
+ * - Streams `0x05 WriteChunk` transactions via Solana Transaction v1 (`0x81`, `4,096 B`)
+ * - Verifies & settles with automatic `CreateAssociatedTokenAccountIdempotent` for any missing ATAs
+ * - Automatically closes the buffer (`keepBufferOpen = false` or `0x0C CloseProofBuf` on error) so 100% of
+ *   the ~0.093 SOL buffer rent returns straight back to `signer`!
+ */
+export async function executeDirectSelfPayVault(
+  params: DirectSelfPayVaultParams,
+): Promise<DirectSelfPayVaultResult> {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const payer = params.signer.publicKey;
+  const prio = params.priorityFeeLamports ?? 1_000n;
+  const payload = params.auxBytes?.length ? concatBytes(params.proofBytes, params.auxBytes) : params.proofBytes;
+  const totalLen = payload.length;
+  if (totalLen > 36_000) {
+    throw new Error(`Proof + aux payload (${totalLen} B) exceeds 36,000 B buffer capacity.`);
+  }
+
+  const rand = new Uint8Array(4);
+  globalThis.crypto.getRandomValues(rand);
+  const seed = `aud_sp_${bytesToHex(rand)}`; // 15 bytes <= 32-byte Solana seed limit
+  const bufferAddress = deriveAddressWithSeed(payer, seed, pid);
+  const sessionId = ((rand[0] | (rand[1] << 8) | (rand[2] << 16) | (rand[3] << 24)) | 1) >>> 0;
+  const setupIxs = params.setupInstructions ?? [];
+
+  params.onProgress?.("Allocating temporary 36 KB proof buffer (rent auto-refunds on completion)…");
+  const bufRent = await params.rpc.getMinimumBalanceForRentExemption(36_048);
+  const createBufIx = buildCreateAccountWithSeedIx({
+    payer,
+    newAccount: bufferAddress,
+    base: payer,
+    seed,
+    lamports: bufRent,
+    space: 36_048,
+    owner: pid,
+  });
+
+  // For `exit`, keep a conservative 500 B tail budget when setup ATAs are included, or 800 B otherwise.
+  const maxTail = params.kind === "exit" ? (setupIxs.length > 0 ? 500 : 800) : 3_100;
+  const chunk0Len = Math.min(3_150, Math.max(0, totalLen - maxTail));
+  const signatures: string[] = [];
+  let bufferCreated = false;
+  let mintedTicket: string | null = null;
+
+  try {
+    // 1. Atomic CreateAccountWithSeed + 0x04 InitOrResetBuf
+    const ix04 = createInitOrResetBufIx({
+      owner: payer,
+      buffer: bufferAddress,
+      totalLen,
+      sessionId,
+      chunk0: payload.subarray(0, chunk0Len),
+      programId: pid,
+    });
+    const r0 = await params.rpc.sendAndConfirmV1({
+      feePayer: params.signer,
+      instructions: [createBufIx, ix04],
+      config: { computeUnitLimit: 65_000, priorityFeeLamports: prio },
+    });
+    bufferCreated = true;
+    signatures.push(r0.signature);
+
+    // 2. Intermediate 0x05 WriteChunk uploads
+    let off = chunk0Len;
+    let ci = 1;
+    while (totalLen - off > maxTail) {
+      const end = Math.min(off + 3_400, totalLen - maxTail);
+      params.onProgress?.(`Uploading proof chunk ${ci} directly to Solana…`);
+      const ix05 = createWriteChunkIx({
+        owner: payer,
+        buffer: bufferAddress,
+        sessionId,
+        chunkIdx: ci++,
+        offset: off,
+        chunk: payload.subarray(off, end),
+        programId: pid,
+      });
+      const rc = await params.rpc.sendAndConfirmV1({
+        feePayer: params.signer,
+        instructions: [ix05],
+        config: { computeUnitLimit: 25_000, priorityFeeLamports: prio },
+      });
+      signatures.push(rc.signature);
+      off = end;
+    }
+
+    const uploadTxCount = signatures.length;
+    const tailOff = off;
+    const tailBytes = payload.subarray(off);
+
+    if (params.kind === "exit") {
+      params.onProgress?.("Verifying proof & executing atomic Exit (closing buffer & refunding rent)…");
+      const settleIx = params.buildSettlementIx({
+        payer,
+        bufferAddress,
+        ticketAddress: "",
+        tailOffset: tailBytes.length > 0 ? tailOff : undefined,
+        tailBytes: tailBytes.length > 0 ? tailBytes : undefined,
+      });
+      // Ensure keepBufferOpen bit (0x80) is cleared so buffer closes and returns ~0.093 SOL rent immediately!
+      if (settleIx.data.length > 1) settleIx.data[1] &= ~0x80;
+      const rExit = await params.rpc.sendAndConfirmV1({
+        feePayer: params.signer,
+        instructions: [...setupIxs, settleIx],
+        config: { computeUnitLimit: params.computeUnitLimit ?? 1_400_000, priorityFeeLamports: prio },
+      });
+      bufferCreated = false; // closed on-chain!
+      signatures.push(rExit.signature);
+      return { signatures, finalSignature: rExit.signature, slot: rExit.slot, bufferAddress, uploadTxCount };
+    }
+
+    // 3. Fused 0x08 VerifyAndMintTicket (closes buffer if no aux KEMs; otherwise 0x09/0x0A closes buffer!)
+    const tid = BigInt(Date.now()) * 1000n + BigInt(sessionId & 0x3ff);
+    const tk = ticketPda(pid, payer, tid);
+    const hasAux = Boolean(params.auxBytes && params.auxBytes.length > 0);
+    params.onProgress?.("Verifying SmallWood+GKR proof on Solana (0x08)…");
+    const { instruction: ix08, ticketAddress } = createVerifyAndMintTicketIx({
+      owner: payer,
+      buffer: bufferAddress,
+      ticketNonce: tid,
+      mode: params.mode,
+      keepBufferOpen: false,
+      auxLen: hasAux ? params.auxBytes!.length : undefined,
+      authExec: payer,
+      pubInputs: params.pubInputsBytes,
+      tailOffset: tailBytes.length > 0 ? tailOff : undefined,
+      tailBytes: tailBytes.length > 0 ? tailBytes : undefined,
+      programId: pid,
+    });
+    const r08 = await params.rpc.sendAndConfirmV1({
+      feePayer: params.signer,
+      instructions: [ix08],
+      config: { computeUnitLimit: 1_400_000, priorityFeeLamports: prio },
+    });
+    mintedTicket = ticketAddress;
+    if (!hasAux) bufferCreated = false; // 0x08 already closed buffer & returned rent!
+    signatures.push(r08.signature);
+
+    // 4. Final 0x09 Transact or 0x0A ExecViaEscrow (with atomic setup ATAs when they fit!)
+    params.onProgress?.("Confirming settlement directly on Solana…");
+    const settleIx = params.buildSettlementIx({ payer, bufferAddress, ticketAddress });
+    if (params.kind === "transact" && settleIx.data.length > 3) settleIx.data[3] &= ~0x80;
+    if (params.kind === "escrow" && settleIx.data.length > 4) settleIx.data[4] &= ~0x80;
+
+    let finalRes: { signature: string; slot: number };
+    try {
+      finalRes = await params.rpc.sendAndConfirmV1({
+        feePayer: params.signer,
+        instructions: [...setupIxs, settleIx],
+        config: {
+          computeUnitLimit: Math.min(1_400_000, (params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000)) + setupIxs.length * 40_000),
+          priorityFeeLamports: prio,
+        },
+      });
+    } catch (firstErr) {
+      // If oversized when combined with setupIxs, run setupIxs first then settleIx
+      if (setupIxs.length > 0 && /4,096|4096|exceeds/i.test(String(firstErr))) {
+        const rs = await params.rpc.sendAndConfirmV1({
+          feePayer: params.signer,
+          instructions: setupIxs,
+          config: { computeUnitLimit: Math.min(400_000, 60_000 + setupIxs.length * 40_000), priorityFeeLamports: prio },
+        });
+        signatures.push(rs.signature);
+        finalRes = await params.rpc.sendAndConfirmV1({
+          feePayer: params.signer,
+          instructions: [settleIx],
+          config: {
+            computeUnitLimit: params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000),
+            priorityFeeLamports: prio,
+          },
+        });
+      } else {
+        throw firstErr;
+      }
+    }
+    mintedTicket = null;
+    bufferCreated = false;
+    signatures.push(finalRes.signature);
+    return { signatures, finalSignature: finalRes.signature, slot: finalRes.slot, bufferAddress, uploadTxCount };
+  } catch (err) {
+    // Reclaim buffer & ticket rent automatically so Direct Self-Pay errors never trap SOL!
+    if (bufferCreated) {
+      try {
+        await params.rpc.sendAndConfirmV1({
+          feePayer: params.signer,
+          instructions: [createCloseProofBufIx(payer, bufferAddress, pid)],
+          config: { computeUnitLimit: 30_000, priorityFeeLamports: prio },
+        });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    if (mintedTicket) {
+      try {
+        await params.rpc.sendAndConfirmV1({
+          feePayer: params.signer,
+          instructions: [createCloseTicketIx(payer, mintedTicket, payer, pid)],
+          config: { computeUnitLimit: 30_000, priorityFeeLamports: prio },
+        });
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+    throw err;
+  }
 }

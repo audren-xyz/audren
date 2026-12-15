@@ -9,10 +9,32 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
+  DEFAULT_PROGRAM_ID,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  WSOL_MINT,
 } from "./constants.js";
-import { associatedTokenAddress, base58Decode, base58Encode, bytesToHex, concatBytes, pubkeyBytes } from "./pda.js";
+import {
+  associatedTokenAddress,
+  base58Decode,
+  base58Encode,
+  bytesToHex,
+  concatBytes,
+  pubkeyBytes,
+  sha256Slices,
+  utf8,
+  vaultAuthPda,
+} from "./pda.js";
+import {
+  deriveMetaplexMetadataPda,
+  lookupWellKnownToken,
+  parseMetaplexMetadataAccount,
+  parseMintAccountData,
+  shortMintLabel,
+  type ParsedMintInfo,
+  type TokenDescriptor,
+} from "./tokens.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
 export const SOLANA_TX_V1_MAX_SIZE = 4_096;
@@ -456,6 +478,87 @@ export function buildSplSyncNativeIx(account: string): SolanaInstruction {
   };
 }
 
+/** Exact Solana `Pubkey::create_with_seed(base, seed, owner)` derivation (`SHA-256(base || seed || owner)`). */
+export function deriveAddressWithSeed(base: string, seed: string, owner: string): string {
+  const baseBytes = pubkeyBytes(base);
+  const ownerBytes = pubkeyBytes(owner);
+  const seedBytes = utf8(seed);
+  if (seedBytes.length > 32) throw new Error(`Seed '${seed}' exceeds Solana 32-byte limit`);
+  return base58Encode(sha256Slices(baseBytes, seedBytes, ownerBytes));
+}
+
+/** Exact Solana `SystemInstruction::CreateAccountWithSeed` (tag `3`). */
+export function buildCreateAccountWithSeedIx(params: {
+  payer: string;
+  newAccount: string;
+  base: string;
+  seed: string;
+  lamports: bigint;
+  space: number;
+  owner: string;
+}): SolanaInstruction {
+  const seedBytes = utf8(params.seed);
+  if (seedBytes.length > 32) throw new Error(`Seed '${params.seed}' exceeds Solana 32-byte limit`);
+  const keys: AccountMeta[] = [
+    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: params.newAccount, isSigner: false, isWritable: true },
+  ];
+  if (params.base !== params.payer) {
+    keys.push({ pubkey: params.base, isSigner: true, isWritable: false });
+  }
+  return {
+    programId: SYSTEM_PROGRAM_ID,
+    keys,
+    data: concatBytes(
+      u32le(3),
+      pubkeyBytes(params.base),
+      u64le(BigInt(seedBytes.length)),
+      seedBytes,
+      u64le(params.lamports),
+      u64le(BigInt(params.space)),
+      pubkeyBytes(params.owner),
+    ),
+  };
+}
+
+export interface RichAccountInfo {
+  lamports: bigint;
+  owner: string;
+  executable: boolean;
+  data: Uint8Array;
+}
+
+export interface WalletTokenBalance {
+  /** Token account pubkey (may be canonical ATA or an auxiliary non-ATA token account). */
+  account: string;
+  mint: string;
+  tokenProgram: string;
+  amount: bigint;
+  decimals: number;
+  state: "initialized" | "frozen" | "uninitialized";
+  isCanonicalAta: boolean;
+  descriptor: TokenDescriptor;
+}
+
+export interface DiscoveredWalletAssets {
+  owner: string;
+  solLamports: bigint;
+  /** All positive-balance Classic SPL & Token-2022 accounts (including WSOL distinct from native SOL!). */
+  tokens: WalletTokenBalance[];
+  /** Every initialized token account address held by `owner` (including 0-balance accounts). */
+  existingTokenAccounts: Set<string>;
+  /** All discovered mint descriptors keyed by mint address. */
+  mintDescriptors: Map<string, TokenDescriptor>;
+  partialTokens: boolean;
+}
+
+export interface DiscoveredPoolMint {
+  mint: string;
+  tokenProgram: string;
+  vaultAta: string;
+  vaultBalance: bigint;
+}
+
 // =============================================================================
 // Lightweight Fetch-Based Solana JSON-RPC Client (Browser + Worker + Node)
 // =============================================================================
@@ -510,6 +613,12 @@ export class SolanaRpcClient {
     return this.call<number>("getSlot", [{ commitment }]);
   }
 
+  async getEpochInfo(
+    commitment: "processed" | "confirmed" | "finalized" = "confirmed",
+  ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number }> {
+    return this.call<{ epoch: number; slotIndex: number; slotsInEpoch: number }>("getEpochInfo", [{ commitment }]);
+  }
+
   async getBalance(pubkey: string, commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<bigint> {
     const r = await this.call<{ value: number }>("getBalance", [pubkey, { commitment }]);
     return BigInt(r.value);
@@ -540,16 +649,273 @@ export class SolanaRpcClient {
     pubkeys: string[],
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
   ): Promise<Array<Uint8Array | null>> {
-    const out: Array<Uint8Array | null> = [];
+    const rich = await this.getMultipleAccountsRich(pubkeys, commitment);
+    return rich.map((a) => (a ? a.data : null));
+  }
+
+  /** Batched `getMultipleAccounts` (100/batch) preserving `owner`, `lamports`, `executable`, and strict response length! */
+  async getMultipleAccountsRich(
+    pubkeys: string[],
+    commitment: "processed" | "confirmed" | "finalized" = "confirmed",
+  ): Promise<Array<RichAccountInfo | null>> {
+    const out: Array<RichAccountInfo | null> = [];
     for (let i = 0; i < pubkeys.length; i += 100) {
       const batch = pubkeys.slice(i, i + 100);
-      const r = await this.call<{ value: Array<{ data: [string, string] } | null> }>("getMultipleAccounts", [
-        batch,
-        { encoding: "base64", commitment },
-      ]);
-      for (const acc of r.value) out.push(acc ? base64ToBytes(acc.data[0]) : null);
+      const r = await this.call<{
+        value: Array<{ lamports: number; owner: string; executable: boolean; data: [string, string] } | null>;
+      }>("getMultipleAccounts", [batch, { encoding: "base64", commitment }]);
+      if (!r?.value || r.value.length !== batch.length) {
+        throw new Error(
+          `Solana RPC getMultipleAccounts returned ${r?.value?.length ?? 0} entries for ${batch.length} requested keys`,
+        );
+      }
+      for (const acc of r.value) {
+        out.push(
+          acc
+            ? {
+                lamports: BigInt(acc.lamports),
+                owner: acc.owner,
+                executable: acc.executable,
+                data: base64ToBytes(acc.data[0]),
+              }
+            : null,
+        );
+      }
     }
     return out;
+  }
+
+  /** Reads all SPL or Token-2022 accounts owned by `owner` using raw base64 layout (works on every standard Solana RPC!). */
+  async getTokenAccountsByOwner(
+    owner: string,
+    tokenProgramId: string = SPL_TOKEN_PROGRAM_ID,
+    commitment: "processed" | "confirmed" | "finalized" = "confirmed",
+  ): Promise<Array<{ pubkey: string; mint: string; amount: bigint; state: "initialized" | "frozen" | "uninitialized"; tokenProgram: string }>> {
+    const r = await this.call<{
+      value: Array<{ pubkey: string; account: { owner: string; data: [string, string] } }>;
+    }>("getTokenAccountsByOwner", [owner, { programId: tokenProgramId }, { encoding: "base64", commitment }]);
+    const out: Array<{ pubkey: string; mint: string; amount: bigint; state: "initialized" | "frozen" | "uninitialized"; tokenProgram: string }> = [];
+    for (const item of r?.value ?? []) {
+      const raw = base64ToBytes(item.account.data[0]);
+      if (raw.length < 165) continue;
+      const mint = base58Encode(raw.subarray(0, 32));
+      const amount = new DataView(raw.buffer, raw.byteOffset, raw.byteLength).getBigUint64(64, true);
+      const stByte = raw[108];
+      const state = stByte === 1 ? "initialized" : stByte === 2 ? "frozen" : "uninitialized";
+      out.push({ pubkey: item.pubkey, mint, amount, state, tokenProgram: item.account.owner });
+    }
+    return out;
+  }
+
+  /**
+   * Inspects ANY Classic SPL or Token-2022 mint directly on Solana RPC (decimals, Token-2022 extensions,
+   * PermanentDelegate / NonTransferable / TransferFeeConfig / TokenMetadata TLV, plus Metaplex PDA name/symbol).
+   */
+  async getMintDescriptor(
+    mint: string,
+    cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta",
+  ): Promise<TokenDescriptor & { parsed?: ParsedMintInfo }> {
+    const wk = lookupWellKnownToken(mint, cluster);
+    const metaPda = deriveMetaplexMetadataPda(mint);
+    const [accs, epoch] = await Promise.all([
+      this.getMultipleAccountsRich([mint, metaPda], "confirmed"),
+      this.getEpochInfo("confirmed").then((e) => e.epoch).catch(() => undefined),
+    ]);
+    const mintAcc = accs[0];
+    if (!mintAcc) {
+      return {
+        mint,
+        symbol: wk?.symbol ?? shortMintLabel(mint),
+        name: wk?.name ?? `Unknown (${shortMintLabel(mint)})`,
+        decimals: wk?.decimals ?? 0,
+        tokenProgram: wk?.tokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+        verified: Boolean(wk),
+        isToken2022: false,
+        shortMint: shortMintLabel(mint),
+        unsupportedReason: `Mint ${shortMintLabel(mint)} does not exist on ${cluster}.`,
+        isCardSupported: false,
+      };
+    }
+    const parsed = parseMintAccountData(mint, mintAcc.owner, mintAcc.data, epoch);
+    const metaplex = accs[1] ? parseMetaplexMetadataAccount(accs[1].data) : null;
+    const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? metaplex?.symbol ?? shortMintLabel(mint);
+    const name = wk?.name ?? parsed.embeddedName ?? metaplex?.name ?? `Token ${shortMintLabel(mint)}`;
+    return {
+      mint,
+      symbol,
+      name,
+      decimals: parsed.decimals,
+      tokenProgram: parsed.tokenProgram,
+      verified: Boolean(wk),
+      isToken2022: parsed.isToken2022,
+      shortMint: shortMintLabel(mint),
+      hasPermanentDelegate: parsed.hasPermanentDelegate,
+      isNonTransferable: parsed.isNonTransferable,
+      defaultFrozen: parsed.defaultFrozen,
+      hasTransferFee: parsed.hasTransferFee,
+      transferFeeBps: parsed.transferFeeBps,
+      transferFeeMax: parsed.transferFeeMax,
+      hasTransferHook: parsed.hasTransferHook,
+      transferHookProgram: parsed.transferHookProgram,
+      ataSpace: parsed.ataSpace,
+      unsupportedReason: parsed.unsupportedReason,
+      isCardSupported: parsed.isCardSupported,
+      parsed,
+    };
+  }
+
+  /**
+   * Parallel multi-asset discovery for a connected Solana wallet:
+   * reads Native SOL, ALL Classic SPL accounts, ALL Token-2022 accounts, on-chain mint extensions,
+   * and on-chain Token-2022/Metaplex symbols — zero third-party API dependency!
+   */
+  async discoverWalletAssets(
+    owner: string,
+    cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta",
+  ): Promise<DiscoveredWalletAssets> {
+    const [solRes, splRes, t22Res, epochRes] = await Promise.allSettled([
+      this.getBalance(owner, "confirmed"),
+      this.getTokenAccountsByOwner(owner, SPL_TOKEN_PROGRAM_ID, "confirmed"),
+      this.getTokenAccountsByOwner(owner, TOKEN_2022_PROGRAM_ID, "confirmed"),
+      this.getEpochInfo("confirmed"),
+    ]);
+    const solLamports = solRes.status === "fulfilled" ? solRes.value : 0n;
+    const splAccs = splRes.status === "fulfilled" ? splRes.value : [];
+    const t22Accs = t22Res.status === "fulfilled" ? t22Res.value : [];
+    const partialTokens = splRes.status === "rejected" || t22Res.status === "rejected";
+    const currentEpoch = epochRes.status === "fulfilled" ? epochRes.value.epoch : undefined;
+
+    const allRaw = [...splAccs, ...t22Accs];
+    const existingTokenAccounts = new Set<string>(allRaw.map((a) => a.pubkey));
+    const positiveRaw = allRaw.filter((a) => a.amount > 0n);
+
+    const uniqueMints = Array.from(new Set(positiveRaw.map((a) => a.mint)));
+    const mintDescriptors = new Map<string, TokenDescriptor>();
+
+    // Batch fetch all held mint accounts + Metaplex PDAs for non-well-known mints in one uniform RPC sweep!
+    const unknownMints = uniqueMints.filter((m) => !lookupWellKnownToken(m, cluster));
+    const fetchKeys = [...uniqueMints, ...unknownMints.map((m) => deriveMetaplexMetadataPda(m))];
+    const richAccs = fetchKeys.length > 0 ? await this.getMultipleAccountsRich(fetchKeys, "confirmed") : [];
+
+    const metaplexByMint = new Map<string, { name?: string; symbol?: string } | null>();
+    for (let i = 0; i < unknownMints.length; i++) {
+      const mAcc = richAccs[uniqueMints.length + i];
+      metaplexByMint.set(unknownMints[i], mAcc ? parseMetaplexMetadataAccount(mAcc.data) : null);
+    }
+
+    for (let i = 0; i < uniqueMints.length; i++) {
+      const mint = uniqueMints[i];
+      const wk = lookupWellKnownToken(mint, cluster);
+      const rawMint = richAccs[i];
+      if (!rawMint) {
+        if (wk) mintDescriptors.set(mint, wk);
+        continue;
+      }
+      const parsed = parseMintAccountData(mint, rawMint.owner, rawMint.data, currentEpoch);
+      const mp = metaplexByMint.get(mint);
+      const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? mp?.symbol ?? shortMintLabel(mint);
+      const name = wk?.name ?? parsed.embeddedName ?? mp?.name ?? `Token ${shortMintLabel(mint)}`;
+      mintDescriptors.set(mint, {
+        mint,
+        symbol,
+        name,
+        decimals: parsed.decimals,
+        tokenProgram: parsed.tokenProgram,
+        verified: Boolean(wk),
+        isToken2022: parsed.isToken2022,
+        shortMint: shortMintLabel(mint),
+        hasPermanentDelegate: parsed.hasPermanentDelegate,
+        isNonTransferable: parsed.isNonTransferable,
+        defaultFrozen: parsed.defaultFrozen,
+        hasTransferFee: parsed.hasTransferFee,
+        transferFeeBps: parsed.transferFeeBps,
+        transferFeeMax: parsed.transferFeeMax,
+        hasTransferHook: parsed.hasTransferHook,
+        transferHookProgram: parsed.transferHookProgram,
+        ataSpace: parsed.ataSpace,
+        unsupportedReason: parsed.unsupportedReason,
+        isCardSupported: parsed.isCardSupported,
+      });
+    }
+
+    const tokens: WalletTokenBalance[] = positiveRaw
+      .map((raw) => {
+        const desc = mintDescriptors.get(raw.mint) ?? {
+          mint: raw.mint,
+          symbol: shortMintLabel(raw.mint),
+          name: `Token ${shortMintLabel(raw.mint)}`,
+          decimals: 6,
+          tokenProgram: raw.tokenProgram,
+          verified: false,
+          isToken2022: raw.tokenProgram === TOKEN_2022_PROGRAM_ID,
+          shortMint: shortMintLabel(raw.mint),
+          isCardSupported: raw.tokenProgram === SPL_TOKEN_PROGRAM_ID,
+        };
+        const canonical = associatedTokenAddress(owner, raw.mint, raw.tokenProgram).address;
+        const frozenReason = raw.state === "frozen" ? "This token account is frozen and cannot transfer." : undefined;
+        return {
+          account: raw.pubkey,
+          mint: raw.mint,
+          tokenProgram: raw.tokenProgram,
+          amount: raw.amount,
+          decimals: desc.decimals,
+          state: raw.state,
+          isCanonicalAta: canonical === raw.pubkey,
+          descriptor: frozenReason ? { ...desc, unsupportedReason: frozenReason } : desc,
+        };
+      })
+      .sort((a, b) => {
+        // Verified compatible first, then unverified compatible, then unsupported
+        const rank = (t: WalletTokenBalance) =>
+          t.descriptor.unsupportedReason ? 2 : t.descriptor.verified ? 0 : 1;
+        return rank(a) - rank(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
+      });
+
+    return { owner, solLamports, tokens, existingTokenAccounts, mintDescriptors, partialTokens };
+  }
+
+  /**
+   * Discovers ALL arbitrary Classic SPL & Token-2022 mints that have canonical Vault ATAs on `vaultAuthPda`
+   * (including 0-balance canonical ATAs whose notes were later withdrawn!), enabling 100% arbitrary-mint
+   * shielded note recovery with ZERO hardcoded mint list and ZERO off-chain indexer!
+   */
+  async discoverPoolMints(
+    programId: string = DEFAULT_PROGRAM_ID,
+    extraMints: readonly string[] = [],
+  ): Promise<{ mints: string[]; poolAccounts: DiscoveredPoolMint[]; classicSplMints: string[] }> {
+    const va = vaultAuthPda(programId).address;
+    const [splRes, t22Res] = await Promise.allSettled([
+      this.getTokenAccountsByOwner(va, SPL_TOKEN_PROGRAM_ID, "confirmed"),
+      this.getTokenAccountsByOwner(va, TOKEN_2022_PROGRAM_ID, "confirmed"),
+    ]);
+    const rawAll = [
+      ...(splRes.status === "fulfilled" ? splRes.value : []),
+      ...(t22Res.status === "fulfilled" ? t22Res.value : []),
+    ];
+    const poolAccounts: DiscoveredPoolMint[] = [];
+    const seen = new Set<string>([WSOL_MINT]);
+    const classicSplSet = new Set<string>([WSOL_MINT]);
+
+    for (const acc of rawAll) {
+      const canonical = associatedTokenAddress(va, acc.mint, acc.tokenProgram).address;
+      if (canonical !== acc.pubkey) continue; // Only canonical Vault custody ATAs
+      poolAccounts.push({
+        mint: acc.mint,
+        tokenProgram: acc.tokenProgram,
+        vaultAta: acc.pubkey,
+        vaultBalance: acc.amount,
+      });
+      seen.add(acc.mint);
+      if (acc.tokenProgram === SPL_TOKEN_PROGRAM_ID) classicSplSet.add(acc.mint);
+    }
+    for (const m of extraMints) {
+      if (m && m.length >= 32) seen.add(m);
+    }
+    return {
+      mints: Array.from(seen),
+      poolAccounts,
+      classicSplMints: Array.from(classicSplSet),
+    };
   }
 
   async getTokenAccountBalance(pubkey: string): Promise<bigint> {

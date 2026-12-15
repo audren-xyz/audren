@@ -1,10 +1,24 @@
 /**
- * `AudrenGatewayClient` — Zero-Indexer `audren-gateway/v1` HTTP Client.
+ * `AudrenGatewayClient` — Zero-Indexer, Multi-Asset `audren-gateway/v1` HTTP Client.
  *
  * Compatible with ANY independent community-operated Audren Gateway (`audren-xyz/gateway`),
- * supporting fee quotes (incl. amortized page-rollover rent), Vault proof relay, 1-TX Card relay,
- * and optional IMT witness fast-path (always cross-verified locally against on-chain `PoolState`).
+ * supporting arbitrary Classic SPL & Token-2022 quotes (incl. missing ATA rent & amortized page rent),
+ * automatic ATA & seeded ProofBuffer relay, 1-TX Card relay, readiness checks, and idempotent operations.
  */
+
+export class GatewayClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = "GatewayClientError";
+    this.status = status;
+    this.code = code;
+    this.details = details;
+  }
+}
 
 export interface GatewayInfo {
   protocol: "audren-gateway/v1";
@@ -13,13 +27,39 @@ export interface GatewayInfo {
   programId: string;
   poolPda: string;
   feePayer: string;
+  feeOwner?: string;
   feeAtas?: Record<string, string>;
   supportedMints: string[];
+  mintPolicy?: "any" | "allowlist";
+  pricingMode?: "cost-recovery" | "subsidized";
+  autoCreateAtas?: boolean;
+  autoProvisionBuffers?: boolean;
+  pooledBuffersTotal?: number;
   pooledBuffersAvailable: number;
   ledgerPageSeq: number;
   kemPageSeq: number;
   zeroIndexerGma: true;
   relayMode?: "operator-signed" | "passthrough";
+}
+
+export interface GatewayHealth {
+  ok: boolean;
+  ready?: boolean;
+  blockers?: string[];
+  relayMode?: "operator-signed" | "passthrough";
+  pricingMode?: "cost-recovery" | "subsidized";
+  mintPolicy?: "any" | "allowlist";
+  pooledBuffersTotal?: number;
+  pooledBuffersAvailable?: number;
+  operatorBalanceLamports?: string;
+  cmRootHex: string;
+  nfRootHex: string;
+  nextBundleIdx?: string;
+  ledgerPageSeq: number;
+  kemPageSeq: number;
+  ledgerPageFillPct?: number;
+  kemPageFillPct?: number;
+  preopenActionsPending?: number;
 }
 
 export interface GatewayQuoteRequest {
@@ -28,19 +68,37 @@ export interface GatewayQuoteRequest {
   amount?: string;
   nOut?: 1 | 2 | 3;
   kemCount?: 0 | 1 | 2;
+  createRecipientAta?: boolean;
+  createEscrowAta?: boolean;
+  extraAtaCount?: number;
 }
 
 export interface GatewayQuoteResponse {
   quoteId: string;
   expiresAtMs: number;
+  operation?: string;
   baseFeeLamports: string;
   amortizedLedgerRentLamports: string;
   amortizedKemRentLamports: string;
+  ataCreationRentLamports?: string;
   quotedLamportsTotal?: string;
   totalFeeAtomic: string;
-  feeDenomination?: "lamports" | "micro-usdc";
+  feeDenomination?: "lamports" | "micro-usdc" | "atomic";
   feeMint: string;
   feeAta: string;
+  feeAtaExists?: boolean;
+  mintDecimals?: number;
+  tokenProgram?: string;
+  pricingMode?: "cost-recovery" | "subsidized";
+  pricingSource?: "native-sol" | "stablecoin" | "operator-rate" | "jupiter-price" | "subsidized";
+  priceTimestampMs?: number;
+  transferFeeBps?: number;
+}
+
+export interface GatewayEnsureAtaSpec {
+  owner: string;
+  mint: string;
+  tokenProgram?: string;
 }
 
 export interface GatewayRelayVaultRequest {
@@ -61,6 +119,8 @@ export interface GatewayRelayVaultRequest {
   bufferAccountIndex?: number;
   /** Compute unit limit for the final settlement transaction. */
   computeUnitLimit?: number;
+  /** Optional typed ATA specs (e.g. fresh recipient wallet ATA) for atomic creation after proof verification. */
+  ensureAtas?: GatewayEnsureAtaSpec[];
   quoteId?: string;
 }
 
@@ -73,6 +133,7 @@ export interface GatewayRelayCardRequest {
   serializedTxBase64?: string;
   accounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
   computeUnitLimit?: number;
+  ensureAtas?: GatewayEnsureAtaSpec[];
   quoteId?: string;
 }
 
@@ -136,7 +197,20 @@ export class AudrenGatewayClient {
     });
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");
-      throw new Error(`Gateway ${method} ${path} failed (${resp.status}): ${txt}`);
+      try {
+        const parsed = JSON.parse(txt) as { error?: string; message?: string; details?: Record<string, unknown> };
+        if (parsed?.error || parsed?.message) {
+          throw new GatewayClientError(
+            resp.status,
+            parsed.error ?? `HTTP_${resp.status}`,
+            parsed.message ?? txt,
+            parsed.details,
+          );
+        }
+      } catch (e) {
+        if (e instanceof GatewayClientError) throw e;
+      }
+      throw new GatewayClientError(resp.status, `HTTP_${resp.status}`, `Gateway ${method} ${path} failed (${resp.status}): ${txt}`);
     }
     return (await resp.json()) as T;
   }
@@ -145,7 +219,7 @@ export class AudrenGatewayClient {
     return this.req("GET", "/v1/info");
   }
 
-  health(): Promise<{ ok: boolean; cmRootHex: string; nfRootHex: string; ledgerPageSeq: number; kemPageSeq: number }> {
+  health(): Promise<GatewayHealth> {
     return this.req("GET", "/v1/health");
   }
 
@@ -174,7 +248,7 @@ export class AudrenGatewayClient {
     if (resp.status === 404) return null;
     if (!resp.ok) {
       const txt = await resp.text().catch(() => "");
-      throw new Error(`Gateway GET /v1/operations/${operationId} failed (${resp.status}): ${txt}`);
+      throw new GatewayClientError(resp.status, `HTTP_${resp.status}`, `Gateway GET /v1/operations/${operationId} failed (${resp.status}): ${txt}`);
     }
     return (await resp.json()) as GatewayOperationStatus;
   }

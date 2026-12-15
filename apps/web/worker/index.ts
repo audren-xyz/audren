@@ -19,6 +19,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "getLatestBlockhash",
   "getBalance",
   "getSlot",
+  "getEpochInfo",
   "getMinimumBalanceForRentExemption",
   "sendTransaction",
   "simulateTransaction",

@@ -33,11 +33,15 @@ import {
   DEP_FLAGS,
   EXIT_FLAGS,
   GmaLedgerState,
+  GatewayClientError,
   IndexedNullifierTree,
+  POOL_OFF,
   PermissionProofVerifier,
+  SPL_TOKEN_PROGRAM_ID,
   SUPPORTED_AGGREGATORS,
   SW_MODE,
   SolanaRpcClient,
+  TOKEN_2022_PROGRAM_ID,
   TX_FLAGS,
   USDC_MINT,
   USDC_MINT_DEVNET,
@@ -46,7 +50,9 @@ import {
   associatedTokenAddress,
   blind4ToBytes,
   buildCardPayMessage,
+  buildCreateAtaIdempotentIx,
   buildSetComputeUnitLimitIx,
+  buildSystemTransferIx,
   bytesToBase64,
   bytesToHex,
   cardPda,
@@ -55,6 +61,7 @@ import {
   computeNoteCmKb,
   computeNullifierKb,
   computePermissionChallenge,
+  computeToken2022TransferFee,
   computeTxCtxHash,
   createDepositIx,
   createEd25519Signer,
@@ -72,11 +79,15 @@ import {
   encodeDepositMemo,
   encodeTxMemo,
   encryptVaultBackup,
+  executeDirectSelfPayVault,
   explainAudrenError,
+  formatTokenAmount,
   generateEd25519Signer,
   generateMode3ThresholdProof,
+  getWellKnownTokens,
   hexToBytes,
   kemKeyRegistryPda,
+  parseTokenAmount,
   planPaymentRoute,
   poolPda,
   prepareOneWayEscrowPayout,
@@ -85,17 +96,22 @@ import {
   selectSpendableNotes,
   serializeLegacyTransaction,
   serializeThresholdProof,
+  shortMintLabel,
   vaultAuthPda,
   verifyLmsH10,
   verifyMode3ThresholdProof,
   xwingDecapsulate,
   xwingEncapsulate,
   zeroDigestAt,
+  type DiscoveredWalletAssets,
   type Ed25519Signer,
+  type GatewayEnsureAtaSpec,
   type GmaSyncResult,
+  type PendingOpKind,
   type PendingOperationRecord,
   type PermissionedHoldingsProof,
   type RecoveredNote,
+  type TokenDescriptor,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { SiteHeader } from "@/components/SiteHeader";
@@ -318,20 +334,40 @@ export function DemoExperience() {
     gma: GmaLedgerState;
     notes: RecoveredNote[];
     channels: number;
+    unknownMintHintsCount: number;
+    poolPauseState: number;
     gatewayOk: boolean;
     gatewayRelayMode?: string;
     gatewayBuffers?: number;
   } | null>(null);
 
-  const [depositSolInput, setDepositSolInput] = useState("0.01");
-  const [sendAsset, setSendAsset] = useState<"SOL" | "USDC">("SOL");
+  // Unified dynamic multi-asset state (ZERO hardcoded SOL/USDC walls!)
+  const [activeMint, setActiveMint] = useState<string>(WSOL_MINT);
+  const [depositSourceKey, setDepositSourceKey] = useState<string>("native-sol");
+  const [depositAmountInput, setDepositAmountInput] = useState("0.01");
+  const [walletAssets, setWalletAssets] = useState<DiscoveredWalletAssets | null>(null);
+  const [mintRegistry, setMintRegistry] = useState<Record<string, TokenDescriptor>>(() => {
+    const m: Record<string, TokenDescriptor> = {};
+    for (const t of getWellKnownTokens("mainnet-beta")) m[t.mint] = t;
+    return m;
+  });
+  const [customMints, setCustomMints] = useState<string[]>([]);
+  const [customMintInput, setCustomMintInput] = useState("");
+  const [resolvingMint, setResolvingMint] = useState(false);
+  const [showUnverifiedTokens, setShowUnverifiedTokens] = useState(false);
+  const [pendingGatewayBanner, setPendingGatewayBanner] = useState<{ url: string; cluster?: ClusterId } | null>(null);
+
   const [sendAmountInput, setSendAmountInput] = useState("");
   const [transferRecipientInput, setTransferRecipientInput] = useState("");
-  const [exitAsset, setExitAsset] = useState<"SOL" | "USDC">("SOL");
   const [exitAmountInput, setExitAmountInput] = useState("");
   const [exitDestInput, setExitDestInput] = useState("");
   const [contactBook, setContactBook] = useState<ContactChannelBook>(() => new ContactChannelBook());
   const [pendingOps, setPendingOps] = useState<PendingOperationRecord[]>([]);
+  const [cardNextIndexMap, setCardNextIndexMap] = useState<Record<string, number>>({});
+  const [savedPermState, setSavedPermState] = useState<{
+    controller: ReturnType<WalletPermissionController["exportState"]>;
+    verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+  } | null>(null);
   const [backupPassphrase, setBackupPassphrase] = useState("");
   const [backupStatus, setBackupStatus] = useState<string | null>(null);
   const [permCopied, setPermCopied] = useState(false);
@@ -342,15 +378,27 @@ export function DemoExperience() {
     grossLam: bigint;
     feeLam: bigint;
     netLam: bigint;
+    ataRentLam: bigint;
     kemCount: number;
     quoteId: string;
     mint: string;
     decimals: number;
+    gatewayUrl: string;
   } | null>(null);
+  const [quoteError, setQuoteError] = useState<{ code: string; message: string } | null>(null);
   const [quotingFee, setQuotingFee] = useState(false);
   const [txBusy, setTxBusy] = useState(false);
   const [txReceipts, setTxReceipts] = useState<
-    Array<{ label: string; sig: string; cluster: ClusterId; status: "confirmed" | "submitted" }>
+    Array<{
+      label: string;
+      sig: string;
+      cluster: ClusterId;
+      status: "confirmed" | "submitted";
+      kind?: PendingOpKind;
+      mint?: string;
+      amountAtomic?: string;
+      timestampMs?: number;
+    }>
   >([]);
 
   // Interactive Sandbox + Card + Channel states
@@ -401,8 +449,7 @@ export function DemoExperience() {
   } | null>(null);
   const [permRecipient, setPermRecipient] = useState("Goldman Sachs");
   const [permPurpose, setPermPurpose] = useState("Trading eligibility");
-  const [permAsset, setPermAsset] = useState<"USDC" | "SOL">("USDC");
-  const [permMinInput, setPermMinInput] = useState("100000");
+  const [permMinInput, setPermMinInput] = useState("100");
   const [permAccess, setPermAccess] = useState<"once" | "24h" | "7d" | "30d" | "scheduled" | "ongoing">("30d");
   const [permCadence, setPermCadence] = useState<"once" | "daily" | "3_total">("daily");
   const [permTtlSec, setPermTtlSec] = useState<60 | 300 | 3600>(300);
@@ -414,6 +461,8 @@ export function DemoExperience() {
     proveMs: number;
     proofBytes: number;
     revoked: boolean;
+    isLiveVault: boolean;
+    assetSymbol: string;
     checks: Array<{ label: string; outcome: string; ok: boolean }>;
     controller: WalletPermissionController;
     verifier: PermissionProofVerifier;
@@ -462,8 +511,19 @@ export function DemoExperience() {
       const m = params.get("mode");
       const sample = params.get("sample");
       const cl = params.get("cluster");
-      if (cl === "mainnet" || cl === "mainnet-beta") setCluster("mainnet-beta");
-      if (cl === "devnet") setCluster("devnet");
+      const gwParam = params.get("gateway");
+      let urlCluster: ClusterId | undefined;
+      if (cl === "mainnet" || cl === "mainnet-beta") {
+        setCluster("mainnet-beta");
+        urlCluster = "mainnet-beta";
+      }
+      if (cl === "devnet") {
+        setCluster("devnet");
+        urlCluster = "devnet";
+      }
+      if (gwParam && /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(gwParam.trim())) {
+        setPendingGatewayBanner({ url: gwParam.trim().replace(/\/+$/, ""), cluster: urlCluster });
+      }
       if (m === "permissions" || m === "verify") {
         setMode("permissions");
       } else if (m === "sandbox" || m === "channel") {
@@ -505,6 +565,33 @@ export function DemoExperience() {
           // ignore malformed pending ops cache
         }
       }
+      const savedCustomMints = window.localStorage.getItem("audren_demo_custom_mints_v1");
+      if (savedCustomMints) {
+        try {
+          const parsed = JSON.parse(savedCustomMints);
+          if (Array.isArray(parsed)) setCustomMints(parsed.filter((x) => typeof x === "string" && x.length >= 32));
+        } catch {
+          // ignore
+        }
+      }
+      const savedCards = window.localStorage.getItem("audren_demo_card_indices_v1");
+      if (savedCards) {
+        try {
+          const parsed = JSON.parse(savedCards);
+          if (parsed && typeof parsed === "object") setCardNextIndexMap(parsed);
+        } catch {
+          // ignore
+        }
+      }
+      const savedPerms = window.localStorage.getItem("audren_demo_permissions_v1");
+      if (savedPerms) {
+        try {
+          const parsed = JSON.parse(savedPerms);
+          if (parsed && parsed.controller && parsed.verifier) setSavedPermState(parsed);
+        } catch {
+          // ignore
+        }
+      }
 
       // Silently pre-warm the 421 KB zero-setup WASM prover so first proof feels instant
       void loadVerifiedProver().catch(() => {});
@@ -525,14 +612,21 @@ export function DemoExperience() {
     return cl === "mainnet-beta" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com";
   }, []);
 
+  const customGatewayUrlValid = useMemo(() => {
+    const u = customGatewayUrl.trim();
+    if (!u) return false;
+    return /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(u);
+  }, [customGatewayUrl]);
+
   const activeGatewayUrl = useMemo(() => {
-    if (submissionMode === "custom" && customGatewayUrl.trim().startsWith("https://")) {
-      return customGatewayUrl.trim().replace(/\/+$/, "");
+    if (submissionMode === "custom") {
+      return customGatewayUrlValid ? customGatewayUrl.trim().replace(/\/+$/, "") : "";
     }
     return cluster === "mainnet-beta" ? AUDREN.mainnetGatewayUrl : AUDREN.devnetGatewayUrl;
-  }, [submissionMode, customGatewayUrl, cluster]);
+  }, [submissionMode, customGatewayUrl, customGatewayUrlValid, cluster]);
 
   const activeGatewayHost = useMemo(() => {
+    if (!activeGatewayUrl) return "invalid URL";
     try {
       return new URL(activeGatewayUrl).host;
     } catch {
@@ -557,43 +651,100 @@ export function DemoExperience() {
           syncMetaRef.current.programId === pid
             ? syncCursorRef.current
             : null;
-        const synced = await GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed");
+        const wkTokens = getWellKnownTokens(targetCluster);
+        const seedMints = Array.from(new Set([...wkTokens.map((t) => t.mint), ...customMints]));
+
+        // Parallel zero-indexer sync: gMA Pool/Pages + ALL Pool Vault Mints + ALL Connected Wallet SPL/Token-2022 Balances!
+        const [synced, poolDisc, wAssets] = await Promise.all([
+          GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed"),
+          rpc.discoverPoolMints(pid, seedMints).catch(() => ({
+            mints: seedMints,
+            poolAccounts: [],
+            classicSplMints: seedMints,
+          })),
+          connectedPubkey
+            ? rpc.discoverWalletAssets(connectedPubkey, targetCluster).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         if (gen !== syncGenRef.current) return false;
         syncCursorRef.current = synced;
         syncMetaRef.current = { cluster: targetCluster, programId: pid };
+
         const gma = synced.ledger;
         const pda = synced.poolPda;
         const nextBundleIdx = synced.nextBundleIdx;
         const ledgerPageSeq = synced.ledgerPageSeq;
         const kemPageSeq = synced.kemPageSeq;
-        const usdcMint = targetCluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET;
-        const rec = wallet.recoverAllFromGma(gma, [WSOL_MINT, usdcMint], 16);
+        const poolPauseState = synced.poolData.length > POOL_OFF.PAUSED ? synced.poolData[POOL_OFF.PAUSED] : 0;
 
-        if (connectedPubkey) {
+        // Build complete candidate mint set (pool mints + connected wallet mints + well-known + custom!)
+        const walletMints = wAssets ? wAssets.tokens.map((t) => t.mint) : [];
+        const allMints = Array.from(new Set([...poolDisc.mints, ...walletMints, ...seedMints]));
+        const classicSplMints = Array.from(
+          new Set([
+            ...poolDisc.classicSplMints,
+            ...(wAssets ? wAssets.tokens.filter((t) => t.tokenProgram === SPL_TOKEN_PROGRAM_ID).map((t) => t.mint) : []),
+            ...wkTokens.filter((t) => t.tokenProgram === SPL_TOKEN_PROGRAM_ID).map((t) => t.mint),
+          ]),
+        );
+
+        const rec = wallet.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+
+        // Merge well-known + discovered wallet descriptors, and hydrate on-chain metadata for any unknown shielded mint!
+        const nextReg: Record<string, TokenDescriptor> = {};
+        for (const t of wkTokens) nextReg[t.mint] = t;
+        if (wAssets) {
+          for (const [m, desc] of wAssets.mintDescriptors) nextReg[m] = desc;
+          setWalletAssets(wAssets);
+          setPublicSolBal(wAssets.solLamports);
+        } else if (connectedPubkey) {
           const bal = await rpc.getBalance(connectedPubkey, "confirmed").catch(() => null);
           if (gen !== syncGenRef.current) return false;
           setPublicSolBal(bal);
         }
+
+        // Map recovered note assetIds -> mints and resolve descriptors for any non-well-known shielded mint
+        const assetHexToMint = new Map<string, string>();
+        for (const m of allMints) {
+          assetHexToMint.set(bytesToHex(digestToBytes(deriveAssetIdKb(m))), m);
+        }
+        const heldMissingMints = Array.from(
+          new Set(
+            rec.unspent
+              .map((n) => assetHexToMint.get(bytesToHex(digestToBytes(n.assetId))))
+              .filter((m): m is string => Boolean(m && !nextReg[m])),
+          ),
+        );
+        for (const hm of heldMissingMints.slice(0, 12)) {
+          const desc = await rpc.getMintDescriptor(hm, targetCluster).catch(() => null);
+          if (desc) nextReg[hm] = desc;
+        }
+        if (gen !== syncGenRef.current) return false;
+        setMintRegistry((prev) => ({ ...prev, ...nextReg }));
 
         let gatewayOk = false;
         let gatewayRelayMode: string | undefined;
         let gatewayBuffers: number | undefined;
         let gwClient: AudrenGatewayClient | undefined;
         if (submissionMode !== "direct") {
-          try {
-            const gwUrl =
-              submissionMode === "custom" && customGatewayUrl.trim().startsWith("https://")
+          const gwUrl =
+            submissionMode === "custom"
+              ? customGatewayUrlValid
                 ? customGatewayUrl.trim().replace(/\/+$/, "")
-                : targetCluster === "mainnet-beta"
-                  ? AUDREN.mainnetGatewayUrl
-                  : AUDREN.devnetGatewayUrl;
-            gwClient = new AudrenGatewayClient(gwUrl);
-            const [info, health] = await Promise.all([gwClient.info(), gwClient.health()]);
-            gatewayOk = Boolean(health.ok);
-            gatewayRelayMode = info.relayMode;
-            gatewayBuffers = info.pooledBuffersAvailable;
-          } catch {
-            gatewayOk = false;
+                : ""
+              : targetCluster === "mainnet-beta"
+                ? AUDREN.mainnetGatewayUrl
+                : AUDREN.devnetGatewayUrl;
+          if (gwUrl) {
+            try {
+              gwClient = new AudrenGatewayClient(gwUrl);
+              const [info, health] = await Promise.all([gwClient.info(), gwClient.health()]);
+              gatewayOk = Boolean(health.ok);
+              gatewayRelayMode = info.relayMode;
+              gatewayBuffers = info.pooledBuffersAvailable;
+            } catch {
+              gatewayOk = false;
+            }
           }
         }
 
@@ -623,6 +774,8 @@ export function DemoExperience() {
           gma,
           notes: rec.unspent,
           channels: rec.channels,
+          unknownMintHintsCount: rec.unknownMintHints.length,
+          poolPauseState,
           gatewayOk,
           gatewayRelayMode,
           gatewayBuffers,
@@ -639,11 +792,10 @@ export function DemoExperience() {
         if (gen === syncGenRef.current) setSyncing(false);
       }
     },
-    [cluster, wallet, seedHex, connectedPubkey, rpcUrlForCluster, submissionMode, customGatewayUrl],
+    [cluster, wallet, seedHex, connectedPubkey, rpcUrlForCluster, submissionMode, customGatewayUrl, customGatewayUrlValid, customMints],
   );
 
   // USEFULNESS-FIRST: Automatically sync live Solana pool state on load, cluster switch, or seed change!
-  // Zero "Click Sync" step required from the user!
   useEffect(() => {
     if (!seedReady || !wallet) return;
     let cancelled = false;
@@ -661,40 +813,205 @@ export function DemoExperience() {
       ? liveSync
       : null;
 
-  const wsolAssetHex = useMemo(() => bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT))), []);
-  const usdcAssetHex = useMemo(
-    () => bytesToHex(digestToBytes(deriveAssetIdKb(cluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET))),
-    [cluster],
-  );
-  const shieldedSolLamports = useMemo(
-    () =>
-      (validLiveSync?.notes ?? [])
-        .filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex)
-        .reduce((a, b) => a + b.amount, 0n),
-    [validLiveSync, wsolAssetHex],
-  );
-  const shieldedUsdcMicro = useMemo(
-    () =>
-      (validLiveSync?.notes ?? [])
-        .filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex)
-        .reduce((a, b) => a + b.amount, 0n),
-    [validLiveSync, usdcAssetHex],
-  );
   const activeUsdcMint = cluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET;
-  const sendMint = sendAsset === "SOL" ? WSOL_MINT : activeUsdcMint;
-  const sendDecimals = sendAsset === "SOL" ? 9 : 6;
-  const exitMint = exitAsset === "SOL" ? WSOL_MINT : activeUsdcMint;
-  const exitDecimals = exitAsset === "SOL" ? 9 : 6;
-  const sendNotes = useMemo(() => {
-    const aidHex = sendAsset === "SOL" ? wsolAssetHex : usdcAssetHex;
-    return (validLiveSync?.notes ?? []).filter((n) => bytesToHex(digestToBytes(n.assetId)) === aidHex && n.amount > 0n);
-  }, [validLiveSync, sendAsset, wsolAssetHex, usdcAssetHex]);
-  const exitNotes = useMemo(() => {
-    const aidHex = exitAsset === "SOL" ? wsolAssetHex : usdcAssetHex;
-    return (validLiveSync?.notes ?? []).filter((n) => bytesToHex(digestToBytes(n.assetId)) === aidHex && n.amount > 0n);
-  }, [validLiveSync, exitAsset, wsolAssetHex, usdcAssetHex]);
-  const sendAssetBalance = useMemo(() => sendNotes.reduce((a, b) => a + b.amount, 0n), [sendNotes]);
-  const exitAssetBalance = useMemo(() => exitNotes.reduce((a, b) => a + b.amount, 0n), [exitNotes]);
+
+  // Dynamic map of assetIdHex -> mint across all known/discovered tokens
+  const assetHexToMintMap = useMemo(() => {
+    const map = new Map<string, string>();
+    const mints = new Set<string>([WSOL_MINT, activeUsdcMint, activeMint, ...Object.keys(mintRegistry), ...customMints]);
+    if (walletAssets) for (const t of walletAssets.tokens) mints.add(t.mint);
+    for (const m of mints) {
+      try {
+        map.set(bytesToHex(digestToBytes(deriveAssetIdKb(m))), m);
+      } catch {
+        // ignore invalid custom string
+      }
+    }
+    return map;
+  }, [activeUsdcMint, activeMint, mintRegistry, customMints, walletAssets]);
+
+  // Dynamic shielded balances grouped by ANY mint (zero hardcoded 2-mint slots!)
+  const shieldedByMint = useMemo(() => {
+    const grouped = new Map<string, { notes: RecoveredNote[]; total: bigint }>();
+    for (const n of validLiveSync?.notes ?? []) {
+      if (n.amount <= 0n) continue;
+      const aidHex = bytesToHex(digestToBytes(n.assetId));
+      const mint = assetHexToMintMap.get(aidHex);
+      if (!mint) continue;
+      const prev = grouped.get(mint);
+      if (prev) {
+        prev.notes.push(n);
+        prev.total += n.amount;
+      } else {
+        grouped.set(mint, { notes: [n], total: n.amount });
+      }
+    }
+    return grouped;
+  }, [validLiveSync, assetHexToMintMap]);
+
+  // Helper returning rich descriptor for ANY mint
+  const getDescriptor = useCallback(
+    (mint: string): TokenDescriptor => {
+      const hit = mintRegistry[mint];
+      if (hit) return hit;
+      const wk = getWellKnownTokens(cluster).find((t) => t.mint === mint);
+      if (wk) return wk;
+      return {
+        mint,
+        symbol: shortMintLabel(mint),
+        name: `Token ${shortMintLabel(mint)}`,
+        decimals: 6,
+        tokenProgram: SPL_TOKEN_PROGRAM_ID,
+        verified: false,
+        isToken2022: false,
+        shortMint: shortMintLabel(mint),
+        isCardSupported: true,
+      };
+    },
+    [mintRegistry, cluster],
+  );
+
+  // Unified Asset Ledger rows combining Connected Wallet + Private Vault balances!
+  const unifiedAssetRows = useMemo(() => {
+    const mintSet = new Set<string>([WSOL_MINT, activeUsdcMint]);
+    for (const m of shieldedByMint.keys()) mintSet.add(m);
+    if (walletAssets) for (const t of walletAssets.tokens) mintSet.add(t.mint);
+    for (const m of customMints) mintSet.add(m);
+    if (activeMint) mintSet.add(activeMint);
+
+    const rows = Array.from(mintSet).map((mint) => {
+      const desc = getDescriptor(mint);
+      const priv = shieldedByMint.get(mint);
+      const pubTokensForMint = (walletAssets?.tokens ?? []).filter((t) => t.mint === mint);
+      const pubTokenTotal = pubTokensForMint.reduce((a, b) => a + b.amount, 0n);
+      const pubTotal = mint === WSOL_MINT ? (publicSolBal ?? 0n) + pubTokenTotal : pubTokenTotal;
+      return {
+        mint,
+        descriptor: desc,
+        publicTotal: pubTotal,
+        privateTotal: priv?.total ?? 0n,
+        privateNoteCount: priv?.notes.length ?? 0,
+        walletAccounts: pubTokensForMint,
+      };
+    });
+
+    rows.sort((a, b) => {
+      const score = (r: (typeof rows)[number]) => {
+        if (r.privateTotal > 0n) return 0;
+        if (r.publicTotal > 0n && !r.descriptor.unsupportedReason && r.descriptor.verified) return 1;
+        if (r.mint === WSOL_MINT || r.mint === activeUsdcMint) return 2;
+        if (r.publicTotal > 0n && !r.descriptor.unsupportedReason) return 3;
+        if (r.descriptor.unsupportedReason) return 5;
+        return 4;
+      };
+      return score(a) - score(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
+    });
+    return rows;
+  }, [activeUsdcMint, shieldedByMint, walletAssets, customMints, activeMint, getDescriptor, publicSolBal]);
+
+  // All distinct deposit funding sources from connected wallet (Native SOL + every positive SPL/Token-2022 account!)
+  const depositSources = useMemo(() => {
+    const list: Array<{
+      key: string;
+      mint: string;
+      isNativeSol: boolean;
+      sourceAccount: string;
+      balance: bigint;
+      descriptor: TokenDescriptor;
+      label: string;
+    }> = [
+      {
+        key: "native-sol",
+        mint: WSOL_MINT,
+        isNativeSol: true,
+        sourceAccount: "11111111111111111111111111111111",
+        balance: publicSolBal ?? 0n,
+        descriptor: getDescriptor(WSOL_MINT),
+        label: `Native SOL`,
+      },
+    ];
+    for (const t of walletAssets?.tokens ?? []) {
+      const label =
+        t.mint === WSOL_MINT
+          ? `Wrapped SOL (WSOL · ${shortMintLabel(t.account)})`
+          : `${t.descriptor.symbol} (${t.descriptor.shortMint})`;
+      list.push({
+        key: t.account,
+        mint: t.mint,
+        isNativeSol: false,
+        sourceAccount: t.account,
+        balance: t.amount,
+        descriptor: t.descriptor,
+        label,
+      });
+    }
+    return list;
+  }, [publicSolBal, walletAssets, getDescriptor]);
+
+  const activeDepositSource = useMemo(() => {
+    const exact = depositSources.find((d) => d.key === depositSourceKey);
+    if (exact) return exact;
+    const byMint = depositSources.find((d) => d.mint === activeMint);
+    return byMint ?? depositSources[0];
+  }, [depositSources, depositSourceKey, activeMint]);
+
+  const activeDescriptor = useMemo(() => getDescriptor(activeMint), [getDescriptor, activeMint]);
+  const activeNotes = useMemo(() => shieldedByMint.get(activeMint)?.notes ?? [], [shieldedByMint, activeMint]);
+  const activeShieldedBalance = useMemo(() => shieldedByMint.get(activeMint)?.total ?? 0n, [shieldedByMint, activeMint]);
+
+  // Dynamic list of assets selectable in Send / Exit / Permissions (all shielded assets + active asset)
+  const selectableShieldedMints = useMemo(() => {
+    const set = new Set<string>([activeMint, WSOL_MINT, activeUsdcMint]);
+    for (const m of shieldedByMint.keys()) set.add(m);
+    return Array.from(set).map((mint) => ({
+      mint,
+      descriptor: getDescriptor(mint),
+      balance: shieldedByMint.get(mint)?.total ?? 0n,
+    }));
+  }, [activeMint, activeUsdcMint, shieldedByMint, getDescriptor]);
+
+  function selectAssetRow(mint: string, preferredSourceKey?: string) {
+    setActiveMint(mint);
+    setSendAmountInput("");
+    setExitAmountInput("");
+    setFeePreview(null);
+    setQuoteError(null);
+    if (preferredSourceKey) {
+      setDepositSourceKey(preferredSourceKey);
+    } else if (mint === WSOL_MINT) {
+      setDepositSourceKey("native-sol");
+    } else {
+      const src = depositSources.find((d) => d.mint === mint);
+      if (src) setDepositSourceKey(src.key);
+    }
+  }
+
+  async function handleAddCustomMint() {
+    const m = customMintInput.trim();
+    if (m.length < 32 || m.length > 48) {
+      setLiveError("Enter a valid Base58 Solana mint address (32–44 characters).");
+      return;
+    }
+    setResolvingMint(true);
+    setLiveError(null);
+    try {
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+      const desc = await rpc.getMintDescriptor(m, cluster);
+      setMintRegistry((prev) => ({ ...prev, [m]: desc }));
+      setCustomMints((prev) => {
+        const next = prev.includes(m) ? prev : [...prev, m];
+        if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_custom_mints_v1", JSON.stringify(next));
+        return next;
+      });
+      setCustomMintInput("");
+      selectAssetRow(m);
+      setLiveStatus(`Resolved ${desc.symbol} (${desc.decimals} decimals · ${desc.isToken2022 ? "Token-2022" : "Classic SPL"}) — refreshing Vault notes…`);
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResolvingMint(false);
+    }
+  }
 
   const savedSendChannel = useMemo(() => {
     const r = transferRecipientInput.trim();
@@ -714,54 +1031,76 @@ export function DemoExperience() {
   }, [transferRecipientInput, contactBook]);
 
   const sendRoutePlan = useMemo(() => {
-    if (!validLiveSync || sendNotes.length === 0) return null;
-    const parsed = sendAmountInput.trim() ? Number(sendAmountInput) : NaN;
-    const amt =
-      Number.isFinite(parsed) && parsed > 0
-        ? BigInt(Math.round(parsed * 10 ** sendDecimals))
-        : sendAssetBalance > 0n
-          ? sendAssetBalance / 2n
+    if (!validLiveSync || activeNotes.length === 0) return null;
+    let amt = 0n;
+    try {
+      amt = sendAmountInput.trim()
+        ? parseTokenAmount(sendAmountInput, activeDescriptor.decimals)
+        : activeShieldedBalance > 0n
+          ? activeShieldedBalance / 2n
           : 0n;
+    } catch {
+      return null;
+    }
     if (amt <= 0n) return null;
     return planPaymentRoute({
       intent: "private_recipient",
-      mint: sendMint,
+      mint: activeMint,
       amount: amt,
-      feeAtomic: feePreview?.kind === "transact" ? feePreview.feeLam : 0n,
+      feeAtomic: feePreview?.kind === "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n,
       notes: validLiveSync.notes,
       hasSavedContactChannel: Boolean(savedSendChannel) || transferRecipientInput.trim().length === 0,
+      poolPauseState: validLiveSync.poolPauseState,
     });
-  }, [validLiveSync, sendNotes, sendAmountInput, sendDecimals, sendAssetBalance, sendMint, feePreview, savedSendChannel, transferRecipientInput]);
+  }, [validLiveSync, activeNotes, sendAmountInput, activeDescriptor.decimals, activeShieldedBalance, activeMint, feePreview, savedSendChannel, transferRecipientInput]);
 
   const exitRoutePlan = useMemo(() => {
-    if (!validLiveSync || exitNotes.length === 0) return null;
-    const parsed = exitAmountInput.trim() ? Number(exitAmountInput) : NaN;
-    const amt =
-      Number.isFinite(parsed) && parsed > 0
-        ? BigInt(Math.round(parsed * 10 ** exitDecimals))
-        : exitNotes[0].amount;
+    if (!validLiveSync || activeNotes.length === 0) return null;
+    let amt = 0n;
+    try {
+      amt = exitAmountInput.trim()
+        ? parseTokenAmount(exitAmountInput, activeDescriptor.decimals)
+        : activeNotes[0].amount;
+    } catch {
+      return null;
+    }
     if (amt <= 0n) return null;
     return planPaymentRoute({
       intent: "public_payout",
-      mint: exitMint,
+      mint: activeMint,
       amount: amt,
-      feeAtomic: feePreview && feePreview.kind !== "transact" ? feePreview.feeLam : 0n,
+      feeAtomic: feePreview && feePreview.kind !== "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n,
       notes: validLiveSync.notes,
+      poolPauseState: validLiveSync.poolPauseState,
     });
-  }, [validLiveSync, exitNotes, exitAmountInput, exitDecimals, exitMint, feePreview]);
+  }, [validLiveSync, activeNotes, exitAmountInput, activeDescriptor.decimals, activeMint, feePreview]);
 
-  // USEFULNESS-FIRST: Automatically quote gateway fee when viewing Send or Exit with spendable balance!
+  // USEFULNESS-FIRST: Automatically quote gateway fee bound strictly to (gateway, mint, amount, route) & surface 422 errors!
   useEffect(() => {
+    let cancelled = false;
     if (mode !== "wallet" || (walletTab !== "send" && walletTab !== "exit")) return;
-    if (submissionMode === "direct" || !validLiveSync) return;
-    const activeNotes = walletTab === "send" ? sendNotes : exitNotes;
-    if (activeNotes.length === 0) return;
-    const mint = walletTab === "send" ? sendMint : exitMint;
-    const decimals = walletTab === "send" ? sendDecimals : exitDecimals;
-    const grossBal = activeNotes.reduce((a, b) => a + b.amount, 0n);
-    const parsedExit = walletTab === "exit" && exitAmountInput.trim() ? Number(exitAmountInput) : NaN;
-    const reqExitAtomic =
-      Number.isFinite(parsedExit) && parsedExit > 0 ? BigInt(Math.round(parsedExit * 10 ** decimals)) : null;
+    if (submissionMode === "direct" || !validLiveSync || !activeGatewayUrl || activeNotes.length === 0) {
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setFeePreview(null);
+        setQuoteError(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    const mint = activeMint;
+    const decimals = activeDescriptor.decimals;
+    const grossBal = activeShieldedBalance;
+    let reqExitAtomic: bigint | null = null;
+    if (walletTab === "exit" && exitAmountInput.trim()) {
+      try {
+        const parsed = parseTokenAmount(exitAmountInput, decimals);
+        if (parsed > 0n) reqExitAtomic = parsed;
+      } catch {
+        reqExitAtomic = null;
+      }
+    }
     const isPartialExit =
       walletTab === "exit" &&
       reqExitAtomic !== null &&
@@ -772,25 +1111,56 @@ export function DemoExperience() {
     const quoteOp = opKind === "escrow" ? "swap" : opKind;
     const kemCount: 0 | 1 =
       walletTab === "send" && transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
-    let cancelled = false;
+    const dstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
+    let needsRecipientAta = false;
+    if (walletTab === "exit" && mint !== WSOL_MINT && dstOwner) {
+      try {
+        const dstAta = associatedTokenAddress(dstOwner, mint, activeDescriptor.tokenProgram).address;
+        needsRecipientAta = !(walletAssets && dstOwner === walletAssets.owner && walletAssets.existingTokenAccounts.has(dstAta));
+      } catch {
+        needsRecipientAta = false;
+      }
+    }
+
     const gw = new AudrenGatewayClient(activeGatewayUrl);
     queueMicrotask(() => {
       if (cancelled) return;
       setQuotingFee(true);
+      setQuoteError(null);
       gw.quote({
         operation: quoteOp,
         mint,
         kemCount,
         nOut: walletTab === "send" ? 2 : undefined,
+        createRecipientAta: needsRecipientAta,
+        createEscrowAta: isPartialExit && mint !== WSOL_MINT,
       })
         .then((quote) => {
           if (cancelled) return;
           const feeLam = BigInt(quote.totalFeeAtomic);
           const netLam = grossBal > feeLam ? grossBal - feeLam : 0n;
-          setFeePreview({ kind: opKind, grossLam: grossBal, feeLam, netLam, kemCount, quoteId: quote.quoteId, mint, decimals });
+          setFeePreview({
+            kind: opKind,
+            grossLam: grossBal,
+            feeLam,
+            netLam,
+            ataRentLam: BigInt(quote.ataCreationRentLamports ?? "0"),
+            kemCount,
+            quoteId: quote.quoteId,
+            mint,
+            decimals,
+            gatewayUrl: activeGatewayUrl,
+          });
+          setQuoteError(null);
         })
-        .catch(() => {
-          if (!cancelled) setFeePreview(null);
+        .catch((err) => {
+          if (cancelled) return;
+          setFeePreview(null);
+          if (err instanceof GatewayClientError) {
+            setQuoteError({ code: err.code, message: err.message });
+          } else {
+            setQuoteError({ code: "QUOTE_FAILED", message: err instanceof Error ? err.message : String(err) });
+          }
         })
         .finally(() => {
           if (!cancelled) setQuotingFee(false);
@@ -804,21 +1174,38 @@ export function DemoExperience() {
     walletTab,
     submissionMode,
     validLiveSync,
-    sendNotes,
-    exitNotes,
-    sendMint,
-    exitMint,
-    sendDecimals,
-    exitDecimals,
+    activeNotes,
+    activeMint,
+    activeDescriptor,
+    activeShieldedBalance,
     exitAmountInput,
+    exitDestInput,
+    connectedPubkey,
+    walletAssets,
     transferRecipientInput,
     savedSendChannel,
     activeGatewayUrl,
   ]);
 
-  function recordReceipt(item: { label: string; sig: string; cluster: ClusterId; status: "confirmed" | "submitted" }) {
+  function recordReceipt(item: {
+    label: string;
+    sig: string;
+    cluster: ClusterId;
+    status: "confirmed" | "submitted";
+    kind?: PendingOpKind;
+    mint?: string;
+    amountAtomic?: string;
+    timestampMs?: number;
+  }) {
+    const full = {
+      ...item,
+      kind: item.kind ?? "transact",
+      mint: item.mint ?? activeMint,
+      amountAtomic: item.amountAtomic ?? "0",
+      timestampMs: item.timestampMs ?? Date.now(),
+    };
     setTxReceipts((prev) => {
-      const next = [item, ...prev.filter((x) => x.sig !== item.sig)].slice(0, 25);
+      const next = [full, ...prev.filter((x) => x.sig !== full.sig)].slice(0, 25);
       if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_receipts_v1", JSON.stringify(next));
       return next;
     });
@@ -841,25 +1228,28 @@ export function DemoExperience() {
         setBackupStatus("Enter a passphrase of at least 8 characters to encrypt your backup.");
         return;
       }
+      const nextCardIndices: Record<string, number> = { ...cardNextIndexMap };
+      if (cardState) nextCardIndices[cardState.cardPda] = Math.max(nextCardIndices[cardState.cardPda] ?? 0, cardState.q + 1);
+      const permExport = permSession
+        ? { controller: permSession.controller.exportState(), verifier: permSession.verifier.exportState() }
+        : savedPermState ?? undefined;
       const env = await encryptVaultBackup(
         {
           seedHex,
           contacts: contactBook.toJSON(),
-          cardNextIndex: cardState ? { [cardState.cardPda]: cardState.q + 1 } : {},
+          cardNextIndex: nextCardIndices,
           pendingOps,
           history: txReceipts.map((r) => ({
             id: r.sig,
             cluster: r.cluster,
-            kind: "transact",
+            kind: r.kind ?? "transact",
             label: r.label,
-            mint: WSOL_MINT,
-            amountAtomic: "0",
+            mint: r.mint ?? WSOL_MINT,
+            amountAtomic: r.amountAtomic ?? "0",
             finalSignature: r.sig,
-            timestampMs: Date.now(),
+            timestampMs: r.timestampMs ?? Date.now(),
           })),
-          permissionsState: permSession
-            ? { controller: permSession.controller.exportState(), verifier: permSession.verifier.exportState() }
-            : undefined,
+          permissionsState: permExport,
         },
         pass,
       );
@@ -894,12 +1284,38 @@ export function DemoExperience() {
       const nextBook = ContactChannelBook.fromJSON(restored.contacts);
       setContactBook(nextBook);
       setPendingOps(restored.pendingOps);
+      const restoredReceipts = restored.history.map((h) => ({
+        label: h.label,
+        sig: h.finalSignature,
+        cluster: (h.cluster === "devnet" ? "devnet" : "mainnet-beta") as ClusterId,
+        status: "confirmed" as const,
+        kind: h.kind,
+        mint: h.mint,
+        amountAtomic: h.amountAtomic,
+        timestampMs: h.timestampMs,
+      }));
+      setTxReceipts(restoredReceipts);
+      setCardNextIndexMap(restored.cardNextIndex ?? {});
+      const permState =
+        restored.permissionsState &&
+        typeof restored.permissionsState === "object" &&
+        "controller" in restored.permissionsState &&
+        "verifier" in restored.permissionsState
+          ? (restored.permissionsState as {
+              controller: ReturnType<WalletPermissionController["exportState"]>;
+              verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+            })
+          : null;
+      if (permState) setSavedPermState(permState);
       if (typeof window !== "undefined") {
         window.localStorage.setItem("audren_demo_contacts_v1", JSON.stringify(nextBook.toJSON()));
         window.localStorage.setItem("audren_demo_pending_ops_v1", JSON.stringify(restored.pendingOps));
+        window.localStorage.setItem("audren_demo_receipts_v1", JSON.stringify(restoredReceipts));
+        window.localStorage.setItem("audren_demo_card_indices_v1", JSON.stringify(restored.cardNextIndex ?? {}));
+        if (permState) window.localStorage.setItem("audren_demo_permissions_v1", JSON.stringify(permState));
       }
       setBackupStatus(
-        `Restored seed + ${restored.contacts.length} saved contact channel(s) + ${restored.pendingOps.length} operation(s). Syncing balances…`,
+        `Restored seed + ${restored.contacts.length} contact(s) + ${restoredReceipts.length} receipt(s) + ${Object.keys(restored.cardNextIndex ?? {}).length} card counter(s)${permState ? " + permission grants" : ""}. Syncing balances…`,
       );
     } catch (err) {
       setBackupStatus(err instanceof Error ? err.message : String(err));
@@ -907,15 +1323,25 @@ export function DemoExperience() {
   }
 
   function switchCluster(next: ClusterId) {
-    if (next === cluster) return;
+    if (next === cluster || txBusy) return;
     syncGenRef.current += 1;
     setSyncing(false);
     setCluster(next);
+    setActiveMint(WSOL_MINT);
+    setDepositSourceKey("native-sol");
+    setSendAmountInput("");
+    setExitAmountInput("");
+    setTransferRecipientInput("");
     setLiveSync(null);
+    setWalletAssets(null);
     setLiveError(null);
     setLiveStatus(null);
     setFeePreview(null);
+    setQuoteError(null);
     setPublicSolBal(null);
+    const nextReg: Record<string, TokenDescriptor> = {};
+    for (const t of getWellKnownTokens(next)) nextReg[t.mint] = t;
+    setMintRegistry(nextReg);
   }
 
   function applySeed(nextHex: string, backedUp: boolean) {
@@ -998,10 +1424,90 @@ export function DemoExperience() {
     setConnectedPubkey(null);
     setWalletSource(null);
     setPublicSolBal(null);
+    setWalletAssets(null);
+    setDepositSourceKey("native-sol");
     if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_payer_sk_hex");
   }
 
-  async function handleLiveDepositSol() {
+  /**
+   * Executes a Solana Legacy transaction via either the local browser keypair OR the connected
+   * extension wallet (Phantom / Solflare / Backpack).
+   */
+  async function signAndSendLegacyWithConnectedWallet(
+    rpc: SolanaRpcClient,
+    instructions: Parameters<typeof compileLegacyMessage>[0]["instructions"],
+  ): Promise<string> {
+    if (localSigner) {
+      const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions });
+      return sent.signature;
+    }
+    if (!connectedPubkey) throw new Error("Connect a Solana wallet first.");
+    const inj = getInjectedWallet();
+    if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
+      throw new Error("Connected wallet does not expose signTransaction.");
+    }
+    const { blockhash } = await rpc.getLatestBlockhash("confirmed");
+    const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions });
+    const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
+    const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
+    let sig: string;
+    if (inj.provider.signTransaction) {
+      const signed = await inj.provider.signTransaction(txShim);
+      sig = await rpc.sendRawTransaction(signed.serialize());
+    } else {
+      const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
+      sig = sent.signature;
+    }
+    await rpc.confirmTransaction(sig, { commitment: "confirmed" });
+    return sig;
+  }
+
+  /**
+   * Obtains a Transaction-v1 (`0x81`, 4,096 B) signer for Direct Self-Pay (ZERO Gateway!):
+   * - If using the local browser keypair, signs directly.
+   * - If using Phantom / Solflare / Backpack (Legacy 1,232 B signers), funds a fresh in-memory
+   *   session keypair with ~0.105 SOL (1 wallet approval), executes Tx v1 directly, closes the 36 KB
+   *   buffer (~0.093 SOL rent returns immediately), and sweeps 100% of remaining SOL back to the wallet!
+   */
+  async function runWithDirectV1Signer<T>(
+    rpc: SolanaRpcClient,
+    extraAtaCount: number,
+    fn: (signer: Ed25519Signer) => Promise<T>,
+  ): Promise<T> {
+    if (localSigner) return fn(localSigner);
+    if (!connectedPubkey) {
+      throw new Error("Connect a Solana wallet (or generate a Devnet test key) to submit directly without a gateway.");
+    }
+    const { signer: ephemeral } = generateEd25519Signer();
+    // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.0025 SOL per new ATA
+    const fundLamports = 102_000_000n + BigInt(Math.max(0, extraAtaCount)) * 3_000_000n;
+    setLiveStatus(
+      `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
+    );
+    await signAndSendLegacyWithConnectedWallet(rpc, [
+      buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports }),
+    ]);
+    try {
+      return await fn(ephemeral);
+    } finally {
+      // Sweep 100% of leftover SOL from ephemeral burner back to the user's connected wallet!
+      try {
+        const rem = await rpc.getBalance(ephemeral.publicKey, "confirmed");
+        if (rem > 10_000n) {
+          await rpc.sendAndConfirmLegacy({
+            feePayer: ephemeral,
+            instructions: [
+              buildSystemTransferIx({ from: ephemeral.publicKey, to: connectedPubkey, lamports: rem - 5_000n }),
+            ],
+          });
+        }
+      } catch {
+        // Best-effort sweep
+      }
+    }
+  }
+
+  async function handleLiveDeposit() {
     if (!wallet || !connectedPubkey || !validLiveSync) {
       setLiveError("Connect a Solana wallet and wait a moment for pool sync to finish.");
       return;
@@ -1010,69 +1516,103 @@ export function DemoExperience() {
       setLiveError("Save your 32-byte recovery seed and check the backup confirmation below before shielding funds.");
       return;
     }
-    const solAmt = Number(depositSolInput);
-    if (!Number.isFinite(solAmt) || solAmt <= 0) {
-      setLiveError("Enter a positive SOL deposit amount.");
+    const src = activeDepositSource;
+    if (src.descriptor.unsupportedReason) {
+      setLiveError(src.descriptor.unsupportedReason);
       return;
     }
-    const lamports = BigInt(Math.round(solAmt * 1e9));
+    let grossAtomic: bigint;
+    try {
+      grossAtomic = parseTokenAmount(depositAmountInput, src.descriptor.decimals);
+      if (grossAtomic <= 0n) throw new Error("Enter an amount greater than 0.");
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (src.balance > 0n && grossAtomic > src.balance) {
+      setLiveError(
+        `Insufficient wallet balance: you have ${formatTokenAmount(src.balance, src.descriptor.decimals)} ${src.descriptor.symbol}.`,
+      );
+      return;
+    }
     setTxBusy(true);
     setLiveError(null);
-    setLiveStatus("Building 1-TX shielded Deposit directly to Solana (no gateway required)…");
+    setLiveStatus(`Building 1-TX shielded Deposit for ${src.descriptor.symbol} directly to Solana (no gateway required)…`);
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const pid = AUDREN.programId;
-      const vaultWsol = associatedTokenAddress(vaultAuthPda(pid).address, WSOL_MINT).address;
-      const assetId = deriveAssetIdKb(WSOL_MINT);
-      const dep = encodeDepositMemo(wallet.view.selfSs, randomBytes(8), wallet.view.spendPk, assetId, lamports);
-      const cuIx = buildSetComputeUnitLimitIx(250_000);
-      const ix = createDepositIx({
-        depositor: connectedPubkey,
-        srcAtaOrSys: "11111111111111111111111111111111",
-        mint: WSOL_MINT,
-        vaultAta: vaultWsol,
-        ledgerSeq: validLiveSync.ledgerPageSeq,
-        flags: DEP_FLAGS.NATIVE_SOL | DEP_FLAGS.NEXT_LEDGER,
-        stealth: digestToBytes(dep.stealth),
-        blind4: blind4ToBytes(dep.blind4),
-        amount: lamports,
-        memo21: dep.memo,
-        programId: pid,
-      });
+      const tp = src.isNativeSol ? SPL_TOKEN_PROGRAM_ID : src.descriptor.tokenProgram;
+      const vaultAuth = vaultAuthPda(pid).address;
+      const vaultAta = associatedTokenAddress(vaultAuth, src.mint, tp).address;
+      const assetId = deriveAssetIdKb(src.mint);
+      const hasTransferFee = !src.isNativeSol && Boolean(src.descriptor.hasTransferFee && (src.descriptor.transferFeeBps ?? 0) > 0);
+      const t22Fee = hasTransferFee
+        ? computeToken2022TransferFee(grossAtomic, src.descriptor.transferFeeBps ?? 0, src.descriptor.transferFeeMax ?? 0n)
+        : 0n;
+      const netExpected = grossAtomic - t22Fee;
+      if (netExpected <= 0n) throw new Error("Deposit amount is fully consumed by the token's transfer fee.");
 
-      let sig: string;
-      if (localSigner) {
-        setLiveStatus("Signing & confirming on Solana…");
-        const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions: [cuIx, ix] });
-        sig = sent.signature;
-      } else {
-        const inj = getInjectedWallet();
-        if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
-          throw new Error("Connected wallet does not expose signTransaction.");
-        }
-        const { blockhash } = await rpc.getLatestBlockhash("confirmed");
-        const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions: [cuIx, ix] });
-        const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
-        const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
-        if (inj.provider.signTransaction) {
-          const signed = await inj.provider.signTransaction(txShim);
-          sig = await rpc.sendRawTransaction(signed.serialize());
-        } else {
-          const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
-          sig = sent.signature;
-        }
-        await rpc.confirmTransaction(sig, { commitment: "confirmed" });
+      const dep = encodeDepositMemo(wallet.view.selfSs, randomBytes(8), wallet.view.spendPk, assetId, netExpected);
+      const ixs = [buildSetComputeUnitLimitIx(300_000)];
+
+      // Auto-create canonical Vault custody ATA if this is the first time this SPL / Token-2022 mint enters Pool #0!
+      const vaultAtaAcc = await rpc.getAccountInfo(vaultAta, "confirmed");
+      if (!vaultAtaAcc) {
+        ixs.push(
+          buildCreateAtaIdempotentIx({
+            payer: connectedPubkey,
+            owner: vaultAuth,
+            mint: src.mint,
+            tokenProgramId: tp,
+          }).instruction,
+        );
       }
-      recordReceipt({ label: `Shield ${solAmt} SOL`, sig, cluster, status: "confirmed" });
+
+      const flags =
+        (src.isNativeSol ? DEP_FLAGS.NATIVE_SOL : 0) |
+        DEP_FLAGS.NEXT_LEDGER |
+        (hasTransferFee ? DEP_FLAGS.DYNAMIC_MEMO : 0);
+
+      ixs.push(
+        createDepositIx({
+          depositor: connectedPubkey,
+          srcAtaOrSys: src.isNativeSol ? "11111111111111111111111111111111" : src.sourceAccount,
+          mint: src.mint,
+          vaultAta,
+          tokenProgram: tp,
+          ledgerSeq: validLiveSync.ledgerPageSeq,
+          flags,
+          stealth: digestToBytes(dep.stealth),
+          blind4: blind4ToBytes(dep.blind4),
+          amount: grossAtomic,
+          memo21: dep.memo,
+          dynMask: hasTransferFee ? dep.dynMask : undefined,
+          programId: pid,
+        }),
+      );
+
+      setLiveStatus("Signing & confirming on Solana…");
+      const sig = await signAndSendLegacyWithConnectedWallet(rpc, ixs);
+      const fmtNet = formatTokenAmount(netExpected, src.descriptor.decimals, 6);
+      recordReceipt({
+        label: `Shield ${fmtNet} ${src.descriptor.symbol}`,
+        sig,
+        cluster,
+        status: "confirmed",
+        kind: "deposit",
+        mint: src.mint,
+        amountAtomic: netExpected.toString(),
+      });
       setLiveStatus("Confirmed on-chain! Updating shielded balance…");
       const synced = await syncLiveCluster(cluster);
       setLiveStatus(
         synced
-          ? `Shielded ${solAmt} SOL confirmed and verified in your balance.`
+          ? `Shielded ${fmtNet} ${src.descriptor.symbol} confirmed and verified in your private Vault.`
           : `Confirmed on-chain (${shortHash(sig, 10, 8)}); balance refresh retrying.`,
       );
     } catch (err) {
-      setLiveError(err instanceof Error ? err.message : String(err));
+      const explained = explainAudrenError(err);
+      setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
       setLiveStatus(null);
     } finally {
       setTxBusy(false);
@@ -1084,21 +1624,24 @@ export function DemoExperience() {
       setLiveError("Waiting for live pool sync.");
       return;
     }
+    const sendMint = activeMint;
+    const sendDesc = activeDescriptor;
+    const sendDecimals = sendDesc.decimals;
+    const sendNotes = activeNotes;
     if (sendNotes.length === 0) {
-      setLiveError(`Deposit ${sendAsset} first so you have a spendable private note.`);
+      setLiveError(`Shield ${sendDesc.symbol} first so you have a spendable private note.`);
       return;
     }
-    if (submissionMode === "direct") {
-      setLiveError(
-        "Direct multi-chunk self-pay is supported by any Solana client or CLI without a gateway (see /developers/). In the browser, pick Gateway relay or enter your own self-hosted gateway URL under Submission route.",
-      );
+    if (submissionMode === "custom" && !customGatewayUrlValid) {
+      setLiveError("Enter a valid https:// (or http://localhost) custom gateway URL under Submission route.");
       return;
     }
     setTxBusy(true);
     setLiveError(null);
-    setLiveStatus("Resolving recipient, notes & live quote…");
+    setLiveStatus("Resolving recipient, notes & fee plan…");
     const opId = createOperationId("send");
     try {
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const recipientStr = transferRecipientInput.trim();
       let recipientSpendPk = wallet.view.spendPk;
       let recipientSpendPkHex = bytesToHex(digestToBytes(wallet.view.spendPk));
@@ -1125,7 +1668,6 @@ export function DemoExperience() {
           recipientSpendPkHex = bytesToHex(dec.spendPk);
           const existing = contactBook.getChannelBytes(recipientSpendPkHex);
           if (!existing) {
-            const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
             const regPda = kemKeyRegistryPda(AUDREN.programId, dec.kemId).address;
             const regAcc = await rpc.getAccountInfo(regPda, "confirmed");
             if (!regAcc || regAcc.data.length < 1224) {
@@ -1155,41 +1697,52 @@ export function DemoExperience() {
         }
       }
 
-      const gw = new AudrenGatewayClient(activeGatewayUrl);
-      const [info, quote] = await Promise.all([
-        gw.info(),
-        gw.quote({ operation: "transact", mint: sendMint, kemCount: nKem, nOut: 2 }),
-      ]);
-      const feeAmt = BigInt(quote.totalFeeAtomic);
+      const isDirect = submissionMode === "direct";
+      let gw: AudrenGatewayClient | null = null;
+      let feePayerAddr = connectedPubkey ?? "";
+      let feeAmt = 0n;
+      let feeAta: string | undefined;
+      let quoteId: string | undefined;
+
+      if (!isDirect) {
+        gw = new AudrenGatewayClient(activeGatewayUrl);
+        const [info, quote] = await Promise.all([
+          gw.info(),
+          gw.quote({ operation: "transact", mint: sendMint, kemCount: nKem, nOut: 2 }),
+        ]);
+        feePayerAddr = info.feePayer;
+        feeAmt = BigInt(quote.totalFeeAtomic);
+        feeAta = quote.feeAta;
+        quoteId = quote.quoteId;
+      }
+
       const hasFee = feeAmt > 0n;
       const assetId = deriveAssetIdKb(sendMint);
-      const parsedAmt = sendAmountInput.trim() ? Number(sendAmountInput) : NaN;
-      const desiredSendAtomic =
-        Number.isFinite(parsedAmt) && parsedAmt > 0
-          ? BigInt(Math.round(parsedAmt * 10 ** sendDecimals))
-          : sendAssetBalance > feeAmt
-            ? (sendAssetBalance - feeAmt) / 2n
-            : 0n;
+      const desiredSendAtomic = sendAmountInput.trim()
+        ? parseTokenAmount(sendAmountInput, sendDecimals)
+        : activeShieldedBalance > feeAmt
+          ? (activeShieldedBalance - feeAmt) / 2n
+          : 0n;
       if (desiredSendAtomic <= 0n) {
-        throw new Error(`Enter a valid ${sendAsset} amount greater than 0.`);
+        throw new Error(`Enter a valid ${sendDesc.symbol} amount greater than 0.`);
       }
 
       const sel = selectSpendableNotes(validLiveSync.notes, assetId, desiredSendAtomic + feeAmt);
       if (!sel.ok) {
         if (sel.needsConsolidation) {
           throw new Error(
-            `Your ${sendAsset} balance is split across 3+ notes (largest 2 notes hold ${(Number(sel.maxTwoNoteAmount) / 10 ** sendDecimals).toFixed(4)} ${sendAsset}). Run a blank-recipient self-split/merge first.`,
+            `Your ${sendDesc.symbol} balance is split across 3+ notes (largest 2 notes hold ${formatTokenAmount(sel.maxTwoNoteAmount, sendDecimals, 6)} ${sendDesc.symbol}). Run a blank-recipient self-merge first.`,
           );
         }
         throw new Error(
-          `Insufficient shielded ${sendAsset} (short by ${(Number(sel.shortfall) / 10 ** sendDecimals).toFixed(4)} ${sendAsset} including network + relay fee).`,
+          `Insufficient shielded ${sendDesc.symbol} (short by ${formatTokenAmount(sel.shortfall, sendDecimals, 6)} ${sendDesc.symbol} including fee).`,
         );
       }
 
       const in0 = sel.selected[0];
       const in1 = sel.selected.length === 2 ? sel.selected[1] : null;
       const out1 = desiredSendAtomic;
-      const out0 = sel.change; // Exact private change back to sender!
+      const out0 = sel.change;
       const in0Cm = validLiveSync.gma.cmTree.get(0, BigInt(in0.leafIdx));
       const nf0 = computeNullifierKb(wallet.view.nk, in0Cm, in0.leafIdx);
 
@@ -1201,7 +1754,7 @@ export function DemoExperience() {
       const memos = new Uint8Array(26);
       memos.set(e0.memo, 0);
       memos.set(e1.memo, 13);
-      const ctxHash = computeTxCtxHash(2, nKem, memos, hasFee ? quote.feeAta : undefined, auxKem);
+      const ctxHash = computeTxCtxHash(2, nKem, memos, hasFee ? feeAta : undefined, auxKem);
 
       setLiveStatus("Generating post-quantum proof locally in your browser…");
       const { prover } = await loadVerifiedProver();
@@ -1244,38 +1797,18 @@ export function DemoExperience() {
       const nf1b = proved.pubInputsBytes.subarray(64, 96);
       const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0b, nf1b);
       const pid = AUDREN.programId;
-      const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, sendMint).address;
-      const txIx = createTransactIx({
-        executor: info.feePayer,
-        ticket: info.feePayer,
-        ticketOwner: info.feePayer,
-        ledgerSeq: validLiveSync.ledgerPageSeq,
-        buffer: nKem > 0 ? info.feePayer : undefined,
-        kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
-        nOut: 2,
-        nKem,
-        flags:
-          (hasFee ? TX_FLAGS.HAS_FEE : 0) |
-          TX_FLAGS.NEXT_LEDGER |
-          (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0) |
-          TX_FLAGS.KEEP_BUFFER_OPEN,
-        memos,
-        imtWitness0: w0,
-        imtWitness1: w1,
-        feeAccounts: hasFee ? { vaultAta, mint: sendMint, feeAta: quote.feeAta } : undefined,
-        programId: pid,
-      });
+      const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, sendMint, sendDesc.tokenProgram).address;
+      const fmtAmt = formatTokenAmount(out1, sendDecimals, 6);
 
-      const fmtAmt = (Number(out1) / 10 ** sendDecimals).toFixed(sendDecimals === 6 ? 2 : 4);
       upsertPendingOp({
         operationId: opId,
         cluster,
         kind: "transact",
-        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendAsset})` : `Private split (${fmtAmt} ${sendAsset})`,
+        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
         mint: sendMint,
         amountAtomic: out1.toString(),
         destination: recipientStr || undefined,
-        gatewayUrl: activeGatewayUrl,
+        gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
         nullifier0Hex: bytesToHex(nf0b),
         nullifier1Hex: bytesToHex(nf1b),
         status: "uploading",
@@ -1284,27 +1817,92 @@ export function DemoExperience() {
         updatedAtMs: Date.now(),
       });
 
-      setLiveStatus(`Submitting via ${activeGatewayHost}…`);
-      const res = await gw.relayVault({
-        operationId: opId,
-        kind: "transact",
-        mode: SW_MODE.SW128_DB,
-        proofBase64: bytesToBase64(proved.proofBytes),
-        pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
-        auxBase64: auxKem ? bytesToBase64(auxKem) : undefined,
-        settlementIxBase64: bytesToBase64(txIx.data),
-        settlementAccounts: txIx.keys,
-        ticketAccountIndex: 2,
-        bufferAccountIndex: nKem > 0 ? 7 : undefined,
-        computeUnitLimit: 350_000,
-      });
+      let finalSignature = "";
+      let signatures: string[] = [];
+      let slot: number | undefined;
+      let status: "confirmed" | "submitted" = "confirmed";
 
-      // Persist/advance contact channel so every future send to this recipient skips X-Wing (~86% cheaper!)
+      if (isDirect) {
+        const directRes = await runWithDirectV1Signer(rpc, 0, (v1Signer) =>
+          executeDirectSelfPayVault({
+            rpc,
+            signer: v1Signer,
+            kind: "transact",
+            mode: SW_MODE.SW128_DB,
+            proofBytes: proved.proofBytes,
+            pubInputsBytes: proved.pubInputsBytes,
+            auxBytes: auxKem,
+            programId: pid,
+            onProgress: (msg) => setLiveStatus(msg),
+            buildSettlementIx: ({ payer, bufferAddress, ticketAddress }) =>
+              createTransactIx({
+                executor: payer,
+                ticket: ticketAddress,
+                ticketOwner: payer,
+                ledgerSeq: validLiveSync.ledgerPageSeq,
+                buffer: nKem > 0 ? bufferAddress : undefined,
+                kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
+                nOut: 2,
+                nKem,
+                flags: TX_FLAGS.NEXT_LEDGER | (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0),
+                memos,
+                imtWitness0: w0,
+                imtWitness1: w1,
+                programId: pid,
+              }),
+          }),
+        );
+        finalSignature = directRes.finalSignature;
+        signatures = directRes.signatures;
+        slot = directRes.slot;
+      } else {
+        const txIx = createTransactIx({
+          executor: feePayerAddr,
+          ticket: feePayerAddr,
+          ticketOwner: feePayerAddr,
+          ledgerSeq: validLiveSync.ledgerPageSeq,
+          buffer: nKem > 0 ? feePayerAddr : undefined,
+          kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
+          nOut: 2,
+          nKem,
+          flags:
+            (hasFee ? TX_FLAGS.HAS_FEE : 0) |
+            TX_FLAGS.NEXT_LEDGER |
+            (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0) |
+            TX_FLAGS.KEEP_BUFFER_OPEN,
+          memos,
+          imtWitness0: w0,
+          imtWitness1: w1,
+          feeAccounts: hasFee
+            ? { vaultAta, mint: sendMint, feeAta: feeAta!, tokenProgram: sendDesc.tokenProgram }
+            : undefined,
+          programId: pid,
+        });
+        setLiveStatus(`Submitting via ${activeGatewayHost}…`);
+        const res = await gw!.relayVault({
+          operationId: opId,
+          quoteId,
+          kind: "transact",
+          mode: SW_MODE.SW128_DB,
+          proofBase64: bytesToBase64(proved.proofBytes),
+          pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
+          auxBase64: auxKem ? bytesToBase64(auxKem) : undefined,
+          settlementIxBase64: bytesToBase64(txIx.data),
+          settlementAccounts: txIx.keys,
+          ticketAccountIndex: 2,
+          bufferAccountIndex: nKem > 0 ? 7 : undefined,
+          computeUnitLimit: 350_000,
+        });
+        finalSignature = res.finalSignature;
+        signatures = res.signatures;
+        slot = res.slot;
+        status = res.status === "confirmed" ? "confirmed" : "submitted";
+      }
+
       if (recipientStr.length > 0) {
         const nextBook = ContactChannelBook.fromJSON(contactBook.toJSON());
-        if (reusedSavedChannel) {
-          nextBook.advanceCounter(recipientSpendPkHex);
-        } else {
+        if (reusedSavedChannel) nextBook.advanceCounter(recipientSpendPkHex);
+        else {
           nextBook.save({
             spendPkHex: recipientSpendPkHex,
             channelSs: recipientChanSs,
@@ -1318,42 +1916,44 @@ export function DemoExperience() {
         }
       }
 
-      const st = res.status === "confirmed" ? "confirmed" : "submitted";
       upsertPendingOp({
         operationId: opId,
         cluster,
         kind: "transact",
-        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendAsset})` : `Private split (${fmtAmt} ${sendAsset})`,
+        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
         mint: sendMint,
         amountAtomic: out1.toString(),
         destination: recipientStr || undefined,
-        gatewayUrl: activeGatewayUrl,
+        gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
         nullifier0Hex: bytesToHex(nf0b),
         nullifier1Hex: bytesToHex(nf1b),
-        status: st,
-        signatures: res.signatures,
-        finalSignature: res.finalSignature,
-        slot: res.slot,
+        status,
+        signatures,
+        finalSignature,
+        slot,
         createdAtMs: Date.now(),
         updatedAtMs: Date.now(),
       });
       recordReceipt({
         label:
           recipientStr.length > 0
-            ? `Private pay ${fmtAmt} ${sendAsset}${reusedSavedChannel ? " (saved contact)" : ""}`
-            : `Private split (${res.signatures.length} txs)`,
-        sig: res.finalSignature,
+            ? `Private pay ${fmtAmt} ${sendDesc.symbol}${reusedSavedChannel ? " (saved contact)" : ""}`
+            : `Private split ${fmtAmt} ${sendDesc.symbol} (${signatures.length} txs)`,
+        sig: finalSignature,
         cluster,
-        status: st,
+        status,
+        kind: "transact",
+        mint: sendMint,
+        amountAtomic: out1.toString(),
       });
-      if (st !== "confirmed") {
-        setLiveStatus(`Submitted (${shortHash(res.finalSignature, 10, 8)}); confirming on Solana…`);
+      if (status !== "confirmed") {
+        setLiveStatus(`Submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
         return;
       }
       setLiveStatus("Confirmed! Updating shielded balance…");
       await syncLiveCluster(cluster);
       setLiveStatus(
-        `Private transfer confirmed in slot ${res.slot}.${out0 > 0n ? ` Private change (${(Number(out0) / 10 ** sendDecimals).toFixed(sendDecimals === 6 ? 2 : 4)} ${sendAsset}) returned to your Vault.` : ""}`,
+        `Private transfer confirmed in slot ${slot}.${out0 > 0n ? ` Private change (${formatTokenAmount(out0, sendDecimals, 6)} ${sendDesc.symbol}) returned to your Vault.` : ""}`,
       );
     } catch (err) {
       const explained = explainAudrenError(err);
@@ -1369,14 +1969,16 @@ export function DemoExperience() {
       setLiveError("Waiting for live pool sync.");
       return;
     }
+    const exitMint = activeMint;
+    const exitDesc = activeDescriptor;
+    const exitDecimals = exitDesc.decimals;
+    const exitNotes = activeNotes;
     if (exitNotes.length === 0) {
-      setLiveError(`No spendable shielded ${exitAsset} note found in this vault yet.`);
+      setLiveError(`No spendable shielded ${exitDesc.symbol} note found in this vault yet.`);
       return;
     }
-    if (submissionMode === "direct") {
-      setLiveError(
-        "Direct multi-chunk self-pay exit is supported by any Solana client/CLI without a gateway (see /developers/). In the browser, choose Gateway relay or your own gateway URL under Submission route.",
-      );
+    if (submissionMode === "custom" && !customGatewayUrlValid) {
+      setLiveError("Enter a valid https:// (or http://localhost) custom gateway URL under Submission route.");
       return;
     }
     const dst = (exitDestInput.trim() || connectedPubkey || "").trim();
@@ -1384,44 +1986,67 @@ export function DemoExperience() {
       setLiveError("Enter a destination Solana address (works even for a fresh wallet with 0 SOL).");
       return;
     }
+    if (dst.startsWith("aud1") || dst.startsWith("audpq1")) {
+      setLiveError("That looks like a private Audren address — switch to the Send tab for private recipient payments.");
+      return;
+    }
     setTxBusy(true);
     setLiveError(null);
-    setLiveStatus(`Planning payout & quoting fee from ${activeGatewayHost}…`);
+    const isDirect = submissionMode === "direct";
+    setLiveStatus(isDirect ? "Planning direct self-pay withdrawal…" : `Planning payout & quoting fee from ${activeGatewayHost}…`);
     const opId = createOperationId("exit");
     try {
-      const gw = new AudrenGatewayClient(activeGatewayUrl);
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+      const pid = AUDREN.programId;
       const assetId = deriveAssetIdKb(exitMint);
-      const parsedAmt = exitAmountInput.trim() ? Number(exitAmountInput) : NaN;
-      const requestedAtomic =
-        Number.isFinite(parsedAmt) && parsedAmt > 0
-          ? BigInt(Math.round(parsedAmt * 10 ** exitDecimals))
-          : null;
+      const unwrapSol = exitMint === WSOL_MINT;
+      const requestedAtomic = exitAmountInput.trim() ? parseTokenAmount(exitAmountInput, exitDecimals) : null;
+      if (requestedAtomic !== null && requestedAtomic <= 0n) {
+        throw new Error(`Enter a valid ${exitDesc.symbol} amount greater than 0.`);
+      }
 
-      // Determine whether this is a Full Exit (exact note match or full-note default) vs Partial One-Way Escrow Payout with Private Change!
       const exactCandidate =
-        requestedAtomic === null
-          ? exitNotes[0]
-          : exitNotes.find((n) => n.amount === requestedAtomic) ?? null;
+        requestedAtomic === null ? exitNotes[0] : exitNotes.find((n) => n.amount === requestedAtomic) ?? null;
       const usePartialEscrow = requestedAtomic !== null && !exactCandidate;
 
-      const [info, quote] = await Promise.all([
-        gw.info(),
-        gw.quote({ operation: usePartialEscrow ? "swap" : "exit", mint: exitMint }),
-      ]);
-      const feeAmt = BigInt(quote.totalFeeAtomic);
+      // Check whether recipient token account already exists on-chain (for non-SOL exits)
+      const destAta = unwrapSol ? dst : associatedTokenAddress(dst, exitMint, exitDesc.tokenProgram).address;
+      const dstAtaMissing = !unwrapSol && (await rpc.getAccountInfo(destAta, "confirmed")) === null;
+
+      let gw: AudrenGatewayClient | null = null;
+      let feePayerAddr = connectedPubkey ?? "";
+      let feeAmt = 0n;
+      let feeAta: string | undefined;
+      let quoteId: string | undefined;
+
+      if (!isDirect) {
+        gw = new AudrenGatewayClient(activeGatewayUrl);
+        const [info, quote] = await Promise.all([
+          gw.info(),
+          gw.quote({
+            operation: usePartialEscrow ? "swap" : "exit",
+            mint: exitMint,
+            createRecipientAta: dstAtaMissing,
+            createEscrowAta: usePartialEscrow && !unwrapSol,
+          }),
+        ]);
+        feePayerAddr = info.feePayer;
+        feeAmt = BigInt(quote.totalFeeAtomic);
+        feeAta = quote.feeAta;
+        quoteId = quote.quoteId;
+      }
       const hasFee = feeAmt > 0n;
-      const pid = AUDREN.programId;
 
       if (!usePartialEscrow) {
-        // Exact Full Exit (`0x0B Exit` — atomic WSOL unwrap to native SOL, works even under PAUSE_SOFT!)
+        // Exact Full Exit (`0x0B Exit` — atomic WSOL unwrap OR Classic SPL / Token-2022 with auto-ATA!)
         const note = exactCandidate ?? exitNotes[0];
         if (note.amount <= feeAmt) {
-          throw new Error(`Private note (${note.amount}) is smaller than network + relay fee (${feeAmt}).`);
+          throw new Error(
+            `Private note (${formatTokenAmount(note.amount, exitDecimals, 6)} ${exitDesc.symbol}) is smaller than the fee (${formatTokenAmount(feeAmt, exitDecimals, 6)} ${exitDesc.symbol}).`,
+          );
         }
         const pubOut = note.amount - feeAmt;
-        const unwrapSol = exitAsset === "SOL";
-        const destTarget = unwrapSol ? dst : associatedTokenAddress(dst, exitMint).address;
-        const ctxHash = computeExitCtxHash(destTarget, unwrapSol, hasFee ? quote.feeAta : undefined);
+        const ctxHash = computeExitCtxHash(destAta, unwrapSol, hasFee ? feeAta : undefined);
 
         setLiveStatus("Generating post-quantum exit proof locally in WebAssembly…");
         const { prover } = await loadVerifiedProver();
@@ -1454,38 +2079,18 @@ export function DemoExperience() {
         const nf0 = proved.pubInputsBytes.subarray(32, 64);
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
         const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0, nf1);
-        const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint).address;
-        const exitIx = createExitIx({
-          payer: info.feePayer,
-          buffer: info.feePayer,
-          vaultAta,
-          mint: exitMint,
-          destination: destTarget,
-          ledgerSeq: validLiveSync.ledgerPageSeq,
-          mode: SW_MODE.SW128_DB,
-          flags:
-            (unwrapSol ? EXIT_FLAGS.UNWRAP_SOL : 0) |
-            (hasFee ? EXIT_FLAGS.HAS_FEE : 0) |
-            EXIT_FLAGS.NEXT_LEDGER |
-            EXIT_FLAGS.KEEP_BUFFER_OPEN,
-          pubInputs: proved.pubInputsBytes,
-          imtWitness0: w0,
-          imtWitness1: w1,
-          nf0,
-          feeAta: hasFee ? quote.feeAta : undefined,
-          programId: pid,
-        });
+        const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint, exitDesc.tokenProgram).address;
+        const fmtAmt = formatTokenAmount(pubOut, exitDecimals, 6);
 
-        const fmtAmt = (Number(pubOut) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 2 : 4);
         upsertPendingOp({
           operationId: opId,
           cluster,
           kind: "exit",
-          label: `Exit ${fmtAmt} ${exitAsset}`,
+          label: `Exit ${fmtAmt} ${exitDesc.symbol}`,
           mint: exitMint,
           amountAtomic: pubOut.toString(),
           destination: dst,
-          gatewayUrl: activeGatewayUrl,
+          gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
           nullifier0Hex: bytesToHex(nf0),
           nullifier1Hex: bytesToHex(nf1),
           status: "uploading",
@@ -1494,35 +2099,122 @@ export function DemoExperience() {
           updatedAtMs: Date.now(),
         });
 
-        setLiveStatus(`Submitting full exit via ${activeGatewayHost}…`);
-        const res = await gw.relayVault({
-          operationId: opId,
+        let finalSignature = "";
+        let slot: number | undefined;
+        let st: "confirmed" | "submitted" = "confirmed";
+
+        if (isDirect) {
+          const directRes = await runWithDirectV1Signer(rpc, dstAtaMissing ? 1 : 0, (v1Signer) =>
+            executeDirectSelfPayVault({
+              rpc,
+              signer: v1Signer,
+              kind: "exit",
+              mode: SW_MODE.SW128_DB,
+              proofBytes: proved.proofBytes,
+              pubInputsBytes: proved.pubInputsBytes,
+              programId: pid,
+              onProgress: (msg) => setLiveStatus(msg),
+              setupInstructions: dstAtaMissing
+                ? [
+                    buildCreateAtaIdempotentIx({
+                      payer: v1Signer.publicKey,
+                      owner: dst,
+                      mint: exitMint,
+                      tokenProgramId: exitDesc.tokenProgram,
+                    }).instruction,
+                  ]
+                : [],
+              buildSettlementIx: ({ payer, bufferAddress, tailOffset, tailBytes }) =>
+                createExitIx({
+                  payer,
+                  buffer: bufferAddress,
+                  vaultAta,
+                  mint: exitMint,
+                  destination: destAta,
+                  tokenProgram: exitDesc.tokenProgram,
+                  ledgerSeq: validLiveSync.ledgerPageSeq,
+                  mode: SW_MODE.SW128_DB,
+                  flags: (unwrapSol ? EXIT_FLAGS.UNWRAP_SOL : 0) | EXIT_FLAGS.NEXT_LEDGER,
+                  pubInputs: proved.pubInputsBytes,
+                  imtWitness0: w0,
+                  imtWitness1: w1,
+                  nf0,
+                  tailOffset,
+                  tailBytes,
+                  programId: pid,
+                }),
+            }),
+          );
+          finalSignature = directRes.finalSignature;
+          slot = directRes.slot;
+        } else {
+          const exitIx = createExitIx({
+            payer: feePayerAddr,
+            buffer: feePayerAddr,
+            vaultAta,
+            mint: exitMint,
+            destination: destAta,
+            tokenProgram: exitDesc.tokenProgram,
+            ledgerSeq: validLiveSync.ledgerPageSeq,
+            mode: SW_MODE.SW128_DB,
+            flags:
+              (unwrapSol ? EXIT_FLAGS.UNWRAP_SOL : 0) |
+              (hasFee ? EXIT_FLAGS.HAS_FEE : 0) |
+              EXIT_FLAGS.NEXT_LEDGER |
+              EXIT_FLAGS.KEEP_BUFFER_OPEN,
+            pubInputs: proved.pubInputsBytes,
+            imtWitness0: w0,
+            imtWitness1: w1,
+            nf0,
+            feeAta: hasFee ? feeAta : undefined,
+            programId: pid,
+          });
+          const ensureAtas: GatewayEnsureAtaSpec[] = dstAtaMissing
+            ? [{ owner: dst, mint: exitMint, tokenProgram: exitDesc.tokenProgram }]
+            : [];
+          setLiveStatus(`Submitting full exit via ${activeGatewayHost}…`);
+          const res = await gw!.relayVault({
+            operationId: opId,
+            quoteId,
+            kind: "exit",
+            mode: SW_MODE.SW128_DB,
+            proofBase64: bytesToBase64(proved.proofBytes),
+            pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
+            settlementIxBase64: bytesToBase64(exitIx.data),
+            settlementAccounts: exitIx.keys,
+            bufferAccountIndex: 2,
+            ensureAtas,
+            computeUnitLimit: 1_400_000,
+          });
+          finalSignature = res.finalSignature;
+          slot = res.slot;
+          st = res.status === "confirmed" ? "confirmed" : "submitted";
+        }
+
+        recordReceipt({
+          label: `Exit ${fmtAmt} ${exitDesc.symbol}`,
+          sig: finalSignature,
+          cluster,
+          status: st,
           kind: "exit",
-          mode: SW_MODE.SW128_DB,
-          proofBase64: bytesToBase64(proved.proofBytes),
-          pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
-          settlementIxBase64: bytesToBase64(exitIx.data),
-          settlementAccounts: exitIx.keys,
-          bufferAccountIndex: 2,
-          computeUnitLimit: 1_400_000,
+          mint: exitMint,
+          amountAtomic: pubOut.toString(),
         });
-        const st = res.status === "confirmed" ? "confirmed" : "submitted";
-        recordReceipt({ label: `Exit ${fmtAmt} ${exitAsset}`, sig: res.finalSignature, cluster, status: st });
         if (st !== "confirmed") {
-          setLiveStatus(`Exit submitted (${shortHash(res.finalSignature, 10, 8)}); confirming on Solana…`);
+          setLiveStatus(`Exit submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
           return;
         }
         setLiveStatus("Exit confirmed! Updating shielded balance…");
         await syncLiveCluster(cluster);
-        setLiveStatus(`Exited ${fmtAmt} ${exitAsset} to ${shortHash(dst, 6, 4)} (slot ${res.slot}).`);
+        setLiveStatus(`Exited ${fmtAmt} ${exitDesc.symbol} to ${shortHash(dst, 6, 4)} (slot ${slot}).`);
       } else {
-        // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)` — ZERO program changes!
+        // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)`!
         const sel = selectSpendableNotes(validLiveSync.notes, assetId, requestedAtomic! + feeAmt);
         if (!sel.ok) {
           throw new Error(
             sel.needsConsolidation
-              ? `Balance spread across 3+ notes. Merge your two largest ${exitAsset} notes in the Send tab first.`
-              : `Insufficient ${exitAsset} for exact payout + fee.`,
+              ? `Balance spread across 3+ notes. Merge your two largest ${exitDesc.symbol} notes in the Send tab first.`
+              : `Insufficient ${exitDesc.symbol} for exact payout + fee.`,
           );
         }
         const in0 = sel.selected[0];
@@ -1531,16 +2223,20 @@ export function DemoExperience() {
           wallet,
           mint: exitMint,
           decimals: exitDecimals,
-          nativeSolOut: exitAsset === "SOL",
+          tokenProgramId: exitDesc.tokenProgram,
+          transferFeeBps: exitDesc.transferFeeBps,
+          transferFeeMax: exitDesc.transferFeeMax,
+          hasTransferHook: exitDesc.hasTransferHook,
+          nativeSolOut: unwrapSol,
           destinationAddress: dst,
           amount: requestedAtomic!,
           feeAmt,
-          feeAta: hasFee ? quote.feeAta : undefined,
+          feeAta: hasFee ? feeAta : undefined,
           shard: 0,
           ledgerSeq: validLiveSync.ledgerPageSeq,
-          executor: info.feePayer,
-          ticket: info.feePayer,
-          ticketOwner: info.feePayer,
+          executor: feePayerAddr || connectedPubkey || pid,
+          ticket: feePayerAddr || connectedPubkey || pid,
+          ticketOwner: feePayerAddr || connectedPubkey || pid,
           inputs: [
             {
               eph: in0.eph,
@@ -1569,21 +2265,20 @@ export function DemoExperience() {
         setLiveStatus("Generating post-quantum proof (exact payout + private change)…");
         const { prover } = await loadVerifiedProver();
         const proved = prover.prove(prepared.proveParams);
-        const escrowIx = prepared.buildSettlementIx(proved);
         const nf0 = proved.pubInputsBytes.subarray(32, 64);
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
-        const fmtOut = (Number(requestedAtomic!) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 2 : 4);
-        const fmtChg = (Number(prepared.privateChange) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 2 : 4);
+        const fmtOut = formatTokenAmount(prepared.recipientNetAmount, exitDecimals, 6);
+        const fmtChg = formatTokenAmount(prepared.privateChange, exitDecimals, 6);
 
         upsertPendingOp({
           operationId: opId,
           cluster,
           kind: "one_way_payout",
-          label: `Payout ${fmtOut} ${exitAsset} (${fmtChg} private change)`,
+          label: `Payout ${fmtOut} ${exitDesc.symbol} (${fmtChg} private change)`,
           mint: exitMint,
-          amountAtomic: requestedAtomic!.toString(),
+          amountAtomic: prepared.recipientNetAmount.toString(),
           destination: dst,
-          gatewayUrl: activeGatewayUrl,
+          gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
           nullifier0Hex: bytesToHex(nf0),
           nullifier1Hex: bytesToHex(nf1),
           status: "uploading",
@@ -1592,27 +2287,95 @@ export function DemoExperience() {
           updatedAtMs: Date.now(),
         });
 
-        setLiveStatus(`Submitting one-way escrow payout via ${activeGatewayHost}…`);
-        const res = await gw.relayVault({
-          operationId: opId,
-          kind: "escrow",
-          mode: SW_MODE.SW128_DB,
-          proofBase64: bytesToBase64(proved.proofBytes),
-          pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
-          settlementIxBase64: bytesToBase64(escrowIx.data),
-          settlementAccounts: escrowIx.keys,
-          ticketAccountIndex: 2,
-          computeUnitLimit: 400_000,
+        let finalSignature = "";
+        let slot: number | undefined;
+        let st: "confirmed" | "submitted" = "confirmed";
+
+        if (isDirect) {
+          const directRes = await runWithDirectV1Signer(rpc, unwrapSol ? 0 : 2, (v1Signer) => {
+            const directSetup = unwrapSol
+              ? []
+              : [
+                  buildCreateAtaIdempotentIx({
+                    payer: v1Signer.publicKey,
+                    owner: prepared.escrowAddress,
+                    mint: exitMint,
+                    tokenProgramId: exitDesc.tokenProgram,
+                  }).instruction,
+                  buildCreateAtaIdempotentIx({
+                    payer: v1Signer.publicKey,
+                    owner: dst,
+                    mint: exitMint,
+                    tokenProgramId: exitDesc.tokenProgram,
+                  }).instruction,
+                ];
+            return executeDirectSelfPayVault({
+              rpc,
+              signer: v1Signer,
+              kind: "escrow",
+              mode: SW_MODE.SW128_DB,
+              proofBytes: proved.proofBytes,
+              pubInputsBytes: proved.pubInputsBytes,
+              setupInstructions: directSetup,
+              computeUnitLimit: 450_000,
+              programId: pid,
+              onProgress: (msg) => setLiveStatus(msg),
+              buildSettlementIx: ({ payer, ticketAddress }) => {
+                const ix = prepared.buildSettlementIx(proved);
+                const patchedKeys = ix.keys.map((k, idx) =>
+                  idx === 0
+                    ? { pubkey: payer, isSigner: true, isWritable: true }
+                    : idx === 2
+                      ? { pubkey: ticketAddress, isSigner: false, isWritable: true }
+                      : idx === 3
+                        ? { pubkey: payer, isSigner: false, isWritable: true }
+                        : k,
+                );
+                return { ...ix, keys: patchedKeys };
+              },
+            });
+          });
+          finalSignature = directRes.finalSignature;
+          slot = directRes.slot;
+        } else {
+          const escrowIx = prepared.buildSettlementIx(proved);
+          setLiveStatus(`Submitting one-way escrow payout via ${activeGatewayHost}…`);
+          const res = await gw!.relayVault({
+            operationId: opId,
+            quoteId,
+            kind: "escrow",
+            mode: SW_MODE.SW128_DB,
+            proofBase64: bytesToBase64(proved.proofBytes),
+            pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
+            settlementIxBase64: bytesToBase64(escrowIx.data),
+            settlementAccounts: escrowIx.keys,
+            ticketAccountIndex: 2,
+            ensureAtas: prepared.ensureAtas,
+            computeUnitLimit: 450_000,
+          });
+          finalSignature = res.finalSignature;
+          slot = res.slot;
+          st = res.status === "confirmed" ? "confirmed" : "submitted";
+        }
+
+        recordReceipt({
+          label: `Withdraw ${fmtOut} ${exitDesc.symbol} (+${fmtChg} change)`,
+          sig: finalSignature,
+          cluster,
+          status: st,
+          kind: "one_way_payout",
+          mint: exitMint,
+          amountAtomic: prepared.recipientNetAmount.toString(),
         });
-        const st = res.status === "confirmed" ? "confirmed" : "submitted";
-        recordReceipt({ label: `Withdraw ${fmtOut} ${exitAsset} (+${fmtChg} change)`, sig: res.finalSignature, cluster, status: st });
         if (st !== "confirmed") {
-          setLiveStatus(`Payout submitted (${shortHash(res.finalSignature, 10, 8)}); confirming on Solana…`);
+          setLiveStatus(`Payout submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
           return;
         }
         setLiveStatus("Confirmed! Updating shielded balance…");
         await syncLiveCluster(cluster);
-        setLiveStatus(`Paid ${fmtOut} ${exitAsset} to ${shortHash(dst, 6, 4)} and returned ${fmtChg} ${exitAsset} privately to your Vault (slot ${res.slot}).`);
+        setLiveStatus(
+          `Paid ${fmtOut} ${exitDesc.symbol} to ${shortHash(dst, 6, 4)} and returned ${fmtChg} ${exitDesc.symbol} privately to your Vault (slot ${slot}).`,
+        );
       }
     } catch (err) {
       const explained = explainAudrenError(err);
@@ -1860,28 +2623,83 @@ export function DemoExperience() {
 
   async function runApprovePermissionAndProve() {
     setPermBusy(true);
+    setLiveError(null);
     try {
       const { prover } = await loadVerifiedProver();
       const w = AudrenWallet.fromSeed(parseSeedHex(seedHex));
-      const mint = permAsset === "USDC" ? USDC_MINT : WSOL_MINT;
-      const decimals = permAsset === "USDC" ? 1_000_000n : 1_000_000_000n;
-      const minUnits = BigInt(Math.max(1, Math.round(Number(permMinInput) || 1)));
-      const minAtomic = minUnits * decimals;
-      const note0Amt = (minAtomic * 85n) / 100n;
-      const note1Amt = (minAtomic * 58n) / 100n;
+      const desc = activeDescriptor;
+      const mint = activeMint;
       const aid = deriveAssetIdKb(mint);
-      const cmTree = new CommitmentTree();
-      const imt = new IndexedNullifierTree();
-      for (let i = 0; i < 64; i++) imt.insert(sha256(new Uint8Array([0x63, i])));
+      const minAtomic = parseTokenAmount(permMinInput || "1", desc.decimals);
+      if (minAtomic <= 0n) throw new Error("Minimum threshold must be greater than 0.");
 
-      const d0 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note0Amt);
-      const dec0 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d0.commitment), d0.memo, [aid], true);
-      const d1 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note1Amt);
-      const dec1 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d1.commitment), d1.memo, [aid], true);
-      if (!dec0 || !dec1) throw new Error("Failed to build permissioned vault notes");
-      const leaf0 = Number(cmTree.appendBundle(d0.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
-      const leaf1 = Number(cmTree.appendBundle(d1.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
-      const s0 = { slot: 481_823_100n, cmRoot: cmTree.rootBytes().slice(), nfRoot: imt.root().slice() };
+      // Prefer REAL Vault notes + REAL verified pool roots whenever the user holds >= threshold in this asset!
+      const realSel = validLiveSync ? selectSpendableNotes(validLiveSync.notes, aid, minAtomic) : null;
+      const isLiveVault = Boolean(validLiveSync && realSel?.ok);
+
+      let cmTree: CommitmentTree;
+      let imt: IndexedNullifierTree;
+      let s0: { slot: bigint; cmRoot: Uint8Array; nfRoot: Uint8Array };
+      let proveInputs: [
+        { eph: Uint32Array; amount: bigint; blind4: Uint32Array; leafIdx: number; merkleSiblings: Uint32Array[]; isDummy: false },
+        { eph: Uint32Array; amount: bigint; blind4: Uint32Array; leafIdx: number; merkleSiblings: Uint32Array[]; isDummy: boolean },
+      ];
+      let spentNf0: Uint8Array;
+
+      if (isLiveVault && validLiveSync && realSel?.ok) {
+        cmTree = validLiveSync.gma.cmTree;
+        imt = validLiveSync.gma.imt;
+        s0 = {
+          slot: validLiveSync.nextBundleIdx,
+          cmRoot: cmTree.rootBytes().slice(),
+          nfRoot: imt.root().slice(),
+        };
+        const n0 = realSel.selected[0];
+        const n1 = realSel.selected.length === 2 ? realSel.selected[1] : null;
+        proveInputs = [
+          {
+            eph: n0.eph,
+            amount: n0.amount,
+            blind4: n0.blind4,
+            leafIdx: n0.leafIdx,
+            merkleSiblings: cmTree.path(n0.leafIdx),
+            isDummy: false,
+          },
+          n1
+            ? {
+                eph: n1.eph,
+                amount: n1.amount,
+                blind4: n1.blind4,
+                leafIdx: n1.leafIdx,
+                merkleSiblings: cmTree.path(n1.leafIdx),
+                isDummy: false,
+              }
+            : randomDummyInput(),
+        ];
+        spentNf0 = n0.nullifier;
+      } else {
+        // Explicit Sample Proof (simulated notes) when the vault does not yet hold >= threshold in this asset
+        const note0Amt = (minAtomic * 85n) / 100n || 1n;
+        const note1Amt = (minAtomic * 58n) / 100n || 1n;
+        cmTree = new CommitmentTree();
+        imt = new IndexedNullifierTree();
+        for (let i = 0; i < 64; i++) imt.insert(sha256(new Uint8Array([0x63, i])));
+
+        const d0 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note0Amt);
+        const dec0 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d0.commitment), d0.memo, [aid], true);
+        const d1 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note1Amt);
+        const dec1 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d1.commitment), d1.memo, [aid], true);
+        if (!dec0 || !dec1) throw new Error("Failed to build sample permissioned vault notes");
+        const leaf0 = Number(cmTree.appendBundle(d0.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
+        const leaf1 = Number(cmTree.appendBundle(d1.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
+        s0 = { slot: 481_823_100n, cmRoot: cmTree.rootBytes().slice(), nfRoot: imt.root().slice() };
+        proveInputs = [
+          { eph: dec0.eph, amount: note0Amt, blind4: dec0.blind4, leafIdx: leaf0, merkleSiblings: cmTree.path(leaf0), isDummy: false },
+          { eph: dec1.eph, amount: note1Amt, blind4: dec1.blind4, leafIdx: leaf1, merkleSiblings: cmTree.path(leaf1), isDummy: false },
+        ];
+        spentNf0 = digestToBytes(computeNullifierKb(w.view.nk, d0.commitment, leaf0));
+      }
+
       const DAY = 86_400;
       const nowSec = Math.floor(Date.now() / 1000);
       const validFromSec = permAccess === "scheduled" ? nowSec + DAY : nowSec;
@@ -1907,8 +2725,12 @@ export function DemoExperience() {
                   ? 30
                   : 1;
 
-      const controller = new WalletPermissionController();
-      const verifier = new PermissionProofVerifier();
+      const controller = savedPermState
+        ? WalletPermissionController.importState(savedPermState.controller)
+        : new WalletPermissionController();
+      const verifier = savedPermState
+        ? PermissionProofVerifier.importState(savedPermState.verifier)
+        : new PermissionProofVerifier();
       const grant = controller.approveGrant({
         cluster,
         programId: AUDREN.programId,
@@ -1946,10 +2768,7 @@ export function DemoExperience() {
         nowSec: evalTime,
         prover,
         spendSk: w.spendSk,
-        inputs: [
-          { eph: dec0.eph, amount: note0Amt, blind4: dec0.blind4, leafIdx: leaf0, merkleSiblings: cmTree.path(leaf0), isDummy: false },
-          { eph: dec1.eph, amount: note1Amt, blind4: dec1.blind4, leafIdx: leaf1, merkleSiblings: cmTree.path(leaf1), isDummy: false },
-        ],
+        inputs: proveInputs,
         cmTree,
         imt,
         currentSnapshot: s0,
@@ -1966,19 +2785,25 @@ export function DemoExperience() {
         trustedSnapshot: s0,
       });
       checks.push({
-        label: `1st verification by ${grant.recipient} (${permAccess === "scheduled" ? "at scheduled window" : "within TTL"})`,
+        label: `1st verification by ${grant.recipient} (${isLiveVault ? "live vault notes" : "sample notes"} · ${permAccess === "scheduled" ? "at scheduled window" : "within TTL"})`,
         outcome: firstUse.ok ? "Accepted ✓" : `Rejected (${firstUse.code})`,
         ok: firstUse.ok,
       });
 
       const challengeHex = bytesToHex(computePermissionChallenge(grant, req));
-      const spentNf0 = digestToBytes(computeNullifierKb(w.view.nk, d0.commitment, leaf0));
+      const nextPermSaved = { controller: controller.exportState(), verifier: verifier.exportState() };
+      setSavedPermState(nextPermSaved);
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("audren_demo_permissions_v1", JSON.stringify(nextPermSaved));
+      }
       setPermSession({
         grantIdHex: bytesToHex(grant.grantId),
         challengeHex,
         proveMs,
         proofBytes: ans.presentation.proof.proofBytes.length,
         revoked: false,
+        isLiveVault,
+        assetSymbol: desc.symbol,
         checks,
         controller,
         verifier,
@@ -1989,6 +2814,8 @@ export function DemoExperience() {
         imt,
         presentation: ans.presentation,
       });
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : String(err));
     } finally {
       setPermBusy(false);
     }
@@ -2215,6 +3042,34 @@ export function DemoExperience() {
                 />
               )}
 
+              {/* Explicit confirmation banner for ?gateway=... deep-links (never silently hijacks routing!) */}
+              {pendingGatewayBanner && (
+                <div className="lv-notice-bar" role="region" aria-label="Custom gateway link confirmation">
+                  <ShieldCheck size={15} />
+                  <span style={{ flex: 1 }}>
+                    Link requested custom gateway <code className="mono">{pendingGatewayBanner.url}</code>
+                    {pendingGatewayBanner.cluster ? ` on ${pendingGatewayBanner.cluster}` : ""}. Confirm before routing proofs through an external gateway.
+                  </span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="lv-mini-btn is-active"
+                      onClick={() => {
+                        setCustomGatewayUrl(pendingGatewayBanner.url);
+                        setSubmissionMode("custom");
+                        if (pendingGatewayBanner.cluster) setCluster(pendingGatewayBanner.cluster);
+                        setPendingGatewayBanner(null);
+                      }}
+                    >
+                      Use gateway
+                    </button>
+                    <button type="button" className="lv-mini-btn" onClick={() => setPendingGatewayBanner(null)}>
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {liveError && (
                 <div className="lv-error-bar" role="alert">
                   <AlertCircle size={15} />
@@ -2251,37 +3106,155 @@ export function DemoExperience() {
                   </div>
 
                   <div className="lv-balance-list">
-                    <div className="lv-balance-row">
-                      <div>
-                        <span className="lv-row-title">Native SOL</span>
-                        <span>
-                          {strangerView
-                            ? "Sealed commitments · hidden on Solscan"
-                            : validLiveSync
-                              ? `${validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex).length} private note(s)`
-                              : "Syncing live from Solana…"}
-                        </span>
-                      </div>
-                      <span className="lv-balance-amt is-pine mono">
-                        {strangerView ? "Hidden" : `${(Number(shieldedSolLamports) / 1e9).toFixed(4)} SOL`}
-                      </span>
-                    </div>
+                    {(() => {
+                      const verifiedOrActiveRows = unifiedAssetRows.filter(
+                        (r) =>
+                          r.descriptor.verified ||
+                          r.privateTotal > 0n ||
+                          r.mint === activeMint ||
+                          customMints.includes(r.mint),
+                      );
+                      const unverifiedRows = unifiedAssetRows.filter((r) => !verifiedOrActiveRows.includes(r));
+                      const displayRows = showUnverifiedTokens
+                        ? [...verifiedOrActiveRows, ...unverifiedRows]
+                        : verifiedOrActiveRows;
+                      const firstReadyWalletRow =
+                        validLiveSync && validLiveSync.notes.length === 0
+                          ? unifiedAssetRows.find((r) => r.publicTotal > 0n && !r.descriptor.unsupportedReason)
+                          : null;
 
-                    <div className="lv-balance-row">
-                      <div>
-                        <span className="lv-row-title">USDC</span>
-                        <span>
-                          {strangerView
-                            ? "Sealed commitments · hidden on Solscan"
-                            : validLiveSync
-                              ? `${validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex).length} private note(s)`
-                              : "Syncing live from Solana…"}
-                        </span>
-                      </div>
-                      <span className="lv-balance-amt mono">
-                        {strangerView ? "Hidden" : `${(Number(shieldedUsdcMicro) / 1e6).toFixed(2)} USDC`}
-                      </span>
-                    </div>
+                      return (
+                        <>
+                          {firstReadyWalletRow && !strangerView && (
+                            <div
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: 4,
+                                background: "rgba(33, 98, 69, 0.08)",
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 8,
+                                fontSize: 12.5,
+                              }}
+                            >
+                              <span>
+                                You have{" "}
+                                <strong className="mono">
+                                  {formatTokenAmount(firstReadyWalletRow.publicTotal, firstReadyWalletRow.descriptor.decimals, 4)}{" "}
+                                  {firstReadyWalletRow.descriptor.symbol}
+                                </strong>{" "}
+                                ready to make private.
+                              </span>
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => {
+                                  selectAssetRow(firstReadyWalletRow.mint);
+                                  setWalletTab("deposit");
+                                }}
+                              >
+                                Shield {firstReadyWalletRow.descriptor.symbol}
+                              </button>
+                            </div>
+                          )}
+
+                          {displayRows.map((row) => {
+                            const isSelected = row.mint === activeMint;
+                            const d = row.descriptor;
+                            return (
+                              <button
+                                key={row.mint}
+                                type="button"
+                                className="lv-balance-row"
+                                onClick={() => selectAssetRow(row.mint)}
+                                style={{
+                                  width: "100%",
+                                  textAlign: "left",
+                                  cursor: "pointer",
+                                  background: isSelected ? "rgba(18, 18, 16, 0.055)" : "transparent",
+                                  borderRadius: 4,
+                                  paddingLeft: 6,
+                                  paddingRight: 6,
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <span className="lv-row-title" style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                    <span>{d.symbol}</span>
+                                    <span className="mono" style={{ fontSize: 11, opacity: 0.6 }}>
+                                      {d.shortMint}
+                                    </span>
+                                    {d.isToken2022 && (
+                                      <span className="mono" style={{ fontSize: 10, padding: "1px 4px", border: "1px solid currentColor", borderRadius: 3 }}>
+                                        T22
+                                      </span>
+                                    )}
+                                    {d.unsupportedReason && (
+                                      <span style={{ fontSize: 10, color: "#9c2b28" }}>Blocked</span>
+                                    )}
+                                  </span>
+                                  <span>
+                                    {strangerView
+                                      ? "Sealed commitments · hidden on Solscan"
+                                      : d.unsupportedReason
+                                        ? d.unsupportedReason
+                                        : connectedPubkey
+                                          ? `Wallet: ${formatTokenAmount(row.publicTotal, d.decimals, 4)} ${d.symbol} · ${row.privateNoteCount} private note(s)`
+                                          : validLiveSync
+                                            ? `${row.privateNoteCount} private note(s)`
+                                            : "Syncing live from Solana…"}
+                                  </span>
+                                </div>
+                                <span className={`lv-balance-amt mono ${row.privateTotal > 0n ? "is-pine" : ""}`}>
+                                  {strangerView
+                                    ? "Hidden"
+                                    : `${formatTokenAmount(row.privateTotal, d.decimals, d.decimals === 6 ? 2 : 4)} ${d.symbol}`}
+                                </span>
+                              </button>
+                            );
+                          })}
+
+                          {unverifiedRows.length > 0 && (
+                            <button
+                              type="button"
+                              className="lv-inline-link"
+                              style={{ alignSelf: "flex-start", fontSize: 12, marginTop: 2 }}
+                              onClick={() => setShowUnverifiedTokens((v) => !v)}
+                            >
+                              {showUnverifiedTokens
+                                ? "Hide unverified wallet tokens"
+                                : `Show ${unverifiedRows.length} unverified wallet token(s)`}
+                            </button>
+                          )}
+
+                          {validLiveSync && validLiveSync.unknownMintHintsCount > 0 && (
+                            <div style={{ fontSize: 12, color: "#8c5319", padding: "6px 8px", border: "1px solid rgba(140,83,25,0.28)", borderRadius: 4 }}>
+                              {validLiveSync.unknownMintHintsCount} private note(s) belong to a token mint not yet tracked — paste its mint below to reveal.
+                            </div>
+                          )}
+
+                          <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                            <input
+                              type="text"
+                              className="lv-input mono"
+                              style={{ fontSize: 12, padding: "6px 8px", flex: 1 }}
+                              value={customMintInput}
+                              onChange={(e) => setCustomMintInput(e.target.value)}
+                              placeholder="Track any SPL or Token-2022 mint…"
+                              aria-label="Track any SPL or Token-2022 mint address"
+                            />
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              disabled={resolvingMint || !customMintInput.trim()}
+                              onClick={() => void handleAddCustomMint()}
+                            >
+                              {resolvingMint ? "…" : "Track"}
+                            </button>
+                          </div>
+                        </>
+                      );
+                    })()}
 
                     <div className="lv-balance-row">
                       <div>
@@ -2289,7 +3262,7 @@ export function DemoExperience() {
                         <span>
                           {strangerView
                             ? "Independent hash-based card · unlinked to Vault"
-                            : "1,024 one-time hash spends · ~$0.001 / tap"}
+                            : "Any Classic SPL token · 1,024 spends · ~$0.001 / tap"}
                         </span>
                       </div>
                       <button
@@ -2456,13 +3429,20 @@ export function DemoExperience() {
                           ))}
                         </div>
                         {submissionMode === "custom" && (
-                          <input
-                            type="url"
-                            className="lv-input mono"
-                            placeholder="https://your-gateway.example.com"
-                            value={customGatewayUrl}
-                            onChange={(e) => setCustomGatewayUrl(e.target.value)}
-                          />
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            <input
+                              type="url"
+                              className="lv-input mono"
+                              placeholder="https://your-gateway.example.com (or http://localhost:8787)"
+                              value={customGatewayUrl}
+                              onChange={(e) => setCustomGatewayUrl(e.target.value)}
+                            />
+                            {customGatewayUrl.trim().length > 0 && !customGatewayUrlValid && (
+                              <span style={{ fontSize: 12, color: "#9c2b28" }}>
+                                Enter a valid <code>https://</code> URL (or <code>http://localhost</code> for local dev).
+                              </span>
+                            )}
+                          </div>
                         )}
                         <span style={{ fontSize: 12 }}>
                           Want zero dependency on third-party infrastructure?{" "}
@@ -2486,11 +3466,10 @@ export function DemoExperience() {
                     className="lv-verb-tabs"
                     role="tablist"
                     aria-label="Wallet actions"
-                    style={{ gridTemplateColumns: "repeat(5, minmax(0, 1fr))" }}
                   >
                     {(
                       [
-                        ["deposit", "Deposit", "Shield SOL", ArrowDownToLine],
+                        ["deposit", "Deposit", "Any token", ArrowDownToLine],
                         ["send", "Send", "Private pay", Send],
                         ["card", "Card", "$0.001 tap", CreditCard],
                         ["swap", "Swap", "DeFi escrow", ArrowLeftRight],
@@ -2516,37 +3495,122 @@ export function DemoExperience() {
                     ))}
                   </div>
 
-                  {/* TAB: DEPOSIT */}
+                  {/* TAB: DEPOSIT (Dynamic — Native SOL, WSOL, Classic SPL & Token-2022!) */}
                   {walletTab === "deposit" && (
                     <div className="lv-simple-body">
                       <div className="lv-field-block">
-                        <label className="lv-label" htmlFor="audren-deposit-sol">
-                          Amount to shield ({cluster === "mainnet-beta" ? "Mainnet SOL" : "Devnet SOL"})
+                        <label className="lv-label" htmlFor="audren-deposit-asset">
+                          Wallet asset to shield ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})
                         </label>
+                        <select
+                          id="audren-deposit-asset"
+                          className="lv-input mono"
+                          value={activeDepositSource.key}
+                          onChange={(e) => {
+                            const nextSrc = depositSources.find((d) => d.key === e.target.value);
+                            setDepositSourceKey(e.target.value);
+                            if (nextSrc) setActiveMint(nextSrc.mint);
+                            setDepositAmountInput("");
+                          }}
+                        >
+                          {depositSources.map((src) => (
+                            <option key={src.key} value={src.key}>
+                              {src.label} — {formatTokenAmount(src.balance, src.descriptor.decimals, 6)} {src.descriptor.symbol}
+                              {src.descriptor.isToken2022 ? " [Token-2022]" : ""}
+                              {src.descriptor.unsupportedReason ? " [Unsupported]" : ""}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {activeDepositSource.descriptor.unsupportedReason && (
+                        <div className="lv-error-bar" role="status">
+                          <AlertCircle size={15} />
+                          <span>{activeDepositSource.descriptor.unsupportedReason}</span>
+                        </div>
+                      )}
+
+                      <div className="lv-field-block">
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                          <label className="lv-label" htmlFor="audren-deposit-amount">
+                            Amount to shield ({activeDepositSource.descriptor.symbol})
+                          </label>
+                          {activeDepositSource.balance > 0n && (
+                            <button
+                              type="button"
+                              className="lv-inline-link mono"
+                              style={{ fontSize: 12 }}
+                              onClick={() => {
+                                const feeReserve = activeDepositSource.isNativeSol ? 5_000_000n : 0n;
+                                const usable =
+                                  activeDepositSource.balance > feeReserve
+                                    ? activeDepositSource.balance - feeReserve
+                                    : 0n;
+                                setDepositAmountInput(
+                                  usable > 0n ? formatTokenAmount(usable, activeDepositSource.descriptor.decimals) : "",
+                                );
+                              }}
+                            >
+                              Max ({formatTokenAmount(activeDepositSource.balance, activeDepositSource.descriptor.decimals, 4)}{" "}
+                              {activeDepositSource.descriptor.symbol}
+                              {activeDepositSource.isNativeSol ? " · leaves fee buffer" : ""})
+                            </button>
+                          )}
+                        </div>
                         <input
-                          id="audren-deposit-sol"
+                          id="audren-deposit-amount"
                           type="text"
                           inputMode="decimal"
                           className="lv-input lv-amount-big mono"
-                          value={depositSolInput}
-                          onChange={(e) => setDepositSolInput(e.target.value)}
-                          placeholder="0.01"
+                          value={depositAmountInput}
+                          onChange={(e) => setDepositAmountInput(e.target.value)}
+                          placeholder={activeDepositSource.isNativeSol ? "0.01" : "10"}
                         />
-                        <div className="lv-quick-pills">
-                          {DEPOSIT_PRESETS.map((amt) => (
-                            <button
-                              key={amt}
-                              type="button"
-                              className={`lv-quick-pill mono ${depositSolInput === amt ? "is-active" : ""}`}
-                              onClick={() => setDepositSolInput(amt)}
-                            >
-                              {amt} SOL
-                            </button>
-                          ))}
-                        </div>
+                        {activeDepositSource.isNativeSol && (
+                          <div className="lv-quick-pills">
+                            {DEPOSIT_PRESETS.map((amt) => (
+                              <button
+                                key={amt}
+                                type="button"
+                                className={`lv-quick-pill mono ${depositAmountInput === amt ? "is-active" : ""}`}
+                                onClick={() => setDepositAmountInput(amt)}
+                              >
+                                {amt} SOL
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
 
-                      {/* Inline ergonomic backup safety gate (C4) — copy seed right here without hunting! */}
+                      {!activeDepositSource.isNativeSol &&
+                        activeDepositSource.descriptor.hasTransferFee &&
+                        (activeDepositSource.descriptor.transferFeeBps ?? 0) > 0 &&
+                        (() => {
+                          try {
+                            const g = parseTokenAmount(depositAmountInput || "0", activeDepositSource.descriptor.decimals);
+                            if (g <= 0n) return null;
+                            const fee = computeToken2022TransferFee(
+                              g,
+                              activeDepositSource.descriptor.transferFeeBps ?? 0,
+                              activeDepositSource.descriptor.transferFeeMax ?? 0n,
+                            );
+                            const net = g - fee;
+                            return (
+                              <p className="lv-quote-loading">
+                                Token-2022 transfer fee ({((activeDepositSource.descriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%):{" "}
+                                <strong>
+                                  You send {formatTokenAmount(g, activeDepositSource.descriptor.decimals, 6)} →{" "}
+                                  {formatTokenAmount(net, activeDepositSource.descriptor.decimals, 6)}{" "}
+                                  {activeDepositSource.descriptor.symbol} becomes private
+                                </strong>
+                                .
+                              </p>
+                            );
+                          } catch {
+                            return null;
+                          }
+                        })()}
+
                       {!seedBackedUp && (
                         <label className="lv-checkbox-card">
                           <input
@@ -2584,18 +3648,26 @@ export function DemoExperience() {
                       )}
 
                       <p className="lv-quote-loading">
-                        Submits 1 direct Solana transaction (~$0.03, no gateway needed). Your deposit amount is public at entry; future private spends stay sealed.
+                        Submits 1 direct Solana transaction (no gateway needed; creates the pool token account automatically if this is a brand-new mint). Deposit amount is public at entry; future private spends stay sealed.
                       </p>
 
                       {connectedPubkey ? (
                         <button
                           type="button"
                           className="btn-primary lv-submit-btn"
-                          disabled={txBusy || !validLiveSync || isSampleSeed || !seedBackedUp}
-                          onClick={() => void handleLiveDepositSol()}
+                          disabled={
+                            txBusy ||
+                            !validLiveSync ||
+                            isSampleSeed ||
+                            !seedBackedUp ||
+                            Boolean(activeDepositSource.descriptor.unsupportedReason)
+                          }
+                          onClick={() => void handleLiveDeposit()}
                         >
                           {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
-                          {txBusy ? "Shielding SOL…" : `Shield ${depositSolInput || "0"} SOL`}
+                          {txBusy
+                            ? `Shielding ${activeDepositSource.descriptor.symbol}…`
+                            : `Shield ${depositAmountInput || "0"} ${activeDepositSource.descriptor.symbol}`}
                         </button>
                       ) : (
                         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -2619,62 +3691,62 @@ export function DemoExperience() {
                     </div>
                   )}
 
-                  {/* TAB: PRIVATE SEND */}
+                  {/* TAB: PRIVATE SEND (Dynamic — ANY shielded SPL or Token-2022 asset!) */}
                   {walletTab === "send" && (
                     <div className="lv-simple-body">
-                      <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: 10, alignItems: "end" }}>
-                        <div className="lv-field-block">
-                          <span className="lv-label">Asset</span>
-                          <div style={{ display: "flex", gap: 6 }}>
-                            {(["SOL", "USDC"] as const).map((a) => (
-                              <button
-                                key={a}
-                                type="button"
-                                className={`lv-quick-pill ${sendAsset === a ? "is-active" : ""}`}
-                                onClick={() => {
-                                  setSendAsset(a);
-                                  setSendAmountInput("");
-                                }}
-                              >
-                                {a}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="lv-field-block">
-                          <label className="lv-label" htmlFor="audren-send-amount">
-                            Exact amount ({sendAsset} · blank = 50% split)
-                          </label>
-                          <input
-                            id="audren-send-amount"
-                            type="text"
-                            inputMode="decimal"
-                            className="lv-input mono"
-                            value={sendAmountInput}
-                            onChange={(e) => setSendAmountInput(e.target.value)}
-                            placeholder={sendAsset === "SOL" ? "e.g. 0.005" : "e.g. 10.00"}
-                          />
+                      <div className="lv-field-block">
+                        <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
+                        <div className="lv-quick-pills">
+                          {selectableShieldedMints.map((item) => (
+                            <button
+                              key={item.mint}
+                              type="button"
+                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
+                              onClick={() => selectAssetRow(item.mint)}
+                            >
+                              {item.descriptor.symbol}
+                              {item.balance > 0n
+                                ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
+                                : ""}
+                            </button>
+                          ))}
                         </div>
                       </div>
 
-                      {sendNotes.length > 0 && (
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="audren-send-amount">
+                          Exact amount ({activeDescriptor.symbol} · blank = 50% split)
+                        </label>
+                        <input
+                          id="audren-send-amount"
+                          type="text"
+                          inputMode="decimal"
+                          className="lv-input mono"
+                          value={sendAmountInput}
+                          onChange={(e) => setSendAmountInput(e.target.value)}
+                          placeholder={activeDescriptor.decimals === 9 ? "e.g. 0.005" : "e.g. 10.00"}
+                        />
+                      </div>
+
+                      {activeNotes.length > 0 && (
                         <div className="lv-quick-pills">
                           {(
                             [
-                              [0.25, "25%"],
-                              [0.5, "50%"],
-                              [0.9, "90%"],
+                              [25n, "25%"],
+                              [50n, "50%"],
+                              [90n, "90%"],
                             ] as const
-                          ).map(([frac, lbl]) => (
+                          ).map(([pct, lbl]) => (
                             <button
                               key={lbl}
                               type="button"
                               className="lv-quick-pill mono"
                               onClick={() => {
-                                const fee = feePreview?.kind === "transact" ? feePreview.feeLam : 0n;
-                                const avail = sendAssetBalance > fee ? sendAssetBalance - fee : 0n;
-                                const val = (Number(avail) * frac) / 10 ** sendDecimals;
-                                setSendAmountInput(val > 0 ? val.toFixed(sendDecimals === 6 ? 2 : 4) : "");
+                                const fee =
+                                  feePreview?.kind === "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n;
+                                const avail = activeShieldedBalance > fee ? activeShieldedBalance - fee : 0n;
+                                const val = (avail * pct) / 100n;
+                                setSendAmountInput(val > 0n ? formatTokenAmount(val, activeDescriptor.decimals, 6) : "");
                               }}
                             >
                               {lbl}
@@ -2702,9 +3774,25 @@ export function DemoExperience() {
                         )}
                       </div>
 
-                      {sendNotes.length > 0 ? (
+                      {activeNotes.length > 0 ? (
                         <>
-                          {feePreview && feePreview.kind === "transact" ? (
+                          {quoteError && submissionMode !== "direct" && (
+                            <div className="lv-error-bar" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
+                              <AlertCircle size={15} />
+                              <span style={{ flex: 1 }}>
+                                <strong>{quoteError.code}:</strong> {quoteError.message}
+                              </span>
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => setSubmissionMode("direct")}
+                              >
+                                Pay network fees yourself (Direct Self-Pay)
+                              </button>
+                            </div>
+                          )}
+
+                          {submissionMode !== "direct" && feePreview && feePreview.kind === "transact" && feePreview.mint === activeMint ? (
                             <div className="lv-quote-card">
                               <div className="lv-quote-head">
                                 <span>
@@ -2716,57 +3804,63 @@ export function DemoExperience() {
                               </div>
                               <div className="lv-quote-pair">
                                 <div>
-                                  <span>Shielded {sendAsset}</span>
+                                  <span>Shielded {activeDescriptor.symbol}</span>
                                   <span className="lv-quote-val mono">
-                                    {(Number(sendAssetBalance) / 10 ** sendDecimals).toFixed(sendDecimals === 6 ? 2 : 4)} {sendAsset}
+                                    {formatTokenAmount(activeShieldedBalance, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
                                   <span>Quoted fee ({feePreview.kemCount > 0 ? "1st contact" : "repeat/self"})</span>
                                   <span className="lv-quote-val mono">
-                                    {(Number(feePreview.feeLam) / 10 ** sendDecimals).toFixed(sendDecimals === 6 ? 4 : 5)} {sendAsset}
+                                    {formatTokenAmount(feePreview.feeLam, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
                                   <span>Private change</span>
                                   <span className="lv-quote-val is-pine mono">
                                     {sendRoutePlan?.selection.ok
-                                      ? `${(Number(sendRoutePlan.selection.change) / 10 ** sendDecimals).toFixed(sendDecimals === 6 ? 2 : 4)} ${sendAsset}`
+                                      ? `${formatTokenAmount(sendRoutePlan.selection.change, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
                                       : "Auto"}
                                   </span>
                                 </div>
                               </div>
                             </div>
-                          ) : quotingFee ? (
+                          ) : quotingFee && submissionMode !== "direct" ? (
                             <p className="lv-quote-loading">Fetching live network &amp; relay quote…</p>
                           ) : null}
 
+                          {submissionMode === "direct" && (
+                            <p className="lv-quote-loading">
+                              <strong>Direct Self-Pay (no gateway):</strong> Your wallet pays Solana network fees directly (~0.001 SOL net; temporary ~0.093 SOL buffer rent auto-refunds). Your wallet address is public on-chain as fee payer.
+                            </p>
+                          )}
+
                           {sendRoutePlan && (
-                            <p className="lv-quote-loading">{sendRoutePlan.summary}</p>
+                            <p className="lv-quote-loading">{sendRoutePlan.summary} {sendRoutePlan.privacyNote}</p>
                           )}
 
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
-                            disabled={txBusy || !validLiveSync}
+                            disabled={txBusy || !validLiveSync || sendRoutePlan?.route === "blocked"}
                             onClick={() => void handlePrivateSend()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
                             {txBusy
                               ? "Proving & settling…"
                               : transferRecipientInput.trim()
-                                ? `Prove & send ${sendAmountInput.trim() ? `${sendAmountInput.trim()} ` : ""}${sendAsset} privately`
-                                : `Prove & split ${sendAsset} privately`}
+                                ? `Prove & send ${sendAmountInput.trim() ? `${sendAmountInput.trim()} ` : ""}${activeDescriptor.symbol} privately`
+                                : `Prove & split ${activeDescriptor.symbol} privately`}
                           </button>
                         </>
                       ) : (
                         <div className="lv-empty-action">
                           <p>
-                            You don’t have a shielded {sendAsset} note on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Deposit first—or try an instant local proof in the Sandbox.
+                            You don’t have a shielded {activeDescriptor.symbol} note on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Shield {activeDescriptor.symbol} first—or try an instant local proof in the Sandbox.
                           </p>
                           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                             <button type="button" className="lv-mini-btn is-active" onClick={() => setWalletTab("deposit")}>
-                              Deposit SOL
+                              Shield {activeDescriptor.symbol}
                             </button>
                             <button type="button" className="lv-mini-btn" onClick={() => setMode("sandbox")}>
                               Try local proof in Sandbox
@@ -2854,45 +3948,44 @@ export function DemoExperience() {
                     </div>
                   )}
 
-                  {/* TAB: WITHDRAW / EXIT (Full Exit OR Exact-Amount Partial Withdrawal with Private Change!) */}
+                  {/* TAB: WITHDRAW / EXIT (Dynamic — ANY SPL, Token-2022, or Native SOL + Auto-ATA!) */}
                   {walletTab === "exit" && (
                     <div className="lv-simple-body">
-                      <div style={{ display: "grid", gridTemplateColumns: "auto 1fr", gap: 10, alignItems: "end" }}>
-                        <div className="lv-field-block">
-                          <span className="lv-label">Asset</span>
-                          <div style={{ display: "flex", gap: 6 }}>
-                            {(["SOL", "USDC"] as const).map((a) => (
-                              <button
-                                key={a}
-                                type="button"
-                                className={`lv-quick-pill ${exitAsset === a ? "is-active" : ""}`}
-                                onClick={() => {
-                                  setExitAsset(a);
-                                  setExitAmountInput("");
-                                }}
-                              >
-                                {a}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="lv-field-block">
-                          <label className="lv-label" htmlFor="audren-exit-amount">
-                            Exact amount ({exitAsset} · blank = full note)
-                          </label>
-                          <input
-                            id="audren-exit-amount"
-                            type="text"
-                            inputMode="decimal"
-                            className="lv-input mono"
-                            value={exitAmountInput}
-                            onChange={(e) => setExitAmountInput(e.target.value)}
-                            placeholder="Blank = full note (or type partial amount to keep private change)"
-                          />
+                      <div className="lv-field-block">
+                        <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
+                        <div className="lv-quick-pills">
+                          {selectableShieldedMints.map((item) => (
+                            <button
+                              key={item.mint}
+                              type="button"
+                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
+                              onClick={() => selectAssetRow(item.mint)}
+                            >
+                              {item.descriptor.symbol}
+                              {item.balance > 0n
+                                ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
+                                : ""}
+                            </button>
+                          ))}
                         </div>
                       </div>
 
-                      {exitNotes.length > 0 && (
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="audren-exit-amount">
+                          Exact amount ({activeDescriptor.symbol} · blank = full note)
+                        </label>
+                        <input
+                          id="audren-exit-amount"
+                          type="text"
+                          inputMode="decimal"
+                          className="lv-input mono"
+                          value={exitAmountInput}
+                          onChange={(e) => setExitAmountInput(e.target.value)}
+                          placeholder="Blank = full note (or type partial amount to keep private change)"
+                        />
+                      </div>
+
+                      {activeNotes.length > 0 && (
                         <div className="lv-quick-pills">
                           <button
                             type="button"
@@ -2903,17 +3996,17 @@ export function DemoExperience() {
                           </button>
                           {(
                             [
-                              [0.25, "25% + private change"],
-                              [0.5, "50% + private change"],
+                              [25n, "25% + private change"],
+                              [50n, "50% + private change"],
                             ] as const
-                          ).map(([frac, lbl]) => (
+                          ).map(([pct, lbl]) => (
                             <button
                               key={lbl}
                               type="button"
                               className="lv-quick-pill"
                               onClick={() => {
-                                const val = (Number(exitAssetBalance) * frac) / 10 ** exitDecimals;
-                                setExitAmountInput(val > 0 ? val.toFixed(exitDecimals === 6 ? 2 : 4) : "");
+                                const val = (activeShieldedBalance * pct) / 100n;
+                                setExitAmountInput(val > 0n ? formatTokenAmount(val, activeDescriptor.decimals, 6) : "");
                               }}
                             >
                               {lbl}
@@ -2924,7 +4017,7 @@ export function DemoExperience() {
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-exit-dest">
-                          Destination Solana address (works even for a fresh wallet with 0 SOL)
+                          Destination Solana address (works even for a fresh 0-SOL wallet — missing token account is created automatically)
                         </label>
                         <input
                           id="audren-exit-dest"
@@ -2936,9 +4029,25 @@ export function DemoExperience() {
                         />
                       </div>
 
-                      {exitNotes.length > 0 ? (
+                      {activeNotes.length > 0 ? (
                         <>
-                          {feePreview && feePreview.kind !== "transact" ? (
+                          {quoteError && submissionMode !== "direct" && (
+                            <div className="lv-error-bar" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
+                              <AlertCircle size={15} />
+                              <span style={{ flex: 1 }}>
+                                <strong>{quoteError.code}:</strong> {quoteError.message}
+                              </span>
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => setSubmissionMode("direct")}
+                              >
+                                Pay network fees yourself (Direct Self-Pay)
+                              </button>
+                            </div>
+                          )}
+
+                          {submissionMode !== "direct" && feePreview && feePreview.kind !== "transact" && feePreview.mint === activeMint ? (
                             <div className="lv-quote-card">
                               <div className="lv-quote-head">
                                 <span>
@@ -2950,58 +4059,66 @@ export function DemoExperience() {
                               </div>
                               <div className="lv-quote-pair">
                                 <div>
-                                  <span>Shielded {exitAsset}</span>
+                                  <span>Shielded {activeDescriptor.symbol}</span>
                                   <span className="lv-quote-val mono">
-                                    {(Number(exitAssetBalance) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 2 : 4)} {exitAsset}
+                                    {formatTokenAmount(activeShieldedBalance, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
-                                  <span>Sponsored fee</span>
+                                  <span>
+                                    Sponsored fee{feePreview.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                  </span>
                                   <span className="lv-quote-val mono">
-                                    {(Number(feePreview.feeLam) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 4 : 5)} {exitAsset}
+                                    {formatTokenAmount(feePreview.feeLam, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
                                   <span>Private change kept</span>
                                   <span className="lv-quote-val is-pine mono">
                                     {exitRoutePlan?.selection.ok
-                                      ? `${(Number(exitRoutePlan.selection.change) / 10 ** exitDecimals).toFixed(exitDecimals === 6 ? 2 : 4)} ${exitAsset}`
+                                      ? `${formatTokenAmount(exitRoutePlan.selection.change, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
                                       : "0"}
                                   </span>
                                 </div>
                               </div>
                             </div>
-                          ) : quotingFee ? (
+                          ) : quotingFee && submissionMode !== "direct" ? (
                             <p className="lv-quote-loading">Fetching live withdrawal quote…</p>
                           ) : null}
+
+                          {submissionMode === "direct" && (
+                            <p className="lv-quote-loading">
+                              <strong>Direct Self-Pay (no gateway):</strong> Your wallet pays Solana fees directly (~0.001 SOL net; ~0.093 SOL buffer rent auto-refunds; creates recipient token account if needed). Your wallet address is public on-chain as fee payer.
+                            </p>
+                          )}
 
                           <p className="lv-quote-loading">
                             {exitRoutePlan
                               ? `${exitRoutePlan.summary} ${exitRoutePlan.privacyNote}`
-                              : "Full exits unwrap WSOL to native SOL atomically and remain open even during a soft pause. Enter a partial amount to withdraw exact funds while keeping the remainder private in your Vault."}
+                              : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
                           </p>
 
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
-                            disabled={txBusy || !validLiveSync}
+                            disabled={txBusy || !validLiveSync || exitRoutePlan?.route === "blocked"}
                             onClick={() => void handleFullExit()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowUpFromLine size={15} />}
                             {txBusy
                               ? "Proving & withdrawing…"
                               : exitAmountInput.trim()
-                                ? `Withdraw ${exitAmountInput.trim()} ${exitAsset} (+ private change)`
-                                : `Withdraw full ${exitAsset} note`}
+                                ? `Withdraw ${exitAmountInput.trim()} ${activeDescriptor.symbol} (+ private change)`
+                                : `Withdraw full ${activeDescriptor.symbol} note`}
                           </button>
                         </>
                       ) : (
                         <div className="lv-empty-action">
                           <p>
-                            No shielded {exitAsset} note available to withdraw on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.
+                            No shielded {activeDescriptor.symbol} note available to withdraw on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.
                           </p>
                           <button type="button" className="lv-mini-btn is-active" onClick={() => setWalletTab("deposit")}>
-                            Deposit SOL first
+                            Shield {activeDescriptor.symbol} first
                           </button>
                         </div>
                       )}
@@ -3081,26 +4198,28 @@ export function DemoExperience() {
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 12, alignItems: "end" }}>
                       <div className="lv-field-block">
-                        <label className="lv-label" htmlFor="perm-min">Minimum threshold (exact balance stays hidden)</label>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          {(["USDC", "SOL"] as const).map((a) => (
+                        <label className="lv-label" htmlFor="perm-min">
+                          Minimum {activeDescriptor.symbol} threshold (exact balance stays hidden)
+                        </label>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {selectableShieldedMints.map((item) => (
                             <button
-                              key={a}
+                              key={item.mint}
                               type="button"
-                              className={`lv-quick-pill ${permAsset === a ? "is-active" : ""}`}
+                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
                               onClick={() => {
-                                setPermAsset(a);
-                                setPermMinInput(a === "USDC" ? "100000" : "20");
+                                selectAssetRow(item.mint);
+                                setPermMinInput(item.balance > 0n ? formatTokenAmount(item.balance, item.descriptor.decimals, 4) : "100");
                               }}
                             >
-                              {a}
+                              {item.descriptor.symbol}
                             </button>
                           ))}
                           <input
                             id="perm-min"
                             type="text"
                             className="lv-input mono"
-                            style={{ flex: 1, minWidth: 80 }}
+                            style={{ flex: 1, minWidth: 90 }}
                             value={permMinInput}
                             onChange={(e) => setPermMinInput(e.target.value)}
                           />
@@ -3219,9 +4338,14 @@ export function DemoExperience() {
                   <div className="lv-card-head">
                     <span className="lv-ledger-kicker is-ok">Live verification &amp; enforcement</span>
                     {permSession && (
-                      <span className={permSession.revoked ? "lv-ledger-kicker is-warn" : "sb-confirmed-pill"}>
-                        {permSession.revoked ? "Revoked" : "Active grant"}
-                      </span>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <span className="lv-wallet-pill mono">
+                          {permSession.isLiveVault ? `Live vault (${permSession.assetSymbol})` : `Sample (${permSession.assetSymbol})`}
+                        </span>
+                        <span className={permSession.revoked ? "lv-ledger-kicker is-warn" : "sb-confirmed-pill"}>
+                          {permSession.revoked ? "Revoked" : "Active grant"}
+                        </span>
+                      </div>
                     )}
                   </div>
                   <div className="lv-simple-body">

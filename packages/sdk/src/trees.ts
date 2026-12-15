@@ -29,6 +29,8 @@ import {
   deriveChannelSs,
   deriveKb4,
   deriveKb8,
+  probeDepositSelfViewTag,
+  probeTxSelfViewTag,
 } from "./memos.js";
 import {
   bytesEqual,
@@ -569,7 +571,13 @@ export class GmaLedgerState {
     const allAddrs = [...lAddrs, ...kAddrs];
     const allRaw: Array<Uint8Array | null> = [];
     for (let i = 0; i < allAddrs.length; i += 100) {
-      const chunk = await rpc.getMultipleAccounts(allAddrs.slice(i, i + 100), commitment);
+      const slice = allAddrs.slice(i, i + 100);
+      const chunk = await rpc.getMultipleAccounts(slice, commitment);
+      if (chunk.length !== slice.length) {
+        throw new Error(
+          `Incomplete RPC getMultipleAccounts response: expected ${slice.length} accounts, got ${chunk.length}.`,
+        );
+      }
       allRaw.push(...chunk);
     }
 
@@ -662,7 +670,14 @@ export class GmaLedgerState {
     const fetchAddrs = [...lAddrs, ...kAddrs];
     const fetched: Array<Uint8Array | null> = [];
     for (let i = 0; i < fetchAddrs.length; i += 100) {
-      fetched.push(...(await rpc.getMultipleAccounts(fetchAddrs.slice(i, i + 100), commitment)));
+      const slice = fetchAddrs.slice(i, i + 100);
+      const chunk = await rpc.getMultipleAccounts(slice, commitment);
+      if (chunk.length !== slice.length) {
+        throw new Error(
+          `Incomplete RPC getMultipleAccounts response during incremental sync: expected ${slice.length} accounts, got ${chunk.length}.`,
+        );
+      }
+      fetched.push(...chunk);
     }
 
     const mergedLedger = prev.ledgerPages.slice(0, startLedger);
@@ -673,7 +688,11 @@ export class GmaLedgerState {
     }
     const mergedKem: Array<Uint8Array | null> = prev.kemPages.slice(0, startKem);
     for (let i = 0; i < kAddrs.length; i++) {
-      mergedKem.push(fetched[lAddrs.length + i] ?? null);
+      const raw = fetched[lAddrs.length + i];
+      if (raw === undefined) {
+        throw new Error("Incomplete KemPage sequence during incremental sync.");
+      }
+      mergedKem.push(raw);
     }
 
     try {
@@ -759,7 +778,14 @@ export class ReadOnlyViewKey {
     return encodeFullAddress(digestToBytes(this.spendPk), this.xwingPk);
   }
 
-  recoverFromGma(gma: GmaLedgerState, knownAssets: DigestKb[]): { unspent: RecoveredNote[]; channels: number } {
+  recoverFromGma(
+    gma: GmaLedgerState,
+    knownAssets: DigestKb[],
+  ): {
+    unspent: RecoveredNote[];
+    channels: number;
+    unknownMintHints: Array<{ bidx: bigint; slot: number; mtag: number }>;
+  } {
     const byBidx = new Map<bigint, LedgerRecord>();
     for (const r of gma.records) {
       if (r.kind === "deposit" || r.kind === "transact") byBidx.set(r.bidx, r);
@@ -782,6 +808,7 @@ export class ReadOnlyViewKey {
     }
 
     const unspent: RecoveredNote[] = [];
+    const unknownMintHints: Array<{ bidx: bigint; slot: number; mtag: number }> = [];
     for (const r of gma.records) {
       if (r.kind === "deposit") {
         const note = table.tryDecryptDeposit(this.selfSs, this.spendPk, r.cm0, r.memo21, knownAssets);
@@ -790,6 +817,15 @@ export class ReadOnlyViewKey {
           const nf = digestToBytes(computeNullifierKb(this.nk, digestFromBytes(r.cm0)!, leafIdx));
           if (!gma.spentNfs.has(bytesToHex(nf))) {
             unspent.push({ leafIdx, amount: note.amount, eph: note.eph, blind4: note.blind4, assetId: note.assetId, nullifier: nf });
+          }
+        } else {
+          const probe = probeDepositSelfViewTag(this.selfSs, r.memo21);
+          if (probe.matched) {
+            const leafIdx = Number(r.bidx * 4n);
+            const nf = digestToBytes(computeNullifierKb(this.nk, digestFromBytes(r.cm0)!, leafIdx));
+            if (!gma.spentNfs.has(bytesToHex(nf))) {
+              unknownMintHints.push({ bidx: r.bidx, slot: 0, mtag: probe.mtag });
+            }
           }
         }
       } else if (r.kind === "transact") {
@@ -801,11 +837,20 @@ export class ReadOnlyViewKey {
             if (!gma.spentNfs.has(bytesToHex(nf))) {
               unspent.push({ leafIdx, amount: note.amount, eph: note.eph, blind4: note.blind4, assetId: note.assetId, nullifier: nf });
             }
+          } else {
+            const probe = probeTxSelfViewTag(this.selfSs, r.nf0, slot, r.memos[slot]);
+            if (probe.matched) {
+              const leafIdx = Number(r.bidx * 4n + BigInt(slot));
+              const nf = digestToBytes(computeNullifierKb(this.nk, digestFromBytes(r.cms[slot])!, leafIdx));
+              if (!gma.spentNfs.has(bytesToHex(nf))) {
+                unknownMintHints.push({ bidx: r.bidx, slot, mtag: probe.mtag });
+              }
+            }
           }
         }
       }
     }
-    return { unspent, channels: table.length };
+    return { unspent, channels: table.length, unknownMintHints };
   }
 }
 
@@ -845,20 +890,47 @@ export class AudrenWallet {
     knownMints: Array<string | Uint8Array>,
     maxCards = 16,
     startCardNonce = 0,
+    cardCompatibleMints?: Array<string | Uint8Array>,
   ): {
     unspent: RecoveredNote[];
     channels: number;
+    unknownMintHints: Array<{ bidx: bigint; slot: number; mtag: number }>;
     coverage: { mintsScanned: number; cardNonceStart: number; cardNonceEnd: number; kemEntriesScanned: number };
   } {
-    const mintBytes = knownMints.map(pubkeyBytes);
+    const dedupMintBytes = (list: Array<string | Uint8Array>): Uint8Array[] => {
+      const seen = new Set<string>();
+      const out: Uint8Array[] = [];
+      for (const m of list) {
+        const b = pubkeyBytes(m);
+        const k = bytesToHex(b);
+        if (!seen.has(k)) {
+          seen.add(k);
+          out.push(b);
+        }
+      }
+      return out;
+    };
+    const mintBytes = dedupMintBytes(knownMints);
     const wsolBytes = pubkeyBytes(WSOL_MINT);
     if (!mintBytes.some((m) => bytesEqual(m, wsolBytes))) {
       mintBytes.push(wsolBytes);
     }
-    const wsolAsset = deriveAssetIdKb(wsolBytes);
-    const knownAssets: DigestKb[] = mintBytes.map((m) => deriveAssetIdKb(m));
+    const assetCache = new Map<string, DigestKb>();
+    const getAssetId = (mb: Uint8Array): DigestKb => {
+      const k = bytesToHex(mb);
+      let hit = assetCache.get(k);
+      if (!hit) {
+        hit = deriveAssetIdKb(mb);
+        assetCache.set(k, hit);
+      }
+      return hit;
+    };
+    const wsolAsset = getAssetId(wsolBytes);
+    const knownAssets: DigestKb[] = mintBytes.map(getAssetId);
+    const cardMintBytes = cardCompatibleMints ? dedupMintBytes(cardCompatibleMints) : mintBytes;
+    if (!cardMintBytes.some((m) => bytesEqual(m, wsolBytes))) cardMintBytes.push(wsolBytes);
 
-    const { unspent, channels } = this.view.recoverFromGma(gma, knownAssets);
+    const { unspent, channels, unknownMintHints } = this.view.recoverFromGma(gma, knownAssets);
     const seenLeaves = new Set<number>(unspent.map((n) => n.leafIdx));
 
     interface EmProbe {
@@ -883,8 +955,8 @@ export class AudrenWallet {
       new DataView(cnb.buffer).setBigUint64(0, BigInt(cn), true);
       const recClose = sha256Slices(utf8(DOM.REC_CLOSE), this.masterSeed, cnb);
       const recSweep = sha256Slices(utf8(DOM.REC_SWEEP), recClose);
-      for (const mint of mintBytes) {
-        const tokAsset = deriveAssetIdKb(mint);
+      for (const mint of cardMintBytes) {
+        const tokAsset = getAssetId(mint);
         const padT = sha256Slices(utf8(DOM.REC_PAD_T), recSweep, mint);
         const dvT = new DataView(padT.buffer, padT.byteOffset, padT.byteLength);
         addProbe(padT.subarray(0, 3), {
@@ -954,6 +1026,7 @@ export class AudrenWallet {
     return {
       unspent,
       channels,
+      unknownMintHints,
       coverage: {
         mintsScanned: mintBytes.length,
         cardNonceStart: startCardNonce,

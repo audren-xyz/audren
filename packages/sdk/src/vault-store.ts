@@ -196,8 +196,9 @@ export async function decryptVaultBackup(
 ): Promise<VaultBackupPayload> {
   let env: EncryptedVaultBackupEnvelope;
   if (typeof envelopeOrJson === "string") {
-    if (envelopeOrJson.length > MAX_VAULT_BACKUP_BYTES) {
-      throw new Error(`Backup exceeds maximum allowed size (${MAX_VAULT_BACKUP_BYTES} bytes).`);
+    const utf8Bytes = new TextEncoder().encode(envelopeOrJson).byteLength;
+    if (utf8Bytes > MAX_VAULT_BACKUP_BYTES) {
+      throw new Error(`Backup (${utf8Bytes} UTF-8 bytes) exceeds maximum allowed size (${MAX_VAULT_BACKUP_BYTES} bytes).`);
     }
     env = JSON.parse(envelopeOrJson) as EncryptedVaultBackupEnvelope;
   } else {

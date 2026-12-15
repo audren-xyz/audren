@@ -1476,3 +1476,333 @@ fn fresh_pool_and_one_way_escrow_payouts_litesvm() {
         m_sol_part.compute_units_consumed,
     );
 }
+
+fn ata_program_id() -> Address {
+    // ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL
+    Address::new_from_array([
+        0x8c, 0x97, 0x25, 0x8f, 0x4e, 0x24, 0x89, 0xf1, 0xbb, 0x3d, 0x10, 0x29, 0x14, 0x8e, 0x0d, 0x83,
+        0x0b, 0x5a, 0x13, 0x99, 0xda, 0xff, 0x10, 0x84, 0x04, 0x8e, 0x7b, 0xd8, 0xdb, 0xe9, 0xf8, 0x59,
+    ])
+}
+
+fn derive_ata(owner: &Address, mint: &Address, token_prog: &Address) -> Address {
+    Address::find_program_address(&[owner.as_ref(), token_prog.as_ref(), mint.as_ref()], &ata_program_id()).0
+}
+
+fn create_ata_idempotent_ix(payer: Address, owner: Address, mint: Address, token_prog: Address) -> Instruction {
+    let ata = derive_ata(&owner, &mint, &token_prog);
+    Instruction {
+        program_id: ata_program_id(),
+        accounts: vec![
+            AccountMeta::new(payer, true),
+            AccountMeta::new(ata, false),
+            AccountMeta::new_readonly(owner, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(sys_id(), false),
+            AccountMeta::new_readonly(token_prog, false),
+        ],
+        data: vec![1u8], // AssociatedTokenAccountInstruction::CreateIdempotent
+    }
+}
+
+fn sys_create_with_seed(from_and_base: Address, to: Address, seed: &str, lam: u64, space: u64, owner: Address) -> Instruction {
+    let mut d = Vec::with_capacity(96 + seed.len());
+    d.extend_from_slice(&3u32.to_le_bytes()); // SystemInstruction::CreateAccountWithSeed
+    d.extend_from_slice(from_and_base.as_ref());
+    d.extend_from_slice(&(seed.len() as u64).to_le_bytes());
+    d.extend_from_slice(seed.as_bytes());
+    d.extend_from_slice(&lam.to_le_bytes());
+    d.extend_from_slice(&space.to_le_bytes());
+    d.extend_from_slice(owner.as_ref());
+    Instruction {
+        program_id: sys_id(),
+        accounts: vec![AccountMeta::new(from_and_base, true), AccountMeta::new(to, false)],
+        data: d,
+    }
+}
+
+/// Empirically verifies the full dynamic multi-asset & zero-config Gateway architecture against the FROZEN `audren.so`:
+///   1. Token-2022 `PermanentDelegate` is rejected cleanly on `0x02 Deposit` with `AudrenError::MintNotSupported (7036)`
+///   2. Arbitrary Token-2022 mint with 5% `TransferFeeConfig` (ZERO `VaultGuard`!) shields via `CreateIdempotent + 0x02` (`DYNAMIC_MEMO`)
+///   3. Zero-config `CreateAccountWithSeed` (`audren_buf_0`, `36,048 B`) allocates & runs `0x04 InitOrResetBuf` atomically in 1 Tx v1 (`<= 4,096 B`)
+///   4. Atomic 3-ATA `CreateIdempotent` (`escrow_t22`, `recipient_t22`, `gw_fee_t22`) + `0x0A ExecViaEscrow` (`ZERO_OUTPUT | HAS_FEE`)
+///      double-hop 5% fee partial exit (`400,000 -> 380,000 -> 361,000` net!) settles to a brand-new 0-SOL wallet, collects gateway fee (`9,500` net),
+///      and preserves exact `540,000` private change recoverable from seed alone
+///   5. `0x0C CloseProofBuf` reclaims 100% of the seeded buffer's rent back to the operator
+#[test]
+fn audren_token2022_transfer_fee_seeded_buffer_and_auto_ata_e2e() {
+    let mut fs = FeatureSet::all_enabled();
+    fs.deactivate(&agave_feature_set::blake3_syscall_enabled::id());
+    let mut svm = LiteSVM::new().with_feature_set(fs).with_sigverify(true).with_blockhash_check(true);
+    let lr = Rent { lamports_per_byte: LIVE_LPB, ..Default::default() };
+    svm.set_sysvar(&lr);
+
+    let root = workspace_root();
+    let pid = Keypair::new().pubkey();
+    svm.add_program(pid, &std::fs::read(root.join("target/deploy/audren.so")).unwrap()).unwrap();
+
+    let authority = Keypair::new();
+    let gw = Keypair::new();
+    let alice_sol = Keypair::new();
+    for kp in [&authority, &gw, &alice_sol] { svm.airdrop(&kp.pubkey(), 50_000_000_000).unwrap(); }
+
+    let (pool, _) = pool_pda(&pid);
+    let (vault_auth, _) = vault_auth_pda(&pid);
+    let (lp0, _) = ledger_page_pda(&pid, 0);
+    let (esc0, esc0_bump) = escrow_pda(&pid, 0);
+    let (sol_sink, _) = sol_sink_pda(&pid);
+
+    // InitPool (ZERO VaultGuards initialized — arbitrary mints work permissionlessly!)
+    ok(send_v1(&mut svm, &authority, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(authority.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: vec![0x01],
+    }], 100_000).0, "0x01 InitPool");
+
+    let alice_seed = [0x6Bu8; 32];
+    let alice = AudrenWallet::from_seed(alice_seed);
+
+    // 1. Token-2022 mint with PermanentDelegate MUST be rejected with 7036 (UnsupportedMintOrAliasing)!
+    let mint_pd = Keypair::new().pubkey();
+    let perm_delegate = Keypair::new().pubkey();
+    make_t22_mint(&mut svm, mint_pd, 6, 0, None, Some(perm_delegate));
+    let alice_pd_ata = derive_ata(&alice_sol.pubkey(), &mint_pd, &t22_id());
+    make_t22_acc(&mut svm, alice_pd_ata, mint_pd, alice_sol.pubkey(), 500_000, false, false, false);
+    let vault_pd_ata = derive_ata(&vault_auth, &mint_pd, &t22_id());
+    let pd_asset = derive_asset_id_kb(mint_pd.as_array());
+    let (st_pd, bl_pd, memo_pd) = encode_deposit_memo(&alice.view.self_ss, 1u64.to_le_bytes(), &alice.view.spend_pk, &pd_asset, 500_000, None);
+    let mut d02_pd = vec![0x02, 0];
+    d02_pd.extend_from_slice(&digest_to_bytes(&st_pd));
+    d02_pd.extend_from_slice(&bl4_b(&bl_pd));
+    d02_pd.extend_from_slice(&500_000u64.to_le_bytes());
+    d02_pd.extend_from_slice(&memo_pd);
+    let res_pd = send_v1(&mut svm, &alice_sol, &[], &[
+        create_ata_idempotent_ix(alice_sol.pubkey(), vault_auth, mint_pd, t22_id()),
+        Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(alice_sol.pubkey(), true), AccountMeta::new(pool, false),
+                AccountMeta::new(alice_pd_ata, false), AccountMeta::new_readonly(mint_pd, false),
+                AccountMeta::new(vault_pd_ata, false), AccountMeta::new_readonly(t22_id(), false),
+                AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+            ],
+            data: d02_pd,
+        },
+    ], 300_000).0;
+    err_code(res_pd, AudrenError::UnsupportedMintOrAliasing, "Token-2022 PermanentDelegate MUST reject with 7036");
+
+    // 2. Arbitrary Token-2022 mint with 5% (500 bps) TransferFeeConfig — ZERO VaultGuard!
+    let mint_t22 = Keypair::new().pubkey();
+    make_t22_mint(&mut svm, mint_t22, 6, 500, None, None);
+    let alice_t22 = derive_ata(&alice_sol.pubkey(), &mint_t22, &t22_id());
+    make_t22_acc(&mut svm, alice_t22, mint_t22, alice_sol.pubkey(), 1_000_000, true, false, false);
+    let vault_t22 = derive_ata(&vault_auth, &mint_t22, &t22_id());
+    let t22_asset = derive_asset_id_kb(mint_t22.as_array());
+
+    // DYNAMIC_MEMO: pass nominal 1_000_000; on-chain vault receives 950_000 and adjusts memo XOR delta automatically!
+    let dep_nonce = 2u64.to_le_bytes();
+    let (st_t22, bl_t22, memo_t22) = encode_deposit_memo(&alice.view.self_ss, dep_nonce, &alice.view.spend_pk, &t22_asset, 0, None);
+    let pad_t22 = sha256_slices(&[audren_core::DOM_DEP_PAD, &alice.view.self_ss, &dep_nonce]);
+    let dyn_mask_t22 = u64::from_le_bytes(pad_t22[0..8].try_into().unwrap());
+    let mut d02_t22 = vec![0x02, DEP_FLAG_DYNAMIC_MEMO];
+    d02_t22.extend_from_slice(&digest_to_bytes(&st_t22));
+    d02_t22.extend_from_slice(&bl4_b(&bl_t22));
+    d02_t22.extend_from_slice(&1_000_000u64.to_le_bytes());
+    d02_t22.extend_from_slice(&memo_t22);
+    d02_t22.extend_from_slice(&dyn_mask_t22.to_le_bytes());
+    let m_dep = ok(send_v1(&mut svm, &alice_sol, &[], &[
+        create_ata_idempotent_ix(alice_sol.pubkey(), vault_auth, mint_t22, t22_id()),
+        Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(alice_sol.pubkey(), true), AccountMeta::new(pool, false),
+                AccountMeta::new(alice_t22, false), AccountMeta::new_readonly(mint_t22, false),
+                AccountMeta::new(vault_t22, false), AccountMeta::new_readonly(t22_id(), false),
+                AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+            ],
+            data: d02_t22,
+        },
+    ], 300_000).0, "CreateIdempotent(vault_t22) + 0x02 Deposit Token-2022 5% Fee (DYNAMIC_MEMO)");
+    assert_eq!(tok_bal(&svm, &vault_t22), 950_000, "Vault received exact 950,000 after 5% fee");
+
+    let pd1 = svm.get_account(&pool).unwrap().data;
+    let lp0_d1 = svm.get_account(&lp0).unwrap().data;
+    let gma1 = GmaLedgerState::from_pages_verified_optional(&pd1, &[lp0_d1.as_slice()], &[None]).unwrap();
+    let (notes1, _) = alice.view.recover_from_gma(&gma1, &[t22_asset]);
+    assert_eq!(notes1.len(), 1);
+    assert_eq!(notes1[0].amount, 950_000, "DYNAMIC_MEMO recovered exact net 950,000 from seed!");
+
+    // 3. Double-hop Token-2022 5% fee partial exit (`400,000 -> 380,000 -> 361,000` net) + `10,000` fee (`9,500` net)
+    //    + `540,000` private change, sending to a brand-new 0-SOL wallet with 3 NON-EXISTENT Token-2022 ATAs!
+    let fresh_recipient = Keypair::new().pubkey();
+    assert_eq!(svm.get_balance(&fresh_recipient).unwrap_or(0), 0);
+    let esc0_t22 = derive_ata(&esc0, &mint_t22, &t22_id());
+    let dst_t22 = derive_ata(&fresh_recipient, &mint_t22, &t22_id());
+    let gw_fee_t22 = derive_ata(&gw.pubkey(), &mint_t22, &t22_id());
+    assert!(svm.get_account(&esc0_t22).is_none());
+    assert!(svm.get_account(&dst_t22).is_none());
+    assert!(svm.get_account(&gw_fee_t22).is_none());
+
+    let n0 = notes1[0].clone();
+    let nf0 = compute_nullifier_kb(&alice.view.nk, &gma1.cm_tree.get(0, n0.leaf_idx as u64), n0.leaf_idx);
+    let chg = encode_tx_memo(&alice.view.self_ss, &nf0, 0, &alice.view.spend_pk, &t22_asset, 540_000, None);
+    let mut hdr = vec![0u8; 183];
+    hdr[48..80].copy_from_slice(&digest_to_bytes(&t22_asset));
+    hdr[96..109].copy_from_slice(&chg.memo);
+
+    // Hop 1 (vault -> esc0): 400_000 gross -> 380_000 arrives at esc0_t22 (5% = 20_000 withheld)
+    // Hop 2 (esc0 -> dst):   TransferChecked(380_000, decimals=6) -> 361_000 net arrives at dst_t22 (5% = 19_000 withheld)
+    let mut rix = vec![12u8];
+    rix.extend_from_slice(&380_000u64.to_le_bytes());
+    rix.push(6u8);
+    let r_accs = vec![
+        AccountMeta::new(esc0_t22, false),
+        AccountMeta::new_readonly(mint_t22, false),
+        AccountMeta::new(dst_t22, false),
+        AccountMeta::new(esc0, false),
+    ];
+    let mut acc_h = [0u8; 32];
+    for a in &r_accs {
+        acc_h = sha256_slices(&[&acc_h, a.pubkey.as_ref(), &[u8::from(a.is_writable)]]);
+    }
+    let zero_h = sha256_slices(&[t22_id().as_ref(), &acc_h, &rix]);
+    let flags = ESCROW_FLAG_ZERO_OUTPUT | ESCROW_FLAG_HAS_FEE;
+    let ctx = sha256_slices(&[DOM_CTX_ESCROW, &[flags], &hdr, gw_fee_t22.as_ref(), &[], &[0u8; 32], &zero_h]);
+
+    let w = OptionAWitness {
+        spend_sk: alice.spend_sk, tx_asset_id: t22_asset,
+        inputs: [
+            InputNoteWitness { eph: n0.eph, amount: n0.amount, blind: n0.blind4, leaf_idx: n0.leaf_idx, merkle_siblings: gma1.cm_tree.path(n0.leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(1); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: chg.stealth, amount: 540_000, blind: chg.raw_blind },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 400_000, fee: 10_000, ctx_hash: ctx,
+    };
+    let (prf, pub_b) = prove_via_real_wasm(&w, gma1.cm_tree.root());
+    let pi = compute_public_inputs(&w, gma1.cm_tree.root());
+
+    // 4. Deterministic CreateAccountWithSeed (`audren_buf_0`, 36,048 B) bundled ATOMICALLY with `0x04 InitOrResetBuf`!
+    let buf_seed = "audren_buf_0";
+    let seeded_buf = Address::create_with_seed(&gw.pubkey(), buf_seed, &pid).unwrap();
+    let buf_rent = svm.minimum_balance_for_rent_exemption(36_048);
+    let sid = 77u32;
+    let max_tail = 1_000usize;
+    let tl = prf.len().min(max_tail);
+    let pre = prf.len() - tl;
+    let c0 = pre.min(3_500);
+    let mut d04 = Vec::with_capacity(10 + c0);
+    d04.push(0x04);
+    d04.extend_from_slice(&(prf.len() as u32).to_le_bytes());
+    d04.extend_from_slice(&sid.to_le_bytes());
+    d04.push(0u8);
+    d04.extend_from_slice(&prf[0..c0]);
+    let (r_init, w_init) = send_v1(&mut svm, &gw, &[], &[
+        sys_create_with_seed(gw.pubkey(), seeded_buf, buf_seed, buf_rent, 36_048, pid),
+        Instruction {
+            program_id: pid,
+            accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(seeded_buf, false)],
+            data: d04,
+        },
+    ], 50_000);
+    let m_init = ok(r_init, "Atomic CreateAccountWithSeed + 0x04 InitOrResetBuf");
+    assert!(w_init <= 4_096, "Atomic seeded buffer create+init {w_init} B must fit <= 4,096 B");
+
+    let mut off = c0;
+    let mut ci = 1u8;
+    while off < pre {
+        let l = (pre - off).min(3_840);
+        let mut d05 = Vec::with_capacity(10 + l);
+        d05.push(0x05);
+        d05.extend_from_slice(&sid.to_le_bytes());
+        d05.push(ci);
+        d05.extend_from_slice(&(off as u32).to_le_bytes());
+        d05.extend_from_slice(&prf[off..off + l]);
+        ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+            program_id: pid,
+            accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(seeded_buf, false)],
+            data: d05,
+        }], 15_000).0, "0x05 WriteChunk (seeded buffer)");
+        off += l;
+        ci += 1;
+    }
+
+    let (tk, tk_b) = ticket_pda(&pid, &gw.pubkey(), 77);
+    let mut d08 = vec![0x08, 2 | FLAG_KEEP_BUFFER_OPEN];
+    d08.extend_from_slice(&77u64.to_le_bytes());
+    d08.push(tk_b);
+    d08.extend_from_slice(&[0u8; 32]);
+    d08.extend_from_slice(&pub_b);
+    if tl > 0 {
+        d08.extend_from_slice(&(pre as u32).to_le_bytes());
+        d08.extend_from_slice(&prf[pre..]);
+    }
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(seeded_buf, false), AccountMeta::new(tk, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d08,
+    }], 1_400_000).0, "0x08 VerifyAndMintTicket (seeded buffer)");
+
+    // 5. ATOMIC 3x CreateIdempotent (escrow_t22, dst_t22, gw_fee_t22) + 0x0A ExecViaEscrow in ONE Tx v1!
+    let (w0, w1) = gma1.imt.prepare_pair(digest_to_bytes(&pi.nf0), digest_to_bytes(&pi.nf1)).unwrap();
+    let (vg_t22, _) = vault_guard_pda(&pid, &mint_t22); // Uninitialized — permissionless arbitrary mint!
+    let (uw, _) = unwrap_pda(&pid, &digest_to_bytes(&pi.nf0));
+    let mut d0a = vec![0x0A, 0, esc0_bump, flags, 0, 0, 0];
+    d0a.extend_from_slice(&hdr);
+    d0a.extend_from_slice(&w0);
+    d0a.extend_from_slice(&w1);
+    d0a.extend_from_slice(&(rix.len() as u16).to_le_bytes());
+    d0a.extend_from_slice(&rix);
+    let mut accs = vec![
+        AccountMeta::new(gw.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new(tk, false), AccountMeta::new(gw.pubkey(), false),
+        AccountMeta::new_readonly(vault_auth, false), AccountMeta::new(esc0, false), AccountMeta::new(vault_t22, false), AccountMeta::new(esc0_t22, false),
+        AccountMeta::new_readonly(mint_t22, false), AccountMeta::new_readonly(t22_id(), false), AccountMeta::new(vault_t22, false), AccountMeta::new(esc0_t22, false),
+        AccountMeta::new_readonly(mint_t22, false), AccountMeta::new_readonly(t22_id(), false), AccountMeta::new(gw_fee_t22, false), AccountMeta::new(vg_t22, false),
+        AccountMeta::new(uw, false), AccountMeta::new(sol_sink, false), AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        AccountMeta::new_readonly(t22_id(), false),
+    ];
+    accs.extend(r_accs);
+    let (r_settle, w_settle) = send_v1(&mut svm, &gw, &[], &[
+        create_ata_idempotent_ix(gw.pubkey(), esc0, mint_t22, t22_id()),
+        create_ata_idempotent_ix(gw.pubkey(), fresh_recipient, mint_t22, t22_id()),
+        create_ata_idempotent_ix(gw.pubkey(), gw.pubkey(), mint_t22, t22_id()),
+        Instruction { program_id: pid, accounts: accs, data: d0a },
+    ], 500_000);
+    let m_settle = ok(r_settle, "Atomic 3x CreateIdempotent + 0x0A Token-2022 5%-Fee Partial Exit");
+
+    // Verify exact Token-2022 double-hop balances + 0-SOL recipient + cold seed recovery!
+    assert_eq!(svm.get_balance(&fresh_recipient).unwrap_or(0), 0, "0-SOL wallet needed ZERO SOL to receive Token-2022!");
+    assert_eq!(tok_bal(&svm, &dst_t22), 361_000, "Recipient received exact 361,000 after 5% double-hop fee!");
+    assert_eq!(tok_bal(&svm, &gw_fee_t22), 9_500, "Gateway fee ATA received exact 9,500 after 5% fee!");
+    assert_eq!(tok_bal(&svm, &esc0_t22), 0, "Escrow drained cleanly to 0!");
+    assert_eq!(tok_bal(&svm, &vault_t22), 540_000, "Vault holds exact 540,000 private change!");
+
+    let pd2 = svm.get_account(&pool).unwrap().data;
+    let lp0_d2 = svm.get_account(&lp0).unwrap().data;
+    let gma2 = GmaLedgerState::from_pages_verified_optional(&pd2, &[lp0_d2.as_slice()], &[None]).unwrap();
+    let (notes2, _) = AudrenWallet::from_seed(alice_seed).view.recover_from_gma(&gma2, &[t22_asset]);
+    assert_eq!(notes2.len(), 1);
+    assert_eq!(notes2[0].amount, 540_000, "Cold seed-only recovery found exact 540,000 private change!");
+
+    // 6. Close seeded buffer via 0x0C CloseProofBuf & verify 100% rent reclaimed!
+    let gw_bal_before_close = svm.get_balance(&gw.pubkey()).unwrap();
+    ok(send_v1(&mut svm, &gw, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(gw.pubkey(), true), AccountMeta::new(seeded_buf, false), AccountMeta::new(gw.pubkey(), false)],
+        data: vec![0x0C],
+    }], 30_000).0, "0x0C CloseProofBuf (seeded buffer rent reclaim)");
+    let gw_bal_after_close = svm.get_balance(&gw.pubkey()).unwrap();
+    assert!(gw_bal_after_close > gw_bal_before_close + buf_rent - 20_000, "100% of seeded buffer rent reclaimed!");
+
+    println!(
+        "\n[EMPIRICAL TOKEN-2022 + SEEDED BUFFER + 3x AUTO-ATA SHIP TEST PASSED!] PermDelegate=7036 OK | Deposit(5% fee)={} CU | CreateWithSeed+0x04={} B ({} CU) | 3x CreateIdempotent+0x0A={} B ({} CU) | 0-SOL dst=361,000 | gw_fee=9,500 | private_change=540,000 | rent reclaimed!",
+        m_dep.compute_units_consumed,
+        w_init,
+        m_init.compute_units_consumed,
+        w_settle,
+        m_settle.compute_units_consumed,
+    );
+}

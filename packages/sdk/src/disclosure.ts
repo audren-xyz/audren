@@ -526,8 +526,9 @@ export function parseProofEnvelope(jsonText: string): PortableProofEnvelope {
   if (typeof jsonText !== "string" || jsonText.length === 0) {
     throw new Error("Empty proof envelope");
   }
-  if (jsonText.length > MAX_PROOF_ENVELOPE_BYTES) {
-    throw new Error(`Proof envelope (${jsonText.length} bytes) exceeds maximum allowed size (${MAX_PROOF_ENVELOPE_BYTES} bytes)`);
+  const utf8Bytes = new TextEncoder().encode(jsonText).byteLength;
+  if (utf8Bytes > MAX_PROOF_ENVELOPE_BYTES) {
+    throw new Error(`Proof envelope (${utf8Bytes} UTF-8 bytes) exceeds maximum allowed size (${MAX_PROOF_ENVELOPE_BYTES} bytes)`);
   }
   const parsed = JSON.parse(jsonText) as PortableProofEnvelope;
   if (!parsed || parsed.version !== PROOF_ENVELOPE_VERSION) {

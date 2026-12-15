@@ -1,0 +1,402 @@
+/**
+ * Pure On-Chain Multi-Asset Registry, Exact BigInt Decimal Formatting/Parsing,
+ * Token-2022 TLV Extension Parser (`TransferFeeConfig`, `PermanentDelegate`, `TransferHook`, `TokenMetadata`),
+ * and Metaplex Token Metadata PDA Reader — zero third-party API dependencies.
+ */
+
+import {
+  SPL_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  USDC_MINT,
+  USDC_MINT_DEVNET,
+  WSOL_MINT,
+} from "./constants.js";
+import { base58Decode, base58Encode, findProgramAddress, utf8 } from "./pda.js";
+
+export const METAPLEX_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+export const USDT_MINT_MAINNET = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+export const USDS_MINT_MAINNET = "USDSwr9ApdHk5bvJKMjzff41FfuX8bSxdKcR81vTwcA";
+
+const T22_EXT_TRANSFER_FEE_CONFIG = 1;
+const T22_EXT_DEFAULT_ACCOUNT_STATE = 6;
+const T22_EXT_NON_TRANSFERABLE = 9;
+const T22_EXT_PERMANENT_DELEGATE = 12;
+const T22_EXT_TRANSFER_HOOK = 14;
+const T22_EXT_TOKEN_METADATA = 19;
+
+export interface TokenDescriptor {
+  mint: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  tokenProgram: string;
+  verified: boolean;
+  isToken2022: boolean;
+  /** Shortened base58 mint label (e.g. `EPjF…Dt1v`) to prevent lookalike token spoofing. */
+  shortMint: string;
+  hasPermanentDelegate?: boolean;
+  isNonTransferable?: boolean;
+  defaultFrozen?: boolean;
+  hasTransferFee?: boolean;
+  transferFeeBps?: number;
+  transferFeeMax?: bigint;
+  hasTransferHook?: boolean;
+  transferHookProgram?: string;
+  ataSpace?: number;
+  unsupportedReason?: string;
+  isCardSupported: boolean;
+}
+
+export function shortMintLabel(mint: string): string {
+  if (!mint || mint.length <= 10) return mint;
+  return `${mint.slice(0, 4)}…${mint.slice(-4)}`;
+}
+
+/**
+ * Curated verified Mainnet & Devnet Solana tokens (ZERO PermanentDelegate mints in defaults —
+ * e.g. PYUSD and USDG carry active Token-2022 PermanentDelegate extensions on Mainnet and are
+ * detected & explained automatically on-chain).
+ */
+export const WELL_KNOWN_TOKENS_MAINNET: ReadonlyArray<{
+  mint: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  tokenProgram: string;
+}> = [
+  { mint: WSOL_MINT, symbol: "SOL", name: "Solana", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: USDC_MINT, symbol: "USDC", name: "USD Coin", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: USDT_MINT_MAINNET, symbol: "USDT", name: "Tether USD", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: USDS_MINT_MAINNET, symbol: "USDS", name: "USDS", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN", symbol: "JUP", name: "Jupiter", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", symbol: "BONK", name: "Bonk", decimals: 5, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn", symbol: "JitoSOL", name: "Jito Staked SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", symbol: "mSOL", name: "Marinade Staked SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1", symbol: "bSOL", name: "BlazeStake Staked SOL", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm", symbol: "INF", name: "Sanctum Infinity", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm", symbol: "WIF", name: "dogwifhat", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "4k3Dyjzvzp8eMZWUXbBCjEvwSkkk59S5iCNLY3QrkX6R", symbol: "RAY", name: "Raydium", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "orcaEKTdK7LKz57vaAYr9QeNsVEPfiu6QeMU1kektZE", symbol: "ORCA", name: "Orca", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3", symbol: "PYTH", name: "Pyth Network", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "rndrizKT3MK1iimdxRdWabcF7Zg7AR5T4nud4EkHBof", symbol: "RENDER", name: "Render Token", decimals: 8, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "hntyVP6YFm1Hg25TN9WGLqM12b8TQmcknKrdu1oxWux", symbol: "HNT", name: "Helium", decimals: 8, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "cbbtcf3aa214zXHbiAZQwf4122FBYbraNdFqgw4iMij", symbol: "cbBTC", name: "Coinbase Wrapped BTC", decimals: 8, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh", symbol: "WBTC", name: "Wrapped BTC (Portal)", decimals: 8, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: "7vfCXTUXx5WJV5JADk17DUJ4ksgau7utNKj4b963voxs", symbol: "WETH", name: "Wrapped Ether (Portal)", decimals: 8, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+];
+
+export const WELL_KNOWN_TOKENS_DEVNET: ReadonlyArray<{
+  mint: string;
+  symbol: string;
+  name: string;
+  decimals: number;
+  tokenProgram: string;
+}> = [
+  { mint: WSOL_MINT, symbol: "SOL", name: "Solana", decimals: 9, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+  { mint: USDC_MINT_DEVNET, symbol: "USDC", name: "USD Coin (Devnet)", decimals: 6, tokenProgram: SPL_TOKEN_PROGRAM_ID },
+];
+
+export function getWellKnownTokens(cluster: "mainnet-beta" | "devnet" | "localnet"): TokenDescriptor[] {
+  const list = cluster === "mainnet-beta" ? WELL_KNOWN_TOKENS_MAINNET : WELL_KNOWN_TOKENS_DEVNET;
+  return list.map((t) => ({
+    ...t,
+    verified: true,
+    isToken2022: t.tokenProgram === TOKEN_2022_PROGRAM_ID,
+    shortMint: shortMintLabel(t.mint),
+    ataSpace: t.tokenProgram === TOKEN_2022_PROGRAM_ID ? 170 : 165,
+    isCardSupported: t.tokenProgram === SPL_TOKEN_PROGRAM_ID,
+  }));
+}
+
+export function lookupWellKnownToken(
+  mint: string,
+  cluster: "mainnet-beta" | "devnet" | "localnet",
+): TokenDescriptor | undefined {
+  return getWellKnownTokens(cluster).find((t) => t.mint === mint);
+}
+
+/**
+ * Exact decimal-string-to-`bigint` parser (zero floating-point rounding drift, handles `0` decimals,
+ * rejects negative/NaN/overflow > `u64::MAX`, and rejects more fractional digits than `decimals`).
+ */
+export function parseTokenAmount(uiInput: string, decimals: number): bigint {
+  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
+    throw new RangeError(`Invalid token decimals: ${decimals}`);
+  }
+  const s = uiInput.trim().replace(/,/g, "");
+  if (!s) throw new Error("Amount is required.");
+  if (!/^\d+(?:\.\d*)?$/.test(s) && !/^\.\d+$/.test(s)) {
+    throw new Error(`Invalid numeric amount '${uiInput}'.`);
+  }
+  const [wholeRaw, fracRaw = ""] = s.split(".");
+  if (decimals === 0 && fracRaw.length > 0 && /[1-9]/.test(fracRaw)) {
+    throw new Error("This token has 0 decimals; enter a whole number.");
+  }
+  if (fracRaw.length > decimals) {
+    throw new Error(`Amount '${uiInput}' exceeds this token's ${decimals} decimal places.`);
+  }
+  const whole = wholeRaw.length > 0 ? BigInt(wholeRaw) : 0n;
+  const fracPadded = fracRaw.padEnd(decimals, "0");
+  const frac = fracPadded.length > 0 ? BigInt(fracPadded) : 0n;
+  let scale = 1n;
+  for (let i = 0; i < decimals; i++) scale *= 10n;
+  const total = whole * scale + frac;
+  if (total > 18446744073709551615n) {
+    throw new Error("Amount exceeds Solana u64 maximum.");
+  }
+  return total;
+}
+
+/** Exact `bigint`-to-human decimal formatter (zero float precision loss). */
+export function formatTokenAmount(atomic: bigint, decimals: number, maxFrac?: number): string {
+  const neg = atomic < 0n;
+  const abs = neg ? -atomic : atomic;
+  if (decimals <= 0) return `${neg ? "-" : ""}${abs.toString()}`;
+  const raw = abs.toString().padStart(decimals + 1, "0");
+  const whole = raw.slice(0, raw.length - decimals);
+  let frac = raw.slice(raw.length - decimals);
+  if (maxFrac !== undefined && maxFrac >= 0 && frac.length > maxFrac) {
+    frac = frac.slice(0, maxFrac);
+  }
+  frac = frac.replace(/0+$/, "");
+  return `${neg ? "-" : ""}${whole}${frac.length > 0 ? `.${frac}` : ""}`;
+}
+
+export interface ParsedMintInfo {
+  mint: string;
+  tokenProgram: string;
+  isToken2022: boolean;
+  decimals: number;
+  initialized: boolean;
+  hasPermanentDelegate: boolean;
+  isNonTransferable: boolean;
+  defaultFrozen: boolean;
+  hasTransferFee: boolean;
+  transferFeeBps: number;
+  transferFeeMax: bigint;
+  hasTransferHook: boolean;
+  transferHookProgram?: string;
+  embeddedName?: string;
+  embeddedSymbol?: string;
+  ataSpace: number;
+  unsupportedReason?: string;
+  isCardSupported: boolean;
+}
+
+function isNonZero32(slice: Uint8Array): boolean {
+  for (let i = 0; i < 32 && i < slice.length; i++) {
+    if (slice[i] !== 0) return true;
+  }
+  return false;
+}
+
+function sanitizeTokenText(raw: string, maxLen: number): string {
+  return raw.replace(/\0+$/g, "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+}
+
+/**
+ * Pure on-chain parser for Classic SPL & Token-2022 mint accounts.
+ * Extracts decimals, Token-2022 extensions (`TransferFeeConfig`, `PermanentDelegate`, `NonTransferable`,
+ * `DefaultAccountState`, `TransferHook`, `TokenMetadata`), exact ATA size, and Vault/Card compatibility.
+ */
+export function parseMintAccountData(
+  mint: string,
+  owner: string,
+  data: Uint8Array,
+  currentEpoch?: number,
+): ParsedMintInfo {
+  const isToken2022 = owner === TOKEN_2022_PROGRAM_ID;
+  if (owner !== SPL_TOKEN_PROGRAM_ID && !isToken2022) {
+    return {
+      mint,
+      tokenProgram: owner,
+      isToken2022: false,
+      decimals: 0,
+      initialized: false,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: 165,
+      unsupportedReason: `Account is not a Classic SPL or Token-2022 mint (owner: ${shortMintLabel(owner)}).`,
+      isCardSupported: false,
+    };
+  }
+  if (data.length < 82) {
+    return {
+      mint,
+      tokenProgram: owner,
+      isToken2022,
+      decimals: 0,
+      initialized: false,
+      hasPermanentDelegate: false,
+      isNonTransferable: false,
+      defaultFrozen: false,
+      hasTransferFee: false,
+      transferFeeBps: 0,
+      transferFeeMax: 0n,
+      hasTransferHook: false,
+      ataSpace: isToken2022 ? 170 : 165,
+      unsupportedReason: "Mint account data is truncated.",
+      isCardSupported: false,
+    };
+  }
+
+  const decimals = data[44];
+  const initialized = data[45] === 1;
+  let hasPermanentDelegate = false;
+  let isNonTransferable = false;
+  let defaultFrozen = false;
+  let hasTransferFee = false;
+  let transferFeeBps = 0;
+  let transferFeeMax = 0n;
+  let hasTransferHook = false;
+  let transferHookProgram: string | undefined;
+  let embeddedName: string | undefined;
+  let embeddedSymbol: string | undefined;
+
+  if (isToken2022 && data.length > 166 && data[165] === 1) {
+    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const td = new TextDecoder();
+    let off = 166;
+    while (off + 4 <= data.length) {
+      const extType = dv.getUint16(off, true);
+      const extLen = dv.getUint16(off + 2, true);
+      const valStart = off + 4;
+      const valEnd = valStart + extLen;
+      if (extType === 0 && extLen === 0) break;
+      if (valEnd > data.length) break;
+
+      if (extType === T22_EXT_PERMANENT_DELEGATE && extLen >= 32) {
+        if (isNonZero32(data.subarray(valStart, valStart + 32))) hasPermanentDelegate = true;
+      } else if (extType === T22_EXT_NON_TRANSFERABLE) {
+        isNonTransferable = true;
+      } else if (extType === T22_EXT_DEFAULT_ACCOUNT_STATE && extLen >= 1) {
+        if (data[valStart] === 2) defaultFrozen = true;
+      } else if (extType === T22_EXT_TRANSFER_HOOK && extLen >= 64) {
+        const progBytes = data.subarray(valStart + 32, valStart + 64);
+        if (isNonZero32(progBytes)) {
+          hasTransferHook = true;
+          transferHookProgram = base58Encode(progBytes);
+        }
+      } else if (extType === T22_EXT_TRANSFER_FEE_CONFIG && extLen >= 108) {
+        hasTransferFee = true;
+        const olderMax = dv.getBigUint64(valStart + 80, true);
+        const olderBps = dv.getUint16(valStart + 88, true);
+        const newerEpoch = Number(dv.getBigUint64(valStart + 90, true));
+        const newerMax = dv.getBigUint64(valStart + 98, true);
+        const newerBps = dv.getUint16(valStart + 106, true);
+        if (currentEpoch !== undefined && currentEpoch < newerEpoch) {
+          transferFeeBps = olderBps;
+          transferFeeMax = olderMax;
+        } else {
+          transferFeeBps = newerBps;
+          transferFeeMax = newerMax;
+        }
+      } else if (extType === T22_EXT_TOKEN_METADATA && extLen >= 72) {
+        // Layout: 32B updateAuthority, 32B mint, u32 nameLen + name, u32 symbolLen + symbol, u32 uriLen + uri
+        let p = valStart + 64;
+        if (p + 4 <= valEnd) {
+          const nameLen = dv.getUint32(p, true);
+          p += 4;
+          if (p + nameLen <= valEnd && nameLen <= 128) {
+            embeddedName = sanitizeTokenText(td.decode(data.subarray(p, p + nameLen)), 32);
+            p += nameLen;
+            if (p + 4 <= valEnd) {
+              const symLen = dv.getUint32(p, true);
+              p += 4;
+              if (p + symLen <= valEnd && symLen <= 32) {
+                embeddedSymbol = sanitizeTokenText(td.decode(data.subarray(p, p + symLen)), 12);
+              }
+            }
+          }
+        }
+      }
+      off = valEnd;
+    }
+  }
+
+  const ataSpace = isToken2022 ? 170 + (hasTransferFee ? 12 : 0) + (hasTransferHook ? 5 : 0) : 165;
+
+  let unsupportedReason: string | undefined;
+  if (!initialized) {
+    unsupportedReason = "Mint account is not initialized.";
+  } else if (hasPermanentDelegate) {
+    unsupportedReason =
+      "Can't be shielded: its issuer holds permanent delegate authority (can move tokens out of any account). It stays safely in your wallet.";
+  } else if (isNonTransferable) {
+    unsupportedReason = "Can't be shielded: this token is non-transferable (soulbound).";
+  } else if (defaultFrozen) {
+    unsupportedReason = "Can't be shielded: new token accounts for this mint initialize as frozen by default.";
+  }
+
+  return {
+    mint,
+    tokenProgram: owner,
+    isToken2022,
+    decimals,
+    initialized,
+    hasPermanentDelegate,
+    isNonTransferable,
+    defaultFrozen,
+    hasTransferFee,
+    transferFeeBps,
+    transferFeeMax,
+    hasTransferHook,
+    transferHookProgram,
+    embeddedName: embeddedName || undefined,
+    embeddedSymbol: embeddedSymbol || undefined,
+    ataSpace,
+    unsupportedReason,
+    isCardSupported: !isToken2022 && !unsupportedReason,
+  };
+}
+
+/** Exact SPL Token-2022 ceiling transfer fee calculation (`ceil(gross * bps / 10_000)`, capped at `maxFee`). */
+export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee: bigint): bigint {
+  if (gross <= 0n || feeBps <= 0) return 0n;
+  const bps = BigInt(Math.min(10_000, Math.max(0, feeBps)));
+  if (bps === 10_000n) return maxFee > 0n && gross > maxFee ? maxFee : gross;
+  const raw = (gross * bps + 9_999n) / 10_000n;
+  return maxFee > 0n && raw > maxFee ? maxFee : raw;
+}
+
+/** Minimum gross input required so the recipient receives at least `desiredNet` after a Token-2022 transfer fee. */
+export function computeGrossForToken2022Net(desiredNet: bigint, feeBps: number, maxFee: bigint): bigint {
+  if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
+  const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
+  const denom = 10_000n - bps;
+  let gross = (desiredNet * 10_000n + denom - 1n) / denom;
+  if (maxFee > 0n && gross - desiredNet > maxFee) gross = desiredNet + maxFee;
+  while (gross - computeToken2022TransferFee(gross, feeBps, maxFee) < desiredNet) gross += 1n;
+  return gross;
+}
+
+/** Derives the canonical Metaplex Token Metadata PDA for any SPL mint (zero external APIs). */
+export function deriveMetaplexMetadataPda(mint: string): string {
+  const metaProgBytes = base58Decode(METAPLEX_METADATA_PROGRAM_ID);
+  return findProgramAddress([utf8("metadata"), metaProgBytes, base58Decode(mint)], METAPLEX_METADATA_PROGRAM_ID)
+    .address;
+}
+
+/** Parses on-chain Metaplex Token Metadata account (`name` & `symbol` only — never fetches external URIs!). */
+export function parseMetaplexMetadataAccount(data: Uint8Array): { name?: string; symbol?: string } | null {
+  // Layout: [0]=key(4), [1..33]=updateAuth, [33..65]=mint, [65..69]=u32 nameLen + name, u32 symLen + sym
+  if (data.length < 73 || data[0] !== 4) return null;
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const td = new TextDecoder();
+  let off = 65;
+  const nameLen = dv.getUint32(off, true);
+  off += 4;
+  if (nameLen > 128 || off + nameLen + 4 > data.length) return null;
+  const name = sanitizeTokenText(td.decode(data.subarray(off, off + nameLen)), 32);
+  off += nameLen;
+  const symLen = dv.getUint32(off, true);
+  off += 4;
+  if (symLen > 32 || off + symLen > data.length) return null;
+  const symbol = sanitizeTokenText(td.decode(data.subarray(off, off + symLen)), 12);
+  return { name: name || undefined, symbol: symbol || undefined };
+}

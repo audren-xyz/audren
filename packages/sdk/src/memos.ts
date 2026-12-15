@@ -70,6 +70,8 @@ export interface DepositMemoEncoded {
   blind4: Uint32Array;
   memo: Uint8Array;
   commitment: DigestKb;
+  /** 8-byte `DOM_DEP_PAD` XOR mask needed when passing `DEP_FLAGS.DYNAMIC_MEMO` (e.g. Token-2022 transfer-fee mints). */
+  dynMask: bigint;
 }
 
 export function encodeDepositMemo(
@@ -90,7 +92,8 @@ export function encodeDepositMemo(
   const stealth = spongeHash2(DOM_STEALTH, pkAddr, eph);
   const ab = digestToBytes(assetId);
   const padDv = new DataView(pad.buffer);
-  const encAmt = amount ^ padDv.getBigUint64(0, true);
+  const dynMask = padDv.getBigUint64(0, true);
+  const encAmt = amount ^ dynMask;
   const mtag = ab[0] | (ab[1] << 8);
   const encMtag = mtag ^ (pad[8] | (pad[9] << 8));
   const memo = new Uint8Array(COMPACT_DEP_MEMO_LEN);
@@ -100,7 +103,39 @@ export function encodeDepositMemo(
   mdv.setBigUint64(11, encAmt, true);
   mdv.setUint16(19, encMtag, true);
   const commitment = computeNoteCmKb(stealth, assetId, amount, blind4);
-  return { stealth, blind4, memo, commitment };
+  return { stealth, blind4, memo, commitment, dynMask };
+}
+
+/**
+ * Checks whether a 21 B deposit memo matches our 24-bit self view-tag (`DOM_DEP_VT`) — used to detect
+ * shielded notes belonging to our wallet whose token mint is not yet in `knownAssets`!
+ */
+export function probeDepositSelfViewTag(ss: Uint8Array, memo: Uint8Array): { matched: boolean; mtag: number } {
+  const depNonce = memo.subarray(3, 11);
+  const vt = sha256Slices(utf8(DOM.DEP_VT), ss, depNonce);
+  if (vt[0] !== memo[0] || vt[1] !== memo[1] || vt[2] !== memo[2]) return { matched: false, mtag: 0 };
+  const pad = sha256Slices(utf8(DOM.DEP_PAD), ss, depNonce);
+  const mdv = new DataView(memo.buffer, memo.byteOffset, COMPACT_DEP_MEMO_LEN);
+  const mtag = mdv.getUint16(19, true) ^ (pad[8] | (pad[9] << 8));
+  return { matched: true, mtag };
+}
+
+/** Checks whether a 13 B transact memo matches our 24-bit self view-tag (`DOM_TX_VT`). */
+export function probeTxSelfViewTag(
+  ss: Uint8Array,
+  nf0Bytes: Uint8Array,
+  slot: number,
+  memo: Uint8Array,
+): { matched: boolean; mtag: number } {
+  const salt = new Uint8Array(33);
+  salt.set(nf0Bytes, 0);
+  salt[32] = slot;
+  const svt = sha256Slices(utf8(DOM.TX_VT), ss, salt);
+  if (svt[0] !== memo[0] || svt[1] !== memo[1] || svt[2] !== memo[2]) return { matched: false, mtag: 0 };
+  const pad = sha256Slices(utf8(DOM.TX_PAD), ss, salt);
+  const mdv = new DataView(memo.buffer, memo.byteOffset, COMPACT_TX_MEMO_LEN);
+  const mtag = mdv.getUint16(11, true) ^ (pad[8] | (pad[9] << 8));
+  return { matched: true, mtag };
 }
 
 export function decodeDepositMemo(
