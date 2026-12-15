@@ -366,6 +366,32 @@ test("H1 regression: GmaLedgerState cold-recovers packed (nOut | nKem<<2) for 2-
     // C2 regression: omitting KemPage #0 even when kemSeq == 0 MUST fail closed when ledger carries nKem > 0!
     assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], []), /Incomplete KemPage|Incomplete KEM/i);
   }
+  // C2 regression: deposit-only pool with KemPage #0 omitted MUST also fail closed (matching Gateway gma-sync.ts!)
+  {
+    const depTree = new CommitmentTree();
+    const depImt = new IndexedNullifierTree();
+    const d0 = encodeDepositMemo(alice.view.selfSs, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), alice.view.spendPk, wsol, 1_000_000_000n);
+    depTree.appendBundle(d0.commitment, z0, z0);
+    const pool = new Uint8Array(POOL_LEN);
+    pool.set(new TextEncoder().encode("AUDRPOOL"), 0);
+    new DataView(pool.buffer).setBigUint64(POOL_OFF.NEXT_BUNDLE, 1n, true);
+    pool.set(depTree.rootBytes(), POOL_OFF.CM_ROOT);
+    pool.set(depImt.root(), POOL_OFF.NF_ROOT);
+    const lp = new Uint8Array(PAGE_LEN);
+    lp.set(new TextEncoder().encode("AUDRLEDG"), 0);
+    const ldv = new DataView(lp.buffer);
+    ldv.setUint16(PAGE_HDR_LEN, 54, true);
+    lp[PAGE_HDR_LEN + 2] = 1;
+    lp.set(digestToBytes(d0.commitment), PAGE_HDR_LEN + 3);
+    lp.set(d0.memo, PAGE_HDR_LEN + 35);
+    ldv.setUint32(12, PAGE_HDR_LEN + 56, true);
+    assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], []), /Incomplete KemPage/i);
+    const kp0 = new Uint8Array(PAGE_LEN);
+    kp0.set(new TextEncoder().encode("AUDRKEMP"), 0);
+    new DataView(kp0.buffer).setUint32(12, PAGE_HDR_LEN, true);
+    const okGma = GmaLedgerState.fromPagesVerified(pool, [lp], [kp0]);
+    assert.equal(okGma.records.length, 1);
+  }
 });
 
 test("O(depth) IMT preparePair exact parity, all 22 ix builders, Tx v1 (0x81) signing, and real Mode 3 Proof-of-Holdings", async () => {

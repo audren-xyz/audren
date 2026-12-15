@@ -8,9 +8,9 @@ import { SiteFooter } from "@/components/SiteFooter";
 import { AUDREN } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
-type LangId = "typescript" | "rust" | "swift" | "kotlin" | "cpi";
+type LangId = "typescript" | "rust" | "swift" | "kotlin" | "cpi" | "raw";
 
-const VALID_LANGS: readonly LangId[] = ["typescript", "rust", "swift", "kotlin", "cpi"];
+const VALID_LANGS: readonly LangId[] = ["typescript", "rust", "swift", "kotlin", "cpi", "raw"];
 
 const SNIPPETS: Record<LangId, { label: string; install: string; file: string; code: string }> = {
   typescript: {
@@ -138,6 +138,41 @@ cpi_deposit_simple(
     signer_seeds,
 )?;`,
   },
+  raw: {
+    label: "Raw Solana (Zero SDK)",
+    install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
+    file: "raw-solana.mjs",
+    code: `// Talk directly to Audren on Solana with ZERO Audren SDK and ZERO Gateway!
+// Every instruction tag (0x01..=0x16), PDA seed, and account offset is published
+// in idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md.
+
+const PROGRAM_ID = "${AUDREN.programId}";
+const POOL_PDA = "ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a";
+
+// 1. Read Pool #0 directly from any standard Solana JSON-RPC endpoint
+const res = await fetch("https://api.mainnet-beta.solana.com", {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "getAccountInfo",
+    params: [POOL_PDA, { encoding: "base64" }],
+  }),
+});
+const { result } = await res.json();
+const pool = Buffer.from(result.value.data[0], "base64");
+console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRPOOL"
+console.log("Bundles:", pool.readBigUInt64LE(16).toString());
+
+// 2. Encode raw 0x03 OpenPage (kind=0 ledger page, seq=1) with zero external packages:
+const openPageData = Buffer.alloc(6);
+openPageData[0] = 0x03;        // tag: OpenPage
+openPageData[1] = 0x00;        // page_kind: 0 = CompactLedgerPage, 1 = KemPage
+openPageData.writeUInt32LE(1, 2); // page_seq: u32 LE
+
+// Submit with @solana/kit, @solana/web3.js, solana-sdk, or any custom client!`,
+  },
 };
 
 export function DevelopersExperience() {
@@ -178,10 +213,11 @@ export function DevelopersExperience() {
               <Link href="/" className={s.backLink}>
                 <ArrowLeft size={14} aria-hidden="true" /> Overview
               </Link>
-              <h1>Build private payments &amp; DeFi in your language.</h1>
+              <h1>Build on a neutral protocol—your way.</h1>
               <p className={s.heroLead}>
-                Four Apache-2.0 SDKs (TypeScript, Rust, Swift, Kotlin) plus a zero-allocation <code>#![no_std]</code>{" "}
-                Solana Program CPI crate—all verified byte-for-byte against one canonical test-vector suite.
+                Audren never locks you into an SDK or a gateway. Talk directly to the Solana program using published
+                Codama &amp; Anchor IDLs and raw transactions, invoke via zero-allocation <code>#![no_std]</code> CPI,
+                or pick any of four optional Apache-2.0 SDKs verified byte-for-byte against one test-vector suite.
               </p>
             </div>
             <div className={s.heroMetaStrip}>
@@ -208,8 +244,8 @@ export function DevelopersExperience() {
         <section className={s.section} id="sdks">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Quickstart across all five targets.</h2>
-              <p>Pick your stack below. Every SDK shares identical Bech32m addresses, Poseidon2 hashes, X-Wing handshakes, and LMS Spending Card math.</p>
+              <h2>Quickstart across all six targets.</h2>
+              <p>Use an optional ergonomic SDK, invoke via CPI, or call Solana directly with zero SDK and zero gateway.</p>
             </div>
 
             <div className={s.tabBar} role="tablist" aria-label="SDK languages">

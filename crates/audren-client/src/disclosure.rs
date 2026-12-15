@@ -510,7 +510,7 @@ mod tests {
         let proof = generate_mode3_threshold_proof_with_imt(
             w.spend_sk,
             asset,
-            inputs,
+            inputs.clone(),
             cm_tree.root(),
             &imt,
             grant.min_amount,
@@ -548,5 +548,173 @@ mod tests {
         let nf0: [u8; 32] = proof.pub_bytes[32..64].try_into().unwrap();
         imt.insert(nf0).unwrap();
         assert!(!verify_mode3_threshold_proof(&proof, &s0.cm_root, &imt.root()));
+
+        // Mode 3: Scheduled (starts tomorrow) rejects early, accepts at scheduled window
+        let day = 86_400u64;
+        let g_sched = ProofPermissionGrant {
+            grant_id: [0x11; 32],
+            valid_from_sec: t0 + day,
+            valid_until_sec: Some(t0 + 2 * day),
+            cadence_sec: 0,
+            max_uses: Some(1),
+            revoked_at_sec: None,
+            ..grant.clone()
+        };
+        let req_sched = ProofPermissionRequest {
+            grant_id: g_sched.grant_id,
+            request_nonce: [0x12; 32],
+            period_index: 0,
+            issued_at_sec: t0,
+            not_before_sec: t0 + day,
+            expires_at_sec: t0 + day + 300,
+            snapshot: s0,
+        };
+        assert_eq!(
+            validate_permission_policy(&g_sched, &req_sched, "goldman.example", Some("Trading eligibility"), t0 + 10, &s0),
+            Err(PermissionReject::NotYetActive)
+        );
+        assert_eq!(
+            validate_permission_policy(&g_sched, &req_sched, "goldman.example", Some("Trading eligibility"), t0 + day + 1, &s0),
+            Ok(())
+        );
+
+        // Mode 4 & 5: Recurring daily surviving unrelated pool changes + duplicate same-day reject + 30d grant expiry
+        let mut imt_fresh = IndexedNullifierTree::new();
+        for i in 0u8..32 {
+            imt_fresh.insert(sha256_slices(&[b"spent|", &[i]])).unwrap();
+        }
+        let s_live0 = PermissionSnapshot { slot: 100, cm_root: cm_tree.root_bytes(), nf_root: imt_fresh.root() };
+        let g_rec = ProofPermissionGrant {
+            grant_id: [0x22; 32],
+            valid_from_sec: t0,
+            valid_until_sec: Some(t0 + 30 * day),
+            cadence_sec: day,
+            max_uses: Some(30),
+            revoked_at_sec: None,
+            ..grant.clone()
+        };
+        let mut v2 = PermissionProofVerifier::new();
+        let req_d0 = ProofPermissionRequest {
+            grant_id: g_rec.grant_id,
+            request_nonce: [0x23; 32],
+            period_index: 0,
+            issued_at_sec: t0,
+            not_before_sec: t0,
+            expires_at_sec: t0 + 300,
+            snapshot: s_live0,
+        };
+        let p_d0 = generate_mode3_threshold_proof_with_imt(w.spend_sk, asset, inputs.clone(), cm_tree.root(), &imt_fresh, g_rec.min_amount, compute_permission_challenge(&g_rec, &req_d0), [1; 32]).unwrap();
+        assert_eq!(v2.verify_presentation(&g_rec, &req_d0, &p_d0, "goldman.example", Some("Trading eligibility"), t0 + 2, &s_live0), Ok(()));
+        let req_d0_dup = ProofPermissionRequest { request_nonce: [0x24; 32], ..req_d0 };
+        assert_eq!(v2.verify_presentation(&g_rec, &req_d0_dup, &p_d0, "goldman.example", Some("Trading eligibility"), t0 + 3, &s_live0), Err(PermissionReject::PeriodAlreadyUsed));
+        // Unrelated pool append + spend before Day 1
+        cm_tree.append_bundle(zero_digest_at(0), zero_digest_at(0), zero_digest_at(0));
+        imt_fresh.insert(sha256_slices(&[b"other|", &[1]])).unwrap();
+        let s_live1 = PermissionSnapshot { slot: 200, cm_root: cm_tree.root_bytes(), nf_root: imt_fresh.root() };
+        let inputs_after = [
+            InputNoteWitness { eph: dec.eph, amount: dec.amount, blind: dec.blind4, leaf_idx: 0, merkle_siblings: cm_tree.path(0), is_dummy: false },
+            inputs[1].clone(),
+        ];
+        let req_d1 = ProofPermissionRequest {
+            grant_id: g_rec.grant_id,
+            request_nonce: [0x25; 32],
+            period_index: 1,
+            issued_at_sec: t0 + day,
+            not_before_sec: t0 + day,
+            expires_at_sec: t0 + day + 300,
+            snapshot: s_live1,
+        };
+        let p_d1 = generate_mode3_threshold_proof_with_imt(w.spend_sk, asset, inputs_after.clone(), cm_tree.root(), &imt_fresh, g_rec.min_amount, compute_permission_challenge(&g_rec, &req_d1), [2; 32]).unwrap();
+        assert_eq!(v2.verify_presentation(&g_rec, &req_d1, &p_d1, "goldman.example", Some("Trading eligibility"), t0 + day + 5, &s_live1), Ok(()));
+        // Day 30 expired
+        let req_d30 = ProofPermissionRequest {
+            grant_id: g_rec.grant_id,
+            request_nonce: [0x26; 32],
+            period_index: 30,
+            issued_at_sec: t0 + 30 * day,
+            not_before_sec: t0 + 30 * day,
+            expires_at_sec: t0 + 30 * day + 300,
+            snapshot: s_live1,
+        };
+        assert_eq!(validate_permission_policy(&g_rec, &req_d30, "goldman.example", Some("Trading eligibility"), t0 + 30 * day, &s_live1), Err(PermissionReject::GrantExpired));
+
+        // Mode 6: Limited uses across sparse days (Day 0, Day 2, Day 5 accepted; 4th check on Day 6 returns LimitReached!)
+        let g_lim = ProofPermissionGrant {
+            grant_id: [0x33; 32],
+            valid_from_sec: t0,
+            valid_until_sec: Some(t0 + 7 * day),
+            cadence_sec: day,
+            max_uses: Some(3),
+            revoked_at_sec: None,
+            ..grant.clone()
+        };
+        for (idx, d_off) in [0u64, 2, 5].into_iter().enumerate() {
+            let r = ProofPermissionRequest {
+                grant_id: g_lim.grant_id,
+                request_nonce: [0x40 + idx as u8; 32],
+                period_index: d_off,
+                issued_at_sec: t0 + d_off * day,
+                not_before_sec: t0 + d_off * day,
+                expires_at_sec: t0 + d_off * day + 300,
+                snapshot: s_live1,
+            };
+            let pr = generate_mode3_threshold_proof_with_imt(w.spend_sk, asset, inputs_after.clone(), cm_tree.root(), &imt_fresh, g_lim.min_amount, compute_permission_challenge(&g_lim, &r), [10 + idx as u8; 32]).unwrap();
+            assert_eq!(v2.verify_presentation(&g_lim, &r, &pr, "goldman.example", Some("Trading eligibility"), t0 + d_off * day + 2, &s_live1), Ok(()));
+        }
+        let r_4th = ProofPermissionRequest {
+            grant_id: g_lim.grant_id,
+            request_nonce: [0x49; 32],
+            period_index: 6,
+            issued_at_sec: t0 + 6 * day,
+            not_before_sec: t0 + 6 * day,
+            expires_at_sec: t0 + 6 * day + 300,
+            snapshot: s_live1,
+        };
+        assert_eq!(v2.verify_presentation(&g_lim, &r_4th, &p_d1, "goldman.example", Some("Trading eligibility"), t0 + 6 * day + 2, &s_live1), Err(PermissionReject::LimitReached));
+
+        // Mode 7: Historical as-of snapshot (pinned to s_live0 even after pool changed to s_live1!)
+        let g_hist = ProofPermissionGrant {
+            grant_id: [0x55; 32],
+            snapshot_kind: SnapshotKind::Historical,
+            historical_snapshot: Some(s_live0),
+            cadence_sec: 0,
+            max_uses: Some(1),
+            revoked_at_sec: None,
+            ..grant.clone()
+        };
+        let req_hist = ProofPermissionRequest {
+            grant_id: g_hist.grant_id,
+            request_nonce: [0x56; 32],
+            period_index: 0,
+            issued_at_sec: t0 + day,
+            not_before_sec: t0 + day,
+            expires_at_sec: t0 + day + 300,
+            snapshot: s_live0,
+        };
+        assert_eq!(validate_permission_policy(&g_hist, &req_hist, "goldman.example", Some("Trading eligibility"), t0 + day + 1, &s_live1), Err(PermissionReject::SnapshotMismatch));
+        assert_eq!(validate_permission_policy(&g_hist, &req_hist, "goldman.example", Some("Trading eligibility"), t0 + day + 1, &s_live0), Ok(()));
+
+        // Mode 10: Ongoing until revoked (still valid 400 days later, blocked immediately upon revocation)
+        let mut g_ongoing = ProofPermissionGrant {
+            grant_id: [0x66; 32],
+            valid_from_sec: t0,
+            valid_until_sec: None,
+            cadence_sec: day,
+            max_uses: None,
+            revoked_at_sec: None,
+            ..grant.clone()
+        };
+        let req_400 = ProofPermissionRequest {
+            grant_id: g_ongoing.grant_id,
+            request_nonce: [0x67; 32],
+            period_index: 400,
+            issued_at_sec: t0 + 400 * day,
+            not_before_sec: t0 + 400 * day,
+            expires_at_sec: t0 + 400 * day + 300,
+            snapshot: s_live1,
+        };
+        assert_eq!(validate_permission_policy(&g_ongoing, &req_400, "goldman.example", Some("Trading eligibility"), t0 + 400 * day + 1, &s_live1), Ok(()));
+        g_ongoing.revoked_at_sec = Some(t0 + 400 * day + 10);
+        assert_eq!(validate_permission_policy(&g_ongoing, &req_400, "goldman.example", Some("Trading eligibility"), t0 + 400 * day + 12, &s_live1), Err(PermissionReject::Revoked));
     }
 }

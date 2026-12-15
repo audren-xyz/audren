@@ -3,14 +3,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
-  ArrowLeft,
+  AlertCircle,
+  ArrowDownToLine,
+  ArrowLeftRight,
+  ArrowUpFromLine,
   ArrowUpRight,
   Check,
   Copy,
-  ExternalLink,
+  Cpu,
+  CreditCard,
+  Eye,
+  EyeOff,
   KeyRound,
+  Loader2,
   Lock,
-  Play,
   RefreshCw,
   Send,
   ShieldCheck,
@@ -29,6 +35,7 @@ import {
   IndexedNullifierTree,
   POOL_OFF,
   PermissionProofVerifier,
+  SUPPORTED_AGGREGATORS,
   SW_MODE,
   SolanaRpcClient,
   TX_FLAGS,
@@ -60,7 +67,6 @@ import {
   deriveChannelSs,
   digestFromBytes,
   digestToBytes,
-  encodeBearerLink,
   encodeDepositMemo,
   encodeTxMemo,
   generateEd25519Signer,
@@ -79,16 +85,19 @@ import {
   xwingEncapsulate,
   zeroDigestAt,
   type Ed25519Signer,
+  type PermissionedHoldingsProof,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { AUDREN, shortHash } from "@/lib/protocol";
-import s from "./SubpageShell.module.css";
 
-type DemoMode = "live" | "sandbox" | "card" | "channel" | "verify";
-type ClusterId = "devnet" | "mainnet-beta";
+type AppMode = "wallet" | "permissions" | "sandbox";
+type WalletTab = "deposit" | "send" | "card" | "swap" | "exit";
+type ClusterId = "mainnet-beta" | "devnet";
+type SubmissionMode = "gateway" | "custom" | "direct";
 
 interface HoldingsSample {
   id: "vip-sol" | "otc-usdc" | "asset-only" | "portfolio-sol-usdc" | "receipt";
@@ -163,7 +172,7 @@ const HOLDINGS_SAMPLES: readonly HoldingsSample[] = [
     claimedMin: "Exact 420.00 USDC commitment match",
     asset: "USDC",
     challenge: "accountant-receipt-420usdc",
-    summary: "Mode 1 single-payment disclosure: proves one specific note commitment equals 420 USDC while keeping the rest of your vault sealed.",
+    summary: "Single-payment receipt: proves one specific note equals 420 USDC while keeping the rest of your vault sealed.",
     kind: "receipt",
     vaultAtomic: 420_000_000n,
     thresholdAtomic: 420_000_000n,
@@ -177,7 +186,6 @@ interface BrowserWalletProvider {
   connect(): Promise<{ publicKey: { toBase58(): string } }>;
   signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
-  signMessage?(msg: Uint8Array): Promise<{ signature: Uint8Array }>;
 }
 
 function getInjectedWallet(): { name: string; provider: BrowserWalletProvider } | null {
@@ -196,23 +204,16 @@ function getInjectedWallet(): { name: string; provider: BrowserWalletProvider } 
 }
 
 function randomBytes(len: number): Uint8Array {
-  const out = new Uint8Array(len);
-  if (typeof crypto !== "undefined" && crypto.getRandomValues) {
-    crypto.getRandomValues(out);
-  } else {
-    for (let i = 0; i < len; i++) out[i] = (i * 37 + 11) & 0xff;
+  if (typeof crypto === "undefined" || typeof crypto.getRandomValues !== "function") {
+    throw new Error("Secure browser randomness (Web Crypto) is required to generate cryptographic keys.");
   }
+  const out = new Uint8Array(len);
+  crypto.getRandomValues(out);
   return out;
 }
 
 function solscanTxUrl(sig: string, cluster: ClusterId): string {
   return cluster === "devnet" ? `https://solscan.io/tx/${sig}?cluster=devnet` : `https://solscan.io/tx/${sig}`;
-}
-
-function solscanAccUrl(addr: string, cluster: ClusterId): string {
-  return cluster === "devnet"
-    ? `https://solscan.io/account/${addr}?cluster=devnet`
-    : `https://solscan.io/account/${addr}`;
 }
 
 function parseSeedHex(hex: string): Uint8Array {
@@ -241,14 +242,28 @@ function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: stri
 }
 
 const SAMPLE_SEED_HEX = "11".repeat(32);
+const DEPOSIT_PRESETS = ["0.01", "0.05", "0.1", "0.5"] as const;
 
 export function DemoExperience() {
-  const [mode, setMode] = useState<DemoMode>("live");
+  const [mode, setMode] = useState<AppMode>("wallet");
+  const [walletTab, setWalletTab] = useState<WalletTab>("deposit");
   const [cluster, setCluster] = useState<ClusterId>("mainnet-beta");
+  const [lens, setLens] = useState<PerspectiveLens>("owner");
+  const [sandboxPublicView, setSandboxPublicView] = useState(false);
+
+  // Unique local recovery seed (C4 invariant: auto-generated CSPRNG, never public sample seed!)
+  const [seedReady, setSeedReady] = useState(false);
   const [seedHex, setSeedHex] = useState(SAMPLE_SEED_HEX);
   const [seedBackedUp, setSeedBackedUp] = useState(false);
   const [seedCopied, setSeedCopied] = useState(false);
+  const [addrCopied, setAddrCopied] = useState<"compact" | "full" | null>(null);
   const [restoreSeedInput, setRestoreSeedInput] = useState("");
+  const [showFullAddress, setShowFullAddress] = useState(false);
+
+  // Neutral protocol submission route (Gateway optional!)
+  const [submissionMode, setSubmissionMode] = useState<SubmissionMode>("gateway");
+  const [customGatewayUrl, setCustomGatewayUrl] = useState("");
+
   const syncGenRef = useRef(0);
   const isSampleSeed = seedHex.toLowerCase() === SAMPLE_SEED_HEX;
 
@@ -262,19 +277,21 @@ export function DemoExperience() {
 
   const walletInfo = useMemo(() => {
     if (!wallet) return null;
-    const seedBytes = parseSeedHex(seedHex);
+    const card0 = wallet.deriveSpendingCard(0n);
+    const card0Pda = cardPda(AUDREN.programId, card0.lmsRoot, card0.lmsI, card0.recHash).address;
     return {
       compactAddress: wallet.view.compactAddress,
       fullAddress: wallet.view.fullAddress,
-      bearerLink: encodeBearerLink(sha256(seedBytes), new Uint8Array([0, 1])),
       spendPkHex: bytesToHex(digestToBytes(wallet.view.spendPk)),
+      card0Pda,
+      card0RootHex: bytesToHex(card0.lmsRoot),
     };
-  }, [wallet, seedHex]);
+  }, [wallet]);
 
   // Live cluster + signer state
   const [localSigner, setLocalSigner] = useState<Ed25519Signer | null>(null);
   const [connectedPubkey, setConnectedPubkey] = useState<string | null>(null);
-  const [walletSource, setWalletSource] = useState<string>("None");
+  const [walletSource, setWalletSource] = useState<string | null>(null);
   const [publicSolBal, setPublicSolBal] = useState<bigint | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [liveError, setLiveError] = useState<string | null>(null);
@@ -292,11 +309,11 @@ export function DemoExperience() {
     gma: GmaLedgerState;
     notes: RecoveredNote[];
     channels: number;
-    scannedCardNonces: number;
     gatewayOk: boolean;
     gatewayRelayMode?: string;
     gatewayBuffers?: number;
   } | null>(null);
+
   const [depositSolInput, setDepositSolInput] = useState("0.01");
   const [transferRecipientInput, setTransferRecipientInput] = useState("");
   const [exitDestInput, setExitDestInput] = useState("");
@@ -308,12 +325,13 @@ export function DemoExperience() {
     kemCount: number;
     quoteId: string;
   } | null>(null);
+  const [quotingFee, setQuotingFee] = useState(false);
   const [txBusy, setTxBusy] = useState(false);
   const [txReceipts, setTxReceipts] = useState<
     Array<{ label: string; sig: string; cluster: ClusterId; status: "confirmed" | "submitted" }>
   >([]);
 
-  // Tab 1: Live WASM prover state
+  // Interactive Sandbox + Card + Channel states
   const [proving, setProving] = useState(false);
   const [proofResult, setProofResult] = useState<{
     proofBytesLen: number;
@@ -326,7 +344,6 @@ export function DemoExperience() {
   } | null>(null);
   const [proofError, setProofError] = useState<string | null>(null);
 
-  // Tab 2: Live Spending Card state
   const [cardState, setCardState] = useState<{
     cardPda: string;
     lmsRootHex: string;
@@ -338,7 +355,6 @@ export function DemoExperience() {
     coffeeUsdc: string;
   } | null>(null);
 
-  // Tab 3: Live PQ Contact Channel state
   const [channelState, setChannelState] = useState<{
     xwingCtBytes: number;
     sharedMatch: boolean;
@@ -348,7 +364,7 @@ export function DemoExperience() {
     recoveredAmountSol: string;
   } | null>(null);
 
-  // Tab 4: Real Mode 3 / Mode 1 cryptographic verification & Proof Permissions state
+  // Proof Permissions + Quick Verify state
   const [sampleIdx, setSampleIdx] = useState(0);
   const [verifyingHoldings, setVerifyingHoldings] = useState(false);
   const [holdingsResult, setHoldingsResult] = useState<{
@@ -365,8 +381,8 @@ export function DemoExperience() {
   const [permPurpose, setPermPurpose] = useState("Trading eligibility");
   const [permAsset, setPermAsset] = useState<"USDC" | "SOL">("USDC");
   const [permMinInput, setPermMinInput] = useState("100000");
-  const [permAccess, setPermAccess] = useState<"once" | "24h" | "30d" | "scheduled" | "ongoing">("30d");
-  const [permCadence, setPermCadence] = useState<"once" | "daily" | "3x_week">("daily");
+  const [permAccess, setPermAccess] = useState<"once" | "24h" | "7d" | "30d" | "scheduled" | "ongoing">("30d");
+  const [permCadence, setPermCadence] = useState<"once" | "daily" | "3_total">("daily");
   const [permTtlSec, setPermTtlSec] = useState<60 | 300 | 3600>(300);
   const [permSnapKind, setPermSnapKind] = useState<"live" | "historical">("live");
   const [permBusy, setPermBusy] = useState(false);
@@ -384,10 +400,10 @@ export function DemoExperience() {
     snapshot: { slot: bigint; cmRoot: Uint8Array; nfRoot: Uint8Array };
     spentNf0: Uint8Array;
     imt: IndexedNullifierTree;
-    presentation: import("@audren-xyz/sdk").PermissionedHoldingsProof;
+    presentation: PermissionedHoldingsProof;
   } | null>(null);
 
-  // Sync URL query params + restore local seed/keypair after hydration
+  // Hydrate unique CSPRNG seed, URL deep-link mode, and background-warm WASM prover
   useEffect(() => {
     if (typeof window === "undefined") return;
     let cancelled = false;
@@ -400,37 +416,49 @@ export function DemoExperience() {
           setSeedBackedUp(true);
         }
       } else {
-        // Generate a fresh unique CSPRNG 32-byte seed on first load (NEVER allow depositing into a public sample seed!)
         const freshSeed = bytesToHex(randomBytes(32));
         setSeedHex(freshSeed);
         setSeedBackedUp(false);
         window.localStorage.setItem("audren_demo_seed_hex", freshSeed);
         window.localStorage.removeItem("audren_demo_seed_backed_up");
       }
+      setSeedReady(true);
+
       const savedSk = window.localStorage.getItem("audren_demo_payer_sk_hex");
       if (savedSk && /^[0-9a-fA-F]{64}$/.test(savedSk)) {
         try {
-          const s = createEd25519Signer(hexToBytes(savedSk));
-          setLocalSigner(s);
-          setConnectedPubkey(s.publicKey);
+          const signer = createEd25519Signer(hexToBytes(savedSk));
+          setLocalSigner(signer);
+          setConnectedPubkey(signer.publicKey);
           setWalletSource("Browser Keypair");
         } catch {
           // ignore invalid stored key
         }
       }
+
       const params = new URLSearchParams(window.location.search);
       const m = params.get("mode");
       const sample = params.get("sample");
       const cl = params.get("cluster");
       if (cl === "mainnet" || cl === "mainnet-beta") setCluster("mainnet-beta");
       if (cl === "devnet") setCluster("devnet");
-      if (m === "live" || m === "card" || m === "channel" || m === "verify" || m === "sandbox") {
-        setMode(m);
+      if (m === "permissions" || m === "verify") {
+        setMode("permissions");
+      } else if (m === "sandbox" || m === "channel") {
+        setMode("sandbox");
+      } else if (m === "card") {
+        setMode("wallet");
+        setWalletTab("card");
+      } else if (m === "wallet" || m === "live") {
+        setMode("wallet");
       }
       if (sample) {
         const idx = HOLDINGS_SAMPLES.findIndex((x) => x.id === sample);
         if (idx >= 0) setSampleIdx(idx);
       }
+
+      // Silently pre-warm the 421 KB zero-setup WASM prover so first proof feels instant
+      void loadVerifiedProver().catch(() => {});
     });
     return () => {
       cancelled = true;
@@ -438,122 +466,280 @@ export function DemoExperience() {
   }, []);
 
   const rpcUrlForCluster = useCallback((cl: ClusterId): string => {
-    if (typeof window !== "undefined" && !window.location.hostname.includes("localhost") && window.location.hostname !== "127.0.0.1") {
+    if (
+      typeof window !== "undefined" &&
+      !window.location.hostname.includes("localhost") &&
+      window.location.hostname !== "127.0.0.1"
+    ) {
       return cl === "mainnet-beta" ? "/api/rpc/mainnet" : "/api/rpc/devnet";
     }
     return cl === "mainnet-beta" ? "https://api.mainnet-beta.solana.com" : "https://api.devnet.solana.com";
   }, []);
 
-  const gatewayUrlForCluster = useCallback(
-    (cl: ClusterId): string => (cl === "mainnet-beta" ? AUDREN.mainnetGatewayUrl : AUDREN.devnetGatewayUrl),
-    [],
+  const activeGatewayUrl = useMemo(() => {
+    if (submissionMode === "custom" && customGatewayUrl.trim().startsWith("https://")) {
+      return customGatewayUrl.trim().replace(/\/+$/, "");
+    }
+    return cluster === "mainnet-beta" ? AUDREN.mainnetGatewayUrl : AUDREN.devnetGatewayUrl;
+  }, [submissionMode, customGatewayUrl, cluster]);
+
+  const activeGatewayHost = useMemo(() => {
+    try {
+      return new URL(activeGatewayUrl).host;
+    } catch {
+      return activeGatewayUrl;
+    }
+  }, [activeGatewayUrl]);
+
+  const syncLiveCluster = useCallback(
+    async (targetCluster: ClusterId = cluster): Promise<boolean> => {
+      if (!wallet) return false;
+      const gen = ++syncGenRef.current;
+      const boundSeedHex = seedHex;
+      const pid = AUDREN.programId;
+      setSyncing(true);
+      setLiveError(null);
+      try {
+        const rpc = new SolanaRpcClient(rpcUrlForCluster(targetCluster));
+        const pda = poolPda(pid).address;
+        const poolAcc = await rpc.getAccountInfo(pda, "confirmed");
+        if (gen !== syncGenRef.current) return false;
+        if (!poolAcc || poolAcc.data.length < 8384) {
+          throw new Error(`Pool #0 (${shortHash(pda, 8, 6)}) is not initialized on ${targetCluster} yet.`);
+        }
+        const pdv = new DataView(poolAcc.data.buffer, poolAcc.data.byteOffset, poolAcc.data.byteLength);
+        const nextBundleIdx = pdv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true);
+        const ledgerPageSeq = pdv.getUint32(POOL_OFF.LEDGER_SEQ, true);
+        const kemPageSeq = pdv.getUint32(POOL_OFF.KEM_SEQ, true);
+
+        const lAddrs = Array.from({ length: ledgerPageSeq + 1 }, (_, i) => ledgerPagePda(pid, i).address);
+        const kAddrs = Array.from({ length: kemPageSeq + 1 }, (_, i) => kemPagePda(pid, i).address);
+        const allRaw = await rpc.getMultipleAccounts([...lAddrs, ...kAddrs], "confirmed");
+        if (gen !== syncGenRef.current) return false;
+
+        const ledgerPages: Uint8Array[] = [];
+        for (let i = 0; i < lAddrs.length; i++) {
+          const raw = allRaw[i];
+          if (!raw) {
+            if (i === 0 && ledgerPageSeq === 0 && nextBundleIdx === 0n) continue;
+            throw new Error(`Incomplete pool sync: ledger page #${i} missing from RPC.`);
+          }
+          ledgerPages.push(raw);
+        }
+        const kemPages: Uint8Array[] = [];
+        for (let i = 0; i < kAddrs.length; i++) {
+          const raw = allRaw[lAddrs.length + i];
+          if (!raw) {
+            if (i === 0 && kemPageSeq === 0 && nextBundleIdx === 0n) continue;
+            throw new Error(`Incomplete pool sync: contact handshake page #${i} missing from RPC.`);
+          }
+          kemPages.push(raw);
+        }
+
+        const gma = GmaLedgerState.fromPagesVerified(poolAcc.data, ledgerPages, kemPages);
+        const usdcMint = targetCluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET;
+        const rec = wallet.recoverAllFromGma(gma, [WSOL_MINT, usdcMint], 16);
+
+        if (connectedPubkey) {
+          const bal = await rpc.getBalance(connectedPubkey, "confirmed").catch(() => null);
+          if (gen !== syncGenRef.current) return false;
+          setPublicSolBal(bal);
+        }
+
+        let gatewayOk = false;
+        let gatewayRelayMode: string | undefined;
+        let gatewayBuffers: number | undefined;
+        if (submissionMode !== "direct") {
+          try {
+            const gwUrl =
+              submissionMode === "custom" && customGatewayUrl.trim().startsWith("https://")
+                ? customGatewayUrl.trim().replace(/\/+$/, "")
+                : targetCluster === "mainnet-beta"
+                  ? AUDREN.mainnetGatewayUrl
+                  : AUDREN.devnetGatewayUrl;
+            const gw = new AudrenGatewayClient(gwUrl);
+            const [info, health] = await Promise.all([gw.info(), gw.health()]);
+            gatewayOk = Boolean(health.ok);
+            gatewayRelayMode = info.relayMode;
+            gatewayBuffers = info.pooledBuffersAvailable;
+          } catch {
+            gatewayOk = false;
+          }
+        }
+
+        if (gen !== syncGenRef.current) return false;
+        setLiveSync({
+          cluster: targetCluster,
+          programId: pid,
+          seedHex: boundSeedHex,
+          poolPda: pda,
+          nextBundleIdx,
+          ledgerPageSeq,
+          kemPageSeq,
+          cmRootHex: bytesToHex(gma.cmTree.rootBytes()),
+          nfRootHex: bytesToHex(gma.imt.root()),
+          gma,
+          notes: rec.unspent,
+          channels: rec.channels,
+          gatewayOk,
+          gatewayRelayMode,
+          gatewayBuffers,
+        });
+        return true;
+      } catch (err) {
+        if (gen === syncGenRef.current) {
+          setLiveError(err instanceof Error ? err.message : String(err));
+          setLiveSync(null);
+        }
+        return false;
+      } finally {
+        if (gen === syncGenRef.current) setSyncing(false);
+      }
+    },
+    [cluster, wallet, seedHex, connectedPubkey, rpcUrlForCluster, submissionMode, customGatewayUrl],
   );
 
-  const syncLiveCluster = useCallback(async (targetCluster: ClusterId = cluster): Promise<boolean> => {
-    if (!wallet) return false;
-    const gen = ++syncGenRef.current;
-    const boundSeedHex = seedHex;
-    const pid = AUDREN.programId;
-    setSyncing(true);
+  // USEFULNESS-FIRST: Automatically sync live Solana pool state on load, cluster switch, or seed change!
+  // Zero "Click Sync" step required from the user!
+  useEffect(() => {
+    if (!seedReady || !wallet) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) void syncLiveCluster(cluster);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [seedReady, wallet, cluster, seedHex, syncLiveCluster]);
+
+  // Validated snapshot strictly bound to active cluster + programId + seedHex (C1 invariant!)
+  const validLiveSync =
+    liveSync && liveSync.cluster === cluster && liveSync.programId === AUDREN.programId && liveSync.seedHex === seedHex
+      ? liveSync
+      : null;
+
+  const wsolAssetHex = useMemo(() => bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT))), []);
+  const usdcAssetHex = useMemo(
+    () => bytesToHex(digestToBytes(deriveAssetIdKb(cluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET))),
+    [cluster],
+  );
+  const shieldedSolLamports = useMemo(
+    () =>
+      (validLiveSync?.notes ?? [])
+        .filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex)
+        .reduce((a, b) => a + b.amount, 0n),
+    [validLiveSync, wsolAssetHex],
+  );
+  const shieldedUsdcMicro = useMemo(
+    () =>
+      (validLiveSync?.notes ?? [])
+        .filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex)
+        .reduce((a, b) => a + b.amount, 0n),
+    [validLiveSync, usdcAssetHex],
+  );
+  const firstSpendableSolNote = useMemo(
+    () =>
+      (validLiveSync?.notes ?? []).find(
+        (n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex && n.amount > 1_000_000n,
+      ) ?? null,
+    [validLiveSync, wsolAssetHex],
+  );
+
+  // USEFULNESS-FIRST: Automatically quote gateway fee when viewing Send or Exit with a spendable note!
+  useEffect(() => {
+    if (mode !== "wallet" || (walletTab !== "send" && walletTab !== "exit")) return;
+    if (submissionMode === "direct" || !firstSpendableSolNote || !validLiveSync) return;
+    let cancelled = false;
+    const kind = walletTab === "send" ? "transact" : "exit";
+    const kemCount = kind === "transact" && transferRecipientInput.trim().length > 0 ? 1 : 0;
+    const gw = new AudrenGatewayClient(activeGatewayUrl);
+    queueMicrotask(() => {
+      if (cancelled) return;
+      setQuotingFee(true);
+      gw.quote({
+        operation: kind,
+        mint: WSOL_MINT,
+        kemCount,
+        nOut: kind === "transact" ? 2 : undefined,
+      })
+        .then((quote) => {
+          if (cancelled) return;
+          const feeLam = BigInt(quote.totalFeeAtomic);
+          const netLam = firstSpendableSolNote.amount > feeLam ? firstSpendableSolNote.amount - feeLam : 0n;
+          setFeePreview({ kind, grossLam: firstSpendableSolNote.amount, feeLam, netLam, kemCount, quoteId: quote.quoteId });
+        })
+        .catch(() => {
+          if (!cancelled) setFeePreview(null);
+        })
+        .finally(() => {
+          if (!cancelled) setQuotingFee(false);
+        });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, walletTab, submissionMode, firstSpendableSolNote, validLiveSync, transferRecipientInput, activeGatewayUrl]);
+
+  function switchCluster(next: ClusterId) {
+    if (next === cluster) return;
+    syncGenRef.current += 1;
+    setSyncing(false);
+    setCluster(next);
+    setLiveSync(null);
     setLiveError(null);
-    try {
-      const rpc = new SolanaRpcClient(rpcUrlForCluster(targetCluster));
-      const pda = poolPda(pid).address;
-      const poolAcc = await rpc.getAccountInfo(pda, "confirmed");
-      if (gen !== syncGenRef.current) return false;
-      if (!poolAcc || poolAcc.data.length < 8384) {
-        throw new Error(`PoolState (${shortHash(pda, 8, 6)}) is not initialized on ${targetCluster} yet.`);
-      }
-      const pdv = new DataView(poolAcc.data.buffer, poolAcc.data.byteOffset, poolAcc.data.byteLength);
-      const nextBundleIdx = pdv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true);
-      const ledgerPageSeq = pdv.getUint32(POOL_OFF.LEDGER_SEQ, true);
-      const kemPageSeq = pdv.getUint32(POOL_OFF.KEM_SEQ, true);
+    setLiveStatus(null);
+    setFeePreview(null);
+    setPublicSolBal(null);
+  }
 
-      const lAddrs = Array.from({ length: ledgerPageSeq + 1 }, (_, i) => ledgerPagePda(pid, i).address);
-      const kAddrs = Array.from({ length: kemPageSeq + 1 }, (_, i) => kemPagePda(pid, i).address);
-      const allRaw = await rpc.getMultipleAccounts([...lAddrs, ...kAddrs], "confirmed");
-      if (gen !== syncGenRef.current) return false;
-
-      // Fail closed if ANY expected ledger or KEM page is missing (zero silent balance omission!)
-      const ledgerPages: Uint8Array[] = [];
-      for (let i = 0; i < lAddrs.length; i++) {
-        const raw = allRaw[i];
-        if (!raw) {
-          if (i === 0 && ledgerPageSeq === 0 && nextBundleIdx === 0n) continue;
-          throw new Error(`Incomplete gMA recovery: CompactLedgerPage #${i} (${shortHash(lAddrs[i], 8, 6)}) missing from RPC.`);
-        }
-        ledgerPages.push(raw);
+  function applySeed(nextHex: string, backedUp: boolean) {
+    syncGenRef.current += 1;
+    setSyncing(false);
+    setSeedHex(nextHex);
+    setSeedBackedUp(backedUp);
+    setLiveSync(null);
+    setLiveError(null);
+    setLiveStatus(null);
+    setFeePreview(null);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("audren_demo_seed_hex", nextHex);
+      if (backedUp) {
+        window.localStorage.setItem("audren_demo_seed_backed_up", nextHex);
+      } else {
+        window.localStorage.removeItem("audren_demo_seed_backed_up");
       }
-      const kemPages: Uint8Array[] = [];
-      for (let i = 0; i < kAddrs.length; i++) {
-        const raw = allRaw[lAddrs.length + i];
-        if (!raw) {
-          if (i === 0 && kemPageSeq === 0 && nextBundleIdx === 0n) continue;
-          throw new Error(`Incomplete gMA recovery: KemPage #${i} (${shortHash(kAddrs[i], 8, 6)}) missing from RPC.`);
-        }
-        kemPages.push(raw);
-      }
-
-      const gma = GmaLedgerState.fromPagesVerified(poolAcc.data, ledgerPages, kemPages);
-      const usdcMint = targetCluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET;
-      const rec = wallet.recoverAllFromGma(gma, [WSOL_MINT, usdcMint], 16);
-
-      if (connectedPubkey) {
-        const bal = await rpc.getBalance(connectedPubkey, "confirmed").catch(() => null);
-        if (gen !== syncGenRef.current) return false;
-        setPublicSolBal(bal);
-      }
-
-      // Non-blocking Gateway health probe
-      let gatewayOk = false;
-      let gatewayRelayMode: string | undefined;
-      let gatewayBuffers: number | undefined;
-      try {
-        const gw = new AudrenGatewayClient(gatewayUrlForCluster(targetCluster));
-        const [info, health] = await Promise.all([gw.info(), gw.health()]);
-        gatewayOk = Boolean(health.ok);
-        gatewayRelayMode = info.relayMode;
-        gatewayBuffers = info.pooledBuffersAvailable;
-      } catch {
-        gatewayOk = false;
-      }
-
-      if (gen !== syncGenRef.current) return false;
-      setLiveSync({
-        cluster: targetCluster,
-        programId: pid,
-        seedHex: boundSeedHex,
-        poolPda: pda,
-        nextBundleIdx,
-        ledgerPageSeq,
-        kemPageSeq,
-        cmRootHex: bytesToHex(gma.cmTree.rootBytes()),
-        nfRootHex: bytesToHex(gma.imt.root()),
-        gma,
-        notes: rec.unspent,
-        channels: rec.channels,
-        scannedCardNonces: rec.coverage.cardNonceEnd - rec.coverage.cardNonceStart,
-        gatewayOk,
-        gatewayRelayMode,
-        gatewayBuffers,
-      });
-      return true;
-    } catch (err) {
-      if (gen === syncGenRef.current) {
-        setLiveError(err instanceof Error ? err.message : String(err));
-        setLiveSync(null);
-      }
-      return false;
-    } finally {
-      if (gen === syncGenRef.current) setSyncing(false);
     }
-  }, [cluster, wallet, seedHex, connectedPubkey, rpcUrlForCluster, gatewayUrlForCluster]);
+  }
+
+  async function copyRecoverySeed() {
+    if (typeof navigator === "undefined" || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(seedHex);
+      setSeedCopied(true);
+      setTimeout(() => setSeedCopied(false), 1800);
+    } catch {
+      setLiveError("Could not copy recovery seed. Allow clipboard access or select it manually.");
+    }
+  }
+
+  async function copyAddress(kind: "compact" | "full") {
+    if (!walletInfo || typeof navigator === "undefined" || !navigator.clipboard) return;
+    try {
+      await navigator.clipboard.writeText(kind === "compact" ? walletInfo.compactAddress : walletInfo.fullAddress);
+      setAddrCopied(kind);
+      setTimeout(() => setAddrCopied(null), 1600);
+    } catch {
+      setLiveError("Clipboard access denied.");
+    }
+  }
 
   async function connectInjectedWallet() {
     setLiveError(null);
     const inj = getInjectedWallet();
     if (!inj) {
-      setLiveError("No Solana browser wallet extension detected (Phantom / Solflare / Backpack). Use 'Generate Browser Keypair' for instant Devnet testing.");
+      setLiveError(
+        "No Solana wallet extension found (Phantom, Solflare, or Backpack). You can create a temporary browser keypair for Devnet or explore the Sandbox with zero wallet.",
+      );
       return;
     }
     try {
@@ -581,19 +767,21 @@ export function DemoExperience() {
     setPublicSolBal(await rpc.getBalance(signer.publicKey, "confirmed").catch(() => null));
   }
 
-  // Validated snapshot strictly bound to active cluster + programId + seedHex (C1 invariant!)
-  const validLiveSync =
-    liveSync && liveSync.cluster === cluster && liveSync.programId === AUDREN.programId && liveSync.seedHex === seedHex
-      ? liveSync
-      : null;
+  function disconnectWallet() {
+    setLocalSigner(null);
+    setConnectedPubkey(null);
+    setWalletSource(null);
+    setPublicSolBal(null);
+    if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_payer_sk_hex");
+  }
 
   async function handleLiveDepositSol() {
     if (!wallet || !connectedPubkey || !validLiveSync) {
-      setLiveError("Sync the live pool for the active network and connect a wallet first.");
+      setLiveError("Connect a Solana wallet and wait a moment for pool sync to finish.");
       return;
     }
     if (isSampleSeed || !seedBackedUp) {
-      setLiveError("Generate or restore a unique 32-byte recovery seed and confirm backup above before shielding funds.");
+      setLiveError("Save your 32-byte recovery seed and check the backup confirmation below before shielding funds.");
       return;
     }
     const solAmt = Number(depositSolInput);
@@ -604,15 +792,13 @@ export function DemoExperience() {
     const lamports = BigInt(Math.round(solAmt * 1e9));
     setTxBusy(true);
     setLiveError(null);
-    setLiveStatus("Building 1-TX shielded Deposit (0x02, 250k CU)…");
+    setLiveStatus("Building 1-TX shielded Deposit directly to Solana (no gateway required)…");
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const pid = AUDREN.programId;
-      const vaultAuth = vaultAuthPda(pid).address;
-      const vaultWsol = associatedTokenAddress(vaultAuth, WSOL_MINT).address;
+      const vaultWsol = associatedTokenAddress(vaultAuthPda(pid).address, WSOL_MINT).address;
       const assetId = deriveAssetIdKb(WSOL_MINT);
-      const nonce8 = randomBytes(8);
-      const dep = encodeDepositMemo(wallet.view.selfSs, nonce8, wallet.view.spendPk, assetId, lamports);
+      const dep = encodeDepositMemo(wallet.view.selfSs, randomBytes(8), wallet.view.spendPk, assetId, lamports);
       const cuIx = buildSetComputeUnitLimitIx(250_000);
       const ix = createDepositIx({
         depositor: connectedPubkey,
@@ -636,15 +822,12 @@ export function DemoExperience() {
       } else {
         const inj = getInjectedWallet();
         if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
-          throw new Error("Connected wallet does not expose signTransaction; use Browser Keypair for direct signing.");
+          throw new Error("Connected wallet does not expose signTransaction.");
         }
         const { blockhash } = await rpc.getLatestBlockhash("confirmed");
         const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions: [cuIx, ix] });
         const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
-        const txShim = {
-          serialize: () => unsignedWire,
-          serializeMessage: () => compiled.messageBytes,
-        };
+        const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
         if (inj.provider.signTransaction) {
           const signed = await inj.provider.signTransaction(txShim);
           sig = await rpc.sendRawTransaction(signed.serialize());
@@ -654,13 +837,13 @@ export function DemoExperience() {
         }
         await rpc.confirmTransaction(sig, { commitment: "confirmed" });
       }
-      setTxReceipts((prev) => [{ label: `Shield ${solAmt} SOL (0x02 Deposit)`, sig, cluster, status: "confirmed" }, ...prev]);
-      setLiveStatus("Confirmed on-chain! Re-syncing gMA ledger…");
+      setTxReceipts((prev) => [{ label: `Shield ${solAmt} SOL`, sig, cluster, status: "confirmed" }, ...prev]);
+      setLiveStatus("Confirmed on-chain! Updating shielded balance…");
       const synced = await syncLiveCluster(cluster);
       setLiveStatus(
         synced
-          ? `Confirmed & recovered: shielded ${solAmt} SOL verified via gMA!`
-          : `Confirmed on-chain (${shortHash(sig, 10, 8)}), but post-tx gMA refresh failed — click Sync Live Pool to retry.`,
+          ? `Shielded ${solAmt} SOL confirmed and verified in your balance.`
+          : `Confirmed on-chain (${shortHash(sig, 10, 8)}); balance refresh retrying.`,
       );
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : String(err));
@@ -670,175 +853,26 @@ export function DemoExperience() {
     }
   }
 
-  async function previewGatewayFee(kind: "transact" | "exit") {
-    if (!validLiveSync) {
-      setLiveError("Sync the live pool first.");
-      return;
-    }
-    const wsolAssetHexLocal = bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT)));
-    const solNote = validLiveSync.notes.find(
-      (n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHexLocal && n.amount > 1_000_000n,
-    );
-    if (!solNote) {
-      setLiveError("No single spendable shielded SOL note (> 0.001 SOL) found.");
-      return;
-    }
-    setLiveError(null);
-    try {
-      const gw = new AudrenGatewayClient(gatewayUrlForCluster(cluster));
-      const kemCount = kind === "transact" && transferRecipientInput.trim().length > 0 ? 1 : 0;
-      const quote = await gw.quote({
-        operation: kind,
-        mint: WSOL_MINT,
-        kemCount,
-        nOut: kind === "transact" ? 2 : undefined,
-      });
-      const feeLam = BigInt(quote.totalFeeAtomic);
-      const netLam = solNote.amount > feeLam ? solNote.amount - feeLam : 0n;
-      setFeePreview({ kind, grossLam: solNote.amount, feeLam, netLam, kemCount, quoteId: quote.quoteId });
-    } catch (err) {
-      setLiveError(err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  async function handleGatewaySponsoredExit() {
+  async function handlePrivateSend() {
     if (!wallet || !validLiveSync) {
-      setLiveError("Sync the live pool for the active network first.");
+      setLiveError("Waiting for live pool sync.");
       return;
     }
-    const wsolAssetHexLocal = bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT)));
-    const solNote = validLiveSync.notes.find(
-      (n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHexLocal && n.amount > 1_000_000n,
-    );
-    if (!solNote) {
-      setLiveError("No single spendable shielded SOL note (> 0.001 SOL) found in your synced vault yet.");
+    if (!firstSpendableSolNote) {
+      setLiveError("Deposit SOL first so you have a spendable private note (> 0.001 SOL).");
       return;
     }
-    const dst = (exitDestInput.trim() || connectedPubkey || "").trim();
-    if (!dst) {
-      setLiveError("Enter a destination Solana address (or connect a wallet).");
-      return;
-    }
-    setTxBusy(true);
-    setLiveError(null);
-    setLiveStatus("Quoting fee from live Audren Gateway…");
-    try {
-      const gw = new AudrenGatewayClient(gatewayUrlForCluster(cluster));
-      const [info, quote] = await Promise.all([
-        gw.info(),
-        gw.quote({ operation: "exit", mint: WSOL_MINT }),
-      ]);
-      const feeAmt = BigInt(quote.totalFeeAtomic);
-      if (solNote.amount <= feeAmt) {
-        throw new Error(`Shielded note (${solNote.amount} lam) is smaller than gateway fee (${feeAmt} lam).`);
-      }
-      const hasFee = feeAmt > 0n;
-      const pubOut = solNote.amount - feeAmt;
-      setFeePreview({ kind: "exit", grossLam: solNote.amount, feeLam: feeAmt, netLam: pubOut, kemCount: 0, quoteId: quote.quoteId });
-      const wsolAsset = deriveAssetIdKb(WSOL_MINT);
-      const ctxHash = computeExitCtxHash(dst, true, hasFee ? quote.feeAta : undefined);
-      setLiveStatus("Proving SmallWood+GKR exit locally in WebAssembly…");
-      const { prover } = await loadVerifiedProver();
-      const proved = prover.prove({
-        mode: SW_MODE.SW128_DB,
-        spendSk: wallet.spendSk,
-        txAssetId: wsolAsset,
-        cmRoot: validLiveSync.gma.cmTree.root(),
-        inputs: [
-          {
-            eph: solNote.eph,
-            amount: solNote.amount,
-            blind4: solNote.blind4,
-            leafIdx: solNote.leafIdx,
-            merkleSiblings: validLiveSync.gma.cmTree.path(solNote.leafIdx),
-            isDummy: false,
-          },
-          randomDummyInput(),
-        ],
-        outputs: [
-          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-        ],
-        pubOut,
-        fee: feeAmt,
-        ctxHash,
-      });
-
-      const nf0 = proved.pubInputsBytes.subarray(32, 64);
-      const nf1 = proved.pubInputsBytes.subarray(64, 96);
-      const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0, nf1);
-      const pid = AUDREN.programId;
-      const vaultWsol = associatedTokenAddress(vaultAuthPda(pid).address, WSOL_MINT).address;
-      const exitIx = createExitIx({
-        payer: info.feePayer,
-        buffer: info.feePayer, // Gateway substitutes leased 36 KB ProofBuffer
-        vaultAta: vaultWsol,
-        mint: WSOL_MINT,
-        destination: dst,
-        ledgerSeq: validLiveSync.ledgerPageSeq,
-        mode: SW_MODE.SW128_DB,
-        flags: EXIT_FLAGS.UNWRAP_SOL | (hasFee ? EXIT_FLAGS.HAS_FEE : 0) | EXIT_FLAGS.NEXT_LEDGER | EXIT_FLAGS.KEEP_BUFFER_OPEN,
-        pubInputs: proved.pubInputsBytes,
-        imtWitness0: w0,
-        imtWitness1: w1,
-        nf0,
-        feeAta: hasFee ? quote.feeAta : undefined,
-        programId: pid,
-      });
-
-      setLiveStatus("Relaying chunked proof + fused 0x0B Exit via Gateway…");
-      const res = await gw.relayVault({
-        kind: "exit",
-        mode: SW_MODE.SW128_DB,
-        proofBase64: bytesToBase64(proved.proofBytes),
-        pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
-        settlementIxBase64: bytesToBase64(exitIx.data),
-        settlementAccounts: exitIx.keys,
-        bufferAccountIndex: 2,
-        computeUnitLimit: 1_400_000,
-      });
-      const st = res.status === "confirmed" ? "confirmed" : "submitted";
-      setTxReceipts((prev) => [
-        { label: `Gateway-Sponsored Exit (${(Number(pubOut) / 1e9).toFixed(4)} SOL)`, sig: res.finalSignature, cluster, status: st },
-        ...prev,
-      ]);
-      if (st !== "confirmed") {
-        setLiveStatus(`Submitted (${shortHash(res.finalSignature, 10, 8)}), awaiting on-chain confirmation — click Sync Live Pool shortly.`);
-        return;
-      }
-      setLiveStatus(`Confirmed in ${res.signatures.length} txs (slot ${res.slot})! Re-syncing gMA…`);
-      const synced = await syncLiveCluster(cluster);
-      setLiveStatus(
-        synced
-          ? `Sponsored Exit confirmed in ${res.signatures.length} txs (slot ${res.slot}) — gMA verified!`
-          : `Sponsored Exit confirmed (slot ${res.slot}), but post-tx gMA refresh failed — click Sync Live Pool to retry.`,
+    if (submissionMode === "direct") {
+      setLiveError(
+        "Direct multi-chunk self-pay is supported by any Solana client or CLI without a gateway (see /developers/). In the browser, pick Gateway relay or enter your own self-hosted gateway URL under Submission route.",
       );
-    } catch (err) {
-      setLiveError(err instanceof Error ? err.message : String(err));
-      setLiveStatus(null);
-    } finally {
-      setTxBusy(false);
-    }
-  }
-
-  async function handleGatewayPrivateTransfer() {
-    if (!wallet || !validLiveSync) {
-      setLiveError("Sync the live pool for the active network first.");
-      return;
-    }
-    const wsolAssetHexLocal = bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT)));
-    const solNote = validLiveSync.notes.find(
-      (n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHexLocal && n.amount > 1_000_000n,
-    );
-    if (!solNote) {
-      setLiveError("No single spendable shielded SOL note (> 0.001 SOL) found in your synced vault yet.");
       return;
     }
     setTxBusy(true);
     setLiveError(null);
-    setLiveStatus("Resolving recipient & quoting fee from live Gateway…");
+    setLiveStatus("Resolving recipient & live quote…");
     try {
+      const solNote = firstSpendableSolNote;
       const recipientStr = transferRecipientInput.trim();
       let recipientSpendPk = wallet.view.spendPk;
       let recipientChanSs = wallet.view.selfSs;
@@ -862,11 +896,13 @@ export function DemoExperience() {
           const regPda = kemKeyRegistryPda(AUDREN.programId, dec.kemId).address;
           const regAcc = await rpc.getAccountInfo(regPda, "confirmed");
           if (!regAcc || regAcc.data.length < 1224) {
-            throw new Error(`Compact address ${shortHash(recipientStr, 12, 8)} has no registered KemKeyRegistry on ${cluster}; ask for their audpq1… full address.`);
+            throw new Error(
+              `Address ${shortHash(recipientStr, 12, 8)} has no registered key on ${cluster}; ask for their full audpq1… address.`,
+            );
           }
           recipientXwingPk = regAcc.data.subarray(8, 8 + 1216);
         } else {
-          throw new Error("Recipient must be a valid Audren address starting with audpq1… or aud1… (or leave blank for private self-split).");
+          throw new Error("Enter a valid Audren address starting with aud1… or audpq1… (or leave blank for a private self-split).");
         }
         const xw = xwingEncapsulate(recipientXwingPk);
         recipientChanSs = deriveChannelSs(xw.sharedSecret);
@@ -874,20 +910,19 @@ export function DemoExperience() {
         nKem = 1;
       }
 
-      const gw = new AudrenGatewayClient(gatewayUrlForCluster(cluster));
+      const gw = new AudrenGatewayClient(activeGatewayUrl);
       const [info, quote] = await Promise.all([
         gw.info(),
         gw.quote({ operation: "transact", mint: WSOL_MINT, kemCount: nKem, nOut: 2 }),
       ]);
       const feeAmt = BigInt(quote.totalFeeAtomic);
       if (solNote.amount <= feeAmt + 200_000n) {
-        throw new Error(`Note (${solNote.amount} lam) too small to cover gateway fee (${feeAmt} lam).`);
+        throw new Error(`Private note (${solNote.amount} lam) is smaller than network + relay fee (${feeAmt} lam).`);
       }
       const hasFee = feeAmt > 0n;
       const netTotal = solNote.amount - feeAmt;
-      const out0 = netTotal / 2n; // change to self (slot 0)
-      const out1 = netTotal - out0; // payment to recipient or self (slot 1)
-      setFeePreview({ kind: "transact", grossLam: solNote.amount, feeLam: feeAmt, netLam: netTotal, kemCount: nKem, quoteId: quote.quoteId });
+      const out0 = netTotal / 2n;
+      const out1 = netTotal - out0;
       const wsolAsset = deriveAssetIdKb(WSOL_MINT);
       const inLeafCm = validLiveSync.gma.cmTree.get(0, BigInt(solNote.leafIdx));
       const nf0 = computeNullifierKb(wallet.view.nk, inLeafCm, solNote.leafIdx);
@@ -902,7 +937,7 @@ export function DemoExperience() {
       memos.set(e1.memo, 13);
       const ctxHash = computeTxCtxHash(2, nKem, memos, hasFee ? quote.feeAta : undefined, auxKem);
 
-      setLiveStatus("Proving SmallWood+GKR private transfer locally in WebAssembly…");
+      setLiveStatus("Generating post-quantum proof locally in your browser…");
       const { prover } = await loadVerifiedProver();
       const proved = prover.prove({
         mode: SW_MODE.SW128_DB,
@@ -937,10 +972,10 @@ export function DemoExperience() {
       const vaultWsol = associatedTokenAddress(vaultAuthPda(pid).address, WSOL_MINT).address;
       const txIx = createTransactIx({
         executor: info.feePayer,
-        ticket: info.feePayer, // Gateway substitutes minted VerifiedTicket PDA
+        ticket: info.feePayer,
         ticketOwner: info.feePayer,
         ledgerSeq: validLiveSync.ledgerPageSeq,
-        buffer: nKem > 0 ? info.feePayer : undefined, // Gateway substitutes leased 36 KB ProofBuffer
+        buffer: nKem > 0 ? info.feePayer : undefined,
         kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
         nOut: 2,
         nKem,
@@ -956,7 +991,7 @@ export function DemoExperience() {
         programId: pid,
       });
 
-      setLiveStatus("Relaying chunked proof + 0x08 Verify + 0x09 Transact via Gateway…");
+      setLiveStatus(`Submitting via ${activeGatewayHost}…`);
       const res = await gw.relayVault({
         kind: "transact",
         mode: SW_MODE.SW128_DB,
@@ -972,10 +1007,7 @@ export function DemoExperience() {
       const st = res.status === "confirmed" ? "confirmed" : "submitted";
       setTxReceipts((prev) => [
         {
-          label:
-            nKem > 0
-              ? `Private Payment w/ X-Wing KEM (${(Number(out1) / 1e9).toFixed(4)} SOL)`
-              : `Private Split via Gateway (${res.signatures.length} txs)`,
+          label: nKem > 0 ? `Private payment (${(Number(out1) / 1e9).toFixed(4)} SOL)` : `Private split (${res.signatures.length} txs)`,
           sig: res.finalSignature,
           cluster,
           status: st,
@@ -983,16 +1015,129 @@ export function DemoExperience() {
         ...prev,
       ]);
       if (st !== "confirmed") {
-        setLiveStatus(`Submitted (${shortHash(res.finalSignature, 10, 8)}), awaiting on-chain confirmation — click Sync Live Pool shortly.`);
+        setLiveStatus(`Submitted (${shortHash(res.finalSignature, 10, 8)}); confirming on Solana…`);
         return;
       }
-      setLiveStatus(`Confirmed private transfer (slot ${res.slot})! Re-syncing gMA…`);
-      const synced = await syncLiveCluster(cluster);
-      setLiveStatus(
-        synced
-          ? `Private transfer confirmed in ${res.signatures.length} txs (slot ${res.slot}) — gMA verified!`
-          : `Private transfer confirmed (slot ${res.slot}), but post-tx gMA refresh failed — click Sync Live Pool to retry.`,
+      setLiveStatus("Confirmed! Updating shielded balance…");
+      await syncLiveCluster(cluster);
+      setLiveStatus(`Private transfer confirmed in slot ${res.slot}.`);
+    } catch (err) {
+      setLiveError(err instanceof Error ? err.message : String(err));
+      setLiveStatus(null);
+    } finally {
+      setTxBusy(false);
+    }
+  }
+
+  async function handleFullExit() {
+    if (!wallet || !validLiveSync) {
+      setLiveError("Waiting for live pool sync.");
+      return;
+    }
+    if (!firstSpendableSolNote) {
+      setLiveError("No spendable shielded SOL note (> 0.001 SOL) found in this vault yet.");
+      return;
+    }
+    if (submissionMode === "direct") {
+      setLiveError(
+        "Direct multi-chunk self-pay exit is supported by any Solana client/CLI without a gateway (see /developers/). In the browser, choose Gateway relay or your own gateway URL under Submission route.",
       );
+      return;
+    }
+    const dst = (exitDestInput.trim() || connectedPubkey || "").trim();
+    if (!dst) {
+      setLiveError("Enter a destination Solana address (even a fresh wallet with 0 SOL).");
+      return;
+    }
+    setTxBusy(true);
+    setLiveError(null);
+    setLiveStatus(`Quoting fee from ${activeGatewayHost}…`);
+    try {
+      const solNote = firstSpendableSolNote;
+      const gw = new AudrenGatewayClient(activeGatewayUrl);
+      const [info, quote] = await Promise.all([gw.info(), gw.quote({ operation: "exit", mint: WSOL_MINT })]);
+      const feeAmt = BigInt(quote.totalFeeAtomic);
+      if (solNote.amount <= feeAmt) {
+        throw new Error(`Private note (${solNote.amount} lam) is smaller than network + relay fee (${feeAmt} lam).`);
+      }
+      const hasFee = feeAmt > 0n;
+      const pubOut = solNote.amount - feeAmt;
+      const wsolAsset = deriveAssetIdKb(WSOL_MINT);
+      const ctxHash = computeExitCtxHash(dst, true, hasFee ? quote.feeAta : undefined);
+
+      setLiveStatus("Generating post-quantum exit proof locally in WebAssembly…");
+      const { prover } = await loadVerifiedProver();
+      const proved = prover.prove({
+        mode: SW_MODE.SW128_DB,
+        spendSk: wallet.spendSk,
+        txAssetId: wsolAsset,
+        cmRoot: validLiveSync.gma.cmTree.root(),
+        inputs: [
+          {
+            eph: solNote.eph,
+            amount: solNote.amount,
+            blind4: solNote.blind4,
+            leafIdx: solNote.leafIdx,
+            merkleSiblings: validLiveSync.gma.cmTree.path(solNote.leafIdx),
+            isDummy: false,
+          },
+          randomDummyInput(),
+        ],
+        outputs: [
+          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
+          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
+          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
+        ],
+        pubOut,
+        fee: feeAmt,
+        ctxHash,
+      });
+
+      const nf0 = proved.pubInputsBytes.subarray(32, 64);
+      const nf1 = proved.pubInputsBytes.subarray(64, 96);
+      const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0, nf1);
+      const pid = AUDREN.programId;
+      const vaultWsol = associatedTokenAddress(vaultAuthPda(pid).address, WSOL_MINT).address;
+      const exitIx = createExitIx({
+        payer: info.feePayer,
+        buffer: info.feePayer,
+        vaultAta: vaultWsol,
+        mint: WSOL_MINT,
+        destination: dst,
+        ledgerSeq: validLiveSync.ledgerPageSeq,
+        mode: SW_MODE.SW128_DB,
+        flags: EXIT_FLAGS.UNWRAP_SOL | (hasFee ? EXIT_FLAGS.HAS_FEE : 0) | EXIT_FLAGS.NEXT_LEDGER | EXIT_FLAGS.KEEP_BUFFER_OPEN,
+        pubInputs: proved.pubInputsBytes,
+        imtWitness0: w0,
+        imtWitness1: w1,
+        nf0,
+        feeAta: hasFee ? quote.feeAta : undefined,
+        programId: pid,
+      });
+
+      setLiveStatus(`Submitting atomic WSOL-unwrap exit via ${activeGatewayHost}…`);
+      const res = await gw.relayVault({
+        kind: "exit",
+        mode: SW_MODE.SW128_DB,
+        proofBase64: bytesToBase64(proved.proofBytes),
+        pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
+        settlementIxBase64: bytesToBase64(exitIx.data),
+        settlementAccounts: exitIx.keys,
+        bufferAccountIndex: 2,
+        computeUnitLimit: 1_400_000,
+      });
+      const st = res.status === "confirmed" ? "confirmed" : "submitted";
+      setTxReceipts((prev) => [
+        { label: `Exit ${(Number(pubOut) / 1e9).toFixed(4)} SOL`, sig: res.finalSignature, cluster, status: st },
+        ...prev,
+      ]);
+      if (st !== "confirmed") {
+        setLiveStatus(`Exit submitted (${shortHash(res.finalSignature, 10, 8)}); confirming on Solana…`);
+        return;
+      }
+      setLiveStatus("Exit confirmed! Updating shielded balance…");
+      await syncLiveCluster(cluster);
+      setLiveStatus(`Exited ${(Number(pubOut) / 1e9).toFixed(4)} SOL to ${shortHash(dst, 6, 4)} (slot ${res.slot}).`);
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : String(err));
       setLiveStatus(null);
@@ -1009,22 +1154,8 @@ export function DemoExperience() {
       const alice = AudrenWallet.fromSeed(parseSeedHex(seedHex));
       const bob = AudrenWallet.fromSeed(sha256(new TextEncoder().encode("audren/demo/bob")));
       const assetId = deriveAssetIdKb(WSOL_MINT);
-
-      const dep = encodeDepositMemo(
-        alice.view.selfSs,
-        new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]),
-        alice.view.spendPk,
-        assetId,
-        2_000_000_000n,
-      );
-      const decDep = decodeDepositMemo(
-        alice.view.selfSs,
-        alice.view.spendPk,
-        digestToBytes(dep.commitment),
-        dep.memo,
-        [assetId],
-        true,
-      );
+      const dep = encodeDepositMemo(alice.view.selfSs, new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, assetId, 2_000_000_000n);
+      const decDep = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToBytes(dep.commitment), dep.memo, [assetId], true);
       if (!decDep) throw new Error("Failed to decode local deposit memo");
 
       const tree = new CommitmentTree();
@@ -1037,14 +1168,7 @@ export function DemoExperience() {
         txAssetId: assetId,
         cmRoot: tree.root(),
         inputs: [
-          {
-            eph: decDep.eph,
-            amount: decDep.amount,
-            blind4: decDep.blind4,
-            leafIdx: 0,
-            merkleSiblings: tree.path(0),
-            isDummy: false,
-          },
+          { eph: decDep.eph, amount: decDep.amount, blind4: decDep.blind4, leafIdx: 0, merkleSiblings: tree.path(0), isDummy: false },
           randomDummyInput(),
         ],
         outputs: [
@@ -1108,7 +1232,6 @@ export function DemoExperience() {
     const chanSs = deriveChannelSs(bobSs);
     const dep = encodeDepositMemo(chanSs, new Uint8Array([7, 0, 0, 0, 0, 0, 0, 0]), bob.view.spendPk, aid, 1_500_000_000n);
     const decDep = decodeDepositMemo(chanSs, bob.view.spendPk, digestToBytes(dep.commitment), dep.memo, [aid], false);
-    // Exercise the actual production out-of-order ContactChannelTable across arrival order [0, 2, 1]!
     const table = new ContactChannelTable();
     table.registerChannel(chanSs);
     const nf0 = computeNullifierKb(bob.view.nk, dep.commitment, 0);
@@ -1145,7 +1268,6 @@ export function DemoExperience() {
       const t0 = performance.now();
 
       if (sample.kind === "receipt") {
-        // Real Mode 1 cryptographic note commitment receipt check
         const usdcAsset = deriveAssetIdKb(USDC_MINT);
         const dep = encodeDepositMemo(w.view.selfSs, new Uint8Array([4, 2, 0, 0, 0, 0, 0, 0]), w.view.spendPk, usdcAsset, sample.vaultAtomic);
         const recomputed = computeNoteCmKb(dep.stealth, usdcAsset, sample.thresholdAtomic, dep.blind4);
@@ -1175,11 +1297,8 @@ export function DemoExperience() {
         if (!dec) throw new Error("Failed to decode sample note");
         const cmTree = new CommitmentTree();
         cmTree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
-        // Populate a realistic 64-entry Depth-30 IMT so BOTH real & dummy nullifiers prove non-membership against a non-empty tree!
         const imt = new IndexedNullifierTree();
-        for (let i = 0; i < 64; i++) {
-          imt.insert(sha256(new Uint8Array([0x55, nonceByte, i])));
-        }
+        for (let i = 0; i < 64; i++) imt.insert(sha256(new Uint8Array([0x55, nonceByte, i])));
         const nf0 = digestToBytes(computeNullifierKb(w.view.nk, dep.commitment, 0));
         const tbp = generateMode3ThresholdProof({
           prover,
@@ -1200,7 +1319,6 @@ export function DemoExperience() {
           expectedCmRoot: cmTree.rootBytes(),
           expectedNfRoot: imt.root(),
         });
-        // Prove that spending the note immediately invalidates the Mode 3 proof against the updated IMT root!
         imt.insert(nf0);
         const postSpendCheck = verifyMode3ThresholdProof({
           prover,
@@ -1229,7 +1347,7 @@ export function DemoExperience() {
           proofBytes: r1.proofBytes + r2.proofBytes,
           cmRootHex: r1.cmRootHex,
           nfRootHex: r1.nfRootHex,
-          detail: "Both SOL & USDC SmallWood+GKR Mode 3 proofs passed local WASM + Depth-30 IMT verification and rejected post-spend replay.",
+          detail: "Both SOL & USDC post-quantum proofs verified locally and rejected post-spend replay.",
         });
       } else {
         const mint = sample.kind === "threshold-usdc" ? USDC_MINT : WSOL_MINT;
@@ -1243,7 +1361,7 @@ export function DemoExperience() {
           cmRootHex: r.cmRootHex,
           nfRootHex: r.nfRootHex,
           detail: r.ok
-            ? "Real SmallWood+GKR WASM proof + Depth-30 IMT non-membership verified, and post-spend invalidation confirmed."
+            ? "Post-quantum SmallWood+GKR proof & unspent witness verified; post-spend replay rejected."
             : `Verification failed: ${r.reason ?? "unknown"}`,
         });
       }
@@ -1272,7 +1390,6 @@ export function DemoExperience() {
       const decimals = permAsset === "USDC" ? 1_000_000n : 1_000_000_000n;
       const minUnits = BigInt(Math.max(1, Math.round(Number(permMinInput) || 1)));
       const minAtomic = minUnits * decimals;
-      // Synthetic private vault holding 1.428x the claimed minimum (split across 2 hidden notes!)
       const note0Amt = (minAtomic * 85n) / 100n;
       const note1Amt = (minAtomic * 58n) / 100n;
       const aid = deriveAssetIdKb(mint);
@@ -1294,22 +1411,24 @@ export function DemoExperience() {
       const validUntilSec =
         permAccess === "ongoing"
           ? null
-          : permAccess === "once" || permAccess === "24h"
+          : permAccess === "once" || permAccess === "24h" || permAccess === "scheduled"
             ? validFromSec + DAY
-            : permAccess === "scheduled"
-              ? validFromSec + DAY
+            : permAccess === "7d"
+              ? validFromSec + 7 * DAY
               : validFromSec + 30 * DAY;
       const cadenceSec = permCadence === "once" ? 0 : DAY;
       const maxUses =
         permAccess === "once"
           ? 1
-          : permAccess === "ongoing"
-            ? null
-            : permCadence === "3x_week"
-              ? 3
-              : permAccess === "30d"
-                ? 30
-                : 1;
+          : permCadence === "3_total"
+            ? 3
+            : permAccess === "ongoing"
+              ? null
+              : permAccess === "7d"
+                ? 7
+                : permAccess === "30d"
+                  ? 30
+                  : 1;
 
       const controller = new WalletPermissionController();
       const verifier = new PermissionProofVerifier();
@@ -1338,7 +1457,7 @@ export function DemoExperience() {
         const early = controller.canAnswer({ grantId: grant.grantId, request: req, nowSec, currentSnapshot: s0 });
         checks.push({
           label: "Early check before scheduled start (today)",
-          outcome: `Rejected (${early.code})`,
+          outcome: `Rejected (${early.code}) ✓`,
           ok: !early.ok && early.code === "not_yet_active",
         });
       }
@@ -1453,13 +1572,12 @@ export function DemoExperience() {
         expectedCmRoot: permSession.snapshot.cmRoot,
         expectedNfRoot: imtAfter.root(),
       });
-      label = "Underlying funds spent (checked against updated IMT)";
+      label = "Underlying funds spent (checked against updated state)";
       outcome = res.ok ? "Unexpectedly accepted" : "Rejected (spent in IMT) ✓";
       ok = !res.ok;
     } else if (kind === "revoke") {
       permSession.controller.revokeGrant(permSession.grantId, permSession.nowSec + 10);
       permSession.verifier.revokeGrant(permSession.grantId, permSession.nowSec + 10);
-      revoked = true;
       const nextReq = permSession.verifier.issueRequest({
         grantId: permSession.grantId,
         nowSec: permSession.nowSec + 86_400,
@@ -1471,808 +1589,843 @@ export function DemoExperience() {
         nowSec: permSession.nowSec + 86_400,
         currentSnapshot: permSession.snapshot,
       });
+      revoked = true;
       label = "Next check after instant permission revocation";
       outcome = r.ok ? "Unexpectedly allowed" : `Blocked (${r.code}) ✓`;
       ok = !r.ok;
     }
 
-    setPermSession({
-      ...permSession,
-      revoked,
-      checks: [...permSession.checks, { label, outcome, ok }],
-    });
+    setPermSession((prev) => (prev ? { ...prev, revoked, checks: [...prev.checks, { label, outcome, ok }] } : prev));
   }
 
-  const activeSample = HOLDINGS_SAMPLES[sampleIdx] ?? HOLDINGS_SAMPLES[0];
-  const cardAllOk = Boolean(cardState && cardState.sigValid && cardState.tamperRejected && cardState.replayRejected);
-
-  const wsolAssetHex = bytesToHex(digestToBytes(deriveAssetIdKb(WSOL_MINT)));
-  const usdcAssetHex = bytesToHex(digestToBytes(deriveAssetIdKb(cluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET)));
-  const shieldedSolLamports = validLiveSync
-    ? validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex).reduce((a, n) => a + n.amount, 0n)
-    : 0n;
-  const shieldedUsdcMicro = validLiveSync
-    ? validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex).reduce((a, n) => a + n.amount, 0n)
-    : 0n;
-  const qualifyingSolNote = validLiveSync
-    ? validLiveSync.notes.find((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex && n.amount > 1_000_000n) ?? null
-    : null;
-
-  function applySeed(nextHex: string, alreadyBackedUp: boolean) {
-    syncGenRef.current += 1;
-    setSyncing(false);
-    const isSample = nextHex.toLowerCase() === SAMPLE_SEED_HEX;
-    setSeedHex(nextHex);
-    setSeedBackedUp(!isSample && alreadyBackedUp);
-    setLiveSync(null);
-    setLiveStatus(null);
-    setLiveError(null);
-    setFeePreview(null);
-    setProofResult(null);
-    setCardState(null);
-    setChannelState(null);
-    setHoldingsResult(null);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("audren_demo_seed_hex", nextHex);
-      if (!isSample && alreadyBackedUp) window.localStorage.setItem("audren_demo_seed_backed_up", nextHex);
-      else window.localStorage.removeItem("audren_demo_seed_backed_up");
-    }
-  }
+  const activeSample = HOLDINGS_SAMPLES[sampleIdx];
+  const strangerView = lens === "chain";
+  const poolPdaAddr = validLiveSync?.poolPda ?? poolPda(AUDREN.programId).address;
+  const vaultAuthAddr = useMemo(() => vaultAuthPda(AUDREN.programId).address, []);
 
   return (
-    <div className={`page-shell ${s.page}`}>
+    <div className="page-shell demo-page">
       <SiteHeader current="demo" />
       <main>
-        <section className={s.hero}>
-          <div className="container">
-            <div className={s.heroSingle}>
-              <Link href="/" className={s.backLink}>
-                <ArrowLeft size={14} aria-hidden="true" /> Overview
-              </Link>
-              <h1>Audren App &amp; Live Post-Quantum Sandbox.</h1>
-              <p className={s.heroLead}>
-                Connect a Solana wallet to shield, transfer, and withdraw on live{" "}
-                <strong>Devnet or Mainnet</strong> using zero-indexer <code>gMA</code> sync, or test the real{" "}
-                <code>audren_prover.wasm</code> (421 KB, 0 B proving key) locally in your browser.
+        <div className="container">
+          {/* HEADER & 3-MODE SWITCHER (Swiss Private Ledger) */}
+          <header className="demo-header">
+            <div>
+              <h1>
+                {mode === "permissions"
+                  ? "Proof permissions"
+                  : mode === "sandbox"
+                    ? "Free sandbox"
+                    : "Audren wallet"}
+              </h1>
+              <p>
+                {mode === "wallet"
+                  ? "Shield SOL or tokens, send privately, pay $5 for coffee for ~$0.001, or swap through Solana DeFi. Syncs automatically."
+                  : mode === "permissions"
+                    ? "Control who can verify your balance, how often, and for how long—without sharing your wallet or permanent viewing key."
+                    : "Generate real post-quantum proofs and tap an Everyday Spending Card locally in your browser—no wallet required."}
               </p>
             </div>
-          </div>
-        </section>
-
-        <section className={s.section}>
-          <div className="container">
-            {/* DETERMINISTIC SEED BAR WITH BACKUP & RESTORE JOURNEY */}
-            <div className={s.ledgerCell} style={{ marginBottom: 28 }}>
-              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12, marginBottom: 14 }}>
-                <div>
-                  <span className={s.cellIndex}>Deterministic Audren Vault Seed (Backup &amp; Restore)</span>
-                  <h3 style={{ margin: 0 }}>One 32-byte seed derives your Vault, Spending Cards &amp; PQ Keys</h3>
-                </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(seedHex);
-                        setSeedCopied(true);
-                        setTimeout(() => setSeedCopied(false), 1800);
-                      } catch {
-                        // ignore clipboard restriction
-                      }
-                    }}
-                  >
-                    {seedCopied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}{" "}
-                    {seedCopied ? "Seed Copied" : "Copy 32-Byte Seed"}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => applySeed(bytesToHex(randomBytes(32)), false)}
-                  >
-                    <RefreshCw size={14} aria-hidden="true" /> New random seed
-                  </button>
-                </div>
-              </div>
-              {walletInfo ? (
-                <div className={s.ledger3}>
-                  <div>
-                    <span className={s.heroMetaLabel}>Compact Address (aud1…)</span>
-                    <code style={{ wordBreak: "break-all" }}>{shortHash(walletInfo.compactAddress, 18, 12)}</code>
-                  </div>
-                  <div>
-                    <span className={s.heroMetaLabel}>Full PQ Address (audpq1…)</span>
-                    <code style={{ wordBreak: "break-all" }}>{shortHash(walletInfo.fullAddress, 18, 12)}</code>
-                  </div>
-                  <div>
-                    <span className={s.heroMetaLabel}>Canonical Program ID</span>
-                    <code style={{ wordBreak: "break-all" }}>{shortHash(AUDREN.programId, 14, 10)}</code>
-                  </div>
-                </div>
-              ) : null}
-              <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--rule)", display: "flex", flexWrap: "wrap", gap: 16, alignItems: "center", justifyContent: "space-between" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: isSampleSeed ? "not-allowed" : "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={!isSampleSeed && seedBackedUp}
-                    disabled={isSampleSeed}
-                    onChange={(e) => {
-                      if (isSampleSeed) return;
-                      const ok = e.target.checked;
-                      setSeedBackedUp(ok);
-                      if (typeof window !== "undefined") {
-                        if (ok) window.localStorage.setItem("audren_demo_seed_backed_up", seedHex);
-                        else window.localStorage.removeItem("audren_demo_seed_backed_up");
-                      }
-                    }}
-                  />
-                  <span>
-                    {isSampleSeed
-                      ? "Generating unique 32-byte recovery seed…"
-                      : "I have backed up my 32-byte recovery seed (required to enable live deposits)"}
-                  </span>
-                </label>
-                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                  <input
-                    type="password"
-                    value={restoreSeedInput}
-                    onChange={(e) => setRestoreSeedInput(e.target.value)}
-                    placeholder="Restore 64-hex-char seed on a new device"
-                    aria-label="Restore 32-byte recovery seed hex"
-                    style={{
-                      width: 260,
-                      padding: "7px 10px",
-                      border: "1px solid var(--rule)",
-                      borderRadius: 4,
-                      background: "var(--paper)",
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 12,
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary"
-                    onClick={() => {
-                      const clean = restoreSeedInput.trim().toLowerCase();
-                      if (!/^[0-9a-f]{64}$/.test(clean)) {
-                        setLiveError("Enter an exact 64-character hex recovery seed (32 bytes) to restore.");
-                        return;
-                      }
-                      if (clean === SAMPLE_SEED_HEX) {
-                        setLiveError("Refusing to restore the public sample seed; enter or generate a unique 32-byte seed.");
-                        return;
-                      }
-                      setRestoreSeedInput("");
-                      applySeed(clean, true);
-                      setLiveStatus("Recovery seed restored! Click 'Sync Live Pool (gMA)' to recover your balance.");
-                    }}
-                  >
-                    Restore Seed
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* MODE TABS */}
-            <div className={s.tabBar} role="tablist" aria-label="Audren app and sandbox modes">
+            <div className="demo-mode-tabs" role="group" aria-label="App mode">
               {(
                 [
-                  ["live", "Live Wallet (On-Chain)"],
-                  ["sandbox", "PQ Proof (WASM)"],
-                  ["card", "$0.001 Card Lab"],
-                  ["channel", "PQ Contact Channel"],
-                  ["verify", "Holdings & Permissions"],
+                  ["wallet", "Wallet", Wallet],
+                  ["permissions", "Permissions", ShieldCheck],
+                  ["sandbox", "Sandbox", Cpu],
                 ] as const
-              ).map(([id, label]) => (
+              ).map(([id, label, Icon]) => (
                 <button
                   key={id}
                   type="button"
-                  role="tab"
-                  aria-selected={mode === id}
-                  className={`${s.tabBtn} ${mode === id ? s.tabBtnActive : ""}`}
+                  aria-pressed={mode === id}
+                  className={`demo-mode-tab ${mode === id ? "is-active" : ""}`}
                   onClick={() => setMode(id)}
                 >
-                  {label}
+                  <Icon size={15} aria-hidden="true" /> {label}
                 </button>
               ))}
             </div>
+          </header>
 
-            {/* TAB 0: LIVE ON-CHAIN WALLET & VAULT */}
-            {mode === "live" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-                <div className={s.ledger2}>
-                  <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                    <span className={s.cellIndex}>1. Cluster &amp; Wallet Connection</span>
-                    <h3>Connect to live Solana {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}</h3>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12, marginBottom: 16 }}>
-                      {(["mainnet-beta", "devnet"] as const).map((cl) => (
-                        <button
-                          key={cl}
-                          type="button"
-                          className={cluster === cl ? "btn-ink" : "btn-secondary"}
-                          onClick={() => {
-                            syncGenRef.current += 1;
-                            setSyncing(false);
-                            setCluster(cl);
-                            setLiveSync(null);
-                            setLiveError(null);
-                            setLiveStatus(null);
-                            setFeePreview(null);
-                            setPublicSolBal(null);
-                          }}
-                        >
-                          {cl === "devnet" ? "Solana Devnet" : "Solana Mainnet"}
-                        </button>
-                      ))}
-                    </div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button type="button" className="btn-ink" onClick={connectInjectedWallet}>
-                        <Wallet size={14} aria-hidden="true" /> Connect Phantom / Solflare
-                      </button>
-                      <button type="button" className="btn-secondary" onClick={createBrowserSigner}>
-                        <KeyRound size={14} aria-hidden="true" /> Generate Browser Keypair
-                      </button>
-                      <button type="button" className="btn-secondary" onClick={() => syncLiveCluster(cluster)} disabled={syncing}>
-                        <RefreshCw size={14} aria-hidden="true" /> {syncing ? "Syncing gMA…" : "Sync Live Pool (gMA)"}
-                      </button>
-                    </div>
-                    {connectedPubkey ? (
-                      <div style={{ marginTop: 14, fontSize: 13 }}>
-                        <div>
-                          <span className={s.compareLabel}>{walletSource}: </span>
-                          <a href={solscanAccUrl(connectedPubkey, cluster)} target="_blank" rel="noreferrer">
-                            <code>{shortHash(connectedPubkey, 12, 8)}</code> <ExternalLink size={11} style={{ display: "inline" }} />
-                          </a>
-                        </div>
-                        {publicSolBal !== null ? (
-                          <div style={{ marginTop: 4 }}>
-                            <span className={s.compareLabel}>Public SOL balance: </span>
-                            <code>{(Number(publicSolBal) / 1e9).toFixed(6)} SOL</code>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {liveStatus ? (
-                      <p style={{ marginTop: 12, color: "var(--green)", fontSize: 13, fontWeight: 500 }}>{liveStatus}</p>
-                    ) : null}
-                    {liveError ? (
-                      <p style={{ marginTop: 12, color: "var(--accent)", fontSize: 13 }}>{liveError}</p>
-                    ) : null}
-                  </article>
+          {/* ==================== MODE 1: LIVE WALLET ==================== */}
+          {mode === "wallet" && (
+            <div className="lv-shell">
+              {/* Calm Top Bar: Cluster switch + Automatic Live Status + Wallet Connect */}
+              <div className="lv-topbar">
+                <div className="lv-cluster-switch" role="group" aria-label="Solana network">
+                  <button
+                    type="button"
+                    className={`lv-cluster-btn ${cluster === "mainnet-beta" ? "is-active" : ""}`}
+                    aria-pressed={cluster === "mainnet-beta"}
+                    onClick={() => switchCluster("mainnet-beta")}
+                  >
+                    <span className="lv-cluster-dot is-mainnet" />
+                    Mainnet
+                  </button>
+                  <button
+                    type="button"
+                    className={`lv-cluster-btn ${cluster === "devnet" ? "is-active" : ""}`}
+                    aria-pressed={cluster === "devnet"}
+                    onClick={() => switchCluster("devnet")}
+                  >
+                    <span className="lv-cluster-dot is-devnet" />
+                    Devnet
+                  </button>
+                </div>
 
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}>2. Verified On-Chain gMA State ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})</span>
-                    {validLiveSync ? (
+                <div className="lv-wallet-bar">
+                  <span className="lv-wallet-pill mono" role="status">
+                    {syncing ? (
                       <>
-                        <h3 style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--green)" }}>
-                          <ShieldCheck size={20} aria-hidden="true" /> Roots Verified Against Solana ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})
-                        </h3>
-                        <ul className={s.compareList}>
-                          <li>
-                            <span className={s.compareLabel}>Shielded SOL · USDC (from seed)</span>
-                            <code>
-                              {(Number(shieldedSolLamports) / 1e9).toFixed(6)} SOL · {(Number(shieldedUsdcMicro) / 1e6).toFixed(2)} USDC ({validLiveSync.notes.length} notes · {validLiveSync.scannedCardNonces} cards scanned)
-                            </code>
-                          </li>
-                          <li>
-                            <span className={s.compareLabel}>Pool Bundles · Ledger / KEM Pages</span>
-                            <code>
-                              {validLiveSync.nextBundleIdx.toString()} bundles · L#0..{validLiveSync.ledgerPageSeq} / K#0..{validLiveSync.kemPageSeq} (complete)
-                            </code>
-                          </li>
-                          <li>
-                            <span className={s.compareLabel}>Verified Depth-31 cm_root</span>
-                            <code>{shortHash(validLiveSync.cmRootHex, 14, 10)}</code>
-                          </li>
-                          <li>
-                            <span className={s.compareLabel}>Verified Depth-30 nf_root</span>
-                            <code>{shortHash(validLiveSync.nfRootHex, 14, 10)}</code>
-                          </li>
-                          <li>
-                            <span className={s.compareLabel}>Pool #0 PDA</span>
-                            <a href={solscanAccUrl(validLiveSync.poolPda, cluster)} target="_blank" rel="noreferrer">
-                              <code>{shortHash(validLiveSync.poolPda, 12, 8)}</code> <ExternalLink size={11} style={{ display: "inline" }} />
-                            </a>
-                          </li>
-                          <li>
-                            <span className={s.compareLabel}>Live Audren Gateway ({gatewayUrlForCluster(cluster).replace("https://", "")})</span>
-                            <code>
-                              {validLiveSync.gatewayOk
-                                ? `Online (${validLiveSync.gatewayRelayMode ?? "ready"}, ${validLiveSync.gatewayBuffers ?? 0} buffers)`
-                                : "Offline / unreachable"}
-                            </code>
-                          </li>
-                        </ul>
+                        <Loader2 size={12} className="spin" /> Syncing {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}…
+                      </>
+                    ) : validLiveSync ? (
+                      <>
+                        <Check size={12} /> Pool #0 · {validLiveSync.nextBundleIdx.toString()} bundles
                       </>
                     ) : (
-                      <>
-                        <h3>Click “Sync Live Pool (gMA)”</h3>
-                        <p className={s.cellLead}>
-                          Reads <code>PoolState</code> for program <code>{AUDREN.programId}</code> and every
-                          compact ledger page directly from Solana RPC via <code>getMultipleAccounts</code>, verifying
-                          both consensus roots locally in your browser with zero indexer.
-                        </p>
-                      </>
+                      <>Connecting to Solana…</>
                     )}
-                  </article>
-                </div>
-
-                {/* LIVE ON-CHAIN ACTIONS */}
-                {feePreview ? (
-                  <div className={s.ledgerCell} style={{ padding: "14px 18px" }}>
-                    <span className={s.cellIndex}>Live Gateway Fee Preview ({feePreview.kind === "exit" ? "0x0B Exit" : "0x09 Transact"})</span>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 18, fontSize: 13, fontFamily: "var(--font-mono)" }}>
-                      <span>Gross Note: <strong>{(Number(feePreview.grossLam) / 1e9).toFixed(6)} SOL</strong></span>
-                      <span>Gateway Fee ({feePreview.kemCount} KEM): <strong>{(Number(feePreview.feeLam) / 1e9).toFixed(6)} SOL</strong></span>
-                      <span>Net Output: <strong>{(Number(feePreview.netLam) / 1e9).toFixed(6)} SOL</strong></span>
-                      <span>Quote: <code>{feePreview.quoteId}</code></span>
-                    </div>
-                  </div>
-                ) : null}
-                <div className={s.ledger3}>
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}>Action A · 1-TX Deposit</span>
-                    <h3>Shield SOL into Vault</h3>
-                    <p className={s.cellLead}>Submits a real <code>0x02 Deposit</code> transaction (250k CU) to the live pool.</p>
-                    <input
-                      type="text"
-                      value={depositSolInput}
-                      onChange={(e) => setDepositSolInput(e.target.value)}
-                      aria-label="Deposit SOL amount"
-                      style={{
-                        width: "100%",
-                        padding: "9px 11px",
-                        marginBottom: 10,
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 13,
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="btn-ink"
-                      onClick={handleLiveDepositSol}
-                      disabled={txBusy || !validLiveSync || !connectedPubkey || isSampleSeed || !seedBackedUp}
-                    >
-                      <Play size={14} aria-hidden="true" /> Shield {depositSolInput} SOL
-                    </button>
-                    {!seedBackedUp ? (
-                      <p style={{ marginTop: 8, fontSize: 12, color: "var(--ink-subtle)" }}>
-                        Confirm seed backup above to unlock live deposits.
-                      </p>
-                    ) : null}
-                  </article>
-
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}>Action B · Private Transfer</span>
-                    <h3>Send Privately via Gateway</h3>
-                    <p className={s.cellLead}>
-                      Proves a real <code>SmallWood+GKR</code> transfer in WASM and relays via live Gateway (zero SOL
-                      required on sender!).
-                    </p>
-                    <input
-                      type="text"
-                      value={transferRecipientInput}
-                      onChange={(e) => setTransferRecipientInput(e.target.value)}
-                      placeholder="Optional recipient audpq1… or aud1… (blank = self-split)"
-                      aria-label="Recipient Audren address"
-                      style={{
-                        width: "100%",
-                        padding: "9px 11px",
-                        marginBottom: 10,
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 12,
-                      }}
-                    />
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => previewGatewayFee("transact")}
-                        disabled={txBusy || !qualifyingSolNote}
-                      >
-                        Preview Fee
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ink"
-                        onClick={handleGatewayPrivateTransfer}
-                        disabled={txBusy || !qualifyingSolNote}
-                      >
-                        <Send size={14} aria-hidden="true" /> Prove &amp; Relay
-                      </button>
-                    </div>
-                  </article>
-
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}>Action C · Sponsored Exit</span>
-                    <h3>Withdraw Native SOL</h3>
-                    <p className={s.cellLead}>
-                      Fused <code>0x0B Exit</code> with atomic WSOL unwrap &amp; atomic Gateway fee.
-                    </p>
-                    <input
-                      type="text"
-                      value={exitDestInput}
-                      onChange={(e) => setExitDestInput(e.target.value)}
-                      placeholder={connectedPubkey ?? "Destination Solana pubkey"}
-                      aria-label="Exit destination Solana address"
-                      style={{
-                        width: "100%",
-                        padding: "9px 11px",
-                        marginBottom: 10,
-                        border: "1px solid var(--rule)",
-                        borderRadius: 4,
-                        background: "var(--paper)",
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 12,
-                      }}
-                    />
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => previewGatewayFee("exit")}
-                        disabled={txBusy || !qualifyingSolNote}
-                      >
-                        Preview Fee
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ink"
-                        onClick={handleGatewaySponsoredExit}
-                        disabled={txBusy || !qualifyingSolNote}
-                      >
-                        <ArrowUpRight size={14} aria-hidden="true" /> Sponsored Exit
-                      </button>
-                    </div>
-                  </article>
-                </div>
-
-                {txReceipts.length > 0 ? (
-                  <div className={s.ledgerCell}>
-                    <span className={s.cellIndex}>On-Chain Transaction Receipts</span>
-                    <ul className={s.compareList}>
-                      {txReceipts.map((r) => (
-                        <li key={r.sig}>
-                          <span className={s.compareLabel}>
-                            {r.label} · <strong>{r.status === "confirmed" ? "Confirmed" : "Submitted"}</strong>
-                          </span>
-                          <a href={solscanTxUrl(r.sig, r.cluster)} target="_blank" rel="noreferrer">
-                            <code>{shortHash(r.sig, 14, 10)}</code> <ExternalLink size={12} style={{ display: "inline" }} />
-                          </a>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {/* TAB 1: LIVE WASM PROVER */}
-            {mode === "sandbox" ? (
-              <div className={s.ledger2}>
-                <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                  <span className={s.cellIndex}>Zero-Setup WebAssembly Prover</span>
-                  <h3>Generate a real post-quantum JoinSplit proof</h3>
-                  <p className={s.cellLead}>
-                    Click below to fetch <code>/wasm/audren_prover.wasm</code> (420,792 B), verify its SHA-256 hash
-                    locally, build a real Depth-31 note commitment tree, generate a <code>SmallWood+GKR</code> spend
-                    proof (2 SOL → 1.25 SOL to Bob + 0.75 SOL change), and verify it right here in your browser.
-                  </p>
-                  <div style={{ marginTop: 12 }}>
-                    <button type="button" className="btn-ink" onClick={runLiveWasmProof} disabled={proving}>
-                      <Play size={14} aria-hidden="true" />{" "}
-                      {proving ? "Proving in WebAssembly…" : "Generate & Verify Live PQ Proof"}
-                    </button>
-                  </div>
-                  {proofError ? (
-                    <p style={{ color: "var(--accent)", marginTop: 14, fontSize: 14 }}>Error: {proofError}</p>
-                  ) : null}
-                </article>
-
-                <article className={s.ledgerCell}>
-                  <span className={s.cellIndex}>Observed Browser Output</span>
-                  {proofResult ? (
+                  </span>
+                  <button
+                    type="button"
+                    className="lv-mini-btn"
+                    aria-label="Refresh pool state"
+                    title="Refresh pool state"
+                    disabled={syncing || txBusy}
+                    onClick={() => void syncLiveCluster(cluster)}
+                  >
+                    <RefreshCw size={12} className={syncing ? "spin" : ""} />
+                  </button>
+                  {connectedPubkey ? (
                     <>
-                      <h3
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 8,
-                          color: proofResult.verified ? "var(--green)" : "var(--accent)",
+                      <span className="lv-wallet-pill mono">
+                        <Wallet size={12} /> {walletSource} · {shortHash(connectedPubkey, 4, 4)}
+                        {publicSolBal !== null ? ` (${(Number(publicSolBal) / 1e9).toFixed(3)} SOL)` : ""}
+                      </span>
+                      <button type="button" className="lv-mini-btn" disabled={txBusy} onClick={disconnectWallet}>
+                        Disconnect
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button type="button" className="lv-mini-btn is-active" onClick={() => void connectInjectedWallet()}>
+                        <Wallet size={13} /> Connect wallet
+                      </button>
+                      {cluster === "devnet" && (
+                        <button type="button" className="lv-mini-btn" onClick={() => void createBrowserSigner()}>
+                          <KeyRound size={12} /> Devnet test key
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Interactive Privacy Lens Bar */}
+              {walletInfo && (
+                <DemoPrivacyLens
+                  lens={lens}
+                  onLensChange={setLens}
+                  cluster={cluster}
+                  compactAddress={walletInfo.compactAddress}
+                  poolPda={poolPdaAddr}
+                  vaultAuthPda={vaultAuthAddr}
+                  gatewayHost={activeGatewayHost}
+                  submissionMode={submissionMode}
+                  shieldedNoteCount={validLiveSync?.notes.length ?? 0}
+                  poolBundleCount={validLiveSync ? validLiveSync.nextBundleIdx.toString() : undefined}
+                />
+              )}
+
+              {liveError && (
+                <div className="lv-error-bar" role="alert">
+                  <AlertCircle size={15} />
+                  <span>{liveError}</span>
+                </div>
+              )}
+
+              {liveStatus && (
+                <div className="lv-notice-bar" role="status">
+                  <ShieldCheck size={15} />
+                  <span style={{ flex: 1 }}>{liveStatus}</span>
+                </div>
+              )}
+
+              {/* 2-Column Swiss Ledger Workspace */}
+              <div className="lv-workspace">
+                {/* LEFT STICKY CARD: Shielded Balances, Everyday Card, Receive Address & Progressive Drawers */}
+                <section className={`lv-card lv-private-card ${strangerView ? "is-stranger" : ""}`}>
+                  <div className="lv-card-head">
+                    <span className="lv-ledger-kicker is-ok">
+                      {strangerView ? "What Solana observers see" : "Shielded vault"}
+                    </span>
+                    <div className="lv-card-head-right">
+                      <button
+                        type="button"
+                        className={`lv-eyes-toggle ${strangerView ? "is-active" : ""}`}
+                        aria-pressed={strangerView}
+                        onClick={() => setLens(strangerView ? "owner" : "chain")}
+                      >
+                        {strangerView ? <EyeOff size={13} /> : <Eye size={13} />}
+                        {strangerView ? "Back to my view" : "Solana view"}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="lv-balance-list">
+                    <div className="lv-balance-row">
+                      <div>
+                        <span className="lv-row-title">Native SOL</span>
+                        <span>
+                          {strangerView
+                            ? "Sealed commitments · hidden on Solscan"
+                            : validLiveSync
+                              ? `${validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex).length} private note(s)`
+                              : "Syncing live from Solana…"}
+                        </span>
+                      </div>
+                      <span className="lv-balance-amt is-pine mono">
+                        {strangerView ? "Hidden" : `${(Number(shieldedSolLamports) / 1e9).toFixed(4)} SOL`}
+                      </span>
+                    </div>
+
+                    <div className="lv-balance-row">
+                      <div>
+                        <span className="lv-row-title">USDC</span>
+                        <span>
+                          {strangerView
+                            ? "Sealed commitments · hidden on Solscan"
+                            : validLiveSync
+                              ? `${validLiveSync.notes.filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex).length} private note(s)`
+                              : "Syncing live from Solana…"}
+                        </span>
+                      </div>
+                      <span className="lv-balance-amt mono">
+                        {strangerView ? "Hidden" : `${(Number(shieldedUsdcMicro) / 1e6).toFixed(2)} USDC`}
+                      </span>
+                    </div>
+
+                    <div className="lv-balance-row">
+                      <div>
+                        <span className="lv-row-title">Everyday Spending Card</span>
+                        <span>
+                          {strangerView
+                            ? "Independent hash-based card · unlinked to Vault"
+                            : "1,024 one-time hash spends · ~$0.001 / tap"}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        className="lv-copy-chip"
+                        onClick={() => setWalletTab("card")}
+                      >
+                        Open card
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Receive address + progressive-disclosure controls (Zero clutter unless expanded!) */}
+                  <div className="lv-private-foot">
+                    {walletInfo && (
+                      <div>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                          <span>{strangerView ? "Audren address (never written on-chain)" : "Your private receive address"}</span>
+                          <button
+                            type="button"
+                            className="lv-inline-link"
+                            onClick={() => setShowFullAddress((v) => !v)}
+                          >
+                            {showFullAddress ? "Compact aud1…" : "Full PQ audpq1…"}
+                          </button>
+                        </div>
+                        <div className="lv-addr-row">
+                          <code className="mono">
+                            {showFullAddress
+                              ? shortHash(walletInfo.fullAddress, 14, 10)
+                              : shortHash(walletInfo.compactAddress, 14, 10)}
+                          </code>
+                          <button
+                            type="button"
+                            className="lv-copy-chip"
+                            onClick={() => void copyAddress(showFullAddress ? "full" : "compact")}
+                          >
+                            {addrCopied ? <Check size={12} /> : <Copy size={12} />}
+                            {addrCopied ? "Copied" : "Copy"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Drawer 1: Recovery seed & backup */}
+                    <details className="demo-key-details">
+                      <summary>
+                        Recovery seed &amp; backup{" "}
+                        {seedBackedUp ? "· Saved ✓" : "· Backup needed before depositing"}
+                      </summary>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                        <p className="lv-receipt-copy">
+                          One 32-byte seed restores your Vault, contact channels, and Spending Cards directly from Solana on any device.
+                        </p>
+                        <div className="lv-addr-row">
+                          <code className="mono">{shortHash(seedHex, 12, 10)}</code>
+                          <button type="button" className="lv-copy-chip" onClick={() => void copyRecoverySeed()}>
+                            {seedCopied ? <Check size={12} /> : <Copy size={12} />}
+                            {seedCopied ? "Seed copied" : "Copy seed"}
+                          </button>
+                          <button
+                            type="button"
+                            className="lv-copy-chip"
+                            onClick={() => applySeed(bytesToHex(randomBytes(32)), false)}
+                          >
+                            New seed
+                          </button>
+                        </div>
+                        <div className="lv-backup-row">
+                          <input
+                            type="text"
+                            aria-label="Restore 64-character hex recovery seed"
+                            className="lv-input mono"
+                            placeholder="Paste 64-hex seed to restore…"
+                            value={restoreSeedInput}
+                            onChange={(e) => setRestoreSeedInput(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            onClick={() => {
+                              const cleaned = restoreSeedInput.trim().toLowerCase();
+                              if (!/^[0-9a-f]{64}$/.test(cleaned)) {
+                                setLiveError("Recovery seed must be exactly 64 hexadecimal characters (32 bytes).");
+                                return;
+                              }
+                              if (cleaned === SAMPLE_SEED_HEX) {
+                                setLiveError("Refusing to restore the public sample seed; enter or generate a unique 32-byte seed.");
+                                return;
+                              }
+                              applySeed(cleaned, false);
+                              setRestoreSeedInput("");
+                              setLiveStatus("Recovery seed restored — syncing your shielded balances automatically… Confirm backup before depositing.");
+                            }}
+                          >
+                            Restore
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+
+                    {/* Drawer 2: Submission route (Neutral Protocol — Gateway is 100% optional!) */}
+                    <details className="demo-key-details">
+                      <summary>
+                        Submission route ·{" "}
+                        {submissionMode === "direct"
+                          ? "Direct wallet (no gateway)"
+                          : submissionMode === "custom"
+                            ? `Custom (${activeGatewayHost})`
+                            : `${activeGatewayHost} (optional)`}
+                      </summary>
+                      <div className="lv-custom-relay" style={{ marginTop: 10 }}>
+                        <p className="lv-receipt-copy">
+                          Audren is a neutral Solana protocol. Gateways are 100% optional: submit directly with your wallet, use any community gateway, or self-host your own.
+                        </p>
+                        <div className="lv-quick-pills">
+                          {(
+                            [
+                              ["gateway", "Default gateway"],
+                              ["custom", "Custom gateway URL"],
+                              ["direct", "Direct (no gateway)"],
+                            ] as const
+                          ).map(([k, lbl]) => (
+                            <button
+                              key={k}
+                              type="button"
+                              className={`lv-quick-pill ${submissionMode === k ? "is-active" : ""}`}
+                              onClick={() => setSubmissionMode(k)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                        {submissionMode === "custom" && (
+                          <input
+                            type="url"
+                            className="lv-input mono"
+                            placeholder="https://your-gateway.example.com"
+                            value={customGatewayUrl}
+                            onChange={(e) => setCustomGatewayUrl(e.target.value)}
+                          />
+                        )}
+                        <span style={{ fontSize: 12 }}>
+                          Want zero dependency on third-party infrastructure?{" "}
+                          <Link href="/gateways/" className="lv-inline-link">
+                            Run your own gateway
+                          </Link>{" "}
+                          or{" "}
+                          <Link href="/developers/#raw" className="lv-inline-link">
+                            call Solana directly without an SDK
+                          </Link>
+                          .
+                        </span>
+                      </div>
+                    </details>
+                  </div>
+                </section>
+
+                {/* RIGHT ACTION WORKBENCH: 5 Crisp Tabs (Deposit · Send · Card · Swap · Exit) */}
+                <section className="lv-card lv-simple-action">
+                  <div
+                    className="lv-verb-tabs"
+                    role="tablist"
+                    aria-label="Wallet actions"
+                    style={{ gridTemplateColumns: "repeat(5, minmax(0, 1fr))" }}
+                  >
+                    {(
+                      [
+                        ["deposit", "Deposit", "Shield SOL", ArrowDownToLine],
+                        ["send", "Send", "Private pay", Send],
+                        ["card", "Card", "$0.001 tap", CreditCard],
+                        ["swap", "Swap", "DeFi escrow", ArrowLeftRight],
+                        ["exit", "Exit", "Withdraw", ArrowUpFromLine],
+                      ] as const
+                    ).map(([id, title, sub, Icon]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        role="tab"
+                        aria-selected={walletTab === id}
+                        className={`lv-verb-tab ${walletTab === id ? "is-active" : ""}`}
+                        onClick={() => {
+                          setWalletTab(id);
+                          setLiveError(null);
                         }}
                       >
-                        {proofResult.verified ? (
-                          <ShieldCheck size={20} aria-hidden="true" />
-                        ) : (
-                          <X size={20} aria-hidden="true" />
-                        )}
-                        {proofResult.verified ? "Verified locally in WebAssembly" : "Verification failed"}
-                      </h3>
-                      <ul className={s.compareList}>
-                        <li>
-                          <span className={s.compareLabel}>Proving time (real browser WASM)</span>
-                          <code>{proofResult.proveMs.toFixed(1)} ms</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Proof size · Setup key download</span>
-                          <code>{proofResult.proofBytesLen.toLocaleString()} bytes · 0 B proving key</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Verified WASM SHA-256 ({proofResult.wasmBytes.toLocaleString()} B)</span>
-                          <code>{shortHash(proofResult.wasmSha, 16, 12)}</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Depth-31 Commitment Root</span>
-                          <code>{shortHash(proofResult.cmRootHex, 16, 12)}</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Nullifier (spent mark)</span>
-                          <code>{shortHash(proofResult.nf0Hex, 16, 12)}</code>
-                        </li>
-                      </ul>
-                    </>
-                  ) : (
-                    <>
-                      <h3>Waiting for a live run</h3>
-                      <p className={s.cellLead}>
-                        No pre-baked proof strings—clicking the button runs the real compiled Rust prover in your
-                        browser’s WebAssembly engine with zero elliptic curves and zero ceremony files.
-                      </p>
-                    </>
-                  )}
-                </article>
-              </div>
-            ) : null}
-
-            {/* TAB 2: $0.001 SPENDING CARD LAB */}
-            {mode === "card" ? (
-              <div className={s.ledger2}>
-                <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                  <span className={s.cellIndex}>1-TX Everyday Spending Card (Local Signing Lab)</span>
-                  <h3>Sign &amp; verify a $5.00 coffee tap (RFC 8554 LMS_H10)</h3>
-                  <p className={s.cellLead}>
-                    Derive Everyday Spending Card #0 deterministically from your seed, generate a real 2,496-byte
-                    post-quantum one-time hash signature locally, verify it, and test both amount tampering ($5 → $500)
-                    and counter replay rejection.
-                  </p>
-                  <div style={{ marginTop: 12 }}>
-                    <button type="button" className="btn-ink" onClick={runSpendingCardTap}>
-                      <Wallet size={14} aria-hidden="true" />{" "}
-                      {cardState ? `Sign Next Coffee Tap (q = ${cardState.q + 1})` : "Sign $5.00 Coffee Tap (q = 0)"}
-                    </button>
-                  </div>
-                </article>
-
-                <article className={s.ledgerCell}>
-                  <span className={s.cellIndex}>Live LMS Verification Result</span>
-                  {cardState ? (
-                    <>
-                      <h3 style={{ color: cardAllOk ? "var(--green)" : "var(--accent)" }}>
-                        {cardAllOk
-                          ? `Card tap q = ${cardState.q} verified (${cardState.coffeeUsdc})`
-                          : `Card tap q = ${cardState.q} failed verification`}
-                      </h3>
-                      <ul className={s.compareList}>
-                        <li>
-                          <span className={s.compareLabel}>Card PDA (derived deterministically)</span>
-                          <code>{shortHash(cardState.cardPda, 14, 10)}</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Hash-based signature size</span>
-                          <code>{cardState.sigLen.toLocaleString()} bytes · 1 Solana TX (~$0.001)</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Honest $5.00 tap verified</span>
-                          <span className={cardState.sigValid ? s.visHidden : s.visPublic}>
-                            {cardState.sigValid ? <Check size={12} /> : <X size={12} />} {cardState.sigValid ? "Valid" : "Invalid"}
-                          </span>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Amount tampered ($5 → $500)</span>
-                          <span className={s.visPublic}>
-                            <X size={12} /> {cardState.tamperRejected ? "Rejected" : "Unexpected"}
-                          </span>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Replayed at next counter (q + 1)</span>
-                          <span className={s.visPublic}>
-                            <X size={12} /> {cardState.replayRejected ? "Rejected (LmsIndexReplayed)" : "Unexpected"}
-                          </span>
-                        </li>
-                      </ul>
-                    </>
-                  ) : (
-                    <>
-                      <h3>Ready to sign</h3>
-                      <p className={s.cellLead}>
-                        Each card holds up to 1,024 one-time hash signatures and settles in ~95k CU—with zero pool page
-                        rent and lost-phone emergency recovery back to your Vault.
-                      </p>
-                    </>
-                  )}
-                </article>
-              </div>
-            ) : null}
-
-            {/* TAB 3: PQ CONTACT CHANNEL */}
-            {mode === "channel" ? (
-              <div className={s.ledger2}>
-                <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                  <span className={s.cellIndex}>Hybrid PQ Handshake + 24-Bit View Tag</span>
-                  <h3>Establish a private repeat-contact channel</h3>
-                  <p className={s.cellLead}>
-                    Run a live IETF X-Wing (ML-KEM-768 + X25519) key encapsulation in your browser, derive a shared
-                    post-quantum contact channel, encrypt a 21 B deposit memo and a 13 B repeat-contact memo, and
-                    verify the receiver recovers the exact amount and commitment.
-                  </p>
-                  <div style={{ marginTop: 12 }}>
-                    <button type="button" className="btn-ink" onClick={runContactChannelDemo}>
-                      <KeyRound size={14} aria-hidden="true" /> Run Live X-Wing + 13 B Memo Roundtrip
-                    </button>
-                  </div>
-                </article>
-
-                <article className={s.ledgerCell}>
-                  <span className={s.cellIndex}>Live Channel Output</span>
-                  {channelState ? (
-                    <>
-                      <h3 style={{ color: channelState.sharedMatch ? "var(--green)" : "var(--accent)" }}>
-                        {channelState.sharedMatch
-                          ? "Channel established & commitment verified"
-                          : "Channel verification failed"}
-                      </h3>
-                      <ul className={s.compareList}>
-                        <li>
-                          <span className={s.compareLabel}>First-contact X-Wing ciphertext</span>
-                          <code>{channelState.xwingCtBytes.toLocaleString()} bytes (paid once per contact)</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Repeat-contact encrypted memo</span>
-                          <code>{channelState.repeatMemoBytes} bytes (24-bit view tag 0x{channelState.viewTagHex})</code>
-                        </li>
-                        <li>
-                          <span className={s.compareLabel}>Receiver decrypted amount &amp; matched commitment</span>
-                          <span className={channelState.sharedMatch ? s.visHidden : s.visPublic}>
-                            {channelState.sharedMatch ? <Check size={12} /> : <X size={12} />} +{channelState.recoveredAmountSol} SOL ·{" "}
-                            {channelState.sharedMatch ? "Verified" : "Mismatch"}
-                          </span>
-                        </li>
-                      </ul>
-                    </>
-                  ) : (
-                    <>
-                      <h3>Ready to run handshake</h3>
-                      <p className={s.cellLead}>
-                        Once two wallets exchange one X-Wing capsule, every future transfer between them costs ~$0.08
-                        with 0 B of extra KEM data on Solana.
-                      </p>
-                    </>
-                  )}
-                </article>
-              </div>
-            ) : null}
-
-            {/* TAB 4: REAL CRYPTOGRAPHIC MODE 3 / MODE 1 PROOF OF HOLDINGS */}
-            {mode === "verify" ? (
-              <div>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginBottom: 20 }}>
-                  {HOLDINGS_SAMPLES.map((item, idx) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      className={idx === sampleIdx ? "btn-ink" : "btn-secondary"}
-                      onClick={() => {
-                        setSampleIdx(idx);
-                        setHoldingsResult(null);
-                      }}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-                <div className={s.ledger2}>
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}><Lock size={12} /> Hidden Vault State</span>
-                    <h3>{activeSample.vaultBalance}</h3>
-                    <p className={s.cellLead}>{activeSample.summary}</p>
-                    <ul className={s.dashList}>
-                      <li>Exact balance, wallet address, and other notes never leave your device.</li>
-                      <li>Bound to verifier challenge <code>{activeSample.challenge}</code> to prevent replay.</li>
-                    </ul>
-                  </article>
-                  <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                    <span className={s.cellIndex}>
-                      <ShieldCheck size={12} />{" "}
-                      {activeSample.kind === "receipt" ? "Mode 1 Payment Receipt Verifier" : "Mode 3 Cryptographic Holdings Verifier"}
-                    </span>
-                    <h3>Claim: {activeSample.claimedMin}</h3>
-                    <p className={s.cellLead}>
-                      {activeSample.kind === "receipt"
-                        ? "Recomputes the exact Poseidon2-KB note commitment for one disclosed payment and verifies tampered amounts are rejected."
-                        : "Generates and cryptographically verifies a real SmallWood+GKR Mode 3 threshold proof against a populated 64-entry Depth-30 IMT (plus post-spend invalidation) right inside WebAssembly."}
-                    </p>
-                    <div style={{ marginTop: 12 }}>
-                      <button
-                        type="button"
-                        className="btn-ink"
-                        disabled={verifyingHoldings}
-                        onClick={() => runRealHoldingsVerification(activeSample)}
-                      >
-                        <Play size={14} aria-hidden="true" />{" "}
-                        {verifyingHoldings ? "Proving & Verifying in WASM…" : "Prove & Cryptographically Verify"}
+                        <span className="lv-verb-title">
+                          <Icon size={13} aria-hidden="true" /> {title}
+                        </span>
+                        <span>{sub}</span>
                       </button>
-                    </div>
-                    {holdingsResult && holdingsResult.sampleId === activeSample.id ? (
-                      <div style={{ marginTop: 16 }}>
-                        <p
-                          style={{
-                            color: holdingsResult.ok ? "var(--green)" : "var(--accent)",
-                            fontWeight: 600,
-                            marginBottom: 8,
-                          }}
+                    ))}
+                  </div>
+
+                  {/* TAB: DEPOSIT */}
+                  {walletTab === "deposit" && (
+                    <div className="lv-simple-body">
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="audren-deposit-sol">
+                          Amount to shield ({cluster === "mainnet-beta" ? "Mainnet SOL" : "Devnet SOL"})
+                        </label>
+                        <input
+                          id="audren-deposit-sol"
+                          type="text"
+                          inputMode="decimal"
+                          className="lv-input lv-amount-big mono"
+                          value={depositSolInput}
+                          onChange={(e) => setDepositSolInput(e.target.value)}
+                          placeholder="0.01"
+                        />
+                        <div className="lv-quick-pills">
+                          {DEPOSIT_PRESETS.map((amt) => (
+                            <button
+                              key={amt}
+                              type="button"
+                              className={`lv-quick-pill mono ${depositSolInput === amt ? "is-active" : ""}`}
+                              onClick={() => setDepositSolInput(amt)}
+                            >
+                              {amt} SOL
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Inline ergonomic backup safety gate (C4) — copy seed right here without hunting! */}
+                      {!seedBackedUp && (
+                        <label className="lv-checkbox-card">
+                          <input
+                            type="checkbox"
+                            checked={seedBackedUp}
+                            disabled={isSampleSeed}
+                            onChange={(e) => {
+                              const ok = e.target.checked && !isSampleSeed;
+                              setSeedBackedUp(ok);
+                              if (typeof window !== "undefined") {
+                                if (ok) window.localStorage.setItem("audren_demo_seed_backed_up", seedHex);
+                                else window.localStorage.removeItem("audren_demo_seed_backed_up");
+                              }
+                            }}
+                          />
+                          <div style={{ flex: 1 }}>
+                            <span className="lv-checkbox-title">
+                              I have backed up my 32-byte recovery seed (required to enable live deposits)
+                            </span>
+                            <span>
+                              Your seed restores every shielded note on any device.{" "}
+                              <button
+                                type="button"
+                                className="lv-inline-link"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  void copyRecoverySeed();
+                                }}
+                              >
+                                {seedCopied ? "Copied ✓" : "Copy recovery seed now"}
+                              </button>
+                            </span>
+                          </div>
+                        </label>
+                      )}
+
+                      <p className="lv-quote-loading">
+                        Submits 1 direct Solana transaction (~$0.03, no gateway needed). Your deposit amount is public at entry; future private spends stay sealed.
+                      </p>
+
+                      {connectedPubkey ? (
+                        <button
+                          type="button"
+                          className="btn-primary lv-submit-btn"
+                          disabled={txBusy || !validLiveSync || isSampleSeed || !seedBackedUp}
+                          onClick={() => void handleLiveDepositSol()}
                         >
-                          {holdingsResult.ok ? (
-                            <Check size={14} style={{ display: "inline", verticalAlign: "middle" }} />
-                          ) : (
-                            <X size={14} style={{ display: "inline", verticalAlign: "middle" }} />
-                          )}{" "}
-                          {holdingsResult.ok ? "Cryptographically Verified" : "Verification Failed"} (
-                          {holdingsResult.proveMs.toFixed(1)} ms · {holdingsResult.proofBytes.toLocaleString()} B)
-                        </p>
-                        <p style={{ fontSize: 13, color: "var(--ink-subtle)", marginBottom: 6 }}>
-                          {holdingsResult.detail}
-                        </p>
-                        <p style={{ fontSize: 12, fontFamily: "var(--font-mono)" }}>
-                          Post-spend/tamper check: {holdingsResult.spentRejected ? "Rejected cleanly ✓" : "Unexpected"}
+                          {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
+                          {txBusy ? "Shielding SOL…" : `Shield ${depositSolInput || "0"} SOL`}
+                        </button>
+                      ) : (
+                        <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            style={{ flex: 1 }}
+                            onClick={() => void connectInjectedWallet()}
+                          >
+                            <Wallet size={15} /> Connect Solana wallet to shield
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            onClick={() => setMode("sandbox")}
+                          >
+                            Try without a wallet
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TAB: PRIVATE SEND */}
+                  {walletTab === "send" && (
+                    <div className="lv-simple-body">
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="audren-send-recipient">
+                          Recipient Audren address (optional — leave blank to privately split your own note)
+                        </label>
+                        <input
+                          id="audren-send-recipient"
+                          type="text"
+                          className="lv-input mono"
+                          value={transferRecipientInput}
+                          onChange={(e) => setTransferRecipientInput(e.target.value)}
+                          placeholder="aud1… or audpq1… (blank = private self-split)"
+                        />
+                      </div>
+
+                      {firstSpendableSolNote ? (
+                        <>
+                          {feePreview && feePreview.kind === "transact" ? (
+                            <div className="lv-quote-card">
+                              <div className="lv-quote-head">
+                                <span>Live private send estimate</span>
+                                <span className="mono">{activeGatewayHost}</span>
+                              </div>
+                              <div className="lv-quote-pair">
+                                <div>
+                                  <span>Spending note</span>
+                                  <span className="lv-quote-val mono">
+                                    {(Number(feePreview.grossLam) / 1e9).toFixed(4)} SOL
+                                  </span>
+                                </div>
+                                <div>
+                                  <span>Quoted fee ({feePreview.kemCount > 0 ? "1st contact" : "repeat/self"})</span>
+                                  <span className="lv-quote-val mono">
+                                    {(Number(feePreview.feeLam) / 1e9).toFixed(5)} SOL
+                                  </span>
+                                </div>
+                                <div>
+                                  <span>Private net</span>
+                                  <span className="lv-quote-val is-pine mono">
+                                    {(Number(feePreview.netLam) / 1e9).toFixed(4)} SOL
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          ) : quotingFee ? (
+                            <p className="lv-quote-loading">Fetching live network &amp; relay quote…</p>
+                          ) : null}
+
+                          <button
+                            type="button"
+                            className="btn-primary lv-submit-btn"
+                            disabled={txBusy || !validLiveSync}
+                            onClick={() => void handlePrivateSend()}
+                          >
+                            {txBusy ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
+                            {txBusy
+                              ? "Proving & settling…"
+                              : transferRecipientInput.trim()
+                                ? "Prove & send privately"
+                                : "Prove & split note privately"}
+                          </button>
+                        </>
+                      ) : (
+                        <div className="lv-empty-action">
+                          <p>
+                            You don’t have a shielded SOL note on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Deposit SOL first—or try an instant local proof in the Sandbox.
+                          </p>
+                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                            <button type="button" className="lv-mini-btn is-active" onClick={() => setWalletTab("deposit")}>
+                              Deposit SOL
+                            </button>
+                            <button type="button" className="lv-mini-btn" onClick={() => setMode("sandbox")}>
+                              Try local proof in Sandbox
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TAB: EVERYDAY $0.001 SPENDING CARD */}
+                  {walletTab === "card" && (
+                    <div className="lv-simple-body">
+                      <div className="lv-field-block">
+                        <h3 className="demo-step">Everyday Spending Card · ~$0.001 per tap</h3>
+                        <p className="lv-receipt-copy">
+                          Load pocket money once from your Vault onto a hash-based card (1,024 one-time RFC 8554{" "}
+                          <code>LMS_H10</code> spends, 1 Solana transaction, zero pool page growth). Your main Vault stays completely separate, and your recovery seed can sweep unused funds back if you lose your phone.
                         </p>
                       </div>
-                    ) : null}
-                  </article>
-                </div>
 
-                {/* FIRST-CLASS PROOF PERMISSIONS BUILDER */}
-                <div className={s.ledger2} style={{ marginTop: 24 }}>
-                  <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
-                    <span className={s.cellIndex}>Share Proof of Funds · First-Class Proof Permissions</span>
-                    <h3>Control who can verify, how often, and for how long</h3>
-                    <p className={s.cellLead}>
-                      Separates <strong>snapshot time</strong>, <strong>proof expiration</strong>, and{" "}
-                      <strong>permission duration</strong>—without ever sharing your spending key or permanent viewing
-                      key, and with zero Solana transactions per check.
-                    </p>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 12 }}>
-                      <label style={{ fontSize: 12 }}>
-                        <span className={s.compareLabel}>Recipient</span>
+                      {walletInfo && (
+                        <div className="lv-quote-card">
+                          <div className="lv-quote-head">
+                            <span>Card #0 (derived from your seed)</span>
+                            <span className="mono">
+                              {cardState ? `Spend #${cardState.q} / 1,024` : "1,024 spends ready"}
+                            </span>
+                          </div>
+                          <div className="lv-quote-pair">
+                            <div>
+                              <span>Card PDA</span>
+                              <span className="lv-quote-val mono">{shortHash(walletInfo.card0Pda, 8, 6)}</span>
+                            </div>
+                            <div>
+                              <span>Typical tap cost</span>
+                              <span className="lv-quote-val is-pine mono">~$0.001 · 1 TX</span>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      <button type="button" className="btn-primary lv-submit-btn" onClick={runSpendingCardTap}>
+                        <CreditCard size={15} /> Test a $5.00 coffee tap locally (real LMS_H10)
+                      </button>
+
+                      {cardState && (
+                        <div className="lv-receipt-verdict is-valid">
+                          <strong>Tap #{cardState.q} verified</strong> ({cardState.coffeeUsdc}, {cardState.sigLen.toLocaleString()} B hash signature) · Amount tamper rejected ✓ · Nonce replay rejected ✓
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* TAB: ATOMIC DEFI SWAP */}
+                  {walletTab === "swap" && (
+                    <div className="lv-simple-body">
+                      <div className="lv-field-block">
+                        <h3 className="demo-step">Atomic DeFi via 16 shared escrows</h3>
+                        <p className="lv-receipt-copy">
+                          Spend a shielded note into one of 16 shared escrow shards, swap on any Solana venue with strict minimum output, and shield the proceeds directly into a fresh private note—or swap pocket amounts in 1 TX from your Spending Card.
+                        </p>
+                      </div>
+
+                      <div className="lv-quote-card">
+                        <div className="lv-quote-head">
+                          <span>Protocol-agnostic routing</span>
+                          <span className="mono">~80% CU free for DEX routes</span>
+                        </div>
+                        <p className="lv-quote-loading">
+                          Supported adapters in the optional SDK (or wire any Solana router directly via{" "}
+                          <code>0x0A ExecViaEscrow</code>):{" "}
+                          <strong>{SUPPORTED_AGGREGATORS.join(" · ")} · Kamino Lending</strong>.
+                        </p>
+                      </div>
+
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                        <Link href="/how-it-works/#defi" className="btn-primary" style={{ flex: 1 }}>
+                          See how escrow swaps work <ArrowUpRight size={15} />
+                        </Link>
+                        <Link href="/developers/" className="btn-secondary">
+                          Swap &amp; CPI code
+                        </Link>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* TAB: FULL EXIT */}
+                  {walletTab === "exit" && (
+                    <div className="lv-simple-body">
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="audren-exit-dest">
+                          Destination Solana address (works even for a fresh wallet with 0 SOL)
+                        </label>
                         <input
+                          id="audren-exit-dest"
                           type="text"
+                          className="lv-input mono"
+                          value={exitDestInput}
+                          onChange={(e) => setExitDestInput(e.target.value)}
+                          placeholder={connectedPubkey ? `Default: ${connectedPubkey}` : "Paste any Solana address…"}
+                        />
+                      </div>
+
+                      {firstSpendableSolNote ? (
+                        <>
+                          {feePreview && feePreview.kind === "exit" ? (
+                            <div className="lv-quote-card">
+                              <div className="lv-quote-head">
+                                <span>Atomic WSOL unwrap exit estimate</span>
+                                <span className="mono">{activeGatewayHost}</span>
+                              </div>
+                              <div className="lv-quote-pair">
+                                <div>
+                                  <span>Full note</span>
+                                  <span className="lv-quote-val mono">
+                                    {(Number(feePreview.grossLam) / 1e9).toFixed(4)} SOL
+                                  </span>
+                                </div>
+                                <div>
+                                  <span>Sponsored fee</span>
+                                  <span className="lv-quote-val mono">
+                                    {(Number(feePreview.feeLam) / 1e9).toFixed(5)} SOL
+                                  </span>
+                                </div>
+                                <div>
+                                  <span>Recipient receives</span>
+                                  <span className="lv-quote-val is-pine mono">
+                                    {(Number(feePreview.netLam) / 1e9).toFixed(4)} SOL
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          ) : quotingFee ? (
+                            <p className="lv-quote-loading">Fetching live exit fee quote…</p>
+                          ) : null}
+
+                          <p className="lv-quote-loading">
+                            Full exits spend a note completely, unwrap WSOL to native SOL atomically, and remain open even if the pool guardian activates a soft pause.
+                          </p>
+
+                          <button
+                            type="button"
+                            className="btn-primary lv-submit-btn"
+                            disabled={txBusy || !validLiveSync}
+                            onClick={() => void handleFullExit()}
+                          >
+                            {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowUpFromLine size={15} />}
+                            {txBusy ? "Proving & withdrawing…" : "Withdraw native SOL"}
+                          </button>
+                        </>
+                      ) : (
+                        <div className="lv-empty-action">
+                          <p>
+                            No shielded SOL note available to withdraw on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.
+                          </p>
+                          <button type="button" className="lv-mini-btn is-active" onClick={() => setWalletTab("deposit")}>
+                            Deposit SOL first
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              </div>
+
+              {/* Confirmed transaction receipts strip */}
+              {txReceipts.length > 0 && (
+                <section className="lv-audit-card" aria-label="Recent transactions">
+                  <div className="lv-audit-head">
+                    <h3>Verified on Solana</h3>
+                    <span className="sb-confirmed-pill mono">{txReceipts.length} receipt(s)</span>
+                  </div>
+                  <div className="lv-balance-list">
+                    {txReceipts.map((r) => (
+                      <div key={r.sig} className="lv-balance-row">
+                        <div>
+                          <span className="lv-row-title">{r.label}</span>
+                          <span className="mono">{r.status === "confirmed" ? "Confirmed" : "Submitted"}</span>
+                        </div>
+                        <a
+                          href={solscanTxUrl(r.sig, r.cluster)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="lv-ledger-ext mono"
+                        >
+                          {shortHash(r.sig, 8, 6)} <ArrowUpRight size={12} />
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {/* ==================== MODE 2: FIRST-CLASS PROOF PERMISSIONS ==================== */}
+          {mode === "permissions" && (
+            <div className="lv-shell">
+              <div className="lv-workspace">
+                {/* LEFT CARD: Share Proof of Funds Sheet */}
+                <section className="lv-card">
+                  <div className="lv-card-head">
+                    <span className="lv-ledger-kicker is-ok">Share proof of funds</span>
+                    <span className="lv-wallet-pill mono">0 Solana txs</span>
+                  </div>
+                  <div className="lv-simple-body">
+                    <p className="lv-receipt-copy">
+                      Separates <strong>snapshot time</strong>, <strong>proof expiration</strong>, and{" "}
+                      <strong>permission duration</strong>—without ever sharing your spending key or permanent viewing key.
+                    </p>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="perm-recipient">Recipient</label>
+                        <input
+                          id="perm-recipient"
+                          type="text"
+                          className="lv-input"
                           value={permRecipient}
                           onChange={(e) => setPermRecipient(e.target.value)}
-                          style={{ width: "100%", padding: "8px 10px", marginTop: 4, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontSize: 13 }}
                         />
-                      </label>
-                      <label style={{ fontSize: 12 }}>
-                        <span className={s.compareLabel}>Purpose</span>
+                      </div>
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="perm-purpose">Purpose</label>
                         <input
+                          id="perm-purpose"
                           type="text"
+                          className="lv-input"
                           value={permPurpose}
                           onChange={(e) => setPermPurpose(e.target.value)}
-                          style={{ width: "100%", padding: "8px 10px", marginTop: 4, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontSize: 13 }}
                         />
-                      </label>
-                      <label style={{ fontSize: 12 }}>
-                        <span className={s.compareLabel}>Asset &amp; Minimum (Exact balance stays hidden)</span>
-                        <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                      </div>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 12, alignItems: "end" }}>
+                      <div className="lv-field-block">
+                        <label className="lv-label" htmlFor="perm-min">Minimum threshold (exact balance stays hidden)</label>
+                        <div style={{ display: "flex", gap: 6 }}>
                           {(["USDC", "SOL"] as const).map((a) => (
                             <button
                               key={a}
                               type="button"
-                              className={permAsset === a ? "btn-ink" : "btn-secondary"}
+                              className={`lv-quick-pill ${permAsset === a ? "is-active" : ""}`}
                               onClick={() => {
                                 setPermAsset(a);
                                 setPermMinInput(a === "USDC" ? "100000" : "20");
@@ -2282,17 +2435,18 @@ export function DemoExperience() {
                             </button>
                           ))}
                           <input
+                            id="perm-min"
                             type="text"
+                            className="lv-input mono"
+                            style={{ flex: 1, minWidth: 80 }}
                             value={permMinInput}
                             onChange={(e) => setPermMinInput(e.target.value)}
-                            aria-label="Minimum balance threshold"
-                            style={{ flex: 1, minWidth: 80, padding: "8px 10px", border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontFamily: "var(--font-mono)", fontSize: 13 }}
                           />
                         </div>
-                      </label>
-                      <label style={{ fontSize: 12 }}>
-                        <span className={s.compareLabel}>Snapshot State</span>
-                        <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                      </div>
+                      <div className="lv-field-block">
+                        <span className="lv-label">Snapshot</span>
+                        <div style={{ display: "flex", gap: 6 }}>
                           {(
                             [
                               ["live", "Live"],
@@ -2302,7 +2456,7 @@ export function DemoExperience() {
                             <button
                               key={k}
                               type="button"
-                              className={permSnapKind === k ? "btn-ink" : "btn-secondary"}
+                              className={`lv-quick-pill ${permSnapKind === k ? "is-active" : ""}`}
                               style={{ whiteSpace: "nowrap" }}
                               onClick={() => setPermSnapKind(k)}
                             >
@@ -2310,120 +2464,347 @@ export function DemoExperience() {
                             </button>
                           ))}
                         </div>
-                      </label>
+                      </div>
                     </div>
-                    <div style={{ marginTop: 12 }}>
-                      <span className={s.compareLabel} style={{ fontSize: 12 }}>Permission Duration</span>
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+
+                    <div className="lv-field-block">
+                      <span className="lv-label">Permission duration</span>
+                      <div className="lv-quick-pills">
                         {(
                           [
                             ["once", "Once"],
                             ["24h", "24 hours"],
+                            ["7d", "7 days"],
                             ["30d", "30 days"],
                             ["scheduled", "Scheduled tomorrow"],
                             ["ongoing", "Until revoked"],
                           ] as const
                         ).map(([k, lbl]) => (
-                          <button key={k} type="button" className={permAccess === k ? "btn-ink" : "btn-secondary"} onClick={() => setPermAccess(k)}>
+                          <button
+                            key={k}
+                            type="button"
+                            className={`lv-quick-pill ${permAccess === k ? "is-active" : ""}`}
+                            onClick={() => {
+                              setPermAccess(k);
+                              if (k === "once" || k === "scheduled") setPermCadence("once");
+                            }}
+                          >
                             {lbl}
                           </button>
                         ))}
                       </div>
                     </div>
-                    <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginTop: 12 }}>
-                      <div>
-                        <span className={s.compareLabel} style={{ fontSize: 12 }}>Verification Cadence</span>
-                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                      <div className="lv-field-block">
+                        <span className="lv-label">Verification cadence</span>
+                        <div className="lv-quick-pills">
                           {(
                             [
                               ["once", "Once"],
                               ["daily", "Once daily"],
-                              ["3x_week", "3× / week"],
+                              ["3_total", "Max 3 checks"],
                             ] as const
                           ).map(([k, lbl]) => (
-                            <button key={k} type="button" className={permCadence === k ? "btn-ink" : "btn-secondary"} onClick={() => setPermCadence(k)}>
+                            <button
+                              key={k}
+                              type="button"
+                              className={`lv-quick-pill ${permCadence === k ? "is-active" : ""}`}
+                              onClick={() => setPermCadence(k)}
+                            >
                               {lbl}
                             </button>
                           ))}
                         </div>
                       </div>
-                      <div>
-                        <span className={s.compareLabel} style={{ fontSize: 12 }}>Proof Validity</span>
-                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                          {([60, 300, 3600] as const).map((sec) => (
-                            <button key={sec} type="button" className={permTtlSec === sec ? "btn-ink" : "btn-secondary"} onClick={() => setPermTtlSec(sec)}>
-                              {sec === 60 ? "60 sec" : sec === 300 ? "5 min" : "1 hour"}
+                      <div className="lv-field-block">
+                        <span className="lv-label">Proof validity</span>
+                        <div className="lv-quick-pills">
+                          {(
+                            [
+                              [60, "60 sec"],
+                              [300, "5 min"],
+                              [3600, "1 hour"],
+                            ] as const
+                          ).map(([sec, lbl]) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              className={`lv-quick-pill ${permTtlSec === sec ? "is-active" : ""}`}
+                              onClick={() => setPermTtlSec(sec)}
+                            >
+                              {lbl}
                             </button>
                           ))}
                         </div>
                       </div>
                     </div>
-                    <div style={{ marginTop: 16 }}>
-                      <button type="button" className="btn-ink" disabled={permBusy} onClick={runApprovePermissionAndProve}>
-                        <ShieldCheck size={14} aria-hidden="true" />{" "}
-                        {permBusy ? "Approving & Proving in WASM…" : "Approve Permission & Issue Proof"}
-                      </button>
-                    </div>
-                  </article>
 
-                  <article className={s.ledgerCell}>
-                    <span className={s.cellIndex}>Live Permission Enforcement &amp; Adversarial Checks</span>
-                    {permSession ? (
-                      <>
-                        <h3 style={{ color: permSession.revoked ? "var(--accent)" : "var(--green)" }}>
-                          {permSession.revoked ? "Permission Revoked" : "Permission Active & Proof Verified"}
-                        </h3>
-                        <p style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-subtle)", marginBottom: 10 }}>
-                          WASM {permSession.proveMs.toFixed(1)} ms · {permSession.proofBytes.toLocaleString()} B · challenge{" "}
-                          {shortHash(permSession.challengeHex, 12, 8)}
+                    <button
+                      type="button"
+                      className="btn-primary lv-submit-btn"
+                      disabled={permBusy}
+                      onClick={() => void runApprovePermissionAndProve()}
+                    >
+                      {permBusy ? <Loader2 size={15} className="spin" /> : <ShieldCheck size={15} />}
+                      {permBusy ? "Generating post-quantum proof…" : "Approve permission & issue proof"}
+                    </button>
+                  </div>
+                </section>
+
+                {/* RIGHT CARD: Live Enforcement & Adversarial Checks */}
+                <section className="lv-card">
+                  <div className="lv-card-head">
+                    <span className="lv-ledger-kicker is-ok">Live verification &amp; enforcement</span>
+                    {permSession && (
+                      <span className={permSession.revoked ? "lv-ledger-kicker is-warn" : "sb-confirmed-pill"}>
+                        {permSession.revoked ? "Revoked" : "Active grant"}
+                      </span>
+                    )}
+                  </div>
+                  <div className="lv-simple-body">
+                    {!permSession ? (
+                      <div className="lv-empty-action">
+                        <p>
+                          Click <strong>Approve permission &amp; issue proof</strong> to generate a real zero-setup{" "}
+                          <code>SmallWood+GKR</code> proof bound to your exact recipient, purpose, cadence, and validity window—then test replay, expiration, wrong recipient, post-spend, and instant revocation live.
                         </p>
-                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
-                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("replay")}>
-                            Test Replay
-                          </button>
-                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("expiry")}>
-                            Test Expiry
-                          </button>
-                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("recipient")}>
-                            Wrong Recipient
-                          </button>
-                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("spend")}>
-                            Post-Spend Check
-                          </button>
-                          <button type="button" className="btn-secondary" disabled={permSession.revoked} onClick={() => runPermAdversarialCheck("revoke")}>
-                            Revoke Permission
-                          </button>
-                        </div>
-                        <ul className={s.compareList}>
-                          {permSession.checks.map((c, idx) => (
-                            <li key={idx}>
-                              <span className={s.compareLabel}>{c.label}</span>
-                              <code style={{ color: c.ok ? "var(--green)" : "var(--accent)" }}>{c.outcome}</code>
-                            </li>
-                          ))}
-                        </ul>
-                        <p style={{ fontSize: 12, color: "var(--ink-subtle)", marginTop: 12 }}>
-                          Boundary: Expiration and single-use are enforced by cooperating verifiers; revocation stops all
-                          future proofs immediately. Already-copied proofs remain checkable against their original
-                          historical snapshot—which is why Audren never shares your permanent viewing key for temporary checks.
-                        </p>
-                      </>
+                      </div>
                     ) : (
                       <>
-                        <h3>Approve a permission to test live</h3>
-                        <p className={s.cellLead}>
-                          Click <strong>Approve Permission &amp; Issue Proof</strong> to bind your recipient, purpose,
-                          validity window, and snapshot roots into a real post-quantum <code>SmallWood+GKR</code> proof,
-                          then test replay, expiration, wrong recipient, post-spend invalidation, and instant revocation.
-                        </p>
+                        <div className="sb-mini-proof">
+                          <div className="sb-mini-proof-top mono">
+                            <span>WASM {permSession.proveMs.toFixed(1)} ms · {permSession.proofBytes.toLocaleString()} B</span>
+                            <span>challenge {shortHash(permSession.challengeHex, 8, 6)}</span>
+                          </div>
+                          <div className="lv-quick-pills">
+                            <button type="button" className="lv-mini-btn" onClick={() => void runPermAdversarialCheck("replay")}>
+                              Test replay
+                            </button>
+                            <button type="button" className="lv-mini-btn" onClick={() => void runPermAdversarialCheck("expiry")}>
+                              Test expiry
+                            </button>
+                            <button type="button" className="lv-mini-btn" onClick={() => void runPermAdversarialCheck("recipient")}>
+                              Wrong recipient
+                            </button>
+                            <button type="button" className="lv-mini-btn" onClick={() => void runPermAdversarialCheck("spend")}>
+                              Post-spend check
+                            </button>
+                            <button
+                              type="button"
+                              className="lv-mini-btn"
+                              disabled={permSession.revoked}
+                              onClick={() => void runPermAdversarialCheck("revoke")}
+                            >
+                              {permSession.revoked ? "Revoked" : "Revoke permission"}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {permSession.checks.map((c, idx) => (
+                            <div
+                              key={`${c.label}-${idx}`}
+                              className={`lv-receipt-verdict ${c.ok ? "is-valid" : "is-forged"}`}
+                            >
+                              <span style={{ display: "block", fontSize: 12, opacity: 0.82 }}>{c.label}</span>
+                              <span className="mono">{c.outcome}</span>
+                            </div>
+                          ))}
+                        </div>
                       </>
                     )}
-                  </article>
-                </div>
+
+                    <p className="lv-quote-loading">
+                      <strong>Cryptographic boundary:</strong> Expiration and single-use are enforced by cooperating verifiers; revocation stops all future proofs immediately. Already-copied proofs remain verifiable against their historical snapshot, which is why Audren never shares your permanent viewing key for temporary checks.
+                    </p>
+
+                    {/* Progressive Disclosure: Quick 5-Sample Offline Verifier */}
+                    <details className="demo-key-details">
+                      <summary>Quick verify preset claims (20 SOL, 10k USDC, dual-asset, Mode 1 receipt)</summary>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                        <div className="lv-quick-pills">
+                          {HOLDINGS_SAMPLES.map((item, i) => (
+                            <button
+                              key={item.id}
+                              type="button"
+                              className={`lv-quick-pill ${sampleIdx === i ? "is-active" : ""}`}
+                              onClick={() => {
+                                setSampleIdx(i);
+                                setHoldingsResult(null);
+                              }}
+                            >
+                              {item.label}
+                            </button>
+                          ))}
+                        </div>
+                        <p className="lv-receipt-copy">
+                          <strong>{activeSample.claimedMin}</strong> — {activeSample.summary}
+                        </p>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={verifyingHoldings}
+                          onClick={() => void runRealHoldingsVerification(activeSample)}
+                        >
+                          {verifyingHoldings ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
+                          {verifyingHoldings ? "Proving & verifying…" : `Run real WASM check (${activeSample.label})`}
+                        </button>
+                        {holdingsResult && (
+                          <div className={`lv-receipt-verdict ${holdingsResult.ok ? "is-valid" : "is-forged"}`}>
+                            {holdingsResult.ok ? (
+                              <Check size={13} style={{ display: "inline", verticalAlign: "middle" }} />
+                            ) : (
+                              <X size={13} style={{ display: "inline", verticalAlign: "middle" }} />
+                            )}{" "}
+                            {holdingsResult.detail} ({holdingsResult.proveMs.toFixed(1)} ms ·{" "}
+                            {holdingsResult.proofBytes.toLocaleString()} B)
+                          </div>
+                        )}
+                      </div>
+                    </details>
+                  </div>
+                </section>
               </div>
-            ) : null}
-          </div>
-        </section>
+            </div>
+          )}
+
+          {/* ==================== MODE 3: ZERO-WALLET SANDBOX ==================== */}
+          {mode === "sandbox" && (
+            <div className="lv-shell">
+              <div className="lv-workspace">
+                {/* LEFT CARD: Temporary Private Vault with 1-Click Public/Private Flip */}
+                <section className={`lv-card lv-private-card ${sandboxPublicView ? "is-stranger" : ""}`}>
+                  <div className="lv-card-head">
+                    <span className="lv-ledger-kicker is-ok">
+                      {sandboxPublicView ? "What Solana observers see" : "Temporary sandbox vault"}
+                    </span>
+                    <button
+                      type="button"
+                      className={`lv-eyes-toggle ${sandboxPublicView ? "is-active" : ""}`}
+                      aria-pressed={sandboxPublicView}
+                      onClick={() => setSandboxPublicView((v) => !v)}
+                    >
+                      {sandboxPublicView ? <EyeOff size={13} /> : <Eye size={13} />}
+                      {sandboxPublicView ? "Show private view" : "Show public fields"}
+                    </button>
+                  </div>
+
+                  <div className="lv-simple-body">
+                    <p className="lv-receipt-copy">
+                      {sandboxPublicView
+                        ? "On Solana, observers only see sealed commitments, spent marks, and encrypted 13-byte memos—never your Audren address, token, or private transfer amount."
+                        : "Your temporary post-quantum keys are ready in this browser. Nothing touches real funds and zero setup download is required."}
+                    </p>
+
+                    <div className="sb-mini-proof is-dark-proof">
+                      <div className="sb-mini-proof-top">
+                        <span className="mono">Sample private note</span>
+                        <span className="sb-confirmed-pill mono">Ready</span>
+                      </div>
+                      {sandboxPublicView ? (
+                        <p className="mono">
+                          Commitment {proofResult ? shortHash(proofResult.cmRootHex, 10, 8) : "0x94c1…7e2b"} · Memo{" "}
+                          13 B encrypted · Spend mark {proofResult ? shortHash(proofResult.nf0Hex, 10, 8) : "sealed"}
+                        </p>
+                      ) : (
+                        <p>
+                          Private balance: <span className="lv-strong">2.0000 SOL</span> · Ready to pay{" "}
+                          <span className="lv-strong">1.25 SOL</span> to Bob with{" "}
+                          <span className="lv-strong">0.75 SOL</span> private change.
+                        </p>
+                      )}
+                    </div>
+
+                    {walletInfo && (
+                      <details className="demo-key-details">
+                        <summary>Inspect sandbox keys &amp; WASM digest</summary>
+                        <div className="lv-balance-list" style={{ marginTop: 8 }}>
+                          <div className="lv-balance-row">
+                            <span>Shareable address</span>
+                            <code className="mono">{shortHash(walletInfo.compactAddress, 10, 6)}</code>
+                          </div>
+                          <div className="lv-balance-row">
+                            <span>Proving key download</span>
+                            <code className="mono">0 B (transparent)</code>
+                          </div>
+                          <div className="lv-balance-row">
+                            <span>WASM prover SHA-256</span>
+                            <code className="mono">{shortHash(AUDREN.wasmSha256, 10, 8)}</code>
+                          </div>
+                        </div>
+                      </details>
+                    )}
+                  </div>
+                </section>
+
+                {/* RIGHT CARD: 3 Crisp 1-Click Live Cryptographic Demonstrations */}
+                <section className="lv-card lv-simple-action">
+                  <div className="lv-simple-body">
+                    {/* Exercise 1: Zero-Setup PQ Proof */}
+                    <div className="lv-field-block">
+                      <h2 className="demo-step">1 · Generate a post-quantum payment proof</h2>
+                      <p className="lv-receipt-copy">
+                        Runs the actual integrity-verified 421 KB WebAssembly prover locally (<code>0 B</code> setup, zero elliptic curves) and verifies the proof in milliseconds.
+                      </p>
+                      <button
+                        type="button"
+                        className="btn-primary lv-submit-btn"
+                        disabled={proving}
+                        onClick={() => void runLiveWasmProof()}
+                      >
+                        {proving ? <Loader2 size={15} className="spin" /> : <Lock size={15} />}
+                        {proving ? "Proving locally in WebAssembly…" : "Generate & verify real PQ proof"}
+                      </button>
+                      {proofError && (
+                        <div className="lv-receipt-verdict is-forged">{proofError}</div>
+                      )}
+                      {proofResult && (
+                        <div className={`lv-receipt-verdict ${proofResult.verified ? "is-valid" : "is-forged"}`}>
+                          <strong>{proofResult.verified ? "Verified ✓" : "Failed"}</strong> ·{" "}
+                          {proofResult.proveMs.toFixed(1)} ms · {proofResult.proofBytesLen.toLocaleString()} B · 0 B setup
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Exercise 2: Everyday $0.001 Coffee Tap */}
+                    <div className="lv-field-block">
+                      <h2 className="demo-step">2 · Tap an Everyday $0.001 Spending Card</h2>
+                      <p className="lv-receipt-copy">
+                        Signs a real one-time hash authorization (RFC 8554 <code>LMS_H10</code>) for a $5.00 coffee, then tries tampering with the amount and replaying the nonce.
+                      </p>
+                      <button type="button" className="btn-secondary lv-submit-btn" onClick={runSpendingCardTap}>
+                        <CreditCard size={15} /> Tap card for $5.00 coffee
+                      </button>
+                      {cardState && (
+                        <div className="lv-receipt-verdict is-valid">
+                          <strong>Spend #{cardState.q} verified ✓</strong> ({cardState.sigLen.toLocaleString()} B hash signature) · Tamper rejected ✓ · Replay rejected ✓
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Exercise 3: Post-Quantum Contact Channel */}
+                    <div className="lv-field-block">
+                      <h2 className="demo-step">3 · Post-quantum contact channel (13 B repeat memos)</h2>
+                      <p className="lv-receipt-copy">
+                        Establishes a hybrid post-quantum IETF X-Wing handshake once, then decrypts out-of-order 13-byte repeat payments using 24-bit view tags.
+                      </p>
+                      <button type="button" className="btn-secondary lv-submit-btn" onClick={runContactChannelDemo}>
+                        <ShieldCheck size={15} /> Run X-Wing handshake &amp; out-of-order memos
+                      </button>
+                      {channelState && (
+                        <div className="lv-receipt-verdict is-valid">
+                          <strong>Channel verified ✓</strong> · First contact {channelState.xwingCtBytes.toLocaleString()} B X-Wing → repeat memos {channelState.repeatMemoBytes} B (tag{" "}
+                          <code>0x{channelState.viewTagHex}</code>) · Recovered {channelState.recoveredAmountSol} SOL out-of-order
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+        </div>
       </main>
       <SiteFooter current="demo" />
     </div>

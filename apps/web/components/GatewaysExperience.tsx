@@ -78,11 +78,11 @@ export function GatewaysExperience() {
               <Link href="/" className={s.backLink}>
                 <ArrowLeft size={14} aria-hidden="true" /> Overview
               </Link>
-              <h1>Operate an independent Audren Gateway—with zero database.</h1>
+              <h1>Gateways are 100% optional—and anyone can run one with zero database.</h1>
               <p className={s.heroLead}>
-                Anyone can run a non-custodial Gateway on Cloudflare Workers or Node 22+. Gateways sync pool state
-                directly from ordinary Solana RPC, sponsor fees for wallets with zero SOL, and never hold user keys or
-                plaintext balances.
+                Users and developers can always talk directly to Solana without any gateway. When you want sponsored
+                fees or clean 0-SOL exits, anyone can deploy an independent, non-custodial Gateway on Cloudflare Workers
+                or Node 22+—reading directly from ordinary Solana RPC with zero user keys or custody risk.
               </p>
             </div>
             <div className={s.heroMetaStrip}>

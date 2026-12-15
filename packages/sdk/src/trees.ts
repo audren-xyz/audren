@@ -449,7 +449,7 @@ export class GmaLedgerState {
       throw new Error("Reconstructed nf_root diverges from on-chain PoolState!");
     }
 
-    if ((expectedKemSeq > 0 || minExpectedKems > 0) && kemPages.length !== expectedKemSeq + 1) {
+    if ((expectedBundles > 0n || expectedKemSeq > 0 || minExpectedKems > 0) && kemPages.length !== expectedKemSeq + 1) {
       throw new Error(
         `Incomplete KemPage sequence: expected ${expectedKemSeq + 1} pages (0..=${expectedKemSeq}), got ${kemPages.length}`,
       );

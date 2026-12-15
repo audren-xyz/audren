@@ -458,14 +458,14 @@ export function LandingExperience() {
                 DeFi without linking your wallet—built without elliptic-curve spend proofs or trusted setup ceremonies.
               </p>
               <div className={styles.actions}>
-                <Link href="/demo/?mode=sandbox" className="btn-ink">
-                  Try the live sandbox <ArrowRight size={15} />
+                <Link href="/demo/" className="btn-ink">
+                  Open App <ArrowRight size={15} />
                 </Link>
-                <Link href="#use-cases" className={styles.textLink}>
-                  See how it works
+                <Link href="/demo/?mode=sandbox" className={styles.textLink}>
+                  Try zero-wallet sandbox
                 </Link>
               </div>
-              <span className={styles.sandboxNote}>Runs locally in your browser · 0 B setup download · No wallet needed</span>
+              <span className={styles.sandboxNote}>Auto-syncs directly from Solana · 0 B setup download · Zero SDK or gateway lock-in</span>
             </div>
 
             <PrivacyComparisonCard />
@@ -619,7 +619,7 @@ export function LandingExperience() {
             </div>
 
             <div className={styles.holdingsActions}>
-              <Link href={`/demo/?mode=verify&sample=${scenario.id}`} className="btn-paper">
+              <Link href={`/demo/?mode=permissions&sample=${scenario.id}`} className="btn-paper">
                 Configure Proof Permissions <ArrowRight size={15} />
               </Link>
               <Link href="/demo/?mode=sandbox" className={styles.holdingsDarkLink}>
@@ -668,10 +668,11 @@ export function LandingExperience() {
 
             <div className={styles.gatewayBanner}>
               <div>
-                <h3>Choose who pays the network fee.</h3>
+                <h3>Neutral protocol. Optional gateways. Zero lock-in.</h3>
                 <p>
-                  Submit directly with any Solana wallet or relay through an independent, zero-database Gateway. Anyone
-                  can deploy a Gateway on Cloudflare Workers in minutes with their own fee schedule.
+                  Submit directly with your own Solana wallet, build raw transactions against our published IDLs without
+                  any SDK, or relay through any independent zero-database Gateway. Anyone can deploy a Gateway on
+                  Cloudflare Workers in minutes—and no one has to use ours.
                 </p>
               </div>
               <div className={styles.gatewayBannerActions}>
@@ -714,8 +715,8 @@ export function LandingExperience() {
                     <Link href="/demo/?mode=channel">
                       PQ Contact Channel <ArrowRight size={13} />
                     </Link>
-                    <Link href="/demo/?mode=verify">
-                      Proof of Holdings <ArrowRight size={13} />
+                    <Link href="/demo/?mode=permissions">
+                      Proof Permissions <ArrowRight size={13} />
                     </Link>
                   </div>
                 </div>
@@ -781,10 +782,10 @@ export function LandingExperience() {
         <section className={styles.closing}>
           <div className={`container ${styles.closingInner}`}>
             <div>
-              <h2>Try a proof or build your own integration.</h2>
+              <h2>Use the app, adopt an SDK, or talk straight to Solana.</h2>
               <p>
-                Test live browser proving and Spending Cards without connecting a wallet, or integrate Audren with the
-                Rust, TypeScript, Swift, or Kotlin SDK.
+                Audren is an open, neutral protocol—use the browser wallet, any of our four optional SDKs, your own
+                gateway, or raw Solana instructions from the published IDLs.
               </p>
             </div>
             <div className={styles.actions}>

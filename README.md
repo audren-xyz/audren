@@ -12,6 +12,8 @@
 
 ## Why Audren
 
+Audren is a **neutral, permissionless Solana protocol**—you never have to use our web app, our SDKs, or any gateway. Every instruction (`0x01..=0x16`), PDA seed, and account offset is published via deterministic Codama & Anchor IDLs so any wallet, program, or raw client can integrate directly; our four SDKs and zero-database Gateways exist purely as optional ergonomic accelerators.
+
 Audren delivers three independent capabilities derived deterministically from **one 32-byte recovery seed**:
 
 1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount; repeat payments drop to `~$0.08` (`13 B` memo via PQ Contact Channels); and atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`).
@@ -46,7 +48,7 @@ Audren delivers three independent capabilities derived deterministically from **
 | [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
 | [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
 | [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
-| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.2`, `/prover`, `/idl`, `/worker`, Proof Permissions, 6 DEX aggregators + Kamino) |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.3`, `/prover`, `/idl`, `/worker`, Proof Permissions, 6 DEX aggregators + Kamino) |
 | [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
 | [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
 | [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |

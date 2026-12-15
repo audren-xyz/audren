@@ -330,7 +330,9 @@ impl GmaLedgerState {
             }
         }
 
-        if (expected_kem_seq > 0 || min_expected_kems > 0) && kem_pages.len() != expected_kem_seq + 1 {
+        if (expected_bundles > 0 || expected_kem_seq > 0 || min_expected_kems > 0)
+            && kem_pages.len() != expected_kem_seq + 1
+        {
             return Err("incomplete KemPage sequence");
         }
         let mut kems = Vec::new();
