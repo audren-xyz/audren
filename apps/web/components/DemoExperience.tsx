@@ -64,8 +64,6 @@ import {
   computePermissionChallenge,
   computeToken2022TransferFee,
   computeTxCtxHash,
-  createCloseProofBufIx,
-  createCloseTicketIx,
   createDepositIx,
   createEd25519Signer,
   createExitIx,
@@ -83,6 +81,7 @@ import {
   encodeDepositMemo,
   encodeTxMemo,
   encryptVaultBackup,
+  escrowPda,
   executeDirectSelfPayVault,
   explainAudrenError,
   formatTokenAmount,
@@ -118,6 +117,21 @@ import {
   type TokenDescriptor,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+import {
+  canAutoClearOnSync,
+  isWalletPromptUserRejection,
+  loadNormalizedDirectBurner,
+  reclaimDirectBurnerOnChain,
+  removeDirectBurnerIfMatches,
+  safelyClearEmptyDirectBurner,
+  saveDirectBurnerIfMatches,
+  type PendingDirectBurnerState,
+  type PersistedDirectBurner,
+} from "@/lib/direct-recovery";
+import {
+  resolveWithdrawalPlan,
+  type ResolvedWithdrawalPlan,
+} from "@/lib/withdrawal-plan";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
@@ -361,21 +375,7 @@ export function DemoExperience() {
   const [resolvingMint, setResolvingMint] = useState(false);
   const [showUnverifiedTokens, setShowUnverifiedTokens] = useState(false);
   const [pendingGatewayBanner, setPendingGatewayBanner] = useState<{ url: string; cluster?: ClusterId } | null>(null);
-  const [pendingDirectBurner, setPendingDirectBurner] = useState<{
-    secretHex: string;
-    pubkey: string;
-    owner: string;
-    cluster: ClusterId;
-    bufferAddress: string;
-    ticketAddress?: string;
-    fundingSubmitted: boolean;
-    fundingConfirmed: boolean;
-    fundingSubmittedAtMs?: number;
-    createdAtMs?: number;
-    lamports: bigint | null;
-    bufferOpen: boolean | null;
-    ticketOpen: boolean | null;
-  } | null>(null);
+  const [pendingDirectBurner, setPendingDirectBurner] = useState<PendingDirectBurnerState | null>(null);
   const [sweepingBurner, setSweepingBurner] = useState(false);
 
   function isValidGatewayUrl(raw: string): boolean {
@@ -416,6 +416,15 @@ export function DemoExperience() {
     mint: string;
     decimals: number;
     gatewayUrl: string;
+  } | null>(null);
+  const [resolvedExitPreview, setResolvedExitPreview] = useState<{
+    plan: ResolvedWithdrawalPlan;
+    mint: string;
+    targetAmt: bigint;
+    dstOwner: string;
+    gatewayUrl: string;
+    dstAtaMissing: boolean;
+    escrowAtaMissing: boolean;
   } | null>(null);
   const [quoteError, setQuoteError] = useState<{ code: string; message: string } | null>(null);
   const [quotingFee, setQuotingFee] = useState(false);
@@ -626,42 +635,14 @@ export function DemoExperience() {
           // ignore
         }
       }
-      const savedBurner = window.localStorage.getItem("audren_demo_direct_burner_v1");
+      const savedBurner = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
       if (savedBurner) {
-        try {
-          const parsed = JSON.parse(savedBurner) as {
-            secretHex?: string;
-            pubkey?: string;
-            owner?: string;
-            cluster?: ClusterId;
-            bufferAddress?: string;
-            ticketAddress?: string;
-            fundingSubmitted?: boolean;
-            fundingConfirmed?: boolean;
-            fundingSubmittedAtMs?: number;
-            createdAtMs?: number;
-          };
-          if (parsed?.secretHex && parsed.pubkey && parsed.owner) {
-            setPendingDirectBurner({
-              secretHex: parsed.secretHex,
-              pubkey: parsed.pubkey,
-              owner: parsed.owner,
-              cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
-              bufferAddress:
-                parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", AUDREN.programId),
-              ticketAddress: parsed.ticketAddress,
-              fundingSubmitted: parsed.fundingSubmitted ?? true,
-              fundingConfirmed: parsed.fundingConfirmed ?? false,
-              fundingSubmittedAtMs: parsed.fundingSubmittedAtMs,
-              createdAtMs: parsed.createdAtMs,
-              lamports: null,
-              bufferOpen: null,
-              ticketOpen: parsed.ticketAddress ? null : false,
-            });
-          }
-        } catch {
-          // ignore
-        }
+        setPendingDirectBurner({
+          ...savedBurner,
+          lamports: null,
+          bufferOpen: null,
+          ticketOpen: savedBurner.ticketAddress ? null : false,
+        });
       }
       const savedCards = window.localStorage.getItem("audren_demo_card_indices_v1");
       if (savedCards) {
@@ -823,73 +804,53 @@ export function DemoExperience() {
         setMintRegistry((prev) => ({ ...prev, ...nextReg }));
 
         // Also check any persisted Direct Self-Pay ephemeral burner (wallet SOL + open 36 KB buffer + open ticket!).
-        // NEVER delete on RPC failure (null) or while an unconfirmed funding transfer may still be landing!
+        // NEVER delete on RPC failure (null), while unconfirmed funding may still land, or if another tab replaced the session!
         if (typeof window !== "undefined") {
-          const savedB = window.localStorage.getItem("audren_demo_direct_burner_v1");
-          if (savedB) {
-            try {
-              const parsed = JSON.parse(savedB) as {
-                secretHex?: string;
-                pubkey?: string;
-                owner?: string;
-                cluster?: ClusterId;
-                bufferAddress?: string;
-                ticketAddress?: string;
-                fundingSubmitted?: boolean;
-                fundingConfirmed?: boolean;
-                fundingSubmittedAtMs?: number;
-                createdAtMs?: number;
-              };
-              if (parsed?.pubkey && parsed.secretHex && parsed.owner && (parsed.cluster ?? "mainnet-beta") === targetCluster) {
-                const bufAddr = parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", pid);
-                const tktAddr = parsed.ticketAddress;
-                const [rem, bufOpen, tktOpen] = await Promise.all([
-                  rpc.getBalance(parsed.pubkey, "confirmed").catch(() => null),
-                  rpc
-                    .getAccountInfo(bufAddr, "confirmed")
+          const parsed = loadNormalizedDirectBurner(window.localStorage, pid);
+          if (parsed && parsed.cluster === targetCluster) {
+            const [rem, bufOpen, tktOpen] = await Promise.all([
+              rpc.getBalance(parsed.pubkey, "confirmed").catch(() => null),
+              rpc
+                .getAccountInfo(parsed.bufferAddress, "confirmed")
+                .then((info) => info !== null)
+                .catch(() => null),
+              parsed.ticketAddress
+                ? rpc
+                    .getAccountInfo(parsed.ticketAddress, "confirmed")
                     .then((info) => info !== null)
-                    .catch(() => null),
-                  tktAddr
-                    ? rpc
-                        .getAccountInfo(tktAddr, "confirmed")
-                        .then((info) => info !== null)
-                        .catch(() => null)
-                    : Promise.resolve(false),
-                ]);
-                if (gen !== syncGenRef.current) return false;
-                const fundingSubmitted = parsed.fundingSubmitted ?? true;
-                const fundingConfirmed = parsed.fundingConfirmed ?? false;
-                // NEVER auto-delete during sync unless funding was confirmed AND live RPC confirmed
-                // balance <= 5,000 lamports AND both buffer and ticket accounts are gone!
-                const verifiedEmpty =
-                  fundingConfirmed &&
-                  rem !== null &&
-                  rem <= 5_000n &&
-                  bufOpen === false &&
-                  tktOpen === false;
-                if (verifiedEmpty) {
-                  window.localStorage.removeItem("audren_demo_direct_burner_v1");
-                  setPendingDirectBurner(null);
-                } else {
-                  setPendingDirectBurner({
-                    secretHex: parsed.secretHex,
-                    pubkey: parsed.pubkey,
-                    owner: parsed.owner,
-                    cluster: targetCluster,
-                    bufferAddress: bufAddr,
-                    ticketAddress: tktAddr,
-                    fundingSubmitted,
-                    fundingConfirmed,
-                    fundingSubmittedAtMs: parsed.fundingSubmittedAtMs,
-                    createdAtMs: parsed.createdAtMs,
-                    lamports: rem,
-                    bufferOpen: bufOpen,
-                    ticketOpen: tktOpen,
-                  });
-                }
+                    .catch(() => null)
+                : Promise.resolve(false),
+            ]);
+            if (gen !== syncGenRef.current) return false;
+            if (canAutoClearOnSync(parsed, { lamports: rem, bufferOpen: bufOpen, ticketOpen: tktOpen })) {
+              const cas = removeDirectBurnerIfMatches(window.localStorage, parsed.pubkey, pid);
+              if (!cas.removed && cas.replacement) {
+                setPendingDirectBurner({
+                  ...cas.replacement,
+                  lamports: null,
+                  bufferOpen: null,
+                  ticketOpen: cas.replacement.ticketAddress ? null : false,
+                });
+              } else {
+                setPendingDirectBurner(null);
               }
-            } catch {
-              // Keep record intact on parse errors
+            } else {
+              const latest = loadNormalizedDirectBurner(window.localStorage, pid);
+              if (latest && latest.pubkey !== parsed.pubkey) {
+                setPendingDirectBurner({
+                  ...latest,
+                  lamports: null,
+                  bufferOpen: null,
+                  ticketOpen: latest.ticketAddress ? null : false,
+                });
+              } else {
+                setPendingDirectBurner({
+                  ...parsed,
+                  lamports: rem,
+                  bufferOpen: bufOpen,
+                  ticketOpen: tktOpen,
+                });
+              }
             }
           }
         }
@@ -1162,6 +1123,7 @@ export function DemoExperience() {
     setSendAmountInput("");
     setExitAmountInput("");
     setFeePreview(null);
+    setResolvedExitPreview(null);
     setQuoteError(null);
     if (preferredSourceKey) {
       setDepositSourceKey(preferredSourceKey);
@@ -1258,115 +1220,215 @@ export function DemoExperience() {
     });
   }, [validLiveSync, activeNotes, sendAmountInput, activeDescriptor.decimals, activeShieldedBalance, activeMint, feePreview, savedSendChannel, transferRecipientInput]);
 
-  const exitRoutePlan = useMemo(() => {
+  const currentExitTargetAmt = useMemo(() => {
     if (!validLiveSync || activeNotes.length === 0) return null;
-    let amt = 0n;
     try {
-      amt = exitAmountInput.trim()
+      const amt = exitAmountInput.trim()
         ? parseTokenAmount(exitAmountInput, activeDescriptor.decimals)
         : activeNotes[0].amount;
+      return amt > 0n ? amt : null;
     } catch {
       return null;
     }
-    if (amt <= 0n) return null;
-    return planPaymentRoute({
-      intent: "public_payout",
-      mint: activeMint,
-      amount: amt,
-      feeAtomic: feePreview && feePreview.kind !== "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n,
-      notes: validLiveSync.notes,
-      poolPauseState: validLiveSync.poolPauseState,
-    });
-  }, [validLiveSync, activeNotes, exitAmountInput, activeDescriptor.decimals, activeMint, feePreview]);
+  }, [validLiveSync, activeNotes, exitAmountInput, activeDescriptor.decimals]);
 
-  // USEFULNESS-FIRST: Automatically quote gateway fee bound strictly to (gateway, mint, amount, route) & surface 422 errors!
+  const currentExitDstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
+  const currentExitGatewayKey = submissionMode === "direct" ? "direct" : activeGatewayUrl;
+
+  const activeExitPlan: ResolvedWithdrawalPlan | null = useMemo(() => {
+    if (
+      resolvedExitPreview &&
+      resolvedExitPreview.mint === activeMint &&
+      resolvedExitPreview.targetAmt === currentExitTargetAmt &&
+      resolvedExitPreview.dstOwner === currentExitDstOwner &&
+      resolvedExitPreview.gatewayUrl === currentExitGatewayKey
+    ) {
+      return resolvedExitPreview.plan;
+    }
+    return null;
+  }, [resolvedExitPreview, activeMint, currentExitTargetAmt, currentExitDstOwner, currentExitGatewayKey]);
+
+  // USEFULNESS-FIRST: Automatically quote gateway fee & resolve exact withdrawal plan using the SAME SSOT as click execution!
   useEffect(() => {
     let cancelled = false;
     if (mode !== "wallet" || (walletTab !== "send" && walletTab !== "exit")) return;
-    if (submissionMode === "direct" || !validLiveSync || !activeGatewayUrl || activeNotes.length === 0) {
+    if (!validLiveSync || activeNotes.length === 0) {
       queueMicrotask(() => {
         if (cancelled) return;
         setFeePreview(null);
+        setResolvedExitPreview(null);
         setQuoteError(null);
       });
       return () => {
         cancelled = true;
       };
     }
+
     const mint = activeMint;
     const decimals = activeDescriptor.decimals;
-    const grossBal = activeShieldedBalance;
-    let reqExitAtomic: bigint | null = null;
-    if (walletTab === "exit" && exitAmountInput.trim()) {
-      try {
-        const parsed = parseTokenAmount(exitAmountInput, decimals);
-        if (parsed > 0n) reqExitAtomic = parsed;
-      } catch {
-        reqExitAtomic = null;
-      }
-    }
-    let isPartialExit = false;
-    if (walletTab === "exit" && reqExitAtomic !== null) {
-      const prelimPlan = planPaymentRoute({
-        intent: "public_payout",
-        mint,
-        amount: reqExitAtomic,
-        feeAtomic: 0n,
-        notes: validLiveSync.notes,
-        poolPauseState: validLiveSync.poolPauseState,
-      });
-      isPartialExit = prelimPlan.route === "one_way_escrow_payout";
-    }
-    const opKind: "transact" | "exit" | "escrow" =
-      walletTab === "send" ? "transact" : isPartialExit ? "escrow" : "exit";
-    const quoteOp = opKind === "escrow" ? "swap" : opKind;
-    const kemCount: 0 | 1 =
-      walletTab === "send" && transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
-    const dstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
-    let needsRecipientAta = false;
-    if (walletTab === "exit" && mint !== WSOL_MINT && dstOwner) {
-      try {
-        const dstAta = associatedTokenAddress(dstOwner, mint, activeDescriptor.tokenProgram).address;
-        needsRecipientAta = !(walletAssets && dstOwner === walletAssets.owner && walletAssets.existingTokenAccounts.has(dstAta));
-      } catch {
-        needsRecipientAta = false;
-      }
-    }
 
-    const gw = new AudrenGatewayClient(activeGatewayUrl);
-    queueMicrotask(() => {
-      if (cancelled) return;
-      setQuotingFee(true);
-      setQuoteError(null);
-      gw.quote({
-        operation: quoteOp,
-        mint,
-        kemCount,
-        nOut: walletTab === "send" ? 2 : undefined,
-        createRecipientAta: needsRecipientAta,
-        createEscrowAta: isPartialExit && mint !== WSOL_MINT,
-      })
-        .then((quote) => {
-          if (cancelled) return;
-          const feeLam = BigInt(quote.totalFeeAtomic);
-          const netLam = grossBal > feeLam ? grossBal - feeLam : 0n;
-          setFeePreview({
-            kind: opKind,
-            grossLam: grossBal,
-            feeLam,
-            netLam,
-            ataRentLam: BigInt(quote.ataCreationRentLamports ?? "0"),
-            kemCount,
-            quoteId: quote.quoteId,
-            mint,
-            decimals,
-            gatewayUrl: activeGatewayUrl,
-          });
-          setQuoteError(null);
-        })
-        .catch((err) => {
+    if (walletTab === "send") {
+      if (submissionMode === "direct" || !activeGatewayUrl) {
+        queueMicrotask(() => {
           if (cancelled) return;
           setFeePreview(null);
+          setQuoteError(null);
+        });
+        return () => {
+          cancelled = true;
+        };
+      }
+      const grossBal = activeShieldedBalance;
+      const kemCount: 0 | 1 = transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
+      const gw = new AudrenGatewayClient(activeGatewayUrl);
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setQuotingFee(true);
+        setQuoteError(null);
+        gw.quote({
+          operation: "transact",
+          mint,
+          kemCount,
+          nOut: 2,
+          createRecipientAta: false,
+          createEscrowAta: false,
+        })
+          .then((quote) => {
+            if (cancelled) return;
+            const feeLam = BigInt(quote.totalFeeAtomic);
+            const netLam = grossBal > feeLam ? grossBal - feeLam : 0n;
+            setFeePreview({
+              kind: "transact",
+              grossLam: grossBal,
+              feeLam,
+              netLam,
+              ataRentLam: BigInt(quote.ataCreationRentLamports ?? "0"),
+              kemCount,
+              quoteId: quote.quoteId,
+              mint,
+              decimals,
+              gatewayUrl: activeGatewayUrl,
+            });
+            setQuoteError(null);
+          })
+          .catch((err) => {
+            if (cancelled) return;
+            setFeePreview(null);
+            if (err instanceof GatewayClientError) {
+              setQuoteError({ code: err.code, message: err.message });
+            } else {
+              setQuoteError({ code: "QUOTE_FAILED", message: err instanceof Error ? err.message : String(err) });
+            }
+          })
+          .finally(() => {
+            if (!cancelled) setQuotingFee(false);
+          });
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    // Exit tab: run the EXACT SAME `resolveWithdrawalPlan` + on-chain `[destAta, escrowInAta]` existence check as `handleFullExit`!
+    if (currentExitTargetAmt === null) {
+      queueMicrotask(() => {
+        if (cancelled) return;
+        setResolvedExitPreview(null);
+        setQuoteError(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const targetAmt = currentExitTargetAmt;
+    const dstOwner = currentExitDstOwner;
+    const isDirect = submissionMode === "direct" || !activeGatewayUrl;
+    const gwKey = isDirect ? "direct" : activeGatewayUrl;
+
+    queueMicrotask(() => {
+      if (cancelled) return;
+      if (!isDirect) {
+        setQuotingFee(true);
+        setQuoteError(null);
+      }
+      (async () => {
+        let dstAtaMissing = false;
+        let escrowAtaMissing = false;
+        if (!isDirect && mint !== WSOL_MINT) {
+          const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+          const escAddr = escrowPda(AUDREN.programId, 0).address;
+          const escAta = associatedTokenAddress(escAddr, mint, activeDescriptor.tokenProgram).address;
+          let destAta: string | null = null;
+          if (dstOwner) {
+            try {
+              destAta = associatedTokenAddress(dstOwner, mint, activeDescriptor.tokenProgram).address;
+            } catch {
+              destAta = null;
+            }
+          }
+          const keysToCheck = destAta ? [destAta, escAta] : [escAta];
+          try {
+            const accs = await rpc.getMultipleAccountsRich(keysToCheck, "confirmed");
+            if (destAta) {
+              dstAtaMissing = accs[0] === null;
+              escrowAtaMissing = accs[1] === null;
+            } else {
+              dstAtaMissing = false;
+              escrowAtaMissing = accs[0] === null;
+            }
+          } catch {
+            // Fallback to known wallet cache for recipient and conservative false for escrow if transient RPC lookup fails
+            dstAtaMissing = Boolean(
+              destAta && !(walletAssets && dstOwner === walletAssets.owner && walletAssets.existingTokenAccounts.has(destAta)),
+            );
+            escrowAtaMissing = false;
+          }
+        }
+        if (cancelled) return;
+        const gw = !isDirect ? new AudrenGatewayClient(activeGatewayUrl) : null;
+        const plan = await resolveWithdrawalPlan({
+          mint,
+          targetAmt,
+          notes: validLiveSync.notes,
+          poolPauseState: validLiveSync.poolPauseState,
+          isDirect,
+          hasTransferFee: activeDescriptor.hasTransferFee,
+          transferFeeBps: activeDescriptor.transferFeeBps,
+          transferFeeMax: activeDescriptor.transferFeeMax,
+          fetchQuote: gw
+            ? async (op) => {
+                const q = await gw.quote({
+                  operation: op,
+                  mint,
+                  createRecipientAta: dstAtaMissing,
+                  createEscrowAta: op === "swap" && escrowAtaMissing,
+                });
+                return {
+                  operation: op,
+                  feeAmt: BigInt(q.totalFeeAtomic),
+                  feeAta: q.feeAta,
+                  quoteId: q.quoteId,
+                  ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+                };
+              }
+            : undefined,
+        });
+        if (cancelled) return;
+        setResolvedExitPreview({
+          plan,
+          mint,
+          targetAmt,
+          dstOwner,
+          gatewayUrl: gwKey,
+          dstAtaMissing,
+          escrowAtaMissing,
+        });
+        setQuoteError(null);
+      })()
+        .catch((err) => {
+          if (cancelled) return;
+          setResolvedExitPreview(null);
           if (err instanceof GatewayClientError) {
             setQuoteError({ code: err.code, message: err.message });
           } else {
@@ -1377,6 +1439,7 @@ export function DemoExperience() {
           if (!cancelled) setQuotingFee(false);
         });
     });
+
     return () => {
       cancelled = true;
     };
@@ -1384,18 +1447,19 @@ export function DemoExperience() {
     mode,
     walletTab,
     submissionMode,
+    cluster,
     validLiveSync,
     activeNotes,
     activeMint,
     activeDescriptor,
     activeShieldedBalance,
-    exitAmountInput,
-    exitDestInput,
-    connectedPubkey,
+    currentExitTargetAmt,
+    currentExitDstOwner,
     walletAssets,
     transferRecipientInput,
     savedSendChannel,
     activeGatewayUrl,
+    rpcUrlForCluster,
   ]);
 
   function recordReceipt(item: {
@@ -1647,17 +1711,22 @@ export function DemoExperience() {
   /**
    * Executes a Solana Legacy transaction via either the local browser keypair OR the connected
    * extension wallet (Phantom / Solflare / Backpack).
-   * Calls `onBeforeBroadcast()` AFTER wallet signing succeeds and BEFORE network broadcast
-   * (or immediately before `signAndSendTransaction`) so a lost 504 / dropped reply NEVER forgets a broadcast!
+   * - Calls `onBeforeBroadcast` AFTER wallet signing succeeds and BEFORE network broadcast (or immediately before `signAndSendTransaction`).
+   * - Calls `onSignature` immediately once a signature exists (BEFORE `confirmTransaction`), and ONLY marks
+   *   `__audrenWalletPromptRejected = true` inside the immediate wallet-prompt catch — NEVER on `confirmTransaction`!
    */
   async function signAndSendLegacyWithConnectedWallet(
     rpc: SolanaRpcClient,
     instructions: Parameters<typeof compileLegacyMessage>[0]["instructions"],
-    onBeforeBroadcast?: (usedSignAndSendOnly: boolean) => void,
+    callbacks?: {
+      onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => void;
+      onSignature?: (sig: string, lastValidBlockHeight?: number) => void;
+    },
   ): Promise<string> {
     if (localSigner) {
-      onBeforeBroadcast?.(false);
+      callbacks?.onBeforeBroadcast?.(false);
       const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions });
+      callbacks?.onSignature?.(sent.signature);
       return sent.signature;
     }
     if (!connectedPubkey) throw new Error("Connect a Solana wallet first.");
@@ -1665,146 +1734,108 @@ export function DemoExperience() {
     if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
       throw new Error("Connected wallet does not expose signTransaction.");
     }
-    const { blockhash } = await rpc.getLatestBlockhash("confirmed");
+    const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash("confirmed");
     const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions });
     const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
     const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
     let sig: string;
     if (inj.provider.signTransaction) {
-      const signed = await inj.provider.signTransaction(txShim);
+      let signed: { serialize(): Uint8Array };
+      try {
+        signed = await inj.provider.signTransaction(txShim);
+      } catch (signErr) {
+        const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
+        (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
+        throw tagged;
+      }
       // Persist broadcast intent AFTER user signs and STRICTLY BEFORE sendRawTransaction!
-      onBeforeBroadcast?.(false);
+      callbacks?.onBeforeBroadcast?.(false, lastValidBlockHeight);
       sig = await rpc.sendRawTransaction(signed.serialize());
+      callbacks?.onSignature?.(sig, lastValidBlockHeight);
     } else {
       // Wallet combines signing + broadcast; persist BEFORE calling so a dropped reply never loses the key!
-      onBeforeBroadcast?.(true);
-      const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
-      sig = sent.signature;
+      callbacks?.onBeforeBroadcast?.(true, lastValidBlockHeight);
+      try {
+        const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
+        sig = sent.signature;
+      } catch (signAndSendErr) {
+        if (isWalletPromptUserRejection(signAndSendErr)) {
+          const tagged = signAndSendErr instanceof Error ? signAndSendErr : new Error(String(signAndSendErr));
+          (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
+          throw tagged;
+        }
+        throw signAndSendErr;
+      }
+      callbacks?.onSignature?.(sig, lastValidBlockHeight);
     }
+    // NEVER classify confirmTransaction errors (including HTTP 504 "upstream declined") as wallet prompt cancellation!
     await rpc.confirmTransaction(sig, { commitment: "confirmed" });
     return sig;
   }
 
-  async function reclaimDirectBurnerResources(
-    rpc: SolanaRpcClient,
-    burnerSigner: Ed25519Signer,
-    dst: string,
-    bufferAddress: string,
-    ticketAddress?: string,
-  ): Promise<{ sweptLamports: bigint; closedBuffer: boolean; closedTicket: boolean; remainingLamports: bigint; bufferOpen: boolean; ticketOpen: boolean }> {
-    const pid = AUDREN.programId;
-    let closedBuffer = false;
-    let closedTicket = false;
-    let sweptLamports = 0n;
-
-    // 1. Reclaim any open 36 KB proof buffer (~0.0932 SOL rent!) BEFORE sweeping SOL!
-    const bufInfo = await rpc.getAccountInfo(bufferAddress, "confirmed");
-    if (bufInfo !== null && bufInfo.owner === pid) {
-      const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-      if (preBal < 6_000n) {
-        throw new Error(
-          `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open 36 KB proof buffer (~0.0932 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full ~0.094 SOL.`,
-        );
-      }
-      await rpc.sendAndConfirmV1({
-        feePayer: burnerSigner,
-        instructions: [createCloseProofBufIx(burnerSigner.publicKey, bufferAddress, pid)],
-        config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
-      });
-      closedBuffer = true;
-    }
-
-    // 2. Reclaim any open verification ticket rent if present!
-    if (ticketAddress) {
-      const tktInfo = await rpc.getAccountInfo(ticketAddress, "confirmed");
-      if (tktInfo !== null && tktInfo.owner === pid) {
-        const preTktBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-        if (preTktBal < 6_000n) {
-          throw new Error(
-            `Temporary session key ${burnerSigner.publicKey} needs ~0.00001 SOL to close its open verification ticket. Send 0.001 SOL to ${burnerSigner.publicKey} and retry recovery.`,
-          );
-        }
-        await rpc.sendAndConfirmV1({
-          feePayer: burnerSigner,
-          instructions: [createCloseTicketIx(burnerSigner.publicKey, ticketAddress, burnerSigner.publicKey, pid)],
-          config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
-        });
-        closedTicket = true;
-      }
-    }
-
-    // 3. Sweep 100% of remaining wallet SOL back to the user's wallet!
-    const rem = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-    if (rem > 5_000n) {
-      await rpc.sendAndConfirmLegacy({
-        feePayer: burnerSigner,
-        instructions: [
-          buildSystemTransferIx({ from: burnerSigner.publicKey, to: dst, lamports: rem - 5_000n }),
-        ],
-      });
-      sweptLamports = rem - 5_000n;
-    }
-
-    // 4. Re-verify BOTH accounts & balance via live RPC (throw on any RPC failure — NEVER assume 0n!)
-    const [afterBuf, afterTkt, afterBal] = await Promise.all([
-      rpc.getAccountInfo(bufferAddress, "confirmed"),
-      ticketAddress ? rpc.getAccountInfo(ticketAddress, "confirmed") : Promise.resolve(null),
-      rpc.getBalance(burnerSigner.publicKey, "confirmed"),
-    ]);
-    return {
-      sweptLamports,
-      closedBuffer,
-      closedTicket,
-      remainingLamports: afterBal,
-      bufferOpen: afterBuf !== null,
-      ticketOpen: afterTkt !== null,
-    };
-  }
-
   async function handleClearEmptyDirectBurner() {
     if (!pendingDirectBurner) return;
-    const submittedRefMs = pendingDirectBurner.fundingSubmittedAtMs ?? pendingDirectBurner.createdAtMs ?? 0;
-    const elapsedMs = Date.now() - submittedRefMs;
-    if (!pendingDirectBurner.fundingConfirmed && elapsedMs < 90_000) {
-      const waitSec = Math.max(1, Math.ceil((90_000 - elapsedMs) / 1000));
-      setLiveError(
-        `Funding transaction may still be in flight. Wait ~${waitSec}s (past Solana's blockhash expiry window) or click "Recover SOL & close buffer" to check live balance before clearing.`,
-      );
-      return;
-    }
+    const targetEntry = pendingDirectBurner;
     setSweepingBurner(true);
     setLiveError(null);
     try {
-      // ALWAYS perform a fresh live RPC verification before deleting the recovery key!
-      const rpc = new SolanaRpcClient(rpcUrlForCluster(pendingDirectBurner.cluster));
-      const [liveBal, liveBuf, liveTkt] = await Promise.all([
-        rpc.getBalance(pendingDirectBurner.pubkey, "confirmed"),
-        rpc.getAccountInfo(pendingDirectBurner.bufferAddress, "confirmed"),
-        pendingDirectBurner.ticketAddress
-          ? rpc.getAccountInfo(pendingDirectBurner.ticketAddress, "confirmed")
-          : Promise.resolve(null),
-      ]);
-      if (liveBal > 5_000n || liveBuf !== null || liveTkt !== null) {
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(targetEntry.cluster));
+      const outcome = await safelyClearEmptyDirectBurner({
+        entry: targetEntry,
+        storage: typeof window !== "undefined" ? window.localStorage : null,
+        programId: AUDREN.programId,
+        getBlockHeight: () => rpc.getBlockHeight("confirmed"),
+        checkLive: async () => {
+          const [liveBal, liveBuf, liveTkt] = await Promise.all([
+            rpc.getBalance(targetEntry.pubkey, "confirmed"),
+            rpc.getAccountInfo(targetEntry.bufferAddress, "confirmed"),
+            targetEntry.ticketAddress
+              ? rpc.getAccountInfo(targetEntry.ticketAddress, "confirmed")
+              : Promise.resolve(null),
+          ]);
+          return {
+            lamports: liveBal,
+            bufferOpen: liveBuf !== null,
+            ticketOpen: liveTkt !== null,
+          };
+        },
+      });
+      if (outcome.status === "cleared") {
+        setPendingDirectBurner(null);
+        setLiveStatus("Verified 0 SOL and no open buffer on live RPC — cleared Direct Self-Pay recovery entry.");
+      } else if (outcome.status === "replaced_by_other_tab") {
         setPendingDirectBurner({
-          ...pendingDirectBurner,
-          lamports: liveBal,
-          bufferOpen: liveBuf !== null,
-          ticketOpen: liveTkt !== null,
+          ...outcome.replacement,
+          lamports: null,
+          bufferOpen: null,
+          ticketOpen: outcome.replacement.ticketAddress ? null : false,
         });
         setLiveError(
-          `Funds or open accounts were detected on live RPC (${formatTokenAmount(liveBal, 9, 5)} SOL${liveBuf !== null ? " + open 36 KB proof buffer" : ""}). Refused to clear — click "Recover SOL & close buffer" instead.`,
+          `Another browser tab started a newer Direct Self-Pay session (${shortHash(outcome.replacement.pubkey, 6, 4)}). Kept the newer recovery key safely saved.`,
         );
-        return;
+      } else if (outcome.status === "blockhash_still_valid") {
+        setLiveError(
+          `Funding transaction's blockhash is still valid on Solana (~${outcome.blocksRemaining} blocks remaining). Wait for blockhash expiry or click "Recover SOL & close buffer" to check live balance.`,
+        );
+      } else if (outcome.status === "cooldown_active") {
+        setLiveError(
+          `Funding transaction may still be in flight. Wait ~${outcome.waitSeconds}s (past Solana's blockhash expiry window) or click "Recover SOL & close buffer" to check live balance before clearing.`,
+        );
+      } else if (outcome.status === "still_has_funds") {
+        setPendingDirectBurner({
+          ...targetEntry,
+          lamports: outcome.lamports,
+          bufferOpen: outcome.bufferOpen,
+          ticketOpen: outcome.ticketOpen,
+        });
+        setLiveError(
+          `Funds or open accounts were detected on live RPC (${formatTokenAmount(outcome.lamports, 9, 5)} SOL${outcome.bufferOpen ? " + open 36 KB proof buffer" : ""}). Refused to clear — click "Recover SOL & close buffer" instead.`,
+        );
+      } else {
+        setLiveError(
+          `Could not verify empty state on Solana RPC (${outcome.message}). Recovery key kept safely saved.`,
+        );
       }
-      if (typeof window !== "undefined") {
-        window.localStorage.removeItem("audren_demo_direct_burner_v1");
-      }
-      setPendingDirectBurner(null);
-      setLiveStatus("Verified 0 SOL and no open buffer on live RPC — cleared Direct Self-Pay recovery entry.");
-    } catch (err) {
-      setLiveError(
-        `Could not verify empty state on Solana RPC (${err instanceof Error ? err.message : String(err)}). Recovery key kept safely saved.`,
-      );
     } finally {
       setSweepingBurner(false);
     }
@@ -1815,52 +1846,66 @@ export function DemoExperience() {
    * - If using the local browser keypair, signs directly.
    * - If using Phantom / Solflare / Backpack (Legacy 1,232 B signers), persists an ephemeral
    *   session keypair + deterministic proof buffer address in `localStorage` BEFORE funding,
-   *   never overwrites an unrecovered session keypair, never deletes on RPC failure or unconfirmed
-   *   funding timeout, and closes any open 36 KB proof buffer (~0.0932 SOL) + ticket before sweeping!
+   *   uses compare-and-swap session identity on every write/delete across tabs, never deletes
+   *   on RPC failure or unconfirmed funding timeout, and closes any open 36 KB proof buffer + ticket before sweeping!
    */
   async function handleSweepPendingDirectBurner() {
     if (!pendingDirectBurner) return;
+    const targetEntry = pendingDirectBurner;
     setSweepingBurner(true);
     setLiveError(null);
     try {
-      const rpc = new SolanaRpcClient(rpcUrlForCluster(pendingDirectBurner.cluster));
-      const burnerSigner = createEd25519Signer(hexToBytes(pendingDirectBurner.secretHex));
-      const dst = connectedPubkey || pendingDirectBurner.owner;
-      const res = await reclaimDirectBurnerResources(
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(targetEntry.cluster));
+      const burnerSigner = createEd25519Signer(hexToBytes(targetEntry.secretHex));
+      const dst = connectedPubkey || targetEntry.owner;
+      const res = await reclaimDirectBurnerOnChain({
         rpc,
         burnerSigner,
         dst,
-        pendingDirectBurner.bufferAddress,
-        pendingDirectBurner.ticketAddress,
-      );
+        bufferAddress: targetEntry.bufferAddress,
+        ticketAddress: targetEntry.ticketAddress,
+        programId: AUDREN.programId,
+      });
       const canClear =
         !res.bufferOpen &&
         !res.ticketOpen &&
         res.remainingLamports <= 5_000n &&
-        (pendingDirectBurner.fundingConfirmed || res.sweptLamports > 0n || res.closedBuffer);
+        (targetEntry.fundingConfirmed || res.sweptLamports > 0n || res.closedBuffer);
       if (canClear) {
-        if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_direct_burner_v1");
-        setPendingDirectBurner(null);
+        const cas =
+          typeof window !== "undefined"
+            ? removeDirectBurnerIfMatches(window.localStorage, targetEntry.pubkey, AUDREN.programId)
+            : { removed: true, replacement: null };
+        if (!cas.removed && cas.replacement) {
+          setPendingDirectBurner({
+            ...cas.replacement,
+            lamports: null,
+            bufferOpen: null,
+            ticketOpen: cas.replacement.ticketAddress ? null : false,
+          });
+        } else {
+          setPendingDirectBurner(null);
+        }
         setLiveStatus(
           res.sweptLamports > 0n
             ? `Recovered ${formatTokenAmount(res.sweptLamports, 9, 5)} SOL${res.closedBuffer ? " (incl. 36 KB buffer rent)" : ""} back to ${shortHash(dst, 6, 4)}.`
             : "Direct Self-Pay temporary keypair and proof buffer are confirmed empty.",
         );
       } else {
-        const updated = {
-          ...pendingDirectBurner,
+        const updated: PendingDirectBurnerState = {
+          ...targetEntry,
           lamports: res.remainingLamports,
           bufferOpen: res.bufferOpen,
           ticketOpen: res.ticketOpen,
         };
         setPendingDirectBurner(updated);
         setLiveStatus(
-          !pendingDirectBurner.fundingConfirmed && res.remainingLamports <= 5_000n && !res.bufferOpen
-            ? "Temporary key currently shows 0 SOL and no open buffer. Because funding confirmation previously timed out, the key stays saved until you confirm the transfer did not land or click Clear empty entry."
+          !targetEntry.fundingConfirmed && res.remainingLamports <= 5_000n && !res.bufferOpen
+            ? "Temporary key currently shows 0 SOL and no open buffer. Because funding confirmation previously timed out, the key stays saved until its blockhash expires or you confirm the transfer did not land."
             : `Remaining balance (${formatTokenAmount(res.remainingLamports, 9, 5)} SOL) or open account detected — retry recovery shortly.`,
         );
       }
-      await syncLiveCluster(pendingDirectBurner.cluster);
+      await syncLiveCluster(targetEntry.cluster);
     } catch (err) {
       setLiveError(
         `Recovery failed: ${err instanceof Error ? err.message : String(err)}. Your temporary keypair stays saved locally — retry recovery or copy its recovery key.`,
@@ -1891,43 +1936,16 @@ export function DemoExperience() {
     if (!connectedPubkey) {
       throw new Error("Connect a Solana wallet (or generate a Devnet test key) to submit directly without a gateway.");
     }
-    // NEVER overwrite an unrecovered Direct Self-Pay temporary keypair!
+    // NEVER overwrite an unrecovered Direct Self-Pay temporary keypair (including from another tab)!
     if (typeof window !== "undefined") {
-      const existingRaw = window.localStorage.getItem("audren_demo_direct_burner_v1");
-      if (existingRaw) {
-        try {
-          const prev = JSON.parse(existingRaw) as {
-            secretHex?: string;
-            pubkey?: string;
-            owner?: string;
-            cluster?: ClusterId;
-            bufferAddress?: string;
-            ticketAddress?: string;
-            fundingSubmitted?: boolean;
-            fundingConfirmed?: boolean;
-            fundingSubmittedAtMs?: number;
-            createdAtMs?: number;
-          };
-          if (prev?.secretHex && prev.pubkey && prev.owner) {
-            setPendingDirectBurner({
-              secretHex: prev.secretHex,
-              pubkey: prev.pubkey,
-              owner: prev.owner,
-              cluster: prev.cluster === "devnet" ? "devnet" : "mainnet-beta",
-              bufferAddress: prev.bufferAddress || deriveAddressWithSeed(prev.pubkey, "aud_sp_0", AUDREN.programId),
-              ticketAddress: prev.ticketAddress,
-              fundingSubmitted: prev.fundingSubmitted ?? true,
-              fundingConfirmed: prev.fundingConfirmed ?? false,
-              fundingSubmittedAtMs: prev.fundingSubmittedAtMs,
-              createdAtMs: prev.createdAtMs,
-              lamports: null,
-              bufferOpen: null,
-              ticketOpen: prev.ticketAddress ? null : false,
-            });
-          }
-        } catch {
-          // Keep existing entry intact
-        }
+      const existing = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
+      if (existing) {
+        setPendingDirectBurner({
+          ...existing,
+          lamports: null,
+          bufferOpen: null,
+          ticketOpen: existing.ticketAddress ? null : false,
+        });
         throw new Error(
           "An unrecovered Direct Self-Pay temporary keypair already exists in this browser. Use the recovery banner above to recover SOL / close its buffer (or clear it once confirmed empty) before starting a new direct transaction.",
         );
@@ -1938,18 +1956,7 @@ export function DemoExperience() {
     const secretHex = bytesToHex(secretKey64);
     const bufferSeed = "aud_sp_0";
     const bufferAddress = deriveAddressWithSeed(ephemeral.publicKey, bufferSeed, AUDREN.programId);
-    const persisted: {
-      secretHex: string;
-      pubkey: string;
-      owner: string;
-      cluster: ClusterId;
-      bufferAddress: string;
-      ticketAddress?: string;
-      fundingSubmitted: boolean;
-      fundingConfirmed: boolean;
-      fundingSubmittedAtMs?: number;
-      createdAtMs: number;
-    } = {
+    const persisted: PersistedDirectBurner = {
       secretHex,
       pubkey: ephemeral.publicKey,
       owner: connectedPubkey,
@@ -1961,15 +1968,18 @@ export function DemoExperience() {
     };
     const savePersisted = () => {
       if (typeof window !== "undefined") {
-        window.localStorage.setItem("audren_demo_direct_burner_v1", JSON.stringify(persisted));
+        saveDirectBurnerIfMatches(window.localStorage, persisted);
       }
     };
-    // Persist BEFORE requesting funding signature so closing the tab or RPC timeout can NEVER lose SOL!
-    savePersisted();
+    // CAS-persist BEFORE requesting funding signature so closing the tab or another tab race can NEVER lose SOL!
+    if (typeof window !== "undefined" && !saveDirectBurnerIfMatches(window.localStorage, persisted)) {
+      throw new Error(
+        "Another browser tab started a Direct Self-Pay session simultaneously. Recover or clear that session before starting a new one.",
+      );
+    }
     // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.003 SOL per new ATA
     const fundLamports = 102_000_000n + BigInt(Math.max(0, extraAtaCount)) * 3_000_000n;
     let sweptClean = false;
-    let usedSignAndSendOnly = false;
     let definitePreBroadcastReject = false;
     try {
       setLiveStatus(
@@ -1979,26 +1989,35 @@ export function DemoExperience() {
         await signAndSendLegacyWithConnectedWallet(
           rpc,
           [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
-          (signAndSendOnly) => {
-            usedSignAndSendOnly = signAndSendOnly;
-            persisted.fundingSubmitted = true;
-            persisted.fundingSubmittedAtMs = Date.now();
-            savePersisted();
+          {
+            onBeforeBroadcast: (_signAndSendOnly, lvbh) => {
+              persisted.fundingSubmitted = true;
+              persisted.fundingSubmittedAtMs = Date.now();
+              if (typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0) {
+                persisted.fundingLastValidBlockHeight = lvbh;
+              }
+              savePersisted();
+            },
+            onSignature: (sig, lvbh) => {
+              persisted.fundingSubmitted = true;
+              persisted.fundingSignature = sig;
+              if (!persisted.fundingSubmittedAtMs) persisted.fundingSubmittedAtMs = Date.now();
+              if (typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0) {
+                persisted.fundingLastValidBlockHeight = lvbh;
+              }
+              savePersisted();
+            },
           },
         );
       } catch (fundErr) {
-        // ONLY mark definitely-unbroadcast when signTransaction failed BEFORE onBeforeBroadcast
-        // OR signAndSendTransaction returned an explicit user rejection (e.g. code 4001)!
-        // Lost 504 / dropped reply / unknown error keeps fundingSubmitted=true so the key is NEVER deleted!
-        const isExplicitUserReject =
-          (fundErr !== null &&
+        // ONLY mark definitely-unbroadcast when NO signature was ever returned AND the wallet prompt itself threw a tagged cancellation!
+        // Any confirmation error (e.g. HTTP 504 "upstream declined the request"), dropped reply, or network error keeps the key saved!
+        const promptRejected = Boolean(
+          fundErr !== null &&
             typeof fundErr === "object" &&
-            "code" in fundErr &&
-            (fundErr as { code?: unknown }).code === 4001) ||
-          /user rejected|rejected the request|user denied|user cancelled|user canceled|declined/i.test(
-            fundErr instanceof Error ? fundErr.message : String(fundErr ?? ""),
-          );
-        if (!persisted.fundingSubmitted || (usedSignAndSendOnly && isExplicitUserReject)) {
+            (fundErr as { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected === true,
+        );
+        if (!persisted.fundingSignature && promptRejected) {
           definitePreBroadcastReject = true;
         }
         throw fundErr;
@@ -2024,13 +2043,14 @@ export function DemoExperience() {
         sweptClean = true;
       } else {
         try {
-          const rec = await reclaimDirectBurnerResources(
+          const rec = await reclaimDirectBurnerOnChain({
             rpc,
-            ephemeral,
-            connectedPubkey,
-            persisted.bufferAddress,
-            persisted.ticketAddress,
-          );
+            burnerSigner: ephemeral,
+            dst: connectedPubkey,
+            bufferAddress: persisted.bufferAddress,
+            ticketAddress: persisted.ticketAddress,
+            programId: AUDREN.programId,
+          });
           // Only delete saved key when funding was confirmed (or funds were actually swept back)
           // AND live RPC confirmed buffer is closed, ticket is closed, and balance <= 5_000 lamports!
           sweptClean =
@@ -2065,8 +2085,17 @@ export function DemoExperience() {
         }
       }
       if (sweptClean && typeof window !== "undefined") {
-        window.localStorage.removeItem("audren_demo_direct_burner_v1");
-        setPendingDirectBurner(null);
+        const cas = removeDirectBurnerIfMatches(window.localStorage, persisted.pubkey, AUDREN.programId);
+        if (!cas.removed && cas.replacement) {
+          setPendingDirectBurner({
+            ...cas.replacement,
+            lamports: null,
+            bufferOpen: null,
+            ticketOpen: cas.replacement.ticketAddress ? null : false,
+          });
+        } else {
+          setPendingDirectBurner(null);
+        }
       }
     }
   }
@@ -2576,145 +2605,78 @@ export function DemoExperience() {
       }
       const targetAmt = requestedAtomic ?? exitNotes[0].amount;
 
-      // Plan initial route with the EXACT same `planPaymentRoute` SSOT shown in the UI!
-      const initialPlan = planPaymentRoute({
-        intent: "public_payout",
-        mint: exitMint,
-        amount: targetAmt,
-        feeAtomic: 0n,
-        notes: validLiveSync.notes,
-        poolPauseState: validLiveSync.poolPauseState,
-      });
-      if (
-        initialPlan.route === "blocked" &&
-        validLiveSync.poolPauseState >= PAUSE_STATE.HARD_FREEZE
-      ) {
-        throw new Error(initialPlan.summary);
-      }
-
-      // Check whether recipient token account already exists on-chain (for non-SOL exits)
+      // Check BOTH recipient token account AND shard-0 escrow token account on-chain in one batched RPC call
+      // so we NEVER charge unneeded escrow ATA creation rent when the shard-0 escrow ATA already exists!
       const destAta = unwrapSol ? dst : associatedTokenAddress(dst, exitMint, exitDesc.tokenProgram).address;
-      const dstAtaMissing = !unwrapSol && (await rpc.getAccountInfo(destAta, "confirmed")) === null;
+      const escrowInAta = unwrapSol
+        ? ""
+        : associatedTokenAddress(escrowPda(pid, 0).address, exitMint, exitDesc.tokenProgram).address;
+      let dstAtaMissing = false;
+      let escrowAtaMissing = false;
+      if (!unwrapSol) {
+        const accs = await rpc.getMultipleAccountsRich([destAta, escrowInAta], "confirmed");
+        dstAtaMissing = accs[0] === null;
+        escrowAtaMissing = accs[1] === null;
+      }
 
       let gw: AudrenGatewayClient | null = null;
       let feePayerAddr = connectedPubkey ?? "";
-      let feeAmt = 0n;
-      let feeAta: string | undefined;
-      let quoteId: string | undefined;
-      let quotedOp: "exit" | "swap" =
-        initialPlan.route === "one_way_escrow_payout" ? "swap" : "exit";
-
-      const fetchWithdrawalQuote = async (op: "exit" | "swap") => {
-        const q = await gw!.quote({
-          operation: op,
-          mint: exitMint,
-          createRecipientAta: dstAtaMissing,
-          createEscrowAta: op === "swap" && !unwrapSol,
-        });
-        return { op, feeAmt: BigInt(q.totalFeeAtomic), feeAta: q.feeAta, quoteId: q.quoteId };
-      };
-
       if (!isDirect) {
         gw = new AudrenGatewayClient(activeGatewayUrl);
-        const [info, q] = await Promise.all([gw.info(), fetchWithdrawalQuote(quotedOp)]);
+        const info = await gw.info();
         feePayerAddr = info.feePayer;
-        feeAmt = q.feeAmt;
-        feeAta = q.feeAta;
-        quoteId = q.quoteId;
       }
 
-      // Re-plan with the LIVE relay fee so planner & execution agree 100% on every multi-note / net-exact / soft-pause edge case!
-      let finalPlan = planPaymentRoute({
-        intent: "public_payout",
+      // Resolve route + live quote with the EXACT SAME `resolveWithdrawalPlan` SSOT rendered in the preview!
+      const resolved = await resolveWithdrawalPlan({
         mint: exitMint,
-        amount: targetAmt,
-        feeAtomic: feeAmt,
+        targetAmt,
         notes: validLiveSync.notes,
         poolPauseState: validLiveSync.poolPauseState,
+        isDirect,
+        hasTransferFee: exitDesc.hasTransferFee,
+        transferFeeBps: exitDesc.transferFeeBps,
+        transferFeeMax: exitDesc.transferFeeMax,
+        fetchQuote: gw
+          ? async (op) => {
+              const q = await gw!.quote({
+                operation: op,
+                mint: exitMint,
+                createRecipientAta: dstAtaMissing,
+                createEscrowAta: op === "swap" && escrowAtaMissing,
+              });
+              return {
+                operation: op,
+                feeAmt: BigInt(q.totalFeeAtomic),
+                feeAta: q.feeAta,
+                quoteId: q.quoteId,
+                ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+              };
+            }
+          : undefined,
       });
 
-      // Bidirectional quote <-> route reconciliation so quotedOp ALWAYS matches the executed instruction!
-      let forceEscrowWithSwapQuote = false;
-      if (!isDirect && gw) {
-        if (
-          quotedOp !== "exit" &&
-          (finalPlan.route === "full_exit" ||
-            finalPlan.route === "insufficient_balance" ||
-            (finalPlan.route === "blocked" && validLiveSync.poolPauseState === PAUSE_STATE.SOFT))
-        ) {
-          // Check whether the lower `exit` fee yields an exact Full Exit (`0x0B Exit`)
-          const exitQ = await fetchWithdrawalQuote("exit");
-          const rechecked = planPaymentRoute({
-            intent: "public_payout",
-            mint: exitMint,
-            amount: targetAmt,
-            feeAtomic: exitQ.feeAmt,
-            notes: validLiveSync.notes,
-            poolPauseState: validLiveSync.poolPauseState,
-          });
-          if (rechecked.route === "full_exit") {
-            feeAmt = exitQ.feeAmt;
-            feeAta = exitQ.feeAta;
-            quoteId = exitQ.quoteId;
-            quotedOp = "exit";
-            finalPlan = rechecked;
-          } else if (finalPlan.route === "full_exit") {
-            // `amount + swapFee === note`, while `exitFee < swapFee` made `amount + exitFee < note`:
-            // stay on the already-fetched `"swap"` quote and execute `0x0A ExecViaEscrow` (change = 0) when pool is open!
-            if (validLiveSync.poolPauseState === PAUSE_STATE.SOFT) {
-              throw new Error(rechecked.summary);
-            }
-            forceEscrowWithSwapQuote = true;
-          }
-        } else if (quotedOp !== "swap" && finalPlan.route === "one_way_escrow_payout") {
-          // Example: notes `[0.01, 100]`, requested `0.01 <= exitFee`, so live fee shifted exact note -> escrow on `[100]`:
-          // fetch a matching `"swap"` quote so `0x0A ExecViaEscrow` never submits an `"exit"` quote!
-          const swapQ = await fetchWithdrawalQuote("swap");
-          const rechecked = planPaymentRoute({
-            intent: "public_payout",
-            mint: exitMint,
-            amount: targetAmt,
-            feeAtomic: swapQ.feeAmt,
-            notes: validLiveSync.notes,
-            poolPauseState: validLiveSync.poolPauseState,
-          });
-          if (rechecked.route === "one_way_escrow_payout") {
-            feeAmt = swapQ.feeAmt;
-            feeAta = swapQ.feeAta;
-            quoteId = swapQ.quoteId;
-            quotedOp = "swap";
-            finalPlan = rechecked;
-          } else if (rechecked.route === "full_exit" && !rechecked.feeDeductedFromExit) {
-            // `amount + swapFee === totalSelected`: execute `0x0A ExecViaEscrow` (change = 0) under `swapQ`
-            feeAmt = swapQ.feeAmt;
-            feeAta = swapQ.feeAta;
-            quoteId = swapQ.quoteId;
-            quotedOp = "swap";
-            finalPlan = rechecked;
-            forceEscrowWithSwapQuote = true;
-          } else {
-            finalPlan = rechecked;
-          }
-        }
-      }
-
+      const selection = resolved.plan.selection;
       if (
-        finalPlan.route === "blocked" ||
-        finalPlan.route === "insufficient_balance" ||
-        finalPlan.route === "consolidate_first" ||
-        !finalPlan.selection.ok
+        resolved.route === "blocked" ||
+        resolved.route === "insufficient_balance" ||
+        resolved.route === "consolidate_first" ||
+        !selection.ok
       ) {
-        throw new Error(finalPlan.summary);
+        throw new Error(resolved.summary);
       }
 
-      const usePartialEscrow = forceEscrowWithSwapQuote || finalPlan.route === "one_way_escrow_payout";
+      const feeAmt = resolved.feeAmt;
+      const feeAta = resolved.quote?.feeAta;
+      const quoteId = resolved.quote?.quoteId;
+      const usePartialEscrow = resolved.route === "one_way_escrow_payout";
       const hasFee = feeAmt > 0n;
 
       if (!usePartialEscrow) {
         // Exact Full Exit (`0x0B Exit` — 1 or 2 notes, atomic WSOL unwrap OR Classic SPL / Token-2022 with auto-ATA!)
-        const in0 = finalPlan.selection.selected[0];
-        const in1 = finalPlan.selection.selected.length === 2 ? finalPlan.selection.selected[1] : null;
-        const totalIn = finalPlan.selection.totalSelected;
+        const in0 = selection.selected[0];
+        const in1 = selection.selected.length === 2 ? selection.selected[1] : null;
+        const totalIn = selection.totalSelected;
         if (totalIn <= feeAmt) {
           throw new Error(
             `Private note total (${formatTokenAmount(totalIn, exitDecimals, 6)} ${exitDesc.symbol}) is smaller than the fee (${formatTokenAmount(feeAmt, exitDecimals, 6)} ${exitDesc.symbol}).`,
@@ -2910,8 +2872,8 @@ export function DemoExperience() {
         );
       } else {
         // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)`!
-        const in0 = finalPlan.selection.selected[0];
-        const in1 = finalPlan.selection.selected.length === 2 ? finalPlan.selection.selected[1] : null;
+        const in0 = selection.selected[0];
+        const in1 = selection.selected.length === 2 ? selection.selected[1] : null;
         const prepared = prepareOneWayEscrowPayout({
           wallet,
           mint: exitMint,
@@ -2922,7 +2884,7 @@ export function DemoExperience() {
           hasTransferHook: exitDesc.hasTransferHook,
           nativeSolOut: unwrapSol,
           destinationAddress: dst,
-          amount: requestedAtomic!,
+          amount: resolved.targetAmt,
           feeAmt,
           feeAta: hasFee ? feeAta : undefined,
           shard: 0,
@@ -2985,25 +2947,34 @@ export function DemoExperience() {
         let st: "confirmed" | "submitted" = "confirmed";
 
         if (isDirect) {
+          const directAtaCount = unwrapSol ? 0 : (dstAtaMissing ? 1 : 0) + (escrowAtaMissing ? 1 : 0);
           const directRes = await runWithDirectV1Signer(
             rpc,
-            unwrapSol ? 0 : 2,
+            directAtaCount,
             ({ signer: v1Signer, bufferSeed, onBufferAllocated, onTicketMinted }) => {
               const directSetup = unwrapSol
                 ? []
                 : [
-                    buildCreateAtaIdempotentIx({
-                      payer: v1Signer.publicKey,
-                      owner: prepared.escrowAddress,
-                      mint: exitMint,
-                      tokenProgramId: exitDesc.tokenProgram,
-                    }).instruction,
-                    buildCreateAtaIdempotentIx({
-                      payer: v1Signer.publicKey,
-                      owner: dst,
-                      mint: exitMint,
-                      tokenProgramId: exitDesc.tokenProgram,
-                    }).instruction,
+                    ...(escrowAtaMissing
+                      ? [
+                          buildCreateAtaIdempotentIx({
+                            payer: v1Signer.publicKey,
+                            owner: prepared.escrowAddress,
+                            mint: exitMint,
+                            tokenProgramId: exitDesc.tokenProgram,
+                          }).instruction,
+                        ]
+                      : []),
+                    ...(dstAtaMissing
+                      ? [
+                          buildCreateAtaIdempotentIx({
+                            payer: v1Signer.publicKey,
+                            owner: dst,
+                            mint: exitMint,
+                            tokenProgramId: exitDesc.tokenProgram,
+                          }).instruction,
+                        ]
+                      : []),
                   ];
               return executeDirectSelfPayVault({
                 rpc,
@@ -4769,66 +4740,23 @@ export function DemoExperience() {
                           onChange={(e) => setExitAmountInput(e.target.value)}
                           placeholder="Blank = full note (or type partial amount to keep private change)"
                         />
-                        {activeMint !== WSOL_MINT &&
-                          activeDescriptor.hasTransferFee &&
-                          (activeDescriptor.transferFeeBps ?? 0) > 0 &&
-                          activeDescriptor.transferFeeMax !== 0n &&
-                          (() => {
-                            try {
-                              const rawAmt = exitAmountInput.trim()
-                                ? parseTokenAmount(exitAmountInput, activeDescriptor.decimals)
-                                : activeNotes[0]?.amount ?? 0n;
-                              if (rawAmt <= 0n) return null;
-                              const isPartial = exitRoutePlan?.route === "one_way_escrow_payout";
-                              const relayFee =
-                                submissionMode !== "direct" &&
-                                feePreview &&
-                                feePreview.kind !== "transact" &&
-                                feePreview.mint === activeMint
-                                  ? feePreview.feeLam
-                                  : 0n;
-                              const grossNoteAmt =
-                                !isPartial && exitRoutePlan?.selection.ok
-                                  ? exitRoutePlan.selection.totalSelected
-                                  : rawAmt;
-                              const vaultOutBeforeT22 = isPartial
-                                ? rawAmt
-                                : grossNoteAmt > relayFee
-                                  ? grossNoteAmt - relayFee
-                                  : 0n;
-                              if (vaultOutBeforeT22 <= 0n) return null;
-                              const h1 = computeToken2022TransferFee(
-                                vaultOutBeforeT22,
-                                activeDescriptor.transferFeeBps ?? 0,
-                                activeDescriptor.transferFeeMax,
-                              );
-                              const afterH1 = vaultOutBeforeT22 - h1;
-                              const h2 = isPartial
-                                ? computeToken2022TransferFee(
-                                    afterH1,
-                                    activeDescriptor.transferFeeBps ?? 0,
-                                    activeDescriptor.transferFeeMax,
-                                  )
-                                : 0n;
-                              const netDelivered = afterH1 - h2;
-                              return (
-                                <p className="lv-quote-loading" style={{ marginTop: 6 }}>
-                                  Token-2022 transfer fee ({((activeDescriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%{" "}
-                                  {isPartial ? "× 2 hops via escrow" : "× 1 hop"}):{" "}
-                                  <strong>
-                                    {!isPartial && relayFee > 0n
-                                      ? `Note ${formatTokenAmount(grossNoteAmt, activeDescriptor.decimals, 6)} − ${formatTokenAmount(relayFee, activeDescriptor.decimals, 6)} relay fee → `
-                                      : `Vault debits ${formatTokenAmount(vaultOutBeforeT22, activeDescriptor.decimals, 6)} → `}
-                                    Recipient receives ~{formatTokenAmount(netDelivered, activeDescriptor.decimals, 6)}{" "}
-                                    {activeDescriptor.symbol} net
-                                  </strong>
-                                  .
-                                </p>
-                              );
-                            } catch {
-                              return null;
-                            }
-                          })()}
+                        {activeExitPlan &&
+                          activeExitPlan.transferFeeHops > 0 &&
+                          activeExitPlan.pubOut > 0n && (
+                            <p className="lv-quote-loading" style={{ marginTop: 6 }}>
+                              Token-2022 transfer fee ({((activeDescriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%{" "}
+                              {activeExitPlan.transferFeeHops === 2 ? "× 2 hops via escrow" : "× 1 hop"}):{" "}
+                              <strong>
+                                {activeExitPlan.route === "full_exit" && activeExitPlan.feeAmt > 0n
+                                  ? `Note ${formatTokenAmount(activeExitPlan.selectedTotal, activeDescriptor.decimals, 6)} − ${formatTokenAmount(activeExitPlan.feeAmt, activeDescriptor.decimals, 6)} relay fee → `
+                                  : `Vault debits ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} → `}
+                                Recipient receives ~
+                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, 6)}{" "}
+                                {activeDescriptor.symbol} net
+                              </strong>
+                              .
+                            </p>
+                          )}
                       </div>
 
                       {activeNotes.length > 0 && (
@@ -4893,13 +4821,17 @@ export function DemoExperience() {
                             </div>
                           )}
 
-                          {submissionMode !== "direct" && feePreview && feePreview.kind !== "transact" && feePreview.mint === activeMint ? (
+                          {submissionMode !== "direct" && activeExitPlan && activeExitPlan.quote ? (
                             <div className="lv-quote-card">
                               <div className="lv-quote-head">
                                 <span>
-                                  {exitRoutePlan?.route === "one_way_escrow_payout"
-                                    ? "Exact-amount payout + private change"
-                                    : "Atomic Full Exit estimate"}
+                                  {activeExitPlan.route === "one_way_escrow_payout"
+                                    ? activeExitPlan.privateChange > 0n
+                                      ? "Exact-amount payout + private change"
+                                      : "Exact-amount payout via escrow"
+                                    : activeExitPlan.route === "full_exit"
+                                      ? "Atomic Full Exit estimate"
+                                      : "Withdrawal estimate"}
                                 </span>
                                 <span className="mono">{activeGatewayHost}</span>
                               </div>
@@ -4912,24 +4844,22 @@ export function DemoExperience() {
                                 </div>
                                 <div>
                                   <span>
-                                    Sponsored fee{feePreview.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                    Sponsored fee{activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}
                                   </span>
                                   <span className="lv-quote-val mono">
-                                    {formatTokenAmount(feePreview.feeLam, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
+                                    {formatTokenAmount(activeExitPlan.feeAmt, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
                                   <span>Private change kept</span>
                                   <span className="lv-quote-val is-pine mono">
-                                    {exitRoutePlan?.selection.ok
-                                      ? `${formatTokenAmount(exitRoutePlan.selection.change, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
-                                      : "0"}
+                                    {`${formatTokenAmount(activeExitPlan.privateChange, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`}
                                   </span>
                                 </div>
                               </div>
                             </div>
                           ) : quotingFee && submissionMode !== "direct" ? (
-                            <p className="lv-quote-loading">Fetching live withdrawal quote…</p>
+                            <p className="lv-quote-loading">Planning withdrawal & fetching live quote…</p>
                           ) : null}
 
                           {submissionMode === "direct" && (
@@ -4939,27 +4869,33 @@ export function DemoExperience() {
                           )}
 
                           <p className="lv-quote-loading">
-                            {exitRoutePlan
-                              ? `${exitRoutePlan.summary} ${exitRoutePlan.privacyNote}`
-                              : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
+                            {activeExitPlan
+                              ? `${activeExitPlan.summary} ${activeExitPlan.privacyNote}`
+                              : quotingFee && submissionMode !== "direct"
+                                ? "Checking destination & escrow token accounts and resolving exact route…"
+                                : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
                           </p>
 
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
-                            disabled={txBusy || !validLiveSync || exitRoutePlan?.route === "blocked"}
+                            disabled={txBusy || !validLiveSync || activeExitPlan?.route === "blocked"}
                             onClick={() => void handleFullExit()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowUpFromLine size={15} />}
                             {txBusy
                               ? "Proving & withdrawing…"
-                              : exitRoutePlan?.route === "blocked"
+                              : activeExitPlan?.route === "blocked"
                                 ? "Withdrawals paused"
-                                : exitRoutePlan?.route === "one_way_escrow_payout" && exitAmountInput.trim()
-                                  ? `Withdraw ${exitAmountInput.trim()} ${activeDescriptor.symbol} (+ private change)`
-                                  : exitAmountInput.trim()
-                                    ? `Full Exit ${exitAmountInput.trim()} ${activeDescriptor.symbol}`
-                                    : `Withdraw full ${activeDescriptor.symbol} note`}
+                                : activeExitPlan?.route === "one_way_escrow_payout"
+                                  ? activeExitPlan.privateChange > 0n
+                                    ? `Withdraw ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol} (+ private change)`
+                                    : `Withdraw ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol} (via escrow)`
+                                  : activeExitPlan?.route === "full_exit" && exitAmountInput.trim()
+                                    ? `Full Exit ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
+                                    : exitAmountInput.trim()
+                                      ? `Withdraw ${exitAmountInput.trim()} ${activeDescriptor.symbol}`
+                                      : `Withdraw full ${activeDescriptor.symbol} note`}
                           </button>
                         </>
                       ) : (

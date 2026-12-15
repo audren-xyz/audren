@@ -691,6 +691,22 @@ export function planPaymentRoute(params: {
     }
   }
 
+  // Rule 0c: An already-funded Spending Card (`0x13 CardPay`) operates on its own LMS account and does NOT depend on
+  // Vault notes or pool pause state — handle it BEFORE Vault note selection in ALL pool states (Open / Soft / Hard Freeze)!
+  if (params.intent === "everyday_card" && params.cardAlreadyFunded) {
+    const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
+    return {
+      route: "fund_card_then_tap",
+      visibility: "public_card_taps_private_vault",
+      estimatedTxCount: purchases,
+      selection: emptySelection,
+      kemCount: 0,
+      summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap).`,
+      privacyNote:
+        "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
+    };
+  }
+
   const assetId = deriveAssetIdKb(params.mint);
   const fee = params.feeAtomic ?? 0n;
   const totalNeeded = params.amount + fee;

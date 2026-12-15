@@ -10,7 +10,8 @@
     "build": "next build",
     "lint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
     "typecheck": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc --noEmit",
-    "check": "pnpm typecheck && pnpm lint && pnpm build",
+    "test": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc -p tsconfig.test.json && node -e \"require('fs').writeFileSync('dist/test-lib/package.json', JSON.stringify({ type: 'module' }))\" && node --test test/*.test.mjs",
+    "check": "pnpm typecheck && pnpm lint && pnpm test && pnpm build",
     "deploy": "pnpm check && wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-worker"
   },

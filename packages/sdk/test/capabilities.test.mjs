@@ -1029,6 +1029,16 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   });
   assert.equal(hardFundedCard.route, "fund_card_then_tap");
   assert.equal(noteAmountReads, 0, "Hard freeze funded card check must also perform zero note reads!");
+  // Already-funded card ALSO works when pool is OPEN and Vault has 0 notes!
+  const openFundedCardEmptyVault = planPaymentRoute({
+    intent: "everyday_card",
+    mint: USDC_MINT,
+    amount: 5n,
+    notes: [],
+    cardAlreadyFunded: true,
+    poolPauseState: PAUSE_STATE.OPEN,
+  });
+  assert.equal(openFundedCardEmptyVault.route, "fund_card_then_tap");
 
   // 11. executeDirectSelfPayVault exercises full zero-gateway CreateAccountWithSeed + 0x04 -> 0x05 -> 0x08 -> 0x09 -> 0x0C flow
   //     AND invokes onBufferAllocated / onTicketMinted with deterministic bufferSeed!

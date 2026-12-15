@@ -613,6 +613,10 @@ export class SolanaRpcClient {
     return this.call<number>("getSlot", [{ commitment }]);
   }
 
+  async getBlockHeight(commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<number> {
+    return this.call<number>("getBlockHeight", [{ commitment }]);
+  }
+
   async getEpochInfo(
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
   ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number }> {
