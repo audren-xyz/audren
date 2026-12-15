@@ -132,10 +132,13 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
-  isWithdrawalQuoteReusable,
+  canReuseWithdrawalPreview,
+  formatTransferFeeKey,
+  formatWithdrawalNotesKey,
   resolveWithdrawalPlan,
   verifyWithdrawalExecutionPlan,
   type ResolvedWithdrawalPlan,
+  type WithdrawalPreviewContext,
 } from "@/lib/withdrawal-plan";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
@@ -422,17 +425,9 @@ export function DemoExperience() {
     decimals: number;
     gatewayUrl: string;
   } | null>(null);
-  const [resolvedExitPreview, setResolvedExitPreview] = useState<{
-    plan: ResolvedWithdrawalPlan;
-    mint: string;
-    targetAmt: bigint;
-    dstOwner: string;
-    gatewayUrl: string;
-    dstAtaMissing: boolean;
-    escrowAtaMissing: boolean;
-    notesKey: string;
-    poolPauseState: number;
-  } | null>(null);
+  const [resolvedExitPreview, setResolvedExitPreview] = useState<
+    (WithdrawalPreviewContext & { plan: ResolvedWithdrawalPlan }) | null
+  >(null);
   const [quoteError, setQuoteError] = useState<{ code: string; message: string } | null>(null);
   const [quotingFee, setQuotingFee] = useState(false);
   const [txBusy, setTxBusy] = useState(false);
@@ -1243,11 +1238,17 @@ export function DemoExperience() {
 
   const currentExitDstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
   const currentExitGatewayKey = submissionMode === "direct" ? "direct" : activeGatewayUrl;
-  const currentExitNotesKey = useMemo(
-    () => activeNotes.map((n) => `${n.leafIdx}:${n.amount}`).join(","),
-    [activeNotes],
-  );
+  const currentExitNotesKey = useMemo(() => formatWithdrawalNotesKey(activeNotes), [activeNotes]);
   const currentExitPauseState = validLiveSync?.poolPauseState ?? 0;
+  const currentExitTransferFeeKey = useMemo(
+    () =>
+      formatTransferFeeKey({
+        hasTransferFee: activeDescriptor.hasTransferFee,
+        transferFeeBps: activeDescriptor.transferFeeBps,
+        transferFeeMax: activeDescriptor.transferFeeMax,
+      }),
+    [activeDescriptor.hasTransferFee, activeDescriptor.transferFeeBps, activeDescriptor.transferFeeMax],
+  );
 
   const activeExitPreviewRecord = useMemo(() => {
     if (
@@ -1257,7 +1258,8 @@ export function DemoExperience() {
       resolvedExitPreview.dstOwner === currentExitDstOwner &&
       resolvedExitPreview.gatewayUrl === currentExitGatewayKey &&
       resolvedExitPreview.notesKey === currentExitNotesKey &&
-      resolvedExitPreview.poolPauseState === currentExitPauseState
+      resolvedExitPreview.poolPauseState === currentExitPauseState &&
+      resolvedExitPreview.transferFeeKey === currentExitTransferFeeKey
     ) {
       return resolvedExitPreview;
     }
@@ -1270,6 +1272,7 @@ export function DemoExperience() {
     currentExitGatewayKey,
     currentExitNotesKey,
     currentExitPauseState,
+    currentExitTransferFeeKey,
   ]);
   const activeExitPlan: ResolvedWithdrawalPlan | null = activeExitPreviewRecord?.plan ?? null;
 
@@ -1452,6 +1455,7 @@ export function DemoExperience() {
           escrowAtaMissing,
           notesKey: currentExitNotesKey,
           poolPauseState: validLiveSync.poolPauseState,
+          transferFeeKey: currentExitTransferFeeKey,
         });
         setQuoteError(null);
       })()
@@ -1485,6 +1489,7 @@ export function DemoExperience() {
     currentExitTargetAmt,
     currentExitDstOwner,
     currentExitNotesKey,
+    currentExitTransferFeeKey,
     walletAssets,
     transferRecipientInput,
     savedSendChannel,
@@ -1863,7 +1868,7 @@ export function DemoExperience() {
         );
       } else if (outcome.status === "still_has_funds") {
         setPendingDirectBurner({
-          ...targetEntry,
+          ...outcome.snapshot,
           lamports: outcome.lamports,
           bufferOpen: outcome.bufferOpen,
           ticketOpen: outcome.ticketOpen,
@@ -2729,20 +2734,71 @@ export function DemoExperience() {
       if (requestedAtomic !== null && requestedAtomic <= 0n) {
         throw new Error(`Enter a valid ${exitDesc.symbol} amount greater than 0.`);
       }
-      const targetAmt = requestedAtomic ?? exitNotes[0].amount;
 
-      // Check BOTH recipient token account AND shard-0 escrow token account on-chain in one batched RPC call
-      // so we NEVER charge unneeded escrow ATA creation rent when the shard-0 escrow ATA already exists!
+      // Refresh live on-chain pool pause state, shielded notes (incremental gMA sync), Token-2022 transfer-fee config,
+      // AND both [destAta, escrowInAta] in parallel BEFORE deciding whether the preview quote may be reused!
       const destAta = unwrapSol ? dst : associatedTokenAddress(dst, exitMint, exitDesc.tokenProgram).address;
       const escrowInAta = unwrapSol
         ? ""
         : associatedTokenAddress(escrowPda(pid, 0).address, exitMint, exitDesc.tokenProgram).address;
-      let dstAtaMissing = false;
-      let escrowAtaMissing = false;
-      if (!unwrapSol) {
-        const accs = await rpc.getMultipleAccountsRich([destAta, escrowInAta], "confirmed");
-        dstAtaMissing = accs[0] === null;
-        escrowAtaMissing = accs[1] === null;
+      const prevCursor =
+        syncCursorRef.current &&
+        syncMetaRef.current &&
+        syncMetaRef.current.cluster === cluster &&
+        syncMetaRef.current.programId === pid
+          ? syncCursorRef.current
+          : null;
+      const [freshSynced, ataAccs, liveMintDesc] = await Promise.all([
+        GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed"),
+        !unwrapSol ? rpc.getMultipleAccountsRich([destAta, escrowInAta], "confirmed") : Promise.resolve(null),
+        exitDesc.isToken2022 ? rpc.getMintDescriptor(exitMint, cluster) : Promise.resolve(exitDesc),
+      ]);
+      syncCursorRef.current = freshSynced;
+      syncMetaRef.current = { cluster, programId: pid };
+      const freshGma = freshSynced.ledger;
+      const freshLedgerPageSeq = freshSynced.ledgerPageSeq;
+      const freshPauseState =
+        freshSynced.poolData.length > POOL_OFF.PAUSED ? freshSynced.poolData[POOL_OFF.PAUSED] : 0;
+      const freshDesc = liveMintDesc;
+      if (freshDesc !== exitDesc) {
+        setMintRegistry((prev) => ({ ...prev, [exitMint]: freshDesc }));
+      }
+      const freshRec = wallet.recoverAllFromGma(
+        freshGma,
+        [exitMint],
+        16,
+        0,
+        freshDesc.isToken2022 ? [] : [exitMint],
+      );
+      const freshExitNotes = freshRec.unspent.filter((n) => n.amount > 0n);
+      if (freshExitNotes.length === 0) {
+        throw new Error(
+          `No unspent shielded ${freshDesc.symbol} notes remain on-chain after refreshing pool state.`,
+        );
+      }
+      const targetAmt = requestedAtomic ?? freshExitNotes[0].amount;
+      const dstAtaMissing = !unwrapSol && ataAccs !== null && ataAccs[0] === null;
+      const escrowAtaMissing = !unwrapSol && ataAccs !== null && ataAccs[1] === null;
+      const freshNotesKey = formatWithdrawalNotesKey(freshExitNotes);
+      const freshTransferFeeKey = formatTransferFeeKey({
+        hasTransferFee: freshDesc.hasTransferFee,
+        transferFeeBps: freshDesc.transferFeeBps,
+        transferFeeMax: freshDesc.transferFeeMax,
+      });
+
+      if (freshPauseState !== validLiveSync.poolPauseState || freshNotesKey !== currentExitNotesKey) {
+        const otherNotes = validLiveSync.notes.filter(
+          (n) => bytesToHex(digestToBytes(n.assetId)) !== bytesToHex(digestToBytes(assetId)),
+        );
+        setLiveSync({
+          ...validLiveSync,
+          gma: freshGma,
+          nextBundleIdx: freshSynced.nextBundleIdx,
+          ledgerPageSeq: freshLedgerPageSeq,
+          kemPageSeq: freshSynced.kemPageSeq,
+          poolPauseState: freshPauseState,
+          notes: [...otherNotes, ...freshExitNotes],
+        });
       }
 
       let gw: AudrenGatewayClient | null = null;
@@ -2753,27 +2809,37 @@ export function DemoExperience() {
         feePayerAddr = info.feePayer;
       }
 
-      // Reuse the already-displayed preview quote directly when it is still valid (>= 15s left before expiry)
-      // and on-chain token accounts, notes, and pool pause state are unchanged — avoiding spurious second clicks
-      // on sub-cent oracle jitter while still re-quoting & reconfirming whenever a quote expires or accounts change!
-      const canReuseDisplayedQuote =
-        !isDirect &&
-        activeExitPreviewRecord !== null &&
-        activeExitPreviewRecord.dstAtaMissing === dstAtaMissing &&
-        activeExitPreviewRecord.escrowAtaMissing === escrowAtaMissing &&
-        isWithdrawalQuoteReusable(activeExitPreviewRecord.plan);
+      const freshCtx: WithdrawalPreviewContext = {
+        mint: exitMint,
+        targetAmt,
+        dstOwner: dst,
+        gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
+        dstAtaMissing,
+        escrowAtaMissing,
+        notesKey: freshNotesKey,
+        poolPauseState: freshPauseState,
+        transferFeeKey: freshTransferFeeKey,
+      };
+
+      // Reuse the displayed preview quote ONLY when fresh on-chain notes, pool pause state, Token-2022 fee config,
+      // and [destAta, escrowInAta] match 100% AND the preview quote still has >= 15s left before expiry!
+      const canReuseDisplayedQuote = canReuseWithdrawalPreview({
+        preview: activeExitPreviewRecord,
+        fresh: freshCtx,
+        isDirect,
+      });
 
       const resolved = canReuseDisplayedQuote
-        ? activeExitPreviewRecord.plan
+        ? activeExitPreviewRecord!.plan
         : await resolveWithdrawalPlan({
             mint: exitMint,
             targetAmt,
-            notes: validLiveSync.notes,
-            poolPauseState: validLiveSync.poolPauseState,
+            notes: freshExitNotes,
+            poolPauseState: freshPauseState,
             isDirect,
-            hasTransferFee: exitDesc.hasTransferFee,
-            transferFeeBps: exitDesc.transferFeeBps,
-            transferFeeMax: exitDesc.transferFeeMax,
+            hasTransferFee: freshDesc.hasTransferFee,
+            transferFeeBps: freshDesc.transferFeeBps,
+            transferFeeMax: freshDesc.transferFeeMax,
             fetchQuote: gw
               ? async (op) => {
                   const q = await gw!.quote({
@@ -2795,29 +2861,19 @@ export function DemoExperience() {
               : undefined,
           });
 
-      // Compare freshly resolved payout terms against the displayed preview BEFORE proving or submitting!
-      // Any route, Token-2022 hop count, relay fee, recipient net, or private change drift updates the preview and requires explicit reconfirmation.
+      // Compare freshly resolved payout terms (including selected notes!) against the displayed preview BEFORE proving or submitting!
       const execCheck = verifyWithdrawalExecutionPlan({
         previewPlan: activeExitPlan,
         freshPlan: resolved,
         isDirect,
-        format: { decimals: exitDecimals, symbol: exitDesc.symbol },
+        format: { decimals: exitDecimals, symbol: freshDesc.symbol },
       });
       if (execCheck.status === "blocked") {
+        setResolvedExitPreview({ ...freshCtx, plan: execCheck.plan });
         throw new Error(execCheck.reason);
       }
       if (execCheck.status === "reconfirm") {
-        setResolvedExitPreview({
-          plan: execCheck.freshPlan,
-          mint: exitMint,
-          targetAmt,
-          dstOwner: dst,
-          gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
-          dstAtaMissing,
-          escrowAtaMissing,
-          notesKey: currentExitNotesKey,
-          poolPauseState: validLiveSync.poolPauseState,
-        });
+        setResolvedExitPreview({ ...freshCtx, plan: execCheck.freshPlan });
         setLiveError(execCheck.reason);
         setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout below and click Withdraw again to confirm.");
         return;
@@ -2842,13 +2898,13 @@ export function DemoExperience() {
         const totalIn = selection.totalSelected;
         if (totalIn <= feeAmt) {
           throw new Error(
-            `Private note total (${formatTokenAmount(totalIn, exitDecimals, 6)} ${exitDesc.symbol}) is smaller than the fee (${formatTokenAmount(feeAmt, exitDecimals, 6)} ${exitDesc.symbol}).`,
+            `Private note total (${formatTokenAmount(totalIn, exitDecimals, 6)} ${freshDesc.symbol}) is smaller than the fee (${formatTokenAmount(feeAmt, exitDecimals, 6)} ${freshDesc.symbol}).`,
           );
         }
         const pubOut = totalIn - feeAmt;
         const exitT22Fee =
-          !unwrapSol && exitDesc.hasTransferFee && (exitDesc.transferFeeBps ?? 0) > 0
-            ? computeToken2022TransferFee(pubOut, exitDesc.transferFeeBps ?? 0, exitDesc.transferFeeMax)
+          !unwrapSol && freshDesc.hasTransferFee && (freshDesc.transferFeeBps ?? 0) > 0
+            ? computeToken2022TransferFee(pubOut, freshDesc.transferFeeBps ?? 0, freshDesc.transferFeeMax)
             : 0n;
         const pubOutNet = pubOut - exitT22Fee;
         const ctxHash = computeExitCtxHash(destAta, unwrapSol, hasFee ? feeAta : undefined);
@@ -2859,14 +2915,14 @@ export function DemoExperience() {
           mode: SW_MODE.SW128_DB,
           spendSk: wallet.spendSk,
           txAssetId: assetId,
-          cmRoot: validLiveSync.gma.cmTree.root(),
+          cmRoot: freshGma.cmTree.root(),
           inputs: [
             {
               eph: in0.eph,
               amount: in0.amount,
               blind4: in0.blind4,
               leafIdx: in0.leafIdx,
-              merkleSiblings: validLiveSync.gma.cmTree.path(in0.leafIdx),
+              merkleSiblings: freshGma.cmTree.path(in0.leafIdx),
               isDummy: false,
             },
             in1
@@ -2875,7 +2931,7 @@ export function DemoExperience() {
                   amount: in1.amount,
                   blind4: in1.blind4,
                   leafIdx: in1.leafIdx,
-                  merkleSiblings: validLiveSync.gma.cmTree.path(in1.leafIdx),
+                  merkleSiblings: freshGma.cmTree.path(in1.leafIdx),
                   isDummy: false,
                 }
               : randomDummyInput(),
@@ -2892,15 +2948,15 @@ export function DemoExperience() {
 
         const nf0 = proved.pubInputsBytes.subarray(32, 64);
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
-        const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0, nf1);
-        const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint, exitDesc.tokenProgram).address;
+        const [w0, w1] = freshGma.imt.preparePair(nf0, nf1);
+        const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint, freshDesc.tokenProgram).address;
         const fmtAmt = formatTokenAmount(pubOutNet, exitDecimals, 6);
 
         upsertPendingOp({
           operationId: opId,
           cluster,
           kind: "exit",
-          label: `Exit ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
+          label: `Exit ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
           mint: exitMint,
           amountAtomic: pubOutNet.toString(),
           destination: dst,
@@ -2940,7 +2996,7 @@ export function DemoExperience() {
                         payer: v1Signer.publicKey,
                         owner: dst,
                         mint: exitMint,
-                        tokenProgramId: exitDesc.tokenProgram,
+                        tokenProgramId: freshDesc.tokenProgram,
                       }).instruction,
                     ]
                   : [],
@@ -2951,12 +3007,12 @@ export function DemoExperience() {
                     vaultAta,
                     mint: exitMint,
                     destination: destAta,
-                    tokenProgram: exitDesc.tokenProgram,
-                    ledgerSeq: validLiveSync.ledgerPageSeq,
+                    tokenProgram: freshDesc.tokenProgram,
+                    ledgerSeq: freshLedgerPageSeq,
                     mode: SW_MODE.SW128_DB,
                     flags:
                       (unwrapSol ? EXIT_FLAGS.UNWRAP_SOL : 0) |
-                      (exitDesc.isToken2022 ? EXIT_FLAGS.TOKEN_2022 : 0) |
+                      (freshDesc.isToken2022 ? EXIT_FLAGS.TOKEN_2022 : 0) |
                       EXIT_FLAGS.NEXT_LEDGER,
                     pubInputs: proved.pubInputsBytes,
                     imtWitness0: w0,
@@ -2977,12 +3033,12 @@ export function DemoExperience() {
             vaultAta,
             mint: exitMint,
             destination: destAta,
-            tokenProgram: exitDesc.tokenProgram,
-            ledgerSeq: validLiveSync.ledgerPageSeq,
+            tokenProgram: freshDesc.tokenProgram,
+            ledgerSeq: freshLedgerPageSeq,
             mode: SW_MODE.SW128_DB,
             flags:
               (unwrapSol ? EXIT_FLAGS.UNWRAP_SOL : 0) |
-              (exitDesc.isToken2022 ? EXIT_FLAGS.TOKEN_2022 : 0) |
+              (freshDesc.isToken2022 ? EXIT_FLAGS.TOKEN_2022 : 0) |
               (hasFee ? EXIT_FLAGS.HAS_FEE : 0) |
               EXIT_FLAGS.NEXT_LEDGER |
               EXIT_FLAGS.KEEP_BUFFER_OPEN,
@@ -2994,7 +3050,7 @@ export function DemoExperience() {
             programId: pid,
           });
           const ensureAtas: GatewayEnsureAtaSpec[] = dstAtaMissing
-            ? [{ owner: dst, mint: exitMint, tokenProgram: exitDesc.tokenProgram }]
+            ? [{ owner: dst, mint: exitMint, tokenProgram: freshDesc.tokenProgram }]
             : [];
           setLiveStatus(`Submitting full exit via ${activeGatewayHost}…`);
           const res = await gw!.relayVault({
@@ -3016,7 +3072,7 @@ export function DemoExperience() {
         }
 
         recordReceipt({
-          label: `Exit ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
+          label: `Exit ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
           sig: finalSignature,
           cluster,
           status: st,
@@ -3031,7 +3087,7 @@ export function DemoExperience() {
         setLiveStatus("Exit confirmed! Updating shielded balance…");
         await syncLiveCluster(cluster);
         setLiveStatus(
-          `Exited ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, exitDecimals, 6)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
+          `Exited ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, exitDecimals, 6)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
         );
       } else {
         // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)`!
@@ -3041,17 +3097,17 @@ export function DemoExperience() {
           wallet,
           mint: exitMint,
           decimals: exitDecimals,
-          tokenProgramId: exitDesc.tokenProgram,
-          transferFeeBps: exitDesc.transferFeeBps,
-          transferFeeMax: exitDesc.transferFeeMax,
-          hasTransferHook: exitDesc.hasTransferHook,
+          tokenProgramId: freshDesc.tokenProgram,
+          transferFeeBps: freshDesc.transferFeeBps,
+          transferFeeMax: freshDesc.transferFeeMax,
+          hasTransferHook: freshDesc.hasTransferHook,
           nativeSolOut: unwrapSol,
           destinationAddress: dst,
-          amount: resolved.targetAmt,
+          amount: confirmedPlan.targetAmt,
           feeAmt,
           feeAta: hasFee ? feeAta : undefined,
           shard: 0,
-          ledgerSeq: validLiveSync.ledgerPageSeq,
+          ledgerSeq: freshLedgerPageSeq,
           executor: feePayerAddr || connectedPubkey || pid,
           ticket: feePayerAddr || connectedPubkey || pid,
           ticketOwner: feePayerAddr || connectedPubkey || pid,
@@ -3061,7 +3117,7 @@ export function DemoExperience() {
               amount: in0.amount,
               blind4: in0.blind4,
               leafIdx: in0.leafIdx,
-              merkleSiblings: validLiveSync.gma.cmTree.path(in0.leafIdx),
+              merkleSiblings: freshGma.cmTree.path(in0.leafIdx),
               isDummy: false,
             },
             in1
@@ -3070,13 +3126,13 @@ export function DemoExperience() {
                   amount: in1.amount,
                   blind4: in1.blind4,
                   leafIdx: in1.leafIdx,
-                  merkleSiblings: validLiveSync.gma.cmTree.path(in1.leafIdx),
+                  merkleSiblings: freshGma.cmTree.path(in1.leafIdx),
                   isDummy: false,
                 }
               : randomDummyInput(),
           ],
-          cmTree: validLiveSync.gma.cmTree,
-          imt: validLiveSync.gma.imt,
+          cmTree: freshGma.cmTree,
+          imt: freshGma.imt,
           programId: pid,
         });
 
@@ -3092,7 +3148,7 @@ export function DemoExperience() {
           operationId: opId,
           cluster,
           kind: "one_way_payout",
-          label: `Payout ${fmtOut} ${exitDesc.symbol} (${fmtChg} private change)`,
+          label: `Payout ${fmtOut} ${freshDesc.symbol} (${fmtChg} private change)`,
           mint: exitMint,
           amountAtomic: prepared.recipientNetAmount.toString(),
           destination: dst,
@@ -3124,7 +3180,7 @@ export function DemoExperience() {
                             payer: v1Signer.publicKey,
                             owner: prepared.escrowAddress,
                             mint: exitMint,
-                            tokenProgramId: exitDesc.tokenProgram,
+                            tokenProgramId: freshDesc.tokenProgram,
                           }).instruction,
                         ]
                       : []),
@@ -3134,7 +3190,7 @@ export function DemoExperience() {
                             payer: v1Signer.publicKey,
                             owner: dst,
                             mint: exitMint,
-                            tokenProgramId: exitDesc.tokenProgram,
+                            tokenProgramId: freshDesc.tokenProgram,
                           }).instruction,
                         ]
                       : []),

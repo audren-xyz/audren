@@ -27,7 +27,10 @@ import {
   safelyClearEmptyDirectBurner,
 } from "../dist/test-lib/direct-recovery.js";
 import {
+  canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
+  formatTransferFeeKey,
+  formatWithdrawalNotesKey,
   isWithdrawalQuoteReusable,
   resolveWithdrawalPlan,
   verifyWithdrawalExecutionPlan,
@@ -849,7 +852,186 @@ test("Direct Self-Pay: stale tab empty-check reads fresh ticketAddress from stor
   assert.equal(inspectedTicket, "TicketPda1111111111111111111111111111111111");
   assert.equal(outcome.status, "still_has_funds");
   assert.equal(outcome.ticketOpen, true);
+  assert.equal(outcome.snapshot.ticketAddress, "TicketPda1111111111111111111111111111111111");
+  assert.equal(outcome.snapshot.revision, withTicket.saved.revision);
   assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 3_000));
+});
+
+test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and Token-2022 transfer-fee changes", async () => {
+  const t0 = 1_700_000_000_000;
+  const gwUrl = "https://gateway.audren.xyz";
+  const dst = "11111111111111111111111111111111";
+  const quoteFetcher = async (op) => ({
+    operation: op,
+    feeAmt: op === "exit" ? 13_856n : 28_351n,
+    feeAta: "FeeAta1111111111111111111111111111111111111",
+    quoteId: `q-${op}`,
+    ataRentLam: 0n,
+    quotedAtMs: t0,
+    expiresAtMs: t0 + 60_000,
+  });
+
+  // Preview on open pool with single 100 USDC note requesting partial 40 USDC (0x0A escrow)
+  const initialNotes = [makeNote(USDC_MINT, 100_000_000n, 0)];
+  const previewPlan = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    notes: initialNotes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    fetchQuote: quoteFetcher,
+  });
+  assert.equal(previewPlan.route, "one_way_escrow_payout");
+
+  const baseCtx = {
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    dstOwner: dst,
+    gatewayUrl: gwUrl,
+    dstAtaMissing: false,
+    escrowAtaMissing: false,
+    notesKey: formatWithdrawalNotesKey(initialNotes),
+    poolPauseState: PAUSE_STATE.OPEN,
+    transferFeeKey: formatTransferFeeKey({}),
+  };
+  const previewRecord = { ...baseCtx, plan: previewPlan };
+
+  // 0. Unchanged fresh state within 16s -> REUSABLE in 1 click!
+  assert.equal(
+    canReuseWithdrawalPreview({ preview: previewRecord, fresh: baseCtx, isDirect: false, nowMs: t0 + 16_000 }),
+    true,
+  );
+
+  // 1. Soft Pause flips on-chain before click -> MUST NOT reuse; fresh resolve -> blocked!
+  const softCtx = { ...baseCtx, poolPauseState: PAUSE_STATE.SOFT };
+  assert.equal(
+    canReuseWithdrawalPreview({ preview: previewRecord, fresh: softCtx, isDirect: false, nowMs: t0 + 16_000 }),
+    false,
+  );
+  const softFresh = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    notes: initialNotes,
+    poolPauseState: PAUSE_STATE.SOFT,
+    isDirect: false,
+    fetchQuote: quoteFetcher,
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan, freshPlan: softFresh, isDirect: false }).status,
+    "blocked",
+  );
+
+  // 2. Hard Freeze flips on-chain before click -> MUST NOT reuse; fresh resolve -> blocked!
+  const hardCtx = { ...baseCtx, poolPauseState: PAUSE_STATE.HARD_FREEZE };
+  assert.equal(
+    canReuseWithdrawalPreview({ preview: previewRecord, fresh: hardCtx, isDirect: false, nowMs: t0 + 16_000 }),
+    false,
+  );
+  const hardFresh = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    notes: initialNotes,
+    poolPauseState: PAUSE_STATE.HARD_FREEZE,
+    isDirect: false,
+    fetchQuote: quoteFetcher,
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan, freshPlan: hardFresh, isDirect: false }).status,
+    "blocked",
+  );
+
+  // 3. Incoming exact-match note (40.013856 USDC) lands before click -> MUST NOT reuse; fresh resolve -> reconfirm (cheaper 0x0B)!
+  const notesWithIncoming = [...initialNotes, makeNote(USDC_MINT, 40_013_856n, 5)];
+  const incomingCtx = { ...baseCtx, notesKey: formatWithdrawalNotesKey(notesWithIncoming) };
+  assert.equal(
+    canReuseWithdrawalPreview({ preview: previewRecord, fresh: incomingCtx, isDirect: false, nowMs: t0 + 16_000 }),
+    false,
+  );
+  const incomingFresh = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    notes: notesWithIncoming,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    fetchQuote: quoteFetcher,
+  });
+  assert.equal(incomingFresh.route, "full_exit");
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan, freshPlan: incomingFresh, isDirect: false }).status,
+    "reconfirm",
+  );
+
+  // 4. Previously selected note (leaf 0) spent while identical-amount replacement note (leaf 7) remains -> MUST NOT reuse; reconfirm!
+  const replacementNotes = [makeNote(USDC_MINT, 100_000_000n, 7)];
+  const spentCtx = { ...baseCtx, notesKey: formatWithdrawalNotesKey(replacementNotes) };
+  assert.equal(
+    canReuseWithdrawalPreview({ preview: previewRecord, fresh: spentCtx, isDirect: false, nowMs: t0 + 16_000 }),
+    false,
+  );
+  const spentFresh = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 40_000_000n,
+    notes: replacementNotes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    fetchQuote: quoteFetcher,
+  });
+  const spentCheck = verifyWithdrawalExecutionPlan({ previewPlan, freshPlan: spentFresh, isDirect: false });
+  assert.equal(spentCheck.status, "reconfirm");
+  assert.ok(spentCheck.reason.includes("selected shielded notes changed"));
+
+  // 5. Token-2022 transfer fee changes on-chain (5% -> 10%) -> MUST NOT reuse; reconfirm!
+  const t22Notes = [makeNote(T22_MINT, 100_000_000n, 0)];
+  const t22Preview = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt: 40_000_000n,
+    notes: t22Notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 500,
+    transferFeeMax: 100_000_000_000n,
+    fetchQuote: quoteFetcher,
+  });
+  const t22CtxBefore = {
+    ...baseCtx,
+    mint: T22_MINT,
+    notesKey: formatWithdrawalNotesKey(t22Notes),
+    transferFeeKey: formatTransferFeeKey({ hasTransferFee: true, transferFeeBps: 500, transferFeeMax: 100_000_000_000n }),
+  };
+  const t22CtxAfter = {
+    ...t22CtxBefore,
+    transferFeeKey: formatTransferFeeKey({ hasTransferFee: true, transferFeeBps: 1000, transferFeeMax: 100_000_000_000n }),
+  };
+  assert.equal(
+    canReuseWithdrawalPreview({
+      preview: { ...t22CtxBefore, plan: t22Preview },
+      fresh: t22CtxAfter,
+      isDirect: false,
+      nowMs: t0 + 16_000,
+    }),
+    false,
+  );
+  const t22Fresh = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt: 40_000_000n,
+    notes: t22Notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 1000,
+    transferFeeMax: 100_000_000_000n,
+    fetchQuote: quoteFetcher,
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({
+      previewPlan: t22Preview,
+      freshPlan: t22Fresh,
+      isDirect: false,
+      format: { decimals: 6, symbol: "T22" },
+    }).status,
+    "reconfirm",
+  );
 });
 
 test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Token-2022, SOL, multi-note & pause cases", async () => {

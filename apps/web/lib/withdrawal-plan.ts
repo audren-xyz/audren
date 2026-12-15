@@ -26,6 +26,30 @@ export interface WithdrawalQuoteInfo {
 export const QUOTE_REUSE_SAFETY_MARGIN_MS = 15_000;
 export const QUOTE_FALLBACK_MAX_AGE_MS = 40_000;
 
+export interface WithdrawalPreviewContext {
+  mint: string;
+  targetAmt: bigint;
+  dstOwner: string;
+  gatewayUrl: string;
+  dstAtaMissing: boolean;
+  escrowAtaMissing: boolean;
+  notesKey: string;
+  poolPauseState: number;
+  transferFeeKey: string;
+}
+
+export function formatWithdrawalNotesKey(notes: readonly RecoveredNote[]): string {
+  return notes.map((n) => `${n.leafIdx}:${n.amount}`).join(",");
+}
+
+export function formatTransferFeeKey(params: {
+  hasTransferFee?: boolean;
+  transferFeeBps?: number;
+  transferFeeMax?: bigint;
+}): string {
+  return `${params.hasTransferFee ? 1 : 0}:${params.transferFeeBps ?? 0}:${params.transferFeeMax?.toString() ?? ""}`;
+}
+
 /**
  * Returns true when an already-displayed preview plan holds a live, non-expiring gateway quote
  * with enough margin (>= 15s) to prove & submit cleanly without triggering an unnecessary re-quote.
@@ -48,6 +72,35 @@ export function isWithdrawalQuoteReusable(
     return nowMs - quotedAtMs <= QUOTE_FALLBACK_MAX_AGE_MS;
   }
   return false;
+}
+
+/**
+ * Gate deciding whether `handleFullExit` may reuse the displayed preview quote without re-quoting.
+ * Requires fresh on-chain `notesKey`, `poolPauseState`, `transferFeeKey`, and `[dstAtaMissing, escrowAtaMissing]`
+ * to match the displayed preview 100%, in addition to `isWithdrawalQuoteReusable`.
+ */
+export function canReuseWithdrawalPreview(params: {
+  preview: (WithdrawalPreviewContext & { plan: ResolvedWithdrawalPlan }) | null;
+  fresh: WithdrawalPreviewContext;
+  isDirect: boolean;
+  nowMs?: number;
+}): boolean {
+  const { preview, fresh, isDirect, nowMs } = params;
+  if (isDirect || !preview) return false;
+  if (
+    preview.mint !== fresh.mint ||
+    preview.targetAmt !== fresh.targetAmt ||
+    preview.dstOwner !== fresh.dstOwner ||
+    preview.gatewayUrl !== fresh.gatewayUrl ||
+    preview.dstAtaMissing !== fresh.dstAtaMissing ||
+    preview.escrowAtaMissing !== fresh.escrowAtaMissing ||
+    preview.notesKey !== fresh.notesKey ||
+    preview.poolPauseState !== fresh.poolPauseState ||
+    preview.transferFeeKey !== fresh.transferFeeKey
+  ) {
+    return false;
+  }
+  return isWithdrawalQuoteReusable(preview.plan, nowMs);
 }
 
 export type ResolvedWithdrawalRoute =
@@ -491,6 +544,11 @@ export function checkWithdrawalQuoteDrift(
   }
   if (fresh.privateChange !== preview.privateChange) {
     changes.push(`private change changed (${fmtDriftPair(preview.privateChange, fresh.privateChange, fmt)})`);
+  }
+  const prevSel = preview.plan.selection.ok ? formatWithdrawalNotesKey(preview.plan.selection.selected) : "";
+  const freshSel = fresh.plan.selection.ok ? formatWithdrawalNotesKey(fresh.plan.selection.selected) : "";
+  if (prevSel !== freshSel) {
+    changes.push("selected shielded notes changed");
   }
   if (changes.length > 0) {
     return {

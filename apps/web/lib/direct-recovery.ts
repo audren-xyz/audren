@@ -74,9 +74,8 @@ function clearKey(pubkey: string): string {
 }
 
 /**
- * Optional browser Web Locks API serialization when available (`navigator.locks`), layered on top of
- * the lock-free Dekker two-key protocol (`FUND_KEY` vs `CLEAR_KEY`) which guarantees zero race losses
- * even across concurrent processes/workers sharing raw Web Storage without `navigator.locks`!
+ * Exclusive browser Web Locks API serialization (`navigator.locks`) when available, layered on top of
+ * per-pubkey `FUND_KEY` / `CLEAR_KEY` separation which guarantees zero recovery-key loss even without `navigator.locks`!
  */
 export async function withDirectBurnerLock<T>(fn: () => Promise<T> | T): Promise<T> {
   const nav =
@@ -620,7 +619,7 @@ export type ClearEmptyOutcome =
   | { status: "updated_by_other_tab"; replacement: PersistedDirectBurner }
   | { status: "blockhash_still_valid"; blocksRemaining: number }
   | { status: "cooldown_active"; waitSeconds: number }
-  | { status: "still_has_funds"; lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }
+  | { status: "still_has_funds"; snapshot: PersistedDirectBurner; lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }
   | { status: "rpc_error"; message: string };
 
 /**
@@ -682,6 +681,7 @@ export async function safelyClearEmptyDirectBurner(params: {
   if (live.lamports > 5_000n || live.bufferOpen || live.ticketOpen) {
     return {
       status: "still_has_funds",
+      snapshot,
       lamports: live.lamports,
       bufferOpen: live.bufferOpen,
       ticketOpen: live.ticketOpen,
