@@ -1072,17 +1072,18 @@ export function DemoExperience() {
       },
     ];
     for (const t of walletAssets?.tokens ?? []) {
+      const desc = mintRegistry[t.mint] ?? t.descriptor;
       const label =
         t.mint === WSOL_MINT
           ? `Wrapped SOL (WSOL · ${shortMintLabel(t.account)})`
-          : `${t.descriptor.symbol} (${t.descriptor.shortMint})`;
+          : `${desc.symbol} (${desc.shortMint})`;
       list.push({
         key: t.account,
         mint: t.mint,
         isNativeSol: false,
         sourceAccount: t.account,
         balance: t.amount,
-        descriptor: t.descriptor,
+        descriptor: desc,
         label,
       });
     }
@@ -1101,7 +1102,7 @@ export function DemoExperience() {
       });
     }
     return list;
-  }, [publicSolBal, walletAssets, activeMint, getDescriptor]);
+  }, [publicSolBal, walletAssets, activeMint, getDescriptor, mintRegistry]);
 
   const activeDepositSource = useMemo(() => {
     const exact = depositSources.find((d) => d.key === depositSourceKey);
@@ -2311,6 +2312,32 @@ export function DemoExperience() {
       }
       if (depositDesc.unsupportedReason) {
         throw new Error(depositDesc.unsupportedReason);
+      }
+      const prevDepositFeeKey = formatTransferFeeKey({
+        hasTransferFee: src.descriptor.hasTransferFee,
+        transferFeeBps: src.descriptor.transferFeeBps,
+        transferFeeMax: src.descriptor.transferFeeMax,
+        transferFeeEpochUnknown: src.descriptor.transferFeeEpochUnknown,
+      });
+      const liveDepositFeeKey = formatTransferFeeKey({
+        hasTransferFee: depositDesc.hasTransferFee,
+        transferFeeBps: depositDesc.transferFeeBps,
+        transferFeeMax: depositDesc.transferFeeMax,
+        transferFeeEpochUnknown: depositDesc.transferFeeEpochUnknown,
+      });
+      if (liveDepositFeeKey !== prevDepositFeeKey) {
+        const prevPct = `${((src.descriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%`;
+        const livePct = `${((depositDesc.transferFeeBps ?? 0) / 100).toFixed(2)}%`;
+        const updatedFee =
+          depositDesc.hasTransferFee && (depositDesc.transferFeeBps ?? 0) > 0
+            ? computeToken2022TransferFee(grossAtomic, depositDesc.transferFeeBps ?? 0, depositDesc.transferFeeMax)
+            : 0n;
+        const updatedNet = grossAtomic > updatedFee ? grossAtomic - updatedFee : 0n;
+        setLiveError(
+          `Live Token-2022 transfer fee changed before deposit (${prevPct} → ${livePct}; net shielded amount is now ${formatTokenAmount(updatedNet, depositDesc.decimals, 6)} ${depositDesc.symbol}). Review the updated estimate and click Shield again to confirm.`,
+        );
+        setLiveStatus("Deposit preview updated — review the new Token-2022 transfer fee and click Shield again to confirm.");
+        return;
       }
       const tp = src.isNativeSol ? SPL_TOKEN_PROGRAM_ID : depositDesc.tokenProgram;
       const vaultAuth = vaultAuthPda(pid).address;

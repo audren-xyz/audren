@@ -58,7 +58,8 @@ export function formatTransferFeeKey(params: {
   transferFeeMax?: bigint;
   transferFeeEpochUnknown?: boolean;
 }): string {
-  return `${params.hasTransferFee ? 1 : 0}:${params.transferFeeBps ?? 0}:${params.transferFeeMax?.toString() ?? ""}${params.transferFeeEpochUnknown ? ":epoch-unknown" : ""}`;
+  if (!params.hasTransferFee) return "0:0:";
+  return `1:${params.transferFeeBps ?? 0}:${params.transferFeeMax?.toString() ?? ""}${params.transferFeeEpochUnknown ? ":epoch-unknown" : ""}`;
 }
 
 /**
@@ -630,7 +631,7 @@ export function verifyWithdrawalExecutionPlan(params: {
           "Live withdrawal quote just loaded — review the route, fee, and net payout below, then click Withdraw again to confirm.",
       };
     }
-    if (freshPlan.transferFeeKey !== "0:0:") {
+    if (freshPlan.transferFeeKey.startsWith("1:")) {
       return {
         status: "reconfirm",
         freshPlan,

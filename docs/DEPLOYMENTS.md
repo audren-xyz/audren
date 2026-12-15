@@ -7,7 +7,7 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 | Artifact | Path / ID | Byte Size | SHA-256 / Detail |
 |---|---|---:|---|
 | Canonical Program ID | `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` | — | Shared across Mainnet & Devnet |
-| On-chain sBPFv3 Program | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` |
+| On-chain sBPFv3 Program | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` (canonical Agave `4.3.0` / platform-tools `v1.57` binary deployed identically on Mainnet & Devnet; `cargo-build-sbf` embeds build-path metadata, so SHA-256 matches on identical checkout paths or via on-chain `solana program dump` comparison) |
 | Browser/Node WASM Prover | `packages/sdk/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Web WASM Prover Mirror | `apps/web/public/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Trusted Setup Proving Key | Transparent (`SmallWood+GKR`) | `0 B` | Zero ceremony files |
@@ -21,7 +21,7 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 - **Rust Workspace Crates:** `audren-core`, `audren-stark-core`, `audren-prover`, `audren-cpi`, `audren-client`, `audren-ffi` — git workspace / Cargo git dependency (`github.com/audren-xyz/audren`)
 - **Swift SDK:** `AudrenSDK` (`packages/swift/`, UniFFI bridge over `audren-ffi`)
 - **Kotlin SDK:** `xyz.audren.sdk` (`packages/kotlin/`, UniFFI bridge over `audren-ffi`)
-- **Standalone Gateway:** `@audren-xyz/gateway-core@1.4.5`, `@audren-xyz/gateway-conformance@1.2.3` (`audren-gateway/v1`, `github.com/audren-xyz/gateway`)
+- **Standalone Gateway:** `@audren-xyz/gateway-core@1.4.5`, `@audren-xyz/gateway-conformance@1.2.4` (`audren-gateway/v1`, `github.com/audren-xyz/gateway`)
 
 ## Live Solana Mainnet Deployment & Verified Receipts
 

@@ -57,7 +57,7 @@ Audren delivers three independent capabilities derived deterministically from **
 
 ## Companion Repositories
 
-- **Standalone Zero-Database Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Cloudflare Workers `112.33 KiB` raw / `~39 KiB` gzipped, zero manual ATAs/buffers, any-mint SPL/Token-2022 inspection + Node 22+ + `@audren-xyz/gateway-conformance@1.2.3`)
+- **Standalone Zero-Database Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Cloudflare Workers `112.33 KiB` raw / `~39 KiB` gzipped, zero manual ATAs/buffers, any-mint SPL/Token-2022 inspection + Node 22+ + `@audren-xyz/gateway-conformance@1.2.4`)
 - **Runnable Four-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin)
 
 ---

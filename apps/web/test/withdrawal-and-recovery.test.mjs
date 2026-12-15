@@ -1514,7 +1514,9 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
   });
   assert.equal(directSecondClick.status, "proceed");
 
-  // Control: non-transfer-fee mint (SOL) in Direct Self-Pay still proceeds cleanly with previewPlan: null
+  // Control: non-transfer-fee mints (SOL, wallet-discovered USDC with transferFeeMax=0n, and fee-free Token-2022)
+  // canonicalize to "0:0:" and MUST proceed on 1 click in Direct Self-Pay even with previewPlan: null!
+  assert.equal(formatTransferFeeKey({ hasTransferFee: false, transferFeeBps: 0, transferFeeMax: 0n }), "0:0:");
   const directSolPlan = await resolveWithdrawalPlan({
     mint: WSOL_MINT,
     targetAmt: 1_000_000_000n,
@@ -1526,6 +1528,76 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     verifyWithdrawalExecutionPlan({ previewPlan: null, freshPlan: directSolPlan, isDirect: true }).status,
     "proceed",
   );
+  const directDiscoveredUsdcPlan = await resolveWithdrawalPlan({
+    mint: USDC_MINT,
+    targetAmt: 100_000_000n,
+    notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: true,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+  });
+  assert.equal(directDiscoveredUsdcPlan.transferFeeKey, "0:0:");
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan: null, freshPlan: directDiscoveredUsdcPlan, isDirect: true }).status,
+    "proceed",
+    "wallet-discovered USDC (transferFeeMax: 0n) must NEVER fire false Token-2022 reconfirm!",
+  );
+  const directFeeFreeT22Plan = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt: 100_000_000n,
+    notes: [makeNote(T22_MINT, 100_000_000n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: true,
+    hasTransferFee: false,
+    transferFeeBps: 0,
+    transferFeeMax: 0n,
+  });
+  assert.equal(directFeeFreeT22Plan.transferFeeKey, "0:0:");
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan: null, freshPlan: directFeeFreeT22Plan, isDirect: true }).status,
+    "proceed",
+    "fee-free Token-2022 (hasTransferFee: false, transferFeeMax: 0n) must NEVER fire false Token-2022 reconfirm!",
+  );
+
+  // Legacy v1 + v2 funded record coexistence: removing matching funded snapshot MUST remove BOTH v2 and legacy v1!
+  {
+    const { signer: legSigner } = generateEd25519Signer();
+    const legStorage = makeMemoryStorage();
+    const t0 = 1_700_000_000_000;
+    const created = createDirectBurnerRecord(
+      legStorage,
+      {
+        secretHex: "dd".repeat(64),
+        pubkey: legSigner.publicKey,
+        owner: legSigner.publicKey,
+        cluster: "mainnet-beta",
+        bufferAddress: legSigner.publicKey,
+        fundingSubmitted: false,
+        fundingConfirmed: false,
+        createdAtMs: t0,
+      },
+      PROGRAM_ID,
+      t0,
+    );
+    assert.equal(created.ok, true);
+    const funded = advanceDirectBurnerPreBroadcast(
+      legStorage,
+      created.saved,
+      { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 10 },
+      PROGRAM_ID,
+      t0 + 10,
+    );
+    assert.equal(funded.ok, true);
+    // Simulate identical legacy v1 key coexisting with funded v2 record
+    legStorage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(funded.saved));
+    const rem = removeDirectBurnerIfMatches(legStorage, funded.saved, PROGRAM_ID, t0 + 20);
+    assert.equal(rem.removed, true);
+    assert.equal(rem.replacement, null);
+    assert.equal(legStorage.getItem(DIRECT_BURNER_STORAGE_KEY), null, "matching legacy v1 key MUST be removed!");
+    assert.equal(loadNormalizedDirectBurner(legStorage, PROGRAM_ID, t0 + 20), null);
+  }
 
   // Unknown epoch key MUST NEVER allow preview quote reuse even if both preview and fresh saw unknown epoch!
   const unknownKey = formatTransferFeeKey({

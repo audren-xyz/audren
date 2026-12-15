@@ -553,6 +553,10 @@ export function removeDirectBurnerIfMatches(
     storageRemoveRetry(storage, fundKey(pk));
     storageRemoveRetry(storage, baseKey(pk));
     storageRemoveRetry(storage, clearKey(pk));
+    const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
+    if (legacyParsed && legacyParsed.record.pubkey === pk && sameBurnerSnapshot(legacyParsed.record, expected)) {
+      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
+    }
   } else {
     const legacyRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
     if (legacyRaw !== null) {

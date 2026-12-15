@@ -19,7 +19,7 @@ Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audre
    npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc # optional; defaults to public cluster RPC
    ```
 4. Fund the derived operator address with `~0.22 SOL` (`~0.0932 SOL` refundable rent per `36,048 B` deterministic `CreateAccountWithSeed` proof buffer + `>= 0.020 SOL` working gas). You do **not** need to pre-create `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOL_PDA`, or `POOLED_BUFFERS`—every token fee ATA and seeded proof buffer is derived and created automatically on first use (`CreateAssociatedTokenAccountIdempotent` / `CreateAccountWithSeed`).
-5. Deploy (`npx wrangler deploy --config wrangler.prod.jsonc`) and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `npx @audren-xyz/gateway-conformance@1.2.3 --require-ready https://<your-worker>.workers.dev`.
+5. Deploy (`npx wrangler deploy --config wrangler.prod.jsonc`) and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `npx @audren-xyz/gateway-conformance@1.2.4 --require-ready https://<your-worker>.workers.dev`.
 
 Power operators can still override `FEE_OWNER`, `FEE_ATAS_JSON`, `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOLED_BUFFERS`, `POOL_BUFFER_COUNT`, `MINT_POLICY=allowlist`, `SUPPORTED_MINTS`, `PRICING_MODE=subsidized`, `MAX_DAILY_SPONSORED_SOL`, `MARGIN_BPS`, `PRICE_ORACLE`, `SOL_PRICE_USD`, `MINT_RATES_JSON`, `AUTO_CREATE_ATAS`, `AUTO_PROVISION_BUFFERS`, and `CORS_ORIGINS`.
 
