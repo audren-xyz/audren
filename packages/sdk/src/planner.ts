@@ -611,11 +611,63 @@ export function planPaymentRoute(params: {
   const assetId = deriveAssetIdKb(params.mint);
   const fee = params.feeAtomic ?? 0n;
   const totalNeeded = params.amount + fee;
-  const selection = selectSpendableNotes(params.notes, assetId, totalNeeded);
   const paused = params.poolPauseState ?? PAUSE_STATE.OPEN;
+  let selection = selectSpendableNotes(params.notes, assetId, totalNeeded);
+
+  // Rule 0: Emergency HARD FREEZE blocks ALL Vault deposits, merges, transfers, escrow payouts, AND exits on-chain!
+  // Check BEFORE note-selection/consolidation so fragmented wallets never get told to approve a merge that will fail on-chain.
+  if (paused >= PAUSE_STATE.HARD_FREEZE) {
+    return {
+      route: "blocked",
+      visibility: "fully_shielded",
+      estimatedTxCount: 0,
+      selection,
+      kemCount: 0,
+      summary:
+        "Pool is in emergency hard freeze (PAUSE_HARD_FREEZE = 2): all Vault transfers, merges, swaps, and exits are blocked until governance reopens or lowers to soft pause (PAUSE_SOFT = 1).",
+      privacyNote: "No transaction prepared; your shielded notes remain untouched in custody.",
+    };
+  }
+
+  // Rule 0b: Soft Pause (`PAUSE_SOFT = 1`) pauses private sends, card funding, and note merges — ONLY `0x0B Full Exit` stays open!
+  if (paused === PAUSE_STATE.SOFT && (params.intent === "private_recipient" || params.intent === "everyday_card")) {
+    return {
+      route: "blocked",
+      visibility: "fully_shielded",
+      estimatedTxCount: 0,
+      selection,
+      kemCount: 0,
+      summary:
+        "Pool is in soft-pause mode (PAUSE_SOFT = 1): private transfers, merges, and Spending Card funding are paused. Switch to Exit to withdraw whole notes directly.",
+      privacyNote: "Full exits remain open on-chain during soft pause; private sends resume once governance unpauses.",
+    };
+  }
+
+  // For public exits with a fee, `0x0B Exit` deducts the relay fee from the exited note(s) directly (`pub_out = note_sum - fee`).
+  // Check whether an exact-note exit covers `params.amount` (so planner & exit execution agree 100%!).
+  let feeDeductedFromExit = false;
+  if (!selection.ok && params.intent === "public_payout" && fee > 0n && params.amount > fee) {
+    const grossSel = selectSpendableNotes(params.notes, assetId, params.amount);
+    if (grossSel.ok && grossSel.exactMatch) {
+      selection = grossSel;
+      feeDeductedFromExit = true;
+    }
+  }
 
   if (!selection.ok) {
     if (selection.needsConsolidation) {
+      if (paused === PAUSE_STATE.SOFT) {
+        return {
+          route: "blocked",
+          visibility: "fully_shielded",
+          estimatedTxCount: 0,
+          selection,
+          kemCount: 0,
+          summary:
+            "Pool is in soft-pause mode (PAUSE_SOFT = 1): note consolidation requires Transact (paused). Withdraw one or two whole notes at a time via Full Exit instead.",
+          privacyNote: "Individual whole-note exits remain open during soft pause.",
+        };
+      }
       return {
         route: "consolidate_first",
         visibility: "fully_shielded",
@@ -639,34 +691,8 @@ export function planPaymentRoute(params: {
     };
   }
 
-  // Rule 0: Emergency HARD FREEZE blocks ALL Vault deposits, transfers, escrow payouts, AND exits on-chain!
-  if (paused >= PAUSE_STATE.HARD_FREEZE) {
-    return {
-      route: "blocked",
-      visibility: "fully_shielded",
-      estimatedTxCount: 0,
-      selection,
-      kemCount: 0,
-      summary:
-        "Pool is in emergency hard freeze (PAUSE_HARD_FREEZE = 2): all Vault transfers, swaps, and exits are blocked until governance reopens or lowers to soft pause (PAUSE_SOFT = 1).",
-      privacyNote: "No transaction prepared; your shielded notes remain untouched in custody.",
-    };
-  }
-
   // Rule 1: A requested private recipient transfer is NEVER downgraded to a public Card payment!
   if (params.intent === "private_recipient") {
-    if (paused === PAUSE_STATE.SOFT) {
-      return {
-        route: "full_exit",
-        visibility: "public_full_exit",
-        estimatedTxCount: 10,
-        selection,
-        kemCount: 0,
-        summary:
-          "Pool is in soft-pause mode (PAUSE_SOFT = 1): private transfers are paused, while Full Exits remain open.",
-        privacyNote: "Full exit exposes destination and amount; wait for pool resume for private sends.",
-      };
-    }
     const repeat = Boolean(params.hasSavedContactChannel);
     return {
       route: repeat ? "transact_repeat_channel" : "transact_first_contact",
@@ -686,7 +712,7 @@ export function planPaymentRoute(params: {
 
   // Rule 2: Public payout or everyday recurring purchases.
   const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
-  if (params.intent === "everyday_card" || purchases >= 2) {
+  if (params.intent === "everyday_card" || (purchases >= 2 && paused === PAUSE_STATE.OPEN)) {
     if (params.cardAlreadyFunded) {
       return {
         route: "fund_card_then_tap",
@@ -724,9 +750,11 @@ export function planPaymentRoute(params: {
       estimatedTxCount: 9,
       selection,
       kemCount: 0,
-      summary: selection.exactMatch
-        ? "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed)."
-        : "Pool soft-pause active: Full Exit remains available for exact note withdrawals.",
+      summary: feeDeductedFromExit
+        ? "Exact note match: uses atomic Full Exit with the relay fee deducted from the exit payout (supports native SOL unwrap to a 0-SOL wallet)."
+        : selection.exactMatch
+          ? "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed)."
+          : "Pool soft-pause active: Full Exit remains available for exact note withdrawals.",
       privacyNote:
         "Destination address and withdrawal amount are public on Solana; sender history stays unlinked.",
     };
@@ -739,7 +767,7 @@ export function planPaymentRoute(params: {
     selection,
     kemCount: 0,
     summary:
-      "Exact-amount public payout via one-way escrow: delivers the exact amount to the destination and keeps your remainder as a fresh private note in your Vault.",
+      "Partial public payout via one-way escrow: routes the requested amount out of your Vault (before any Token-2022 transfer-fee withholding) and keeps your remainder as a fresh private note.",
     privacyNote:
       "Public payout amount and recipient are visible on Solana; your remaining Vault balance stays private.",
     alternativeHint:
@@ -942,6 +970,77 @@ const ERROR_CATALOG: Record<number, Omit<ExplainedAudrenError, "code">> = {
 
 export function explainAudrenError(err: unknown): ExplainedAudrenError {
   const raw = err instanceof Error ? err.message : typeof err === "number" ? String(err) : String(err ?? "");
+  const gwCode =
+    err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+      ? (err as { code: string }).code
+      : undefined;
+  const gwStatus =
+    err && typeof err === "object" && "status" in err && typeof (err as { status?: unknown }).status === "number"
+      ? (err as { status: number }).status
+      : undefined;
+
+  if (gwCode === "UNPRICED_MINT") {
+    return {
+      name: "UnpricedMint",
+      title: "Gateway cannot price this token",
+      explanation: raw || "This cost-recovery gateway has no live rate to collect relay fees in this token.",
+      nextAction: "Switch to Direct Self-Pay (zero gateway needed) or pick a subsidized gateway.",
+      retryable: false,
+    };
+  }
+  if (gwCode === "UNSUPPORTED_MINT" || gwCode === "CARD_SPL_ONLY" || gwCode === "MINT_NOT_ALLOWED") {
+    return {
+      name: gwCode,
+      title: gwCode === "CARD_SPL_ONLY" ? "Classic SPL token required for Card" : "Mint not supported by this route",
+      explanation: raw || "This mint is blocked by on-chain safety rules or gateway policy.",
+      nextAction:
+        gwCode === "MINT_NOT_ALLOWED"
+          ? "Switch to Direct Self-Pay (zero gateway needed) or pick an open-mint gateway."
+          : "Choose a supported Classic SPL or Token-2022 mint without PermanentDelegate.",
+      retryable: false,
+    };
+  }
+  if (gwCode === "BUFFERS_BUSY" || gwStatus === 503 || /\bBUFFERS_BUSY\b|\bHTTP\s*503\b/i.test(raw)) {
+    return {
+      name: "GatewayBuffersBusy",
+      title: "Gateway proof buffers busy",
+      explanation: raw || "All pooled 36 KB proof buffers on this gateway are currently leased.",
+      nextAction: "Retry in a few seconds, pick another community gateway, or submit directly without a gateway.",
+      retryable: true,
+    };
+  }
+  if (
+    gwCode === "RATE_LIMITED" ||
+    gwCode === "DAILY_SPONSOR_CAP_REACHED" ||
+    gwStatus === 429 ||
+    /\bRATE_LIMITED\b|\bDAILY_SPONSOR_CAP_REACHED\b|\bHTTP\s*429\b/i.test(raw)
+  ) {
+    return {
+      name: gwCode === "DAILY_SPONSOR_CAP_REACHED" ? "DailySponsorCapReached" : "RateLimited",
+      title: gwCode === "DAILY_SPONSOR_CAP_REACHED" ? "Daily gateway sponsorship cap reached" : "Rate limit reached",
+      explanation: raw || "The RPC or gateway temporarily throttled requests.",
+      nextAction: "Wait a moment and retry, switch to Direct Self-Pay, or point to your own RPC / gateway URL.",
+      retryable: true,
+    };
+  }
+  if (
+    gwCode === "FEE_REQUIRED" ||
+    gwCode === "INSUFFICIENT_FEE" ||
+    gwCode === "INVALID_FEE_ACCOUNT" ||
+    gwCode === "QUOTE_OPERATION_MISMATCH" ||
+    gwCode === "QUOTE_SCOPE_MISMATCH" ||
+    gwCode === "QUOTE_MINT_MISMATCH" ||
+    gwStatus === 402
+  ) {
+    return {
+      name: gwCode ?? "GatewayFeeError",
+      title: "Gateway quote or fee mismatch",
+      explanation: raw || "The settlement fee did not match the gateway's active quote.",
+      nextAction: "Refresh the quote and retry, or submit directly via Direct Self-Pay.",
+      retryable: true,
+    };
+  }
+
   let code: number | undefined;
   if (typeof err === "number" && Number.isInteger(err)) {
     code = err;
@@ -954,24 +1053,6 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
   if (code !== undefined && ERROR_CATALOG[code]) {
     return { code, ...ERROR_CATALOG[code] };
   }
-  if (/BUFFERS_BUSY|503/i.test(raw)) {
-    return {
-      name: "GatewayBuffersBusy",
-      title: "Gateway proof buffers busy",
-      explanation: "All pooled 36 KB proof buffers on this gateway are currently leased.",
-      nextAction: "Retry in a few seconds, pick another community gateway, or submit directly without a gateway.",
-      retryable: true,
-    };
-  }
-  if (/RATE_LIMITED|429/i.test(raw)) {
-    return {
-      name: "RateLimited",
-      title: "Rate limit reached",
-      explanation: "The RPC or gateway temporarily throttled requests.",
-      nextAction: "Wait a moment and retry, or point to your own RPC / gateway URL.",
-      retryable: true,
-    };
-  }
   if (/blockhash|expired|BlockhashNotFound/i.test(raw)) {
     return {
       name: "BlockhashExpired",
@@ -981,11 +1062,11 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
       retryable: true,
     };
   }
-  if (/UNPRICED_MINT|422/i.test(raw)) {
+  if (/\bUNPRICED_MINT\b|\bHTTP\s*422\b/i.test(raw)) {
     return {
       name: "UnpricedMint",
       title: "Gateway cannot price this token",
-      explanation: "This cost-recovery gateway has no live rate to collect relay fees in this token.",
+      explanation: raw || "This cost-recovery gateway has no live rate to collect relay fees in this token.",
       nextAction: "Switch to Direct Self-Pay (zero gateway needed) or pick a subsidized gateway.",
       retryable: false,
     };

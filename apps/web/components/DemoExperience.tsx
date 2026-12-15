@@ -327,6 +327,7 @@ export function DemoExperience() {
     seedHex: string;
     poolPda: string;
     nextBundleIdx: bigint;
+    rpcSlot: bigint;
     ledgerPageSeq: number;
     kemPageSeq: number;
     cmRootHex: string;
@@ -356,6 +357,25 @@ export function DemoExperience() {
   const [resolvingMint, setResolvingMint] = useState(false);
   const [showUnverifiedTokens, setShowUnverifiedTokens] = useState(false);
   const [pendingGatewayBanner, setPendingGatewayBanner] = useState<{ url: string; cluster?: ClusterId } | null>(null);
+  const [pendingDirectBurner, setPendingDirectBurner] = useState<{
+    secretHex: string;
+    pubkey: string;
+    owner: string;
+    cluster: ClusterId;
+    lamports: bigint;
+  } | null>(null);
+  const [sweepingBurner, setSweepingBurner] = useState(false);
+
+  function isValidGatewayUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:") return Boolean(u.hostname);
+      if (u.protocol === "http:") return u.hostname === "localhost" || u.hostname === "127.0.0.1";
+      return false;
+    } catch {
+      return false;
+    }
+  }
 
   const [sendAmountInput, setSendAmountInput] = useState("");
   const [transferRecipientInput, setTransferRecipientInput] = useState("");
@@ -521,7 +541,7 @@ export function DemoExperience() {
         setCluster("devnet");
         urlCluster = "devnet";
       }
-      if (gwParam && /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(gwParam.trim())) {
+      if (gwParam && isValidGatewayUrl(gwParam.trim())) {
         setPendingGatewayBanner({ url: gwParam.trim().replace(/\/+$/, ""), cluster: urlCluster });
       }
       if (m === "permissions" || m === "verify") {
@@ -574,6 +594,48 @@ export function DemoExperience() {
           // ignore
         }
       }
+      const savedCustomDescs = window.localStorage.getItem("audren_demo_custom_descriptors_v1");
+      if (savedCustomDescs) {
+        try {
+          const parsed = JSON.parse(savedCustomDescs) as Record<string, Record<string, unknown>>;
+          if (parsed && typeof parsed === "object") {
+            const hydrated: Record<string, TokenDescriptor> = {};
+            for (const [m, raw] of Object.entries(parsed)) {
+              if (raw && typeof raw.mint === "string" && typeof raw.decimals === "number") {
+                hydrated[m] = {
+                  ...(raw as unknown as TokenDescriptor),
+                  ...(raw.transferFeeMax !== undefined ? { transferFeeMax: BigInt(String(raw.transferFeeMax)) } : {}),
+                };
+              }
+            }
+            if (Object.keys(hydrated).length > 0) setMintRegistry((prev) => ({ ...prev, ...hydrated }));
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const savedBurner = window.localStorage.getItem("audren_demo_direct_burner_v1");
+      if (savedBurner) {
+        try {
+          const parsed = JSON.parse(savedBurner) as {
+            secretHex?: string;
+            pubkey?: string;
+            owner?: string;
+            cluster?: ClusterId;
+          };
+          if (parsed?.secretHex && parsed.pubkey && parsed.owner) {
+            setPendingDirectBurner({
+              secretHex: parsed.secretHex,
+              pubkey: parsed.pubkey,
+              owner: parsed.owner,
+              cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
+              lamports: 0n,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      }
       const savedCards = window.localStorage.getItem("audren_demo_card_indices_v1");
       if (savedCards) {
         try {
@@ -615,7 +677,7 @@ export function DemoExperience() {
   const customGatewayUrlValid = useMemo(() => {
     const u = customGatewayUrl.trim();
     if (!u) return false;
-    return /^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(u);
+    return isValidGatewayUrl(u);
   }, [customGatewayUrl]);
 
   const activeGatewayUrl = useMemo(() => {
@@ -654,8 +716,8 @@ export function DemoExperience() {
         const wkTokens = getWellKnownTokens(targetCluster);
         const seedMints = Array.from(new Set([...wkTokens.map((t) => t.mint), ...customMints]));
 
-        // Parallel zero-indexer sync: gMA Pool/Pages + ALL Pool Vault Mints + ALL Connected Wallet SPL/Token-2022 Balances!
-        const [synced, poolDisc, wAssets] = await Promise.all([
+        // Parallel zero-indexer sync: gMA Pool/Pages + ALL Pool Vault Mints + ALL Connected Wallet SPL/Token-2022 Balances + Live Solana Slot!
+        const [synced, poolDisc, wAssets, epochInfo] = await Promise.all([
           GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed"),
           rpc.discoverPoolMints(pid, seedMints).catch(() => ({
             mints: seedMints,
@@ -665,8 +727,10 @@ export function DemoExperience() {
           connectedPubkey
             ? rpc.discoverWalletAssets(connectedPubkey, targetCluster).catch(() => null)
             : Promise.resolve(null),
+          rpc.getEpochInfo("confirmed").catch(() => null),
         ]);
         if (gen !== syncGenRef.current) return false;
+        const rpcSlot = epochInfo?.absoluteSlot ? BigInt(epochInfo.absoluteSlot) : synced.nextBundleIdx;
         syncCursorRef.current = synced;
         syncMetaRef.current = { cluster: targetCluster, programId: pid };
 
@@ -703,17 +767,18 @@ export function DemoExperience() {
           setPublicSolBal(bal);
         }
 
-        // Map recovered note assetIds -> mints and resolve descriptors for any non-well-known shielded mint
+        // Map recovered note assetIds -> mints and resolve descriptors for BOTH held notes AND tracked custom mints!
         const assetHexToMint = new Map<string, string>();
         for (const m of allMints) {
           assetHexToMint.set(bytesToHex(digestToBytes(deriveAssetIdKb(m))), m);
         }
         const heldMissingMints = Array.from(
-          new Set(
-            rec.unspent
+          new Set([
+            ...rec.unspent
               .map((n) => assetHexToMint.get(bytesToHex(digestToBytes(n.assetId))))
               .filter((m): m is string => Boolean(m && !nextReg[m])),
-          ),
+            ...customMints.filter((m) => !nextReg[m]),
+          ]),
         );
         for (const hm of heldMissingMints.slice(0, 12)) {
           const desc = await rpc.getMintDescriptor(hm, targetCluster).catch(() => null);
@@ -721,6 +786,33 @@ export function DemoExperience() {
         }
         if (gen !== syncGenRef.current) return false;
         setMintRegistry((prev) => ({ ...prev, ...nextReg }));
+
+        // Also check any persisted Direct Self-Pay ephemeral burner for leftover SOL so user funds can NEVER be stranded!
+        if (typeof window !== "undefined") {
+          const savedB = window.localStorage.getItem("audren_demo_direct_burner_v1");
+          if (savedB) {
+            try {
+              const parsed = JSON.parse(savedB) as { secretHex?: string; pubkey?: string; owner?: string; cluster?: ClusterId };
+              if (parsed?.pubkey && parsed.secretHex && parsed.owner && (parsed.cluster ?? "mainnet-beta") === targetCluster) {
+                const rem = await rpc.getBalance(parsed.pubkey, "confirmed").catch(() => 0n);
+                if (rem > 5_000n) {
+                  setPendingDirectBurner({
+                    secretHex: parsed.secretHex,
+                    pubkey: parsed.pubkey,
+                    owner: parsed.owner,
+                    cluster: targetCluster,
+                    lamports: rem,
+                  });
+                } else {
+                  window.localStorage.removeItem("audren_demo_direct_burner_v1");
+                  setPendingDirectBurner(null);
+                }
+              }
+            } catch {
+              // ignore
+            }
+          }
+        }
 
         let gatewayOk = false;
         let gatewayRelayMode: string | undefined;
@@ -767,6 +859,7 @@ export function DemoExperience() {
           seedHex: boundSeedHex,
           poolPda: pda,
           nextBundleIdx,
+          rpcSlot,
           ledgerPageSeq,
           kemPageSeq,
           cmRootHex: bytesToHex(gma.cmTree.rootBytes()),
@@ -945,8 +1038,22 @@ export function DemoExperience() {
         label,
       });
     }
+    // If the user explicitly clicked "Shield <Token>" for a non-SOL token with 0 wallet balance, keep it selected
+    // instead of silently falling back to SOL!
+    if (activeMint && activeMint !== WSOL_MINT && !list.some((x) => x.mint === activeMint)) {
+      const d = getDescriptor(activeMint);
+      list.push({
+        key: `empty-${activeMint}`,
+        mint: activeMint,
+        isNativeSol: false,
+        sourceAccount: "",
+        balance: 0n,
+        descriptor: d,
+        label: `${d.symbol} (${d.shortMint} · 0 in wallet)`,
+      });
+    }
     return list;
-  }, [publicSolBal, walletAssets, getDescriptor]);
+  }, [publicSolBal, walletAssets, activeMint, getDescriptor]);
 
   const activeDepositSource = useMemo(() => {
     const exact = depositSources.find((d) => d.key === depositSourceKey);
@@ -982,7 +1089,7 @@ export function DemoExperience() {
       setDepositSourceKey("native-sol");
     } else {
       const src = depositSources.find((d) => d.mint === mint);
-      if (src) setDepositSourceKey(src.key);
+      setDepositSourceKey(src ? src.key : `empty-${mint}`);
     }
   }
 
@@ -997,7 +1104,24 @@ export function DemoExperience() {
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const desc = await rpc.getMintDescriptor(m, cluster);
-      setMintRegistry((prev) => ({ ...prev, [m]: desc }));
+      setMintRegistry((prev) => {
+        const next = { ...prev, [m]: desc };
+        if (typeof window !== "undefined") {
+          try {
+            const serializable: Record<string, unknown> = {};
+            for (const [k, v] of Object.entries(next)) {
+              serializable[k] = {
+                ...v,
+                ...(v.transferFeeMax !== undefined ? { transferFeeMax: v.transferFeeMax.toString() } : {}),
+              };
+            }
+            window.localStorage.setItem("audren_demo_custom_descriptors_v1", JSON.stringify(serializable));
+          } catch {
+            // ignore storage quota
+          }
+        }
+        return next;
+      });
       setCustomMints((prev) => {
         const next = prev.includes(m) ? prev : [...prev, m];
         if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_custom_mints_v1", JSON.stringify(next));
@@ -1247,6 +1371,7 @@ export function DemoExperience() {
             mint: r.mint ?? WSOL_MINT,
             amountAtomic: r.amountAtomic ?? "0",
             finalSignature: r.sig,
+            status: r.status,
             timestampMs: r.timestampMs ?? Date.now(),
           })),
           permissionsState: permExport,
@@ -1288,7 +1413,7 @@ export function DemoExperience() {
         label: h.label,
         sig: h.finalSignature,
         cluster: (h.cluster === "devnet" ? "devnet" : "mainnet-beta") as ClusterId,
-        status: "confirmed" as const,
+        status: (h.status === "submitted" ? "submitted" : "confirmed") as "confirmed" | "submitted",
         kind: h.kind,
         mint: h.mint,
         amountAtomic: h.amountAtomic,
@@ -1296,6 +1421,8 @@ export function DemoExperience() {
       }));
       setTxReceipts(restoredReceipts);
       setCardNextIndexMap(restored.cardNextIndex ?? {});
+      setCardState(null);
+      setPermSession(null);
       const permState =
         restored.permissionsState &&
         typeof restored.permissionsState === "object" &&
@@ -1306,13 +1433,14 @@ export function DemoExperience() {
               verifier: ReturnType<PermissionProofVerifier["exportState"]>;
             })
           : null;
-      if (permState) setSavedPermState(permState);
+      setSavedPermState(permState);
       if (typeof window !== "undefined") {
         window.localStorage.setItem("audren_demo_contacts_v1", JSON.stringify(nextBook.toJSON()));
         window.localStorage.setItem("audren_demo_pending_ops_v1", JSON.stringify(restored.pendingOps));
         window.localStorage.setItem("audren_demo_receipts_v1", JSON.stringify(restoredReceipts));
         window.localStorage.setItem("audren_demo_card_indices_v1", JSON.stringify(restored.cardNextIndex ?? {}));
         if (permState) window.localStorage.setItem("audren_demo_permissions_v1", JSON.stringify(permState));
+        else window.localStorage.removeItem("audren_demo_permissions_v1");
       }
       setBackupStatus(
         `Restored seed + ${restored.contacts.length} contact(s) + ${restoredReceipts.length} receipt(s) + ${Object.keys(restored.cardNextIndex ?? {}).length} card counter(s)${permState ? " + permission grants" : ""}. Syncing balances…`,
@@ -1465,10 +1593,47 @@ export function DemoExperience() {
   /**
    * Obtains a Transaction-v1 (`0x81`, 4,096 B) signer for Direct Self-Pay (ZERO Gateway!):
    * - If using the local browser keypair, signs directly.
-   * - If using Phantom / Solflare / Backpack (Legacy 1,232 B signers), funds a fresh in-memory
-   *   session keypair with ~0.105 SOL (1 wallet approval), executes Tx v1 directly, closes the 36 KB
-   *   buffer (~0.093 SOL rent returns immediately), and sweeps 100% of remaining SOL back to the wallet!
+   * - If using Phantom / Solflare / Backpack (Legacy 1,232 B signers), persists an ephemeral
+   *   session keypair in `localStorage` BEFORE funding (~0.102 SOL), executes Tx v1 directly,
+   *   auto-closes the 36 KB buffer (~0.093 SOL rent returns immediately), and ALWAYS sweeps
+   *   100% of leftover SOL back to the wallet (or surfaces a 1-click Recovery banner on interruption!).
    */
+  async function handleSweepPendingDirectBurner() {
+    if (!pendingDirectBurner) return;
+    setSweepingBurner(true);
+    setLiveError(null);
+    try {
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(pendingDirectBurner.cluster));
+      const burnerSigner = createEd25519Signer(hexToBytes(pendingDirectBurner.secretHex));
+      const rem = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
+      if (rem <= 5_000n) {
+        if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_direct_burner_v1");
+        setPendingDirectBurner(null);
+        setLiveStatus("Direct Self-Pay temporary keypair already has 0 SOL remaining.");
+        return;
+      }
+      const dst = connectedPubkey || pendingDirectBurner.owner;
+      const sig = await rpc.sendAndConfirmLegacy({
+        feePayer: burnerSigner,
+        instructions: [
+          buildSystemTransferIx({ from: burnerSigner.publicKey, to: dst, lamports: rem - 5_000n }),
+        ],
+      });
+      if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_direct_burner_v1");
+      setPendingDirectBurner(null);
+      setLiveStatus(
+        `Recovered ${formatTokenAmount(rem - 5_000n, 9, 5)} SOL back to ${shortHash(dst, 6, 4)} (${shortHash(sig.signature, 8, 6)}).`,
+      );
+      await syncLiveCluster(pendingDirectBurner.cluster);
+    } catch (err) {
+      setLiveError(
+        `Sweep failed: ${err instanceof Error ? err.message : String(err)}. Your temporary keypair stays saved locally — retry sweep or copy its recovery key.`,
+      );
+    } finally {
+      setSweepingBurner(false);
+    }
+  }
+
   async function runWithDirectV1Signer<T>(
     rpc: SolanaRpcClient,
     extraAtaCount: number,
@@ -1478,31 +1643,57 @@ export function DemoExperience() {
     if (!connectedPubkey) {
       throw new Error("Connect a Solana wallet (or generate a Devnet test key) to submit directly without a gateway.");
     }
-    const { signer: ephemeral } = generateEd25519Signer();
-    // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.0025 SOL per new ATA
+    const { signer: ephemeral, secretKey64 } = generateEd25519Signer();
+    const secretHex = bytesToHex(secretKey64);
+    const persisted = { secretHex, pubkey: ephemeral.publicKey, owner: connectedPubkey, cluster };
+    // Persist BEFORE requesting funding signature so closing the tab or RPC timeout can NEVER lose SOL!
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("audren_demo_direct_burner_v1", JSON.stringify(persisted));
+    }
+    // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.003 SOL per new ATA
     const fundLamports = 102_000_000n + BigInt(Math.max(0, extraAtaCount)) * 3_000_000n;
-    setLiveStatus(
-      `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
-    );
-    await signAndSendLegacyWithConnectedWallet(rpc, [
-      buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports }),
-    ]);
+    let sweptClean = false;
     try {
+      setLiveStatus(
+        `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
+      );
+      await signAndSendLegacyWithConnectedWallet(rpc, [
+        buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports }),
+      ]);
       return await fn(ephemeral);
     } finally {
       // Sweep 100% of leftover SOL from ephemeral burner back to the user's connected wallet!
       try {
         const rem = await rpc.getBalance(ephemeral.publicKey, "confirmed");
-        if (rem > 10_000n) {
+        if (rem > 5_000n) {
           await rpc.sendAndConfirmLegacy({
             feePayer: ephemeral,
             instructions: [
               buildSystemTransferIx({ from: ephemeral.publicKey, to: connectedPubkey, lamports: rem - 5_000n }),
             ],
           });
+          const after = await rpc.getBalance(ephemeral.publicKey, "confirmed").catch(() => 0n);
+          sweptClean = after <= 5_000n;
+          if (!sweptClean) {
+            setPendingDirectBurner({ ...persisted, lamports: after });
+          }
+        } else {
+          sweptClean = true;
         }
       } catch {
-        // Best-effort sweep
+        const rem = await rpc.getBalance(ephemeral.publicKey, "confirmed").catch(() => fundLamports);
+        if (rem > 5_000n) {
+          setPendingDirectBurner({ ...persisted, lamports: rem });
+          setLiveError(
+            `Leftover Direct Self-Pay SOL (${formatTokenAmount(rem, 9, 5)} SOL) stayed in your saved temporary session key — click "Recover SOL" in the banner above to sweep it back.`,
+          );
+        } else {
+          sweptClean = true;
+        }
+      }
+      if (sweptClean && typeof window !== "undefined") {
+        window.localStorage.removeItem("audren_demo_direct_burner_v1");
+        setPendingDirectBurner(null);
       }
     }
   }
@@ -2046,6 +2237,11 @@ export function DemoExperience() {
           );
         }
         const pubOut = note.amount - feeAmt;
+        const exitT22Fee =
+          !unwrapSol && exitDesc.hasTransferFee && (exitDesc.transferFeeBps ?? 0) > 0
+            ? computeToken2022TransferFee(pubOut, exitDesc.transferFeeBps ?? 0, exitDesc.transferFeeMax)
+            : 0n;
+        const pubOutNet = pubOut - exitT22Fee;
         const ctxHash = computeExitCtxHash(destAta, unwrapSol, hasFee ? feeAta : undefined);
 
         setLiveStatus("Generating post-quantum exit proof locally in WebAssembly…");
@@ -2080,15 +2276,15 @@ export function DemoExperience() {
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
         const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0, nf1);
         const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint, exitDesc.tokenProgram).address;
-        const fmtAmt = formatTokenAmount(pubOut, exitDecimals, 6);
+        const fmtAmt = formatTokenAmount(pubOutNet, exitDecimals, 6);
 
         upsertPendingOp({
           operationId: opId,
           cluster,
           kind: "exit",
-          label: `Exit ${fmtAmt} ${exitDesc.symbol}`,
+          label: `Exit ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
           mint: exitMint,
-          amountAtomic: pubOut.toString(),
+          amountAtomic: pubOutNet.toString(),
           destination: dst,
           gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
           nullifier0Hex: bytesToHex(nf0),
@@ -2192,13 +2388,13 @@ export function DemoExperience() {
         }
 
         recordReceipt({
-          label: `Exit ${fmtAmt} ${exitDesc.symbol}`,
+          label: `Exit ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
           sig: finalSignature,
           cluster,
           status: st,
           kind: "exit",
           mint: exitMint,
-          amountAtomic: pubOut.toString(),
+          amountAtomic: pubOutNet.toString(),
         });
         if (st !== "confirmed") {
           setLiveStatus(`Exit submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
@@ -2206,7 +2402,9 @@ export function DemoExperience() {
         }
         setLiveStatus("Exit confirmed! Updating shielded balance…");
         await syncLiveCluster(cluster);
-        setLiveStatus(`Exited ${fmtAmt} ${exitDesc.symbol} to ${shortHash(dst, 6, 4)} (slot ${slot}).`);
+        setLiveStatus(
+          `Exited ${fmtAmt} ${exitDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, exitDecimals, 6)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
+        );
       } else {
         // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)`!
         const sel = selectSpendableNotes(validLiveSync.notes, assetId, requestedAtomic! + feeAmt);
@@ -2445,13 +2643,18 @@ export function DemoExperience() {
     const pda = cardPda(AUDREN.programId, card.lmsRoot, card.lmsI, card.recHash).address;
     const cardAta = associatedTokenAddress(pda, USDC_MINT).address;
     const merchantAta = associatedTokenAddress(AUDREN.programId, USDC_MINT).address;
-    const q = cardState ? cardState.q + 1 : 0;
+    const q = Math.max(cardState ? cardState.q + 1 : 0, cardNextIndexMap[pda] ?? 0);
     const msg = buildCardPayMessage(pda, cardAta, merchantAta, 5_000_000n);
     const sig = card.keypair.sign(q, msg);
     const sigValid = verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig);
     const tampered = buildCardPayMessage(pda, cardAta, merchantAta, 500_000_000n);
     const tamperRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q, tampered, sig);
     const replayRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q + 1, msg, sig);
+    setCardNextIndexMap((prev) => {
+      const next = { ...prev, [pda]: q + 1 };
+      if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_card_indices_v1", JSON.stringify(next));
+      return next;
+    });
     setCardState({
       cardPda: pda,
       lmsRootHex: bytesToHex(card.lmsRoot),
@@ -2650,7 +2853,7 @@ export function DemoExperience() {
         cmTree = validLiveSync.gma.cmTree;
         imt = validLiveSync.gma.imt;
         s0 = {
-          slot: validLiveSync.nextBundleIdx,
+          slot: validLiveSync.rpcSlot,
           cmRoot: cmTree.rootBytes().slice(),
           nfRoot: imt.root().slice(),
         };
@@ -3070,6 +3273,37 @@ export function DemoExperience() {
                 </div>
               )}
 
+              {pendingDirectBurner && pendingDirectBurner.lamports > 5_000n && (
+                <div className="lv-error-bar" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <AlertCircle size={15} />
+                  <span style={{ flex: 1 }}>
+                    <strong>Leftover Direct Self-Pay SOL detected:</strong>{" "}
+                    {formatTokenAmount(pendingDirectBurner.lamports, 9, 5)} SOL remains in temporary session key{" "}
+                    <code className="mono">{shortHash(pendingDirectBurner.pubkey, 6, 4)}</code> ({pendingDirectBurner.cluster}).
+                  </span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="lv-mini-btn is-active"
+                      disabled={sweepingBurner}
+                      onClick={() => void handleSweepPendingDirectBurner()}
+                    >
+                      {sweepingBurner ? "Recovering…" : "Recover SOL to wallet"}
+                    </button>
+                    <button
+                      type="button"
+                      className="lv-mini-btn"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(pendingDirectBurner.secretHex);
+                        setLiveStatus("Copied 64-byte Direct Self-Pay temporary keypair hex to clipboard.");
+                      }}
+                    >
+                      Copy key
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {liveError && (
                 <div className="lv-error-bar" role="alert">
                   <AlertCircle size={15} />
@@ -3387,7 +3621,11 @@ export function DemoExperience() {
                                 type="file"
                                 accept="application/json,.json"
                                 style={{ display: "none" }}
-                                onChange={(e) => void handleImportEncryptedBackup(e.target.files?.[0] ?? null)}
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] ?? null;
+                                  e.target.value = "";
+                                  void handleImportEncryptedBackup(f);
+                                }}
                               />
                             </label>
                           </div>
@@ -3660,6 +3898,7 @@ export function DemoExperience() {
                             !validLiveSync ||
                             isSampleSeed ||
                             !seedBackedUp ||
+                            (!activeDepositSource.isNativeSol && activeDepositSource.balance <= 0n) ||
                             Boolean(activeDepositSource.descriptor.unsupportedReason)
                           }
                           onClick={() => void handleLiveDeposit()}
@@ -3842,7 +4081,12 @@ export function DemoExperience() {
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
-                            disabled={txBusy || !validLiveSync || sendRoutePlan?.route === "blocked"}
+                            disabled={
+                              txBusy ||
+                              !validLiveSync ||
+                              validLiveSync.poolPauseState >= 1 ||
+                              sendRoutePlan?.route === "blocked"
+                            }
                             onClick={() => void handlePrivateSend()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
@@ -3972,7 +4216,7 @@ export function DemoExperience() {
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-exit-amount">
-                          Exact amount ({activeDescriptor.symbol} · blank = full note)
+                          Amount to withdraw from Vault ({activeDescriptor.symbol} · blank = full note)
                         </label>
                         <input
                           id="audren-exit-amount"
@@ -3983,6 +4227,48 @@ export function DemoExperience() {
                           onChange={(e) => setExitAmountInput(e.target.value)}
                           placeholder="Blank = full note (or type partial amount to keep private change)"
                         />
+                        {activeMint !== WSOL_MINT &&
+                          activeDescriptor.hasTransferFee &&
+                          (activeDescriptor.transferFeeBps ?? 0) > 0 &&
+                          activeDescriptor.transferFeeMax !== 0n &&
+                          (() => {
+                            try {
+                              const rawAmt = exitAmountInput.trim()
+                                ? parseTokenAmount(exitAmountInput, activeDescriptor.decimals)
+                                : activeNotes[0]?.amount ?? 0n;
+                              if (rawAmt <= 0n) return null;
+                              const isPartial =
+                                exitAmountInput.trim() !== "" && !activeNotes.some((n) => n.amount === rawAmt);
+                              const h1 = computeToken2022TransferFee(
+                                rawAmt,
+                                activeDescriptor.transferFeeBps ?? 0,
+                                activeDescriptor.transferFeeMax,
+                              );
+                              const afterH1 = rawAmt - h1;
+                              const h2 = isPartial
+                                ? computeToken2022TransferFee(
+                                    afterH1,
+                                    activeDescriptor.transferFeeBps ?? 0,
+                                    activeDescriptor.transferFeeMax,
+                                  )
+                                : 0n;
+                              const netDelivered = afterH1 - h2;
+                              return (
+                                <p className="lv-quote-loading" style={{ marginTop: 6 }}>
+                                  Token-2022 transfer fee ({((activeDescriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%{" "}
+                                  {isPartial ? "× 2 hops via escrow" : "× 1 hop"}):{" "}
+                                  <strong>
+                                    Vault debits {formatTokenAmount(rawAmt, activeDescriptor.decimals, 6)} → Recipient
+                                    receives ~{formatTokenAmount(netDelivered, activeDescriptor.decimals, 6)}{" "}
+                                    {activeDescriptor.symbol} net
+                                  </strong>
+                                  .
+                                </p>
+                              );
+                            } catch {
+                              return null;
+                            }
+                          })()}
                       </div>
 
                       {activeNotes.length > 0 && (

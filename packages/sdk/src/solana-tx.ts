@@ -615,8 +615,8 @@ export class SolanaRpcClient {
 
   async getEpochInfo(
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
-  ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number }> {
-    return this.call<{ epoch: number; slotIndex: number; slotsInEpoch: number }>("getEpochInfo", [{ commitment }]);
+  ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number }> {
+    return this.call<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number }>("getEpochInfo", [{ commitment }]);
   }
 
   async getBalance(pubkey: string, commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<bigint> {

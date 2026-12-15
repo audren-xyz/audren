@@ -2,7 +2,7 @@ export const AUDREN = {
   name: "Audren",
   version: "1.0.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.10.0",
+  publishedSdkVersion: "1.10.1",
   programId: "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De",
   programSizeBytes: 520_840,
   programSha256: "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70",

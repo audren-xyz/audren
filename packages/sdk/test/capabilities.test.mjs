@@ -10,6 +10,7 @@ import {
   ContactChannelBook,
   DEFAULT_PROGRAM_ID,
   GmaLedgerState,
+  GatewayClientError,
   IndexedNullifierTree,
   MAX_PROOF_ENVELOPE_BYTES,
   MAX_VAULT_BACKUP_BYTES,
@@ -46,7 +47,9 @@ import {
   digestToBytes,
   encodeDepositMemo,
   encryptVaultBackup,
+  executeDirectSelfPayVault,
   explainAudrenError,
+  generateEd25519Signer,
   generateMode3ThresholdProof,
   kemPagePda,
   ledgerPagePda,
@@ -647,7 +650,44 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
     notes: sampleNotes,
     poolPauseState: PAUSE_STATE.SOFT,
   });
-  assert.equal(softPausePlan.route, "full_exit");
+  assert.equal(softPausePlan.route, "blocked", "Soft pause MUST block private sends (only Full Exits stay open)");
+
+  // Fragmented notes under HARD_FREEZE and SOFT pause MUST return blocked (never consolidate_first)!
+  const fragNotes = [
+    { leafIdx: 0, amount: 20_000_000n, eph: new Uint32Array(8), blind4: new Uint32Array(4), assetId: usdcAsset, nullifier: new Uint8Array(32) },
+    { leafIdx: 1, amount: 20_000_000n, eph: new Uint32Array(8), blind4: new Uint32Array(4), assetId: usdcAsset, nullifier: new Uint8Array(32) },
+    { leafIdx: 2, amount: 20_000_000n, eph: new Uint32Array(8), blind4: new Uint32Array(4), assetId: usdcAsset, nullifier: new Uint8Array(32) },
+  ];
+  assert.equal(
+    planPaymentRoute({
+      intent: "private_recipient",
+      mint: USDC_MINT,
+      amount: 50_000_000n,
+      notes: fragNotes,
+      poolPauseState: PAUSE_STATE.HARD_FREEZE,
+    }).route,
+    "blocked",
+  );
+  assert.equal(
+    planPaymentRoute({
+      intent: "public_payout",
+      mint: USDC_MINT,
+      amount: 50_000_000n,
+      notes: fragNotes,
+      poolPauseState: PAUSE_STATE.SOFT,
+    }).route,
+    "blocked",
+  );
+
+  // Exact-note exit with a gateway fee agrees with 0x0B Exit (deducts fee from exited note cleanly!)
+  const exactExitWithFee = planPaymentRoute({
+    intent: "public_payout",
+    mint: USDC_MINT,
+    amount: 100_000_000n,
+    feeAtomic: 250_000n,
+    notes: sampleNotes,
+  });
+  assert.equal(exactExitWithFee.route, "full_exit");
 
   // 3. Codex v7 UTF-8 byte ceiling (multi-byte UTF-8 chars > byte cap MUST reject even if string.length < cap!)
   const multibyteBackup = "€".repeat(Math.floor(MAX_VAULT_BACKUP_BYTES / 3) + 10);
@@ -806,4 +846,62 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   const poolDisc = await mockRpc.discoverPoolMints(DEFAULT_PROGRAM_ID);
   assert.ok(poolDisc.mints.includes(USDC_MINT));
   assert.ok(poolDisc.classicSplMints.includes(USDC_MINT));
+
+  // 9. Token-2022 maxFee === 0n caps transfer fee to exact 0n (never treats 0n as uncapped!)
+  assert.equal(computeToken2022TransferFee(1_000_000n, 500, 0n), 0n);
+  assert.equal(computeGrossForToken2022Net(1_000_000n, 500, 0n), 1_000_000n);
+
+  // 10. explainAudrenError respects GatewayClientError codes/status and NEVER misclassifies "0.000503 SOL" as HTTP 503!
+  assert.equal(explainAudrenError(new GatewayClientError(422, "UNPRICED_MINT", "No rate for JUP")).name, "UnpricedMint");
+  assert.equal(explainAudrenError(new GatewayClientError(503, "BUFFERS_BUSY", "All leased")).name, "GatewayBuffersBusy");
+  assert.equal(explainAudrenError(new GatewayClientError(429, "RATE_LIMITED", "Too fast")).name, "RateLimited");
+  assert.equal(explainAudrenError(new Error("Insufficient balance: short by 0.000503 SOL")).name, "UnknownError");
+
+  // 11. executeDirectSelfPayVault exercises full zero-gateway CreateAccountWithSeed + 0x04 -> 0x05 -> 0x08 -> 0x09 -> 0x0C flow!
+  const { signer: selfSigner } = await generateEd25519Signer();
+  let sentDirectTxs = 0;
+  const directMockRpc = new SolanaRpcClient("https://mock.local", async (_u, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    if (body.method === "getAccountInfo") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: null } }), { status: 200 });
+    }
+    if (body.method === "getMinimumBalanceForRentExemption") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 93_153_200 }), { status: 200 });
+    }
+    if (body.method === "getLatestBlockhash") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: { blockhash: WSOL_MINT, lastValidBlockHeight: 1000 } } }),
+        { status: 200 },
+      );
+    }
+    if (body.method === "sendTransaction") {
+      sentDirectTxs += 1;
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: `sig_${sentDirectTxs}` }), { status: 200 });
+    }
+    if (body.method === "getSignatureStatuses") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: [{ confirmationStatus: "confirmed", err: null, slot: 999 }] } }),
+        { status: 200 },
+      );
+    }
+    throw new Error(`unexpected direct rpc ${body.method}`);
+  });
+  const directRes = await executeDirectSelfPayVault({
+    rpc: directMockRpc,
+    signer: selfSigner,
+    kind: "transact",
+    mode: 2,
+    proofBytes: new Uint8Array(7_500).fill(0xab),
+    pubInputsBytes: new Uint8Array(272),
+    buildSettlementIx: ({ payer, ticketAddress }) => ({
+      programId: DEFAULT_PROGRAM_ID,
+      keys: [
+        { pubkey: payer, isSigner: true, isWritable: true },
+        { pubkey: ticketAddress, isSigner: false, isWritable: true },
+      ],
+      data: new Uint8Array([0x09, 2, 0, 0, 0, 0, 0]),
+    }),
+  });
+  assert.ok(directRes.signatures.length >= 4, "CreateWithSeed+0x04, 0x05, 0x08, 0x09 submitted cleanly");
+  assert.ok(directRes.finalSignature.startsWith("sig_"));
 });

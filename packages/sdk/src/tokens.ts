@@ -355,22 +355,24 @@ export function parseMintAccountData(
   };
 }
 
-/** Exact SPL Token-2022 ceiling transfer fee calculation (`ceil(gross * bps / 10_000)`, capped at `maxFee`). */
-export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee: bigint): bigint {
+/** Exact SPL Token-2022 ceiling transfer fee calculation (`ceil(gross * bps / 10_000)`, capped at `maxFee`; `maxFee === 0n` caps fee to `0n`). */
+export function computeToken2022TransferFee(gross: bigint, feeBps: number, maxFee?: bigint): bigint {
   if (gross <= 0n || feeBps <= 0) return 0n;
+  if (maxFee !== undefined && maxFee <= 0n) return 0n;
   const bps = BigInt(Math.min(10_000, Math.max(0, feeBps)));
-  if (bps === 10_000n) return maxFee > 0n && gross > maxFee ? maxFee : gross;
+  if (bps === 10_000n) return maxFee !== undefined && gross > maxFee ? maxFee : gross;
   const raw = (gross * bps + 9_999n) / 10_000n;
-  return maxFee > 0n && raw > maxFee ? maxFee : raw;
+  return maxFee !== undefined && raw > maxFee ? maxFee : raw;
 }
 
 /** Minimum gross input required so the recipient receives at least `desiredNet` after a Token-2022 transfer fee. */
-export function computeGrossForToken2022Net(desiredNet: bigint, feeBps: number, maxFee: bigint): bigint {
+export function computeGrossForToken2022Net(desiredNet: bigint, feeBps: number, maxFee?: bigint): bigint {
   if (desiredNet <= 0n || feeBps <= 0) return desiredNet;
+  if (maxFee !== undefined && maxFee <= 0n) return desiredNet;
   const bps = BigInt(Math.min(9_999, Math.max(0, feeBps)));
   const denom = 10_000n - bps;
   let gross = (desiredNet * 10_000n + denom - 1n) / denom;
-  if (maxFee > 0n && gross - desiredNet > maxFee) gross = desiredNet + maxFee;
+  if (maxFee !== undefined && gross - desiredNet > maxFee) gross = desiredNet + maxFee;
   while (gross - computeToken2022TransferFee(gross, feeBps, maxFee) < desiredNet) gross += 1n;
   return gross;
 }

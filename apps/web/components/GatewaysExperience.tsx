@@ -95,10 +95,23 @@ export function GatewaysExperience() {
 
   // Live Gateway Readiness Tester
   const [testUrl, setTestUrl] = useState<string>(AUDREN.mainnetGatewayUrl);
+  const [probedUrl, setProbedUrl] = useState<string | null>(null);
   const [probing, setProbing] = useState(false);
   const [probeChecks, setProbeChecks] = useState<ProbeCheck[] | null>(null);
   const [probeInfo, setProbeInfo] = useState<GatewayInfo | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
+  const [copyFallbackNotice, setCopyFallbackNotice] = useState<string | null>(null);
+
+  function isValidGatewayUrl(raw: string): boolean {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === "https:") return Boolean(u.hostname);
+      if (u.protocol === "http:") return u.hostname === "localhost" || u.hostname === "127.0.0.1";
+      return false;
+    } catch {
+      return false;
+    }
+  }
 
   const clusterTokens = getWellKnownTokens(cluster);
   const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
@@ -108,15 +121,18 @@ export function GatewaysExperience() {
     .filter(Boolean);
   const effectiveBufferCount = manualBufferList.length > 0 ? manualBufferList.length : bufferCount;
   const approxBufferRentSol = (effectiveBufferCount * 0.0932).toFixed(3);
-  const suggestedStartSol = (effectiveBufferCount * 0.0932 + 0.06).toFixed(2);
+  const suggestedStartSol = (effectiveBufferCount * 0.0932 + 0.03).toFixed(2);
 
-  async function copyText(id: string, text: string) {
+  async function copyText(id: string, text: string): Promise<boolean> {
     try {
+      if (!navigator?.clipboard?.writeText) return false;
       await navigator.clipboard.writeText(text);
       setCopiedId(id);
+      setCopyFallbackNotice(null);
       setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+      return true;
     } catch {
-      // clipboard unavailable
+      return false;
     }
   }
 
@@ -158,7 +174,13 @@ export function GatewaysExperience() {
   }
 
   function toggleAllowlistMint(mint: string) {
-    setSelectedMints((prev) => (prev.includes(mint) ? prev.filter((m) => m !== mint) : [...prev, mint]));
+    setSelectedMints((prev) => {
+      if (prev.includes(mint)) {
+        if (prev.length <= 1) return prev; // Keep at least 1 mint selected so allowlist never falls back silently!
+        return prev.filter((m) => m !== mint);
+      }
+      return [...prev, mint];
+    });
   }
 
   function addCustomAllowlistMint() {
@@ -184,7 +206,9 @@ export function GatewaysExperience() {
   };
   if (bufferCount !== 2 && manualBufferList.length === 0) vars.POOL_BUFFER_COUNT = String(bufferCount);
   if (manualBufferList.length > 0) vars.POOLED_BUFFERS = manualBufferList.join(",");
-  if (mintPolicy === "allowlist" && selectedMints.length > 0) vars.SUPPORTED_MINTS = selectedMints.join(",");
+  if (mintPolicy === "allowlist") {
+    vars.SUPPORTED_MINTS = (selectedMints.length > 0 ? selectedMints : [WSOL_MINT]).join(",");
+  }
   if (feeOwner.trim().length >= 32) vars.FEE_OWNER = feeOwner.trim();
   if (pricingMode === "cost-recovery" && marginBps !== 500) vars.MARGIN_BPS = String(marginBps);
   if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle !== "jupiter") {
@@ -236,25 +260,27 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
     `RELAYER_SECRET_KEY=<paste-64-byte-keypair-json-locally>`,
     `PORT=8787`,
     "",
-    "# Start self-hosted Node 22+ gateway:",
+    "# Start self-hosted Node 22+ gateway (Node 22 native --env-file loader):",
     "# git clone https://github.com/audren-xyz/gateway.git && cd gateway",
-    "# pnpm install && pnpm -r build && node node/dist/server.js",
+    "# pnpm install && pnpm -r build && node --env-file=.env node/dist/server.js",
   ].join("\n");
 
   const activeSnippet = outputTab === "wrangler" ? wranglerConfig : outputTab === "cli" ? cliCommands : nodeEnv;
 
   async function runLiveProbe(targetUrl?: string) {
     const raw = (targetUrl ?? testUrl).trim().replace(/\/+$/, "");
-    if (!/^https:\/\/.+|^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?/.test(raw)) {
-      setProbeError("Enter a valid https:// gateway URL (or http://localhost for local testing).");
+    if (!isValidGatewayUrl(raw)) {
+      setProbeError("Enter a valid https:// gateway URL (or http://localhost / http://127.0.0.1 for local testing).");
       setProbeChecks(null);
       setProbeInfo(null);
+      setProbedUrl(null);
       return;
     }
     setProbing(true);
     setProbeError(null);
     setProbeChecks(null);
     setProbeInfo(null);
+    setProbedUrl(raw);
     const results: ProbeCheck[] = [];
     try {
       const client = new AudrenGatewayClient(raw);
@@ -264,7 +290,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.4.0+).",
+        fix: "Deploy from audren-xyz/gateway (v1.4.1+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -272,30 +298,54 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
         detail: info.programId === AUDREN.programId ? `Matches ${shortMintLabel(info.programId)}` : `Found ${info.programId}`,
         fix: `Remove custom PROGRAM_ID override or set it to ${AUDREN.programId}.`,
       });
-      const health: GatewayHealth = await client.health();
-      const balSol =
-        health.operatorBalanceLamports !== undefined
-          ? `${(Number(health.operatorBalanceLamports) / 1e9).toFixed(4)} SOL`
-          : "unchecked";
-      const isReady = health.ready !== undefined ? health.ready : health.ok && info.relayMode === "operator-signed";
-      results.push({
-        label: "Operator signer, balance & buffers",
-        ok: Boolean(isReady),
-        detail: isReady
-          ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · ${info.pooledBuffersAvailable}/${info.pooledBuffersTotal ?? info.pooledBuffersAvailable} buffers · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"})`
-          : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
-        fix: "Attach RELAYER_SECRET_KEY via `wrangler secret put` and fund >= 0.20 SOL.",
-      });
-      const quoteMint = info.supportedMints[0] ?? WSOL_MINT;
-      const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
-      results.push({
-        label: "Multi-asset quote & automatic fee ATA",
-        ok: Boolean(q.quoteId && q.feeAta),
-        detail: `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
-        fix: "Verify SOLANA_RPC_URL is reachable from the Worker.",
-      });
+      try {
+        const health: GatewayHealth = await client.health();
+        const balSol =
+          health.operatorBalanceLamports !== undefined
+            ? `${(Number(health.operatorBalanceLamports) / 1e9).toFixed(4)} SOL`
+            : "unchecked";
+        const isReady = health.ready !== undefined ? health.ready : health.ok && info.relayMode === "operator-signed";
+        results.push({
+          label: "Operator signer, balance & buffers",
+          ok: Boolean(isReady),
+          detail: isReady
+            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · ${info.pooledBuffersAvailable}/${info.pooledBuffersTotal ?? info.pooledBuffersAvailable} buffers · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"})`
+            : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
+          fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
+        });
+      } catch (healthErr) {
+        results.push({
+          label: "Operator signer, balance & buffers",
+          ok: false,
+          detail: healthErr instanceof Error ? healthErr.message : String(healthErr),
+          fix: "Check /v1/health and ensure SOLANA_RPC_URL is reachable from the Worker.",
+        });
+      }
+      const quoteMint =
+        info.mintPolicy === "any"
+          ? info.cluster === "devnet"
+            ? "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
+            : "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+          : (info.supportedMints[0] ?? WSOL_MINT);
+      try {
+        const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
+        results.push({
+          label: "Multi-asset quote, price oracle & automatic fee ATA",
+          ok: Boolean(q.quoteId && q.feeAta),
+          detail: `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"} · ${q.pricingSource ?? "live"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
+          fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
+        });
+      } catch (quoteErr) {
+        results.push({
+          label: "Multi-asset quote, price oracle & automatic fee ATA",
+          ok: false,
+          detail: quoteErr instanceof Error ? quoteErr.message : String(quoteErr),
+          fix: "Check PRICE_ORACLE / SOL_PRICE_USD / SOLANA_RPC_URL configuration on the gateway.",
+        });
+      }
       setProbeChecks(results);
     } catch (err) {
+      if (results.length > 0) setProbeChecks(results);
       setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
       setProbing(false);
@@ -400,9 +450,13 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                           <button
                             type="button"
                             className="btn-secondary"
-                            onClick={() => {
-                              copyText("secret-json", generatedKey.secretJson);
-                              setGeneratedKey((p) => (p ? { ...p, savedAck: true } : null));
+                            onClick={async () => {
+                              const ok = await copyText("secret-json", generatedKey.secretJson);
+                              if (ok) {
+                                setGeneratedKey((p) => (p ? { ...p, savedAck: true } : null));
+                              } else {
+                                setCopyFallbackNotice("Clipboard access was blocked by the browser — click Download keypair .json to save your key safely.");
+                              }
                             }}
                           >
                             {copiedId === "secret-json" ? <Check size={13} /> : <Copy size={13} />} Copy secret JSON (for wrangler secret)
@@ -411,6 +465,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                             <Download size={13} /> Download keypair .json
                           </button>
                         </div>
+                        {copyFallbackNotice && (
+                          <span style={{ fontSize: 12.5, color: "#9c2b28" }}>{copyFallbackNotice}</span>
+                        )}
 
                         {generatedKey.savedAck ? (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
@@ -491,7 +548,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                                         "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
                                       ],
                                 );
-                                if (c === "devnet") setPriceOracle("static");
+                                setPriceOracle(c === "devnet" ? "static" : "jupiter");
                               }}
                             >
                               {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
@@ -824,7 +881,13 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                 <input
                   type="url"
                   value={testUrl}
-                  onChange={(e) => setTestUrl(e.target.value)}
+                  onChange={(e) => {
+                    setTestUrl(e.target.value);
+                    setProbeChecks(null);
+                    setProbeInfo(null);
+                    setProbeError(null);
+                    setProbedUrl(null);
+                  }}
                   placeholder="https://my-audren-gateway.workers.dev"
                   style={{ ...INPUT_STYLE, flex: "1 1 320px" }}
                 />
@@ -894,10 +957,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                       </div>
                     </div>
                   ))}
-                  {probeInfo && probeChecks.every((c) => c.ok) && (
+                  {probeInfo && probedUrl && probeChecks.every((c) => c.ok) && (
                     <div style={{ marginTop: 6 }}>
                       <Link
-                        href={`/demo/?gateway=${encodeURIComponent(testUrl.trim())}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
+                        href={`/demo/?gateway=${encodeURIComponent(probedUrl)}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
                         className="btn-ink"
                       >
                         Open in Web Vault <ArrowUpRight size={14} />

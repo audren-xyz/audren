@@ -1,6 +1,6 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`106.03 KiB` raw / `~36.6 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
+Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`109.88 KiB` raw / `~37.9 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
 
 Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)
 
@@ -13,10 +13,10 @@ Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audre
    npx wrangler secret put RELAYER_SECRET_KEY
    npx wrangler secret put SOLANA_RPC_URL # optional; defaults to public cluster RPC
    ```
-4. Fund the derived operator address with `~0.25 SOL` (`~0.0932 SOL` refundable rent per `36,048 B` deterministic `CreateAccountWithSeed` proof buffer + working gas). You do **not** need to pre-create `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOL_PDA`, or `POOLED_BUFFERS`—every token fee ATA and seeded proof buffer is derived and created automatically on first use (`CreateAssociatedTokenAccountIdempotent` / `CreateAccountWithSeed`).
-5. Run `pnpm --dir cloudflare deploy:prod` and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `@audren-xyz/gateway-conformance@1.2.0`.
+4. Fund the derived operator address with `~0.22 SOL` (`~0.0932 SOL` refundable rent per `36,048 B` deterministic `CreateAccountWithSeed` proof buffer + `>= 0.020 SOL` working gas). You do **not** need to pre-create `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOL_PDA`, or `POOLED_BUFFERS`—every token fee ATA and seeded proof buffer is derived and created automatically on first use (`CreateAssociatedTokenAccountIdempotent` / `CreateAccountWithSeed`).
+5. Run `pnpm --dir cloudflare deploy:prod` and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `@audren-xyz/gateway-conformance@1.2.1`.
 
-Power operators can still override `FEE_OWNER`, `FEE_ATA`, `FEE_ATA_<MINT>`, `POOLED_BUFFERS`, `MINT_POLICY=allowlist`, `ALLOWED_MINTS`, `PRICING_MODE=subsidized`, `MAX_DAILY_SPONSORED_LAMPORTS`, `PRICE_ORACLE`, `STATIC_MINT_USD`, and `CORS_ORIGINS`.
+Power operators can still override `FEE_OWNER`, `FEE_ATA`, `FEE_ATAS_JSON`, `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOLED_BUFFERS`, `POOL_BUFFER_COUNT`, `MINT_POLICY=allowlist`, `SUPPORTED_MINTS`, `PRICING_MODE=subsidized`, `MAX_DAILY_SPONSORED_SOL`, `MARGIN_BPS`, `PRICE_ORACLE`, `SOL_PRICE_USD`, `MINT_RATES_JSON`, `AUTO_CREATE_ATAS`, `AUTO_PROVISION_BUFFERS`, and `CORS_ORIGINS`.
 
 ## 2. Standard HTTP Endpoints (`audren-gateway/v1`)
 

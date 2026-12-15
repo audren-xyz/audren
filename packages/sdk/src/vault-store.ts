@@ -72,6 +72,7 @@ export interface SettledPaymentHistoryItem {
   amountAtomic: string;
   destination?: string;
   finalSignature: string;
+  status?: "confirmed" | "submitted";
   slot?: number;
   timestampMs: number;
   /** Optional portable Mode 1 receipt JSON string that survives spending. */

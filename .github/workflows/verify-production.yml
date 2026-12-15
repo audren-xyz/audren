@@ -32,5 +32,5 @@ jobs:
           set -e
           curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ok":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ok":true'
-          npx --yes @audren-xyz/gateway-conformance@1.1.2 https://gateway.audren.xyz
-          npx --yes @audren-xyz/gateway-conformance@1.1.2 https://devnet-gateway.audren.xyz
+          npx --yes @audren-xyz/gateway-conformance@1.2.1 https://gateway.audren.xyz
+          npx --yes @audren-xyz/gateway-conformance@1.2.1 https://devnet-gateway.audren.xyz
