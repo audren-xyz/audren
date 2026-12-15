@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
 
+concurrency:
+  group: audren-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   zero-drift:
     name: Zero-Drift, Zero-Curve & Docs Verification
@@ -49,6 +53,7 @@ jobs:
       - run: cargo test -p audren-stark-core --release --features prover
       - run: cargo test -p audren-prover --release
       - run: cargo test -p audren-cpi --release && cargo test -p audren-cpi --no-default-features --release
+      - run: cargo test -p audren-client --release --lib
       - run: cargo test -p audren-client --release --test conformance_vectors
       - run: cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
       - run: cargo test -p audren-ffi --release --test conformance_ffi

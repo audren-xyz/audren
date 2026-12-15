@@ -24,6 +24,6 @@
 - Rust: `audren-client@1.0.0`, `audren-core@1.0.0`, `audren-stark-core@1.0.0`, `audren-prover@1.0.0`, `#![no_std]` `audren-cpi@1.0.0`
 - Swift (iOS/macOS): `AudrenSDK` via UniFFI `0.32.2`
 - Kotlin (Android/JVM): `xyz.audren.sdk` (`1.0.0`) via UniFFI `0.32.2`
-- Standalone Gateway: `audren-gateway/v1` (`/v1/info`, `/v1/health`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault`, `/v1/relay/card`) running on Cloudflare Workers (`~26.5 KiB` gzipped, zero database) or Node 22+.
+- Standalone Gateway: `audren-gateway/v1` (`/v1/info`, `/v1/health`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault`, `/v1/relay/card`) running on Cloudflare Workers (`~26.6 KiB` gzipped, zero database) or Node 22+.
 - Proof Permissions (`audren-permission/v1`): Cryptographically domain-separated Mode 3 disclosures (`audren/pq/disclose_perm/v1|`) separating snapshot time, proof expiration, and permission duration across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) with zero Solana transactions per disclosure.
 - Live Endpoints: Web App & Sandbox `https://audren.xyz` · Mainnet Gateway `https://gateway.audren.xyz` · Devnet Gateway `https://devnet-gateway.audren.xyz` · Pool `#0` PDA `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a` (Mainnet slot `481823051`).

@@ -56,12 +56,12 @@ const ROWS = [
     audren: { label: "Yes (direct RPC)", tone: "hidden" as const, note: "Compact pages + 24-bit view tags" },
   },
   {
-    feature: "Proof of minimum holdings (offline)",
+    feature: "Proof permissions & holdings (offline)",
     publicSol: { label: "Reveals full wallet", tone: "public" as const, note: "Zero privacy" },
     cex: { label: "PDF / statement", tone: "public" as const, note: "Not cryptographic" },
     curvePool: { label: "Rare", tone: "partial" as const, note: "Usually classical SNARK" },
     starkOnly: { label: "Rare", tone: "partial" as const, note: "Large proofs" },
-    audren: { label: "Built-in (Mode 3)", tone: "hidden" as const, note: "Prove ≥ $X with 0 tx & 0 spend rights" },
+    audren: { label: "First-class (10 modes)", tone: "hidden" as const, note: "Scoped, expiring, revocable · 0 tx" },
   },
 ] as const;
 
@@ -154,11 +154,11 @@ export function CompareExperience() {
                 </p>
               </article>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>Use Mode 3 Balance Proofs</span>
-                <h3>OTC desks, gated venues &amp; compliance audits</h3>
+                <span className={s.cellIndex}>Use Proof Permissions</span>
+                <h3>OTC desks, gated venues &amp; scoped compliance</h3>
                 <p className={s.cellLead}>
-                  Prove you hold at least 20 SOL or 10,000 USDC—or export a single payment receipt—without giving
-                  anyone access to your wallet or showing unrelated assets.
+                  Control who can verify your balance, how often (once, daily, scheduled, or until revoked), and how
+                  long each proof stays valid—without ever sharing a permanent viewing key.
                 </p>
               </article>
             </div>
@@ -173,10 +173,10 @@ export function CompareExperience() {
             </div>
             <div className={s.closingActions}>
               <Link href="/demo/" className="btn-paper">
-                Open Live Sandbox <ArrowRight size={15} />
+                Open App <ArrowRight size={15} />
               </Link>
               <Link href="/developers/" className={s.closingLink}>
-                Explore the 4 SDKs <ArrowRight size={15} />
+                SDKs &amp; Raw Protocol <ArrowRight size={15} />
               </Link>
             </div>
           </div>

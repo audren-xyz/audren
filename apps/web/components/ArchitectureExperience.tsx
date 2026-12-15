@@ -8,13 +8,13 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x13 CardPay (1-TX LMS_H10 Coffee)", cu: "88,815 CU", pct: 6.3, note: "~93.7% free · ~$0.001" },
-  { name: "0x14 CardSwap (1-TX LMS_H10 Swap)", cu: "109,252 CU", pct: 7.8, note: "~92.2% free for DEX CPI" },
+  { name: "0x13 CardPay (1-TX LMS_H10 Coffee)", cu: "89k–114k CU", pct: 8.1, note: "~92% free · ~$0.001" },
+  { name: "0x14 CardSwap (1-TX LMS_H10 Swap)", cu: "109k–116k CU", pct: 8.3, note: "~92% free for DEX CPI" },
   { name: "0x02 Deposit (SOL / SPL / Token-2022)", cu: "~145,000 CU", pct: 10.4, note: "1-TX · 182 deposits / 10 KB page" },
-  { name: "0x09 Transact (Private Transfer)", cu: "212,311 CU", pct: 15.2, note: "Depth-30 IMT + compact memos" },
-  { name: "0x0A ExecViaEscrow (DeFi Swap / Kamino)", cu: "281,324 CU", pct: 20.1, note: "~80% CU free for Jupiter/Kamino" },
-  { name: "0x08 VerifyAndMintTicket (SmallWood+GKR)", cu: "1,074,207 CU", pct: 76.7, note: "Depth-31 PQ verifier · 0 curves" },
-  { name: "0x0B Exit (Fused Verify + WSOL Unwrap)", cu: "1,130,842 CU", pct: 80.8, note: "Allowed even during PAUSE_SOFT" },
+  { name: "0x09 Transact (Private Transfer)", cu: "213,822 CU", pct: 15.3, note: "Depth-30 IMT + compact memos" },
+  { name: "0x0A ExecViaEscrow (DeFi Swap / Kamino)", cu: "282,412 CU", pct: 20.2, note: "~80% CU free for Jupiter/Kamino" },
+  { name: "0x08 VerifyAndMintTicket (SmallWood+GKR)", cu: "1,075,122 CU", pct: 76.8, note: "Depth-31 PQ verifier · 0 curves" },
+  { name: "0x0B Exit (Fused Verify + WSOL Unwrap)", cu: "1,126,082 CU", pct: 80.4, note: "Allowed even during PAUSE_SOFT" },
 ] as const;
 
 export function ArchitectureExperience() {
@@ -207,10 +207,10 @@ export function ArchitectureExperience() {
             </div>
             <div className={s.closingActions}>
               <Link href="/demo/" className="btn-paper">
-                Open Live Sandbox <ArrowRight size={15} />
+                Open App <ArrowRight size={15} />
               </Link>
               <Link href="/developers/" className={s.closingLink}>
-                SDK Quickstarts <ArrowRight size={15} />
+                SDKs &amp; Raw Protocol <ArrowRight size={15} />
               </Link>
             </div>
           </div>

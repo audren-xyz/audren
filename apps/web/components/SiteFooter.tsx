@@ -30,7 +30,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             Open App &amp; Sandbox
           </Link>
           <Link href="/demo/?mode=card">Everyday Spending Card</Link>
-          <Link href="/demo/?mode=verify">Verify a balance proof</Link>
+          <Link href="/demo/?mode=permissions">Proof Permissions</Link>
           <Link href="/how-it-works/" aria-current={current === "how-it-works" ? "page" : undefined}>
             How it works
           </Link>
@@ -72,6 +72,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/developers/#rust">Rust &amp; Program CPI</Link>
           <Link href="/developers/#swift">Swift (iOS / macOS)</Link>
           <Link href="/developers/#kotlin">Kotlin (Android / JVM)</Link>
+          <Link href="/developers/#raw">Raw Solana (Zero SDK)</Link>
           <Link href="/architecture/#wasm">0 B Setup WASM Prover</Link>
           <Link href="/gateways/#cloudflare">Cloudflare Workers Gateway</Link>
         </div>

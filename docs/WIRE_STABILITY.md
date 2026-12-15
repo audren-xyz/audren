@@ -13,7 +13,7 @@ All wire formats across `program/`, `crates/audren-core/`, `crates/audren-cpi/`,
 - `KemPage` (`AUDRKEMP`): `10,240 B` (`16 B` header + `9 x 1,129 B` framed `1,131 B` X-Wing capsules), seed `["audren_kem", seq_le_u32]`
 - `VaultGuard` (`AUDRGRD0`): `48 B`, seed `["audren_guard", mint]`
 - `KemKeyRegistry` (`AUDRKREG`): `1,224 B` (`8 B` magic + `1,216 B` X-Wing pk), seed `["audren_kem_key", kem_id]`
-- `CardState` (`AUDRCARD`): `128 B`, seed `["audren_card", lms_root, lms_i]`
+- `CardState` (`AUDRCARD`): `128 B`, seed `["audren_card", lms_root, lms_i, recovery_hash]`
 - `ProofBuffer` (`AUDRPBUF`): `36,048 B` (`48 B` header + `36,000 B` payload)
 - `CommittedProofBuffer` (`AUDRCBUF`): `36,432 B` (`432 B` header: `48 B` base + `12 x 32 B` chunk hashes + `36,000 B` payload)
 - `VerifiedTicket` (`AUDRTCKT`): `360 B`, seed `["audren_ticket", payer, nonce_le_u64]`

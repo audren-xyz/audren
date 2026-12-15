@@ -25,6 +25,11 @@ Audren shards outbound DeFi execution across 16 system-owned zero-data escrow PD
 3. Only the active escrow shard signs the external CPI.
 4. Post-CPI, Audren checks exact vault balance delta `>= min_out` and immediately shields proceeds into a fresh note commitment.
 
-## 4. Complete Instruction & Account Register
+## 4. First-Class Proof Permissions (`audren-permission/v1`) & Neutral Integration
+
+- **Proof Permissions:** Separates snapshot time, proof validity (`proofTtlSec`), and permission duration (`validFromSec..validUntilSec`) across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) via domain-separated Mode 3 challenges (`audren/pq/disclose_perm/v1|`) with `0` Solana transactions per check and zero viewing-key exposure.
+- **Neutral Solana Protocol:** Neither Audren’s SDKs nor any Gateway are ever required. Any wallet, backend, or Solana program can read `AUDRPOOL` / `AUDRLEDG` / `AUDRKEMP` directly via standard RPC and encode raw `0x01..=0x16` instructions straight from [`idl/audren.codama.json`](../idl/audren.codama.json), [`idl/audren.anchor.json`](../idl/audren.anchor.json), and [`docs/WIRE_STABILITY.md`](WIRE_STABILITY.md).
+
+## 5. Complete Instruction & Account Register
 
 See [`idl/audren.codama.json`](../idl/audren.codama.json) and [`crates/audren-core/src/lib.rs`](../crates/audren-core/src/lib.rs) for byte-exact offsets of all 9 `AUDR*` accounts and all 22 instructions (`0x01..=0x16`).

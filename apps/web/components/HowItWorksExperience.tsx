@@ -170,7 +170,7 @@ export function HowItWorksExperience() {
             </div>
             <div className={s.closingActions}>
               <Link href="/demo/" className="btn-paper">
-                Open Live Sandbox <ArrowRight size={15} />
+                Open App <ArrowRight size={15} />
               </Link>
               <Link href="/architecture/" className={s.closingLink}>
                 Read full protocol spec <ArrowRight size={15} />

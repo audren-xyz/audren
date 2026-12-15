@@ -42,8 +42,8 @@ function NavigationLinks({ current }: { current: NavSection }) {
           {label}
         </Link>
       ))}
-      <Link href="/demo/?mode=verify" onNavigate={closeMenu}>
-        Verify proof
+      <Link href="/demo/?mode=permissions" onNavigate={closeMenu}>
+        Permissions
       </Link>
     </>
   );

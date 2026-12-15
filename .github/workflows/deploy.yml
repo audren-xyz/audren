@@ -5,6 +5,7 @@ on:
 
 jobs:
   deploy-web:
+    name: Build, Verify & Dry-Run Web Worker
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,4 +17,5 @@ jobs:
           node-version: 22
       - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile && CI=1 pnpm --dir packages/sdk build
       - run: CI=1 pnpm --dir apps/web install --frozen-lockfile && CI=1 pnpm --dir apps/web check
+      - run: CI=1 pnpm --dir apps/web deploy:dry-run
       - run: python3 idl/verify-idl.py

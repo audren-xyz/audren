@@ -125,6 +125,9 @@ const worker = {
     }
     if (url.pathname.startsWith("/wasm/")) {
       headers.set("cache-control", "public, max-age=31536000, immutable");
+      if (url.pathname.endsWith(".wasm")) {
+        headers.set("content-type", "application/wasm");
+      }
     }
     return new Response(assetResponse.body, {
       status: assetResponse.status,

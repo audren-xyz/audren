@@ -2,17 +2,35 @@ name: Verify Production Assets
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *"
 
 jobs:
   verify:
+    name: Live Production Website, WASM & Gateways Check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
       - run: python3 idl/verify-idl.py
-      - name: Verify live audren.xyz WASM digest & live Gateways
+      - name: Verify all live audren.xyz routes & WASM SHA-256 parity
         run: |
+          set -e
+          for route in "/" "/demo/" "/how-it-works/" "/compare/" "/developers/" "/architecture/" "/gateways/" "/faq/" "/privacy/" "/terms/" "/llms.txt" "/llms-full.txt" "/sitemap.xml" "/.well-known/security.txt" "/icon.svg"; do
+            CODE=$(curl -sS -o /dev/null -w "%{http_code}" "https://audren.xyz${route}")
+            echo "https://audren.xyz${route} -> HTTP ${CODE}"
+            test "$CODE" = "200"
+          done
           EXPECTED=$(sha256sum apps/web/public/wasm/audren_prover.wasm | awk '{print $1}')
           LIVE=$(curl -fsSL https://audren.xyz/wasm/audren_prover.wasm | sha256sum | awk '{print $1}')
+          echo "WASM expected=$EXPECTED live=$LIVE"
           test "$EXPECTED" = "$LIVE"
+      - name: Verify live Mainnet & Devnet Gateways (7/7 conformance)
+        run: |
+          set -e
           curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ok":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ok":true'
+          npx --yes @audren-xyz/gateway-conformance@1.1.2 https://gateway.audren.xyz
+          npx --yes @audren-xyz/gateway-conformance@1.1.2 https://devnet-gateway.audren.xyz
