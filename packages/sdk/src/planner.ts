@@ -101,22 +101,7 @@ export function selectSpendableNotes(
     }
   }
 
-  // 2. Smallest single note >= targetAtomic (1 input, minimal note splitting).
-  for (const n of eligible) {
-    if (n.amount > targetAtomic) {
-      return {
-        ok: true,
-        selected: [n],
-        totalSelected: n.amount,
-        change: n.amount - targetAtomic,
-        exactMatch: false,
-      };
-    }
-  }
-
-  // 3. Optimal 2-note pair (exact match first, otherwise smallest surplus).
-  let bestPair: [RecoveredNote, RecoveredNote] | null = null;
-  let bestSum = 0n;
+  // 2. Exact two-note match (zero change — preserves cheaper 0x0B Full Exit & Soft Pause exits even when a larger single note exists!).
   for (let i = 0; i < eligible.length; i++) {
     for (let j = i + 1; j < eligible.length; j++) {
       const sum = eligible[i].amount + eligible[j].amount;
@@ -129,6 +114,28 @@ export function selectSpendableNotes(
           exactMatch: true,
         };
       }
+    }
+  }
+
+  // 3. Smallest single note > targetAtomic (1 input, minimal note splitting).
+  for (const n of eligible) {
+    if (n.amount > targetAtomic) {
+      return {
+        ok: true,
+        selected: [n],
+        totalSelected: n.amount,
+        change: n.amount - targetAtomic,
+        exactMatch: false,
+      };
+    }
+  }
+
+  // 4. Optimal 2-note pair with smallest surplus > targetAtomic.
+  let bestPair: [RecoveredNote, RecoveredNote] | null = null;
+  let bestSum = 0n;
+  for (let i = 0; i < eligible.length; i++) {
+    for (let j = i + 1; j < eligible.length; j++) {
+      const sum = eligible[i].amount + eligible[j].amount;
       if (sum > targetAtomic && (bestPair === null || sum < bestSum)) {
         bestPair = [eligible[j], eligible[i]];
         bestSum = sum;

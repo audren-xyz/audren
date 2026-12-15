@@ -236,6 +236,33 @@ test("Intelligent Payment Planner: note selection, contact reuse, one-way SPL & 
     "blocked",
   );
 
+  // Exact two-note match MUST win before a larger single note in BOTH Open & Soft Pause!
+  // E.g. [60, 40, 101] or [60, 40, 150] requesting 99.986144 USDC (with 0.013856 exit fee) -> exact pair [60, 40] (0x0B Full Exit)!
+  for (const extraAmt of [101_000_000n, 150_000_000n]) {
+    const pairNotes = [
+      { ...notes[0], amount: 60_000_000n, leafIdx: 10 },
+      { ...notes[0], amount: 40_000_000n, leafIdx: 11 },
+      { ...notes[0], amount: extraAmt, leafIdx: 12 },
+    ];
+    for (const pauseState of [PAUSE_STATE.OPEN, PAUSE_STATE.SOFT]) {
+      const pPair = planPaymentRoute({
+        intent: "public_payout",
+        mint: USDC_MINT,
+        amount: 99_986_144n,
+        feeAtomic: 13_856n,
+        notes: pairNotes,
+        poolPauseState: pauseState,
+      });
+      assert.equal(pPair.route, "full_exit");
+      assert.equal(pPair.selection.ok, true);
+      if (pPair.selection.ok) {
+        assert.equal(pPair.selection.exactMatch, true);
+        assert.equal(pPair.selection.totalSelected, 100_000_000n);
+        assert.equal(pPair.selection.change, 0n);
+      }
+    }
+  }
+
   // ContactChannelBook persistence & counter advance
   const book = new ContactChannelBook();
   const bobPkHex = "aa".repeat(32);

@@ -118,18 +118,21 @@ import {
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
+  advanceDirectBurnerPreBroadcast,
   canAutoClearOnSync,
+  createDirectBurnerRecord,
   isWalletPromptUserRejection,
   loadNormalizedDirectBurner,
+  mergeDirectBurnerPostBroadcast,
   reclaimDirectBurnerOnChain,
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
-  saveDirectBurnerIfMatches,
   type PendingDirectBurnerState,
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
   resolveWithdrawalPlan,
+  verifyWithdrawalExecutionPlan,
   type ResolvedWithdrawalPlan,
 } from "@/lib/withdrawal-plan";
 import { SiteHeader } from "@/components/SiteHeader";
@@ -823,7 +826,7 @@ export function DemoExperience() {
             ]);
             if (gen !== syncGenRef.current) return false;
             if (canAutoClearOnSync(parsed, { lamports: rem, bufferOpen: bufOpen, ticketOpen: tktOpen })) {
-              const cas = removeDirectBurnerIfMatches(window.localStorage, parsed.pubkey, pid);
+              const cas = removeDirectBurnerIfMatches(window.localStorage, parsed, pid);
               if (!cas.removed && cas.replacement) {
                 setPendingDirectBurner({
                   ...cas.replacement,
@@ -836,12 +839,12 @@ export function DemoExperience() {
               }
             } else {
               const latest = loadNormalizedDirectBurner(window.localStorage, pid);
-              if (latest && latest.pubkey !== parsed.pubkey) {
+              if (latest && (latest.pubkey !== parsed.pubkey || latest.revision !== parsed.revision)) {
                 setPendingDirectBurner({
                   ...latest,
-                  lamports: null,
-                  bufferOpen: null,
-                  ticketOpen: latest.ticketAddress ? null : false,
+                  lamports: latest.pubkey === parsed.pubkey ? rem : null,
+                  bufferOpen: latest.pubkey === parsed.pubkey ? bufOpen : null,
+                  ticketOpen: latest.pubkey === parsed.pubkey ? tktOpen : latest.ticketAddress ? null : false,
                 });
               } else {
                 setPendingDirectBurner({
@@ -1813,6 +1816,16 @@ export function DemoExperience() {
         setLiveError(
           `Another browser tab started a newer Direct Self-Pay session (${shortHash(outcome.replacement.pubkey, 6, 4)}). Kept the newer recovery key safely saved.`,
         );
+      } else if (outcome.status === "updated_by_other_tab") {
+        setPendingDirectBurner({
+          ...outcome.replacement,
+          lamports: null,
+          bufferOpen: null,
+          ticketOpen: outcome.replacement.ticketAddress ? null : false,
+        });
+        setLiveError(
+          `Another browser tab updated funding for Direct Self-Pay session ${shortHash(outcome.replacement.pubkey, 6, 4)} while checking RPC. Kept the updated recovery key safely saved.`,
+        );
       } else if (outcome.status === "blockhash_still_valid") {
         setLiveError(
           `Funding transaction's blockhash is still valid on Solana (~${outcome.blocksRemaining} blocks remaining). Wait for blockhash expiry or click "Recover SOL & close buffer" to check live balance.`,
@@ -1851,7 +1864,28 @@ export function DemoExperience() {
    */
   async function handleSweepPendingDirectBurner() {
     if (!pendingDirectBurner) return;
-    const targetEntry = pendingDirectBurner;
+    let targetEntry: PersistedDirectBurner = pendingDirectBurner;
+    if (typeof window !== "undefined") {
+      const current = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
+      if (!current) {
+        setPendingDirectBurner(null);
+        setLiveStatus("Direct Self-Pay recovery entry was already cleared in another tab.");
+        return;
+      }
+      if (current.pubkey !== pendingDirectBurner.pubkey) {
+        setPendingDirectBurner({
+          ...current,
+          lamports: null,
+          bufferOpen: null,
+          ticketOpen: current.ticketAddress ? null : false,
+        });
+        setLiveError(
+          `Another browser tab started a newer Direct Self-Pay session (${shortHash(current.pubkey, 6, 4)}). Loaded the active session — click Recover again if needed.`,
+        );
+        return;
+      }
+      targetEntry = current;
+    }
     setSweepingBurner(true);
     setLiveError(null);
     try {
@@ -1874,7 +1908,7 @@ export function DemoExperience() {
       if (canClear) {
         const cas =
           typeof window !== "undefined"
-            ? removeDirectBurnerIfMatches(window.localStorage, targetEntry.pubkey, AUDREN.programId)
+            ? removeDirectBurnerIfMatches(window.localStorage, targetEntry, AUDREN.programId)
             : { removed: true, replacement: null };
         if (!cas.removed && cas.replacement) {
           setPendingDirectBurner({
@@ -1956,7 +1990,7 @@ export function DemoExperience() {
     const secretHex = bytesToHex(secretKey64);
     const bufferSeed = "aud_sp_0";
     const bufferAddress = deriveAddressWithSeed(ephemeral.publicKey, bufferSeed, AUDREN.programId);
-    const persisted: PersistedDirectBurner = {
+    const initialDraft = {
       secretHex,
       pubkey: ephemeral.publicKey,
       owner: connectedPubkey,
@@ -1966,21 +2000,42 @@ export function DemoExperience() {
       fundingConfirmed: false,
       createdAtMs: Date.now(),
     };
-    const savePersisted = () => {
-      if (typeof window !== "undefined") {
-        saveDirectBurnerIfMatches(window.localStorage, persisted);
+    let persisted: PersistedDirectBurner;
+    if (typeof window !== "undefined") {
+      const created = createDirectBurnerRecord(window.localStorage, initialDraft, AUDREN.programId);
+      if (!created.ok) {
+        if (created.existing) {
+          setPendingDirectBurner({
+            ...created.existing,
+            lamports: null,
+            bufferOpen: null,
+            ticketOpen: created.existing.ticketAddress ? null : false,
+          });
+        }
+        throw new Error(
+          "Another browser tab started a Direct Self-Pay session simultaneously. Recover or clear that session before starting a new one.",
+        );
       }
-    };
-    // CAS-persist BEFORE requesting funding signature so closing the tab or another tab race can NEVER lose SOL!
-    if (typeof window !== "undefined" && !saveDirectBurnerIfMatches(window.localStorage, persisted)) {
-      throw new Error(
-        "Another browser tab started a Direct Self-Pay session simultaneously. Recover or clear that session before starting a new one.",
-      );
+      persisted = created.saved;
+    } else {
+      persisted = { ...initialDraft, revision: 1 };
     }
+    const savePostBroadcast = (patch: Partial<PersistedDirectBurner>) => {
+      const candidate: PersistedDirectBurner = { ...persisted, ...patch };
+      if (typeof window !== "undefined") {
+        const merged = mergeDirectBurnerPostBroadcast(window.localStorage, candidate, AUDREN.programId);
+        if (merged.ok) {
+          persisted = merged.saved;
+          return;
+        }
+      }
+      persisted = { ...candidate, revision: persisted.revision + 1 };
+    };
     // 0.0932 SOL temporary buffer rent (auto-refunds) + ~0.008 SOL tx/priority fees + ~0.003 SOL per new ATA
     const fundLamports = 102_000_000n + BigInt(Math.max(0, extraAtaCount)) * 3_000_000n;
     let sweptClean = false;
     let definitePreBroadcastReject = false;
+    let abortedPreBroadcastDueToStorageChange = false;
     try {
       setLiveStatus(
         `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
@@ -1991,25 +2046,61 @@ export function DemoExperience() {
           [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
           {
             onBeforeBroadcast: (_signAndSendOnly, lvbh) => {
-              persisted.fundingSubmitted = true;
-              persisted.fundingSubmittedAtMs = Date.now();
-              if (typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0) {
-                persisted.fundingLastValidBlockHeight = lvbh;
+              const patch = {
+                fundingSubmitted: true,
+                fundingSubmittedAtMs: Date.now(),
+                ...(typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0
+                  ? { fundingLastValidBlockHeight: lvbh }
+                  : {}),
+              };
+              if (typeof window !== "undefined") {
+                const adv = advanceDirectBurnerPreBroadcast(
+                  window.localStorage,
+                  persisted,
+                  patch,
+                  AUDREN.programId,
+                );
+                if (!adv.ok) {
+                  if (adv.existing) {
+                    setPendingDirectBurner({
+                      ...adv.existing,
+                      lamports: null,
+                      bufferOpen: null,
+                      ticketOpen: adv.existing.ticketAddress ? null : false,
+                    });
+                  }
+                  const abortErr = new Error(
+                    "Direct Self-Pay recovery slot changed in another browser tab before broadcast. Aborted before sending SOL — check the recovery banner above and retry.",
+                  );
+                  (abortErr as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+                  throw abortErr;
+                }
+                persisted = adv.saved;
+              } else {
+                persisted = { ...persisted, ...patch, revision: persisted.revision + 1 };
               }
-              savePersisted();
             },
             onSignature: (sig, lvbh) => {
-              persisted.fundingSubmitted = true;
-              persisted.fundingSignature = sig;
-              if (!persisted.fundingSubmittedAtMs) persisted.fundingSubmittedAtMs = Date.now();
-              if (typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0) {
-                persisted.fundingLastValidBlockHeight = lvbh;
-              }
-              savePersisted();
+              savePostBroadcast({
+                fundingSubmitted: true,
+                fundingSignature: sig,
+                fundingSubmittedAtMs: persisted.fundingSubmittedAtMs ?? Date.now(),
+                ...(typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0
+                  ? { fundingLastValidBlockHeight: lvbh }
+                  : {}),
+              });
             },
           },
         );
       } catch (fundErr) {
+        if (
+          fundErr !== null &&
+          typeof fundErr === "object" &&
+          (fundErr as { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted === true
+        ) {
+          abortedPreBroadcastDueToStorageChange = true;
+          throw fundErr;
+        }
         // ONLY mark definitely-unbroadcast when NO signature was ever returned AND the wallet prompt itself threw a tagged cancellation!
         // Any confirmation error (e.g. HTTP 504 "upstream declined the request"), dropped reply, or network error keeps the key saved!
         const promptRejected = Boolean(
@@ -2022,23 +2113,21 @@ export function DemoExperience() {
         }
         throw fundErr;
       }
-      persisted.fundingSubmitted = true;
-      persisted.fundingConfirmed = true;
-      savePersisted();
+      savePostBroadcast({ fundingSubmitted: true, fundingConfirmed: true });
       return await fn({
         signer: ephemeral,
         bufferSeed,
         onBufferAllocated: (addr) => {
-          persisted.bufferAddress = addr;
-          savePersisted();
+          savePostBroadcast({ bufferAddress: addr });
         },
         onTicketMinted: (addr) => {
-          persisted.ticketAddress = addr;
-          savePersisted();
+          savePostBroadcast({ ticketAddress: addr });
         },
       });
     } finally {
-      if (definitePreBroadcastReject) {
+      if (abortedPreBroadcastDueToStorageChange) {
+        // Storage slot was cleared or replaced by another tab BEFORE broadcast: zero SOL was sent; leave storage untouched!
+      } else if (definitePreBroadcastReject) {
         // Wallet rejected signing BEFORE any transaction was broadcast: zero SOL was ever sent!
         sweptClean = true;
       } else {
@@ -2085,7 +2174,7 @@ export function DemoExperience() {
         }
       }
       if (sweptClean && typeof window !== "undefined") {
-        const cas = removeDirectBurnerIfMatches(window.localStorage, persisted.pubkey, AUDREN.programId);
+        const cas = removeDirectBurnerIfMatches(window.localStorage, persisted, AUDREN.programId);
         if (!cas.removed && cas.replacement) {
           setPendingDirectBurner({
             ...cas.replacement,
@@ -2656,20 +2745,41 @@ export function DemoExperience() {
           : undefined,
       });
 
-      const selection = resolved.plan.selection;
-      if (
-        resolved.route === "blocked" ||
-        resolved.route === "insufficient_balance" ||
-        resolved.route === "consolidate_first" ||
-        !selection.ok
-      ) {
-        throw new Error(resolved.summary);
+      // Compare freshly resolved payout terms against the displayed preview BEFORE proving or submitting!
+      // Any route, Token-2022 hop count, relay fee, recipient net, or private change drift updates the preview and requires explicit reconfirmation.
+      const execCheck = verifyWithdrawalExecutionPlan({
+        previewPlan: activeExitPlan,
+        freshPlan: resolved,
+        isDirect,
+      });
+      if (execCheck.status === "blocked") {
+        throw new Error(execCheck.reason);
+      }
+      if (execCheck.status === "reconfirm") {
+        setResolvedExitPreview({
+          plan: execCheck.freshPlan,
+          mint: exitMint,
+          targetAmt,
+          dstOwner: dst,
+          gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
+          dstAtaMissing,
+          escrowAtaMissing,
+        });
+        setLiveError(execCheck.reason);
+        setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout above and click Withdraw again to confirm.");
+        return;
       }
 
-      const feeAmt = resolved.feeAmt;
-      const feeAta = resolved.quote?.feeAta;
-      const quoteId = resolved.quote?.quoteId;
-      const usePartialEscrow = resolved.route === "one_way_escrow_payout";
+      const confirmedPlan = execCheck.plan;
+      const selection = confirmedPlan.plan.selection;
+      if (!selection.ok) {
+        throw new Error(confirmedPlan.summary);
+      }
+
+      const feeAmt = confirmedPlan.feeAmt;
+      const feeAta = confirmedPlan.quote?.feeAta;
+      const quoteId = confirmedPlan.quote?.quoteId;
+      const usePartialEscrow = confirmedPlan.route === "one_way_escrow_payout";
       const hasFee = feeAmt > 0n;
 
       if (!usePartialEscrow) {

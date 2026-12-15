@@ -404,3 +404,91 @@ export async function resolveWithdrawalPlan(params: {
     transferFeeMax: params.transferFeeMax,
   });
 }
+
+export type WithdrawalQuoteDriftResult =
+  | { ok: true }
+  | { ok: false; reason: string; changes: string[] };
+
+/**
+ * Compares the withdrawal terms shown to the user in the preview against the freshly resolved click plan.
+ * Fails closed whenever route, Token-2022 hop count, relay fee, recipient net, or private change differs,
+ * guaranteeing that a live quote/price change between preview and click can NEVER silently alter payout terms!
+ */
+export function checkWithdrawalQuoteDrift(
+  preview: ResolvedWithdrawalPlan,
+  fresh: ResolvedWithdrawalPlan,
+): WithdrawalQuoteDriftResult {
+  const changes: string[] = [];
+  if (fresh.route !== preview.route) {
+    changes.push(`route changed (${preview.route} → ${fresh.route})`);
+  }
+  if (fresh.transferFeeHops !== preview.transferFeeHops) {
+    changes.push(`Token-2022 transfer hops changed (${preview.transferFeeHops} → ${fresh.transferFeeHops})`);
+  }
+  if (fresh.feeAmt !== preview.feeAmt) {
+    changes.push(`relay fee changed (${preview.feeAmt} → ${fresh.feeAmt})`);
+  }
+  if (fresh.recipientNet !== preview.recipientNet) {
+    changes.push(`recipient net changed (${preview.recipientNet} → ${fresh.recipientNet})`);
+  }
+  if (fresh.privateChange !== preview.privateChange) {
+    changes.push(`private change changed (${preview.privateChange} → ${fresh.privateChange})`);
+  }
+  if (changes.length > 0) {
+    return {
+      ok: false,
+      changes,
+      reason: changes.join("; "),
+    };
+  }
+  return { ok: true };
+}
+
+export type WithdrawalExecutionCheck =
+  | { status: "proceed"; plan: ResolvedWithdrawalPlan }
+  | { status: "reconfirm"; freshPlan: ResolvedWithdrawalPlan; reason: string; changes: string[] }
+  | { status: "blocked"; plan: ResolvedWithdrawalPlan; reason: string };
+
+/**
+ * Execution confirmation gate shared by `handleFullExit` and CI regression tests:
+ * - Blocks unexecutable states (`blocked`, `insufficient_balance`, `consolidate_first`).
+ * - Requires explicit reconfirmation whenever live terms drifted from the displayed preview
+ *   (or when clicking Withdraw in gateway mode before a preview was displayed).
+ */
+export function verifyWithdrawalExecutionPlan(params: {
+  previewPlan: ResolvedWithdrawalPlan | null;
+  freshPlan: ResolvedWithdrawalPlan;
+  isDirect: boolean;
+}): WithdrawalExecutionCheck {
+  const { previewPlan, freshPlan, isDirect } = params;
+  if (
+    freshPlan.route === "blocked" ||
+    freshPlan.route === "insufficient_balance" ||
+    freshPlan.route === "consolidate_first" ||
+    !freshPlan.plan.selection.ok
+  ) {
+    return { status: "blocked", plan: freshPlan, reason: freshPlan.summary };
+  }
+  if (!previewPlan) {
+    if (!isDirect) {
+      return {
+        status: "reconfirm",
+        freshPlan,
+        changes: ["preview quote loaded"],
+        reason:
+          "Live withdrawal quote just loaded — review the route, fee, and net payout above, then click Withdraw again to confirm.",
+      };
+    }
+    return { status: "proceed", plan: freshPlan };
+  }
+  const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan);
+  if (!drift.ok) {
+    return {
+      status: "reconfirm",
+      freshPlan,
+      changes: drift.changes,
+      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated preview above and click Withdraw again to confirm.`,
+    };
+  }
+  return { status: "proceed", plan: freshPlan };
+}

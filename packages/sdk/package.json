@@ -1,6 +1,6 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "1.10.4",
+  "version": "1.10.5",
   "type": "module",
   "sideEffects": false,
   "description": "TypeScript SDK for Audren — clean-slate post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (SmallWood+GKR, 0 B proving key), zero required off-chain indexer (gMA-native), X-Wing + 24-bit view-tag PQ Contact Channels, 16-shard DeFi CPI, and 1-TX $0.001 RFC 8554 LMS_H10 Spending Cards.",

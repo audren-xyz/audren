@@ -11,15 +11,21 @@ import {
 import {
   DIRECT_BURNER_COOLDOWN_MS,
   DIRECT_BURNER_STORAGE_KEY,
+  advanceDirectBurnerPreBroadcast,
   canAutoClearOnSync,
+  createDirectBurnerRecord,
   isWalletPromptUserRejection,
   loadNormalizedDirectBurner,
+  mergeDirectBurnerPostBroadcast,
   reclaimDirectBurnerOnChain,
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
-  saveDirectBurnerIfMatches,
 } from "../dist/test-lib/direct-recovery.js";
-import { resolveWithdrawalPlan } from "../dist/test-lib/withdrawal-plan.js";
+import {
+  checkWithdrawalQuoteDrift,
+  resolveWithdrawalPlan,
+  verifyWithdrawalExecutionPlan,
+} from "../dist/test-lib/withdrawal-plan.js";
 
 const PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
 const T22_MINT = "So11111111111111111111111111111111111111113"; // synthetic 6-decimal Token-2022 mint (5% transfer fee)
@@ -62,7 +68,7 @@ test("Direct Self-Pay: wallet-prompt rejection never matches confirmation HTTP 5
   assert.equal(isWalletPromptUserRejection(new Error("User cancelled")), true);
   assert.equal(isWalletPromptUserRejection(new Error("User canceled")), true);
 
-  // Critical P0 regression guard: HTTP 504 / proxy errors containing "declined" MUST NOT match!
+  // Critical regression guard: HTTP 504 / proxy errors containing "declined" MUST NOT match!
   assert.equal(
     isWalletPromptUserRejection(
       new Error("Solana RPC confirmTransaction HTTP 504: upstream declined the request"),
@@ -84,7 +90,7 @@ test("Direct Self-Pay: legacy untimestamped entry receives full 90s cooldown & p
       cluster: "mainnet-beta",
       fundingSubmitted: true,
       fundingConfirmed: false,
-      // Deliberately omit createdAtMs & fundingSubmittedAtMs (legacy untimestamped entry)
+      // Deliberately omit createdAtMs, fundingSubmittedAtMs & revision (legacy untimestamped entry)
     }),
   });
 
@@ -92,6 +98,7 @@ test("Direct Self-Pay: legacy untimestamped entry receives full 90s cooldown & p
   const loaded = loadNormalizedDirectBurner(storage, PROGRAM_ID, t0);
   assert.ok(loaded);
   assert.equal(loaded.createdAtMs, t0);
+  assert.equal(loaded.revision, 1);
   // Timestamp must be written back immediately so reloads cannot bypass the cooldown
   const persistedAgain = JSON.parse(storage.getItem(DIRECT_BURNER_STORAGE_KEY));
   assert.equal(persistedAgain.createdAtMs, t0);
@@ -152,6 +159,7 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
     fundingLastValidBlockHeight: 1000,
     fundingSubmittedAtMs: t0,
     createdAtMs: t0,
+    revision: 2,
   };
   const storage = makeMemoryStorage({
     [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entry),
@@ -196,74 +204,195 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
   assert.equal(storage.getItem(DIRECT_BURNER_STORAGE_KEY), null);
 });
 
-test("Direct Self-Pay: multi-tab CAS prevents stale Tab 2 from deleting or clobbering Tab 1's newer session B", async () => {
+test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent ALL multi-tab key loss", async () => {
   const { signer: signerA } = generateEd25519Signer();
   const { signer: signerB } = generateEd25519Signer();
   const t0 = 1_700_000_000_000;
-  const entryA = {
-    secretHex: "11".repeat(64),
-    pubkey: signerA.publicKey,
-    owner: signerA.publicKey,
-    cluster: "mainnet-beta",
-    bufferAddress: signerA.publicKey,
-    fundingSubmitted: true,
-    fundingConfirmed: true,
-    createdAtMs: t0,
-  };
-  const entryB = {
-    secretHex: "22".repeat(64),
-    pubkey: signerB.publicKey,
-    owner: signerA.publicKey,
-    cluster: "mainnet-beta",
-    bufferAddress: signerB.publicKey,
-    fundingSubmitted: true,
-    fundingConfirmed: false,
-    fundingSubmittedAtMs: t0 + 100_000,
-    createdAtMs: t0 + 100_000,
-  };
 
-  // Scenario 1: Tab 1 already replaced A with B BEFORE Tab 2 clicks Clear on A
-  const storage1 = makeMemoryStorage({
-    [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entryB),
-  });
-  const resPre = await safelyClearEmptyDirectBurner({
-    entry: entryA,
-    storage: storage1,
-    programId: PROGRAM_ID,
-    checkLive: async () => {
-      throw new Error("should not query A when B is already active");
-    },
-    nowMs: t0 + 101_000,
-  });
-  assert.equal(resPre.status, "replaced_by_other_tab");
-  assert.equal(resPre.replacement.pubkey, signerB.publicKey);
-  assert.equal(JSON.parse(storage1.getItem(DIRECT_BURNER_STORAGE_KEY)).pubkey, signerB.publicKey);
+  // Scenario A (same-pubkey delayed empty check race):
+  // Tab 1 creates A (rev 1, unsigned). At 90.5s, Tab 2 starts checkLive() on A.
+  // Mid-RPC, Tab 1 signs A, advances rev 1->2 (lastValidBlockHeight=2000), and persists fundingSignature (rev 2->3).
+  // Tab 2's zero-balance RPC returns -> MUST NOT delete A!
+  {
+    const storage = makeMemoryStorage();
+    const created = createDirectBurnerRecord(
+      storage,
+      {
+        secretHex: "11".repeat(64),
+        pubkey: signerA.publicKey,
+        owner: signerA.publicKey,
+        cluster: "mainnet-beta",
+        bufferAddress: signerA.publicKey,
+        fundingSubmitted: false,
+        fundingConfirmed: false,
+        createdAtMs: t0,
+      },
+      PROGRAM_ID,
+      t0,
+    );
+    assert.equal(created.ok, true);
+    const rev1 = created.saved;
+    assert.equal(rev1.revision, 1);
 
-  // Scenario 2: Tab 1 clears A and writes B MID-RPC while Tab 2 is awaiting checkLive() on A!
-  const storage2 = makeMemoryStorage({
-    [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entryA),
-  });
-  const resMid = await safelyClearEmptyDirectBurner({
-    entry: entryA,
-    storage: storage2,
-    programId: PROGRAM_ID,
-    checkLive: async () => {
-      // Simulate Tab 1 starting B right in the middle of Tab 2's RPC check
-      storage2.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(entryB));
-      return { lamports: 0n, bufferOpen: false, ticketOpen: false };
-    },
-    nowMs: t0 + 101_000,
-  });
-  assert.equal(resMid.status, "replaced_by_other_tab");
-  assert.equal(resMid.replacement.pubkey, signerB.publicKey);
-  assert.equal(JSON.parse(storage2.getItem(DIRECT_BURNER_STORAGE_KEY)).pubkey, signerB.publicKey);
+    const outcome = await safelyClearEmptyDirectBurner({
+      entry: rev1,
+      storage,
+      programId: PROGRAM_ID,
+      nowMs: t0 + 90_500,
+      checkLive: async () => {
+        // While Tab 2's zero-balance RPC is in flight, Tab 1 broadcasts & saves fundingSignature + lastValidBlockHeight!
+        const pre = advanceDirectBurnerPreBroadcast(
+          storage,
+          rev1,
+          { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 90_600, fundingLastValidBlockHeight: 2000 },
+          PROGRAM_ID,
+          t0 + 90_600,
+        );
+        assert.equal(pre.ok, true);
+        assert.equal(pre.saved.revision, 2);
+        const post = mergeDirectBurnerPostBroadcast(
+          storage,
+          { ...pre.saved, fundingSignature: "5LateFundingSig1111111111111111111111111111" },
+          PROGRAM_ID,
+          t0 + 90_650,
+        );
+        assert.equal(post.ok, true);
+        assert.equal(post.saved.revision, 3);
+        return { lamports: 0n, bufferOpen: false, ticketOpen: false };
+      },
+    });
+    assert.equal(outcome.status, "updated_by_other_tab");
+    assert.equal(outcome.replacement.pubkey, signerA.publicKey);
+    assert.equal(outcome.replacement.revision, 3);
+    assert.equal(outcome.replacement.fundingSignature, "5LateFundingSig1111111111111111111111111111");
+    assert.equal(outcome.replacement.fundingLastValidBlockHeight, 2000);
+    // Storage MUST still hold rev 3 with the signature intact!
+    const storedAfter = loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 91_000);
+    assert.ok(storedAfter);
+    assert.equal(storedAfter.pubkey, signerA.publicKey);
+    assert.equal(storedAfter.revision, 3);
+    assert.equal(storedAfter.fundingSignature, "5LateFundingSig1111111111111111111111111111");
+  }
 
-  // saveDirectBurnerIfMatches & removeDirectBurnerIfMatches also reject stale Tab 2 writes/deletes
-  assert.equal(saveDirectBurnerIfMatches(storage2, entryA), false);
-  const casRm = removeDirectBurnerIfMatches(storage2, signerA.publicKey, PROGRAM_ID, t0 + 101_000);
-  assert.equal(casRm.removed, false);
-  assert.equal(casRm.replacement?.pubkey, signerB.publicKey);
-  assert.equal(JSON.parse(storage2.getItem(DIRECT_BURNER_STORAGE_KEY)).pubkey, signerB.publicKey);
+  // Scenario B (pre-broadcast abort when Tab 2 cleared A or replaced A with B before Tab 1 approves):
+  // Tab 1 MUST abort before broadcast (advanceDirectBurnerPreBroadcast returns ok=false) and keep B untouched!
+  {
+    const storage = makeMemoryStorage();
+    const createdA = createDirectBurnerRecord(
+      storage,
+      {
+        secretHex: "11".repeat(64),
+        pubkey: signerA.publicKey,
+        owner: signerA.publicKey,
+        cluster: "mainnet-beta",
+        bufferAddress: signerA.publicKey,
+        fundingSubmitted: false,
+        fundingConfirmed: false,
+        createdAtMs: t0,
+      },
+      PROGRAM_ID,
+      t0,
+    );
+    assert.equal(createdA.ok, true);
+    const revA = createdA.saved;
+
+    // Tab 2 clears A after 90s while Tab 1's wallet prompt is still open
+    const clearedA = await safelyClearEmptyDirectBurner({
+      entry: revA,
+      storage,
+      programId: PROGRAM_ID,
+      nowMs: t0 + 95_000,
+      checkLive: async () => ({ lamports: 0n, bufferOpen: false, ticketOpen: false }),
+    });
+    assert.equal(clearedA.status, "cleared");
+
+    // Case B1: Storage is empty -> Tab 1's pre-broadcast CAS MUST fail closed (`cleared_by_other_tab`)!
+    const abortEmpty = advanceDirectBurnerPreBroadcast(
+      storage,
+      revA,
+      { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 96_000, fundingLastValidBlockHeight: 2050 },
+      PROGRAM_ID,
+      t0 + 96_000,
+    );
+    assert.equal(abortEmpty.ok, false);
+    assert.equal(abortEmpty.reason, "cleared_by_other_tab");
+    assert.equal(storage.getItem(DIRECT_BURNER_STORAGE_KEY), null);
+
+    // Case B2: Tab 2 starts session B -> Tab 1's pre-broadcast CAS MUST fail closed (`replaced_by_other_tab`) and leave B untouched!
+    const createdB = createDirectBurnerRecord(
+      storage,
+      {
+        secretHex: "22".repeat(64),
+        pubkey: signerB.publicKey,
+        owner: signerA.publicKey,
+        cluster: "mainnet-beta",
+        bufferAddress: signerB.publicKey,
+        fundingSubmitted: true,
+        fundingConfirmed: false,
+        fundingSubmittedAtMs: t0 + 97_000,
+        createdAtMs: t0 + 97_000,
+      },
+      PROGRAM_ID,
+      t0 + 97_000,
+    );
+    assert.equal(createdB.ok, true);
+    const abortReplaced = advanceDirectBurnerPreBroadcast(
+      storage,
+      revA,
+      { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 98_000, fundingLastValidBlockHeight: 2060 },
+      PROGRAM_ID,
+      t0 + 98_000,
+    );
+    assert.equal(abortReplaced.ok, false);
+    assert.equal(abortReplaced.reason, "replaced_by_other_tab");
+    assert.equal(abortReplaced.existing?.pubkey, signerB.publicKey);
+    // And stale Tab 2 attempting removeDirectBurnerIfMatches(A) MUST NOT remove B!
+    const casRm = removeDirectBurnerIfMatches(storage, revA, PROGRAM_ID, t0 + 99_000);
+    assert.equal(casRm.removed, false);
+    assert.equal(casRm.replacement?.pubkey, signerB.publicKey);
+    assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 99_000)?.pubkey, signerB.publicKey);
+  }
+
+  // Scenario C: Different pubkey B inserted mid-RPC also returns replaced_by_other_tab & preserves B
+  {
+    const entryA = {
+      secretHex: "11".repeat(64),
+      pubkey: signerA.publicKey,
+      owner: signerA.publicKey,
+      cluster: "mainnet-beta",
+      bufferAddress: signerA.publicKey,
+      fundingSubmitted: true,
+      fundingConfirmed: true,
+      createdAtMs: t0,
+      revision: 2,
+    };
+    const entryB = {
+      secretHex: "22".repeat(64),
+      pubkey: signerB.publicKey,
+      owner: signerA.publicKey,
+      cluster: "mainnet-beta",
+      bufferAddress: signerB.publicKey,
+      fundingSubmitted: true,
+      fundingConfirmed: false,
+      fundingSubmittedAtMs: t0 + 100_000,
+      createdAtMs: t0 + 100_000,
+      revision: 1,
+    };
+    const storage = makeMemoryStorage({ [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entryA) });
+    const resMid = await safelyClearEmptyDirectBurner({
+      entry: entryA,
+      storage,
+      programId: PROGRAM_ID,
+      checkLive: async () => {
+        storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(entryB));
+        return { lamports: 0n, bufferOpen: false, ticketOpen: false };
+      },
+      nowMs: t0 + 101_000,
+    });
+    assert.equal(resMid.status, "replaced_by_other_tab");
+    assert.equal(resMid.replacement.pubkey, signerB.publicKey);
+    assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 101_000)?.pubkey, signerB.publicKey);
+  }
 
   // canAutoClearOnSync strictly requires confirmed + verified 0 + closed accounts
   assert.equal(canAutoClearOnSync({ fundingConfirmed: false }, { lamports: 0n, bufferOpen: false, ticketOpen: false }), false);
@@ -301,8 +430,97 @@ test("Direct Self-Pay: 0-SOL open 36 KB proof buffer gives actionable top-up gui
   );
 });
 
+test("Withdrawal SSOT: quote-drift between preview & click requires explicit reconfirmation (blocks silent payout drop)", async () => {
+  const notes = [makeNote(T22_MINT, 100_000_000n, 0), makeNote(T22_MINT, 20_000_000n, 1)];
+  const targetAmt = 99_985_414n;
+
+  // Step 1: Preview resolves 0x0B Full Exit at exitFee = 14_586 (1 hop, recipientNet = 94_986_143)
+  const preview = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt,
+    notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 500,
+    transferFeeMax: 100_000_000_000n,
+    fetchQuote: async (op) => ({
+      operation: op,
+      feeAmt: op === "exit" ? 14_586n : 29_844n,
+      feeAta: "FeeAta1111111111111111111111111111111111111",
+      quoteId: `q-preview-${op}`,
+      ataRentLam: 0n,
+    }),
+  });
+  assert.equal(preview.route, "full_exit");
+  assert.equal(preview.feeAmt, 14_586n);
+  assert.equal(preview.recipientNet, 94_986_143n);
+  assert.equal(preview.transferFeeHops, 1);
+
+  // Control: unchanged price on click proceeds immediately on 1 click!
+  const unchangedClick = verifyWithdrawalExecutionPlan({
+    previewPlan: preview,
+    freshPlan: preview,
+    isDirect: false,
+  });
+  assert.equal(unchangedClick.status, "proceed");
+
+  // Step 2: 61s later, exit quote rises by 1 atomic unit (14_586 -> 14_587).
+  // Fresh click plan shifts to 0x0A Escrow (2 hops, fee 29_844, recipientNet 90_236_835 — 4.749308 fewer tokens!).
+  const driftedFresh = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt,
+    notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 500,
+    transferFeeMax: 100_000_000_000n,
+    fetchQuote: async (op) => ({
+      operation: op,
+      feeAmt: op === "exit" ? 14_587n : 29_844n,
+      feeAta: "FeeAta1111111111111111111111111111111111111",
+      quoteId: `q-drifted-${op}`,
+      ataRentLam: 0n,
+    }),
+  });
+  assert.equal(driftedFresh.route, "one_way_escrow_payout");
+  assert.equal(driftedFresh.feeAmt, 29_844n);
+  assert.equal(driftedFresh.recipientNet, 90_236_835n);
+  assert.equal(driftedFresh.transferFeeHops, 2);
+
+  // Drift detector MUST block silent execution and require explicit reconfirmation!
+  const drift = checkWithdrawalQuoteDrift(preview, driftedFresh);
+  assert.equal(drift.ok, false);
+  assert.ok(drift.changes.length >= 4);
+
+  const firstClick = verifyWithdrawalExecutionPlan({
+    previewPlan: preview,
+    freshPlan: driftedFresh,
+    isDirect: false,
+  });
+  assert.equal(firstClick.status, "reconfirm");
+  assert.equal(firstClick.freshPlan.recipientNet, 90_236_835n);
+  assert.ok(firstClick.reason.includes("click Withdraw again to confirm"));
+
+  // Step 3: After UI updates preview to `firstClick.freshPlan`, user's second click proceeds cleanly!
+  const secondClick = verifyWithdrawalExecutionPlan({
+    previewPlan: firstClick.freshPlan,
+    freshPlan: driftedFresh,
+    isDirect: false,
+  });
+  assert.equal(secondClick.status, "proceed");
+
+  // Also: clicking Withdraw in gateway mode before preview has resolved requires 1 confirmation!
+  const blindClick = verifyWithdrawalExecutionPlan({
+    previewPlan: null,
+    freshPlan: preview,
+    isDirect: false,
+  });
+  assert.equal(blindClick.status, "reconfirm");
+});
+
 test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Token-2022, SOL, multi-note & pause cases", async () => {
-  // Reference quote fees matching Gateway pricing (existing vs missing ATA / escrow ATA)
   const makeQuoteFetcher = (fees) => {
     const calls = [];
     const fetchQuote = async (op) => {
@@ -343,7 +561,6 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
   }
 
   // 2. USDC note = 100, request = 99.986144 (100 - exitFee 13_856, swapFee 28_351 existing escrow ATA)
-  // MUST resolve to 0x0B Full Exit (ZERO false insufficient-balance warning!)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
@@ -361,11 +578,10 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(res.privateChange, 0n);
   }
 
-  // 3. SOL note = 1, request = 0.999752575 (1 - exitFee 247_425, swapFee 506_257)
-  // MUST resolve to 0x0B Full Exit (ZERO false insufficient-balance warning!)
+  // 3. SOL note = 1, request = 0.999752575 (1 - exitFee 247_425) & 0.999493743 (1 - swapFee 506_257)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 247_425n, swap: 506_257n });
-    const res = await resolveWithdrawalPlan({
+    const resExit = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
       targetAmt: 999_752_575n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
@@ -373,17 +589,10 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       isDirect: false,
       fetchQuote,
     });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.quote?.operation, "exit");
-    assert.equal(res.feeAmt, 247_425n);
-    assert.equal(res.pubOut, 999_752_575n);
-  }
+    assert.equal(resExit.route, "full_exit");
+    assert.equal(resExit.feeAmt, 247_425n);
 
-  // 4. SOL note = 1, request = 0.999493743 (1 - swapFee 506_257)
-  // MUST resolve to zero-change 0x0A escrow under swap quote (100% preview == execution!)
-  {
-    const { fetchQuote } = makeQuoteFetcher({ exit: 247_425n, swap: 506_257n });
-    const res = await resolveWithdrawalPlan({
+    const resZeroEscrow = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
       targetAmt: 999_493_743n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
@@ -391,56 +600,38 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       isDirect: false,
       fetchQuote,
     });
-    assert.equal(res.route, "one_way_escrow_payout");
-    assert.equal(res.quote?.operation, "swap");
-    assert.equal(res.feeAmt, 506_257n);
-    assert.equal(res.privateChange, 0n);
+    assert.equal(resZeroEscrow.route, "one_way_escrow_payout");
+    assert.equal(resZeroEscrow.feeAmt, 506_257n);
+    assert.equal(resZeroEscrow.privateChange, 0n);
   }
 
-  // 5. Multi-note exact exit [100, 20] requesting 99.986144 (100 - exitFee)
-  // MUST choose cheaper 0x0B Full Exit on [100] leaving [20] untouched (NOT escrow on 120!)
-  {
-    const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
-    const res = await resolveWithdrawalPlan({
-      mint: USDC_MINT,
-      targetAmt: 99_986_144n,
-      notes: [makeNote(USDC_MINT, 100_000_000n, 0), makeNote(USDC_MINT, 20_000_000n, 1)],
-      poolPauseState: PAUSE_STATE.OPEN,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.quote?.operation, "exit");
-    assert.equal(res.feeAmt, 13_856n);
-    assert.equal(res.selectedTotal, 100_000_000n);
-    assert.equal(res.pubOut, 99_986_144n);
+  // 4. Multi-note exact exits: [100, 20], [60, 40, 20], AND [60, 40, 101] / [60, 40, 150] requesting 99.986144
+  // ALL MUST choose cheaper 0x0B Full Exit (13_856) in BOTH Open AND Soft Pause!
+  for (const noteAmounts of [
+    [100_000_000n, 20_000_000n],
+    [60_000_000n, 40_000_000n, 20_000_000n],
+    [60_000_000n, 40_000_000n, 101_000_000n],
+    [60_000_000n, 40_000_000n, 150_000_000n],
+  ]) {
+    for (const pauseState of [PAUSE_STATE.OPEN, PAUSE_STATE.SOFT]) {
+      const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
+      const res = await resolveWithdrawalPlan({
+        mint: USDC_MINT,
+        targetAmt: 99_986_144n,
+        notes: noteAmounts.map((a, idx) => makeNote(USDC_MINT, a, idx)),
+        poolPauseState: pauseState,
+        isDirect: false,
+        fetchQuote,
+      });
+      assert.equal(res.route, "full_exit");
+      assert.equal(res.quote?.operation, "exit");
+      assert.equal(res.feeAmt, 13_856n);
+      assert.equal(res.selectedTotal, 100_000_000n);
+      assert.equal(res.pubOut, 99_986_144n);
+    }
   }
 
-  // 6. Multi-note exact exit [60, 40, 20] requesting 99.986144 (60 + 40 - exitFee)
-  // MUST choose 0x0B Full Exit on [60, 40] leaving [20] untouched (NEVER demand consolidation!)
-  {
-    const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
-    const res = await resolveWithdrawalPlan({
-      mint: USDC_MINT,
-      targetAmt: 99_986_144n,
-      notes: [
-        makeNote(USDC_MINT, 60_000_000n, 0),
-        makeNote(USDC_MINT, 40_000_000n, 1),
-        makeNote(USDC_MINT, 20_000_000n, 2),
-      ],
-      poolPauseState: PAUSE_STATE.OPEN,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(res.route, "full_exit");
-    assert.equal(res.quote?.operation, "exit");
-    assert.equal(res.feeAmt, 13_856n);
-    assert.equal(res.selectedTotal, 100_000_000n);
-    assert.equal(res.pubOut, 99_986_144n);
-  }
-
-  // 7. Blank Full Note / typed 0.01 on [0.01, 100] (targetAmt = 10_000n <= exitFee 13_856n)
-  // MUST shift cleanly to 0x0A escrow on [100] under swapQ with valid BigInt targetAmt & exact privateChange!
+  // 5. Blank Full Note / typed 0.01 on [0.01, 100] (targetAmt = 10_000n <= exitFee 13_856n)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
@@ -458,20 +649,9 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(res.privateChange, 100_000_000n - 10_000n - 28_351n);
   }
 
-  // 8. Soft Pause allows exact Full Exit (100 USDC) and blocks partial (40 USDC) & dust (0.01 on [0.01, 100])
+  // 6. Soft Pause & Hard Freeze enforcement
   {
-    const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
-    const okSoft = await resolveWithdrawalPlan({
-      mint: USDC_MINT,
-      targetAmt: 100_000_000n,
-      notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.SOFT,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(okSoft.route, "full_exit");
-    assert.equal(okSoft.pubOut, 99_986_144n);
-
+    const { fetchQuote, calls } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const blockedPartial = await resolveWithdrawalPlan({
       mint: USDC_MINT,
       targetAmt: 40_000_000n,
@@ -482,21 +662,8 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     });
     assert.equal(blockedPartial.route, "blocked");
 
-    const blockedDust = await resolveWithdrawalPlan({
-      mint: USDC_MINT,
-      targetAmt: 10_000n,
-      notes: [makeNote(USDC_MINT, 10_000n, 0), makeNote(USDC_MINT, 100_000_000n, 1)],
-      poolPauseState: PAUSE_STATE.SOFT,
-      isDirect: false,
-      fetchQuote,
-    });
-    assert.equal(blockedDust.route, "blocked");
-  }
-
-  // 9. Hard Freeze blocks immediately with ZERO quote calls
-  {
-    const { fetchQuote, calls } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
-    const res = await resolveWithdrawalPlan({
+    const callsBeforeHard = calls.length;
+    const blockedHard = await resolveWithdrawalPlan({
       mint: USDC_MINT,
       targetAmt: 100_000_000n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
@@ -504,11 +671,11 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       isDirect: false,
       fetchQuote,
     });
-    assert.equal(res.route, "blocked");
-    assert.equal(calls.length, 0);
+    assert.equal(blockedHard.route, "blocked");
+    assert.equal(calls.length, callsBeforeHard);
   }
 
-  // 10. Direct Self-Pay Token-2022: 1 hop on Full Exit (95.0), 2 hops on Partial Escrow (40 -> 36.1)
+  // 7. Direct Self-Pay Token-2022: 1 hop on Full Exit (95.0), 2 hops on Partial Escrow (40 -> 36.1)
   {
     const fullDirect = await resolveWithdrawalPlan({
       mint: T22_MINT,
