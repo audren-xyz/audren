@@ -1,0 +1,19 @@
+name: Deploy Web App
+
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile && CI=1 pnpm --dir packages/sdk build
+      - run: CI=1 pnpm --dir apps/web install --frozen-lockfile && CI=1 pnpm --dir apps/web check
+      - run: python3 idl/verify-idl.py

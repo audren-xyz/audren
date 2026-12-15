@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Open-source self-hostable Cloudflare Worker configuration for the Audren Web App.
+  // To attach a custom domain or private service bindings, copy this file to a gitignored
+  // `wrangler.prod.jsonc` and run `wrangler deploy --config wrangler.prod.jsonc`.
+  "name": "audren-web",
+  "main": "./worker/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "not_found_handling": "404-page",
+    "html_handling": "auto-trailing-slash",
+    "run_worker_first": true
+  }
+}

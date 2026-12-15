@@ -1,0 +1,26 @@
+[package]
+name = "audren-prover"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Audren Post-Quantum Cryptography & Prover Suite (SmallWood+GKR native + WASM 0 B key, RFC 8554 LMS_H10, X-Wing KEM, 24-bit view-tag compact memos, PQ Contact Channels, Bech32m addresses)."
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["xwing"]
+xwing = ["dep:ml-kem", "dep:x25519-dalek", "dep:sha3", "dep:zeroize", "dep:rand"]
+wasm = []
+
+[dependencies]
+audren-core = { path = "../audren-core" }
+audren-stark-core = { path = "../audren-stark-core", features = ["prover"] }
+sha2 = "0.10"
+ml-kem = { version = "0.3.5", features = ["hazmat", "zeroize"], optional = true }
+x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
+sha3 = { version = "0.10.9", optional = true }
+zeroize = { version = "1.9", features = ["derive"], optional = true }
+rand = { version = "0.8.5", default-features = false, features = ["std", "std_rng", "getrandom"], optional = true }

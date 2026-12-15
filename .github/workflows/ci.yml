@@ -1,0 +1,83 @@
+name: Audren CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  zero-drift:
+    name: Zero-Drift, Zero-Curve & Docs Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 idl/verify-idl.py
+      - run: python3 -m py_compile scripts/build-sbf.py idl/generate-idl.py idl/verify-idl.py
+      - run: bash -n scripts/upgrade-program.sh && bash -n scripts/build-mobile-sdks.sh
+
+  rust-sbf-ffi-kotlin:
+    name: Rust Prover, WASM, sBPFv3, LiteSVM, CPI, FFI & Kotlin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.7.1"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Agave / Solana CLI (4.3.0) for sBPFv3 builds
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - run: cargo clippy --manifest-path program/Cargo.toml -- -D warnings
+      - run: cargo clippy --workspace --all-features --tests -- -D warnings
+      - run: python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
+      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
+      - run: cargo test -p audren-core --release
+      - run: cargo test -p audren-stark-core --release --features prover
+      - run: cargo test -p audren-prover --release
+      - run: cargo test -p audren-cpi --release && cargo test -p audren-cpi --no-default-features --release
+      - run: cargo test -p audren-client --release --test conformance_vectors
+      - run: cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
+      - run: cargo test -p audren-ffi --release --test conformance_ffi
+      - run: cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+      - run: cargo build -p audren-ffi --release
+      - run: cd packages/kotlin && gradle test
+
+  swift-sdk:
+    name: Swift (iOS/macOS) SDK Conformance
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - run: cargo build -p audren-ffi --release
+      - run: cd packages/swift && swift test
+
+  typescript-and-web:
+    name: TypeScript SDK & Web App Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile
+      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk test
+      - run: CI=1 pnpm --dir apps/web install --frozen-lockfile
+      - run: CI=1 pnpm --dir apps/web check
+      - run: node --check scripts/live-cluster-e2e.mjs
+      - run: python3 idl/verify-idl.py

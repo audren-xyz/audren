@@ -1,0 +1,104 @@
+import Link from "next/link";
+import { ArrowUpRight } from "lucide-react";
+import { AUDREN, shortHash } from "@/lib/protocol";
+import type { NavSection } from "@/components/SiteHeader";
+
+export function SiteFooter({ current }: { current?: NavSection }) {
+  return (
+    <footer className="site-footer">
+      <div className="container footer-grid">
+        <div className="footer-brand-col">
+          <Link className="brand-mark" href="/" aria-label="Audren home">
+            <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+              <rect width="28" height="28" rx="2" fill="#121210" />
+              <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
+              <rect x="11.5" y="19.2" width="5" height="2" fill="#C83E2B" />
+            </svg>
+            <span className="brand-name">Audren</span>
+          </Link>
+          <p className="footer-tagline">
+            Open-source post-quantum private payments, $0.001 Spending Cards, DeFi swaps, and balance proofs on Solana.
+          </p>
+          <span className="footer-program-link mono">
+            v{AUDREN.version} · {shortHash(AUDREN.programId, 8, 6)}
+          </span>
+        </div>
+
+        <div className="footer-links-group">
+          <h4>Product</h4>
+          <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
+            Open App &amp; Sandbox
+          </Link>
+          <Link href="/demo/?mode=card">Everyday Spending Card</Link>
+          <Link href="/demo/?mode=verify">Verify a balance proof</Link>
+          <Link href="/how-it-works/" aria-current={current === "how-it-works" ? "page" : undefined}>
+            How it works
+          </Link>
+          <Link href="/compare/" aria-current={current === "compare" ? "page" : undefined}>
+            Compare
+          </Link>
+          <Link href="/faq/" aria-current={current === "faq" ? "page" : undefined}>
+            FAQ
+          </Link>
+        </div>
+
+        <div className="footer-links-group">
+          <h4>Developers</h4>
+          <Link href="/developers/" aria-current={current === "developers" ? "page" : undefined}>
+            Start building (4 SDKs)
+          </Link>
+          <Link href="/gateways/" aria-current={current === "gateways" ? "page" : undefined}>
+            Operate a Gateway
+          </Link>
+          <Link href="/architecture/" aria-current={current === "architecture" ? "page" : undefined}>
+            Protocol specification
+          </Link>
+          <a href={AUDREN.githubCore} target="_blank" rel="noreferrer">
+            Protocol source <ArrowUpRight size={12} />
+          </a>
+          <a href={AUDREN.githubGateway} target="_blank" rel="noreferrer">
+            Gateway reference <ArrowUpRight size={12} />
+          </a>
+          <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
+            SDK examples <ArrowUpRight size={12} />
+          </a>
+          <a href="/llms.txt">llms.txt (AI agents)</a>
+          <a href="/llms-full.txt">llms-full.txt (full spec)</a>
+        </div>
+
+        <div className="footer-links-group">
+          <h4>SDKs &amp; Runtime</h4>
+          <Link href="/developers/#typescript">TypeScript (@audren-xyz/sdk)</Link>
+          <Link href="/developers/#rust">Rust &amp; Program CPI</Link>
+          <Link href="/developers/#swift">Swift (iOS / macOS)</Link>
+          <Link href="/developers/#kotlin">Kotlin (Android / JVM)</Link>
+          <Link href="/architecture/#wasm">0 B Setup WASM Prover</Link>
+          <Link href="/gateways/#cloudflare">Cloudflare Workers Gateway</Link>
+        </div>
+
+        <div className="footer-links-group">
+          <h4>Trust &amp; Legal</h4>
+          <Link href="/privacy/" aria-current={current === "privacy" ? "page" : undefined}>
+            Privacy
+          </Link>
+          <Link href="/terms/" aria-current={current === "terms" ? "page" : undefined}>
+            Terms &amp; register
+          </Link>
+          <Link href="/architecture/#quantum-readiness">Quantum readiness</Link>
+          <a href={`${AUDREN.githubCore}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">
+            Security policy <ArrowUpRight size={12} />
+          </a>
+          <a href={AUDREN.cryptoResponseUrl} target="_blank" rel="noreferrer">
+            Post-Quantum Guide <ArrowUpRight size={12} />
+          </a>
+          <a href="/.well-known/security.txt">security.txt</a>
+        </div>
+      </div>
+
+      <div className="container footer-bottom">
+        <span>Audren Protocol · Apache-2.0</span>
+        <span>Zero trusted setup · Pre-audit open-source release</span>
+      </div>
+    </footer>
+  );
+}

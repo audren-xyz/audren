@@ -1,0 +1,138 @@
+export const AUDREN = {
+  name: "Audren",
+  version: "1.0.0",
+  protocolVersion: 1,
+  publishedSdkVersion: "1.8.0",
+  programId: "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De",
+  programSizeBytes: 520_840,
+  programSha256: "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70",
+  wasmBytes: 420_792,
+  wasmSha256: "d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999",
+  mainnetGatewayUrl: "https://gateway.audren.xyz",
+  devnetGatewayUrl: "https://devnet-gateway.audren.xyz",
+  provingKeyBytes: 0,
+  treeDepth: 31,
+  maxBundles: "536,870,912",
+  maxBundlesYearsAt100kDay: "14.7 years",
+  imtDepth: 30,
+  maxNullifiers: "1,073,741,824",
+  escrowShards: 16,
+  cardMaxSpends: 1024,
+  githubCore: "https://github.com/audren-xyz/audren",
+  githubGateway: "https://github.com/audren-xyz/gateway",
+  githubExamples: "https://github.com/audren-xyz/examples",
+  cloudflareDeployGatewayUrl: "https://deploy.workers.cloudflare.com/?url=https://github.com/audren-xyz/gateway/tree/main/cloudflare",
+  architectureDocUrl: "https://github.com/audren-xyz/audren/blob/main/docs/ARCHITECTURE.md",
+  cryptoResponseUrl: "https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md",
+  gatewayApiVersion: "audren-gateway/v1",
+} as const;
+
+export function shortHash(value: string, head = 8, tail = 6): string {
+  if (value.length <= head + tail + 1) return value;
+  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+export interface InstructionRow {
+  tag: string;
+  name: string;
+  lane: "Vault" | "Proof Buffer" | "DeFi" | "Spending Card" | "Governance";
+  cu: string;
+  summary: string;
+}
+
+export const INSTRUCTIONS: readonly InstructionRow[] = [
+  { tag: "0x01", name: "InitPool", lane: "Governance", cu: "~35k", summary: "Initialize the singleton 8,384 B pool account (ledger & KEM pages open on first write or via OpenPage)." },
+  { tag: "0x02", name: "Deposit", lane: "Vault", cu: "~145k", summary: "Shield native SOL, USDC, SPL, or Token-2022 into a private note (1-TX)." },
+  { tag: "0x03", name: "OpenPage", lane: "Vault", cu: "~28k", summary: "Permissionlessly pre-open the next compact ledger or KEM page at 75% fill." },
+  { tag: "0x04", name: "InitOrResetBuf", lane: "Proof Buffer", cu: "~24k", summary: "Create or reset a reusable 36 KB pooled proof buffer." },
+  { tag: "0x05", name: "WriteChunk", lane: "Proof Buffer", cu: "~12k", summary: "Upload a proof chunk (up to 3,600 B per transaction) into a pooled buffer." },
+  { tag: "0x06", name: "InitCommittedBuf", lane: "Proof Buffer", cu: "~25k", summary: "Initialize a SHA-256 chunk-committed proof buffer for trustless uploads." },
+  { tag: "0x07", name: "WriteCommittedChunk", lane: "Proof Buffer", cu: "~18k", summary: "Write a hash-committed proof chunk with strict deduplication." },
+  { tag: "0x08", name: "VerifyAndMintTicket", lane: "Vault", cu: "~1.07M", summary: "Verify a post-quantum SmallWood+GKR spend proof and mint a short-lived ticket." },
+  { tag: "0x09", name: "Transact", lane: "Vault", cu: "~212k", summary: "Consume a verified ticket to privately pay up to 3 outputs with 24-bit view tags." },
+  { tag: "0x0A", name: "ExecViaEscrow", lane: "DeFi", cu: "~281k", summary: "Atomically route a shielded spend through one of 16 shared escrows into Solana DeFi." },
+  { tag: "0x0B", name: "Exit", lane: "Vault", cu: "~1.13M", summary: "Fused verify + withdrawal with atomic WSOL unwrap; stays open during soft pause." },
+  { tag: "0x0C", name: "CloseProofBuf", lane: "Proof Buffer", cu: "~14k", summary: "Close an unused proof buffer and reclaim 100% of its Solana rent." },
+  { tag: "0x0D", name: "CloseTicket", lane: "Proof Buffer", cu: "~12k", summary: "Reclaim rent from an expired ticket after 300 slots (~64 seconds)." },
+  { tag: "0x0E", name: "RegisterKemKey", lane: "Vault", cu: "~22k", summary: "Register your X-Wing public key on-chain so senders only need your short aud1… address." },
+  { tag: "0x0F", name: "InitVaultGuard", lane: "Governance", cu: "~24k", summary: "Configure per-mint single-transaction and rolling-window outflow limits." },
+  { tag: "0x10", name: "SetPaused", lane: "Governance", cu: "~18k", summary: "Guardian escalation-only soft pause (exits remain open) or authority unpause." },
+  { tag: "0x11", name: "UpdatePool", lane: "Governance", cu: "~25k", summary: "Timelocked authority handover, guardian rotation, or vault guard updates." },
+  { tag: "0x12", name: "InitCard", lane: "Spending Card", cu: "~42k", summary: "Create an Everyday Spending Card (1,024 hash-based one-time spends + recovery hash)." },
+  { tag: "0x13", name: "CardPay", lane: "Spending Card", cu: "~89k", summary: "1-TX ~$0.001 everyday payment authorized by RFC 8554 LMS_H10." },
+  { tag: "0x14", name: "CardSwap", lane: "Spending Card", cu: "~109k", summary: "1-TX everyday card swap (~93% compute budget free for DEX routes)." },
+  { tag: "0x15", name: "CardSweepClose", lane: "Spending Card", cu: "~125k", summary: "Close a Spending Card and return every remaining cent privately to your Vault." },
+  { tag: "0x16", name: "EmergencySweepCard", lane: "Spending Card", cu: "~130k", summary: "Lost-phone recovery: sweep a card back into your Vault using your backup seed." },
+] as const;
+
+export interface AccountRow {
+  name: string;
+  magic: string;
+  seed: string;
+  bytes: string;
+  purpose: string;
+}
+
+export const ACCOUNTS: readonly AccountRow[] = [
+  { name: "PoolState", magic: "AUDRPOOL", seed: "audren_pool", bytes: "8,384 B", purpose: "Depth-31 commitment frontier, Depth-30 nullifier frontier, 192-root history, and governance state." },
+  { name: "CompactLedgerPage", magic: "AUDRLEDG", seed: "audren_ledger + seq", bytes: "10,240 B", purpose: "Packed commitments, nullifiers, and 13–21 B memos readable via ordinary Solana RPC." },
+  { name: "KemPage", magic: "AUDRKEMP", seed: "audren_kem + seq", bytes: "10,240 B", purpose: "First-contact X-Wing ciphertexts (1,129 B each; 9 per page, zero cost on repeat contacts)." },
+  { name: "VaultGuard", magic: "AUDRGRD0", seed: "audren_guard + mint", bytes: "48 B", purpose: "Per-mint outflow rate-limiter enforced across every withdrawal and escrow leg." },
+  { name: "KemKeyRegistry", magic: "AUDRKREG", seed: "audren_kem_key + id", bytes: "1,224 B", purpose: "Optional on-chain X-Wing key directory enabling short aud1… compact addresses." },
+  { name: "CardState", magic: "AUDRCARD", seed: "audren_card + root + i + rec", bytes: "128 B", purpose: "Everyday 1-TX $0.001 Spending Card state (LMS_H10 root, 1,024-spend replay counter, permanent tombstone on close, lost-phone recovery hash)." },
+  { name: "ProofBuffer", magic: "AUDRPBUF", seed: "keypair / pooled", bytes: "36,048 B", purpose: "Reusable pooled buffer for multi-chunk post-quantum proof uploads (~0.0932 SOL refundable rent)." },
+  { name: "CommittedBuffer", magic: "AUDRCBUF", seed: "keypair", bytes: "36,432 B", purpose: "Hash-committed proof buffer (432 B header + payload) for trustless parallel chunk uploading." },
+  { name: "VerifiedTicket", magic: "AUDRTCKT", seed: "audren_ticket + owner + nonce", bytes: "360 B", purpose: "Short-lived (<=300-slot) authorization ticket consumed atomically by Transact or ExecViaEscrow." },
+] as const;
+
+export interface QuantumRow {
+  layer: string;
+  primitive: string;
+  status: "Post-Quantum" | "Hybrid PQ" | "Solana L1";
+  notes: string;
+}
+
+export const QUANTUM_MATRIX: readonly QuantumRow[] = [
+  {
+    layer: "Note ownership & nullifiers",
+    primitive: "Poseidon2-KB(t=16) over KoalaBear",
+    status: "Post-Quantum",
+    notes: "Pure hash-based key derivation and nullifiers. Zero elliptic curves.",
+  },
+  {
+    layer: "Shielded Vault spend proofs",
+    primitive: "SmallWood+GKR (SW128-DB) · 0 B setup",
+    status: "Post-Quantum",
+    notes: "Pure hash-based polynomial commitments & sumcheck. Zero trusted setup ceremony, zero curves, zero lattices.",
+  },
+  {
+    layer: "Everyday Spending Cards",
+    primitive: "RFC 8554 LMS_H10 (SHA-256)",
+    status: "Post-Quantum",
+    notes: "Stateful hash-based one-time signatures (1,024 spends per card, 1 TX, ~$0.001).",
+  },
+  {
+    layer: "First-contact recipient memos",
+    primitive: "IETF X-Wing (ML-KEM-768 + X25519)",
+    status: "Hybrid PQ",
+    notes: "Protects today’s recorded memos against harvest-now, decrypt-later attacks.",
+  },
+  {
+    layer: "Repeat contacts & self-memos",
+    primitive: "SHA-256 symmetric stream + 24-bit view tag",
+    status: "Post-Quantum",
+    notes: "Derives fresh 13-byte encrypted memos with zero extra KEM bytes per payment.",
+  },
+  {
+    layer: "Nullifier non-membership",
+    primitive: "Depth-30 SHA-256 Indexed Merkle Tree",
+    status: "Post-Quantum",
+    notes: "Replaces per-spend accounts with 1.07 billion hash-authenticated nullifier slots.",
+  },
+  {
+    layer: "Solana outer transaction signature",
+    primitive: "Solana Ed25519 envelope",
+    status: "Solana L1",
+    notes: "Solana validators currently authenticate outer transactions with Ed25519. Audren itself introduces zero curve dependencies.",
+  },
+] as const;

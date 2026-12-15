@@ -1,0 +1,42 @@
+[package]
+name = "audren"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Audren — Clean-Slate Post-Quantum, Zero-Indexer gMA-Native Solana sBPFv3 Shielded Protocol (SmallWood+GKR + RFC 8554 LMS_H10)."
+
+[lib]
+name = "audren"
+crate-type = ["cdylib"]
+
+[dependencies]
+audren-core = { path = "../crates/audren-core" }
+audren-stark-core = { path = "../crates/audren-stark-core", default-features = false }
+pinocchio = { version = "=0.12.0", default-features = false, features = ["copy", "cpi", "sha2"] }
+pinocchio-system = "=0.7.1"
+
+[target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
+solana-address = { version = "2", features = ["curve25519"] }
+solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
+
+[workspace]
+resolver = "2"
+members = ["."]
+
+[workspace.metadata.cli]
+solana = "4.3.0"
+
+[profile.release]
+overflow-checks = false
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[profile.dev]
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_arch, values("bpf"))'] }

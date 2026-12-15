@@ -1,0 +1,718 @@
+/* Privacy perspectives and transaction receipts */
+
+.lensCard {
+  border-radius: 6px;
+  background: #faf8f3;
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  transition: background 0.24s ease, color 0.24s ease;
+}
+
+.lensCard[data-lens='chain'] {
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+}
+
+.lensBarRow {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.lensBarLeft {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.lensKicker {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--vault, #184433);
+  white-space: nowrap;
+}
+
+.lensCard[data-lens='chain'] .lensKicker {
+  color: #8ee0be;
+}
+
+.lensHint {
+  font-size: 13px;
+  color: var(--muted, #6f6a60);
+}
+
+.lensCard[data-lens='chain'] .lensHint {
+  color: rgba(244, 241, 234, 0.76);
+}
+
+.lensBarRight {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.lensTabs {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, auto));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 6px;
+  background: #ebe7dc;
+}
+
+.lensCard[data-lens='chain'] .lensTabs {
+  background: rgba(244, 241, 234, 0.1);
+}
+
+.lensBtn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-secondary, #434039);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.lensBtn:hover:not([aria-pressed='true']) {
+  background: rgba(250, 248, 243, 0.72);
+  color: var(--ink, #121210);
+}
+
+.lensBtn[aria-pressed='true'] {
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+}
+
+.lensCard[data-lens='chain'] .lensBtn {
+  color: rgba(244, 241, 234, 0.74);
+}
+
+.lensCard[data-lens='chain'] .lensBtn:hover:not([aria-pressed='true']) {
+  background: rgba(244, 241, 234, 0.12);
+  color: var(--paper, #f4f1ea);
+}
+
+.lensCard[data-lens='chain'] .lensBtn[aria-pressed='true'] {
+  background: var(--paper, #f4f1ea);
+  color: var(--carbon, #121210);
+}
+
+.lensExpandBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 11px;
+  border: 0;
+  border-radius: 4px;
+  background: #e8efe8;
+  color: var(--vault, #184433);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.lensExpandBtn:hover {
+  background: var(--vault, #184433);
+  color: var(--paper, #f4f1ea);
+}
+
+.lensCard[data-lens='chain'] .lensExpandBtn {
+  background: rgba(142, 224, 190, 0.16);
+  color: #8ee0be;
+}
+
+.lensCard[data-lens='chain'] .lensExpandBtn:hover {
+  background: #8ee0be;
+  color: var(--carbon, #121210);
+}
+
+.lensBody {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(22, 22, 20, 0.09);
+  animation: lensFade 0.24s ease both;
+}
+
+.lensCard[data-lens='chain'] .lensBody {
+  border-top-color: rgba(244, 241, 234, 0.12);
+}
+
+.lensTitle {
+  font-family: var(--font-serif), Georgia, serif;
+  font-size: 22px;
+  font-weight: 400;
+  line-height: 1.24;
+  letter-spacing: -0.008em;
+  color: var(--ink, #121210);
+  margin: 0;
+}
+
+.lensCard[data-lens='chain'] .lensTitle {
+  color: var(--paper, #f4f1ea);
+}
+
+.lensSummary {
+  margin: 0;
+  font-size: 14px;
+  max-width: 78ch;
+  line-height: 1.54;
+  color: var(--ink-secondary, #434039);
+}
+
+.lensCard[data-lens='chain'] .lensSummary {
+  color: rgba(244, 241, 234, 0.84);
+}
+
+.lensSplit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@keyframes lensFade {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.lensCol {
+  border-radius: 5px;
+  padding: 11px 13px;
+  background: #f0ebe0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.lensColHidden {
+  background: #e8efe8;
+}
+
+.lensCard[data-lens='chain'] .lensCol {
+  background: rgba(244, 241, 234, 0.08);
+}
+
+.lensCard[data-lens='chain'] .lensColHidden {
+  background: rgba(142, 224, 190, 0.11);
+}
+
+.lensColHead {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink, #121210);
+}
+
+.lensColHidden .lensColHead {
+  color: var(--vault, #184433);
+}
+
+.lensCard[data-lens='chain'] .lensColHead {
+  color: #f4f1ea;
+}
+
+.lensCard[data-lens='chain'] .lensColHidden .lensColHead {
+  color: #8ee0be;
+}
+
+.lensList {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.46;
+  color: var(--ink-secondary, #434039);
+}
+
+.lensCard[data-lens='chain'] .lensList {
+  color: rgba(244, 241, 234, 0.84);
+}
+
+.lensList li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(22, 22, 20, 0.08);
+  flex-wrap: wrap;
+}
+
+.lensCard[data-lens='chain'] .lensList li {
+  border-top-color: rgba(244, 241, 234, 0.11);
+}
+
+.lensList li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.lensVal {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--ink, #121210);
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+.lensCard[data-lens='chain'] .lensVal {
+  color: #f4f1ea;
+}
+
+.lensBar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 3px;
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.lensCard[data-lens='chain'] .lensBar {
+  background: rgba(142, 224, 190, 0.18);
+  color: #8ee0be;
+}
+
+.lensLinks {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  font-size: 12.5px;
+}
+
+.lensExtLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--vault, #184433);
+  font-weight: 500;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+
+.lensCard[data-lens='chain'] .lensExtLink {
+  color: #8ee0be;
+}
+
+/* ---- Live Post-Transaction Animated Storyboard ("What You Did vs Solscan") ---- */
+
+.storyCard {
+  overflow-wrap: anywhere;
+  border-radius: 6px;
+  background: #f0ebe0;
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+  animation: lensFade 0.28s ease both;
+}
+
+.storyHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.storyHeadRight {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.storyTitleWrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.storyKicker {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--vault, #184433);
+}
+
+.storyTitle {
+  margin: 0;
+  font-family: var(--font-serif), Georgia, serif;
+  font-size: 18px;
+  font-weight: 500;
+  line-height: 1.24;
+  color: var(--ink, #121210);
+}
+
+.storyFlow {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.storyNode {
+  border-radius: 5px;
+  padding: 10px 12px;
+  background: #faf8f3;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  border-top: 2px solid var(--vault, #184433);
+  animation: nodeReveal 0.42s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.storyNode[data-step='1'] {
+  animation-delay: 0.25s;
+}
+
+.storyNode[data-step='2'] {
+  animation-delay: 0.52s;
+}
+
+@keyframes nodeReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.storyNode[data-tone='public'] {
+  border-top-color: #6e4928;
+}
+
+.storyNode[data-tone='sealed'] {
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+  border-top-color: #8ee0be;
+}
+
+.storyNodeStep {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 11px;
+  color: var(--muted, #6f6a60);
+}
+
+.storyNode[data-tone='sealed'] .storyNodeStep {
+  color: #8ee0be;
+}
+
+.storyNodeTitle {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink, #121210);
+}
+
+.storyNode[data-tone='sealed'] .storyNodeTitle {
+  color: var(--paper, #f4f1ea);
+}
+
+.storyNodeDesc {
+  font-size: 12.5px;
+  line-height: 1.44;
+  color: var(--ink-secondary, #434039);
+}
+
+.storyNode[data-tone='sealed'] .storyNodeDesc {
+  color: rgba(244, 241, 234, 0.8);
+}
+
+.storyCompare {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.storyPane {
+  border-radius: 5px;
+  padding: 11px 13px;
+  background: #faf8f3;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.storyPaneObserver {
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+}
+
+.storyPaneHead {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--vault, #184433);
+}
+
+.storyPaneObserver .storyPaneHead {
+  color: #8ee0be;
+}
+
+.storyPane p {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-secondary, #434039);
+}
+
+.storyPaneObserver p {
+  color: rgba(244, 241, 234, 0.84);
+}
+
+.xrayRows {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(244, 241, 234, 0.12);
+}
+
+.xrayRow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: rgba(244, 241, 234, 0.72);
+  flex-wrap: wrap;
+}
+
+.xrayChip {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 3px;
+}
+
+.xrayChip[data-kind='hidden'] {
+  background: rgba(142, 224, 190, 0.18);
+  color: #8ee0be;
+}
+
+.xrayChip[data-kind='public'] {
+  background: rgba(240, 201, 135, 0.18);
+  color: #f0c987;
+}
+
+.storyActions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---- DeFi / Earn Protocol Cards ---- */
+
+.defiStack {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.defiCard {
+  border-radius: 6px;
+  background: #f0ebe0;
+  padding: 15px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.defiCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.defiCardTitle {
+  margin: 0;
+  font-family: var(--font-serif), Georgia, serif;
+  font-size: 18px;
+  font-weight: 500;
+  color: var(--ink, #121210);
+}
+
+.defiMetaPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 4px;
+  background: #e8efe8;
+  color: var(--vault, #184433);
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.defiActionGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.defiActionBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 9px 12px;
+  border: 0;
+  border-radius: 5px;
+  background: #faf8f3;
+  color: var(--ink, #121210);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.defiActionBtn:hover:not([aria-pressed='true']) {
+  background: #e5dfd1;
+}
+
+.defiActionBtn[aria-pressed='true'] {
+  background: var(--vault, #184433);
+  color: var(--paper, #f4f1ea);
+}
+
+.defiActionLabel {
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.25;
+}
+
+.defiActionPair {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 12px;
+  color: var(--muted, #6f6a60);
+}
+
+.defiActionBtn[aria-pressed='true'] .defiActionPair {
+  color: rgba(244, 241, 234, 0.8);
+}
+
+.defiQuickGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.defiQuickBtn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 11px 13px;
+  border: 0;
+  border-radius: 5px;
+  background: #faf8f3;
+  color: var(--ink, #121210);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.defiQuickBtn:hover {
+  background: var(--carbon, #121210);
+  color: var(--paper, #f4f1ea);
+}
+
+.defiQuickBtn span:first-child {
+  font-size: 13.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.defiQuickBtn span:last-child {
+  font-size: 12.5px;
+  color: var(--muted, #6f6a60);
+}
+
+.defiQuickBtn:hover span:last-child {
+  color: rgba(244, 241, 234, 0.78);
+}
+
+@media (max-width: 820px) {
+  .lensBtn,
+  .lensExpandBtn {
+    min-height: 44px;
+  }
+
+  .lensTabs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+  }
+
+  .lensBarRight {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .lensSplit,
+  .storyFlow,
+  .storyCompare,
+  .defiQuickGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 560px) {
+  .defiActionGrid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .lensBody,
+  .storyCard,
+  .storyNode {
+    animation: none;
+  }
+}

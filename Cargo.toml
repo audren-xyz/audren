@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/audren-core",
+    "crates/audren-stark-core",
+    "crates/audren-prover",
+    "crates/audren-cpi",
+    "crates/audren-client",
+    "crates/audren-ffi",
+]
+exclude = [
+    "program",
+    "tests/mock-router",
+    "tests/mock-hook",
+    "tests/mock-cpi-caller",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/audren-xyz/audren"
+homepage = "https://audren.xyz"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

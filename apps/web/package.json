@@ -1,0 +1,43 @@
+{
+  "name": "audren-web",
+  "version": "1.0.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "next dev --port 3040",
+    "build": "next build",
+    "lint": "node --max-old-space-size=6144 ./node_modules/eslint/bin/eslint.js .",
+    "typecheck": "node --max-old-space-size=6144 ./node_modules/typescript/bin/tsc --noEmit",
+    "check": "pnpm typecheck && pnpm lint && pnpm build",
+    "deploy": "pnpm check && wrangler deploy",
+    "deploy:dry-run": "wrangler deploy --dry-run --outdir dist-worker"
+  },
+  "dependencies": {
+    "@audren-xyz/sdk": "file:../../packages/sdk",
+    "@noble/hashes": "^2.4.0",
+    "lucide-react": "^1.80.0",
+    "next": "16.4.6",
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250401.0",
+    "@tailwindcss/postcss": "^4.3.3",
+    "@types/node": "^24.19.4",
+    "@types/react": "^19.3.1",
+    "@types/react-dom": "^19.2.3",
+    "eslint": "^9.39.5",
+    "eslint-config-next": "16.4.6",
+    "tailwindcss": "^4.3.3",
+    "typescript": "5.9.3",
+    "wrangler": "^4.166.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+[package]
+name = "audren-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Zero-dependency #![no_std] single source of truth for Audren wire layouts, PDAs, opcodes, domain separators, and error codes."
+
+[dependencies]

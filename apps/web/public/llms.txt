@@ -1,0 +1,15 @@
+# Audren (v1.0.0 · PROTOCOL_VERSION = 1)
+
+> Open-source post-quantum privacy protocol on Solana. Shielded Vault (SmallWood+GKR zero-setup hash-based proofs over KoalaBear Poseidon2, 0 B proving key), 1-TX ~$0.001 Everyday Spending Cards (RFC 8554 LMS_H10), hybrid PQ X-Wing + 24-bit view-tag Contact Channels, 16-shard DeFi CPI (ExecViaEscrow), and direct Solana RPC recovery with zero required indexer.
+
+## Key Links
+- Live App & Browser WASM Sandbox: https://audren.xyz/demo/
+- How It Works (Animated Guide): https://audren.xyz/how-it-works/
+- Protocol Specification & Opcodes: https://audren.xyz/architecture/
+- Developers & 4 SDKs (TS, Rust, Swift, Kotlin, Program CPI): https://audren.xyz/developers/
+- Operate a Zero-Database Gateway (Cloudflare Workers / Node): https://audren.xyz/gateways/
+- Full Technical Reference for AI Agents: https://audren.xyz/llms-full.txt
+- Source Repositories:
+  - Core Protocol, Program & 4 SDKs: https://github.com/audren-xyz/audren
+  - Standalone Gateway (audren-gateway/v1): https://github.com/audren-xyz/gateway
+  - Four-Language Runnable Examples: https://github.com/audren-xyz/examples

@@ -1,0 +1,18 @@
+name: Verify Production Assets
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 idl/verify-idl.py
+      - name: Verify live audren.xyz WASM digest & live Gateways
+        run: |
+          EXPECTED=$(sha256sum apps/web/public/wasm/audren_prover.wasm | awk '{print $1}')
+          LIVE=$(curl -fsSL https://audren.xyz/wasm/audren_prover.wasm | sha256sum | awk '{print $1}')
+          test "$EXPECTED" = "$LIVE"
+          curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ok":true'
+          curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ok":true'

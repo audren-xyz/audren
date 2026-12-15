@@ -1,0 +1,86 @@
+{
+  "name": "@audren-xyz/sdk",
+  "version": "1.8.0",
+  "type": "module",
+  "sideEffects": false,
+  "description": "TypeScript SDK for Audren — clean-slate post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (SmallWood+GKR, 0 B proving key), zero required off-chain indexer (gMA-native), X-Wing + 24-bit view-tag PQ Contact Channels, 16-shard DeFi CPI, and 1-TX $0.001 RFC 8554 LMS_H10 Spending Cards.",
+  "homepage": "https://audren.xyz",
+  "bugs": {
+    "url": "https://github.com/audren-xyz/audren/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/audren-xyz/audren.git",
+    "directory": "packages/sdk"
+  },
+  "keywords": [
+    "solana",
+    "audren",
+    "privacy",
+    "post-quantum",
+    "smallwood",
+    "gkr",
+    "stark",
+    "x-wing",
+    "lms",
+    "poseidon2",
+    "wasm",
+    "defi"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./prover": {
+      "types": "./dist/prover-entry.d.ts",
+      "import": "./dist/prover-entry.js",
+      "default": "./dist/prover-entry.js"
+    },
+    "./idl": {
+      "types": "./dist/idl.d.ts",
+      "import": "./dist/idl.js",
+      "default": "./dist/idl.js"
+    },
+    "./worker": {
+      "types": "./dist/worker-entry.d.ts",
+      "import": "./dist/worker-entry.js",
+      "default": "./dist/worker-entry.js"
+    },
+    "./prover-worker.js": "./dist/prover-worker.js",
+    "./wasm/audren_prover.wasm": "./wasm/audren_prover.wasm",
+    "./idl/codama.json": "./idl/audren.codama.json",
+    "./idl/anchor.json": "./idl/audren.anchor.json"
+  },
+  "dependencies": {
+    "@noble/curves": "^2.4.0",
+    "@noble/hashes": "^2.4.0",
+    "@noble/post-quantum": "^0.8.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "pnpm build && node --test test/*.test.mjs",
+    "prepack": "pnpm build"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "idl",
+    "wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "license": "Apache-2.0",
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

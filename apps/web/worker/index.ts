@@ -1,0 +1,137 @@
+export interface Env {
+  ASSETS: { fetch(request: Request): Promise<Response> };
+  MAINNET_RPC_URL?: string;
+  DEVNET_RPC_URL?: string;
+  JUPITER_API_URL?: string;
+  JUPITER_API_KEY?: string;
+}
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+  "x-frame-options": "DENY",
+  "permissions-policy": "camera=(), microphone=(), geolocation=()",
+};
+
+const ALLOWED_RPC_METHODS = new Set([
+  "getAccountInfo",
+  "getMultipleAccounts",
+  "getLatestBlockhash",
+  "getBalance",
+  "getSlot",
+  "getMinimumBalanceForRentExemption",
+  "sendTransaction",
+  "simulateTransaction",
+  "getSignatureStatuses",
+  "getTokenAccountBalance",
+  "getTokenAccountsByOwner",
+]);
+
+function jsonError(message: string, status: number): Response {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "content-type": "application/json", ...SECURITY_HEADERS },
+  });
+}
+
+async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Response> {
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "access-control-allow-origin": "*",
+        "access-control-allow-methods": "POST,OPTIONS",
+        "access-control-allow-headers": "content-type",
+      },
+    });
+  }
+  if (request.method !== "POST") return jsonError("Method not allowed", 405);
+  const bodyText = await request.text();
+  if (bodyText.length > 256 * 1024) return jsonError("RPC payload too large", 413);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return jsonError("Invalid JSON-RPC payload", 400);
+  }
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  if (items.length === 0 || items.length > 10) return jsonError("Invalid RPC batch size", 400);
+  for (const item of items) {
+    const method = typeof item === "object" && item !== null ? (item as { method?: unknown }).method : null;
+    if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
+      return jsonError(`RPC method not allowlisted: ${String(method)}`, 403);
+    }
+  }
+  const upstream = await fetch(upstreamUrl, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: bodyText,
+  });
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      ...SECURITY_HEADERS,
+    },
+  });
+}
+
+async function handleJupiterProxy(request: Request, env: Env, kind: "quote" | "swap-instructions"): Promise<Response> {
+  const base = (env.JUPITER_API_URL?.trim() || "https://lite-api.jup.ag/swap/v1").replace(/\/+$/, "");
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (env.JUPITER_API_KEY?.trim()) headers["x-api-key"] = env.JUPITER_API_KEY.trim();
+
+  if (kind === "quote") {
+    if (request.method !== "GET") return jsonError("Method not allowed", 405);
+    const url = new URL(request.url);
+    const upstream = await fetch(`${base}/quote${url.search}`, { headers });
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: { "content-type": "application/json", "cache-control": "no-store", ...SECURITY_HEADERS },
+    });
+  }
+  if (request.method !== "POST") return jsonError("Method not allowed", 405);
+  const bodyText = await request.text();
+  if (bodyText.length > 256 * 1024) return jsonError("Payload too large", 413);
+  const upstream = await fetch(`${base}/swap-instructions`, { method: "POST", headers, body: bodyText });
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: { "content-type": "application/json", "cache-control": "no-store", ...SECURITY_HEADERS },
+  });
+}
+
+const worker = {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/api/rpc/mainnet") {
+      return handleRpcProxy(request, env.MAINNET_RPC_URL?.trim() || "https://api.mainnet-beta.solana.com");
+    }
+    if (url.pathname === "/api/rpc/devnet") {
+      return handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com");
+    }
+    if (url.pathname === "/api/jupiter/quote") {
+      return handleJupiterProxy(request, env, "quote");
+    }
+    if (url.pathname === "/api/jupiter/swap-instructions") {
+      return handleJupiterProxy(request, env, "swap-instructions");
+    }
+
+    const assetResponse = await env.ASSETS.fetch(request);
+    const headers = new Headers(assetResponse.headers);
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
+      headers.set(k, v);
+    }
+    if (url.pathname.startsWith("/wasm/")) {
+      headers.set("cache-control", "public, max-age=31536000, immutable");
+    }
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
+  },
+};
+
+export default worker;

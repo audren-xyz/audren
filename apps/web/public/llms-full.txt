@@ -1,0 +1,28 @@
+# Audren — Complete Technical Reference (v1.0.0, PROTOCOL_VERSION = 1)
+
+## 1. Cryptographic Posture (Radical Honesty)
+- **Vault spend soundness:** Pure hash-based SmallWood+GKR (`SW128-DB`) over KoalaBear (`p = 2^31 - 2^24 + 1`) `Poseidon2-KB(t=16)`. Zero elliptic curves, zero lattices, zero trusted setup (`0 B` proving key).
+- **Everyday Spending Cards:** Stateful hash-based `RFC 8554 LMS_H10` (`1,024` spends/card, 1 TX, `~$0.001`, `~89k CU`, 2-step lost-phone preimage recovery).
+- **Confidentiality:** Hybrid post-quantum IETF X-Wing (`ML-KEM-768 + X25519`) for first-contact handshakes + SHA-256 symmetric stream + 24-bit view-tag Contact Channels (`13 B` repeat memos, `21 B` deposit memos).
+- **Solana L1 envelope:** Solana validators currently authenticate outer transactions with Ed25519; Audren itself introduces zero curve dependencies and is ready for native post-quantum Solana signers.
+
+## 2. Canonical Geometry & Verified Artifacts
+- Program ID: `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
+- `audren.so` (sBPFv3): `520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`, `0` curve syscalls
+- `audren_prover.wasm`: `420,792 B`, SHA-256 `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999`, `0 B` proving key
+- Commitment tree: Depth `31` (`536,870,912` 4-leaf bundles = `14.7 years` at `100,000` ops/day)
+- Nullifier Indexed Merkle Tree (IMT): Depth `30` (`1,073,741,824` nullifiers; zero per-spend nullifier accounts)
+- Escrows: `16` sharded system-owned escrow PDAs (`audren_escrow` shards `0..16`)
+- PDA Seeds: `audren_pool`, `audren_ledger`, `audren_kem`, `audren_guard`, `audren_kem_key`, `audren_card`, `audren_ticket`, `audren_vault`, `audren_escrow`, `audren_unwrap`, `audren_sink`, `audren_drain`
+- Account Magics: `AUDRPOOL`, `AUDRLEDG`, `AUDRKEMP`, `AUDRGRD0`, `AUDRKREG`, `AUDRCARD`, `AUDRPBUF`, `AUDRCBUF`, `AUDRTCKT`
+- Domain Separators: `audren/pq/*`
+- Instructions: 22 contiguous tags `0x01..=0x16` (fail-closed `7000 InvalidInstruction`)
+- Errors: `AudrenError` codes `7000..=7047`
+
+## 3. SDKs & Gateway
+- TypeScript: `@audren-xyz/sdk@1.8.0` (`.`, `/prover`, `/idl`, `/worker`)
+- Rust: `audren-client@1.0.0`, `audren-core@1.0.0`, `audren-stark-core@1.0.0`, `audren-prover@1.0.0`, `#![no_std]` `audren-cpi@1.0.0`
+- Swift (iOS/macOS): `AudrenSDK` via UniFFI `0.32.2`
+- Kotlin (Android/JVM): `xyz.audren.sdk` (`1.0.0`) via UniFFI `0.32.2`
+- Standalone Gateway: `audren-gateway/v1` (`/v1/info`, `/v1/health`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault`, `/v1/relay/card`) running on Cloudflare Workers (`~26.5 KiB` gzipped, zero database) or Node 22+.
+- Live Endpoints: Web App & Sandbox `https://audren.xyz` · Mainnet Gateway `https://gateway.audren.xyz` · Devnet Gateway `https://devnet-gateway.audren.xyz` · Pool `#0` PDA `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a` (Mainnet slot `481823051`).

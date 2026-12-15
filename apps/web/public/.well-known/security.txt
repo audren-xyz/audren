@@ -1,0 +1,5 @@
+Contact: https://github.com/audren-xyz/audren/security/advisories/new
+Policy: https://github.com/audren-xyz/audren/blob/main/SECURITY.md
+Preferred-Languages: en
+Canonical: https://audren.xyz/.well-known/security.txt
+Expires: 2027-12-31T23:59:59.000Z

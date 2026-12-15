@@ -1,0 +1,91 @@
+# Audren
+
+**Open-source post-quantum private payments, $0.001 Everyday Spending Cards, atomic Solana DeFi, and zero-knowledge proof of holdings.**
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-184433.svg)](LICENSE)
+[![Protocol: v1.0.0](https://img.shields.io/badge/protocol-v1.0.0-121210.svg)](idl/audren.codama.json)
+[![Proving Key: 0 B](https://img.shields.io/badge/trusted%20setup-0%20B%20transparent-184433.svg)](docs/CRYPTOGRAPHIC_RESPONSE.md)
+
+> **Cryptographic Posture (Radical Honesty):** Pure hash-based note ownership (`Poseidon2-KB`), pure hash-based spend soundness (`SmallWood+GKR`, `0 B` trusted setup, zero elliptic curves, zero lattices), pure hash-based Everyday Spending Cards (`RFC 8554 LMS_H10`), hybrid post-quantum first-contact confidentiality (`IETF X-Wing`), and post-quantum symmetric repeat Contact Channels (`13 B` memos). Solana’s outer transaction envelope currently uses Ed25519 until L1 activates native post-quantum signers.
+
+---
+
+## Why Audren
+
+Audren pairs two complementary lanes derived deterministically from **one 32-byte recovery seed**:
+
+1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount; repeat payments drop to `~$0.08` (`13 B` memo via PQ Contact Channels); atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`); and offline Mode 3 proofs let you prove minimum holdings (`≥ 20 SOL`, `≥ 10,000 USDC`) without revealing your wallet or exact balance.
+2. **Everyday Spending Card (`0x12`–`0x16`):** Load pocket money once from your private Vault, then pay `$5` for coffee or execute small swaps in **1 Solana transaction** for **`~$0.001`** (`~89k CU`, `0 B` pool page growth, `1,024` hash-based one-time spends per card, and 2-step lost-phone recovery back into your Vault).
+3. **Direct Solana RPC Recovery:** Wallets and non-custodial Gateways read compact `10,240 B` on-chain ledger pages directly via standard Solana `getMultipleAccounts` (`gMA`) and filter records with 24-bit view tags (`1 in 16.7M` filter)—restoring your entire Vault, contacts, and Spending Cards on any new phone with zero proprietary database or indexer.
+
+---
+
+## Typical Costs & Measured Compute (`audren.so` · sBPFv3)
+
+| Operation | Transactions | Measured Compute | Typical Network Cost | Notes |
+|---|---:|---:|---:|---|
+| Everyday Spending Card tap (`0x13 CardPay`) | 1 TX | `88,815 CU` | `~$0.001` | RFC 8554 `LMS_H10`, `0 B` ledger growth |
+| Everyday Spending Card swap (`0x14 CardSwap`) | 1 TX | `109,252 CU` | `~$0.001` | `~92.2%` CU free for DEX routes |
+| Vault Deposit (`0x02 Deposit`) | 1 TX | `~145,000 CU` | `~$0.03` | Native SOL, USDC, SPL, Token-2022 |
+| Vault Full Exit (`0x0B Exit`) | Chunked + 1 | `1,130,842 CU` | `~$0.035` | Atomic WSOL unwrap; stays open under soft pause |
+| Private Vault Transfer (`0x09 Transact`, repeat contact) | Chunked + 1 | `212,311 CU` | `~$0.08` | `13 B` encrypted memo (`0 B` extra KEM) |
+| Atomic DeFi Escrow Swap (`0x0A ExecViaEscrow`) | Chunked + 1 | `281,324 CU` | `~$0.08` | 16 escrow shards, `~80%` CU free for Jupiter/Kamino |
+| PQ Proof Verification (`0x08 VerifyAndMintTicket`) | Tail + verify | `1,074,207 CU` | Included above | Depth-31 `SmallWood+GKR` (`0 B` setup) |
+
+---
+
+## Repository Architecture
+
+| Path | Description |
+|---|---|
+| [`program/`](program/) | `#![no_std]` Pinocchio sBPFv3 Solana program (`520,840 B`, `0` curve syscalls, 22 instructions `0x01..=0x16`, Program ID `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`) |
+| [`crates/audren-core/`](crates/audren-core/) | Zero-dependency `#![no_std]` wire SSOT (`PROTOCOL_VERSION = 1`, 12 `audren_*` seeds, 9 `AUDR*` magics, 25 error codes) |
+| [`crates/audren-stark-core/`](crates/audren-stark-core/) | `#![no_std]` KoalaBear `Poseidon2-KB(t=16)`, `SmallWood+GKR` (`SW128-DB`, `TREE_DEPTH = 31`), and Depth-30 SHA-256 IMT |
+| [`crates/audren-prover/`](crates/audren-prover/) | Native + deterministic `420,792 B` `audren_prover.wasm` (`0 B` proving key), `LMS_H10`, IETF X-Wing, Bech32m |
+| [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
+| [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
+| [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.0`, `/prover`, `/idl`, `/worker`, 6 DEX aggregators + Kamino) |
+| [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
+| [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
+| [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |
+| [`idl/`](idl/) | Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator, `security.json`, and zero-drift CI verifier |
+| [`spec/test-vectors.json`](spec/test-vectors.json) | Canonical `audren-test-vectors/v1` verified byte-for-byte across Rust, UniFFI, TypeScript, Swift, and Kotlin |
+
+## Companion Repositories
+
+- **Standalone Zero-Database Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Cloudflare Workers `~26.5 KiB` gzipped + Node 22+ + `@audren-xyz/gateway-conformance`)
+- **Runnable Four-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin)
+
+---
+
+## Cold-Start Verification
+
+```bash
+python3 idl/verify-idl.py
+cargo +1.97.1 clippy --manifest-path program/Cargo.toml -- -D warnings
+cargo +1.97.1 clippy --workspace --tests -- -D warnings
+cargo +1.97.1 test -p audren-core
+cargo +1.97.1 test -p audren-stark-core --release --features prover
+cargo +1.97.1 test -p audren-prover --release
+cargo +1.97.1 test --manifest-path crates/audren-cpi/Cargo.toml
+cargo +1.97.1 test --manifest-path crates/audren-cpi/Cargo.toml --no-default-features
+python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
+python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
+cargo +1.97.1 test -p audren-client --release --test conformance_vectors
+cargo +1.97.1 test -p audren-client --release --test litesvm_e2e -- --nocapture
+cargo +1.97.1 test -p audren-ffi --release --test conformance_ffi
+cargo +1.97.1 test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
+CI=1 npx --yes pnpm@10 --dir packages/sdk typecheck && CI=1 npx --yes pnpm@10 --dir packages/sdk test
+CI=1 npx --yes pnpm@10 --dir apps/web check
+(cd packages/swift && swift test)
+(cd packages/kotlin && gradle test)
+```
+
+---
+
+## License
+
+Apache-2.0 — see [LICENSE](LICENSE). Security disclosures: [SECURITY.md](SECURITY.md).
