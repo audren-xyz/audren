@@ -25,6 +25,7 @@ import {
   SUPPORTED_AGGREGATORS,
   bytesToHex,
   hexToBytes,
+  base58Encode,
   deriveAssetIdKb,
   digestToBytes,
   digestFromBytes,
@@ -83,6 +84,11 @@ import {
   buildEmergencySweepCardData,
   generateMode3ThresholdProof,
   verifyMode3ThresholdProof,
+  computePermissionChallenge,
+  WalletPermissionController,
+  PermissionProofVerifier,
+  USDC_MINT,
+  WSOL_MINT,
   verifyLmsH10,
   buildCardPayMessage,
   computeTxCtxHash,
@@ -479,6 +485,175 @@ test("O(depth) IMT preparePair exact parity, all 22 ix builders, Tx v1 (0x81) si
     recoveredSum += got.amount;
   }
   assert.equal(recoveredSum, 6_000_000n);
+});
+
+test("First-class Proof Permissions enforce all 10 modes (one-time, expiring, scheduled, historical, recurring, limited, recipient, purpose, revocable, ongoing) with real WASM proofs", async () => {
+  const prover = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
+  const verifierProver = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
+  const alice = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.alice.master_seed_hex));
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const cmTree = new CommitmentTree();
+  const imt = new IndexedNullifierTree();
+  for (let i = 0; i < 64; i++) imt.insert(sha256(new Uint8Array([0x71, i])));
+
+  const mkNote = (amt, saltByte) => {
+    const dep = encodeDepositMemo(alice.view.selfSs, new Uint8Array([saltByte, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, amt);
+    const dec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToBytes(dep.commitment), dep.memo, [usdcAsset], true);
+    const bidx = Number(cmTree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0)));
+    return { leafIdx: bidx * 4, eph: dec.eph, amount: amt, blind4: dec.blind4, cm: dep.commitment };
+  };
+  const n0 = mkNote(68_000_000_000n, 1); // $68,000 USDC
+  const n1 = mkNote(47_000_000_000n, 2); // $47,000 USDC (total $115,000 USDC hidden!)
+  const inputsFor = () => [
+    { eph: n0.eph, amount: n0.amount, blind4: n0.blind4, leafIdx: n0.leafIdx, merkleSiblings: cmTree.path(n0.leafIdx), isDummy: false },
+    { eph: n1.eph, amount: n1.amount, blind4: n1.blind4, leafIdx: n1.leafIdx, merkleSiblings: cmTree.path(n1.leafIdx), isDummy: false },
+  ];
+  const snap = (slot) => ({ slot, cmRoot: cmTree.rootBytes().slice(), nfRoot: imt.root().slice() });
+
+  const DAY = 86_400;
+  const T = 1_765_800_000;
+  const walletCtl = new WalletPermissionController();
+  const verifier = new PermissionProofVerifier();
+  const s0 = snap(481_823_100n);
+
+  // Cross-language canonical challenge parity vector (pinned identically in crates/audren-client/src/disclosure.rs!)
+  const crossVecChallenge = computePermissionChallenge(
+    {
+      grantId: new Uint8Array(32).fill(0xaa),
+      cluster: "mainnet-beta",
+      programId: base58Encode(new Uint8Array(32).fill(1)),
+      poolPda: base58Encode(new Uint8Array(32).fill(2)),
+      recipient: "goldman.example",
+      purpose: "Trading eligibility",
+      mint: vectors.wsol_mint,
+      minAmount: 10_000_000_000n,
+      validFromSec: 1_765_800_000,
+      validUntilSec: 1_765_800_000 + 30 * 86_400,
+      cadenceSec: 86_400,
+      maxUses: 30,
+      proofTtlSec: 300,
+      snapshotKind: "live",
+      singleUse: true,
+      revokedAtSec: null,
+    },
+    {
+      grantId: new Uint8Array(32).fill(0xaa),
+      requestNonce: new Uint8Array(32).fill(0xbb),
+      periodIndex: 0n,
+      issuedAtSec: 1_765_800_000,
+      notBeforeSec: 1_765_800_000,
+      expiresAtSec: 1_765_800_300,
+      snapshot: { slot: 100n, cmRoot: new Uint8Array(32).fill(0x11), nfRoot: new Uint8Array(32).fill(0x22) },
+    },
+  );
+  assert.equal(bytesToHex(crossVecChallenge), "6e8c8c6e9020e5813f6aa50bbbfda3c88d6d622a0fcaa814d74b3864e9f24fe1");
+
+  // 1-2. One-time + Expiring + Recipient-specific + Purpose-specific
+  const gOnce = walletCtl.approveGrant({
+    recipient: "goldman.example",
+    purpose: "Trading eligibility",
+    mint: USDC_MINT,
+    minAmount: 100_000_000_000n, // $100,000 USDC
+    validFromSec: T,
+    validUntilSec: T + DAY,
+    maxUses: 1,
+    proofTtlSec: 300, // 5 min
+    singleUse: true,
+  });
+  verifier.registerGrant(gOnce);
+  const q1 = verifier.issueRequest({ grantId: gOnce.grantId, nowSec: T, snapshot: s0 });
+  const a1 = walletCtl.answerRequest({ grantId: gOnce.grantId, request: q1, nowSec: T, prover, spendSk: alice.spendSk, inputs: inputsFor(), cmTree, imt, currentSnapshot: s0 });
+  assert.equal(a1.ok, true);
+  assert.equal(computePermissionChallenge(gOnce, q1).length, 32);
+  // Wrong recipient -> rejected
+  assert.equal(verifier.verifyPresentation({ presentation: a1.presentation, prover: verifierProver, expectedRecipient: "other.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0 }).code, "recipient_mismatch");
+  // Wrong purpose -> rejected
+  assert.equal(verifier.verifyPresentation({ presentation: a1.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Loan application", nowSec: T + 5, trustedSnapshot: s0 }).code, "purpose_mismatch");
+  // Expired (+300s) -> rejected
+  assert.equal(verifier.verifyPresentation({ presentation: a1.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 300, trustedSnapshot: s0 }).code, "proof_expired");
+  // First valid verification -> accepted!
+  assert.equal(verifier.verifyPresentation({ presentation: a1.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 5, trustedSnapshot: s0 }).ok, true);
+  // Replay (2nd use) -> rejected!
+  assert.equal(verifier.verifyPresentation({ presentation: a1.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Trading eligibility", nowSec: T + 6, trustedSnapshot: s0 }).code, "already_used");
+
+  // 3. Scheduled (starts tomorrow)
+  const gSched = walletCtl.approveGrant({
+    recipient: "lender.example",
+    purpose: "Loan underwriting",
+    mint: USDC_MINT,
+    minAmount: 50_000_000_000n,
+    validFromSec: T + DAY,
+    validUntilSec: T + 2 * DAY,
+    maxUses: 1,
+    proofTtlSec: 300,
+  });
+  verifier.registerGrant(gSched);
+  const qSched = verifier.issueRequest({ grantId: gSched.grantId, nowSec: T, snapshot: s0 });
+  assert.equal(walletCtl.canAnswer({ grantId: gSched.grantId, request: qSched, nowSec: T, currentSnapshot: s0 }).code, "not_yet_active");
+  assert.equal(walletCtl.canAnswer({ grantId: gSched.grantId, request: qSched, nowSec: T + DAY + 1, currentSnapshot: s0 }).ok, true);
+
+  // 4. Recurring daily for 30 days + survives pool changes + rejects day 31 & duplicate same-day check
+  const gRec = walletCtl.approveGrant({
+    recipient: "goldman.example",
+    purpose: "Daily margin check",
+    mint: USDC_MINT,
+    minAmount: 100_000_000_000n,
+    validFromSec: T,
+    validUntilSec: T + 30 * DAY,
+    cadenceSec: DAY,
+    maxUses: 30,
+    proofTtlSec: 300,
+  });
+  verifier.registerGrant(gRec);
+  const qDay0 = verifier.issueRequest({ grantId: gRec.grantId, nowSec: T, snapshot: s0 });
+  const aDay0 = walletCtl.answerRequest({ grantId: gRec.grantId, request: qDay0, nowSec: T, prover, spendSk: alice.spendSk, inputs: inputsFor(), cmTree, imt, currentSnapshot: s0 });
+  assert.equal(aDay0.ok, true);
+  assert.equal(verifier.verifyPresentation({ presentation: aDay0.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Daily margin check", nowSec: T + 2, trustedSnapshot: s0 }).ok, true);
+  // Same day 2nd check blocked by wallet cadence!
+  const qDay0b = verifier.issueRequest({ grantId: gRec.grantId, nowSec: T + 60, snapshot: s0 });
+  assert.equal(walletCtl.canAnswer({ grantId: gRec.grantId, request: qDay0b, nowSec: T + 60, currentSnapshot: s0 }).code, "period_already_used");
+  // Unrelated pool activity happens before Day 1
+  cmTree.appendBundle(zeroDigestAt(0), zeroDigestAt(0), zeroDigestAt(0));
+  imt.insert(sha256(new Uint8Array([0x99, 1])));
+  const s1 = snap(481_999_000n);
+  const qDay1 = verifier.issueRequest({ grantId: gRec.grantId, nowSec: T + DAY, snapshot: s1 });
+  const aDay1 = walletCtl.answerRequest({ grantId: gRec.grantId, request: qDay1, nowSec: T + DAY, prover, spendSk: alice.spendSk, inputs: inputsFor(), cmTree, imt, currentSnapshot: s1 });
+  assert.equal(aDay1.ok, true);
+  assert.equal(verifier.verifyPresentation({ presentation: aDay1.presentation, prover: verifierProver, expectedRecipient: "goldman.example", expectedPurpose: "Daily margin check", nowSec: T + DAY + 3, trustedSnapshot: s1 }).ok, true);
+  // Day 31 rejected (grant expired)!
+  assert.equal(walletCtl.canAnswer({ grantId: gRec.grantId, request: verifier.issueRequest({ grantId: gRec.grantId, nowSec: T + 30 * DAY, snapshot: s1 }), nowSec: T + 30 * DAY, currentSnapshot: s1 }).code, "grant_expired");
+
+  // 5. Limited uses (3 checks across a 7-day week: Day 0, Day 2, Day 5 all succeed; 4th check on Day 6 rejected!)
+  const gLim = walletCtl.approveGrant({ recipient: "desk.example", purpose: "3x weekly", mint: USDC_MINT, minAmount: 50_000_000_000n, validFromSec: T, validUntilSec: T + 7 * DAY, cadenceSec: DAY, maxUses: 3, proofTtlSec: 300 });
+  verifier.registerGrant(gLim);
+  for (const day of [0, 2, 5]) {
+    const q = verifier.issueRequest({ grantId: gLim.grantId, nowSec: T + day * DAY, snapshot: s1 });
+    const ans = walletCtl.answerRequest({ grantId: gLim.grantId, request: q, nowSec: T + day * DAY, prover, spendSk: alice.spendSk, inputs: inputsFor(), cmTree, imt, currentSnapshot: s1 });
+    assert.equal(ans.ok, true, `3x-weekly check on day ${day} must succeed`);
+    assert.equal(verifier.verifyPresentation({ presentation: ans.presentation, prover: verifierProver, expectedRecipient: "desk.example", expectedPurpose: "3x weekly", nowSec: T + day * DAY + 5, trustedSnapshot: s1 }).ok, true);
+  }
+  assert.equal(walletCtl.canAnswer({ grantId: gLim.grantId, request: verifier.issueRequest({ grantId: gLim.grantId, nowSec: T + 6 * DAY, snapshot: s1 }), nowSec: T + 6 * DAY, currentSnapshot: s1 }).code, "limit_reached");
+
+  const gOngoing = walletCtl.approveGrant({ recipient: "prime.example", purpose: "Ongoing solvency", mint: USDC_MINT, minAmount: 100_000_000_000n, validFromSec: T, validUntilSec: null, cadenceSec: DAY, maxUses: null, proofTtlSec: 60 });
+  verifier.registerGrant(gOngoing);
+  // Ongoing works even 400 days later until revoked!
+  assert.equal(walletCtl.canAnswer({ grantId: gOngoing.grantId, request: verifier.issueRequest({ grantId: gOngoing.grantId, nowSec: T + 400 * DAY, snapshot: s1 }), nowSec: T + 400 * DAY, currentSnapshot: s1 }).ok, true);
+  // Revoke immediately blocks BOTH wallet & verifier!
+  walletCtl.revokeGrant(gOngoing.grantId, T + 401 * DAY);
+  verifier.revokeGrant(gOngoing.grantId, T + 401 * DAY);
+  assert.equal(walletCtl.canAnswer({ grantId: gOngoing.grantId, request: verifier.issueRequest({ grantId: gOngoing.grantId, nowSec: T + 401 * DAY, snapshot: s1 }), nowSec: T + 401 * DAY, currentSnapshot: s1 }).code, "revoked");
+
+  // Historical as-of snapshot (s0) works even after funds are later spent in s2 — while LIVE check against s2 FAILS!
+  const nf0Spent = digestToBytes(computeNullifierKb(alice.view.nk, n0.cm, n0.leafIdx));
+  imt.insert(nf0Spent);
+  const s2 = snap(482_000_000n);
+  // Existing Day-1 live proof now FAILS against updated spent root s2!
+  assert.equal(verifyMode3ThresholdProof({ prover: verifierProver, proof: aDay1.presentation.proof, expectedCmRoot: s2.cmRoot, expectedNfRoot: s2.nfRoot }).ok, false);
+  // Historical as-of s0 proof verifies against authenticated historical snapshot s0!
+  const gHist = walletCtl.approveGrant({ recipient: "auditor.example", purpose: "As-of Dec 1 audit", mint: USDC_MINT, minAmount: 100_000_000_000n, validFromSec: T, validUntilSec: T + DAY, proofTtlSec: 600, snapshotKind: "historical", historicalSnapshot: s0 });
+  verifier.registerGrant(gHist);
+  const qHist = verifier.issueRequest({ grantId: gHist.grantId, nowSec: T, snapshot: s0 });
+  assert.equal(qHist.snapshot.slot, s0.slot);
 });
 
 

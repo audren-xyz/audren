@@ -28,12 +28,14 @@ import {
   GmaLedgerState,
   IndexedNullifierTree,
   POOL_OFF,
+  PermissionProofVerifier,
   SW_MODE,
   SolanaRpcClient,
   TX_FLAGS,
   USDC_MINT,
   USDC_MINT_DEVNET,
   WSOL_MINT,
+  WalletPermissionController,
   associatedTokenAddress,
   blind4ToBytes,
   buildCardPayMessage,
@@ -45,6 +47,7 @@ import {
   computeExitCtxHash,
   computeNoteCmKb,
   computeNullifierKb,
+  computePermissionChallenge,
   computeTxCtxHash,
   createDepositIx,
   createEd25519Signer,
@@ -345,7 +348,7 @@ export function DemoExperience() {
     recoveredAmountSol: string;
   } | null>(null);
 
-  // Tab 4: Real Mode 3 / Mode 1 cryptographic verification state
+  // Tab 4: Real Mode 3 / Mode 1 cryptographic verification & Proof Permissions state
   const [sampleIdx, setSampleIdx] = useState(0);
   const [verifyingHoldings, setVerifyingHoldings] = useState(false);
   const [holdingsResult, setHoldingsResult] = useState<{
@@ -357,6 +360,31 @@ export function DemoExperience() {
     cmRootHex: string;
     nfRootHex: string;
     detail: string;
+  } | null>(null);
+  const [permRecipient, setPermRecipient] = useState("Goldman Sachs");
+  const [permPurpose, setPermPurpose] = useState("Trading eligibility");
+  const [permAsset, setPermAsset] = useState<"USDC" | "SOL">("USDC");
+  const [permMinInput, setPermMinInput] = useState("100000");
+  const [permAccess, setPermAccess] = useState<"once" | "24h" | "30d" | "scheduled" | "ongoing">("30d");
+  const [permCadence, setPermCadence] = useState<"once" | "daily" | "3x_week">("daily");
+  const [permTtlSec, setPermTtlSec] = useState<60 | 300 | 3600>(300);
+  const [permSnapKind, setPermSnapKind] = useState<"live" | "historical">("live");
+  const [permBusy, setPermBusy] = useState(false);
+  const [permSession, setPermSession] = useState<{
+    grantIdHex: string;
+    challengeHex: string;
+    proveMs: number;
+    proofBytes: number;
+    revoked: boolean;
+    checks: Array<{ label: string; outcome: string; ok: boolean }>;
+    controller: WalletPermissionController;
+    verifier: PermissionProofVerifier;
+    grantId: Uint8Array;
+    nowSec: number;
+    snapshot: { slot: bigint; cmRoot: Uint8Array; nfRoot: Uint8Array };
+    spentNf0: Uint8Array;
+    imt: IndexedNullifierTree;
+    presentation: import("@audren-xyz/sdk").PermissionedHoldingsProof;
   } | null>(null);
 
   // Sync URL query params + restore local seed/keypair after hydration
@@ -1235,6 +1263,226 @@ export function DemoExperience() {
     }
   }
 
+  async function runApprovePermissionAndProve() {
+    setPermBusy(true);
+    try {
+      const { prover } = await loadVerifiedProver();
+      const w = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+      const mint = permAsset === "USDC" ? USDC_MINT : WSOL_MINT;
+      const decimals = permAsset === "USDC" ? 1_000_000n : 1_000_000_000n;
+      const minUnits = BigInt(Math.max(1, Math.round(Number(permMinInput) || 1)));
+      const minAtomic = minUnits * decimals;
+      // Synthetic private vault holding 1.428x the claimed minimum (split across 2 hidden notes!)
+      const note0Amt = (minAtomic * 85n) / 100n;
+      const note1Amt = (minAtomic * 58n) / 100n;
+      const aid = deriveAssetIdKb(mint);
+      const cmTree = new CommitmentTree();
+      const imt = new IndexedNullifierTree();
+      for (let i = 0; i < 64; i++) imt.insert(sha256(new Uint8Array([0x63, i])));
+
+      const d0 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note0Amt);
+      const dec0 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d0.commitment), d0.memo, [aid], true);
+      const d1 = encodeDepositMemo(w.view.selfSs, randomBytes(8), w.view.spendPk, aid, note1Amt);
+      const dec1 = decodeDepositMemo(w.view.selfSs, w.view.spendPk, digestToBytes(d1.commitment), d1.memo, [aid], true);
+      if (!dec0 || !dec1) throw new Error("Failed to build permissioned vault notes");
+      const leaf0 = Number(cmTree.appendBundle(d0.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
+      const leaf1 = Number(cmTree.appendBundle(d1.commitment, zeroDigestAt(0), zeroDigestAt(0))) * 4;
+      const s0 = { slot: 481_823_100n, cmRoot: cmTree.rootBytes().slice(), nfRoot: imt.root().slice() };
+      const DAY = 86_400;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const validFromSec = permAccess === "scheduled" ? nowSec + DAY : nowSec;
+      const validUntilSec =
+        permAccess === "ongoing"
+          ? null
+          : permAccess === "once" || permAccess === "24h"
+            ? validFromSec + DAY
+            : permAccess === "scheduled"
+              ? validFromSec + DAY
+              : validFromSec + 30 * DAY;
+      const cadenceSec = permCadence === "once" ? 0 : DAY;
+      const maxUses =
+        permAccess === "once"
+          ? 1
+          : permAccess === "ongoing"
+            ? null
+            : permCadence === "3x_week"
+              ? 3
+              : permAccess === "30d"
+                ? 30
+                : 1;
+
+      const controller = new WalletPermissionController();
+      const verifier = new PermissionProofVerifier();
+      const grant = controller.approveGrant({
+        cluster,
+        programId: AUDREN.programId,
+        recipient: permRecipient.trim() || "Goldman Sachs",
+        purpose: permPurpose.trim() || "Trading eligibility",
+        mint,
+        minAmount: minAtomic,
+        validFromSec,
+        validUntilSec,
+        cadenceSec,
+        maxUses,
+        proofTtlSec: permTtlSec,
+        snapshotKind: permSnapKind,
+        historicalSnapshot: permSnapKind === "historical" ? s0 : undefined,
+        singleUse: true,
+      });
+      verifier.registerGrant(grant);
+      const evalTime = permAccess === "scheduled" ? validFromSec + 1 : nowSec;
+      const req = verifier.issueRequest({ grantId: grant.grantId, nowSec, notBeforeSec: validFromSec, snapshot: s0 });
+      const checks: Array<{ label: string; outcome: string; ok: boolean }> = [];
+
+      if (permAccess === "scheduled") {
+        const early = controller.canAnswer({ grantId: grant.grantId, request: req, nowSec, currentSnapshot: s0 });
+        checks.push({
+          label: "Early check before scheduled start (today)",
+          outcome: `Rejected (${early.code})`,
+          ok: !early.ok && early.code === "not_yet_active",
+        });
+      }
+
+      const t0 = performance.now();
+      const ans = controller.answerRequest({
+        grantId: grant.grantId,
+        request: req,
+        nowSec: evalTime,
+        prover,
+        spendSk: w.spendSk,
+        inputs: [
+          { eph: dec0.eph, amount: note0Amt, blind4: dec0.blind4, leafIdx: leaf0, merkleSiblings: cmTree.path(leaf0), isDummy: false },
+          { eph: dec1.eph, amount: note1Amt, blind4: dec1.blind4, leafIdx: leaf1, merkleSiblings: cmTree.path(leaf1), isDummy: false },
+        ],
+        cmTree,
+        imt,
+        currentSnapshot: s0,
+      });
+      const proveMs = performance.now() - t0;
+      if (!ans.ok) throw new Error(`${ans.code}: ${ans.reason}`);
+
+      const firstUse = verifier.verifyPresentation({
+        presentation: ans.presentation,
+        prover,
+        expectedRecipient: grant.recipient,
+        expectedPurpose: grant.purpose,
+        nowSec: evalTime + 2,
+        trustedSnapshot: s0,
+      });
+      checks.push({
+        label: `1st verification by ${grant.recipient} (${permAccess === "scheduled" ? "at scheduled window" : "within TTL"})`,
+        outcome: firstUse.ok ? "Accepted ✓" : `Rejected (${firstUse.code})`,
+        ok: firstUse.ok,
+      });
+
+      const challengeHex = bytesToHex(computePermissionChallenge(grant, req));
+      const spentNf0 = digestToBytes(computeNullifierKb(w.view.nk, d0.commitment, leaf0));
+      setPermSession({
+        grantIdHex: bytesToHex(grant.grantId),
+        challengeHex,
+        proveMs,
+        proofBytes: ans.presentation.proof.proofBytes.length,
+        revoked: false,
+        checks,
+        controller,
+        verifier,
+        grantId: grant.grantId,
+        nowSec: evalTime,
+        snapshot: s0,
+        spentNf0,
+        imt,
+        presentation: ans.presentation,
+      });
+    } finally {
+      setPermBusy(false);
+    }
+  }
+
+  async function runPermAdversarialCheck(kind: "replay" | "expiry" | "recipient" | "spend" | "revoke") {
+    if (!permSession) return;
+    const { prover } = await loadVerifiedProver();
+    const g = permSession.controller.getGrant(permSession.grantId)!;
+    let label = "";
+    let outcome = "";
+    let ok = false;
+    let revoked = permSession.revoked;
+
+    if (kind === "replay") {
+      const r = permSession.verifier.verifyPresentation({
+        presentation: permSession.presentation,
+        prover,
+        expectedRecipient: g.recipient,
+        expectedPurpose: g.purpose,
+        nowSec: permSession.nowSec + 3,
+        trustedSnapshot: permSession.snapshot,
+      });
+      label = "Replay (2nd use of same single-use proof)";
+      outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
+      ok = !r.ok;
+    } else if (kind === "expiry") {
+      const r = permSession.verifier.verifyPresentation({
+        presentation: permSession.presentation,
+        prover,
+        expectedRecipient: g.recipient,
+        expectedPurpose: g.purpose,
+        nowSec: permSession.nowSec + permTtlSec + 5,
+        trustedSnapshot: permSession.snapshot,
+      });
+      label = `Fast-forward past ${permTtlSec}s proof validity`;
+      outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
+      ok = !r.ok;
+    } else if (kind === "recipient") {
+      const r = permSession.verifier.verifyPresentation({
+        presentation: permSession.presentation,
+        prover,
+        expectedRecipient: "Unauthorized Desk",
+        expectedPurpose: g.purpose,
+        nowSec: permSession.nowSec + 2,
+        trustedSnapshot: permSession.snapshot,
+      });
+      label = 'Different recipient ("Unauthorized Desk")';
+      outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
+      ok = !r.ok;
+    } else if (kind === "spend") {
+      const imtAfter = new IndexedNullifierTree();
+      for (let i = 0; i < 64; i++) imtAfter.insert(sha256(new Uint8Array([0x63, i])));
+      imtAfter.insert(permSession.spentNf0);
+      const res = verifyMode3ThresholdProof({
+        prover,
+        proof: permSession.presentation.proof,
+        expectedCmRoot: permSession.snapshot.cmRoot,
+        expectedNfRoot: imtAfter.root(),
+      });
+      label = "Underlying funds spent (checked against updated IMT)";
+      outcome = res.ok ? "Unexpectedly accepted" : "Rejected (spent in IMT) ✓";
+      ok = !res.ok;
+    } else if (kind === "revoke") {
+      permSession.controller.revokeGrant(permSession.grantId, permSession.nowSec + 10);
+      permSession.verifier.revokeGrant(permSession.grantId, permSession.nowSec + 10);
+      revoked = true;
+      const nextReq = permSession.verifier.issueRequest({
+        grantId: permSession.grantId,
+        nowSec: permSession.nowSec + 86_400,
+        snapshot: permSession.snapshot,
+      });
+      const r = permSession.controller.canAnswer({
+        grantId: permSession.grantId,
+        request: nextReq,
+        nowSec: permSession.nowSec + 86_400,
+        currentSnapshot: permSession.snapshot,
+      });
+      label = "Next check after instant permission revocation";
+      outcome = r.ok ? "Unexpectedly allowed" : `Blocked (${r.code}) ✓`;
+      ok = !r.ok;
+    }
+
+    setPermSession({
+      ...permSession,
+      revoked,
+      checks: [...permSession.checks, { label, outcome, ok }],
+    });
+  }
+
   const activeSample = HOLDINGS_SAMPLES[sampleIdx] ?? HOLDINGS_SAMPLES[0];
   const cardAllOk = Boolean(cardState && cardState.sigValid && cardState.tamperRejected && cardState.replayRejected);
 
@@ -1413,7 +1661,7 @@ export function DemoExperience() {
                   ["sandbox", "PQ Proof (WASM)"],
                   ["card", "$0.001 Card Lab"],
                   ["channel", "PQ Contact Channel"],
-                  ["verify", "Verify Holdings (Mode 3)"],
+                  ["verify", "Holdings & Permissions"],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -1985,6 +2233,190 @@ export function DemoExperience() {
                         </p>
                       </div>
                     ) : null}
+                  </article>
+                </div>
+
+                {/* FIRST-CLASS PROOF PERMISSIONS BUILDER */}
+                <div className={s.ledger2} style={{ marginTop: 24 }}>
+                  <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
+                    <span className={s.cellIndex}>Share Proof of Funds · First-Class Proof Permissions</span>
+                    <h3>Control who can verify, how often, and for how long</h3>
+                    <p className={s.cellLead}>
+                      Separates <strong>snapshot time</strong>, <strong>proof expiration</strong>, and{" "}
+                      <strong>permission duration</strong>—without ever sharing your spending key or permanent viewing
+                      key, and with zero Solana transactions per check.
+                    </p>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, marginTop: 12 }}>
+                      <label style={{ fontSize: 12 }}>
+                        <span className={s.compareLabel}>Recipient</span>
+                        <input
+                          type="text"
+                          value={permRecipient}
+                          onChange={(e) => setPermRecipient(e.target.value)}
+                          style={{ width: "100%", padding: "8px 10px", marginTop: 4, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontSize: 13 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 12 }}>
+                        <span className={s.compareLabel}>Purpose</span>
+                        <input
+                          type="text"
+                          value={permPurpose}
+                          onChange={(e) => setPermPurpose(e.target.value)}
+                          style={{ width: "100%", padding: "8px 10px", marginTop: 4, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontSize: 13 }}
+                        />
+                      </label>
+                      <label style={{ fontSize: 12 }}>
+                        <span className={s.compareLabel}>Asset &amp; Minimum (Exact balance stays hidden)</span>
+                        <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                          {(["USDC", "SOL"] as const).map((a) => (
+                            <button
+                              key={a}
+                              type="button"
+                              className={permAsset === a ? "btn-ink" : "btn-secondary"}
+                              onClick={() => {
+                                setPermAsset(a);
+                                setPermMinInput(a === "USDC" ? "100000" : "20");
+                              }}
+                            >
+                              {a}
+                            </button>
+                          ))}
+                          <input
+                            type="text"
+                            value={permMinInput}
+                            onChange={(e) => setPermMinInput(e.target.value)}
+                            aria-label="Minimum balance threshold"
+                            style={{ flex: 1, minWidth: 80, padding: "8px 10px", border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", fontFamily: "var(--font-mono)", fontSize: 13 }}
+                          />
+                        </div>
+                      </label>
+                      <label style={{ fontSize: 12 }}>
+                        <span className={s.compareLabel}>Snapshot State</span>
+                        <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                          {(
+                            [
+                              ["live", "Live state"],
+                              ["historical", "Historical slot"],
+                            ] as const
+                          ).map(([k, lbl]) => (
+                            <button
+                              key={k}
+                              type="button"
+                              className={permSnapKind === k ? "btn-ink" : "btn-secondary"}
+                              onClick={() => setPermSnapKind(k)}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </label>
+                    </div>
+                    <div style={{ marginTop: 12 }}>
+                      <span className={s.compareLabel} style={{ fontSize: 12 }}>Permission Duration</span>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                        {(
+                          [
+                            ["once", "Once"],
+                            ["24h", "24 hours"],
+                            ["30d", "30 days"],
+                            ["scheduled", "Scheduled tomorrow"],
+                            ["ongoing", "Until revoked"],
+                          ] as const
+                        ).map(([k, lbl]) => (
+                          <button key={k} type="button" className={permAccess === k ? "btn-ink" : "btn-secondary"} onClick={() => setPermAccess(k)}>
+                            {lbl}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 16, marginTop: 12 }}>
+                      <div>
+                        <span className={s.compareLabel} style={{ fontSize: 12 }}>Verification Cadence</span>
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          {(
+                            [
+                              ["once", "Once"],
+                              ["daily", "Once daily"],
+                              ["3x_week", "3× / week"],
+                            ] as const
+                          ).map(([k, lbl]) => (
+                            <button key={k} type="button" className={permCadence === k ? "btn-ink" : "btn-secondary"} onClick={() => setPermCadence(k)}>
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <span className={s.compareLabel} style={{ fontSize: 12 }}>Proof Validity</span>
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          {([60, 300, 3600] as const).map((sec) => (
+                            <button key={sec} type="button" className={permTtlSec === sec ? "btn-ink" : "btn-secondary"} onClick={() => setPermTtlSec(sec)}>
+                              {sec === 60 ? "60 sec" : sec === 300 ? "5 min" : "1 hour"}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                    <div style={{ marginTop: 16 }}>
+                      <button type="button" className="btn-ink" disabled={permBusy} onClick={runApprovePermissionAndProve}>
+                        <ShieldCheck size={14} aria-hidden="true" />{" "}
+                        {permBusy ? "Approving & Proving in WASM…" : "Approve Permission & Issue Proof"}
+                      </button>
+                    </div>
+                  </article>
+
+                  <article className={s.ledgerCell}>
+                    <span className={s.cellIndex}>Live Permission Enforcement &amp; Adversarial Checks</span>
+                    {permSession ? (
+                      <>
+                        <h3 style={{ color: permSession.revoked ? "var(--accent)" : "var(--green)" }}>
+                          {permSession.revoked ? "Permission Revoked" : "Permission Active & Proof Verified"}
+                        </h3>
+                        <p style={{ fontSize: 12, fontFamily: "var(--font-mono)", color: "var(--ink-subtle)", marginBottom: 10 }}>
+                          WASM {permSession.proveMs.toFixed(1)} ms · {permSession.proofBytes.toLocaleString()} B · challenge{" "}
+                          {shortHash(permSession.challengeHex, 12, 8)}
+                        </p>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 14 }}>
+                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("replay")}>
+                            Test Replay
+                          </button>
+                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("expiry")}>
+                            Test Expiry
+                          </button>
+                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("recipient")}>
+                            Wrong Recipient
+                          </button>
+                          <button type="button" className="btn-secondary" onClick={() => runPermAdversarialCheck("spend")}>
+                            Post-Spend Check
+                          </button>
+                          <button type="button" className="btn-secondary" disabled={permSession.revoked} onClick={() => runPermAdversarialCheck("revoke")}>
+                            Revoke Permission
+                          </button>
+                        </div>
+                        <ul className={s.compareList}>
+                          {permSession.checks.map((c, idx) => (
+                            <li key={idx}>
+                              <span className={s.compareLabel}>{c.label}</span>
+                              <code style={{ color: c.ok ? "var(--green)" : "var(--accent)" }}>{c.outcome}</code>
+                            </li>
+                          ))}
+                        </ul>
+                        <p style={{ fontSize: 12, color: "var(--ink-subtle)", marginTop: 12 }}>
+                          Boundary: Expiration and single-use are enforced by cooperating verifiers; revocation stops all
+                          future proofs immediately. Already-copied proofs remain checkable against their original
+                          historical snapshot—which is why Audren never shares your permanent viewing key for temporary checks.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <h3>Approve a permission to test live</h3>
+                        <p className={s.cellLead}>
+                          Click <strong>Approve Permission &amp; Issue Proof</strong> to bind your recipient, purpose,
+                          validity window, and snapshot roots into a real post-quantum <code>SmallWood+GKR</code> proof,
+                          then test replay, expiration, wrong recipient, post-spend invalidation, and instant revocation.
+                        </p>
+                      </>
+                    )}
                   </article>
                 </div>
               </div>

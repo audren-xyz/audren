@@ -13,6 +13,7 @@ export * from "./trees.js";
 export * from "./solana-tx.js";
 export * from "./instructions.js";
 export * from "./disclosure.js";
+export * from "./permissions.js";
 export * from "./gateway-client.js";
 export * from "./defi.js";
 export { randomDummyInput } from "./prover-entry.js";

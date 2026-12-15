@@ -620,15 +620,16 @@ export function LandingExperience() {
 
             <div className={styles.holdingsActions}>
               <Link href={`/demo/?mode=verify&sample=${scenario.id}`} className="btn-paper">
-                Verify this offline sample <ArrowRight size={15} />
+                Configure Proof Permissions <ArrowRight size={15} />
               </Link>
               <Link href="/demo/?mode=sandbox" className={styles.holdingsDarkLink}>
                 Generate a live proof in browser
               </Link>
             </div>
             <p className={styles.holdingsNote}>
-              Offline examples verify the proof directly in your browser. A live verifier also checks Solana’s current
-              root and nullifier tree to confirm the funds remain unspent.
+              Control who can verify, for what purpose, how often (once, daily for 30 days, scheduled, or until revoked),
+              and how long each proof stays valid (e.g., 5 minutes)—without ever handing out a permanent viewing key or
+              broadcasting a Solana transaction.
             </p>
           </div>
         </section>

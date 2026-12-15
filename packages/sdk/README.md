@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v1.8.1`)
+# `@audren-xyz/sdk` (`v1.8.2`)
 
 Official TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 1`) — clean-slate post-quantum privacy protocol on Solana.
 
@@ -7,6 +7,7 @@ Official TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 1`) — clean-sl
 - **Hybrid PQ Confidentiality:** IETF `draft-connolly-cfrg-xwing-kem-11` + Pruned 24-bit view-tag PQ Contact Channels (`$0.0834` repeat sends, `$0.0294` deposits).
 - **1-TX `$0.001` Everyday Spending Cards:** Pure-TS RFC 8554 / NIST SP 800-208 `LMS_H10` signing & verification (`0x12..=0x16`).
 - **Protocol-Agnostic DeFi:** `AudrenSwapRouter` (Jupiter, DFlow, OKX, Titan, Bedrock, bloXroute) + `KaminoPrivateClient` via 16-shard `0x0A ExecViaEscrow` and 1-TX `0x14 CardSwap`.
+- **First-Class Proof Permissions (`audren-permission/v1`):** `WalletPermissionController` + `PermissionProofVerifier` separating snapshot time, proof expiration, and permission duration across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing until revoked) with zero Solana transactions per disclosure.
 
 ## Entrypoints
 

@@ -12,7 +12,13 @@ const FAQS = [
     id: "what-is-audren",
     category: "Basics",
     q: "What is Audren in plain English?",
-    a: "Audren is an open-source privacy protocol on Solana. It gives you a shielded Savings Vault (for private transfers, DeFi swaps, and proof-of-holdings) plus an optional Everyday Spending Card (so paying $5 for coffee takes one transaction and costs ~$0.001)—both protected by post-quantum hash-based cryptography and restored from one recovery seed.",
+    a: "Audren is an open-source privacy protocol on Solana built around three independent capabilities from one recovery seed: a Shielded Vault (control your money privately and access DeFi), Everyday Spending Cards (spend $5 for coffee in 1 transaction for ~$0.001), and Proof Permissions (control who can verify your holdings, for what purpose, how often, and for how long—without ever sharing your keys).",
+  },
+  {
+    id: "permissions",
+    category: "Permissions",
+    q: "How do Proof Permissions control expiration, recurring checks, and revocation?",
+    a: "Audren separates three decisions cleanly: snapshot time (live or authenticated historical slot), proof expiration (e.g., valid for 5 minutes and single-use), and permission duration (one-time, scheduled, daily for 30 days, limited uses, or ongoing until revoked). Every check binds recipient, purpose, dates, and snapshot roots into a fresh SmallWood+GKR proof with zero Solana transactions. Expiration and single-use are enforced by cooperating verifiers, and revoking stops all future answers immediately—though a copied proof remains verifiable against its original historical snapshot, which is why Audren never distributes a permanent viewing key for temporary checks.",
   },
   {
     id: "costs",

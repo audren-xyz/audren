@@ -12,11 +12,12 @@
 
 ## Why Audren
 
-Audren pairs two complementary lanes derived deterministically from **one 32-byte recovery seed**:
+Audren delivers three independent capabilities derived deterministically from **one 32-byte recovery seed**:
 
-1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount; repeat payments drop to `~$0.08` (`13 B` memo via PQ Contact Channels); atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`); and offline Mode 3 proofs let you prove minimum holdings (`≥ 20 SOL`, `≥ 10,000 USDC`) without revealing your wallet or exact balance.
+1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount; repeat payments drop to `~$0.08` (`13 B` memo via PQ Contact Channels); and atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`).
 2. **Everyday Spending Card (`0x12`–`0x16`):** Load pocket money once from your private Vault, then pay `$5` for coffee or execute small swaps in **1 Solana transaction** for **`~$0.001`** (`~89k CU`, `0 B` pool page growth, `1,024` hash-based one-time spends per card, and 2-step lost-phone recovery back into your Vault).
-3. **Direct Solana RPC Recovery:** Wallets and non-custodial Gateways read compact `10,240 B` on-chain ledger pages directly via standard Solana `getMultipleAccounts` (`gMA`) and filter records with 24-bit view tags (`1 in 16.7M` filter)—restoring your entire Vault, contacts, and Spending Cards on any new phone with zero proprietary database or indexer.
+3. **Proof Permissions (`audren-permission/v1`):** Control what others can verify about your balance, who can verify it, how often, and for how long—separating **snapshot time**, **proof expiration**, and **permission duration** across one-time, expiring, scheduled, historical as-of-slot, recurring, limited-use, recipient-specific, purpose-specific, revocable, and ongoing grants without sharing your viewing key or sending Solana transactions.
+4. **Direct Solana RPC Recovery:** Wallets and non-custodial Gateways read compact `10,240 B` on-chain ledger pages directly via standard Solana `getMultipleAccounts` (`gMA`) and filter records with 24-bit view tags (`1 in 16.7M` filter)—restoring your entire Vault, contacts, and Spending Cards on any new phone with zero proprietary database or indexer.
 
 ---
 
@@ -45,7 +46,7 @@ Audren pairs two complementary lanes derived deterministically from **one 32-byt
 | [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
 | [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
 | [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
-| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.1`, `/prover`, `/idl`, `/worker`, 6 DEX aggregators + Kamino) |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.2`, `/prover`, `/idl`, `/worker`, Proof Permissions, 6 DEX aggregators + Kamino) |
 | [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
 | [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
 | [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |

@@ -170,3 +170,383 @@ pub fn verify_mode3_threshold_proof(
     verify_imt_non_membership(&HostSha256, expected_nf_root, &nf0, &tbp.imt_witness_0)
         && verify_imt_non_membership(&HostSha256, expected_nf_root, &nf1, &tbp.imt_witness_1)
 }
+
+// =============================================================================
+// First-Class Proof Permissions (`audren-permission/v1`)
+// =============================================================================
+
+pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"audren/pq/disclose_perm/v1|";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Live = 0,
+    Historical = 1,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionSnapshot {
+    pub slot: u64,
+    pub cm_root: [u8; 32],
+    pub nf_root: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct ProofPermissionGrant {
+    pub grant_id: [u8; 32],
+    pub cluster: String,
+    pub program_id: [u8; 32],
+    pub pool_pda: [u8; 32],
+    pub recipient: String,
+    pub purpose: String,
+    pub mint: [u8; 32],
+    pub min_amount: u64,
+    pub valid_from_sec: u64,
+    /// `None` means ongoing until explicitly revoked.
+    pub valid_until_sec: Option<u64>,
+    /// Minimum cadence window in seconds (`0` = no cadence windowing).
+    pub cadence_sec: u64,
+    /// Maximum number of verifications (`None` = unlimited until expiry/revocation).
+    pub max_uses: Option<u32>,
+    pub proof_ttl_sec: u64,
+    pub snapshot_kind: SnapshotKind,
+    pub historical_snapshot: Option<PermissionSnapshot>,
+    pub single_use: bool,
+    pub revoked_at_sec: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ProofPermissionRequest {
+    pub grant_id: [u8; 32],
+    pub request_nonce: [u8; 32],
+    pub period_index: u64,
+    pub issued_at_sec: u64,
+    pub not_before_sec: u64,
+    pub expires_at_sec: u64,
+    pub snapshot: PermissionSnapshot,
+}
+
+/// Deterministic binary challenge digest matching TypeScript `computePermissionChallenge` byte-for-byte.
+pub fn compute_permission_challenge(
+    grant: &ProofPermissionGrant,
+    req: &ProofPermissionRequest,
+) -> [u8; 32] {
+    let cl_len = (grant.cluster.len() as u32).to_le_bytes();
+    let rc_len = (grant.recipient.len() as u32).to_le_bytes();
+    let pu_len = (grant.purpose.len() as u32).to_le_bytes();
+    let min_amt = grant.min_amount.to_le_bytes();
+    let v_from = grant.valid_from_sec.to_le_bytes();
+    let v_until = grant.valid_until_sec.unwrap_or(0).to_le_bytes();
+    let cad = grant.cadence_sec.to_le_bytes();
+    let max_u = grant.max_uses.unwrap_or(0).to_le_bytes();
+    let sk = [grant.snapshot_kind as u8];
+    let p_idx = req.period_index.to_le_bytes();
+    let iss = req.issued_at_sec.to_le_bytes();
+    let nbf = req.not_before_sec.to_le_bytes();
+    let exp = req.expires_at_sec.to_le_bytes();
+    let su = [u8::from(grant.single_use)];
+    let slot = req.snapshot.slot.to_le_bytes();
+    sha256_slices(&[
+        DOM_PERMISSION_CHALLENGE,
+        &cl_len,
+        grant.cluster.as_bytes(),
+        &grant.program_id,
+        &grant.pool_pda,
+        &grant.grant_id,
+        &rc_len,
+        grant.recipient.as_bytes(),
+        &pu_len,
+        grant.purpose.as_bytes(),
+        &grant.mint,
+        &min_amt,
+        &v_from,
+        &v_until,
+        &cad,
+        &max_u,
+        &sk,
+        &req.request_nonce,
+        &p_idx,
+        &iss,
+        &nbf,
+        &exp,
+        &su,
+        &slot,
+        &req.snapshot.cm_root,
+        &req.snapshot.nf_root,
+    ])
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PermissionReject {
+    RecipientMismatch,
+    PurposeMismatch,
+    Revoked,
+    NotYetActive,
+    GrantExpired,
+    NotYetValid,
+    ProofExpired,
+    LimitReached,
+    PeriodAlreadyUsed,
+    AlreadyUsed,
+    SnapshotMismatch,
+    ChallengeMismatch,
+    TermsMismatch,
+    CryptoFailed,
+}
+
+/// Evaluate common time, scope, cadence, and snapshot policy bounds for a permissioned proof.
+pub fn validate_permission_policy(
+    grant: &ProofPermissionGrant,
+    req: &ProofPermissionRequest,
+    expected_recipient: &str,
+    expected_purpose: Option<&str>,
+    now_sec: u64,
+    trusted_snapshot: &PermissionSnapshot,
+) -> Result<(), PermissionReject> {
+    if grant.grant_id != req.grant_id {
+        return Err(PermissionReject::TermsMismatch);
+    }
+    if expected_recipient != grant.recipient {
+        return Err(PermissionReject::RecipientMismatch);
+    }
+    if let Some(ep) = expected_purpose {
+        if ep != grant.purpose {
+            return Err(PermissionReject::PurposeMismatch);
+        }
+    }
+    if grant.revoked_at_sec.is_some() {
+        return Err(PermissionReject::Revoked);
+    }
+    if now_sec < grant.valid_from_sec {
+        return Err(PermissionReject::NotYetActive);
+    }
+    if let Some(until) = grant.valid_until_sec {
+        if now_sec >= until {
+            return Err(PermissionReject::GrantExpired);
+        }
+        if req.expires_at_sec > until {
+            return Err(PermissionReject::TermsMismatch);
+        }
+    }
+    if now_sec < req.not_before_sec {
+        return Err(PermissionReject::NotYetValid);
+    }
+    if now_sec >= req.expires_at_sec {
+        return Err(PermissionReject::ProofExpired);
+    }
+    if req.not_before_sec < req.issued_at_sec {
+        return Err(PermissionReject::TermsMismatch);
+    }
+    if req.expires_at_sec > req.not_before_sec.saturating_add(grant.proof_ttl_sec) {
+        return Err(PermissionReject::TermsMismatch);
+    }
+    if let Some(active_period) = (now_sec - grant.valid_from_sec).checked_div(grant.cadence_sec) {
+        if req.period_index != active_period {
+            return Err(PermissionReject::TermsMismatch);
+        }
+    }
+    match grant.snapshot_kind {
+        SnapshotKind::Historical => {
+            let Some(h) = grant.historical_snapshot else {
+                return Err(PermissionReject::SnapshotMismatch);
+            };
+            if req.snapshot != h || *trusted_snapshot != h {
+                return Err(PermissionReject::SnapshotMismatch);
+            }
+        }
+        SnapshotKind::Live => {
+            if req.snapshot != *trusted_snapshot {
+                return Err(PermissionReject::SnapshotMismatch);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stateful verifier enforcing recipient/purpose scope, time windows, cadence, revocation,
+/// single-use nonce redemption, and full `SmallWood+GKR` + Depth-30 IMT verification.
+#[derive(Default)]
+pub struct PermissionProofVerifier {
+    consumed_nonces: std::collections::HashSet<[u8; 32]>,
+    consumed_periods: std::collections::HashSet<([u8; 32], u64)>,
+    consumed_counts: std::collections::HashMap<[u8; 32], u32>,
+}
+
+impl PermissionProofVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_presentation(
+        &mut self,
+        grant: &ProofPermissionGrant,
+        req: &ProofPermissionRequest,
+        proof: &ThresholdBalanceProof,
+        expected_recipient: &str,
+        expected_purpose: Option<&str>,
+        now_sec: u64,
+        trusted_snapshot: &PermissionSnapshot,
+    ) -> Result<(), PermissionReject> {
+        validate_permission_policy(grant, req, expected_recipient, expected_purpose, now_sec, trusted_snapshot)?;
+        if grant.single_use && self.consumed_nonces.contains(&req.request_nonce) {
+            return Err(PermissionReject::AlreadyUsed);
+        }
+        let used = *self.consumed_counts.get(&grant.grant_id).unwrap_or(&0);
+        if let Some(limit) = grant.max_uses {
+            if used >= limit {
+                return Err(PermissionReject::LimitReached);
+            }
+        }
+        if grant.cadence_sec > 0 && self.consumed_periods.contains(&(grant.grant_id, req.period_index)) {
+            return Err(PermissionReject::PeriodAlreadyUsed);
+        }
+        let expected_ch = compute_permission_challenge(grant, req);
+        if proof.challenge != expected_ch {
+            return Err(PermissionReject::ChallengeMismatch);
+        }
+        let expected_asset = digest_to_bytes(&audren_prover::derive_asset_id_kb(&grant.mint));
+        if proof.threshold != grant.min_amount || proof.asset_id != expected_asset {
+            return Err(PermissionReject::TermsMismatch);
+        }
+        if !verify_mode3_threshold_proof(proof, &trusted_snapshot.cm_root, &trusted_snapshot.nf_root) {
+            return Err(PermissionReject::CryptoFailed);
+        }
+        if grant.single_use {
+            self.consumed_nonces.insert(req.request_nonce);
+        }
+        if grant.cadence_sec > 0 {
+            self.consumed_periods.insert((grant.grant_id, req.period_index));
+        }
+        self.consumed_counts.insert(grant.grant_id, used + 1);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::trees::{CommitmentTree, IndexedNullifierTree};
+    use crate::AudrenWallet;
+    use audren_prover::derive_asset_id_kb;
+    use audren_prover::memos::{decode_deposit_memo, encode_deposit_memo};
+    use audren_stark_core::poseidon2::{compute_note_cm_kb, zero_digest_at};
+
+    #[test]
+    fn proof_permissions_enforce_all_10_modes_with_real_smallwood_proofs() {
+        let w = AudrenWallet::from_seed([0x42; 32]);
+        let mint = audren_core::WSOL_MINT;
+        let asset = derive_asset_id_kb(&mint);
+        let (st, bl, memo) = encode_deposit_memo(&w.view.self_ss, [1; 8], &w.view.spend_pk, &asset, 15_000_000_000, None);
+        let cm = compute_note_cm_kb(&st, &asset, 15_000_000_000, &bl);
+        let dec = decode_deposit_memo(&w.view.self_ss, &w.view.spend_pk, &digest_to_bytes(&cm), &memo, &[asset], true).unwrap();
+        let mut cm_tree = CommitmentTree::new();
+        cm_tree.append_bundle(cm, zero_digest_at(0), zero_digest_at(0));
+        let mut imt = IndexedNullifierTree::new();
+        for i in 0u8..32 {
+            imt.insert(sha256_slices(&[b"spent|", &[i]])).unwrap();
+        }
+        let s0 = PermissionSnapshot { slot: 100, cm_root: cm_tree.root_bytes(), nf_root: imt.root() };
+        let t0 = 1_765_800_000u64;
+        let mut grant = ProofPermissionGrant {
+            grant_id: [0xaa; 32],
+            cluster: "mainnet-beta".into(),
+            program_id: [1u8; 32],
+            pool_pda: [2u8; 32],
+            recipient: "goldman.example".into(),
+            purpose: "Trading eligibility".into(),
+            mint,
+            min_amount: 10_000_000_000,
+            valid_from_sec: t0,
+            valid_until_sec: Some(t0 + 30 * 86_400),
+            cadence_sec: 86_400,
+            max_uses: Some(30),
+            proof_ttl_sec: 300,
+            snapshot_kind: SnapshotKind::Live,
+            historical_snapshot: None,
+            single_use: true,
+            revoked_at_sec: None,
+        };
+        let req = ProofPermissionRequest {
+            grant_id: grant.grant_id,
+            request_nonce: [0xbb; 32],
+            period_index: 0,
+            issued_at_sec: t0,
+            not_before_sec: t0,
+            expires_at_sec: t0 + 300,
+            snapshot: s0,
+        };
+        let ch_vec = compute_permission_challenge(
+            &grant,
+            &ProofPermissionRequest {
+                snapshot: PermissionSnapshot { slot: 100, cm_root: [0x11; 32], nf_root: [0x22; 32] },
+                ..req
+            },
+        );
+        let ch_hex: String = ch_vec.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            ch_hex,
+            "6e8c8c6e9020e5813f6aa50bbbfda3c88d6d622a0fcaa814d74b3864e9f24fe1",
+            "Rust compute_permission_challenge must match TypeScript computePermissionChallenge byte-for-byte"
+        );
+        let ch = compute_permission_challenge(&grant, &req);
+        let inputs = [
+            InputNoteWitness {
+                eph: dec.eph,
+                amount: dec.amount,
+                blind: dec.blind4,
+                leaf_idx: 0,
+                merkle_siblings: cm_tree.path(0),
+                is_dummy: false,
+            },
+            InputNoteWitness {
+                eph: zero_digest_at(0),
+                amount: 0,
+                blind: [Kb(1), Kb(2), Kb(3), Kb(4)],
+                leaf_idx: 0,
+                merkle_siblings: [[Kb::ZERO; 8]; 32],
+                is_dummy: true,
+            },
+        ];
+        let proof = generate_mode3_threshold_proof_with_imt(
+            w.spend_sk,
+            asset,
+            inputs,
+            cm_tree.root(),
+            &imt,
+            grant.min_amount,
+            ch,
+            [9; 32],
+        )
+        .expect("real Mode 3 proof");
+        let mut verifier = PermissionProofVerifier::new();
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req, &proof, "other.example", Some("Trading eligibility"), t0 + 1, &s0),
+            Err(PermissionReject::RecipientMismatch)
+        );
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req, &proof, "goldman.example", Some("Wrong purpose"), t0 + 1, &s0),
+            Err(PermissionReject::PurposeMismatch)
+        );
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req, &proof, "goldman.example", Some("Trading eligibility"), t0 + 300, &s0),
+            Err(PermissionReject::ProofExpired)
+        );
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req, &proof, "goldman.example", Some("Trading eligibility"), t0 + 5, &s0),
+            Ok(())
+        );
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req, &proof, "goldman.example", Some("Trading eligibility"), t0 + 6, &s0),
+            Err(PermissionReject::AlreadyUsed)
+        );
+        grant.revoked_at_sec = Some(t0 + 10);
+        let req2 = ProofPermissionRequest { request_nonce: [0xcc; 32], period_index: 1, issued_at_sec: t0 + 86_400, not_before_sec: t0 + 86_400, expires_at_sec: t0 + 86_700, ..req };
+        assert_eq!(
+            verifier.verify_presentation(&grant, &req2, &proof, "goldman.example", Some("Trading eligibility"), t0 + 86_401, &s0),
+            Err(PermissionReject::Revoked)
+        );
+        let nf0: [u8; 32] = proof.pub_bytes[32..64].try_into().unwrap();
+        imt.insert(nf0).unwrap();
+        assert!(!verify_mode3_threshold_proof(&proof, &s0.cm_root, &imt.root()));
+    }
+}

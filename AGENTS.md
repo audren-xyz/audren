@@ -13,7 +13,7 @@ Consult subsystem guides before touching specialized areas:
 - Engineering & Empirical Review: [`docs/ENGINEERING_REVIEW.md`](docs/ENGINEERING_REVIEW.md)
 - Gateway deployment guide: [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
 - Release & artifact register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
-- TypeScript SDK (`@audren-xyz/sdk@1.8.1`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- TypeScript SDK (`@audren-xyz/sdk@1.8.2`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Web App (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
 
 ---
@@ -25,9 +25,9 @@ Consult subsystem guides before touching specialized areas:
 - **`crates/audren-prover/`** — Native + `wasm32-unknown-unknown` `SmallWood+GKR` prover (`audren_prover.wasm`, `420,792 B`, SHA-256 `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999`), `RFC 8554 LMS_H10`, IETF X-Wing, `21 B` / `13 B` 24-bit view-tag memos, and BIP-350 Bech32m (`aud1...`, `audpq1...`, `audb1...`).
 - **`crates/audren-cpi/`** — `#![no_std]` zero-allocation Solana program CPI crate (`pinocchio` default + `--no-default-features` pure wire encoders), tested end-to-end via `tests/mock-cpi-caller/`.
 - **`program/`** — Isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 program manifest (`AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`, `audren.so`, `520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`, `0` curve syscalls, deployed on Solana Mainnet slot `481823051` & Devnet). Always check both root and `program/` Cargo manifests.
-- **`crates/audren-client/`** — Official Rust SDK (`AudrenWallet`, `ReadOnlyViewKey`, direct `gMA` scanner, Mode 1/2/3 selective disclosure, and 8-suite LiteSVM E2E & adversarial matrix).
+- **`crates/audren-client/`** — Official Rust SDK (`AudrenWallet`, `ReadOnlyViewKey`, direct `gMA` scanner, Mode 1/2/3 selective disclosure + first-class Proof Permissions `audren-permission/v1`, and 8-suite LiteSVM E2E & adversarial matrix).
 - **`crates/audren-ffi/`** — Zero-panic UniFFI `0.32.2` native mobile bridge (`<REDACTED>` debug protection) generating Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) SDKs plus `cross_sdk_litesvm`.
-- **`packages/sdk/`** — Official TypeScript ESM SDK (`@audren-xyz/sdk@1.8.1`, `.`, `/prover`, `/idl`, `/worker`, `AudrenSwapRouter` across 6 DEX aggregators, `KaminoPrivateClient`, `AudrenGatewayClient` targeting `audren-gateway/v1`).
+- **`packages/sdk/`** — Official TypeScript ESM SDK (`@audren-xyz/sdk@1.8.2`, `.`, `/prover`, `/idl`, `/worker`, `WalletPermissionController` & `PermissionProofVerifier`, `AudrenSwapRouter` across 6 DEX aggregators, `KaminoPrivateClient`, `AudrenGatewayClient` targeting `audren-gateway/v1`).
 - **`apps/web/`** — Next.js 16 static export + Cloudflare Worker (`audren.xyz`) built on the Swiss Private Ledger Design System, with interactive animated walkthroughs, `/gateways/` Policy Builder, and live `0 B`-setup browser WASM `/demo/`.
 
 ---
