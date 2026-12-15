@@ -132,6 +132,7 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
+  isWithdrawalQuoteReusable,
   resolveWithdrawalPlan,
   verifyWithdrawalExecutionPlan,
   type ResolvedWithdrawalPlan,
@@ -429,6 +430,8 @@ export function DemoExperience() {
     gatewayUrl: string;
     dstAtaMissing: boolean;
     escrowAtaMissing: boolean;
+    notesKey: string;
+    poolPauseState: number;
   } | null>(null);
   const [quoteError, setQuoteError] = useState<{ code: string; message: string } | null>(null);
   const [quotingFee, setQuotingFee] = useState(false);
@@ -1240,19 +1243,35 @@ export function DemoExperience() {
 
   const currentExitDstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
   const currentExitGatewayKey = submissionMode === "direct" ? "direct" : activeGatewayUrl;
+  const currentExitNotesKey = useMemo(
+    () => activeNotes.map((n) => `${n.leafIdx}:${n.amount}`).join(","),
+    [activeNotes],
+  );
+  const currentExitPauseState = validLiveSync?.poolPauseState ?? 0;
 
-  const activeExitPlan: ResolvedWithdrawalPlan | null = useMemo(() => {
+  const activeExitPreviewRecord = useMemo(() => {
     if (
       resolvedExitPreview &&
       resolvedExitPreview.mint === activeMint &&
       resolvedExitPreview.targetAmt === currentExitTargetAmt &&
       resolvedExitPreview.dstOwner === currentExitDstOwner &&
-      resolvedExitPreview.gatewayUrl === currentExitGatewayKey
+      resolvedExitPreview.gatewayUrl === currentExitGatewayKey &&
+      resolvedExitPreview.notesKey === currentExitNotesKey &&
+      resolvedExitPreview.poolPauseState === currentExitPauseState
     ) {
-      return resolvedExitPreview.plan;
+      return resolvedExitPreview;
     }
     return null;
-  }, [resolvedExitPreview, activeMint, currentExitTargetAmt, currentExitDstOwner, currentExitGatewayKey]);
+  }, [
+    resolvedExitPreview,
+    activeMint,
+    currentExitTargetAmt,
+    currentExitDstOwner,
+    currentExitGatewayKey,
+    currentExitNotesKey,
+    currentExitPauseState,
+  ]);
+  const activeExitPlan: ResolvedWithdrawalPlan | null = activeExitPreviewRecord?.plan ?? null;
 
   // USEFULNESS-FIRST: Automatically quote gateway fee & resolve exact withdrawal plan using the SAME SSOT as click execution!
   useEffect(() => {
@@ -1416,6 +1435,8 @@ export function DemoExperience() {
                   feeAta: q.feeAta,
                   quoteId: q.quoteId,
                   ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+                  expiresAtMs: q.expiresAtMs,
+                  quotedAtMs: Date.now(),
                 };
               }
             : undefined,
@@ -1429,6 +1450,8 @@ export function DemoExperience() {
           gatewayUrl: gwKey,
           dstAtaMissing,
           escrowAtaMissing,
+          notesKey: currentExitNotesKey,
+          poolPauseState: validLiveSync.poolPauseState,
         });
         setQuoteError(null);
       })()
@@ -1461,6 +1484,7 @@ export function DemoExperience() {
     activeShieldedBalance,
     currentExitTargetAmt,
     currentExitDstOwner,
+    currentExitNotesKey,
     walletAssets,
     transferRecipientInput,
     savedSendChannel,
@@ -1791,12 +1815,12 @@ export function DemoExperience() {
         storage: typeof window !== "undefined" ? window.localStorage : null,
         programId: AUDREN.programId,
         getBlockHeight: () => rpc.getBlockHeight("confirmed"),
-        checkLive: async () => {
+        checkLive: async (snapshot) => {
           const [liveBal, liveBuf, liveTkt] = await Promise.all([
-            rpc.getBalance(targetEntry.pubkey, "confirmed"),
-            rpc.getAccountInfo(targetEntry.bufferAddress, "confirmed"),
-            targetEntry.ticketAddress
-              ? rpc.getAccountInfo(targetEntry.ticketAddress, "confirmed")
+            rpc.getBalance(snapshot.pubkey, "confirmed"),
+            rpc.getAccountInfo(snapshot.bufferAddress, "confirmed"),
+            snapshot.ticketAddress
+              ? rpc.getAccountInfo(snapshot.ticketAddress, "confirmed")
               : Promise.resolve(null),
           ]);
           return {
@@ -2729,34 +2753,47 @@ export function DemoExperience() {
         feePayerAddr = info.feePayer;
       }
 
-      // Resolve route + live quote with the EXACT SAME `resolveWithdrawalPlan` SSOT rendered in the preview!
-      const resolved = await resolveWithdrawalPlan({
-        mint: exitMint,
-        targetAmt,
-        notes: validLiveSync.notes,
-        poolPauseState: validLiveSync.poolPauseState,
-        isDirect,
-        hasTransferFee: exitDesc.hasTransferFee,
-        transferFeeBps: exitDesc.transferFeeBps,
-        transferFeeMax: exitDesc.transferFeeMax,
-        fetchQuote: gw
-          ? async (op) => {
-              const q = await gw!.quote({
-                operation: op,
-                mint: exitMint,
-                createRecipientAta: dstAtaMissing,
-                createEscrowAta: op === "swap" && escrowAtaMissing,
-              });
-              return {
-                operation: op,
-                feeAmt: BigInt(q.totalFeeAtomic),
-                feeAta: q.feeAta,
-                quoteId: q.quoteId,
-                ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
-              };
-            }
-          : undefined,
-      });
+      // Reuse the already-displayed preview quote directly when it is still valid (>= 15s left before expiry)
+      // and on-chain token accounts, notes, and pool pause state are unchanged — avoiding spurious second clicks
+      // on sub-cent oracle jitter while still re-quoting & reconfirming whenever a quote expires or accounts change!
+      const canReuseDisplayedQuote =
+        !isDirect &&
+        activeExitPreviewRecord !== null &&
+        activeExitPreviewRecord.dstAtaMissing === dstAtaMissing &&
+        activeExitPreviewRecord.escrowAtaMissing === escrowAtaMissing &&
+        isWithdrawalQuoteReusable(activeExitPreviewRecord.plan);
+
+      const resolved = canReuseDisplayedQuote
+        ? activeExitPreviewRecord.plan
+        : await resolveWithdrawalPlan({
+            mint: exitMint,
+            targetAmt,
+            notes: validLiveSync.notes,
+            poolPauseState: validLiveSync.poolPauseState,
+            isDirect,
+            hasTransferFee: exitDesc.hasTransferFee,
+            transferFeeBps: exitDesc.transferFeeBps,
+            transferFeeMax: exitDesc.transferFeeMax,
+            fetchQuote: gw
+              ? async (op) => {
+                  const q = await gw!.quote({
+                    operation: op,
+                    mint: exitMint,
+                    createRecipientAta: dstAtaMissing,
+                    createEscrowAta: op === "swap" && escrowAtaMissing,
+                  });
+                  return {
+                    operation: op,
+                    feeAmt: BigInt(q.totalFeeAtomic),
+                    feeAta: q.feeAta,
+                    quoteId: q.quoteId,
+                    ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+                    expiresAtMs: q.expiresAtMs,
+                    quotedAtMs: Date.now(),
+                  };
+                }
+              : undefined,
+          });
 
       // Compare freshly resolved payout terms against the displayed preview BEFORE proving or submitting!
       // Any route, Token-2022 hop count, relay fee, recipient net, or private change drift updates the preview and requires explicit reconfirmation.
@@ -2778,6 +2815,8 @@ export function DemoExperience() {
           gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
           dstAtaMissing,
           escrowAtaMissing,
+          notesKey: currentExitNotesKey,
+          poolPauseState: validLiveSync.poolPauseState,
         });
         setLiveError(execCheck.reason);
         setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout below and click Withdraw again to confirm.");

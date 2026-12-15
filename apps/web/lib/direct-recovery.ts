@@ -132,14 +132,18 @@ function trackHintPubkey(storage: StorageLike, pubkey: string): void {
 function enumerateKeys(storage: StorageLike): string[] {
   const keys = new Set<string>();
   if (typeof storage.key === "function" && typeof storage.length === "number") {
-    const len = storage.length;
-    for (let i = 0; i < len; i++) {
-      try {
-        const k = storage.key(i);
-        if (typeof k === "string") keys.add(k);
-      } catch {
-        // Ignore concurrent index shift
+    // Re-scan once if concurrent key insertion/removal shifted storage.length mid-loop!
+    for (let pass = 0; pass < 2; pass++) {
+      const startLen: number = storage.length ?? 0;
+      for (let i = 0; i < startLen; i++) {
+        try {
+          const k = storage.key(i);
+          if (typeof k === "string") keys.add(k);
+        } catch {
+          // Ignore concurrent index shift
+        }
       }
+      if ((storage.length ?? 0) === startLen) break;
     }
     return [...keys];
   }
@@ -382,16 +386,15 @@ export function createDirectBurnerRecord(
 }
 
 /**
- * Lock-free atomic Dekker pre-broadcast transition: MUST be called STRICTLY BEFORE `sendRawTransaction`
+ * Pre-broadcast recovery transition: MUST be called STRICTLY BEFORE `sendRawTransaction`
  * or `signAndSendTransaction`!
  *
- * Cross-process atomicity proof (holds even on raw Web Storage WITHOUT `navigator.locks`!):
- * - Tab 1 (funding): writes `FUND_KEY(pk)` FIRST, then reads `CLEAR_KEY(pk)`.
- * - Tab 2 (unsigned clear): writes `CLEAR_KEY(pk)` FIRST, then reads `FUND_KEY(pk)` and NEVER removes `FUND_KEY(pk)`.
- * Therefore:
- * - If Tab 2 wrote `CLEAR_KEY(pk)` first, Tab 1 MUST observe it after writing `FUND_KEY(pk)` and ABORTS BEFORE BROADCAST (0 SOL sent!).
- * - If Tab 1 wrote `FUND_KEY(pk)` first and observed `CLEAR_KEY(pk) === null` before broadcasting, Tab 2 MUST observe `FUND_KEY(pk)`
- *   after writing `CLEAR_KEY(pk)` and leaves `FUND_KEY(pk)` 100% intact on disk!
+ * Zero-key-loss invariants:
+ * 1. In browsers with Web Locks (`navigator.locks`), `withDirectBurnerLock` enforces exclusive cross-tab serialization.
+ * 2. Even without Web Locks (e.g., concurrent Node processes or multi-process browser storage), funding writes the
+ *    self-contained recovery record to `FUND_KEY(pk)` FIRST and then checks `CLEAR_KEY(pk)`, while unsigned clears
+ *    write `CLEAR_KEY(pk)` FIRST and NEVER delete `FUND_KEY(pk)`. Because `listActiveDirectBurners` always prioritizes
+ *    `FUND_KEY(pk)` over `CLEAR_KEY(pk)`, any broadcast transaction retains its full recovery key on disk.
  */
 export function advanceDirectBurnerPreBroadcast(
   storage: StorageLike | null | undefined,
@@ -632,14 +635,18 @@ export async function safelyClearEmptyDirectBurner(params: {
   entry: PersistedDirectBurner;
   storage: StorageLike | null | undefined;
   programId: string;
-  checkLive: () => Promise<{ lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }>;
+  /** Receives the freshly-loaded persisted snapshot so RPC always checks the latest bufferAddress & ticketAddress! */
+  checkLive: (snapshot: PersistedDirectBurner) => Promise<{ lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }>;
   getBlockHeight?: () => Promise<number>;
   nowMs?: number;
 }): Promise<ClearEmptyOutcome> {
   const nowMs = params.nowMs ?? Date.now();
-  const currentInStorage = await withDirectBurnerLock(() =>
-    loadNormalizedDirectBurner(params.storage, params.programId, nowMs),
-  );
+  const currentInStorage = await withDirectBurnerLock(() => {
+    const enumerated = loadNormalizedDirectBurner(params.storage, params.programId, nowMs);
+    if (enumerated) return enumerated;
+    // Direct-key fallback prevents a transient empty return if key enumeration shifted concurrently
+    return params.storage ? loadRecordForPubkey(params.storage, params.entry.pubkey, params.programId, nowMs) : null;
+  });
   if (!currentInStorage) {
     return { status: "cleared" };
   }
@@ -668,7 +675,7 @@ export async function safelyClearEmptyDirectBurner(params: {
   }
   let live: { lamports: bigint; bufferOpen: boolean; ticketOpen: boolean };
   try {
-    live = await params.checkLive();
+    live = await params.checkLive(snapshot);
   } catch (err) {
     return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
   }

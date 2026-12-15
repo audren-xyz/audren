@@ -17,6 +17,37 @@ export interface WithdrawalQuoteInfo {
   feeAta?: string;
   quoteId?: string;
   ataRentLam: bigint;
+  /** Server-advertised quote expiry timestamp in ms (from `GatewayQuoteResponse.expiresAtMs`). */
+  expiresAtMs?: number;
+  /** Client timestamp when the quote was fetched. */
+  quotedAtMs?: number;
+}
+
+export const QUOTE_REUSE_SAFETY_MARGIN_MS = 15_000;
+export const QUOTE_FALLBACK_MAX_AGE_MS = 40_000;
+
+/**
+ * Returns true when an already-displayed preview plan holds a live, non-expiring gateway quote
+ * with enough margin (>= 15s) to prove & submit cleanly without triggering an unnecessary re-quote.
+ */
+export function isWithdrawalQuoteReusable(
+  plan: ResolvedWithdrawalPlan | null,
+  nowMs = Date.now(),
+): boolean {
+  if (!plan || !plan.quote || !plan.quote.quoteId) return false;
+  if (plan.route !== "full_exit" && plan.route !== "one_way_escrow_payout") return false;
+  if (!plan.plan.selection.ok) return false;
+  const { expiresAtMs, quotedAtMs } = plan.quote;
+  if (typeof quotedAtMs === "number" && Number.isFinite(quotedAtMs) && nowMs - quotedAtMs >= 55_000) {
+    return false;
+  }
+  if (typeof expiresAtMs === "number" && Number.isFinite(expiresAtMs) && expiresAtMs > 0) {
+    return expiresAtMs - nowMs >= QUOTE_REUSE_SAFETY_MARGIN_MS;
+  }
+  if (typeof quotedAtMs === "number" && Number.isFinite(quotedAtMs) && quotedAtMs > 0) {
+    return nowMs - quotedAtMs <= QUOTE_FALLBACK_MAX_AGE_MS;
+  }
+  return false;
 }
 
 export type ResolvedWithdrawalRoute =
@@ -415,9 +446,18 @@ export interface WithdrawalFormatOptions {
   symbol: string;
 }
 
-function fmtDriftAmount(amount: bigint, fmt?: WithdrawalFormatOptions): string {
-  if (!fmt) return amount.toString();
-  return `${formatTokenAmount(amount, fmt.decimals, 6)} ${fmt.symbol}`;
+function fmtDriftPair(before: bigint, after: bigint, fmt?: WithdrawalFormatOptions): string {
+  if (!fmt) return `${before} → ${after}`;
+  const b6 = formatTokenAmount(before, fmt.decimals, 6);
+  const a6 = formatTokenAmount(after, fmt.decimals, 6);
+  if (b6 !== a6) {
+    return `${b6} ${fmt.symbol} → ${a6} ${fmt.symbol}`;
+  }
+  // Fall back to full token precision whenever 6-decimal truncation would print identical strings (e.g., 1-lamport SOL delta).
+  const fullPrecision = Math.max(6, fmt.decimals);
+  const bFull = formatTokenAmount(before, fmt.decimals, fullPrecision);
+  const aFull = formatTokenAmount(after, fmt.decimals, fullPrecision);
+  return `${bFull} ${fmt.symbol} → ${aFull} ${fmt.symbol}`;
 }
 
 function fmtRouteLabel(route: ResolvedWithdrawalRoute): string {
@@ -444,17 +484,13 @@ export function checkWithdrawalQuoteDrift(
     changes.push(`Token-2022 transfer hops changed (${preview.transferFeeHops} → ${fresh.transferFeeHops})`);
   }
   if (fresh.feeAmt !== preview.feeAmt) {
-    changes.push(`relay fee changed (${fmtDriftAmount(preview.feeAmt, fmt)} → ${fmtDriftAmount(fresh.feeAmt, fmt)})`);
+    changes.push(`relay fee changed (${fmtDriftPair(preview.feeAmt, fresh.feeAmt, fmt)})`);
   }
   if (fresh.recipientNet !== preview.recipientNet) {
-    changes.push(
-      `recipient net changed (${fmtDriftAmount(preview.recipientNet, fmt)} → ${fmtDriftAmount(fresh.recipientNet, fmt)})`,
-    );
+    changes.push(`recipient net changed (${fmtDriftPair(preview.recipientNet, fresh.recipientNet, fmt)})`);
   }
   if (fresh.privateChange !== preview.privateChange) {
-    changes.push(
-      `private change changed (${fmtDriftAmount(preview.privateChange, fmt)} → ${fmtDriftAmount(fresh.privateChange, fmt)})`,
-    );
+    changes.push(`private change changed (${fmtDriftPair(preview.privateChange, fresh.privateChange, fmt)})`);
   }
   if (changes.length > 0) {
     return {

@@ -28,6 +28,7 @@ import {
 } from "../dist/test-lib/direct-recovery.js";
 import {
   checkWithdrawalQuoteDrift,
+  isWithdrawalQuoteReusable,
   resolveWithdrawalPlan,
   verifyWithdrawalExecutionPlan,
 } from "../dist/test-lib/withdrawal-plan.js";
@@ -733,6 +734,122 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   });
   assert.equal(blindClick.status, "reconfirm");
   assert.ok(blindClick.reason.includes("below"));
+
+  // Quote reuse freshness window: avoids spurious 2nd click on tiny live USDC ticks while still re-quoting before expiry!
+  const tQuote = 1_700_000_000_000;
+  const timedPreview = {
+    ...preview,
+    quote: { ...preview.quote, quotedAtMs: tQuote, expiresAtMs: tQuote + 60_000 },
+  };
+  assert.equal(isWithdrawalQuoteReusable(timedPreview, tQuote + 16_000), true); // 44s left >= 15s margin
+  assert.equal(isWithdrawalQuoteReusable(timedPreview, tQuote + 44_999), true); // >15s left
+  assert.equal(isWithdrawalQuoteReusable(timedPreview, tQuote + 45_001), false); // <15s margin -> re-quote!
+  assert.equal(isWithdrawalQuoteReusable(timedPreview, tQuote + 61_000), false); // expired -> re-quote!
+  // Guard against misconfigured remote clock returning far-future expiresAtMs: cap at 55s client age
+  const skewedClock = {
+    ...preview,
+    quote: { ...preview.quote, quotedAtMs: tQuote, expiresAtMs: tQuote + 86_400_000 },
+  };
+  assert.equal(isWithdrawalQuoteReusable(skewedClock, tQuote + 56_000), false);
+
+  // Full precision drift fallback: 1-lamport SOL fee change MUST display full 9 decimals (never "0.000247 SOL → 0.000247 SOL"!)
+  const solBefore = await resolveWithdrawalPlan({
+    mint: WSOL_MINT,
+    targetAmt: 1_000_000_000n,
+    notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    fetchQuote: async (op) => ({
+      operation: op,
+      feeAmt: 247_425n,
+      feeAta: "FeeAta1111111111111111111111111111111111111",
+      quoteId: "q-sol-1",
+      ataRentLam: 0n,
+    }),
+  });
+  const solAfter = await resolveWithdrawalPlan({
+    mint: WSOL_MINT,
+    targetAmt: 1_000_000_000n,
+    notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    fetchQuote: async (op) => ({
+      operation: op,
+      feeAmt: 247_426n,
+      feeAta: "FeeAta1111111111111111111111111111111111111",
+      quoteId: "q-sol-2",
+      ataRentLam: 0n,
+    }),
+  });
+  const solDrift = verifyWithdrawalExecutionPlan({
+    previewPlan: solBefore,
+    freshPlan: solAfter,
+    isDirect: false,
+    format: { decimals: 9, symbol: "SOL" },
+  });
+  assert.equal(solDrift.status, "reconfirm");
+  assert.ok(solDrift.reason.includes("0.000247425 SOL → 0.000247426 SOL"), solDrift.reason);
+  assert.ok(solDrift.reason.includes("0.999752575 SOL → 0.999752574 SOL"), solDrift.reason);
+});
+
+test("Direct Self-Pay: stale tab empty-check reads fresh ticketAddress from storage & resists shifting enumeration", async () => {
+  const { signer } = generateEd25519Signer();
+  const t0 = 1_700_000_000_000;
+  const storage = makeMemoryStorage();
+  const created = createDirectBurnerRecord(
+    storage,
+    {
+      secretHex: "cc".repeat(64),
+      pubkey: signer.publicKey,
+      owner: signer.publicKey,
+      cluster: "mainnet-beta",
+      bufferAddress: signer.publicKey,
+      fundingSubmitted: false,
+      fundingConfirmed: false,
+      createdAtMs: t0,
+    },
+    PROGRAM_ID,
+    t0,
+  );
+  assert.equal(created.ok, true);
+  const pre = advanceDirectBurnerPreBroadcast(
+    storage,
+    created.saved,
+    { fundingSubmitted: true, fundingSubmittedAtMs: t0 + 1_000, fundingLastValidBlockHeight: 3000 },
+    PROGRAM_ID,
+    t0 + 1_000,
+  );
+  assert.equal(pre.ok, true);
+  // Tab 2 holds stale React state (confirmed, NO ticketAddress yet)
+  const staleTab2Entry = { ...pre.saved, fundingConfirmed: true };
+  // Tab 1 mints a verification ticket and saves ticketAddress into storage!
+  const withTicket = mergeDirectBurnerPostBroadcast(
+    storage,
+    { ...staleTab2Entry, ticketAddress: "TicketPda1111111111111111111111111111111111" },
+    PROGRAM_ID,
+    t0 + 2_000,
+  );
+  assert.equal(withTicket.ok, true);
+
+  let inspectedTicket = null;
+  const outcome = await safelyClearEmptyDirectBurner({
+    entry: staleTab2Entry,
+    storage,
+    programId: PROGRAM_ID,
+    nowMs: t0 + 3_000,
+    checkLive: async (snapshot) => {
+      inspectedTicket = snapshot.ticketAddress ?? null;
+      return {
+        lamports: 0n,
+        bufferOpen: false,
+        ticketOpen: inspectedTicket === "TicketPda1111111111111111111111111111111111",
+      };
+    },
+  });
+  assert.equal(inspectedTicket, "TicketPda1111111111111111111111111111111111");
+  assert.equal(outcome.status, "still_has_funds");
+  assert.equal(outcome.ticketOpen, true);
+  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 3_000));
 });
 
 test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Token-2022, SOL, multi-note & pause cases", async () => {
