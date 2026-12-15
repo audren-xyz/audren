@@ -6,11 +6,30 @@ import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  AudrenWallet,
+  CommitmentTree,
+  DOM,
+  DOM_STEALTH,
+  GmaLedgerState,
+  IndexedNullifierTree,
+  PAGE_HDR_LEN,
+  PAGE_LEN,
   PAUSE_STATE,
+  POOL_LEN,
+  POOL_OFF,
   USDC_MINT,
   WSOL_MINT,
+  base58Decode,
+  computeNoteCmKb,
   deriveAssetIdKb,
+  deriveKb4,
+  deriveKb8,
+  digestToBytes,
+  encodeDepositMemo,
   generateEd25519Signer,
+  sha256Slices,
+  spongeHash2,
+  utf8,
   zeroDigestAt,
 } from "@audren-xyz/sdk";
 import {
@@ -29,6 +48,7 @@ import {
 import {
   canReuseWithdrawalPreview,
   checkWithdrawalQuoteDrift,
+  filterNotesByMint,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
   isWithdrawalQuoteReusable,
@@ -1218,4 +1238,279 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(partialDirect.recipientNet, 36_100_000n);
     assert.equal(partialDirect.privateChange, 60_000_000n);
   }
+});
+
+function buildVerifiedGmaWithDeposits(entries) {
+  const z0 = zeroDigestAt(0);
+  const cmTree = new CommitmentTree();
+  const imt = new IndexedNullifierTree();
+  const lp = new Uint8Array(PAGE_LEN);
+  lp.set(new TextEncoder().encode("AUDRLEDG"), 0);
+  const ldv = new DataView(lp.buffer);
+  let pos = PAGE_HDR_LEN;
+  for (const e of entries) {
+    cmTree.appendBundle(e.commitment, z0, z0);
+    ldv.setUint16(pos, 54, true);
+    lp[pos + 2] = 1; // deposit record kind
+    lp.set(digestToBytes(e.commitment), pos + 3);
+    lp.set(e.memo, pos + 35);
+    pos += 56;
+  }
+  ldv.setUint32(12, pos, true);
+  const pool = new Uint8Array(POOL_LEN);
+  pool.set(new TextEncoder().encode("AUDRPOOL"), 0);
+  const pdv = new DataView(pool.buffer);
+  pdv.setBigUint64(POOL_OFF.NEXT_BUNDLE, BigInt(entries.length), true);
+  pool.set(cmTree.rootBytes(), POOL_OFF.CM_ROOT);
+  pool.set(imt.root(), POOL_OFF.NF_ROOT);
+  return GmaLedgerState.fromPagesVerified(pool, [lp], [null]);
+}
+
+function buildUsdcCardRentSweepDeposit(wallet, cardNonce, cardMint, rentLamports, closeCard = true) {
+  const cnb = new Uint8Array(8);
+  new DataView(cnb.buffer).setBigUint64(0, BigInt(cardNonce), true);
+  const recClose = sha256Slices(utf8(DOM.REC_CLOSE), wallet.masterSeed, cnb);
+  const recSweep = sha256Slices(utf8(DOM.REC_SWEEP), recClose);
+  const mintBytes = base58Decode(cardMint);
+  const rsalt = new Uint8Array(33);
+  rsalt.set(mintBytes, 0);
+  rsalt[32] = closeCard ? 1 : 0;
+  const padR = sha256Slices(utf8(DOM.REC_PAD_R), recSweep, rsalt);
+  const pdv = new DataView(padR.buffer, padR.byteOffset, padR.byteLength);
+  const wsolAsset = deriveAssetIdKb(WSOL_MINT);
+  const eph = deriveKb8(DOM.REC_EPH_R, recSweep, rsalt);
+  const bl4 = deriveKb4(DOM.REC_BL_R, recSweep, rsalt);
+  const st = spongeHash2(DOM_STEALTH, wallet.view.spendPk, eph);
+  const commitment = computeNoteCmKb(st, wsolAsset, rentLamports, bl4);
+  const memo = new Uint8Array(21);
+  memo.set(padR.subarray(0, 3), 0);
+  const mdv = new DataView(memo.buffer);
+  mdv.setBigUint64(11, rentLamports ^ pdv.getBigUint64(3, true), true);
+  mdv.setUint16(19, (wsolAsset[0] & 0xffff) ^ pdv.getUint16(11, true), true);
+  return { commitment, memo };
+}
+
+test("Withdrawal refresh: real mixed-wallet recovery filters by mint, preserves card rent sweeps, and never duplicates SOL", async () => {
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x52));
+  const wsolAsset = deriveAssetIdKb(WSOL_MINT);
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const allMints = [WSOL_MINT, USDC_MINT];
+  const classicSplMints = [WSOL_MINT, USDC_MINT];
+  const tNow = 1_700_000_000_000;
+  const dstOwner = "DestOwner11111111111111111111111111111111111";
+
+  // Scenario A: Older 2 SOL note + 100 USDC note, withdraw USDC with BLANK amount
+  {
+    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 2_000_000_000n);
+    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([2, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
+    const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
+
+    const initialRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    assert.equal(initialRec.unspent.length, 2, "real SDK recovers both SOL and USDC");
+    const previewUsdcNotes = filterNotesByMint(initialRec.unspent, USDC_MINT);
+    assert.equal(previewUsdcNotes.length, 1);
+    assert.equal(previewUsdcNotes[0].amount, 100_000_000n);
+
+    const previewTarget = previewUsdcNotes[0].amount;
+    const previewPlan = await resolveWithdrawalPlan({
+      mint: USDC_MINT,
+      targetAmt: previewTarget,
+      notes: initialRec.unspent,
+      poolPauseState: PAUSE_STATE.OPEN,
+      isDirect: false,
+      fetchQuote: async (op) => ({
+        operation: op,
+        feeAmt: 13_856n,
+        feeAta: "FeeAta1111111111111111111111111111111111111",
+        quoteId: `q-${op}`,
+        ataRentLam: 0n,
+        quotedAtMs: tNow,
+        expiresAtMs: tNow + 60_000,
+      }),
+    });
+    assert.equal(previewPlan.route, "full_exit");
+    assert.equal(previewPlan.recipientNet, 99_986_144n);
+
+    const previewRec = {
+      mint: USDC_MINT,
+      targetAmt: previewTarget,
+      dstOwner,
+      gatewayUrl: "https://gateway.audren.xyz",
+      dstAtaMissing: false,
+      escrowAtaMissing: false,
+      notesKey: formatWithdrawalNotesKey(previewUsdcNotes),
+      poolPauseState: PAUSE_STATE.OPEN,
+      transferFeeKey: formatTransferFeeKey({}),
+      plan: previewPlan,
+    };
+
+    // Click refresh recovers full mint set and filters strictly to USDC_MINT
+    const freshRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
+    assert.equal(freshUsdcNotes.length, 1);
+    assert.equal(freshUsdcNotes[0].amount, 100_000_000n, "MUST select 100 USDC, NEVER the older 2 SOL note!");
+    const freshTarget = freshUsdcNotes[0].amount;
+    const freshCtx = {
+      ...previewRec,
+      targetAmt: freshTarget,
+      notesKey: formatWithdrawalNotesKey(freshUsdcNotes),
+    };
+    assert.equal(
+      canReuseWithdrawalPreview({ preview: previewRec, fresh: freshCtx, isDirect: false, nowMs: tNow + 5_000 }),
+      true,
+      "unchanged mixed wallet reuses displayed USDC preview quote cleanly",
+    );
+    // Direct Self-Pay also resolves cleanly to full_exit of 100 USDC (never blocked by 2 SOL!)
+    const directPlan = await resolveWithdrawalPlan({
+      mint: USDC_MINT,
+      targetAmt: freshTarget,
+      notes: freshUsdcNotes,
+      poolPauseState: PAUSE_STATE.OPEN,
+      isDirect: true,
+    });
+    assert.equal(directPlan.route, "full_exit");
+    assert.equal(directPlan.recipientNet, 100_000_000n);
+    // Replacing liveSync.notes with freshRec.unspent keeps SOL balance at exactly 2 SOL (zero duplication!)
+    assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT).length, 1);
+    assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT)[0].amount, 2_000_000_000n);
+  }
+
+  // Scenario B: Older 0.05 SOL (50_000_000n) + 100 USDC (100_000_000n), withdraw USDC blank amount -> 100 USDC, NOT 50 USDC!
+  {
+    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 50_000_000n);
+    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([4, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
+    const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
+    const freshRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
+    assert.equal(freshUsdcNotes.length, 1);
+    assert.equal(freshUsdcNotes[0].amount, 100_000_000n);
+  }
+
+  // Scenario C: 100 USDC + 2 SOL, withdraw 40 USDC -> notesKey matches & quote reuses cleanly
+  {
+    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([5, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
+    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([6, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 2_000_000_000n);
+    const gma = buildVerifiedGmaWithDeposits([dUsdc, dSol]);
+    const rec1 = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const rec2 = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    assert.equal(
+      formatWithdrawalNotesKey(filterNotesByMint(rec1.unspent, USDC_MINT)),
+      formatWithdrawalNotesKey(filterNotesByMint(rec2.unspent, USDC_MINT)),
+    );
+  }
+
+  // Scenario D: Wallet whose ONLY SOL is rent swept from a USDC Spending Card -> full classicSplMints recovers it!
+  {
+    const cardRentDep = buildUsdcCardRentSweepDeposit(alice, 0, USDC_MINT, 2_039_280n, true);
+    const gma = buildVerifiedGmaWithDeposits([cardRentDep]);
+    // Regression check: passing only [WSOL_MINT] misses the USDC-card rent sweep note
+    const narrowRec = alice.recoverAllFromGma(gma, [WSOL_MINT], 16, 0, [WSOL_MINT]);
+    assert.equal(filterNotesByMint(narrowRec.unspent, WSOL_MINT).length, 0);
+    // Passing full recoveryMints & recoveryClassicSplMints recovers the exact swept SOL rent note!
+    const fullRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const solNotes = filterNotesByMint(fullRec.unspent, WSOL_MINT);
+    assert.equal(solNotes.length, 1);
+    assert.equal(solNotes[0].amount, 2_039_280n);
+  }
+});
+
+test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknown epoch both fail closed", async () => {
+  const tNow = 1_700_000_000_000;
+  const notes = [makeNote(T22_MINT, 100_000_000n, 0)];
+  const quote = {
+    operation: "exit",
+    feeAmt: 10_000n,
+    feeAta: "FeeAta1111111111111111111111111111111111111",
+    quoteId: "q-cap-1",
+    ataRentLam: 0n,
+    quotedAtMs: tNow,
+    expiresAtMs: tNow + 60_000,
+  };
+
+  // Both 5% and 10% of 99.99 exceed the 1.00 max fee cap, so recipientNet is IDENTICAL (98.99 T22)!
+  const preview5 = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt: 100_000_000n,
+    notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 500,
+    transferFeeMax: 1_000_000n,
+    fetchQuote: async () => quote,
+  });
+  const fresh10 = await resolveWithdrawalPlan({
+    mint: T22_MINT,
+    targetAmt: 100_000_000n,
+    notes,
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: false,
+    hasTransferFee: true,
+    transferFeeBps: 1000,
+    transferFeeMax: 1_000_000n,
+    fetchQuote: async () => quote,
+  });
+  assert.equal(preview5.recipientNet, 98_990_000n);
+  assert.equal(fresh10.recipientNet, 98_990_000n, "capped payout is numerically identical");
+  assert.equal(preview5.transferFeeHops, fresh10.transferFeeHops);
+
+  // Even with identical capped recipientNet, transferFeeKey changed -> preview reuse MUST be rejected AND execution MUST reconfirm!
+  const ctx5 = {
+    mint: T22_MINT,
+    targetAmt: 100_000_000n,
+    dstOwner: "Dest111111111111111111111111111111111111111",
+    gatewayUrl: "https://gateway.audren.xyz",
+    dstAtaMissing: false,
+    escrowAtaMissing: false,
+    notesKey: formatWithdrawalNotesKey(notes),
+    poolPauseState: PAUSE_STATE.OPEN,
+    transferFeeKey: preview5.transferFeeKey,
+  };
+  assert.equal(
+    canReuseWithdrawalPreview({
+      preview: { ...ctx5, plan: preview5 },
+      fresh: { ...ctx5, transferFeeKey: fresh10.transferFeeKey },
+      isDirect: false,
+      nowMs: tNow + 5_000,
+    }),
+    false,
+  );
+  const check = verifyWithdrawalExecutionPlan({
+    previewPlan: preview5,
+    freshPlan: fresh10,
+    isDirect: false,
+    format: { decimals: 6, symbol: "T22" },
+  });
+  assert.equal(check.status, "reconfirm", "capped 5% -> 10% config change MUST force reconfirm, NEVER proceed!");
+  assert.ok(check.reason.includes("Token-2022 transfer fee config changed"), check.reason);
+  assert.ok(check.reason.includes("5.00%"), check.reason);
+  assert.ok(check.reason.includes("10.00%"), check.reason);
+
+  // Direct Self-Pay also requires reconfirm on capped rate drift
+  const directCheck = verifyWithdrawalExecutionPlan({
+    previewPlan: preview5,
+    freshPlan: fresh10,
+    isDirect: true,
+    format: { decimals: 6, symbol: "T22" },
+  });
+  assert.equal(directCheck.status, "reconfirm");
+
+  // Unknown epoch key MUST NEVER allow preview quote reuse even if both preview and fresh saw unknown epoch!
+  const unknownKey = formatTransferFeeKey({
+    hasTransferFee: true,
+    transferFeeBps: 500,
+    transferFeeMax: 1_000_000n,
+    transferFeeEpochUnknown: true,
+  });
+  assert.ok(unknownKey.endsWith(":epoch-unknown"));
+  assert.equal(
+    canReuseWithdrawalPreview({
+      preview: { ...ctx5, transferFeeKey: unknownKey, plan: preview5 },
+      fresh: { ...ctx5, transferFeeKey: unknownKey },
+      isDirect: false,
+      nowMs: tNow + 5_000,
+    }),
+    false,
+    "unknown epoch fee MUST fail closed on preview reuse",
+  );
 });

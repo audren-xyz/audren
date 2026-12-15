@@ -40,6 +40,8 @@ export interface TokenDescriptor {
   hasTransferFee?: boolean;
   transferFeeBps?: number;
   transferFeeMax?: bigint;
+  /** True iff `TransferFeeConfig` has distinct older/newer fees at `newerEpoch > 0` and no Solana epoch was supplied. */
+  transferFeeEpochUnknown?: boolean;
   hasTransferHook?: boolean;
   transferHookProgram?: string;
   ataSpace?: number;
@@ -174,6 +176,8 @@ export interface ParsedMintInfo {
   hasTransferFee: boolean;
   transferFeeBps: number;
   transferFeeMax: bigint;
+  /** True iff `TransferFeeConfig` has distinct older/newer fees at `newerEpoch > 0` and no Solana epoch was supplied. */
+  transferFeeEpochUnknown: boolean;
   hasTransferHook: boolean;
   transferHookProgram?: string;
   embeddedName?: string;
@@ -203,7 +207,7 @@ export function parseMintAccountData(
   mint: string,
   owner: string,
   data: Uint8Array,
-  currentEpoch?: number,
+  currentEpoch?: number | bigint,
 ): ParsedMintInfo {
   const isToken2022 = owner === TOKEN_2022_PROGRAM_ID;
   if (owner !== SPL_TOKEN_PROGRAM_ID && !isToken2022) {
@@ -219,6 +223,7 @@ export function parseMintAccountData(
       hasTransferFee: false,
       transferFeeBps: 0,
       transferFeeMax: 0n,
+      transferFeeEpochUnknown: false,
       hasTransferHook: false,
       ataSpace: 165,
       unsupportedReason: `Account is not a Classic SPL or Token-2022 mint (owner: ${shortMintLabel(owner)}).`,
@@ -238,6 +243,7 @@ export function parseMintAccountData(
       hasTransferFee: false,
       transferFeeBps: 0,
       transferFeeMax: 0n,
+      transferFeeEpochUnknown: false,
       hasTransferHook: false,
       ataSpace: isToken2022 ? 170 : 165,
       unsupportedReason: "Mint account data is truncated.",
@@ -253,6 +259,7 @@ export function parseMintAccountData(
   let hasTransferFee = false;
   let transferFeeBps = 0;
   let transferFeeMax = 0n;
+  let transferFeeEpochUnknown = false;
   let hasTransferHook = false;
   let transferHookProgram: string | undefined;
   let embeddedName: string | undefined;
@@ -286,15 +293,35 @@ export function parseMintAccountData(
         hasTransferFee = true;
         const olderMax = dv.getBigUint64(valStart + 80, true);
         const olderBps = dv.getUint16(valStart + 88, true);
-        const newerEpoch = Number(dv.getBigUint64(valStart + 90, true));
+        const newerEpoch = dv.getBigUint64(valStart + 90, true);
         const newerMax = dv.getBigUint64(valStart + 98, true);
         const newerBps = dv.getUint16(valStart + 106, true);
-        if (currentEpoch !== undefined && currentEpoch < newerEpoch) {
-          transferFeeBps = olderBps;
-          transferFeeMax = olderMax;
-        } else {
+        const hasScheduledChange = (olderBps !== newerBps || olderMax !== newerMax) && newerEpoch > 0n;
+        const validEpoch =
+          typeof currentEpoch === "bigint"
+            ? currentEpoch >= 0n
+            : typeof currentEpoch === "number" && Number.isInteger(currentEpoch) && currentEpoch >= 0;
+        if (validEpoch) {
+          const ep = typeof currentEpoch === "bigint" ? currentEpoch : BigInt(currentEpoch!);
+          if (ep < newerEpoch) {
+            transferFeeBps = olderBps;
+            transferFeeMax = olderMax;
+          } else {
+            transferFeeBps = newerBps;
+            transferFeeMax = newerMax;
+          }
+          transferFeeEpochUnknown = false;
+        } else if (!hasScheduledChange) {
+          // Either older === newer (epoch-independent) or newerEpoch === 0 (active at every Solana epoch >= 0).
           transferFeeBps = newerBps;
           transferFeeMax = newerMax;
+          transferFeeEpochUnknown = false;
+        } else {
+          // Distinct older vs newer transfer fee scheduled at newerEpoch > 0, and currentEpoch is unknown:
+          // NEVER silently assume the future newer_transfer_fee is active; mark unknown so RPC callers fail closed!
+          transferFeeBps = olderBps;
+          transferFeeMax = olderMax;
+          transferFeeEpochUnknown = true;
         }
       } else if (extType === T22_EXT_TOKEN_METADATA && extLen >= 72) {
         // Layout: 32B updateAuthority, 32B mint, u32 nameLen + name, u32 symbolLen + symbol, u32 uriLen + uri
@@ -345,6 +372,7 @@ export function parseMintAccountData(
     hasTransferFee,
     transferFeeBps,
     transferFeeMax,
+    transferFeeEpochUnknown,
     hasTransferHook,
     transferHookProgram,
     embeddedName: embeddedName || undefined,

@@ -435,11 +435,11 @@ export function advanceDirectBurnerPreBroadcast(
     revision: cur.revision + 1,
   };
 
-  // DEKKER STEP 1 (WRITE): publish self-contained recovery record to FUND_KEY(pk) FIRST!
+  // STEP 1 (WRITE): publish self-contained recovery record to FUND_KEY(pk) FIRST!
   storageSetRetry(storage, fundKey(pk), JSON.stringify(saved));
   trackHintPubkey(storage, pk);
 
-  // DEKKER STEP 2 (BARRIER READ): verify CLEAR_KEY(pk) was NOT written concurrently!
+  // STEP 2 (READ): verify CLEAR_KEY(pk) was NOT written concurrently!
   if (storage.getItem(clearKey(pk)) !== null) {
     // Concurrent clear wrote CLEAR_KEY(pk): ABORT STRICTLY BEFORE BROADCAST (0 SOL sent!).
     // Cleaning up our own unbroadcast FUND_KEY & BASE_KEY is safe because only this tab owns pk's unsigned funding tx.
@@ -497,7 +497,7 @@ export function mergeDirectBurnerPostBroadcast(
 
 /**
  * Atomic compare-and-swap delete:
- * - For UNSIGNED snapshots (`expected.fundingSubmitted === false`), executes the Dekker clearing barrier:
+ * - For UNSIGNED snapshots (`expected.fundingSubmitted === false`), executes disjoint-key write/read ordering:
  *   writes `CLEAR_KEY(pk)` FIRST, then checks `FUND_KEY(pk)`. NEVER touches or removes `FUND_KEY(pk)`!
  *   If `FUND_KEY(pk)` exists, returns `{ removed: false, replacement: fundRecord }`.
  * - For FUNDED snapshots (`expected.fundingSubmitted === true`), verifies full snapshot identity on `FUND_KEY(pk)`
@@ -513,11 +513,11 @@ export function removeDirectBurnerIfMatches(
   const pk = expected.pubkey;
 
   if (!expected.fundingSubmitted) {
-    // DEKKER STEP 1 (WRITE): tombstone unsigned session pk FIRST!
+    // STEP 1 (WRITE): tombstone unsigned session pk FIRST!
     storageSetRetry(storage, clearKey(pk), JSON.stringify({ clearedAtMs: nowMs }));
     trackHintPubkey(storage, pk);
 
-    // DEKKER STEP 2 (BARRIER READ): check if funding tab ALREADY published FUND_KEY(pk)!
+    // STEP 2 (READ): check if funding tab ALREADY published FUND_KEY(pk)!
     const fundParsed = parseNormalizedRecord(storage.getItem(fundKey(pk)), programId, nowMs, true);
     if (fundParsed) {
       // NEVER delete FUND_KEY(pk)! Keep CLEAR_KEY(pk) so if Tab 1 is pre-barrier it aborts; if Tab 1 already broadcast,
@@ -627,7 +627,7 @@ export type ClearEmptyOutcome =
  * 1. Reads the latest persisted snapshot BEFORE RPC (re-checking funding & expiry against the latest revision!).
  * 2. Enforces on-chain `fundingLastValidBlockHeight` expiry (when present) or conservative 90s wall-clock cooldown.
  * 3. Performs a fresh live RPC check of balance, buffer, and ticket.
- * 4. Executes the atomic Dekker barrier + Web Lock delete AFTER RPC so neither a different pubkey `B`
+ * 4. Executes the disjoint-key write/read delete under `withDirectBurnerLock` AFTER RPC so neither a different pubkey `B`
  *    NOR a concurrent same-pubkey funding write (`advanceDirectBurnerPreBroadcast`) can EVER lose a funded key!
  */
 export async function safelyClearEmptyDirectBurner(params: {

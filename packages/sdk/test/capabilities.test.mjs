@@ -1126,4 +1126,112 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   assert.ok(directRes.finalSignature.startsWith("sig_"));
   assert.equal(observedBuf, directRes.bufferAddress);
   assert.ok(observedTicket.length >= 32);
+
+  // 12. Token-2022 TransferFeeConfig epoch selection & fail-closed RPC getMintDescriptor
+  const buildScheduledT22Mint = ({ olderBps, olderMax, newerEpoch, newerBps, newerMax }) => {
+    const buf = new Uint8Array(166 + 4 + 108);
+    buf[44] = 6;
+    buf[45] = 1;
+    buf[165] = 1;
+    const dv = new DataView(buf.buffer);
+    dv.setUint16(166, 1, true); // TransferFeeConfig
+    dv.setUint16(168, 108, true);
+    dv.setBigUint64(170 + 72, 0n, true);
+    dv.setBigUint64(170 + 80, olderMax, true);
+    dv.setUint16(170 + 88, olderBps, true);
+    dv.setBigUint64(170 + 90, newerEpoch, true);
+    dv.setBigUint64(170 + 98, newerMax, true);
+    dv.setUint16(170 + 106, newerBps, true);
+    return buf;
+  };
+  const schedMintBytes = buildScheduledT22Mint({
+    olderBps: 500,
+    olderMax: 1_000_000n,
+    newerEpoch: 900n,
+    newerBps: 1000,
+    newerMax: 1_000_000n,
+  });
+  const schedMintAddr = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
+  const pBefore = parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, schedMintBytes, 899);
+  assert.equal(pBefore.transferFeeBps, 500);
+  assert.equal(pBefore.transferFeeEpochUnknown, false);
+  const pAt = parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, schedMintBytes, 900);
+  assert.equal(pAt.transferFeeBps, 1000);
+  assert.equal(pAt.transferFeeEpochUnknown, false);
+  const pBig = parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, schedMintBytes, 901n);
+  assert.equal(pBig.transferFeeBps, 1000);
+  assert.equal(pBig.transferFeeEpochUnknown, false);
+  const pUnknown = parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, schedMintBytes);
+  assert.equal(pUnknown.transferFeeEpochUnknown, true);
+  assert.equal(pUnknown.transferFeeBps, 500, "must never silently assume future newer_transfer_fee when epoch is unknown");
+
+  // u64::MAX newerEpoch must not lose precision vs BigInt comparison
+  const u64MaxMint = buildScheduledT22Mint({
+    olderBps: 250,
+    olderMax: 500_000n,
+    newerEpoch: 18446744073709551615n,
+    newerBps: 900,
+    newerMax: 500_000n,
+  });
+  assert.equal(parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, u64MaxMint, 999_999).transferFeeBps, 250);
+
+  // Equal older === newer requires no epoch lookup
+  const equalMintBytes = buildScheduledT22Mint({
+    olderBps: 500,
+    olderMax: 1_000_000n,
+    newerEpoch: 900n,
+    newerBps: 500,
+    newerMax: 1_000_000n,
+  });
+  const pEqual = parseMintAccountData(schedMintAddr, TOKEN_2022_PROGRAM_ID, equalMintBytes);
+  assert.equal(pEqual.transferFeeBps, 500);
+  assert.equal(pEqual.transferFeeEpochUnknown, false);
+
+  const makeMintRpc = (mintBytes, epochBehavior) => {
+    const b64 = Buffer.from(mintBytes).toString("base64");
+    let epochCalls = 0;
+    return new SolanaRpcClient("https://mock.local", async (_u, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.method === "getMultipleAccounts") {
+        return new Response(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            result: {
+              value: [
+                { owner: TOKEN_2022_PROGRAM_ID, lamports: 1_500_000, data: [b64, "base64"] },
+                null,
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (body.method === "getEpochInfo") {
+        epochCalls += 1;
+        const res = epochBehavior(epochCalls);
+        if (res === "fail") {
+          return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32005, message: "RPC epoch unavailable" } }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { epoch: res, absoluteSlot: res * 432000 } }), { status: 200 });
+      }
+      throw new Error(`unexpected rpc ${body.method}`);
+    });
+  };
+
+  // Active epoch 899 -> older 5%; active epoch 900 -> newer 10%
+  assert.equal((await makeMintRpc(schedMintBytes, () => 899).getMintDescriptor(schedMintAddr)).transferFeeBps, 500);
+  assert.equal((await makeMintRpc(schedMintBytes, () => 900).getMintDescriptor(schedMintAddr)).transferFeeBps, 1000);
+  // Transient epoch failure retries and recovers exact active 5%
+  assert.equal(
+    (await makeMintRpc(schedMintBytes, (c) => (c === 1 ? "fail" : 899)).getMintDescriptor(schedMintAddr)).transferFeeBps,
+    500,
+  );
+  // Persistent epoch failure on scheduled change FAILS CLOSED (never returns future 10%!)
+  await assert.rejects(
+    () => makeMintRpc(schedMintBytes, () => "fail").getMintDescriptor(schedMintAddr),
+    /Unable to verify active Token-2022 transfer fee/,
+  );
+  // Persistent epoch failure on epoch-independent mint (older === newer) succeeds cleanly
+  assert.equal((await makeMintRpc(equalMintBytes, () => "fail").getMintDescriptor(schedMintAddr)).transferFeeBps, 500);
 });

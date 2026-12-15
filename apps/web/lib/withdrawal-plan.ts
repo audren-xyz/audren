@@ -42,12 +42,23 @@ export function formatWithdrawalNotesKey(notes: readonly RecoveredNote[]): strin
   return notes.map((n) => `${n.leafIdx}:${n.amount}`).join(",");
 }
 
+/**
+ * Strictly filters recovered unspent notes to those belonging to `mint` with positive amount,
+ * preserving recovery order so single-asset operations (e.g. blank-amount Withdraw) never mix
+ * WSOL/other-asset notes returned by `wallet.recoverAllFromGma`.
+ */
+export function filterNotesByMint(notes: readonly RecoveredNote[], mint: string): RecoveredNote[] {
+  const aidBytes = digestToBytes(deriveAssetIdKb(mint));
+  return notes.filter((n) => n.amount > 0n && bytesEqual(digestToBytes(n.assetId), aidBytes));
+}
+
 export function formatTransferFeeKey(params: {
   hasTransferFee?: boolean;
   transferFeeBps?: number;
   transferFeeMax?: bigint;
+  transferFeeEpochUnknown?: boolean;
 }): string {
-  return `${params.hasTransferFee ? 1 : 0}:${params.transferFeeBps ?? 0}:${params.transferFeeMax?.toString() ?? ""}`;
+  return `${params.hasTransferFee ? 1 : 0}:${params.transferFeeBps ?? 0}:${params.transferFeeMax?.toString() ?? ""}${params.transferFeeEpochUnknown ? ":epoch-unknown" : ""}`;
 }
 
 /**
@@ -88,6 +99,12 @@ export function canReuseWithdrawalPreview(params: {
   const { preview, fresh, isDirect, nowMs } = params;
   if (isDirect || !preview) return false;
   if (
+    preview.transferFeeKey.endsWith(":epoch-unknown") ||
+    fresh.transferFeeKey.endsWith(":epoch-unknown")
+  ) {
+    return false;
+  }
+  if (
     preview.mint !== fresh.mint ||
     preview.targetAmt !== fresh.targetAmt ||
     preview.dstOwner !== fresh.dstOwner ||
@@ -123,6 +140,9 @@ export interface ResolvedWithdrawalPlan {
   recipientNet: bigint;
   transferFeeHops: 0 | 1 | 2;
   transferFeeWithheld: bigint;
+  transferFeeBps: number;
+  transferFeeMax?: bigint;
+  transferFeeKey: string;
   summary: string;
   privacyNote: string;
 }
@@ -160,20 +180,29 @@ function finalizeResolved(params: {
   hasTransferFee?: boolean;
   transferFeeBps?: number;
   transferFeeMax?: bigint;
+  transferFeeEpochUnknown?: boolean;
 }): ResolvedWithdrawalPlan {
   const feeAmt = params.quote?.feeAmt ?? 0n;
   const selectedTotal = params.plan.selection.ok ? params.plan.selection.totalSelected : 0n;
   const isSol = params.mint === WSOL_MINT;
+  const effectiveBps = !isSol ? (params.transferFeeBps ?? 0) : 0;
+  const effectiveMax = !isSol ? params.transferFeeMax : undefined;
+  const transferFeeKey = formatTransferFeeKey({
+    hasTransferFee: !isSol && params.hasTransferFee,
+    transferFeeBps: effectiveBps,
+    transferFeeMax: effectiveMax,
+    transferFeeEpochUnknown: !isSol && params.transferFeeEpochUnknown,
+  });
   const applyT22 =
     !isSol &&
     Boolean(params.hasTransferFee) &&
-    (params.transferFeeBps ?? 0) > 0 &&
-    params.transferFeeMax !== 0n;
+    effectiveBps > 0 &&
+    effectiveMax !== 0n;
 
   if (params.route === "full_exit" && params.plan.selection.ok) {
     const pubOut = selectedTotal > feeAmt ? selectedTotal - feeAmt : 0n;
     const h1 = applyT22
-      ? computeToken2022TransferFee(pubOut, params.transferFeeBps ?? 0, params.transferFeeMax)
+      ? computeToken2022TransferFee(pubOut, effectiveBps, effectiveMax)
       : 0n;
     return {
       route: "full_exit",
@@ -187,6 +216,9 @@ function finalizeResolved(params: {
       recipientNet: pubOut > h1 ? pubOut - h1 : 0n,
       transferFeeHops: applyT22 ? 1 : 0,
       transferFeeWithheld: h1,
+      transferFeeBps: effectiveBps,
+      transferFeeMax: effectiveMax,
+      transferFeeKey,
       summary: params.plan.summary,
       privacyNote: params.plan.privacyNote,
     };
@@ -196,11 +228,11 @@ function finalizeResolved(params: {
     const pubOut = params.targetAmt;
     const privateChange = selectedTotal >= pubOut + feeAmt ? selectedTotal - pubOut - feeAmt : 0n;
     const h1 = applyT22
-      ? computeToken2022TransferFee(pubOut, params.transferFeeBps ?? 0, params.transferFeeMax)
+      ? computeToken2022TransferFee(pubOut, effectiveBps, effectiveMax)
       : 0n;
     const afterH1 = pubOut > h1 ? pubOut - h1 : 0n;
     const h2 = applyT22
-      ? computeToken2022TransferFee(afterH1, params.transferFeeBps ?? 0, params.transferFeeMax)
+      ? computeToken2022TransferFee(afterH1, effectiveBps, effectiveMax)
       : 0n;
     const recipientNet = afterH1 > h2 ? afterH1 - h2 : 0n;
     const zeroChangeSummary =
@@ -219,6 +251,9 @@ function finalizeResolved(params: {
       recipientNet,
       transferFeeHops: applyT22 ? 2 : 0,
       transferFeeWithheld: h1 + h2,
+      transferFeeBps: effectiveBps,
+      transferFeeMax: effectiveMax,
+      transferFeeKey,
       summary: zeroChangeSummary,
       privacyNote:
         "Public payout amount and recipient are visible on Solana; your remaining Vault balance stays private.",
@@ -237,6 +272,9 @@ function finalizeResolved(params: {
     recipientNet: 0n,
     transferFeeHops: 0,
     transferFeeWithheld: 0n,
+    transferFeeBps: effectiveBps,
+    transferFeeMax: effectiveMax,
+    transferFeeKey,
     summary: params.plan.summary,
     privacyNote: params.plan.privacyNote,
   };
@@ -262,9 +300,16 @@ export async function resolveWithdrawalPlan(params: {
   hasTransferFee?: boolean;
   transferFeeBps?: number;
   transferFeeMax?: bigint;
+  transferFeeEpochUnknown?: boolean;
   fetchQuote?: (op: "exit" | "swap") => Promise<WithdrawalQuoteInfo>;
 }): Promise<ResolvedWithdrawalPlan> {
   const { mint, targetAmt, notes, poolPauseState, isDirect } = params;
+  const t22Opts = {
+    hasTransferFee: params.hasTransferFee,
+    transferFeeBps: params.transferFeeBps,
+    transferFeeMax: params.transferFeeMax,
+    transferFeeEpochUnknown: params.transferFeeEpochUnknown,
+  };
 
   const initialPlan = planPaymentRoute({
     intent: "public_payout",
@@ -282,9 +327,7 @@ export async function resolveWithdrawalPlan(params: {
       quote: null,
       targetAmt,
       mint,
-      hasTransferFee: params.hasTransferFee,
-      transferFeeBps: params.transferFeeBps,
-      transferFeeMax: params.transferFeeMax,
+      ...t22Opts,
     });
   }
 
@@ -305,9 +348,7 @@ export async function resolveWithdrawalPlan(params: {
       quote: null,
       targetAmt,
       mint,
-      hasTransferFee: params.hasTransferFee,
-      transferFeeBps: params.transferFeeBps,
-      transferFeeMax: params.transferFeeMax,
+      ...t22Opts,
     });
   }
 
@@ -329,9 +370,7 @@ export async function resolveWithdrawalPlan(params: {
         quote: exitQ,
         targetAmt,
         mint,
-        hasTransferFee: params.hasTransferFee,
-        transferFeeBps: params.transferFeeBps,
-        transferFeeMax: params.transferFeeMax,
+        ...t22Opts,
       });
     }
     if (poolPauseState === PAUSE_STATE.SOFT) {
@@ -343,9 +382,7 @@ export async function resolveWithdrawalPlan(params: {
         quote: exitQ,
         targetAmt,
         mint,
-        hasTransferFee: params.hasTransferFee,
-        transferFeeBps: params.transferFeeBps,
-        transferFeeMax: params.transferFeeMax,
+        ...t22Opts,
       });
     }
     // Pool is Open and `targetAmt <= exitFee` shifted a small exact note (e.g. [0.01, 100] req 0.01) to escrow!
@@ -365,9 +402,7 @@ export async function resolveWithdrawalPlan(params: {
         quote: swapQ,
         targetAmt,
         mint,
-        hasTransferFee: params.hasTransferFee,
-        transferFeeBps: params.transferFeeBps,
-        transferFeeMax: params.transferFeeMax,
+        ...t22Opts,
       });
     }
     if (swapPlan.route === "full_exit" && !swapPlan.feeDeductedFromExit) {
@@ -378,9 +413,7 @@ export async function resolveWithdrawalPlan(params: {
         quote: swapQ,
         targetAmt,
         mint,
-        hasTransferFee: params.hasTransferFee,
-        transferFeeBps: params.transferFeeBps,
-        transferFeeMax: params.transferFeeMax,
+        ...t22Opts,
       });
     }
     const fallbackRoute: ResolvedWithdrawalRoute =
@@ -395,9 +428,7 @@ export async function resolveWithdrawalPlan(params: {
       quote: swapQ,
       targetAmt,
       mint,
-      hasTransferFee: params.hasTransferFee,
-      transferFeeBps: params.transferFeeBps,
-      transferFeeMax: params.transferFeeMax,
+      ...t22Opts,
     });
   }
 
@@ -437,9 +468,7 @@ export async function resolveWithdrawalPlan(params: {
         quote: exitQ,
         targetAmt,
         mint,
-        hasTransferFee: params.hasTransferFee,
-        transferFeeBps: params.transferFeeBps,
-        transferFeeMax: params.transferFeeMax,
+        ...t22Opts,
       });
     }
   }
@@ -451,9 +480,7 @@ export async function resolveWithdrawalPlan(params: {
       quote: swapQ,
       targetAmt,
       mint,
-      hasTransferFee: params.hasTransferFee,
-      transferFeeBps: params.transferFeeBps,
-      transferFeeMax: params.transferFeeMax,
+      ...t22Opts,
     });
   }
 
@@ -466,9 +493,7 @@ export async function resolveWithdrawalPlan(params: {
       quote: swapQ,
       targetAmt,
       mint,
-      hasTransferFee: params.hasTransferFee,
-      transferFeeBps: params.transferFeeBps,
-      transferFeeMax: params.transferFeeMax,
+      ...t22Opts,
     });
   }
 
@@ -484,9 +509,7 @@ export async function resolveWithdrawalPlan(params: {
     quote: swapQ,
     targetAmt,
     mint,
-    hasTransferFee: params.hasTransferFee,
-    transferFeeBps: params.transferFeeBps,
-    transferFeeMax: params.transferFeeMax,
+    ...t22Opts,
   });
 }
 
@@ -535,6 +558,17 @@ export function checkWithdrawalQuoteDrift(
   }
   if (fresh.transferFeeHops !== preview.transferFeeHops) {
     changes.push(`Token-2022 transfer hops changed (${preview.transferFeeHops} → ${fresh.transferFeeHops})`);
+  }
+  if (fresh.transferFeeKey !== preview.transferFeeKey) {
+    const fmtCap = (cap?: bigint) =>
+      cap === undefined
+        ? ""
+        : fmt
+          ? ` (cap ${formatTokenAmount(cap, fmt.decimals, Math.max(6, fmt.decimals))} ${fmt.symbol})`
+          : ` (cap ${cap})`;
+    const prevRate = `${(preview.transferFeeBps / 100).toFixed(2)}%${fmtCap(preview.transferFeeMax)}`;
+    const freshRate = `${(fresh.transferFeeBps / 100).toFixed(2)}%${fmtCap(fresh.transferFeeMax)}`;
+    changes.push(`Token-2022 transfer fee config changed (${prevRate} → ${freshRate})`);
   }
   if (fresh.feeAmt !== preview.feeAmt) {
     changes.push(`relay fee changed (${fmtDriftPair(preview.feeAmt, fresh.feeAmt, fmt)})`);

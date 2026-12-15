@@ -719,11 +719,19 @@ export class SolanaRpcClient {
     mint: string,
     cluster: "mainnet-beta" | "devnet" | "localnet" = "mainnet-beta",
   ): Promise<TokenDescriptor & { parsed?: ParsedMintInfo }> {
+    const extractEpoch = (info: { epoch?: number } | null | undefined): number | undefined =>
+      typeof info?.epoch === "number" && Number.isInteger(info.epoch) && info.epoch >= 0 ? info.epoch : undefined;
     const wk = lookupWellKnownToken(mint, cluster);
     const metaPda = deriveMetaplexMetadataPda(mint);
+    let epochErr: unknown = null;
     const [accs, epoch] = await Promise.all([
       this.getMultipleAccountsRich([mint, metaPda], "confirmed"),
-      this.getEpochInfo("confirmed").then((e) => e.epoch).catch(() => undefined),
+      this.getEpochInfo("confirmed")
+        .then((e) => extractEpoch(e))
+        .catch((err) => {
+          epochErr = err;
+          return undefined;
+        }),
     ]);
     const mintAcc = accs[0];
     if (!mintAcc) {
@@ -740,7 +748,22 @@ export class SolanaRpcClient {
         isCardSupported: false,
       };
     }
-    const parsed = parseMintAccountData(mint, mintAcc.owner, mintAcc.data, epoch);
+    let parsed = parseMintAccountData(mint, mintAcc.owner, mintAcc.data, epoch);
+    if (parsed.transferFeeEpochUnknown) {
+      let retryEpoch: number | undefined;
+      try {
+        retryEpoch = extractEpoch(await this.getEpochInfo("confirmed"));
+      } catch (err) {
+        epochErr = err;
+      }
+      if (retryEpoch === undefined) {
+        const detail = epochErr instanceof Error ? epochErr.message : String(epochErr ?? "missing epoch");
+        throw new Error(
+          `Unable to verify active Token-2022 transfer fee for ${shortMintLabel(mint)}: Solana getEpochInfo failed (${detail}).`,
+        );
+      }
+      parsed = parseMintAccountData(mint, mintAcc.owner, mintAcc.data, retryEpoch);
+    }
     const metaplex = accs[1] ? parseMetaplexMetadataAccount(accs[1].data) : null;
     const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? metaplex?.symbol ?? shortMintLabel(mint);
     const name = wk?.name ?? parsed.embeddedName ?? metaplex?.name ?? `Token ${shortMintLabel(mint)}`;
@@ -759,6 +782,7 @@ export class SolanaRpcClient {
       hasTransferFee: parsed.hasTransferFee,
       transferFeeBps: parsed.transferFeeBps,
       transferFeeMax: parsed.transferFeeMax,
+      transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
       hasTransferHook: parsed.hasTransferHook,
       transferHookProgram: parsed.transferHookProgram,
       ataSpace: parsed.ataSpace,
@@ -787,7 +811,14 @@ export class SolanaRpcClient {
     const splAccs = splRes.status === "fulfilled" ? splRes.value : [];
     const t22Accs = t22Res.status === "fulfilled" ? t22Res.value : [];
     const partialTokens = splRes.status === "rejected" || t22Res.status === "rejected";
-    const currentEpoch = epochRes.status === "fulfilled" ? epochRes.value.epoch : undefined;
+    let currentEpoch =
+      epochRes.status === "fulfilled" &&
+      typeof epochRes.value?.epoch === "number" &&
+      Number.isInteger(epochRes.value.epoch) &&
+      epochRes.value.epoch >= 0
+        ? epochRes.value.epoch
+        : undefined;
+    let epochRetryAttempted = currentEpoch !== undefined;
 
     const allRaw = [...splAccs, ...t22Accs];
     const existingTokenAccounts = new Set<string>(allRaw.map((a) => a.pubkey));
@@ -815,7 +846,19 @@ export class SolanaRpcClient {
         if (wk) mintDescriptors.set(mint, wk);
         continue;
       }
-      const parsed = parseMintAccountData(mint, rawMint.owner, rawMint.data, currentEpoch);
+      let parsed = parseMintAccountData(mint, rawMint.owner, rawMint.data, currentEpoch);
+      if (parsed.transferFeeEpochUnknown && !epochRetryAttempted) {
+        epochRetryAttempted = true;
+        try {
+          const retryInfo = await this.getEpochInfo("confirmed");
+          if (typeof retryInfo?.epoch === "number" && Number.isInteger(retryInfo.epoch) && retryInfo.epoch >= 0) {
+            currentEpoch = retryInfo.epoch;
+            parsed = parseMintAccountData(mint, rawMint.owner, rawMint.data, currentEpoch);
+          }
+        } catch {
+          // Leave transferFeeEpochUnknown = true so preview/execution callers fail closed on unknown epoch.
+        }
+      }
       const mp = metaplexByMint.get(mint);
       const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? mp?.symbol ?? shortMintLabel(mint);
       const name = wk?.name ?? parsed.embeddedName ?? mp?.name ?? `Token ${shortMintLabel(mint)}`;
@@ -834,6 +877,7 @@ export class SolanaRpcClient {
         hasTransferFee: parsed.hasTransferFee,
         transferFeeBps: parsed.transferFeeBps,
         transferFeeMax: parsed.transferFeeMax,
+        transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
         hasTransferHook: parsed.hasTransferHook,
         transferHookProgram: parsed.transferHookProgram,
         ataSpace: parsed.ataSpace,
