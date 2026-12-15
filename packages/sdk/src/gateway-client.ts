@@ -143,7 +143,7 @@ export interface GatewayRelayResponse {
   idempotentReplay?: boolean;
   status: "confirmed" | "submitted" | "in_progress";
   signatures: string[];
-  finalSignature: string;
+  finalSignature?: string;
   slot?: number;
   uploadTxCount?: number;
 }

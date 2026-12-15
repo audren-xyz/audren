@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -198,6 +198,7 @@ export function GatewaysExperience() {
     setRateMintInput("");
   }
 
+  const probeSeqRef = useRef(0);
   // Build minimal vars object — ONLY include values that differ from built-in zero-config defaults!
   const vars: Record<string, string> = {
     CLUSTER: cluster,
@@ -214,7 +215,15 @@ export function GatewaysExperience() {
   if (pricingMode === "cost-recovery" && cluster === "mainnet-beta" && priceOracle !== "jupiter") {
     vars.PRICE_ORACLE = priceOracle;
   }
-  if (pricingMode === "cost-recovery" && staticSolUsd.trim()) vars.SOL_PRICE_USD = staticSolUsd.trim();
+  if (pricingMode === "cost-recovery" && priceOracle === "static") {
+    const parsedStatic = Number(staticSolUsd.trim());
+    if (Number.isFinite(parsedStatic) && parsedStatic > 0) {
+      vars.SOL_PRICE_USD = String(parsedStatic);
+    } else if (cluster === "mainnet-beta") {
+      // Static mode on Mainnet requires a positive SOL_PRICE_USD to price USD stablecoins & custom USD rates
+      vars.SOL_PRICE_USD = "60";
+    }
+  }
   if (pricingMode === "subsidized" && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
     vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
   }
@@ -268,8 +277,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
   const activeSnippet = outputTab === "wrangler" ? wranglerConfig : outputTab === "cli" ? cliCommands : nodeEnv;
 
   async function runLiveProbe(targetUrl?: string) {
+    const seq = ++probeSeqRef.current;
     const raw = (targetUrl ?? testUrl).trim().replace(/\/+$/, "");
     if (!isValidGatewayUrl(raw)) {
+      setProbing(false);
       setProbeError("Enter a valid https:// gateway URL (or http://localhost / http://127.0.0.1 for local testing).");
       setProbeChecks(null);
       setProbeInfo(null);
@@ -285,12 +296,13 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
     try {
       const client = new AudrenGatewayClient(raw);
       const info: GatewayInfo = await client.info();
+      if (seq !== probeSeqRef.current) return;
       setProbeInfo(info);
       results.push({
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.4.1+).",
+        fix: "Deploy from audren-xyz/gateway (v1.4.2+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -300,6 +312,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
       });
       try {
         const health: GatewayHealth = await client.health();
+        if (seq !== probeSeqRef.current) return;
         const balSol =
           health.operatorBalanceLamports !== undefined
             ? `${(Number(health.operatorBalanceLamports) / 1e9).toFixed(4)} SOL`
@@ -314,6 +327,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
           fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
         });
       } catch (healthErr) {
+        if (seq !== probeSeqRef.current) return;
         results.push({
           label: "Operator signer, balance & buffers",
           ok: false,
@@ -329,6 +343,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
           : (info.supportedMints[0] ?? WSOL_MINT);
       try {
         const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
+        if (seq !== probeSeqRef.current) return;
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
           ok: Boolean(q.quoteId && q.feeAta),
@@ -336,6 +351,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {
+        if (seq !== probeSeqRef.current) return;
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
           ok: false,
@@ -343,12 +359,14 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
           fix: "Check PRICE_ORACLE / SOL_PRICE_USD / SOLANA_RPC_URL configuration on the gateway.",
         });
       }
+      if (seq !== probeSeqRef.current) return;
       setProbeChecks(results);
     } catch (err) {
+      if (seq !== probeSeqRef.current) return;
       if (results.length > 0) setProbeChecks(results);
       setProbeError(err instanceof Error ? err.message : String(err));
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current) setProbing(false);
     }
   }
 
@@ -392,7 +410,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>106.03 KiB raw · ~36.6 KiB gzipped</span>
+                <span>112.18 KiB raw · ~39 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -549,6 +567,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                                       ],
                                 );
                                 setPriceOracle(c === "devnet" ? "static" : "jupiter");
+                                if (c === "mainnet-beta") setStaticSolUsd("");
                               }}
                             >
                               {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
@@ -725,22 +744,42 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                             <span className={s.compareLabel}>Live Price Source (`PRICE_ORACLE`)</span>
                             <select
                               value={priceOracle}
-                              onChange={(e) => setPriceOracle(e.target.value as "jupiter" | "static")}
+                              onChange={(e) => {
+                                const next = e.target.value as "jupiter" | "static";
+                                setPriceOracle(next);
+                                if (next === "static" && !staticSolUsd.trim() && cluster === "mainnet-beta") {
+                                  setStaticSolUsd("60");
+                                }
+                              }}
                               style={INPUT_STYLE}
                             >
-                              <option value="jupiter">Live Jupiter Price API (Mainnet liquid tokens)</option>
+                              <option value="jupiter">Live Jupiter Price API v3 (Mainnet liquid tokens)</option>
                               <option value="static">Static rates only (SOL + stables + custom)</option>
                             </select>
                           </label>
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                            <span className={s.compareLabel}>Static SOL/USD Fallback (optional)</span>
+                            <span className={s.compareLabel}>
+                              {priceOracle === "static"
+                                ? "Static SOL/USD Rate (required for USD pricing)"
+                                : "SOL/USD Rate (live Jupiter v3)"}
+                            </span>
                             <input
                               type="number"
                               min={1}
-                              value={staticSolUsd}
+                              disabled={priceOracle !== "static"}
+                              value={priceOracle === "static" ? staticSolUsd : ""}
                               onChange={(e) => setStaticSolUsd(e.target.value)}
-                              placeholder="Live oracle when blank"
-                              style={INPUT_STYLE}
+                              placeholder={
+                                priceOracle === "static"
+                                  ? cluster === "mainnet-beta"
+                                    ? "Required positive rate (defaults to 60)"
+                                    : "Default 150 on Devnet"
+                                  : "Fetched live from Jupiter Price API v3"
+                              }
+                              style={{
+                                ...INPUT_STYLE,
+                                opacity: priceOracle === "static" ? 1 : 0.6,
+                              }}
                             />
                           </label>
                         </div>
@@ -882,6 +921,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                   type="url"
                   value={testUrl}
                   onChange={(e) => {
+                    probeSeqRef.current += 1;
+                    setProbing(false);
                     setTestUrl(e.target.value);
                     setProbeChecks(null);
                     setProbeInfo(null);

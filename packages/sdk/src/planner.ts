@@ -441,7 +441,7 @@ export function prepareOneWayEscrowPayout(
       );
     }
     const feeBps = params.transferFeeBps ?? 0;
-    const feeMax = params.transferFeeMax ?? 0n;
+    const feeMax = params.transferFeeMax;
     const firstHopFee = computeToken2022TransferFee(params.amount, feeBps, feeMax);
     routerTransferAmount = params.amount - firstHopFee;
     if (routerTransferAmount <= 0n) {
@@ -592,6 +592,8 @@ export interface PaymentPlan {
   selection: NoteSelectionResult;
   /** Number of X-Wing capsules required (0 for saved contact / payout / exit, 1 for first contact). */
   kemCount: 0 | 1;
+  /** True when a Full Exit (`0x0B`) deducts the relay fee directly from the exited note(s) (`pub_out = note_sum - fee`). */
+  feeDeductedFromExit?: boolean;
   summary: string;
   privacyNote: string;
   alternativeHint?: string;
@@ -608,20 +610,23 @@ export function planPaymentRoute(params: {
   cardAlreadyFunded?: boolean;
   poolPauseState?: number;
 }): PaymentPlan {
-  const assetId = deriveAssetIdKb(params.mint);
-  const fee = params.feeAtomic ?? 0n;
-  const totalNeeded = params.amount + fee;
   const paused = params.poolPauseState ?? PAUSE_STATE.OPEN;
-  let selection = selectSpendableNotes(params.notes, assetId, totalNeeded);
+  const emptySelection: NoteSelectionResult = {
+    ok: false,
+    needsConsolidation: false,
+    totalBalance: 0n,
+    maxTwoNoteAmount: 0n,
+    shortfall: 0n,
+  };
 
   // Rule 0: Emergency HARD FREEZE blocks ALL Vault deposits, merges, transfers, escrow payouts, AND exits on-chain!
-  // Check BEFORE note-selection/consolidation so fragmented wallets never get told to approve a merge that will fail on-chain.
+  // Check BEFORE any note reads/selection so fragmented wallets never get told to approve a merge that will fail on-chain.
   if (paused >= PAUSE_STATE.HARD_FREEZE) {
     return {
       route: "blocked",
       visibility: "fully_shielded",
       estimatedTxCount: 0,
-      selection,
+      selection: emptySelection,
       kemCount: 0,
       summary:
         "Pool is in emergency hard freeze (PAUSE_HARD_FREEZE = 2): all Vault transfers, merges, swaps, and exits are blocked until governance reopens or lowers to soft pause (PAUSE_SOFT = 1).",
@@ -629,24 +634,60 @@ export function planPaymentRoute(params: {
     };
   }
 
-  // Rule 0b: Soft Pause (`PAUSE_SOFT = 1`) pauses private sends, card funding, and note merges — ONLY `0x0B Full Exit` stays open!
-  if (paused === PAUSE_STATE.SOFT && (params.intent === "private_recipient" || params.intent === "everyday_card")) {
-    return {
-      route: "blocked",
-      visibility: "fully_shielded",
-      estimatedTxCount: 0,
-      selection,
-      kemCount: 0,
-      summary:
-        "Pool is in soft-pause mode (PAUSE_SOFT = 1): private transfers, merges, and Spending Card funding are paused. Switch to Exit to withdraw whole notes directly.",
-      privacyNote: "Full exits remain open on-chain during soft pause; private sends resume once governance unpauses.",
-    };
+  // Rule 0b: Soft Pause (`PAUSE_SOFT = 1`) pauses private sends, card funding, escrow payouts, and merges.
+  // - Already-funded Spending Cards (`0x13 CardPay`) have NO pool pause check and remain usable!
+  // - Exact-note `0x0B Full Exit` remains open!
+  if (paused === PAUSE_STATE.SOFT) {
+    if (params.intent === "private_recipient") {
+      return {
+        route: "blocked",
+        visibility: "fully_shielded",
+        estimatedTxCount: 0,
+        selection: emptySelection,
+        kemCount: 0,
+        summary:
+          "Pool is in soft-pause mode (PAUSE_SOFT = 1): private transfers and note merges are paused. Switch to Exit to withdraw whole notes directly.",
+        privacyNote: "Full exits remain open on-chain during soft pause; private sends resume once governance unpauses.",
+      };
+    }
+    if (params.intent === "everyday_card") {
+      if (params.cardAlreadyFunded) {
+        const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
+        return {
+          route: "fund_card_then_tap",
+          visibility: "public_card_taps_private_vault",
+          estimatedTxCount: purchases,
+          selection: emptySelection,
+          kemCount: 0,
+          summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap; already-funded Cards keep working during Vault soft pause).`,
+          privacyNote:
+            "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
+        };
+      }
+      return {
+        route: "blocked",
+        visibility: "fully_shielded",
+        estimatedTxCount: 0,
+        selection: emptySelection,
+        kemCount: 0,
+        summary:
+          "Pool is in soft-pause mode (PAUSE_SOFT = 1): funding a new Spending Card via escrow is paused. Already-funded Cards and exact-note Full Exits remain open.",
+        privacyNote: "Full exits remain open on-chain during soft pause; card funding resumes once governance unpauses.",
+      };
+    }
   }
 
-  // For public exits with a fee, `0x0B Exit` deducts the relay fee from the exited note(s) directly (`pub_out = note_sum - fee`).
-  // Check whether an exact-note exit covers `params.amount` (so planner & exit execution agree 100%!).
+  const assetId = deriveAssetIdKb(params.mint);
+  const fee = params.feeAtomic ?? 0n;
+  const totalNeeded = params.amount + fee;
+  let selection = selectSpendableNotes(params.notes, assetId, totalNeeded);
+
+  // For public exits (`0x0B Exit`), exact-note matching checks BOTH:
+  //   1. Exact net match (`note_sum === amount + fee`, so recipient receives `amount` and gateway receives `fee`), AND
+  //   2. Exact gross note match (`note_sum === amount` with `amount > fee`, so relay fee is deducted directly from the exit: `pub_out = amount - fee`).
+  // Check exact gross match even when additional notes exist (e.g. `[100, 20]` withdrawing `100` with fee `1` -> Full Exit of `[100]`, keeping `[20]` untouched!).
   let feeDeductedFromExit = false;
-  if (!selection.ok && params.intent === "public_payout" && fee > 0n && params.amount > fee) {
+  if (params.intent === "public_payout" && fee > 0n && params.amount > fee && !(selection.ok && selection.exactMatch)) {
     const grossSel = selectSpendableNotes(params.notes, assetId, params.amount);
     if (grossSel.ok && grossSel.exactMatch) {
       selection = grossSel;
@@ -742,21 +783,33 @@ export function planPaymentRoute(params: {
   }
 
   // Rule 3: Single public payout -> exact note match uses Full Exit (works even under PAUSE_SOFT!);
-  // partial amount uses One-Way Escrow Payout keeping private change in Vault!
-  if (selection.exactMatch || paused === PAUSE_STATE.SOFT) {
+  // partial amount requires One-Way Escrow Payout (blocked under PAUSE_SOFT!).
+  if (selection.exactMatch) {
     return {
       route: "full_exit",
       visibility: "public_full_exit",
       estimatedTxCount: 9,
       selection,
       kemCount: 0,
+      feeDeductedFromExit,
       summary: feeDeductedFromExit
         ? "Exact note match: uses atomic Full Exit with the relay fee deducted from the exit payout (supports native SOL unwrap to a 0-SOL wallet)."
-        : selection.exactMatch
-          ? "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed)."
-          : "Pool soft-pause active: Full Exit remains available for exact note withdrawals.",
+        : "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed).",
       privacyNote:
         "Destination address and withdrawal amount are public on Solana; sender history stays unlinked.",
+    };
+  }
+
+  if (paused === PAUSE_STATE.SOFT) {
+    return {
+      route: "blocked",
+      visibility: "fully_shielded",
+      estimatedTxCount: 0,
+      selection,
+      kemCount: 0,
+      summary:
+        "Pool is in soft-pause mode (PAUSE_SOFT = 1): partial withdrawals with private change require escrow (paused). Enter a whole note amount (or leave blank) to withdraw via Full Exit.",
+      privacyNote: "Exact whole-note Full Exits remain open on-chain during soft pause.",
     };
   }
 
@@ -862,7 +915,7 @@ const ERROR_CATALOG: Record<number, Omit<ExplainedAudrenError, "code">> = {
   [AUDREN_ERROR.TicketExpired]: {
     name: "TicketExpired",
     title: "Verification ticket expired",
-    explanation: "The 150-slot (~60 s) verification ticket window elapsed before settlement landed.",
+    explanation: "The 300-slot (~120 s) verification ticket window elapsed before settlement landed.",
     nextAction: "Close the expired ticket to reclaim rent, refresh witnesses, and re-verify.",
     retryable: true,
   },
@@ -1000,6 +1053,33 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
       retryable: false,
     };
   }
+  if (gwCode === "SOL_PRICE_UNAVAILABLE" || /\bSOL_PRICE_UNAVAILABLE\b/i.test(raw)) {
+    return {
+      name: "SolPriceUnavailable",
+      title: "Live SOL/USD price unavailable",
+      explanation: raw || "The gateway could not fetch a live SOL/USD price from its price oracle.",
+      nextAction: "Retry shortly, switch to Direct Self-Pay (zero gateway needed), or pick a gateway with static rates.",
+      retryable: true,
+    };
+  }
+  if (gwCode === "RPC_UNAVAILABLE" || /\bRPC_UNAVAILABLE\b/i.test(raw)) {
+    return {
+      name: "RpcUnavailable",
+      title: "Solana RPC temporarily unavailable",
+      explanation: raw || "The gateway could not reach its Solana RPC endpoint to inspect accounts.",
+      nextAction: "Retry in a few seconds, pick another gateway, or switch to Direct Self-Pay.",
+      retryable: true,
+    };
+  }
+  if (gwCode === "CARD_ATA_SPONSORSHIP_DISABLED" || /\bCARD_ATA_SPONSORSHIP_DISABLED\b/i.test(raw)) {
+    return {
+      name: "CardAtaSponsorshipDisabled",
+      title: "Recipient token account required for Card tap",
+      explanation: raw || "This cost-recovery gateway does not sponsor free recipient token account creation on 0-fee card relays.",
+      nextAction: "Create the recipient token account first, switch to Direct Self-Pay, or use a subsidized gateway.",
+      retryable: false,
+    };
+  }
   if (gwCode === "BUFFERS_BUSY" || gwStatus === 503 || /\bBUFFERS_BUSY\b|\bHTTP\s*503\b/i.test(raw)) {
     return {
       name: "GatewayBuffersBusy",
@@ -1109,6 +1189,12 @@ export interface DirectSelfPayVaultParams {
   computeUnitLimit?: number;
   priorityFeeLamports?: bigint;
   programId?: string;
+  /** Optional deterministic <=32-byte seed for `CreateAccountWithSeed` proof buffer recovery across interruptions. */
+  bufferSeed?: string;
+  /** Invoked BEFORE submitting `CreateAccountWithSeed` so callers can persist the buffer address for crash recovery. */
+  onBufferAllocated?: (bufferAddress: string) => void;
+  /** Invoked BEFORE submitting `0x08 VerifyAndMintTicket` so callers can persist the ticket PDA for crash recovery. */
+  onTicketMinted?: (ticketAddress: string) => void;
   onProgress?: (stage: string) => void;
 }
 
@@ -1143,8 +1229,9 @@ export async function executeDirectSelfPayVault(
 
   const rand = new Uint8Array(4);
   globalThis.crypto.getRandomValues(rand);
-  const seed = `aud_sp_${bytesToHex(rand)}`; // 15 bytes <= 32-byte Solana seed limit
+  const seed = params.bufferSeed?.trim() || `aud_sp_${bytesToHex(rand)}`; // <= 32-byte Solana seed limit
   const bufferAddress = deriveAddressWithSeed(payer, seed, pid);
+  params.onBufferAllocated?.(bufferAddress);
   const sessionId = ((rand[0] | (rand[1] << 8) | (rand[2] << 16) | (rand[3] << 24)) | 1) >>> 0;
   const setupIxs = params.setupInstructions ?? [];
 
@@ -1252,6 +1339,7 @@ export async function executeDirectSelfPayVault(
       tailBytes: tailBytes.length > 0 ? tailBytes : undefined,
       programId: pid,
     });
+    params.onTicketMinted?.(ticketAddress);
     const r08 = await params.rpc.sendAndConfirmV1({
       feePayer: params.signer,
       instructions: [ix08],

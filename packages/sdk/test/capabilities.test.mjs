@@ -228,8 +228,12 @@ test("Intelligent Payment Planner: note selection, contact reuse, one-way SPL & 
     "fund_card_then_tap",
   );
   assert.equal(
-    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 5_000_000n, notes, poolPauseState: PAUSE_STATE.SOFT }).route,
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 25_000_000n, notes, poolPauseState: PAUSE_STATE.SOFT }).route,
     "full_exit",
+  );
+  assert.equal(
+    planPaymentRoute({ intent: "public_payout", mint: USDC_MINT, amount: 5_000_000n, notes, poolPauseState: PAUSE_STATE.SOFT }).route,
+    "blocked",
   );
 
   // ContactChannelBook persistence & counter advance
@@ -854,12 +858,174 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   // 10. explainAudrenError respects GatewayClientError codes/status and NEVER misclassifies "0.000503 SOL" as HTTP 503!
   assert.equal(explainAudrenError(new GatewayClientError(422, "UNPRICED_MINT", "No rate for JUP")).name, "UnpricedMint");
   assert.equal(explainAudrenError(new GatewayClientError(503, "BUFFERS_BUSY", "All leased")).name, "GatewayBuffersBusy");
+  assert.equal(
+    explainAudrenError(new GatewayClientError(503, "SOL_PRICE_UNAVAILABLE", "Oracle down")).name,
+    "SolPriceUnavailable",
+  );
+  const cardAtaErr = explainAudrenError(
+    new GatewayClientError(402, "CARD_ATA_SPONSORSHIP_DISABLED", "No free card ATA"),
+  );
+  assert.equal(cardAtaErr.name, "CardAtaSponsorshipDisabled");
+  assert.ok(!/refresh.*quote/i.test(cardAtaErr.nextAction));
+  assert.ok(/300-slot/.test(explainAudrenError(7031).explanation));
   assert.equal(explainAudrenError(new GatewayClientError(429, "RATE_LIMITED", "Too fast")).name, "RateLimited");
   assert.equal(explainAudrenError(new Error("Insufficient balance: short by 0.000503 SOL")).name, "UnknownError");
 
-  // 11. executeDirectSelfPayVault exercises full zero-gateway CreateAccountWithSeed + 0x04 -> 0x05 -> 0x08 -> 0x09 -> 0x0C flow!
+  // 10b. prepareOneWayEscrowPayout omitted transferFeeMax is UNCAPPED (not 0n!), while explicit 0n caps fee to 0n!
+  const t22Wallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x42));
+  const dummyNoteIn = {
+    eph: new Uint32Array(8),
+    amount: 1_000_000n,
+    blind4: new Uint32Array(4),
+    leafIdx: 0,
+    merkleSiblings: Array.from({ length: 31 }, () => new Uint32Array(8)),
+    isDummy: false,
+  };
+  const dummyIn2 = {
+    eph: new Uint32Array(8),
+    amount: 0n,
+    blind4: new Uint32Array(4),
+    leafIdx: 0,
+    merkleSiblings: Array.from({ length: 31 }, () => new Uint32Array(8)),
+    isDummy: true,
+  };
+  const t22Uncapped = prepareOneWayEscrowPayout({
+    wallet: t22Wallet,
+    mint: USDC_MINT,
+    decimals: 6,
+    tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    transferFeeBps: 500, // transferFeeMax intentionally omitted!
+    destinationAddress: WSOL_MINT,
+    amount: 400_000n,
+    feeAmt: 10_000n,
+    feeAta: WSOL_MINT,
+    shard: 0,
+    ledgerSeq: 0,
+    executor: WSOL_MINT,
+    ticket: WSOL_MINT,
+    ticketOwner: WSOL_MINT,
+    inputs: [dummyNoteIn, dummyIn2],
+    cmTree: gma.cmTree,
+    imt: gma.imt,
+  });
+  assert.equal(t22Uncapped.routerTransferAmount, 380_000n);
+  assert.equal(t22Uncapped.recipientNetAmount, 361_000n);
+  const t22ZeroCap = prepareOneWayEscrowPayout({
+    wallet: t22Wallet,
+    mint: USDC_MINT,
+    decimals: 6,
+    tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    transferFeeBps: 500,
+    transferFeeMax: 0n,
+    destinationAddress: WSOL_MINT,
+    amount: 400_000n,
+    feeAmt: 10_000n,
+    feeAta: WSOL_MINT,
+    shard: 0,
+    ledgerSeq: 0,
+    executor: WSOL_MINT,
+    ticket: WSOL_MINT,
+    ticketOwner: WSOL_MINT,
+    inputs: [dummyNoteIn, dummyIn2],
+    cmTree: gma.cmTree,
+    imt: gma.imt,
+  });
+  assert.equal(t22ZeroCap.routerTransferAmount, 400_000n);
+  assert.equal(t22ZeroCap.recipientNetAmount, 400_000n);
+
+  // 10c. planPaymentRoute exact-note parity, soft-pause partial blocking, soft-pause funded card, and hard-freeze zero-read ordering!
+  const mkNote = (amt, idx) => ({
+    leafIdx: idx,
+    assetId: deriveAssetIdKb(USDC_MINT),
+    amount: amt,
+    eph: new Uint32Array(8),
+    blind4: new Uint32Array(4),
+    commitment: new Uint32Array(8),
+    nullifier: new Uint8Array(32).fill(idx + 1),
+    spent: false,
+  });
+  // Hard freeze MUST return blocked BEFORE reading any note amount!
+  let noteAmountReads = 0;
+  const spiedNote = new Proxy(mkNote(100n, 0), {
+    get(target, prop, receiver) {
+      if (prop === "amount") noteAmountReads += 1;
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  const hardFreezeZeroReadPlan = planPaymentRoute({
+    intent: "public_payout",
+    mint: USDC_MINT,
+    amount: 100n,
+    feeAtomic: 1n,
+    notes: [spiedNote],
+    poolPauseState: PAUSE_STATE.HARD_FREEZE,
+  });
+  assert.equal(hardFreezeZeroReadPlan.route, "blocked");
+  assert.equal(noteAmountReads, 0, "Hard freeze must block before reading any notes!");
+
+  // Multi-note [100, 20], withdrawing 100 with fee 1 -> exact Full Exit of [100] (fee deducted from exit)!
+  const multiExact = planPaymentRoute({
+    intent: "public_payout",
+    mint: USDC_MINT,
+    amount: 100n,
+    feeAtomic: 1n,
+    notes: [mkNote(100n, 0), mkNote(20n, 1)],
+    poolPauseState: PAUSE_STATE.OPEN,
+  });
+  assert.equal(multiExact.route, "full_exit");
+  assert.equal(multiExact.feeDeductedFromExit, true);
+  assert.equal(multiExact.selection.selected.length, 1);
+  assert.equal(multiExact.selection.selected[0].amount, 100n);
+
+  // Single note [100], withdrawing 99 with fee 1 -> exact Full Exit (`99 + 1 = 100`)!
+  const netExact = planPaymentRoute({
+    intent: "public_payout",
+    mint: USDC_MINT,
+    amount: 99n,
+    feeAtomic: 1n,
+    notes: [mkNote(100n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+  });
+  assert.equal(netExact.route, "full_exit");
+  assert.equal(netExact.feeDeductedFromExit, false);
+
+  // Soft pause + partial withdrawal (40 of 100) -> BLOCKED (NOT full_exit!)
+  const softPartial = planPaymentRoute({
+    intent: "public_payout",
+    mint: USDC_MINT,
+    amount: 40n,
+    feeAtomic: 1n,
+    notes: [mkNote(100n, 0)],
+    poolPauseState: PAUSE_STATE.SOFT,
+  });
+  assert.equal(softPartial.route, "blocked");
+
+  // Soft pause + everyday_card: already-funded card ALLOWED, unfunded card BLOCKED!
+  const softFundedCard = planPaymentRoute({
+    intent: "everyday_card",
+    mint: USDC_MINT,
+    amount: 5n,
+    notes: [mkNote(100n, 0)],
+    cardAlreadyFunded: true,
+    poolPauseState: PAUSE_STATE.SOFT,
+  });
+  assert.equal(softFundedCard.route, "fund_card_then_tap");
+  const softUnfundedCard = planPaymentRoute({
+    intent: "everyday_card",
+    mint: USDC_MINT,
+    amount: 5n,
+    notes: [mkNote(100n, 0)],
+    cardAlreadyFunded: false,
+    poolPauseState: PAUSE_STATE.SOFT,
+  });
+  assert.equal(softUnfundedCard.route, "blocked");
+
+  // 11. executeDirectSelfPayVault exercises full zero-gateway CreateAccountWithSeed + 0x04 -> 0x05 -> 0x08 -> 0x09 -> 0x0C flow
+  //     AND invokes onBufferAllocated / onTicketMinted with deterministic bufferSeed!
   const { signer: selfSigner } = await generateEd25519Signer();
   let sentDirectTxs = 0;
+  let observedBuf = "";
+  let observedTicket = "";
   const directMockRpc = new SolanaRpcClient("https://mock.local", async (_u, init) => {
     const body = JSON.parse(String(init?.body ?? "{}"));
     if (body.method === "getAccountInfo") {
@@ -893,6 +1059,13 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
     mode: 2,
     proofBytes: new Uint8Array(7_500).fill(0xab),
     pubInputsBytes: new Uint8Array(272),
+    bufferSeed: "aud_sp_0",
+    onBufferAllocated: (addr) => {
+      observedBuf = addr;
+    },
+    onTicketMinted: (addr) => {
+      observedTicket = addr;
+    },
     buildSettlementIx: ({ payer, ticketAddress }) => ({
       programId: DEFAULT_PROGRAM_ID,
       keys: [
@@ -904,4 +1077,6 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   });
   assert.ok(directRes.signatures.length >= 4, "CreateWithSeed+0x04, 0x05, 0x08, 0x09 submitted cleanly");
   assert.ok(directRes.finalSignature.startsWith("sig_"));
+  assert.equal(observedBuf, directRes.bufferAddress);
+  assert.ok(observedTicket.length >= 32);
 });
