@@ -223,12 +223,30 @@ pub struct GmaLedgerState {
 }
 
 impl GmaLedgerState {
+    /// Reconstruct and root-verify ONLY the Commitment Tree and Depth-30 IMT from `CompactLedgerPage` slices.
+    /// Used when only Merkle/IMT witnesses are needed (no X-Wing contact capsule scanning).
+    pub fn from_ledger_pages_verified(
+        pool_data: &[u8],
+        ledger_pages: &[&[u8]],
+    ) -> Result<Self, &'static str> {
+        Self::from_pages_inner(pool_data, ledger_pages, &[], false)
+    }
+
     /// Reconstruct full state from raw `CompactLedgerPage` and `KemPage` account byte slices (in ascending `seq` order)
     /// and verify exact bit-for-bit `(cm_root, nf_root)` consensus equality against `PoolState` bytes!
     pub fn from_pages_verified(
         pool_data: &[u8],
         ledger_pages: &[&[u8]],
         kem_pages: &[&[u8]],
+    ) -> Result<Self, &'static str> {
+        Self::from_pages_inner(pool_data, ledger_pages, kem_pages, true)
+    }
+
+    fn from_pages_inner(
+        pool_data: &[u8],
+        ledger_pages: &[&[u8]],
+        kem_pages: &[&[u8]],
+        require_kems: bool,
     ) -> Result<Self, &'static str> {
         if pool_data.len() < POOL_LEN || pool_data[0..8] != MAGIC_POOL {
             return Err("invalid PoolState");
@@ -242,7 +260,7 @@ impl GmaLedgerState {
         if (expected_bundles > 0 || !ledger_pages.is_empty()) && ledger_pages.len() != expected_ledger_seq + 1 {
             return Err("incomplete CompactLedgerPage sequence");
         }
-        if expected_kem_seq > 0 && kem_pages.len() != expected_kem_seq + 1 {
+        if require_kems && expected_kem_seq > 0 && kem_pages.len() != expected_kem_seq + 1 {
             return Err("incomplete KemPage sequence");
         }
         let mut cm_tree = CommitmentTree::new();
@@ -330,7 +348,8 @@ impl GmaLedgerState {
             }
         }
 
-        if (expected_bundles > 0 || expected_kem_seq > 0 || min_expected_kems > 0)
+        if require_kems
+            && (expected_bundles > 0 || expected_kem_seq > 0 || min_expected_kems > 0)
             && kem_pages.len() != expected_kem_seq + 1
         {
             return Err("incomplete KemPage sequence");
@@ -364,7 +383,7 @@ impl GmaLedgerState {
             }
         }
 
-        if kems.len() < min_expected_kems {
+        if require_kems && kems.len() < min_expected_kems {
             return Err("incomplete KEM recovery: missing X-Wing capsules");
         }
         if cm_tree.next_bundle_idx != expected_bundles {

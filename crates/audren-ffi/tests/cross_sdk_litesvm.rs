@@ -78,6 +78,7 @@ fn cross_sdk_ffi_executes_vault_gma_and_lms_card_on_real_sbf_program() {
     let pool = addr_from_bytes(&derive_pool_pda(pid_s.clone()).unwrap().bytes);
     let vault_auth = addr_from_bytes(&derive_vault_auth_pda(pid_s.clone()).unwrap().bytes);
     let lp0 = addr_from_bytes(&derive_ledger_page_pda(pid_s.clone(), 0).unwrap().bytes);
+    let kp0 = addr_from_bytes(&derive_kem_page_pda(pid_s.clone(), 0).unwrap().bytes);
     let ata_prog = Address::new_from_array(audren_core::ASSOCIATED_TOKEN_PROGRAM_ID);
     let (vault_wsol, _) = Address::find_program_address(&[vault_auth.as_ref(), spl_id().as_ref(), wsol_id().as_ref()], &ata_prog);
     make_tok(&mut svm, vault_wsol, wsol_id(), vault_auth, 0);
@@ -93,6 +94,18 @@ fn cross_sdk_ffi_executes_vault_gma_and_lms_card_on_real_sbf_program() {
         program_id: pid,
         accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new_readonly(sys_id(), false)],
         data: vec![0x01],
+    }], 100_000);
+    // Pre-open KemPage #0 (canonical pool initialization matching live Mainnet & Devnet pools)
+    send(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new(kp0, false),
+            AccountMeta::new(kp0, false),
+            AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: vec![0x03, 1, 0, 0, 0, 0],
     }], 100_000);
 
     // 2. Derive Alice & Bob wallets via FFI + Deposit 2 SOL via `build_deposit_ix_data`
@@ -118,6 +131,7 @@ fn cross_sdk_ffi_executes_vault_gma_and_lms_card_on_real_sbf_program() {
     let k_seq = u32::from_le_bytes(pool_d[POOL_OFF_KEM_SEQ..POOL_OFF_KEM_SEQ + 4].try_into().unwrap());
     let _ = (l_seq, k_seq);
     let lp0_d = svm.get_account(&lp0).unwrap().data;
+    let kp0_d = svm.get_account(&kp0).unwrap().data;
 
     let alice_vk = FfiViewKey {
         spend_pk: alice.spend_pk.clone(),
@@ -126,7 +140,9 @@ fn cross_sdk_ffi_executes_vault_gma_and_lms_card_on_real_sbf_program() {
         xwing_seed: alice.xwing_seed.clone(),
         xwing_pk: alice.xwing_pk.clone(),
     };
-    let scan = scan_gma_ledger_verified(pool_d.clone(), vec![lp0_d.clone()], vec![], alice_vk, vec![wsol_asset.clone()]).unwrap();
+    // C2 regression: omitting KemPage #0 MUST fail closed on non-empty pool!
+    assert!(scan_gma_ledger_verified(pool_d.clone(), vec![lp0_d.clone()], vec![], alice_vk.clone(), vec![wsol_asset.clone()]).is_err());
+    let scan = scan_gma_ledger_verified(pool_d.clone(), vec![lp0_d.clone()], vec![kp0_d], alice_vk, vec![wsol_asset.clone()]).unwrap();
     assert_eq!(scan.unspent_notes.len(), 1);
     let n0 = &scan.unspent_notes[0];
     assert_eq!(n0.amount, 2_000_000_000);

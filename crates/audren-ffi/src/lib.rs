@@ -766,7 +766,7 @@ pub fn compute_cm_merkle_path(
     leaf_idx: u32,
 ) -> Result<Vec<Vec<u8>>, AudrenFfiError> {
     let lrefs: Vec<&[u8]> = ledger_pages.iter().map(Vec::as_slice).collect();
-    let gma = GmaLedgerState::from_pages_verified(&pool_data, &lrefs, &[]).map_err(err_state)?;
+    let gma = GmaLedgerState::from_ledger_pages_verified(&pool_data, &lrefs).map_err(err_state)?;
     let path = gma.cm_tree.path(leaf_idx);
     Ok(path[..TREE_DEPTH].iter().map(|d| digest_to_bytes(d).to_vec()).collect())
 }
@@ -779,7 +779,7 @@ pub fn compute_imt_pair_witnesses(
     nf1: Vec<u8>,
 ) -> Result<FfiImtPairWitnesses, AudrenFfiError> {
     let lrefs: Vec<&[u8]> = ledger_pages.iter().map(Vec::as_slice).collect();
-    let gma = GmaLedgerState::from_pages_verified(&pool_data, &lrefs, &[]).map_err(err_state)?;
+    let gma = GmaLedgerState::from_ledger_pages_verified(&pool_data, &lrefs).map_err(err_state)?;
     let (w0, w1) = gma
         .imt
         .prepare_pair(to_arr::<32>(&nf0, "nf0")?, to_arr::<32>(&nf1, "nf1")?)
