@@ -1418,7 +1418,7 @@ export function DemoExperience() {
               : validFromSec + 30 * DAY;
       const cadenceSec = permCadence === "once" ? 0 : DAY;
       const maxUses =
-        permAccess === "once"
+        permAccess === "once" || permCadence === "once"
           ? 1
           : permCadence === "3_total"
             ? 3
