@@ -5,6 +5,7 @@ import {
   computeToken2022TransferFee,
   deriveAssetIdKb,
   digestToBytes,
+  formatTokenAmount,
   planPaymentRoute,
   type PaymentPlan,
   type RecoveredNote,
@@ -409,6 +410,22 @@ export type WithdrawalQuoteDriftResult =
   | { ok: true }
   | { ok: false; reason: string; changes: string[] };
 
+export interface WithdrawalFormatOptions {
+  decimals: number;
+  symbol: string;
+}
+
+function fmtDriftAmount(amount: bigint, fmt?: WithdrawalFormatOptions): string {
+  if (!fmt) return amount.toString();
+  return `${formatTokenAmount(amount, fmt.decimals, 6)} ${fmt.symbol}`;
+}
+
+function fmtRouteLabel(route: ResolvedWithdrawalRoute): string {
+  if (route === "full_exit") return "Full Exit";
+  if (route === "one_way_escrow_payout") return "Escrow Payout";
+  return route;
+}
+
 /**
  * Compares the withdrawal terms shown to the user in the preview against the freshly resolved click plan.
  * Fails closed whenever route, Token-2022 hop count, relay fee, recipient net, or private change differs,
@@ -417,22 +434,27 @@ export type WithdrawalQuoteDriftResult =
 export function checkWithdrawalQuoteDrift(
   preview: ResolvedWithdrawalPlan,
   fresh: ResolvedWithdrawalPlan,
+  fmt?: WithdrawalFormatOptions,
 ): WithdrawalQuoteDriftResult {
   const changes: string[] = [];
   if (fresh.route !== preview.route) {
-    changes.push(`route changed (${preview.route} → ${fresh.route})`);
+    changes.push(`route changed (${fmtRouteLabel(preview.route)} → ${fmtRouteLabel(fresh.route)})`);
   }
   if (fresh.transferFeeHops !== preview.transferFeeHops) {
     changes.push(`Token-2022 transfer hops changed (${preview.transferFeeHops} → ${fresh.transferFeeHops})`);
   }
   if (fresh.feeAmt !== preview.feeAmt) {
-    changes.push(`relay fee changed (${preview.feeAmt} → ${fresh.feeAmt})`);
+    changes.push(`relay fee changed (${fmtDriftAmount(preview.feeAmt, fmt)} → ${fmtDriftAmount(fresh.feeAmt, fmt)})`);
   }
   if (fresh.recipientNet !== preview.recipientNet) {
-    changes.push(`recipient net changed (${preview.recipientNet} → ${fresh.recipientNet})`);
+    changes.push(
+      `recipient net changed (${fmtDriftAmount(preview.recipientNet, fmt)} → ${fmtDriftAmount(fresh.recipientNet, fmt)})`,
+    );
   }
   if (fresh.privateChange !== preview.privateChange) {
-    changes.push(`private change changed (${preview.privateChange} → ${fresh.privateChange})`);
+    changes.push(
+      `private change changed (${fmtDriftAmount(preview.privateChange, fmt)} → ${fmtDriftAmount(fresh.privateChange, fmt)})`,
+    );
   }
   if (changes.length > 0) {
     return {
@@ -459,8 +481,9 @@ export function verifyWithdrawalExecutionPlan(params: {
   previewPlan: ResolvedWithdrawalPlan | null;
   freshPlan: ResolvedWithdrawalPlan;
   isDirect: boolean;
+  format?: WithdrawalFormatOptions;
 }): WithdrawalExecutionCheck {
-  const { previewPlan, freshPlan, isDirect } = params;
+  const { previewPlan, freshPlan, isDirect, format } = params;
   if (
     freshPlan.route === "blocked" ||
     freshPlan.route === "insufficient_balance" ||
@@ -476,18 +499,18 @@ export function verifyWithdrawalExecutionPlan(params: {
         freshPlan,
         changes: ["preview quote loaded"],
         reason:
-          "Live withdrawal quote just loaded — review the route, fee, and net payout above, then click Withdraw again to confirm.",
+          "Live withdrawal quote just loaded — review the route, fee, and net payout below, then click Withdraw again to confirm.",
       };
     }
     return { status: "proceed", plan: freshPlan };
   }
-  const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan);
+  const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan, format);
   if (!drift.ok) {
     return {
       status: "reconfirm",
       freshPlan,
       changes: drift.changes,
-      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated preview above and click Withdraw again to confirm.`,
+      reason: `Live withdrawal quote changed before submission (${drift.reason}). Review the updated withdrawal preview below and click Withdraw again to confirm.`,
     };
   }
   return { status: "proceed", plan: freshPlan };

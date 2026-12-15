@@ -8,7 +8,13 @@ import {
 } from "@audren-xyz/sdk";
 
 export const DIRECT_BURNER_STORAGE_KEY = "audren_demo_direct_burner_v1";
+export const DIRECT_BURNER_BASE_PREFIX = "audren_demo_direct_burner_v2_base:";
+export const DIRECT_BURNER_FUND_PREFIX = "audren_demo_direct_burner_v2_fund:";
+export const DIRECT_BURNER_CLEAR_PREFIX = "audren_demo_direct_burner_v2_clear:";
+export const DIRECT_BURNER_HINT_KEY = "audren_demo_direct_burner_v2_hint";
+export const DIRECT_BURNER_LOCK_NAME = "audren_demo_direct_burner_lock_v2";
 export const DIRECT_BURNER_COOLDOWN_MS = 90_000;
+const CLEAR_TOMBSTONE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type DirectClusterId = "mainnet-beta" | "devnet";
 
@@ -16,6 +22,8 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  readonly length?: number;
+  key?(index: number): string | null;
 }
 
 export interface PersistedDirectBurner {
@@ -31,7 +39,7 @@ export interface PersistedDirectBurner {
   fundingLastValidBlockHeight?: number;
   fundingSubmittedAtMs?: number;
   createdAtMs: number;
-  /** Monotonic state revision incremented on every write so same-pubkey funding transitions are atomic across tabs. */
+  /** Monotonic state revision incremented on every write. */
   revision: number;
 }
 
@@ -53,6 +61,256 @@ export type BurnerSnapshotKey = Pick<
   | "ticketAddress"
 >;
 
+function baseKey(pubkey: string): string {
+  return `${DIRECT_BURNER_BASE_PREFIX}${pubkey}`;
+}
+
+function fundKey(pubkey: string): string {
+  return `${DIRECT_BURNER_FUND_PREFIX}${pubkey}`;
+}
+
+function clearKey(pubkey: string): string {
+  return `${DIRECT_BURNER_CLEAR_PREFIX}${pubkey}`;
+}
+
+/**
+ * Optional browser Web Locks API serialization when available (`navigator.locks`), layered on top of
+ * the lock-free Dekker two-key protocol (`FUND_KEY` vs `CLEAR_KEY`) which guarantees zero race losses
+ * even across concurrent processes/workers sharing raw Web Storage without `navigator.locks`!
+ */
+export async function withDirectBurnerLock<T>(fn: () => Promise<T> | T): Promise<T> {
+  const nav =
+    typeof globalThis !== "undefined" && "navigator" in globalThis
+      ? (globalThis as { navigator?: { locks?: { request?: (name: string, opts: { mode: "exclusive" }, cb: () => Promise<unknown> | unknown) => Promise<unknown> } } }).navigator
+      : undefined;
+  const req = nav?.locks?.request;
+  if (typeof req === "function") {
+    return (await req.call(nav!.locks, DIRECT_BURNER_LOCK_NAME, { mode: "exclusive" }, () => fn())) as T;
+  }
+  return fn();
+}
+
+function storageSetRetry(storage: StorageLike, key: string, value: string): void {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      storage.setItem(key, value);
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (!/database is locked|SQLITE_BUSY/i.test(msg) || attempt === 7) throw err;
+    }
+  }
+}
+
+function storageRemoveRetry(storage: StorageLike, key: string): void {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    try {
+      storage.removeItem(key);
+      return;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      if (!/database is locked|SQLITE_BUSY/i.test(msg) || attempt === 7) throw err;
+    }
+  }
+}
+
+function trackHintPubkey(storage: StorageLike, pubkey: string): void {
+  if (typeof storage.key === "function" && typeof storage.length === "number") return;
+  try {
+    const raw = storage.getItem(DIRECT_BURNER_HINT_KEY);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    const list = Array.isArray(arr) ? arr.filter((x): x is string => typeof x === "string") : [];
+    if (!list.includes(pubkey)) {
+      list.push(pubkey);
+      storageSetRetry(storage, DIRECT_BURNER_HINT_KEY, JSON.stringify(list.slice(-16)));
+    }
+  } catch {
+    storageSetRetry(storage, DIRECT_BURNER_HINT_KEY, JSON.stringify([pubkey]));
+  }
+}
+
+function enumerateKeys(storage: StorageLike): string[] {
+  const keys = new Set<string>();
+  if (typeof storage.key === "function" && typeof storage.length === "number") {
+    const len = storage.length;
+    for (let i = 0; i < len; i++) {
+      try {
+        const k = storage.key(i);
+        if (typeof k === "string") keys.add(k);
+      } catch {
+        // Ignore concurrent index shift
+      }
+    }
+    return [...keys];
+  }
+  // Minimal StorageLike fallback (tests without .length/.key)
+  try {
+    const raw = storage.getItem(DIRECT_BURNER_HINT_KEY);
+    const arr = raw ? (JSON.parse(raw) as unknown) : [];
+    if (Array.isArray(arr)) {
+      for (const pk of arr) {
+        if (typeof pk === "string" && pk.length > 0) {
+          if (storage.getItem(fundKey(pk)) !== null) keys.add(fundKey(pk));
+          if (storage.getItem(baseKey(pk)) !== null) keys.add(baseKey(pk));
+          if (storage.getItem(clearKey(pk)) !== null) keys.add(clearKey(pk));
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  if (storage.getItem(DIRECT_BURNER_STORAGE_KEY) !== null) {
+    keys.add(DIRECT_BURNER_STORAGE_KEY);
+  }
+  return [...keys];
+}
+
+function parseNormalizedRecord(
+  raw: string | null,
+  programId: string,
+  nowMs: number,
+  defaultFundingSubmitted: boolean,
+): { record: PersistedDirectBurner; neededTimestampStamp: boolean } | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<PersistedDirectBurner> | null;
+    if (!parsed?.secretHex || !parsed.pubkey || !parsed.owner) return null;
+    const hasValidCreated =
+      typeof parsed.createdAtMs === "number" && Number.isFinite(parsed.createdAtMs) && parsed.createdAtMs > 0;
+    const hasValidSubmitted =
+      typeof parsed.fundingSubmittedAtMs === "number" &&
+      Number.isFinite(parsed.fundingSubmittedAtMs) &&
+      parsed.fundingSubmittedAtMs > 0;
+    const hasValidRevision =
+      typeof parsed.revision === "number" && Number.isInteger(parsed.revision) && parsed.revision >= 1;
+    const createdAtMs = hasValidCreated ? parsed.createdAtMs! : hasValidSubmitted ? parsed.fundingSubmittedAtMs! : nowMs;
+    const revision = hasValidRevision ? parsed.revision! : 1;
+    const record: PersistedDirectBurner = {
+      secretHex: parsed.secretHex,
+      pubkey: parsed.pubkey,
+      owner: parsed.owner,
+      cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
+      bufferAddress: parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", programId),
+      ...(parsed.ticketAddress ? { ticketAddress: parsed.ticketAddress } : {}),
+      fundingSubmitted: parsed.fundingSubmitted ?? defaultFundingSubmitted,
+      fundingConfirmed: parsed.fundingConfirmed ?? false,
+      ...(parsed.fundingSignature ? { fundingSignature: parsed.fundingSignature } : {}),
+      ...(typeof parsed.fundingLastValidBlockHeight === "number" &&
+      Number.isFinite(parsed.fundingLastValidBlockHeight) &&
+      parsed.fundingLastValidBlockHeight > 0
+        ? { fundingLastValidBlockHeight: parsed.fundingLastValidBlockHeight }
+        : {}),
+      ...(hasValidSubmitted ? { fundingSubmittedAtMs: parsed.fundingSubmittedAtMs } : {}),
+      createdAtMs,
+      revision,
+    };
+    return { record, neededTimestampStamp: !hasValidCreated && !hasValidSubmitted };
+  } catch {
+    return null;
+  }
+}
+
+function loadRecordForPubkey(
+  storage: StorageLike,
+  pubkey: string,
+  programId: string,
+  nowMs: number,
+): PersistedDirectBurner | null {
+  // INVARIANT: FUND_KEY ALWAYS takes precedence over BASE_KEY and is 100% IMMUNE to CLEAR_KEY!
+  const fundParsed = parseNormalizedRecord(storage.getItem(fundKey(pubkey)), programId, nowMs, true);
+  if (fundParsed) return fundParsed.record;
+
+  if (storage.getItem(clearKey(pubkey)) !== null) {
+    return null;
+  }
+  const baseParsed = parseNormalizedRecord(storage.getItem(baseKey(pubkey)), programId, nowMs, false);
+  if (baseParsed) return baseParsed.record;
+
+  const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
+  if (legacyParsed && legacyParsed.record.pubkey === pubkey) {
+    if (legacyParsed.neededTimestampStamp) {
+      storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+    }
+    return legacyParsed.record;
+  }
+  return null;
+}
+
+/**
+ * Enumerates all active Direct Self-Pay recovery sessions in storage.
+ * Funded records (`FUND_KEY`) ALWAYS win over unsigned records (`BASE_KEY`) and are IMMUNE to `CLEAR_KEY`.
+ */
+export function listActiveDirectBurners(
+  storage: StorageLike | null | undefined,
+  programId: string,
+  nowMs = Date.now(),
+): PersistedDirectBurner[] {
+  if (!storage) return [];
+  const allKeys = enumerateKeys(storage);
+  const byPubkey = new Map<string, PersistedDirectBurner>();
+
+  // 1. Funded records FIRST (highest priority, immune to CLEAR_KEY!)
+  for (const k of allKeys) {
+    if (!k.startsWith(DIRECT_BURNER_FUND_PREFIX)) continue;
+    const parsed = parseNormalizedRecord(storage.getItem(k), programId, nowMs, true);
+    if (parsed) {
+      byPubkey.set(parsed.record.pubkey, parsed.record);
+    }
+  }
+
+  // 2. Uncleared unsigned base records
+  for (const k of allKeys) {
+    if (!k.startsWith(DIRECT_BURNER_BASE_PREFIX)) continue;
+    const pk = k.slice(DIRECT_BURNER_BASE_PREFIX.length);
+    if (byPubkey.has(pk)) continue;
+    if (storage.getItem(clearKey(pk)) !== null) continue;
+    const parsed = parseNormalizedRecord(storage.getItem(k), programId, nowMs, false);
+    if (parsed) {
+      byPubkey.set(parsed.record.pubkey, parsed.record);
+    }
+  }
+
+  // 3. Legacy single-key v1 entry (backward compatibility & immediate timestamp stamp!)
+  const legacyRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
+  if (legacyRaw !== null) {
+    const legacyParsed = parseNormalizedRecord(legacyRaw, programId, nowMs, true);
+    if (legacyParsed) {
+      const pk = legacyParsed.record.pubkey;
+      const cleared = !legacyParsed.record.fundingSubmitted && storage.getItem(clearKey(pk)) !== null;
+      if (!cleared && !byPubkey.has(pk)) {
+        if (legacyParsed.neededTimestampStamp) {
+          storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+        }
+        byPubkey.set(pk, legacyParsed.record);
+      }
+    }
+  }
+
+  // 4. Opportunistic GC of expired CLEAR tombstones (> 24h old) ONLY when no base/fund key exists
+  for (const k of allKeys) {
+    if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
+    const pk = k.slice(DIRECT_BURNER_CLEAR_PREFIX.length);
+    if (byPubkey.has(pk) || storage.getItem(fundKey(pk)) !== null || storage.getItem(baseKey(pk)) !== null) {
+      continue;
+    }
+    try {
+      const parsed = JSON.parse(storage.getItem(k) ?? "") as { clearedAtMs?: number };
+      if (typeof parsed?.clearedAtMs === "number" && nowMs - parsed.clearedAtMs > CLEAR_TOMBSTONE_TTL_MS) {
+        storage.removeItem(k);
+      }
+    } catch {
+      // Leave intact
+    }
+  }
+
+  // Prefer funded sessions first, then most recently created
+  return [...byPubkey.values()].sort((a, b) => {
+    if (a.fundingSubmitted !== b.fundingSubmitted) return a.fundingSubmitted ? -1 : 1;
+    if (a.createdAtMs !== b.createdAtMs) return b.createdAtMs - a.createdAtMs;
+    return a.pubkey.localeCompare(b.pubkey);
+  });
+}
+
 /**
  * Matches ONLY explicit wallet-prompt user cancellation errors.
  * NEVER call this on RPC broadcast (`sendRawTransaction`) or confirmation (`confirmTransaction`) errors —
@@ -68,7 +326,7 @@ export function isWalletPromptUserRejection(err: unknown): boolean {
 
 /**
  * Exact full-state comparison across pubkey, revision, funding submission/signature/blockheight,
- * and open account addresses so even a same-pubkey revision advance cannot be clobbered or deleted.
+ * and open account addresses.
  */
 export function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): boolean {
   return (
@@ -84,63 +342,22 @@ export function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): 
 }
 
 /**
- * Parses any persisted Direct Self-Pay temporary session record from storage.
- * If a legacy untimestamped entry has neither `fundingSubmittedAtMs` nor `createdAtMs`,
- * stamps `createdAtMs = nowMs` (and `revision = 1`) and writes it back immediately so it ALWAYS receives a full 90-second cooldown!
+ * Loads the highest-priority active Direct Self-Pay recovery session from storage.
+ * If a legacy untimestamped v1 entry has neither `fundingSubmittedAtMs` nor `createdAtMs`,
+ * stamps `createdAtMs = nowMs` (and `revision = 1`) and persists it immediately so it ALWAYS receives a full 90-second cooldown!
  */
 export function loadNormalizedDirectBurner(
   storage: StorageLike | null | undefined,
   programId: string,
   nowMs = Date.now(),
 ): PersistedDirectBurner | null {
-  if (!storage) return null;
-  const raw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as Partial<PersistedDirectBurner> | null;
-    if (!parsed?.secretHex || !parsed.pubkey || !parsed.owner) return null;
-    const hasValidCreated =
-      typeof parsed.createdAtMs === "number" && Number.isFinite(parsed.createdAtMs) && parsed.createdAtMs > 0;
-    const hasValidSubmitted =
-      typeof parsed.fundingSubmittedAtMs === "number" &&
-      Number.isFinite(parsed.fundingSubmittedAtMs) &&
-      parsed.fundingSubmittedAtMs > 0;
-    const hasValidRevision =
-      typeof parsed.revision === "number" && Number.isInteger(parsed.revision) && parsed.revision >= 1;
-    const createdAtMs = hasValidCreated ? parsed.createdAtMs! : hasValidSubmitted ? parsed.fundingSubmittedAtMs! : nowMs;
-    const revision = hasValidRevision ? parsed.revision! : 1;
-    const normalized: PersistedDirectBurner = {
-      secretHex: parsed.secretHex,
-      pubkey: parsed.pubkey,
-      owner: parsed.owner,
-      cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
-      bufferAddress: parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", programId),
-      ...(parsed.ticketAddress ? { ticketAddress: parsed.ticketAddress } : {}),
-      fundingSubmitted: parsed.fundingSubmitted ?? true,
-      fundingConfirmed: parsed.fundingConfirmed ?? false,
-      ...(parsed.fundingSignature ? { fundingSignature: parsed.fundingSignature } : {}),
-      ...(typeof parsed.fundingLastValidBlockHeight === "number" &&
-      Number.isFinite(parsed.fundingLastValidBlockHeight) &&
-      parsed.fundingLastValidBlockHeight > 0
-        ? { fundingLastValidBlockHeight: parsed.fundingLastValidBlockHeight }
-        : {}),
-      ...(hasValidSubmitted ? { fundingSubmittedAtMs: parsed.fundingSubmittedAtMs } : {}),
-      createdAtMs,
-      revision,
-    };
-    if (!hasValidCreated && !hasValidSubmitted) {
-      // Persist conservative timestamp immediately so reloads cannot bypass the 90s cooldown!
-      storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(normalized));
-    }
-    return normalized;
-  } catch {
-    return null;
-  }
+  const active = listActiveDirectBurners(storage, programId, nowMs);
+  return active[0] ?? null;
 }
 
 /**
- * Atomic creation of a brand-new Direct Self-Pay session slot.
- * Succeeds ONLY when storage is currently empty (`null`). Writes `revision: 1`.
+ * Creates a brand-new per-pubkey Direct Self-Pay unsigned session record (`BASE_KEY(pubkey)`).
+ * Refuses to start a new session if ANY unrecovered session already exists.
  */
 export function createDirectBurnerRecord(
   storage: StorageLike | null | undefined,
@@ -149,19 +366,32 @@ export function createDirectBurnerRecord(
   nowMs = Date.now(),
 ): { ok: true; saved: PersistedDirectBurner } | { ok: false; existing: PersistedDirectBurner | null } {
   if (!storage) return { ok: false, existing: null };
-  const existingRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
-  if (existingRaw !== null) {
-    return { ok: false, existing: loadNormalizedDirectBurner(storage, programId, nowMs) };
+  const existing = loadNormalizedDirectBurner(storage, programId, nowMs);
+  if (existing) {
+    return { ok: false, existing };
   }
-  const saved: PersistedDirectBurner = { ...record, revision: 1 };
-  storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(saved));
+  const saved: PersistedDirectBurner = {
+    ...record,
+    fundingSubmitted: false,
+    fundingConfirmed: false,
+    revision: 1,
+  };
+  storageSetRetry(storage, baseKey(saved.pubkey), JSON.stringify(saved));
+  trackHintPubkey(storage, saved.pubkey);
   return { ok: true, saved };
 }
 
 /**
- * Strict pre-broadcast CAS transition: MUST be called BEFORE `sendRawTransaction` or `signAndSendTransaction`!
- * Fails closed (`ok: false`) if another tab cleared the entry, replaced it with a newer session B,
- * or modified the revision — guaranteeing ZERO SOL is ever broadcast without a persisted recovery key!
+ * Lock-free atomic Dekker pre-broadcast transition: MUST be called STRICTLY BEFORE `sendRawTransaction`
+ * or `signAndSendTransaction`!
+ *
+ * Cross-process atomicity proof (holds even on raw Web Storage WITHOUT `navigator.locks`!):
+ * - Tab 1 (funding): writes `FUND_KEY(pk)` FIRST, then reads `CLEAR_KEY(pk)`.
+ * - Tab 2 (unsigned clear): writes `CLEAR_KEY(pk)` FIRST, then reads `FUND_KEY(pk)` and NEVER removes `FUND_KEY(pk)`.
+ * Therefore:
+ * - If Tab 2 wrote `CLEAR_KEY(pk)` first, Tab 1 MUST observe it after writing `FUND_KEY(pk)` and ABORTS BEFORE BROADCAST (0 SOL sent!).
+ * - If Tab 1 wrote `FUND_KEY(pk)` first and observed `CLEAR_KEY(pk) === null` before broadcasting, Tab 2 MUST observe `FUND_KEY(pk)`
+ *   after writing `CLEAR_KEY(pk)` and leaves `FUND_KEY(pk)` 100% intact on disk!
  */
 export function advanceDirectBurnerPreBroadcast(
   storage: StorageLike | null | undefined,
@@ -173,16 +403,24 @@ export function advanceDirectBurnerPreBroadcast(
   | { ok: true; saved: PersistedDirectBurner }
   | { ok: false; reason: "cleared_by_other_tab" | "replaced_by_other_tab" | "revision_mismatch"; existing: PersistedDirectBurner | null } {
   if (!storage) return { ok: false, reason: "cleared_by_other_tab", existing: null };
-  const cur = loadNormalizedDirectBurner(storage, programId, nowMs);
-  if (!cur) {
-    return { ok: false, reason: "cleared_by_other_tab", existing: null };
+  const pk = expected.pubkey;
+
+  // Fast pre-check: already cleared or replaced by another pubkey
+  if (storage.getItem(clearKey(pk)) !== null) {
+    return { ok: false, reason: "cleared_by_other_tab", existing: loadNormalizedDirectBurner(storage, programId, nowMs) };
   }
-  if (cur.pubkey !== expected.pubkey) {
-    return { ok: false, reason: "replaced_by_other_tab", existing: cur };
+  const otherActive = listActiveDirectBurners(storage, programId, nowMs).find((r) => r.pubkey !== pk) ?? null;
+  if (otherActive) {
+    return { ok: false, reason: "replaced_by_other_tab", existing: otherActive };
+  }
+  const cur = loadRecordForPubkey(storage, pk, programId, nowMs);
+  if (!cur) {
+    return { ok: false, reason: "cleared_by_other_tab", existing: loadNormalizedDirectBurner(storage, programId, nowMs) };
   }
   if (!sameBurnerSnapshot(cur, expected)) {
     return { ok: false, reason: "revision_mismatch", existing: cur };
   }
+
   const saved: PersistedDirectBurner = {
     ...cur,
     fundingSubmitted: true,
@@ -194,14 +432,30 @@ export function advanceDirectBurnerPreBroadcast(
       : {}),
     revision: cur.revision + 1,
   };
-  storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(saved));
+
+  // DEKKER STEP 1 (WRITE): publish self-contained recovery record to FUND_KEY(pk) FIRST!
+  storageSetRetry(storage, fundKey(pk), JSON.stringify(saved));
+  trackHintPubkey(storage, pk);
+
+  // DEKKER STEP 2 (BARRIER READ): verify CLEAR_KEY(pk) was NOT written concurrently!
+  if (storage.getItem(clearKey(pk)) !== null) {
+    // Concurrent clear wrote CLEAR_KEY(pk): ABORT STRICTLY BEFORE BROADCAST (0 SOL sent!).
+    // Cleaning up our own unbroadcast FUND_KEY & BASE_KEY is safe because only this tab owns pk's unsigned funding tx.
+    storageRemoveRetry(storage, fundKey(pk));
+    storageRemoveRetry(storage, baseKey(pk));
+    return {
+      ok: false,
+      reason: "cleared_by_other_tab",
+      existing: loadNormalizedDirectBurner(storage, programId, nowMs),
+    };
+  }
+
   return { ok: true, saved };
 }
 
 /**
  * Monotonic post-broadcast state merge (`onSignature`, `fundingConfirmed`, `onBufferAllocated`, `onTicketMinted`).
- * Refuses to clobber a different pubkey `B`, and always bumps `revision` monotonically so any concurrent
- * stale empty-check on the SAME pubkey sees the newer revision and refuses to delete the key!
+ * Writes strictly to `FUND_KEY(record.pubkey)`, NEVER clobbers any other pubkey `B`, and always bumps `revision`.
  */
 export function mergeDirectBurnerPostBroadcast(
   storage: StorageLike | null | undefined,
@@ -210,19 +464,17 @@ export function mergeDirectBurnerPostBroadcast(
   nowMs = Date.now(),
 ): { ok: true; saved: PersistedDirectBurner } | { ok: false; existing: PersistedDirectBurner | null } {
   if (!storage) return { ok: false, existing: null };
-  const cur = loadNormalizedDirectBurner(storage, programId, nowMs);
-  if (cur && cur.pubkey !== record.pubkey) {
-    return { ok: false, existing: cur };
-  }
+  const pk = record.pubkey;
+  const cur = loadRecordForPubkey(storage, pk, programId, nowMs);
   const nextRevision = Math.max(cur?.revision ?? 0, record.revision) + 1;
   const saved: PersistedDirectBurner = {
     secretHex: record.secretHex,
-    pubkey: record.pubkey,
+    pubkey: pk,
     owner: record.owner,
     cluster: record.cluster,
-    bufferAddress: record.bufferAddress || cur?.bufferAddress || deriveAddressWithSeed(record.pubkey, "aud_sp_0", programId),
+    bufferAddress: record.bufferAddress || cur?.bufferAddress || deriveAddressWithSeed(pk, "aud_sp_0", programId),
     ...(record.ticketAddress || cur?.ticketAddress ? { ticketAddress: record.ticketAddress || cur?.ticketAddress } : {}),
-    fundingSubmitted: Boolean(cur?.fundingSubmitted || record.fundingSubmitted),
+    fundingSubmitted: true,
     fundingConfirmed: Boolean(cur?.fundingConfirmed || record.fundingConfirmed),
     ...(record.fundingSignature || cur?.fundingSignature
       ? { fundingSignature: record.fundingSignature || cur?.fundingSignature }
@@ -236,14 +488,18 @@ export function mergeDirectBurnerPostBroadcast(
     createdAtMs: cur ? Math.min(cur.createdAtMs, record.createdAtMs) : record.createdAtMs,
     revision: nextRevision,
   };
-  storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(saved));
+  storageSetRetry(storage, fundKey(pk), JSON.stringify(saved));
+  trackHintPubkey(storage, pk);
   return { ok: true, saved };
 }
 
 /**
- * Full-revision compare-and-swap delete: ONLY removes `DIRECT_BURNER_STORAGE_KEY` if the stored record
- * STILL matches the exact `pubkey`, `revision`, funding flags/signature/blockheight, and account addresses
- * inspected before RPC! Protects against BOTH a different pubkey `B` AND a same-pubkey funding update!
+ * Atomic compare-and-swap delete:
+ * - For UNSIGNED snapshots (`expected.fundingSubmitted === false`), executes the Dekker clearing barrier:
+ *   writes `CLEAR_KEY(pk)` FIRST, then checks `FUND_KEY(pk)`. NEVER touches or removes `FUND_KEY(pk)`!
+ *   If `FUND_KEY(pk)` exists, returns `{ removed: false, replacement: fundRecord }`.
+ * - For FUNDED snapshots (`expected.fundingSubmitted === true`), verifies full snapshot identity on `FUND_KEY(pk)`
+ *   before removing `FUND_KEY(pk)`, `BASE_KEY(pk)`, `CLEAR_KEY(pk)` (and matching legacy v1 key if present).
  */
 export function removeDirectBurnerIfMatches(
   storage: StorageLike | null | undefined,
@@ -252,20 +508,69 @@ export function removeDirectBurnerIfMatches(
   nowMs = Date.now(),
 ): { removed: boolean; replacement: PersistedDirectBurner | null } {
   if (!storage) return { removed: false, replacement: null };
-  const raw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
-  if (!raw) return { removed: true, replacement: null };
-  const cur = loadNormalizedDirectBurner(storage, programId, nowMs);
-  if (!cur) {
-    // Keep malformed/unparseable record intact rather than silently discarding unknown recovery material
-    return { removed: false, replacement: null };
+  const pk = expected.pubkey;
+
+  if (!expected.fundingSubmitted) {
+    // DEKKER STEP 1 (WRITE): tombstone unsigned session pk FIRST!
+    storageSetRetry(storage, clearKey(pk), JSON.stringify({ clearedAtMs: nowMs }));
+    trackHintPubkey(storage, pk);
+
+    // DEKKER STEP 2 (BARRIER READ): check if funding tab ALREADY published FUND_KEY(pk)!
+    const fundParsed = parseNormalizedRecord(storage.getItem(fundKey(pk)), programId, nowMs, true);
+    if (fundParsed) {
+      // NEVER delete FUND_KEY(pk)! Keep CLEAR_KEY(pk) so if Tab 1 is pre-barrier it aborts; if Tab 1 already broadcast,
+      // loadNormalizedDirectBurner ALWAYS prioritizes FUND_KEY(pk) over CLEAR_KEY(pk)!
+      return { removed: false, replacement: fundParsed.record };
+    }
+
+    // Check BASE_KEY(pk) / legacy v1 snapshot before removing unsigned base record
+    const baseParsed = parseNormalizedRecord(storage.getItem(baseKey(pk)), programId, nowMs, false);
+    if (baseParsed && !sameBurnerSnapshot(baseParsed.record, expected)) {
+      return { removed: false, replacement: baseParsed.record };
+    }
+    storageRemoveRetry(storage, baseKey(pk));
+
+    const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
+    if (legacyParsed && legacyParsed.record.pubkey === pk && sameBurnerSnapshot(legacyParsed.record, expected)) {
+      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
+    }
+
+    const other = loadNormalizedDirectBurner(storage, programId, nowMs);
+    if (other && other.pubkey !== pk) {
+      return { removed: false, replacement: other };
+    }
+    return { removed: true, replacement: null };
   }
-  if (!sameBurnerSnapshot(cur, expected)) {
-    return {
-      removed: false,
-      replacement: cur,
-    };
+
+  // Funded entry removal (only after confirmed sweep, explicit combined-wallet prompt rejection, or post-expiry empty verification)
+  const fundParsed = parseNormalizedRecord(storage.getItem(fundKey(pk)), programId, nowMs, true);
+  if (fundParsed) {
+    if (!sameBurnerSnapshot(fundParsed.record, expected)) {
+      return { removed: false, replacement: fundParsed.record };
+    }
+    storageRemoveRetry(storage, fundKey(pk));
+    storageRemoveRetry(storage, baseKey(pk));
+    storageRemoveRetry(storage, clearKey(pk));
+  } else {
+    const legacyRaw = storage.getItem(DIRECT_BURNER_STORAGE_KEY);
+    if (legacyRaw !== null) {
+      const legacyParsed = parseNormalizedRecord(legacyRaw, programId, nowMs, true);
+      if (!legacyParsed) {
+        return { removed: false, replacement: null };
+      }
+      if (!sameBurnerSnapshot(legacyParsed.record, expected)) {
+        return { removed: false, replacement: legacyParsed.record };
+      }
+      storageRemoveRetry(storage, DIRECT_BURNER_STORAGE_KEY);
+    }
+    storageRemoveRetry(storage, baseKey(pk));
+    storageRemoveRetry(storage, clearKey(pk));
   }
-  storage.removeItem(DIRECT_BURNER_STORAGE_KEY);
+
+  const other = loadNormalizedDirectBurner(storage, programId, nowMs);
+  if (other && other.pubkey !== pk) {
+    return { removed: false, replacement: other };
+  }
   return { removed: true, replacement: null };
 }
 
@@ -318,13 +623,10 @@ export type ClearEmptyOutcome =
 /**
  * Safely clears an empty Direct Self-Pay entry:
  * 1. Reads the latest persisted snapshot BEFORE RPC (re-checking funding & expiry against the latest revision!).
- * 2. If another tab started a different pubkey `B`, returns `replaced_by_other_tab` immediately.
- * 3. If unconfirmed:
- *    - When `fundingLastValidBlockHeight` and `getBlockHeight` are available, verifies on-chain blockhash expiry (`blockHeight > fundingLastValidBlockHeight`).
- *    - Otherwise enforces a conservative 90-second wall-clock cooldown (never relying on default 0 timestamp!).
- * 4. Performs a fresh live RPC check of balance, buffer, and ticket.
- * 5. Performs a FULL-REVISION CAS delete AFTER RPC (`sameBurnerSnapshot`) so neither a different pubkey `B`
- *    NOR a same-pubkey funding update (e.g., signing tab saving signature & lastValidBlockHeight mid-RPC!) can EVER be deleted!
+ * 2. Enforces on-chain `fundingLastValidBlockHeight` expiry (when present) or conservative 90s wall-clock cooldown.
+ * 3. Performs a fresh live RPC check of balance, buffer, and ticket.
+ * 4. Executes the atomic Dekker barrier + Web Lock delete AFTER RPC so neither a different pubkey `B`
+ *    NOR a concurrent same-pubkey funding write (`advanceDirectBurnerPreBroadcast`) can EVER lose a funded key!
  */
 export async function safelyClearEmptyDirectBurner(params: {
   entry: PersistedDirectBurner;
@@ -335,7 +637,9 @@ export async function safelyClearEmptyDirectBurner(params: {
   nowMs?: number;
 }): Promise<ClearEmptyOutcome> {
   const nowMs = params.nowMs ?? Date.now();
-  const currentInStorage = loadNormalizedDirectBurner(params.storage, params.programId, nowMs);
+  const currentInStorage = await withDirectBurnerLock(() =>
+    loadNormalizedDirectBurner(params.storage, params.programId, nowMs),
+  );
   if (!currentInStorage) {
     return { status: "cleared" };
   }
@@ -376,7 +680,14 @@ export async function safelyClearEmptyDirectBurner(params: {
       ticketOpen: live.ticketOpen,
     };
   }
-  const cas = removeDirectBurnerIfMatches(params.storage, snapshot, params.programId, nowMs);
+  let cas: { removed: boolean; replacement: PersistedDirectBurner | null };
+  try {
+    cas = await withDirectBurnerLock(() =>
+      removeDirectBurnerIfMatches(params.storage, snapshot, params.programId, nowMs),
+    );
+  } catch (err) {
+    return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
+  }
   if (!cas.removed && cas.replacement) {
     if (cas.replacement.pubkey !== snapshot.pubkey) {
       return { status: "replaced_by_other_tab", replacement: cas.replacement };

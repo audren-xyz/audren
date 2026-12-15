@@ -127,6 +127,7 @@ import {
   reclaimDirectBurnerOnChain,
   removeDirectBurnerIfMatches,
   safelyClearEmptyDirectBurner,
+  withDirectBurnerLock,
   type PendingDirectBurnerState,
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
@@ -826,7 +827,9 @@ export function DemoExperience() {
             ]);
             if (gen !== syncGenRef.current) return false;
             if (canAutoClearOnSync(parsed, { lamports: rem, bufferOpen: bufOpen, ticketOpen: tktOpen })) {
-              const cas = removeDirectBurnerIfMatches(window.localStorage, parsed, pid);
+              const cas = await withDirectBurnerLock(() =>
+                removeDirectBurnerIfMatches(window.localStorage, parsed, pid),
+              );
               if (!cas.removed && cas.replacement) {
                 setPendingDirectBurner({
                   ...cas.replacement,
@@ -1722,14 +1725,14 @@ export function DemoExperience() {
     rpc: SolanaRpcClient,
     instructions: Parameters<typeof compileLegacyMessage>[0]["instructions"],
     callbacks?: {
-      onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => void;
-      onSignature?: (sig: string, lastValidBlockHeight?: number) => void;
+      onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => Promise<void> | void;
+      onSignature?: (sig: string, lastValidBlockHeight?: number) => Promise<void> | void;
     },
   ): Promise<string> {
     if (localSigner) {
-      callbacks?.onBeforeBroadcast?.(false);
+      await callbacks?.onBeforeBroadcast?.(false);
       const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions });
-      callbacks?.onSignature?.(sent.signature);
+      await callbacks?.onSignature?.(sent.signature);
       return sent.signature;
     }
     if (!connectedPubkey) throw new Error("Connect a Solana wallet first.");
@@ -1752,12 +1755,12 @@ export function DemoExperience() {
         throw tagged;
       }
       // Persist broadcast intent AFTER user signs and STRICTLY BEFORE sendRawTransaction!
-      callbacks?.onBeforeBroadcast?.(false, lastValidBlockHeight);
+      await callbacks?.onBeforeBroadcast?.(false, lastValidBlockHeight);
       sig = await rpc.sendRawTransaction(signed.serialize());
-      callbacks?.onSignature?.(sig, lastValidBlockHeight);
+      await callbacks?.onSignature?.(sig, lastValidBlockHeight);
     } else {
       // Wallet combines signing + broadcast; persist BEFORE calling so a dropped reply never loses the key!
-      callbacks?.onBeforeBroadcast?.(true, lastValidBlockHeight);
+      await callbacks?.onBeforeBroadcast?.(true, lastValidBlockHeight);
       try {
         const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
         sig = sent.signature;
@@ -1769,7 +1772,7 @@ export function DemoExperience() {
         }
         throw signAndSendErr;
       }
-      callbacks?.onSignature?.(sig, lastValidBlockHeight);
+      await callbacks?.onSignature?.(sig, lastValidBlockHeight);
     }
     // NEVER classify confirmTransaction errors (including HTTP 504 "upstream declined") as wallet prompt cancellation!
     await rpc.confirmTransaction(sig, { commitment: "confirmed" });
@@ -1908,7 +1911,9 @@ export function DemoExperience() {
       if (canClear) {
         const cas =
           typeof window !== "undefined"
-            ? removeDirectBurnerIfMatches(window.localStorage, targetEntry, AUDREN.programId)
+            ? await withDirectBurnerLock(() =>
+                removeDirectBurnerIfMatches(window.localStorage, targetEntry, AUDREN.programId),
+              )
             : { removed: true, replacement: null };
         if (!cas.removed && cas.replacement) {
           setPendingDirectBurner({
@@ -2002,7 +2007,9 @@ export function DemoExperience() {
     };
     let persisted: PersistedDirectBurner;
     if (typeof window !== "undefined") {
-      const created = createDirectBurnerRecord(window.localStorage, initialDraft, AUDREN.programId);
+      const created = await withDirectBurnerLock(() =>
+        createDirectBurnerRecord(window.localStorage, initialDraft, AUDREN.programId),
+      );
       if (!created.ok) {
         if (created.existing) {
           setPendingDirectBurner({
@@ -2045,7 +2052,7 @@ export function DemoExperience() {
           rpc,
           [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
           {
-            onBeforeBroadcast: (_signAndSendOnly, lvbh) => {
+            onBeforeBroadcast: async (_signAndSendOnly, lvbh) => {
               const patch = {
                 fundingSubmitted: true,
                 fundingSubmittedAtMs: Date.now(),
@@ -2054,11 +2061,13 @@ export function DemoExperience() {
                   : {}),
               };
               if (typeof window !== "undefined") {
-                const adv = advanceDirectBurnerPreBroadcast(
-                  window.localStorage,
-                  persisted,
-                  patch,
-                  AUDREN.programId,
+                const adv = await withDirectBurnerLock(() =>
+                  advanceDirectBurnerPreBroadcast(
+                    window.localStorage,
+                    persisted,
+                    patch,
+                    AUDREN.programId,
+                  ),
                 );
                 if (!adv.ok) {
                   if (adv.existing) {
@@ -2080,14 +2089,16 @@ export function DemoExperience() {
                 persisted = { ...persisted, ...patch, revision: persisted.revision + 1 };
               }
             },
-            onSignature: (sig, lvbh) => {
-              savePostBroadcast({
-                fundingSubmitted: true,
-                fundingSignature: sig,
-                fundingSubmittedAtMs: persisted.fundingSubmittedAtMs ?? Date.now(),
-                ...(typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0
-                  ? { fundingLastValidBlockHeight: lvbh }
-                  : {}),
+            onSignature: async (sig, lvbh) => {
+              await withDirectBurnerLock(() => {
+                savePostBroadcast({
+                  fundingSubmitted: true,
+                  fundingSignature: sig,
+                  fundingSubmittedAtMs: persisted.fundingSubmittedAtMs ?? Date.now(),
+                  ...(typeof lvbh === "number" && Number.isFinite(lvbh) && lvbh > 0
+                    ? { fundingLastValidBlockHeight: lvbh }
+                    : {}),
+                });
               });
             },
           },
@@ -2174,7 +2185,9 @@ export function DemoExperience() {
         }
       }
       if (sweptClean && typeof window !== "undefined") {
-        const cas = removeDirectBurnerIfMatches(window.localStorage, persisted, AUDREN.programId);
+        const cas = await withDirectBurnerLock(() =>
+          removeDirectBurnerIfMatches(window.localStorage, persisted, AUDREN.programId),
+        );
         if (!cas.removed && cas.replacement) {
           setPendingDirectBurner({
             ...cas.replacement,
@@ -2751,6 +2764,7 @@ export function DemoExperience() {
         previewPlan: activeExitPlan,
         freshPlan: resolved,
         isDirect,
+        format: { decimals: exitDecimals, symbol: exitDesc.symbol },
       });
       if (execCheck.status === "blocked") {
         throw new Error(execCheck.reason);
@@ -2766,7 +2780,7 @@ export function DemoExperience() {
           escrowAtaMissing,
         });
         setLiveError(execCheck.reason);
-        setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout above and click Withdraw again to confirm.");
+        setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout below and click Withdraw again to confirm.");
         return;
       }
 

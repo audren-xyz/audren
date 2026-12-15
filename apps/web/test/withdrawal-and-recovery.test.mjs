@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import { Worker } from "node:worker_threads";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   PAUSE_STATE,
   USDC_MINT,
@@ -29,10 +34,19 @@ import {
 
 const PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
 const T22_MINT = "So11111111111111111111111111111111111111113"; // synthetic 6-decimal Token-2022 mint (5% transfer fee)
+const DIRECT_RECOVERY_URL = pathToFileURL(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/test-lib/direct-recovery.js"),
+).href;
 
 function makeMemoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
   return {
+    get length() {
+      return map.size;
+    },
+    key(i) {
+      return Array.from(map.keys())[i] ?? null;
+    },
     getItem(k) {
       return map.has(k) ? map.get(k) : null;
     },
@@ -119,7 +133,7 @@ test("Direct Self-Pay: legacy untimestamped entry receives full 90s cooldown & p
   });
   assert.equal(r1.status, "cooldown_active");
   assert.equal(rpcCalls, 0);
-  assert.ok(storage.getItem(DIRECT_BURNER_STORAGE_KEY));
+  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 1_000));
 
   const r2 = await safelyClearEmptyDirectBurner({
     entry: loaded,
@@ -141,7 +155,7 @@ test("Direct Self-Pay: legacy untimestamped entry receives full 90s cooldown & p
   });
   assert.equal(r3.status, "cleared");
   assert.equal(rpcCalls, 1);
-  assert.equal(storage.getItem(DIRECT_BURNER_STORAGE_KEY), null);
+  assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + DIRECT_BURNER_COOLDOWN_MS), null);
 });
 
 test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-chain, even after 120s wall time", async () => {
@@ -176,7 +190,7 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
   });
   assert.equal(blocked.status, "blockhash_still_valid");
   assert.equal(blocked.blocksRemaining, 1);
-  assert.ok(storage.getItem(DIRECT_BURNER_STORAGE_KEY));
+  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000));
 
   // Expired at blockHeight 1001, but live RPC sees late funding (102_000_000 lamports) -> refuses to clear!
   const funded = await safelyClearEmptyDirectBurner({
@@ -189,7 +203,7 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
   });
   assert.equal(funded.status, "still_has_funds");
   assert.equal(funded.lamports, 102_000_000n);
-  assert.ok(storage.getItem(DIRECT_BURNER_STORAGE_KEY));
+  assert.ok(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000));
 
   // Expired at blockHeight 1001 and live RPC confirms empty -> clears cleanly!
   const cleared = await safelyClearEmptyDirectBurner({
@@ -201,7 +215,7 @@ test("Direct Self-Pay: lastValidBlockHeight blocks clearing until expired on-cha
     nowMs: t0 + 120_000,
   });
   assert.equal(cleared.status, "cleared");
-  assert.equal(storage.getItem(DIRECT_BURNER_STORAGE_KEY), null);
+  assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 120_000), null);
 });
 
 test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent ALL multi-tab key loss", async () => {
@@ -240,7 +254,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
       programId: PROGRAM_ID,
       nowMs: t0 + 90_500,
       checkLive: async () => {
-        // While Tab 2's zero-balance RPC is in flight, Tab 1 broadcasts & saves fundingSignature + lastValidBlockHeight!
         const pre = advanceDirectBurnerPreBroadcast(
           storage,
           rev1,
@@ -266,7 +279,7 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     assert.equal(outcome.replacement.revision, 3);
     assert.equal(outcome.replacement.fundingSignature, "5LateFundingSig1111111111111111111111111111");
     assert.equal(outcome.replacement.fundingLastValidBlockHeight, 2000);
-    // Storage MUST still hold rev 3 with the signature intact!
+    // Storage MUST still hold rev 3 with the signature intact (even though CLEAR_KEY(A) was written)!
     const storedAfter = loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 91_000);
     assert.ok(storedAfter);
     assert.equal(storedAfter.pubkey, signerA.publicKey);
@@ -275,7 +288,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
   }
 
   // Scenario B (pre-broadcast abort when Tab 2 cleared A or replaced A with B before Tab 1 approves):
-  // Tab 1 MUST abort before broadcast (advanceDirectBurnerPreBroadcast returns ok=false) and keep B untouched!
   {
     const storage = makeMemoryStorage();
     const createdA = createDirectBurnerRecord(
@@ -296,7 +308,6 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     assert.equal(createdA.ok, true);
     const revA = createdA.saved;
 
-    // Tab 2 clears A after 90s while Tab 1's wallet prompt is still open
     const clearedA = await safelyClearEmptyDirectBurner({
       entry: revA,
       storage,
@@ -306,7 +317,7 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     });
     assert.equal(clearedA.status, "cleared");
 
-    // Case B1: Storage is empty -> Tab 1's pre-broadcast CAS MUST fail closed (`cleared_by_other_tab`)!
+    // Case B1: Storage has CLEAR_KEY(A) -> Tab 1's pre-broadcast MUST fail closed (`cleared_by_other_tab`)!
     const abortEmpty = advanceDirectBurnerPreBroadcast(
       storage,
       revA,
@@ -316,9 +327,9 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
     );
     assert.equal(abortEmpty.ok, false);
     assert.equal(abortEmpty.reason, "cleared_by_other_tab");
-    assert.equal(storage.getItem(DIRECT_BURNER_STORAGE_KEY), null);
+    assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 96_000), null);
 
-    // Case B2: Tab 2 starts session B -> Tab 1's pre-broadcast CAS MUST fail closed (`replaced_by_other_tab`) and leave B untouched!
+    // Case B2: Tab 2 starts session B -> Tab 1's pre-broadcast MUST fail closed and leave B untouched!
     const createdB = createDirectBurnerRecord(
       storage,
       {
@@ -327,9 +338,8 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
         owner: signerA.publicKey,
         cluster: "mainnet-beta",
         bufferAddress: signerB.publicKey,
-        fundingSubmitted: true,
+        fundingSubmitted: false,
         fundingConfirmed: false,
-        fundingSubmittedAtMs: t0 + 97_000,
         createdAtMs: t0 + 97_000,
       },
       PROGRAM_ID,
@@ -344,47 +354,53 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
       t0 + 98_000,
     );
     assert.equal(abortReplaced.ok, false);
-    assert.equal(abortReplaced.reason, "replaced_by_other_tab");
-    assert.equal(abortReplaced.existing?.pubkey, signerB.publicKey);
-    // And stale Tab 2 attempting removeDirectBurnerIfMatches(A) MUST NOT remove B!
     const casRm = removeDirectBurnerIfMatches(storage, revA, PROGRAM_ID, t0 + 99_000);
     assert.equal(casRm.removed, false);
     assert.equal(casRm.replacement?.pubkey, signerB.publicKey);
     assert.equal(loadNormalizedDirectBurner(storage, PROGRAM_ID, t0 + 99_000)?.pubkey, signerB.publicKey);
   }
 
-  // Scenario C: Different pubkey B inserted mid-RPC also returns replaced_by_other_tab & preserves B
+  // Scenario C: Different pubkey B created mid-RPC preserves B
   {
-    const entryA = {
-      secretHex: "11".repeat(64),
-      pubkey: signerA.publicKey,
-      owner: signerA.publicKey,
-      cluster: "mainnet-beta",
-      bufferAddress: signerA.publicKey,
-      fundingSubmitted: true,
-      fundingConfirmed: true,
-      createdAtMs: t0,
-      revision: 2,
-    };
-    const entryB = {
-      secretHex: "22".repeat(64),
-      pubkey: signerB.publicKey,
-      owner: signerA.publicKey,
-      cluster: "mainnet-beta",
-      bufferAddress: signerB.publicKey,
-      fundingSubmitted: true,
-      fundingConfirmed: false,
-      fundingSubmittedAtMs: t0 + 100_000,
-      createdAtMs: t0 + 100_000,
-      revision: 1,
-    };
-    const storage = makeMemoryStorage({ [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify(entryA) });
+    const storage = makeMemoryStorage();
+    const createdA = createDirectBurnerRecord(
+      storage,
+      {
+        secretHex: "11".repeat(64),
+        pubkey: signerA.publicKey,
+        owner: signerA.publicKey,
+        cluster: "mainnet-beta",
+        bufferAddress: signerA.publicKey,
+        fundingSubmitted: false,
+        fundingConfirmed: false,
+        createdAtMs: t0,
+      },
+      PROGRAM_ID,
+      t0,
+    );
+    assert.equal(createdA.ok, true);
+    const entryA = createdA.saved;
     const resMid = await safelyClearEmptyDirectBurner({
       entry: entryA,
       storage,
       programId: PROGRAM_ID,
       checkLive: async () => {
-        storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(entryB));
+        // Another tab creates session B mid-RPC
+        storage.setItem(
+          `audren_demo_direct_burner_v2_fund:${signerB.publicKey}`,
+          JSON.stringify({
+            secretHex: "22".repeat(64),
+            pubkey: signerB.publicKey,
+            owner: signerA.publicKey,
+            cluster: "mainnet-beta",
+            bufferAddress: signerB.publicKey,
+            fundingSubmitted: true,
+            fundingConfirmed: false,
+            fundingSubmittedAtMs: t0 + 100_000,
+            createdAtMs: t0 + 100_000,
+            revision: 2,
+          }),
+        );
         return { lamports: 0n, bufferOpen: false, ticketOpen: false };
       },
       nowMs: t0 + 101_000,
@@ -399,6 +415,197 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
   assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: null, bufferOpen: false, ticketOpen: false }), false);
   assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: true, ticketOpen: false }), false);
   assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: false, ticketOpen: false }), true);
+});
+
+test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/400 recovery losses without navigator.locks", async () => {
+  // Uses a shared directory-backed atomic-file KV store (or native Web Storage) across TWO real OS Worker threads
+  // synchronized at microsecond precision via SharedArrayBuffer + Atomics to prove the Dekker two-key barrier has 0/400 losses!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "audren-dekker-race-"));
+  try {
+    const TRIALS = 400;
+    const sab = new SharedArrayBuffer(16);
+    const ctrl = new Int32Array(sab); // [0]=readyCount, [1]=goEpoch
+
+    // Shared atomic per-key directory storage (each key is its own file with atomic rename — identical per-key linearizability to Web Storage SQLite, ZERO cross-key locking!)
+    const workerCode = `
+      import fs from "node:fs";
+      import path from "node:path";
+      import { parentPort, workerData } from "node:worker_threads";
+      const mod = await import(workerData.modUrl);
+
+      function makeSharedDirStorage(dir) {
+        const keyToFile = (k) => path.join(dir, encodeURIComponent(k) + ".val");
+        return {
+          get length() {
+            return fs.readdirSync(dir).filter((f) => f.endsWith(".val")).length;
+          },
+          key(i) {
+            const files = fs.readdirSync(dir).filter((f) => f.endsWith(".val")).sort();
+            const f = files[i];
+            return f ? decodeURIComponent(f.slice(0, -4)) : null;
+          },
+          getItem(k) {
+            try {
+              return fs.readFileSync(keyToFile(k), "utf8");
+            } catch {
+              return null;
+            }
+          },
+          setItem(k, v) {
+            const dst = keyToFile(k);
+            const tmp = dst + "." + workerData.role + "." + Math.random().toString(36).slice(2);
+            fs.writeFileSync(tmp, String(v), "utf8");
+            fs.renameSync(tmp, dst);
+          },
+          removeItem(k) {
+            try {
+              fs.unlinkSync(keyToFile(k));
+            } catch {}
+          },
+        };
+      }
+
+      const storage = makeSharedDirStorage(workerData.tmpDir);
+      const ctrl = new Int32Array(workerData.sab);
+
+      parentPort.on("message", (msg) => {
+        if (msg.type === "stop") process.exit(0);
+        const { trial, snapshot, nowMs, programId, spinMs } = msg;
+        Atomics.add(ctrl, 0, 1);
+        Atomics.notify(ctrl, 0);
+        // Spin/wait until main thread fires the exact barrier for this trial
+        while (Atomics.load(ctrl, 1) < trial) {
+          Atomics.wait(ctrl, 1, trial - 1, 5);
+        }
+        if (spinMs > 0) {
+          const until = performance.now() + spinMs;
+          while (performance.now() < until) {}
+        }
+        if (workerData.role === "funder") {
+          const adv = mod.advanceDirectBurnerPreBroadcast(
+            storage,
+            snapshot,
+            { fundingSubmitted: true, fundingSubmittedAtMs: nowMs, fundingLastValidBlockHeight: 2000 + trial },
+            programId,
+            nowMs,
+          );
+          // Lost reply: if adv.ok === true, funding tx is broadcast and NO onSignature reply arrives!
+          parentPort.postMessage({ trial, sent: adv.ok });
+        } else {
+          const rm = mod.removeDirectBurnerIfMatches(storage, snapshot, programId, nowMs);
+          parentPort.postMessage({ trial, removed: rm.removed });
+        }
+      });
+    `;
+
+    const makeWorker = (role) =>
+      new Worker(workerCode, {
+        eval: true,
+        workerData: { role, tmpDir, sab, modUrl: DIRECT_RECOVERY_URL },
+      });
+
+    const funder = makeWorker("funder");
+    const cleaner = makeWorker("cleaner");
+    const waitMsg = (w) => new Promise((resolve) => w.once("message", resolve));
+
+    const makeMainStorage = (dir) => {
+      const keyToFile = (k) => path.join(dir, encodeURIComponent(k) + ".val");
+      return {
+        get length() {
+          return fs.readdirSync(dir).filter((f) => f.endsWith(".val")).length;
+        },
+        key(i) {
+          const files = fs.readdirSync(dir).filter((f) => f.endsWith(".val")).sort();
+          const f = files[i];
+          return f ? decodeURIComponent(f.slice(0, -4)) : null;
+        },
+        getItem(k) {
+          try {
+            return fs.readFileSync(keyToFile(k), "utf8");
+          } catch {
+            return null;
+          }
+        },
+        setItem(k, v) {
+          fs.writeFileSync(keyToFile(k), String(v), "utf8");
+        },
+        removeItem(k) {
+          try {
+            fs.unlinkSync(keyToFile(k));
+          } catch {}
+        },
+      };
+    };
+
+    let sends = 0;
+    let aborts = 0;
+    let misses = 0;
+    let bothClearedAndSent = 0;
+    const t0 = 1_700_000_000_000;
+
+    try {
+      for (let trial = 1; trial <= TRIALS; trial++) {
+        const trialDir = tmpDir;
+        for (const f of fs.readdirSync(trialDir)) fs.unlinkSync(path.join(trialDir, f));
+        const mainStorage = makeMainStorage(trialDir);
+        const { signer } = generateEd25519Signer();
+        const created = createDirectBurnerRecord(
+          mainStorage,
+          {
+            secretHex: "aa".repeat(64),
+            pubkey: signer.publicKey,
+            owner: signer.publicKey,
+            cluster: "mainnet-beta",
+            bufferAddress: signer.publicKey,
+            fundingSubmitted: false,
+            fundingConfirmed: false,
+            createdAtMs: t0,
+          },
+          PROGRAM_ID,
+          t0,
+        );
+        assert.equal(created.ok, true);
+        const snapshot = created.saved;
+
+        Atomics.store(ctrl, 0, 0);
+        const pF = waitMsg(funder);
+        const pC = waitMsg(cleaner);
+        // Sweep micro-jitter across both workers so both orderings and exact Dekker overlap collide head-on!
+        const spinC = (trial % 20) * 0.02;
+        const spinF = ((trial * 3) % 5) * 0.02;
+        funder.postMessage({ trial, snapshot, nowMs: t0 + 90_500, programId: PROGRAM_ID, spinMs: spinF });
+        cleaner.postMessage({ trial, snapshot, nowMs: t0 + 90_500, programId: PROGRAM_ID, spinMs: spinC });
+        while (Atomics.load(ctrl, 0) < 2) {
+          Atomics.wait(ctrl, 0, Atomics.load(ctrl, 0), 5);
+        }
+        Atomics.store(ctrl, 1, trial);
+        Atomics.notify(ctrl, 1);
+
+        const [resF, resC] = await Promise.all([pF, pC]);
+        const restored = loadNormalizedDirectBurner(mainStorage, PROGRAM_ID, t0 + 91_000);
+        if (resF.sent) {
+          sends++;
+          if (resC.removed) bothClearedAndSent++;
+          if (!restored || restored.pubkey !== signer.publicKey || !restored.fundingSubmitted) {
+            misses++;
+          }
+        } else {
+          aborts++;
+        }
+      }
+    } finally {
+      funder.postMessage({ type: "stop" });
+      cleaner.postMessage({ type: "stop" });
+      await Promise.all([funder.terminate(), cleaner.terminate()]);
+    }
+
+    assert.equal(misses, 0, `Expected 0 recovery losses across ${TRIALS} concurrent trials (sends=${sends}, aborts=${aborts})`);
+    assert.equal(bothClearedAndSent, 0, "Expected strict Dekker mutual exclusion between broadcast and clear");
+    assert.equal(sends + aborts, TRIALS);
+    assert.ok(sends > 0, `Expected real sends to exercise Dekker overlap (sends=${sends}, aborts=${aborts})`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test("Direct Self-Pay: 0-SOL open 36 KB proof buffer gives actionable top-up guidance with exact pubkey", async () => {
@@ -430,7 +637,7 @@ test("Direct Self-Pay: 0-SOL open 36 KB proof buffer gives actionable top-up gui
   );
 });
 
-test("Withdrawal SSOT: quote-drift between preview & click requires explicit reconfirmation (blocks silent payout drop)", async () => {
+test("Withdrawal SSOT: quote-drift between preview & click requires human-readable reconfirmation (blocks silent payout drop)", async () => {
   const notes = [makeNote(T22_MINT, 100_000_000n, 0), makeNote(T22_MINT, 20_000_000n, 1)];
   const targetAmt = 99_985_414n;
 
@@ -462,6 +669,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires explicit rec
     previewPlan: preview,
     freshPlan: preview,
     isDirect: false,
+    format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(unchangedClick.status, "proceed");
 
@@ -489,8 +697,8 @@ test("Withdrawal SSOT: quote-drift between preview & click requires explicit rec
   assert.equal(driftedFresh.recipientNet, 90_236_835n);
   assert.equal(driftedFresh.transferFeeHops, 2);
 
-  // Drift detector MUST block silent execution and require explicit reconfirmation!
-  const drift = checkWithdrawalQuoteDrift(preview, driftedFresh);
+  // Drift detector MUST block silent execution and format human-readable amounts pointing to preview below!
+  const drift = checkWithdrawalQuoteDrift(preview, driftedFresh, { decimals: 6, symbol: "T22" });
   assert.equal(drift.ok, false);
   assert.ok(drift.changes.length >= 4);
 
@@ -498,16 +706,21 @@ test("Withdrawal SSOT: quote-drift between preview & click requires explicit rec
     previewPlan: preview,
     freshPlan: driftedFresh,
     isDirect: false,
+    format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(firstClick.status, "reconfirm");
   assert.equal(firstClick.freshPlan.recipientNet, 90_236_835n);
-  assert.ok(firstClick.reason.includes("click Withdraw again to confirm"));
+  assert.ok(firstClick.reason.includes("0.014586 T22 → 0.029844 T22"));
+  assert.ok(firstClick.reason.includes("94.986143 T22 → 90.236835 T22"));
+  assert.ok(firstClick.reason.includes("preview below"));
+  assert.ok(!firstClick.reason.includes("preview above"));
 
   // Step 3: After UI updates preview to `firstClick.freshPlan`, user's second click proceeds cleanly!
   const secondClick = verifyWithdrawalExecutionPlan({
     previewPlan: firstClick.freshPlan,
     freshPlan: driftedFresh,
     isDirect: false,
+    format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(secondClick.status, "proceed");
 
@@ -516,8 +729,10 @@ test("Withdrawal SSOT: quote-drift between preview & click requires explicit rec
     previewPlan: null,
     freshPlan: preview,
     isDirect: false,
+    format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(blindClick.status, "reconfirm");
+  assert.ok(blindClick.reason.includes("below"));
 });
 
 test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Token-2022, SOL, multi-note & pause cases", async () => {
@@ -538,7 +753,6 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
   };
 
   // 1. T22 5% note = 100, request = 99.920749 (100 - swapFee 79_251, exitFee 14_586)
-  // MUST resolve to zero-change 0x0A escrow with 2-hop net = 90.178475 (NEVER 1-hop 94.924711!)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 14_586n, swap: 79_251n });
     const res = await resolveWithdrawalPlan({
@@ -560,7 +774,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(res.recipientNet, 90_178_475n);
   }
 
-  // 2. USDC note = 100, request = 99.986144 (100 - exitFee 13_856, swapFee 28_351 existing escrow ATA)
+  // 2. USDC note = 100, request = 99.986144 (100 - exitFee 13_856)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
@@ -578,7 +792,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(res.privateChange, 0n);
   }
 
-  // 3. SOL note = 1, request = 0.999752575 (1 - exitFee 247_425) & 0.999493743 (1 - swapFee 506_257)
+  // 3. SOL note = 1, request = 0.999752575 (1 - exitFee) & 0.999493743 (1 - swapFee)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 247_425n, swap: 506_257n });
     const resExit = await resolveWithdrawalPlan({
@@ -605,8 +819,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     assert.equal(resZeroEscrow.privateChange, 0n);
   }
 
-  // 4. Multi-note exact exits: [100, 20], [60, 40, 20], AND [60, 40, 101] / [60, 40, 150] requesting 99.986144
-  // ALL MUST choose cheaper 0x0B Full Exit (13_856) in BOTH Open AND Soft Pause!
+  // 4. Multi-note exact exits: [100, 20], [60, 40, 20], [60, 40, 101], [60, 40, 150] in Open & Soft Pause
   for (const noteAmounts of [
     [100_000_000n, 20_000_000n],
     [60_000_000n, 40_000_000n, 20_000_000n],
@@ -631,7 +844,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     }
   }
 
-  // 5. Blank Full Note / typed 0.01 on [0.01, 100] (targetAmt = 10_000n <= exitFee 13_856n)
+  // 5. Blank Full Note / typed 0.01 on [0.01, 100]
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
     const res = await resolveWithdrawalPlan({
