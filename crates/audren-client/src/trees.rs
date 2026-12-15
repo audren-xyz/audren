@@ -250,6 +250,7 @@ impl GmaLedgerState {
         let mut spent_nfs = HashSet::new();
         let mut records = Vec::new();
         let z0 = zero_digest_at(0);
+        let mut min_expected_kems = 0usize;
 
         for (expected_seq, d) in ledger_pages.iter().enumerate() {
             if d.len() != PAGE_LEN || d[0..8] != MAGIC_LEDGER {
@@ -285,6 +286,7 @@ impl GmaLedgerState {
                     }
                     LEDGER_KIND_TRANSACT => {
                         let n_out = (rec[1] & 0x03) as usize;
+                        min_expected_kems += ((rec[1] >> 2) & 0x03) as usize;
                         if n_out == 0 || n_out > 3 || rec.len() != 2 + 64 + n_out * (32 + COMPACT_TX_MEMO_LEN) {
                             return Err("bad transact record len");
                         }
@@ -328,6 +330,9 @@ impl GmaLedgerState {
             }
         }
 
+        if (expected_kem_seq > 0 || min_expected_kems > 0) && kem_pages.len() != expected_kem_seq + 1 {
+            return Err("incomplete KemPage sequence");
+        }
         let mut kems = Vec::new();
         for (expected_seq, d) in kem_pages.iter().enumerate() {
             if d.len() != PAGE_LEN || d[0..8] != MAGIC_KEM_PAGE {
@@ -357,6 +362,9 @@ impl GmaLedgerState {
             }
         }
 
+        if kems.len() < min_expected_kems {
+            return Err("incomplete KEM recovery: missing X-Wing capsules");
+        }
         if cm_tree.next_bundle_idx != expected_bundles {
             return Err("reconstructed bundle count mismatch against PoolState");
         }

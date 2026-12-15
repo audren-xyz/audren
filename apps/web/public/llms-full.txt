@@ -20,7 +20,7 @@
 - Errors: `AudrenError` codes `7000..=7047`
 
 ## 3. SDKs & Gateway
-- TypeScript: `@audren-xyz/sdk@1.8.0` (`.`, `/prover`, `/idl`, `/worker`)
+- TypeScript: `@audren-xyz/sdk@1.8.1` (`.`, `/prover`, `/idl`, `/worker`)
 - Rust: `audren-client@1.0.0`, `audren-core@1.0.0`, `audren-stark-core@1.0.0`, `audren-prover@1.0.0`, `#![no_std]` `audren-cpi@1.0.0`
 - Swift (iOS/macOS): `AudrenSDK` via UniFFI `0.32.2`
 - Kotlin (Android/JVM): `xyz.audren.sdk` (`1.0.0`) via UniFFI `0.32.2`

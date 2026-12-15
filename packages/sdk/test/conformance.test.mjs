@@ -357,6 +357,8 @@ test("H1 regression: GmaLedgerState cold-recovers packed (nOut | nKem<<2) for 2-
     const expectedSum = nOut === 3 ? 850_000_000n : 600_000_000n;
     const sum = bobRec.unspent.reduce((acc, n) => acc + n.amount, 0n);
     assert.equal(sum, expectedSum, `Failed cold gMA recovery for (${nOut} out, ${nKem} KEM)`);
+    // C2 regression: omitting KemPage #0 even when kemSeq == 0 MUST fail closed when ledger carries nKem > 0!
+    assert.throws(() => GmaLedgerState.fromPagesVerified(pool, [lp], []), /Incomplete KemPage|Incomplete KEM/i);
   }
 });
 

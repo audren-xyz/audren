@@ -377,6 +377,7 @@ export class GmaLedgerState {
     const spentNfs = new Set<string>();
     const records: LedgerRecord[] = [];
     const z0 = zeroDigestAt(0);
+    let minExpectedKems = 0;
 
     for (let expSeq = 0; expSeq < ledgerPages.length; expSeq++) {
       const d = ledgerPages[expSeq];
@@ -400,6 +401,7 @@ export class GmaLedgerState {
           records.push({ kind: "deposit", bidx, cm0, memo21 });
         } else if (kind === 2) {
           const nOut = rec[1] & 0x03;
+          minExpectedKems += (rec[1] >> 2) & 0x03;
           const nf0 = rec.slice(2, 34);
           const nf1 = rec.slice(34, 66);
           imt.insert(nf0);
@@ -447,6 +449,11 @@ export class GmaLedgerState {
       throw new Error("Reconstructed nf_root diverges from on-chain PoolState!");
     }
 
+    if ((expectedKemSeq > 0 || minExpectedKems > 0) && kemPages.length !== expectedKemSeq + 1) {
+      throw new Error(
+        `Incomplete KemPage sequence: expected ${expectedKemSeq + 1} pages (0..=${expectedKemSeq}), got ${kemPages.length}`,
+      );
+    }
     const kems: KemEntry[] = [];
     for (let expSeq = 0; expSeq < kemPages.length; expSeq++) {
       const d = kemPages[expSeq];
@@ -470,6 +477,11 @@ export class GmaLedgerState {
         });
         p += rlen;
       }
+    }
+    if (kems.length < minExpectedKems) {
+      throw new Error(
+        `Incomplete KEM recovery: verified ledger references at least ${minExpectedKems} X-Wing capsules, recovered only ${kems.length}`,
+      );
     }
 
     return new GmaLedgerState(records, kems, cmTree, imt, spentNfs);

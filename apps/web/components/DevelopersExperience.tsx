@@ -116,16 +116,9 @@ val sig = lmsCardSignPay(
     install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" } # #![no_std], zero-alloc Pinocchio',
     file: "lib.rs",
     code: `#![no_std]
-use audren_cpi::{cpi_deposit_simple, encode_deposit_fixed};
+use audren_cpi::cpi::cpi_deposit_simple;
 
 // Deposit directly from your own Solana program into Audren with zero heap allocations
-let ix_data = encode_deposit_fixed(
-    flags,
-    &stealth_pk_32,
-    &blind4_16,
-    amount,
-    &compact_memo_21,
-);
 cpi_deposit_simple(
     audren_program_id,
     depositor,
@@ -136,7 +129,12 @@ cpi_deposit_simple(
     token_program,
     ledger_cur,
     system_program,
-    &ix_data,
+    None, // Optional separate rent_payer for 0-lamport PDA depositors
+    flags,
+    &stealth_pk_32,
+    &blind4_16,
+    amount,
+    &compact_memo_21,
     signer_seeds,
 )?;`,
   },

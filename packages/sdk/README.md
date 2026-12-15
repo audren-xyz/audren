@@ -1,8 +1,8 @@
-# `@audren-xyz/sdk` (`v1.0.0`)
+# `@audren-xyz/sdk` (`v1.8.1`)
 
 Official TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 1`) — clean-slate post-quantum privacy protocol on Solana.
 
-- **Zero elliptic-curve spend proofs:** `SmallWood+GKR` over KoalaBear `Poseidon2-KB` (`TREE_DEPTH = 31`, `536.8M` bundles, **`0 B` proving key**, `411 KB` `audren_prover.wasm`, `~290 ms` in browser/Node V8).
+- **Zero elliptic-curve spend proofs:** `SmallWood+GKR` over KoalaBear `Poseidon2-KB` (`TREE_DEPTH = 31`, `536.8M` bundles, **`0 B` proving key**, `421 KB` `audren_prover.wasm`, `~300–450 ms` in browser/Node V8).
 - **Zero required off-chain indexer:** Pure Solana `getMultipleAccounts` (`gMA`) sync reconstructing both Depth-31 Commitment Tree and Depth-30 `SHA-256` Indexed Nullifier Merkle Tree.
 - **Hybrid PQ Confidentiality:** IETF `draft-connolly-cfrg-xwing-kem-11` + Pruned 24-bit view-tag PQ Contact Channels (`$0.0834` repeat sends, `$0.0294` deposits).
 - **1-TX `$0.001` Everyday Spending Cards:** Pure-TS RFC 8554 / NIST SP 800-208 `LMS_H10` signing & verification (`0x12..=0x16`).

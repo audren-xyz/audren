@@ -237,14 +237,17 @@ function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: stri
   return cachedProverPromise;
 }
 
+const SAMPLE_SEED_HEX = "11".repeat(32);
+
 export function DemoExperience() {
   const [mode, setMode] = useState<DemoMode>("live");
   const [cluster, setCluster] = useState<ClusterId>("mainnet-beta");
-  const [seedHex, setSeedHex] = useState("11".repeat(32));
+  const [seedHex, setSeedHex] = useState(SAMPLE_SEED_HEX);
   const [seedBackedUp, setSeedBackedUp] = useState(false);
   const [seedCopied, setSeedCopied] = useState(false);
   const [restoreSeedInput, setRestoreSeedInput] = useState("");
   const syncGenRef = useRef(0);
+  const isSampleSeed = seedHex.toLowerCase() === SAMPLE_SEED_HEX;
 
   const wallet = useMemo(() => {
     try {
@@ -363,11 +366,18 @@ export function DemoExperience() {
     queueMicrotask(() => {
       if (cancelled) return;
       const savedSeed = window.localStorage.getItem("audren_demo_seed_hex");
-      if (savedSeed && /^[0-9a-fA-F]{64}$/.test(savedSeed)) {
+      if (savedSeed && /^[0-9a-fA-F]{64}$/.test(savedSeed) && savedSeed.toLowerCase() !== SAMPLE_SEED_HEX) {
         setSeedHex(savedSeed);
         if (window.localStorage.getItem("audren_demo_seed_backed_up") === savedSeed) {
           setSeedBackedUp(true);
         }
+      } else {
+        // Generate a fresh unique CSPRNG 32-byte seed on first load (NEVER allow depositing into a public sample seed!)
+        const freshSeed = bytesToHex(randomBytes(32));
+        setSeedHex(freshSeed);
+        setSeedBackedUp(false);
+        window.localStorage.setItem("audren_demo_seed_hex", freshSeed);
+        window.localStorage.removeItem("audren_demo_seed_backed_up");
       }
       const savedSk = window.localStorage.getItem("audren_demo_payer_sk_hex");
       if (savedSk && /^[0-9a-fA-F]{64}$/.test(savedSk)) {
@@ -450,7 +460,7 @@ export function DemoExperience() {
       for (let i = 0; i < kAddrs.length; i++) {
         const raw = allRaw[lAddrs.length + i];
         if (!raw) {
-          if (i === 0 && kemPageSeq === 0) continue;
+          if (i === 0 && kemPageSeq === 0 && nextBundleIdx === 0n) continue;
           throw new Error(`Incomplete gMA recovery: KemPage #${i} (${shortHash(kAddrs[i], 8, 6)}) missing from RPC.`);
         }
         kemPages.push(raw);
@@ -554,8 +564,8 @@ export function DemoExperience() {
       setLiveError("Sync the live pool for the active network and connect a wallet first.");
       return;
     }
-    if (!seedBackedUp) {
-      setLiveError("Please copy and confirm backup of your 32-byte recovery seed above before shielding funds.");
+    if (isSampleSeed || !seedBackedUp) {
+      setLiveError("Generate or restore a unique 32-byte recovery seed and confirm backup above before shielding funds.");
       return;
     }
     const solAmt = Number(depositSolInput);
@@ -1242,8 +1252,10 @@ export function DemoExperience() {
 
   function applySeed(nextHex: string, alreadyBackedUp: boolean) {
     syncGenRef.current += 1;
+    setSyncing(false);
+    const isSample = nextHex.toLowerCase() === SAMPLE_SEED_HEX;
     setSeedHex(nextHex);
-    setSeedBackedUp(alreadyBackedUp);
+    setSeedBackedUp(!isSample && alreadyBackedUp);
     setLiveSync(null);
     setLiveStatus(null);
     setLiveError(null);
@@ -1254,7 +1266,7 @@ export function DemoExperience() {
     setHoldingsResult(null);
     if (typeof window !== "undefined") {
       window.localStorage.setItem("audren_demo_seed_hex", nextHex);
-      if (alreadyBackedUp) window.localStorage.setItem("audren_demo_seed_backed_up", nextHex);
+      if (!isSample && alreadyBackedUp) window.localStorage.setItem("audren_demo_seed_backed_up", nextHex);
       else window.localStorage.removeItem("audren_demo_seed_backed_up");
     }
   }
@@ -1331,11 +1343,13 @@ export function DemoExperience() {
                 </div>
               ) : null}
               <div style={{ marginTop: 14, paddingTop: 14, borderTop: "1px solid var(--rule)", display: "flex", flexWrap: "wrap", gap: 16, alignItems: "center", justifyContent: "space-between" }}>
-                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: isSampleSeed ? "not-allowed" : "pointer" }}>
                   <input
                     type="checkbox"
-                    checked={seedBackedUp}
+                    checked={!isSampleSeed && seedBackedUp}
+                    disabled={isSampleSeed}
                     onChange={(e) => {
+                      if (isSampleSeed) return;
                       const ok = e.target.checked;
                       setSeedBackedUp(ok);
                       if (typeof window !== "undefined") {
@@ -1344,7 +1358,11 @@ export function DemoExperience() {
                       }
                     }}
                   />
-                  <span>I have backed up my 32-byte recovery seed (required to enable live deposits)</span>
+                  <span>
+                    {isSampleSeed
+                      ? "Generating unique 32-byte recovery seed…"
+                      : "I have backed up my 32-byte recovery seed (required to enable live deposits)"}
+                  </span>
                 </label>
                 <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                   <input
@@ -1370,6 +1388,10 @@ export function DemoExperience() {
                       const clean = restoreSeedInput.trim().toLowerCase();
                       if (!/^[0-9a-f]{64}$/.test(clean)) {
                         setLiveError("Enter an exact 64-character hex recovery seed (32 bytes) to restore.");
+                        return;
+                      }
+                      if (clean === SAMPLE_SEED_HEX) {
+                        setLiveError("Refusing to restore the public sample seed; enter or generate a unique 32-byte seed.");
                         return;
                       }
                       setRestoreSeedInput("");
@@ -1422,6 +1444,7 @@ export function DemoExperience() {
                           className={cluster === cl ? "btn-ink" : "btn-secondary"}
                           onClick={() => {
                             syncGenRef.current += 1;
+                            setSyncing(false);
                             setCluster(cl);
                             setLiveSync(null);
                             setLiveError(null);
@@ -1563,7 +1586,7 @@ export function DemoExperience() {
                       type="button"
                       className="btn-ink"
                       onClick={handleLiveDepositSol}
-                      disabled={txBusy || !validLiveSync || !connectedPubkey || !seedBackedUp}
+                      disabled={txBusy || !validLiveSync || !connectedPubkey || isSampleSeed || !seedBackedUp}
                     >
                       <Play size={14} aria-hidden="true" /> Shield {depositSolInput} SOL
                     </button>

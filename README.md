@@ -45,7 +45,7 @@ Audren pairs two complementary lanes derived deterministically from **one 32-byt
 | [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
 | [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
 | [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
-| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.0`, `/prover`, `/idl`, `/worker`, 6 DEX aggregators + Kamino) |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.8.1`, `/prover`, `/idl`, `/worker`, 6 DEX aggregators + Kamino) |
 | [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
 | [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
 | [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |

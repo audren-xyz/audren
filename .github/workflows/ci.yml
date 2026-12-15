@@ -44,6 +44,7 @@ jobs:
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
+      - run: cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
       - run: cargo test -p audren-core --release
       - run: cargo test -p audren-stark-core --release --features prover
       - run: cargo test -p audren-prover --release
