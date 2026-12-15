@@ -96,7 +96,7 @@ export function GatewaysExperience() {
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>~26.6 KiB gzipped</span>
+                <span>~27 KiB gzipped</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Custody Risk</span>

@@ -18,4 +18,4 @@ Summary of measured LiteSVM, WebAssembly, and Cloudflare Workers benchmarks for 
 
 - **Browser / Node WASM Prover:** `420,792 B` (`0 B` proving key download), verified in Node (`~350–550 ms`) and Chrome (`~490–930 ms` single-threaded) producing `~28.6–29.1 KB` `SW128-DB` proofs.
 - **24-Bit View-Tag Scanning:** Eliminates `99.999994%` of unrelated memos before decryption, allowing direct `getMultipleAccounts` wallet recovery with zero proprietary indexer.
-- **Gateway Edge Footprint:** `@audren-xyz/gateway-cloudflare` bundles to `72.00 KiB` (`26.57 KiB` gzipped) with zero external database and passes full live `wrangler dev` Miniflare conformance.
+- **Gateway Edge Footprint:** `@audren-xyz/gateway-cloudflare` bundles to `72.00 KiB` raw (`26.81 KiB` gzipped in Linux CI) with zero external database and passes full live `wrangler dev` Miniflare conformance.

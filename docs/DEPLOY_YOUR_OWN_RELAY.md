@@ -1,6 +1,6 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees or clean 0-SOL exits, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`~26.6 KiB` gzipped / `72.0 KiB` raw) or **Node 22+** with **zero external database and zero indexer**.
+Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees or clean 0-SOL exits, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`72.00 KiB` raw / `~27 KiB` gzipped) or **Node 22+** with **zero external database and zero indexer**.
 
 Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)
 
