@@ -35,14 +35,12 @@ import {
   GmaLedgerState,
   GatewayClientError,
   IndexedNullifierTree,
-  PAUSE_STATE,
   POOL_OFF,
   PermissionProofVerifier,
   SPL_TOKEN_PROGRAM_ID,
   SUPPORTED_AGGREGATORS,
   SW_MODE,
   SolanaRpcClient,
-  TOKEN_2022_PROGRAM_ID,
   TX_FLAGS,
   USDC_MINT,
   USDC_MINT_DEVNET,
@@ -1385,9 +1383,13 @@ export function DemoExperience() {
     const isDirect = submissionMode === "direct" || !activeGatewayUrl;
     const gwKey = isDirect ? "direct" : activeGatewayUrl;
 
+    const needLiveMintDesc =
+      mint !== WSOL_MINT &&
+      (activeDescriptor.isToken2022 || Boolean(activeDescriptor.transferFeeEpochUnknown));
+
     queueMicrotask(() => {
       if (cancelled) return;
-      if (!isDirect) {
+      if (!isDirect || needLiveMintDesc) {
         setQuotingFee(true);
         setQuoteError(null);
       }
@@ -1395,9 +1397,6 @@ export function DemoExperience() {
         let previewDesc = activeDescriptor;
         let dstAtaMissing = false;
         let escrowAtaMissing = false;
-        const needLiveMintDesc =
-          mint !== WSOL_MINT &&
-          (activeDescriptor.isToken2022 || Boolean(activeDescriptor.transferFeeEpochUnknown));
         const rpc = !isDirect || needLiveMintDesc ? new SolanaRpcClient(rpcUrlForCluster(cluster)) : null;
 
         if (needLiveMintDesc && rpc) {
@@ -2303,13 +2302,24 @@ export function DemoExperience() {
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const pid = AUDREN.programId;
-      const tp = src.isNativeSol ? SPL_TOKEN_PROGRAM_ID : src.descriptor.tokenProgram;
+      const depositDesc =
+        !src.isNativeSol && (src.descriptor.isToken2022 || Boolean(src.descriptor.transferFeeEpochUnknown))
+          ? await rpc.getMintDescriptor(src.mint, cluster)
+          : src.descriptor;
+      if (depositDesc !== src.descriptor) {
+        setMintRegistry((prev) => ({ ...prev, [src.mint]: depositDesc }));
+      }
+      if (depositDesc.unsupportedReason) {
+        throw new Error(depositDesc.unsupportedReason);
+      }
+      const tp = src.isNativeSol ? SPL_TOKEN_PROGRAM_ID : depositDesc.tokenProgram;
       const vaultAuth = vaultAuthPda(pid).address;
       const vaultAta = associatedTokenAddress(vaultAuth, src.mint, tp).address;
       const assetId = deriveAssetIdKb(src.mint);
-      const hasTransferFee = !src.isNativeSol && Boolean(src.descriptor.hasTransferFee && (src.descriptor.transferFeeBps ?? 0) > 0);
+      const hasTransferFee =
+        !src.isNativeSol && Boolean(depositDesc.hasTransferFee && (depositDesc.transferFeeBps ?? 0) > 0);
       const t22Fee = hasTransferFee
-        ? computeToken2022TransferFee(grossAtomic, src.descriptor.transferFeeBps ?? 0, src.descriptor.transferFeeMax ?? 0n)
+        ? computeToken2022TransferFee(grossAtomic, depositDesc.transferFeeBps ?? 0, depositDesc.transferFeeMax)
         : 0n;
       const netExpected = grossAtomic - t22Fee;
       if (netExpected <= 0n) throw new Error("Deposit amount is fully consumed by the token's transfer fee.");
@@ -5102,19 +5112,21 @@ export function DemoExperience() {
 
                       {activeNotes.length > 0 ? (
                         <>
-                          {quoteError && submissionMode !== "direct" && (
+                          {quoteError && (
                             <div className="lv-error-bar" role="status" style={{ flexWrap: "wrap", gap: 8 }}>
                               <AlertCircle size={15} />
                               <span style={{ flex: 1 }}>
                                 <strong>{quoteError.code}:</strong> {quoteError.message}
                               </span>
-                              <button
-                                type="button"
-                                className="lv-mini-btn is-active"
-                                onClick={() => setSubmissionMode("direct")}
-                              >
-                                Pay network fees yourself (Direct Self-Pay)
-                              </button>
+                              {submissionMode !== "direct" && (
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  onClick={() => setSubmissionMode("direct")}
+                                >
+                                  Pay network fees yourself (Direct Self-Pay)
+                                </button>
+                              )}
                             </div>
                           )}
 
@@ -5155,8 +5167,12 @@ export function DemoExperience() {
                                 </div>
                               </div>
                             </div>
-                          ) : quotingFee && submissionMode !== "direct" ? (
-                            <p className="lv-quote-loading">Planning withdrawal & fetching live quote…</p>
+                          ) : quotingFee ? (
+                            <p className="lv-quote-loading">
+                              {submissionMode === "direct"
+                                ? "Checking live Token-2022 transfer fee & resolving exact route…"
+                                : "Planning withdrawal & fetching live quote…"}
+                            </p>
                           ) : null}
 
                           {submissionMode === "direct" && (
@@ -5165,11 +5181,26 @@ export function DemoExperience() {
                             </p>
                           )}
 
+                          {activeExitPlan && activeExitPlan.transferFeeHops > 0 && (
+                            <p className="lv-quote-loading">
+                              <strong>
+                                Estimated recipient net:{" "}
+                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, 6)}{" "}
+                                {activeDescriptor.symbol}
+                              </strong>{" "}
+                              (after{" "}
+                              {formatTokenAmount(activeExitPlan.transferFeeWithheld, activeDescriptor.decimals, 6)}{" "}
+                              {activeDescriptor.symbol} Token-2022 transfer fee at{" "}
+                              {(activeExitPlan.transferFeeBps / 100).toFixed(2)}% across{" "}
+                              {activeExitPlan.transferFeeHops} hop{activeExitPlan.transferFeeHops === 1 ? "" : "s"}).
+                            </p>
+                          )}
+
                           <p className="lv-quote-loading">
                             {activeExitPlan
                               ? `${activeExitPlan.summary} ${activeExitPlan.privacyNote}`
-                              : quotingFee && submissionMode !== "direct"
-                                ? "Checking destination & escrow token accounts and resolving exact route…"
+                              : quotingFee
+                                ? "Checking live token extensions & resolving exact route…"
                                 : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
                           </p>
 

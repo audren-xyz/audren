@@ -630,6 +630,15 @@ export function verifyWithdrawalExecutionPlan(params: {
           "Live withdrawal quote just loaded — review the route, fee, and net payout below, then click Withdraw again to confirm.",
       };
     }
+    if (freshPlan.transferFeeKey !== "0:0:") {
+      return {
+        status: "reconfirm",
+        freshPlan,
+        changes: ["live Token-2022 transfer fee loaded"],
+        reason:
+          "Live Token-2022 transfer fee just loaded — review the route, transfer fee, and net payout below, then click Withdraw again to confirm.",
+      };
+    }
     return { status: "proceed", plan: freshPlan };
   }
   const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan, format);

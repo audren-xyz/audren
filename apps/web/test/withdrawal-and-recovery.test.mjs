@@ -443,8 +443,8 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
 
 test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/400 recovery losses without navigator.locks", async () => {
   // Uses a shared directory-backed atomic-file KV store (or native Web Storage) across TWO real OS Worker threads
-  // synchronized at microsecond precision via SharedArrayBuffer + Atomics to prove the Dekker two-key barrier has 0/400 losses!
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "audren-dekker-race-"));
+  // synchronized at microsecond precision via SharedArrayBuffer + Atomics to prove disjoint-key write/read ordering has 0/400 losses!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "audren-direct-race-"));
   try {
     const TRIALS = 400;
     const sab = new SharedArrayBuffer(16);
@@ -594,7 +594,7 @@ test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/
         Atomics.store(ctrl, 0, 0);
         const pF = waitMsg(funder);
         const pC = waitMsg(cleaner);
-        // Sweep micro-jitter across both workers so both orderings and exact Dekker overlap collide head-on!
+        // Sweep micro-jitter across both workers so both orderings and exact concurrent overlap collide head-on!
         const spinC = (trial % 20) * 0.02;
         const spinF = ((trial * 3) % 5) * 0.02;
         funder.postMessage({ trial, snapshot, nowMs: t0 + 90_500, programId: PROGRAM_ID, spinMs: spinF });
@@ -624,9 +624,9 @@ test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/
     }
 
     assert.equal(misses, 0, `Expected 0 recovery losses across ${TRIALS} concurrent trials (sends=${sends}, aborts=${aborts})`);
-    assert.equal(bothClearedAndSent, 0, "Expected strict Dekker mutual exclusion between broadcast and clear");
+    assert.equal(bothClearedAndSent, 0, "Expected zero lost keys between broadcast and clear");
     assert.equal(sends + aborts, TRIALS);
-    assert.ok(sends > 0, `Expected real sends to exercise Dekker overlap (sends=${sends}, aborts=${aborts})`);
+    assert.ok(sends > 0, `Expected real sends to exercise concurrent overlap (sends=${sends}, aborts=${aborts})`);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -1494,6 +1494,38 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(directCheck.status, "reconfirm");
+
+  // Direct Self-Pay MUST ALSO require reconfirm when clicking Withdraw on a Token-2022 transfer-fee mint
+  // while the live preview is still loading or failed (`previewPlan: null`) — NEVER silently proceed!
+  const directUnloadedT22 = verifyWithdrawalExecutionPlan({
+    previewPlan: null,
+    freshPlan: fresh10,
+    isDirect: true,
+    format: { decimals: 6, symbol: "T22" },
+  });
+  assert.equal(directUnloadedT22.status, "reconfirm");
+  assert.ok(directUnloadedT22.reason.includes("Live Token-2022 transfer fee just loaded"), directUnloadedT22.reason);
+  // Second click once preview displays `fresh10` proceeds cleanly in Direct Self-Pay
+  const directSecondClick = verifyWithdrawalExecutionPlan({
+    previewPlan: directUnloadedT22.freshPlan,
+    freshPlan: fresh10,
+    isDirect: true,
+    format: { decimals: 6, symbol: "T22" },
+  });
+  assert.equal(directSecondClick.status, "proceed");
+
+  // Control: non-transfer-fee mint (SOL) in Direct Self-Pay still proceeds cleanly with previewPlan: null
+  const directSolPlan = await resolveWithdrawalPlan({
+    mint: WSOL_MINT,
+    targetAmt: 1_000_000_000n,
+    notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
+    poolPauseState: PAUSE_STATE.OPEN,
+    isDirect: true,
+  });
+  assert.equal(
+    verifyWithdrawalExecutionPlan({ previewPlan: null, freshPlan: directSolPlan, isDirect: true }).status,
+    "proceed",
+  );
 
   // Unknown epoch key MUST NEVER allow preview quote reuse even if both preview and fresh saw unknown epoch!
   const unknownKey = formatTransferFeeKey({

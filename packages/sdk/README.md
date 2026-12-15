@@ -1,4 +1,4 @@
-# `@audren-xyz/sdk` (`v1.10.6`)
+# `@audren-xyz/sdk` (`v1.10.7`)
 
 Official **optional** TypeScript ESM SDK for **Audren** (`PROTOCOL_VERSION = 1`) — an open, neutral post-quantum privacy protocol on Solana. (Developers never have to use this SDK or any Gateway; the on-chain program, published Anchor/Codama IDLs, and wire specification are always directly callable.)
 

@@ -35,7 +35,6 @@ import {
   deriveAssetIdKb,
   escrowPda,
   hexToBytes,
-  ticketPda,
   vaultAuthPda,
 } from "./pda.js";
 import { computeNullifierKb, digestToBytes, zeroDigestAt, type DigestKb } from "./poseidon2.js";
@@ -1360,7 +1359,6 @@ export async function executeDirectSelfPayVault(
 
     // 3. Fused 0x08 VerifyAndMintTicket (closes buffer if no aux KEMs; otherwise 0x09/0x0A closes buffer!)
     const tid = BigInt(Date.now()) * 1000n + BigInt(sessionId & 0x3ff);
-    const tk = ticketPda(pid, payer, tid);
     const hasAux = Boolean(params.auxBytes && params.auxBytes.length > 0);
     params.onProgress?.("Verifying SmallWood+GKR proof on Solana (0x08)…");
     const { instruction: ix08, ticketAddress } = createVerifyAndMintTicketIx({

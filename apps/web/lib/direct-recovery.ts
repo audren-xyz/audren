@@ -496,7 +496,7 @@ export function mergeDirectBurnerPostBroadcast(
 }
 
 /**
- * Atomic compare-and-swap delete:
+ * Disjoint-key compare-and-delete:
  * - For UNSIGNED snapshots (`expected.fundingSubmitted === false`), executes disjoint-key write/read ordering:
  *   writes `CLEAR_KEY(pk)` FIRST, then checks `FUND_KEY(pk)`. NEVER touches or removes `FUND_KEY(pk)`!
  *   If `FUND_KEY(pk)` exists, returns `{ removed: false, replacement: fundRecord }`.
@@ -520,7 +520,7 @@ export function removeDirectBurnerIfMatches(
     // STEP 2 (READ): check if funding tab ALREADY published FUND_KEY(pk)!
     const fundParsed = parseNormalizedRecord(storage.getItem(fundKey(pk)), programId, nowMs, true);
     if (fundParsed) {
-      // NEVER delete FUND_KEY(pk)! Keep CLEAR_KEY(pk) so if Tab 1 is pre-barrier it aborts; if Tab 1 already broadcast,
+      // NEVER delete FUND_KEY(pk)! Keep CLEAR_KEY(pk) so if Tab 1 has not yet checked CLEAR_KEY(pk) it aborts; if Tab 1 already broadcast,
       // loadNormalizedDirectBurner ALWAYS prioritizes FUND_KEY(pk) over CLEAR_KEY(pk)!
       return { removed: false, replacement: fundParsed.record };
     }
