@@ -2292,17 +2292,18 @@ export function DemoExperience() {
                       </label>
                       <label style={{ fontSize: 12 }}>
                         <span className={s.compareLabel}>Snapshot State</span>
-                        <div style={{ display: "flex", gap: 6, marginTop: 4 }}>
+                        <div style={{ display: "flex", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
                           {(
                             [
-                              ["live", "Live state"],
-                              ["historical", "Historical slot"],
+                              ["live", "Live"],
+                              ["historical", "Historical"],
                             ] as const
                           ).map(([k, lbl]) => (
                             <button
                               key={k}
                               type="button"
                               className={permSnapKind === k ? "btn-ink" : "btn-secondary"}
+                              style={{ whiteSpace: "nowrap" }}
                               onClick={() => setPermSnapKind(k)}
                             >
                               {lbl}
