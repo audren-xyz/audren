@@ -1,6 +1,6 @@
 /**
  * Pure TypeScript RFC 8554 / NIST SP 800-208 `LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4`.
- * Powers Audren Everyday 1-TX `$0.001` Spending Cards (`0x12..=0x16`).
+ * Powers Audren 1-TX Everyday Spending Cards (`0x12..=0x16`).
  */
 
 import {

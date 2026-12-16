@@ -20,6 +20,7 @@ import {
   POOL_LEN,
   POOL_OFF,
   PermissionProofVerifier,
+  SYSVAR_CLOCK_ID,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
@@ -36,7 +37,11 @@ import {
   formatTokenAmount,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
+  parsePermissionPresentation,
+  parseSolanaClockAccount,
   parseTokenAmount,
+  serializePermissionPresentation,
+  verifyPermissionEnvelopeAgainstRpc,
   vaultAuthPda,
   createOperationId,
   createPaymentReceipt,
@@ -1234,4 +1239,359 @@ test("Hardening & dynamic multi-asset suite: warm sync C2 length check, HARD_FRE
   );
   // Persistent epoch failure on epoch-independent mint (older === newer) succeeds cleanly
   assert.equal((await makeMintRpc(equalMintBytes, () => "fail").getMintDescriptor(schedMintAddr)).transferFeeBps, 500);
+});
+
+test("Proof Permissions enforce on-chain Solana SysvarClock + PoolState (zero Gateway), reject tampered envelopes, reject corrupted WASM, and distinguish seed-only vs encrypted-backup recovery", async () => {
+  const wasmPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../wasm/audren_prover.wasm");
+  const validWasm = fs.readFileSync(wasmPath);
+
+  // 1. Non-transactional WASM integrity check MUST reject corrupted length or tampered byte
+  await assert.rejects(() => AudrenWasmProver.fromBytes(validWasm.subarray(0, validWasm.length - 1), true), /size mismatch/);
+  const flipped = Uint8Array.from(validWasm);
+  flipped[flipped.length - 1] ^= 0x01;
+  await assert.rejects(() => AudrenWasmProver.fromBytes(flipped, true), /SHA-256 mismatch/);
+
+  const prover = await AudrenWasmProver.fromBytes(validWasm, true);
+
+  // 2. Build realistic PoolState + SysvarClock mock RPC (zero Gateway!)
+  const makeClockBytes = (slot, unixTimestamp) => {
+    const buf = new Uint8Array(40);
+    const dv = new DataView(buf.buffer);
+    dv.setBigUint64(0, BigInt(slot), true);
+    dv.setBigInt64(8, BigInt(unixTimestamp - 10_000), true);
+    dv.setBigUint64(16, 1116n, true);
+    dv.setBigUint64(24, 1117n, true);
+    dv.setBigInt64(32, BigInt(unixTimestamp), true);
+    return buf;
+  };
+
+  const parsedClock = parseSolanaClockAccount(makeClockBytes(482_377_700, 1_797_461_700));
+  assert.equal(parsedClock.slot, 482_377_700n);
+  assert.equal(parsedClock.unixTimestamp, 1_797_461_700);
+
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x71));
+  const customMint = "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"; // dynamic non-SOL/USDC SPL mint!
+  const aid = deriveAssetIdKb(customMint);
+  const dep = encodeDepositMemo(alice.view.selfSs, new Uint8Array([9, 8, 7, 6, 5, 4, 3, 2]), alice.view.spendPk, aid, 50_000_000n);
+  const dec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToBytes(dep.commitment), dep.memo, [aid], true);
+  assert.ok(dec);
+  const cmTree = new CommitmentTree();
+  cmTree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
+  const imt = new IndexedNullifierTree();
+  const nf0 = digestToBytes(computeNullifierKb(alice.view.nk, dep.commitment, 0));
+
+  const makePoolBytes = (cmRoot, nfRoot) => {
+    const p = new Uint8Array(POOL_LEN);
+    p.set(new TextEncoder().encode("AUDRPOOL"), 0);
+    p[POOL_OFF.VERSION] = 1;
+    p.set(cmRoot, POOL_OFF.CM_ROOT);
+    p.set(nfRoot, POOL_OFF.NF_ROOT);
+    return p;
+  };
+
+  const T = 1_797_461_700;
+  const SNAP_SLOT = 482_377_700n;
+  const s0 = { slot: SNAP_SLOT, cmRoot: cmTree.rootBytes(), nfRoot: imt.root() };
+  const ctrl = new WalletPermissionController();
+  const ver = new PermissionProofVerifier();
+  const grant = ctrl.approveGrant({
+    recipient: "Prime Desk",
+    purpose: "Dynamic mint credit line",
+    mint: customMint,
+    minAmount: 25_000_000n,
+    validFromSec: T - 60,
+    validUntilSec: T + 3_600,
+    proofTtlSec: 300,
+    singleUse: true,
+  });
+  ver.registerGrant(grant);
+  const req = ver.issueRequest({ grantId: grant.grantId, nowSec: T, snapshot: s0 });
+  const ans = ctrl.answerRequest({
+    grantId: grant.grantId,
+    request: req,
+    nowSec: T,
+    prover,
+    spendSk: alice.spendSk,
+    inputs: [
+      { eph: dec.eph, amount: dec.amount, blind4: dec.blind4, leafIdx: 0, merkleSiblings: cmTree.path(0), isDummy: false },
+      randomDummyInput(),
+    ],
+    cmTree,
+    imt,
+    currentSnapshot: s0,
+  });
+  assert.equal(ans.ok, true);
+
+  const envJson = JSON.stringify(serializePermissionPresentation(grant, ans.presentation));
+  const parsedEnv = parsePermissionPresentation(envJson);
+  assert.equal(parsedEnv.grant.mint, customMint);
+
+  const makeRpc = (chainSlot, chainUnixSec, activeNfRoot, opts = {}) => {
+    const progId = opts.programId ?? DEFAULT_PROGRAM_ID;
+    const pAddr = poolPda(progId).address;
+    const poolBytes = makePoolBytes(opts.cmRoot ?? cmTree.rootBytes(), activeNfRoot);
+    const clockBytes = makeClockBytes(chainSlot, chainUnixSec);
+    return {
+      async getAccountInfo(addr) {
+        if (addr === pAddr) return { data: poolBytes, lamports: 1n, owner: opts.poolOwner ?? progId };
+        if (addr === SYSVAR_CLOCK_ID) return { data: clockBytes, lamports: 1n, owner: "Sysvar1111111111111111111111111111111111111" };
+        return null;
+      },
+      async getMultipleAccounts(addrs) {
+        return addrs.map((a) => (a === pAddr ? poolBytes : a === SYSVAR_CLOCK_ID ? clockBytes : null));
+      },
+    };
+  };
+
+  // 2a. Valid verification directly against Solana PoolState + SysvarClock (ZERO Gateway!)
+  const liveVerifier = new PermissionProofVerifier();
+  const okLive = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    verifier: liveVerifier,
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(okLive.ok, true);
+  assert.equal(okLive.chainSlot, SNAP_SLOT + 10n);
+  assert.equal(okLive.chainUnixTimestamp, T + 30);
+
+  // 2b. Single-use replay on same verifier MUST reject
+  const replayRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 12n, T + 32, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    verifier: liveVerifier,
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(replayRes.ok, false);
+  assert.equal(replayRes.code, "already_used");
+
+  // 2c. On-chain Solana Clock past expiresAtSec MUST reject EVEN on a brand-new verifier with no gateway!
+  const expiredRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 50n, T + 301, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(expiredRes.ok, false);
+  assert.equal(expiredRes.code, "proof_expired");
+
+  // 2d. Forging/extending expiresAtSec inside copied JSON MUST fail SmallWood+GKR challenge binding!
+  const forgedObj = JSON.parse(envJson);
+  forgedObj.request.expiresAtSec = T + 300;
+  forgedObj.grant.proofTtlSec = 7200;
+  forgedObj.request.expiresAtSec = T + 7000;
+  forgedObj.grant.validUntilSec = T + 10_000;
+  const forgedRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: forgedObj,
+    rpc: makeRpc(SNAP_SLOT + 50n, T + 400, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(forgedRes.ok, false);
+  assert.equal(forgedRes.code, "challenge_mismatch");
+
+  // 2e. Wrong recipient / wrong purpose MUST reject
+  const wrongRecip = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Other Exchange",
+    expectedPurpose: "Dynamic mint credit line",
+  });
+  assert.equal(wrongRecip.ok, false);
+  assert.equal(wrongRecip.code, "recipient_mismatch");
+
+  // 2f. Snapshot too old (exceeds maxSnapshotAgeSlots) & future-dated snapshot (slot > chainSlot) MUST reject
+  const staleSnap = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 500n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(staleSnap.ok, false);
+  assert.equal(staleSnap.code, "snapshot_too_old");
+
+  const futureSnap = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT - 1n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    maxSnapshotAgeSlots: 300n,
+  });
+  assert.equal(futureSnap.ok, false);
+  assert.equal(futureSnap.code, "snapshot_mismatch");
+
+  // 2g. Spending the underlying note updates PoolState.nfRoot -> live verification MUST reject immediately!
+  const imtSpent = new IndexedNullifierTree();
+  imtSpent.insert(nf0);
+  const postSpend = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 15n, T + 35, imtSpent.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+  });
+  assert.equal(postSpend.ok, false);
+  assert.equal(postSpend.code, "snapshot_mismatch");
+
+  // 2h. ADVERSARIAL: Forged "historical" envelope claiming 10,000,000 fake USDC against unrelated real pool roots MUST BE REJECTED!
+  const fakeTree = new CommitmentTree();
+  const fakeAid = deriveAssetIdKb(customMint);
+  const fakeDep = encodeDepositMemo(alice.view.selfSs, new Uint8Array(8), alice.view.spendPk, fakeAid, 10_000_000_000_000n);
+  const fakeDec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToBytes(fakeDep.commitment), fakeDep.memo, [fakeAid], true);
+  fakeTree.appendBundle(fakeDep.commitment, zeroDigestAt(0), zeroDigestAt(0));
+  const fakeImt = new IndexedNullifierTree();
+  const fakeHistSnap = { slot: SNAP_SLOT - 50n, cmRoot: fakeTree.rootBytes(), nfRoot: fakeImt.root() };
+  const fakeCtrl = new WalletPermissionController();
+  const fakeHistGrant = fakeCtrl.approveGrant({
+    recipient: "Prime Desk",
+    purpose: "Forged historical claim",
+    mint: customMint,
+    minAmount: 10_000_000_000_000n,
+    validFromSec: T - 60,
+    validUntilSec: T + 3600,
+    proofTtlSec: 300,
+    snapshotKind: "historical",
+    historicalSnapshot: fakeHistSnap,
+    singleUse: true,
+  });
+  const fakeVer = new PermissionProofVerifier();
+  fakeVer.registerGrant(fakeHistGrant);
+  const fakeHistReq = fakeVer.issueRequest({ grantId: fakeHistGrant.grantId, nowSec: T, snapshot: fakeHistSnap });
+  const fakeHistAns = fakeCtrl.answerRequest({
+    grantId: fakeHistGrant.grantId,
+    request: fakeHistReq,
+    nowSec: T,
+    prover,
+    spendSk: alice.spendSk,
+    inputs: [
+      { eph: fakeDec.eph, amount: fakeDec.amount, blind4: fakeDec.blind4, leafIdx: 0, merkleSiblings: fakeTree.path(0), isDummy: false },
+      randomDummyInput(),
+    ],
+    cmTree: fakeTree,
+    imt: fakeImt,
+    currentSnapshot: fakeHistSnap,
+  });
+  assert.equal(fakeHistAns.ok, true);
+  const fakeHistEnv = JSON.stringify(serializePermissionPresentation(fakeHistGrant, fakeHistAns.presentation));
+  const forgedHistVerdict = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: fakeHistEnv,
+    rpc: makeRpc(SNAP_SLOT + 15n, T + 35, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Forged historical claim",
+  });
+  assert.equal(forgedHistVerdict.ok, false);
+  assert.equal(forgedHistVerdict.code, "historical_snapshot_untrusted");
+
+  // 2i. ADVERSARIAL: Foreign programId OR attacker-owned fake PoolState account MUST BE REJECTED!
+  const attackerProg = "11111111111111111111111111111111";
+  const foreignObj = JSON.parse(envJson);
+  foreignObj.grant.programId = attackerProg;
+  foreignObj.grant.poolPda = poolPda(attackerProg).address;
+  const foreignProgRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: foreignObj,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root(), { programId: attackerProg }),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+  });
+  assert.equal(foreignProgRes.ok, false);
+  assert.equal(foreignProgRes.code, "program_mismatch");
+
+  await assert.rejects(
+    () =>
+      verifyPermissionEnvelopeAgainstRpc({
+        envelope: envJson,
+        rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root(), { poolOwner: attackerProg }),
+        prover,
+        expectedRecipient: "Prime Desk",
+        expectedPurpose: "Dynamic mint credit line",
+      }),
+    /owner mismatch/i,
+  );
+
+  // 2j. ADVERSARIAL: Tampering envelope grant terms when grant is already registered MUST REJECT and return registered grant!
+  const regVer = new PermissionProofVerifier();
+  regVer.registerGrant(grant);
+  const tamperedTerms = JSON.parse(envJson);
+  tamperedTerms.grant.minAmountAtomic = "999000000000000";
+  const tamperedTermsRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: tamperedTerms,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    verifier: regVer,
+  });
+  assert.equal(tamperedTermsRes.ok, false);
+  assert.equal(tamperedTermsRes.code, "terms_mismatch");
+  assert.equal(tamperedTermsRes.grant?.minAmount, grant.minAmount);
+
+  // 2k. expectedMint & expectedMinAmount checks reject mismatches, and TTL-derived default maxSnapshotAgeSlots accepts valid 5-min proof 400 slots later!
+  const wrongMintRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedMint: USDC_MINT,
+  });
+  assert.equal(wrongMintRes.ok, false);
+  assert.equal(wrongMintRes.code, "mint_mismatch");
+
+  const lowMinRes = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 10n, T + 30, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedMinAmount: 99_999_999_999n,
+  });
+  assert.equal(lowMinRes.ok, false);
+  assert.equal(lowMinRes.code, "min_amount_mismatch");
+
+  const validAt400Slots = await verifyPermissionEnvelopeAgainstRpc({
+    envelope: envJson,
+    rpc: makeRpc(SNAP_SLOT + 400n, T + 180, imt.root()),
+    prover,
+    expectedRecipient: "Prime Desk",
+    expectedPurpose: "Dynamic mint credit line",
+    expectedMint: customMint,
+    expectedMinAmount: 20_000_000n,
+  });
+  assert.equal(validAt400Slots.ok, true);
+
+  // 3. Clean-device recovery boundary test: seed-only restores funds/spent state, encrypted backup restores outgoing channels/permissions/card counters
+  const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x72));
+  const outBook = new ContactChannelBook();
+  outBook.save({
+    spendPkHex: bytesToHex(digestToBytes(bob.view.spendPk)),
+    channelSs: new Uint8Array(32).fill(0xab),
+    nextCounter: 4,
+    address: bob.view.compactAddress,
+  });
+  const encBackup = await encryptVaultBackup(
+    {
+      seedHex: bytesToHex(new Uint8Array(32).fill(0x71)),
+      contacts: outBook.toJSON(),
+      cardNextIndex: { CardPdaExample: 7 },
+      permissionsState: { controller: ctrl.exportState(), verifier: ver.exportState() },
+    },
+    "correct-horse-battery-staple",
+  );
+  const restoredFromBackup = await decryptVaultBackup(encBackup, "correct-horse-battery-staple");
+  assert.equal(restoredFromBackup.contacts?.length, 1);
+  assert.equal(restoredFromBackup.contacts?.[0].nextCounter, 4);
+  assert.equal(restoredFromBackup.cardNextIndex?.CardPdaExample, 7);
+  assert.ok(restoredFromBackup.permissionsState);
 });

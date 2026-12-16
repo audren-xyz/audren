@@ -17,17 +17,17 @@ const STEPS = [
   {
     label: "Fetch compact page",
     caption:
-      "Your wallet fetches compact 10 KB ledger pages directly from any ordinary Solana RPC—no private backend or third-party indexer needed.",
+      "Illustrative 80-memo example: your wallet fetches compact 10 KB ledger pages directly from Solana RPC (zero Solana tx fee, no proprietary indexer required; RPC still observes requested pages and timing, and bandwidth grows with pool history).",
   },
   {
     label: "Filter 24-bit tags",
     caption:
-      "Each memo starts with a 3-byte (24-bit) view tag. Your device checks tags at wire speed, filtering out 99.999994% of strangers’ records before decrypting anything.",
+      "Each compact memo starts with a 3-byte (24-bit) view tag, skipping 99.999994% of unrelated memos locally before decryption. First-contact X-Wing capsules are decapsulated separately from KemPages.",
   },
   {
     label: "Decrypt matches",
     caption:
-      "Two tags match in this page. Your device opens those two encrypted memos locally using your viewing key and contact channels.",
+      "Two tags match in this sample page. Your device opens those two encrypted memos locally using your viewing key and recovered incoming channels.",
   },
   {
     label: "Verify commitments",
@@ -35,9 +35,9 @@ const STEPS = [
       "Before counting any balance, your wallet recomputes each commitment and confirms it matches the immutable on-chain record.",
   },
   {
-    label: "Ready on any device",
+    label: "Seed vs. backup scope",
     caption:
-      "Checked against the spent-mark tree, your exact balance and contact channels are restored—even from scratch on a brand-new phone.",
+      "Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweeps. Export an encrypted backup to also preserve outgoing contact channels, receipts, preferences, permissions, and Card signing state.",
   },
 ] as const;
 
@@ -105,7 +105,7 @@ export function ViewTagScanner() {
         <p className={h.scanTally}>
           {step >= 2 ? (
             <>
-              <span>80</span> records checked · <span>78</span> skipped in microseconds · <span>2</span> opened
+              <span>80</span> sample records · <span>78</span> filtered by 24-bit tag · <span>2</span> opened locally
             </>
           ) : step === 1 ? (
             "Filtering 24-bit view tags…"

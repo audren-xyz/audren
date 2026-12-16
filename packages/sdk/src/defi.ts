@@ -3,7 +3,7 @@
  *
  * Works seamlessly with BOTH:
  * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `83.6%` CU free for DEX/lending routers)
- * - `0x14 CardSwap` (1-TX `$0.001` Everyday PQ Spending Card DeFi CPI, `93%` CU free!)
+ * - `0x14 CardSwap` (1-TX Everyday PQ Spending Card DeFi CPI, `~92%` CU free!)
  *
  * Radical honesty on adapter maturity:
  * - `jupiter` is empirically verified end-to-end on Solana Mainnet (`SOL -> USDC` via `0x0A ExecViaEscrow`).

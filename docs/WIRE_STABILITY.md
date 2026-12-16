@@ -1,6 +1,6 @@
 # Audren Wire Stability Specification (`PROTOCOL_VERSION = 1`)
 
-All wire formats across `program/`, `crates/audren-core/`, `crates/audren-cpi/`, `packages/sdk/`, `packages/swift/`, `packages/kotlin/`, and `audren-xyz/gateway` derive from `crates/audren-core/src/lib.rs` and are enforced mechanically by `python3 idl/verify-idl.py`.
+All wire formats across `program/`, `crates/audren-core/`, `crates/audren-cpi/`, `packages/sdk/`, `packages/swift/`, `packages/kotlin/`, and `audren-xyz/gateway` derive from `crates/audren-core/src/lib.rs`. IDL/error/seed parity and supply-chain checks are enforced by `python3 idl/verify-idl.py`, while byte-for-byte cross-language wire parity is verified in CI by the dedicated Rust (`conformance_vectors`), UniFFI (`conformance_ffi`), TypeScript, Swift, and Kotlin test-vector suites against `spec/test-vectors.json`.
 
 ## Canonical Program Identity
 

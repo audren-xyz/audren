@@ -22,6 +22,13 @@ import { SceneCaption, StepButton } from "@/components/motion/SceneControls";
 import { useAutoStepper, useHydrated, useInView } from "@/components/motion/hooks";
 import m from "@/components/motion/motion.module.css";
 import { AUDREN } from "@/lib/protocol";
+import {
+  computePaymentExampleArithmetic,
+  formatUsdcFee,
+  useLiveGatewayPricing,
+  type LiveOperationQuote,
+} from "@/lib/live-pricing";
+import { LivePricingBar } from "@/components/LivePricingBar";
 import styles from "./LandingExperience.module.css";
 
 interface ProtocolStep {
@@ -88,49 +95,81 @@ const HOLDINGS_SCENARIOS = [
   },
 ] as const;
 
-const POOL_CASES: readonly PoolCase[] = [
+function buildPoolCases(opts: {
+  repeatQuote: LiveOperationQuote | null;
+  firstContactQuote: LiveOperationQuote | null;
+  cardQuote: LiveOperationQuote | null;
+  exitQuote: LiveOperationQuote | null;
+}): readonly PoolCase[] {
+  const payMath = computePaymentExampleArithmetic({
+    startUsdc: 800,
+    recipientUsdc: 420,
+    quote: opts.repeatQuote,
+  });
+  const repeatFeeText = opts.repeatQuote
+    ? formatUsdcFee(opts.repeatQuote)
+    : "a compact 13-byte memo with no new handshake storage";
+  const cardFeeText = opts.cardQuote
+    ? formatUsdcFee(opts.cardQuote)
+    : "base Solana network execution (5,000 lamports + optional priority)";
+
+  return [
   {
     id: "pay",
     tab: "Pay someone",
-    stageMeta: "Private vault transfer · 420 USDC",
+    stageMeta: payMath.isSponsored
+      ? "Private vault transfer · 420 USDC (sponsored 0-fee example)"
+      : `Private vault transfer · 420 USDC (live repeat fee ${payMath.feeUsdcLabel})`,
     title: "Send 420 USDC to Bob.",
-    detail:
-      "Bob shares one Audren address. Your browser builds a post-quantum proof in ~0.3 seconds with zero setup download. Repeat payments to the same contact automatically drop to ~$0.08.",
+    detail: `Bob shares one Audren address. Your browser builds a zero-setup post-quantum proof locally (typically <1 s on desktop Chrome; longer on mobile or busy tabs due to 20-bit PoW grinding). The first send establishes an encrypted contact channel; repeat sends reuse it (${repeatFeeText}) unless the saved outgoing channel is lost.`,
     steps: [
       { phase: "Select", headline: "800 USDC", detail: "One private note" },
-      { phase: "Prove", headline: "Local PQ proof", detail: "0 B setup · ~0.3s" },
-      { phase: "Settle", headline: "Bob gets 420", detail: "You keep 380 USDC" },
+      { phase: "Prove", headline: "Local PQ proof", detail: "0 B setup · no curves" },
+      {
+        phase: "Settle",
+        headline: "Bob gets 420",
+        detail: payMath.isSponsored
+          ? `Keep ${payMath.remainingUsdcLabel} (0 fee)`
+          : `Fee ${payMath.feeUsdcLabel} · keep ${payMath.remainingUsdcLabel}`,
+      },
     ],
-    resultText: "Every wallet restores its full history and contact channels from one seed directly off Solana.",
-    hiddenLabel: "Input note, recipient, token, amount, and encrypted memo contents",
-    publicLabel: "Gateway fee payer, timing, spent marks, and sealed commitments",
+    resultText:
+      "Your recovery seed restores spendable Vault balances directly from Solana RPC; an encrypted backup also preserves saved outgoing contact channels, receipts, and permissions.",
+    hiddenLabel: "Input note, recipient, transfer amount, private change, and encrypted memo contents",
+    publicLabel: payMath.isSponsored
+      ? "Gateway fee payer, timing, spent marks, and sealed commitments (0 token fee on-chain)"
+      : "Gateway fee payer, timing, spent marks, sealed commitments — plus fee mint, fee amount, and Gateway fee account when paying a token relay fee on-chain",
     txHref: "/demo/?mode=sandbox",
-    txLabel: "Generate a real proof in the sandbox",
+    txLabel: "Generate a local proof in the sandbox",
     tone: "pool",
   },
   {
     id: "card",
-    tab: "Tap-to-pay ($0.001)",
-    stageMeta: "Everyday Spending Card · $5.00 coffee",
+    tab: "Tap-to-pay (1 TX)",
+    stageMeta: "Everyday Spending Card · $5.00 coffee (illustrative)",
     title: "Pay $5 for coffee in one tap.",
-    detail:
-      "Load an Everyday Spending Card once from your private Vault—just like moving pocket money onto a debit card. Each tap signs a post-quantum one-time hash authorization in a single Solana transaction for ~$0.001.",
+    detail: `Load an Everyday Spending Card once from your private Vault—like moving pocket money onto a prepaid debit card. Each tap signs a post-quantum one-time hash authorization (RFC 8554 LMS_H10, 1,024 positions) in 1 Solana transaction (${cardFeeText}).`,
     steps: [
       { phase: "Load", headline: "$50 USDC", detail: "Funded from Vault" },
-      { phase: "Tap", headline: "1-TX hash sign", detail: "~$0.001 · instant" },
+      {
+        phase: "Tap",
+        headline: "1-TX hash sign",
+        detail: opts.cardQuote ? `Live tap fee ${formatUsdcFee(opts.cardQuote)}` : "5,000 lamports base fee",
+      },
       { phase: "Recover", headline: "Lost-phone safe", detail: "Sweep back anytime" },
     ],
-    resultText: "Your main Vault balance stays completely separate, and a 2-step recovery preimage lets your backup seed reclaim unused card funds if you lose your phone.",
-    hiddenLabel: "Your main Vault balance, deposit source, and other private notes",
-    publicLabel: "The card’s public checkout payment, merchant address, and $5 amount",
+    resultText:
+      "Your main Vault balance stays separate on-chain, and a 2-step recovery preimage lets your recovery seed sweep unused Card funds back into your Vault if you lose your device.",
+    hiddenLabel: "Your main Vault balance, deposit source, and other private notes (subject to funding timing/amount correlation)",
+    publicLabel: "The Card’s public checkout payment, merchant address, token, $5 amount, and execution fee",
     txHref: "/demo/?mode=card",
-    txLabel: "Test a live 1-TX Spending Card tap",
+    txLabel: "Inspect Spending Card & local demo",
     tone: "pool",
   },
   {
     id: "swap",
     tab: "Swap tokens",
-    stageMeta: "Atomic escrow swap · SOL to JitoSOL",
+    stageMeta: "Atomic escrow swap · SOL to JitoSOL (SDK / CPI)",
     title: "Swap through a shared escrow.",
     detail:
       "Set your minimum output. Audren routes your trade through one of 16 shared escrows into Jupiter or Kamino and shields the proceeds straight back into a fresh private note.",
@@ -140,8 +179,8 @@ const POOL_CASES: readonly PoolCase[] = [
       { phase: "Return", headline: "Receive JitoSOL", detail: "Fresh private note" },
     ],
     resultText: "If a route returns less than your minimum, the entire transaction reverts atomically so your note stays untouched.",
-    hiddenLabel: "Which note funded the swap and who controls the new output note",
-    publicLabel: "DeFi router, tokens, traded amounts, timing, and fee payer",
+    hiddenLabel: "Cryptographically hides which Vault note funded the swap and who controls the new output note (subject to timing/amount side channels)",
+    publicLabel: "Shared escrow shard, DeFi router, tokens, traded amounts, timing, fee payer, and any token relay fee",
     txHref: "/how-it-works/#defi",
     txLabel: "See how shared escrows protect DeFi",
     tone: "pool",
@@ -149,42 +188,44 @@ const POOL_CASES: readonly PoolCase[] = [
   {
     id: "withdraw",
     tab: "Withdraw",
-    stageMeta: "Full exit · Native SOL",
+    stageMeta: "Full exit · Native SOL (illustrative 1.254 → 1.25 SOL)",
     title: "Send SOL to a fresh wallet.",
-    detail:
-      "Exit privately into a brand-new wallet with zero prior SOL. A gateway can sponsor the network fee and deduct its quoted fee atomically, or you can sign and pay directly.",
+    detail: `Exit privately into a brand-new wallet with zero prior SOL. A gateway can front the Solana fee and deduct its quoted fee atomically (${opts.exitQuote ? `live USDC exit quote: ${formatUsdcFee(opts.exitQuote)}` : "or sponsor 0 fee"}), or you can sign and pay directly in SOL.`,
     steps: [
       { phase: "Prove", headline: "Spend 1.254 SOL", detail: "Full note balance" },
-      { phase: "Unwrap", headline: "Atomic SOL", detail: "Guard limits checked" },
+      { phase: "Unwrap", headline: "Atomic SOL", detail: "0.004 SOL example fee" },
       { phase: "Receive", headline: "1.25 SOL", detail: "Public payout" },
     ],
-    resultText: "Full exits create zero change and stay open even if the pool guardian triggers a soft pause.",
-    hiddenLabel: "Which prior deposit or private note funded the withdrawal",
+    resultText:
+      "Full exits emit zero private change and remain open during a soft pause within each asset’s VaultGuard limits (unless hard-frozen).",
+    hiddenLabel: "Which prior deposit or private note funded the withdrawal (subject to timing and exact-amount correlation)",
     publicLabel: "Destination wallet, token, amount, fee payer, and gateway fee",
     txHref: "/demo/?mode=sandbox",
-    txLabel: "Explore exits in the sandbox",
+    txLabel: "Explore proofs in the sandbox",
     tone: "exit",
   },
   {
     id: "receipt",
     tab: "Prove holdings",
-    stageMeta: "Offline balance proof · 20 SOL minimum",
+    stageMeta: "Offline balance proof · 20 SOL minimum (illustrative)",
     title: "Prove a minimum balance.",
     detail:
-      "Share a post-quantum proof with a venue, trading desk, or app. They verify you hold at least 20 SOL against Solana’s live root—without connecting your wallet or revealing your exact balance.",
+      "Share a scoped post-quantum proof with a venue, trading desk, or app. They verify your minimum against Solana’s live PoolState and SysvarClock directly via RPC (zero Gateway needed)—without connecting your wallet or revealing your exact balance.",
     steps: [
-      { phase: "Choose", headline: "At least 20 SOL", detail: "Threshold claim" },
-      { phase: "Check", headline: "Read Solana", detail: "Confirm unspent" },
-      { phase: "Result", headline: "Minimum met", detail: "No funds move" },
+      { phase: "Choose", headline: "At least 20 SOL", detail: "Recipient & expiry bound" },
+      { phase: "Check", headline: "Read Solana", detail: "PoolState & Clock" },
+      { phase: "Result", headline: "Minimum met", detail: "0 Solana txs" },
     ],
-    resultText: "Zero funds move, zero Solana transaction is broadcast, and the verifier receives zero spending rights.",
+    resultText:
+      "Zero funds move, zero Solana transaction is broadcast, and the verifier receives zero spending rights. Expiry and single-use are enforced by cooperating verifiers; copied proofs remain verifiable offline against their historical snapshot.",
     hiddenLabel: "Spending key, wallet address, exact balance, and unrelated notes",
-    publicLabel: "Asset, minimum threshold, verifier challenge, and live unspent status",
-    txHref: "/demo/?mode=verify",
-    txLabel: "Verify a live balance proof",
+    publicLabel: "Asset, minimum threshold, bound recipient/purpose/expiry, and live unspent status",
+    txHref: "/demo/?mode=permissions",
+    txLabel: "Configure Proof Permissions",
     tone: "receipt",
   },
-];
+  ];
+}
 
 function at(seconds: number): CSSProperties {
   return { "--d": `${seconds}s` } as CSSProperties;
@@ -202,12 +243,12 @@ function PrivacyComparisonCard() {
       ref={ref}
       className={styles.comparison}
       data-play={!hydrated ? "static" : started ? "on" : "off"}
-      aria-label="Public fields for a regular transfer, a self-paid private send, and a gateway-relayed private send"
+      aria-label="Public fields for a regular transfer, a direct self-paid private send, a token-fee gateway send, and a sponsored gateway send"
     >
       <figcaption className={styles.figureHeader}>
         <div>
           <h3>What shows up on Solana?</h3>
-          <span className={styles.figureSub}>Alice pays Bob 420 USDC, three ways</span>
+          <span className={styles.figureSub}>Alice pays Bob 420 USDC — four routes compared</span>
         </div>
         <button
           type="button"
@@ -225,18 +266,19 @@ function PrivacyComparisonCard() {
         <span>Payment</span>
         <span>Public fee payer</span>
         <span>Recipient</span>
-        <span>Amount</span>
+        <span>Amount / token</span>
       </div>
       <div key={run} className={styles.ledgerRows}>
         {[
-          { name: "Solana", route: "Public transfer", payer: "Alice" },
-          { name: "Audren", route: "Self-pay", payer: "Alice" },
-          { name: "Audren", route: "Via gateway", payer: "Gateway" },
-        ].map(({ name, route, payer }, idx) => (
+          { name: "Solana", route: "Public transfer", payer: "Alice", recipientHidden: false, amountText: "420 USDC", amountHidden: false },
+          { name: "Audren", route: "Direct self-pay (SOL)", payer: "Alice", recipientHidden: true, amountText: "Hidden", amountHidden: true },
+          { name: "Audren", route: "Gateway (token fee)", payer: "Gateway", recipientHidden: true, amountText: "Amt hidden*", amountHidden: false },
+          { name: "Audren", route: "Gateway (sponsored)", payer: "Gateway", recipientHidden: true, amountText: "Hidden", amountHidden: true },
+        ].map(({ name, route, payer, recipientHidden, amountText, amountHidden }, idx) => (
           <div
             key={route}
-            className={`${styles.comparisonRow} ${idx === 2 ? styles.audrenRow : ""}`}
-            style={at(idx * 0.72)}
+            className={`${styles.comparisonRow} ${idx >= 2 ? styles.audrenRow : ""}`}
+            style={at(idx * 0.56)}
           >
             <div className={styles.rowName}>
               <span className={styles.rowTitle}>{name}</span>
@@ -246,30 +288,42 @@ function PrivacyComparisonCard() {
               <span className={styles.visuallyHidden}>Public fee payer </span>
               {payer}
             </span>
-            {["Bob", "420 USDC"].map((value, field) => (
-              <span key={value} className={styles.value}>
-                <span className={styles.visuallyHidden}>{field ? "Token and amount " : "Recipient "}</span>
-                {idx === 0 ? (
-                  value
-                ) : (
-                  <>
-                    <span className={styles.swap} style={at(idx * 0.72 + 0.22 * field)} aria-hidden="true">
-                      <span className={styles.swapTo}>Hidden</span>
-                    </span>
-                    <span className={styles.visuallyHidden}>Hidden</span>
-                  </>
-                )}
-              </span>
-            ))}
+            <span className={styles.value}>
+              <span className={styles.visuallyHidden}>Recipient </span>
+              {!recipientHidden ? (
+                "Bob"
+              ) : (
+                <>
+                  <span className={styles.swap} style={at(idx * 0.56)} aria-hidden="true">
+                    <span className={styles.swapTo}>Hidden</span>
+                  </span>
+                  <span className={styles.visuallyHidden}>Hidden</span>
+                </>
+              )}
+            </span>
+            <span className={styles.value}>
+              <span className={styles.visuallyHidden}>Token and amount </span>
+              {!amountHidden ? (
+                amountText
+              ) : (
+                <>
+                  <span className={styles.swap} style={at(idx * 0.56 + 0.18)} aria-hidden="true">
+                    <span className={styles.swapTo}>Hidden</span>
+                  </span>
+                  <span className={styles.visuallyHidden}>Hidden</span>
+                </>
+              )}
+            </span>
           </div>
         ))}
       </div>
       <p className={styles.hiddenSummary}>
-        Both private sends hide Bob, the token, and the amount. Self-pay puts Alice’s wallet on the transaction; a
-        gateway puts its own wallet there instead.
+        *All three Audren sends hide Bob and the 420 USDC transfer amount. Direct self-pay (SOL fee) and sponsored (0 fee)
+        gateways also hide the token mint; when a gateway deducts a token relay fee on-chain, the fee mint (USDC), fee
+        amount, and gateway fee account are public on Solana.
       </p>
       <p className={styles.figureNote}>
-        Timing remains public, and deposits or withdrawals show their amounts.{" "}
+        Timing remains public, and deposits, exits, Spending Card taps, and DeFi trade amounts are public.{" "}
         <Link href="/compare/">Compare privacy options</Link>
       </p>
     </figure>
@@ -278,7 +332,15 @@ function PrivacyComparisonCard() {
 
 const TRACE_STEP_MS = [8400, 8800, 9600] as const;
 
-function ProtocolTracePanel({ activeCase }: { activeCase: PoolCase }) {
+function ProtocolTracePanel({
+  activeCase,
+  repeatQuote,
+  cardQuote,
+}: {
+  activeCase: PoolCase;
+  repeatQuote: LiveOperationQuote | null;
+  cardQuote: LiveOperationQuote | null;
+}) {
   const [ref, inView] = useInView<HTMLDivElement>();
   const stepper = useAutoStepper({
     count: 3,
@@ -307,12 +369,19 @@ function ProtocolTracePanel({ activeCase }: { activeCase: PoolCase }) {
         </button>
       </div>
 
-      <PoolScene caseId={activeCase.id} step={stepper.step} cycle={stepper.cycle} reduced={!stepper.running} />
+      <PoolScene
+        caseId={activeCase.id}
+        step={stepper.step}
+        cycle={stepper.cycle}
+        reduced={!stepper.running}
+        repeatQuote={repeatQuote}
+        cardQuote={cardQuote}
+      />
 
       <SceneCaption
         key={activeCase.id}
         className={styles.traceCaption}
-        texts={[0, 1, 2].map((idx) => poolSceneCaption(activeCase.id, idx))}
+        texts={[0, 1, 2].map((idx) => poolSceneCaption(activeCase.id, idx, { repeatQuote, cardQuote }))}
         index={stepper.step}
         live={!stepper.playing}
       />
@@ -362,8 +431,10 @@ function ProofHandoff() {
       <article className={styles.device}>
         <h3>On your device</h3>
         <p>
-          Your phone or browser reads compact pool pages directly from Solana, spots your notes in milliseconds, and
-          generates a post-quantum proof locally (~0.3s, zero setup download). Your spending key never leaves your device.
+          Your device reads compact pool pages directly from Solana RPC (bandwidth and scan time grow with pool
+          history), filters unrelated memos locally with 24-bit view tags, and builds a zero-setup post-quantum proof
+          locally (typically &lt;1 s on modern desktop, up to a few seconds on mobile or busy tabs due to 20-bit PoW
+          grinding). Your spending key never leaves your device.
         </p>
         <div className={styles.deviceWork} aria-hidden="true">
           <span className={`${m.chip} ${styles.deviceKey}`} data-tone="key">
@@ -378,7 +449,10 @@ function ProofHandoff() {
           </span>
           <span className={styles.proveLabel}>{step === 0 ? "Proving (0 B key)…" : "PQ proof ready · key stays"}</span>
         </div>
-        <span className={styles.deviceMeta}>One recovery seed restores your Vault, contacts, and Spending Cards on any new phone.</span>
+        <span className={styles.deviceMeta}>
+          One recovery seed restores your spendable Vault balances &amp; Card sweeps; an encrypted backup also restores
+          outgoing contact channels, receipts, permissions &amp; Card counter state.
+        </span>
       </article>
 
       <div className={styles.proofLink} aria-hidden="true">
@@ -441,7 +515,14 @@ function ProofHandoff() {
 export function LandingExperience() {
   const [activeIdx, setActiveIdx] = useState(0);
   const [scenarioIdx, setScenarioIdx] = useState(0);
-  const current = POOL_CASES[activeIdx];
+  const { pricing, rawPricing, loading, expired, unavailable, refresh } = useLiveGatewayPricing(true);
+  const poolCases = buildPoolCases({
+    repeatQuote: pricing?.repeatSendUsdc ?? null,
+    firstContactQuote: pricing?.firstContactSendUsdc ?? null,
+    cardQuote: pricing?.cardPayUsdc ?? null,
+    exitQuote: pricing?.exitUsdc ?? null,
+  });
+  const current = poolCases[activeIdx];
   const scenario = HOLDINGS_SCENARIOS[scenarioIdx];
 
   return (
@@ -454,8 +535,8 @@ export function LandingExperience() {
             <div className={styles.heroCopy}>
               <h1>Private payments on Solana.</h1>
               <p>
-                Keep your savings in a private pool, tap to pay $5 for coffee for ~$0.001, and swap through Solana
-                DeFi without linking your wallet—built without elliptic-curve spend proofs or trusted setup ceremonies.
+                Keep your savings in a private pool, load a 1-TX Everyday Spending Card for coffee, and route Solana
+                DeFi through shared escrows—built without elliptic-curve spend proofs or trusted setup ceremonies.
               </p>
               <div className={styles.actions}>
                 <Link href="/demo/" className="btn-ink">
@@ -465,28 +546,54 @@ export function LandingExperience() {
                   Try zero-wallet sandbox
                 </Link>
               </div>
-              <span className={styles.sandboxNote}>Auto-syncs directly from Solana · 0 B setup download · Zero SDK or gateway lock-in</span>
+              <span className={styles.sandboxNote}>Direct Solana RPC reads · 0 B setup download · Zero SDK or gateway lock-in</span>
             </div>
 
             <PrivacyComparisonCard />
 
             <p className={styles.heroBoundary}>
-              Open-source and pre-audit. Always save your recovery seed before using real funds—one seed restores your
-              Vault, contact channels, and Spending Cards on any device.{" "}
+              Open-source and pre-audit. Always save your recovery seed before using real funds (and export an encrypted
+              backup to preserve outgoing contact channels, receipts, and permissions).{" "}
               <Link href="/faq/#recovery">How recovery works</Link>
             </p>
           </div>
         </section>
 
-        {/* COST & ASSET STRIP */}
-        <section className={styles.assetBand} aria-label="Typical costs and supported Solana assets">
+        {/* COST & ASSET STRIP (Live Mainnet Gateway Quotes — zero hardcoded USD!) */}
+        <section className={styles.assetBand} aria-label="Live Gateway cost estimates and supported Solana assets">
           <div className={`container ${styles.assetBandInner}`}>
             <div className={styles.assetLead}>
-              <p className={styles.assetHeading}>Built for both $5 coffee and institutional treasuries.</p>
+              <p className={styles.assetHeading}>Built for both everyday coffee and institutional treasuries.</p>
               <p className={styles.assetNote}>
-                Everyday Spending Card taps settle in 1 transaction for ~$0.001. Vault deposits &amp; exits cost ~$0.03,
-                and repeat private transfers or DeFi swaps cost ~$0.08 (or can be sponsored by any Gateway).
+                {pricing ? (
+                  <>
+                    Live Mainnet Gateway estimates (USDC): Everyday Card tap{" "}
+                    <strong>{formatUsdcFee(pricing.cardPayUsdc)}</strong> (1 TX) · Vault full exit{" "}
+                    <strong>{formatUsdcFee(pricing.exitUsdc)}</strong> · Repeat private transfer{" "}
+                    <strong>{formatUsdcFee(pricing.repeatSendUsdc)}</strong> · DeFi escrow swap{" "}
+                    <strong>{formatUsdcFee(pricing.swapUsdc)}</strong> · First contact to a new recipient{" "}
+                    <strong>{formatUsdcFee(pricing.firstContactSendUsdc)}</strong> (one-time channel setup while saved).{" "}
+                    <Link href="/faq/#costs">Full fee breakdown</Link>
+                  </>
+                ) : (
+                  <>
+                    Everyday Spending Card taps settle in 1 Solana transaction (5,000 lamports base Solana fee + optional
+                    priority/gateway fee). Vault deposits &amp; exits fund compact ledger pages; repeat private transfers
+                    reuse saved 13-byte contact channels to skip first-contact handshake rent (or can be sponsored at 0
+                    user fee by any Gateway, or self-paid directly in SOL).{" "}
+                    <Link href="/faq/#costs">Full fee breakdown</Link>
+                  </>
+                )}
               </p>
+              <LivePricingBar
+                pricing={pricing}
+                rawPricing={rawPricing}
+                loading={loading}
+                expired={expired}
+                unavailable={unavailable}
+                onRefresh={refresh}
+                compact
+              />
             </div>
             <div className={styles.assetTypes}>
               <span>Native SOL</span>
@@ -508,7 +615,7 @@ export function LandingExperience() {
             </div>
 
             <div className={styles.usecaseNav} role="tablist" aria-label="What you can do with Audren">
-              {POOL_CASES.map((item, idx) => (
+              {poolCases.map((item, idx) => (
                 <button
                   key={item.id}
                   id={`ring-tab-${item.id}`}
@@ -542,7 +649,11 @@ export function LandingExperience() {
                 </div>
               </div>
 
-              <ProtocolTracePanel activeCase={current} />
+              <ProtocolTracePanel
+                activeCase={current}
+                repeatQuote={pricing?.repeatSendUsdc ?? null}
+                cardQuote={pricing?.cardPayUsdc ?? null}
+              />
               <div className={styles.traceFooter}>
                 <p className={styles.traceResult}>{current.resultText}</p>
                 <dl className={styles.boundaryLedger}>
@@ -647,8 +758,10 @@ export function LandingExperience() {
             </div>
             <EscrowRail />
             <p className={styles.editorialNote}>
-              On Solana, observers see the escrow, DeFi router, tokens, and traded amounts—never which shielded note
-              funded the trade or who owns the newly minted output note.
+              On Solana, observers see the shared escrow shard, DeFi router, tokens, traded amounts, timing, and fee
+              payer. Cryptographically, the pool does not reveal which shielded note funded the trade or owns the newly
+              minted output note—though timing, unique trade sizes, and fee-payer metadata can still create correlation
+              risks.
             </p>
           </div>
         </section>
@@ -659,8 +772,9 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>How Solana checks a private spend.</h2>
               <p>
-                No giant proving key download and no trusted setup ceremony. Your browser proves locally in ~0.3 seconds
-                and Solana verifies every constraint on-chain.
+                No giant proving key download and no trusted setup ceremony. Your browser proves locally (typically &lt;1 s
+                on modern desktop Chrome, longer on mobile or busy devices due to 20-bit PoW grinding) and Solana verifies
+                every constraint on-chain.
               </p>
             </div>
 
@@ -710,7 +824,7 @@ export function LandingExperience() {
                       Live WASM Prover <ArrowRight size={13} />
                     </Link>
                     <Link href="/demo/?mode=card">
-                      $0.001 Spending Card <ArrowRight size={13} />
+                      Everyday Spending Card <ArrowRight size={13} />
                     </Link>
                     <Link href="/demo/?mode=channel">
                       PQ Contact Channel <ArrowRight size={13} />

@@ -4,7 +4,7 @@
 //! - **Zero elliptic-curve spend proofs:** Pure `SmallWood+GKR` (`SW128-DB`, `TREE_DEPTH = 31`, `0 B` proving key)
 //! - **Zero required off-chain indexer:** Pure Solana `getMultipleAccounts` (`gMA`) sync & Depth-30 IMT witness construction
 //! - **Hybrid PQ Confidentiality:** IETF `draft-connolly-cfrg-xwing-kem-11` + Pruned 24-bit view-tag PQ Contact Channels
-//! - **1-TX `$0.001` Spending Cards:** RFC 8554 / NIST SP 800-208 `LMS_H10` (`1,024` signatures per card)
+//! - **1-TX Everyday Spending Cards:** RFC 8554 / NIST SP 800-208 `LMS_H10` (`1,024` signatures per card)
 //! - **Zero-leakage secret hygiene:** All secret-bearing records implement `<REDACTED>` `Debug` formatting.
 
 #![forbid(unsafe_code)]
@@ -953,7 +953,7 @@ pub fn verify_mode3_threshold_proof_ffi(
 }
 
 // =============================================================================
-// RFC 8554 LMS_H10 Everyday 1-TX `$0.001` Spending Card
+// RFC 8554 LMS_H10 Everyday 1-TX Spending Card
 // =============================================================================
 
 #[uniffi::export]

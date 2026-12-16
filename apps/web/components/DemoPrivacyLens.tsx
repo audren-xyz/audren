@@ -58,19 +58,19 @@ export function DemoPrivacyLens({
 
   const content = {
     owner: {
-      shortHint: "Your browser syncs Solana automatically and decrypts only your notes.",
+      shortHint: "Your browser syncs Solana pages directly and decrypts only your notes locally.",
       title: "Your private view",
       summary:
-        "Everything happens locally in your browser: 24-bit view tags filter compact Solana pages in milliseconds, and zero-setup post-quantum proofs run offline without sharing your spending key.",
+        "Everything cryptographic runs locally on your device: 24-bit view tags filter 99.999994% of strangers’ memos before decryption, and zero-setup SmallWood+GKR proofs run offline without sharing your spending key.",
       visibleTitle: "Visible only to you",
       visible: [
         ["Unspent shielded notes", String(shieldedNoteCount)],
         ["Shareable address", shortHash(compactAddress, 10, 6)],
-        ["Everyday Card", "1,024 one-time hash spends (~$0.001)"],
+        ["Everyday Card", "1,024 one-time hash taps (1 TX, public checkout)"],
       ],
       hiddenTitle: "Never leaves your device",
       hidden: [
-        ["32-byte recovery seed", "Derives Vault, Contacts & Cards"],
+        ["32-byte recovery seed", "Restores balances; backup preserves outgoing channels"],
         ["Spending key", "Used strictly for local WASM proofs"],
         ["Plaintext balances", "Computed from decrypted notes"],
       ],
@@ -79,10 +79,10 @@ export function DemoPrivacyLens({
       shortHint: "Choose whether to share a single receipt, a scoped permission, or a viewing key.",
       title: "What a recipient or verifier learns",
       summary:
-        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes.",
+        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana PoolState and SysvarClock (no Gateway required).",
       visibleTitle: "Only what you authorize",
       visible: [
-        ["Proof Permission", "Minimum balance, recipient, purpose & expiry"],
+        ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
         ["Payment receipt (Mode 1)", "One specific note’s token and amount"],
         ["Viewing key (Mode 2)", "Full incoming history (zero spend rights)"],
       ],
@@ -97,36 +97,36 @@ export function DemoPrivacyLens({
       shortHint: "Audren is a neutral protocol—gateways and SDKs are always optional.",
       title: "What external services observe",
       summary:
-        "Your wallet reads Solana pages directly via RPC. You can pay Solana fees directly from your own wallet, use any community gateway, or self-host your own zero-database gateway.",
+        "The protocol reads compact Solana pages directly via any Solana RPC (this hosted web app proxies RPC through audren.xyz by default; the SDK/CLI or self-hosted app can point directly at your own RPC). Whichever RPC or Gateway you use observes your IP address, requested pages, and timing.",
       visibleTitle: "Visible to RPC or optional gateway",
       visible: [
-        ["Pool sync", "Public page reads (no secret keys sent)"],
+        ["Pool sync", "Public page reads, IP address & timing (no secret keys sent)"],
         ["Transaction route", feePayerLabel],
-        ["External DeFi swap", "Router, token pair, and trade size"],
+        ["External DeFi swap", "Escrow shard, router, token pair, and trade size"],
       ],
       hiddenTitle: "Excluded from every request",
       hidden: [
         ["Pool sync", "Your seed, viewing key, and which notes are yours"],
-        ["Private send", "Recipient address, token, and amount"],
-        ["Gateway custody", "Zero—proofs cryptographically bind outputs"],
+        ["Private send", "Recipient address and payment amount (fee mint public if token fee > 0)"],
+        ["Gateway custody", "Zero—proofs cryptographically bind outputs & fees"],
       ],
     },
     chain: {
-      shortHint: "The public ledger sees commitments, spent marks, and public entries or exits.",
+      shortHint: "On-chain visibility differs across Direct, Token-Fee Gateway, Sponsored, Card, Exit, and DeFi.",
       title: "What appears on Solana",
       summary:
-        "Private vault transfers publish a post-quantum proof, spent marks in the Depth-30 nullifier tree, and 13-byte encrypted memos. Deposits, withdrawals, card checkouts, and timing remain public.",
+        "Private sends always hide sender note, recipient, and transfer amount. When a Gateway charges an on-chain token relay fee, that fee token mint, exact fee amount, and Gateway fee account ARE public on Solana (sponsored 0-fee or Direct Self-Pay SOL transactions emit no token fee transfer). Deposits, exits, Card taps, DeFi trade sizes, and timing are public.",
       visibleTitle: "Public on Solscan",
       visible: [
         ["Pool #0", poolBundleCount ? `${poolBundleCount} sealed bundles` : "Syncing live…"],
-        ["Fee payer", submissionMode === "direct" ? "Connected wallet" : "Optional gateway"],
-        ["Deposit, exit or card tap", "Public account, token, amount & timing"],
+        ["Fee payer & fee leg", submissionMode === "direct" ? "Your wallet (Ed25519); no token fee transfer" : "Gateway fee payer + fee mint/amount/ATA when fee > 0"],
+        ["Deposit, exit, Card or DeFi", "Public account/escrow, token, amount & timing"],
       ],
       hiddenTitle: "Hidden in a private vault send",
       hidden: [
         ["Source note", "SmallWood+GKR proof hides which note was spent"],
         ["Recipient", "Audren address never written on-chain"],
-        ["Payment details", "Encrypted asset, amount & 13 B memo"],
+        ["Payment amount & memo", "Encrypted amount & 13 B memo (subject to timing side channels)"],
       ],
     },
   }[lens];

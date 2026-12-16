@@ -977,7 +977,7 @@
     {
       "name": "cardPay",
       "docs": [
-        "1-TX $0.001 post-quantum everyday SPL payment verified with RFC 8554 LMS_H10 (~105k CU, 0 B LedgerPage)."
+        "1-TX post-quantum everyday SPL payment verified with RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 (89k\u2013114k CU, 0 B LedgerPage)."
       ],
       "discriminator": [
         19
@@ -1032,7 +1032,7 @@
     {
       "name": "cardSwap",
       "docs": [
-        "1-TX $0.001 post-quantum DeFi CPI swap from a Spending Card (~98k CU verifier, 93% CU free for Jupiter, 0 B LedgerPage)."
+        "1-TX post-quantum DeFi CPI swap from a Spending Card (102k\u2013116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage)."
       ],
       "discriminator": [
         20
@@ -1519,7 +1519,7 @@
     {
       "name": "CardState",
       "docs": [
-        "Everyday 1-TX $0.001 Spending Card state (LMS_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."
+        "Everyday 1-TX Spending Card state (RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."
       ],
       "type": {
         "kind": "struct",

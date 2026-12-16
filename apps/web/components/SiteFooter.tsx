@@ -17,7 +17,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             <span className="brand-name">Audren</span>
           </Link>
           <p className="footer-tagline">
-            Open-source post-quantum private payments, $0.001 Spending Cards, DeFi swaps, and balance proofs on Solana.
+            Open-source post-quantum private payments, 1-TX Spending Cards, DeFi swaps, and scoped balance proofs on Solana.
           </p>
           <span className="footer-program-link mono">
             v{AUDREN.version} · {shortHash(AUDREN.programId, 8, 6)}

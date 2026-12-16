@@ -25,6 +25,10 @@ export interface WithdrawalQuoteInfo {
   expiresAtMs?: number;
   /** Client timestamp when the quote was fetched. */
   quotedAtMs?: number;
+  /** Gateway pricing mode (`cost-recovery` vs `subsidized`). */
+  pricingMode?: "cost-recovery" | "subsidized";
+  /** Gateway pricing source (`native-sol`, `stablecoin`, `jupiter-price`, `operator-rate`, `subsidized`). */
+  pricingSource?: string;
 }
 
 export const QUOTE_REUSE_SAFETY_MARGIN_MS = 15_000;
@@ -705,8 +709,10 @@ export function verifyWithdrawalExecutionPlan(params: {
   /** Pre-click expected gross withdrawal target (blocks silent Direct Self-Pay growth when preview was null). */
   expectedTargetAmt?: bigint | null;
   format?: WithdrawalFormatOptions;
+  /** Optional current wall-clock ms; when supplied, forces explicit reconfirmation if `previewPlan.quote` had expired. */
+  nowMs?: number;
 }): WithdrawalExecutionCheck {
-  const { previewPlan, freshPlan, isDirect, expectedTargetAmt, format } = params;
+  const { previewPlan, freshPlan, isDirect, expectedTargetAmt, format, nowMs } = params;
   if (
     freshPlan.route === "blocked" ||
     freshPlan.route === "insufficient_balance" ||
@@ -756,6 +762,21 @@ export function verifyWithdrawalExecutionPlan(params: {
     }
     return { status: "proceed", plan: freshPlan };
   }
+  if (
+    !isDirect &&
+    nowMs !== undefined &&
+    typeof previewPlan.quote?.expiresAtMs === "number" &&
+    previewPlan.quote.expiresAtMs > 0 &&
+    nowMs >= previewPlan.quote.expiresAtMs
+  ) {
+    return {
+      status: "reconfirm",
+      freshPlan,
+      changes: ["previous quote expired"],
+      reason:
+        "Previous withdrawal quote expired — refreshed with a live quote below. Review the updated preview and click Withdraw again to confirm.",
+    };
+  }
   const drift = checkWithdrawalQuoteDrift(previewPlan, freshPlan, format);
   if (!drift.ok) {
     return {
@@ -777,6 +798,8 @@ export interface SendFeePreviewRecord {
   feeAta?: string;
   expiresAtMs?: number;
   quotedAtMs?: number;
+  pricingMode?: "cost-recovery" | "subsidized";
+  pricingSource?: string;
 }
 
 export type SendFeeConfirmationCheck =
@@ -795,7 +818,8 @@ export function isSendQuoteReusable(params: {
   nowMs?: number;
 }): boolean {
   const { preview, mint, kemCount, gatewayUrl, nowMs = Date.now() } = params;
-  if (!preview || !preview.quoteId || !preview.feeAta) return false;
+  if (!preview || !preview.quoteId) return false;
+  if (preview.feeLam > 0n && !preview.feeAta) return false;
   if (preview.mint !== mint || preview.kemCount !== kemCount || preview.gatewayUrl !== gatewayUrl) {
     return false;
   }
@@ -820,8 +844,10 @@ export function verifySendFeeConfirmation(params: {
   preview: SendFeePreviewRecord | null;
   fresh: SendFeePreviewRecord;
   format?: WithdrawalFormatOptions;
+  /** Optional current wall-clock ms; when supplied, forces explicit reconfirmation if `preview` had expired. */
+  nowMs?: number;
 }): SendFeeConfirmationCheck {
-  const { preview, fresh, format } = params;
+  const { preview, fresh, format, nowMs } = params;
   const freshLabel = format
     ? `${formatTokenAmount(fresh.feeLam, format.decimals, Math.max(6, format.decimals))} ${format.symbol}`
     : `${fresh.feeLam}`;
@@ -834,6 +860,17 @@ export function verifySendFeeConfirmation(params: {
     return {
       status: "reconfirm",
       reason: `Live send fee quote loaded (${freshLabel}) — review the fee and private change below, then click Send again to confirm.`,
+    };
+  }
+  if (
+    nowMs !== undefined &&
+    typeof preview.expiresAtMs === "number" &&
+    preview.expiresAtMs > 0 &&
+    nowMs >= preview.expiresAtMs
+  ) {
+    return {
+      status: "reconfirm",
+      reason: `Previous send quote expired — refreshed live fee (${freshLabel}). Review the fee and private change below, then click Send again to confirm.`,
     };
   }
   if (fresh.feeLam !== preview.feeLam) {

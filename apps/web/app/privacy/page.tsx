@@ -22,8 +22,9 @@ export default function PrivacyPage() {
               </Link>
               <h1>Privacy &amp; network metadata.</h1>
               <p className={s.heroLead}>
-                Audren is non-custodial client-side software. Your spending keys, viewing keys, and private proofs are
-                computed locally on your device—never transmitted to any central server.
+                Audren is non-custodial client-side software. Your spending keys and viewing keys stay on your device
+                and proofs are generated locally—only the public zero-knowledge proof bytes, encrypted memos, and
+                transaction instructions leave your device when you submit to a Gateway or Solana RPC.
               </p>
             </div>
           </div>
@@ -34,20 +35,51 @@ export default function PrivacyPage() {
             <div className={s.ledger2}>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>What stays on your device</span>
-                <h3>Keys, notes &amp; proofs</h3>
+                <h3>Keys, notes &amp; browser storage</h3>
                 <ul className={s.dashList}>
-                  <li>Your 32-byte recovery seed, spending key, viewing key, and Spending Card keys remain strictly inside local browser or app memory.</li>
-                  <li>All WebAssembly proof generation (SmallWood+GKR) and 24-bit view-tag scanning execute locally.</li>
-                  <li>No analytics trackers, advertising cookies, or third-party session replay scripts are loaded.</li>
+                  <li>When you open the Wallet or Permissions modes in the hosted web app, your 32-byte recovery seed, saved outgoing contact channels, receipts, pending operation records, and live-vault permissions are persisted locally in browser <code>localStorage</code> on your device (never sent to any server); Sandbox mode stays strictly in memory with zero <code>localStorage</code> writes.</li>
+                  <li>All WebAssembly proof generation (SmallWood+GKR) and 24-bit view-tag scanning execute locally on your device; generated proof bytes and encrypted memos are then submitted to your chosen Gateway (or directly to Solana RPC in Direct Self-Pay).</li>
+                  <li>Exported encrypted backups let you move saved outgoing contact channels, receipts, pending operation records, Proof Permissions, and Card signing state to another device; your recovery seed alone restores spendable Vault balances, spent marks, and Card sweep rights from Solana RPC.</li>
+                  <li>
+                    <strong>Hosted site telemetry disclosure:</strong> No advertising cookies, cross-site trackers, or
+                    session-replay scripts are loaded. However, the hosted <code>audren.xyz</code> Cloudflare zone
+                    currently injects Cloudflare’s cookie-free Web Analytics beacon (
+                    <code>static.cloudflareinsights.com/beacon.min.js</code>) into HTML responses at the edge for basic
+                    aggregate page-load metrics. Self-hosting <code>apps/web</code> or running the SDK/CLI omits that
+                    beacon completely.
+                  </li>
                 </ul>
               </article>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>What network peers can observe</span>
-                <h3>RPC, Gateway &amp; Solana</h3>
+                <h3>RPC, Gateway &amp; Solana (all 6 modes)</h3>
                 <ul className={s.dashList}>
-                  <li>Any Solana RPC node or Gateway you connect to can see your IP address and timing of requests unless you use a VPN, Tor, or self-hosted Gateway.</li>
-                  <li>On-chain deposits, full withdrawals, DeFi swap amounts, and Spending Card checkouts are public on Solana.</li>
-                  <li>Private Vault transfers hide sender, recipient, token, and amount; timing and spent marks remain public.</li>
+                  <li>
+                    <strong>RPC &amp; Gateway metadata:</strong> The hosted <code>audren.xyz</code> web app routes
+                    Solana RPC requests through its hosted <code>/api/rpc</code> proxy (with no custom RPC input inside
+                    the hosted UI). At the protocol level, self-hosting <code>apps/web</code> or using any SDK / raw
+                    client connects directly to your chosen Solana RPC. Any RPC node or Gateway you call can see your IP
+                    address and request timing unless you use a VPN, Tor, or self-hosted endpoint.
+                  </li>
+                  <li>
+                    <strong>Direct Self-Pay Vault Transfer:</strong> Your connected wallet is the public Solana fee
+                    payer; sender, recipient, token, and amount inside the pool stay hidden.
+                  </li>
+                  <li>
+                    <strong>Token-Fee Gateway Vault Transfer:</strong> The Gateway is the SOL fee payer; sender,
+                    recipient, and transfer amount stay hidden, while the <strong>fee token mint, fee amount, and
+                    Gateway fee token account are public on Solana</strong>.
+                  </li>
+                  <li>
+                    <strong>Sponsored Gateway Vault Transfer:</strong> The Gateway pays SOL fees with{" "}
+                    <code>fee = 0</code>, avoiding any public token-fee transfer leg.
+                  </li>
+                  <li>
+                    <strong>Spending Card, Deposits, Exits &amp; DeFi:</strong> Spending Card checkouts (amount, token,
+                    Card PDA, merchant), Deposits, Full Exits, and DeFi escrow swaps (escrow shard, router, tokens,
+                    amounts) are public on Solana. Even when cryptographic linkage is hidden, timing and exact-amount
+                    patterns can still correlate adjacent actions.
+                  </li>
                 </ul>
               </article>
             </div>

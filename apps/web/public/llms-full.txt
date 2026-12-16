@@ -1,10 +1,11 @@
 # Audren — Complete Technical Reference (v1.0.0, PROTOCOL_VERSION = 1)
 
 ## 1. Cryptographic Posture (Radical Honesty)
-- **Vault spend soundness:** Pure hash-based SmallWood+GKR (`SW128-DB`) over KoalaBear (`p = 2^31 - 2^24 + 1`) `Poseidon2-KB(t=16)`. Zero elliptic curves, zero lattices, zero trusted setup (`0 B` proving key).
-- **Everyday Spending Cards:** Stateful hash-based `RFC 8554 LMS_H10` (`1,024` spends/card, 1 TX, `~$0.001`, `~89k CU`, 2-step lost-phone preimage recovery).
-- **Confidentiality:** Hybrid post-quantum IETF X-Wing (`ML-KEM-768 + X25519`) for first-contact handshakes + SHA-256 symmetric stream + 24-bit view-tag Contact Channels (`13 B` repeat memos, `21 B` deposit memos).
-- **Solana L1 envelope:** Solana validators currently authenticate outer transactions with Ed25519; Audren itself introduces zero curve dependencies and is ready for native post-quantum Solana signers.
+- **Vault spend soundness:** Pure hash-based SmallWood+GKR (`SW128-DB`, `pow_bits = 20`) over KoalaBear (`p = 2^31 - 2^24 + 1`) `Poseidon2-KB(t=16)`. Zero elliptic curves, zero lattices, zero trusted setup (`0 B` proving key).
+- **Everyday Spending Cards:** Stateful hash-based `RFC 8554 §5.1 LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4` (`1,024` spends/card, `2,496 B` sig, 1 TX, `89k–114k CU`, Solana base fee when self-paid or live Gateway quote at `https://gateway.audren.xyz/v1/quote`, 2-step lost-phone preimage recovery; checkouts are public on Solana while unlinked from the main Vault).
+- **Confidentiality & privacy boundaries:** Hybrid post-quantum IETF Internet-Draft X-Wing (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`) for first-contact handshakes + SHA-256 symmetric stream + 24-bit view-tag Contact Channels (`13 B` repeat memos, `21 B` deposit memos). When a Gateway relay fee is paid in a token on-chain (`fee > 0`), the fee token mint, fee amount, and Gateway fee token account are public on Solana (Sponsored 0-fee relays and Direct Self-Pay avoid that public token-fee leg).
+- **Recovery scope:** Recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweep rights (executing `0x16 EmergencySweepCard` is a signed Solana transaction) directly via Solana `getMultipleAccounts` (zero indexer, zero tx fee for reads; bandwidth/CPU scale with ledger history). An encrypted wallet backup additionally preserves saved outgoing contact channels, receipts, labels, pending operation records, Proof Permissions, and local Card signing counters.
+- **Solana L1 envelope:** Solana validators currently authenticate outer transactions with Ed25519; Audren itself introduces zero curve dependencies in spend proofs and is ready for native post-quantum Solana signers.
 
 ## 2. Canonical Geometry & Verified Artifacts
 - Program ID: `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
@@ -25,5 +26,5 @@
 - Swift (iOS/macOS): `AudrenSDK` via UniFFI `0.32.2`
 - Kotlin (Android/JVM): `xyz.audren.sdk` (`1.0.0`) via UniFFI `0.32.2`
 - Standalone Gateway: `audren-gateway/v1` (`/v1/info`, `/v1/health`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault`, `/v1/relay/card`, `/v1/operations/:id`) running on Cloudflare Workers (`112.33 KiB` raw / `~39 KiB` gzipped, zero database, zero manual ATAs/buffers, any-mint SPL/Token-2022 TLV inspection & auto-ATA creation) or Node 22+.
-- Proof Permissions (`audren-permission/v1`): Cryptographically domain-separated Mode 3 disclosures (`audren/pq/disclose_perm/v1|`) separating snapshot time, proof expiration, and permission duration across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) with zero Solana transactions per disclosure.
+- Proof Permissions (`audren-permission/v1` + `audren-permission-presentation/v1`): Cryptographically domain-separated Mode 3 disclosures (`audren/pq/disclose_perm/v1|`) separating snapshot time, proof expiration, and permission duration across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) with zero Solana transactions per disclosure and direct on-chain `PoolState` + `SysvarC1ock` RPC verification (zero Gateway required).
 - Live Endpoints: Web App & Sandbox `https://audren.xyz` · Mainnet Gateway `https://gateway.audren.xyz` · Devnet Gateway `https://devnet-gateway.audren.xyz` · Pool `#0` PDA `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a` (Mainnet slot `481823051`).

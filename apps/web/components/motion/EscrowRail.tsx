@@ -30,10 +30,10 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "card-swap",
     tab: "Card swap (1 TX)",
     stops: ["Spending Card", "DEX route"],
-    stopNotes: ["Hash-locked (~$0.001)", "~93% compute free"],
+    stopNotes: ["Hash-locked (1 TX)", "~92% compute free"],
     chips: ["card balance", "20 USDC", "SOL ≥ min out", "card balance"],
     caption:
-      "An Everyday Spending Card swaps small amounts in one transaction with ~93% of Solana’s compute budget free for complex multi-hop routes.",
+      "Illustrative flow: an Everyday Spending Card swaps small amounts in one transaction with ~92% of Solana’s compute budget free for DEX routes (Card balances and swap amounts are public on Solana).",
   },
   {
     id: "lend",
@@ -69,7 +69,7 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     stopNotes: ["Executes the trade", "Buys or sells JLP"],
     chips: ["private note", "100 USDC", "JLP", "private note"],
     caption:
-      "Acquire or exit Jupiter JLP through supported aggregator routes with strict on-chain slippage enforcement and zero wallet linkage.",
+      "Acquire or exit Jupiter JLP through supported aggregator routes with strict on-chain slippage enforcement without exposing your funding wallet to the router (traded amounts, tokens, and timing remain public on Solana and can still create correlation risks).",
   },
 ];
 

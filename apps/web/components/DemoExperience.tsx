@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   AlertCircle,
@@ -83,6 +83,7 @@ import {
   escrowPda,
   executeDirectSelfPayVault,
   explainAudrenError,
+  fetchFinalizedPoolSnapshot,
   formatTokenAmount,
   generateEd25519Signer,
   generateMode3ThresholdProof,
@@ -95,11 +96,12 @@ import {
   reconcilePendingOperations,
   selectSpendableNotes,
   serializeLegacyTransaction,
-  serializeThresholdProof,
+  serializePermissionPresentation,
   shortMintLabel,
   vaultAuthPda,
   verifyLmsH10,
   verifyMode3ThresholdProof,
+  verifyPermissionEnvelopeAgainstRpc,
   xwingDecapsulate,
   xwingEncapsulate,
   zeroDigestAt,
@@ -113,7 +115,7 @@ import {
   type RecoveredNote,
   type TokenDescriptor,
 } from "@audren-xyz/sdk";
-import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+import { AudrenWasmProver, serializeWitnessWire, type WasmJoinSplitRequest } from "@audren-xyz/sdk/prover";
 import {
   DIRECT_BURNER_BASE_PREFIX,
   DIRECT_BURNER_FUND_PREFIX,
@@ -169,7 +171,6 @@ import {
   releaseContactCounterClaim,
   repairRecoveredTentativeEpoch,
   replacePendingOpsJournal,
-  reserveCardTapIndex,
   resolveWithdrawalPlan,
   revertContactChannelFloorIfOwned,
   saveCardsForEpoch,
@@ -179,7 +180,6 @@ import {
   upsertPendingOpsJournalState,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
-  withCardTapLock,
   withContactChannelLock,
   withWalletPublishLock,
   writePermissionRevocation,
@@ -193,6 +193,7 @@ import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { AUDREN, shortHash } from "@/lib/protocol";
+import { formatUsdcFee, useLiveGatewayPricing } from "@/lib/live-pricing";
 
 type AppMode = "wallet" | "permissions" | "sandbox";
 type WalletTab = "deposit" | "send" | "card" | "swap" | "exit";
@@ -348,7 +349,7 @@ function formatCompactBalance(atomic: bigint, decimals: number, maxFrac = 4): st
 let cachedProverPromise: Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> | null = null;
 function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> {
   if (!cachedProverPromise) {
-    cachedProverPromise = (async () => {
+    const p = (async () => {
       const resp = await fetch(`/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}`);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} loading WASM prover`);
       const wasmBytes = new Uint8Array(await resp.arrayBuffer());
@@ -358,9 +359,83 @@ function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: stri
       }
       const prover = await AudrenWasmProver.fromBytes(wasmBytes, true);
       return { prover, wasmSha, wasmBytes: wasmBytes.length };
-    })();
+    })().catch((err) => {
+      if (cachedProverPromise === p) cachedProverPromise = null;
+      throw err;
+    });
+    cachedProverPromise = p;
   }
   return cachedProverPromise;
+}
+
+function yieldToPaint(): Promise<void> {
+  if (typeof window === "undefined") return Promise.resolve();
+  return new Promise((resolve) => {
+    window.requestAnimationFrame(() => {
+      window.setTimeout(resolve, 16);
+    });
+  });
+}
+
+let cachedProverWorker: Worker | null = null;
+let workerReqId = 0;
+
+async function proveInWorkerOrFallback(
+  req: WasmJoinSplitRequest,
+): Promise<{ proofBytes: Uint8Array; pubInputsBytes: Uint8Array; proveMs: number; verified: boolean; wasmSha: string; wasmBytes: number }> {
+  const mode = req.mode ?? SW_MODE.SW128_DB;
+  const seed = req.seed ?? randomBytes(32);
+  if (typeof window !== "undefined" && typeof Worker !== "undefined") {
+    try {
+      if (!cachedProverWorker) {
+        cachedProverWorker = new Worker(`/wasm/prover-worker.js?v=${AUDREN.wasmSha256.slice(0, 8)}`);
+      }
+      const worker = cachedProverWorker;
+      const wire = serializeWitnessWire(req);
+      const id = ++workerReqId;
+      return await new Promise((resolve, reject) => {
+        const onMsg = (ev: MessageEvent) => {
+          const d = ev.data;
+          if (!d || d.id !== id) return;
+          worker.removeEventListener("message", onMsg);
+          worker.removeEventListener("error", onErr);
+          if (!d.ok) {
+            reject(new Error(d.error || "Web Worker prover failed"));
+            return;
+          }
+          resolve({
+            proofBytes: new Uint8Array(d.proofBytes),
+            pubInputsBytes: new Uint8Array(d.pubInputsBytes),
+            proveMs: Number(d.proveMs ?? 0),
+            verified: Boolean(d.verified),
+            wasmSha: AUDREN.wasmSha256,
+            wasmBytes: AUDREN.wasmBytes,
+          });
+        };
+        const onErr = (ev: ErrorEvent) => {
+          worker.removeEventListener("message", onMsg);
+          worker.removeEventListener("error", onErr);
+          cachedProverWorker?.terminate();
+          cachedProverWorker = null;
+          reject(new Error(ev.message || "Web Worker error"));
+        };
+        worker.addEventListener("message", onMsg);
+        worker.addEventListener("error", onErr);
+        const wireCopy = wire.slice();
+        const seedCopy = seed.slice();
+        worker.postMessage({ id, mode, wire: wireCopy.buffer, seed: seedCopy.buffer }, [wireCopy.buffer, seedCopy.buffer]);
+      });
+    } catch {
+      // Fall back cleanly to paint-yielded main-thread WASM prover
+    }
+  }
+  await yieldToPaint();
+  const { prover, wasmSha, wasmBytes } = await loadVerifiedProver();
+  const t0 = performance.now();
+  const res = prover.prove({ ...req, seed });
+  const proveMs = performance.now() - t0;
+  const verified = prover.verify(res.proofBytes, res.pubInputsBytes, mode);
+  return { proofBytes: res.proofBytes, pubInputsBytes: res.pubInputsBytes, proveMs, verified, wasmSha, wasmBytes };
 }
 
 const SAMPLE_SEED_HEX = "11".repeat(32);
@@ -384,13 +459,31 @@ function isValidSolanaPubkey(value: string): boolean {
   }
 }
 const DEPOSIT_PRESETS = ["0.01", "0.05", "0.1", "0.5"] as const;
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 export function DemoExperience() {
+  const [modeResolved, setModeResolved] = useState(false);
   const [mode, setMode] = useState<AppMode>("wallet");
+  const [sandboxFocus, setSandboxFocus] = useState<"proof" | "card" | "channel" | null>(null);
   const [walletTab, setWalletTab] = useState<WalletTab>("deposit");
   const [cluster, setCluster] = useState<ClusterId>("mainnet-beta");
   const [lens, setLens] = useState<PerspectiveLens>("owner");
   const [sandboxPublicView, setSandboxPublicView] = useState(false);
+  const sandboxSeedRef = useRef<Uint8Array | null>(null);
+  const demoCardSeedRef = useRef<Uint8Array | null>(null);
+  const demoCardNextQRef = useRef<number>(0);
+  const provingRef = useRef(false);
+  const verifyingHoldingsRef = useRef(false);
+  const permBusyRef = useRef(false);
+  const getEphemeralSandboxSeed = useCallback(() => {
+    if (!sandboxSeedRef.current) sandboxSeedRef.current = randomBytes(32);
+    return sandboxSeedRef.current;
+  }, []);
+  const getEphemeralDemoCardSeed = useCallback(() => {
+    if (!demoCardSeedRef.current) demoCardSeedRef.current = randomBytes(32);
+    return demoCardSeedRef.current;
+  }, []);
+  const walletHydratedRef = useRef(false);
 
   // Unique local recovery seed (C4 invariant: auto-generated CSPRNG, never public sample seed!)
   const [seedReady, setSeedReady] = useState(false);
@@ -525,6 +618,7 @@ export function DemoExperience() {
   const exitQuoteSeqRef = useRef(0);
   const txBusyRef = useRef(false);
   const [quoteRefreshTick, setQuoteRefreshTick] = useState(0);
+  const [quoteNowMs, setQuoteNowMs] = useState<number>(() => Date.now());
   const [feePreview, setFeePreview] = useState<{
     kind: "transact" | "exit" | "escrow";
     grossLam: bigint;
@@ -536,6 +630,8 @@ export function DemoExperience() {
     feeAta?: string;
     expiresAtMs?: number;
     quotedAtMs?: number;
+    pricingMode?: "cost-recovery" | "subsidized";
+    pricingSource?: string;
     mint: string;
     decimals: number;
     gatewayUrl: string;
@@ -573,7 +669,7 @@ export function DemoExperience() {
   } | null>(null);
   const [proofError, setProofError] = useState<string | null>(null);
 
-  const [cardState, setCardState] = useState<{
+  const [demoCardState, setDemoCardState] = useState<{
     cardPda: string;
     lmsRootHex: string;
     q: number;
@@ -615,6 +711,19 @@ export function DemoExperience() {
   const [permSnapKind, setPermSnapKind] = useState<"live" | "historical">("live");
   const [permBusy, setPermBusy] = useState(false);
   const [permError, setPermError] = useState<string | null>(null);
+  const [permCustomMintInput, setPermCustomMintInput] = useState("");
+  const [permVerifyInput, setPermVerifyInput] = useState("");
+  const [permVerifyRecipient, setPermVerifyRecipient] = useState("Goldman Sachs");
+  const [permVerifyPurpose, setPermVerifyPurpose] = useState("Trading eligibility");
+  const [permVerifyMint, setPermVerifyMint] = useState("");
+  const [permVerifyMinInput, setPermVerifyMinInput] = useState("");
+  const [permVerifyBusy, setPermVerifyBusy] = useState(false);
+  const [permVerifyResult, setPermVerifyResult] = useState<{
+    ok: boolean;
+    detail: string;
+    chainSlot?: string;
+    chainUnixTime?: string;
+  } | null>(null);
   const [permSession, setPermSession] = useState<{
     grantIdHex: string;
     challengeHex: string;
@@ -693,7 +802,6 @@ export function DemoExperience() {
             setLiveSync(null);
             setFeePreview(null);
           }
-          setCardState(null);
           setPermError(null);
           permSessionRef.current = null;
           setPermSession(null);
@@ -737,9 +845,87 @@ export function DemoExperience() {
     [activeStorage],
   );
 
-  // Hydrate unique CSPRNG seed, URL deep-link mode, and background-warm WASM prover
+  // Resolve URL deep-link mode (?mode=sandbox|channel|card|permissions) BEFORE first paint so
+  // non-wallet URLs never flash live-funds Deposit controls or trigger wallet-only network calls.
+  useIsomorphicLayoutEffect(() => {
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (cancelled) return;
+      const params = new URLSearchParams(window.location.search);
+      const m = params.get("mode");
+      const sample = params.get("sample");
+      const cl = params.get("cluster");
+      const gwParam = params.get("gateway");
+      let urlCluster: ClusterId | undefined;
+      if (cl === "mainnet" || cl === "mainnet-beta") {
+        setCluster("mainnet-beta");
+        urlCluster = "mainnet-beta";
+      }
+      if (cl === "devnet") {
+        setCluster("devnet");
+        urlCluster = "devnet";
+      }
+      if (gwParam && isValidGatewayUrl(gwParam.trim())) {
+        setPendingGatewayBanner({ url: gwParam.trim().replace(/\/+$/, ""), cluster: urlCluster });
+      }
+      if (m === "permissions" || m === "verify") {
+        setMode("permissions");
+        setSandboxFocus(null);
+      } else if (m === "channel") {
+        setMode("sandbox");
+        setSandboxFocus("channel");
+      } else if (m === "sandbox") {
+        setMode("sandbox");
+        setSandboxFocus("proof");
+      } else if (m === "card") {
+        setMode("wallet");
+        setWalletTab("card");
+        setSandboxFocus(null);
+      } else if (m === "wallet" || m === "live") {
+        setMode("wallet");
+        setSandboxFocus(null);
+      }
+      if (sample) {
+        const idx = HOLDINGS_SAMPLES.findIndex((x) => x.id === sample);
+        if (idx >= 0) setSampleIdx(idx);
+      }
+      setModeResolved(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Scroll & focus the requested Sandbox exercise when deep-linked (e.g. ?mode=channel)
+  useEffect(() => {
+    if (!modeResolved || mode !== "sandbox" || sandboxFocus !== "channel") return;
+    const el = document.getElementById("sandbox-channel");
+    if (el) {
+      el.scrollIntoView({ behavior: "auto", block: "center" });
+    }
+  }, [modeResolved, mode, sandboxFocus]);
+
+  // 1-second quote-freshness ticker while Send or Exit displays a live Gateway quote
+  useEffect(() => {
+    const activeExp =
+      walletTab === "send"
+        ? feePreview?.expiresAtMs
+        : walletTab === "exit"
+          ? resolvedExitPreview?.plan.quote?.expiresAtMs
+          : undefined;
+    if (!activeExp) return;
+    const timer = window.setInterval(() => setQuoteNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [walletTab, feePreview?.expiresAtMs, resolvedExitPreview?.plan.quote?.expiresAtMs]);
+
+  // Hydrate unique CSPRNG seed & persistent wallet state ONLY once entering Wallet or Permissions mode
+  // (Sandbox & Channel demo URLs perform zero localStorage reads/writes!)
   useEffect(() => {
     if (typeof window === "undefined") return;
+    if (!modeResolved || mode === "sandbox") return;
+    if (walletHydratedRef.current) return;
+    walletHydratedRef.current = true;
     let cancelled = false;
     queueMicrotask(() => {
       void (async () => {
@@ -875,38 +1061,6 @@ export function DemoExperience() {
         } catch {
           // ignore invalid stored key
         }
-      }
-
-      const params = new URLSearchParams(window.location.search);
-      const m = params.get("mode");
-      const sample = params.get("sample");
-      const cl = params.get("cluster");
-      const gwParam = params.get("gateway");
-      let urlCluster: ClusterId | undefined;
-      if (cl === "mainnet" || cl === "mainnet-beta") {
-        setCluster("mainnet-beta");
-        urlCluster = "mainnet-beta";
-      }
-      if (cl === "devnet") {
-        setCluster("devnet");
-        urlCluster = "devnet";
-      }
-      if (gwParam && isValidGatewayUrl(gwParam.trim())) {
-        setPendingGatewayBanner({ url: gwParam.trim().replace(/\/+$/, ""), cluster: urlCluster });
-      }
-      if (m === "permissions" || m === "verify") {
-        setMode("permissions");
-      } else if (m === "sandbox" || m === "channel") {
-        setMode("sandbox");
-      } else if (m === "card") {
-        setMode("wallet");
-        setWalletTab("card");
-      } else if (m === "wallet" || m === "live") {
-        setMode("wallet");
-      }
-      if (sample) {
-        const idx = HOLDINGS_SAMPLES.findIndex((x) => x.id === sample);
-        if (idx >= 0) setSampleIdx(idx);
       }
 
       if (adoptedExistingWallet) {
@@ -1063,7 +1217,7 @@ export function DemoExperience() {
       cancelled = true;
       window.removeEventListener("storage", onStorageSync);
     };
-  }, [syncTabStateToEpoch]);
+  }, [syncTabStateToEpoch, modeResolved, mode]);
 
   const rpcUrlForCluster = useCallback((cl: ClusterId): string => {
     if (
@@ -1088,6 +1242,13 @@ export function DemoExperience() {
     }
     return cluster === "mainnet-beta" ? AUDREN.mainnetGatewayUrl : AUDREN.devnetGatewayUrl;
   }, [submissionMode, customGatewayUrl, customGatewayUrlValid, cluster]);
+
+  const cardPricing = useLiveGatewayPricing({
+    enabled: modeResolved && mode === "wallet" && walletTab === "card" && Boolean(activeGatewayUrl),
+    gatewayUrl: activeGatewayUrl || (cluster === "mainnet-beta" ? AUDREN.mainnetGatewayUrl : AUDREN.devnetGatewayUrl),
+    cluster,
+    mint: cluster === "mainnet-beta" ? USDC_MINT : WSOL_MINT,
+  });
 
   const activeGatewayHost = useMemo(() => {
     if (!activeGatewayUrl) return "invalid URL";
@@ -1416,9 +1577,10 @@ export function DemoExperience() {
     ],
   );
 
-  // USEFULNESS-FIRST: Automatically sync live Solana pool state on load, cluster switch, seed change, or same-seed restore!
+  // USEFULNESS-FIRST: Automatically sync live Solana pool state in Wallet/Permissions mode
+  // (strictly skipped in Sandbox mode so Sandbox never contacts RPC or any Gateway on load!)
   useEffect(() => {
-    if (!seedReady || !wallet) return;
+    if (!modeResolved || mode === "sandbox" || !seedReady || !wallet) return;
     let cancelled = false;
     queueMicrotask(() => {
       if (!cancelled) void syncLiveCluster(cluster);
@@ -1426,7 +1588,7 @@ export function DemoExperience() {
     return () => {
       cancelled = true;
     };
-  }, [seedReady, wallet, cluster, seedHex, syncTriggerTick, syncLiveCluster]);
+  }, [modeResolved, mode, seedReady, wallet, cluster, seedHex, syncTriggerTick, syncLiveCluster]);
 
   // Validated snapshot strictly bound to active cluster + programId + seedHex (C1 invariant!)
   const validLiveSync =
@@ -1597,16 +1759,53 @@ export function DemoExperience() {
   const activeNotes = useMemo(() => shieldedByMint.get(activeMint)?.notes ?? [], [shieldedByMint, activeMint]);
   const activeShieldedBalance = useMemo(() => shieldedByMint.get(activeMint)?.total ?? 0n, [shieldedByMint, activeMint]);
 
-  // Dynamic list of assets selectable in Send / Exit / Permissions (all shielded assets + active asset)
+  // Dynamic list of assets selectable in Send / Exit (all shielded assets + active asset)
   const selectableShieldedMints = useMemo(() => {
     const set = new Set<string>([activeMint, WSOL_MINT, activeUsdcMint]);
     for (const m of shieldedByMint.keys()) set.add(m);
+    for (const m of customMints) set.add(m);
     return Array.from(set).map((mint) => ({
       mint,
       descriptor: getDescriptor(mint),
       balance: shieldedByMint.get(mint)?.total ?? 0n,
     }));
-  }, [activeMint, activeUsdcMint, shieldedByMint, getDescriptor]);
+  }, [activeMint, activeUsdcMint, shieldedByMint, customMints, getDescriptor]);
+
+  // Dynamic list of assets selectable in Proof Permissions: EVERY shielded Vault asset + EVERY
+  // connected wallet token + custom tracked mints (zero hardcoded SOL/USDC-only wall!).
+  const selectablePermissionMints = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of shieldedByMint.keys()) set.add(m);
+    if (publicSolBal !== null && publicSolBal > 0n) set.add(WSOL_MINT);
+    for (const t of walletAssets?.tokens ?? []) {
+      if (!t.descriptor.unsupportedReason) set.add(t.mint);
+    }
+    for (const m of customMints) set.add(m);
+    set.add(activeMint);
+    // Only fall back to WSOL/USDC defaults if the user has no Vault or wallet holdings yet
+    if (set.size <= 1) {
+      set.add(WSOL_MINT);
+      set.add(activeUsdcMint);
+    }
+    return Array.from(set)
+      .map((mint) => {
+        const walletTok = walletAssets?.tokens.find((t) => t.mint === mint);
+        const publicBal = mint === WSOL_MINT ? (publicSolBal ?? 0n) + (walletTok?.amount ?? 0n) : (walletTok?.amount ?? 0n);
+        return {
+          mint,
+          descriptor: getDescriptor(mint),
+          balance: shieldedByMint.get(mint)?.total ?? 0n,
+          publicBalance: publicBal,
+        };
+      })
+      .sort((a, b) => {
+        if (a.balance > 0n && b.balance === 0n) return -1;
+        if (b.balance > 0n && a.balance === 0n) return 1;
+        if (a.publicBalance > 0n && b.publicBalance === 0n) return -1;
+        if (b.publicBalance > 0n && a.publicBalance === 0n) return 1;
+        return 0;
+      });
+  }, [shieldedByMint, publicSolBal, walletAssets, customMints, activeMint, activeUsdcMint, getDescriptor]);
 
   function selectAssetRow(mint: string, preferredSourceKey?: string) {
     const repairDepositSource = () => {
@@ -1634,14 +1833,17 @@ export function DemoExperience() {
     repairDepositSource();
   }
 
-  async function handleAddCustomMint() {
-    const m = customMintInput.trim();
+  async function handleAddCustomMint(overrideMint?: string) {
+    const m = (overrideMint ?? customMintInput).trim();
     if (m.length < 32 || m.length > 48) {
-      setLiveError("Enter a valid Base58 Solana mint address (32–44 characters).");
+      const msg = "Enter a valid Base58 Solana mint address (32–44 characters).";
+      if (overrideMint !== undefined) setPermError(msg);
+      else setLiveError(msg);
       return;
     }
     setResolvingMint(true);
     setLiveError(null);
+    setPermError(null);
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const desc = await rpc.getMintDescriptor(m, cluster);
@@ -1674,11 +1876,14 @@ export function DemoExperience() {
         }
         return next;
       });
-      setCustomMintInput("");
+      if (overrideMint !== undefined) setPermCustomMintInput("");
+      else setCustomMintInput("");
       selectAssetRow(m);
       setLiveStatus(`Resolved ${desc.symbol} (${desc.decimals} decimals · ${desc.isToken2022 ? "Token-2022" : "Classic SPL"}) — refreshing Vault notes…`);
     } catch (err) {
-      setLiveError(err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (overrideMint !== undefined) setPermError(msg);
+      else setLiveError(msg);
     } finally {
       setResolvingMint(false);
     }
@@ -1981,6 +2186,9 @@ export function DemoExperience() {
           .then((quote) => {
             if (cancelled || sendQuoteSeqRef.current !== reqSeq || txBusyRef.current) return;
             const feeLam = BigInt(quote.totalFeeAtomic);
+            if (quote.pricingMode === "subsidized" && feeLam > 0n) {
+              throw new Error("Gateway returned an invalid subsidized quote with a non-zero fee.");
+            }
             const netLam = grossBal > feeLam ? grossBal - feeLam : 0n;
             setFeePreview({
               kind: "transact",
@@ -1993,6 +2201,8 @@ export function DemoExperience() {
               feeAta: quote.feeAta,
               expiresAtMs: quote.expiresAtMs,
               quotedAtMs: Date.now(),
+              pricingMode: feeLam === 0n ? "subsidized" : "cost-recovery",
+              pricingSource: quote.pricingSource,
               mint,
               decimals,
               gatewayUrl: activeGatewayUrl,
@@ -2138,14 +2348,20 @@ export function DemoExperience() {
                   createRecipientAta: dstAtaMissing,
                   createEscrowAta: op === "swap" && escrowAtaMissing,
                 });
+                const parsedExitFee = BigInt(q.totalFeeAtomic);
+                if (q.pricingMode === "subsidized" && parsedExitFee > 0n) {
+                  throw new Error("Gateway returned an invalid subsidized quote with a non-zero fee.");
+                }
                 return {
                   operation: op,
-                  feeAmt: BigInt(q.totalFeeAtomic),
+                  feeAmt: parsedExitFee,
                   feeAta: q.feeAta,
                   quoteId: q.quoteId,
                   ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
                   expiresAtMs: q.expiresAtMs,
                   quotedAtMs: Date.now(),
+                  pricingMode: parsedExitFee === 0n ? "subsidized" : "cost-recovery",
+                  pricingSource: q.pricingSource,
                 };
               }
             : undefined,
@@ -2323,9 +2539,6 @@ export function DemoExperience() {
       if (exportCardFloor > 0) {
         nextCardIndices[exportCardPda] = Math.max(nextCardIndices[exportCardPda] ?? 0, exportCardFloor);
       }
-      if (cardState && cardState.cardPda === exportCardPda) {
-        nextCardIndices[cardState.cardPda] = Math.max(nextCardIndices[cardState.cardPda] ?? 0, cardState.q + 1);
-      }
       const curPermSess = permSessionRef.current;
       let exportDiskPerms: NonNullable<typeof savedPermStateRef.current> | null = null;
       if (exportLocalStorage) {
@@ -2351,7 +2564,7 @@ export function DemoExperience() {
         exportDiskPerms,
         mergePermissionStates(
           savedPermStateRef.current,
-          curPermSess
+          curPermSess?.isLiveVault
             ? { controller: curPermSess.controller.exportState(), verifier: curPermSess.verifier.exportState() }
             : null,
         ),
@@ -2639,7 +2852,6 @@ export function DemoExperience() {
               setTxReceipts(restoredReceipts);
               cardNextIndexMapRef.current = mergedCardIndices;
               setCardNextIndexMap(mergedCardIndices);
-              setCardState(null);
               setPermError(null);
               permSessionRef.current = null;
               setPermSession(null);
@@ -2692,7 +2904,6 @@ export function DemoExperience() {
           setTxReceipts(restoredReceipts);
           cardNextIndexMapRef.current = effectiveCards;
           setCardNextIndexMap(effectiveCards);
-          setCardState(null);
           setPermError(null);
           permSessionRef.current = null;
           setPermSession(null);
@@ -2762,7 +2973,6 @@ export function DemoExperience() {
       setLiveStatus(null);
       setFeePreview(null);
       if (switchingSeed) {
-        setCardState(null);
         setPermError(null);
         permSessionRef.current = null;
         setPermSession(null);
@@ -2792,7 +3002,6 @@ export function DemoExperience() {
         setContactBook(emptyBook);
         cardNextIndexMapRef.current = {};
         setCardNextIndexMap({});
-        setCardState(null);
         pendingCardPersistRef.current = false;
         pendingCatchUpContactRef.current = false;
       }
@@ -2846,7 +3055,7 @@ export function DemoExperience() {
         const mergedReceipts = Array.from(receiptBySig.values())
           .sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0) || b.sig.localeCompare(a.sig))
           .slice(0, 25);
-        const sessionPermsForFlush = permSessionRef.current
+        const sessionPermsForFlush = permSessionRef.current?.isLiveVault
           ? {
               controller: permSessionRef.current.controller.exportState(),
               verifier: permSessionRef.current.verifier.exportState(),
@@ -3068,7 +3277,6 @@ export function DemoExperience() {
         setContactBook(emptyBook);
         cardNextIndexMapRef.current = nextCardsPayload;
         setCardNextIndexMap(nextCardsPayload);
-        setCardState(null);
         pendingCardPersistRef.current = false;
         pendingCatchUpContactRef.current = false;
       }
@@ -4264,6 +4472,9 @@ export function DemoExperience() {
             setQuotingFee(false);
             feePayerAddr = info.feePayer;
             feeAmt = BigInt(quote.totalFeeAtomic);
+            if (quote.pricingMode === "subsidized" && feeAmt > 0n) {
+              throw new Error("Gateway returned an invalid subsidized quote with a non-zero fee.");
+            }
             feeAta = quote.feeAta;
             quoteId = quote.quoteId;
             const freshSendPreview = {
@@ -4277,6 +4488,8 @@ export function DemoExperience() {
               feeAta: quote.feeAta,
               expiresAtMs: quote.expiresAtMs,
               quotedAtMs: Date.now(),
+              pricingMode: (feeAmt === 0n ? "subsidized" : "cost-recovery") as "cost-recovery" | "subsidized",
+              pricingSource: quote.pricingSource,
               mint: sendMint,
               decimals: sendDecimals,
               gatewayUrl: activeGatewayUrl,
@@ -4287,6 +4500,7 @@ export function DemoExperience() {
               preview: activeSendFeePreview,
               fresh: freshSendPreview,
               format: { decimals: sendDecimals, symbol: sendDesc.symbol },
+              nowMs: Date.now(),
             });
             if (sendCheck.status === "reconfirm") {
               setLiveError(sendCheck.reason);
@@ -5257,14 +5471,20 @@ export function DemoExperience() {
                     createRecipientAta: dstAtaMissing,
                     createEscrowAta: op === "swap" && escrowAtaMissing,
                   });
+                  const parsedExitFee = BigInt(q.totalFeeAtomic);
+                  if (q.pricingMode === "subsidized" && parsedExitFee > 0n) {
+                    throw new Error("Gateway returned an invalid subsidized quote with a non-zero fee.");
+                  }
                   return {
                     operation: op,
-                    feeAmt: BigInt(q.totalFeeAtomic),
+                    feeAmt: parsedExitFee,
                     feeAta: q.feeAta,
                     quoteId: q.quoteId,
                     ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
                     expiresAtMs: q.expiresAtMs,
                     quotedAtMs: Date.now(),
+                    pricingMode: (parsedExitFee === 0n ? "subsidized" : "cost-recovery") as "cost-recovery" | "subsidized",
+                    pricingSource: q.pricingSource,
                   };
                 }
               : undefined,
@@ -5277,6 +5497,7 @@ export function DemoExperience() {
         isDirect,
         expectedTargetAmt: currentExitTargetAmt,
         format: { decimals: finalDecimals, symbol: freshDesc.symbol },
+        nowMs: Date.now(),
       });
       if (exitIntentRevRef.current !== clickedExitRev) {
         abortedForEdit = true;
@@ -5814,11 +6035,13 @@ export function DemoExperience() {
   }
 
   async function runLiveWasmProof() {
+    if (provingRef.current) return;
+    provingRef.current = true;
     setProving(true);
     setProofError(null);
     try {
-      const { prover, wasmSha, wasmBytes } = await loadVerifiedProver();
-      const alice = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+      // Strictly isolated ephemeral sandbox seed — never touches the user's live wallet seed or storage!
+      const alice = AudrenWallet.fromSeed(getEphemeralSandboxSeed());
       const bob = AudrenWallet.fromSeed(sha256(new TextEncoder().encode("audren/demo/bob")));
       const assetId = deriveAssetIdKb(WSOL_MINT);
       const dep = encodeDepositMemo(alice.view.selfSs, new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, assetId, 2_000_000_000n);
@@ -5828,8 +6051,7 @@ export function DemoExperience() {
       const tree = new CommitmentTree();
       tree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
 
-      const t0 = performance.now();
-      const res = prover.prove({
+      const res = await proveInWorkerOrFallback({
         mode: SW_MODE.SW128_DB,
         spendSk: alice.spendSk,
         txAssetId: assetId,
@@ -5848,127 +6070,62 @@ export function DemoExperience() {
         ctxHash: sha256(new TextEncoder().encode("audren-browser-live-demo")),
         seed: randomBytes(32),
       });
-      const proveMs = performance.now() - t0;
-      const verified = prover.verify(res.proofBytes, res.pubInputsBytes, SW_MODE.SW128_DB);
       setProofResult({
         proofBytesLen: res.proofBytes.length,
-        proveMs,
-        verified,
-        wasmSha,
-        wasmBytes,
+        proveMs: res.proveMs,
+        verified: res.verified,
+        wasmSha: res.wasmSha,
+        wasmBytes: res.wasmBytes,
         cmRootHex: bytesToHex(tree.rootBytes()),
         nf0Hex: bytesToHex(res.pubInputsBytes.slice(32, 64)),
       });
     } catch (err) {
       setProofError(err instanceof Error ? err.message : String(err));
     } finally {
+      provingRef.current = false;
       setProving(false);
     }
   }
 
-  async function runSpendingCardTap() {
-    const startSeedHex = seedHexRef.current.toLowerCase();
-    if (hasActiveWalletSwitched(startSeedHex)) {
-      setLiveStatus("Another browser tab switched wallets — synced to the active wallet. Click Tap again to sign.");
-      return;
-    }
-    const w = AudrenWallet.fromSeed(parseSeedHex(startSeedHex));
-    const card = w.deriveSpendingCard(0n);
+  /**
+   * Local cryptographic demonstration of RFC 8554 LMS_SHA256_M32_H10 + LMOTS_SHA256_N32_W4.
+   * Uses a strictly isolated ephemeral demo keypair & in-memory counter — NEVER derived from the
+   * user's live recovery seed and NEVER touches production Card #0 state, cardFloor, or backups!
+   */
+  function runLocalCardDemoTap() {
+    const demoWallet = AudrenWallet.fromSeed(getEphemeralDemoCardSeed());
+    const card = demoWallet.deriveSpendingCard(0n);
     const pda = cardPda(AUDREN.programId, card.lmsRoot, card.lmsI, card.recHash).address;
     const cardAta = associatedTokenAddress(pda, USDC_MINT).address;
     const merchantAta = associatedTokenAddress(AUDREN.programId, USDC_MINT).address;
-    const sharedCardStorage = getSafeLocalStorage();
-    const lockRes = await withCardTapLock({
-      cardPda: pda,
-      fn: () => {
-        if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
-          setLiveStatus("Another browser tab switched wallets — synced to the active wallet. Click Tap again to sign.");
-          return;
-        }
-        const minIndex = Math.max(
-          cardState && cardState.cardPda === pda ? cardState.q + 1 : 0,
-          cardNextIndexMapRef.current[pda] ?? 0,
-          readCardFloor(sharedCardStorage, pda),
-        );
-        // Reserve an exclusive one-time LMS index AND persist the permanent `cardFloor` BEFORE signing,
-        // so concurrent tabs/workers NEVER double-sign an LMS index and quota failures fail closed!
-        const tapOpId = createOperationId("card");
-        const reservation = reserveCardTapIndex({
-          storage: sharedCardStorage,
-          cardPda: pda,
-          minIndex,
-          opId: tapOpId,
-        });
-        if (!reservation.reserved) {
-          setLiveError(
-            reservation.reason === "storage_full"
-              ? "Browser storage is full — free storage space before signing another one-time Spending Card tap."
-              : reservation.reason === "storage_unavailable"
-                ? "Browser storage is unavailable — enable site storage before signing a one-time Spending Card tap so one-time keys are never reused."
-                : reservation.reason === "exhausted"
-                  ? "This Spending Card reached its 1,024 one-time LMS signature limit — derive a new Spending Card."
-                  : "Another tab is currently tapping this Spending Card — wait a moment and click Tap again.",
-          );
-          return;
-        }
-        setLiveError(null);
-        const q = reservation.index;
-        const msg = buildCardPayMessage(pda, cardAta, merchantAta, 5_000_000n);
-        const sig = card.keypair.sign(q, msg);
-        const sigValid = verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig);
-        const tampered = buildCardPayMessage(pda, cardAta, merchantAta, 500_000_000n);
-        const tamperRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q, tampered, sig);
-        const replayRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q + 1, msg, sig);
-        const nextCardMap = { ...cardNextIndexMapRef.current, [pda]: q + 1 };
-        cardNextIndexMapRef.current = nextCardMap;
-        setCardNextIndexMap(nextCardMap);
-        const cardStorage = activeStorage();
-        if (cardStorage) {
-          let persistedOk = false;
-          for (let attempt = 0; attempt < 3; attempt += 1) {
-            const savedCards = saveCardsForEpoch({
-              storage: cardStorage,
-              epoch: journalEpochRef.current,
-              cards: { ...cardNextIndexMapRef.current, [pda]: q + 1 },
-            });
-            if (savedCards.epochChanged) {
-              const adopted = syncTabStateToEpoch(savedCards.epoch);
-              if (adopted.seedChanged) {
-                // Another tab switched to a different wallet mid-tap: abort without stamping stale `cardState`!
-                return;
-              }
-              continue;
-            }
-            if (savedCards.persisted) {
-              cardNextIndexMapRef.current = savedCards.cards;
-              setCardNextIndexMap(savedCards.cards);
-              persistedOk = true;
-            }
-            break;
-          }
-          pendingCardPersistRef.current = !persistedOk;
-        } else {
-          pendingCardPersistRef.current = true;
-        }
-        setCardState({
-          cardPda: pda,
-          lmsRootHex: bytesToHex(card.lmsRoot),
-          q,
-          sigLen: sig.length,
-          sigValid,
-          tamperRejected,
-          replayRejected,
-          coffeeUsdc: "$5.00 USDC",
-        });
-      },
-    });
-    if (!lockRes.acquired) {
-      setLiveError("Another tab is currently tapping this Spending Card — wait a moment and click Tap again.");
+    const q = demoCardNextQRef.current;
+    if (q >= 1024) {
+      // Reset ephemeral demo card cleanly so the local demo never dead-ends
+      demoCardSeedRef.current = randomBytes(32);
+      demoCardNextQRef.current = 0;
+      return runLocalCardDemoTap();
     }
+    demoCardNextQRef.current = q + 1;
+    const msg = buildCardPayMessage(pda, cardAta, merchantAta, 5_000_000n);
+    const sig = card.keypair.sign(q, msg);
+    const sigValid = verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig);
+    const tampered = buildCardPayMessage(pda, cardAta, merchantAta, 500_000_000n);
+    const tamperRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q, tampered, sig);
+    const replayRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q + 1, msg, sig);
+    setDemoCardState({
+      cardPda: pda,
+      lmsRootHex: bytesToHex(card.lmsRoot),
+      q,
+      sigLen: sig.length,
+      sigValid,
+      tamperRejected,
+      replayRejected,
+      coffeeUsdc: "$5.00 USDC",
+    });
   }
 
   function runContactChannelDemo() {
-    const bob = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+    const bob = AudrenWallet.fromSeed(getEphemeralSandboxSeed());
     const aid = deriveAssetIdKb(WSOL_MINT);
     const { ciphertext, sharedSecret } = xwingEncapsulate(bob.view.xwingPk);
     const bobSs = xwingDecapsulate(bob.view.xwingSeed, ciphertext);
@@ -6002,11 +6159,15 @@ export function DemoExperience() {
   }
 
   async function runRealHoldingsVerification(sample: HoldingsSample) {
+    if (verifyingHoldingsRef.current) return;
+    verifyingHoldingsRef.current = true;
     setVerifyingHoldings(true);
     setHoldingsResult(null);
     try {
+      await yieldToPaint();
       const { prover } = await loadVerifiedProver();
-      const w = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+      // Strictly synthetic offline fixture wallet — NEVER reads live wallet balances or user seed
+      const w = AudrenWallet.fromSeed(getEphemeralSandboxSeed());
       const challengeBytes = sha256(new TextEncoder().encode(sample.challenge));
       const t0 = performance.now();
 
@@ -6028,7 +6189,7 @@ export function DemoExperience() {
           proofBytes: 64,
           cmRootHex: bytesToHex(tree.rootBytes()),
           nfRootHex: bytesToHex(imt.root()),
-          detail: "Mode 1 receipt verified: Poseidon2-KB commitment matches 420.00 USDC exactly and rejects tampered amounts.",
+          detail: "Offline synthetic fixture (Mode 1 receipt) — Poseidon2-KB commitment matches 420.00 USDC and rejects tampered amounts (simulated notes, not your live wallet).",
         });
         return;
       }
@@ -6090,7 +6251,7 @@ export function DemoExperience() {
           proofBytes: r1.proofBytes + r2.proofBytes,
           cmRootHex: r1.cmRootHex,
           nfRootHex: r1.nfRootHex,
-          detail: "Both SOL & USDC post-quantum proofs verified locally and rejected post-spend replay.",
+          detail: "Offline synthetic fixture — both SOL & USDC proofs verified locally and rejected post-spend replay (simulated notes, not your live wallet).",
         });
       } else {
         const mint = sample.kind === "threshold-usdc" ? USDC_MINT : WSOL_MINT;
@@ -6104,8 +6265,8 @@ export function DemoExperience() {
           cmRootHex: r.cmRootHex,
           nfRootHex: r.nfRootHex,
           detail: r.ok
-            ? "Post-quantum SmallWood+GKR proof & unspent witness verified; post-spend replay rejected."
-            : `Verification failed: ${r.reason ?? "unknown"}`,
+            ? "Offline synthetic fixture — SmallWood+GKR proof & unspent witness verified; post-spend replay rejected (simulated notes, not your live wallet)."
+            : `Offline fixture verification failed: ${r.reason ?? "unknown"}`,
         });
       }
     } catch (err) {
@@ -6120,19 +6281,23 @@ export function DemoExperience() {
         detail: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      verifyingHoldingsRef.current = false;
       setVerifyingHoldings(false);
     }
   }
 
   async function runApprovePermissionAndProve() {
+    if (permBusyRef.current) return;
     const startSeedHex = seedHexRef.current.toLowerCase();
     if (hasActiveWalletSwitched(startSeedHex)) {
       setPermError("Another browser tab switched wallets — synced to the active wallet. Click Approve again.");
       return;
     }
+    permBusyRef.current = true;
     setPermBusy(true);
     setPermError(null);
     try {
+      await yieldToPaint();
       const { prover } = await loadVerifiedProver();
       if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
         return;
@@ -6157,21 +6322,33 @@ export function DemoExperience() {
       ];
       let spentNf0: Uint8Array;
 
+      let authoritativeNowSec = Math.floor(Date.now() / 1000);
+
       if (isLiveVault && validLiveSync && realSel?.ok) {
-        let liveSlot = validLiveSync.rpcSlot;
+        const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+        const finalizedSnap = await fetchFinalizedPoolSnapshot(rpc, {
+          cluster,
+          programId: AUDREN.programId,
+          commitment: "finalized",
+          requireOnChainClock: true,
+        }).catch(() => null);
+        let liveSlot = finalizedSnap?.slot ?? validLiveSync.rpcSlot;
+        if (finalizedSnap?.unixTimestamp) {
+          // Anchor timestamps to Solana's finalized SysvarClock so fresh proofs never fail as not_yet_active!
+          authoritativeNowSec = Math.min(authoritativeNowSec, finalizedSnap.unixTimestamp);
+        }
         if (liveSlot === null) {
-          const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
-          const ep = await rpc.getEpochInfo("confirmed").catch(() => null);
+          const ep = await rpc.getEpochInfo("finalized").catch(() => null);
           if (typeof ep?.absoluteSlot === "number" && ep.absoluteSlot > 0) {
             liveSlot = BigInt(ep.absoluteSlot);
           } else {
-            const s = await rpc.call<number>("getSlot", [{ commitment: "confirmed" }]).catch(() => null);
+            const s = await rpc.call<number>("getSlot", [{ commitment: "finalized" }]).catch(() => null);
             if (typeof s === "number" && s > 0) liveSlot = BigInt(s);
           }
         }
         if (liveSlot === null) {
           throw new Error(
-            "Unable to fetch the current Solana slot from RPC. Wait for RPC connectivity and retry before generating a live-slot permission proof.",
+            "Unable to fetch the current finalized Solana slot from RPC. Wait for RPC connectivity and retry before generating a live-slot permission proof.",
           );
         }
         cmTree = validLiveSync.gma.cmTree;
@@ -6228,7 +6405,7 @@ export function DemoExperience() {
       }
 
       const DAY = 86_400;
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = authoritativeNowSec;
       const validFromSec = permAccess === "scheduled" ? nowSec + DAY : nowSec;
       const validUntilSec =
         permAccess === "ongoing"
@@ -6256,20 +6433,28 @@ export function DemoExperience() {
       if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
         return;
       }
-      const permStoragePre = activeStorage();
-      const diskPermPre = permStoragePre
-        ? readPermsForEpoch<{
-            controller: ReturnType<WalletPermissionController["exportState"]>;
-            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
-          }>(permStoragePre, journalEpochRef.current)
-        : null;
-      const basePermState = mergePermissionStates(diskPermPre, savedPermStateRef.current);
-      const controller = basePermState
-        ? WalletPermissionController.importState(basePermState.controller)
-        : new WalletPermissionController();
-      const verifier = basePermState
-        ? PermissionProofVerifier.importState(basePermState.verifier)
-        : new PermissionProofVerifier();
+      // Offline synthetic demos MUST stay strictly ephemeral in memory and NEVER pollute real wallet storage/backups!
+      let controller: WalletPermissionController;
+      let verifier: PermissionProofVerifier;
+      if (isLiveVault) {
+        const permStoragePre = activeStorage();
+        const diskPermPre = permStoragePre
+          ? readPermsForEpoch<{
+              controller: ReturnType<WalletPermissionController["exportState"]>;
+              verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+            }>(permStoragePre, journalEpochRef.current)
+          : null;
+        const basePermState = mergePermissionStates(diskPermPre, savedPermStateRef.current);
+        controller = basePermState
+          ? WalletPermissionController.importState(basePermState.controller)
+          : new WalletPermissionController();
+        verifier = basePermState
+          ? PermissionProofVerifier.importState(basePermState.verifier)
+          : new PermissionProofVerifier();
+      } else {
+        controller = new WalletPermissionController();
+        verifier = new PermissionProofVerifier();
+      }
       const grant = controller.approveGrant({
         cluster,
         programId: AUDREN.programId,
@@ -6324,8 +6509,8 @@ export function DemoExperience() {
         trustedSnapshot: s0,
       });
       checks.push({
-        label: `1st verification by ${grant.recipient} (${isLiveVault ? "live vault notes" : "sample notes"} · ${permAccess === "scheduled" ? "at scheduled window" : "within TTL"})`,
-        outcome: firstUse.ok ? "Accepted ✓" : `Rejected (${firstUse.code})`,
+        label: `Local verification by ${grant.recipient} (${isLiveVault ? "live vault notes" : "offline sample notes"} · ${permAccess === "scheduled" ? "simulated future window — scheduled live proofs activate at start time" : "within TTL"})`,
+        outcome: firstUse.ok ? "Accepted locally ✓" : `Rejected (${firstUse.code})`,
         ok: firstUse.ok,
       });
 
@@ -6335,21 +6520,24 @@ export function DemoExperience() {
       if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
         return;
       }
-      const nextPermSaved = { controller: controller.exportState(), verifier: verifier.exportState() };
-      const permStorage = activeStorage();
-      let persistedPermState = nextPermSaved;
-      if (permStorage) {
-        const diskBeforeWrite = readPermsForEpoch<typeof nextPermSaved>(permStorage, journalEpochRef.current);
-        persistedPermState = mergePermissionStates(diskBeforeWrite, nextPermSaved) ?? nextPermSaved;
-        writePermsForEpoch({
-          storage: permStorage,
-          epoch: journalEpochRef.current,
-          perms: persistedPermState,
-          expectedSeedHex: startSeedHex,
-        });
+      // Persist ONLY real live-vault permission grants & nonces; keep offline synthetic demos strictly ephemeral!
+      if (isLiveVault) {
+        const nextPermSaved = { controller: controller.exportState(), verifier: verifier.exportState() };
+        const permStorage = activeStorage();
+        let persistedPermState = nextPermSaved;
+        if (permStorage) {
+          const diskBeforeWrite = readPermsForEpoch<typeof nextPermSaved>(permStorage, journalEpochRef.current);
+          persistedPermState = mergePermissionStates(diskBeforeWrite, nextPermSaved) ?? nextPermSaved;
+          writePermsForEpoch({
+            storage: permStorage,
+            epoch: journalEpochRef.current,
+            perms: persistedPermState,
+            expectedSeedHex: startSeedHex,
+          });
+        }
+        savedPermStateRef.current = persistedPermState;
+        setSavedPermState(persistedPermState);
       }
-      savedPermStateRef.current = persistedPermState;
-      setSavedPermState(persistedPermState);
       const nextPermSessionObj = {
         grantIdHex: bytesToHex(grant.grantId),
         challengeHex,
@@ -6375,7 +6563,74 @@ export function DemoExperience() {
         setPermError(err instanceof Error ? err.message : String(err));
       }
     } finally {
+      permBusyRef.current = false;
       setPermBusy(false);
+    }
+  }
+
+  async function runVerifyCopiedPermissionEnvelope() {
+    const raw = permVerifyInput.trim();
+    if (!raw) {
+      setPermVerifyResult({ ok: false, detail: "Paste an audren-permission-presentation/v1 JSON envelope first." });
+      return;
+    }
+    const expectedRecipient = permVerifyRecipient.trim();
+    if (!expectedRecipient) {
+      setPermVerifyResult({ ok: false, detail: "Enter an expected recipient before verifying a copied proof." });
+      return;
+    }
+    const expectedMint = permVerifyMint.trim() || undefined;
+    let expectedMinAmount: bigint | undefined;
+    if (permVerifyMinInput.trim()) {
+      const targetDesc = expectedMint
+        ? (mintRegistry[expectedMint] ?? { decimals: 6, symbol: shortMintLabel(expectedMint) })
+        : activeDescriptor;
+      try {
+        expectedMinAmount = parseStrictWebAmount(permVerifyMinInput.trim(), targetDesc.decimals);
+      } catch (e) {
+        setPermVerifyResult({ ok: false, detail: e instanceof Error ? e.message : "Invalid expected minimum amount." });
+        return;
+      }
+    }
+    setPermVerifyBusy(true);
+    setPermVerifyResult(null);
+    try {
+      await yieldToPaint();
+      const { prover } = await loadVerifiedProver();
+      const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+      const res = await verifyPermissionEnvelopeAgainstRpc({
+        envelope: raw,
+        rpc,
+        prover,
+        expectedRecipient,
+        expectedPurpose: permVerifyPurpose.trim() || undefined,
+        expectedProgramId: AUDREN.programId,
+        expectedCluster: cluster,
+        expectedMint,
+        expectedMinAmount,
+      });
+      const verifiedMintDesc = res.grant
+        ? (mintRegistry[res.grant.mint] ?? { symbol: shortMintLabel(res.grant.mint), decimals: 6 })
+        : null;
+      const verifiedSummary =
+        res.grant && verifiedMintDesc
+          ? `Verified terms: >= ${formatTokenAmount(res.grant.minAmount, verifiedMintDesc.decimals, verifiedMintDesc.decimals)} ${verifiedMintDesc.symbol} (${shortMintLabel(res.grant.mint)}) for "${res.grant.recipient}" (${res.grant.purpose}).`
+          : "";
+      setPermVerifyResult({
+        ok: res.ok,
+        detail: res.ok
+          ? `Verified directly against finalized Solana ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} PoolState + SysvarClock (zero Gateway). ${verifiedSummary}`
+          : `Rejected (${res.code ?? "invalid"}): ${res.reason ?? "Verification failed"}`,
+        chainSlot: res.chainSlot !== undefined ? res.chainSlot.toString() : undefined,
+        chainUnixTime: res.chainUnixTimestamp !== undefined ? new Date(res.chainUnixTimestamp * 1000).toISOString() : undefined,
+      });
+    } catch (err) {
+      setPermVerifyResult({
+        ok: false,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setPermVerifyBusy(false);
     }
   }
 
@@ -6450,45 +6705,47 @@ export function DemoExperience() {
     } else if (kind === "revoke") {
       // Stage revocation on cloned controller/verifier FIRST and persist durably BEFORE mutating live
       // session or displaying `Revoked` so full storage quota fails closed honestly!
+      // Offline synthetic demos stay strictly in-memory and never touch localStorage or wallet backups.
       const revokeTs = startSess.nowSec + 10;
-      const clonedCtrl = WalletPermissionController.importState(startSess.controller.exportState());
-      const clonedVer = PermissionProofVerifier.importState(startSess.verifier.exportState());
-      clonedCtrl.revokeGrant(startSess.grantId, revokeTs);
-      clonedVer.revokeGrant(startSess.grantId, revokeTs);
-      const revokedDraft = {
-        controller: clonedCtrl.exportState(),
-        verifier: clonedVer.exportState(),
-      };
-      const permStorage = activeStorage();
-      const grantIdHex = bytesToHex(startSess.grantId);
-      if (permStorage) {
-        // Persist the requested revocation's permanent tombstone FIRST (before any epoch per-grant write)
-        // so the user's clicked revocation always claims the first available quota slot!
-        const persistedTombstone = writePermissionRevocation(permStorage, grantIdHex, revokeTs);
-        if (!persistedTombstone) {
-          setPermError(
-            "Browser storage is full — this revocation could not be saved to disk. Free browser storage space and click Revoke permission again.",
-          );
-          return;
+      if (startSess.isLiveVault) {
+        const clonedCtrl = WalletPermissionController.importState(startSess.controller.exportState());
+        const clonedVer = PermissionProofVerifier.importState(startSess.verifier.exportState());
+        clonedCtrl.revokeGrant(startSess.grantId, revokeTs);
+        clonedVer.revokeGrant(startSess.grantId, revokeTs);
+        const revokedDraft = {
+          controller: clonedCtrl.exportState(),
+          verifier: clonedVer.exportState(),
+        };
+        const permStorage = activeStorage();
+        const grantIdHex = bytesToHex(startSess.grantId);
+        if (permStorage) {
+          const persistedTombstone = writePermissionRevocation(permStorage, grantIdHex, revokeTs);
+          if (!persistedTombstone) {
+            setPermError(
+              "Browser storage is full — this revocation could not be saved to disk. Free browser storage space and click Revoke permission again.",
+            );
+            return;
+          }
+        } else {
+          const globalLs = getSafeLocalStorage();
+          if (globalLs) writePermissionRevocation(globalLs, grantIdHex, revokeTs);
         }
-      } else {
-        // Session-only mode: still best-effort persist the global revocation tombstone if storage is writable!
-        const globalLs = getSafeLocalStorage();
-        if (globalLs) writePermissionRevocation(globalLs, grantIdHex, revokeTs);
-      }
-      const mergedRevoked = permStorage
-        ? (mergePermissionStates(
-            readPermsForEpoch<typeof revokedDraft>(permStorage, journalEpochRef.current),
-            revokedDraft,
-          ) ?? revokedDraft)
-        : (mergePermissionStates(savedPermStateRef.current, revokedDraft) ?? revokedDraft);
-      if (permStorage) {
-        writePermsForEpoch({
-          storage: permStorage,
-          epoch: journalEpochRef.current,
-          perms: mergedRevoked,
-          expectedSeedHex: startSeedHex,
-        });
+        const mergedRevoked = permStorage
+          ? (mergePermissionStates(
+              readPermsForEpoch<typeof revokedDraft>(permStorage, journalEpochRef.current),
+              revokedDraft,
+            ) ?? revokedDraft)
+          : (mergePermissionStates(savedPermStateRef.current, revokedDraft) ?? revokedDraft);
+        if (permStorage) {
+          writePermsForEpoch({
+            storage: permStorage,
+            epoch: journalEpochRef.current,
+            perms: mergedRevoked,
+            expectedSeedHex: startSeedHex,
+          });
+        }
+        savedPermStateRef.current = mergedRevoked;
+        setSavedPermState(mergedRevoked);
       }
       setPermError(null);
       startSess.controller.revokeGrant(startSess.grantId, revokeTs);
@@ -6508,8 +6765,6 @@ export function DemoExperience() {
       label = "Next check after instant permission revocation";
       outcome = r.ok ? "Unexpectedly allowed" : `Blocked (${r.code}) ✓`;
       ok = !r.ok;
-      savedPermStateRef.current = mergedRevoked;
-      setSavedPermState(mergedRevoked);
     }
 
     const updatedSess = { ...startSess, revoked, checks: [...startSess.checks, { label, outcome, ok }] };
@@ -6531,18 +6786,22 @@ export function DemoExperience() {
           <header className="demo-header">
             <div>
               <h1>
-                {mode === "permissions"
-                  ? "Proof permissions"
-                  : mode === "sandbox"
-                    ? "Free sandbox"
-                    : "Audren wallet"}
+                {!modeResolved
+                  ? "Audren"
+                  : mode === "permissions"
+                    ? "Proof permissions"
+                    : mode === "sandbox"
+                      ? "Free sandbox"
+                      : "Audren wallet"}
               </h1>
               <p>
-                {mode === "wallet"
-                  ? "Shield SOL or tokens, send privately, pay $5 for coffee for ~$0.001, or swap through Solana DeFi. Syncs automatically."
-                  : mode === "permissions"
-                    ? "Control who can verify your balance, how often, and for how long—without sharing your wallet or permanent viewing key."
-                    : "Generate real post-quantum proofs and tap an Everyday Spending Card locally in your browser—no wallet required."}
+                {!modeResolved
+                  ? "Loading the requested workspace…"
+                  : mode === "wallet"
+                    ? "Shield SOL or tokens, send privately, load an Everyday Spending Card, or inspect DeFi escrow routing. Syncs directly from Solana."
+                    : mode === "permissions"
+                      ? "Control who can verify your balance, how often, and for how long—verified directly against Solana state & Clock without sharing your keys."
+                      : "Generate real post-quantum proofs, test a local Spending Card signature, and run hybrid PQ contact channels in your browser—no wallet or network requests required."}
               </p>
             </div>
             <div className="demo-mode-tabs" role="group" aria-label="App mode">
@@ -6556,9 +6815,12 @@ export function DemoExperience() {
                 <button
                   key={id}
                   type="button"
-                  aria-pressed={mode === id}
-                  className={`demo-mode-tab ${mode === id ? "is-active" : ""}`}
-                  onClick={() => setMode(id)}
+                  aria-pressed={modeResolved && mode === id}
+                  className={`demo-mode-tab ${modeResolved && mode === id ? "is-active" : ""}`}
+                  onClick={() => {
+                    setMode(id);
+                    setModeResolved(true);
+                  }}
                 >
                   <Icon size={15} aria-hidden="true" /> {label}
                 </button>
@@ -6566,8 +6828,15 @@ export function DemoExperience() {
             </div>
           </header>
 
+          {!modeResolved && (
+            <div className="lv-shell" role="status" aria-live="polite" style={{ paddingBlock: 40, textAlign: "center", color: "var(--muted)" }}>
+              <Loader2 size={18} className="spin" style={{ display: "inline", verticalAlign: "middle", marginRight: 8 }} />
+              Loading workspace…
+            </div>
+          )}
+
           {/* ==================== MODE 1: LIVE WALLET ==================== */}
-          {mode === "wallet" && (
+          {modeResolved && mode === "wallet" && (
             <div className="lv-shell">
               {/* Calm Top Bar: Cluster switch + Automatic Live Status + Wallet Connect */}
               <div className="lv-topbar">
@@ -6756,6 +7025,30 @@ export function DemoExperience() {
                 </div>
               )}
 
+              {/* Mobile quick-jump bar so Deposit/Send/Card/Exit are 1 tap away on narrow screens */}
+              <div className="lv-mobile-jump" role="navigation" aria-label="Jump to wallet actions">
+                {(
+                  [
+                    ["deposit", "Deposit"],
+                    ["send", "Send"],
+                    ["card", "Card"],
+                    ["exit", "Exit"],
+                  ] as const
+                ).map(([tabId, lbl]) => (
+                  <button
+                    key={tabId}
+                    type="button"
+                    className={`lv-mini-btn ${walletTab === tabId ? "is-active" : ""}`}
+                    onClick={() => {
+                      setWalletTab(tabId);
+                      document.getElementById("wallet-actions")?.scrollIntoView({ behavior: "auto", block: "start" });
+                    }}
+                  >
+                    {lbl} ↓
+                  </button>
+                ))}
+              </div>
+
               {/* 2-Column Swiss Ledger Workspace */}
               <div className="lv-workspace">
                 {/* LEFT STICKY CARD: Shielded Balances, Everyday Card, Receive Address & Progressive Drawers */}
@@ -6933,8 +7226,8 @@ export function DemoExperience() {
                         <span className="lv-row-title">Everyday Spending Card</span>
                         <span>
                           {strangerView
-                            ? "Independent hash-based card · unlinked to Vault"
-                            : "Any Classic SPL token · 1,024 spends · ~$0.001 / tap"}
+                            ? "Independent hash-based card · unlinked to Vault on-chain"
+                            : "Any Classic SPL token · 1,024 one-time taps · 1 TX"}
                         </span>
                       </div>
                       <button
@@ -6987,7 +7280,8 @@ export function DemoExperience() {
                       </summary>
                       <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
                         <p className="lv-receipt-copy">
-                          One 32-byte seed restores your Vault, contact channels, and Spending Cards directly from Solana on any device.
+                          <strong>Recovery seed alone</strong> restores spendable Vault balances, incoming notes, spent marks (via fee-free Solana RPC reads), and your Spending Card sweep rights (executing <code>0x16 EmergencySweepCard</code> is a signed Solana transaction).{" "}
+                          <strong>Export an encrypted backup</strong> to also preserve saved outgoing contact channels (for cheaper repeat sends), receipts, pending operation records, permissions, and Card signing state.
                         </p>
                         <div className="lv-addr-row">
                           <code className="mono">{shortHash(seedHex, 12, 10)}</code>
@@ -7176,7 +7470,7 @@ export function DemoExperience() {
                 </section>
 
                 {/* RIGHT ACTION WORKBENCH: 5 Crisp Tabs (Deposit · Send · Card · Swap · Exit) */}
-                <section className="lv-card lv-simple-action">
+                <section id="wallet-actions" className="lv-card lv-simple-action">
                   <div
                     className="lv-verb-tabs"
                     role="tablist"
@@ -7186,8 +7480,8 @@ export function DemoExperience() {
                       [
                         ["deposit", "Deposit", "Any token", ArrowDownToLine],
                         ["send", "Send", "Private pay", Send],
-                        ["card", "Card", "$0.001 tap", CreditCard],
-                        ["swap", "Swap", "DeFi escrow", ArrowLeftRight],
+                        ["card", "Card", "1-TX tap", CreditCard],
+                        ["swap", "Swap", "SDK / CPI", ArrowLeftRight],
                         ["exit", "Exit", "Withdraw", ArrowUpFromLine],
                       ] as const
                     ).map(([id, title, sub, Icon]) => (
@@ -7519,7 +7813,7 @@ export function DemoExperience() {
                         />
                         {savedSendChannel && (
                           <span className="sb-confirmed-pill" style={{ alignSelf: "flex-start", marginTop: 4 }}>
-                            Saved contact channel · 13 B repeat memo (~86% cheaper)
+                            Saved contact channel · 13 B repeat memo (skips 1,120 B handshake)
                           </span>
                         )}
                         {(() => {
@@ -7557,25 +7851,60 @@ export function DemoExperience() {
                               <span style={{ flex: 1 }}>
                                 <strong>{quoteError.code}:</strong> {quoteError.message}
                               </span>
-                              <button
-                                type="button"
-                                className="lv-mini-btn is-active"
-                                onClick={() => setSubmissionMode("direct")}
-                              >
-                                Pay network fees yourself (Direct Self-Pay)
-                              </button>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn"
+                                  onClick={() => {
+                                    setQuoteError(null);
+                                    setQuoteRefreshTick((t) => t + 1);
+                                  }}
+                                >
+                                  Retry quote
+                                </button>
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  onClick={() => setSubmissionMode("direct")}
+                                >
+                                  Pay network fees yourself (Direct Self-Pay)
+                                </button>
+                              </div>
                             </div>
                           )}
 
-                          {submissionMode !== "direct" && activeSendFeePreview ? (
+                          {submissionMode !== "direct" && activeSendFeePreview ? (() => {
+                            const sendSecLeft = activeSendFeePreview.expiresAtMs
+                              ? Math.max(0, Math.ceil((activeSendFeePreview.expiresAtMs - quoteNowMs) / 1000))
+                              : null;
+                            const sendExpired = sendSecLeft !== null && sendSecLeft <= 0;
+                            const isSponsoredSend = activeSendFeePreview.feeLam === 0n;
+                            return (
                             <div className="lv-quote-card">
                               <div className="lv-quote-head">
                                 <span>
                                   {sendRoutePlan?.route === "consolidate_first"
                                     ? "Note consolidation needed"
-                                    : "Live private send plan"}
+                                    : sendRoutePlan?.route === "insufficient_balance"
+                                      ? "Insufficient shielded balance"
+                                      : "Live private send quote"}
                                 </span>
-                                <span className="mono">{activeGatewayHost}</span>
+                                <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                  {activeGatewayHost}
+                                  {sendExpired ? (
+                                    <span style={{ color: "var(--vermilion)" }}>· Expired</span>
+                                  ) : sendSecLeft !== null ? (
+                                    <span>· {sendSecLeft}s</span>
+                                  ) : null}
+                                  <button
+                                    type="button"
+                                    className="lv-inline-link"
+                                    style={{ fontSize: 11 }}
+                                    onClick={() => setQuoteRefreshTick((t) => t + 1)}
+                                  >
+                                    Refresh
+                                  </button>
+                                </span>
                               </div>
                               <div className="lv-quote-pair">
                                 <div>
@@ -7585,9 +7914,15 @@ export function DemoExperience() {
                                   </span>
                                 </div>
                                 <div>
-                                  <span>Quoted fee ({activeSendFeePreview.kemCount > 0 ? "1st contact" : "repeat/self"})</span>
+                                  <span>
+                                    {isSponsoredSend
+                                      ? "Sponsored fee (0 user fee)"
+                                      : `Gateway fee (${activeSendFeePreview.kemCount > 0 ? "1st contact · new channel" : "repeat/self"})`}
+                                  </span>
                                   <span className="lv-quote-val mono">
-                                    {formatTokenAmount(activeSendFeePreview.feeLam, activeDescriptor.decimals, activeDescriptor.decimals)} {activeDescriptor.symbol}
+                                    {isSponsoredSend
+                                      ? `0 ${activeDescriptor.symbol}`
+                                      : `${formatTokenAmount(activeSendFeePreview.feeLam, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}`}
                                   </span>
                                 </div>
                                 <div>
@@ -7595,12 +7930,20 @@ export function DemoExperience() {
                                   <span className="lv-quote-val is-pine mono">
                                     {sendRoutePlan?.selection.ok
                                       ? `${formatTokenAmount(sendRoutePlan.selection.change, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}`
-                                      : "Auto"}
+                                      : "—"}
                                   </span>
                                 </div>
                               </div>
+                              <p className="lv-quote-loading" style={{ marginTop: 6, marginBottom: 0 }}>
+                                {sendExpired
+                                  ? "This quote expired — click Refresh (or click Send to load and review the updated fee before submitting)."
+                                  : isSponsoredSend
+                                    ? "Sponsored by gateway (0 token fee on-chain — token mint is not exposed by a relay fee transfer)."
+                                    : `Paid in ${activeDescriptor.symbol} (${activeSendFeePreview.pricingMode ?? "cost-recovery"}${activeSendFeePreview.pricingSource ? ` · ${activeSendFeePreview.pricingSource}` : ""}). Because a token relay fee settles on-chain, the fee mint, fee amount, and gateway fee account are public on Solana while recipient and transfer amount stay hidden.`}
+                              </p>
                             </div>
-                          ) : quotingFee && submissionMode !== "direct" ? (
+                            );
+                          })() : quotingFee && submissionMode !== "direct" ? (
                             <p className="lv-quote-loading">Fetching live network &amp; relay quote…</p>
                           ) : null}
 
@@ -7611,7 +7954,23 @@ export function DemoExperience() {
                           )}
 
                           {sendRoutePlan && (
-                            <p className="lv-quote-loading">{sendRoutePlan.summary} {sendRoutePlan.privacyNote}</p>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                              <p className="lv-quote-loading" style={{ margin: 0 }}>{sendRoutePlan.summary} {sendRoutePlan.privacyNote}</p>
+                              {sendRoutePlan.route === "consolidate_first" && (
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  style={{ alignSelf: "flex-start" }}
+                                  onClick={() => {
+                                    setTransferRecipientInput("");
+                                    setSendAmountInput("");
+                                    setLiveError(null);
+                                  }}
+                                >
+                                  Prepare 1-step private merge (2 largest notes)
+                                </button>
+                              )}
+                            </div>
                           )}
 
                           {parsedSendState && !parsedSendState.ok && (
@@ -7629,6 +7988,9 @@ export function DemoExperience() {
                               !validLiveSync ||
                               validLiveSync.poolPauseState >= 1 ||
                               sendRoutePlan?.route === "blocked" ||
+                              sendRoutePlan?.route === "insufficient_balance" ||
+                              sendRoutePlan?.route === "consolidate_first" ||
+                              (submissionMode !== "direct" && quoteError !== null) ||
                               (parsedSendState !== null && !parsedSendState.ok) ||
                               (transferRecipientInput.trim().length > 0 && !parsedSendState?.ok)
                             }
@@ -7666,47 +8028,73 @@ export function DemoExperience() {
                     </div>
                   )}
 
-                  {/* TAB: EVERYDAY $0.001 SPENDING CARD */}
+                  {/* TAB: EVERYDAY SPENDING CARD */}
                   {walletTab === "card" && (
                     <div className="lv-simple-body">
                       <div className="lv-field-block">
-                        <h3 className="demo-step">Everyday Spending Card · ~$0.001 per tap</h3>
+                        <h3 className="demo-step">Everyday Spending Card · 1-TX hash-locked checkout</h3>
                         <p className="lv-receipt-copy">
-                          Load pocket money once from your Vault onto a hash-based card (1,024 one-time RFC 8554{" "}
-                          <code>LMS_H10</code> spends, 1 Solana transaction, zero pool page growth). Your main Vault stays completely separate, and your recovery seed can sweep unused funds back if you lose your phone.
+                          Load pocket money once from your Vault onto a dedicated Card account (1,024 one-time RFC 8554{" "}
+                          <code>LMS_SHA256_M32_H10</code> + <code>LMOTS_SHA256_N32_W4</code> signatures, 1 Solana transaction per tap, 0 B pool page growth). Card checkout amounts and merchant addresses are <strong>public on Solana</strong>, while your main Vault stays separate and your recovery seed can sweep unused Card funds back via <code>0x16 EmergencySweepCard</code>.
                         </p>
                       </div>
 
                       {walletInfo && (
                         <div className="lv-quote-card">
                           <div className="lv-quote-head">
-                            <span>Card #0 (derived from your seed)</span>
-                            <span className="mono">
-                              {cardState ? `Spend #${cardState.q} / 1,024` : "1,024 spends ready"}
-                            </span>
+                            <span>Your production Card #0 (derived from recovery seed)</span>
+                            <span className="mono">1,024 one-time positions</span>
                           </div>
                           <div className="lv-quote-pair">
                             <div>
-                              <span>Card PDA</span>
+                              <span>Card #0 PDA</span>
                               <span className="lv-quote-val mono">{shortHash(walletInfo.card0Pda, 8, 6)}</span>
                             </div>
                             <div>
-                              <span>Typical tap cost</span>
-                              <span className="lv-quote-val is-pine mono">~$0.001 · 1 TX</span>
+                              <span>Network execution</span>
+                              <span className="lv-quote-val mono">5,000 lamports base + priority</span>
+                            </div>
+                            <div>
+                              <span>Live Gateway tap quote ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})</span>
+                              <span className="lv-quote-val is-pine mono">
+                                {cardPricing.loading
+                                  ? "Fetching…"
+                                  : cardPricing.pricing?.cardPayUsdc
+                                    ? cardPricing.pricing.cardPayUsdc.feeMint === WSOL_MINT
+                                      ? `${formatTokenAmount(BigInt(cardPricing.pricing.cardPayUsdc.totalFeeAtomic), cardPricing.pricing.cardPayUsdc.mintDecimals, 6)} SOL · 1 TX`
+                                      : `${formatUsdcFee(cardPricing.pricing.cardPayUsdc)} · 1 TX`
+                                    : "Live quote unavailable · 1 TX"}
+                              </span>
                             </div>
                           </div>
+                          <p className="lv-quote-loading" style={{ marginTop: 6, marginBottom: 0 }}>
+                            Real on-chain Card setup (<code>0x12 InitCard</code>), Vault funding (<code>0x0A</code>), and taps (<code>0x13 CardPay</code>) run via <code>@audren-xyz/sdk</code>, CLI, or raw Solana instructions. The button below runs an isolated local cryptographic demo only.
+                          </p>
                         </div>
                       )}
 
-                      <button type="button" className="btn-primary lv-submit-btn" onClick={() => void runSpendingCardTap()}>
-                        <CreditCard size={15} /> Test a $5.00 coffee tap locally (real LMS_H10)
-                      </button>
-
-                      {cardState && (
-                        <div className="lv-receipt-verdict is-valid">
-                          <strong>Tap #{cardState.q} verified</strong> ({cardState.coffeeUsdc}, {cardState.sigLen.toLocaleString()} B hash signature) · Amount tamper rejected ✓ · Nonce replay rejected ✓
+                      <div className="lv-quote-card" style={{ borderStyle: "dashed" }}>
+                        <div className="lv-quote-head">
+                          <span>Local cryptographic demo · isolated ephemeral key</span>
+                          <span className="mono">
+                            {demoCardState ? `Demo tap #${demoCardState.q + 1} / 1,024 (q = ${demoCardState.q})` : "0 demo taps · no real funds"}
+                          </span>
                         </div>
-                      )}
+                        <p className="lv-receipt-copy" style={{ marginBottom: 8 }}>
+                          Uses a separate ephemeral demo keypair strictly in memory — sends no Solana transaction and <strong>never consumes or touches your real Card #0 signing state</strong>.
+                        </p>
+                        <button type="button" className="btn-primary lv-submit-btn" onClick={runLocalCardDemoTap}>
+                          <CreditCard size={15} /> Test a $5.00 tap locally (isolated demo key · RFC 8554 LMS_H10)
+                        </button>
+                      </div>
+
+                      <div role="status" aria-live="polite">
+                        {demoCardState && (
+                          <div className="lv-receipt-verdict is-valid">
+                            <strong>Local demo tap #{demoCardState.q + 1} (q = {demoCardState.q}) verified</strong> ({demoCardState.coffeeUsdc}, {demoCardState.sigLen.toLocaleString()} B hash signature · isolated demo key, no Mainnet tx) · Amount tamper rejected ✓ · Nonce replay rejected ✓
+                          </div>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -7714,9 +8102,9 @@ export function DemoExperience() {
                   {walletTab === "swap" && (
                     <div className="lv-simple-body">
                       <div className="lv-field-block">
-                        <h3 className="demo-step">Atomic DeFi via 16 shared escrows</h3>
+                        <h3 className="demo-step">Atomic DeFi via 16 shared escrows (SDK &amp; Program CPI)</h3>
                         <p className="lv-receipt-copy">
-                          Spend a shielded note into one of 16 shared escrow shards, swap on any Solana venue with strict minimum output, and shield the proceeds directly into a fresh private note—or swap pocket amounts in 1 TX from your Spending Card.
+                          <strong>Web app status:</strong> In-browser swap execution is not yet wired in this web wallet (for either unfunded or funded accounts). Atomic <code>0x0A ExecViaEscrow</code> swaps are live on Mainnet today via <code>@audren-xyz/sdk</code> (<code>AudrenSwapRouter</code>) and Solana program CPI.
                         </p>
                       </div>
 
@@ -7728,7 +8116,7 @@ export function DemoExperience() {
                         <p className="lv-quote-loading">
                           Supported adapters in the optional SDK (or wire any Solana router directly via{" "}
                           <code>0x0A ExecViaEscrow</code>):{" "}
-                          <strong>{SUPPORTED_AGGREGATORS.join(" · ")} · Kamino Lending</strong>.
+                          <strong>{SUPPORTED_AGGREGATORS.join(" · ")} · Kamino Lending</strong>. Observers see the escrow shard, router, token pair, and traded amounts on Solana, while the pool hides cryptographically which shielded note funded the trade or owns the output (subject to timing/amount side channels).
                         </p>
                       </div>
 
@@ -7898,13 +8286,25 @@ export function DemoExperience() {
                                 <strong>{quoteError.code}:</strong> {quoteError.message}
                               </span>
                               {submissionMode !== "direct" && (
-                                <button
-                                  type="button"
-                                  className="lv-mini-btn is-active"
-                                  onClick={() => setSubmissionMode("direct")}
-                                >
-                                  Pay network fees yourself (Direct Self-Pay)
-                                </button>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                  <button
+                                    type="button"
+                                    className="lv-mini-btn"
+                                    onClick={() => {
+                                      setQuoteError(null);
+                                      setQuoteRefreshTick((t) => t + 1);
+                                    }}
+                                  >
+                                    Retry quote
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="lv-mini-btn is-active"
+                                    onClick={() => setSubmissionMode("direct")}
+                                  >
+                                    Pay network fees yourself (Direct Self-Pay)
+                                  </button>
+                                </div>
                               )}
                             </div>
                           )}
@@ -7920,6 +8320,11 @@ export function DemoExperience() {
                               ? activeExitPlan.plan.selection.selected.length
                               : 0;
                             const untouchedCount = Math.max(0, activeNotes.length - selCount);
+                            const exitSecLeft = activeExitPlan.quote.expiresAtMs
+                              ? Math.max(0, Math.ceil((activeExitPlan.quote.expiresAtMs - quoteNowMs) / 1000))
+                              : null;
+                            const exitExpired = exitSecLeft !== null && exitSecLeft <= 0;
+                            const isSponsoredExit = activeExitPlan.feeAmt === 0n;
                             return (
                               <div className="lv-quote-card">
                                 <div className="lv-quote-head">
@@ -7929,7 +8334,7 @@ export function DemoExperience() {
                                         ? "Exact-amount payout + private change"
                                         : "Exact-amount payout via escrow"
                                       : activeExitPlan.route === "full_exit"
-                                        ? "Atomic Full Exit estimate"
+                                        ? "Atomic Full Exit quote"
                                         : activeExitPlan.route === "blocked"
                                           ? "Withdrawal paused / unavailable"
                                           : activeExitPlan.route === "consolidate_first"
@@ -7938,7 +8343,22 @@ export function DemoExperience() {
                                               ? "Amount too small after fees"
                                               : "Insufficient balance for withdrawal"}
                                   </span>
-                                  <span className="mono">{activeGatewayHost}</span>
+                                  <span className="mono" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                    {activeGatewayHost}
+                                    {exitExpired ? (
+                                      <span style={{ color: "var(--vermilion)" }}>· Expired</span>
+                                    ) : exitSecLeft !== null ? (
+                                      <span>· {exitSecLeft}s</span>
+                                    ) : null}
+                                    <button
+                                      type="button"
+                                      className="lv-inline-link"
+                                      style={{ fontSize: 11 }}
+                                      onClick={() => setQuoteRefreshTick((t) => t + 1)}
+                                    >
+                                      Refresh
+                                    </button>
+                                  </span>
                                 </div>
                                 {isRunnableExit ? (
                                   <>
@@ -7954,10 +8374,14 @@ export function DemoExperience() {
                                       </div>
                                       <div>
                                         <span>
-                                          Sponsored fee{activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                          {isSponsoredExit
+                                            ? "Sponsored (0 user fee)"
+                                            : `Gateway relay fee${activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}`}
                                         </span>
                                         <span className="lv-quote-val mono">
-                                          {formatTokenAmount(activeExitPlan.feeAmt, prec, prec)} {activeDescriptor.symbol}
+                                          {isSponsoredExit
+                                            ? `0 ${activeDescriptor.symbol}`
+                                            : `${formatTokenAmount(activeExitPlan.feeAmt, prec, prec)} ${activeDescriptor.symbol}`}
                                         </span>
                                       </div>
                                       <div>
@@ -7967,6 +8391,11 @@ export function DemoExperience() {
                                         </span>
                                       </div>
                                     </div>
+                                    {exitExpired && (
+                                      <p className="lv-quote-loading" style={{ marginTop: 6, marginBottom: 0, color: "var(--vermilion)" }}>
+                                        Quote expired — click Refresh (or click Withdraw to load and confirm the updated quote before signing).
+                                      </p>
+                                    )}
                                     {untouchedCount > 0 && (
                                       <p className="lv-quote-loading" style={{ marginTop: 6, marginBottom: 0 }}>
                                         Exits {selCount} of {activeNotes.length} shielded notes; your other {untouchedCount} note(s) stay untouched in Vault.
@@ -8132,7 +8561,7 @@ export function DemoExperience() {
           )}
 
           {/* ==================== MODE 2: FIRST-CLASS PROOF PERMISSIONS ==================== */}
-          {mode === "permissions" && (
+          {modeResolved && mode === "permissions" && (
             <div className="lv-shell">
               <div className="lv-workspace">
                 {/* LEFT CARD: Share Proof of Funds Sheet */}
@@ -8170,36 +8599,67 @@ export function DemoExperience() {
                       </div>
                     </div>
 
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 12, alignItems: "end" }}>
-                      <div className="lv-field-block">
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
+                      <div className="lv-field-block" style={{ flex: "1 1 240px", minWidth: 0 }}>
                         <label className="lv-label" htmlFor="perm-min">
-                          Minimum {activeDescriptor.symbol} threshold (exact balance stays hidden)
+                          Minimum {activeDescriptor.symbol} ({activeDescriptor.shortMint}) threshold — exact balance stays hidden
                         </label>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {selectableShieldedMints.map((item) => (
+                          {selectablePermissionMints.map((item) => (
                             <button
                               key={item.mint}
                               type="button"
                               className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
                               onClick={() => {
                                 selectAssetRow(item.mint);
-                                setPermMinInput(item.balance > 0n ? formatTokenAmount(item.balance, item.descriptor.decimals, 4) : "100");
+                                setPermMinInput(
+                                  item.balance > 0n
+                                    ? formatTokenAmount(item.balance, item.descriptor.decimals, item.descriptor.decimals)
+                                    : item.publicBalance > 0n
+                                      ? formatTokenAmount(item.publicBalance, item.descriptor.decimals, item.descriptor.decimals)
+                                      : "1",
+                                );
                               }}
                             >
                               {item.descriptor.symbol}
+                              {item.balance > 0n
+                                ? ` (${formatCompactBalance(item.balance, item.descriptor.decimals, 4)} vault)`
+                                : item.publicBalance > 0n
+                                  ? ` (${formatCompactBalance(item.publicBalance, item.descriptor.decimals, 4)} wallet)`
+                                  : ""}
                             </button>
                           ))}
                           <input
                             id="perm-min"
                             type="text"
                             className="lv-input mono"
-                            style={{ flex: 1, minWidth: 90 }}
+                            style={{ flex: "1 1 110px", minWidth: 110 }}
                             value={permMinInput}
                             onChange={(e) => setPermMinInput(e.target.value)}
                           />
                         </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                          <input
+                            type="text"
+                            className="lv-input mono"
+                            style={{ fontSize: 12, padding: "5px 8px", flex: "1 1 180px", minWidth: 160 }}
+                            value={permCustomMintInput}
+                            onChange={(e) => setPermCustomMintInput(e.target.value)}
+                            placeholder="Use any SPL or Token-2022 mint address…"
+                            aria-label="Add any SPL or Token-2022 mint for proof permission"
+                          />
+                          <button
+                            type="button"
+                            className="lv-mini-btn"
+                            style={{ whiteSpace: "nowrap", flexShrink: 0 }}
+                            disabled={resolvingMint || !permCustomMintInput.trim()}
+                            onClick={() => void handleAddCustomMint(permCustomMintInput)}
+                          >
+                            {resolvingMint ? "…" : "Use mint"}
+                          </button>
+                        </div>
                       </div>
-                      <div className="lv-field-block">
+                      <div className="lv-field-block" style={{ flex: "0 0 auto" }}>
                         <span className="lv-label">Snapshot</span>
                         <div style={{ display: "flex", gap: 6 }}>
                           {(
@@ -8295,6 +8755,31 @@ export function DemoExperience() {
                       </div>
                     </div>
 
+                    {(() => {
+                      const canProveLive =
+                        parsedPermState.ok &&
+                        Boolean(
+                          validLiveSync &&
+                            selectSpendableNotes(validLiveSync.notes, deriveAssetIdKb(activeMint), parsedPermState.amount).ok,
+                        );
+                      return (
+                        <div className="lv-quote-card" style={{ padding: "8px 10px" }}>
+                          <span style={{ fontSize: 12.5 }}>
+                            {canProveLive ? (
+                              <>
+                                <strong>Data source: Live Vault balance</strong> ({formatCompactBalance(activeShieldedBalance, activeDescriptor.decimals, 4)} {activeDescriptor.symbol} shielded on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}). Approving generates and locally verifies a proof against your synced notes (anchored to finalized Solana <code>SysvarClock</code>); use the independent verifier below to check a copied proof directly against live Solana <code>PoolState</code> &amp; <code>SysvarClock</code>.
+                              </>
+                            ) : (
+                              <>
+                                <strong>Data source: Offline sample demo (no live funds)</strong> — your shielded Vault currently holds{" "}
+                                {formatCompactBalance(activeShieldedBalance, activeDescriptor.decimals, 4)} {activeDescriptor.symbol}. Approving builds a simulated demonstration proof so you can test expiry, recipient binding, and revocation without depositing first.
+                              </>
+                            )}
+                          </span>
+                        </div>
+                      );
+                    })()}
+
                     {!parsedPermState.ok && (
                       <div className="lv-error-bar" role="status">
                         <AlertCircle size={15} />
@@ -8381,21 +8866,18 @@ export function DemoExperience() {
                               className="lv-mini-btn"
                               onClick={() => {
                                 const g = permSession.controller.getGrant(permSession.grantId);
-                                if (!g || typeof navigator === "undefined" || !navigator.clipboard) return;
-                                const env = serializeThresholdProof({
-                                  proof: permSession.presentation.proof,
-                                  mint: g.mint,
-                                  cluster: g.cluster,
-                                  programId: g.programId,
-                                  snapshotKind: g.snapshotKind,
-                                  snapshotSlot: permSession.snapshot.slot,
-                                  cmRoot: permSession.snapshot.cmRoot,
-                                  nfRoot: permSession.snapshot.nfRoot,
-                                });
-                                void navigator.clipboard.writeText(JSON.stringify(env, null, 2)).then(() => {
-                                  setPermCopied(true);
-                                  setTimeout(() => setPermCopied(false), 1800);
-                                });
+                                if (!g) return;
+                                const env = serializePermissionPresentation(g, permSession.presentation);
+                                const json = JSON.stringify(env, null, 2);
+                                setPermVerifyInput(json);
+                                setPermVerifyRecipient(g.recipient);
+                                setPermVerifyPurpose(g.purpose);
+                                if (typeof navigator !== "undefined" && navigator.clipboard) {
+                                  void navigator.clipboard.writeText(json).then(() => {
+                                    setPermCopied(true);
+                                    setTimeout(() => setPermCopied(false), 1800);
+                                  });
+                                }
                               }}
                             >
                               {permCopied ? "Copied envelope ✓" : "Copy portable proof (.json)"}
@@ -8403,7 +8885,7 @@ export function DemoExperience() {
                           </div>
                         </div>
 
-                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div role="status" aria-live="polite" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                           {permSession.checks.map((c, idx) => (
                             <div
                               key={`${c.label}-${idx}`}
@@ -8418,18 +8900,97 @@ export function DemoExperience() {
                     )}
 
                     <p className="lv-quote-loading">
-                      <strong>Cryptographic boundary:</strong> Expiration and single-use are enforced by cooperating verifiers; revocation stops all future proofs immediately. Already-copied proofs remain verifiable against their historical snapshot, which is why Audren never shares your permanent viewing key for temporary checks.
+                      <strong>Cryptographic &amp; on-chain clock boundary:</strong> Every timestamp (<code>notBefore</code>, <code>expiresAt</code>, grant window), recipient, purpose, mint, threshold, and nonce is cryptographically bound into the SmallWood+GKR challenge. Any verifier can check proofs directly against Solana’s on-chain <code>PoolState</code> &amp; <code>SysvarClock</code> via RPC with <strong>zero Gateway</strong> — nobody can extend expiry, change recipient/purpose, or pass a live check after funds are spent. Revocation stops all future wallet answers immediately. Because no protocol can erase a copy someone already saw before expiry, never share a permanent viewing key for temporary checks.
                     </p>
 
-                    {/* Progressive Disclosure: Quick 5-Sample Offline Verifier */}
+                    {/* Independent On-Chain Solana Clock + PoolState Verifier (Zero Gateway!) */}
                     <details className="demo-key-details">
-                      <summary>Quick verify preset claims (20 SOL, 10k USDC, dual-asset, Mode 1 receipt)</summary>
+                      <summary>Verify a copied proof directly against Solana PoolState &amp; Clock (no Gateway)</summary>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 10 }}>
+                        <p className="lv-receipt-copy">
+                          Paste any <code>audren-permission-presentation/v1</code> JSON envelope. This reads finalized{" "}
+                          <code>PoolState</code> + <code>SysvarClock</code> directly from Solana RPC (zero Gateway) and rejects expired timestamps, tampered fields, wrong recipients, or spent notes.
+                        </p>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 8 }}>
+                          <input
+                            type="text"
+                            className="lv-input"
+                            value={permVerifyRecipient}
+                            onChange={(e) => setPermVerifyRecipient(e.target.value)}
+                            placeholder="Expected recipient (required)"
+                            aria-label="Expected recipient for verification"
+                          />
+                          <input
+                            type="text"
+                            className="lv-input"
+                            value={permVerifyPurpose}
+                            onChange={(e) => setPermVerifyPurpose(e.target.value)}
+                            placeholder="Expected purpose (optional)"
+                            aria-label="Expected purpose for verification"
+                          />
+                          <input
+                            type="text"
+                            className="lv-input mono"
+                            value={permVerifyMint}
+                            onChange={(e) => setPermVerifyMint(e.target.value)}
+                            placeholder="Expected mint (optional)"
+                            aria-label="Expected mint for verification"
+                          />
+                          <input
+                            type="text"
+                            className="lv-input mono"
+                            value={permVerifyMinInput}
+                            onChange={(e) => setPermVerifyMinInput(e.target.value)}
+                            placeholder="Expected min amount (optional)"
+                            aria-label="Expected minimum amount for verification"
+                          />
+                        </div>
+                        <textarea
+                          rows={3}
+                          className="lv-input mono"
+                          style={{ fontSize: 11.5 }}
+                          value={permVerifyInput}
+                          onChange={(e) => setPermVerifyInput(e.target.value)}
+                          placeholder='Paste audren-permission-presentation/v1 JSON here…'
+                          aria-label="Permission proof JSON envelope"
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={permVerifyBusy || !permVerifyInput.trim()}
+                          onClick={() => void runVerifyCopiedPermissionEnvelope()}
+                        >
+                          {permVerifyBusy ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
+                          {permVerifyBusy ? "Checking Solana PoolState & Clock…" : `Verify against live ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} Clock & PoolState`}
+                        </button>
+                        <div role="status" aria-live="polite">
+                          {permVerifyResult && (
+                            <div className={`lv-receipt-verdict ${permVerifyResult.ok ? "is-valid" : "is-forged"}`}>
+                              {permVerifyResult.detail}
+                              {permVerifyResult.chainSlot && (
+                                <span className="mono" style={{ display: "block", fontSize: 11.5, marginTop: 4 }}>
+                                  Solana SysvarClock: slot {permVerifyResult.chainSlot} · {permVerifyResult.chainUnixTime}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </details>
+
+                    {/* Progressive Disclosure: Offline Synthetic Fixture Demo (clearly separated from live wallet!) */}
+                    <details className="demo-key-details">
+                      <summary>Offline synthetic fixture demos (simulated notes — not your live wallet)</summary>
                       <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 10 }}>
+                        <p className="lv-quote-loading" style={{ margin: 0 }}>
+                          <strong>Synthetic offline demo:</strong> Runs real SmallWood+GKR WebAssembly math on locally generated fixture notes (e.g. 42.8 SOL / 18,400 USDC) without touching your connected wallet, live balances, or custom rule fields above.
+                        </p>
                         <div className="lv-quick-pills">
                           {HOLDINGS_SAMPLES.map((item, i) => (
                             <button
                               key={item.id}
                               type="button"
+                              disabled={verifyingHoldings}
                               className={`lv-quick-pill ${sampleIdx === i ? "is-active" : ""}`}
                               onClick={() => {
                                 setSampleIdx(i);
@@ -8441,7 +9002,7 @@ export function DemoExperience() {
                           ))}
                         </div>
                         <p className="lv-receipt-copy">
-                          <strong>{activeSample.claimedMin}</strong> — {activeSample.summary}
+                          <strong>Synthetic fixture ({activeSample.claimedMin})</strong> — {activeSample.summary}
                         </p>
                         <button
                           type="button"
@@ -8450,19 +9011,26 @@ export function DemoExperience() {
                           onClick={() => void runRealHoldingsVerification(activeSample)}
                         >
                           {verifyingHoldings ? <Loader2 size={14} className="spin" /> : <ShieldCheck size={14} />}
-                          {verifyingHoldings ? "Proving & verifying…" : `Run real WASM check (${activeSample.label})`}
+                          {verifyingHoldings
+                            ? "Proving & verifying locally (may take a few seconds)…"
+                            : `Run offline fixture check (${activeSample.label})`}
                         </button>
-                        {holdingsResult && (
-                          <div className={`lv-receipt-verdict ${holdingsResult.ok ? "is-valid" : "is-forged"}`}>
-                            {holdingsResult.ok ? (
-                              <Check size={13} style={{ display: "inline", verticalAlign: "middle" }} />
-                            ) : (
-                              <X size={13} style={{ display: "inline", verticalAlign: "middle" }} />
-                            )}{" "}
-                            {holdingsResult.detail} ({holdingsResult.proveMs.toFixed(1)} ms ·{" "}
-                            {holdingsResult.proofBytes.toLocaleString()} B)
-                          </div>
-                        )}
+                        <div role="status" aria-live="polite">
+                          {verifyingHoldings && (
+                            <div className="lv-quote-loading">Generating SmallWood+GKR WebAssembly proof locally…</div>
+                          )}
+                          {holdingsResult && (
+                            <div className={`lv-receipt-verdict ${holdingsResult.ok ? "is-valid" : "is-forged"}`}>
+                              {holdingsResult.ok ? (
+                                <Check size={13} style={{ display: "inline", verticalAlign: "middle" }} />
+                              ) : (
+                                <X size={13} style={{ display: "inline", verticalAlign: "middle" }} />
+                              )}{" "}
+                              {holdingsResult.detail} ({holdingsResult.proveMs.toFixed(1)} ms ·{" "}
+                              {holdingsResult.proofBytes.toLocaleString()} B)
+                            </div>
+                          )}
+                        </div>
                       </div>
                     </details>
                   </div>
@@ -8472,14 +9040,14 @@ export function DemoExperience() {
           )}
 
           {/* ==================== MODE 3: ZERO-WALLET SANDBOX ==================== */}
-          {mode === "sandbox" && (
+          {modeResolved && mode === "sandbox" && (
             <div className="lv-shell">
               <div className="lv-workspace">
                 {/* LEFT CARD: Temporary Private Vault with 1-Click Public/Private Flip */}
                 <section className={`lv-card lv-private-card ${sandboxPublicView ? "is-stranger" : ""}`}>
                   <div className="lv-card-head">
                     <span className="lv-ledger-kicker is-ok">
-                      {sandboxPublicView ? "What Solana observers see" : "Temporary sandbox vault"}
+                      {sandboxPublicView ? "What Solana observers see" : "Isolated sandbox demo"}
                     </span>
                     <button
                       type="button"
@@ -8495,14 +9063,14 @@ export function DemoExperience() {
                   <div className="lv-simple-body">
                     <p className="lv-receipt-copy">
                       {sandboxPublicView
-                        ? "On Solana, observers only see sealed commitments, spent marks, and encrypted 13-byte memos—never your Audren address, token, or private transfer amount."
-                        : "Your temporary post-quantum keys are ready in this browser. Nothing touches real funds and zero setup download is required."}
+                        ? "In a zero-fee / direct private send, Solana observers see sealed commitments, spent marks, and encrypted 13-byte memos—not your recipient or amount. When a Gateway charges a token relay fee on-chain, the fee mint, fee amount, and fee account are also public."
+                        : "Runs strictly offline on ephemeral in-memory demo keys. Makes zero Gateway or Solana RPC calls, touches zero real wallet keys or funds, and loads only the integrity-checked 421 KB WebAssembly prover."}
                     </p>
 
                     <div className="sb-mini-proof is-dark-proof">
                       <div className="sb-mini-proof-top">
-                        <span className="mono">Sample private note</span>
-                        <span className="sb-confirmed-pill mono">Ready</span>
+                        <span className="mono">Synthetic local demo note (0 fee)</span>
+                        <span className="sb-confirmed-pill mono">Local only</span>
                       </div>
                       {sandboxPublicView ? (
                         <p className="mono">
@@ -8511,32 +9079,30 @@ export function DemoExperience() {
                         </p>
                       ) : (
                         <p>
-                          Private balance: <span className="lv-strong">2.0000 SOL</span> · Ready to pay{" "}
-                          <span className="lv-strong">1.25 SOL</span> to Bob with{" "}
+                          Synthetic note: <span className="lv-strong">2.0000 SOL</span> · Demo split (0 fee):{" "}
+                          <span className="lv-strong">1.25 SOL</span> to Bob +{" "}
                           <span className="lv-strong">0.75 SOL</span> private change.
                         </p>
                       )}
                     </div>
 
-                    {walletInfo && (
-                      <details className="demo-key-details">
-                        <summary>Inspect sandbox keys &amp; WASM digest</summary>
-                        <div className="lv-balance-list" style={{ marginTop: 8 }}>
-                          <div className="lv-balance-row">
-                            <span>Shareable address</span>
-                            <code className="mono">{shortHash(walletInfo.compactAddress, 10, 6)}</code>
-                          </div>
-                          <div className="lv-balance-row">
-                            <span>Proving key download</span>
-                            <code className="mono">0 B (transparent)</code>
-                          </div>
-                          <div className="lv-balance-row">
-                            <span>WASM prover SHA-256</span>
-                            <code className="mono">{shortHash(AUDREN.wasmSha256, 10, 8)}</code>
-                          </div>
+                    <details className="demo-key-details">
+                      <summary>Inspect sandbox WASM digest &amp; isolation</summary>
+                      <div className="lv-balance-list" style={{ marginTop: 8 }}>
+                        <div className="lv-balance-row">
+                          <span>Key isolation</span>
+                          <code className="mono">Ephemeral memory only</code>
                         </div>
-                      </details>
-                    )}
+                        <div className="lv-balance-row">
+                          <span>Proving key download</span>
+                          <code className="mono">0 B (transparent)</code>
+                        </div>
+                        <div className="lv-balance-row">
+                          <span>WASM prover SHA-256</span>
+                          <code className="mono">{shortHash(AUDREN.wasmSha256, 10, 8)}</code>
+                        </div>
+                      </div>
+                    </details>
                   </div>
                 </section>
 
@@ -8544,10 +9110,10 @@ export function DemoExperience() {
                 <section className="lv-card lv-simple-action">
                   <div className="lv-simple-body">
                     {/* Exercise 1: Zero-Setup PQ Proof */}
-                    <div className="lv-field-block">
+                    <div id="sandbox-proof" className="lv-field-block">
                       <h2 className="demo-step">1 · Generate a post-quantum payment proof</h2>
                       <p className="lv-receipt-copy">
-                        Runs the actual integrity-verified 421 KB WebAssembly prover locally (<code>0 B</code> setup, zero elliptic curves) and verifies the proof in milliseconds.
+                        Runs the integrity-verified 421 KB WebAssembly prover in a background Web Worker (<code>0 B</code> setup, zero elliptic curves). Typical proving takes &lt;1 s on modern desktop Chrome, or a few seconds on mobile/busy devices due to 20-bit PoW grinding.
                       </p>
                       <button
                         type="button"
@@ -8556,56 +9122,68 @@ export function DemoExperience() {
                         onClick={() => void runLiveWasmProof()}
                       >
                         {proving ? <Loader2 size={15} className="spin" /> : <Lock size={15} />}
-                        {proving ? "Proving locally in WebAssembly…" : "Generate & verify real PQ proof"}
+                        {proving ? "Proving locally in Web Worker…" : "Generate & verify real PQ proof"}
                       </button>
-                      {proofError && (
-                        <div className="lv-receipt-verdict is-forged">{proofError}</div>
-                      )}
-                      {proofResult && (
-                        <div className={`lv-receipt-verdict ${proofResult.verified ? "is-valid" : "is-forged"}`}>
-                          <strong>{proofResult.verified ? "Verified ✓" : "Failed"}</strong> ·{" "}
-                          {proofResult.proveMs.toFixed(1)} ms · {proofResult.proofBytesLen.toLocaleString()} B · 0 B setup
-                        </div>
-                      )}
+                      <div role="status" aria-live="polite">
+                        {proving && (
+                          <div className="lv-quote-loading">Computing SmallWood+GKR proof locally…</div>
+                        )}
+                        {proofError && (
+                          <div className="lv-receipt-verdict is-forged">{proofError}</div>
+                        )}
+                        {proofResult && (
+                          <div className={`lv-receipt-verdict ${proofResult.verified ? "is-valid" : "is-forged"}`}>
+                            <strong>{proofResult.verified ? "Local demo verified ✓" : "Failed"}</strong> ·{" "}
+                            {proofResult.proveMs.toFixed(1)} ms · {proofResult.proofBytesLen.toLocaleString()} B · 0 B setup (synthetic note, no tx)
+                          </div>
+                        )}
+                      </div>
                     </div>
 
-                    {/* Exercise 2: Everyday $0.001 Coffee Tap */}
-                    <div className="lv-field-block">
-                      <h2 className="demo-step">2 · Tap an Everyday $0.001 Spending Card</h2>
+                    {/* Exercise 2: Everyday Coffee Tap (Isolated Demo Key) */}
+                    <div id="sandbox-card" className="lv-field-block">
+                      <h2 className="demo-step">2 · Tap an Everyday Spending Card (local demo)</h2>
                       <p className="lv-receipt-copy">
-                        Signs a real one-time hash authorization (RFC 8554 <code>LMS_H10</code>) for a $5.00 coffee, then tries tampering with the amount and replaying the nonce.
+                        Signs a real one-time hash authorization (RFC 8554 <code>LMS_SHA256_M32_H10</code> + <code>LMOTS_SHA256_N32_W4</code>) for a $5.00 coffee using an isolated ephemeral key, then verifies tamper and replay rejection locally.
                       </p>
-                      <button type="button" className="btn-secondary lv-submit-btn" onClick={() => void runSpendingCardTap()}>
-                        <CreditCard size={15} /> Tap card for $5.00 coffee
+                      <button type="button" className="btn-secondary lv-submit-btn" onClick={runLocalCardDemoTap}>
+                        <CreditCard size={15} /> Tap local demo card for $5.00 coffee
                       </button>
-                      {liveError && (
-                        <div className="lv-error-bar" role="alert">
-                          <AlertCircle size={15} />
-                          <span>{liveError}</span>
-                        </div>
-                      )}
-                      {cardState && (
-                        <div className="lv-receipt-verdict is-valid">
-                          <strong>Spend #{cardState.q} verified ✓</strong> ({cardState.sigLen.toLocaleString()} B hash signature) · Tamper rejected ✓ · Replay rejected ✓
-                        </div>
-                      )}
+                      <div role="status" aria-live="polite">
+                        {demoCardState && (
+                          <div className="lv-receipt-verdict is-valid">
+                            <strong>Local demo tap #{demoCardState.q + 1} (q = {demoCardState.q}) verified ✓</strong> ({demoCardState.sigLen.toLocaleString()} B hash signature · isolated key) · Tamper rejected ✓ · Replay rejected ✓
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     {/* Exercise 3: Post-Quantum Contact Channel */}
-                    <div className="lv-field-block">
+                    <div
+                      id="sandbox-channel"
+                      className="lv-field-block"
+                      style={
+                        sandboxFocus === "channel"
+                          ? { outline: "2px solid var(--vault)", outlineOffset: 8, borderRadius: 4 }
+                          : undefined
+                      }
+                    >
                       <h2 className="demo-step">3 · Post-quantum contact channel (13 B repeat memos)</h2>
                       <p className="lv-receipt-copy">
-                        Establishes a hybrid post-quantum IETF X-Wing handshake once, then decrypts out-of-order 13-byte repeat payments using 24-bit view tags.
+                        Establishes a hybrid post-quantum X-Wing handshake (IETF Internet-Draft{" "}
+                        <code>draft-connolly-cfrg-xwing-kem-11</code>) once, then decrypts out-of-order 13-byte repeat memos using 24-bit (3-byte) view tags.
                       </p>
                       <button type="button" className="btn-secondary lv-submit-btn" onClick={runContactChannelDemo}>
                         <ShieldCheck size={15} /> Run X-Wing handshake &amp; out-of-order memos
                       </button>
-                      {channelState && (
-                        <div className="lv-receipt-verdict is-valid">
-                          <strong>Channel verified ✓</strong> · First contact {channelState.xwingCtBytes.toLocaleString()} B X-Wing → repeat memos {channelState.repeatMemoBytes} B (tag{" "}
-                          <code>0x{channelState.viewTagHex}</code>) · Recovered {channelState.recoveredAmountSol} SOL out-of-order
-                        </div>
-                      )}
+                      <div role="status" aria-live="polite">
+                        {channelState && (
+                          <div className="lv-receipt-verdict is-valid">
+                            <strong>Local channel demo verified ✓</strong> · First contact {channelState.xwingCtBytes.toLocaleString()} B X-Wing → repeat memos {channelState.repeatMemoBytes} B (24-bit tag{" "}
+                            <code>0x{channelState.viewTagHex}</code>) · Recovered {channelState.recoveredAmountSol} SOL out-of-order
+                          </div>
+                        )}
+                      </div>
                     </div>
                   </div>
                 </section>

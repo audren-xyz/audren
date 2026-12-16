@@ -1,6 +1,6 @@
 # Audren — Master Repository Agent & Operations Handbook
 
-Standalone open-source repository for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) — the post-quantum, zero-trusted-setup Solana shielded protocol, Everyday `$0.001` Spending Card (`RFC 8554 LMS_H10`), `#![no_std]` `audren-cpi` program CPI crate, `SmallWood+GKR` native & WASM prover (`0 B` setup), published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), and Web App. The standalone Gateway reference (`audren-gateway/v1`) lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).
+Standalone open-source repository for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) — the post-quantum, zero-trusted-setup Solana shielded protocol, 1-TX Everyday Spending Card (`RFC 8554 LMS_H10`), `#![no_std]` `audren-cpi` program CPI crate, `SmallWood+GKR` native & WASM prover (`0 B` setup), published IDLs, four Apache-2.0 SDKs (Rust, TypeScript, Swift, Kotlin), and Web App. The standalone Gateway reference (`audren-gateway/v1`) lives in [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway).
 
 > **Cryptographic Posture (Radical Honesty):** Hash-based note ownership (`Poseidon2-KB`), pure hash-based spend soundness (`SmallWood+GKR`, `0 B` setup, zero curves, zero lattices), pure hash-based Everyday Spending Cards (`RFC 8554 LMS_H10`), hybrid post-quantum first-contact confidentiality (`IETF X-Wing`), and post-quantum symmetric repeat Contact Channels (`13 B` memos). Solana’s outer transaction signature currently uses Ed25519 until L1 enables native PQ signers.
 

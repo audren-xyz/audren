@@ -4,14 +4,21 @@ import Link from "next/link";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { LivePricingBar } from "@/components/LivePricingBar";
 import { StealthDemo } from "@/components/motion/StealthDemo";
 import { ViewTagScanner } from "@/components/motion/ViewTagScanner";
 import { AttackSimulator } from "@/components/motion/AttackSimulator";
 import { EscrowRail } from "@/components/motion/EscrowRail";
 import { DataBoundaryMap } from "@/components/motion/DataBoundaryMap";
+import { formatUsdcFee, useLiveGatewayPricing } from "@/lib/live-pricing";
 import s from "./SubpageShell.module.css";
 
 export function HowItWorksExperience() {
+  const { pricing, rawPricing, loading, expired, unavailable, refresh } = useLiveGatewayPricing();
+  const cardQuote = pricing?.cardPayUsdc ? formatUsdcFee(pricing.cardPayUsdc) : null;
+  const repeatQuote = pricing?.repeatSendUsdc ? formatUsdcFee(pricing.repeatSendUsdc) : null;
+  const firstQuote = pricing?.firstContactSendUsdc ? formatUsdcFee(pricing.firstContactSendUsdc) : null;
+
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="how-it-works" />
@@ -31,21 +38,49 @@ export function HowItWorksExperience() {
             </div>
             <div className={s.heroMetaStrip}>
               <div className={s.heroMetaCell}>
-                <span>Everyday tap</span>
-                <span>1 TX · ~$0.001 (Spending Card)</span>
+                <span>Everyday tap (Card)</span>
+                <span>
+                  1 TX ·{" "}
+                  {cardQuote
+                    ? `${cardQuote} (live Gateway quote)`
+                    : loading
+                      ? "Loading live quote…"
+                      : expired
+                        ? "Quote expired — refresh"
+                        : "Solana base fee or live quote"}
+                </span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Vault repeat payment</span>
-                <span>~$0.08 · 13 B encrypted memo</span>
+                <span>
+                  {repeatQuote
+                    ? `${repeatQuote} · 13 B encrypted memo`
+                    : loading
+                      ? "Loading live quote… · 13 B memo"
+                      : expired
+                        ? "Quote expired · 13 B memo"
+                        : "13 B encrypted memo · live quote"}
+                </span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Browser proving</span>
-                <span>~0.3 s · 0 B setup download</span>
+                <span>~0.3–1 s desktop · slower on mobile · 0 B setup</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Device recovery</span>
-                <span>One seed · reads Solana directly</span>
+                <span>Seed restores balances · backup saves contacts</span>
               </div>
+            </div>
+            <div style={{ marginTop: 14 }}>
+              <LivePricingBar
+                pricing={pricing}
+                rawPricing={rawPricing}
+                loading={loading}
+                expired={expired}
+                unavailable={unavailable}
+                onRefresh={refresh}
+                compact
+              />
             </div>
           </div>
         </section>
@@ -65,25 +100,33 @@ export function HowItWorksExperience() {
                 <span className={s.cellIndex}>01 · Shielded Vault</span>
                 <h3>Private payments, DeFi swaps &amp; savings</h3>
                 <p className={s.cellLead}>
-                  Hold SOL, USDC, SPL, and Token-2022 assets inside a shared pool. Sender, recipient, token, and amount
-                  stay hidden during private transfers.
+                  Hold SOL, USDC, SPL, and Token-2022 assets inside a shared pool. During Sponsored (0-fee) relays and
+                  Direct Self-Pay transfers, sender, recipient, token, and amount inside the pool stay hidden; when
+                  paying a Gateway relay fee in a token on-chain, the fee token mint, fee amount, and Gateway fee
+                  account are public while recipient and transfer amount stay hidden.
                 </p>
                 <ul className={s.dashList}>
                   <li>Post-quantum hash-based proofs with zero trusted setup and zero elliptic curves.</li>
-                  <li>First payment to a new contact establishes a private hybrid PQ channel; every payment after drops to ~$0.08.</li>
+                  <li>
+                    First payment to a new contact attaches a one-time hybrid PQ setup ({firstQuote ? `${firstQuote} live quote` : "higher one-time rent"}); repeat payments reuse the channel ({repeatQuote ? `${repeatQuote} live quote` : "lower repeat fee"}). Restoring from seed alone without an encrypted backup loses saved outgoing channels, so the next send re-establishes one.
+                  </li>
                   <li>Supports atomic DeFi swaps through 16 shared escrows and offline minimum-balance proofs.</li>
                 </ul>
               </article>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>02 · Everyday Spending Card</span>
-                <h3>$5 coffee &amp; micropayments for ~$0.001</h3>
+                <h3>1-TX coffee &amp; micropayments</h3>
                 <p className={s.cellLead}>
-                  Top up a Spending Card from your private Vault whenever you want pocket money. Your main Vault stays
-                  completely unlinked from merchant checkouts.
+                  Top up a Spending Card from your private Vault whenever you want pocket money. Checkout taps are
+                  public on Solana (amount, token, Card address, merchant), while your main Vault balance stays
+                  unlinked.
                 </p>
                 <ul className={s.dashList}>
-                  <li>Settles in 1 Solana transaction using post-quantum hash-based one-time signatures (1,024 spends per card).</li>
-                  <li>Zero pool ledger growth per tap and ~93% compute budget free for 1-TX swaps.</li>
+                  <li>
+                    Settles in 1 Solana transaction using RFC 8554 LMS_H10 hash signatures (1,024 spends per card) for
+                    the Solana base fee (self-paid) or {cardQuote ? `${cardQuote} (live Gateway quote)` : "a live Gateway quote"}.
+                  </li>
+                  <li>Zero pool ledger growth per tap and ~92% compute budget free for 1-TX swaps.</li>
                   <li>Lost-phone safe: your backup seed sweeps unused card funds straight back into your Vault.</li>
                 </ul>
               </article>
@@ -110,10 +153,14 @@ export function HowItWorksExperience() {
         <section className={s.section} id="recovery">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Restore everything on a new phone from one seed.</h2>
+              <h2>Restore balances on a new phone from one seed.</h2>
               <p>
-                Your wallet reads compact 10 KB pages directly from any Solana RPC—no centralized backend required. A
-                24-bit view tag skips 99.999994% of strangers’ memos before decrypting yours locally.
+                With your recovery seed alone, your wallet reads compact 10 KB pages directly from any Solana RPC (no
+                indexer required; zero transaction fee, with download and scan time scaling with ledger history) to
+                restore spendable Vault balances, incoming notes, spent marks, and Spending Card sweep rights. A 24-bit
+                (3-byte) view tag skips ~99.999994% of strangers’ memos before local decryption. Save an encrypted wallet
+                backup if you also want to carry over outgoing contact channels, receipts, labels, pending operation records,
+                proof permissions, and local Card signing counters.
               </p>
             </div>
             <ViewTagScanner />
@@ -126,8 +173,12 @@ export function HowItWorksExperience() {
             <div className={s.sectionIntro}>
               <h2>Watch how Solana stops invalid spends.</h2>
               <p>
-                No gateway, relayer, or router can steal funds or alter your destination. Pick any attack below to see
-                which on-chain check rejects it.
+                The deployed program binds recipients, amounts, fees, and DeFi expectations inside the proof’s{" "}
+                <code>ctx_hash</code>—verified on-chain in LiteSVM negative tests so a Gateway or router cannot alter a
+                signed spend without rejection. Threat-model note: Audren is pre-audit with upgrade authority currently
+                retained during beta, and on-chain checks do not eliminate network-level IP metadata, exact-amount or
+                timing correlation, or public token-fee visibility when paying a Gateway in a token. The interactive
+                selector below illustrates each on-chain check.
               </p>
             </div>
             <AttackSimulator />
@@ -141,7 +192,9 @@ export function HowItWorksExperience() {
               <h2>Use Solana DeFi without exposing your main wallet.</h2>
               <p>
                 Audren routes trades through 16 shared escrows into Jupiter, Kamino Lending, and yield vaults, enforcing
-                your minimum output atomically before shielding proceeds back into a fresh note.
+                your minimum output atomically before shielding proceeds back into a fresh note. The pool does not
+                disclose which shielded note funded a trade or owns the output; however, exact amounts, token pairs,
+                adjacent timing, and fee payers can still create side-channel correlation.
               </p>
             </div>
             <EscrowRail />
@@ -155,7 +208,8 @@ export function HowItWorksExperience() {
               <h2>Clear boundaries: what stays local vs. what is public.</h2>
               <p>
                 Good privacy starts with honest boundaries. Trace what stays pinned to your device, what a gateway can
-                see, and what lands permanently on Solana.
+                see, and what lands on Solana—including the public fee mint, fee amount, and Gateway fee account when a
+                relay fee is paid in a token rather than sponsored or self-paid.
               </p>
             </div>
             <DataBoundaryMap />

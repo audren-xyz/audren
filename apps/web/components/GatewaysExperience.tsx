@@ -346,10 +346,14 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
       try {
         const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
         if (seq !== probeSeqRef.current) return;
+        const qFeeAtomic = BigInt(q.totalFeeAtomic ?? "0");
+        const isSponsoredQuote = qFeeAtomic === 0n;
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
-          ok: Boolean(q.quoteId && q.feeAta),
-          detail: `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"} · ${q.pricingSource ?? "live"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
+          ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeAta)),
+          detail: isSponsoredQuote
+            ? `Quoted 0 (${q.feeDenomination ?? "atomic"} · sponsored)`
+            : `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"} · ${q.pricingSource ?? "live"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {
@@ -656,16 +660,21 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                                 );
                               })}
                             </div>
-                            <div style={{ display: "flex", gap: 6 }}>
+                            <div style={{ display: "flex", gap: 6, alignItems: "stretch" }}>
                               <input
                                 type="text"
                                 value={customMintInput}
                                 onChange={(e) => setCustomMintInput(e.target.value)}
                                 placeholder="Add any SPL or Token-2022 mint address…"
-                                style={INPUT_STYLE}
+                                style={{ ...INPUT_STYLE, flex: 1, minWidth: 0 }}
                               />
-                              <button type="button" className="btn-secondary" onClick={addCustomAllowlistMint}>
-                                <Plus size={14} /> Add
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: 74 }}
+                                onClick={addCustomAllowlistMint}
+                              >
+                                <Plus size={14} aria-hidden="true" /> Add
                               </button>
                             </div>
                           </div>
@@ -790,13 +799,13 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                       {pricingMode === "cost-recovery" && (
                         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                           <span className={s.compareLabel}>Custom Fixed Token Rates (`MINT_RATES_JSON`)</span>
-                          <div style={{ display: "flex", gap: 6 }}>
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "stretch" }}>
                             <input
                               type="text"
                               value={rateMintInput}
                               onChange={(e) => setRateMintInput(e.target.value)}
                               placeholder="SPL / Token-2022 mint"
-                              style={INPUT_STYLE}
+                              style={{ ...INPUT_STYLE, flex: "1 1 180px", minWidth: 160 }}
                             />
                             <input
                               type="number"
@@ -804,10 +813,16 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                               value={rateUsdInput}
                               onChange={(e) => setRateUsdInput(e.target.value)}
                               placeholder="USD price"
-                              style={{ ...INPUT_STYLE, width: 110 }}
+                              style={{ ...INPUT_STYLE, flex: "0 1 110px", width: 110, minWidth: 96 }}
                             />
-                            <button type="button" className="btn-secondary" onClick={addCustomRate}>
-                              <Plus size={14} />
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: 74 }}
+                              aria-label="Add custom token rate"
+                              onClick={addCustomRate}
+                            >
+                              <Plus size={14} aria-hidden="true" /> Add
                             </button>
                           </div>
                           {customRates.map((r) => (
@@ -1054,7 +1069,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/card</code></td>
-                    <td>Relays a signed 1-TX Everyday Spending Card transaction (Classic SPL) at ~$0.001 execution cost.</td>
+                    <td>Relays a signed 1-TX Everyday Spending Card transaction (Classic SPL · 5,000 lamports base Solana fee + optional priority/operator fee).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/operations/:id</code></td>

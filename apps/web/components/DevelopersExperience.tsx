@@ -24,9 +24,10 @@ const SNIPPETS: Record<LangId, { label: string; install: string; file: string; c
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 
 // 1. Deterministic wallet from one 32-byte seed (Vault + Spending Cards + X-Wing)
+// Ephemeral demo seeds only — never use static or predictable byte arrays for real funds!
 const seed32 = crypto.getRandomValues(new Uint8Array(32));
 const alice = AudrenWallet.fromSeed(seed32);
-const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(2));
+const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 console.log("Shareable address:", alice.view.compactAddress);
 
 // 2. Build a local Depth-31 commitment tree and prove in zero-setup WASM (0 B proving key)
@@ -36,7 +37,12 @@ const dec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToByt
 const tree = new CommitmentTree();
 tree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
 
-// Browser (or in Node.js ESM: import { readFileSync } from "node:fs"; const prover = await AudrenWasmProver.fromBytes(readFileSync(new URL(import.meta.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm")))))
+// Browser: serve node_modules/@audren-xyz/sdk/wasm/audren_prover.wasm at /wasm/audren_prover.wasm
+// Node.js 22+ ESM:
+//   import { readFileSync } from "node:fs";
+//   const prover = await AudrenWasmProver.fromBytes(
+//     readFileSync(new URL(import.meta.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm")))
+//   );
 const prover = await AudrenWasmProver.fromUrl(\`/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}\`);
 const proof = prover.prove({
   mode: SW_MODE.SW128_DB,
@@ -281,6 +287,14 @@ export function DevelopersExperience() {
                 <code>{current.code}</code>
               </pre>
             </div>
+            <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
+              <strong>Runtime &amp; WASM asset notes:</strong> Tested on Node.js 22+ ESM, modern browsers (WebAssembly +
+              Web Workers), Rust 1.97+, Swift 5.10+ (iOS 16+/macOS 13+), and Kotlin/JVM (JDK 21). For browser apps, serve{" "}
+              <code>node_modules/@audren-xyz/sdk/wasm/audren_prover.wasm</code> ({AUDREN.wasmBytes.toLocaleString()} B,
+              verified against <code>CANONICAL_WASM_SHA256</code> on load) from <code>/wasm/</code>. Cross-SDK parity is
+              enforced in CI via <code>spec/test-vectors.json</code> across Rust, TypeScript, Swift, and Kotlin. Never
+              use static or example seeds for real funds.
+            </p>
           </div>
         </section>
 

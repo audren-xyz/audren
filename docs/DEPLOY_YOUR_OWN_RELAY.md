@@ -30,9 +30,9 @@ Power operators can still override `FEE_OWNER`, `FEE_ATAS_JSON`, `FEE_ATA_WSOL`,
 - `POST /v1/quote` — On-chain SPL/Token-2022 inspection (blocking `PermanentDelegate` / `NonTransferable` / `DefaultFrozen` upfront with `422`), exact transfer-fee & missing-ATA rent pricing, and transparent `cost-recovery` or `subsidized` `$0` quotes.
 - `POST /v1/witness` — Fresh `1,040 B` Depth-30 IMT witness pair (cross-verified locally by every client).
 - `POST /v1/relay/vault` — Pre-upload fee policy validation, atomic `CreateAccountWithSeed + 0x04` buffer initialization, chunk upload, and either `0x08` verification + atomic `CreateIdempotent` ATA creation + settlement (`0x09`/`0x0A`) or fused verify-and-exit (`0x0B`).
-- `POST /v1/relay/card` — Relays a 1-TX Everyday Spending Card instruction (`0x13..=0x16`, `~$0.001`).
+- `POST /v1/relay/card` — Relays a 1-TX Everyday Spending Card instruction (`0x13..=0x16`).
 - `GET /v1/operations/:id` — Idempotent operation lookup & receipt reconciliation.
 
 ## 3. Non-Custodial Guarantees
 
-A Gateway never sees user spending keys, viewing keys, or private note plaintexts. Every Vault spend proof cryptographically commits to all outputs and fees (`ContextHashMismatch = 7034` if altered), and every Spending Card tap commits to exact destination and amount under `RFC 8554 LMS_H10`.
+A Gateway never sees user spending keys, viewing keys, or private note plaintexts. Every Vault spend proof cryptographically commits to all outputs and fees (`ContextHashMismatch = 7034` if altered), and every Spending Card tap commits to exact destination and amount under `RFC 8554 LMS_H10`. Note: when a Vault relay fee is paid in a token on-chain (`fee > 0`), the fee token mint, fee amount, and Gateway fee token account are visible on Solana (Sponsored `0`-fee relays and Direct Self-Pay avoid that public token-fee leg).

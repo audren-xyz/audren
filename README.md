@@ -1,6 +1,6 @@
 # Audren
 
-**Open-source post-quantum private payments, $0.001 Everyday Spending Cards, atomic Solana DeFi, and zero-knowledge proof of holdings.**
+**Open-source post-quantum private payments, 1-TX Everyday Spending Cards, atomic Solana DeFi, and scoped zero-knowledge proof of holdings.**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-184433.svg)](LICENSE)
 [![Protocol: v1.0.0](https://img.shields.io/badge/protocol-v1.0.0-121210.svg)](idl/audren.codama.json)
@@ -16,24 +16,26 @@ Audren is a **neutral, permissionless Solana protocol**—you never have to use 
 
 Audren delivers three independent capabilities derived deterministically from **one 32-byte recovery seed**:
 
-1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount; repeat payments drop to `~$0.08` (`13 B` memo via PQ Contact Channels); and atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`).
-2. **Everyday Spending Card (`0x12`–`0x16`):** Load pocket money once from your private Vault, then pay `$5` for coffee or execute small swaps in **1 Solana transaction** for **`~$0.001`** (`~89k CU`, `0 B` pool page growth, `1,024` hash-based one-time spends per card, and 2-step lost-phone recovery back into your Vault).
-3. **Proof Permissions (`audren-permission/v1`):** Control what others can verify about your balance, who can verify it, how often, and for how long—separating **snapshot time**, **proof expiration**, and **permission duration** across one-time, expiring, scheduled, historical as-of-slot, recurring, limited-use, recipient-specific, purpose-specific, revocable, and ongoing grants without sharing your viewing key or sending Solana transactions.
-4. **Direct Solana RPC Recovery:** Wallets and non-custodial Gateways read compact `10,240 B` on-chain ledger pages directly via standard Solana `getMultipleAccounts` (`gMA`) and filter records with 24-bit view tags (`1 in 16.7M` filter)—restoring your entire Vault, contacts, and Spending Cards on any new phone with zero proprietary database or indexer.
+1. **Shielded Vault (`0x02`, `0x08`–`0x0B`):** Hold SOL, USDC, SPL, and supported Token-2022 assets inside a shared pool (`Depth 31` = `536,870,912` 4-leaf bundles, `14.7 years` at `100,000` ops/day). Private transfers hide sender, recipient, token, and amount (note: when paying a Gateway relay fee in a token on-chain, the fee mint, fee amount, and Gateway fee ATA are public; Sponsored 0-fee relays and Direct Self-Pay avoid that leg); repeat payments reuse compact `13 B` PQ Contact Channels; and atomic swaps & Kamino Lending route through 16 shared escrows (`0x0A ExecViaEscrow`).
+2. **Everyday Spending Card (`0x12`–`0x16`):** Load pocket money once from your private Vault, then pay for coffee or execute small swaps in **1 Solana transaction** (`89k–114k CU`, `0 B` pool page growth, `1,024` RFC 8554 §5.1 `LMS_SHA256_M32_H10` one-time spends per card, Solana base fee when self-paid or live Gateway quote, and 2-step lost-phone recovery back into your Vault; checkout taps are public on Solana while unlinked from your main Vault).
+3. **Proof Permissions (`audren-permission/v1`):** Control what others can verify about your balance, who can verify it, how often, and for how long—separating **snapshot time**, **proof expiration**, and **permission duration** across one-time, expiring, scheduled, historical as-of-slot, recurring, limited-use, recipient-specific, purpose-specific, revocable, and ongoing grants without sharing your viewing key or sending Solana transactions, verifiable directly against Solana `PoolState` + `SysvarC1ock` via RPC (no Gateway required).
+4. **Direct Solana RPC Recovery:** With your 32-byte recovery seed alone, wallets read compact `10,240 B` on-chain ledger pages directly via standard Solana `getMultipleAccounts` (`gMA`) and filter records with 24-bit view tags (`1 in 16.7M` filter)—restoring spendable Vault balances, spent marks, and Card sweep rights (executing `0x16 EmergencySweepCard` is a signed Solana transaction) with zero proprietary indexer (bandwidth/CPU scale with ledger history). An encrypted wallet backup additionally preserves saved outgoing contact channels, receipts, labels, pending operation records, Proof Permissions, and local Card signing counters.
 
 ---
 
-## Typical Costs & Measured Compute (`audren.so` · sBPFv3)
+## Measured Compute (`audren.so` · sBPFv3 · LiteSVM) & Live Pricing
 
-| Operation | Transactions | Measured Compute | Typical Network Cost | Notes |
-|---|---:|---:|---:|---|
-| Everyday Spending Card tap (`0x13 CardPay`) | 1 TX | `88,815 CU` | `~$0.001` | RFC 8554 `LMS_H10`, `0 B` ledger growth |
-| Everyday Spending Card swap (`0x14 CardSwap`) | 1 TX | `109,252 CU` | `~$0.001` | `~92.2%` CU free for DEX routes |
-| Vault Deposit (`0x02 Deposit`) | 1 TX | `~145,000 CU` | `~$0.03` | Native SOL, USDC, SPL, Token-2022 |
-| Vault Full Exit (`0x0B Exit`) | Chunked + 1 | `1,130,842 CU` | `~$0.035` | Atomic WSOL unwrap; stays open under soft pause |
-| Private Vault Transfer (`0x09 Transact`, repeat contact) | Chunked + 1 | `212,311 CU` | `~$0.08` | `13 B` encrypted memo (`0 B` extra KEM) |
-| Atomic DeFi Escrow Swap (`0x0A ExecViaEscrow`) | Chunked + 1 | `281,324 CU` | `~$0.08` | 16 escrow shards, `~80%` CU free for Jupiter/Kamino |
-| PQ Proof Verification (`0x08 VerifyAndMintTicket`) | Tail + verify | `1,074,207 CU` | Included above | Depth-31 `SmallWood+GKR` (`0 B` setup) |
+Solana network fees and Gateway relay quotes move with live SOL/token prices, priority fees, and account rent—check live Mainnet quotes at `https://gateway.audren.xyz/v1/quote` (`cost-recovery` or `subsidized` `$0` user fee), or self-pay Solana network fees directly with zero Gateway.
+
+| Operation | Transactions | Measured Full-TX Compute | On-Chain Rent / Notes |
+|---|---:|---:|---|
+| Everyday Spending Card tap (`0x13 CardPay`) | 1 TX | `89k–114k CU` | RFC 8554 `LMS_H10`, `0 B` ledger growth |
+| Everyday Spending Card swap (`0x14 CardSwap`) | 1 TX | `102k–116k CU` | `~92%` CU free for DEX routes |
+| Vault Deposit (`0x02 Deposit`) | 1 TX | `145k–229k CU` | Native SOL, USDC, SPL, Token-2022 (`54 B` ledger record) |
+| Vault Full Exit (`0x0B Exit`) | Chunked + 1 | `1,127,180 CU` | Atomic WSOL unwrap; stays open under `PAUSE_SOFT` within `VaultGuard` caps |
+| Private Vault Transfer (`0x09 Transact`, repeat contact) | Chunked + 1 | `214k–223k CU` | `13 B` encrypted memo (`0 B` extra KEM; first contact adds `1,129 B` X-Wing KEM) |
+| Atomic DeFi Escrow Swap (`0x0A ExecViaEscrow`) | Chunked + 1 | `217k–284k CU` | 16 escrow shards, `~80%` CU free for Jupiter/Kamino |
+| PQ Proof Verification (`0x08 VerifyAndMintTicket`) | Tail + verify | `1,074,942 CU` | Depth-31 `SmallWood+GKR` (`0 B` setup, `325k CU` headroom) |
 
 ---
 

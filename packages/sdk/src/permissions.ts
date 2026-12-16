@@ -16,11 +16,17 @@
  * That is why Audren never distributes a permanent viewing key for temporary checks.
  */
 
-import { DEFAULT_PROGRAM_ID } from "./constants.js";
 import {
+  DEFAULT_PROGRAM_ID,
+} from "./constants.js";
+import {
+  MAX_PROOF_ENVELOPE_BYTES,
+  deserializeThresholdProof,
   fetchFinalizedPoolSnapshot,
   generateMode3ThresholdProof,
+  serializeThresholdProof,
   verifyMode3ThresholdProof,
+  type SerializedThresholdProofBody,
   type ThresholdBalanceProof,
 } from "./disclosure.js";
 import { base58Decode, bytesEqual, bytesToHex, deriveAssetIdKb, hexToBytes, poolPda, sha256Slices, utf8 } from "./pda.js";
@@ -112,6 +118,12 @@ export type PermissionRejectCode =
   | "already_used"
   | "snapshot_mismatch"
   | "snapshot_too_old"
+  | "historical_snapshot_untrusted"
+  | "program_mismatch"
+  | "cluster_mismatch"
+  | "pool_mismatch"
+  | "mint_mismatch"
+  | "min_amount_mismatch"
   | "challenge_mismatch"
   | "terms_mismatch"
   | "crypto_failed";
@@ -217,11 +229,29 @@ function validatePolicyCommon(params: {
   if (grant.revokedAtSec !== null) {
     return { ok: false, code: "revoked", reason: "Permission was revoked by the wallet owner" };
   }
+  if (
+    !Number.isSafeInteger(nowSec) ||
+    nowSec < 0 ||
+    !Number.isSafeInteger(grant.validFromSec) ||
+    grant.validFromSec < 0 ||
+    (grant.validUntilSec !== null && (!Number.isSafeInteger(grant.validUntilSec) || grant.validUntilSec <= grant.validFromSec)) ||
+    !Number.isSafeInteger(req.issuedAtSec) ||
+    req.issuedAtSec < 0 ||
+    !Number.isSafeInteger(req.notBeforeSec) ||
+    req.notBeforeSec < 0 ||
+    !Number.isSafeInteger(req.expiresAtSec) ||
+    req.expiresAtSec < 0
+  ) {
+    return { ok: false, code: "terms_mismatch", reason: "Invalid permission timestamp" };
+  }
   if (nowSec < grant.validFromSec) {
     return { ok: false, code: "not_yet_active", reason: "Permission is scheduled for a future start time" };
   }
   if (grant.validUntilSec !== null && nowSec >= grant.validUntilSec) {
     return { ok: false, code: "grant_expired", reason: "Permission window has ended" };
+  }
+  if (req.expiresAtSec <= req.notBeforeSec) {
+    return { ok: false, code: "terms_mismatch", reason: "Proof acceptance window must have positive duration" };
   }
   if (nowSec < req.notBeforeSec) {
     return { ok: false, code: "not_yet_valid", reason: "Proof is scheduled and not yet valid" };
@@ -246,6 +276,9 @@ function validatePolicyCommon(params: {
     if (req.periodIndex !== activePeriod) {
       return { ok: false, code: "terms_mismatch", reason: "Request period does not match active cadence window" };
     }
+  }
+  if (params.latestSlot !== undefined && req.snapshot.slot > params.latestSlot) {
+    return { ok: false, code: "snapshot_mismatch", reason: "Proof snapshot slot exceeds Solana's latest finalized slot" };
   }
   if (grant.snapshotKind === "historical") {
     const h = grant.historicalSnapshot;
@@ -610,37 +643,125 @@ export class PermissionProofVerifier {
   }
 
   /**
-   * Fetch live finalized Solana `PoolState` roots directly from RPC and verify a live permission presentation
-   * without ever trusting roots embedded in the presentation!
+   * Fetch live finalized Solana `PoolState` roots AND on-chain Solana `SysvarC1ock` (`slot`, `unix_timestamp`)
+   * directly from Solana RPC — ZERO Gateway required and never trusting roots, programs, or clocks embedded in the proof!
    */
   async verifyPresentationAgainstRpc(params: {
-    rpc: Pick<GmaRpcAccountReader, "getAccountInfo">;
+    rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> & Partial<Pick<GmaRpcAccountReader, "getMultipleAccounts">>;
     presentation: PermissionedHoldingsProof;
     prover: AudrenWasmProver;
     expectedRecipient: string;
     expectedPurpose?: string;
+    expectedProgramId?: string;
+    expectedCluster?: string;
+    expectedPoolPda?: string;
+    expectedMint?: string;
+    expectedMinAmount?: bigint;
+    /** Independently authenticated historical roots supplied by the verifier (required when verifying untrusted historical grants). */
+    trustedHistoricalSnapshot?: PermissionSnapshot;
+    /** Optional explicit timestamp override (testing only); defaults strictly to on-chain Solana `SysvarC1ock.unix_timestamp`. */
     nowSec?: number;
+    /** Maximum allowed age in Solana slots between `presentation.request.snapshot.slot` and `SysvarC1ock.slot` for live grants. Defaults to a window matching `grant.proofTtlSec`. */
+    maxSnapshotAgeSlots?: bigint;
     commitment?: string;
-  }): Promise<PermissionVerdict> {
+  }): Promise<PermissionVerdict & { chainSlot?: bigint; chainUnixTimestamp?: number }> {
     const grant = this.grants.get(bytesToHex(params.presentation.grantId));
     if (!grant) return { ok: false, code: "unknown_grant", reason: "Unknown permission grant" };
+
+    const expectedProgramId = params.expectedProgramId ?? DEFAULT_PROGRAM_ID;
+    if (grant.programId !== expectedProgramId) {
+      return {
+        ok: false,
+        code: "program_mismatch",
+        reason: `Proof programId (${grant.programId}) does not match expected Audren program (${expectedProgramId})`,
+      };
+    }
+    const canonicalPool = params.expectedPoolPda ?? poolPda(expectedProgramId).address;
+    if (grant.poolPda !== canonicalPool) {
+      return {
+        ok: false,
+        code: "pool_mismatch",
+        reason: `Proof poolPda (${grant.poolPda}) does not match canonical pool (${canonicalPool})`,
+      };
+    }
+    if (params.expectedCluster !== undefined && grant.cluster !== params.expectedCluster) {
+      return {
+        ok: false,
+        code: "cluster_mismatch",
+        reason: `Proof cluster (${grant.cluster}) does not match expected cluster (${params.expectedCluster})`,
+      };
+    }
+    if (params.expectedMint !== undefined && grant.mint !== params.expectedMint) {
+      return {
+        ok: false,
+        code: "mint_mismatch",
+        reason: `Proof asset mint (${grant.mint}) does not match expected mint (${params.expectedMint})`,
+      };
+    }
+    if (params.expectedMinAmount !== undefined && grant.minAmount < params.expectedMinAmount) {
+      return {
+        ok: false,
+        code: "min_amount_mismatch",
+        reason: `Proof minimum threshold (${grant.minAmount}) is below required minimum (${params.expectedMinAmount})`,
+      };
+    }
+
     const snap = await fetchFinalizedPoolSnapshot(params.rpc, {
-      cluster: grant.cluster,
-      programId: grant.programId,
+      cluster: params.expectedCluster ?? grant.cluster,
+      programId: expectedProgramId,
       commitment: params.commitment ?? "finalized",
+      requireOnChainClock: params.nowSec === undefined,
     });
-    return this.verifyPresentation({
+    const effectiveNowSec = params.nowSec ?? snap.unixTimestamp;
+    if (effectiveNowSec === undefined) {
+      return { ok: false, code: "terms_mismatch", reason: "Unable to read authoritative on-chain Solana Clock timestamp" };
+    }
+    let trustedSnapshot: PermissionSnapshot;
+    if (grant.snapshotKind === "historical") {
+      const hist = params.trustedHistoricalSnapshot ?? grant.historicalSnapshot;
+      if (!hist) {
+        return {
+          ok: false,
+          code: "historical_snapshot_untrusted",
+          reason: "Historical balance proofs require independently authenticated historical snapshot roots",
+        };
+      }
+      trustedSnapshot = hist;
+    } else {
+      trustedSnapshot = {
+        slot: params.presentation.request.snapshot.slot,
+        cmRoot: snap.cmRoot,
+        nfRoot: snap.nfRoot,
+      };
+    }
+    // Derive default slot freshness bound from the proof's own validity TTL (~400ms/slot + 120s buffer) so
+    // valid 5-minute or 1-hour live proofs do not falsely expire under a hard 300-slot cap.
+    const derivedMaxAge =
+      params.maxSnapshotAgeSlots ??
+      BigInt(Math.max(300, Math.ceil((grant.proofTtlSec + 120) / 0.4)));
+    const verdict = this.verifyPresentation({
       presentation: params.presentation,
       prover: params.prover,
       expectedRecipient: params.expectedRecipient,
       expectedPurpose: params.expectedPurpose,
-      nowSec: params.nowSec ?? Math.floor(Date.now() / 1000),
-      trustedSnapshot: {
-        slot: params.presentation.request.snapshot.slot,
-        cmRoot: snap.cmRoot,
-        nfRoot: snap.nfRoot,
-      },
+      nowSec: effectiveNowSec,
+      trustedSnapshot,
+      latestSlot: snap.slot,
+      maxSnapshotAgeSlots: derivedMaxAge,
     });
+    return {
+      ...verdict,
+      ...(snap.slot !== undefined ? { chainSlot: snap.slot } : {}),
+      ...(snap.unixTimestamp !== undefined ? { chainUnixTimestamp: snap.unixTimestamp } : {}),
+    };
+  }
+
+  /** Remove a grant only if it has zero consumed uses (used internally to avoid polluting persistent verifiers on failed envelopes). */
+  _rollbackUnregisteredGrant(grantId: Uint8Array): void {
+    const key = bytesToHex(grantId);
+    if ((this.consumedCounts.get(key) ?? 0) === 0) {
+      this.grants.delete(key);
+    }
   }
 
   /** Export durable JSON-safe snapshot of registered grants, consumed one-time nonces, and cadence periods. */
@@ -771,4 +892,273 @@ export function hexToGrantId(hex: string): Uint8Array {
   const b = hexToBytes(hex);
   if (b.length !== 32) throw new RangeError("grantId hex must be 32 bytes");
   return b;
+}
+
+// =============================================================================
+// Portable Permission Presentation Envelope (`audren-permission-presentation/v1`)
+// Carries full bound grant + request terms + SmallWood+GKR proof so ANY recipient
+// can verify recipient/purpose/expiry/slot directly against Solana PoolState + SysvarC1ock
+// with ZERO Gateway dependency!
+// =============================================================================
+
+export const PERMISSION_ENVELOPE_VERSION = "audren-permission-presentation/v1" as const;
+
+export interface SerializedPermissionRequest {
+  grantIdHex: string;
+  requestNonceHex: string;
+  periodIndex: string;
+  issuedAtSec: number;
+  notBeforeSec: number;
+  expiresAtSec: number;
+  snapshot: { slot: string; cmRootHex: string; nfRootHex: string };
+}
+
+export interface PermissionPresentationEnvelope {
+  version: typeof PERMISSION_ENVELOPE_VERSION;
+  grant: SerializedPermissionGrant;
+  request: SerializedPermissionRequest;
+  proof: SerializedThresholdProofBody;
+}
+
+export function serializePermissionPresentation(
+  grant: ProofPermissionGrant,
+  presentation: PermissionedHoldingsProof,
+): PermissionPresentationEnvelope {
+  const thresholdEnv = serializeThresholdProof({
+    proof: presentation.proof,
+    mint: grant.mint,
+    cluster: grant.cluster,
+    programId: grant.programId,
+    snapshotKind: grant.snapshotKind,
+    snapshotSlot: presentation.request.snapshot.slot,
+    cmRoot: presentation.request.snapshot.cmRoot,
+    nfRoot: presentation.request.snapshot.nfRoot,
+  });
+  if (thresholdEnv.kind !== "threshold_balance") {
+    throw new Error("Expected threshold_balance envelope");
+  }
+  return {
+    version: PERMISSION_ENVELOPE_VERSION,
+    grant: serializeGrant(grant),
+    request: {
+      grantIdHex: bytesToHex(presentation.request.grantId),
+      requestNonceHex: bytesToHex(presentation.request.requestNonce),
+      periodIndex: presentation.request.periodIndex.toString(),
+      issuedAtSec: presentation.request.issuedAtSec,
+      notBeforeSec: presentation.request.notBeforeSec,
+      expiresAtSec: presentation.request.expiresAtSec,
+      snapshot: {
+        slot: presentation.request.snapshot.slot.toString(),
+        cmRootHex: bytesToHex(presentation.request.snapshot.cmRoot),
+        nfRootHex: bytesToHex(presentation.request.snapshot.nfRoot),
+      },
+    },
+    proof: thresholdEnv.body,
+  };
+}
+
+export function parsePermissionPresentation(jsonText: string): {
+  grant: ProofPermissionGrant;
+  presentation: PermissionedHoldingsProof;
+} {
+  if (typeof jsonText !== "string" || jsonText.length === 0) {
+    throw new Error("Empty permission presentation envelope");
+  }
+  const utf8Bytes = new TextEncoder().encode(jsonText).byteLength;
+  if (utf8Bytes > MAX_PROOF_ENVELOPE_BYTES) {
+    throw new Error(
+      `Permission envelope (${utf8Bytes} UTF-8 bytes) exceeds maximum allowed size (${MAX_PROOF_ENVELOPE_BYTES} bytes)`,
+    );
+  }
+  const parsed = JSON.parse(jsonText) as PermissionPresentationEnvelope;
+  if (!parsed || parsed.version !== PERMISSION_ENVELOPE_VERSION || !parsed.grant || !parsed.request || !parsed.proof) {
+    throw new Error(`Unsupported permission envelope (expected ${PERMISSION_ENVELOPE_VERSION})`);
+  }
+  const grant = deserializeGrant(parsed.grant);
+  const request: ProofPermissionRequest = {
+    grantId: hexToGrantId(parsed.request.grantIdHex),
+    requestNonce: hexToGrantId(parsed.request.requestNonceHex),
+    periodIndex: BigInt(parsed.request.periodIndex),
+    issuedAtSec: parsed.request.issuedAtSec,
+    notBeforeSec: parsed.request.notBeforeSec,
+    expiresAtSec: parsed.request.expiresAtSec,
+    snapshot: {
+      slot: BigInt(parsed.request.snapshot.slot),
+      cmRoot: hexToBytes(parsed.request.snapshot.cmRootHex),
+      nfRoot: hexToBytes(parsed.request.snapshot.nfRootHex),
+    },
+  };
+  const proof = deserializeThresholdProof(parsed.proof);
+  return {
+    grant,
+    presentation: {
+      grantId: grant.grantId.slice(),
+      request,
+      proof,
+    },
+  };
+}
+
+function grantsEqualExceptRevocation(a: ProofPermissionGrant, b: ProofPermissionGrant): boolean {
+  if (
+    !bytesEqual(a.grantId, b.grantId) ||
+    a.cluster !== b.cluster ||
+    a.programId !== b.programId ||
+    a.poolPda !== b.poolPda ||
+    a.recipient !== b.recipient ||
+    a.purpose !== b.purpose ||
+    a.mint !== b.mint ||
+    a.minAmount !== b.minAmount ||
+    a.validFromSec !== b.validFromSec ||
+    a.validUntilSec !== b.validUntilSec ||
+    a.cadenceSec !== b.cadenceSec ||
+    a.maxUses !== b.maxUses ||
+    a.proofTtlSec !== b.proofTtlSec ||
+    a.snapshotKind !== b.snapshotKind ||
+    a.singleUse !== b.singleUse
+  ) {
+    return false;
+  }
+  if (a.snapshotKind === "historical") {
+    if (!a.historicalSnapshot || !b.historicalSnapshot) return false;
+    return (
+      a.historicalSnapshot.slot === b.historicalSnapshot.slot &&
+      bytesEqual(a.historicalSnapshot.cmRoot, b.historicalSnapshot.cmRoot) &&
+      bytesEqual(a.historicalSnapshot.nfRoot, b.historicalSnapshot.nfRoot)
+    );
+  }
+  return true;
+}
+
+/**
+ * Independently verify a copied/portable `audren-permission-presentation/v1` envelope directly
+ * against Solana RPC (`PoolState` + `SysvarC1ock`) with ZERO Gateway dependency!
+ *
+ * Security invariants enforced:
+ * - Never trusts `programId`, `poolPda`, or `cluster` blindly: defaults to `DEFAULT_PROGRAM_ID` and checks on-chain account `owner`.
+ * - Never trusts historical snapshot roots embedded inside an untrusted envelope: historical envelopes require
+ *   either a pre-registered out-of-band grant on `verifier` OR caller-supplied `trustedHistoricalSnapshot`.
+ * - When a grant is already registered on `verifier`, rejects any envelope whose terms differ from the registered grant
+ *   and always returns the trusted registered grant.
+ */
+export async function verifyPermissionEnvelopeAgainstRpc(params: {
+  envelope: string | PermissionPresentationEnvelope;
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> & Partial<Pick<GmaRpcAccountReader, "getMultipleAccounts">>;
+  prover: AudrenWasmProver;
+  expectedRecipient: string;
+  expectedPurpose?: string;
+  expectedProgramId?: string;
+  expectedCluster?: string;
+  expectedPoolPda?: string;
+  expectedMint?: string;
+  expectedMinAmount?: bigint;
+  /** Independently authenticated historical roots (required for unregistered historical envelopes). */
+  trustedHistoricalSnapshot?: PermissionSnapshot;
+  verifier?: PermissionProofVerifier;
+  nowSec?: number;
+  maxSnapshotAgeSlots?: bigint;
+  commitment?: string;
+}): Promise<PermissionVerdict & { grant?: ProofPermissionGrant; chainSlot?: bigint; chainUnixTimestamp?: number }> {
+  const { grant: envelopeGrant, presentation } = parsePermissionPresentation(
+    typeof params.envelope === "string" ? params.envelope : JSON.stringify(params.envelope),
+  );
+  const ver = params.verifier ?? new PermissionProofVerifier();
+  const grantHex = bytesToHex(envelopeGrant.grantId);
+  const existingSerialized = ver.exportState().grants.find((g) => g.grantIdHex === grantHex);
+  let authoritativeGrant: ProofPermissionGrant;
+
+  if (existingSerialized) {
+    authoritativeGrant = deserializeGrant(existingSerialized);
+    if (!grantsEqualExceptRevocation(authoritativeGrant, envelopeGrant)) {
+      return {
+        ok: false,
+        code: "terms_mismatch",
+        reason: "Envelope grant terms do not match the registered permission grant",
+        grant: authoritativeGrant,
+      };
+    }
+  } else {
+    if (envelopeGrant.snapshotKind === "historical") {
+      if (!params.trustedHistoricalSnapshot) {
+        return {
+          ok: false,
+          code: "historical_snapshot_untrusted",
+          reason:
+            "Refusing to trust historical roots embedded inside an untrusted envelope — supply independently authenticated trustedHistoricalSnapshot or pre-register the grant out of band.",
+        };
+      }
+      if (
+        !envelopeGrant.historicalSnapshot ||
+        envelopeGrant.historicalSnapshot.slot !== params.trustedHistoricalSnapshot.slot ||
+        !bytesEqual(envelopeGrant.historicalSnapshot.cmRoot, params.trustedHistoricalSnapshot.cmRoot) ||
+        !bytesEqual(envelopeGrant.historicalSnapshot.nfRoot, params.trustedHistoricalSnapshot.nfRoot)
+      ) {
+        return {
+          ok: false,
+          code: "snapshot_mismatch",
+          reason: "Envelope historical snapshot does not match caller-supplied trustedHistoricalSnapshot",
+        };
+      }
+    }
+    const expectedProgramId = params.expectedProgramId ?? DEFAULT_PROGRAM_ID;
+    if (envelopeGrant.programId !== expectedProgramId) {
+      return {
+        ok: false,
+        code: "program_mismatch",
+        reason: `Envelope programId (${envelopeGrant.programId}) does not match expected Audren program (${expectedProgramId})`,
+      };
+    }
+    const canonicalPool = params.expectedPoolPda ?? poolPda(expectedProgramId).address;
+    if (envelopeGrant.poolPda !== canonicalPool) {
+      return {
+        ok: false,
+        code: "pool_mismatch",
+        reason: `Envelope poolPda (${envelopeGrant.poolPda}) does not match canonical pool (${canonicalPool})`,
+      };
+    }
+    if (params.expectedCluster !== undefined && envelopeGrant.cluster !== params.expectedCluster) {
+      return {
+        ok: false,
+        code: "cluster_mismatch",
+        reason: `Envelope cluster (${envelopeGrant.cluster}) does not match expected cluster (${params.expectedCluster})`,
+      };
+    }
+    if (params.expectedMint !== undefined && envelopeGrant.mint !== params.expectedMint) {
+      return {
+        ok: false,
+        code: "mint_mismatch",
+        reason: `Envelope asset mint (${envelopeGrant.mint}) does not match expected mint (${params.expectedMint})`,
+      };
+    }
+    if (params.expectedMinAmount !== undefined && envelopeGrant.minAmount < params.expectedMinAmount) {
+      return {
+        ok: false,
+        code: "min_amount_mismatch",
+        reason: `Envelope minimum threshold (${envelopeGrant.minAmount}) is below required minimum (${params.expectedMinAmount})`,
+      };
+    }
+    ver.registerGrant(envelopeGrant);
+    authoritativeGrant = envelopeGrant;
+  }
+
+  const res = await ver.verifyPresentationAgainstRpc({
+    rpc: params.rpc,
+    presentation,
+    prover: params.prover,
+    expectedRecipient: params.expectedRecipient,
+    expectedPurpose: params.expectedPurpose,
+    expectedProgramId: params.expectedProgramId ?? DEFAULT_PROGRAM_ID,
+    expectedCluster: params.expectedCluster,
+    expectedPoolPda: params.expectedPoolPda,
+    expectedMint: params.expectedMint,
+    expectedMinAmount: params.expectedMinAmount,
+    trustedHistoricalSnapshot: params.trustedHistoricalSnapshot,
+    nowSec: params.nowSec,
+    maxSnapshotAgeSlots: params.maxSnapshotAgeSlots,
+    commitment: params.commitment,
+  });
+  if (!existingSerialized && !res.ok) {
+    ver._rollbackUnregisteredGrant(envelopeGrant.grantId);
+  }
+  return { ...res, grant: authoritativeGrant };
 }

@@ -637,7 +637,7 @@ export function planPaymentRoute(params: {
         estimatedTxCount: purchases,
         selection: emptySelection,
         kemCount: 0,
-        summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap; already-funded Cards keep working even during Vault hard freeze).`,
+        summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX; already-funded Cards keep working even during Vault hard freeze).`,
         privacyNote:
           "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
       };
@@ -679,7 +679,7 @@ export function planPaymentRoute(params: {
           estimatedTxCount: purchases,
           selection: emptySelection,
           kemCount: 0,
-          summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap; already-funded Cards keep working during Vault soft pause).`,
+          summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX; already-funded Cards keep working during Vault soft pause).`,
           privacyNote:
             "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
         };
@@ -707,7 +707,7 @@ export function planPaymentRoute(params: {
       estimatedTxCount: purchases,
       selection: emptySelection,
       kemCount: 0,
-      summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap).`,
+      summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, base Solana network fee per tap).`,
       privacyNote:
         "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
     };
@@ -778,8 +778,8 @@ export function planPaymentRoute(params: {
       selection,
       kemCount: repeat ? 0 : 1,
       summary: repeat
-        ? "Repeat private transfer over saved contact channel (13 B memo, zero X-Wing capsule — saves ~86% on relay fees)."
-        : "First-contact private transfer with 1,120 B post-quantum X-Wing handshake (future transfers to this contact skip the capsule).",
+        ? "Repeat private transfer over saved contact channel (13 B memo, zero X-Wing capsule — skips first-contact handshake storage cost)."
+        : "First-contact private transfer with 1,120 B post-quantum X-Wing handshake (future transfers to this contact skip the capsule while saved).",
       privacyNote:
         fee > 0n
           ? "Recipient, transfer amount, and private change stay hidden on Solana; because a token relay fee is paid on-chain, the asset mint, fee amount, and relay fee account are public."
@@ -797,7 +797,7 @@ export function planPaymentRoute(params: {
         estimatedTxCount: purchases,
         selection,
         kemCount: 0,
-        summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, ~$0.001 per tap).`,
+        summary: `Pay directly from your funded Spending Card (${purchases} × 1 TX, base Solana network fee per tap).`,
         privacyNote:
           "Card taps and amounts are public on Solana, while your main shielded Vault stays completely unlinked.",
       };
@@ -808,7 +808,7 @@ export function planPaymentRoute(params: {
       estimatedTxCount: 10 + purchases,
       selection,
       kemCount: 0,
-      summary: `Load your Spending Card once via private escrow (keeping exact private change in your Vault), then pay in 1 TX (~$0.001) per tap.`,
+      summary: `Load your Spending Card once via private escrow (keeping exact private change in your Vault), then pay in 1 TX per tap.`,
       privacyNote:
         "Card funding and taps are public on Solana; your Vault balance and private change remain hidden.",
       alternativeHint:
@@ -860,7 +860,7 @@ export function planPaymentRoute(params: {
     privacyNote:
       "Public payout amount and recipient are visible on Solana; your remaining Vault balance stays private.",
     alternativeHint:
-      "Planning 2+ everyday purchases? Load a Spending Card once to drop each subsequent purchase to 1 TX (~$0.001).",
+      "Planning 2+ everyday purchases? Load a Spending Card once to drop each subsequent purchase to 1 TX (base Solana network fee).",
   };
 }
 

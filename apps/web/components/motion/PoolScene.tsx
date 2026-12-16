@@ -5,6 +5,7 @@ import { KeyRound, Lock } from "lucide-react";
 import m from "./motion.module.css";
 import s from "./PoolScene.module.css";
 import { dockStyle, useDocks, usePhase } from "./useDocks";
+import { computePaymentExampleArithmetic, formatUsdcFee, type LiveOperationQuote } from "@/lib/live-pricing";
 
 export type PoolCaseId = "pay" | "card" | "swap" | "withdraw" | "receipt";
 
@@ -42,26 +43,43 @@ const POOL_NOTES = 15;
 const POOL_SLOTS = 18;
 const BASE_SPENT = 5;
 
-const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
+function buildScenes(opts?: {
+  repeatQuote?: LiveOperationQuote | null;
+  cardQuote?: LiveOperationQuote | null;
+}): Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> {
+  const payMath = computePaymentExampleArithmetic({
+    startUsdc: 800,
+    recipientUsdc: 420,
+    quote: opts?.repeatQuote ?? null,
+  });
+  const cardDetail = opts?.cardQuote
+    ? `Live tap fee: ${formatUsdcFee(opts.cardQuote)}`
+    : "5,000 lamports base fee (1 TX)";
+  return {
   pay: [
     {
       caption:
-        "Your device finds an 800 USDC note inside the pool. Only its hash commitment sits on Solana—hiding the owner, token, and amount.",
+        "Illustrative walkthrough: your device finds an 800 USDC note inside the pool. Only its hash commitment sits on Solana—hiding the owner, token, and amount.",
       packets: [],
       device: { note: "800 USDC note" },
       outB: { title: "Bob’s device", body: "Shares one aud1… address.", tone: "private" },
     },
     {
-      caption:
-        "Your browser proves you can spend 800 USDC in ~0.3s with zero setup download and no elliptic curves. It prepares 420 USDC for Bob and 380 USDC in change.",
+      caption: payMath.isSponsored
+        ? `Your browser proves you can spend 800 USDC locally with zero setup download and no elliptic curves. In this sponsored (0 fee) example, it prepares 420 USDC for Bob and ${payMath.remainingUsdcLabel} in private change (800 − 420 − 0 = 380).`
+        : `Your browser proves you can spend 800 USDC locally with zero setup download and no elliptic curves. Deducting the live repeat relay fee (${payMath.feeUsdcLabel}), it prepares 420 USDC for Bob and ${payMath.remainingUsdcLabel} in private change (800 − 420 − ${payMath.feeUsdcLabel.replace(" USDC", "")} = ${payMath.remainingUsdcLabel.replace(" USDC", "")}).`,
       packets: [{ id: "proof", from: "device", to: "pool", label: "PQ proof", tone: "proof" }],
       pulse: true,
-      device: { note: "800 USDC note", detail: "Local PQ proof" },
+      device: {
+        note: "800 USDC note",
+        detail: payMath.isSponsored ? "Sponsored (0 fee) example" : `Fee: ${payMath.feeUsdcLabel}`,
+      },
       outB: { title: "Bob’s device", body: "Shares one aud1… address.", tone: "private" },
     },
     {
-      caption:
-        "Solana records the spend marks and fresh sealed commitments. Bob’s wallet spots its 24-bit view tag in milliseconds and decrypts +420 USDC.",
+      caption: payMath.isSponsored
+        ? `Solana records the spend marks and sealed commitments. Bob’s wallet filters pages with 24-bit view tags and decrypts +420 USDC; you keep ${payMath.remainingUsdcLabel} change (0 sponsored fee).`
+        : `Solana records the spend marks, sealed commitments, and public ${payMath.feeUsdcLabel} relay fee transfer (fee mint & fee account are public; recipient & 420 USDC stay hidden). Bob decrypts +420 USDC; you keep ${payMath.remainingUsdcLabel}.`,
       packets: [
         {
           id: "memo",
@@ -74,7 +92,10 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       ],
       spend: 2,
       append: 2,
-      device: { note: "380 USDC change", detail: "Private note" },
+      device: {
+        note: `${payMath.remainingUsdcLabel} change`,
+        detail: payMath.isSponsored ? "0 fee (sponsored)" : `After ${payMath.feeUsdcLabel} fee`,
+      },
       outB: {
         title: "Bob’s device",
         body: "Checking 24-bit tags…",
@@ -86,7 +107,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   card: [
     {
       caption:
-        "Top up an Everyday Spending Card once from your private Vault—just like moving $50 from savings onto a debit card. Your main balance stays shielded.",
+        "Illustrative walkthrough: load an Everyday Spending Card once from your private Vault—like moving $50 from savings onto a prepaid debit card. Your remaining Vault balance stays shielded.",
       packets: [{ id: "topup", from: "pool", to: "outA", label: "$50 USDC", tone: "sealed" }],
       pulse: true,
       spend: 1,
@@ -96,15 +117,15 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        "At checkout, your phone signs one post-quantum hash-based authorization (no proof upload, no waiting) and settles in a single Solana transaction.",
+        "At checkout, your device signs one post-quantum hash-based authorization (RFC 8554 LMS_H10 — no proof upload) and settles in a single Solana transaction (Solana execution fee paid in SOL or by a Gateway).",
       packets: [{ id: "sig", from: "device", to: "outA", label: "1-TX LMS tap", tone: "proof" }],
-      device: { note: "Pay $5.00", detail: "~$0.001 network cost" },
+      device: { note: "Pay $5.00", detail: cardDetail },
       outA: { title: "Spending Card", body: "Checks counter q = 0", settled: "Counter advances to 1", tone: "private" },
       outB: { title: "Coffee shop", body: "Waiting for settlement", tone: "public" },
     },
     {
       caption:
-        "The merchant receives $5 USDC instantly. Your vault remains unlinked, and if you ever lose your phone, your recovery phrase sweeps the card back to your Vault.",
+        "The merchant receives $5 USDC publicly in 1 TX ($45 remains on the card). Your main Vault is not referenced on-chain, and your recovery seed can sweep unused Card funds back if you lose your phone.",
       packets: [
         {
           id: "coffee",
@@ -123,7 +144,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   swap: [
     {
       caption:
-        "Solana verifies your spend proof and routes 1 WSOL from the pool into one of 16 shared escrow accounts.",
+        "Illustrative walkthrough: Solana verifies your spend proof and routes 1 WSOL from the pool into one of 16 shared escrow accounts.",
       packets: [{ id: "tok", from: "pool", to: "outA", label: "1 WSOL", tone: "public" }],
       pulse: true,
       spend: 2,
@@ -133,7 +154,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        "The escrow executes the trade on Solana DeFi. The traded tokens and amounts are public, while your main wallet never touches the router.",
+        "The escrow executes the trade on Solana DeFi. The router, tokens, traded amounts, and timing are public on Solana, while your main wallet does not sign the swap.",
       packets: [
         {
           id: "tok",
@@ -150,7 +171,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
     },
     {
       caption:
-        "Escrow returns proceeds to the pool. Audren checks your minimum output, rejects slippage atomically, and mints one fresh private note.",
+        "Escrow returns proceeds to the pool. Audren checks your minimum output, reverts on slippage, and mints one fresh private note (subject to timing and amount correlation risks).",
       packets: [
         {
           id: "tok",
@@ -170,17 +191,17 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   withdraw: [
     {
       caption:
-        "Your device generates a post-quantum exit proof for the note. A gateway can sponsor the network fee so your fresh wallet needs zero starting SOL.",
+        "Illustrative walkthrough: your device builds a post-quantum exit proof for a 1.254 SOL note. A gateway can front the SOL network fee and deduct its quoted fee (e.g. 0.004 SOL) atomically.",
       packets: [{ id: "proof", from: "device", to: "pool", label: "PQ exit proof", tone: "proof" }],
       pulse: true,
       spend: 2,
       device: { note: "1.254 SOL note", detail: "Local PQ proof" },
-      outA: { title: "Gateway", body: "Pays network fee", tone: "public" },
+      outA: { title: "Gateway", body: "Fronts SOL network fee", tone: "public" },
       outB: { title: "Fresh wallet", body: "0 SOL, never used", tone: "public" },
     },
     {
       caption:
-        "Audren checks the per-mint safety guard, unwraps native SOL atomically, and splits the exact gateway fee.",
+        "Audren checks the per-mint VaultGuard limits, unwraps native SOL atomically, and splits 1.25 SOL to your destination + 0.004 SOL to the gateway (1.254 − 0.004 = 1.25).",
       packets: [
         {
           id: "sol",
@@ -193,12 +214,12 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
         { id: "fee", from: "poolR", to: "outA", label: "0.004 SOL fee", tone: "fee" },
       ],
       device: { note: "1.254 SOL note", detail: "Spent" },
-      outA: { title: "Gateway", body: "Pays network fee", settled: "Fee received", tone: "public" },
+      outA: { title: "Gateway", body: "Fronts SOL network fee", settled: "Fee received", tone: "public" },
       outB: { title: "Fresh wallet", body: "0 SOL, never used", tone: "public" },
     },
     {
       caption:
-        "The brand-new wallet receives 1.25 SOL publicly. Exits remain open even if the pool enters an emergency soft pause.",
+        "The brand-new wallet receives 1.25 SOL publicly. Whole-note full exits stay open during a soft pause within per-mint VaultGuard limits (unless hard-frozen).",
       packets: [
         { id: "fee", from: "outA", to: "outA", label: "0.004 SOL fee", tone: "fee" },
         { id: "sol", from: "pool", to: "outB", label: "1.25 SOL", tone: "public" },
@@ -211,31 +232,36 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
   receipt: [
     {
       caption:
-        "Your device proves you hold at least 20 SOL inside a 42.8 SOL note. The proof goes straight to the verifier—no Solana transaction needed.",
+        "Illustrative walkthrough: your device proves you hold at least 20 SOL inside a 42.8 SOL note, binding recipient, purpose, and expiry into the proof—zero Solana transactions required.",
       packets: [{ id: "rcpt", from: "device", to: "outB", label: "Proof ≥ 20 SOL", tone: "proof" }],
       device: { note: "42.8 SOL", detail: "Proving ≥ 20 SOL" },
       outB: { title: "Verifier", body: "Waiting for proof", settled: "Proof received", tone: "private" },
     },
     {
       caption:
-        "The verifier checks the hash-based proof locally and confirms against Solana that the note is still unspent.",
-      packets: [{ id: "hash", from: "outB", to: "pool", label: "Checks Solana", tone: "proof" }],
+        "The verifier checks the hash-based proof locally and reads Solana’s finalized PoolState and SysvarClock directly (no Gateway needed) to confirm unspent status and validity window.",
+      packets: [{ id: "hash", from: "outB", to: "pool", label: "Reads Pool & Clock", tone: "proof" }],
       pulse: true,
       device: { note: "42.8 SOL", detail: "Exact balance hidden" },
-      outB: { title: "Verifier", body: "Checking unspent root…", settled: "Minimum met", tone: "private" },
+      outB: { title: "Verifier", body: "Checking Pool & Clock…", settled: "Minimum met", tone: "private" },
     },
     {
       caption:
-        "The counterparty learns only that you meet the 20 SOL threshold right now—never your wallet address, history, or exact balance.",
+        "The counterparty learns only that you meet the 20 SOL threshold for this window—never your wallet address, history, or exact balance.",
       packets: [],
       device: { note: "42.8 SOL", detail: "Exact balance hidden", keyNote: "never shared" },
       outB: { title: "Verifier", body: "Verified ≥ 20 SOL · 0 spend rights", tone: "private" },
     },
   ],
-};
+  };
+}
 
-export function poolSceneCaption(caseId: PoolCaseId, step: number) {
-  return SCENES[caseId][step]?.caption ?? "";
+export function poolSceneCaption(
+  caseId: PoolCaseId,
+  step: number,
+  opts?: { repeatQuote?: LiveOperationQuote | null; cardQuote?: LiveOperationQuote | null },
+) {
+  return buildScenes(opts)[caseId][step]?.caption ?? "";
 }
 
 export function PoolScene({
@@ -243,13 +269,17 @@ export function PoolScene({
   step,
   cycle,
   reduced,
+  repeatQuote,
+  cardQuote,
 }: {
   caseId: PoolCaseId;
   step: number;
   cycle: string;
   reduced: boolean;
+  repeatQuote?: LiveOperationQuote | null;
+  cardQuote?: LiveOperationQuote | null;
 }) {
-  const steps = SCENES[caseId];
+  const steps = buildScenes({ repeatQuote, cardQuote })[caseId];
   const def = steps[step] ?? steps[0];
   const phase = usePhase(`${caseId}-${step}-${cycle}`, reduced);
   const settled = phase >= 2;

@@ -16,6 +16,8 @@ import {
   POOL_OFF,
   PUB_INPUT_LEN,
   SW_MODE,
+  SYSVAR_CLOCK_ID,
+  SYSVAR_OWNER_ID,
   TREE_DEPTH,
 } from "./constants.js";
 import { bytesEqual, bytesToHex, concatBytes, deriveAssetIdKb, hexToBytes, poolPda, sha256Slices, utf8 } from "./pda.js";
@@ -375,6 +377,32 @@ export function verifyPaymentReceipt(
 // Automatic Finalized RPC Pool Observation & Current-State Mode 3 Verifier
 // =============================================================================
 
+export interface SolanaClockState {
+  slot: bigint;
+  epochStartTimestamp: bigint;
+  epoch: bigint;
+  leaderScheduleEpoch: bigint;
+  unixTimestamp: number;
+}
+
+/** Parse Solana's canonical 40-byte `SysvarC1ock11111111111111111111111111111111` account. */
+export function parseSolanaClockAccount(data: Uint8Array): SolanaClockState {
+  if (data.byteLength < 40) {
+    throw new RangeError(`Solana Clock sysvar must be at least 40 bytes (got ${data.byteLength})`);
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const slot = dv.getBigUint64(0, true);
+  const epochStartTimestamp = dv.getBigInt64(8, true);
+  const epoch = dv.getBigUint64(16, true);
+  const leaderScheduleEpoch = dv.getBigUint64(24, true);
+  const unixTimestampBig = dv.getBigInt64(32, true);
+  const unixTimestamp = Number(unixTimestampBig);
+  if (!Number.isSafeInteger(unixTimestamp) || unixTimestamp <= 0) {
+    throw new RangeError(`Invalid Solana Clock unix_timestamp: ${unixTimestampBig.toString()}`);
+  }
+  return { slot, epochStartTimestamp, epoch, leaderScheduleEpoch, unixTimestamp };
+}
+
 export interface FinalizedPoolSnapshot {
   cluster: string;
   programId: string;
@@ -382,30 +410,66 @@ export interface FinalizedPoolSnapshot {
   nextBundleIdx: bigint;
   cmRoot: Uint8Array;
   nfRoot: Uint8Array;
+  /** On-chain Solana consensus slot from `SysvarC1ock`, when available from RPC. */
+  slot?: bigint;
+  /** On-chain Solana consensus Unix timestamp (seconds) from `SysvarC1ock`, when available from RPC. */
+  unixTimestamp?: number;
 }
 
 /**
- * Fetch an authoritative `PoolState` snapshot directly from Solana RPC (defaults to `"finalized"`).
- * Verifiers should ALWAYS call this instead of trusting roots embedded inside an untrusted proof!
+ * Fetch an authoritative `PoolState` snapshot + Solana consensus `SysvarC1ock` directly from Solana RPC
+ * (defaults to `"finalized"`). Verifiers should ALWAYS call this instead of trusting roots or timestamps
+ * embedded inside an untrusted proof or mediated by a Gateway!
  */
 export async function fetchFinalizedPoolSnapshot(
-  rpc: Pick<GmaRpcAccountReader, "getAccountInfo">,
-  opts?: { cluster?: string; programId?: string; commitment?: string },
+  rpc: Pick<GmaRpcAccountReader, "getAccountInfo"> & Partial<Pick<GmaRpcAccountReader, "getMultipleAccounts">>,
+  opts?: { cluster?: string; programId?: string; commitment?: string; requireOnChainClock?: boolean },
 ): Promise<FinalizedPoolSnapshot> {
   const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
   const pda = poolPda(pid).address;
-  const acc = await rpc.getAccountInfo(pda, opts?.commitment ?? "finalized");
-  if (!acc || acc.data.length < POOL_LEN || !bytesEqual(acc.data.subarray(0, 8), utf8(MAGIC.POOL))) {
+  const commitment = opts?.commitment ?? "finalized";
+  const [pAcc, cAcc] = await Promise.all([
+    rpc.getAccountInfo(pda, commitment),
+    rpc.getAccountInfo(SYSVAR_CLOCK_ID, commitment).catch(() => null),
+  ]);
+  const poolData = pAcc?.data ?? null;
+  const clockData = cAcc?.data ?? null;
+
+  if (!pAcc || !poolData || poolData.length < POOL_LEN || !bytesEqual(poolData.subarray(0, 8), utf8(MAGIC.POOL))) {
     throw new Error(`PoolState account (${pda}) missing or invalid on RPC`);
   }
-  const dv = new DataView(acc.data.buffer, acc.data.byteOffset, acc.data.byteLength);
+  if (pAcc.owner !== pid) {
+    throw new Error(`PoolState account (${pda}) owner mismatch: expected ${pid}, got ${pAcc.owner}`);
+  }
+  let slot: bigint | undefined;
+  let unixTimestamp: number | undefined;
+  if (cAcc && clockData && clockData.length === 40) {
+    if (cAcc.owner && cAcc.owner !== SYSVAR_OWNER_ID) {
+      if (opts?.requireOnChainClock) {
+        throw new Error(`Solana SysvarC1ock owner mismatch: expected ${SYSVAR_OWNER_ID}, got ${cAcc.owner}`);
+      }
+    } else {
+      try {
+        const parsedClock = parseSolanaClockAccount(clockData);
+        slot = parsedClock.slot;
+        unixTimestamp = parsedClock.unixTimestamp;
+      } catch (err) {
+        if (opts?.requireOnChainClock) throw err;
+      }
+    }
+  } else if (opts?.requireOnChainClock) {
+    throw new Error(`Solana SysvarC1ock account (${SYSVAR_CLOCK_ID}) missing or invalid on RPC`);
+  }
+  const dv = new DataView(poolData.buffer, poolData.byteOffset, poolData.byteLength);
   return {
     cluster: opts?.cluster ?? "mainnet-beta",
     programId: pid,
     poolPda: pda,
     nextBundleIdx: dv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true),
-    cmRoot: acc.data.slice(POOL_OFF.CM_ROOT, POOL_OFF.CM_ROOT + 32),
-    nfRoot: acc.data.slice(POOL_OFF.NF_ROOT, POOL_OFF.NF_ROOT + 32),
+    cmRoot: poolData.slice(POOL_OFF.CM_ROOT, POOL_OFF.CM_ROOT + 32),
+    nfRoot: poolData.slice(POOL_OFF.NF_ROOT, POOL_OFF.NF_ROOT + 32),
+    ...(slot !== undefined ? { slot } : {}),
+    ...(unixTimestamp !== undefined ? { unixTimestamp } : {}),
   };
 }
 

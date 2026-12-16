@@ -37,9 +37,9 @@ const ZONES = [
     items: [
       "PQ proof verification & spent marks",
       "Sealed commitments & 13–21 B memos",
-      "Public amounts only on deposit, exit, or swap",
+      "Fee mint/amount public if token relay fee > 0; deposit/exit/Card/DeFi public",
     ],
-    foot: "Private transfers hide sender, recipient, token & amount.",
+    foot: "Direct & sponsored sends hide asset; token-fee sends expose fee mint/amount.",
   },
 ] as const;
 
@@ -66,7 +66,7 @@ const STEPS = [
     label: "Settle on Solana",
     focus: "chain",
     caption:
-      "Solana verifies the proof or one-time card counter, records spent marks, and writes sealed notes. Private payments never reveal your wallet or balance.",
+      "Solana verifies the proof or one-time card counter, records spent marks, and writes sealed notes. Private payments hide sender note, recipient, and transfer amount; token relay fees, deposits, exits, Card taps, DeFi amounts, and timing remain public.",
   },
 ] as const;
 

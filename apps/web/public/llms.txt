@@ -1,6 +1,6 @@
 # Audren (v1.0.0 · PROTOCOL_VERSION = 1)
 
-> Open-source post-quantum privacy protocol on Solana. Shielded Vault (SmallWood+GKR zero-setup hash-based proofs over KoalaBear Poseidon2, 0 B proving key), 1-TX ~$0.001 Everyday Spending Cards (RFC 8554 LMS_H10), hybrid PQ X-Wing + 24-bit view-tag Contact Channels, 16-shard DeFi CPI (ExecViaEscrow), and direct Solana RPC recovery with zero required indexer.
+> Open-source post-quantum privacy protocol on Solana. Shielded Vault (SmallWood+GKR zero-setup hash-based proofs over KoalaBear Poseidon2, 0 B proving key), 1-TX Everyday Spending Cards (RFC 8554 §5.1 LMS_SHA256_M32_H10), hybrid PQ X-Wing (draft-connolly-cfrg-xwing-kem-11) + 24-bit view-tag Contact Channels, 16-shard DeFi CPI (ExecViaEscrow), independent on-chain Solana Clock Proof Permissions, and direct Solana RPC recovery with zero required indexer. Live relay pricing is served dynamically at https://gateway.audren.xyz/v1/quote.
 
 ## Key Links
 - Live App & Browser WASM Sandbox: https://audren.xyz/demo/

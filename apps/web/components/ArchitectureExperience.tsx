@@ -8,13 +8,13 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x13 CardPay (1-TX LMS_H10 Coffee)", cu: "89k–114k CU", pct: 8.1, note: "~92% free · ~$0.001" },
-  { name: "0x14 CardSwap (1-TX LMS_H10 Swap)", cu: "109k–116k CU", pct: 8.3, note: "~92% free for DEX CPI" },
-  { name: "0x02 Deposit (SOL / SPL / Token-2022)", cu: "~145,000 CU", pct: 10.4, note: "1-TX · 182 deposits / 10 KB page" },
-  { name: "0x09 Transact (Private Transfer)", cu: "213,822 CU", pct: 15.3, note: "Depth-30 IMT + compact memos" },
-  { name: "0x0A ExecViaEscrow (DeFi Swap / Kamino)", cu: "282,412 CU", pct: 20.2, note: "~80% CU free for Jupiter/Kamino" },
-  { name: "0x08 VerifyAndMintTicket (SmallWood+GKR)", cu: "1,075,122 CU", pct: 76.8, note: "Depth-31 PQ verifier · 0 curves" },
-  { name: "0x0B Exit (Fused Verify + WSOL Unwrap)", cu: "1,126,082 CU", pct: 80.4, note: "Allowed even during PAUSE_SOFT" },
+  { name: "0x13 CardPay (1-TX LMS_H10 Tap)", cu: "89k–114k CU", pct: 8.1, note: "~92% free · 0 ledger growth" },
+  { name: "0x14 CardSwap (1-TX LMS_H10 Swap)", cu: "102k–116k CU", pct: 8.3, note: "~92% free for DEX CPI" },
+  { name: "0x02 Deposit (SOL / SPL / T22 5% fee)", cu: "145k–229k CU", pct: 16.4, note: "1-TX · 182 deposits / 10 KB page" },
+  { name: "0x09 Transact (Private Transfer / 2-KEM)", cu: "214k–223k CU", pct: 15.9, note: "Depth-30 IMT + compact memos" },
+  { name: "0x0A ExecViaEscrow (Swap / 3× Auto-ATA + T22)", cu: "217k–284k CU", pct: 20.3, note: "~80% CU free for Jupiter/Kamino" },
+  { name: "0x08 VerifyAndMintTicket (SmallWood+GKR)", cu: "1,074,942 CU", pct: 76.8, note: "325k CU headroom · 0 curves" },
+  { name: "0x0B Exit (Fused Verify + WSOL Unwrap)", cu: "1,127,180 CU", pct: 80.5, note: "273k CU headroom · open in PAUSE_SOFT" },
 ] as const;
 
 export function ArchitectureExperience() {
@@ -53,6 +53,18 @@ export function ArchitectureExperience() {
                 <span>{(AUDREN.wasmBytes / 1024).toFixed(1)} KB · 0 B proving key</span>
               </div>
             </div>
+            <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
+              <strong>Capacity &amp; saturation:</strong> Depth 31 holds {AUDREN.maxBundles} 3-note bundles (14.7 years at
+              100,000 bundles/day ≈ 1.16/s; 147 years at 10k/day; ~62 days at continuous 100/s). If the tree reaches
+              capacity, new appends reject cleanly while existing notes remain withdrawable via <code>0x0B Exit</code>.
+              Governance note: pre-audit release with upgrade authority currently retained during beta; the escalation-only{" "}
+              <code>PoolGuardian</code> can escalate pause levels while only pool authority can unpause.{" "}
+              <code>PAUSE_SOFT (1)</code> blocks deposits/transfers while keeping whole-note <code>Exit</code> &amp;{" "}
+              <code>EmergencySweepCard</code> open within per-mint <code>VaultGuard</code> limits;{" "}
+              <code>PAUSE_HARD_FREEZE (2)</code> halts Vault flows, exits, <code>CardSweepClose</code>, and{" "}
+              <code>EmergencySweepCard</code> until authority unpauses (already-funded Spending Cards keep working via{" "}
+              <code>0x13 CardPay</code> and <code>0x14 CardSwap</code>).
+            </p>
           </div>
         </section>
 
@@ -109,8 +121,17 @@ export function ArchitectureExperience() {
             <div className={s.sectionIntro}>
               <h2>Empirical Solana Compute Unit Profile.</h2>
               <p>
-                Measured directly against the compiled sBPFv3 binary (<code>audren.so</code>) in LiteSVM under Solana’s
-                1,400,000 CU transaction cap.
+                Full-transaction compute measured against the compiled sBPFv3 binary (<code>audren.so</code>, SHA-256{" "}
+                <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM under Solana’s 1,400,000 CU per-transaction
+                cap, including worst-case Token-2022 transfer-fee and 3× Auto-ATA paths. Reproduce locally via{" "}
+                <a
+                  href={`${AUDREN.githubCore}/blob/main/crates/audren-client/tests/litesvm_e2e.rs`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  <code>cargo test -p audren-client --release --test litesvm_e2e -- --nocapture</code>
+                </a>
+                .
               </p>
             </div>
             <div className={s.cuList}>

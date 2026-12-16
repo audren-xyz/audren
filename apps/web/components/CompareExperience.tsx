@@ -4,66 +4,113 @@ import Link from "next/link";
 import { ArrowLeft, ArrowRight } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { LivePricingBar } from "@/components/LivePricingBar";
+import { formatUsdcFee, useLiveGatewayPricing, type LivePricingSnapshot } from "@/lib/live-pricing";
 import s from "./SubpageShell.module.css";
 
-const ROWS = [
-  {
-    feature: "Hidden sender, recipient & amount",
-    publicSol: { label: "Public", tone: "public" as const, note: "Visible to everyone forever" },
-    cex: { label: "Custodian sees all", tone: "partial" as const, note: "Exchange tracks full graph" },
-    curvePool: { label: "Hidden", tone: "hidden" as const, note: "Relies on classical curves" },
-    starkOnly: { label: "Hidden", tone: "hidden" as const, note: "Heavy per-payment cost" },
-    audren: { label: "Hidden", tone: "hidden" as const, note: "Vault hides all; Card unlinks vault" },
-  },
-  {
-    feature: "$5 coffee / everyday micropayment",
-    publicSol: { label: "~$0.001 (1 TX)", tone: "hidden" as const, note: "Exposes whole wallet" },
-    cex: { label: "Slow / custodial", tone: "partial" as const, note: "Withdrawal fees & delays" },
-    curvePool: { label: "Costly / rent", tone: "partial" as const, note: "Per-spend accounts grow" },
-    starkOnly: { label: "15–30 TXs", tone: "public" as const, note: "Impractical at checkout" },
-    audren: { label: "~$0.001 (1 TX)", tone: "hidden" as const, note: "Hash-locked Spending Card" },
-  },
-  {
-    feature: "Zero elliptic-curve spend proofs",
-    publicSol: { label: "No (Ed25519)", tone: "public" as const, note: "Elliptic curve" },
-    cex: { label: "Database", tone: "partial" as const, note: "Custodial IOU" },
-    curvePool: { label: "No (BN254/BLS)", tone: "public" as const, note: "Vulnerable to Shor / ECC breaks" },
-    starkOnly: { label: "Yes (hash-based)", tone: "hidden" as const, note: "Post-quantum sound" },
-    audren: { label: "Yes (hash-based)", tone: "hidden" as const, note: "SmallWood+GKR + LMS_H10" },
-  },
-  {
-    feature: "Zero trusted setup ceremony",
-    publicSol: { label: "N/A", tone: "hidden" as const, note: "No ZK circuit" },
-    cex: { label: "N/A", tone: "partial" as const, note: "Trust exchange operator" },
-    curvePool: { label: "No (8–16 MB key)", tone: "public" as const, note: "Requires ceremony & big key download" },
-    starkOnly: { label: "Yes (0 B key)", tone: "hidden" as const, note: "Transparent setup" },
-    audren: { label: "Yes (0 B key)", tone: "hidden" as const, note: "Instant ~421 KB WASM load" },
-  },
-  {
-    feature: "Atomic Solana DeFi swaps & lending",
-    publicSol: { label: "Yes (public)", tone: "partial" as const, note: "Links main wallet" },
-    cex: { label: "No on-chain DeFi", tone: "public" as const, note: "Closed orderbook" },
-    curvePool: { label: "Varies", tone: "partial" as const, note: "Often lacks escrow isolation" },
-    starkOnly: { label: "Tight CU budget", tone: "public" as const, note: "Verifier eats >1.1M CU" },
-    audren: { label: "Yes (16 escrows)", tone: "hidden" as const, note: "~80–93% CU free for Jupiter/Kamino" },
-  },
-  {
-    feature: "Independent phone recovery (no indexer)",
-    publicSol: { label: "Yes", tone: "hidden" as const, note: "Standard RPC" },
-    cex: { label: "Account login", tone: "public" as const, note: "Custodial risk" },
-    curvePool: { label: "Often needs indexer", tone: "partial" as const, note: "Slow or centralized sync" },
-    starkOnly: { label: "Often needs indexer", tone: "partial" as const, note: "Large state scans" },
-    audren: { label: "Yes (direct RPC)", tone: "hidden" as const, note: "Compact pages + 24-bit view tags" },
-  },
-  {
-    feature: "Proof permissions & holdings (offline)",
-    publicSol: { label: "Reveals full wallet", tone: "public" as const, note: "Zero privacy" },
-    cex: { label: "PDF / statement", tone: "public" as const, note: "Not cryptographic" },
-    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually classical SNARK" },
-    starkOnly: { label: "Rare", tone: "partial" as const, note: "Large proofs" },
-    audren: { label: "First-class (10 modes)", tone: "hidden" as const, note: "Scoped, expiring, revocable · 0 tx" },
-  },
-] as const;
+function buildRows(pricing: LivePricingSnapshot | null) {
+  const cardLive = pricing?.cardPayUsdc
+    ? `${formatUsdcFee(pricing.cardPayUsdc)} (1 TX)`
+    : "5,000 lamports base (1 TX)";
+  const solBaseNote = pricing?.impliedSolUsd
+    ? `5,000 lamports base ≈ $${((5_000 / 1e9) * pricing.impliedSolUsd).toFixed(5)} at ~$${pricing.impliedSolUsd.toFixed(0)}/SOL + priority; exposes wallet`
+    : "5,000 lamports base + optional priority (solana.com/developers/docs/core/fees); exposes wallet";
+
+  return [
+    {
+      feature: "Hidden sender, recipient & amount",
+      publicSol: { label: "Public", tone: "public" as const, note: "Visible to everyone forever" },
+      cex: { label: "Custodian sees all", tone: "partial" as const, note: "Exchange tracks full graph" },
+      curvePool: { label: "Hidden", tone: "hidden" as const, note: "Classical ECC spend proofs (e.g. BN254/BLS12-381 Groth16)" },
+      starkOnly: { label: "Hidden", tone: "hidden" as const, note: "Heavy per-payment upload overhead" },
+      audren: {
+        label: "Hidden (mode-dependent)",
+        tone: "hidden" as const,
+        note: "Vault hides sender/recipient/amount; token relay fee exposes fee mint/amount/ATA (0-fee sponsored & self-pay hide mint); Card taps are public",
+      },
+    },
+    {
+      feature: "$5 coffee / everyday micropayment",
+      publicSol: { label: "5,000 lamports (1 TX)", tone: "hidden" as const, note: solBaseNote },
+      cex: { label: "Slow / custodial", tone: "partial" as const, note: "Custodial withdrawal fees & delays" },
+      curvePool: { label: "Varies / rent", tone: "partial" as const, note: "Nullifier PDA rent grows per spend in classic designs" },
+      starkOnly: {
+        label: "18–30 TXs (2026 builds)",
+        tone: "public" as const,
+        note: "e.g. Aspis ZK (55.8 KB / 18 TXs), Anza Ed25519-PoKoS (65.6 KB / ~28 TXs), Blueshift STARKraft (107–110 KB / ~30 TXs) as of Dec 2026",
+      },
+      audren: {
+        label: cardLive,
+        tone: "hidden" as const,
+        note: "Hash-locked Spending Card (1 TX, 0 B pool page growth; public checkout; Gateway fee vs network base fee)",
+      },
+    },
+    {
+      feature: "Zero elliptic-curve spend proofs (vs. Solana L1 Ed25519)",
+      publicSol: { label: "No (Ed25519)", tone: "public" as const, note: "Elliptic-curve account signatures" },
+      cex: { label: "Database", tone: "partial" as const, note: "Custodial ledger entry" },
+      curvePool: { label: "No (BN254 / BLS12-381)", tone: "public" as const, note: "Classical pairing curves (e.g. Helius Privacy Rings BN254 Groth16)" },
+      starkOnly: { label: "Yes (hash-based)", tone: "hidden" as const, note: "Post-quantum spend proof; outer Solana tx still Ed25519 today" },
+      audren: {
+        label: "Yes (hash-based proofs)",
+        tone: "hidden" as const,
+        note: "SmallWood+GKR & RFC 8554 LMS_H10 use 0 curves; outer Solana tx envelope still uses Ed25519 until Solana activates native PQ signers",
+      },
+    },
+    {
+      feature: "Zero trusted setup ceremony & proving key",
+      publicSol: { label: "N/A", tone: "hidden" as const, note: "No ZK circuit" },
+      cex: { label: "N/A", tone: "partial" as const, note: "Trust exchange operator" },
+      curvePool: {
+        label: "No (multi-MB key)",
+        tone: "public" as const,
+        note: "Groth16 JoinSplit circuits typically require a multi-party ceremony and ~8–16 MB proving-key download",
+      },
+      starkOnly: { label: "Yes (0 B key)", tone: "hidden" as const, note: "Transparent hash-based setup" },
+      audren: { label: "Yes (0 B key)", tone: "hidden" as const, note: "421 KB integrity-checked WASM prover; 0 B proving key" },
+    },
+    {
+      feature: "Atomic Solana DeFi swaps & lending",
+      publicSol: { label: "Yes (public)", tone: "partial" as const, note: "Links main wallet directly" },
+      cex: { label: "No on-chain DeFi", tone: "public" as const, note: "Closed orderbook" },
+      curvePool: { label: "Varies", tone: "partial" as const, note: "Depends on escrow isolation & CU margin" },
+      starkOnly: {
+        label: "Tight CU budget",
+        tone: "public" as const,
+        note: "e.g. Aspis devnet STARK verifier measured 1.15M CU / 1.4M cap on Dec 10, 2026",
+      },
+      audren: {
+        label: "Yes (16 escrows · SDK/CPI)",
+        tone: "hidden" as const,
+        note: "~80% CU free on 0x0A ExecViaEscrow (~92% on 0x14 CardSwap); trade pair/amounts public, subject to timing/amount side channels",
+      },
+    },
+    {
+      feature: "Independent wallet recovery (no mandatory indexer)",
+      publicSol: { label: "Yes", tone: "hidden" as const, note: "Standard Solana RPC" },
+      cex: { label: "Account login", tone: "public" as const, note: "Custodial risk" },
+      curvePool: { label: "Often uses indexer", tone: "partial" as const, note: "Large history scans without compact pages" },
+      starkOnly: { label: "Often uses indexer", tone: "partial" as const, note: "Large proof/state scans" },
+      audren: {
+        label: "Yes (direct RPC reads)",
+        tone: "hidden" as const,
+        note: "Seed restores balances via 10 KB pages + 24-bit tags (zero tx fee; bandwidth grows with history); backup preserves outgoing channels & Card counters",
+      },
+    },
+    {
+      feature: "Proof permissions & holdings (offline)",
+      publicSol: { label: "Reveals full wallet", tone: "public" as const, note: "Zero privacy" },
+      cex: { label: "PDF / statement", tone: "public" as const, note: "Not cryptographic" },
+      curvePool: { label: "Rare", tone: "partial" as const, note: "Usually classical SNARK" },
+      starkOnly: { label: "Rare", tone: "partial" as const, note: "Large proofs" },
+      audren: {
+        label: "First-class (10 modes)",
+        tone: "hidden" as const,
+        note: "Scoped, expiring, revocable · verified directly against Solana PoolState + SysvarClock (0 tx, 0 Gateway)",
+      },
+    },
+  ] as const;
+}
 
 function pillClass(tone: "hidden" | "partial" | "public") {
   if (tone === "hidden") return s.visHidden;
@@ -72,6 +119,9 @@ function pillClass(tone: "hidden" | "partial" | "public") {
 }
 
 export function CompareExperience() {
+  const { pricing, rawPricing, loading, expired, unavailable, refresh } = useLiveGatewayPricing(true);
+  const rows = buildRows(pricing);
+
   return (
     <div className={`page-shell ${s.page}`}>
       <SiteHeader current="compare" />
@@ -85,30 +135,47 @@ export function CompareExperience() {
               <h1>How Audren compares to other ways of paying on Solana.</h1>
               <p className={s.heroLead}>
                 Every privacy approach makes trade-offs across cost, everyday usability, DeFi composability, and
-                post-quantum resilience. Here is an honest side-by-side comparison.
+                post-quantum resilience. Representative public implementations, sources, and live Mainnet Gateway quotes
+                are cited below.
               </p>
+              <LivePricingBar
+                pricing={pricing}
+                rawPricing={rawPricing}
+                loading={loading}
+                expired={expired}
+                unavailable={unavailable}
+                onRefresh={refresh}
+              />
             </div>
           </div>
         </section>
 
         <section className={s.section}>
           <div className="container">
-            <div className={s.tableWrap}>
-              <table className={s.table}>
+            <p className={s.tableScrollCue} aria-hidden="true">
+              Swipe or scroll horizontally to compare all columns →
+            </p>
+            <div
+              className={s.tableWrap}
+              tabIndex={0}
+              role="region"
+              aria-label="Comparison of Solana privacy and payment options (horizontally scrollable)"
+            >
+              <table className={`${s.table} ${s.compareMatrixTable}`}>
                 <thead>
                   <tr>
-                    <th>Capability</th>
-                    <th>Public Solana</th>
-                    <th>Centralized Exchange</th>
-                    <th>Classical Curve Pool</th>
-                    <th>Multi-TX STARK Only</th>
-                    <th>Audren (Vault + Card)</th>
+                    <th scope="col">Capability</th>
+                    <th scope="col">Public Solana</th>
+                    <th scope="col">Centralized Exchange</th>
+                    <th scope="col">Classical Curve Pool</th>
+                    <th scope="col">Multi-TX STARK Only</th>
+                    <th scope="col">Audren (Vault + Card)</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {ROWS.map((row) => (
+                  {rows.map((row) => (
                     <tr key={row.feature}>
-                      <td className={s.tableLead}>{row.feature}</td>
+                      <th scope="row" className={s.tableLead}>{row.feature}</th>
                       {[row.publicSol, row.cex, row.curvePool, row.starkOnly, row.audren].map((cell, i) => (
                         <td key={i}>
                           <span className={pillClass(cell.tone)}>{cell.label}</span>
@@ -122,10 +189,20 @@ export function CompareExperience() {
             </div>
 
             <p className={s.editorialNote}>
-              <span className={s.noteLead}>Honest note on Solana’s base layer:</span>{" "}
-              Today, Solana validators still authenticate outer transactions with Ed25519 signatures. Audren removes
-              all elliptic curves from shielded spend proofs, Everyday Spending Cards, and repeat contact channels—so
-              the protocol itself requires no curve migration when Solana activates native post-quantum signers.
+              <span className={s.noteLead}>Methodology &amp; Solana base-layer note:</span>{" "}
+              Solana’s base fee is 5,000 lamports per signature plus optional prioritization fees ({" "}
+              <a
+                href="https://solana.com/developers/docs/core/fees"
+                target="_blank"
+                rel="noreferrer"
+                className={s.textLink}
+              >
+                Solana Fees docs
+              </a>
+              ). Multi-TX STARK comparisons cite public December 2026 Solana prototypes (Aspis ZK, Anza Ed25519-PoKoS,
+              Blueshift STARKraft) whose statements differ from Audren’s JoinSplit circuit and are illustrative rather
+              than lower bounds. Today, Solana validators still authenticate outer transactions with Ed25519; Audren
+              removes elliptic curves from its own shielded spend proofs, Spending Cards, and repeat contact channels.
             </p>
           </div>
         </section>
@@ -134,23 +211,25 @@ export function CompareExperience() {
           <div className="container">
             <div className={s.sectionIntro}>
               <h2>When to use the Vault vs. a Spending Card.</h2>
-              <p>Both live under the exact same recovery seed—pick the lane that fits the moment.</p>
+              <p>Both derive from the same recovery seed—pick the lane that fits the moment.</p>
             </div>
             <div className={s.ledger3}>
               <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
                 <span className={s.cellIndex}>Use the Shielded Vault</span>
                 <h3>Savings, payroll, private transfers &amp; DeFi</h3>
                 <p className={s.cellLead}>
-                  Whenever you want the recipient, token, and amount hidden on Solana—or want to swap into JitoSOL or
-                  supply Kamino Lending without exposing your primary wallet.
+                  Whenever you want the recipient and transfer amount hidden on Solana (and the token mint hidden under
+                  Direct Self-Pay or sponsored 0-fee relays), or want to swap via shared escrows without signing from
+                  your primary wallet.
                 </p>
               </article>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>Use a Spending Card</span>
                 <h3>$5 coffee, retail checkout &amp; high-frequency taps</h3>
                 <p className={s.cellLead}>
-                  Load a capped allowance once from your Vault, then settle checkout payments in 1 transaction for
-                  ~$0.001 with instant confirmation and zero Vault linkage.
+                  Load a capped allowance once from your Vault, then settle public checkout payments in 1 transaction
+                  ({pricing?.cardPayUsdc ? `live Gateway quote ${formatUsdcFee(pricing.cardPayUsdc)}` : "5,000 lamports base Solana fee + optional priority/operator fee"})
+                  without exposing your main Vault balance on-chain.
                 </p>
               </article>
               <article className={s.ledgerCell}>
@@ -158,7 +237,8 @@ export function CompareExperience() {
                 <h3>OTC desks, gated venues &amp; scoped compliance</h3>
                 <p className={s.cellLead}>
                   Control who can verify your balance, how often (once, daily, scheduled, or until revoked), and how
-                  long each proof stays valid—without ever sharing a permanent viewing key.
+                  long each proof stays valid—checked directly against Solana PoolState and SysvarClock with zero
+                  Gateway and without sharing a permanent viewing key.
                 </p>
               </article>
             </div>
@@ -168,8 +248,8 @@ export function CompareExperience() {
         <section className={s.closing}>
           <div className={`container ${s.closingInner}`}>
             <div>
-              <h2>See the speed and ergonomics firsthand.</h2>
-              <p>Test the live 0 B-setup browser prover and Spending Card signer in seconds.</p>
+              <h2>See the ergonomics and proofs firsthand.</h2>
+              <p>Test the local 0 B-setup browser prover and isolated Spending Card signer right in your browser.</p>
             </div>
             <div className={s.closingActions}>
               <Link href="/demo/" className="btn-paper">
@@ -186,3 +266,4 @@ export function CompareExperience() {
     </div>
   );
 }
+

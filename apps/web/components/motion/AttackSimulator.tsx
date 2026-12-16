@@ -95,7 +95,7 @@ export function AttackSimulator() {
     <div ref={ref} className={h.attack}>
       <div className={h.attackPicker}>
         <div className={h.attackPickerHead}>
-          <span>Example spend checks</span>
+          <span>Illustrative on-chain check walkthrough</span>
           <button
             type="button"
             className={m.playBtn}

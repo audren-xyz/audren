@@ -8,16 +8,16 @@ import h from "./HowScenes.module.css";
 import { usePhase } from "./useDocks";
 
 const PAYMENTS = [
-  { payer: "Alice", amount: "500 USDC", note: "First contact · hybrid PQ handshake", commitment: "0x34ec…291a" },
-  { payer: "Alice", amount: "120 USDC", note: "Repeat contact · 13 B PQ channel (~$0.08)", commitment: "0x2ee1…8d13" },
+  { payer: "Alice", amount: "500 USDC", note: "First contact · 1,120 B X-Wing channel setup", commitment: "0x34ec…291a" },
+  { payer: "Alice", amount: "120 USDC", note: "Repeat contact · 13 B memo (reuses saved channel)", commitment: "0x2ee1…8d13" },
   { payer: "Carol", amount: "2 SOL", note: "Fresh sender · unique one-time owner", commitment: "0x9c40…2723" },
 ] as const;
 
 const CAPTIONS = [
-  "Alice sends her first payment to your single aud1… address. Her wallet establishes a hybrid post-quantum handshake and blinds the note.",
-  "When Alice pays you a second time, both wallets automatically reuse their private post-quantum contact channel—cutting memo overhead to just 13 bytes (~$0.08).",
-  "Carol pays the exact same aud1… address. Fresh randomness produces a completely unlinkable commitment on Solana.",
-  "Your phone scans compact on-chain pages directly from Solana and finds all three payments automatically—even after restoring on a brand-new device.",
+  "Illustrative walkthrough: Alice sends her first payment to your single aud1… address. Her wallet establishes an encrypted hybrid post-quantum channel (X-Wing) and blinds the note.",
+  "When Alice pays you again, her wallet reuses that saved outgoing channel—skipping the 1,120-byte handshake and cutting memo overhead to 13 bytes. If she loses her saved outgoing channel (e.g., seed-only restore without an encrypted backup), her wallet establishes a fresh channel on the next send.",
+  "Carol pays the exact same aud1… address. Fresh randomness produces an unlinkable on-chain commitment.",
+  "Your wallet scans compact on-chain pages directly from Solana RPC and recovers all three incoming payments from your recovery seed alone—even on a brand-new device.",
 ] as const;
 
 const STEP_LABELS = ["First payment", "Repeat contact", "New sender", "You find all 3"] as const;

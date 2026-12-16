@@ -904,7 +904,7 @@ fn audren_full_clean_slate_e2e_and_adversarial_matrix() {
         );
     }
 
-    // [M2-7] 0x12..=0x16 Everyday 1-TX `$0.001` RFC 8554 `LMS_H10` Card +
+    // [M2-7] 0x12..=0x16 Everyday 1-TX RFC 8554 `LMS_H10` Card +
     //        0x16 2-Step Lost-Phone Emergency Sweep into `CompactLedgerPage`!
     // =========================================================================
     let (card_kp, rec_close, rec_sweep, rec_hash) = alice.derive_spending_card(0);
@@ -943,7 +943,7 @@ fn audren_full_clean_slate_e2e_and_adversarial_matrix() {
         "0x04 InitOrResetBuf overwrite of PoolState rejected!",
     );
 
-    // 0x14 1-TX `$0.001` CardSwap (`q = 4`): swap 3 USDC -> 15_000_000 lamports WSOL via `audren_mock_router.so`!
+    // 0x14 1-TX CardSwap (`q = 4`): swap 3 USDC -> 15_000_000 lamports WSOL via `audren_mock_router.so`!
     let card_wsol = Keypair::new().pubkey();
     let rogue_wsol = Keypair::new().pubkey();
     make_tok(&mut svm, card_wsol, wsol_id(), card, 0);

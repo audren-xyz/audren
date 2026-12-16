@@ -8,7 +8,7 @@
  *   2. 0x02 Deposit (1-TX real native SOL into Shielded Vault) + gMA sync
  *   3. Gateway-relayed 0x04/0x05 -> 0x08 VerifyAndMintTicket -> 0x09 Transact (private 2-out self-split w/ HAS_FEE)
  *   4. Direct Self-Pay 0x09 Transact with X-Wing first-contact KEM capsule -> recipient recovery via gMA
- *   5. Everyday Spending Card: 0x12 InitCard -> 0x13 CardPay (1-TX $0.001 LMS via Gateway /v1/relay/card) -> 0x15 CardSweepClose
+ *   5. Everyday Spending Card: 0x12 InitCard -> 0x13 CardPay (1-TX LMS via Gateway /v1/relay/card) -> 0x15 CardSweepClose
  *   6. Optional (--with-jupiter-swap on Mainnet): Live Jupiter SOL -> USDC atomic shielded swap via 0x0A ExecViaEscrow
  *   7. Gateway-sponsored 0x0B Exit (EXIT_FLAG_UNWRAP_SOL | EXIT_FLAG_HAS_FEE) to clean 0-SOL recipient
  *   8. Cold seed-only AudrenWallet.recoverAllFromGma exact balance reconciliation

@@ -194,7 +194,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "CardPay": {
-        "docs": "1-TX $0.001 post-quantum everyday SPL payment verified with RFC 8554 LMS_H10 (~105k CU, 0 B LedgerPage).",
+        "docs": "1-TX post-quantum everyday SPL payment verified with RFC 8554 §5.1 LMS_SHA256_M32_H10 (89k–114k CU, 0 B LedgerPage).",
         "accounts": [
             ("payer", True, True), ("cardState", False, True), ("cardAta", False, True),
             ("dstAta", False, True), ("tokenProgram", False, False),
@@ -202,7 +202,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("q", "u32"), ("amount", "u64"), ("lmsSig", {"array": ["u8", 2496]})],
     },
     "CardSwap": {
-        "docs": "1-TX $0.001 post-quantum DeFi CPI swap from a Spending Card (~98k CU verifier, 93% CU free for Jupiter, 0 B LedgerPage).",
+        "docs": "1-TX post-quantum DeFi CPI swap from a Spending Card (102k–116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage).",
         "accounts": [
             ("payer", True, True), ("cardState", False, True), ("inAta", False, True),
             ("outAta", False, True), ("tokenProgram", False, False), ("routerProgram", False, False),
@@ -246,7 +246,7 @@ def account_specs(ticket_slots: int, guard_window_slots: int):
         ("KemPage", "MAGIC_KEM_PAGE", 10240, "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B first-contact X-Wing ciphertexts (9/page)."),
         ("VaultGuard", "MAGIC_GUARD", 48, f"Per-mint withdrawal circuit breaker (max_single_tx + rolling {guard_window_slots}-slot window cap)."),
         ("KemKeyRegistry", "MAGIC_KEM_REG", 1224, "Idempotent on-chain anchor mapping SHA256(DOM_KEM_ID || xwing_pk) -> 1,216 B X-Wing public key."),
-        ("CardState", "MAGIC_CARD", 128, "Everyday 1-TX $0.001 Spending Card state (LMS_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."),
+        ("CardState", "MAGIC_CARD", 128, "Everyday 1-TX Spending Card state (RFC 8554 §5.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."),
         ("ProofBuffer", "MAGIC_PROOF_BUF", 36048, "Reusable pooled SmallWood+GKR proof upload buffer (48 B header + payload; standard pooled size 36,048 B, supports any allocation >= 48 + payload_len)."),
         ("CommittedProofBuffer", "MAGIC_COMMIT_BUF", 36432, "Parallel out-of-order proof buffer with up to 12 precommitted SHA-256 chunk hashes."),
         ("VerifiedTicket", "MAGIC_TICKET", 360, f"Short-lived (<={ticket_slots}-slot) verified SmallWood+GKR ticket consumed atomically by 0x09 Transact or 0x0A ExecViaEscrow."),
