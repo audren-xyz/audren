@@ -22,13 +22,16 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 - **Devnet (`-ud`):** `520,840 B` raw dump (`0 B` padding) — full SHA-256 matches `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` directly.
 - **Mainnet (`-um`):** `560,000 B` raw dump (`2ca861569031809c0afad0de4ef1ca53cbdb6c878ee30176bb4dd81968491cf4`), containing the exact `520,840 B` canonical ELF (`0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`) followed by `39,160` trailing `0x00` padding bytes.
 
-Verify either cluster by hashing the first `520,840` bytes and asserting every remaining byte is `0x00`:
+Verify either cluster (`-um` for Mainnet, `-ud` for Devnet) by hashing the first `520,840` bytes and asserting every remaining byte is `0x00`:
 
 ```bash
-solana program dump -um AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De /tmp/audren-mainnet.so
-python3 - << 'PY'
-import hashlib, pathlib
-raw = pathlib.Path("/tmp/audren-mainnet.so").read_bytes()
+CLUSTER="-um" # use -ud for Devnet
+DUMP="$(mktemp)"
+trap 'rm -f "$DUMP"' EXIT
+solana program dump "$CLUSTER" AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De "$DUMP"
+python3 - "$DUMP" << 'PY'
+import hashlib, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_bytes()
 assert len(raw) >= 520_840
 assert hashlib.sha256(raw[:520_840]).hexdigest() == "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70"
 assert all(b == 0 for b in raw[520_840:]), "non-zero trailing bytes found"
