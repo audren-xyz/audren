@@ -273,6 +273,19 @@ function parseSeedHex(hex: string): Uint8Array {
   return bytes;
 }
 
+/** Formats non-zero dust balances without ever truncating a positive amount to `"0"`. */
+function formatCompactBalance(atomic: bigint, decimals: number, maxFrac = 4): string {
+  if (atomic <= 0n) return "0";
+  const short = formatTokenAmount(atomic, decimals, maxFrac);
+  if (short !== "0") return short;
+  const widerFrac = Math.min(decimals, Math.max(maxFrac + 2, 6));
+  const wider = formatTokenAmount(atomic, decimals, widerFrac);
+  if (wider !== "0") return wider;
+  if (decimals <= 0) return atomic.toString();
+  const displayDec = Math.min(decimals, 6);
+  return `<0.${"0".repeat(Math.max(0, displayDec - 1))}1`;
+}
+
 let cachedProverPromise: Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> | null = null;
 function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> {
   if (!cachedProverPromise) {
@@ -708,7 +721,10 @@ export function DemoExperience() {
   }, [activeGatewayUrl]);
 
   const syncLiveCluster = useCallback(
-    async (targetCluster: ClusterId = cluster): Promise<boolean> => {
+    async (
+      targetCluster: ClusterId = cluster,
+      opts?: { expectedMinBundleIdx?: bigint; expectedSpentNfHex?: string },
+    ): Promise<boolean> => {
       if (!wallet) return false;
       const gen = ++syncGenRef.current;
       const boundSeedHex = seedHex;
@@ -728,7 +744,7 @@ export function DemoExperience() {
         const seedMints = Array.from(new Set([...wkTokens.map((t) => t.mint), ...customMints]));
 
         // Parallel zero-indexer sync: gMA Pool/Pages + ALL Pool Vault Mints + ALL Connected Wallet SPL/Token-2022 Balances + Live Solana Slot!
-        const [synced, poolDisc, wAssets, epochInfo] = await Promise.all([
+        let [synced, poolDisc, wAssets, epochInfo] = await Promise.all([
           GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed"),
           rpc.discoverPoolMints(pid, seedMints).catch(() => ({
             mints: seedMints,
@@ -741,6 +757,33 @@ export function DemoExperience() {
           rpc.getEpochInfo("confirmed").catch(() => null),
         ]);
         if (gen !== syncGenRef.current) return false;
+
+        // Post-confirmation RPC catch-up: load-balanced Solana RPC nodes can lag 1-2 slots right after
+        // `confirmTransaction`. Retry briefly until the newly confirmed bundle or spent nullifier is visible!
+        const needsCatchup = (cur: GmaSyncResult) =>
+          (opts?.expectedMinBundleIdx !== undefined && cur.nextBundleIdx < opts.expectedMinBundleIdx) ||
+          (opts?.expectedSpentNfHex !== undefined && !cur.ledger.spentNfs.has(opts.expectedSpentNfHex));
+        if (needsCatchup(synced)) {
+          for (const delayMs of [800, 1500, 2200, 3000]) {
+            await new Promise((r) => setTimeout(r, delayMs));
+            if (gen !== syncGenRef.current) return false;
+            const [nextSynced, nextWAssets, nextEpoch] = await Promise.all([
+              GmaLedgerState.syncIncrementalFromRpc(synced, rpc, pid, "confirmed"),
+              connectedPubkey
+                ? rpc.discoverWalletAssets(connectedPubkey, targetCluster).catch(() => wAssets)
+                : Promise.resolve(wAssets),
+              rpc.getEpochInfo("confirmed").catch(() => epochInfo),
+            ]);
+            if (gen !== syncGenRef.current) return false;
+            synced = nextSynced;
+            wAssets = nextWAssets;
+            epochInfo = nextEpoch;
+            if (!needsCatchup(synced)) break;
+          }
+          // Refresh pool mints if a brand-new mint ATA was just created in this bundle
+          poolDisc = await rpc.discoverPoolMints(pid, seedMints).catch(() => poolDisc);
+          if (gen !== syncGenRef.current) return false;
+        }
         let rpcSlot: bigint | null =
           typeof epochInfo?.absoluteSlot === "number" && epochInfo.absoluteSlot > 0
             ? BigInt(epochInfo.absoluteSlot)
@@ -921,7 +964,7 @@ export function DemoExperience() {
           gatewayRelayMode,
           gatewayBuffers,
         });
-        return true;
+        return !needsCatchup(synced);
       } catch (err) {
         if (gen === syncGenRef.current) {
           const explained = explainAudrenError(err);
@@ -1037,6 +1080,8 @@ export function DemoExperience() {
     });
 
     rows.sort((a, b) => {
+      const majorRank = (r: (typeof rows)[number]) =>
+        r.mint === WSOL_MINT ? 0 : r.mint === activeUsdcMint ? 1 : r.descriptor.symbol === "USDT" ? 2 : 3;
       const score = (r: (typeof rows)[number]) => {
         if (r.privateTotal > 0n) return 0;
         if (r.publicTotal > 0n && !r.descriptor.unsupportedReason && r.descriptor.verified) return 1;
@@ -1045,7 +1090,7 @@ export function DemoExperience() {
         if (r.descriptor.unsupportedReason) return 5;
         return 4;
       };
-      return score(a) - score(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
+      return score(a) - score(b) || majorRank(a) - majorRank(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
     });
     return rows;
   }, [activeUsdcMint, shieldedByMint, walletAssets, customMints, activeMint, getDescriptor, publicSolBal]);
@@ -2403,7 +2448,9 @@ export function DemoExperience() {
         amountAtomic: netExpected.toString(),
       });
       setLiveStatus("Confirmed on-chain! Updating shielded balance…");
-      const synced = await syncLiveCluster(cluster);
+      const synced = await syncLiveCluster(cluster, {
+        expectedMinBundleIdx: validLiveSync.nextBundleIdx + 1n,
+      });
       setLiveStatus(
         synced
           ? `Shielded ${fmtNet} ${src.descriptor.symbol} confirmed and verified in your private Vault.`
@@ -2756,7 +2803,10 @@ export function DemoExperience() {
         return;
       }
       setLiveStatus("Confirmed! Updating shielded balance…");
-      await syncLiveCluster(cluster);
+      await syncLiveCluster(cluster, {
+        expectedMinBundleIdx: validLiveSync.nextBundleIdx + 1n,
+        expectedSpentNfHex: bytesToHex(digestToBytes(nf0)),
+      });
       setLiveStatus(
         `Private transfer confirmed in slot ${slot}.${out0 > 0n ? ` Private change (${formatTokenAmount(out0, sendDecimals, 6)} ${sendDesc.symbol}) returned to your Vault.` : ""}`,
       );
@@ -3200,7 +3250,7 @@ export function DemoExperience() {
           return;
         }
         setLiveStatus("Exit confirmed! Updating shielded balance…");
-        await syncLiveCluster(cluster);
+        await syncLiveCluster(cluster, { expectedSpentNfHex: bytesToHex(nf0) });
         setLiveStatus(
           `Exited ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, finalDecimals, 6)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
         );
@@ -3377,7 +3427,10 @@ export function DemoExperience() {
           return;
         }
         setLiveStatus("Confirmed! Updating shielded balance…");
-        await syncLiveCluster(cluster);
+        await syncLiveCluster(cluster, {
+          expectedMinBundleIdx: freshSynced.nextBundleIdx + 1n,
+          expectedSpentNfHex: bytesToHex(nf0),
+        });
         setLiveStatus(
           `Paid ${fmtOut} ${freshDesc.symbol} to ${shortHash(dst, 6, 4)} and returned ${fmtChg} ${freshDesc.symbol} privately to your Vault (slot ${slot}).`,
         );
@@ -4222,7 +4275,7 @@ export function DemoExperience() {
                               <span>
                                 You have{" "}
                                 <strong className="mono">
-                                  {formatTokenAmount(firstReadyWalletRow.publicTotal, firstReadyWalletRow.descriptor.decimals, 4)}{" "}
+                                  {formatCompactBalance(firstReadyWalletRow.publicTotal, firstReadyWalletRow.descriptor.decimals, 4)}{" "}
                                   {firstReadyWalletRow.descriptor.symbol}
                                 </strong>{" "}
                                 ready to make private.
@@ -4280,7 +4333,7 @@ export function DemoExperience() {
                                       : d.unsupportedReason
                                         ? d.unsupportedReason
                                         : connectedPubkey
-                                          ? `Wallet: ${formatTokenAmount(row.publicTotal, d.decimals, 4)} ${d.symbol} · ${row.privateNoteCount} private note(s)`
+                                          ? `Wallet: ${formatCompactBalance(row.publicTotal, d.decimals, 4)} ${d.symbol} · ${row.privateNoteCount} private note(s)`
                                           : validLiveSync
                                             ? `${row.privateNoteCount} private note(s)`
                                             : "Syncing live from Solana…"}
@@ -4289,7 +4342,7 @@ export function DemoExperience() {
                                 <span className={`lv-balance-amt mono ${row.privateTotal > 0n ? "is-pine" : ""}`}>
                                   {strangerView
                                     ? "Hidden"
-                                    : `${formatTokenAmount(row.privateTotal, d.decimals, d.decimals === 6 ? 2 : 4)} ${d.symbol}`}
+                                    : `${formatCompactBalance(row.privateTotal, d.decimals, d.decimals === 6 ? 2 : 4)} ${d.symbol}`}
                                 </span>
                               </button>
                             );
@@ -4600,7 +4653,7 @@ export function DemoExperience() {
                         >
                           {depositSources.map((src) => (
                             <option key={src.key} value={src.key}>
-                              {src.label} — {formatTokenAmount(src.balance, src.descriptor.decimals, 6)} {src.descriptor.symbol}
+                              {src.label} — {formatCompactBalance(src.balance, src.descriptor.decimals, 6)} {src.descriptor.symbol}
                               {src.descriptor.isToken2022 ? " [Token-2022]" : ""}
                               {src.descriptor.unsupportedReason ? " [Unsupported]" : ""}
                             </option>
