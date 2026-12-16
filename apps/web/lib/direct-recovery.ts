@@ -47,6 +47,7 @@ export interface PendingDirectBurnerState extends PersistedDirectBurner {
   lamports: bigint | null;
   bufferOpen: boolean | null;
   ticketOpen: boolean | null;
+  cleanupWarning?: string;
 }
 
 export type BurnerSnapshotKey = Pick<
@@ -232,7 +233,11 @@ function loadRecordForPubkey(
   const legacyParsed = parseNormalizedRecord(storage.getItem(DIRECT_BURNER_STORAGE_KEY), programId, nowMs, true);
   if (legacyParsed && legacyParsed.record.pubkey === pubkey) {
     if (legacyParsed.neededTimestampStamp) {
-      storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+      try {
+        storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+      } catch {
+        // Ignore quota errors on opportunistic legacy timestamp stamping so reads never throw!
+      }
     }
     return legacyParsed.record;
   }
@@ -247,6 +252,7 @@ export function listActiveDirectBurners(
   storage: StorageLike | null | undefined,
   programId: string,
   nowMs = Date.now(),
+  opts?: { readOnly?: boolean },
 ): PersistedDirectBurner[] {
   if (!storage) return [];
   const allKeys = enumerateKeys(storage);
@@ -281,8 +287,12 @@ export function listActiveDirectBurners(
       const pk = legacyParsed.record.pubkey;
       const cleared = !legacyParsed.record.fundingSubmitted && storage.getItem(clearKey(pk)) !== null;
       if (!cleared && !byPubkey.has(pk)) {
-        if (legacyParsed.neededTimestampStamp) {
-          storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+        if (legacyParsed.neededTimestampStamp && !opts?.readOnly) {
+          try {
+            storage.setItem(DIRECT_BURNER_STORAGE_KEY, JSON.stringify(legacyParsed.record));
+          } catch {
+            // Ignore quota errors on opportunistic legacy timestamp stamping so reads never throw!
+          }
         }
         byPubkey.set(pk, legacyParsed.record);
       }
@@ -290,19 +300,21 @@ export function listActiveDirectBurners(
   }
 
   // 4. Opportunistic GC of expired CLEAR tombstones (> 24h old) ONLY when no base/fund key exists
-  for (const k of allKeys) {
-    if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
-    const pk = k.slice(DIRECT_BURNER_CLEAR_PREFIX.length);
-    if (byPubkey.has(pk) || storage.getItem(fundKey(pk)) !== null || storage.getItem(baseKey(pk)) !== null) {
-      continue;
-    }
-    try {
-      const parsed = JSON.parse(storage.getItem(k) ?? "") as { clearedAtMs?: number };
-      if (typeof parsed?.clearedAtMs === "number" && nowMs - parsed.clearedAtMs > CLEAR_TOMBSTONE_TTL_MS) {
-        storage.removeItem(k);
+  if (!opts?.readOnly) {
+    for (const k of allKeys) {
+      if (!k.startsWith(DIRECT_BURNER_CLEAR_PREFIX)) continue;
+      const pk = k.slice(DIRECT_BURNER_CLEAR_PREFIX.length);
+      if (byPubkey.has(pk) || storage.getItem(fundKey(pk)) !== null || storage.getItem(baseKey(pk)) !== null) {
+        continue;
       }
-    } catch {
-      // Leave intact
+      try {
+        const parsed = JSON.parse(storage.getItem(k) ?? "") as { clearedAtMs?: number };
+        if (typeof parsed?.clearedAtMs === "number" && nowMs - parsed.clearedAtMs > CLEAR_TOMBSTONE_TTL_MS) {
+          storage.removeItem(k);
+        }
+      } catch {
+        // Leave intact
+      }
     }
   }
 
@@ -314,17 +326,33 @@ export function listActiveDirectBurners(
   });
 }
 
+const ANCHORED_USER_REJECTION_RE =
+  /^(?:wallet(?:sign|send)?transactionerror:\s*)?(?:user\s+(?:has\s+)?(?:rejected|denied|cancell?ed)(?:\s+the\s+request|\s+transaction(?:\s+signature)?)?|transaction\s+(?:was\s+)?(?:rejected|denied|cancell?ed)\s+by\s+(?:the\s+)?user)\.?$/i;
+
 /**
- * Matches ONLY explicit wallet-prompt user cancellation errors.
+ * Matches ONLY explicit, unambiguous wallet-prompt user cancellation errors.
  * NEVER call this on RPC broadcast (`sendRawTransaction`) or confirmation (`confirmTransaction`) errors —
  * ONLY call it inside the immediate `catch` around `signAndSendTransaction` BEFORE any signature is returned!
+ *
+ * Uses a strict allowlist (anchored whole-message match, and for `code === 4001` requires an empty message
+ * OR an anchored user-rejection match) so ANY compound/ambiguous provider message ALWAYS returns `false`
+ * and fails safe (retaining the recovery key for on-chain verification/reclaim).
  */
 export function isWalletPromptUserRejection(err: unknown): boolean {
-  if (err !== null && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === 4001) {
-    return true;
+  if (err === null || typeof err !== "object") return false;
+  let msg = "";
+  if ("message" in err) {
+    const raw = (err as { message?: unknown }).message;
+    if (raw !== undefined) {
+      // Fail safe on malformed non-string provider `message` (object/array/number/null) on BOTH Error instances and plain objects!
+      if (typeof raw !== "string") return false;
+      msg = raw.trim();
+    }
   }
-  const msg = err instanceof Error ? err.message : String(err ?? "");
-  return /user rejected|rejected the request|user denied|user cancelled|user canceled/i.test(msg);
+  if ("code" in err && (err as { code?: unknown }).code === 4001) {
+    return msg.length === 0 || ANCHORED_USER_REJECTION_RE.test(msg);
+  }
+  return ANCHORED_USER_REJECTION_RE.test(msg);
 }
 
 /**
@@ -353,8 +381,9 @@ export function loadNormalizedDirectBurner(
   storage: StorageLike | null | undefined,
   programId: string,
   nowMs = Date.now(),
+  opts?: { readOnly?: boolean },
 ): PersistedDirectBurner | null {
-  const active = listActiveDirectBurners(storage, programId, nowMs);
+  const active = listActiveDirectBurners(storage, programId, nowMs, opts);
   return active[0] ?? null;
 }
 

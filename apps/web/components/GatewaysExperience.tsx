@@ -256,6 +256,8 @@ cd cloudflare
 
 # 2. Save the wrangler.prod.jsonc shown in Tab 1, then attach your secrets
 #    (Pool PDA, fee-payer address, SPL & Token-2022 fee ATAs, and 36 KB buffers derive automatically!)
+#    Note: Solana's public api.mainnet-beta.solana.com may rate-limit or return HTTP 403 to Cloudflare edge IPs;
+#    for Mainnet Cloudflare Workers, use a dedicated RPC (e.g. QuickNode, Helius, Triton, or Alchemy) with sufficient sendTransaction throughput.
 npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
 npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
 

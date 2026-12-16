@@ -36,6 +36,7 @@ const dec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToByt
 const tree = new CommitmentTree();
 tree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
 
+// Browser (or in Node.js ESM: import { readFileSync } from "node:fs"; const prover = await AudrenWasmProver.fromBytes(readFileSync(new URL(import.meta.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm")))))
 const prover = await AudrenWasmProver.fromUrl(\`/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}\`);
 const proof = prover.prove({
   mode: SW_MODE.SW128_DB,

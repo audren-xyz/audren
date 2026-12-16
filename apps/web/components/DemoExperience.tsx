@@ -47,6 +47,7 @@ import {
   WSOL_MINT,
   WalletPermissionController,
   associatedTokenAddress,
+  base58Decode,
   blind4ToBytes,
   buildCardPayMessage,
   buildCreateAtaIdempotentIx,
@@ -87,8 +88,6 @@ import {
   generateMode3ThresholdProof,
   getWellKnownTokens,
   hexToBytes,
-  kemKeyRegistryPda,
-  parseTokenAmount,
   planPaymentRoute,
   poolPda,
   prepareOneWayEscrowPayout,
@@ -116,6 +115,8 @@ import {
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 import {
+  DIRECT_BURNER_BASE_PREFIX,
+  DIRECT_BURNER_FUND_PREFIX,
   advanceDirectBurnerPreBroadcast,
   canAutoClearOnSync,
   createDirectBurnerRecord,
@@ -130,12 +131,61 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
+  acquireContactCounterClaim,
+  advanceContactChannelFloor,
+  appendReceiptForEpoch,
+  applyContactFloors,
+  applyPermissionRevocations,
+  buildExitIntentKey,
+  buildSendIntentKey,
   canReuseWithdrawalPreview,
+  computeDefaultSelfSplitAmount,
+  contactFloorKey,
+  contactItemKey,
+  defaultFullExitTarget,
   filterNotesByMint,
+  foldPendingOps,
   formatTransferFeeKey,
   formatWithdrawalNotesKey,
+  hasActiveContactCounterClaim,
+  isActiveEpochSeedMatching,
+  isDefiniteGatewayPreBroadcastRefusal,
+  isSendQuoteReusable,
+  kemRegistryAddressFromKemId,
+  mergeContactChannels,
+  mergePermissionStates,
+  parseStrictWebAmount,
+  readCardFloor,
+  readCardsForEpoch,
+  readConsistentActiveWalletSnapshot,
+  readContactChannelFloor,
+  readContactsForEpoch,
+  readPendingOpsFromStorage,
+  readPermsForEpoch,
+  readReceiptsForEpoch,
+  readSeedForEpoch,
+  readVerifiedActiveEpochForSeed,
+  reconcilePendingOpsJournalState,
+  releaseContactCounterClaim,
+  repairRecoveredTentativeEpoch,
+  replacePendingOpsJournal,
+  reserveCardTapIndex,
   resolveWithdrawalPlan,
+  revertContactChannelFloorIfOwned,
+  saveCardsForEpoch,
+  saveContactsForEpoch,
+  shouldReuseSavedContactChannel,
+  shrinkContactCounterClaimForCommit,
+  upsertPendingOpsJournalState,
+  verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
+  withCardTapLock,
+  withContactChannelLock,
+  withWalletPublishLock,
+  writePermissionRevocation,
+  writePermsForEpoch,
+  writeSeedForEpoch,
+  type ContactChannelLike,
   type ResolvedWithdrawalPlan,
   type WithdrawalPreviewContext,
 } from "@/lib/withdrawal-plan";
@@ -162,6 +212,15 @@ interface HoldingsSample {
   thresholdAtomic: bigint;
   vaultAtomic2?: bigint;
   thresholdAtomic2?: bigint;
+}
+
+function getSafeLocalStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
 }
 
 const HOLDINGS_SAMPLES: readonly HoldingsSample[] = [
@@ -305,6 +364,25 @@ function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: stri
 }
 
 const SAMPLE_SEED_HEX = "11".repeat(32);
+
+function isValidAudrenAddress(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("audpq1")) return decodeFullAddress(trimmed) !== null;
+  if (lower.startsWith("aud1")) return decodeCompactAddress(trimmed) !== null;
+  return false;
+}
+
+function isValidSolanaPubkey(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || isValidAudrenAddress(trimmed)) return false;
+  try {
+    return base58Decode(trimmed).length === 32;
+  } catch {
+    return false;
+  }
+}
 const DEPOSIT_PRESETS = ["0.01", "0.05", "0.1", "0.5"] as const;
 
 export function DemoExperience() {
@@ -317,6 +395,7 @@ export function DemoExperience() {
   // Unique local recovery seed (C4 invariant: auto-generated CSPRNG, never public sample seed!)
   const [seedReady, setSeedReady] = useState(false);
   const [seedHex, setSeedHex] = useState(SAMPLE_SEED_HEX);
+  const seedHexRef = useRef<string>(SAMPLE_SEED_HEX);
   const [seedBackedUp, setSeedBackedUp] = useState(false);
   const [seedCopied, setSeedCopied] = useState(false);
   const [addrCopied, setAddrCopied] = useState<"compact" | "full" | null>(null);
@@ -328,7 +407,10 @@ export function DemoExperience() {
   const [customGatewayUrl, setCustomGatewayUrl] = useState("");
 
   const syncGenRef = useRef(0);
+  const [syncTriggerTick, setSyncTriggerTick] = useState(0);
   const isSampleSeed = seedHex.toLowerCase() === SAMPLE_SEED_HEX;
+  const isWeakRepeatedSeed = /^([0-9a-f]{2})\1{31}$/i.test(seedHex);
+  const isUnsafeDepositSeed = isSampleSeed || isWeakRepeatedSeed;
 
   const wallet = useMemo(() => {
     try {
@@ -416,9 +498,21 @@ export function DemoExperience() {
   const [exitAmountInput, setExitAmountInput] = useState("");
   const [exitDestInput, setExitDestInput] = useState("");
   const [contactBook, setContactBook] = useState<ContactChannelBook>(() => new ContactChannelBook());
+  const contactBookRef = useRef<ContactChannelBook>(contactBook);
   const [pendingOps, setPendingOps] = useState<PendingOperationRecord[]>([]);
+  const pendingOpsRef = useRef<PendingOperationRecord[]>([]);
+  const journalEpochRef = useRef<string>("");
+  const sessionOnlyStorageRef = useRef<boolean>(false);
+  const lastSessionOnlyReasonRef = useRef<"unavailable" | "quota" | "wallet_switched">("quota");
   const [cardNextIndexMap, setCardNextIndexMap] = useState<Record<string, number>>({});
+  const cardNextIndexMapRef = useRef<Record<string, number>>({});
+  const pendingCardPersistRef = useRef<boolean>(false);
+  const pendingCatchUpContactRef = useRef<boolean>(false);
   const [savedPermState, setSavedPermState] = useState<{
+    controller: ReturnType<WalletPermissionController["exportState"]>;
+    verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+  } | null>(null);
+  const savedPermStateRef = useRef<{
     controller: ReturnType<WalletPermissionController["exportState"]>;
     verifier: ReturnType<PermissionProofVerifier["exportState"]>;
   } | null>(null);
@@ -427,6 +521,10 @@ export function DemoExperience() {
   const [permCopied, setPermCopied] = useState(false);
   const syncCursorRef = useRef<GmaSyncResult | null>(null);
   const syncMetaRef = useRef<{ cluster: ClusterId; programId: string } | null>(null);
+  const sendQuoteSeqRef = useRef(0);
+  const exitQuoteSeqRef = useRef(0);
+  const txBusyRef = useRef(false);
+  const [quoteRefreshTick, setQuoteRefreshTick] = useState(0);
   const [feePreview, setFeePreview] = useState<{
     kind: "transact" | "exit" | "escrow";
     grossLam: bigint;
@@ -435,6 +533,9 @@ export function DemoExperience() {
     ataRentLam: bigint;
     kemCount: number;
     quoteId: string;
+    feeAta?: string;
+    expiresAtMs?: number;
+    quotedAtMs?: number;
     mint: string;
     decimals: number;
     gatewayUrl: string;
@@ -457,6 +558,7 @@ export function DemoExperience() {
       timestampMs?: number;
     }>
   >([]);
+  const txReceiptsRef = useRef<typeof txReceipts>([]);
 
   // Interactive Sandbox + Card + Channel states
   const [proving, setProving] = useState(false);
@@ -512,6 +614,7 @@ export function DemoExperience() {
   const [permTtlSec, setPermTtlSec] = useState<60 | 300 | 3600>(300);
   const [permSnapKind, setPermSnapKind] = useState<"live" | "historical">("live");
   const [permBusy, setPermBusy] = useState(false);
+  const [permError, setPermError] = useState<string | null>(null);
   const [permSession, setPermSession] = useState<{
     grantIdHex: string;
     challengeHex: string;
@@ -530,29 +633,239 @@ export function DemoExperience() {
     imt: IndexedNullifierTree;
     presentation: PermissionedHoldingsProof;
   } | null>(null);
+  const permSessionRef = useRef<typeof permSession>(null);
+
+  const activeStorage = useCallback((): Storage | null => {
+    if (sessionOnlyStorageRef.current) return null;
+    return getSafeLocalStorage();
+  }, []);
+
+  /**
+   * Single authoritative epoch-adoption SSOT used by `onStorageSync`, `syncLiveCluster`,
+   * `adoptLatestJournalEpoch`, `applySeed`, `runSpendingCardTap`, and journal writers:
+   * - On a seed change (or `forceReplace === true`): strictly REPLACES contacts & cards from disk
+   *   (with permanent non-provisional floors applied), clears `cardState`, and clears retry flags.
+   * - On a same-seed epoch change: monotonically MERGES contacts & cards so unsaved local advances
+   *   never roll back, while excluding provisional in-flight Gateway floors that may still revert.
+   */
+  const syncTabStateToEpoch = useCallback(
+    (
+      nextEpoch: string,
+      nextOps?: PendingOperationRecord[],
+      overrideContacts?: readonly ContactChannelLike[],
+      forceReplace = false,
+    ): { seedChanged: boolean } => {
+      const storage = activeStorage();
+      journalEpochRef.current = nextEpoch;
+      if (nextOps) {
+        pendingOpsRef.current = nextOps;
+        setPendingOps(nextOps);
+      } else if (storage) {
+        const loaded = readPendingOpsFromStorage<PendingOperationRecord>(storage, nextEpoch).ops.slice(0, 20);
+        pendingOpsRef.current = loaded;
+        setPendingOps(loaded);
+      }
+      if (storage) {
+        const adoptedReceipts = readReceiptsForEpoch<(typeof txReceiptsRef.current)[number]>(storage, nextEpoch, 25);
+        txReceiptsRef.current = adoptedReceipts;
+        setTxReceipts(adoptedReceipts);
+        const adoptedSeed = readSeedForEpoch(storage, nextEpoch);
+        const seedChanged = Boolean(adoptedSeed && adoptedSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase());
+        const replaceState = seedChanged || forceReplace;
+        const diskContacts =
+          overrideContacts ?? readContactsForEpoch(storage, nextEpoch, { includeProvisionalFloors: false });
+        const nextContacts = replaceState
+          ? applyContactFloors(storage, diskContacts, { includeProvisional: false })
+          : applyContactFloors(storage, mergeContactChannels(diskContacts, contactBookRef.current.toJSON()), {
+              includeProvisional: false,
+            });
+        const adoptedBook = ContactChannelBook.fromJSON(nextContacts);
+        contactBookRef.current = adoptedBook;
+        setContactBook(adoptedBook);
+        const diskCards = readCardsForEpoch(storage, nextEpoch);
+        if (replaceState) {
+          if (seedChanged && adoptedSeed) {
+            seedHexRef.current = adoptedSeed.seedHex;
+            syncGenRef.current += 1;
+            setSyncing(false);
+            setSeedHex(adoptedSeed.seedHex);
+            setSeedBackedUp(adoptedSeed.backedUp);
+            setLiveSync(null);
+            setFeePreview(null);
+          }
+          setCardState(null);
+          setPermError(null);
+          permSessionRef.current = null;
+          setPermSession(null);
+          const diskPerms = readPermsForEpoch<{
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          }>(storage, nextEpoch);
+          const validDiskPerms = diskPerms && diskPerms.controller && diskPerms.verifier ? diskPerms : null;
+          savedPermStateRef.current = validDiskPerms;
+          setSavedPermState(validDiskPerms);
+          cardNextIndexMapRef.current = diskCards;
+          setCardNextIndexMap(diskCards);
+          pendingCardPersistRef.current = false;
+          pendingCatchUpContactRef.current = false;
+        } else {
+          const mergedCards: Record<string, number> = { ...cardNextIndexMapRef.current };
+          for (const [k, v] of Object.entries(diskCards)) {
+            mergedCards[k] = Math.max(mergedCards[k] ?? 0, v);
+          }
+          cardNextIndexMapRef.current = mergedCards;
+          setCardNextIndexMap(mergedCards);
+          const diskPermsSame = readPermsForEpoch<{
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          }>(storage, nextEpoch);
+          const mergedPermsSame = mergePermissionStates(savedPermStateRef.current, diskPermsSame);
+          if (mergedPermsSame) {
+            savedPermStateRef.current = mergedPermsSame;
+            setSavedPermState(mergedPermsSame);
+          }
+        }
+        return { seedChanged };
+      }
+      if (overrideContacts) {
+        const adoptedBook = ContactChannelBook.fromJSON(overrideContacts);
+        contactBookRef.current = adoptedBook;
+        setContactBook(adoptedBook);
+      }
+      return { seedChanged: false };
+    },
+    [activeStorage],
+  );
 
   // Hydrate unique CSPRNG seed, URL deep-link mode, and background-warm WASM prover
   useEffect(() => {
     if (typeof window === "undefined") return;
     let cancelled = false;
     queueMicrotask(() => {
-      if (cancelled) return;
-      const savedSeed = window.localStorage.getItem("audren_demo_seed_hex");
-      if (savedSeed && /^[0-9a-fA-F]{64}$/.test(savedSeed) && savedSeed.toLowerCase() !== SAMPLE_SEED_HEX) {
-        setSeedHex(savedSeed);
-        if (window.localStorage.getItem("audren_demo_seed_backed_up") === savedSeed) {
-          setSeedBackedUp(true);
+      void (async () => {
+        if (cancelled) return;
+        const ls = getSafeLocalStorage();
+        type HydratedPermShape = {
+          controller: ReturnType<WalletPermissionController["exportState"]>;
+          verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+        };
+        const adoptSnapshot = (
+          s: ReturnType<
+            typeof readConsistentActiveWalletSnapshot<
+              PendingOperationRecord,
+              (typeof txReceiptsRef.current)[number],
+              ContactChannelLike,
+              HydratedPermShape
+            >
+          >,
+        ): boolean => {
+          if (!s.consistent || s.recoveredFromTentative || !s.seed || s.seed.seedHex === SAMPLE_SEED_HEX) {
+            return false;
+          }
+          if (ls && readVerifiedActiveEpochForSeed(ls, s.seed.seedHex) !== s.epoch) {
+            return false;
+          }
+          journalEpochRef.current = s.epoch;
+          seedHexRef.current = s.seed.seedHex;
+          setSeedHex(s.seed.seedHex);
+          setSeedBackedUp(s.seed.backedUp);
+          return true;
+        };
+        let snap = readConsistentActiveWalletSnapshot<
+          PendingOperationRecord,
+          (typeof txReceiptsRef.current)[number],
+          ContactChannelLike,
+          HydratedPermShape
+        >(ls, { receiptsLimit: 25, sampleSeedHex: SAMPLE_SEED_HEX });
+        const isLoneTentativeOnDisk = Boolean(
+          ls && !snap.recoveredFromTentative && snap.epoch !== "" && ls.getItem(`audren_demo_epoch_committed_v2:${snap.epoch}`) === "t",
+        );
+        let adoptedExistingWallet = !isLoneTentativeOnDisk && adoptSnapshot(snap);
+        if (!adoptedExistingWallet) {
+          // Serialize tentative repair & fresh-wallet creation against other tabs' wallet publications via
+          // `withWalletPublishLock`. Both repair mutations AND fresh-wallet disk writes are strictly gated on
+          // `locked === true`; if Web Locks are unavailable/rejected or repair fails (e.g. QuotaExceededError),
+          // never adopt an uncommitted recovered wallet as persisted and never mutate disk without the lock!
+          await withWalletPublishLock({
+            fn: ({ locked }) => {
+              if (cancelled) return;
+              if (ls) {
+                const repaired = repairRecoveredTentativeEpoch<
+                  PendingOperationRecord,
+                  (typeof txReceiptsRef.current)[number],
+                  ContactChannelLike,
+                  HydratedPermShape
+                >(ls, { receiptsLimit: 25, sampleSeedHex: SAMPLE_SEED_HEX, allowWrite: locked });
+                snap = repaired.snapshot;
+                if (adoptSnapshot(repaired.snapshot)) {
+                  adoptedExistingWallet = true;
+                  return;
+                }
+                if (repaired.snapshot.recoveredFromTentative) {
+                  // Repair could not commit (either `!locked` or `QuotaExceededError`): disk still selects
+                  // the interrupted tentative epoch, NOT the recovered candidate — do NOT adopt uncommitted B
+                  // as active on disk and do NOT overwrite disk; stay strictly session-only!
+                  const fallbackSeed = bytesToHex(randomBytes(32));
+                  seedHexRef.current = fallbackSeed;
+                  setSeedHex(fallbackSeed);
+                  setSeedBackedUp(false);
+                  sessionOnlyStorageRef.current = true;
+                  journalEpochRef.current = `session_${Date.now()}`;
+                  setLiveStatus(
+                    "Loaded a temporary session-only seed because browser storage could not finish recovering your saved wallet — your saved wallet remains on disk.",
+                  );
+                  return;
+                }
+              }
+              const freshSeed = bytesToHex(randomBytes(32));
+              if (ls && locked && snap.consistent) {
+                const created = replacePendingOpsJournal({
+                  storage: ls,
+                  ops: [],
+                  receipts: [],
+                  contacts: [],
+                  seed: { seedHex: freshSeed, backedUp: false },
+                  perms: null,
+                  onlyIfEmptyWallet: true,
+                  sampleSeedHex: SAMPLE_SEED_HEX,
+                });
+                if (created.abortedDueToExistingWallet) {
+                  const winnerSnap = readConsistentActiveWalletSnapshot<
+                    PendingOperationRecord,
+                    (typeof txReceiptsRef.current)[number],
+                    ContactChannelLike,
+                    HydratedPermShape
+                  >(ls, { receiptsLimit: 25, sampleSeedHex: SAMPLE_SEED_HEX });
+                  snap = winnerSnap;
+                  if (adoptSnapshot(winnerSnap)) {
+                    adoptedExistingWallet = true;
+                    return;
+                  }
+                }
+                seedHexRef.current = freshSeed;
+                setSeedHex(freshSeed);
+                setSeedBackedUp(false);
+                if (created.persisted && isActiveEpochSeedMatching(ls, freshSeed)) {
+                  sessionOnlyStorageRef.current = false;
+                  journalEpochRef.current = created.epoch;
+                } else {
+                  sessionOnlyStorageRef.current = true;
+                  journalEpochRef.current = `session_${Date.now()}`;
+                }
+              } else {
+                seedHexRef.current = freshSeed;
+                setSeedHex(freshSeed);
+                setSeedBackedUp(false);
+                sessionOnlyStorageRef.current = true;
+                journalEpochRef.current = `session_${Date.now()}`;
+              }
+            },
+          });
+          if (cancelled) return;
         }
-      } else {
-        const freshSeed = bytesToHex(randomBytes(32));
-        setSeedHex(freshSeed);
-        setSeedBackedUp(false);
-        window.localStorage.setItem("audren_demo_seed_hex", freshSeed);
-        window.localStorage.removeItem("audren_demo_seed_backed_up");
-      }
-      setSeedReady(true);
+        setSeedReady(true);
 
-      const savedSk = window.localStorage.getItem("audren_demo_payer_sk_hex");
+      const savedSk = ls?.getItem("audren_demo_payer_sk_hex") ?? null;
       if (savedSk && /^[0-9a-fA-F]{64}$/.test(savedSk)) {
         try {
           const signer = createEd25519Signer(hexToBytes(savedSk));
@@ -596,33 +909,23 @@ export function DemoExperience() {
         if (idx >= 0) setSampleIdx(idx);
       }
 
-      const savedContacts = window.localStorage.getItem("audren_demo_contacts_v1");
-      if (savedContacts) {
-        try {
-          setContactBook(ContactChannelBook.fromJSON(JSON.parse(savedContacts)));
-        } catch {
-          // ignore malformed local contact cache
+      if (adoptedExistingWallet) {
+        if (snap.pending.present) {
+          const sliced = snap.pending.ops.slice(0, 20);
+          pendingOpsRef.current = sliced;
+          setPendingOps(sliced);
+        }
+        if (snap.contacts.length > 0) {
+          const hydratedBook = ContactChannelBook.fromJSON(snap.contacts);
+          contactBookRef.current = hydratedBook;
+          setContactBook(hydratedBook);
+        }
+        if (snap.receipts.length > 0) {
+          txReceiptsRef.current = snap.receipts;
+          setTxReceipts(snap.receipts);
         }
       }
-      const savedReceipts = window.localStorage.getItem("audren_demo_receipts_v1");
-      if (savedReceipts) {
-        try {
-          const parsed = JSON.parse(savedReceipts);
-          if (Array.isArray(parsed)) setTxReceipts(parsed.slice(0, 25));
-        } catch {
-          // ignore malformed receipt cache
-        }
-      }
-      const savedPending = window.localStorage.getItem("audren_demo_pending_ops_v1");
-      if (savedPending) {
-        try {
-          const parsed = JSON.parse(savedPending);
-          if (Array.isArray(parsed)) setPendingOps(parsed.slice(0, 20));
-        } catch {
-          // ignore malformed pending ops cache
-        }
-      }
-      const savedCustomMints = window.localStorage.getItem("audren_demo_custom_mints_v1");
+      const savedCustomMints = ls?.getItem("audren_demo_custom_mints_v1") ?? null;
       if (savedCustomMints) {
         try {
           const parsed = JSON.parse(savedCustomMints);
@@ -631,14 +934,19 @@ export function DemoExperience() {
           // ignore
         }
       }
-      const savedCustomDescs = window.localStorage.getItem("audren_demo_custom_descriptors_v1");
+      const savedCustomDescs = ls?.getItem("audren_demo_custom_descriptors_v1") ?? null;
       if (savedCustomDescs) {
         try {
           const parsed = JSON.parse(savedCustomDescs) as Record<string, Record<string, unknown>>;
           if (parsed && typeof parsed === "object") {
             const hydrated: Record<string, TokenDescriptor> = {};
             for (const [m, raw] of Object.entries(parsed)) {
-              if (raw && typeof raw.mint === "string" && typeof raw.decimals === "number") {
+              if (
+                raw &&
+                typeof raw.mint === "string" &&
+                typeof raw.decimals === "number" &&
+                !(raw.unsupportedReason && raw.decimals === 0)
+              ) {
                 hydrated[m] = {
                   ...(raw as unknown as TokenDescriptor),
                   ...(raw.transferFeeMax !== undefined ? { transferFeeMax: BigInt(String(raw.transferFeeMax)) } : {}),
@@ -651,7 +959,9 @@ export function DemoExperience() {
           // ignore
         }
       }
-      const savedBurner = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
+      const savedBurner = ls
+        ? loadNormalizedDirectBurner(ls, AUDREN.programId, Date.now(), { readOnly: sessionOnlyStorageRef.current })
+        : null;
       if (savedBurner) {
         setPendingDirectBurner({
           ...savedBurner,
@@ -660,32 +970,100 @@ export function DemoExperience() {
           ticketOpen: savedBurner.ticketAddress ? null : false,
         });
       }
-      const savedCards = window.localStorage.getItem("audren_demo_card_indices_v1");
-      if (savedCards) {
-        try {
-          const parsed = JSON.parse(savedCards);
-          if (parsed && typeof parsed === "object") setCardNextIndexMap(parsed);
-        } catch {
-          // ignore
+      if (adoptedExistingWallet) {
+        if (Object.keys(snap.cards).length > 0) {
+          cardNextIndexMapRef.current = snap.cards;
+          setCardNextIndexMap(snap.cards);
         }
-      }
-      const savedPerms = window.localStorage.getItem("audren_demo_permissions_v1");
-      if (savedPerms) {
-        try {
-          const parsed = JSON.parse(savedPerms);
-          if (parsed && parsed.controller && parsed.verifier) setSavedPermState(parsed);
-        } catch {
-          // ignore
+        if (snap.perms && snap.perms.controller && snap.perms.verifier) {
+          savedPermStateRef.current = snap.perms;
+          setSavedPermState(snap.perms);
         }
       }
 
       // Silently pre-warm the 421 KB zero-setup WASM prover so first proof feels instant
       void loadVerifiedProver().catch(() => {});
+      })();
     });
+    const onStorageSync = (ev: StorageEvent) => {
+      if (cancelled || sessionOnlyStorageRef.current || !ev.key) return;
+      const ls = getSafeLocalStorage();
+      if (!ls) return;
+      if (
+        ev.key.startsWith("audren_demo_contact_v2:") ||
+        ev.key.startsWith("audren_demo_contact_floor_v1:") ||
+        ev.key === "audren_demo_pending_op_v2_epoch"
+      ) {
+        const live = readPendingOpsFromStorage<PendingOperationRecord>(ls);
+        const liveSeed = readSeedForEpoch(ls, live.epoch);
+        const seedChanged = Boolean(liveSeed && liveSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase());
+        if (live.epoch !== journalEpochRef.current || seedChanged) {
+          syncTabStateToEpoch(live.epoch, live.ops.slice(0, 20));
+        } else {
+          const freshContacts = applyContactFloors(
+            ls,
+            mergeContactChannels(
+              readContactsForEpoch(ls, live.epoch, { includeProvisionalFloors: false }),
+              contactBookRef.current.toJSON(),
+            ),
+            { includeProvisional: false },
+          );
+          const refreshedBook = ContactChannelBook.fromJSON(freshContacts);
+          contactBookRef.current = refreshedBook;
+          setContactBook(refreshedBook);
+        }
+      } else if (
+        ev.key.startsWith("audren_demo_cards_v2:ep:") ||
+        ev.key.startsWith("audren_demo_card_floor_v1:") ||
+        ev.key === "audren_demo_card_indices_v1"
+      ) {
+        const live = readPendingOpsFromStorage<PendingOperationRecord>(ls);
+        const liveSeed = readSeedForEpoch(ls, live.epoch);
+        const seedChanged = Boolean(liveSeed && liveSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase());
+        if (live.epoch !== journalEpochRef.current || seedChanged) {
+          syncTabStateToEpoch(live.epoch, live.ops.slice(0, 20));
+        } else {
+          const diskCards = readCardsForEpoch(ls, live.epoch);
+          const mergedCards: Record<string, number> = { ...cardNextIndexMapRef.current };
+          for (const [k, v] of Object.entries(diskCards)) {
+            mergedCards[k] = Math.max(mergedCards[k] ?? 0, v);
+          }
+          cardNextIndexMapRef.current = mergedCards;
+          setCardNextIndexMap(mergedCards);
+        }
+      } else if (
+        ev.key.startsWith("audren_demo_perm_g_v2:ep:") ||
+        ev.key.startsWith("audren_demo_perm_n_v2:ep:") ||
+        ev.key.startsWith("audren_demo_perm_rev_v1:") ||
+        ev.key.startsWith("audren_demo_perms_v2:ep:") ||
+        ev.key === "audren_demo_permissions_v1"
+      ) {
+        const live = readPendingOpsFromStorage<PendingOperationRecord>(ls);
+        const liveSeed = readSeedForEpoch(ls, live.epoch);
+        const seedChanged = Boolean(liveSeed && liveSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase());
+        if (live.epoch !== journalEpochRef.current || seedChanged) {
+          syncTabStateToEpoch(live.epoch, live.ops.slice(0, 20));
+        } else {
+          const diskPerms = readPermsForEpoch<{
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          }>(ls, live.epoch);
+          if (diskPerms && diskPerms.controller && diskPerms.verifier) {
+            const mergedPerms = mergePermissionStates(savedPermStateRef.current, diskPerms);
+            if (mergedPerms) {
+              savedPermStateRef.current = mergedPerms;
+              setSavedPermState(mergedPerms);
+            }
+          }
+        }
+      }
+    };
+    window.addEventListener("storage", onStorageSync);
     return () => {
       cancelled = true;
+      window.removeEventListener("storage", onStorageSync);
     };
-  }, []);
+  }, [syncTabStateToEpoch]);
 
   const rpcUrlForCluster = useCallback((cl: ClusterId): string => {
     if (
@@ -723,14 +1101,15 @@ export function DemoExperience() {
   const syncLiveCluster = useCallback(
     async (
       targetCluster: ClusterId = cluster,
-      opts?: { expectedMinBundleIdx?: bigint; expectedSpentNfHex?: string },
+      opts?: { expectedMinBundleIdx?: bigint; expectedSpentNfHex?: string; preserveError?: boolean },
     ): Promise<boolean> => {
       if (!wallet) return false;
-      const gen = ++syncGenRef.current;
       const boundSeedHex = seedHex;
+      if (seedHexRef.current.toLowerCase() !== boundSeedHex.toLowerCase()) return false;
+      const gen = ++syncGenRef.current;
       const pid = AUDREN.programId;
       setSyncing(true);
-      setLiveError(null);
+      if (!opts?.preserveError) setLiveError(null);
       try {
         const rpc = new SolanaRpcClient(rpcUrlForCluster(targetCluster));
         const prevCursor =
@@ -850,9 +1229,10 @@ export function DemoExperience() {
         setMintRegistry((prev) => ({ ...prev, ...nextReg }));
 
         // Also check any persisted Direct Self-Pay ephemeral burner (wallet SOL + open 36 KB buffer + open ticket!).
-        // NEVER delete on RPC failure (null), while unconfirmed funding may still land, or if another tab replaced the session!
-        if (typeof window !== "undefined") {
-          const parsed = loadNormalizedDirectBurner(window.localStorage, pid);
+        // NEVER delete on RPC failure (null), while unconfirmed funding may still land, in session-only mode, or if another tab replaced the session!
+        const burnerLs = !sessionOnlyStorageRef.current ? getSafeLocalStorage() : null;
+        if (burnerLs) {
+          const parsed = loadNormalizedDirectBurner(burnerLs, pid);
           if (parsed && parsed.cluster === targetCluster) {
             const [rem, bufOpen, tktOpen] = await Promise.all([
               rpc.getBalance(parsed.pubkey, "confirmed").catch(() => null),
@@ -869,35 +1249,54 @@ export function DemoExperience() {
             ]);
             if (gen !== syncGenRef.current) return false;
             if (canAutoClearOnSync(parsed, { lamports: rem, bufferOpen: bufOpen, ticketOpen: tktOpen })) {
-              const cas = await withDirectBurnerLock(() =>
-                removeDirectBurnerIfMatches(window.localStorage, parsed, pid),
-              );
+              const cas = await withDirectBurnerLock(() => {
+                if (sessionOnlyStorageRef.current || gen !== syncGenRef.current) {
+                  return { removed: false, replacement: null };
+                }
+                return removeDirectBurnerIfMatches(burnerLs, parsed, pid);
+              });
+              if (sessionOnlyStorageRef.current || gen !== syncGenRef.current) return false;
               if (!cas.removed && cas.replacement) {
-                setPendingDirectBurner({
-                  ...cas.replacement,
+                const repl = cas.replacement;
+                setPendingDirectBurner((prev) => ({
+                  ...repl,
                   lamports: null,
                   bufferOpen: null,
-                  ticketOpen: cas.replacement.ticketAddress ? null : false,
-                });
+                  ticketOpen: repl.ticketAddress ? null : false,
+                  ...(prev && prev.pubkey === repl.pubkey && prev.cleanupWarning
+                    ? { cleanupWarning: prev.cleanupWarning }
+                    : {}),
+                }));
               } else {
                 setPendingDirectBurner(null);
               }
             } else {
-              const latest = loadNormalizedDirectBurner(window.localStorage, pid);
+              const latest = loadNormalizedDirectBurner(burnerLs, pid);
               if (latest && (latest.pubkey !== parsed.pubkey || latest.revision !== parsed.revision)) {
-                setPendingDirectBurner({
+                setPendingDirectBurner((prev) => ({
                   ...latest,
                   lamports: latest.pubkey === parsed.pubkey ? rem : null,
                   bufferOpen: latest.pubkey === parsed.pubkey ? bufOpen : null,
-                  ticketOpen: latest.pubkey === parsed.pubkey ? tktOpen : latest.ticketAddress ? null : false,
-                });
+                  ticketOpen:
+                    latest.pubkey === parsed.pubkey && latest.ticketAddress === parsed.ticketAddress
+                      ? tktOpen
+                      : latest.ticketAddress
+                        ? null
+                        : false,
+                  ...(prev && prev.pubkey === latest.pubkey && prev.cleanupWarning
+                    ? { cleanupWarning: prev.cleanupWarning }
+                    : {}),
+                }));
               } else {
-                setPendingDirectBurner({
+                setPendingDirectBurner((prev) => ({
                   ...parsed,
                   lamports: rem,
                   bufferOpen: bufOpen,
                   ticketOpen: tktOpen,
-                });
+                  ...(prev && prev.pubkey === parsed.pubkey && prev.cleanupWarning
+                    ? { cleanupWarning: prev.cleanupWarning }
+                    : {}),
+                }));
               }
             }
           }
@@ -929,19 +1328,45 @@ export function DemoExperience() {
           }
         }
 
-        // Reconcile any interrupted in-flight operations against authoritative on-chain spentNfs + Gateway
-        setPendingOps((prevOps) => {
-          if (prevOps.length === 0) return prevOps;
-          void reconcilePendingOperations(prevOps, gma, gwClient).then((nextOps) => {
-            setPendingOps(nextOps);
-            if (typeof window !== "undefined") {
-              window.localStorage.setItem("audren_demo_pending_ops_v1", JSON.stringify(nextOps.slice(0, 20)));
+        if (gen !== syncGenRef.current) return false;
+
+        // Reconcile any interrupted in-flight operations against authoritative on-chain spentNfs + Gateway.
+        // Fold stored + in-memory operations first so a failed storage write (quota full) never hides
+        // in-memory cancellations or retries from reconciliation!
+        const liveStorage = activeStorage();
+        const storedPending = readPendingOpsFromStorage<PendingOperationRecord>(liveStorage);
+        const reconcileEpoch = liveStorage ? storedPending.epoch : journalEpochRef.current;
+        if (liveStorage) {
+          const diskSeed = readSeedForEpoch(liveStorage, reconcileEpoch);
+          const seedChanged = Boolean(diskSeed && diskSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase());
+          if (journalEpochRef.current !== reconcileEpoch || seedChanged) {
+            // Adopt authoritative epoch (ops, receipts, contacts, cards, cardState, seed) via the single SSOT!
+            const adopted = syncTabStateToEpoch(reconcileEpoch, storedPending.ops.slice(0, 20));
+            if (adopted.seedChanged) return false;
+          }
+        }
+        const opsToReconcile = foldPendingOps([storedPending.ops, pendingOpsRef.current]);
+        if (opsToReconcile.length > 0) {
+          void reconcilePendingOperations(opsToReconcile, gma, gwClient).then((reconciledOps) => {
+            if (gen !== syncGenRef.current) return;
+            // Commit synchronously returning `{ ops, epoch }` atomically so we NEVER pair a new epoch
+            // with stale operations from an earlier epoch!
+            const storage = activeStorage();
+            const res = reconcilePendingOpsJournalState({
+              storage,
+              memoryOps: pendingOpsRef.current,
+              reconciledOps,
+              expectedEpoch: reconcileEpoch,
+            });
+            if (storage && res.epoch !== journalEpochRef.current) {
+              syncTabStateToEpoch(res.epoch, res.ops);
+            } else {
+              pendingOpsRef.current = res.ops;
+              setPendingOps(res.ops);
             }
           });
-          return prevOps;
-        });
+        }
 
-        if (gen !== syncGenRef.current) return false;
         setLiveSync({
           cluster: targetCluster,
           programId: pid,
@@ -976,10 +1401,22 @@ export function DemoExperience() {
         if (gen === syncGenRef.current) setSyncing(false);
       }
     },
-    [cluster, wallet, seedHex, connectedPubkey, rpcUrlForCluster, submissionMode, customGatewayUrl, customGatewayUrlValid, customMints],
+    [
+      cluster,
+      wallet,
+      seedHex,
+      connectedPubkey,
+      rpcUrlForCluster,
+      submissionMode,
+      customGatewayUrl,
+      customGatewayUrlValid,
+      customMints,
+      activeStorage,
+      syncTabStateToEpoch,
+    ],
   );
 
-  // USEFULNESS-FIRST: Automatically sync live Solana pool state on load, cluster switch, or seed change!
+  // USEFULNESS-FIRST: Automatically sync live Solana pool state on load, cluster switch, seed change, or same-seed restore!
   useEffect(() => {
     if (!seedReady || !wallet) return;
     let cancelled = false;
@@ -989,7 +1426,7 @@ export function DemoExperience() {
     return () => {
       cancelled = true;
     };
-  }, [seedReady, wallet, cluster, seedHex, syncLiveCluster]);
+  }, [seedReady, wallet, cluster, seedHex, syncTriggerTick, syncLiveCluster]);
 
   // Validated snapshot strictly bound to active cluster + programId + seedHex (C1 invariant!)
   const validLiveSync =
@@ -1172,20 +1609,29 @@ export function DemoExperience() {
   }, [activeMint, activeUsdcMint, shieldedByMint, getDescriptor]);
 
   function selectAssetRow(mint: string, preferredSourceKey?: string) {
+    const repairDepositSource = () => {
+      if (preferredSourceKey) {
+        setDepositSourceKey(preferredSourceKey);
+      } else if (mint === WSOL_MINT) {
+        setDepositSourceKey("native-sol");
+      } else {
+        const src = depositSources.find((d) => d.mint === mint);
+        setDepositSourceKey(src ? src.key : `empty-${mint}`);
+      }
+    };
+    if (mint === activeMint) {
+      if (preferredSourceKey || activeDepositSource.mint !== mint) {
+        repairDepositSource();
+      }
+      return;
+    }
     setActiveMint(mint);
     setSendAmountInput("");
     setExitAmountInput("");
     setFeePreview(null);
     setResolvedExitPreview(null);
     setQuoteError(null);
-    if (preferredSourceKey) {
-      setDepositSourceKey(preferredSourceKey);
-    } else if (mint === WSOL_MINT) {
-      setDepositSourceKey("native-sol");
-    } else {
-      const src = depositSources.find((d) => d.mint === mint);
-      setDepositSourceKey(src ? src.key : `empty-${mint}`);
-    }
+    repairDepositSource();
   }
 
   async function handleAddCustomMint() {
@@ -1201,16 +1647,18 @@ export function DemoExperience() {
       const desc = await rpc.getMintDescriptor(m, cluster);
       setMintRegistry((prev) => {
         const next = { ...prev, [m]: desc };
-        if (typeof window !== "undefined") {
+        const descLs = getSafeLocalStorage();
+        if (descLs) {
           try {
             const serializable: Record<string, unknown> = {};
             for (const [k, v] of Object.entries(next)) {
+              if (v.unsupportedReason && v.decimals === 0) continue;
               serializable[k] = {
                 ...v,
                 ...(v.transferFeeMax !== undefined ? { transferFeeMax: v.transferFeeMax.toString() } : {}),
               };
             }
-            window.localStorage.setItem("audren_demo_custom_descriptors_v1", JSON.stringify(serializable));
+            descLs.setItem("audren_demo_custom_descriptors_v1", JSON.stringify(serializable));
           } catch {
             // ignore storage quota
           }
@@ -1219,7 +1667,11 @@ export function DemoExperience() {
       });
       setCustomMints((prev) => {
         const next = prev.includes(m) ? prev : [...prev, m];
-        if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_custom_mints_v1", JSON.stringify(next));
+        try {
+          getSafeLocalStorage()?.setItem("audren_demo_custom_mints_v1", JSON.stringify(next));
+        } catch {
+          // ignore storage quota
+        }
         return next;
       });
       setCustomMintInput("");
@@ -1236,12 +1688,17 @@ export function DemoExperience() {
     const r = transferRecipientInput.trim();
     if (!r) return null;
     try {
-      if (r.startsWith("audpq1")) {
+      const lower = r.toLowerCase();
+      let entry: ReturnType<ContactChannelBook["get"]> | undefined;
+      if (lower.startsWith("audpq1")) {
         const d = decodeFullAddress(r);
-        if (d) return contactBook.get(bytesToHex(d.spendPk)) ?? null;
-      } else if (r.startsWith("aud1")) {
+        if (d) entry = contactBook.get(bytesToHex(d.spendPk));
+      } else if (lower.startsWith("aud1")) {
         const d = decodeCompactAddress(r);
-        if (d) return contactBook.get(bytesToHex(d.spendPk)) ?? null;
+        if (d) entry = contactBook.get(bytesToHex(d.spendPk));
+      }
+      if (entry && shouldReuseSavedContactChannel(entry as ContactChannelLike)) {
+        return entry;
       }
     } catch {
       return null;
@@ -1249,44 +1706,157 @@ export function DemoExperience() {
     return null;
   }, [transferRecipientInput, contactBook]);
 
-  const sendRoutePlan = useMemo(() => {
-    if (!validLiveSync || activeNotes.length === 0) return null;
-    let amt = 0n;
-    try {
-      amt = sendAmountInput.trim()
-        ? parseTokenAmount(sendAmountInput, activeDescriptor.decimals)
-        : activeShieldedBalance > 0n
-          ? activeShieldedBalance / 2n
-          : 0n;
-    } catch {
+  const currentSendKemCount: 0 | 1 =
+    transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
+
+  const activeSendFeePreview = useMemo(() => {
+    if (
+      submissionMode === "direct" ||
+      !feePreview ||
+      feePreview.kind !== "transact" ||
+      feePreview.mint !== activeMint ||
+      feePreview.decimals !== activeDescriptor.decimals ||
+      feePreview.kemCount !== currentSendKemCount ||
+      feePreview.gatewayUrl !== activeGatewayUrl
+    ) {
       return null;
     }
+    return feePreview;
+  }, [submissionMode, feePreview, activeMint, activeDescriptor.decimals, currentSendKemCount, activeGatewayUrl]);
+
+  const parsedDepositState = useMemo((): { ok: true; amount: bigint } | { ok: false; error: string } | null => {
+    if (!depositAmountInput.trim()) return null;
+    try {
+      const amount = parseStrictWebAmount(depositAmountInput, activeDepositSource.descriptor.decimals);
+      if (amount <= 0n) return { ok: false, error: "Enter an amount greater than 0." };
+      return { ok: true, amount };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [depositAmountInput, activeDepositSource.descriptor.decimals]);
+
+  const parsedSendState = useMemo((): { ok: true; amount: bigint } | { ok: false; error: string } | null => {
+    if (!sendAmountInput.trim()) return null;
+    try {
+      const amount = parseStrictWebAmount(sendAmountInput, activeDescriptor.decimals);
+      if (amount <= 0n) return { ok: false, error: "Enter an amount greater than 0." };
+      return { ok: true, amount };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [sendAmountInput, activeDescriptor.decimals]);
+
+  const parsedExitState = useMemo((): { ok: true; amount: bigint } | { ok: false; error: string } | null => {
+    if (!exitAmountInput.trim()) return null;
+    try {
+      const amount = parseStrictWebAmount(exitAmountInput, activeDescriptor.decimals);
+      if (amount <= 0n) return { ok: false, error: "Enter an amount greater than 0." };
+      return { ok: true, amount };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [exitAmountInput, activeDescriptor.decimals]);
+
+  const parsedPermState = useMemo((): { ok: true; amount: bigint } | { ok: false; error: string } => {
+    if (!permMinInput.trim()) {
+      return { ok: false, error: "Enter a minimum threshold greater than 0." };
+    }
+    try {
+      const amount = parseStrictWebAmount(permMinInput, activeDescriptor.decimals);
+      if (amount <= 0n) return { ok: false, error: "Minimum threshold must be greater than 0." };
+      return { ok: true, amount };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, [permMinInput, activeDescriptor.decimals]);
+
+  const sendRoutePlan = useMemo(() => {
+    if (!validLiveSync || activeNotes.length === 0) return null;
+    if (transferRecipientInput.trim().length > 0 && !sendAmountInput.trim()) return null;
+    if (parsedSendState && !parsedSendState.ok) return null;
+    const feeAtomic = activeSendFeePreview ? activeSendFeePreview.feeLam : 0n;
+    const amt = parsedSendState?.ok
+      ? parsedSendState.amount
+      : computeDefaultSelfSplitAmount(activeShieldedBalance, feeAtomic);
     if (amt <= 0n) return null;
     return planPaymentRoute({
       intent: "private_recipient",
       mint: activeMint,
       amount: amt,
-      feeAtomic: feePreview?.kind === "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n,
+      feeAtomic,
       notes: validLiveSync.notes,
       hasSavedContactChannel: Boolean(savedSendChannel) || transferRecipientInput.trim().length === 0,
       poolPauseState: validLiveSync.poolPauseState,
     });
-  }, [validLiveSync, activeNotes, sendAmountInput, activeDescriptor.decimals, activeShieldedBalance, activeMint, feePreview, savedSendChannel, transferRecipientInput]);
+  }, [validLiveSync, activeNotes, sendAmountInput, parsedSendState, activeShieldedBalance, activeMint, activeSendFeePreview, savedSendChannel, transferRecipientInput]);
 
   const currentExitTargetAmt = useMemo(() => {
     if (!validLiveSync || activeNotes.length === 0) return null;
-    try {
-      const amt = exitAmountInput.trim()
-        ? parseTokenAmount(exitAmountInput, activeDescriptor.decimals)
-        : activeNotes[0].amount;
-      return amt > 0n ? amt : null;
-    } catch {
-      return null;
+    if (parsedExitState) {
+      return parsedExitState.ok ? parsedExitState.amount : null;
     }
-  }, [validLiveSync, activeNotes, exitAmountInput, activeDescriptor.decimals]);
+    const amt = defaultFullExitTarget(activeNotes);
+    return amt !== null && amt > 0n ? amt : null;
+  }, [validLiveSync, activeNotes, parsedExitState]);
 
   const currentExitDstOwner = (exitDestInput.trim() || connectedPubkey || "").trim();
   const currentExitGatewayKey = submissionMode === "direct" ? "direct" : activeGatewayUrl;
+  const currentSendIntentKey = useMemo(
+    () =>
+      buildSendIntentKey({
+        mode,
+        walletTab,
+        cluster,
+        seedHex,
+        mint: activeMint,
+        amountInput: sendAmountInput,
+        recipientInput: transferRecipientInput,
+        submissionMode,
+        gatewayUrl: activeGatewayUrl,
+      }),
+    [mode, walletTab, cluster, seedHex, activeMint, sendAmountInput, transferRecipientInput, submissionMode, activeGatewayUrl],
+  );
+  const currentExitIntentKey = useMemo(
+    () =>
+      buildExitIntentKey({
+        mode,
+        walletTab,
+        cluster,
+        seedHex,
+        mint: activeMint,
+        amountInput: exitAmountInput,
+        dstOwner: currentExitDstOwner,
+        submissionMode,
+        gatewayUrl: currentExitGatewayKey,
+      }),
+    [mode, walletTab, cluster, seedHex, activeMint, exitAmountInput, currentExitDstOwner, submissionMode, currentExitGatewayKey],
+  );
+  const sendIntentKeyRef = useRef(currentSendIntentKey);
+  const exitIntentKeyRef = useRef(currentExitIntentKey);
+  const sendIntentRevRef = useRef(0);
+  const exitIntentRevRef = useRef(0);
+  useEffect(() => {
+    if (sendIntentKeyRef.current !== currentSendIntentKey) {
+      sendIntentKeyRef.current = currentSendIntentKey;
+      sendIntentRevRef.current += 1;
+      queueMicrotask(() => {
+        setLiveError((prev) => (prev && /Live send fee/i.test(prev) ? null : prev));
+        setLiveStatus((prev) => (prev && /Send fee updated/i.test(prev) ? null : prev));
+      });
+    }
+  }, [currentSendIntentKey]);
+  useEffect(() => {
+    if (exitIntentKeyRef.current !== currentExitIntentKey) {
+      exitIntentKeyRef.current = currentExitIntentKey;
+      exitIntentRevRef.current += 1;
+      queueMicrotask(() => {
+        setLiveError((prev) =>
+          prev && /Live withdrawal quote|Live Token-2022 transfer fee|Live shielded notes changed/i.test(prev) ? null : prev,
+        );
+        setLiveStatus((prev) => (prev && /Withdrawal preview updated/i.test(prev) ? null : prev));
+      });
+    }
+  }, [currentExitIntentKey]);
   const currentExitNotesKey = useMemo(() => formatWithdrawalNotesKey(activeNotes), [activeNotes]);
   const currentExitPauseState = validLiveSync?.poolPauseState ?? 0;
   const currentExitTransferFeeKey = useMemo(
@@ -1314,7 +1884,9 @@ export function DemoExperience() {
       resolvedExitPreview.gatewayUrl === currentExitGatewayKey &&
       resolvedExitPreview.notesKey === currentExitNotesKey &&
       resolvedExitPreview.poolPauseState === currentExitPauseState &&
-      resolvedExitPreview.transferFeeKey === currentExitTransferFeeKey
+      resolvedExitPreview.transferFeeKey === currentExitTransferFeeKey &&
+      (resolvedExitPreview.decimals === undefined || resolvedExitPreview.decimals === activeDescriptor.decimals) &&
+      (resolvedExitPreview.tokenProgram === undefined || resolvedExitPreview.tokenProgram === activeDescriptor.tokenProgram)
     ) {
       return resolvedExitPreview;
     }
@@ -1328,19 +1900,34 @@ export function DemoExperience() {
     currentExitNotesKey,
     currentExitPauseState,
     currentExitTransferFeeKey,
+    activeDescriptor.decimals,
+    activeDescriptor.tokenProgram,
   ]);
   const activeExitPlan: ResolvedWithdrawalPlan | null = activeExitPreviewRecord?.plan ?? null;
+
+  const isActiveMintImmutable =
+    activeMint === WSOL_MINT || getWellKnownTokens(cluster).some((t) => t.mint === activeMint);
 
   // USEFULNESS-FIRST: Automatically quote gateway fee & resolve exact withdrawal plan using the SAME SSOT as click execution!
   useEffect(() => {
     let cancelled = false;
     if (mode !== "wallet" || (walletTab !== "send" && walletTab !== "exit")) return;
+    if (txBusyRef.current) return;
     if (!validLiveSync || activeNotes.length === 0) {
+      const clearSendSeq = ++sendQuoteSeqRef.current;
+      const clearExitSeq = ++exitQuoteSeqRef.current;
       queueMicrotask(() => {
-        if (cancelled) return;
+        if (cancelled || sendQuoteSeqRef.current !== clearSendSeq || exitQuoteSeqRef.current !== clearExitSeq) return;
         setFeePreview(null);
         setResolvedExitPreview(null);
         setQuoteError(null);
+        setQuotingFee(false);
+        setLiveError((prev) =>
+          prev && /Live send fee|Live withdrawal quote|Live Token-2022 transfer fee|Live shielded notes changed/i.test(prev) ? null : prev,
+        );
+        setLiveStatus((prev) =>
+          prev && /Send fee updated|Withdrawal preview updated/i.test(prev) ? null : prev,
+        );
       });
       return () => {
         cancelled = true;
@@ -1352,20 +1939,35 @@ export function DemoExperience() {
 
     if (walletTab === "send") {
       if (submissionMode === "direct" || !activeGatewayUrl) {
+        const clearSeq = ++sendQuoteSeqRef.current;
         queueMicrotask(() => {
-          if (cancelled) return;
+          if (cancelled || sendQuoteSeqRef.current !== clearSeq) return;
           setFeePreview(null);
           setQuoteError(null);
+          setQuotingFee(false);
+          setLiveError((prev) => (prev && /Live send fee/i.test(prev) ? null : prev));
+          setLiveStatus((prev) => (prev && /Send fee updated/i.test(prev) ? null : prev));
         });
         return () => {
           cancelled = true;
         };
       }
       const grossBal = activeShieldedBalance;
-      const kemCount: 0 | 1 = transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
+      const kemCount: 0 | 1 = currentSendKemCount;
+      const reqSeq = ++sendQuoteSeqRef.current;
       const gw = new AudrenGatewayClient(activeGatewayUrl);
       queueMicrotask(() => {
-        if (cancelled) return;
+        if (cancelled || sendQuoteSeqRef.current !== reqSeq) return;
+        setFeePreview((prev) =>
+          prev &&
+          prev.kind === "transact" &&
+          prev.mint === mint &&
+          prev.decimals === decimals &&
+          prev.kemCount === kemCount &&
+          prev.gatewayUrl === activeGatewayUrl
+            ? prev
+            : null,
+        );
         setQuotingFee(true);
         setQuoteError(null);
         gw.quote({
@@ -1377,7 +1979,7 @@ export function DemoExperience() {
           createEscrowAta: false,
         })
           .then((quote) => {
-            if (cancelled) return;
+            if (cancelled || sendQuoteSeqRef.current !== reqSeq || txBusyRef.current) return;
             const feeLam = BigInt(quote.totalFeeAtomic);
             const netLam = grossBal > feeLam ? grossBal - feeLam : 0n;
             setFeePreview({
@@ -1388,6 +1990,9 @@ export function DemoExperience() {
               ataRentLam: BigInt(quote.ataCreationRentLamports ?? "0"),
               kemCount,
               quoteId: quote.quoteId,
+              feeAta: quote.feeAta,
+              expiresAtMs: quote.expiresAtMs,
+              quotedAtMs: Date.now(),
               mint,
               decimals,
               gatewayUrl: activeGatewayUrl,
@@ -1395,8 +2000,10 @@ export function DemoExperience() {
             setQuoteError(null);
           })
           .catch((err) => {
-            if (cancelled) return;
+            if (cancelled || sendQuoteSeqRef.current !== reqSeq || txBusyRef.current) return;
             setFeePreview(null);
+            setLiveError((prev) => (prev && /Live send fee/i.test(prev) ? null : prev));
+            setLiveStatus((prev) => (prev && /Send fee updated/i.test(prev) ? null : prev));
             if (err instanceof GatewayClientError) {
               setQuoteError({ code: err.code, message: err.message });
             } else {
@@ -1404,7 +2011,7 @@ export function DemoExperience() {
             }
           })
           .finally(() => {
-            if (!cancelled) setQuotingFee(false);
+            if (!cancelled && sendQuoteSeqRef.current === reqSeq) setQuotingFee(false);
           });
       });
       return () => {
@@ -1414,10 +2021,16 @@ export function DemoExperience() {
 
     // Exit tab: run the EXACT SAME `resolveWithdrawalPlan` + on-chain `[destAta, escrowInAta]` existence check as `handleFullExit`!
     if (currentExitTargetAmt === null) {
+      const clearSeq = ++exitQuoteSeqRef.current;
       queueMicrotask(() => {
-        if (cancelled) return;
+        if (cancelled || exitQuoteSeqRef.current !== clearSeq) return;
         setResolvedExitPreview(null);
         setQuoteError(null);
+        setQuotingFee(false);
+        setLiveError((prev) =>
+          prev && /Live withdrawal quote|Live Token-2022 transfer fee|Live shielded notes changed/i.test(prev) ? null : prev,
+        );
+        setLiveStatus((prev) => (prev && /Withdrawal preview updated/i.test(prev) ? null : prev));
       });
       return () => {
         cancelled = true;
@@ -1431,10 +2044,12 @@ export function DemoExperience() {
 
     const needLiveMintDesc =
       mint !== WSOL_MINT &&
-      (activeDescriptor.isToken2022 || Boolean(activeDescriptor.transferFeeEpochUnknown));
+      (!isActiveMintImmutable || activeDescriptor.isToken2022 || Boolean(activeDescriptor.transferFeeEpochUnknown));
+
+    const exitReqSeq = ++exitQuoteSeqRef.current;
 
     queueMicrotask(() => {
-      if (cancelled) return;
+      if (cancelled || exitQuoteSeqRef.current !== exitReqSeq) return;
       if (!isDirect || needLiveMintDesc) {
         setQuotingFee(true);
         setQuoteError(null);
@@ -1447,7 +2062,7 @@ export function DemoExperience() {
 
         if (needLiveMintDesc && rpc) {
           previewDesc = await rpc.getMintDescriptor(mint, cluster);
-          if (cancelled) return;
+          if (cancelled || exitQuoteSeqRef.current !== exitReqSeq || txBusyRef.current) return;
           if (previewDesc.unsupportedReason) {
             throw new Error(previewDesc.unsupportedReason);
           }
@@ -1482,19 +2097,27 @@ export function DemoExperience() {
             escrowAtaMissing = false;
           }
         }
-        if (cancelled) return;
+        if (cancelled || exitQuoteSeqRef.current !== exitReqSeq || txBusyRef.current) return;
         const previewTransferFeeKey = formatTransferFeeKey({
           hasTransferFee: previewDesc.hasTransferFee,
           transferFeeBps: previewDesc.transferFeeBps,
           transferFeeMax: previewDesc.transferFeeMax,
           transferFeeEpochUnknown: previewDesc.transferFeeEpochUnknown,
         });
-        if (
+        const metadataChanged =
           previewDesc !== activeDescriptor &&
           (previewTransferFeeKey !== currentExitTransferFeeKey ||
-            previewDesc.unsupportedReason !== activeDescriptor.unsupportedReason)
-        ) {
+            previewDesc.decimals !== activeDescriptor.decimals ||
+            previewDesc.tokenProgram !== activeDescriptor.tokenProgram ||
+            previewDesc.unsupportedReason !== activeDescriptor.unsupportedReason);
+        if (metadataChanged) {
           setMintRegistry((prev) => ({ ...prev, [mint]: previewDesc }));
+          if (
+            previewDesc.decimals !== activeDescriptor.decimals ||
+            previewDesc.tokenProgram !== activeDescriptor.tokenProgram
+          ) {
+            return;
+          }
         }
         const gw = !isDirect ? new AudrenGatewayClient(activeGatewayUrl) : null;
         const plan = await resolveWithdrawalPlan({
@@ -1527,24 +2150,45 @@ export function DemoExperience() {
               }
             : undefined,
         });
-        if (cancelled) return;
-        setResolvedExitPreview({
-          plan,
-          mint,
-          targetAmt,
-          dstOwner,
-          gatewayUrl: gwKey,
-          dstAtaMissing,
-          escrowAtaMissing,
-          notesKey: currentExitNotesKey,
-          poolPauseState: validLiveSync.poolPauseState,
-          transferFeeKey: previewTransferFeeKey,
+        if (cancelled || exitQuoteSeqRef.current !== exitReqSeq || txBusyRef.current) return;
+        setResolvedExitPreview((prev) => {
+          if (
+            prev &&
+            (prev.plan.recipientNet !== plan.recipientNet ||
+              prev.plan.transferFeeKey !== plan.transferFeeKey ||
+              prev.plan.feeAmt !== plan.feeAmt)
+          ) {
+            queueMicrotask(() => {
+              setLiveError((e) =>
+                e && /Live withdrawal quote|Live Token-2022 transfer fee|Live shielded notes changed/i.test(e) ? null : e,
+              );
+              setLiveStatus((s) => (s && /Withdrawal preview updated/i.test(s) ? null : s));
+            });
+          }
+          return {
+            plan,
+            mint,
+            targetAmt,
+            dstOwner,
+            gatewayUrl: gwKey,
+            dstAtaMissing,
+            escrowAtaMissing,
+            notesKey: currentExitNotesKey,
+            poolPauseState: validLiveSync.poolPauseState,
+            transferFeeKey: previewTransferFeeKey,
+            decimals: previewDesc.decimals,
+            tokenProgram: previewDesc.tokenProgram,
+          };
         });
         setQuoteError(null);
       })()
         .catch((err) => {
-          if (cancelled) return;
+          if (cancelled || exitQuoteSeqRef.current !== exitReqSeq || txBusyRef.current) return;
           setResolvedExitPreview(null);
+          setLiveError((prev) =>
+            prev && /Live withdrawal quote|Live Token-2022 transfer fee|Live shielded notes changed/i.test(prev) ? null : prev,
+          );
+          setLiveStatus((prev) => (prev && /Withdrawal preview updated/i.test(prev) ? null : prev));
           if (err instanceof GatewayClientError) {
             setQuoteError({ code: err.code, message: err.message });
           } else {
@@ -1552,7 +2196,7 @@ export function DemoExperience() {
           }
         })
         .finally(() => {
-          if (!cancelled) setQuotingFee(false);
+          if (!cancelled && exitQuoteSeqRef.current === exitReqSeq) setQuotingFee(false);
         });
     });
 
@@ -1568,28 +2212,34 @@ export function DemoExperience() {
     activeNotes,
     activeMint,
     activeDescriptor,
+    isActiveMintImmutable,
     activeShieldedBalance,
     currentExitTargetAmt,
     currentExitDstOwner,
     currentExitNotesKey,
     currentExitTransferFeeKey,
     walletAssets,
+    currentSendKemCount,
     transferRecipientInput,
     savedSendChannel,
     activeGatewayUrl,
     rpcUrlForCluster,
+    quoteRefreshTick,
   ]);
 
-  function recordReceipt(item: {
-    label: string;
-    sig: string;
-    cluster: ClusterId;
-    status: "confirmed" | "submitted";
-    kind?: PendingOpKind;
-    mint?: string;
-    amountAtomic?: string;
-    timestampMs?: number;
-  }) {
+  function recordReceipt(
+    item: {
+      label: string;
+      sig: string;
+      cluster: ClusterId;
+      status: "confirmed" | "submitted";
+      kind?: PendingOpKind;
+      mint?: string;
+      amountAtomic?: string;
+      timestampMs?: number;
+    },
+    expectedEpoch = journalEpochRef.current,
+  ) {
     const full = {
       ...item,
       kind: item.kind ?? "transact",
@@ -1597,19 +2247,58 @@ export function DemoExperience() {
       amountAtomic: item.amountAtomic ?? "0",
       timestampMs: item.timestampMs ?? Date.now(),
     };
-    setTxReceipts((prev) => {
-      const next = [full, ...prev.filter((x) => x.sig !== full.sig)].slice(0, 25);
-      if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_receipts_v1", JSON.stringify(next));
-      return next;
+    const storage = activeStorage();
+    const res = appendReceiptForEpoch({
+      storage,
+      epoch: expectedEpoch,
+      memoryReceipts: txReceiptsRef.current,
+      receipt: full,
+      limit: 25,
     });
+    if (res.epochChanged) {
+      syncTabStateToEpoch(res.epoch);
+      return;
+    }
+    txReceiptsRef.current = res.receipts;
+    setTxReceipts(res.receipts);
   }
 
-  function upsertPendingOp(op: PendingOperationRecord) {
-    setPendingOps((prev) => {
-      const next = [op, ...prev.filter((x) => x.operationId !== op.operationId)].slice(0, 20);
-      if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_pending_ops_v1", JSON.stringify(next));
-      return next;
+  function adoptLatestJournalEpoch(): string {
+    const storage = activeStorage();
+    if (!storage) return journalEpochRef.current;
+    const stored = readPendingOpsFromStorage<PendingOperationRecord>(storage);
+    if (stored.epoch !== journalEpochRef.current) {
+      syncTabStateToEpoch(stored.epoch, stored.ops.slice(0, 20));
+    } else {
+      const liveSeed = readSeedForEpoch(storage, stored.epoch);
+      if (liveSeed && liveSeed.seedHex.toLowerCase() !== seedHexRef.current.toLowerCase()) {
+        syncTabStateToEpoch(stored.epoch, stored.ops.slice(0, 20));
+      }
+    }
+    return journalEpochRef.current;
+  }
+
+  function hasActiveWalletSwitched(boundSeedHex: string): boolean {
+    adoptLatestJournalEpoch();
+    return seedHexRef.current.toLowerCase() !== boundSeedHex.toLowerCase();
+  }
+
+  function upsertPendingOp(op: PendingOperationRecord, expectedEpoch = journalEpochRef.current) {
+    // Persist synchronously returning `{ ops, epoch }` atomically so we NEVER pair a newer epoch
+    // with stale operations from an earlier epoch!
+    const storage = activeStorage();
+    const res = upsertPendingOpsJournalState({
+      storage,
+      memoryOps: pendingOpsRef.current,
+      op,
+      expectedEpoch,
     });
+    if (storage && res.epoch !== journalEpochRef.current) {
+      syncTabStateToEpoch(res.epoch, res.ops);
+      return;
+    }
+    pendingOpsRef.current = res.ops;
+    setPendingOps(res.ops);
   }
 
   async function handleExportEncryptedBackup() {
@@ -1621,18 +2310,129 @@ export function DemoExperience() {
         setBackupStatus("Enter a passphrase of at least 8 characters to encrypt your backup.");
         return;
       }
-      const nextCardIndices: Record<string, number> = { ...cardNextIndexMap };
-      if (cardState) nextCardIndices[cardState.cardPda] = Math.max(nextCardIndices[cardState.cardPda] ?? 0, cardState.q + 1);
-      const permExport = permSession
-        ? { controller: permSession.controller.exportState(), verifier: permSession.verifier.exportState() }
-        : savedPermState ?? undefined;
+      const exportedSeedHex = seedHexRef.current.toLowerCase();
+      const exportEpoch = journalEpochRef.current;
+      const exportPendingOps = [...pendingOpsRef.current];
+      const exportReceipts = [...txReceiptsRef.current];
+      const nextCardIndices: Record<string, number> = { ...cardNextIndexMapRef.current };
+      const exportWallet = AudrenWallet.fromSeed(parseSeedHex(exportedSeedHex));
+      const exportCard = exportWallet.deriveSpendingCard(0n);
+      const exportCardPda = cardPda(AUDREN.programId, exportCard.lmsRoot, exportCard.lmsI, exportCard.recHash).address;
+      const exportLocalStorage = getSafeLocalStorage();
+      const exportCardFloor = exportLocalStorage ? readCardFloor(exportLocalStorage, exportCardPda) : 0;
+      if (exportCardFloor > 0) {
+        nextCardIndices[exportCardPda] = Math.max(nextCardIndices[exportCardPda] ?? 0, exportCardFloor);
+      }
+      if (cardState && cardState.cardPda === exportCardPda) {
+        nextCardIndices[cardState.cardPda] = Math.max(nextCardIndices[cardState.cardPda] ?? 0, cardState.q + 1);
+      }
+      const curPermSess = permSessionRef.current;
+      let exportDiskPerms: NonNullable<typeof savedPermStateRef.current> | null = null;
+      if (exportLocalStorage) {
+        // Check `exportLocalStorage` (even when this tab is in session-only mode!) guarded strictly by
+        // `liveSeedMatch` so a session-only tab on the SAME seed still includes same-seed sibling disk
+        // grants & nonces, while a session-only tab on a DIFFERENT wallet stays 100% isolated!
+        const liveDiskEpoch = readPendingOpsFromStorage(exportLocalStorage).epoch;
+        const liveSeedMatch =
+          readSeedForEpoch(exportLocalStorage, liveDiskEpoch)?.seedHex?.toLowerCase() === exportedSeedHex;
+        const primaryPerms = liveSeedMatch
+          ? readPermsForEpoch<NonNullable<typeof savedPermStateRef.current>>(exportLocalStorage, liveDiskEpoch)
+          : null;
+        const tabEpochSeedMatch =
+          !sessionOnlyStorageRef.current &&
+          liveDiskEpoch !== exportEpoch &&
+          readSeedForEpoch(exportLocalStorage, exportEpoch)?.seedHex?.toLowerCase() === exportedSeedHex;
+        const tabEpochPerms = tabEpochSeedMatch
+          ? readPermsForEpoch<NonNullable<typeof savedPermStateRef.current>>(exportLocalStorage, exportEpoch)
+          : null;
+        exportDiskPerms = mergePermissionStates(tabEpochPerms, primaryPerms);
+      }
+      const mergedExportPerms = mergePermissionStates(
+        exportDiskPerms,
+        mergePermissionStates(
+          savedPermStateRef.current,
+          curPermSess
+            ? { controller: curPermSess.controller.exportState(), verifier: curPermSess.verifier.exportState() }
+            : null,
+        ),
+      );
+      const permExport =
+        (exportLocalStorage ? applyPermissionRevocations(exportLocalStorage, mergedExportPerms) : mergedExportPerms) ??
+        undefined;
+      const exportContactsBase = contactBookRef.current.toJSON();
+      let exportedContacts = exportContactsBase;
+      if (exportLocalStorage) {
+        // Snapshot floors BEFORE querying Web Locks so a floor written while `locks.query()` awaits
+        // can NEVER be evaluated against a stale `heldLocks` snapshot!
+        const floorsBefore = exportContactsBase.map((c) =>
+          readContactChannelFloor(exportLocalStorage, c.spendPkHex, c.channelSsHex),
+        );
+        const hasAnyProvisional = floorsBefore.some((fl) => Boolean(fl?.provisional));
+        let locksQueryOk = false;
+        let heldLocks = new Set<string>();
+        if (hasAnyProvisional && typeof navigator !== "undefined" && typeof navigator.locks?.query === "function") {
+          try {
+            const q = await navigator.locks.query();
+            heldLocks = new Set((q.held ?? []).map((l) => l.name ?? ""));
+            locksQueryOk = true;
+          } catch {
+            locksQueryOk = false;
+          }
+        }
+        // Abort cleanly if the user or a peer tab switched wallets while `navigator.locks.query()` awaited!
+        if (seedHexRef.current.toLowerCase() !== exportedSeedHex) {
+          setBackupStatus("Active wallet changed during backup export — click Export Backup again for the active wallet.");
+          return;
+        }
+        exportedContacts = exportContactsBase.map((c, idx) => {
+          const flBefore = floorsBefore[idx];
+          if (!flBefore) return c;
+          let effFloor = flBefore;
+          if (flBefore.provisional) {
+            // Re-read after `locks.query()` so if a definite Gateway refusal already reverted the floor
+            // OR a replacement relay started with a DIFFERENT `opId` during the await, we NEVER evaluate
+            // a newer provisional operation against an older `locks.query()` snapshot!
+            const flAfter = readContactChannelFloor(exportLocalStorage, c.spendPkHex, c.channelSsHex);
+            if (!flAfter) return c;
+            if (!flAfter.provisional) {
+              effFloor = flAfter;
+            } else {
+              if (flAfter.opId !== flBefore.opId || flAfter.minNextCounter !== flBefore.minNextCounter) {
+                return c;
+              }
+              const lockName = `audren_contact_lock_v1:${c.spendPkHex.toLowerCase()}`;
+              // When Web Locks query succeeded, trust the OS lock manager (`heldLocks.has`).
+              // When Web Locks is missing or `locks.query()` rejected, fall back to the active 2-key claim!
+              const isLiveInFlight = locksQueryOk
+                ? heldLocks.has(lockName)
+                : hasActiveContactCounterClaim({
+                    storage: exportLocalStorage,
+                    epoch: exportEpoch,
+                    spendPkHex: c.spendPkHex,
+                    channelSsHex: c.channelSsHex,
+                    counter: Math.max(0, flAfter.minNextCounter - 1),
+                  });
+              if (isLiveInFlight) return c;
+              effFloor = flAfter;
+            }
+          }
+          if (effFloor.minNextCounter > c.nextCounter) {
+            return {
+              ...c,
+              nextCounter: effFloor.minNextCounter,
+              ...(effFloor.unconfirmedGap > 0 ? { unconfirmedGap: effFloor.unconfirmedGap } : { unconfirmedGap: undefined }),
+            };
+          }
+          return c;
+        });
+      }
       const env = await encryptVaultBackup(
         {
-          seedHex,
-          contacts: contactBook.toJSON(),
+          seedHex: exportedSeedHex,
+          contacts: exportedContacts,
           cardNextIndex: nextCardIndices,
-          pendingOps,
-          history: txReceipts.map((r) => ({
+          pendingOps: exportPendingOps,
+          history: exportReceipts.map((r) => ({
             id: r.sig,
             cluster: r.cluster,
             kind: r.kind ?? "transact",
@@ -1647,6 +2447,10 @@ export function DemoExperience() {
         },
         pass,
       );
+      if (seedHexRef.current.toLowerCase() !== exportedSeedHex) {
+        setBackupStatus("Active wallet changed during backup encryption — click Export Backup again for the active wallet.");
+        return;
+      }
       const blob = new Blob([JSON.stringify(env, null, 2)], { type: "application/json" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1654,8 +2458,16 @@ export function DemoExperience() {
       a.download = `audren-vault-backup-${cluster}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      setSeedBackedUp(true);
-      if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_seed_backed_up", seedHex);
+      // Only mark `backedUp` if this tab is STILL on the exact seed that was encrypted!
+      if (seedHexRef.current.toLowerCase() === exportedSeedHex) {
+        setSeedBackedUp(true);
+        writeSeedForEpoch({
+          storage: activeStorage(),
+          epoch: journalEpochRef.current,
+          seedHex: exportedSeedHex,
+          backedUp: true,
+        });
+      }
       setBackupStatus("Encrypted backup downloaded (AES-256-GCM · PBKDF2-SHA256).");
     } catch (err) {
       setBackupStatus(err instanceof Error ? err.message : String(err));
@@ -1664,6 +2476,10 @@ export function DemoExperience() {
 
   async function handleImportEncryptedBackup(file: File | null) {
     if (!file) return;
+    if (txBusyRef.current) {
+      setBackupStatus("Wait for the active transaction to finish before importing a backup.");
+      return;
+    }
     setBackupStatus(null);
     setLiveError(null);
     try {
@@ -1674,46 +2490,225 @@ export function DemoExperience() {
       }
       const text = await file.text();
       const restored = await decryptVaultBackup(text, pass);
-      applySeed(restored.seedHex, true);
-      const nextBook = ContactChannelBook.fromJSON(restored.contacts);
-      setContactBook(nextBook);
-      setPendingOps(restored.pendingOps);
-      const restoredReceipts = restored.history.map((h) => ({
-        label: h.label,
-        sig: h.finalSignature,
-        cluster: (h.cluster === "devnet" ? "devnet" : "mainnet-beta") as ClusterId,
-        status: (h.status === "submitted" ? "submitted" : "confirmed") as "confirmed" | "submitted",
-        kind: h.kind,
-        mint: h.mint,
-        amountAtomic: h.amountAtomic,
-        timestampMs: h.timestampMs,
-      }));
-      setTxReceipts(restoredReceipts);
-      setCardNextIndexMap(restored.cardNextIndex ?? {});
-      setCardState(null);
-      setPermSession(null);
-      const permState =
-        restored.permissionsState &&
-        typeof restored.permissionsState === "object" &&
-        "controller" in restored.permissionsState &&
-        "verifier" in restored.permissionsState
-          ? (restored.permissionsState as {
-              controller: ReturnType<WalletPermissionController["exportState"]>;
-              verifier: ReturnType<PermissionProofVerifier["exportState"]>;
-            })
-          : null;
-      setSavedPermState(permState);
-      if (typeof window !== "undefined") {
-        window.localStorage.setItem("audren_demo_contacts_v1", JSON.stringify(nextBook.toJSON()));
-        window.localStorage.setItem("audren_demo_pending_ops_v1", JSON.stringify(restored.pendingOps));
-        window.localStorage.setItem("audren_demo_receipts_v1", JSON.stringify(restoredReceipts));
-        window.localStorage.setItem("audren_demo_card_indices_v1", JSON.stringify(restored.cardNextIndex ?? {}));
-        if (permState) window.localStorage.setItem("audren_demo_permissions_v1", JSON.stringify(permState));
-        else window.localStorage.removeItem("audren_demo_permissions_v1");
-      }
-      setBackupStatus(
-        `Restored seed + ${restored.contacts.length} contact(s) + ${restoredReceipts.length} receipt(s) + ${Object.keys(restored.cardNextIndex ?? {}).length} card counter(s)${permState ? " + permission grants" : ""}. Syncing balances…`,
-      );
+      await withWalletPublishLock({
+        fn: async () => {
+          // Re-check synchronously INSIDE the wallet publish lock after async file read & PBKDF2 decryption
+          // so an active Send/Exit started during decryption or concurrent hydration NEVER races with backup commit!
+          if (txBusyRef.current) {
+            setBackupStatus("Wait for the active transaction to finish before importing a backup.");
+            return;
+          }
+          const storage = getSafeLocalStorage();
+          const normRestoredSeed = restored.seedHex.toLowerCase();
+          // Read the LIVE disk epoch & seed (never the potentially stale `journalEpochRef.current`!)
+          // so a stale tab importing an older same-seed backup NEVER rolls back counters written by another tab!
+          const liveStored = storage ? readPendingOpsFromStorage<PendingOperationRecord>(storage) : null;
+          const liveDiskSeed = storage && liveStored ? readSeedForEpoch(storage, liveStored.epoch)?.seedHex : null;
+          const sameAsDiskSeed = Boolean(liveDiskSeed && normRestoredSeed === liveDiskSeed.toLowerCase());
+          const sameAsTabSeed = normRestoredSeed === seedHexRef.current.toLowerCase();
+          let mergedRestoredContacts = restored.contacts;
+          if (sameAsDiskSeed && storage && liveStored) {
+            mergedRestoredContacts = mergeContactChannels(
+              readContactsForEpoch(storage, liveStored.epoch, { includeProvisionalFloors: false }),
+              mergedRestoredContacts,
+            );
+          }
+          if (sameAsTabSeed) {
+            mergedRestoredContacts = mergeContactChannels(
+              contactBookRef.current.toJSON(),
+              mergedRestoredContacts,
+            );
+          }
+          if (storage) {
+            mergedRestoredContacts = applyContactFloors(storage, mergedRestoredContacts, { includeProvisional: false });
+          }
+          const nextBook = ContactChannelBook.fromJSON(mergedRestoredContacts);
+          const restoredReceipts = restored.history.map((h) => ({
+            label: h.label,
+            sig: h.finalSignature,
+            cluster: (h.cluster === "devnet" ? "devnet" : "mainnet-beta") as ClusterId,
+            status: (h.status === "submitted" ? "submitted" : "confirmed") as "confirmed" | "submitted",
+            kind: h.kind,
+            mint: h.mint,
+            amountAtomic: h.amountAtomic,
+            timestampMs: h.timestampMs,
+          }));
+          type PermStoreShape = {
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          };
+          let permState: PermStoreShape | null =
+            restored.permissionsState &&
+            typeof restored.permissionsState === "object" &&
+            "controller" in restored.permissionsState &&
+            "verifier" in restored.permissionsState
+              ? (restored.permissionsState as PermStoreShape)
+              : null;
+          // On same-seed restore, monotonically join with live disk/tab permissions so an older backup
+          // can NEVER resurrect a grant that was already revoked!
+          if (sameAsDiskSeed && storage && liveStored) {
+            const diskPerms = readPermsForEpoch<PermStoreShape>(storage, liveStored.epoch);
+            if (diskPerms && diskPerms.controller && diskPerms.verifier) {
+              permState = mergePermissionStates(diskPerms, permState);
+            }
+          }
+          if (sameAsTabSeed && savedPermStateRef.current) {
+            permState = mergePermissionStates(savedPermStateRef.current, permState);
+          }
+          // Unconditionally apply permanent & deferred per-grant revocation tombstones (matched strictly by
+          // unique 256-bit `grantIdHex` already in `permState` — zero cross-wallet leakage!) so restoring an
+          // older backup after switching wallets NEVER un-revokes a grant!
+          if (storage && permState) {
+            permState = applyPermissionRevocations(storage, permState);
+          }
+
+          // Merge LMS card indices monotonically on same-seed import (using LIVE `cardNextIndexMapRef.current`
+          // and per-epoch `readCardsForEpoch` so another wallet's cards NEVER contaminate this wallet!)
+          const mergedCardIndices: Record<string, number> = { ...(restored.cardNextIndex ?? {}) };
+          if (sameAsTabSeed || sameAsDiskSeed) {
+            const sources: Record<string, number>[] = [];
+            if (sameAsTabSeed) sources.push(cardNextIndexMapRef.current);
+            if (sameAsDiskSeed && storage && liveStored) {
+              sources.push(readCardsForEpoch(storage, liveStored.epoch));
+            }
+            for (const srcMap of sources) {
+              for (const [k, v] of Object.entries(srcMap)) {
+                if (typeof v === "number" && Number.isFinite(v)) {
+                  mergedCardIndices[k] = Math.max(mergedCardIndices[k] ?? 0, Math.trunc(v));
+                }
+              }
+            }
+          }
+
+          // Fold pending ops monotonically on same-seed import so an older backup exported during a relay
+          // can NEVER resurrect a `cancelled_local` or `confirmed` op back to `uploading`!
+          const mergedRestoredOps =
+            sameAsDiskSeed || sameAsTabSeed
+              ? foldPendingOps(
+                  [
+                    restored.pendingOps,
+                    ...(sameAsDiskSeed && liveStored ? [liveStored.ops] : []),
+                    ...(sameAsTabSeed ? [pendingOpsRef.current] : []),
+                  ],
+                  20,
+                )
+              : restored.pendingOps.slice(0, 20);
+
+          // Atomically commit pendingOps + receipts + contacts + cards + seed + perms under ONE brand-new epoch flip,
+          // so overlapping restores or quota failures NEVER leave a mixed seed + cards + perms + journal state on disk!
+          let journalPersisted = true;
+          let catchUpPersisted = true;
+          let effectiveBook = nextBook;
+          let effectiveCards = mergedCardIndices;
+          let effectivePerms = permState;
+          if (storage) {
+            syncGenRef.current += 1;
+            const replaced = replacePendingOpsJournal({
+              storage,
+              ops: mergedRestoredOps,
+              receipts: restoredReceipts,
+              contacts: nextBook.toJSON(),
+              cards: mergedCardIndices,
+              seed: { seedHex: normRestoredSeed, backedUp: true },
+              perms: permState ?? null,
+            });
+            const liveMatchesRestored = replaced.persisted && isLiveDiskSeedMatching(storage, normRestoredSeed);
+            journalPersisted = liveMatchesRestored;
+            if (!liveMatchesRestored) {
+              // Either browser storage was full (`!replaced.persisted`) OR another tab switched wallets on disk
+              // during the restore (`replaced.persisted && !liveMatchesRestored`). Keep disk 100% untouched on
+              // the active persisted wallet and keep ALL restored state strictly in session memory under a fresh
+              // session-only epoch so subsequent writes/reconciles NEVER touch disk or drop pending ops!
+              sessionOnlyStorageRef.current = true;
+              if (!replaced.persisted) pendingCardPersistRef.current = true;
+              journalEpochRef.current = `session_${Date.now()}`;
+              seedHexRef.current = normRestoredSeed;
+              setSyncing(false);
+              setSeedHex(normRestoredSeed);
+              setSeedBackedUp(true);
+              setLiveSync(null);
+              setLiveError(null);
+              setLiveStatus(null);
+              setFeePreview(null);
+              setSyncTriggerTick((t) => t + 1);
+              pendingOpsRef.current = mergedRestoredOps;
+              setPendingOps(mergedRestoredOps);
+              contactBookRef.current = nextBook;
+              setContactBook(nextBook);
+              txReceiptsRef.current = restoredReceipts;
+              setTxReceipts(restoredReceipts);
+              cardNextIndexMapRef.current = mergedCardIndices;
+              setCardNextIndexMap(mergedCardIndices);
+              setCardState(null);
+              setPermError(null);
+              permSessionRef.current = null;
+              setPermSession(null);
+              savedPermStateRef.current = permState;
+              setSavedPermState(permState);
+              setBackupStatus(
+                replaced.persisted
+                  ? `Restored wallet, contacts, receipts, and pending operations into this session only because another tab switched wallets — the other tab's persisted wallet on disk was left untouched.`
+                  : `Restored wallet, contacts, receipts, and pending operations into this session only because browser storage is full — the previous persisted wallet on disk was left untouched. Free browser storage space and re-import to save to disk.`,
+              );
+              return;
+            }
+            if (replaced.catchUpPersisted === false) {
+              catchUpPersisted = false;
+              pendingCatchUpContactRef.current = true;
+            } else {
+              pendingCatchUpContactRef.current = false;
+            }
+            pendingCardPersistRef.current = false;
+            sessionOnlyStorageRef.current = false;
+            journalEpochRef.current = replaced.epoch;
+            pendingOpsRef.current = replaced.ops;
+            setPendingOps(replaced.ops);
+            if (replaced.contacts) {
+              effectiveBook = ContactChannelBook.fromJSON(replaced.contacts);
+            }
+            if (replaced.cards) {
+              effectiveCards = replaced.cards;
+            }
+            if (replaced.perms !== undefined) {
+              effectivePerms = (replaced.perms as PermStoreShape | null) ?? effectivePerms;
+            }
+          } else {
+            // Storage unavailable (`SecurityError` or SSR): enter session-only mode under a brand-new session
+            // epoch so if storage access returns later, this imported wallet NEVER writes into a prior wallet's epoch!
+            if (typeof window !== "undefined") {
+              sessionOnlyStorageRef.current = true;
+              pendingCardPersistRef.current = true;
+              journalEpochRef.current = `session_${Date.now()}`;
+              journalPersisted = false;
+            }
+            pendingOpsRef.current = mergedRestoredOps;
+            setPendingOps(mergedRestoredOps);
+          }
+
+          await applySeed(normRestoredSeed, true, true);
+          contactBookRef.current = effectiveBook;
+          setContactBook(effectiveBook);
+          txReceiptsRef.current = restoredReceipts;
+          setTxReceipts(restoredReceipts);
+          cardNextIndexMapRef.current = effectiveCards;
+          setCardNextIndexMap(effectiveCards);
+          setCardState(null);
+          setPermError(null);
+          permSessionRef.current = null;
+          setPermSession(null);
+          savedPermStateRef.current = effectivePerms;
+          setSavedPermState(effectivePerms);
+          const unsavedParts: string[] = [];
+          if (!catchUpPersisted) unsavedParts.push("a concurrent contact, card, or permission update");
+          setBackupStatus(
+            !storage && typeof window !== "undefined"
+              ? `Restored wallet into this session only because browser storage is unavailable — the previous persisted wallet on disk was left untouched. Enable site storage and re-import to persist.`
+              : journalPersisted && unsavedParts.length === 0
+                ? `Restored seed + ${effectiveBook.toJSON().length} contact(s) + ${restoredReceipts.length} receipt(s) + ${Object.keys(mergedCardIndices).length} card counter(s)${effectivePerms ? " + permission grants" : ""}. Syncing balances…`
+                : `Restored seed, contacts, cards, receipts, and pending operations, but browser storage was full so ${unsavedParts.join(" and ")} could only be kept in this session. Free browser storage space and re-import to persist everything.`,
+          );
+        },
+      });
     } catch (err) {
       setBackupStatus(err instanceof Error ? err.message : String(err));
     }
@@ -1741,23 +2736,390 @@ export function DemoExperience() {
     setMintRegistry(nextReg);
   }
 
-  function applySeed(nextHex: string, backedUp: boolean) {
-    syncGenRef.current += 1;
-    setSyncing(false);
-    setSeedHex(nextHex);
-    setSeedBackedUp(backedUp);
-    setLiveSync(null);
-    setLiveError(null);
-    setLiveStatus(null);
-    setFeePreview(null);
-    if (typeof window !== "undefined") {
-      window.localStorage.setItem("audren_demo_seed_hex", nextHex);
-      if (backedUp) {
-        window.localStorage.setItem("audren_demo_seed_backed_up", nextHex);
-      } else {
-        window.localStorage.removeItem("audren_demo_seed_backed_up");
+  function isLiveDiskSeedMatching(storage: Storage, expectedSeedHex: string): boolean {
+    return isActiveEpochSeedMatching(storage, expectedSeedHex);
+  }
+
+  async function applySeed(
+    nextHex: string,
+    backedUp: boolean,
+    skipDiskWrite = false,
+  ): Promise<"persisted" | "busy" | "session_only" | "partial_metadata"> {
+    const runApplySeed = (): "persisted" | "busy" | "session_only" | "partial_metadata" => {
+      if (!skipDiskWrite && txBusyRef.current) {
+        setLiveError("Wait for the active transaction to finish before changing your recovery seed.");
+        return "busy";
       }
+      const normNext = nextHex.toLowerCase();
+      const switchingSeed = normNext !== seedHexRef.current.toLowerCase();
+      syncGenRef.current += 1;
+      setSyncing(false);
+      seedHexRef.current = normNext;
+      setSeedHex(normNext);
+      setSeedBackedUp(backedUp);
+      setLiveSync(null);
+      setLiveError(null);
+      setLiveStatus(null);
+      setFeePreview(null);
+      if (switchingSeed) {
+        setCardState(null);
+        setPermError(null);
+        permSessionRef.current = null;
+        setPermSession(null);
+        savedPermStateRef.current = null;
+        setSavedPermState(null);
+      }
+      if (!skipDiskWrite) setBackupStatus(null);
+      setSyncTriggerTick((t) => t + 1);
+      if (skipDiskWrite) return "persisted";
+    const enterSessionOnly = (reason: "unavailable" | "quota" | "wallet_switched"): "session_only" => {
+      lastSessionOnlyReasonRef.current = reason;
+      sessionOnlyStorageRef.current = true;
+      journalEpochRef.current = `session_${Date.now()}`;
+      return "session_only";
+    };
+    const ls = getSafeLocalStorage();
+    if (!ls) {
+      // Storage unavailable (`SecurityError` or SSR): isolate Wallet B strictly in session-only memory
+      // so Wallet A's ops, receipts, contacts, cards, and permissions NEVER leak into Wallet B!
+      if (switchingSeed) {
+        const emptyBook = new ContactChannelBook();
+        pendingOpsRef.current = [];
+        setPendingOps([]);
+        txReceiptsRef.current = [];
+        setTxReceipts([]);
+        contactBookRef.current = emptyBook;
+        setContactBook(emptyBook);
+        cardNextIndexMapRef.current = {};
+        setCardNextIndexMap({});
+        setCardState(null);
+        pendingCardPersistRef.current = false;
+        pendingCatchUpContactRef.current = false;
+      }
+      if (typeof window === "undefined") return "persisted";
+      return enterSessionOnly("unavailable");
     }
+    const liveStored = readPendingOpsFromStorage<PendingOperationRecord>(ls);
+    const liveDiskSeed = readSeedForEpoch(ls, liveStored.epoch);
+    const matchesLiveDiskSeed = Boolean(liveDiskSeed && liveDiskSeed.seedHex.toLowerCase() === normNext);
+    if (matchesLiveDiskSeed) {
+      const effBackedUp = backedUp || Boolean(liveDiskSeed?.backedUp);
+      if (!switchingSeed && sessionOnlyStorageRef.current) {
+        // Re-entering the SAME seed while in session-only mode (after a quota-failed restore):
+        // MERGE in-memory contacts, cards, ops, and receipts monotonically with disk atomically under ONE epoch!
+        const mergedContacts = applyContactFloors(
+          ls,
+          mergeContactChannels(
+            readContactsForEpoch(ls, liveStored.epoch, { includeProvisionalFloors: false }),
+            contactBookRef.current.toJSON(),
+          ),
+          { includeProvisional: false },
+        );
+        const mergedCards: Record<string, number> = { ...cardNextIndexMapRef.current };
+        const diskCards = readCardsForEpoch(ls, liveStored.epoch);
+        for (const [k, v] of Object.entries(diskCards)) {
+          mergedCards[k] = Math.max(mergedCards[k] ?? 0, v);
+        }
+        const mergedOps = foldPendingOps([liveStored.ops, pendingOpsRef.current], 20);
+        const diskReceipts = readReceiptsForEpoch<(typeof txReceiptsRef.current)[number]>(
+          ls,
+          liveStored.epoch,
+          25,
+        );
+        const receiptBySig = new Map<string, (typeof txReceiptsRef.current)[number]>();
+        for (const r of [...diskReceipts, ...txReceiptsRef.current]) {
+          if (!r || !r.sig) continue;
+          const prev = receiptBySig.get(r.sig);
+          if (!prev) {
+            receiptBySig.set(r.sig, r);
+          } else {
+            const prevConfirmed = prev.status === "confirmed";
+            const nextConfirmed = r.status === "confirmed";
+            if (
+              (nextConfirmed && !prevConfirmed) ||
+              (nextConfirmed === prevConfirmed && (r.timestampMs ?? 0) >= (prev.timestampMs ?? 0))
+            ) {
+              receiptBySig.set(r.sig, r);
+            }
+          }
+        }
+        const mergedReceipts = Array.from(receiptBySig.values())
+          .sort((a, b) => (b.timestampMs ?? 0) - (a.timestampMs ?? 0) || b.sig.localeCompare(a.sig))
+          .slice(0, 25);
+        const sessionPermsForFlush = permSessionRef.current
+          ? {
+              controller: permSessionRef.current.controller.exportState(),
+              verifier: permSessionRef.current.verifier.exportState(),
+            }
+          : null;
+        const memPermsForFlush = mergePermissionStates(savedPermStateRef.current, sessionPermsForFlush);
+        const diskPermsForFlush = readPermsForEpoch<{
+          controller: ReturnType<WalletPermissionController["exportState"]>;
+          verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+        }>(ls, liveStored.epoch);
+        const currentPermsForFlush = mergePermissionStates(diskPermsForFlush, memPermsForFlush);
+        const replaced = replacePendingOpsJournal({
+          storage: ls,
+          ops: mergedOps,
+          receipts: mergedReceipts,
+          contacts: mergedContacts,
+          cards: mergedCards,
+          seed: { seedHex: normNext, backedUp: effBackedUp },
+          perms: currentPermsForFlush,
+        });
+        const nextBook = ContactChannelBook.fromJSON(replaced.contacts ?? mergedContacts);
+        contactBookRef.current = nextBook;
+        setContactBook(nextBook);
+        pendingOpsRef.current = replaced.persisted ? replaced.ops : mergedOps;
+        setPendingOps(pendingOpsRef.current);
+        txReceiptsRef.current = mergedReceipts;
+        setTxReceipts(mergedReceipts);
+        cardNextIndexMapRef.current = replaced.cards ?? mergedCards;
+        setCardNextIndexMap(replaced.cards ?? mergedCards);
+        if (replaced.perms !== undefined) {
+          const nextFlushPerms = replaced.perms as typeof savedPermStateRef.current;
+          savedPermStateRef.current = nextFlushPerms;
+          setSavedPermState(nextFlushPerms);
+        }
+        setSeedBackedUp(effBackedUp);
+        if (replaced.persisted && isLiveDiskSeedMatching(ls, normNext)) {
+          sessionOnlyStorageRef.current = false;
+          journalEpochRef.current = replaced.epoch;
+          pendingCardPersistRef.current = false;
+          if (replaced.catchUpPersisted === false) {
+            pendingCatchUpContactRef.current = true;
+            return "partial_metadata";
+          }
+          pendingCatchUpContactRef.current = false;
+          return "persisted";
+        }
+        return enterSessionOnly(replaced.persisted ? "wallet_switched" : "quota");
+      }
+      if (!switchingSeed && (pendingCardPersistRef.current || pendingCatchUpContactRef.current)) {
+        // Seed & journal are ALREADY persisted on disk, but a prior Spending Card tap or concurrent
+        // contact catch-up write hit quota: retry persisting them monotonically into the live epoch!
+        sessionOnlyStorageRef.current = false;
+        let allRetriedOk = true;
+        if (pendingCatchUpContactRef.current) {
+          const mergedForRetry = applyContactFloors(
+            ls,
+            mergeContactChannels(
+              readContactsForEpoch(ls, liveStored.epoch, { includeProvisionalFloors: false }),
+              contactBookRef.current.toJSON(),
+            ),
+            { includeProvisional: false },
+          );
+          const retriedContacts = saveContactsForEpoch({
+            storage: ls,
+            epoch: liveStored.epoch,
+            memoryContacts: mergedForRetry,
+            updates: mergedForRetry,
+          });
+          // Guard against another tab switching disk to a DIFFERENT wallet during `saveContactsForEpoch`!
+          if (!isLiveDiskSeedMatching(ls, normNext)) {
+            return enterSessionOnly("wallet_switched");
+          }
+          let permsRetryOk = true;
+          const sessionPermsRetry = permSessionRef.current
+            ? {
+                controller: permSessionRef.current.controller.exportState(),
+                verifier: permSessionRef.current.verifier.exportState(),
+              }
+            : null;
+          const diskPermsRetry = readPermsForEpoch<{
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          }>(ls, liveStored.epoch);
+          const memPermsRetry = mergePermissionStates(
+            diskPermsRetry,
+            mergePermissionStates(savedPermStateRef.current, sessionPermsRetry),
+          );
+          if (memPermsRetry) {
+            savedPermStateRef.current = memPermsRetry;
+            setSavedPermState(memPermsRetry);
+            // Pin `epoch: liveStored.epoch` (never `retriedContacts.epoch`) with `expectedSeedHex: normNext`
+            // so a concurrent wallet switch can NEVER mix Wallet A's permissions into Wallet B!
+            permsRetryOk = writePermsForEpoch({
+              storage: ls,
+              epoch: liveStored.epoch,
+              perms: memPermsRetry,
+              expectedSeedHex: normNext,
+            });
+          }
+          const verifiedPostPermEpoch = readVerifiedActiveEpochForSeed(ls, normNext);
+          if (verifiedPostPermEpoch === null) {
+            return enterSessionOnly("wallet_switched");
+          }
+          if (retriedContacts.persisted && permsRetryOk) {
+            pendingCatchUpContactRef.current = false;
+          } else {
+            allRetriedOk = false;
+          }
+          syncTabStateToEpoch(
+            verifiedPostPermEpoch,
+            undefined,
+            retriedContacts.epoch === verifiedPostPermEpoch ? retriedContacts.contacts : undefined,
+            false,
+          );
+        } else {
+          syncTabStateToEpoch(liveStored.epoch, liveStored.ops.slice(0, 20), undefined, false);
+        }
+        if (pendingCardPersistRef.current) {
+          const retriedCards = saveCardsForEpoch({
+            storage: ls,
+            epoch: journalEpochRef.current,
+            cards: cardNextIndexMapRef.current,
+          });
+          if (
+            (retriedCards.epochChanged &&
+              readSeedForEpoch(ls, retriedCards.epoch)?.seedHex?.toLowerCase() !== normNext) ||
+            !isLiveDiskSeedMatching(ls, normNext)
+          ) {
+            return enterSessionOnly("wallet_switched");
+          }
+          const mergedCardsAfterRetry: Record<string, number> = { ...cardNextIndexMapRef.current };
+          for (const [k, v] of Object.entries(retriedCards.cards)) {
+            mergedCardsAfterRetry[k] = Math.max(mergedCardsAfterRetry[k] ?? 0, v);
+          }
+          cardNextIndexMapRef.current = mergedCardsAfterRetry;
+          setCardNextIndexMap(mergedCardsAfterRetry);
+          if (retriedCards.persisted) {
+            pendingCardPersistRef.current = false;
+          } else {
+            allRetriedOk = false;
+          }
+        }
+        if (effBackedUp) {
+          setSeedBackedUp(true);
+          writeSeedForEpoch({
+            storage: ls,
+            epoch: journalEpochRef.current,
+            seedHex: normNext,
+            backedUp: true,
+          });
+        }
+        if (!isLiveDiskSeedMatching(ls, normNext)) {
+          return enterSessionOnly("wallet_switched");
+        }
+        return allRetriedOk ? "persisted" : "partial_metadata";
+      }
+      // Stale tab manually entering the SAME seed that is already live on disk: adopt the live wallet's
+      // existing epoch cleanly, passing `switchingSeed` as `forceReplace` so returning from a different
+      // session-only wallet NEVER leaks the old wallet's in-memory contacts or cards into this wallet!
+      sessionOnlyStorageRef.current = false;
+      pendingCardPersistRef.current = false;
+      pendingCatchUpContactRef.current = false;
+      syncTabStateToEpoch(liveStored.epoch, liveStored.ops.slice(0, 20), undefined, switchingSeed);
+      if (effBackedUp) {
+        setSeedBackedUp(true);
+        writeSeedForEpoch({
+          storage: ls,
+          epoch: liveStored.epoch,
+          seedHex: normNext,
+          backedUp: true,
+        });
+      }
+      if (!isLiveDiskSeedMatching(ls, normNext)) {
+        return enterSessionOnly("wallet_switched");
+      }
+      return "persisted";
+    }
+    const switchingDiskSeed = Boolean(liveDiskSeed && liveDiskSeed.seedHex.toLowerCase() !== normNext);
+    if (
+      switchingSeed ||
+      switchingDiskSeed ||
+      sessionOnlyStorageRef.current ||
+      pendingCardPersistRef.current ||
+      pendingCatchUpContactRef.current
+    ) {
+      const nextCardsPayload: Record<string, number> = switchingSeed ? {} : { ...cardNextIndexMapRef.current };
+      if (switchingSeed) {
+        const nextWallet = AudrenWallet.fromSeed(parseSeedHex(normNext));
+        const nextCard = nextWallet.deriveSpendingCard(0n);
+        const nextCardPda = cardPda(AUDREN.programId, nextCard.lmsRoot, nextCard.lmsI, nextCard.recHash).address;
+        const nextCardFloor = readCardFloor(ls, nextCardPda);
+        if (nextCardFloor > 0) nextCardsPayload[nextCardPda] = nextCardFloor;
+      }
+      const sessionPermsForSwitch = permSessionRef.current
+        ? {
+            controller: permSessionRef.current.controller.exportState(),
+            verifier: permSessionRef.current.verifier.exportState(),
+          }
+        : null;
+      const currentPermsForSwitch = switchingSeed
+        ? null
+        : mergePermissionStates(savedPermStateRef.current, sessionPermsForSwitch);
+      const replaced = replacePendingOpsJournal({
+        storage: ls,
+        ops: switchingSeed ? [] : pendingOpsRef.current,
+        receipts: switchingSeed ? [] : txReceiptsRef.current,
+        contacts: switchingSeed ? [] : contactBookRef.current.toJSON(),
+        cards: nextCardsPayload,
+        seed: { seedHex: normNext, backedUp },
+        perms: currentPermsForSwitch,
+      });
+      if (switchingSeed) {
+        const emptyBook = new ContactChannelBook();
+        pendingOpsRef.current = [];
+        setPendingOps([]);
+        txReceiptsRef.current = [];
+        setTxReceipts([]);
+        contactBookRef.current = emptyBook;
+        setContactBook(emptyBook);
+        cardNextIndexMapRef.current = nextCardsPayload;
+        setCardNextIndexMap(nextCardsPayload);
+        setCardState(null);
+        pendingCardPersistRef.current = false;
+        pendingCatchUpContactRef.current = false;
+      }
+      if (replaced.persisted && isLiveDiskSeedMatching(ls, normNext)) {
+        sessionOnlyStorageRef.current = false;
+        journalEpochRef.current = replaced.epoch;
+        if (replaced.cards) {
+          cardNextIndexMapRef.current = replaced.cards;
+          setCardNextIndexMap(replaced.cards);
+        }
+        if (!switchingSeed && replaced.perms !== undefined) {
+          const nextSwitchPerms = replaced.perms as typeof savedPermStateRef.current;
+          savedPermStateRef.current = nextSwitchPerms;
+          setSavedPermState(nextSwitchPerms);
+        }
+        pendingCardPersistRef.current = false;
+        if (replaced.catchUpPersisted === false) {
+          pendingCatchUpContactRef.current = true;
+          return "partial_metadata";
+        }
+        pendingCatchUpContactRef.current = false;
+        return "persisted";
+      }
+      if (!replaced.persisted) pendingCardPersistRef.current = true;
+      return enterSessionOnly(replaced.persisted ? "wallet_switched" : "quota");
+    }
+    const wroteSeed = writeSeedForEpoch({
+      storage: activeStorage(),
+      epoch: journalEpochRef.current,
+      seedHex: normNext,
+      backedUp,
+    });
+    if (wroteSeed && isLiveDiskSeedMatching(ls, normNext)) {
+      return "persisted";
+    }
+    const postWriteEpoch = ls.getItem("audren_demo_pending_op_v2_epoch") ?? "";
+    const postWriteDiskSeed = readSeedForEpoch(ls, postWriteEpoch)?.seedHex?.toLowerCase();
+    const switchedDuringWrite = Boolean(
+      (postWriteDiskSeed && postWriteDiskSeed !== normNext) ||
+        (ls.getItem("audren_demo_pending_op_v2_epoch") ?? "") !== postWriteEpoch,
+    );
+    return enterSessionOnly(switchedDuringWrite ? "wallet_switched" : "quota");
+    };
+    if (skipDiskWrite) {
+      return runApplySeed();
+    }
+    if (txBusyRef.current) {
+      setLiveError("Wait for the active transaction to finish before changing your recovery seed.");
+      return "busy";
+    }
+    return withWalletPublishLock({ fn: runApplySeed });
   }
 
   async function copyRecoverySeed() {
@@ -1808,7 +3170,11 @@ export function DemoExperience() {
     setLiveError(null);
     const { signer, secretKey64 } = generateEd25519Signer();
     const skHex = bytesToHex(secretKey64.slice(0, 32));
-    if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_payer_sk_hex", skHex);
+    try {
+      getSafeLocalStorage()?.setItem("audren_demo_payer_sk_hex", skHex);
+    } catch {
+      // ignore storage quota
+    }
     setLocalSigner(signer);
     setConnectedPubkey(signer.publicKey);
     setWalletSource("Browser Keypair");
@@ -1823,7 +3189,11 @@ export function DemoExperience() {
     setPublicSolBal(null);
     setWalletAssets(null);
     setDepositSourceKey("native-sol");
-    if (typeof window !== "undefined") window.localStorage.removeItem("audren_demo_payer_sk_hex");
+    try {
+      getSafeLocalStorage()?.removeItem("audren_demo_payer_sk_hex");
+    } catch {
+      // ignore storage error
+    }
   }
 
   /**
@@ -1837,58 +3207,103 @@ export function DemoExperience() {
     rpc: SolanaRpcClient,
     instructions: Parameters<typeof compileLegacyMessage>[0]["instructions"],
     callbacks?: {
+      isAborted?: () => boolean;
       onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => Promise<void> | void;
       onSignature?: (sig: string, lastValidBlockHeight?: number) => Promise<void> | void;
     },
   ): Promise<string> {
-    if (localSigner) {
-      await callbacks?.onBeforeBroadcast?.(false);
-      const sent = await rpc.sendAndConfirmLegacy({ feePayer: localSigner, instructions });
-      await callbacks?.onSignature?.(sent.signature);
-      return sent.signature;
-    }
-    if (!connectedPubkey) throw new Error("Connect a Solana wallet first.");
-    const inj = getInjectedWallet();
-    if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
-      throw new Error("Connected wallet does not expose signTransaction.");
-    }
-    const { blockhash, lastValidBlockHeight } = await rpc.getLatestBlockhash("confirmed");
-    const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions });
-    const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
-    const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
-    let sig: string;
-    if (inj.provider.signTransaction) {
-      let signed: { serialize(): Uint8Array };
-      try {
-        signed = await inj.provider.signTransaction(txShim);
-      } catch (signErr) {
-        const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
-        (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
-        throw tagged;
+    const checkAbortedBeforeSign = () => {
+      if (callbacks?.isAborted?.()) {
+        const abortErr = new Error(
+          "Inputs changed before wallet approval — nothing was submitted. Review your details and try again.",
+        );
+        (abortErr as Error & { __audrenWalletPromptRejected?: boolean; __audrenIntentAborted?: boolean }).__audrenWalletPromptRejected = true;
+        (abortErr as Error & { __audrenWalletPromptRejected?: boolean; __audrenIntentAborted?: boolean }).__audrenIntentAborted = true;
+        throw abortErr;
       }
-      // Persist broadcast intent AFTER user signs and STRICTLY BEFORE sendRawTransaction!
-      await callbacks?.onBeforeBroadcast?.(false, lastValidBlockHeight);
-      sig = await rpc.sendRawTransaction(signed.serialize());
-      await callbacks?.onSignature?.(sig, lastValidBlockHeight);
-    } else {
-      // Wallet combines signing + broadcast; persist BEFORE calling so a dropped reply never loses the key!
-      await callbacks?.onBeforeBroadcast?.(true, lastValidBlockHeight);
-      try {
-        const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
-        sig = sent.signature;
-      } catch (signAndSendErr) {
-        if (isWalletPromptUserRejection(signAndSendErr)) {
-          const tagged = signAndSendErr instanceof Error ? signAndSendErr : new Error(String(signAndSendErr));
+    };
+    let broadcastAttempted = false;
+    try {
+      if (localSigner) {
+        checkAbortedBeforeSign();
+        await callbacks?.onBeforeBroadcast?.(false);
+        checkAbortedBeforeSign();
+        const guardedDepositLocalSigner: Ed25519Signer = {
+          publicKey: localSigner.publicKey,
+          publicKeyBytes: localSigner.publicKeyBytes,
+          sign: (msg: Uint8Array) => {
+            // Re-check right before signing (AFTER rpc.sendAndConfirmLegacy fetches getLatestBlockhash!)
+            // so a wallet switch during blockhash retrieval aborts BEFORE signing or sendRawTransaction!
+            checkAbortedBeforeSign();
+            broadcastAttempted = true;
+            return localSigner.sign(msg);
+          },
+        };
+        const sent = await rpc.sendAndConfirmLegacy({ feePayer: guardedDepositLocalSigner, instructions });
+        await callbacks?.onSignature?.(sent.signature);
+        return sent.signature;
+      }
+      if (!connectedPubkey) {
+        throw new Error("Connect a Solana wallet first.");
+      }
+      const inj = getInjectedWallet();
+      if (!inj?.provider.signTransaction && !inj?.provider.signAndSendTransaction) {
+        throw new Error("Connected wallet does not expose signTransaction.");
+      }
+      const bh = await rpc.getLatestBlockhash("confirmed");
+      const blockhash = bh.blockhash;
+      const lastValidBlockHeight = bh.lastValidBlockHeight;
+      checkAbortedBeforeSign();
+      const compiled = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: blockhash, instructions });
+      const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
+      const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
+      let sig: string;
+      if (inj.provider.signTransaction) {
+        let signed: { serialize(): Uint8Array };
+        try {
+          signed = await inj.provider.signTransaction(txShim);
+        } catch (signErr) {
+          const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
           (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
           throw tagged;
         }
-        throw signAndSendErr;
+        const rawWire = signed.serialize();
+        // Persist broadcast intent AFTER user signs & serializes and STRICTLY BEFORE sendRawTransaction!
+        checkAbortedBeforeSign();
+        await callbacks?.onBeforeBroadcast?.(false, lastValidBlockHeight);
+        checkAbortedBeforeSign();
+        broadcastAttempted = true;
+        sig = await rpc.sendRawTransaction(rawWire);
+        await callbacks?.onSignature?.(sig, lastValidBlockHeight);
+      } else {
+        // Wallet combines signing + broadcast; persist BEFORE calling so a dropped reply never loses the key!
+        await callbacks?.onBeforeBroadcast?.(true, lastValidBlockHeight);
+        checkAbortedBeforeSign();
+        broadcastAttempted = true;
+        try {
+          const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
+          sig = sent.signature;
+        } catch (signAndSendErr) {
+          if (isWalletPromptUserRejection(signAndSendErr)) {
+            const tagged = signAndSendErr instanceof Error ? signAndSendErr : new Error(String(signAndSendErr));
+            (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
+            throw tagged;
+          }
+          throw signAndSendErr;
+        }
+        await callbacks?.onSignature?.(sig, lastValidBlockHeight);
       }
-      await callbacks?.onSignature?.(sig, lastValidBlockHeight);
+      // NEVER classify confirmTransaction errors (including HTTP 504 "upstream declined") as wallet prompt cancellation!
+      await rpc.confirmTransaction(sig, { commitment: "confirmed" });
+      return sig;
+    } catch (err) {
+      if (!broadcastAttempted) {
+        const tagged = err instanceof Error ? err : new Error(String(err));
+        (tagged as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+        throw tagged;
+      }
+      throw err;
     }
-    // NEVER classify confirmTransaction errors (including HTTP 504 "upstream declined") as wallet prompt cancellation!
-    await rpc.confirmTransaction(sig, { commitment: "confirmed" });
-    return sig;
   }
 
   async function handleClearEmptyDirectBurner() {
@@ -1900,7 +3315,7 @@ export function DemoExperience() {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(targetEntry.cluster));
       const outcome = await safelyClearEmptyDirectBurner({
         entry: targetEntry,
-        storage: typeof window !== "undefined" ? window.localStorage : null,
+        storage: getSafeLocalStorage(),
         programId: AUDREN.programId,
         getBlockHeight: () => rpc.getBlockHeight("confirmed"),
         checkLive: async (snapshot) => {
@@ -1980,8 +3395,9 @@ export function DemoExperience() {
   async function handleSweepPendingDirectBurner() {
     if (!pendingDirectBurner) return;
     let targetEntry: PersistedDirectBurner = pendingDirectBurner;
-    if (typeof window !== "undefined") {
-      const current = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
+    const sweepLs = getSafeLocalStorage();
+    if (sweepLs) {
+      const current = loadNormalizedDirectBurner(sweepLs, AUDREN.programId);
       if (!current) {
         setPendingDirectBurner(null);
         setLiveStatus("Direct Self-Pay recovery entry was already cleared in another tab.");
@@ -2021,12 +3437,9 @@ export function DemoExperience() {
         res.remainingLamports <= 5_000n &&
         (targetEntry.fundingConfirmed || res.sweptLamports > 0n || res.closedBuffer);
       if (canClear) {
-        const cas =
-          typeof window !== "undefined"
-            ? await withDirectBurnerLock(() =>
-                removeDirectBurnerIfMatches(window.localStorage, targetEntry, AUDREN.programId),
-              )
-            : { removed: true, replacement: null };
+        const cas = sweepLs
+          ? await withDirectBurnerLock(() => removeDirectBurnerIfMatches(sweepLs, targetEntry, AUDREN.programId))
+          : { removed: true, replacement: null };
         if (!cas.removed && cas.replacement) {
           setPendingDirectBurner({
             ...cas.replacement,
@@ -2075,21 +3488,61 @@ export function DemoExperience() {
       onBufferAllocated: (addr: string) => void;
       onTicketMinted: (addr: string) => void;
     }) => Promise<T>,
+    isAborted?: () => boolean,
   ): Promise<T> {
+    if (isAborted?.()) {
+      const abortErr = new Error(
+        "Inputs changed before wallet approval — nothing was submitted. Review your details and try again.",
+      );
+      (abortErr as Error & { __audrenIntentAborted?: boolean }).__audrenIntentAborted = true;
+      throw abortErr;
+    }
     if (localSigner) {
-      return fn({
-        signer: localSigner,
-        bufferSeed: `aud_sp_${bytesToHex(randomBytes(4))}`,
-        onBufferAllocated: () => {},
-        onTicketMinted: () => {},
-      });
+      let anySigned = false;
+      const guardedLocalSigner: Ed25519Signer = {
+        publicKey: localSigner.publicKey,
+        publicKeyBytes: localSigner.publicKeyBytes,
+        sign: (msg: Uint8Array) => {
+          if (isAborted?.()) {
+            const abortErr = new Error(
+              anySigned
+                ? "Inputs or active wallet changed mid-flow — aborted before signing the remaining transaction."
+                : "Inputs changed before signing — nothing was submitted. Review your details and try again.",
+            ) as Error & { __audrenWalletPromptRejected?: boolean; __audrenIntentAborted?: boolean };
+            if (!anySigned) abortErr.__audrenWalletPromptRejected = true;
+            abortErr.__audrenIntentAborted = true;
+            throw abortErr;
+          }
+          const sig = localSigner.sign(msg);
+          anySigned = true;
+          return sig;
+        },
+      };
+      try {
+        return await fn({
+          signer: guardedLocalSigner,
+          bufferSeed: `aud_sp_${bytesToHex(randomBytes(4))}`,
+          onBufferAllocated: () => {},
+          onTicketMinted: () => {},
+        });
+      } catch (err) {
+        if (!anySigned) {
+          const tagged = err instanceof Error ? err : new Error(String(err));
+          (tagged as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+          throw tagged;
+        }
+        throw err;
+      }
     }
     if (!connectedPubkey) {
-      throw new Error("Connect a Solana wallet (or generate a Devnet test key) to submit directly without a gateway.");
+      const err = new Error("Connect a Solana wallet (or generate a Devnet test key) to submit directly without a gateway.");
+      (err as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+      throw err;
     }
     // NEVER overwrite an unrecovered Direct Self-Pay temporary keypair (including from another tab)!
-    if (typeof window !== "undefined") {
-      const existing = loadNormalizedDirectBurner(window.localStorage, AUDREN.programId);
+    const directLs = getSafeLocalStorage();
+    if (directLs) {
+      const existing = loadNormalizedDirectBurner(directLs, AUDREN.programId);
       if (existing) {
         setPendingDirectBurner({
           ...existing,
@@ -2097,9 +3550,11 @@ export function DemoExperience() {
           bufferOpen: null,
           ticketOpen: existing.ticketAddress ? null : false,
         });
-        throw new Error(
+        const err = new Error(
           "An unrecovered Direct Self-Pay temporary keypair already exists in this browser. Use the recovery banner above to recover SOL / close its buffer (or clear it once confirmed empty) before starting a new direct transaction.",
         );
+        (err as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+        throw err;
       }
     }
 
@@ -2118,10 +3573,17 @@ export function DemoExperience() {
       createdAtMs: Date.now(),
     };
     let persisted: PersistedDirectBurner;
-    if (typeof window !== "undefined") {
-      const created = await withDirectBurnerLock(() =>
-        createDirectBurnerRecord(window.localStorage, initialDraft, AUDREN.programId),
-      );
+    if (directLs) {
+      let created: ReturnType<typeof createDirectBurnerRecord>;
+      try {
+        created = await withDirectBurnerLock(() =>
+          createDirectBurnerRecord(directLs, initialDraft, AUDREN.programId),
+        );
+      } catch (createErr) {
+        const tagged = createErr instanceof Error ? createErr : new Error(String(createErr));
+        (tagged as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+        throw tagged;
+      }
       if (!created.ok) {
         if (created.existing) {
           setPendingDirectBurner({
@@ -2131,9 +3593,11 @@ export function DemoExperience() {
             ticketOpen: created.existing.ticketAddress ? null : false,
           });
         }
-        throw new Error(
+        const err = new Error(
           "Another browser tab started a Direct Self-Pay session simultaneously. Recover or clear that session before starting a new one.",
         );
+        (err as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+        throw err;
       }
       persisted = created.saved;
     } else {
@@ -2141,8 +3605,8 @@ export function DemoExperience() {
     }
     const savePostBroadcast = (patch: Partial<PersistedDirectBurner>) => {
       const candidate: PersistedDirectBurner = { ...persisted, ...patch };
-      if (typeof window !== "undefined") {
-        const merged = mergeDirectBurnerPostBroadcast(window.localStorage, candidate, AUDREN.programId);
+      if (directLs) {
+        const merged = mergeDirectBurnerPostBroadcast(directLs, candidate, AUDREN.programId);
         if (merged.ok) {
           persisted = merged.saved;
           return;
@@ -2155,6 +3619,7 @@ export function DemoExperience() {
     let sweptClean = false;
     let definitePreBroadcastReject = false;
     let abortedPreBroadcastDueToStorageChange = false;
+    let postFundAbortErr: (Error & { __audrenIntentAborted?: boolean; __audrenCleanupIncomplete?: boolean }) | null = null;
     try {
       setLiveStatus(
         `Approve 1 wallet transfer (${formatTokenAmount(fundLamports, 9, 4)} SOL temporary deposit — ~0.093 SOL buffer rent auto-refunds back to your wallet when done)…`,
@@ -2164,6 +3629,7 @@ export function DemoExperience() {
           rpc,
           [buildSystemTransferIx({ from: connectedPubkey, to: ephemeral.publicKey, lamports: fundLamports })],
           {
+            isAborted,
             onBeforeBroadcast: async (_signAndSendOnly, lvbh) => {
               const patch = {
                 fundingSubmitted: true,
@@ -2172,10 +3638,10 @@ export function DemoExperience() {
                   ? { fundingLastValidBlockHeight: lvbh }
                   : {}),
               };
-              if (typeof window !== "undefined") {
+              if (directLs) {
                 const adv = await withDirectBurnerLock(() =>
                   advanceDirectBurnerPreBroadcast(
-                    window.localStorage,
+                    directLs,
                     persisted,
                     patch,
                     AUDREN.programId,
@@ -2193,7 +3659,18 @@ export function DemoExperience() {
                   const abortErr = new Error(
                     "Direct Self-Pay recovery slot changed in another browser tab before broadcast. Aborted before sending SOL — check the recovery banner above and retry.",
                   );
-                  (abortErr as Error & { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted = true;
+                  (
+                    abortErr as Error & {
+                      __audrenPreBroadcastAborted?: boolean;
+                      __audrenStorageSlotChanged?: boolean;
+                    }
+                  ).__audrenPreBroadcastAborted = true;
+                  (
+                    abortErr as Error & {
+                      __audrenPreBroadcastAborted?: boolean;
+                      __audrenStorageSlotChanged?: boolean;
+                    }
+                  ).__audrenStorageSlotChanged = true;
                   throw abortErr;
                 }
                 persisted = adv.saved;
@@ -2219,17 +3696,18 @@ export function DemoExperience() {
         if (
           fundErr !== null &&
           typeof fundErr === "object" &&
-          (fundErr as { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted === true
+          (fundErr as { __audrenStorageSlotChanged?: boolean }).__audrenStorageSlotChanged === true
         ) {
           abortedPreBroadcastDueToStorageChange = true;
           throw fundErr;
         }
-        // ONLY mark definitely-unbroadcast when NO signature was ever returned AND the wallet prompt itself threw a tagged cancellation!
+        // ONLY mark definitely-unbroadcast when NO signature was ever returned AND the error happened strictly before broadcast!
         // Any confirmation error (e.g. HTTP 504 "upstream declined the request"), dropped reply, or network error keeps the key saved!
         const promptRejected = Boolean(
           fundErr !== null &&
             typeof fundErr === "object" &&
-            (fundErr as { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected === true,
+            ((fundErr as { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected === true ||
+              (fundErr as { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted === true),
         );
         if (!persisted.fundingSignature && promptRejected) {
           definitePreBroadcastReject = true;
@@ -2237,8 +3715,31 @@ export function DemoExperience() {
         throw fundErr;
       }
       savePostBroadcast({ fundingSubmitted: true, fundingConfirmed: true });
+      if (isAborted?.()) {
+        const abortErr = new Error(
+          "Inputs changed while funding Direct Self-Pay — aborted before submitting proof; temporary SOL deposit was reclaimed back to your wallet.",
+        ) as Error & { __audrenIntentAborted?: boolean; __audrenCleanupIncomplete?: boolean };
+        abortErr.__audrenIntentAborted = true;
+        postFundAbortErr = abortErr;
+        throw abortErr;
+      }
+      const guardedEphemeral: Ed25519Signer = {
+        publicKey: ephemeral.publicKey,
+        publicKeyBytes: ephemeral.publicKeyBytes,
+        sign: (msg: Uint8Array) => {
+          if (isAborted?.()) {
+            const abortErr = new Error(
+              "Inputs or active wallet changed while running Direct Self-Pay — aborted before signing the next transaction; temporary SOL deposit was reclaimed back to your wallet.",
+            ) as Error & { __audrenIntentAborted?: boolean; __audrenCleanupIncomplete?: boolean };
+            abortErr.__audrenIntentAborted = true;
+            postFundAbortErr = abortErr;
+            throw abortErr;
+          }
+          return ephemeral.sign(msg);
+        },
+      };
       return await fn({
-        signer: ephemeral,
+        signer: guardedEphemeral,
         bufferSeed,
         onBufferAllocated: (addr) => {
           savePostBroadcast({ bufferAddress: addr });
@@ -2251,7 +3752,7 @@ export function DemoExperience() {
       if (abortedPreBroadcastDueToStorageChange) {
         // Storage slot was cleared or replaced by another tab BEFORE broadcast: zero SOL was sent; leave storage untouched!
       } else if (definitePreBroadcastReject) {
-        // Wallet rejected signing BEFORE any transaction was broadcast: zero SOL was ever sent!
+        // Aborted strictly BEFORE any transaction was broadcast: zero SOL was ever sent!
         sweptClean = true;
       } else {
         try {
@@ -2271,44 +3772,63 @@ export function DemoExperience() {
             !rec.ticketOpen &&
             rec.remainingLamports <= 5_000n;
           if (!sweptClean) {
+            if (postFundAbortErr) postFundAbortErr.__audrenCleanupIncomplete = true;
+            const warn = `Direct Self-Pay cleanup left ${formatTokenAmount(rec.remainingLamports, 9, 5)} SOL${rec.bufferOpen ? " + open 36 KB buffer" : ""}${rec.ticketOpen ? " + open ticket" : ""} on the temporary session key. Your key stays safely saved — click "Recover SOL & close buffer" in the banner above.`;
             setPendingDirectBurner({
               ...persisted,
               lamports: rec.remainingLamports,
               bufferOpen: rec.bufferOpen,
               ticketOpen: rec.ticketOpen,
+              cleanupWarning: warn,
             });
+            setLiveError(warn);
           }
         } catch {
+          if (postFundAbortErr) postFundAbortErr.__audrenCleanupIncomplete = true;
           // NEVER swallow RPC failure into 0n or delete the recovery key!
           const rem = await rpc.getBalance(ephemeral.publicKey, "confirmed").catch(() => null);
           const bufOpen = await rpc
             .getAccountInfo(persisted.bufferAddress, "confirmed")
             .then((v) => v !== null)
             .catch(() => null);
+          const warn = `Direct Self-Pay cleanup did not verify empty (${rem !== null ? `${formatTokenAmount(rem, 9, 5)} SOL` : "RPC unavailable"}${bufOpen !== false ? " + possible open 36 KB buffer" : ""}). Your temporary session key stays safely saved — click "Recover SOL & close buffer" in the banner above.`;
           setPendingDirectBurner({
             ...persisted,
             lamports: rem,
             bufferOpen: bufOpen,
             ticketOpen: persisted.ticketAddress ? null : false,
+            cleanupWarning: warn,
           });
-          setLiveError(
-            `Direct Self-Pay cleanup did not verify empty (${rem !== null ? `${formatTokenAmount(rem, 9, 5)} SOL` : "RPC unavailable"}${bufOpen !== false ? " + possible open 36 KB buffer" : ""}). Your temporary session key stays safely saved — click "Recover SOL & close buffer" in the banner above.`,
-          );
+          setLiveError(warn);
         }
       }
-      if (sweptClean && typeof window !== "undefined") {
-        const cas = await withDirectBurnerLock(() =>
-          removeDirectBurnerIfMatches(window.localStorage, persisted, AUDREN.programId),
-        );
-        if (!cas.removed && cas.replacement) {
-          setPendingDirectBurner({
-            ...cas.replacement,
-            lamports: null,
-            bufferOpen: null,
-            ticketOpen: cas.replacement.ticketAddress ? null : false,
-          });
-        } else {
-          setPendingDirectBurner(null);
+      if (sweptClean && directLs) {
+        try {
+          const cas = await withDirectBurnerLock(() =>
+            removeDirectBurnerIfMatches(directLs, persisted, AUDREN.programId),
+          );
+          if (!cas.removed && cas.replacement) {
+            setPendingDirectBurner({
+              ...cas.replacement,
+              lamports: null,
+              bufferOpen: null,
+              ticketOpen: cas.replacement.ticketAddress ? null : false,
+            });
+          } else {
+            setPendingDirectBurner(null);
+          }
+        } catch {
+          // If localStorage.setItem threw (e.g. quota full) on a strictly pre-broadcast unsigned session,
+          // remove our own unsigned base key directly so we neither retain an orphan burner nor mask the pre-broadcast error.
+          if (definitePreBroadcastReject && !persisted.fundingSubmitted) {
+            try {
+              if (!directLs.getItem(`${DIRECT_BURNER_FUND_PREFIX}${persisted.pubkey}`)) {
+                directLs.removeItem(`${DIRECT_BURNER_BASE_PREFIX}${persisted.pubkey}`);
+              }
+            } catch {
+              // ignore storage cleanup failure
+            }
+          }
         }
       }
     }
@@ -2319,8 +3839,12 @@ export function DemoExperience() {
       setLiveError("Connect a Solana wallet and wait a moment for pool sync to finish.");
       return;
     }
-    if (isSampleSeed || !seedBackedUp) {
-      setLiveError("Save your 32-byte recovery seed and check the backup confirmation below before shielding funds.");
+    if (isUnsafeDepositSeed || !seedBackedUp) {
+      setLiveError(
+        isUnsafeDepositSeed
+          ? "Generate a unique random 32-byte recovery seed (not a sample or repeated-byte test seed) before shielding funds."
+          : "Save your 32-byte recovery seed and check the backup confirmation below before shielding funds.",
+      );
       return;
     }
     const src = activeDepositSource;
@@ -2330,7 +3854,7 @@ export function DemoExperience() {
     }
     let grossAtomic: bigint;
     try {
-      grossAtomic = parseTokenAmount(depositAmountInput, src.descriptor.decimals);
+      grossAtomic = parseStrictWebAmount(depositAmountInput, src.descriptor.decimals);
       if (grossAtomic <= 0n) throw new Error("Enter an amount greater than 0.");
     } catch (err) {
       setLiveError(err instanceof Error ? err.message : String(err));
@@ -2342,14 +3866,23 @@ export function DemoExperience() {
       );
       return;
     }
+    let depOpEpoch = adoptLatestJournalEpoch();
+    if (seedHexRef.current.toLowerCase() !== seedHex.toLowerCase()) {
+      setLiveStatus("Another browser tab switched wallets — syncing the active wallet now. Review your balance and try again.");
+      return;
+    }
+    txBusyRef.current = true;
     setTxBusy(true);
     setLiveError(null);
     setLiveStatus(`Building 1-TX shielded Deposit for ${src.descriptor.symbol} directly to Solana (no gateway required)…`);
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const pid = AUDREN.programId;
+      const isImmutableDepositMint =
+        src.isNativeSol || getWellKnownTokens(cluster).some((t) => t.mint === src.mint);
       const depositDesc =
-        !src.isNativeSol && (src.descriptor.isToken2022 || Boolean(src.descriptor.transferFeeEpochUnknown))
+        !src.isNativeSol &&
+        (!isImmutableDepositMint || src.descriptor.isToken2022 || Boolean(src.descriptor.transferFeeEpochUnknown))
           ? await rpc.getMintDescriptor(src.mint, cluster)
           : src.descriptor;
       if (depositDesc !== src.descriptor) {
@@ -2357,6 +3890,13 @@ export function DemoExperience() {
       }
       if (depositDesc.unsupportedReason) {
         throw new Error(depositDesc.unsupportedReason);
+      }
+      if (depositDesc.decimals !== src.descriptor.decimals || depositDesc.tokenProgram !== src.descriptor.tokenProgram) {
+        setLiveError(
+          `Live on-chain mint metadata updated for ${depositDesc.symbol} (${depositDesc.decimals !== src.descriptor.decimals ? `decimals ${src.descriptor.decimals} → ${depositDesc.decimals}` : "token program updated"}). Review the exact deposit amount and click Shield again to confirm.`,
+        );
+        setLiveStatus("Mint decimals/program updated — review the amount and click Shield again to confirm.");
+        return;
       }
       const prevDepositFeeKey = formatTransferFeeKey({
         hasTransferFee: src.descriptor.hasTransferFee,
@@ -2379,7 +3919,7 @@ export function DemoExperience() {
             : 0n;
         const updatedNet = grossAtomic > updatedFee ? grossAtomic - updatedFee : 0n;
         setLiveError(
-          `Live Token-2022 transfer fee changed before deposit (${prevPct} → ${livePct}; net shielded amount is now ${formatTokenAmount(updatedNet, depositDesc.decimals, 6)} ${depositDesc.symbol}). Review the updated estimate and click Shield again to confirm.`,
+          `Live Token-2022 transfer fee changed before deposit (${prevPct} → ${livePct}; net shielded amount is now ${formatTokenAmount(updatedNet, depositDesc.decimals, depositDesc.decimals)} ${depositDesc.symbol}). Review the updated estimate and click Shield again to confirm.`,
         );
         setLiveStatus("Deposit preview updated — review the new Token-2022 transfer fee and click Shield again to confirm.");
         return;
@@ -2435,18 +3975,28 @@ export function DemoExperience() {
         }),
       );
 
+      if (hasActiveWalletSwitched(seedHex)) {
+        setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+        return;
+      }
+      depOpEpoch = journalEpochRef.current;
       setLiveStatus("Signing & confirming on Solana…");
-      const sig = await signAndSendLegacyWithConnectedWallet(rpc, ixs);
-      const fmtNet = formatTokenAmount(netExpected, src.descriptor.decimals, 6);
-      recordReceipt({
-        label: `Shield ${fmtNet} ${src.descriptor.symbol}`,
-        sig,
-        cluster,
-        status: "confirmed",
-        kind: "deposit",
-        mint: src.mint,
-        amountAtomic: netExpected.toString(),
+      const sig = await signAndSendLegacyWithConnectedWallet(rpc, ixs, {
+        isAborted: () => hasActiveWalletSwitched(seedHex),
       });
+      const fmtNet = formatTokenAmount(netExpected, src.descriptor.decimals, src.descriptor.decimals);
+      recordReceipt(
+        {
+          label: `Shield ${fmtNet} ${src.descriptor.symbol}`,
+          sig,
+          cluster,
+          status: "confirmed",
+          kind: "deposit",
+          mint: src.mint,
+          amountAtomic: netExpected.toString(),
+        },
+        depOpEpoch,
+      );
       setLiveStatus("Confirmed on-chain! Updating shielded balance…");
       const synced = await syncLiveCluster(cluster, {
         expectedMinBundleIdx: validLiveSync.nextBundleIdx + 1n,
@@ -2457,10 +4007,20 @@ export function DemoExperience() {
           : `Confirmed on-chain (${shortHash(sig, 10, 8)}); balance refresh retrying.`,
       );
     } catch (err) {
-      const explained = explainAudrenError(err);
-      setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
-      setLiveStatus(null);
+      if (
+        err !== null &&
+        typeof err === "object" &&
+        (err as { __audrenIntentAborted?: boolean }).__audrenIntentAborted === true
+      ) {
+        setLiveError(null);
+        setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+      } else {
+        const explained = explainAudrenError(err);
+        setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
+        setLiveStatus(null);
+      }
     } finally {
+      txBusyRef.current = false;
       setTxBusy(false);
     }
   }
@@ -2482,339 +4042,977 @@ export function DemoExperience() {
       setLiveError("Enter a valid https:// (or http://localhost) custom gateway URL under Submission route.");
       return;
     }
+    txBusyRef.current = true;
     setTxBusy(true);
     setLiveError(null);
     setLiveStatus("Resolving recipient, notes & fee plan…");
     const opId = createOperationId("send");
+    const clickedSendRev = sendIntentRevRef.current;
+    let sendOwnedSeq: number | null = null;
+    let abortedForEdit = false;
+    let clickFailed = false;
+    let sendPreviewInvalidated = false;
+    let persistedPendingOp: PendingOperationRecord | null = null;
+    // Capture the operation epoch BEFORE any async RPC/proving work and reload the latest epoch's contacts
+    // monotonically so stale tabs NEVER use an old counter or overwrite restored contacts!
+    let sendOpEpoch = adoptLatestJournalEpoch();
+    if (seedHexRef.current.toLowerCase() !== seedHex.toLowerCase()) {
+      txBusyRef.current = false;
+      setTxBusy(false);
+      setLiveStatus("Another browser tab switched wallets — syncing the active wallet now. Review your balance and try again.");
+      return;
+    }
+    const sharedClaimStorage = getSafeLocalStorage();
+    const loadFreshSendContactBook = (includeProvisionalForPk?: string): ContactChannelBook => {
+      const s = activeStorage();
+      const baseList = s
+        ? mergeContactChannels(
+            readContactsForEpoch(s, sendOpEpoch, {
+              includeProvisionalFloors: false,
+              includeProvisionalForSpendPkHex: includeProvisionalForPk,
+            }),
+            contactBookRef.current.toJSON(),
+          )
+        : contactBookRef.current.toJSON();
+      return ContactChannelBook.fromJSON(
+        applyContactFloors(sharedClaimStorage, baseList, {
+          includeProvisional: false,
+          includeProvisionalForSpendPkHex: includeProvisionalForPk,
+        }),
+      );
+    };
+    // BEFORE acquiring the Web Lock, load ONLY non-provisional floors so a peer tab that loses the lock
+    // NEVER copies another tab's revertible pre-broadcast provisional advance into its own memory!
+    let sendContactBook = loadFreshSendContactBook();
+    contactBookRef.current = sendContactBook;
+    setContactBook(sendContactBook);
+    let didWriteContactState = false;
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
+      const isImmutableSendMint =
+        sendMint === WSOL_MINT || getWellKnownTokens(cluster).some((t) => t.mint === sendMint);
+      if (!isImmutableSendMint) {
+        const liveSendDesc = await rpc.getMintDescriptor(sendMint, cluster);
+        if (sendIntentRevRef.current !== clickedSendRev) {
+          abortedForEdit = true;
+          setLiveStatus("Inputs changed while loading mint metadata — nothing was submitted. Review your details and try again.");
+          return;
+        }
+        setMintRegistry((prev) => ({ ...prev, [sendMint]: liveSendDesc }));
+        if (liveSendDesc.unsupportedReason) {
+          throw new Error(liveSendDesc.unsupportedReason);
+        }
+        if (liveSendDesc.decimals !== sendDecimals || liveSendDesc.tokenProgram !== sendDesc.tokenProgram) {
+          sendPreviewInvalidated = true;
+          clickFailed = true;
+          setFeePreview(null);
+          setLiveError(
+            `Live on-chain mint metadata updated for ${liveSendDesc.symbol} (${liveSendDesc.decimals !== sendDecimals ? `decimals ${sendDecimals} → ${liveSendDesc.decimals}` : "token program updated"}). Review your exact amount and click Send again to confirm.`,
+          );
+          setLiveStatus("Mint decimals/program refreshed — review the exact amount below, then click Send again to confirm.");
+          return;
+        }
+      }
       const recipientStr = transferRecipientInput.trim();
-      let recipientSpendPk = wallet.view.spendPk;
-      let recipientSpendPkHex = bytesToHex(digestToBytes(wallet.view.spendPk));
-      let recipientChanSs = wallet.view.selfSs;
-      let auxKem: Uint8Array | undefined;
-      let nKem: 0 | 1 | 2 = 0;
-      let usedCounter = 0;
-      let reusedSavedChannel = false;
-
+      let lockSpendPkHex: string | null = null;
       if (recipientStr.length > 0) {
-        let recipientXwingPk: Uint8Array | null = null;
-        if (recipientStr.startsWith("audpq1")) {
-          const dec = decodeFullAddress(recipientStr);
-          const spk = dec ? digestFromBytes(dec.spendPk) : null;
-          if (!dec || !spk) throw new Error("Invalid audpq1… full PQ address.");
-          recipientSpendPk = spk;
-          recipientSpendPkHex = bytesToHex(dec.spendPk);
-          recipientXwingPk = dec.xwingPk;
-        } else if (recipientStr.startsWith("aud1")) {
-          const dec = decodeCompactAddress(recipientStr);
-          const spk = dec ? digestFromBytes(dec.spendPk) : null;
-          if (!dec || !spk) throw new Error("Invalid aud1… compact address.");
-          recipientSpendPk = spk;
-          recipientSpendPkHex = bytesToHex(dec.spendPk);
-          const existing = contactBook.getChannelBytes(recipientSpendPkHex);
-          if (!existing) {
-            const regPda = kemKeyRegistryPda(AUDREN.programId, dec.kemId).address;
-            const regAcc = await rpc.getAccountInfo(regPda, "confirmed");
-            if (!regAcc || regAcc.data.length < 1224) {
-              throw new Error(
-                `Address ${shortHash(recipientStr, 12, 8)} has no registered key on ${cluster}; ask for their full audpq1… address.`,
-              );
-            }
-            recipientXwingPk = regAcc.data.subarray(8, 8 + 1216);
-          }
-        } else {
-          throw new Error("Enter a valid Audren address starting with aud1… or audpq1… (or leave blank for a private self-split).");
-        }
-
-        const existingChan = contactBook.getChannelBytes(recipientSpendPkHex);
-        if (existingChan) {
-          recipientChanSs = existingChan.channelSs;
-          usedCounter = existingChan.counter;
-          reusedSavedChannel = true;
-          nKem = 0;
-        } else {
-          if (!recipientXwingPk) throw new Error("Missing recipient X-Wing public key.");
-          const xw = xwingEncapsulate(recipientXwingPk);
-          recipientChanSs = deriveChannelSs(xw.sharedSecret);
-          auxKem = xw.ciphertext;
-          usedCounter = 0;
-          nKem = 1;
-        }
-      }
-
-      const isDirect = submissionMode === "direct";
-      let gw: AudrenGatewayClient | null = null;
-      let feePayerAddr = connectedPubkey ?? "";
-      let feeAmt = 0n;
-      let feeAta: string | undefined;
-      let quoteId: string | undefined;
-
-      if (!isDirect) {
-        gw = new AudrenGatewayClient(activeGatewayUrl);
-        const [info, quote] = await Promise.all([
-          gw.info(),
-          gw.quote({ operation: "transact", mint: sendMint, kemCount: nKem, nOut: 2 }),
-        ]);
-        feePayerAddr = info.feePayer;
-        feeAmt = BigInt(quote.totalFeeAtomic);
-        feeAta = quote.feeAta;
-        quoteId = quote.quoteId;
-      }
-
-      const hasFee = feeAmt > 0n;
-      const assetId = deriveAssetIdKb(sendMint);
-      const desiredSendAtomic = sendAmountInput.trim()
-        ? parseTokenAmount(sendAmountInput, sendDecimals)
-        : activeShieldedBalance > feeAmt
-          ? (activeShieldedBalance - feeAmt) / 2n
-          : 0n;
-      if (desiredSendAtomic <= 0n) {
-        throw new Error(`Enter a valid ${sendDesc.symbol} amount greater than 0.`);
-      }
-
-      const sel = selectSpendableNotes(validLiveSync.notes, assetId, desiredSendAtomic + feeAmt);
-      if (!sel.ok) {
-        if (sel.needsConsolidation) {
+        if (!sendAmountInput.trim()) {
           throw new Error(
-            `Your ${sendDesc.symbol} balance is split across 3+ notes (largest 2 notes hold ${formatTokenAmount(sel.maxTwoNoteAmount, sendDecimals, 6)} ${sendDesc.symbol}). Run a blank-recipient self-merge first.`,
+            `Enter an exact ${sendDesc.symbol} amount to send to this recipient (blank defaults to a 50% self-split only when recipient is empty).`,
           );
         }
-        throw new Error(
-          `Insufficient shielded ${sendDesc.symbol} (short by ${formatTokenAmount(sel.shortfall, sendDecimals, 6)} ${sendDesc.symbol} including fee).`,
-        );
+        const recipientLower = recipientStr.toLowerCase();
+        if (recipientLower.startsWith("audpq1")) {
+          const dec = decodeFullAddress(recipientStr);
+          if (dec) lockSpendPkHex = bytesToHex(dec.spendPk);
+        } else if (recipientLower.startsWith("aud1")) {
+          const dec = decodeCompactAddress(recipientStr);
+          if (dec) lockSpendPkHex = bytesToHex(dec.spendPk);
+        }
       }
 
-      const in0 = sel.selected[0];
-      const in1 = sel.selected.length === 2 ? sel.selected[1] : null;
-      const out1 = desiredSendAtomic;
-      const out0 = sel.change;
-      const in0Cm = validLiveSync.gma.cmTree.get(0, BigInt(in0.leafIdx));
-      const nf0 = computeNullifierKb(wallet.view.nk, in0Cm, in0.leafIdx);
+      const executeSendFlow = async () => {
+        if (lockSpendPkHex) {
+          // Re-adopt latest epoch + reload contacts & permanent floors AFTER acquiring the `spendPkHex` Web Lock!
+          sendOpEpoch = adoptLatestJournalEpoch();
+          if (seedHexRef.current.toLowerCase() !== seedHex.toLowerCase()) {
+            abortedForEdit = true;
+            setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+            return;
+          }
+          if (sendIntentRevRef.current !== clickedSendRev) {
+            abortedForEdit = true;
+            setLiveStatus("Inputs changed before sending — nothing was submitted. Review your details and try again.");
+            return;
+          }
+          // Now that we hold the exclusive `spendPkHex` Web Lock, include orphaned `provisional: true`
+          // floors ONLY for `lockSpendPkHex` (from a previous tab that crashed mid-relay!) so we NEVER
+          // reuse a crashed counter AND NEVER absorb another recipient's live in-flight provisional floor!
+          sendContactBook = loadFreshSendContactBook(lockSpendPkHex ?? undefined);
+          contactBookRef.current = sendContactBook;
+          setContactBook(sendContactBook);
+        }
 
-      const e0 = encodeTxMemo(wallet.view.selfSs, nf0, 0, wallet.view.spendPk, assetId, out0);
-      const e1 =
-        recipientStr.length > 0
-          ? encodeTxMemo(recipientChanSs, nf0, 1, recipientSpendPk, assetId, out1, usedCounter)
-          : encodeTxMemo(wallet.view.selfSs, nf0, 1, wallet.view.spendPk, assetId, out1);
-      const memos = new Uint8Array(26);
-      memos.set(e0.memo, 0);
-      memos.set(e1.memo, 13);
-      const ctxHash = computeTxCtxHash(2, nKem, memos, hasFee ? feeAta : undefined, auxKem);
+        let recipientSpendPk = wallet.view.spendPk;
+        let recipientSpendPkHex = bytesToHex(digestToBytes(wallet.view.spendPk));
+        let recipientChanSs = wallet.view.selfSs;
+        let auxKem: Uint8Array | undefined;
+        let nKem: 0 | 1 | 2 = 0;
+        let usedCounter = 0;
+        let reusedSavedChannel = false;
+        let prevChannelUnconfirmedGap = 0;
+        let establishedCounterAdvanced = false;
+        let sendQuotaWarning: string | null = null;
 
-      setLiveStatus("Generating post-quantum proof locally in your browser…");
-      const { prover } = await loadVerifiedProver();
-      const proved = prover.prove({
-        mode: SW_MODE.SW128_DB,
-        spendSk: wallet.spendSk,
-        txAssetId: assetId,
-        cmRoot: validLiveSync.gma.cmTree.root(),
-        inputs: [
-          {
-            eph: in0.eph,
-            amount: in0.amount,
-            blind4: in0.blind4,
-            leafIdx: in0.leafIdx,
-            merkleSiblings: validLiveSync.gma.cmTree.path(in0.leafIdx),
-            isDummy: false,
-          },
-          in1
-            ? {
-                eph: in1.eph,
-                amount: in1.amount,
-                blind4: in1.blind4,
-                leafIdx: in1.leafIdx,
-                merkleSiblings: validLiveSync.gma.cmTree.path(in1.leafIdx),
-                isDummy: false,
+        if (recipientStr.length > 0) {
+          let recipientXwingPk: Uint8Array | null = null;
+          const recipientLower = recipientStr.toLowerCase();
+          if (recipientLower.startsWith("audpq1")) {
+            const dec = decodeFullAddress(recipientStr);
+            const spk = dec ? digestFromBytes(dec.spendPk) : null;
+            if (!dec || !spk) throw new Error("Invalid audpq1… full PQ address.");
+            recipientSpendPk = spk;
+            recipientSpendPkHex = bytesToHex(dec.spendPk);
+            recipientXwingPk = dec.xwingPk;
+          } else if (recipientLower.startsWith("aud1")) {
+            const dec = decodeCompactAddress(recipientStr);
+            const spk = dec ? digestFromBytes(dec.spendPk) : null;
+            if (!dec || !spk) throw new Error("Invalid aud1… compact address.");
+            recipientSpendPk = spk;
+            recipientSpendPkHex = bytesToHex(dec.spendPk);
+            const existing = sendContactBook.getChannelBytes(recipientSpendPkHex);
+            const reusable = Boolean(existing && shouldReuseSavedContactChannel(existing.entry as ContactChannelLike));
+            if (!reusable) {
+              const regPda = kemRegistryAddressFromKemId(AUDREN.programId, dec.kemId);
+              const regAcc = await rpc.getAccountInfo(regPda, "confirmed");
+              if (sendIntentRevRef.current !== clickedSendRev) {
+                abortedForEdit = true;
+                setLiveStatus("Inputs changed while resolving recipient — nothing was submitted. Review your details and try again.");
+                return;
               }
-            : randomDummyInput(),
-        ],
-        outputs: [
-          { recipientPk: e0.stealth, amount: out0, blind: e0.rawBlind },
-          { recipientPk: e1.stealth, amount: out1, blind: e1.rawBlind },
-          { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-        ],
-        pubOut: 0n,
-        fee: feeAmt,
-        ctxHash,
-      });
+              if (!regAcc || regAcc.data.length < 1224) {
+                throw new Error(
+                  existing
+                    ? `Too many unconfirmed relay attempts on this saved contact channel — ask for their full audpq1… address to establish a fresh post-quantum channel.`
+                    : `Address ${shortHash(recipientStr, 12, 8)} has no registered key on ${cluster}; ask for their full audpq1… address.`,
+                );
+              }
+              recipientXwingPk = regAcc.data.subarray(8, 8 + 1216);
+            }
+          } else {
+            throw new Error("Enter a valid Audren address starting with aud1… or audpq1… (or leave blank for a private self-split).");
+          }
 
-      const nf0b = proved.pubInputsBytes.subarray(32, 64);
-      const nf1b = proved.pubInputsBytes.subarray(64, 96);
-      const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0b, nf1b);
-      const pid = AUDREN.programId;
-      const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, sendMint, sendDesc.tokenProgram).address;
-      const fmtAmt = formatTokenAmount(out1, sendDecimals, 6);
+          const existingChan = sendContactBook.getChannelBytes(recipientSpendPkHex);
+          if (existingChan && shouldReuseSavedContactChannel(existingChan.entry as ContactChannelLike)) {
+            recipientChanSs = existingChan.channelSs;
+            usedCounter = existingChan.counter;
+            const rawGap = (existingChan.entry as ContactChannelLike).unconfirmedGap;
+            prevChannelUnconfirmedGap =
+              typeof rawGap === "number" && Number.isFinite(rawGap) ? Math.max(0, Math.trunc(rawGap)) : 0;
+            reusedSavedChannel = true;
+            nKem = 0;
+          } else {
+            if (!recipientXwingPk) throw new Error("Missing recipient X-Wing public key.");
+            const xw = xwingEncapsulate(recipientXwingPk);
+            recipientChanSs = deriveChannelSs(xw.sharedSecret);
+            auxKem = xw.ciphertext;
+            usedCounter = 0;
+            prevChannelUnconfirmedGap = 0;
+            nKem = 1;
+          }
+        }
 
-      upsertPendingOp({
-        operationId: opId,
-        cluster,
-        kind: "transact",
-        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
-        mint: sendMint,
-        amountAtomic: out1.toString(),
-        destination: recipientStr || undefined,
-        gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
-        nullifier0Hex: bytesToHex(nf0b),
-        nullifier1Hex: bytesToHex(nf1b),
-        status: "uploading",
-        signatures: [],
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
-      });
+        const isDirect = submissionMode === "direct";
+        let gw: AudrenGatewayClient | null = null;
+        let feePayerAddr = connectedPubkey ?? "";
+        let feeAmt = 0n;
+        let feeAta: string | undefined;
+        let quoteId: string | undefined;
 
-      let finalSignature = "";
-      let signatures: string[] = [];
-      let slot: number | undefined;
-      let status: "confirmed" | "submitted" = "confirmed";
-
-      if (isDirect) {
-        const directRes = await runWithDirectV1Signer(
-          rpc,
-          0,
-          ({ signer: v1Signer, bufferSeed, onBufferAllocated, onTicketMinted }) =>
-            executeDirectSelfPayVault({
-              rpc,
-              signer: v1Signer,
-              kind: "transact",
-              mode: SW_MODE.SW128_DB,
-              proofBytes: proved.proofBytes,
-              pubInputsBytes: proved.pubInputsBytes,
-              auxBytes: auxKem,
-              programId: pid,
-              bufferSeed,
-              onBufferAllocated,
-              onTicketMinted,
-              onProgress: (msg) => setLiveStatus(msg),
-              buildSettlementIx: ({ payer, bufferAddress, ticketAddress }) =>
-                createTransactIx({
-                  executor: payer,
-                  ticket: ticketAddress,
-                  ticketOwner: payer,
-                  ledgerSeq: validLiveSync.ledgerPageSeq,
-                  buffer: nKem > 0 ? bufferAddress : undefined,
-                  kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
-                  nOut: 2,
-                  nKem,
-                  flags: TX_FLAGS.NEXT_LEDGER | (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0),
-                  memos,
-                  imtWitness0: w0,
-                  imtWitness1: w1,
-                  programId: pid,
-                }),
-            }),
-        );
-        finalSignature = directRes.finalSignature;
-        signatures = directRes.signatures;
-        slot = directRes.slot;
-      } else {
-        const txIx = createTransactIx({
-          executor: feePayerAddr,
-          ticket: feePayerAddr,
-          ticketOwner: feePayerAddr,
-          ledgerSeq: validLiveSync.ledgerPageSeq,
-          buffer: nKem > 0 ? feePayerAddr : undefined,
-          kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
-          nOut: 2,
-          nKem,
-          flags:
-            (hasFee ? TX_FLAGS.HAS_FEE : 0) |
-            TX_FLAGS.NEXT_LEDGER |
-            (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0) |
-            TX_FLAGS.KEEP_BUFFER_OPEN,
-          memos,
-          imtWitness0: w0,
-          imtWitness1: w1,
-          feeAccounts: hasFee
-            ? { vaultAta, mint: sendMint, feeAta: feeAta!, tokenProgram: sendDesc.tokenProgram }
-            : undefined,
-          programId: pid,
-        });
-        setLiveStatus(`Submitting via ${activeGatewayHost}…`);
-        const res = await gw!.relayVault({
-          operationId: opId,
-          quoteId,
-          kind: "transact",
-          mode: SW_MODE.SW128_DB,
-          proofBase64: bytesToBase64(proved.proofBytes),
-          pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
-          auxBase64: auxKem ? bytesToBase64(auxKem) : undefined,
-          settlementIxBase64: bytesToBase64(txIx.data),
-          settlementAccounts: txIx.keys,
-          ticketAccountIndex: 2,
-          bufferAccountIndex: nKem > 0 ? 7 : undefined,
-          computeUnitLimit: 350_000,
-        });
-        finalSignature = res.finalSignature ?? res.signatures[res.signatures.length - 1] ?? "";
-        signatures = res.signatures;
-        slot = res.slot;
-        status = res.status === "confirmed" ? "confirmed" : "submitted";
-      }
-
-      if (recipientStr.length > 0) {
-        const nextBook = ContactChannelBook.fromJSON(contactBook.toJSON());
-        if (reusedSavedChannel) nextBook.advanceCounter(recipientSpendPkHex);
-        else {
-          nextBook.save({
-            spendPkHex: recipientSpendPkHex,
-            channelSs: recipientChanSs,
-            nextCounter: 1,
-            address: recipientStr,
+        if (!isDirect) {
+          gw = new AudrenGatewayClient(activeGatewayUrl);
+          sendOwnedSeq = ++sendQuoteSeqRef.current;
+          const canReuseSendQuote = isSendQuoteReusable({
+            preview: activeSendFeePreview,
+            mint: sendMint,
+            kemCount: nKem,
+            gatewayUrl: activeGatewayUrl,
           });
+          if (canReuseSendQuote && activeSendFeePreview) {
+            const info = await gw.info();
+            if (sendIntentRevRef.current !== clickedSendRev) {
+              abortedForEdit = true;
+              setLiveStatus("Inputs changed while preparing send — nothing was submitted. Review your details and try again.");
+              return;
+            }
+            feePayerAddr = info.feePayer;
+            feeAmt = activeSendFeePreview.feeLam;
+            feeAta = activeSendFeePreview.feeAta;
+            quoteId = activeSendFeePreview.quoteId;
+          } else {
+            const [info, quote] = await Promise.all([
+              gw.info(),
+              gw.quote({ operation: "transact", mint: sendMint, kemCount: nKem, nOut: 2 }),
+            ]);
+            if (sendIntentRevRef.current !== clickedSendRev) {
+              abortedForEdit = true;
+              setLiveStatus("Inputs changed while fetching quote — nothing was submitted. Review your details and try again.");
+              return;
+            }
+            sendOwnedSeq = ++sendQuoteSeqRef.current;
+            setQuotingFee(false);
+            feePayerAddr = info.feePayer;
+            feeAmt = BigInt(quote.totalFeeAtomic);
+            feeAta = quote.feeAta;
+            quoteId = quote.quoteId;
+            const freshSendPreview = {
+              kind: "transact" as const,
+              grossLam: activeShieldedBalance,
+              feeLam: feeAmt,
+              netLam: activeShieldedBalance > feeAmt ? activeShieldedBalance - feeAmt : 0n,
+              ataRentLam: BigInt(quote.ataCreationRentLamports ?? "0"),
+              kemCount: nKem,
+              quoteId: quote.quoteId,
+              feeAta: quote.feeAta,
+              expiresAtMs: quote.expiresAtMs,
+              quotedAtMs: Date.now(),
+              mint: sendMint,
+              decimals: sendDecimals,
+              gatewayUrl: activeGatewayUrl,
+            };
+            setFeePreview(freshSendPreview);
+            setQuoteError(null);
+            const sendCheck = verifySendFeeConfirmation({
+              preview: activeSendFeePreview,
+              fresh: freshSendPreview,
+              format: { decimals: sendDecimals, symbol: sendDesc.symbol },
+            });
+            if (sendCheck.status === "reconfirm") {
+              setLiveError(sendCheck.reason);
+              setLiveStatus("Send fee updated — review the new fee and private change below, then click Send again to confirm.");
+              return;
+            }
+          }
         }
-        setContactBook(nextBook);
-        if (typeof window !== "undefined") {
-          window.localStorage.setItem("audren_demo_contacts_v1", JSON.stringify(nextBook.toJSON()));
-        }
-      }
 
-      upsertPendingOp({
-        operationId: opId,
-        cluster,
-        kind: "transact",
-        label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
-        mint: sendMint,
-        amountAtomic: out1.toString(),
-        destination: recipientStr || undefined,
-        gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
-        nullifier0Hex: bytesToHex(nf0b),
-        nullifier1Hex: bytesToHex(nf1b),
-        status,
-        signatures,
-        finalSignature,
-        slot,
-        createdAtMs: Date.now(),
-        updatedAtMs: Date.now(),
-      });
-      recordReceipt({
-        label:
+        const hasFee = feeAmt > 0n;
+        const assetId = deriveAssetIdKb(sendMint);
+        const desiredSendAtomic = sendAmountInput.trim()
+          ? parseStrictWebAmount(sendAmountInput, sendDecimals)
+          : computeDefaultSelfSplitAmount(activeShieldedBalance, feeAmt);
+        if (desiredSendAtomic <= 0n) {
+          throw new Error(`Enter a valid ${sendDesc.symbol} amount greater than 0.`);
+        }
+
+        const sel = selectSpendableNotes(validLiveSync.notes, assetId, desiredSendAtomic + feeAmt);
+        if (!sel.ok) {
+          if (sel.needsConsolidation) {
+            throw new Error(
+              `Your ${sendDesc.symbol} balance is split across 3+ notes (largest 2 notes hold ${formatTokenAmount(sel.maxTwoNoteAmount, sendDecimals, 6)} ${sendDesc.symbol}). Run a blank-recipient self-merge first.`,
+            );
+          }
+          throw new Error(
+            `Insufficient shielded ${sendDesc.symbol} (short by ${formatTokenAmount(sel.shortfall, sendDecimals, 6)} ${sendDesc.symbol} including fee).`,
+          );
+        }
+
+        const in0 = sel.selected[0];
+        const in1 = sel.selected.length === 2 ? sel.selected[1] : null;
+        const out1 = desiredSendAtomic;
+        const out0 = sel.change;
+        const in0Cm = validLiveSync.gma.cmTree.get(0, BigInt(in0.leafIdx));
+        const nf0 = computeNullifierKb(wallet.view.nk, in0Cm, in0.leafIdx);
+
+        const e0 = encodeTxMemo(wallet.view.selfSs, nf0, 0, wallet.view.spendPk, assetId, out0);
+        const e1 =
           recipientStr.length > 0
-            ? `Private pay ${fmtAmt} ${sendDesc.symbol}${reusedSavedChannel ? " (saved contact)" : ""}`
-            : `Private split ${fmtAmt} ${sendDesc.symbol} (${signatures.length} txs)`,
-        sig: finalSignature,
-        cluster,
-        status,
-        kind: "transact",
-        mint: sendMint,
-        amountAtomic: out1.toString(),
-      });
-      if (status !== "confirmed") {
-        setLiveStatus(`Submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
-        return;
+            ? encodeTxMemo(recipientChanSs, nf0, 1, recipientSpendPk, assetId, out1, usedCounter)
+            : encodeTxMemo(wallet.view.selfSs, nf0, 1, wallet.view.spendPk, assetId, out1);
+        const memos = new Uint8Array(26);
+        memos.set(e0.memo, 0);
+        memos.set(e1.memo, 13);
+        const ctxHash = computeTxCtxHash(2, nKem, memos, hasFee ? feeAta : undefined, auxKem);
+
+        // Acquire the padded 2-key claim BEFORE proving so tight storage fails closed immediately
+        // AND non-WebLocks runtimes are locked even during synchronous WASM proof generation!
+        const recipientChanSsHex = bytesToHex(recipientChanSs);
+        let claimExistsOnDisk = false;
+        let releaseClaimInFinally = false;
+        let establishedCounterConfirmedPersisted = false;
+        let contactOnlyReserveBytes = 2048;
+
+        const hasContactCounterConflict = (): boolean => {
+          if (recipientStr.length === 0 || !reusedSavedChannel || establishedCounterAdvanced) return false;
+          if (!sharedClaimStorage) return false;
+          const floor = readContactChannelFloor(sharedClaimStorage, recipientSpendPkHex, recipientChanSsHex);
+          if (floor && floor.minNextCounter > usedCounter) return true;
+          const liveEpoch = readPendingOpsFromStorage(sharedClaimStorage).epoch;
+          const live = readContactsForEpoch(sharedClaimStorage, liveEpoch, {
+            includeProvisionalFloors: false,
+            includeProvisionalForSpendPkHex: recipientSpendPkHex,
+          });
+          const entry = live.find((c) => c.spendPkHex.toLowerCase() === recipientSpendPkHex.toLowerCase());
+          if (
+            entry &&
+            entry.channelSsHex.toLowerCase() === recipientChanSsHex.toLowerCase() &&
+            entry.nextCounter > usedCounter
+          ) {
+            return true;
+          }
+          return hasActiveContactCounterClaim({
+            storage: sharedClaimStorage,
+            epoch: liveEpoch,
+            spendPkHex: recipientSpendPkHex,
+            channelSsHex: recipientChanSsHex,
+            counter: usedCounter,
+            excludeOpId: opId,
+          });
+        };
+
+        const releaseEstablishedClaim = () => {
+          if (!claimExistsOnDisk || recipientStr.length === 0 || !reusedSavedChannel) return;
+          claimExistsOnDisk = false;
+          releaseClaimInFinally = false;
+          releaseContactCounterClaim({
+            storage: sharedClaimStorage,
+            epoch: sendOpEpoch,
+            spendPkHex: recipientSpendPkHex,
+            channelSsHex: recipientChanSsHex,
+            counter: usedCounter,
+            opId,
+          });
+        };
+
+        if (recipientStr.length > 0 && reusedSavedChannel) {
+          const previewBook = ContactChannelBook.fromJSON(sendContactBook.toJSON());
+          previewBook.advanceCounter(recipientSpendPkHex);
+          const previewEntryBase = previewBook.get(recipientSpendPkHex);
+          const previewEntry: ContactChannelLike | null = previewEntryBase
+            ? { ...previewEntryBase, unconfirmedGap: prevChannelUnconfirmedGap + 1 }
+            : null;
+          contactOnlyReserveBytes = previewEntry
+            ? contactItemKey(sendOpEpoch, recipientSpendPkHex, previewEntry.nextCounter, recipientChanSsHex).length +
+              JSON.stringify(previewEntry).length +
+              128
+            : 2048;
+          const floorReserveBytes =
+            contactFloorKey(recipientSpendPkHex, recipientChanSsHex).length + 160;
+          const claim = acquireContactCounterClaim({
+            storage: sharedClaimStorage,
+            epoch: sendOpEpoch,
+            spendPkHex: recipientSpendPkHex,
+            channelSsHex: recipientChanSsHex,
+            counter: usedCounter,
+            opId,
+            reserveBytes: contactOnlyReserveBytes + floorReserveBytes,
+          });
+          if (!claim.acquired) {
+            abortedForEdit = true;
+            setLiveStatus(
+              claim.reason === "claimed_by_other"
+                ? "Another tab is currently sending to this contact — wait a moment and click Send again."
+                : claim.reason === "storage_full"
+                  ? "Browser storage is full — free storage space before sending to a saved contact so payment counters stay synchronized."
+                  : "Another tab already used this contact payment counter — click Send again to use the next counter.",
+            );
+            return;
+          }
+          claimExistsOnDisk = true;
+          releaseClaimInFinally = true;
+        }
+
+        const commitPreBroadcastFloor = (confirmedOnChain = false, provisional = false): boolean => {
+          if (recipientStr.length === 0 || !reusedSavedChannel) return true;
+          const targetGap = confirmedOnChain ? 0 : prevChannelUnconfirmedGap + 1;
+          let fl = advanceContactChannelFloor({
+            storage: sharedClaimStorage,
+            spendPkHex: recipientSpendPkHex,
+            channelSsHex: recipientChanSsHex,
+            nextCounter: usedCounter + 1,
+            unconfirmedGap: targetGap,
+            opId,
+            provisional,
+          });
+          if (!fl.persisted && claimExistsOnDisk) {
+            shrinkContactCounterClaimForCommit({
+              storage: sharedClaimStorage,
+              epoch: sendOpEpoch,
+              spendPkHex: recipientSpendPkHex,
+              channelSsHex: recipientChanSsHex,
+              counter: usedCounter,
+              opId,
+              keepPadBytes: contactOnlyReserveBytes,
+            });
+            fl = advanceContactChannelFloor({
+              storage: sharedClaimStorage,
+              spendPkHex: recipientSpendPkHex,
+              channelSsHex: recipientChanSsHex,
+              nextCounter: usedCounter + 1,
+              unconfirmedGap: targetGap,
+              opId,
+              provisional,
+            });
+          }
+          if (!fl.persisted && claimExistsOnDisk) {
+            shrinkContactCounterClaimForCommit({
+              storage: sharedClaimStorage,
+              epoch: sendOpEpoch,
+              spendPkHex: recipientSpendPkHex,
+              channelSsHex: recipientChanSsHex,
+              counter: usedCounter,
+              opId,
+              keepPadBytes: 0,
+            });
+            fl = advanceContactChannelFloor({
+              storage: sharedClaimStorage,
+              spendPkHex: recipientSpendPkHex,
+              channelSsHex: recipientChanSsHex,
+              nextCounter: usedCounter + 1,
+              unconfirmedGap: targetGap,
+              opId,
+              provisional,
+            });
+          }
+          if (fl.persisted) didWriteContactState = true;
+          return fl.persisted;
+        };
+
+        const persistEstablishedCounter = (confirmedOnChain: boolean) => {
+          if (recipientStr.length === 0 || !reusedSavedChannel) return;
+          if (establishedCounterAdvanced && (!confirmedOnChain || establishedCounterConfirmedPersisted)) return;
+          establishedCounterAdvanced = true;
+          // Seal the permanent non-expiring floor (`provisional: false`) FIRST!
+          const floorOk = commitPreBroadcastFloor(confirmedOnChain, false);
+          const draftBook = ContactChannelBook.fromJSON(sendContactBook.toJSON());
+          draftBook.advanceCounter(recipientSpendPkHex);
+          const updatedBase = draftBook.get(recipientSpendPkHex);
+          if (!updatedBase) return;
+          const updatedEntry: ContactChannelLike = {
+            ...updatedBase,
+            unconfirmedGap: confirmedOnChain ? 0 : prevChannelUnconfirmedGap + 1,
+          };
+          const persistStorage = activeStorage();
+          let savedContacts = saveContactsForEpoch({
+            storage: persistStorage,
+            epoch: sendOpEpoch,
+            memoryContacts: contactBookRef.current.toJSON(),
+            updates: [updatedEntry],
+          });
+          if (persistStorage && !savedContacts.persisted && claimExistsOnDisk) {
+            // Shrink the padded claim IN-PLACE (freeing the exact reserved bytes while keeping the claim
+            // 100% active & locked on disk!) and immediately retry persisting the advanced counter!
+            shrinkContactCounterClaimForCommit({
+              storage: sharedClaimStorage,
+              epoch: sendOpEpoch,
+              spendPkHex: recipientSpendPkHex,
+              channelSsHex: recipientChanSsHex,
+              counter: usedCounter,
+              opId,
+              keepPadBytes: 0,
+            });
+            savedContacts = saveContactsForEpoch({
+              storage: persistStorage,
+              epoch: sendOpEpoch,
+              memoryContacts: contactBookRef.current.toJSON(),
+              updates: [updatedEntry],
+            });
+          }
+          const diskPersisted = Boolean(persistStorage) && savedContacts.persisted;
+          const liveFloorAfter = readContactChannelFloor(
+            sharedClaimStorage,
+            recipientSpendPkHex,
+            recipientChanSsHex,
+          );
+          const floorVerifiedOnDisk = Boolean(
+            floorOk || (liveFloorAfter && liveFloorAfter.minNextCounter >= usedCounter + 1),
+          );
+          if (diskPersisted) {
+            didWriteContactState = true;
+            if (confirmedOnChain) establishedCounterConfirmedPersisted = true;
+            if (floorVerifiedOnDisk) {
+              releaseEstablishedClaim();
+            } else {
+              // Wallet switched or floor couldn't be written — verify the contact itself is in live disk epoch before releasing claim!
+              const liveNowEp = sharedClaimStorage?.getItem("audren_demo_pending_op_v2_epoch") ?? "";
+              const liveNowContacts = readContactsForEpoch(sharedClaimStorage, liveNowEp, {
+                includeProvisionalFloors: false,
+                includeProvisionalForSpendPkHex: recipientSpendPkHex,
+              });
+              const liveMatch = liveNowContacts.find(
+                (c) =>
+                  c.spendPkHex.toLowerCase() === recipientSpendPkHex.toLowerCase() &&
+                  c.channelSsHex.toLowerCase() === recipientChanSsHex.toLowerCase() &&
+                  c.nextCounter >= usedCounter + 1,
+              );
+              if (liveMatch) {
+                releaseEstablishedClaim();
+              } else {
+                if (claimExistsOnDisk) {
+                  shrinkContactCounterClaimForCommit({
+                    storage: sharedClaimStorage,
+                    epoch: sendOpEpoch,
+                    spendPkHex: recipientSpendPkHex,
+                    channelSsHex: recipientChanSsHex,
+                    counter: usedCounter,
+                    opId,
+                    keepPadBytes: 0,
+                  });
+                }
+                releaseClaimInFinally = false;
+              }
+            }
+          } else {
+            // Full contact record could not be persisted (quota still exhausted or session-only mode):
+            // mark `pendingCatchUpContactRef` so Restore retries saving it, surface a durable warning,
+            // and release the temporary claim ONLY if the permanent non-expiring floor already protects `usedCounter`!
+            pendingCatchUpContactRef.current = true;
+            if (floorVerifiedOnDisk) {
+              releaseEstablishedClaim();
+            } else {
+              if (claimExistsOnDisk) {
+                shrinkContactCounterClaimForCommit({
+                  storage: sharedClaimStorage,
+                  epoch: sendOpEpoch,
+                  spendPkHex: recipientSpendPkHex,
+                  channelSsHex: recipientChanSsHex,
+                  counter: usedCounter,
+                  opId,
+                  keepPadBytes: 0,
+                });
+              }
+              releaseClaimInFinally = false;
+            }
+            if (persistStorage) {
+              sendQuotaWarning =
+                "Warning: browser storage is full so this contact's updated record could not be saved to disk (the payment counter remains protected locally). Free storage space and restore/retry to save full contact metadata.";
+              setLiveError(sendQuotaWarning);
+            }
+          }
+          if (savedContacts.epochChanged) {
+            syncTabStateToEpoch(savedContacts.epoch, undefined, savedContacts.contacts);
+          } else {
+            const mergedBook = ContactChannelBook.fromJSON(
+              applyContactFloors(sharedClaimStorage, savedContacts.contacts, { includeProvisional: false }),
+            );
+            contactBookRef.current = mergedBook;
+            setContactBook(mergedBook);
+          }
+        };
+
+        try {
+          setLiveStatus("Generating post-quantum proof locally in your browser…");
+          const { prover } = await loadVerifiedProver();
+          if (sendIntentRevRef.current !== clickedSendRev) {
+            abortedForEdit = true;
+            setLiveStatus("Inputs changed before proving — nothing was submitted. Review your details and try again.");
+            return;
+          }
+          const proved = prover.prove({
+            mode: SW_MODE.SW128_DB,
+            spendSk: wallet.spendSk,
+            txAssetId: assetId,
+            cmRoot: validLiveSync.gma.cmTree.root(),
+            inputs: [
+              {
+                eph: in0.eph,
+                amount: in0.amount,
+                blind4: in0.blind4,
+                leafIdx: in0.leafIdx,
+                merkleSiblings: validLiveSync.gma.cmTree.path(in0.leafIdx),
+                isDummy: false,
+              },
+              in1
+                ? {
+                    eph: in1.eph,
+                    amount: in1.amount,
+                    blind4: in1.blind4,
+                    leafIdx: in1.leafIdx,
+                    merkleSiblings: validLiveSync.gma.cmTree.path(in1.leafIdx),
+                    isDummy: false,
+                  }
+                : randomDummyInput(),
+            ],
+            outputs: [
+              { recipientPk: e0.stealth, amount: out0, blind: e0.rawBlind },
+              { recipientPk: e1.stealth, amount: out1, blind: e1.rawBlind },
+              { recipientPk: wallet.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
+            ],
+            pubOut: 0n,
+            fee: feeAmt,
+            ctxHash,
+          });
+
+          const nf0b = proved.pubInputsBytes.subarray(32, 64);
+          const nf1b = proved.pubInputsBytes.subarray(64, 96);
+          const [w0, w1] = validLiveSync.gma.imt.preparePair(nf0b, nf1b);
+          const pid = AUDREN.programId;
+          const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, sendMint, sendDesc.tokenProgram).address;
+          const fmtAmt = formatTokenAmount(out1, sendDecimals, sendDecimals);
+
+          persistedPendingOp = {
+            operationId: opId,
+            cluster,
+            kind: "transact",
+            label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
+            mint: sendMint,
+            amountAtomic: out1.toString(),
+            destination: recipientStr || undefined,
+            gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
+            nullifier0Hex: bytesToHex(nf0b),
+            nullifier1Hex: bytesToHex(nf1b),
+            status: "uploading",
+            signatures: [],
+            createdAtMs: Date.now(),
+            updatedAtMs: Date.now(),
+          };
+          if (hasActiveWalletSwitched(seedHex)) {
+            abortedForEdit = true;
+            setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+            return;
+          }
+          sendOpEpoch = journalEpochRef.current;
+          upsertPendingOp(persistedPendingOp, sendOpEpoch);
+          if (hasActiveWalletSwitched(seedHex)) {
+            abortedForEdit = true;
+            setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+            return;
+          }
+
+          let finalSignature = "";
+          let signatures: string[] = [];
+          let slot: number | undefined;
+          let status: "confirmed" | "submitted" = "confirmed";
+
+          if (isDirect) {
+            const directRes = await runWithDirectV1Signer(
+              rpc,
+              0,
+              ({ signer: v1Signer, bufferSeed, onBufferAllocated, onTicketMinted }) =>
+                executeDirectSelfPayVault({
+                  rpc,
+                  signer: v1Signer,
+                  kind: "transact",
+                  mode: SW_MODE.SW128_DB,
+                  proofBytes: proved.proofBytes,
+                  pubInputsBytes: proved.pubInputsBytes,
+                  auxBytes: auxKem,
+                  programId: pid,
+                  bufferSeed,
+                  onBufferAllocated: (addr) => {
+                    onBufferAllocated(addr);
+                    // Require the permanent non-expiring floor to persist on disk BEFORE broadcasting settlement!
+                    // If browser storage is completely full (even after shrinking the claim), abort cleanly before
+                    // broadcasting so `runWithDirectV1Signer`'s `finally` reclaims the temporary buffer & SOL!
+                    if (recipientStr.length > 0 && reusedSavedChannel) {
+                      if (!commitPreBroadcastFloor(false, false)) {
+                        const floorAbortErr = new Error(
+                          "Browser storage is full — aborted before broadcasting private settlement so payment counters stay synchronized. Free storage space and try again.",
+                        ) as Error & { __audrenPreBroadcastAborted?: boolean };
+                        floorAbortErr.__audrenPreBroadcastAborted = true;
+                        throw floorAbortErr;
+                      }
+                      persistEstablishedCounter(false);
+                    }
+                  },
+                  onTicketMinted,
+                  onProgress: (msg) => setLiveStatus(msg),
+                  buildSettlementIx: ({ payer, bufferAddress, ticketAddress }) =>
+                    createTransactIx({
+                      executor: payer,
+                      ticket: ticketAddress,
+                      ticketOwner: payer,
+                      ledgerSeq: validLiveSync.ledgerPageSeq,
+                      buffer: nKem > 0 ? bufferAddress : undefined,
+                      kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
+                      nOut: 2,
+                      nKem,
+                      flags: TX_FLAGS.NEXT_LEDGER | (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0),
+                      memos,
+                      imtWitness0: w0,
+                      imtWitness1: w1,
+                      programId: pid,
+                    }),
+                }),
+              () =>
+                sendIntentRevRef.current !== clickedSendRev ||
+                hasActiveWalletSwitched(seedHex) ||
+                hasContactCounterConflict(),
+            );
+            finalSignature = directRes.finalSignature;
+            signatures = directRes.signatures;
+            slot = directRes.slot;
+            if (recipientStr.length > 0 && reusedSavedChannel) {
+              persistEstablishedCounter(true);
+            }
+          } else {
+            if (hasContactCounterConflict()) {
+              abortedForEdit = true;
+              upsertPendingOp({ ...persistedPendingOp, status: "cancelled_local", updatedAtMs: Date.now() }, sendOpEpoch);
+              setLiveStatus("Another tab is sending or already used this contact counter — wait a moment and click Send again.");
+              return;
+            }
+            // Write the permanent non-expiring counter floor (`provisional: true`) to disk BEFORE broadcasting to the Gateway!
+            // If the tab crashes, reloads, or switches wallets mid-relay, `usedCounter` is permanently protected forever;
+            // ONLY a definite pre-broadcast refusal (`isDefiniteGatewayPreBroadcastRefusal`) rolls it back without poisoning peers!
+            if (recipientStr.length > 0 && reusedSavedChannel) {
+              if (!commitPreBroadcastFloor(false, true)) {
+                abortedForEdit = true;
+                upsertPendingOp({ ...persistedPendingOp, status: "cancelled_local", updatedAtMs: Date.now() }, sendOpEpoch);
+                setLiveStatus(
+                  "Browser storage is full — free storage space before sending to a saved contact so payment counters stay synchronized.",
+                );
+                return;
+              }
+            }
+            const txIx = createTransactIx({
+              executor: feePayerAddr,
+              ticket: feePayerAddr,
+              ticketOwner: feePayerAddr,
+              ledgerSeq: validLiveSync.ledgerPageSeq,
+              buffer: nKem > 0 ? feePayerAddr : undefined,
+              kemSeq: nKem > 0 ? validLiveSync.kemPageSeq : undefined,
+              nOut: 2,
+              nKem,
+              flags:
+                (hasFee ? TX_FLAGS.HAS_FEE : 0) |
+                TX_FLAGS.NEXT_LEDGER |
+                (nKem > 0 ? TX_FLAGS.NEXT_KEM : 0) |
+                TX_FLAGS.KEEP_BUFFER_OPEN,
+              memos,
+              imtWitness0: w0,
+              imtWitness1: w1,
+              feeAccounts: hasFee
+                ? { vaultAta, mint: sendMint, feeAta: feeAta!, tokenProgram: sendDesc.tokenProgram }
+                : undefined,
+              programId: pid,
+            });
+            setLiveStatus(`Submitting via ${activeGatewayHost}…`);
+            try {
+              const res = await gw!.relayVault({
+                operationId: opId,
+                quoteId,
+                kind: "transact",
+                mode: SW_MODE.SW128_DB,
+                proofBase64: bytesToBase64(proved.proofBytes),
+                pubInputsBase64: bytesToBase64(proved.pubInputsBytes),
+                auxBase64: auxKem ? bytesToBase64(auxKem) : undefined,
+                settlementIxBase64: bytesToBase64(txIx.data),
+                settlementAccounts: txIx.keys,
+                ticketAccountIndex: 2,
+                bufferAccountIndex: nKem > 0 ? 7 : undefined,
+                computeUnitLimit: 350_000,
+              });
+              finalSignature = res.finalSignature ?? res.signatures[res.signatures.length - 1] ?? "";
+              signatures = res.signatures;
+              slot = res.slot;
+              status = res.status === "confirmed" ? "confirmed" : "submitted";
+              if (recipientStr.length > 0 && reusedSavedChannel) {
+                persistEstablishedCounter(status === "confirmed");
+              }
+            } catch (relayErr) {
+              if (isDefiniteGatewayPreBroadcastRefusal(relayErr)) {
+                // Confirmed pre-broadcast refusal ->
+                // 1) Revert ONLY our owned provisional floor (`0` counters burned!),
+                // 2) Release our padded claim IMMEDIATELY so tight storage quota has room to persist `cancelled_local`,
+                // 3) Mark `persistedPendingOp` as `cancelled_local` (even across a same-seed epoch flip!).
+                if (recipientStr.length > 0 && reusedSavedChannel) {
+                  revertContactChannelFloorIfOwned({
+                    storage: sharedClaimStorage,
+                    spendPkHex: recipientSpendPkHex,
+                    channelSsHex: recipientChanSsHex,
+                    expectedNextCounter: usedCounter + 1,
+                    revertToCounter: usedCounter,
+                    revertGap: prevChannelUnconfirmedGap,
+                    opId,
+                  });
+                  releaseEstablishedClaim();
+                }
+                if (persistedPendingOp) {
+                  upsertPendingOp(
+                    { ...persistedPendingOp, status: "cancelled_local", updatedAtMs: Date.now() },
+                    sendOpEpoch,
+                  );
+                }
+              } else if (recipientStr.length > 0 && reusedSavedChannel) {
+                persistEstablishedCounter(false);
+              }
+              throw relayErr;
+            }
+          }
+
+          // Record completion in pending-ops journal + receipts FIRST so a storage-quota error on contact caching
+          // can NEVER leave a confirmed Send stuck as `uploading`!
+          upsertPendingOp(
+            {
+              operationId: opId,
+              cluster,
+              kind: "transact",
+              label: recipientStr.length > 0 ? `Private payment (${fmtAmt} ${sendDesc.symbol})` : `Private split (${fmtAmt} ${sendDesc.symbol})`,
+              mint: sendMint,
+              amountAtomic: out1.toString(),
+              destination: recipientStr || undefined,
+              gatewayUrl: isDirect ? "direct" : activeGatewayUrl,
+              nullifier0Hex: bytesToHex(nf0b),
+              nullifier1Hex: bytesToHex(nf1b),
+              status,
+              signatures,
+              finalSignature,
+              slot,
+              createdAtMs: persistedPendingOp.createdAtMs,
+              updatedAtMs: Date.now(),
+            },
+            sendOpEpoch,
+          );
+          recordReceipt(
+            {
+              label:
+                recipientStr.length > 0
+                  ? `Private pay ${fmtAmt} ${sendDesc.symbol}${reusedSavedChannel ? " (saved contact)" : ""}`
+                  : `Private split ${fmtAmt} ${sendDesc.symbol} (${signatures.length} txs)`,
+              sig: finalSignature,
+              cluster,
+              status,
+              kind: "transact",
+              mint: sendMint,
+              amountAtomic: out1.toString(),
+            },
+            sendOpEpoch,
+          );
+
+          if (recipientStr.length > 0) {
+            if (reusedSavedChannel) {
+              persistEstablishedCounter(status === "confirmed");
+            } else if (status === "confirmed") {
+              // Persist a brand-new first-contact X-Wing channel STRICTLY after settlement confirms on Solana,
+              // never on unconfirmed `submitted` / `in_progress` responses!
+              advanceContactChannelFloor({
+                storage: sharedClaimStorage,
+                spendPkHex: recipientSpendPkHex,
+                channelSsHex: recipientChanSsHex,
+                nextCounter: 1,
+                unconfirmedGap: 0,
+              });
+              const draftBook = ContactChannelBook.fromJSON(sendContactBook.toJSON());
+              draftBook.save({
+                spendPkHex: recipientSpendPkHex,
+                channelSs: recipientChanSs,
+                nextCounter: 1,
+                address: recipientStr,
+              });
+              const updatedBase = draftBook.get(recipientSpendPkHex);
+              const updatedEntry: ContactChannelLike | undefined = updatedBase
+                ? { ...updatedBase, unconfirmedGap: 0 }
+                : undefined;
+              const savedContacts = saveContactsForEpoch({
+                storage: activeStorage(),
+                epoch: sendOpEpoch,
+                memoryContacts: contactBookRef.current.toJSON(),
+                updates: updatedEntry ? [updatedEntry] : [],
+              });
+              didWriteContactState = true;
+              if (savedContacts.epochChanged) {
+                syncTabStateToEpoch(savedContacts.epoch, undefined, savedContacts.contacts);
+              } else {
+                const mergedBook = ContactChannelBook.fromJSON(
+                  applyContactFloors(sharedClaimStorage, savedContacts.contacts, { includeProvisional: false }),
+                );
+                contactBookRef.current = mergedBook;
+                setContactBook(mergedBook);
+              }
+            }
+          }
+          if (status !== "confirmed") {
+            setLiveStatus(`Submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
+            return;
+          }
+          setLiveStatus("Confirmed! Updating shielded balance…");
+          await syncLiveCluster(cluster, {
+            expectedMinBundleIdx: validLiveSync.nextBundleIdx + 1n,
+            expectedSpentNfHex: bytesToHex(digestToBytes(nf0)),
+            preserveError: Boolean(sendQuotaWarning),
+          });
+          setLiveStatus(
+            `Private transfer confirmed in slot ${slot}.${out0 > 0n ? ` Private change (${formatTokenAmount(out0, sendDecimals, sendDecimals)} ${sendDesc.symbol}) returned to your Vault.` : ""}`,
+          );
+        } finally {
+          if (releaseClaimInFinally) releaseEstablishedClaim();
+        }
+      };
+
+      if (lockSpendPkHex) {
+        const lockRes = await withContactChannelLock({
+          spendPkHex: lockSpendPkHex,
+          fn: async () => {
+            // Yield 1 macrotask so any buffered Chrome/WebKit storage IPC arrives before reading `localStorage`.
+            await new Promise((r) => setTimeout(r, 0));
+            try {
+              await executeSendFlow();
+            } finally {
+              if (didWriteContactState) {
+                // Allow Chromium Mojo `localStorage` IPC to flush to sibling renderer processes before releasing the lock.
+                await new Promise((r) => setTimeout(r, 40));
+              }
+            }
+          },
+        });
+        if (!lockRes.acquired) {
+          abortedForEdit = true;
+          setLiveStatus("Another tab is currently sending to this contact — wait a moment and click Send again.");
+          return;
+        }
+      } else {
+        await executeSendFlow();
       }
-      setLiveStatus("Confirmed! Updating shielded balance…");
-      await syncLiveCluster(cluster, {
-        expectedMinBundleIdx: validLiveSync.nextBundleIdx + 1n,
-        expectedSpentNfHex: bytesToHex(digestToBytes(nf0)),
-      });
-      setLiveStatus(
-        `Private transfer confirmed in slot ${slot}.${out0 > 0n ? ` Private change (${formatTokenAmount(out0, sendDecimals, 6)} ${sendDesc.symbol}) returned to your Vault.` : ""}`,
-      );
     } catch (err) {
-      const explained = explainAudrenError(err);
-      setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
-      setLiveStatus(null);
+      const isIntentAbort = Boolean(
+        err !== null &&
+          typeof err === "object" &&
+          (err as { __audrenIntentAborted?: boolean }).__audrenIntentAborted === true,
+      );
+      const isDefinitePreBroadcastReject = Boolean(
+        err !== null &&
+          typeof err === "object" &&
+          ((err as { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected === true ||
+            (err as { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted === true),
+      );
+      const opToCancel = persistedPendingOp as PendingOperationRecord | null;
+      if ((isIntentAbort || isDefinitePreBroadcastReject) && opToCancel) {
+        upsertPendingOp({ ...opToCancel, status: "cancelled_local", updatedAtMs: Date.now() }, sendOpEpoch);
+      }
+      if (isIntentAbort) {
+        abortedForEdit = true;
+        const cleanupIncomplete = Boolean(
+          err !== null &&
+            typeof err === "object" &&
+            (err as { __audrenCleanupIncomplete?: boolean }).__audrenCleanupIncomplete === true,
+        );
+        if (!cleanupIncomplete) {
+          setLiveError(null);
+          setLiveStatus(err instanceof Error ? err.message : "Inputs changed before wallet approval — nothing was submitted.");
+        } else {
+          setLiveStatus(
+            "Inputs changed before submitting proof — proof was not submitted; use the recovery banner above to reclaim your temporary SOL deposit.",
+          );
+        }
+      } else {
+        clickFailed = true;
+        const explained = explainAudrenError(err);
+        setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
+        setLiveStatus(null);
+      }
     } finally {
+      txBusyRef.current = false;
+      if (sendOwnedSeq !== null && sendQuoteSeqRef.current === sendOwnedSeq) {
+        setQuotingFee(false);
+      }
+      if (
+        abortedForEdit ||
+        sendIntentRevRef.current !== clickedSendRev ||
+        (clickFailed && (!activeSendFeePreview || sendPreviewInvalidated))
+      ) {
+        setQuoteRefreshTick((t) => t + 1);
+      }
       setTxBusy(false);
     }
   }
@@ -2841,21 +5039,41 @@ export function DemoExperience() {
       setLiveError("Enter a destination Solana address (works even for a fresh wallet with 0 SOL).");
       return;
     }
-    if (dst.startsWith("aud1") || dst.startsWith("audpq1")) {
+    if (isValidAudrenAddress(dst) || (dst.length > 44 && /^aud(?:pq)?1/i.test(dst))) {
       setLiveError("That looks like a private Audren address — switch to the Send tab for private recipient payments.");
       return;
     }
+    if (!isValidSolanaPubkey(dst)) {
+      setLiveError("Enter a valid 32-byte Base58 destination Solana address.");
+      return;
+    }
+    txBusyRef.current = true;
     setTxBusy(true);
     setLiveError(null);
     const isDirect = submissionMode === "direct";
     setLiveStatus(isDirect ? "Planning direct self-pay withdrawal…" : `Planning payout & quoting fee from ${activeGatewayHost}…`);
     const opId = createOperationId("exit");
+    const clickedExitRev = exitIntentRevRef.current;
+    let exitOwnedSeq: number | null = ++exitQuoteSeqRef.current;
+    let abortedForEdit = false;
+    let clickFailed = false;
+    let exitPreviewInvalidated = false;
+    let persistedPendingOp: PendingOperationRecord | null = null;
+    // Capture the operation epoch BEFORE any async RPC/proving work so a pre-restore click
+    // can NEVER cross into a backup restored during preparation!
+    let exitOpEpoch = adoptLatestJournalEpoch();
+    if (seedHexRef.current.toLowerCase() !== seedHex.toLowerCase()) {
+      txBusyRef.current = false;
+      setTxBusy(false);
+      setLiveStatus("Another browser tab switched wallets — syncing the active wallet now. Review your balance and try again.");
+      return;
+    }
     try {
       const rpc = new SolanaRpcClient(rpcUrlForCluster(cluster));
       const pid = AUDREN.programId;
       const assetId = deriveAssetIdKb(exitMint);
       const unwrapSol = exitMint === WSOL_MINT;
-      const requestedAtomic = exitAmountInput.trim() ? parseTokenAmount(exitAmountInput, exitDecimals) : null;
+      const requestedAtomic = exitAmountInput.trim() ? parseStrictWebAmount(exitAmountInput, exitDecimals) : null;
       if (requestedAtomic !== null && requestedAtomic <= 0n) {
         throw new Error(`Enter a valid ${exitDesc.symbol} amount greater than 0.`);
       }
@@ -2873,8 +5091,10 @@ export function DemoExperience() {
         syncMetaRef.current.programId === pid
           ? syncCursorRef.current
           : null;
+      const isImmutableExitMint =
+        unwrapSol || getWellKnownTokens(cluster).some((t) => t.mint === exitMint);
       const shouldRefreshMintDesc =
-        !unwrapSol && (exitDesc.isToken2022 || Boolean(exitDesc.transferFeeEpochUnknown) || !mintRegistry[exitMint]);
+        !unwrapSol && (!isImmutableExitMint || exitDesc.isToken2022 || Boolean(exitDesc.transferFeeEpochUnknown));
       const [freshSynced, initialAtaAccs, liveMintDesc] = await Promise.all([
         GmaLedgerState.syncIncrementalFromRpc(prevCursor, rpc, pid, "confirmed"),
         !unwrapSol ? rpc.getMultipleAccountsRich([destAta, escrowInAta], "confirmed") : Promise.resolve(null),
@@ -2887,26 +5107,30 @@ export function DemoExperience() {
       const freshPauseState =
         freshSynced.poolData.length > POOL_OFF.PAUSED ? freshSynced.poolData[POOL_OFF.PAUSED] : 0;
       const freshDesc = liveMintDesc;
+      if (exitIntentRevRef.current !== clickedExitRev) {
+        abortedForEdit = true;
+        setLiveStatus("Inputs changed while preparing withdrawal — nothing was submitted. Review your details and try again.");
+        return;
+      }
       if (freshDesc !== exitDesc) {
         setMintRegistry((prev) => ({ ...prev, [exitMint]: freshDesc }));
       }
       if (freshDesc.unsupportedReason) {
         throw new Error(freshDesc.unsupportedReason);
       }
-      let ataAccs = initialAtaAccs;
-      if (!unwrapSol && freshDesc.tokenProgram !== exitDesc.tokenProgram) {
-        destAta = associatedTokenAddress(dst, exitMint, freshDesc.tokenProgram).address;
-        escrowInAta = associatedTokenAddress(escrowPda(pid, 0).address, exitMint, freshDesc.tokenProgram).address;
-        ataAccs = await rpc.getMultipleAccountsRich([destAta, escrowInAta], "confirmed");
+      if (freshDesc.decimals !== exitDecimals || freshDesc.tokenProgram !== exitDesc.tokenProgram) {
+        exitPreviewInvalidated = true;
+        clickFailed = true;
+        setResolvedExitPreview(null);
+        setLiveError(
+          `Live on-chain mint metadata updated for ${freshDesc.symbol} (${freshDesc.decimals !== exitDecimals ? `decimals ${exitDecimals} → ${freshDesc.decimals}` : "token program updated"}). Review the updated withdrawal amount and click Withdraw again to confirm.`,
+        );
+        setLiveStatus("Mint decimals/program refreshed — review the exact amount below, then click Withdraw again to confirm.");
+        return;
       }
+      const ataAccs = initialAtaAccs;
       const finalDecimals = freshDesc.decimals;
-      const finalRequestedAtomic =
-        exitAmountInput.trim() && finalDecimals !== exitDecimals
-          ? parseTokenAmount(exitAmountInput, finalDecimals)
-          : requestedAtomic;
-      if (finalRequestedAtomic !== null && finalRequestedAtomic <= 0n) {
-        throw new Error(`Enter a valid ${freshDesc.symbol} amount greater than 0.`);
-      }
+      const finalRequestedAtomic = requestedAtomic;
 
       // Recover across the FULL tracked mint + Classic SPL card-mint sets (matching `syncLiveCluster`) so:
       // 1) mixed wallets (SOL + SPL/T22) never misattribute WSOL notes to `exitMint` or duplicate SOL in state, and
@@ -2935,6 +5159,14 @@ export function DemoExperience() {
       });
 
       if (
+        freshNotesKey !== currentExitNotesKey ||
+        freshPauseState !== validLiveSync.poolPauseState ||
+        freshTransferFeeKey !== currentExitTransferFeeKey
+      ) {
+        exitPreviewInvalidated = true;
+      }
+
+      if (
         freshPauseState !== validLiveSync.poolPauseState ||
         freshSynced.nextBundleIdx !== validLiveSync.nextBundleIdx ||
         freshNotesKey !== currentExitNotesKey
@@ -2961,7 +5193,12 @@ export function DemoExperience() {
           `No unspent shielded ${freshDesc.symbol} notes remain on-chain after refreshing pool state.`,
         );
       }
-      const targetAmt = finalRequestedAtomic ?? freshExitNotes[0].amount;
+      const targetAmt = finalRequestedAtomic ?? defaultFullExitTarget(freshExitNotes);
+      if (targetAmt === null || targetAmt <= 0n) {
+        throw new Error(
+          `No unspent shielded ${freshDesc.symbol} notes remain on-chain after refreshing pool state.`,
+        );
+      }
       const dstAtaMissing = !unwrapSol && ataAccs !== null && ataAccs[0] === null;
       const escrowAtaMissing = !unwrapSol && ataAccs !== null && ataAccs[1] === null;
 
@@ -2970,6 +5207,11 @@ export function DemoExperience() {
       if (!isDirect) {
         gw = new AudrenGatewayClient(activeGatewayUrl);
         const info = await gw.info();
+        if (exitIntentRevRef.current !== clickedExitRev) {
+          abortedForEdit = true;
+          setLiveStatus("Inputs changed while preparing withdrawal — nothing was submitted. Review your details and try again.");
+          return;
+        }
         feePayerAddr = info.feePayer;
       }
 
@@ -2983,6 +5225,8 @@ export function DemoExperience() {
         notesKey: freshNotesKey,
         poolPauseState: freshPauseState,
         transferFeeKey: freshTransferFeeKey,
+        decimals: freshDesc.decimals,
+        tokenProgram: freshDesc.tokenProgram,
       };
 
       // Reuse the displayed preview quote ONLY when fresh on-chain notes, pool pause state, Token-2022 fee config,
@@ -3031,13 +5275,25 @@ export function DemoExperience() {
         previewPlan: activeExitPlan,
         freshPlan: resolved,
         isDirect,
+        expectedTargetAmt: currentExitTargetAmt,
         format: { decimals: finalDecimals, symbol: freshDesc.symbol },
       });
+      if (exitIntentRevRef.current !== clickedExitRev) {
+        abortedForEdit = true;
+        setLiveStatus("Inputs changed while fetching quote — nothing was submitted. Review your details and try again.");
+        return;
+      }
       if (execCheck.status === "blocked") {
+        exitOwnedSeq = ++exitQuoteSeqRef.current;
+        setQuotingFee(false);
+        setQuoteError(null);
         setResolvedExitPreview({ ...freshCtx, plan: execCheck.plan });
         throw new Error(execCheck.reason);
       }
       if (execCheck.status === "reconfirm") {
+        exitOwnedSeq = ++exitQuoteSeqRef.current;
+        setQuotingFee(false);
+        setQuoteError(null);
         setResolvedExitPreview({ ...freshCtx, plan: execCheck.freshPlan });
         setLiveError(execCheck.reason);
         setLiveStatus("Withdrawal preview updated — review the new route/fee/net payout below and click Withdraw again to confirm.");
@@ -3076,6 +5332,11 @@ export function DemoExperience() {
 
         setLiveStatus("Generating post-quantum exit proof locally in WebAssembly…");
         const { prover } = await loadVerifiedProver();
+        if (exitIntentRevRef.current !== clickedExitRev) {
+          abortedForEdit = true;
+          setLiveStatus("Inputs changed before proving — nothing was submitted. Review your details and try again.");
+          return;
+        }
         const proved = prover.prove({
           mode: SW_MODE.SW128_DB,
           spendSk: wallet.spendSk,
@@ -3115,9 +5376,9 @@ export function DemoExperience() {
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
         const [w0, w1] = freshGma.imt.preparePair(nf0, nf1);
         const vaultAta = associatedTokenAddress(vaultAuthPda(pid).address, exitMint, freshDesc.tokenProgram).address;
-        const fmtAmt = formatTokenAmount(pubOutNet, finalDecimals, 6);
+        const fmtAmt = formatTokenAmount(pubOutNet, finalDecimals, finalDecimals);
 
-        upsertPendingOp({
+        persistedPendingOp = {
           operationId: opId,
           cluster,
           kind: "exit",
@@ -3132,9 +5393,22 @@ export function DemoExperience() {
           signatures: [],
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
-        });
+        };
+        if (hasActiveWalletSwitched(seedHex)) {
+          abortedForEdit = true;
+          setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+          return;
+        }
+        exitOpEpoch = journalEpochRef.current;
+        upsertPendingOp(persistedPendingOp, exitOpEpoch);
+        if (hasActiveWalletSwitched(seedHex)) {
+          abortedForEdit = true;
+          setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+          return;
+        }
 
         let finalSignature = "";
+        let signatures: string[] = [];
         let slot: number | undefined;
         let st: "confirmed" | "submitted" = "confirmed";
 
@@ -3188,8 +5462,10 @@ export function DemoExperience() {
                     programId: pid,
                   }),
               }),
+            () => exitIntentRevRef.current !== clickedExitRev || hasActiveWalletSwitched(seedHex),
           );
           finalSignature = directRes.finalSignature;
+          signatures = directRes.signatures;
           slot = directRes.slot;
         } else {
           const exitIx = createExitIx({
@@ -3232,19 +5508,34 @@ export function DemoExperience() {
             computeUnitLimit: 1_400_000,
           });
           finalSignature = res.finalSignature ?? res.signatures[res.signatures.length - 1] ?? "";
+          signatures = res.signatures;
           slot = res.slot;
           st = res.status === "confirmed" ? "confirmed" : "submitted";
         }
 
-        recordReceipt({
-          label: `Exit ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
-          sig: finalSignature,
-          cluster,
-          status: st,
-          kind: "exit",
-          mint: exitMint,
-          amountAtomic: pubOutNet.toString(),
-        });
+        upsertPendingOp(
+          {
+            ...persistedPendingOp,
+            status: st,
+            signatures,
+            finalSignature,
+            slot,
+            updatedAtMs: Date.now(),
+          },
+          exitOpEpoch,
+        );
+        recordReceipt(
+          {
+            label: `Exit ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? " net" : ""}`,
+            sig: finalSignature,
+            cluster,
+            status: st,
+            kind: "exit",
+            mint: exitMint,
+            amountAtomic: pubOutNet.toString(),
+          },
+          exitOpEpoch,
+        );
         if (st !== "confirmed") {
           setLiveStatus(`Exit submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
           return;
@@ -3252,7 +5543,7 @@ export function DemoExperience() {
         setLiveStatus("Exit confirmed! Updating shielded balance…");
         await syncLiveCluster(cluster, { expectedSpentNfHex: bytesToHex(nf0) });
         setLiveStatus(
-          `Exited ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, finalDecimals, 6)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
+          `Exited ${fmtAmt} ${freshDesc.symbol}${exitT22Fee > 0n ? ` net (after ${formatTokenAmount(exitT22Fee, finalDecimals, finalDecimals)} Token-2022 transfer fee)` : ""} to ${shortHash(dst, 6, 4)} (slot ${slot}).`,
         );
       } else {
         // Exact-Amount Partial Withdrawal with Private Change via `0x0A ExecViaEscrow (ZERO_OUTPUT)`!
@@ -3303,13 +5594,18 @@ export function DemoExperience() {
 
         setLiveStatus("Generating post-quantum proof (exact payout + private change)…");
         const { prover } = await loadVerifiedProver();
+        if (exitIntentRevRef.current !== clickedExitRev) {
+          abortedForEdit = true;
+          setLiveStatus("Inputs changed before proving — nothing was submitted. Review your details and try again.");
+          return;
+        }
         const proved = prover.prove(prepared.proveParams);
         const nf0 = proved.pubInputsBytes.subarray(32, 64);
         const nf1 = proved.pubInputsBytes.subarray(64, 96);
-        const fmtOut = formatTokenAmount(prepared.recipientNetAmount, finalDecimals, 6);
-        const fmtChg = formatTokenAmount(prepared.privateChange, finalDecimals, 6);
+        const fmtOut = formatTokenAmount(prepared.recipientNetAmount, finalDecimals, finalDecimals);
+        const fmtChg = formatTokenAmount(prepared.privateChange, finalDecimals, finalDecimals);
 
-        upsertPendingOp({
+        persistedPendingOp = {
           operationId: opId,
           cluster,
           kind: "one_way_payout",
@@ -3324,9 +5620,22 @@ export function DemoExperience() {
           signatures: [],
           createdAtMs: Date.now(),
           updatedAtMs: Date.now(),
-        });
+        };
+        if (hasActiveWalletSwitched(seedHex)) {
+          abortedForEdit = true;
+          setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+          return;
+        }
+        exitOpEpoch = journalEpochRef.current;
+        upsertPendingOp(persistedPendingOp, exitOpEpoch);
+        if (hasActiveWalletSwitched(seedHex)) {
+          abortedForEdit = true;
+          setLiveStatus("Another browser tab switched wallets — nothing was submitted. Syncing the active wallet now.");
+          return;
+        }
 
         let finalSignature = "";
+        let signatures: string[] = [];
         let slot: number | undefined;
         let st: "confirmed" | "submitted" = "confirmed";
 
@@ -3389,8 +5698,10 @@ export function DemoExperience() {
                 },
               });
             },
+            () => exitIntentRevRef.current !== clickedExitRev || hasActiveWalletSwitched(seedHex),
           );
           finalSignature = directRes.finalSignature;
+          signatures = directRes.signatures;
           slot = directRes.slot;
         } else {
           const escrowIx = prepared.buildSettlementIx(proved);
@@ -3409,19 +5720,34 @@ export function DemoExperience() {
             computeUnitLimit: 450_000,
           });
           finalSignature = res.finalSignature ?? res.signatures[res.signatures.length - 1] ?? "";
+          signatures = res.signatures;
           slot = res.slot;
           st = res.status === "confirmed" ? "confirmed" : "submitted";
         }
 
-        recordReceipt({
-          label: `Withdraw ${fmtOut} ${freshDesc.symbol} (+${fmtChg} change)`,
-          sig: finalSignature,
-          cluster,
-          status: st,
-          kind: "one_way_payout",
-          mint: exitMint,
-          amountAtomic: prepared.recipientNetAmount.toString(),
-        });
+        upsertPendingOp(
+          {
+            ...persistedPendingOp,
+            status: st,
+            signatures,
+            finalSignature,
+            slot,
+            updatedAtMs: Date.now(),
+          },
+          exitOpEpoch,
+        );
+        recordReceipt(
+          {
+            label: `Withdraw ${fmtOut} ${freshDesc.symbol} (+${fmtChg} change)`,
+            sig: finalSignature,
+            cluster,
+            status: st,
+            kind: "one_way_payout",
+            mint: exitMint,
+            amountAtomic: prepared.recipientNetAmount.toString(),
+          },
+          exitOpEpoch,
+        );
         if (st !== "confirmed") {
           setLiveStatus(`Payout submitted (${shortHash(finalSignature, 10, 8)}); confirming on Solana…`);
           return;
@@ -3436,10 +5762,53 @@ export function DemoExperience() {
         );
       }
     } catch (err) {
-      const explained = explainAudrenError(err);
-      setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
-      setLiveStatus(null);
+      const isIntentAbort = Boolean(
+        err !== null &&
+          typeof err === "object" &&
+          (err as { __audrenIntentAborted?: boolean }).__audrenIntentAborted === true,
+      );
+      const isDefinitePreBroadcastReject = Boolean(
+        err !== null &&
+          typeof err === "object" &&
+          ((err as { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected === true ||
+            (err as { __audrenPreBroadcastAborted?: boolean }).__audrenPreBroadcastAborted === true),
+      );
+      if ((isIntentAbort || isDefinitePreBroadcastReject) && persistedPendingOp) {
+        upsertPendingOp({ ...persistedPendingOp, status: "cancelled_local", updatedAtMs: Date.now() }, exitOpEpoch);
+      }
+      if (isIntentAbort) {
+        abortedForEdit = true;
+        const cleanupIncomplete = Boolean(
+          err !== null &&
+            typeof err === "object" &&
+            (err as { __audrenCleanupIncomplete?: boolean }).__audrenCleanupIncomplete === true,
+        );
+        if (!cleanupIncomplete) {
+          setLiveError(null);
+          setLiveStatus(err instanceof Error ? err.message : "Inputs changed before wallet approval — nothing was submitted.");
+        } else {
+          setLiveStatus(
+            "Inputs changed before submitting proof — proof was not submitted; use the recovery banner above to reclaim your temporary SOL deposit.",
+          );
+        }
+      } else {
+        clickFailed = true;
+        const explained = explainAudrenError(err);
+        setLiveError(`${explained.title}: ${explained.explanation} ${explained.nextAction}`);
+        setLiveStatus(null);
+      }
     } finally {
+      txBusyRef.current = false;
+      if (exitOwnedSeq !== null && exitQuoteSeqRef.current === exitOwnedSeq) {
+        setQuotingFee(false);
+      }
+      if (
+        abortedForEdit ||
+        exitIntentRevRef.current !== clickedExitRev ||
+        (clickFailed && (!activeExitPlan || exitPreviewInvalidated))
+      ) {
+        setQuoteRefreshTick((t) => t + 1);
+      }
       setTxBusy(false);
     }
   }
@@ -3497,34 +5866,105 @@ export function DemoExperience() {
     }
   }
 
-  function runSpendingCardTap() {
-    const w = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+  async function runSpendingCardTap() {
+    const startSeedHex = seedHexRef.current.toLowerCase();
+    if (hasActiveWalletSwitched(startSeedHex)) {
+      setLiveStatus("Another browser tab switched wallets — synced to the active wallet. Click Tap again to sign.");
+      return;
+    }
+    const w = AudrenWallet.fromSeed(parseSeedHex(startSeedHex));
     const card = w.deriveSpendingCard(0n);
     const pda = cardPda(AUDREN.programId, card.lmsRoot, card.lmsI, card.recHash).address;
     const cardAta = associatedTokenAddress(pda, USDC_MINT).address;
     const merchantAta = associatedTokenAddress(AUDREN.programId, USDC_MINT).address;
-    const q = Math.max(cardState ? cardState.q + 1 : 0, cardNextIndexMap[pda] ?? 0);
-    const msg = buildCardPayMessage(pda, cardAta, merchantAta, 5_000_000n);
-    const sig = card.keypair.sign(q, msg);
-    const sigValid = verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig);
-    const tampered = buildCardPayMessage(pda, cardAta, merchantAta, 500_000_000n);
-    const tamperRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q, tampered, sig);
-    const replayRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q + 1, msg, sig);
-    setCardNextIndexMap((prev) => {
-      const next = { ...prev, [pda]: q + 1 };
-      if (typeof window !== "undefined") window.localStorage.setItem("audren_demo_card_indices_v1", JSON.stringify(next));
-      return next;
-    });
-    setCardState({
+    const sharedCardStorage = getSafeLocalStorage();
+    const lockRes = await withCardTapLock({
       cardPda: pda,
-      lmsRootHex: bytesToHex(card.lmsRoot),
-      q,
-      sigLen: sig.length,
-      sigValid,
-      tamperRejected,
-      replayRejected,
-      coffeeUsdc: "$5.00 USDC",
+      fn: () => {
+        if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
+          setLiveStatus("Another browser tab switched wallets — synced to the active wallet. Click Tap again to sign.");
+          return;
+        }
+        const minIndex = Math.max(
+          cardState && cardState.cardPda === pda ? cardState.q + 1 : 0,
+          cardNextIndexMapRef.current[pda] ?? 0,
+          readCardFloor(sharedCardStorage, pda),
+        );
+        // Reserve an exclusive one-time LMS index AND persist the permanent `cardFloor` BEFORE signing,
+        // so concurrent tabs/workers NEVER double-sign an LMS index and quota failures fail closed!
+        const tapOpId = createOperationId("card");
+        const reservation = reserveCardTapIndex({
+          storage: sharedCardStorage,
+          cardPda: pda,
+          minIndex,
+          opId: tapOpId,
+        });
+        if (!reservation.reserved) {
+          setLiveError(
+            reservation.reason === "storage_full"
+              ? "Browser storage is full — free storage space before signing another one-time Spending Card tap."
+              : reservation.reason === "storage_unavailable"
+                ? "Browser storage is unavailable — enable site storage before signing a one-time Spending Card tap so one-time keys are never reused."
+                : reservation.reason === "exhausted"
+                  ? "This Spending Card reached its 1,024 one-time LMS signature limit — derive a new Spending Card."
+                  : "Another tab is currently tapping this Spending Card — wait a moment and click Tap again.",
+          );
+          return;
+        }
+        setLiveError(null);
+        const q = reservation.index;
+        const msg = buildCardPayMessage(pda, cardAta, merchantAta, 5_000_000n);
+        const sig = card.keypair.sign(q, msg);
+        const sigValid = verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig);
+        const tampered = buildCardPayMessage(pda, cardAta, merchantAta, 500_000_000n);
+        const tamperRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q, tampered, sig);
+        const replayRejected = !verifyLmsH10(card.lmsRoot, card.lmsI, q + 1, msg, sig);
+        const nextCardMap = { ...cardNextIndexMapRef.current, [pda]: q + 1 };
+        cardNextIndexMapRef.current = nextCardMap;
+        setCardNextIndexMap(nextCardMap);
+        const cardStorage = activeStorage();
+        if (cardStorage) {
+          let persistedOk = false;
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            const savedCards = saveCardsForEpoch({
+              storage: cardStorage,
+              epoch: journalEpochRef.current,
+              cards: { ...cardNextIndexMapRef.current, [pda]: q + 1 },
+            });
+            if (savedCards.epochChanged) {
+              const adopted = syncTabStateToEpoch(savedCards.epoch);
+              if (adopted.seedChanged) {
+                // Another tab switched to a different wallet mid-tap: abort without stamping stale `cardState`!
+                return;
+              }
+              continue;
+            }
+            if (savedCards.persisted) {
+              cardNextIndexMapRef.current = savedCards.cards;
+              setCardNextIndexMap(savedCards.cards);
+              persistedOk = true;
+            }
+            break;
+          }
+          pendingCardPersistRef.current = !persistedOk;
+        } else {
+          pendingCardPersistRef.current = true;
+        }
+        setCardState({
+          cardPda: pda,
+          lmsRootHex: bytesToHex(card.lmsRoot),
+          q,
+          sigLen: sig.length,
+          sigValid,
+          tamperRejected,
+          replayRejected,
+          coffeeUsdc: "$5.00 USDC",
+        });
+      },
     });
+    if (!lockRes.acquired) {
+      setLiveError("Another tab is currently tapping this Spending Card — wait a moment and click Tap again.");
+    }
   }
 
   function runContactChannelDemo() {
@@ -3685,15 +6125,23 @@ export function DemoExperience() {
   }
 
   async function runApprovePermissionAndProve() {
+    const startSeedHex = seedHexRef.current.toLowerCase();
+    if (hasActiveWalletSwitched(startSeedHex)) {
+      setPermError("Another browser tab switched wallets — synced to the active wallet. Click Approve again.");
+      return;
+    }
     setPermBusy(true);
-    setLiveError(null);
+    setPermError(null);
     try {
       const { prover } = await loadVerifiedProver();
-      const w = AudrenWallet.fromSeed(parseSeedHex(seedHex));
+      if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
+        return;
+      }
+      const w = AudrenWallet.fromSeed(parseSeedHex(startSeedHex));
       const desc = activeDescriptor;
       const mint = activeMint;
       const aid = deriveAssetIdKb(mint);
-      const minAtomic = parseTokenAmount(permMinInput || "1", desc.decimals);
+      const minAtomic = parseStrictWebAmount(permMinInput, desc.decimals);
       if (minAtomic <= 0n) throw new Error("Minimum threshold must be greater than 0.");
 
       // Prefer REAL Vault notes + REAL verified pool roots whenever the user holds >= threshold in this asset!
@@ -3804,11 +6252,23 @@ export function DemoExperience() {
                   ? 30
                   : 1;
 
-      const controller = savedPermState
-        ? WalletPermissionController.importState(savedPermState.controller)
+      // Re-verify active wallet AFTER any async slot fetch and BEFORE reading/writing permission state!
+      if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
+        return;
+      }
+      const permStoragePre = activeStorage();
+      const diskPermPre = permStoragePre
+        ? readPermsForEpoch<{
+            controller: ReturnType<WalletPermissionController["exportState"]>;
+            verifier: ReturnType<PermissionProofVerifier["exportState"]>;
+          }>(permStoragePre, journalEpochRef.current)
+        : null;
+      const basePermState = mergePermissionStates(diskPermPre, savedPermStateRef.current);
+      const controller = basePermState
+        ? WalletPermissionController.importState(basePermState.controller)
         : new WalletPermissionController();
-      const verifier = savedPermState
-        ? PermissionProofVerifier.importState(savedPermState.verifier)
+      const verifier = basePermState
+        ? PermissionProofVerifier.importState(basePermState.verifier)
         : new PermissionProofVerifier();
       const grant = controller.approveGrant({
         cluster,
@@ -3870,12 +6330,27 @@ export function DemoExperience() {
       });
 
       const challengeHex = bytesToHex(computePermissionChallenge(grant, req));
-      const nextPermSaved = { controller: controller.exportState(), verifier: verifier.exportState() };
-      setSavedPermState(nextPermSaved);
-      if (typeof window !== "undefined") {
-        window.localStorage.setItem("audren_demo_permissions_v1", JSON.stringify(nextPermSaved));
+      // Final active-wallet check right before mutating state or disk so an async approval from Wallet A
+      // can NEVER land in Wallet B's state, epoch storage, or backup!
+      if (seedHexRef.current.toLowerCase() !== startSeedHex || hasActiveWalletSwitched(startSeedHex)) {
+        return;
       }
-      setPermSession({
+      const nextPermSaved = { controller: controller.exportState(), verifier: verifier.exportState() };
+      const permStorage = activeStorage();
+      let persistedPermState = nextPermSaved;
+      if (permStorage) {
+        const diskBeforeWrite = readPermsForEpoch<typeof nextPermSaved>(permStorage, journalEpochRef.current);
+        persistedPermState = mergePermissionStates(diskBeforeWrite, nextPermSaved) ?? nextPermSaved;
+        writePermsForEpoch({
+          storage: permStorage,
+          epoch: journalEpochRef.current,
+          perms: persistedPermState,
+          expectedSeedHex: startSeedHex,
+        });
+      }
+      savedPermStateRef.current = persistedPermState;
+      setSavedPermState(persistedPermState);
+      const nextPermSessionObj = {
         grantIdHex: bytesToHex(grant.grantId),
         challengeHex,
         proveMs,
@@ -3892,55 +6367,69 @@ export function DemoExperience() {
         spentNf0,
         imt,
         presentation: ans.presentation,
-      });
+      };
+      permSessionRef.current = nextPermSessionObj;
+      setPermSession(nextPermSessionObj);
     } catch (err) {
-      setLiveError(err instanceof Error ? err.message : String(err));
+      if (seedHexRef.current.toLowerCase() === startSeedHex && !hasActiveWalletSwitched(startSeedHex)) {
+        setPermError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setPermBusy(false);
     }
   }
 
   async function runPermAdversarialCheck(kind: "replay" | "expiry" | "recipient" | "spend" | "revoke") {
-    if (!permSession) return;
+    const startSess = permSessionRef.current;
+    if (!startSess) return;
+    const startSeedHex = seedHexRef.current.toLowerCase();
+    if (hasActiveWalletSwitched(startSeedHex)) return;
     const { prover } = await loadVerifiedProver();
-    const g = permSession.controller.getGrant(permSession.grantId)!;
+    if (
+      seedHexRef.current.toLowerCase() !== startSeedHex ||
+      permSessionRef.current !== startSess ||
+      hasActiveWalletSwitched(startSeedHex)
+    ) {
+      return;
+    }
+    const g = startSess.controller.getGrant(startSess.grantId)!;
     let label = "";
     let outcome = "";
     let ok = false;
-    let revoked = permSession.revoked;
+    let revoked = startSess.revoked;
 
     if (kind === "replay") {
-      const r = permSession.verifier.verifyPresentation({
-        presentation: permSession.presentation,
+      const r = startSess.verifier.verifyPresentation({
+        presentation: startSess.presentation,
         prover,
         expectedRecipient: g.recipient,
         expectedPurpose: g.purpose,
-        nowSec: permSession.nowSec + 3,
-        trustedSnapshot: permSession.snapshot,
+        nowSec: startSess.nowSec + 3,
+        trustedSnapshot: startSess.snapshot,
       });
       label = "Replay (2nd use of same single-use proof)";
       outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
       ok = !r.ok;
     } else if (kind === "expiry") {
-      const r = permSession.verifier.verifyPresentation({
-        presentation: permSession.presentation,
+      const r = startSess.verifier.verifyPresentation({
+        presentation: startSess.presentation,
         prover,
         expectedRecipient: g.recipient,
         expectedPurpose: g.purpose,
-        nowSec: permSession.nowSec + permTtlSec + 5,
-        trustedSnapshot: permSession.snapshot,
+        nowSec: startSess.nowSec + permTtlSec + 5,
+        trustedSnapshot: startSess.snapshot,
       });
       label = `Fast-forward past ${permTtlSec}s proof validity`;
       outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
       ok = !r.ok;
     } else if (kind === "recipient") {
-      const r = permSession.verifier.verifyPresentation({
-        presentation: permSession.presentation,
+      const r = startSess.verifier.verifyPresentation({
+        presentation: startSess.presentation,
         prover,
         expectedRecipient: "Unauthorized Desk",
         expectedPurpose: g.purpose,
-        nowSec: permSession.nowSec + 2,
-        trustedSnapshot: permSession.snapshot,
+        nowSec: startSess.nowSec + 2,
+        trustedSnapshot: startSess.snapshot,
       });
       label = 'Different recipient ("Unauthorized Desk")';
       outcome = r.ok ? "Unexpectedly accepted" : `Rejected (${r.code}) ✓`;
@@ -3948,37 +6437,84 @@ export function DemoExperience() {
     } else if (kind === "spend") {
       const imtAfter = new IndexedNullifierTree();
       for (let i = 0; i < 64; i++) imtAfter.insert(sha256(new Uint8Array([0x63, i])));
-      imtAfter.insert(permSession.spentNf0);
+      imtAfter.insert(startSess.spentNf0);
       const res = verifyMode3ThresholdProof({
         prover,
-        proof: permSession.presentation.proof,
-        expectedCmRoot: permSession.snapshot.cmRoot,
+        proof: startSess.presentation.proof,
+        expectedCmRoot: startSess.snapshot.cmRoot,
         expectedNfRoot: imtAfter.root(),
       });
       label = "Underlying funds spent (checked against updated state)";
       outcome = res.ok ? "Unexpectedly accepted" : "Rejected (spent in IMT) ✓";
       ok = !res.ok;
     } else if (kind === "revoke") {
-      permSession.controller.revokeGrant(permSession.grantId, permSession.nowSec + 10);
-      permSession.verifier.revokeGrant(permSession.grantId, permSession.nowSec + 10);
-      const nextReq = permSession.verifier.issueRequest({
-        grantId: permSession.grantId,
-        nowSec: permSession.nowSec + 86_400,
-        snapshot: permSession.snapshot,
+      // Stage revocation on cloned controller/verifier FIRST and persist durably BEFORE mutating live
+      // session or displaying `Revoked` so full storage quota fails closed honestly!
+      const revokeTs = startSess.nowSec + 10;
+      const clonedCtrl = WalletPermissionController.importState(startSess.controller.exportState());
+      const clonedVer = PermissionProofVerifier.importState(startSess.verifier.exportState());
+      clonedCtrl.revokeGrant(startSess.grantId, revokeTs);
+      clonedVer.revokeGrant(startSess.grantId, revokeTs);
+      const revokedDraft = {
+        controller: clonedCtrl.exportState(),
+        verifier: clonedVer.exportState(),
+      };
+      const permStorage = activeStorage();
+      const grantIdHex = bytesToHex(startSess.grantId);
+      if (permStorage) {
+        // Persist the requested revocation's permanent tombstone FIRST (before any epoch per-grant write)
+        // so the user's clicked revocation always claims the first available quota slot!
+        const persistedTombstone = writePermissionRevocation(permStorage, grantIdHex, revokeTs);
+        if (!persistedTombstone) {
+          setPermError(
+            "Browser storage is full — this revocation could not be saved to disk. Free browser storage space and click Revoke permission again.",
+          );
+          return;
+        }
+      } else {
+        // Session-only mode: still best-effort persist the global revocation tombstone if storage is writable!
+        const globalLs = getSafeLocalStorage();
+        if (globalLs) writePermissionRevocation(globalLs, grantIdHex, revokeTs);
+      }
+      const mergedRevoked = permStorage
+        ? (mergePermissionStates(
+            readPermsForEpoch<typeof revokedDraft>(permStorage, journalEpochRef.current),
+            revokedDraft,
+          ) ?? revokedDraft)
+        : (mergePermissionStates(savedPermStateRef.current, revokedDraft) ?? revokedDraft);
+      if (permStorage) {
+        writePermsForEpoch({
+          storage: permStorage,
+          epoch: journalEpochRef.current,
+          perms: mergedRevoked,
+          expectedSeedHex: startSeedHex,
+        });
+      }
+      setPermError(null);
+      startSess.controller.revokeGrant(startSess.grantId, revokeTs);
+      startSess.verifier.revokeGrant(startSess.grantId, revokeTs);
+      const nextReq = startSess.verifier.issueRequest({
+        grantId: startSess.grantId,
+        nowSec: startSess.nowSec + 86_400,
+        snapshot: startSess.snapshot,
       });
-      const r = permSession.controller.canAnswer({
-        grantId: permSession.grantId,
+      const r = startSess.controller.canAnswer({
+        grantId: startSess.grantId,
         request: nextReq,
-        nowSec: permSession.nowSec + 86_400,
-        currentSnapshot: permSession.snapshot,
+        nowSec: startSess.nowSec + 86_400,
+        currentSnapshot: startSess.snapshot,
       });
       revoked = true;
       label = "Next check after instant permission revocation";
       outcome = r.ok ? "Unexpectedly allowed" : `Blocked (${r.code}) ✓`;
       ok = !r.ok;
+      savedPermStateRef.current = mergedRevoked;
+      setSavedPermState(mergedRevoked);
     }
 
-    setPermSession((prev) => (prev ? { ...prev, revoked, checks: [...prev.checks, { label, outcome, ok }] } : prev));
+    const updatedSess = { ...startSess, revoked, checks: [...startSess.checks, { label, outcome, ok }] };
+    permSessionRef.current = updatedSess;
+    setPermSession(updatedSess);
   }
 
   const activeSample = HOLDINGS_SAMPLES[sampleIdx];
@@ -4162,11 +6698,13 @@ export function DemoExperience() {
                       : pendingDirectBurner.bufferOpen === null
                         ? "+ proof buffer status unchecked "
                         : ""}
+                    {pendingDirectBurner.ticketOpen === true ? "+ open ticket account " : ""}
                     {pendingDirectBurner.fundingSubmitted && !pendingDirectBurner.fundingConfirmed
                       ? "(funding tx confirmation timed out — may still settle) "
                       : ""}
                     on temporary session key <code className="mono">{shortHash(pendingDirectBurner.pubkey, 6, 4)}</code> (
                     {pendingDirectBurner.cluster}).
+                    {pendingDirectBurner.cleanupWarning ? ` ${pendingDirectBurner.cleanupWarning}` : ""}
                   </span>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button
@@ -4460,7 +6998,21 @@ export function DemoExperience() {
                           <button
                             type="button"
                             className="lv-copy-chip"
-                            onClick={() => applySeed(bytesToHex(randomBytes(32)), false)}
+                            disabled={txBusy}
+                            onClick={() => {
+                              void (async () => {
+                                const res = await applySeed(bytesToHex(randomBytes(32)), false);
+                                if (res === "busy") return;
+                                const reason = lastSessionOnlyReasonRef.current;
+                                setLiveStatus(
+                                  res === "session_only"
+                                    ? `New seed loaded in this session only (${reason === "unavailable" ? "browser storage is unavailable" : reason === "wallet_switched" ? "another tab switched wallets" : "browser storage is full"}) — copy or export your seed before closing this tab.`
+                                    : res === "partial_metadata"
+                                      ? "New seed persisted to disk, but browser storage was full for a concurrent background update."
+                                      : "Generated a fresh recovery seed — copy or export an encrypted backup before depositing.",
+                                );
+                              })();
+                            }}
                           >
                             New seed
                           </button>
@@ -4477,7 +7029,12 @@ export function DemoExperience() {
                           <button
                             type="button"
                             className="lv-mini-btn"
+                            disabled={txBusy}
                             onClick={() => {
+                              if (txBusyRef.current) {
+                                setLiveError("Wait for the active transaction to finish before changing your recovery seed.");
+                                return;
+                              }
                               const cleaned = restoreSeedInput.trim().toLowerCase();
                               if (!/^[0-9a-f]{64}$/.test(cleaned)) {
                                 setLiveError("Recovery seed must be exactly 64 hexadecimal characters (32 bytes).");
@@ -4487,9 +7044,25 @@ export function DemoExperience() {
                                 setLiveError("Refusing to restore the public sample seed; enter or generate a unique 32-byte seed.");
                                 return;
                               }
-                              applySeed(cleaned, false);
-                              setRestoreSeedInput("");
-                              setLiveStatus("Recovery seed restored — syncing your shielded balances automatically… Confirm backup before depositing.");
+                              void (async () => {
+                                const res = await applySeed(cleaned, false);
+                                if (res === "busy") return;
+                                setRestoreSeedInput("");
+                                const reason = lastSessionOnlyReasonRef.current;
+                                setLiveStatus(
+                                  res === "session_only"
+                                    ? reason === "unavailable"
+                                      ? "Recovery seed loaded in this session only (browser storage is unavailable) — enable site storage and restore again to persist."
+                                      : reason === "wallet_switched"
+                                        ? "Recovery seed loaded in this session only because another tab switched wallets — copy or export your seed before closing this tab."
+                                        : "Recovery seed loaded in this session only (browser storage is full) — free browser storage space and restore again to persist."
+                                    : res === "partial_metadata"
+                                      ? "Recovery seed persisted to disk, but browser storage was full so Spending Card counters or concurrent contact/permission updates stayed in this session — free browser storage space and restore again to finish saving."
+                                      : /^([0-9a-f]{2})\1{31}$/.test(cleaned)
+                                        ? "Repeated-byte test seed restored for recovery/withdrawal only — deposits are blocked until you generate a unique random seed."
+                                        : "Recovery seed restored — syncing your shielded balances automatically… Confirm backup before depositing.",
+                                );
+                              })();
                             }}
                           >
                             Restore
@@ -4515,11 +7088,15 @@ export function DemoExperience() {
                             >
                               Export .json
                             </button>
-                            <label className="lv-mini-btn" style={{ cursor: "pointer", display: "inline-flex", alignItems: "center" }}>
+                            <label
+                              className="lv-mini-btn"
+                              style={{ cursor: txBusy ? "not-allowed" : "pointer", opacity: txBusy ? 0.55 : 1, display: "inline-flex", alignItems: "center" }}
+                            >
                               Import
                               <input
                                 type="file"
                                 accept="application/json,.json"
+                                disabled={txBusy}
                                 style={{ display: "none" }}
                                 onChange={(e) => {
                                   const f = e.target.files?.[0] ?? null;
@@ -4621,6 +7198,7 @@ export function DemoExperience() {
                         aria-selected={walletTab === id}
                         className={`lv-verb-tab ${walletTab === id ? "is-active" : ""}`}
                         onClick={() => {
+                          if (id === walletTab) return;
                           setWalletTab(id);
                           setLiveError(null);
                         }}
@@ -4725,7 +7303,7 @@ export function DemoExperience() {
                         (activeDepositSource.descriptor.transferFeeBps ?? 0) > 0 &&
                         (() => {
                           try {
-                            const g = parseTokenAmount(depositAmountInput || "0", activeDepositSource.descriptor.decimals);
+                            const g = parseStrictWebAmount(depositAmountInput || "0", activeDepositSource.descriptor.decimals);
                             if (g <= 0n) return null;
                             const fee = computeToken2022TransferFee(
                               g,
@@ -4737,8 +7315,8 @@ export function DemoExperience() {
                               <p className="lv-quote-loading">
                                 Token-2022 transfer fee ({((activeDepositSource.descriptor.transferFeeBps ?? 0) / 100).toFixed(2)}%):{" "}
                                 <strong>
-                                  You send {formatTokenAmount(g, activeDepositSource.descriptor.decimals, 6)} →{" "}
-                                  {formatTokenAmount(net, activeDepositSource.descriptor.decimals, 6)}{" "}
+                                  You send {formatTokenAmount(g, activeDepositSource.descriptor.decimals, activeDepositSource.descriptor.decimals)} →{" "}
+                                  {formatTokenAmount(net, activeDepositSource.descriptor.decimals, activeDepositSource.descriptor.decimals)}{" "}
                                   {activeDepositSource.descriptor.symbol} becomes private
                                 </strong>
                                 .
@@ -4749,37 +7327,52 @@ export function DemoExperience() {
                           }
                         })()}
 
-                      {!seedBackedUp && (
+                      {(!seedBackedUp || isUnsafeDepositSeed) && (
                         <label className="lv-checkbox-card">
                           <input
                             type="checkbox"
-                            checked={seedBackedUp}
-                            disabled={isSampleSeed}
+                            checked={seedBackedUp && !isUnsafeDepositSeed}
+                            disabled={isUnsafeDepositSeed}
                             onChange={(e) => {
-                              const ok = e.target.checked && !isSampleSeed;
+                              const ok = e.target.checked && !isUnsafeDepositSeed;
                               setSeedBackedUp(ok);
-                              if (typeof window !== "undefined") {
-                                if (ok) window.localStorage.setItem("audren_demo_seed_backed_up", seedHex);
-                                else window.localStorage.removeItem("audren_demo_seed_backed_up");
+                              const st = activeStorage();
+                              if (st) {
+                                writeSeedForEpoch({
+                                  storage: st,
+                                  epoch: journalEpochRef.current,
+                                  seedHex: seedHexRef.current,
+                                  backedUp: ok,
+                                });
+                              } else if (ok) {
+                                setLiveStatus(
+                                  "Backup confirmed for this session only — copy or export your encrypted backup before closing or reloading this tab.",
+                                );
                               }
                             }}
                           />
                           <div style={{ flex: 1 }}>
                             <span className="lv-checkbox-title">
-                              I have backed up my 32-byte recovery seed (required to enable live deposits)
+                              {isUnsafeDepositSeed
+                                ? "Weak sample or repeated-byte test seed — deposits are blocked (withdrawals remain open)"
+                                : "I have backed up my 32-byte recovery seed (required to enable live deposits)"}
                             </span>
                             <span>
-                              Your seed restores every shielded note on any device.{" "}
-                              <button
-                                type="button"
-                                className="lv-inline-link"
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  void copyRecoverySeed();
-                                }}
-                              >
-                                {seedCopied ? "Copied ✓" : "Copy recovery seed now"}
-                              </button>
+                              {isUnsafeDepositSeed
+                                ? "Generate a unique random seed under Recovery seed & backup before shielding funds."
+                                : "Your seed restores every shielded note on any device."}{" "}
+                              {!isUnsafeDepositSeed && (
+                                <button
+                                  type="button"
+                                  className="lv-inline-link"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    void copyRecoverySeed();
+                                  }}
+                                >
+                                  {seedCopied ? "Copied ✓" : "Copy recovery seed now"}
+                                </button>
+                              )}
                             </span>
                           </div>
                         </label>
@@ -4789,6 +7382,13 @@ export function DemoExperience() {
                         Submits 1 direct Solana transaction (no gateway needed; creates the pool token account automatically if this is a brand-new mint). Deposit amount is public at entry; future private spends stay sealed.
                       </p>
 
+                      {parsedDepositState && !parsedDepositState.ok && (
+                        <div className="lv-error-bar" role="status">
+                          <AlertCircle size={15} />
+                          <span>{parsedDepositState.error}</span>
+                        </div>
+                      )}
+
                       {connectedPubkey ? (
                         <button
                           type="button"
@@ -4796,8 +7396,9 @@ export function DemoExperience() {
                           disabled={
                             txBusy ||
                             !validLiveSync ||
-                            isSampleSeed ||
+                            isUnsafeDepositSeed ||
                             !seedBackedUp ||
+                            !parsedDepositState?.ok ||
                             (!activeDepositSource.isNativeSol && activeDepositSource.balance <= 0n) ||
                             Boolean(activeDepositSource.descriptor.unsupportedReason)
                           }
@@ -4806,7 +7407,9 @@ export function DemoExperience() {
                           {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowDownToLine size={15} />}
                           {txBusy
                             ? `Shielding ${activeDepositSource.descriptor.symbol}…`
-                            : `Shield ${depositAmountInput || "0"} ${activeDepositSource.descriptor.symbol}`}
+                            : parsedDepositState?.ok
+                              ? `Shield ${formatTokenAmount(parsedDepositState.amount, activeDepositSource.descriptor.decimals, activeDepositSource.descriptor.decimals)} ${activeDepositSource.descriptor.symbol}`
+                              : `Shield ${activeDepositSource.descriptor.symbol}`}
                         </button>
                       ) : (
                         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -4854,7 +7457,9 @@ export function DemoExperience() {
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-send-amount">
-                          Exact amount ({activeDescriptor.symbol} · blank = 50% split)
+                          {transferRecipientInput.trim()
+                            ? `Exact amount (${activeDescriptor.symbol})`
+                            : `Exact amount (${activeDescriptor.symbol} · blank = 50% self-split)`}
                         </label>
                         <input
                           id="audren-send-amount"
@@ -4875,22 +7480,28 @@ export function DemoExperience() {
                               [50n, "50%"],
                               [90n, "90%"],
                             ] as const
-                          ).map(([pct, lbl]) => (
-                            <button
-                              key={lbl}
-                              type="button"
-                              className="lv-quick-pill mono"
-                              onClick={() => {
-                                const fee =
-                                  feePreview?.kind === "transact" && feePreview.mint === activeMint ? feePreview.feeLam : 0n;
-                                const avail = activeShieldedBalance > fee ? activeShieldedBalance - fee : 0n;
-                                const val = (avail * pct) / 100n;
-                                setSendAmountInput(val > 0n ? formatTokenAmount(val, activeDescriptor.decimals, 6) : "");
-                              }}
-                            >
-                              {lbl}
-                            </button>
-                          ))}
+                          ).map(([pct, lbl]) => {
+                            const fee = activeSendFeePreview ? activeSendFeePreview.feeLam : 0n;
+                            const avail = activeShieldedBalance > fee ? activeShieldedBalance - fee : 0n;
+                            const val = (avail * pct) / 100n;
+                            return (
+                              <button
+                                key={lbl}
+                                type="button"
+                                className="lv-quick-pill mono"
+                                disabled={val <= 0n}
+                                onClick={() => {
+                                  if (val > 0n) {
+                                    setSendAmountInput(
+                                      formatTokenAmount(val, activeDescriptor.decimals, activeDescriptor.decimals),
+                                    );
+                                  }
+                                }}
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -4911,6 +7522,31 @@ export function DemoExperience() {
                             Saved contact channel · 13 B repeat memo (~86% cheaper)
                           </span>
                         )}
+                        {(() => {
+                          const trimmed = transferRecipientInput.trim();
+                          if (!isValidSolanaPubkey(trimmed)) return null;
+                          return (
+                            <div className="lv-error-bar" role="status" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
+                              <AlertCircle size={15} />
+                              <span style={{ flex: 1 }}>
+                                That looks like a public Solana wallet address — use the <strong>Exit</strong> tab for public withdrawals.
+                              </span>
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => {
+                                  setExitDestInput(trimmed);
+                                  setExitAmountInput(sendAmountInput.trim());
+                                  setTransferRecipientInput("");
+                                  setSendAmountInput("");
+                                  setWalletTab("exit");
+                                }}
+                              >
+                                Move to Exit tab
+                              </button>
+                            </div>
+                          );
+                        })()}
                       </div>
 
                       {activeNotes.length > 0 ? (
@@ -4931,7 +7567,7 @@ export function DemoExperience() {
                             </div>
                           )}
 
-                          {submissionMode !== "direct" && feePreview && feePreview.kind === "transact" && feePreview.mint === activeMint ? (
+                          {submissionMode !== "direct" && activeSendFeePreview ? (
                             <div className="lv-quote-card">
                               <div className="lv-quote-head">
                                 <span>
@@ -4945,20 +7581,20 @@ export function DemoExperience() {
                                 <div>
                                   <span>Shielded {activeDescriptor.symbol}</span>
                                   <span className="lv-quote-val mono">
-                                    {formatTokenAmount(activeShieldedBalance, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
+                                    {formatTokenAmount(activeShieldedBalance, activeDescriptor.decimals, activeDescriptor.decimals)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
-                                  <span>Quoted fee ({feePreview.kemCount > 0 ? "1st contact" : "repeat/self"})</span>
+                                  <span>Quoted fee ({activeSendFeePreview.kemCount > 0 ? "1st contact" : "repeat/self"})</span>
                                   <span className="lv-quote-val mono">
-                                    {formatTokenAmount(feePreview.feeLam, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
+                                    {formatTokenAmount(activeSendFeePreview.feeLam, activeDescriptor.decimals, activeDescriptor.decimals)} {activeDescriptor.symbol}
                                   </span>
                                 </div>
                                 <div>
                                   <span>Private change</span>
                                   <span className="lv-quote-val is-pine mono">
                                     {sendRoutePlan?.selection.ok
-                                      ? `${formatTokenAmount(sendRoutePlan.selection.change, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
+                                      ? `${formatTokenAmount(sendRoutePlan.selection.change, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}`
                                       : "Auto"}
                                   </span>
                                 </div>
@@ -4978,6 +7614,13 @@ export function DemoExperience() {
                             <p className="lv-quote-loading">{sendRoutePlan.summary} {sendRoutePlan.privacyNote}</p>
                           )}
 
+                          {parsedSendState && !parsedSendState.ok && (
+                            <div className="lv-error-bar" role="status">
+                              <AlertCircle size={15} />
+                              <span>{parsedSendState.error}</span>
+                            </div>
+                          )}
+
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
@@ -4985,16 +7628,24 @@ export function DemoExperience() {
                               txBusy ||
                               !validLiveSync ||
                               validLiveSync.poolPauseState >= 1 ||
-                              sendRoutePlan?.route === "blocked"
+                              sendRoutePlan?.route === "blocked" ||
+                              (parsedSendState !== null && !parsedSendState.ok) ||
+                              (transferRecipientInput.trim().length > 0 && !parsedSendState?.ok)
                             }
                             onClick={() => void handlePrivateSend()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <Send size={15} />}
                             {txBusy
                               ? "Proving & settling…"
-                              : transferRecipientInput.trim()
-                                ? `Prove & send ${sendAmountInput.trim() ? `${sendAmountInput.trim()} ` : ""}${activeDescriptor.symbol} privately`
-                                : `Prove & split ${activeDescriptor.symbol} privately`}
+                              : parsedSendState && !parsedSendState.ok
+                                ? `Enter a valid ${activeDescriptor.symbol} amount`
+                                : transferRecipientInput.trim()
+                                  ? parsedSendState?.ok
+                                    ? `Prove & send ${formatTokenAmount(parsedSendState.amount, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol} privately`
+                                    : `Enter ${activeDescriptor.symbol} amount to send`
+                                  : parsedSendState?.ok
+                                    ? `Prove & split ${formatTokenAmount(parsedSendState.amount, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol} privately`
+                                    : `Prove & split ${activeDescriptor.symbol} privately`}
                           </button>
                         </>
                       ) : (
@@ -5047,7 +7698,7 @@ export function DemoExperience() {
                         </div>
                       )}
 
-                      <button type="button" className="btn-primary lv-submit-btn" onClick={runSpendingCardTap}>
+                      <button type="button" className="btn-primary lv-submit-btn" onClick={() => void runSpendingCardTap()}>
                         <CreditCard size={15} /> Test a $5.00 coffee tap locally (real LMS_H10)
                       </button>
 
@@ -5116,7 +7767,8 @@ export function DemoExperience() {
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-exit-amount">
-                          Amount to withdraw from Vault ({activeDescriptor.symbol} · blank = full note)
+                          Amount to withdraw from Vault ({activeDescriptor.symbol} · blank ={" "}
+                          {activeNotes.length > 2 ? "exit top 2 notes" : "full exit"})
                         </label>
                         <input
                           id="audren-exit-amount"
@@ -5125,7 +7777,11 @@ export function DemoExperience() {
                           className="lv-input mono"
                           value={exitAmountInput}
                           onChange={(e) => setExitAmountInput(e.target.value)}
-                          placeholder="Blank = full note (or type partial amount to keep private change)"
+                          placeholder={
+                            activeNotes.length > 2
+                              ? "Blank = exit top 2 notes (or type partial amount to keep private change)"
+                              : "Blank = full exit (or type partial amount to keep private change)"
+                          }
                         />
                         {activeExitPlan &&
                           activeExitPlan.transferFeeHops > 0 &&
@@ -5135,10 +7791,10 @@ export function DemoExperience() {
                               {activeExitPlan.transferFeeHops === 2 ? "× 2 hops via escrow" : "× 1 hop"}):{" "}
                               <strong>
                                 {activeExitPlan.route === "full_exit" && activeExitPlan.feeAmt > 0n
-                                  ? `Note ${formatTokenAmount(activeExitPlan.selectedTotal, activeDescriptor.decimals, 6)} − ${formatTokenAmount(activeExitPlan.feeAmt, activeDescriptor.decimals, 6)} relay fee → `
-                                  : `Vault debits ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} → `}
+                                  ? `Note ${formatTokenAmount(activeExitPlan.selectedTotal, activeDescriptor.decimals, activeDescriptor.decimals)} − ${formatTokenAmount(activeExitPlan.feeAmt, activeDescriptor.decimals, activeDescriptor.decimals)} relay fee → `
+                                  : `Vault debits ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, activeDescriptor.decimals)} → `}
                                 Recipient receives ~
-                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, 6)}{" "}
+                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, activeDescriptor.decimals)}{" "}
                                 {activeDescriptor.symbol} net
                               </strong>
                               .
@@ -5153,26 +7809,33 @@ export function DemoExperience() {
                             className={`lv-quick-pill ${exitAmountInput.trim() === "" ? "is-active" : ""}`}
                             onClick={() => setExitAmountInput("")}
                           >
-                            Full note
+                            {activeNotes.length > 2 ? "Full exit (top 2 notes)" : "Full exit"}
                           </button>
                           {(
                             [
                               [25n, "25% + private change"],
                               [50n, "50% + private change"],
                             ] as const
-                          ).map(([pct, lbl]) => (
-                            <button
-                              key={lbl}
-                              type="button"
-                              className="lv-quick-pill"
-                              onClick={() => {
-                                const val = (activeShieldedBalance * pct) / 100n;
-                                setExitAmountInput(val > 0n ? formatTokenAmount(val, activeDescriptor.decimals, 6) : "");
-                              }}
-                            >
-                              {lbl}
-                            </button>
-                          ))}
+                          ).map(([pct, lbl]) => {
+                            const val = (activeShieldedBalance * pct) / 100n;
+                            return (
+                              <button
+                                key={lbl}
+                                type="button"
+                                className="lv-quick-pill"
+                                disabled={val <= 0n}
+                                onClick={() => {
+                                  if (val > 0n) {
+                                    setExitAmountInput(
+                                      formatTokenAmount(val, activeDescriptor.decimals, activeDescriptor.decimals),
+                                    );
+                                  }
+                                }}
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -5188,6 +7851,42 @@ export function DemoExperience() {
                           onChange={(e) => setExitDestInput(e.target.value)}
                           placeholder={connectedPubkey ? `Default: ${connectedPubkey}` : "Paste any Solana address…"}
                         />
+                        {(() => {
+                          const trimmed = exitDestInput.trim();
+                          if (!trimmed) return null;
+                          if (isValidAudrenAddress(trimmed) || (trimmed.length > 44 && /^aud(?:pq)?1/i.test(trimmed))) {
+                            return (
+                              <div className="lv-error-bar" role="status" style={{ marginTop: 6, flexWrap: "wrap", gap: 8 }}>
+                                <AlertCircle size={15} />
+                                <span style={{ flex: 1 }}>
+                                  That looks like a private Audren address — use the <strong>Send</strong> tab for private recipient payments.
+                                </span>
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  onClick={() => {
+                                    setTransferRecipientInput(trimmed);
+                                    setSendAmountInput(exitAmountInput.trim());
+                                    setExitDestInput("");
+                                    setExitAmountInput("");
+                                    setWalletTab("send");
+                                  }}
+                                >
+                                  Move to Send tab
+                                </button>
+                              </div>
+                            );
+                          }
+                          if (!isValidSolanaPubkey(trimmed)) {
+                            return (
+                              <div className="lv-error-bar" role="status" style={{ marginTop: 6 }}>
+                                <AlertCircle size={15} />
+                                <span>Enter a valid 32-byte Base58 Solana wallet address.</span>
+                              </div>
+                            );
+                          }
+                          return null;
+                        })()}
                       </div>
 
                       {activeNotes.length > 0 ? (
@@ -5210,44 +7909,95 @@ export function DemoExperience() {
                             </div>
                           )}
 
-                          {submissionMode !== "direct" && activeExitPlan && activeExitPlan.quote ? (
-                            <div className="lv-quote-card">
-                              <div className="lv-quote-head">
-                                <span>
-                                  {activeExitPlan.route === "one_way_escrow_payout"
-                                    ? activeExitPlan.privateChange > 0n
-                                      ? "Exact-amount payout + private change"
-                                      : "Exact-amount payout via escrow"
-                                    : activeExitPlan.route === "full_exit"
-                                      ? "Atomic Full Exit estimate"
-                                      : "Withdrawal estimate"}
-                                </span>
-                                <span className="mono">{activeGatewayHost}</span>
-                              </div>
-                              <div className="lv-quote-pair">
-                                <div>
-                                  <span>Shielded {activeDescriptor.symbol}</span>
-                                  <span className="lv-quote-val mono">
-                                    {formatTokenAmount(activeShieldedBalance, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
-                                  </span>
-                                </div>
-                                <div>
+                          {submissionMode !== "direct" && activeExitPlan && activeExitPlan.quote ? (() => {
+                            const isRunnableExit =
+                              (activeExitPlan.route === "full_exit" ||
+                                activeExitPlan.route === "one_way_escrow_payout") &&
+                              activeExitPlan.plan.selection.ok &&
+                              activeExitPlan.recipientNet > 0n;
+                            const prec = activeDescriptor.decimals;
+                            const selCount = activeExitPlan.plan.selection.ok
+                              ? activeExitPlan.plan.selection.selected.length
+                              : 0;
+                            const untouchedCount = Math.max(0, activeNotes.length - selCount);
+                            return (
+                              <div className="lv-quote-card">
+                                <div className="lv-quote-head">
                                   <span>
-                                    Sponsored fee{activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                    {activeExitPlan.route === "one_way_escrow_payout"
+                                      ? activeExitPlan.privateChange > 0n
+                                        ? "Exact-amount payout + private change"
+                                        : "Exact-amount payout via escrow"
+                                      : activeExitPlan.route === "full_exit"
+                                        ? "Atomic Full Exit estimate"
+                                        : activeExitPlan.route === "blocked"
+                                          ? "Withdrawal paused / unavailable"
+                                          : activeExitPlan.route === "consolidate_first"
+                                            ? "Note consolidation needed"
+                                            : activeExitPlan.plan.selection.ok && activeExitPlan.recipientNet === 0n
+                                              ? "Amount too small after fees"
+                                              : "Insufficient balance for withdrawal"}
                                   </span>
-                                  <span className="lv-quote-val mono">
-                                    {formatTokenAmount(activeExitPlan.feeAmt, activeDescriptor.decimals, 6)} {activeDescriptor.symbol}
-                                  </span>
+                                  <span className="mono">{activeGatewayHost}</span>
                                 </div>
-                                <div>
-                                  <span>Private change kept</span>
-                                  <span className="lv-quote-val is-pine mono">
-                                    {`${formatTokenAmount(activeExitPlan.privateChange, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`}
-                                  </span>
-                                </div>
+                                {isRunnableExit ? (
+                                  <>
+                                    <div className="lv-quote-pair">
+                                      <div>
+                                        <span>
+                                          You receive (net)
+                                          {activeNotes.length > 1 ? ` · ${selCount}/${activeNotes.length} notes` : ""}
+                                        </span>
+                                        <span className="lv-quote-val mono">
+                                          {formatTokenAmount(activeExitPlan.recipientNet, prec, prec)} {activeDescriptor.symbol}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span>
+                                          Sponsored fee{activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                        </span>
+                                        <span className="lv-quote-val mono">
+                                          {formatTokenAmount(activeExitPlan.feeAmt, prec, prec)} {activeDescriptor.symbol}
+                                        </span>
+                                      </div>
+                                      <div>
+                                        <span>Private change kept</span>
+                                        <span className="lv-quote-val is-pine mono">
+                                          {`${formatTokenAmount(activeExitPlan.privateChange, prec, prec)} ${activeDescriptor.symbol}`}
+                                        </span>
+                                      </div>
+                                    </div>
+                                    {untouchedCount > 0 && (
+                                      <p className="lv-quote-loading" style={{ marginTop: 6, marginBottom: 0 }}>
+                                        Exits {selCount} of {activeNotes.length} shielded notes; your other {untouchedCount} note(s) stay untouched in Vault.
+                                      </p>
+                                    )}
+                                  </>
+                                ) : (
+                                  <div className="lv-quote-pair">
+                                    <div>
+                                      <span>Shielded {activeDescriptor.symbol}</span>
+                                      <span className="lv-quote-val mono">
+                                        {formatTokenAmount(activeShieldedBalance, prec, prec)} {activeDescriptor.symbol}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span>
+                                        Quoted fee{activeExitPlan.quote.ataRentLam > 0n ? " (incl. new token account)" : ""}
+                                      </span>
+                                      <span className="lv-quote-val mono">
+                                        {formatTokenAmount(activeExitPlan.feeAmt, prec, prec)} {activeDescriptor.symbol}
+                                      </span>
+                                    </div>
+                                    <div>
+                                      <span>Vault impact</span>
+                                      <span className="lv-quote-val is-pine mono">Unchanged</span>
+                                    </div>
+                                  </div>
+                                )}
                               </div>
-                            </div>
-                          ) : quotingFee ? (
+                            );
+                          })() : quotingFee ? (
                             <p className="lv-quote-loading">
                               {submissionMode === "direct"
                                 ? "Checking live Token-2022 transfer fee & resolving exact route…"
@@ -5261,15 +8011,15 @@ export function DemoExperience() {
                             </p>
                           )}
 
-                          {activeExitPlan && activeExitPlan.transferFeeHops > 0 && (
+                          {activeExitPlan && activeExitPlan.transferFeeHops > 0 && activeExitPlan.pubOut > 0n && (
                             <p className="lv-quote-loading">
                               <strong>
                                 Estimated recipient net:{" "}
-                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, 6)}{" "}
+                                {formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, activeDescriptor.decimals)}{" "}
                                 {activeDescriptor.symbol}
                               </strong>{" "}
                               (after{" "}
-                              {formatTokenAmount(activeExitPlan.transferFeeWithheld, activeDescriptor.decimals, 6)}{" "}
+                              {formatTokenAmount(activeExitPlan.transferFeeWithheld, activeDescriptor.decimals, activeDescriptor.decimals)}{" "}
                               {activeDescriptor.symbol} Token-2022 transfer fee at{" "}
                               {(activeExitPlan.transferFeeBps / 100).toFixed(2)}% across{" "}
                               {activeExitPlan.transferFeeHops} hop{activeExitPlan.transferFeeHops === 1 ? "" : "s"}).
@@ -5284,26 +8034,56 @@ export function DemoExperience() {
                                 : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
                           </p>
 
+                          {parsedExitState && !parsedExitState.ok && (
+                            <div className="lv-error-bar" role="status">
+                              <AlertCircle size={15} />
+                              <span>{parsedExitState.error}</span>
+                            </div>
+                          )}
+
                           <button
                             type="button"
                             className="btn-primary lv-submit-btn"
-                            disabled={txBusy || !validLiveSync || activeExitPlan?.route === "blocked"}
+                            disabled={
+                              txBusy ||
+                              !validLiveSync ||
+                              (parsedExitState !== null && !parsedExitState.ok) ||
+                              (!connectedPubkey && !exitDestInput.trim()) ||
+                              (exitDestInput.trim().length > 0 && !isValidSolanaPubkey(exitDestInput)) ||
+                              activeExitPlan?.route === "blocked" ||
+                              activeExitPlan?.route === "insufficient_balance" ||
+                              activeExitPlan?.route === "consolidate_first"
+                            }
                             onClick={() => void handleFullExit()}
                           >
                             {txBusy ? <Loader2 size={15} className="spin" /> : <ArrowUpFromLine size={15} />}
                             {txBusy
                               ? "Proving & withdrawing…"
-                              : activeExitPlan?.route === "blocked"
-                                ? "Withdrawals paused"
-                                : activeExitPlan?.route === "one_way_escrow_payout"
-                                  ? activeExitPlan.privateChange > 0n
-                                    ? `Withdraw ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol} (+ private change)`
-                                    : `Withdraw ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol} (via escrow)`
-                                  : activeExitPlan?.route === "full_exit" && exitAmountInput.trim()
-                                    ? `Full Exit ${formatTokenAmount(activeExitPlan.pubOut, activeDescriptor.decimals, 6)} ${activeDescriptor.symbol}`
-                                    : exitAmountInput.trim()
-                                      ? `Withdraw ${exitAmountInput.trim()} ${activeDescriptor.symbol}`
-                                      : `Withdraw full ${activeDescriptor.symbol} note`}
+                              : parsedExitState && !parsedExitState.ok
+                                ? `Enter a valid ${activeDescriptor.symbol} amount`
+                                : !connectedPubkey && !exitDestInput.trim()
+                                  ? "Enter destination Solana address"
+                                  : exitDestInput.trim().length > 0 && !isValidSolanaPubkey(exitDestInput)
+                                    ? "Enter a valid Solana destination"
+                                  : activeExitPlan?.route === "blocked"
+                                    ? "Withdrawals paused"
+                                    : activeExitPlan?.route === "insufficient_balance"
+                                      ? activeExitPlan.plan.selection.ok && activeExitPlan.recipientNet === 0n
+                                        ? "Amount too small after fees"
+                                        : "Insufficient balance for withdrawal"
+                                      : activeExitPlan?.route === "consolidate_first"
+                                        ? "Consolidate notes first (Send tab)"
+                                      : activeExitPlan?.route === "one_way_escrow_payout"
+                                        ? activeExitPlan.privateChange > 0n
+                                          ? `Withdraw ${formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}${activeExitPlan.transferFeeHops > 0 ? " net" : ""} (+ private change)`
+                                          : `Withdraw ${formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}${activeExitPlan.transferFeeHops > 0 ? " net" : ""} (via escrow)`
+                                        : activeExitPlan?.route === "full_exit"
+                                          ? `Full Exit ${formatTokenAmount(activeExitPlan.recipientNet, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}`
+                                          : parsedExitState?.ok
+                                            ? `Withdraw ${formatTokenAmount(parsedExitState.amount, activeDescriptor.decimals, activeDescriptor.decimals)} ${activeDescriptor.symbol}`
+                                            : activeNotes.length > 2
+                                              ? `Withdraw top 2 ${activeDescriptor.symbol} notes`
+                                              : `Withdraw all ${activeDescriptor.symbol}`}
                           </button>
                         </>
                       ) : (
@@ -5515,14 +8295,32 @@ export function DemoExperience() {
                       </div>
                     </div>
 
+                    {!parsedPermState.ok && (
+                      <div className="lv-error-bar" role="status">
+                        <AlertCircle size={15} />
+                        <span>{parsedPermState.error}</span>
+                      </div>
+                    )}
+
+                    {permError && (
+                      <div className="lv-error-bar" role="alert">
+                        <AlertCircle size={15} />
+                        <span>{permError}</span>
+                      </div>
+                    )}
+
                     <button
                       type="button"
                       className="btn-primary lv-submit-btn"
-                      disabled={permBusy}
+                      disabled={permBusy || !parsedPermState.ok}
                       onClick={() => void runApprovePermissionAndProve()}
                     >
                       {permBusy ? <Loader2 size={15} className="spin" /> : <ShieldCheck size={15} />}
-                      {permBusy ? "Generating post-quantum proof…" : "Approve permission & issue proof"}
+                      {permBusy
+                        ? "Generating post-quantum proof…"
+                        : !parsedPermState.ok
+                          ? `Enter a valid ${activeDescriptor.symbol} threshold`
+                          : "Approve permission & issue proof"}
                     </button>
                   </div>
                 </section>
@@ -5777,9 +8575,15 @@ export function DemoExperience() {
                       <p className="lv-receipt-copy">
                         Signs a real one-time hash authorization (RFC 8554 <code>LMS_H10</code>) for a $5.00 coffee, then tries tampering with the amount and replaying the nonce.
                       </p>
-                      <button type="button" className="btn-secondary lv-submit-btn" onClick={runSpendingCardTap}>
+                      <button type="button" className="btn-secondary lv-submit-btn" onClick={() => void runSpendingCardTap()}>
                         <CreditCard size={15} /> Tap card for $5.00 coffee
                       </button>
+                      {liveError && (
+                        <div className="lv-error-bar" role="alert">
+                          <AlertCircle size={15} />
+                          <span>{liveError}</span>
+                        </div>
+                      )}
                       {cardState && (
                         <div className="lv-receipt-verdict is-valid">
                           <strong>Spend #{cardState.q} verified ✓</strong> ({cardState.sigLen.toLocaleString()} B hash signature) · Tamper rejected ✓ · Replay rejected ✓
