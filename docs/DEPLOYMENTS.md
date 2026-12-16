@@ -7,13 +7,34 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 | Artifact | Path / ID | Byte Size | SHA-256 / Detail |
 |---|---|---:|---|
 | Canonical Program ID | `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` | — | Shared across Mainnet & Devnet |
-| On-chain sBPFv3 Program | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` (canonical Agave `4.3.0` / platform-tools `v1.57` binary deployed identically on Mainnet & Devnet; `cargo-build-sbf` embeds build-path metadata, so SHA-256 matches on identical checkout paths or via on-chain `solana program dump` comparison) |
+| On-chain sBPFv3 Program | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` (canonical Agave `4.3.0` / platform-tools `v1.57` binary deployed on Mainnet & Devnet; `cargo-build-sbf` embeds build-path metadata, so rebuild SHA-256 matches on identical checkout paths; see on-chain `solana program dump` verification below) |
 | Browser/Node WASM Prover | `packages/sdk/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Web WASM Prover Mirror | `apps/web/public/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Trusted Setup Proving Key | Transparent (`SmallWood+GKR`) | `0 B` | Zero ceremony files |
 | Codama IDL (`v1.8.0`) | `idl/audren.codama.json` | Verified by `idl/verify-idl.py` | 22 instructions · 9 accounts · 12 PDA seeds · 25 errors |
 | Anchor IDL (`v0.31+`) | `idl/audren.anchor.json` | Verified by `idl/verify-idl.py` | Exact parity with `crates/audren-core/src/lib.rs` |
 | Canonical Test Vectors | `spec/test-vectors.json` | `audren-test-vectors/v1` | Verified across Rust, UniFFI, TypeScript, Swift, Kotlin |
+
+### Verifying Deployed On-Chain Program Bytes
+
+`solana program dump` writes the entire allocated `ProgramData` byte buffer, including trailing zero padding on accounts allocated larger than the ELF:
+
+- **Devnet (`-ud`):** `520,840 B` raw dump (`0 B` padding) — full SHA-256 matches `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` directly.
+- **Mainnet (`-um`):** `560,000 B` raw dump (`2ca861569031809c0afad0de4ef1ca53cbdb6c878ee30176bb4dd81968491cf4`), containing the exact `520,840 B` canonical ELF (`0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`) followed by `39,160` trailing `0x00` padding bytes.
+
+Verify either cluster by hashing the first `520,840` bytes and asserting every remaining byte is `0x00`:
+
+```bash
+solana program dump -um AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De /tmp/audren-mainnet.so
+python3 - << 'PY'
+import hashlib, pathlib
+raw = pathlib.Path("/tmp/audren-mainnet.so").read_bytes()
+assert len(raw) >= 520_840
+assert hashlib.sha256(raw[:520_840]).hexdigest() == "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70"
+assert all(b == 0 for b in raw[520_840:]), "non-zero trailing bytes found"
+print(f"OK: {len(raw)} B dump verified (520,840 B canonical ELF + {len(raw) - 520_840} zero-pad bytes)")
+PY
+```
 
 ## SDK & Package Distribution
 
