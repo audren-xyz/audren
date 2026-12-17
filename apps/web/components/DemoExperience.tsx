@@ -1654,13 +1654,19 @@ export function DemoExperience() {
     [mintRegistry, cluster],
   );
 
-  // Unified Asset Ledger rows combining Connected Wallet + Private Vault balances!
+  // Unified Asset Ledger rows combining Connected Wallet + Private Vault balances (ZERO hardcoded SOL/USDC!)
   const unifiedAssetRows = useMemo(() => {
-    const mintSet = new Set<string>([WSOL_MINT, activeUsdcMint]);
-    for (const m of shieldedByMint.keys()) mintSet.add(m);
-    if (walletAssets) for (const t of walletAssets.tokens) mintSet.add(t.mint);
+    const mintSet = new Set<string>();
+    for (const [m, entry] of shieldedByMint.entries()) {
+      if (entry.total > 0n) mintSet.add(m);
+    }
+    if (publicSolBal !== null && publicSolBal > 0n) mintSet.add(WSOL_MINT);
+    if (walletAssets) {
+      for (const t of walletAssets.tokens) {
+        if (t.amount > 0n) mintSet.add(t.mint);
+      }
+    }
     for (const m of customMints) mintSet.add(m);
-    if (activeMint) mintSet.add(activeMint);
 
     const rows = Array.from(mintSet).map((mint) => {
       const desc = getDescriptor(mint);
@@ -1679,22 +1685,19 @@ export function DemoExperience() {
     });
 
     rows.sort((a, b) => {
-      const majorRank = (r: (typeof rows)[number]) =>
-        r.mint === WSOL_MINT ? 0 : r.mint === activeUsdcMint ? 1 : r.descriptor.symbol === "USDT" ? 2 : 3;
       const score = (r: (typeof rows)[number]) => {
         if (r.privateTotal > 0n) return 0;
         if (r.publicTotal > 0n && !r.descriptor.unsupportedReason && r.descriptor.verified) return 1;
-        if (r.mint === WSOL_MINT || r.mint === activeUsdcMint) return 2;
-        if (r.publicTotal > 0n && !r.descriptor.unsupportedReason) return 3;
-        if (r.descriptor.unsupportedReason) return 5;
-        return 4;
+        if (r.publicTotal > 0n && !r.descriptor.unsupportedReason) return 2;
+        if (r.descriptor.unsupportedReason) return 4;
+        return 3;
       };
-      return score(a) - score(b) || majorRank(a) - majorRank(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
+      return score(a) - score(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
     });
     return rows;
-  }, [activeUsdcMint, shieldedByMint, walletAssets, customMints, activeMint, getDescriptor, publicSolBal]);
+  }, [shieldedByMint, walletAssets, customMints, getDescriptor, publicSolBal]);
 
-  // All distinct deposit funding sources from connected wallet (Native SOL + every positive SPL/Token-2022 account!)
+  // All distinct deposit funding sources from connected wallet (ONLY actual wallet holdings, zero hardcoded SOL/USDC!)
   const depositSources = useMemo(() => {
     const list: Array<{
       key: string;
@@ -1704,18 +1707,20 @@ export function DemoExperience() {
       balance: bigint;
       descriptor: TokenDescriptor;
       label: string;
-    }> = [
-      {
+    }> = [];
+    if (publicSolBal !== null && publicSolBal > 0n) {
+      list.push({
         key: "native-sol",
         mint: WSOL_MINT,
         isNativeSol: true,
         sourceAccount: "11111111111111111111111111111111",
-        balance: publicSolBal ?? 0n,
+        balance: publicSolBal,
         descriptor: getDescriptor(WSOL_MINT),
         label: `Native SOL`,
-      },
-    ];
+      });
+    }
     for (const t of walletAssets?.tokens ?? []) {
+      if (t.amount <= 0n) continue;
       const desc = mintRegistry[t.mint] ?? t.descriptor;
       const label =
         t.mint === WSOL_MINT
@@ -1731,9 +1736,8 @@ export function DemoExperience() {
         label,
       });
     }
-    // If the user explicitly clicked "Shield <Token>" for a non-SOL token with 0 wallet balance, keep it selected
-    // instead of silently falling back to SOL!
-    if (activeMint && activeMint !== WSOL_MINT && !list.some((x) => x.mint === activeMint)) {
+    // If the user explicitly selected a custom tracked mint with 0 wallet balance, keep it selectable
+    if (activeMint && customMints.includes(activeMint) && !list.some((x) => x.mint === activeMint)) {
       const d = getDescriptor(activeMint);
       list.push({
         key: `empty-${activeMint}`,
@@ -1746,47 +1750,57 @@ export function DemoExperience() {
       });
     }
     return list;
-  }, [publicSolBal, walletAssets, activeMint, getDescriptor, mintRegistry]);
+  }, [publicSolBal, walletAssets, activeMint, customMints, getDescriptor, mintRegistry]);
 
   const activeDepositSource = useMemo(() => {
     const exact = depositSources.find((d) => d.key === depositSourceKey);
     if (exact) return exact;
     const byMint = depositSources.find((d) => d.mint === activeMint);
-    return byMint ?? depositSources[0];
-  }, [depositSources, depositSourceKey, activeMint]);
+    return (
+      byMint ??
+      depositSources[0] ?? {
+        key: "none",
+        mint: activeMint,
+        isNativeSol: false,
+        sourceAccount: "",
+        balance: 0n,
+        descriptor: getDescriptor(activeMint),
+        label: "No wallet assets detected",
+      }
+    );
+  }, [depositSources, depositSourceKey, activeMint, getDescriptor]);
 
   const activeDescriptor = useMemo(() => getDescriptor(activeMint), [getDescriptor, activeMint]);
   const activeNotes = useMemo(() => shieldedByMint.get(activeMint)?.notes ?? [], [shieldedByMint, activeMint]);
   const activeShieldedBalance = useMemo(() => shieldedByMint.get(activeMint)?.total ?? 0n, [shieldedByMint, activeMint]);
 
-  // Dynamic list of assets selectable in Send / Exit (all shielded assets + active asset)
+  // Dynamic list of assets selectable in Send / Exit: ONLY actual shielded Vault assets + user-tracked custom mints (zero hardcoded SOL/USDC!)
   const selectableShieldedMints = useMemo(() => {
-    const set = new Set<string>([activeMint, WSOL_MINT, activeUsdcMint]);
-    for (const m of shieldedByMint.keys()) set.add(m);
+    const set = new Set<string>();
+    for (const [m, entry] of shieldedByMint.entries()) {
+      if (entry.total > 0n) set.add(m);
+    }
     for (const m of customMints) set.add(m);
     return Array.from(set).map((mint) => ({
       mint,
       descriptor: getDescriptor(mint),
       balance: shieldedByMint.get(mint)?.total ?? 0n,
     }));
-  }, [activeMint, activeUsdcMint, shieldedByMint, customMints, getDescriptor]);
+  }, [shieldedByMint, customMints, getDescriptor]);
 
-  // Dynamic list of assets selectable in Proof Permissions: EVERY shielded Vault asset + EVERY
-  // connected wallet token + custom tracked mints (zero hardcoded SOL/USDC-only wall!).
+  // Dynamic list of assets selectable in Proof Permissions: STRICTLY what the user actually holds
+  // in their shielded Vault or connected Solana wallet, plus any custom mint they explicitly added.
+  // ZERO hardcoded SOL or USDC buttons!
   const selectablePermissionMints = useMemo(() => {
     const set = new Set<string>();
-    for (const m of shieldedByMint.keys()) set.add(m);
+    for (const [m, entry] of shieldedByMint.entries()) {
+      if (entry.total > 0n) set.add(m);
+    }
     if (publicSolBal !== null && publicSolBal > 0n) set.add(WSOL_MINT);
     for (const t of walletAssets?.tokens ?? []) {
-      if (!t.descriptor.unsupportedReason) set.add(t.mint);
+      if (t.amount > 0n && !t.descriptor.unsupportedReason) set.add(t.mint);
     }
     for (const m of customMints) set.add(m);
-    set.add(activeMint);
-    // Only fall back to WSOL/USDC defaults if the user has no Vault or wallet holdings yet
-    if (set.size <= 1) {
-      set.add(WSOL_MINT);
-      set.add(activeUsdcMint);
-    }
     return Array.from(set)
       .map((mint) => {
         const walletTok = walletAssets?.tokens.find((t) => t.mint === mint);
@@ -1803,9 +1817,23 @@ export function DemoExperience() {
         if (b.balance > 0n && a.balance === 0n) return 1;
         if (a.publicBalance > 0n && b.publicBalance === 0n) return -1;
         if (b.publicBalance > 0n && a.publicBalance === 0n) return 1;
-        return 0;
+        return a.descriptor.symbol.localeCompare(b.descriptor.symbol);
       });
-  }, [shieldedByMint, publicSolBal, walletAssets, customMints, activeMint, activeUsdcMint, getDescriptor]);
+  }, [shieldedByMint, publicSolBal, walletAssets, customMints, getDescriptor]);
+
+  // Active asset for Proof Permissions: strictly from the user's real/selected assets (null when empty — never silently defaults to hardcoded SOL/USDC!)
+  const effectivePermMint = useMemo(() => {
+    if (selectablePermissionMints.some((x) => x.mint === activeMint)) return activeMint;
+    return selectablePermissionMints[0]?.mint ?? null;
+  }, [selectablePermissionMints, activeMint]);
+  const effectivePermDescriptor = useMemo(
+    () => (effectivePermMint ? getDescriptor(effectivePermMint) : null),
+    [effectivePermMint, getDescriptor],
+  );
+  const effectivePermShieldedBalance = useMemo(
+    () => (effectivePermMint ? (shieldedByMint.get(effectivePermMint)?.total ?? 0n) : 0n),
+    [effectivePermMint, shieldedByMint],
+  );
 
   function selectAssetRow(mint: string, preferredSourceKey?: string) {
     const repairDepositSource = () => {
@@ -1963,17 +1991,25 @@ export function DemoExperience() {
   }, [exitAmountInput, activeDescriptor.decimals]);
 
   const parsedPermState = useMemo((): { ok: true; amount: bigint } | { ok: false; error: string } => {
+    if (!effectivePermMint || !effectivePermDescriptor) {
+      return {
+        ok: false,
+        error: connectedPubkey
+          ? `No assets detected in your Vault or connected wallet on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} — paste any SPL or Token-2022 mint below.`
+          : "Connect your Solana wallet to load your assets, or paste any SPL or Token-2022 mint below.",
+      };
+    }
     if (!permMinInput.trim()) {
       return { ok: false, error: "Enter a minimum threshold greater than 0." };
     }
     try {
-      const amount = parseStrictWebAmount(permMinInput, activeDescriptor.decimals);
+      const amount = parseStrictWebAmount(permMinInput, effectivePermDescriptor.decimals);
       if (amount <= 0n) return { ok: false, error: "Minimum threshold must be greater than 0." };
       return { ok: true, amount };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }, [permMinInput, activeDescriptor.decimals]);
+  }, [permMinInput, effectivePermMint, effectivePermDescriptor, connectedPubkey, cluster]);
 
   const sendRoutePlan = useMemo(() => {
     if (!validLiveSync || activeNotes.length === 0) return null;
@@ -6303,8 +6339,11 @@ export function DemoExperience() {
         return;
       }
       const w = AudrenWallet.fromSeed(parseSeedHex(startSeedHex));
-      const desc = activeDescriptor;
-      const mint = activeMint;
+      if (!effectivePermMint || !effectivePermDescriptor) {
+        throw new Error("Connect your Solana wallet to load your assets or enter an SPL / Token-2022 mint address first.");
+      }
+      const desc = effectivePermDescriptor;
+      const mint = effectivePermMint;
       const aid = deriveAssetIdKb(mint);
       const minAtomic = parseStrictWebAmount(permMinInput, desc.decimals);
       if (minAtomic <= 0n) throw new Error("Minimum threshold must be greater than 0.");
@@ -7124,6 +7163,36 @@ export function DemoExperience() {
                             </div>
                           )}
 
+                          {displayRows.length === 0 && !strangerView && (
+                            <div
+                              style={{
+                                padding: "10px 12px",
+                                borderRadius: 4,
+                                border: "1px dashed var(--rule)",
+                                display: "flex",
+                                flexDirection: "column",
+                                gap: 8,
+                                fontSize: 12.5,
+                              }}
+                            >
+                              <span>
+                                {connectedPubkey
+                                  ? `No positive balances detected in your connected wallet or Vault on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Paste any SPL or Token-2022 mint below to track it.`
+                                  : "Connect your Solana wallet to automatically load every SOL, SPL, and Token-2022 asset you hold—or track any mint address below."}
+                              </span>
+                              {!connectedPubkey && (
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  style={{ alignSelf: "flex-start" }}
+                                  onClick={() => void connectInjectedWallet()}
+                                >
+                                  <Wallet size={13} /> Connect wallet
+                                </button>
+                              )}
+                            </div>
+                          )}
+
                           {displayRows.map((row) => {
                             const isSelected = row.mint === activeMint;
                             const d = row.descriptor;
@@ -7505,33 +7574,43 @@ export function DemoExperience() {
                     ))}
                   </div>
 
-                  {/* TAB: DEPOSIT (Dynamic — Native SOL, WSOL, Classic SPL & Token-2022!) */}
+                  {/* TAB: DEPOSIT (Dynamic — Native SOL, WSOL, Classic SPL & Token-2022 from connected wallet!) */}
                   {walletTab === "deposit" && (
                     <div className="lv-simple-body">
-                      <div className="lv-field-block">
-                        <label className="lv-label" htmlFor="audren-deposit-asset">
-                          Wallet asset to shield ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})
-                        </label>
-                        <select
-                          id="audren-deposit-asset"
-                          className="lv-input mono"
-                          value={activeDepositSource.key}
-                          onChange={(e) => {
-                            const nextSrc = depositSources.find((d) => d.key === e.target.value);
-                            setDepositSourceKey(e.target.value);
-                            if (nextSrc) setActiveMint(nextSrc.mint);
-                            setDepositAmountInput("");
-                          }}
-                        >
-                          {depositSources.map((src) => (
-                            <option key={src.key} value={src.key}>
-                              {src.label} — {formatCompactBalance(src.balance, src.descriptor.decimals, 6)} {src.descriptor.symbol}
-                              {src.descriptor.isToken2022 ? " [Token-2022]" : ""}
-                              {src.descriptor.unsupportedReason ? " [Unsupported]" : ""}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      {depositSources.length > 0 ? (
+                        <div className="lv-field-block">
+                          <label className="lv-label" htmlFor="audren-deposit-asset">
+                            Wallet asset to shield ({cluster === "mainnet-beta" ? "Mainnet" : "Devnet"})
+                          </label>
+                          <select
+                            id="audren-deposit-asset"
+                            className="lv-input mono"
+                            value={activeDepositSource.key}
+                            onChange={(e) => {
+                              const nextSrc = depositSources.find((d) => d.key === e.target.value);
+                              setDepositSourceKey(e.target.value);
+                              if (nextSrc) setActiveMint(nextSrc.mint);
+                              setDepositAmountInput("");
+                            }}
+                          >
+                            {depositSources.map((src) => (
+                              <option key={src.key} value={src.key}>
+                                {src.label} — {formatCompactBalance(src.balance, src.descriptor.decimals, 6)} {src.descriptor.symbol}
+                                {src.descriptor.isToken2022 ? " [Token-2022]" : ""}
+                                {src.descriptor.unsupportedReason ? " [Unsupported]" : ""}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <div className="lv-quote-card" style={{ padding: "10px 12px" }}>
+                          <span style={{ fontSize: 12.5 }}>
+                            {connectedPubkey
+                              ? `No positive balances detected in your connected wallet on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.`
+                              : "Connect your Solana wallet above to load your real SOL, SPL, and Token-2022 balances."}
+                          </span>
+                        </div>
+                      )}
 
                       {activeDepositSource.descriptor.unsupportedReason && (
                         <div className="lv-error-bar" role="status">
@@ -7543,7 +7622,7 @@ export function DemoExperience() {
                       <div className="lv-field-block">
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                           <label className="lv-label" htmlFor="audren-deposit-amount">
-                            Amount to shield ({activeDepositSource.descriptor.symbol})
+                            {depositSources.length > 0 ? `Amount to shield (${activeDepositSource.descriptor.symbol})` : "Amount to shield"}
                           </label>
                           {activeDepositSource.balance > 0n && (
                             <button
@@ -7727,27 +7806,29 @@ export function DemoExperience() {
                     </div>
                   )}
 
-                  {/* TAB: PRIVATE SEND (Dynamic — ANY shielded SPL or Token-2022 asset!) */}
+                  {/* TAB: PRIVATE SEND (Dynamic — ONLY actual shielded Vault assets!) */}
                   {walletTab === "send" && (
                     <div className="lv-simple-body">
-                      <div className="lv-field-block">
-                        <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
-                        <div className="lv-quick-pills">
-                          {selectableShieldedMints.map((item) => (
-                            <button
-                              key={item.mint}
-                              type="button"
-                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
-                              onClick={() => selectAssetRow(item.mint)}
-                            >
-                              {item.descriptor.symbol}
-                              {item.balance > 0n
-                                ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
-                                : ""}
-                            </button>
-                          ))}
+                      {selectableShieldedMints.length > 0 && (
+                        <div className="lv-field-block">
+                          <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
+                          <div className="lv-quick-pills">
+                            {selectableShieldedMints.map((item) => (
+                              <button
+                                key={item.mint}
+                                type="button"
+                                className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
+                                onClick={() => selectAssetRow(item.mint)}
+                              >
+                                {item.descriptor.symbol}
+                                {item.balance > 0n
+                                  ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
+                                  : ""}
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-send-amount">
@@ -8131,27 +8212,29 @@ export function DemoExperience() {
                     </div>
                   )}
 
-                  {/* TAB: WITHDRAW / EXIT (Dynamic — ANY SPL, Token-2022, or Native SOL + Auto-ATA!) */}
+                  {/* TAB: WITHDRAW / EXIT (Dynamic — ONLY actual shielded Vault assets!) */}
                   {walletTab === "exit" && (
                     <div className="lv-simple-body">
-                      <div className="lv-field-block">
-                        <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
-                        <div className="lv-quick-pills">
-                          {selectableShieldedMints.map((item) => (
-                            <button
-                              key={item.mint}
-                              type="button"
-                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
-                              onClick={() => selectAssetRow(item.mint)}
-                            >
-                              {item.descriptor.symbol}
-                              {item.balance > 0n
-                                ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
-                                : ""}
-                            </button>
-                          ))}
+                      {selectableShieldedMints.length > 0 && (
+                        <div className="lv-field-block">
+                          <span className="lv-label">Shielded asset ({activeDescriptor.symbol} · {activeDescriptor.shortMint})</span>
+                          <div className="lv-quick-pills">
+                            {selectableShieldedMints.map((item) => (
+                              <button
+                                key={item.mint}
+                                type="button"
+                                className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
+                                onClick={() => selectAssetRow(item.mint)}
+                              >
+                                {item.descriptor.symbol}
+                                {item.balance > 0n
+                                  ? ` (${formatTokenAmount(item.balance, item.descriptor.decimals, 4)})`
+                                  : ""}
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <div className="lv-field-block">
                         <label className="lv-label" htmlFor="audren-exit-amount">
@@ -8563,6 +8646,58 @@ export function DemoExperience() {
           {/* ==================== MODE 2: FIRST-CLASS PROOF PERMISSIONS ==================== */}
           {modeResolved && mode === "permissions" && (
             <div className="lv-shell">
+              {/* Wallet & Cluster Connection Bar — loads user's real Vault & connected wallet assets dynamically */}
+              <div className="lv-bar">
+                <div className="lv-cluster-switch" role="group" aria-label="Solana cluster for proof permissions">
+                  <button
+                    type="button"
+                    className={cluster === "mainnet-beta" ? "is-active" : ""}
+                    disabled={txBusy || permBusy}
+                    onClick={() => setCluster("mainnet-beta")}
+                  >
+                    <span className="lv-live-dot" aria-hidden="true" /> Mainnet
+                  </button>
+                  <button
+                    type="button"
+                    className={cluster === "devnet" ? "is-active" : ""}
+                    disabled={txBusy || permBusy}
+                    onClick={() => setCluster("devnet")}
+                  >
+                    Devnet
+                  </button>
+                </div>
+
+                <div className="lv-bar-right">
+                  <span className="lv-wallet-pill mono" role="status">
+                    {syncing ? (
+                      <>
+                        <Loader2 size={12} className="spin" /> Syncing {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}…
+                      </>
+                    ) : validLiveSync ? (
+                      <>
+                        <Check size={12} /> Pool #0 · {validLiveSync.nextBundleIdx.toString()} bundles
+                      </>
+                    ) : (
+                      <>Connecting to Solana…</>
+                    )}
+                  </span>
+                  {connectedPubkey ? (
+                    <>
+                      <span className="lv-wallet-pill mono">
+                        <Wallet size={12} /> {walletSource} · {shortHash(connectedPubkey, 4, 4)}
+                      </span>
+                      <button type="button" className="lv-mini-btn" disabled={txBusy || permBusy} onClick={disconnectWallet}>
+                        Disconnect
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" className="lv-mini-btn is-active" onClick={() => void connectInjectedWallet()}>
+                      <Wallet size={13} /> Connect wallet
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="lv-workspace">
                 {/* LEFT CARD: Share Proof of Funds Sheet */}
                 <section className="lv-card">
@@ -8602,42 +8737,66 @@ export function DemoExperience() {
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 12, alignItems: "flex-end" }}>
                       <div className="lv-field-block" style={{ flex: "1 1 240px", minWidth: 0 }}>
                         <label className="lv-label" htmlFor="perm-min">
-                          Minimum {activeDescriptor.symbol} ({activeDescriptor.shortMint}) threshold — exact balance stays hidden
+                          {effectivePermDescriptor
+                            ? `Minimum ${effectivePermDescriptor.symbol} (${effectivePermDescriptor.shortMint}) threshold — exact balance stays hidden`
+                            : "Asset & minimum threshold — exact balance stays hidden"}
                         </label>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          {selectablePermissionMints.map((item) => (
-                            <button
-                              key={item.mint}
-                              type="button"
-                              className={`lv-quick-pill ${activeMint === item.mint ? "is-active" : ""}`}
-                              onClick={() => {
-                                selectAssetRow(item.mint);
-                                setPermMinInput(
-                                  item.balance > 0n
-                                    ? formatTokenAmount(item.balance, item.descriptor.decimals, item.descriptor.decimals)
-                                    : item.publicBalance > 0n
-                                      ? formatTokenAmount(item.publicBalance, item.descriptor.decimals, item.descriptor.decimals)
-                                      : "1",
-                                );
-                              }}
-                            >
-                              {item.descriptor.symbol}
-                              {item.balance > 0n
-                                ? ` (${formatCompactBalance(item.balance, item.descriptor.decimals, 4)} vault)`
-                                : item.publicBalance > 0n
-                                  ? ` (${formatCompactBalance(item.publicBalance, item.descriptor.decimals, 4)} wallet)`
-                                  : ""}
-                            </button>
-                          ))}
-                          <input
-                            id="perm-min"
-                            type="text"
-                            className="lv-input mono"
-                            style={{ flex: "1 1 110px", minWidth: 110 }}
-                            value={permMinInput}
-                            onChange={(e) => setPermMinInput(e.target.value)}
-                          />
-                        </div>
+                        {selectablePermissionMints.length > 0 ? (
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {selectablePermissionMints.map((item) => (
+                              <button
+                                key={item.mint}
+                                type="button"
+                                className={`lv-quick-pill ${effectivePermMint === item.mint ? "is-active" : ""}`}
+                                onClick={() => {
+                                  selectAssetRow(item.mint);
+                                  setPermMinInput(
+                                    item.balance > 0n
+                                      ? formatTokenAmount(item.balance, item.descriptor.decimals, item.descriptor.decimals)
+                                      : item.publicBalance > 0n
+                                        ? formatTokenAmount(item.publicBalance, item.descriptor.decimals, item.descriptor.decimals)
+                                        : "1",
+                                  );
+                                }}
+                              >
+                                {item.descriptor.symbol}
+                                {item.balance > 0n
+                                  ? ` (${formatCompactBalance(item.balance, item.descriptor.decimals, 4)} vault)`
+                                  : item.publicBalance > 0n
+                                    ? ` (${formatCompactBalance(item.publicBalance, item.descriptor.decimals, 4)} wallet)`
+                                    : ""}
+                              </button>
+                            ))}
+                            <input
+                              id="perm-min"
+                              type="text"
+                              className="lv-input mono"
+                              style={{ flex: "1 1 110px", minWidth: 110 }}
+                              value={permMinInput}
+                              onChange={(e) => setPermMinInput(e.target.value)}
+                            />
+                          </div>
+                        ) : (
+                          <div
+                            className="lv-quote-card"
+                            style={{ padding: "8px 10px", display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}
+                          >
+                            <span style={{ fontSize: 12.5, flex: "1 1 180px" }}>
+                              {connectedPubkey
+                                ? `No positive Vault or wallet balances found on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet — paste any SPL or Token-2022 mint below.`
+                                : "Connect your Solana wallet to load your real tokens—or paste any SPL or Token-2022 mint below."}
+                            </span>
+                            {!connectedPubkey && (
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => void connectInjectedWallet()}
+                              >
+                                <Wallet size={13} /> Connect wallet
+                              </button>
+                            )}
+                          </div>
+                        )}
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
                           <input
                             type="text"
@@ -8759,20 +8918,26 @@ export function DemoExperience() {
                       const canProveLive =
                         parsedPermState.ok &&
                         Boolean(
-                          validLiveSync &&
-                            selectSpendableNotes(validLiveSync.notes, deriveAssetIdKb(activeMint), parsedPermState.amount).ok,
+                          effectivePermMint &&
+                            validLiveSync &&
+                            selectSpendableNotes(validLiveSync.notes, deriveAssetIdKb(effectivePermMint), parsedPermState.amount).ok,
                         );
                       return (
                         <div className="lv-quote-card" style={{ padding: "8px 10px" }}>
                           <span style={{ fontSize: 12.5 }}>
-                            {canProveLive ? (
+                            {!effectivePermDescriptor ? (
                               <>
-                                <strong>Data source: Live Vault balance</strong> ({formatCompactBalance(activeShieldedBalance, activeDescriptor.decimals, 4)} {activeDescriptor.symbol} shielded on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}). Approving generates and locally verifies a proof against your synced notes (anchored to finalized Solana <code>SysvarClock</code>); use the independent verifier below to check a copied proof directly against live Solana <code>PoolState</code> &amp; <code>SysvarClock</code>.
+                                <strong>Data source: Waiting for wallet or mint</strong> — connect your Solana wallet to load your real balances, paste any SPL/Token-2022 mint above, or open the{" "}
+                                <strong>Offline synthetic fixture demos</strong> drawer on the right to test without funds.
+                              </>
+                            ) : canProveLive ? (
+                              <>
+                                <strong>Data source: Live Vault balance</strong> ({formatCompactBalance(effectivePermShieldedBalance, effectivePermDescriptor.decimals, 4)} {effectivePermDescriptor.symbol} shielded on {cluster === "mainnet-beta" ? "Mainnet" : "Devnet"}). Approving generates and locally verifies a proof against your synced notes (anchored to finalized Solana <code>SysvarClock</code>); use the independent verifier below to check a copied proof directly against live Solana <code>PoolState</code> &amp; <code>SysvarClock</code>.
                               </>
                             ) : (
                               <>
                                 <strong>Data source: Offline sample demo (no live funds)</strong> — your shielded Vault currently holds{" "}
-                                {formatCompactBalance(activeShieldedBalance, activeDescriptor.decimals, 4)} {activeDescriptor.symbol}. Approving builds a simulated demonstration proof so you can test expiry, recipient binding, and revocation without depositing first.
+                                {formatCompactBalance(effectivePermShieldedBalance, effectivePermDescriptor.decimals, 4)} {effectivePermDescriptor.symbol}. Approving builds a simulated demonstration proof for {effectivePermDescriptor.symbol} so you can test expiry, recipient binding, and revocation without depositing first.
                               </>
                             )}
                           </span>
@@ -8780,7 +8945,7 @@ export function DemoExperience() {
                       );
                     })()}
 
-                    {!parsedPermState.ok && (
+                    {!parsedPermState.ok && effectivePermDescriptor && (
                       <div className="lv-error-bar" role="status">
                         <AlertCircle size={15} />
                         <span>{parsedPermState.error}</span>
@@ -8803,9 +8968,11 @@ export function DemoExperience() {
                       {permBusy ? <Loader2 size={15} className="spin" /> : <ShieldCheck size={15} />}
                       {permBusy
                         ? "Generating post-quantum proof…"
-                        : !parsedPermState.ok
-                          ? `Enter a valid ${activeDescriptor.symbol} threshold`
-                          : "Approve permission & issue proof"}
+                        : !effectivePermDescriptor
+                          ? "Connect wallet or paste a token mint"
+                          : !parsedPermState.ok
+                            ? `Enter a valid ${effectivePermDescriptor.symbol} threshold`
+                            : "Approve permission & issue proof"}
                     </button>
                   </div>
                 </section>
