@@ -62,6 +62,8 @@ Consult subsystem guides before touching specialized areas:
 
 ## 4. Deterministic WASM Prover Rebuild Checklist
 
+The canonical release binary (`audren_prover.wasm`, `420,792 B`, SHA-256 `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999`) is built with pinned Rust `1.97.1` on `aarch64-apple-darwin` (verified byte-for-bit on every push by the `macos-15` CI job via `python3 idl/verify-idl.py`; Linux `x86_64` produces a functionally identical WASM verified for byte-for-bit `SmallWood+GKR` proof-output parity and zero-curve hygiene in CI):
+
 ```bash
 CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
 CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
