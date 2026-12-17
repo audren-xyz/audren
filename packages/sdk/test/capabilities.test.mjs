@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   AUDREN_ERROR,
   AudrenWallet,
+  CU_LIMITS,
   CommitmentTree,
   ContactChannelBook,
   DEFAULT_PROGRAM_ID,
@@ -30,21 +31,32 @@ import {
   SolanaRpcClient,
   associatedTokenAddress,
   base58Decode,
+  buildBearerClaimLinkDepositMemo,
+  buildBearerClaimLinkFundingMemo,
   buildExitData,
   buildVerifyAndMintTicketData,
   bytesToHex,
   computeGrossForToken2022Net,
+  computeNoteCmKb,
   computeNullifierKb,
   computeToken2022TransferFee,
+  createBearerClaimLink,
   createCardSwapIx,
   createExecViaEscrowIx,
+  exportDelegatedCardLeaves,
+  extractBearerLinkFromUrl,
   formatTokenAmount,
+  inspectBearerClaimLink,
+  parseDelegatedCardBundle,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
   parsePermissionPresentation,
   parseSolanaClockAccount,
   parseTokenAmount,
+  serializeDelegatedCardBundle,
   serializePermissionPresentation,
+  signWithDelegatedCard,
+  verifyLmsH10,
   verifyPermissionEnvelopeAgainstRpc,
   vaultAuthPda,
   createOperationId,
@@ -1796,4 +1808,115 @@ test("Final sweep SDK hardening: Worker error respawn + verify_joinsplit_wasm, m
   assert.equal(discovered.solUnavailable, true);
   assert.equal(discovered.partialTokens, true);
   assert.equal(discovered.solLamports, 0n);
+});
+
+test("delegated single-use (q=1023) & N-use spending cards + zero-KEM bearer claim links", () => {
+  assert.equal(CU_LIMITS.EMERGENCY_SWEEP_CLOSE, 500_000);
+
+  // 1. Delegated Single-Use (`maxSpends = 1`, `q = 1023`) & 3-Use (`q = 1021..1023`) Spending Cards
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x41));
+  const card = alice.deriveSpendingCard(7n);
+  const singleUse = exportDelegatedCardLeaves(card, 1, { expiresAtUnix: 1_900_000_000 });
+  assert.equal(singleUse.startQ, 1023);
+  assert.equal(singleUse.maxSpends, 1);
+  assert.equal(singleUse.leaves.length, 1);
+  assert.equal(singleUse.leaves[0].q, 1023);
+
+  const wireJson = serializeDelegatedCardBundle(singleUse);
+  // Zero leakage of cardSeed or recClose!
+  assert.equal(wireJson.includes(bytesToHex(card.keypair.seed)), false);
+  assert.equal(wireJson.includes(bytesToHex(card.recClose)), false);
+  assert.equal(wireJson.includes(bytesToHex(card.recSweep)), false);
+
+  const parsedSingle = parseDelegatedCardBundle(wireJson);
+  assert.equal(parsedSingle.startQ, 1023);
+  assert.equal(parsedSingle.expiresAtUnix, 1_900_000_000);
+
+  const msg = new TextEncoder().encode("audren-single-use-card-tap-5usdc");
+  const randC = new Uint8Array(32).fill(0x55);
+  const delegatedSig = signWithDelegatedCard(parsedSingle, 1023, msg, randC);
+  const fullSig = card.keypair.sign(1023, msg, randC);
+  assert.deepEqual(delegatedSig, fullSig, "Delegated leaf q=1023 MUST match full keypair byte-for-byte");
+  assert.equal(verifyLmsH10(card.lmsRoot, card.lmsI, 1023, msg, delegatedSig), true);
+  assert.throws(() => signWithDelegatedCard(parsedSingle, 0, msg, randC), /not delegated/i);
+  assert.throws(() => exportDelegatedCardLeaves(card, 0), /1\.\.=1024/);
+  assert.throws(() => exportDelegatedCardLeaves(card, 1025), /1\.\.=1024/);
+
+  const threeUse = exportDelegatedCardLeaves(card, 3);
+  assert.equal(threeUse.startQ, 1021);
+  assert.deepEqual(
+    threeUse.leaves.map((l) => l.q),
+    [1021, 1022, 1023],
+  );
+  for (const q of [1021, 1022, 1023]) {
+    const sig = signWithDelegatedCard(threeUse, q, msg, randC);
+    assert.equal(verifyLmsH10(card.lmsRoot, card.lmsI, q, msg, sig), true);
+  }
+  assert.throws(() => signWithDelegatedCard(threeUse, 1020, msg, randC), /not delegated/i);
+
+  // 2. Zero-KEM Portable Bearer Claim Links (`audb1...`)
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+  const created = createBearerClaimLink(USDC_MINT, new Uint8Array(32).fill(0xc7));
+  assert.equal(created.link.startsWith("audb1"), true);
+  assert.equal(created.urlFragment, `#claim=${created.link}`);
+
+  // Fragment extraction accepts raw audb1, #claim=audb1, and full URL#claim=audb1, while rejecting ?claim= query params!
+  assert.equal(extractBearerLinkFromUrl(created.link)?.link, created.link);
+  assert.equal(extractBearerLinkFromUrl(`https://audren.xyz/demo${created.urlFragment}`)?.viaFragment, true);
+  assert.equal(extractBearerLinkFromUrl(`https://audren.xyz/demo?claim=${created.link}`), null);
+
+  // Fund via 1-TX Deposit memo + 0x09 Transact memo (BOTH 0 B KEM!) and inspect purely via GmaLedgerState
+  const depMemo = buildBearerClaimLinkDepositMemo(created.wallet, new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), usdcAsset, 25_000_000n);
+  const fakeNf0 = new Uint32Array([11, 22, 33, 44, 55, 66, 77, 88]);
+  const txMemo = buildBearerClaimLinkFundingMemo(created.wallet, fakeNf0, 1, usdcAsset, 10_000_000n);
+
+  const cmTree = new CommitmentTree();
+  const imt = new IndexedNullifierTree();
+  const spentNfs = new Set();
+  const z0 = zeroDigestAt(0);
+  const depCmBytes = digestToBytes(depMemo.commitment);
+  const txCm0Bytes = digestToBytes(z0);
+  const txCm1Digest = computeNoteCmKb(txMemo.stealth, usdcAsset, 10_000_000n, txMemo.effBlind4);
+  const txCm1Bytes = digestToBytes(txCm1Digest);
+  const bidx0 = cmTree.appendBundle(depMemo.commitment, z0, z0);
+  const bidx1 = cmTree.appendBundle(z0, txCm1Digest, z0);
+  const fakeNf0Bytes = digestToBytes(fakeNf0);
+  const fakeNf1Bytes = new Uint8Array(32).fill(0xee);
+  imt.insert(fakeNf0Bytes);
+  imt.insert(fakeNf1Bytes);
+  spentNfs.add(bytesToHex(fakeNf0Bytes));
+  spentNfs.add(bytesToHex(fakeNf1Bytes));
+
+  const ledger = new GmaLedgerState(
+    [
+      { kind: "deposit", bidx: bidx0, cm0: depCmBytes, memo21: depMemo.memo },
+      {
+        kind: "transact",
+        bidx: bidx1,
+        nOut: 2,
+        nKem: 0,
+        nf0: fakeNf0Bytes,
+        nf1: fakeNf1Bytes,
+        cms: [txCm0Bytes, txCm1Bytes],
+        memos: [new Uint8Array(13), txMemo.memo],
+      },
+    ],
+    [],
+    cmTree,
+    imt,
+    spentNfs,
+  );
+  const before = inspectBearerClaimLink(`https://audren.xyz/demo${created.urlFragment}`, ledger, [usdcAsset]);
+  assert.equal(before.status, "claimable");
+  assert.equal(before.unspentNotes.length, 2);
+  assert.equal(before.totalByAssetHex[bytesToHex(digestToBytes(usdcAsset))], 35_000_000n);
+
+  // Spend both notes (insert nullifiers into IMT & spentNfs) -> inspect flips cleanly to "claimed_or_empty"!
+  for (const n of before.unspentNotes) {
+    imt.insert(n.nullifier);
+    spentNfs.add(bytesToHex(n.nullifier));
+  }
+  const after = inspectBearerClaimLink(created.link, ledger, [usdcAsset]);
+  assert.equal(after.status, "claimed_or_empty");
+  assert.equal(after.unspentNotes.length, 0);
 });

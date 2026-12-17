@@ -11,7 +11,7 @@ import {
   LMS_LEAVES,
   LMS_TOTAL_SIG_LEN,
 } from "./constants.js";
-import { bytesEqual, sha256Slices, utf8 } from "./pda.js";
+import { bytesEqual, bytesToHex, hexToBytes, sha256Slices, utf8 } from "./pda.js";
 
 const D_PBLC = new Uint8Array([0x80, 0x80]);
 const D_MESG = new Uint8Array([0x81, 0x81]);
@@ -113,6 +113,191 @@ export class LmsCardKeypair {
     }
     return sig;
   }
+
+  /** Exports the `LMOTS_P * 32 = 2,144 B` OTS start values and `320 B` Merkle auth path for a single leaf `q`. */
+  exportDelegatedLeaf(q: number): DelegatedCardLeaf {
+    if (!Number.isInteger(q) || q < 0 || q >= LMS_LEAVES) {
+      throw new RangeError(`LMS index ${q} out of range 0..1023`);
+    }
+    const otsStarts = new Uint8Array(LMOTS_P * 32);
+    for (let i = 0; i < LMOTS_P; i++) {
+      otsStarts.set(otsSecretStart(this.seed, this.lmsI, q, i), i * 32);
+    }
+    const authPath = new Uint8Array(LMS_HEIGHT * 32);
+    let nodeNum = LMS_LEAVES + q;
+    for (let h = 0; h < LMS_HEIGHT; h++) {
+      authPath.set(this.nodes[nodeNum ^ 1], h * 32);
+      nodeNum >>>= 1;
+    }
+    return { q, otsStarts, authPath };
+  }
+}
+
+export interface DelegatedCardLeaf {
+  q: number;
+  /** `67 * 32 = 2,144 B` pre-derived OTS start values for this exact leaf index `q` ONLY. */
+  otsStarts: Uint8Array;
+  /** `10 * 32 = 320 B` Merkle authentication path from leaf `q` to `lmsRoot`. */
+  authPath: Uint8Array;
+}
+
+/**
+ * Cryptographically spend-capped delegated Spending Card bundle (`maxSpends` in `1..=1024`).
+ *
+ * Uses RFC 8554 `LMS_H10` monotonic skip-ahead on `CardState`:
+ * - Single-use burner card (`maxSpends = 1`): exports ONLY leaf `q = 1023`. One `0x13 CardPay`
+ *   advances on-chain `next_q` to `1024`, making any 2nd spend impossible (`AudrenError 7046`).
+ * - `N`-use card (`maxSpends = N`): exports ONLY leaves `q = (1024 - N)..1023`.
+ * - Contains ZERO `cardSeed`, ZERO `recClose`, and ZERO master vault keys; the owner can STILL
+ *   reclaim any remaining token balance + 100% of Card ATA rent privately to their Vault in 1 TX
+ *   via `0x16 EmergencySweepCard` even after `next_q == 1024` (or at `expiresAtUnix` via a keeper).
+ */
+export interface DelegatedCardBundle {
+  version: "audren-delegated-card/v1";
+  lmsRoot: Uint8Array;
+  lmsI: Uint8Array;
+  recHash: Uint8Array;
+  startQ: number;
+  maxSpends: number;
+  /** Optional off-chain policy expiry timestamp (enforced via owner or keeper 1-TX `0x16 EmergencySweepCard`). */
+  expiresAtUnix?: number;
+  leaves: DelegatedCardLeaf[];
+}
+
+export function exportDelegatedCardLeaves(
+  card: DerivedSpendingCard,
+  maxSpends: number,
+  opts?: { expiresAtUnix?: number },
+): DelegatedCardBundle {
+  if (!Number.isInteger(maxSpends) || maxSpends < 1 || maxSpends > LMS_LEAVES) {
+    throw new RangeError(`maxSpends must be an integer in 1..=${LMS_LEAVES}`);
+  }
+  const startQ = LMS_LEAVES - maxSpends;
+  const leaves: DelegatedCardLeaf[] = [];
+  for (let q = startQ; q < LMS_LEAVES; q++) {
+    leaves.push(card.keypair.exportDelegatedLeaf(q));
+  }
+  const bundle: DelegatedCardBundle = {
+    version: "audren-delegated-card/v1",
+    lmsRoot: card.lmsRoot.slice(),
+    lmsI: card.lmsI.slice(),
+    recHash: card.recHash.slice(),
+    startQ,
+    maxSpends,
+    leaves,
+  };
+  if (opts?.expiresAtUnix !== undefined) {
+    bundle.expiresAtUnix = opts.expiresAtUnix;
+  }
+  return bundle;
+}
+
+export function signWithDelegatedCard(
+  bundle: DelegatedCardBundle,
+  q: number,
+  msg: Uint8Array,
+  randomizerC?: Uint8Array,
+): Uint8Array {
+  const leaf = bundle.leaves.find((l) => l.q === q);
+  if (!leaf) {
+    throw new RangeError(
+      `Leaf index q=${q} is not delegated in this bundle (allowed range: ${bundle.startQ}..${LMS_LEAVES - 1})`,
+    );
+  }
+  if (leaf.otsStarts.length !== LMOTS_P * 32 || leaf.authPath.length !== LMS_HEIGHT * 32) {
+    throw new RangeError("Corrupted delegated card leaf lengths");
+  }
+  const c = randomizerC ?? crypto.getRandomValues(new Uint8Array(32));
+  if (c.length !== 32) throw new RangeError("LMS randomizer C must be 32 bytes");
+  const qBe = u32be(q);
+  const qHash = sha256Slices(bundle.lmsI, qBe, D_MESG, c, msg);
+  const csum = lmotsChecksumW4(qHash);
+  const sig = new Uint8Array(LMS_TOTAL_SIG_LEN);
+  sig.set(c, 0);
+  for (let i = 0; i < LMOTS_P; i++) {
+    const a = lmotsCoefW4(qHash, i, csum);
+    const iBe = u16be(i);
+    let tmp: Uint8Array = leaf.otsStarts.slice(i * 32, (i + 1) * 32);
+    for (let j = 0; j < a; j++) tmp = sha256Slices(bundle.lmsI, qBe, iBe, new Uint8Array([j]), tmp);
+    sig.set(tmp, 32 + i * 32);
+  }
+  sig.set(leaf.authPath, LMOTS_SIG_LEN);
+  return sig;
+}
+
+export function serializeDelegatedCardBundle(bundle: DelegatedCardBundle): string {
+  return JSON.stringify({
+    version: bundle.version,
+    lmsRoot: bytesToHex(bundle.lmsRoot),
+    lmsI: bytesToHex(bundle.lmsI),
+    recHash: bytesToHex(bundle.recHash),
+    startQ: bundle.startQ,
+    maxSpends: bundle.maxSpends,
+    ...(bundle.expiresAtUnix !== undefined ? { expiresAtUnix: bundle.expiresAtUnix } : {}),
+    leaves: bundle.leaves.map((l) => ({
+      q: l.q,
+      otsStarts: bytesToHex(l.otsStarts),
+      authPath: bytesToHex(l.authPath),
+    })),
+  });
+}
+
+export function parseDelegatedCardBundle(json: string): DelegatedCardBundle {
+  const raw = JSON.parse(json) as {
+    version?: string;
+    lmsRoot?: string;
+    lmsI?: string;
+    recHash?: string;
+    startQ?: number;
+    maxSpends?: number;
+    expiresAtUnix?: number;
+    leaves?: Array<{ q: number; otsStarts: string; authPath: string }>;
+  };
+  if (raw.version !== "audren-delegated-card/v1" || !Array.isArray(raw.leaves)) {
+    throw new Error("Invalid audren-delegated-card/v1 bundle");
+  }
+  const lmsRoot = hexToBytes(raw.lmsRoot ?? "");
+  const lmsI = hexToBytes(raw.lmsI ?? "");
+  const recHash = hexToBytes(raw.recHash ?? "");
+  if (lmsRoot.length !== 32 || lmsI.length !== 16 || recHash.length !== 32) {
+    throw new Error("Invalid delegated card header lengths");
+  }
+  if (
+    typeof raw.maxSpends !== "number" ||
+    !Number.isInteger(raw.maxSpends) ||
+    raw.maxSpends < 1 ||
+    raw.maxSpends > LMS_LEAVES ||
+    raw.startQ !== LMS_LEAVES - raw.maxSpends
+  ) {
+    throw new Error("Invalid delegated card spend bounds");
+  }
+  const leaves: DelegatedCardLeaf[] = raw.leaves.map((l) => {
+    const otsStarts = hexToBytes(l.otsStarts);
+    const authPath = hexToBytes(l.authPath);
+    if (
+      !Number.isInteger(l.q) ||
+      l.q < raw.startQ! ||
+      l.q >= LMS_LEAVES ||
+      otsStarts.length !== LMOTS_P * 32 ||
+      authPath.length !== LMS_HEIGHT * 32
+    ) {
+      throw new Error(`Invalid delegated card leaf q=${String(l.q)}`);
+    }
+    return { q: l.q, otsStarts, authPath };
+  });
+  const out: DelegatedCardBundle = {
+    version: "audren-delegated-card/v1",
+    lmsRoot,
+    lmsI,
+    recHash,
+    startQ: raw.startQ,
+    maxSpends: raw.maxSpends,
+    leaves,
+  };
+  if (typeof raw.expiresAtUnix === "number") {
+    out.expiresAtUnix = raw.expiresAtUnix;
+  }
+  return out;
 }
 
 export function verifyLmsH10(

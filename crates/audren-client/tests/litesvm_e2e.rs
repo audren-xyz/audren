@@ -17,7 +17,9 @@ use audren_client::pda::{
     sol_sink_pda, ticket_pda, unwrap_pda, vault_auth_pda, vault_guard_pda,
 };
 use audren_client::trees::GmaLedgerState;
-use audren_client::{compute_nullifier_kb, AudrenWallet};
+use audren_client::{
+    compute_nullifier_kb, create_bearer_claim_link, inspect_bearer_claim_link, AudrenWallet,
+};
 use audren_core::{
     AudrenError, DEP_FLAG_DYNAMIC_MEMO, DEP_FLAG_HAS_KEM, DEP_FLAG_NATIVE_SOL,
     DEP_FLAG_NEXT_LEDGER, DEP_FLAG_SEPARATE_RENT_PAYER, DOM_CARD_PAY, DOM_CARD_SWAP,
@@ -275,15 +277,17 @@ fn sync_gma_from_svm(svm: &LiteSVM, pid: Address, pool: Address, fetch_kems: boo
     for s in 0..=max_l {
         if let Some(a) = svm.get_account(&ledger_page_pda(&pid, s).0) { l_accs.push(a.data); }
     }
-    let mut k_accs = Vec::new();
-    if fetch_kems {
-        for s in 0..=max_k {
-            if let Some(a) = svm.get_account(&kem_page_pda(&pid, s).0) { k_accs.push(a.data); }
+    let mut k_accs: Vec<Option<Vec<u8>>> = Vec::new();
+    for s in 0..=max_k {
+        if fetch_kems {
+            k_accs.push(svm.get_account(&kem_page_pda(&pid, s).0).map(|a| a.data));
+        } else {
+            k_accs.push(None);
         }
     }
     let l_refs: Vec<&[u8]> = l_accs.iter().map(|v| v.as_slice()).collect();
-    let k_refs: Vec<&[u8]> = k_accs.iter().map(|v| v.as_slice()).collect();
-    GmaLedgerState::from_pages_verified(&pd, &l_refs, &k_refs).expect("gMA pure cold sync MUST match PoolState bit-for-bit!")
+    let k_refs: Vec<Option<&[u8]>> = k_accs.iter().map(|v| v.as_deref()).collect();
+    GmaLedgerState::from_pages_verified_optional(&pd, &l_refs, &k_refs).expect("gMA pure cold sync MUST match PoolState bit-for-bit!")
 }
 
 #[test]
@@ -1804,5 +1808,461 @@ fn audren_token2022_transfer_fee_seeded_buffer_and_auto_ata_e2e() {
         m_init.compute_units_consumed,
         w_settle,
         m_settle.compute_units_consumed,
+    );
+}
+
+#[test]
+fn bearer_claim_links_and_single_use_delegated_cards_litesvm() {
+    let mut fs = FeatureSet::all_enabled();
+    fs.deactivate(&agave_feature_set::blake3_syscall_enabled::id());
+    let mut svm = LiteSVM::new().with_feature_set(fs).with_sigverify(true).with_blockhash_check(true);
+    let lr = Rent { lamports_per_byte: LIVE_LPB, ..Default::default() };
+    svm.set_sysvar(&lr);
+
+    let root = workspace_root();
+    let pid = Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID);
+    svm.add_program(pid, &std::fs::read(root.join("target/deploy/audren.so")).expect("build audren.so")).unwrap();
+
+    let payer = Keypair::new();
+    svm.airdrop(&payer.pubkey(), 20_000_000_000).unwrap();
+
+    let (pool, _) = pool_pda(&pid);
+    let (vault_auth, _) = vault_auth_pda(&pid);
+    let (sol_sink, _) = sol_sink_pda(&pid);
+    let (lp0, _) = ledger_page_pda(&pid, 0);
+    let (kp0, _) = kem_page_pda(&pid, 0);
+    let (vg_wsol, _) = vault_guard_pda(&pid, &wsol_id());
+    let (esc0, _esc0_b) = escrow_pda(&pid, 0);
+    let vault_wsol = derive_ata(&vault_auth, &wsol_id(), &spl_id());
+    let esc0_wsol = derive_ata(&esc0, &wsol_id(), &spl_id());
+    let wsol_asset = derive_asset_id_kb(&WSOL_MINT);
+
+    // Bootstrap pool + vault WSOL ATA + escrow WSOL ATA + 36 KB reusable proof buffer
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: vec![0x01],
+    }], 80_000).0, "0x01 InitPool");
+    make_mint(&mut svm, wsol_id(), 9);
+    make_tok(&mut svm, vault_wsol, wsol_id(), vault_auth, 0);
+    make_tok(&mut svm, esc0_wsol, wsol_id(), esc0, 0);
+    let pbuf = Keypair::new();
+    let buf_rent = svm.minimum_balance_for_rent_exemption(36_048);
+    ok(send_v1(&mut svm, &payer, &[&pbuf], &[sys_create(payer.pubkey(), pbuf.pubkey(), buf_rent, 36_048, pid)], 30_000).0, "Create ProofBuffer");
+
+    let alice = AudrenWallet::from_seed([0xA1; 32]);
+    let bob = AudrenWallet::from_seed([0xB2; 32]);
+
+    // 1. Alice shields 1.00 SOL (1_000_000_000 lamports) via 1-TX 0x02 Deposit
+    let (dep0_st, dep0_bl4, dep0_memo) = encode_deposit_memo(&alice.view.self_ss, [1u8; 8], &alice.view.spend_pk, &wsol_asset, 1_000_000_000, None);
+    let mut d02 = vec![0x02, DEP_FLAG_NATIVE_SOL];
+    d02.extend_from_slice(&digest_to_bytes(&dep0_st));
+    d02.extend_from_slice(&bl4_b(&dep0_bl4));
+    d02.extend_from_slice(&1_000_000_000u64.to_le_bytes());
+    d02.extend_from_slice(&dep0_memo);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(sys_id(), false), AccountMeta::new_readonly(wsol_id(), false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new_readonly(spl_id(), false),
+            AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d02,
+    }], 250_000).0, "0x02 Deposit 1.00 SOL");
+
+    // =========================================================================
+    // PART A: PORTABLE BEARER CLAIM LINKS (`audb1...`) — ZERO KEM RENT (`n_kem = 0`)!
+    // =========================================================================
+    let gma0 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (a_notes0, _) = alice.view.recover_from_gma(&gma0, &[wsol_asset]);
+    assert_eq!(a_notes0.len(), 1);
+    let an0 = &a_notes0[0];
+
+    // Alice creates Claim Link #1 (`0.25 SOL`, `audb1...`) and funds it from her Vault with ZERO KEM!
+    let (link1, bearer1) = create_bearer_claim_link([0xC1; 32], &WSOL_MINT);
+    assert!(link1.starts_with("audb1"));
+
+    let nf0_a1 = compute_nullifier_kb(&alice.view.nk, &compute_note_cm_kb(&sponge_hash_2(DOM_STEALTH, &alice.view.spend_pk, &an0.eph), &wsol_asset, an0.amount, &an0.blind4), an0.leaf_idx);
+    let chg1 = encode_tx_memo(&alice.view.self_ss, &nf0_a1, 0, &alice.view.spend_pk, &wsol_asset, 750_000_000, None);
+    let b1_out = encode_tx_memo(&bearer1.view.self_ss, &nf0_a1, 1, &bearer1.view.spend_pk, &wsol_asset, 250_000_000, None);
+    let mut memos_a1 = Vec::new();
+    memos_a1.extend_from_slice(&chg1.memo);
+    memos_a1.extend_from_slice(&b1_out.memo);
+    let ctx_a1 = sha256_slices(&[DOM_CTX_TX, &[2u8, 0u8], &memos_a1, &[0u8; 32], &[]]);
+    let w_a1 = OptionAWitness {
+        spend_sk: alice.spend_sk, tx_asset_id: wsol_asset,
+        inputs: [
+            InputNoteWitness { eph: an0.eph, amount: an0.amount, blind: an0.blind4, leaf_idx: an0.leaf_idx, merkle_siblings: gma0.cm_tree.path(an0.leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(1); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: chg1.stealth, amount: 750_000_000, blind: chg1.raw_blind },
+            OutputNoteWitness { recipient_pk: b1_out.stealth, amount: 250_000_000, blind: b1_out.raw_blind },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 0, fee: 0, ctx_hash: ctx_a1,
+    };
+    let (prf_a1, pub_a1) = prove_via_real_wasm(&w_a1, gma0.cm_tree.root());
+    let pi_a1 = compute_public_inputs(&w_a1, gma0.cm_tree.root());
+    let (pre_a1, tail_a1) = upload_pooled(&mut svm, &payer, pid, pbuf.pubkey(), &prf_a1, 101, 1000);
+    let (tk1, tk1_b) = ticket_pda(&pid, &payer.pubkey(), 101);
+    let mut d08_1 = vec![0x08, 2 | FLAG_KEEP_BUFFER_OPEN];
+    d08_1.extend_from_slice(&101u64.to_le_bytes());
+    d08_1.push(tk1_b);
+    d08_1.extend_from_slice(&[0u8; 32]);
+    d08_1.extend_from_slice(&pub_a1);
+    d08_1.extend_from_slice(&(pre_a1 as u32).to_le_bytes());
+    d08_1.extend_from_slice(&tail_a1);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pbuf.pubkey(), false), AccountMeta::new(tk1, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d08_1,
+    }], 1_400_000).0, "0x08 Verify (Fund Claim Link #1, 0 B KEM)");
+
+    let (w0_a1, w1_a1) = gma0.imt.prepare_pair(digest_to_bytes(&pi_a1.nf0), digest_to_bytes(&pi_a1.nf1)).unwrap();
+    let mut d09_1 = vec![0x09, 2, 0, 0]; // n_out=2, n_kem=0, flags=0
+    d09_1.extend_from_slice(&memos_a1);
+    d09_1.extend_from_slice(&w0_a1);
+    d09_1.extend_from_slice(&w1_a1);
+    let m_fund_link = ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false),
+            AccountMeta::new(tk1, false), AccountMeta::new(payer.pubkey(), false),
+            AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d09_1,
+    }], 300_000).0, "0x09 Transact (Fund Claim Link #1, ZERO KEM!)");
+    // Prove KemPage #0 was NOT even touched (0 B KEM rent)!
+    assert!(svm.get_account(&kp0).is_none(), "Bearer claim link funding MUST require ZERO KemPage bytes!");
+
+    // Bob (zero prior history, zero contact channel!) decodes `audb1...` and inspects it purely via gMA!
+    let gma1 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (decoded_bearer1, hint1, b1_notes) = inspect_bearer_claim_link(&link1, &gma1, &[wsol_asset]).expect("decode bearer1");
+    assert_eq!(hint1, [digest_to_bytes(&wsol_asset)[0], digest_to_bytes(&wsol_asset)[1]]);
+    assert_eq!(b1_notes.len(), 1);
+    assert_eq!(b1_notes[0].amount, 250_000_000);
+
+    // Bob claims Claim Link #1 privately into Bob's own Vault via 1-output `0x09 Transact` (ZERO KEM!)
+    let bn = &b1_notes[0];
+    let nf0_claim = compute_nullifier_kb(&decoded_bearer1.view.nk, &compute_note_cm_kb(&sponge_hash_2(DOM_STEALTH, &decoded_bearer1.view.spend_pk, &bn.eph), &wsol_asset, bn.amount, &bn.blind4), bn.leaf_idx);
+    let bob_recv = encode_tx_memo(&bob.view.self_ss, &nf0_claim, 0, &bob.view.spend_pk, &wsol_asset, 250_000_000, None);
+    let ctx_claim = sha256_slices(&[DOM_CTX_TX, &[1u8, 0u8], &bob_recv.memo, &[0u8; 32], &[]]);
+    let w_claim = OptionAWitness {
+        spend_sk: decoded_bearer1.spend_sk, tx_asset_id: wsol_asset,
+        inputs: [
+            InputNoteWitness { eph: bn.eph, amount: bn.amount, blind: bn.blind4, leaf_idx: bn.leaf_idx, merkle_siblings: gma1.cm_tree.path(bn.leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(2); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: bob_recv.stealth, amount: 250_000_000, blind: bob_recv.raw_blind },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 0, fee: 0, ctx_hash: ctx_claim,
+    };
+    let (prf_cl, pub_cl) = prove_via_real_wasm(&w_claim, gma1.cm_tree.root());
+    let pi_cl = compute_public_inputs(&w_claim, gma1.cm_tree.root());
+    let (pre_cl, tail_cl) = upload_pooled(&mut svm, &payer, pid, pbuf.pubkey(), &prf_cl, 102, 1000);
+    let (tk2, tk2_b) = ticket_pda(&pid, &payer.pubkey(), 102);
+    let mut d08_2 = vec![0x08, 2 | FLAG_KEEP_BUFFER_OPEN];
+    d08_2.extend_from_slice(&102u64.to_le_bytes());
+    d08_2.push(tk2_b);
+    d08_2.extend_from_slice(&[0u8; 32]);
+    d08_2.extend_from_slice(&pub_cl);
+    d08_2.extend_from_slice(&(pre_cl as u32).to_le_bytes());
+    d08_2.extend_from_slice(&tail_cl);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pbuf.pubkey(), false), AccountMeta::new(tk2, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d08_2,
+    }], 1_400_000).0, "0x08 Verify (Bob Claim Link #1 -> Bob Vault)");
+
+    let (w0_cl, w1_cl) = gma1.imt.prepare_pair(digest_to_bytes(&pi_cl.nf0), digest_to_bytes(&pi_cl.nf1)).unwrap();
+    let mut d09_2 = vec![0x09, 1, 0, 0]; // n_out=1, n_kem=0, flags=0
+    d09_2.extend_from_slice(&bob_recv.memo);
+    d09_2.extend_from_slice(&w0_cl);
+    d09_2.extend_from_slice(&w1_cl);
+    let m_claim_vault = ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false),
+            AccountMeta::new(tk2, false), AccountMeta::new(payer.pubkey(), false),
+            AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d09_2,
+    }], 300_000).0, "0x09 Transact (Bob claims audb1... privately into Vault, 1-out, 0 B KEM!)");
+
+    // Verify Bob holds 0.25 SOL privately AND the bearer link now shows 0 unspent notes!
+    let gma2 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (bob_notes, _) = bob.view.recover_from_gma(&gma2, &[wsol_asset]);
+    assert_eq!(bob_notes.len(), 1);
+    assert_eq!(bob_notes[0].amount, 250_000_000, "Bob MUST hold 0.25 SOL privately after claiming audb1...");
+    let (_, _, b1_after) = inspect_bearer_claim_link(&link1, &gma2, &[wsol_asset]).unwrap();
+    assert_eq!(b1_after.len(), 0, "Claimed bearer link MUST have 0 remaining unspent notes!");
+
+    // Also prove 0-SOL Public Exit Claim (`0x0B Exit` with atomic WSOL unwrap) from a 1-TX public deposit Claim Link!
+    let (link2, bearer2) = create_bearer_claim_link([0xC2; 32], &WSOL_MINT);
+    let (dep2_st, dep2_bl4, dep2_memo) = encode_deposit_memo(&bearer2.view.self_ss, [2u8; 8], &bearer2.view.spend_pk, &wsol_asset, 50_000_000, None);
+    let mut d02_b2 = vec![0x02, DEP_FLAG_NATIVE_SOL];
+    d02_b2.extend_from_slice(&digest_to_bytes(&dep2_st));
+    d02_b2.extend_from_slice(&bl4_b(&dep2_bl4));
+    d02_b2.extend_from_slice(&50_000_000u64.to_le_bytes());
+    d02_b2.extend_from_slice(&dep2_memo);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(sys_id(), false), AccountMeta::new_readonly(wsol_id(), false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new_readonly(spl_id(), false),
+            AccountMeta::new(lp0, false), AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d02_b2,
+    }], 250_000).0, "0x02 Deposit (Fund Claim Link #2 in 1 TX)");
+
+    let gma3 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (dec_b2, _, b2_notes) = inspect_bearer_claim_link(&link2, &gma3, &[wsol_asset]).unwrap();
+    assert_eq!(b2_notes.len(), 1);
+    let zero_sol_recipient = Keypair::new().pubkey();
+    assert_eq!(svm.get_balance(&zero_sol_recipient).unwrap_or(0), 0);
+    let ctx_ex = sha256_slices(&[DOM_CTX_EXIT_SOL, zero_sol_recipient.as_ref()]);
+    let w_ex = OptionAWitness {
+        spend_sk: dec_b2.spend_sk, tx_asset_id: wsol_asset,
+        inputs: [
+            InputNoteWitness { eph: b2_notes[0].eph, amount: 50_000_000, blind: b2_notes[0].blind4, leaf_idx: b2_notes[0].leaf_idx, merkle_siblings: gma3.cm_tree.path(b2_notes[0].leaf_idx), is_dummy: false },
+            InputNoteWitness { eph: rand_d(), amount: 0, blind: [Kb(3); 4], leaf_idx: 0, merkle_siblings: [[Kb::ZERO; 8]; 32], is_dummy: true },
+        ],
+        outputs: [
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+            OutputNoteWitness { recipient_pk: rand_d(), amount: 0, blind: rand_d() },
+        ],
+        pub_out: 50_000_000, fee: 0, ctx_hash: ctx_ex,
+    };
+    let (prf_ex, pub_ex) = prove_via_real_wasm(&w_ex, gma3.cm_tree.root());
+    let pi_ex = compute_public_inputs(&w_ex, gma3.cm_tree.root());
+    let (pre_ex, tail_ex) = upload_pooled(&mut svm, &payer, pid, pbuf.pubkey(), &prf_ex, 103, 900);
+    let (w0_ex, w1_ex) = gma3.imt.prepare_pair(digest_to_bytes(&pi_ex.nf0), digest_to_bytes(&pi_ex.nf1)).unwrap();
+    let (uw_ex, _) = unwrap_pda(&pid, &digest_to_bytes(&pi_ex.nf0));
+    let mut d0b = vec![0x0B, 2 | FLAG_KEEP_BUFFER_OPEN | EXIT_FLAG_UNWRAP_SOL];
+    d0b.extend_from_slice(&pub_ex);
+    d0b.extend_from_slice(&w0_ex);
+    d0b.extend_from_slice(&w1_ex);
+    if !tail_ex.is_empty() {
+        d0b.extend_from_slice(&(pre_ex as u32).to_le_bytes());
+        d0b.extend_from_slice(&tail_ex);
+    }
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(pool, false),
+            AccountMeta::new(pbuf.pubkey(), false), AccountMeta::new_readonly(vault_auth, false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new_readonly(wsol_id(), false),
+            AccountMeta::new(zero_sol_recipient, false), AccountMeta::new_readonly(spl_id(), false),
+            AccountMeta::new(vg_wsol, false), AccountMeta::new(lp0, false),
+            AccountMeta::new_readonly(sys_id(), false), AccountMeta::new(uw_ex, false),
+            AccountMeta::new(sol_sink, false),
+        ],
+        data: d0b,
+    }], 1_400_000).0, "0x0B Exit (0-SOL Claim Link #2 -> Native SOL unwrap)");
+    assert_eq!(svm.get_balance(&zero_sol_recipient).unwrap(), 50_000_000, "Brand-new 0-SOL wallet claimed exact 0.05 SOL from audb1...");
+
+    // =========================================================================
+    // PART B: CRYPTOGRAPHICALLY ENFORCED SINGLE-USE (`q=1023`) & 3-USE (`q=1021..1023`)
+    //         DELEGATED SPENDING CARDS + INSTANT 1-TX PRIVATE RECLAIM (`0x16`)!
+    // =========================================================================
+    // 1. Single-Use Burner Card (`max_spends = 1`, `start_q = 1023`)
+    let (card0_kp, card0_rec_close, _card0_rec_sweep, card0_rec_hash) = alice.derive_spending_card(0);
+    let card0_root = card0_kp.root();
+    let (card0_addr, _) = card_pda(&pid, &card0_root, &card0_kp.lms_i, &card0_rec_hash);
+    let mut d12 = vec![0x12];
+    d12.extend_from_slice(&card0_root);
+    d12.extend_from_slice(&card0_kp.lms_i);
+    d12.extend_from_slice(&card0_rec_hash);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card0_addr, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d12,
+    }], 80_000).0, "0x12 InitCard (Single-Use Burner Card #0)");
+
+    let card0_ata = derive_ata(&card0_addr, &wsol_id(), &spl_id());
+    let merchant_owner = Keypair::new().pubkey();
+    let merchant_ata = derive_ata(&merchant_owner, &wsol_id(), &spl_id());
+    make_tok(&mut svm, card0_ata, wsol_id(), card0_addr, 50_000_000); // 0.05 SOL loaded
+    make_tok(&mut svm, merchant_ata, wsol_id(), merchant_owner, 0);
+
+    // Export ONLY leaf q=1023 (`max_spends = 1`) — ZERO card_seed, ZERO rec_close, ZERO earlier leaves!
+    let single_use = alice.export_delegated_card_leaves(0, 1).unwrap();
+    assert_eq!(single_use.start_q, 1023);
+    assert_eq!(single_use.leaves.len(), 1);
+    assert!(single_use.sign(0, b"nope", [0x11; 32]).is_none(), "Single-use bundle MUST NOT contain leaf 0");
+
+    let build_pay_msg = |card_a: Address, src_a: Address, dst_a: Address, amt: u64| {
+        let mut m = Vec::with_capacity(DOM_CARD_PAY.len() + 32 * 3 + 8);
+        m.extend_from_slice(DOM_CARD_PAY);
+        m.extend_from_slice(card_a.as_ref());
+        m.extend_from_slice(src_a.as_ref());
+        m.extend_from_slice(dst_a.as_ref());
+        m.extend_from_slice(&amt.to_le_bytes());
+        m
+    };
+
+    // Delegate performs ONE 1-TX CardPay (`0.02 SOL` at `q = 1023`) -> SUCCEEDS & locks `next_q = 1024`!
+    let msg_1 = build_pay_msg(card0_addr, card0_ata, merchant_ata, 20_000_000);
+    let sig_1 = single_use.sign(1023, &msg_1, [0x55; 32]).unwrap();
+    let mut d13_1 = vec![0x13];
+    d13_1.extend_from_slice(&1023u32.to_le_bytes());
+    d13_1.extend_from_slice(&20_000_000u64.to_le_bytes());
+    d13_1.extend_from_slice(&sig_1);
+    let m_single_tap = ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card0_addr, false),
+            AccountMeta::new(card0_ata, false), AccountMeta::new(merchant_ata, false),
+            AccountMeta::new_readonly(spl_id(), false),
+        ],
+        data: d13_1,
+    }], 150_000).0, "0x13 CardPay (Single-Use q=1023)");
+    assert_eq!(tok_bal(&svm, &merchant_ata), 20_000_000);
+    assert_eq!(tok_bal(&svm, &card0_ata), 30_000_000);
+    let cd0_post = svm.get_account(&card0_addr).unwrap().data;
+    assert_eq!(u32::from_le_bytes(cd0_post[56..60].try_into().unwrap()), 1024, "Single-use spend at q=1023 MUST advance on-chain next_q to 1024!");
+
+    // ANY second spend (even signed by full keypair at q=0 or q=1023!) is REJECTED on-chain with 7046!
+    let msg_2 = build_pay_msg(card0_addr, card0_ata, merchant_ata, 1_000_000);
+    let sig_2 = card0_kp.sign(0, &msg_2, [0x56; 32]).unwrap();
+    let mut d13_2 = vec![0x13];
+    d13_2.extend_from_slice(&0u32.to_le_bytes());
+    d13_2.extend_from_slice(&1_000_000u64.to_le_bytes());
+    d13_2.extend_from_slice(&sig_2);
+    err_code(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card0_addr, false),
+            AccountMeta::new(card0_ata, false), AccountMeta::new(merchant_ata, false),
+            AccountMeta::new_readonly(spl_id(), false),
+        ],
+        data: d13_2,
+    }], 150_000).0, AudrenError::LmsIndexReplayed, "Second spend on exhausted Single-Use card MUST fail with 7046");
+
+    // EVEN AFTER `next_q == 1024`, Alice's 1-TX `0x16 EmergencySweepCard` reclaims leftover `0.03 SOL` + 100% ATA rent privately to Vault!
+    let ata_rent = svm.minimum_balance_for_rent_exemption(165);
+    let mut d16 = vec![0x16, 1, 0]; // close_card=1, flags=0
+    d16.extend_from_slice(&0u64.to_le_bytes()); // tip=0
+    d16.extend_from_slice(&digest_to_bytes(&alice.view.spend_pk));
+    d16.extend_from_slice(&card0_rec_close);
+    let m_reclaim = ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card0_addr, false),
+            AccountMeta::new(card0_ata, false), AccountMeta::new(pool, false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new(vault_wsol, false),
+            AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(lp0, false),
+            AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d16,
+    }], 500_000).0, "0x16 EmergencySweepCard (Reclaim leftover 0.03 SOL + ATA rent after q=1023!)");
+    assert!(svm.get_account(&card0_ata).is_none(), "Card ATA MUST be closed & rent returned!");
+    let cd0_closed = svm.get_account(&card0_addr).unwrap().data;
+    assert_eq!(&cd0_closed[72..104], &[0u8; 32], "rec_hash MUST be zeroed after permanent close!");
+
+    // Verify Alice's cold seed-only recovery automatically recovers BOTH the 0.03 SOL leftover AND the shielded ATA rent note!
+    let gma4 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (a_rec, _) = alice.recover_all_from_gma(&gma4, &[WSOL_MINT], 4);
+    assert!(a_rec.iter().any(|n| n.amount == 30_000_000), "Alice MUST recover exact 0.03 SOL swept from Single-Use card!");
+    assert!(a_rec.iter().any(|n| n.amount == ata_rent), "Alice MUST recover exact {ata_rent} lamports shielded Card ATA rent!");
+
+    // 2. 3-Use Delegated Card (`max_spends = 3`, `q = 1021, 1022, 1023`) -> 3 taps pass, 4th fails 7046, 0x16 reclaims!
+    let (card1_kp, card1_rec_close, _card1_rec_sweep, card1_rec_hash) = alice.derive_spending_card(1);
+    let card1_root = card1_kp.root();
+    let (card1_addr, _) = card_pda(&pid, &card1_root, &card1_kp.lms_i, &card1_rec_hash);
+    let mut d12_1 = vec![0x12];
+    d12_1.extend_from_slice(&card1_root);
+    d12_1.extend_from_slice(&card1_kp.lms_i);
+    d12_1.extend_from_slice(&card1_rec_hash);
+    ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card1_addr, false), AccountMeta::new_readonly(sys_id(), false)],
+        data: d12_1,
+    }], 80_000).0, "0x12 InitCard (3-Use Card #1)");
+    let card1_ata = derive_ata(&card1_addr, &wsol_id(), &spl_id());
+    make_tok(&mut svm, card1_ata, wsol_id(), card1_addr, 40_000_000);
+    let three_use = alice.export_delegated_card_leaves(1, 3).unwrap();
+    assert_eq!(three_use.start_q, 1021);
+    assert_eq!(three_use.leaves.len(), 3);
+    for (idx, q) in [1021u32, 1022, 1023].into_iter().enumerate() {
+        let msg = build_pay_msg(card1_addr, card1_ata, merchant_ata, 5_000_000);
+        let sig = three_use.sign(q, &msg, [0x60 + idx as u8; 32]).unwrap();
+        let mut d = vec![0x13];
+        d.extend_from_slice(&q.to_le_bytes());
+        d.extend_from_slice(&5_000_000u64.to_le_bytes());
+        d.extend_from_slice(&sig);
+        ok(send_v1(&mut svm, &payer, &[], &[Instruction {
+            program_id: pid,
+            accounts: vec![
+                AccountMeta::new(payer.pubkey(), true), AccountMeta::new(card1_addr, false),
+                AccountMeta::new(card1_ata, false), AccountMeta::new(merchant_ata, false),
+                AccountMeta::new_readonly(spl_id(), false),
+            ],
+            data: d,
+        }], 150_000).0, &format!("0x13 CardPay (3-Use q={q})"));
+    }
+    let cd1_post = svm.get_account(&card1_addr).unwrap().data;
+    assert_eq!(u32::from_le_bytes(cd1_post[56..60].try_into().unwrap()), 1024);
+    assert_eq!(tok_bal(&svm, &card1_ata), 25_000_000);
+    assert!(three_use.sign(1020, b"nope", [0x63; 32]).is_none(), "3-use bundle MUST NOT contain leaf 1020");
+
+    // 3. Trustless scheduled expiry-keeper reclaim (`0x16` with 5,000-lamport tip):
+    //    (a) Malicious keeper trying to redirect sweep to their OWN `spend_pk` MUST reject with 7047!
+    let keeper = Keypair::new();
+    svm.airdrop(&keeper.pubkey(), 100_000_000).unwrap();
+    let mut d16_evil = vec![0x16, 1, 0];
+    d16_evil.extend_from_slice(&5_000u64.to_le_bytes());
+    d16_evil.extend_from_slice(&digest_to_bytes(&bob.view.spend_pk)); // wrong spend_pk!
+    d16_evil.extend_from_slice(&card1_rec_close);
+    err_code(send_v1(&mut svm, &keeper, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(keeper.pubkey(), true), AccountMeta::new(card1_addr, false),
+            AccountMeta::new(card1_ata, false), AccountMeta::new(pool, false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new(vault_wsol, false),
+            AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(lp0, false),
+            AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d16_evil,
+    }], 260_000).0, AudrenError::InvalidRecoveryPreimage, "Malicious keeper redirecting 0x16 spend_pk MUST reject with 7047");
+
+    //    (b) Honest keeper executes 1-TX `0x16` sweep-reclaim with 5,000-lamport tip:
+    //        keeper gets exact +5,000 lamports net of 5,000 base fee, Alice recovers 0.025 SOL + (ata_rent - 5,000)!
+    let keeper_bal_before = svm.get_balance(&keeper.pubkey()).unwrap();
+    let mut d16_1 = vec![0x16, 1, 0];
+    d16_1.extend_from_slice(&5_000u64.to_le_bytes());
+    d16_1.extend_from_slice(&digest_to_bytes(&alice.view.spend_pk));
+    d16_1.extend_from_slice(&card1_rec_close);
+    ok(send_v1(&mut svm, &keeper, &[], &[Instruction {
+        program_id: pid,
+        accounts: vec![
+            AccountMeta::new(keeper.pubkey(), true), AccountMeta::new(card1_addr, false),
+            AccountMeta::new(card1_ata, false), AccountMeta::new(pool, false),
+            AccountMeta::new(vault_wsol, false), AccountMeta::new(vault_wsol, false),
+            AccountMeta::new_readonly(spl_id(), false), AccountMeta::new(lp0, false),
+            AccountMeta::new_readonly(sys_id(), false),
+        ],
+        data: d16_1,
+    }], 500_000).0, "0x16 EmergencySweepCard (Trustless Keeper Reclaim 3-Use Card #1 leftover 0.025 SOL + ATA rent)");
+    // Base tx fee = 5,000 lamports, keeper tip = 5,000 lamports => keeper net balance unchanged!
+    assert_eq!(svm.get_balance(&keeper.pubkey()).unwrap(), keeper_bal_before, "Keeper 5,000-lamport tip MUST offset exact 5,000-lamport base fee!");
+    let gma5 = sync_gma_from_svm(&svm, pid, pool, false);
+    let (a_rec2, _) = alice.recover_all_from_gma(&gma5, &[WSOL_MINT], 4);
+    assert!(a_rec2.iter().any(|n| n.amount == 25_000_000), "Alice MUST recover exact 0.025 SOL swept from 3-Use card!");
+    assert!(a_rec2.iter().any(|n| n.amount == ata_rent - 5_000), "Alice MUST recover exact (ata_rent - 5_000) shielded rent!");
+
+    println!(
+        "\n[EMPIRICAL BEARER CLAIM LINKS (0 B KEM) + SINGLE-USE & 3-USE DELEGATED CARDS + TRUSTLESS KEEPER RECLAIM PASSED!] FundLink={} CU | ClaimToVault(1-out)={} CU | 0-SOL Exit OK | SingleUseTap(q=1023)={} CU (next_q=1024, replay=7046) | ReclaimLeftover+Rent={} CU | 3-Use(q=1021..1023)+KeeperReclaim(evil=7047) OK!",
+        m_fund_link.compute_units_consumed,
+        m_claim_vault.compute_units_consumed,
+        m_single_tap.compute_units_consumed,
+        m_reclaim.compute_units_consumed,
     );
 }

@@ -332,10 +332,18 @@ export function DevelopersExperience() {
                 </p>
               </article>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>AI Agent Discovery</span>
-                <h3><code>llms.txt</code> &amp; Runnable Examples</h3>
+                <span className={s.cellIndex}>Integrator Docs &amp; AI Agents</span>
+                <h3>Costs, Guides, <code>llms.txt</code> &amp; Examples</h3>
                 <p className={s.cellLead}>
-                  Point coding agents at <a href="/llms-full.txt">/llms-full.txt</a> or clone{" "}
+                  Read the{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/docs/INTEGRATION_GUIDE.md`} target="_blank" rel="noreferrer">
+                    Integrator Guide
+                  </a>{" "}
+                  &amp;{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/docs/COSTS_AND_ECONOMICS.md`} target="_blank" rel="noreferrer">
+                    Measured Costs
+                  </a>
+                  , point agents at <a href="/llms-full.txt">/llms-full.txt</a>, or clone{" "}
                   <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
                     audren-xyz/examples
                   </a>{" "}

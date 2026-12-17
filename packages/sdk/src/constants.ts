@@ -270,3 +270,21 @@ export const JUPITER_CPI_EXCLUDED_DEXES = [
   "BisonFi",
   "AlphaQ",
 ] as const;
+
+/** Empirically verified Compute Unit limits per instruction (`0x01..=0x16`). */
+export const CU_LIMITS = {
+  INIT_POOL: 80_000,
+  DEPOSIT: 250_000,
+  OPEN_PAGE: 40_000,
+  UPLOAD_CHUNK: 15_000,
+  VERIFY_TICKET: 1_250_000,
+  TRANSACT: 260_000,
+  EXIT: 1_350_000,
+  EXEC_ESCROW_BASE: 300_000,
+  REGISTER_KEM: 25_000,
+  CARD_PAY: 150_000,
+  CARD_SWAP_BASE: 180_000,
+  CARD_SWEEP: 260_000,
+  /** `0x16 EmergencySweepCard` with `closeCard: true` inserts 2 shielded notes (leftover token + recovered ATA rent) — measured `439,205 CU` in LiteSVM. */
+  EMERGENCY_SWEEP_CLOSE: 500_000,
+} as const;

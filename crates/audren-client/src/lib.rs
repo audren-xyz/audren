@@ -20,11 +20,14 @@ use std::collections::HashMap;
 
 use audren_core::{
     DOM_REC_BL_R, DOM_REC_BL_T, DOM_REC_CLOSE, DOM_REC_EPH_R, DOM_REC_EPH_T, DOM_REC_PAD_R,
-    DOM_REC_PAD_T, DOM_REC_SWEEP, DOM_SELF_SS, DOM_SPEND_SK, DOM_XWING_SEED, WSOL_MINT,
-    XWING_PK_LEN,
+    DOM_REC_PAD_T, DOM_REC_SWEEP, DOM_SELF_SS, DOM_SPEND_SK, DOM_XWING_SEED, LMOTS_P,
+    LMOTS_SIG_LEN, LMS_D_INTR, LMS_D_LEAF, LMS_D_MESG, LMS_D_PBLC, LMS_HEIGHT, LMS_LEAVES,
+    LMS_TOTAL_SIG_LEN, WSOL_MINT, XWING_PK_LEN,
 };
-use audren_prover::address::{encode_compact_address, encode_full_address};
-use audren_prover::lms::LmsCardKeypair;
+use audren_prover::address::{
+    decode_bearer_link, encode_bearer_link, encode_compact_address, encode_full_address,
+};
+use audren_prover::lms::{lmots_checksum_w4, lmots_coef_w4, LmsCardKeypair};
 use audren_prover::memos::{
     decode_deposit_memo, decode_tx_memo_body, derive_channel_ss, derive_kb4, derive_kb8,
     ContactChannelTable,
@@ -369,4 +372,142 @@ impl AudrenWallet {
             (eph, bl4, compute_note_cm_kb(&st, &asset, amount, &bl4))
         }
     }
+
+    /// Export a strictly bounded `N`-use (`1..=1024`) delegated Spending Card bundle containing
+    /// ONLY leaves `q = (1024 - max_spends)..1024` (their `67 × 32 B` OTS secrets + `320 B` Merkle paths).
+    ///
+    /// - Single-use burner card: `max_spends = 1` -> exports ONLY leaf `q = 1023` (`start_q = 1023`).
+    ///   After 1 on-chain `0x13 CardPay`/`0x14 CardSwap`, `CardState.next_q` becomes `1024`, making
+    ///   any second spend cryptographically impossible on-chain (`7046 LmsIndexReplayed`).
+    /// - The delegate NEVER receives `master_seed`, `card_seed`, `rec_close`, or earlier leaves `0..start_q`,
+    ///   and the owner can ALWAYS reclaim remaining tokens + ATA rent privately back to their Vault in 1 TX
+    ///   via `0x16 EmergencySweepCard` (even after `next_q == 1024`!).
+    pub fn export_delegated_card_leaves(
+        &self,
+        card_nonce: u64,
+        max_spends: u32,
+    ) -> Option<DelegatedCardBundle> {
+        if max_spends == 0 || max_spends > LMS_LEAVES {
+            return None;
+        }
+        let cn = card_nonce.to_le_bytes();
+        let card_seed = sha256_slices(&[b"audren/pq/card_seed|", &self.master_seed, &cn]);
+        let lms_i_full = sha256_slices(&[b"audren/pq/card_i|", &self.master_seed, &cn]);
+        let mut lms_i = [0u8; 16];
+        lms_i.copy_from_slice(&lms_i_full[0..16]);
+
+        let n = LMS_LEAVES as usize;
+        let mut nodes = vec![[0u8; 32]; 2 * n];
+        for q in 0..LMS_LEAVES {
+            let q_be = q.to_be_bytes();
+            let mut y_flat = [0u8; LMOTS_P * 32];
+            for i in 0..LMOTS_P {
+                let i_be = (i as u16).to_be_bytes();
+                let mut tmp = sha256_slices(&[&lms_i, &q_be, &i_be, &[0xFF], &card_seed]);
+                for j in 0..15u8 {
+                    tmp = sha256_slices(&[&lms_i, &q_be, &i_be, &[j], &tmp]);
+                }
+                y_flat[i * 32..(i + 1) * 32].copy_from_slice(&tmp);
+            }
+            let pk = sha256_slices(&[&lms_i, &q_be, &LMS_D_PBLC, &y_flat]);
+            let r = (n as u32) + q;
+            nodes[r as usize] = sha256_slices(&[&lms_i, &r.to_be_bytes(), &LMS_D_LEAF, &pk]);
+        }
+        for r in (1..n).rev() {
+            let l = nodes[r * 2];
+            let rt = nodes[r * 2 + 1];
+            nodes[r] = sha256_slices(&[&lms_i, &(r as u32).to_be_bytes(), &LMS_D_INTR, &l, &rt]);
+        }
+
+        let start_q = LMS_LEAVES - max_spends;
+        let mut leaves = Vec::with_capacity(max_spends as usize);
+        for q in start_q..LMS_LEAVES {
+            let q_be = q.to_be_bytes();
+            let mut ots_secrets = [[0u8; 32]; LMOTS_P];
+            for (i, slot) in ots_secrets.iter_mut().enumerate() {
+                let i_be = (i as u16).to_be_bytes();
+                *slot = sha256_slices(&[&lms_i, &q_be, &i_be, &[0xFF], &card_seed]);
+            }
+            let mut auth_path = [[0u8; 32]; LMS_HEIGHT];
+            let mut node_num = n + (q as usize);
+            for sib_slot in &mut auth_path {
+                *sib_slot = nodes[node_num ^ 1];
+                node_num >>= 1;
+            }
+            leaves.push(DelegatedCardLeaf { q, ots_secrets, auth_path });
+        }
+        Some(DelegatedCardBundle {
+            lms_root: nodes[1],
+            lms_i,
+            start_q,
+            max_spends,
+            leaves,
+        })
+    }
+}
+
+/// Single delegated RFC 8554 `LMS_H10` leaf (zero knowledge of `card_seed`, `rec_close`, or other leaves).
+#[derive(Clone)]
+pub struct DelegatedCardLeaf {
+    pub q: u32,
+    pub ots_secrets: [[u8; 32]; LMOTS_P],
+    pub auth_path: [[u8; 32]; LMS_HEIGHT],
+}
+
+/// Bounded `N`-use (`start_q = 1024 - N .. 1023`) delegated Spending Card signer bundle.
+#[derive(Clone)]
+pub struct DelegatedCardBundle {
+    pub lms_root: [u8; 32],
+    pub lms_i: [u8; 16],
+    pub start_q: u32,
+    pub max_spends: u32,
+    pub leaves: Vec<DelegatedCardLeaf>,
+}
+
+impl DelegatedCardBundle {
+    /// Sign `msg` using ONLY one of the delegated leaves (`q` in `start_q..1024`).
+    pub fn sign(&self, q: u32, msg: &[u8], randomizer_c: [u8; 32]) -> Option<[u8; LMS_TOTAL_SIG_LEN]> {
+        let leaf = self.leaves.iter().find(|l| l.q == q)?;
+        let q_be = q.to_be_bytes();
+        let q_hash = sha256_slices(&[&self.lms_i, &q_be, &LMS_D_MESG, &randomizer_c, msg]);
+        let csum = lmots_checksum_w4(&q_hash);
+
+        let mut sig = [0u8; LMS_TOTAL_SIG_LEN];
+        sig[0..32].copy_from_slice(&randomizer_c);
+        for i in 0..LMOTS_P {
+            let a = lmots_coef_w4(&q_hash, i, csum);
+            let i_be = (i as u16).to_be_bytes();
+            let mut tmp = leaf.ots_secrets[i];
+            for j in 0..a {
+                tmp = sha256_slices(&[&self.lms_i, &q_be, &i_be, &[j], &tmp]);
+            }
+            sig[32 + i * 32..32 + (i + 1) * 32].copy_from_slice(&tmp);
+        }
+        for (h, sib) in leaf.auth_path.iter().enumerate() {
+            sig[LMOTS_SIG_LEN + h * 32..LMOTS_SIG_LEN + (h + 1) * 32].copy_from_slice(sib);
+        }
+        Some(sig)
+    }
+}
+
+/// Create a portable zero-KEM Bearer Claim Link (`audb1…`) and its ephemeral `AudrenWallet`.
+/// Fund it from a Shielded Vault via `0x09 Transact` (`kem_count = 0`, encrypting output memo under
+/// `bearer_wallet.view.self_ss`) or via 1-TX `0x02 Deposit` (`self_ss`).
+pub fn create_bearer_claim_link(bearer_seed: [u8; 32], mint: &[u8; 32]) -> (String, AudrenWallet) {
+    let asset = audren_prover::derive_asset_id_kb(mint);
+    let ab = digest_to_bytes(&asset);
+    let link = encode_bearer_link(&bearer_seed, [ab[0], ab[1]]);
+    (link, AudrenWallet::from_seed(bearer_seed))
+}
+
+/// Inspect a portable Bearer Claim Link (`audb1…`) directly against `GmaLedgerState` (zero indexer, zero KEM!).
+pub fn inspect_bearer_claim_link(
+    link: &str,
+    gma: &GmaLedgerState,
+    known_assets: &[DigestKb],
+) -> Option<(AudrenWallet, [u8; 2], Vec<RecoveredNote>)> {
+    let (seed, asset_hint) = decode_bearer_link(link)?;
+    let wallet = AudrenWallet::from_seed(seed);
+    let (notes, _) = wallet.view.recover_from_gma(gma, known_assets);
+    Some((wallet, asset_hint, notes))
 }

@@ -2,7 +2,7 @@ export const AUDREN = {
   name: "Audren",
   version: "1.0.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.10.8",
+  publishedSdkVersion: "1.10.9",
   programId: "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De",
   programSizeBytes: 520_840,
   programSha256: "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70",
@@ -61,8 +61,8 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x12", name: "InitCard", lane: "Spending Card", cu: "~42k", summary: "Create an Everyday Spending Card (1,024 hash-based one-time spends + recovery hash)." },
   { tag: "0x13", name: "CardPay", lane: "Spending Card", cu: "89k–114k", summary: "1-TX everyday payment authorized by RFC 8554 §5.1 LMS_SHA256_M32_H10 (Solana base fee when self-paid, or live Gateway quote)." },
   { tag: "0x14", name: "CardSwap", lane: "Spending Card", cu: "102k–116k", summary: "1-TX everyday card swap (~92% compute budget free for DEX routes)." },
-  { tag: "0x15", name: "CardSweepClose", lane: "Spending Card", cu: "~125k", summary: "Close a Spending Card and return every remaining cent privately to your Vault." },
-  { tag: "0x16", name: "EmergencySweepCard", lane: "Spending Card", cu: "~130k", summary: "Lost-phone recovery: sweep a card back into your Vault using your backup seed." },
+  { tag: "0x15", name: "CardSweepClose", lane: "Spending Card", cu: "~125k", summary: "Close a Spending Card, return remaining tokens privately to your Vault, refund 100% of Card ATA rent, and tombstone CardState." },
+  { tag: "0x16", name: "EmergencySweepCard", lane: "Spending Card", cu: "439k (500k budget)", summary: "1-TX private reclaim / lost-phone / keeper close: sweeps leftover tokens + 100% of Card ATA rent into your Vault even after next_q = 1024." },
 ] as const;
 
 export interface AccountRow {

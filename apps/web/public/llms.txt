@@ -25,7 +25,9 @@
 
 ## Technical Specifications & Source Documentation
 
-- [Full Technical Reference (Single File)](https://audren.xyz/llms-full.txt): Exhaustive single-file technical reference containing every opcode, flag, error code (`7000..=7047`), PDA seed, byte offset, Gateway endpoint, SDK entrypoint, and verified Mainnet/Devnet receipt.
+- [Full Technical Reference (Single File)](https://audren.xyz/llms-full.txt): Exhaustive single-file technical reference containing every opcode, flag, error code (`7000..=7047`), PDA seed, byte offset, measured Mainnet costs, Gateway endpoint, SDK entrypoint, and verified Mainnet/Devnet receipt.
+- [Measured Costs, Rent & Unit Economics](https://github.com/audren-xyz/audren/blob/main/docs/COSTS_AND_ECONOMICS.md): Live Mainnet rent table (`2,575` lpb), Direct Self-Pay vs Gateway quotes for every flow (first contact vs 86%-cheaper repeat & Bearer Claim Links, swaps, exits, Card ATA refund vs permanent `CardState` tombstone, `$0` Proof Permissions), and break-even rules.
+- [Unopinionated Integrator Guide](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md): Complete guide for zero-SDK raw Solana, Zero-KEM Bearer Claim Links (`audb1…`), `0x0A ExecViaEscrow` DeFi/swaps, Single-Use (`q=1023`) & `N`-Use Delegated Spending Cards + 1-TX `0x16` private reclaim, `#![no_std]` `audren-cpi`, and Proof Permissions.
 - [Protocol Architecture Specification](https://github.com/audren-xyz/audren/blob/main/docs/ARCHITECTURE.md): State geometry, tree capacities, Spending Card recovery, and DeFi escrow architecture.
 - [Wire Stability Specification](https://github.com/audren-xyz/audren/blob/main/docs/WIRE_STABILITY.md): Canonical account magics, exact byte offsets, compact ledger record framing, and Transaction v1 (`0x81`, `4,096 B`) wire rules.
 - [Post-Quantum & Cryptographic Response Guide](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md): Threat model, pause/guardian invariants, fixed 150-slot `VaultGuard` behavior, and post-quantum transition posture.
@@ -49,7 +51,7 @@
 
 - [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.10.8`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker`.
+- [TypeScript SDK (`@audren-xyz/sdk@1.10.9`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. zero-KEM Bearer Claim Links & delegated single-use/`N`-use Spending Cards).
 - [Gateway Core (`@audren-xyz/gateway-core@1.4.6`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+.
 - [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.2.5`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 

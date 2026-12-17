@@ -6,6 +6,7 @@ export * from "./constants.js";
 export * from "./poseidon2.js";
 export * from "./pda.js";
 export * from "./address.js";
+export * from "./bearer.js";
 export * from "./xwing.js";
 export * from "./memos.js";
 export * from "./lms.js";
