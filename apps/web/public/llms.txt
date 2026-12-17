@@ -2,7 +2,7 @@
 
 > Open-source, post-quantum privacy protocol on Solana (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0) built around three independent capabilities from one recovery seed: a **Shielded Vault** (`SmallWood+GKR` zero-setup hash-based proofs over KoalaBear `Poseidon2-KB`, `0 B` proving key, zero elliptic-curve spend proofs), **1-TX Everyday Spending Cards** (`RFC 8554 §5.1 LMS_SHA256_M32_H10`, `1,024` spends/card), and **Proof Permissions** (scoped, expiring, recurring, revocable balance proofs verified directly against Solana `PoolState` + `SysvarC1ock` with zero Gateway). Completely neutral and permissionless: works directly on Solana RPC with zero required SDK, zero required Gateway, and zero required indexer.
 
-- **Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
+- **Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` ([OtterSec Verified Build](https://verify.osec.io/status/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De) · [Solana Explorer Verified Build](https://explorer.solana.com/address/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De/verified-build) · On-chain Program Metadata `idl`: `AeLHpaeFFKsomEGS2fJK277iEWsUoJoA765ya9Zs782h`, `security`: `CBwehmeNbMVqhRzV2nALq98RkojehutTusdUWnZQEdQ6`)
 - **Pool `#0` PDA:** `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a`
 - **Full Single-File Technical Reference for LLMs:** https://audren.xyz/llms-full.txt
 - **Live Pricing & Quotes:** https://gateway.audren.xyz/v1/quote

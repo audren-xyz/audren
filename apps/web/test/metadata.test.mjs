@@ -28,8 +28,10 @@ test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, packa
     assert.match(text, /https:\/\/devnet-gateway\.audren\.xyz/, `${name} missing Devnet Gateway URL`);
   }
 
-  // 2. Exact binary digests in llms-full.txt
-  assert.match(llmsFull, /0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70/);
+  // 2. Exact binary digests & verifiable build pins in llms-full.txt
+  assert.match(llmsFull, /ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072/);
+  assert.match(llmsFull, /a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6/);
+  assert.match(llmsFull, /3681140beaefb771737c60e4e77e5b83b68e2823/);
   assert.match(llmsFull, /d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999/);
 
   // 3. Every single one of the 22 instructions (0x01..=0x16) appears in llms-full.txt

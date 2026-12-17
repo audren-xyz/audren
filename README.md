@@ -44,7 +44,7 @@ Solana network fees and Gateway relay quotes move with live SOL/token prices, pr
 
 | Path | Description |
 |---|---|
-| [`program/`](program/) | `#![no_std]` Pinocchio sBPFv3 Solana program (`520,840 B`, `0` curve syscalls, 22 instructions `0x01..=0x16`, Program ID `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`) |
+| [`program/`](program/) | `#![no_std]` Pinocchio sBPFv3 Solana program (`521,240 B` OtterSec-verified Docker ELF, embedded `.security.txt`, `0` curve syscalls, 22 instructions `0x01..=0x16`, Program ID `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`) |
 | [`crates/audren-core/`](crates/audren-core/) | Zero-dependency `#![no_std]` wire SSOT (`PROTOCOL_VERSION = 1`, 12 `audren_*` seeds, 9 `AUDR*` magics, 25 error codes) |
 | [`crates/audren-stark-core/`](crates/audren-stark-core/) | `#![no_std]` KoalaBear `Poseidon2-KB(t=16)`, `SmallWood+GKR` (`SW128-DB`, `TREE_DEPTH = 31`), and Depth-30 SHA-256 IMT |
 | [`crates/audren-prover/`](crates/audren-prover/) | Native + deterministic `420,792 B` `audren_prover.wasm` (`0 B` proving key), `LMS_H10`, IETF X-Wing, Bech32m |

@@ -6,7 +6,7 @@ Summary of measured LiteSVM, WebAssembly, and Cloudflare Workers benchmarks for 
 
 - **Commitment Tree:** Depth `31` (`536,870,912` 4-leaf bundles = `14.7 years` at `100,000` Vault ops/day, `147 years` at `10,000` ops/day).
 - **Nullifier Tree (IMT):** Depth `30` (`1,073,741,824` nullifiers = `536,870,912` 2-input spends, exact 1:1 capacity match with zero per-spend rent accounts).
-- **Measured sBPFv3 Full-Transaction Compute (`audren.so`, `520,840 B`, LiteSVM `crates/audren-client/tests/litesvm_e2e.rs`):**
+- **Measured sBPFv3 Full-Transaction Compute (`audren.so`, `521,240 B` Docker verifiable ELF, LiteSVM `crates/audren-client/tests/litesvm_e2e.rs`):**
   - `0x13 CardPay`: `89k–114k CU` (`91.9–93.7%` free)
   - `0x14 CardSwap`: `102k–116k CU` (`91.7–92.7%` free for DEX routes)
   - `0x02 Deposit`: `145k–229k CU` (incl. Token-2022 5% transfer-fee path)

@@ -45,7 +45,7 @@ export function ArchitectureExperience() {
                 <span>Depth {AUDREN.imtDepth} ({AUDREN.maxNullifiers} nullifiers)</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · {AUDREN.programSizeBytes.toLocaleString()} B)</span>
+                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · OtterSec Verified)</span>
                 <code style={{ fontSize: 12, wordBreak: "break-all" }}>{AUDREN.programId}</code>
               </div>
               <div className={s.heroMetaCell}>
@@ -53,6 +53,20 @@ export function ArchitectureExperience() {
                 <span>{AUDREN.wasmBytes.toLocaleString()} B · 0 B proving key</span>
               </div>
             </div>
+            <p className="mono" style={{ marginTop: 12, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
+              <strong>Verifiable Build &amp; On-Chain Metadata:</strong>{" "}
+              <a href={AUDREN.ottersecVerifyUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "underline" }}>
+                OtterSec <code>verify.osec.io</code>
+              </a>{" "}
+              ·{" "}
+              <a href={AUDREN.explorerVerifiedBuildUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "underline" }}>
+                Solana Explorer Verified Build
+              </a>{" "}
+              · executable hash <code>{AUDREN.programExecutableHash.slice(0, 16)}…</code> · commit{" "}
+              <code>{AUDREN.verifiedCommit.slice(0, 12)}</code> · on-chain Program Metadata{" "}
+              <code>idl</code> (<code>{AUDREN.metadataIdlPda}</code>) &amp; <code>security</code> (
+              <code>{AUDREN.metadataSecurityPda}</code>).
+            </p>
             <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
               <strong>Capacity &amp; saturation:</strong> Depth 31 holds {AUDREN.maxBundles} 4-leaf bundles (up to 3
               private outputs per transaction; 14.7 years at

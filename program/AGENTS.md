@@ -1,6 +1,6 @@
 # `program/` — Solana sBPFv3 Program Handbook
 
-Isolated `#![no_std]` `pinocchio 0.12.0` program manifest (`audren.so`, `520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`).
+Isolated `#![no_std]` `pinocchio 0.12.0` program manifest (`audren.so`, `521,240 B` Docker verifiable ELF, raw SHA-256 `ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072`, `solana-verify` executable hash `a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6`, OtterSec `verify.osec.io` verified at commit `3681140beaefb771737c60e4e77e5b83b68e2823`).
 
 ## Hard Invariants
 

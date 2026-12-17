@@ -52,7 +52,7 @@ PROGRAM_WORKSPACE_PATH="program"
 PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De}"
 KEYPAIR="${AUDREN_KEYPAIR_PATH:-}"
 PROGRAM_KP="${AUDREN_PROGRAM_KEYPAIR_PATH:-}"
-PRIORITY_FEE="${AUDREN_PRIORITY_FEE:-25000}"
+PRIORITY_FEE="${AUDREN_PRIORITY_FEE:-100000}"
 
 VERIFIABLE_SO_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.so"
 VERIFIABLE_META_PATH="$ROOT/program/target/deploy/${PROGRAM_LIB_NAME}.verifiable.json"
@@ -519,8 +519,8 @@ deploy_cluster() {
     solana program extend "$PROGRAM_ID" "$extra_bytes" \
       --url "$rpc_url" \
       --keypair "$KEYPAIR" \
-      --with-compute-unit-price "$PRIORITY_FEE" \
-      --use-rpc
+      --payer "$KEYPAIR" \
+      --commitment confirmed
   fi
 
   local prog_arg="$PROGRAM_ID"
@@ -528,18 +528,35 @@ deploy_cluster() {
     prog_arg="$PROGRAM_KP"
   fi
 
-  echo "Step 1/4: Writing sBPFv3 ELF (${elf_bytes} B) to buffer on $cluster..."
-  local buf_out buf_addr
-  buf_out="$(solana program write-buffer "$so_path" \
-    --url "$rpc_url" \
-    --keypair "$KEYPAIR" \
-    --buffer-authority "$KEYPAIR" \
-    --with-compute-unit-price "$PRIORITY_FEE" \
-    --use-rpc 2>&1)"
-  echo "$buf_out"
-  buf_addr="$(echo "$buf_out" | awk '/Buffer:/ {print $2}' | tail -n 1)"
-  if [[ -z "$buf_addr" ]]; then
-    echo "Error: failed to parse buffer address from write-buffer output." >&2
+  local buf_kp buf_addr
+  buf_kp="$(mktemp "${TMPDIR:-/tmp}/audren-buf-XXXXXX.json")"
+  _CLEANUP_PATHS+=("$buf_kp")
+  solana-keygen new --no-bip39-passphrase --silent --force -o "$buf_kp" >/dev/null
+  buf_addr="$(solana-keygen pubkey "$buf_kp")"
+
+  echo "Step 1/4: Writing sBPFv3 ELF (${elf_bytes} B) to buffer ${buf_addr} on $cluster (priority fee ${PRIORITY_FEE} micro-lamports)..."
+  local wb_ok=0 wb_attempt
+  for wb_attempt in 1 2; do
+    if solana program write-buffer "$so_path" \
+      --url "$rpc_url" \
+      --keypair "$KEYPAIR" \
+      --buffer "$buf_kp" \
+      --buffer-authority "$KEYPAIR" \
+      --with-compute-unit-price "$PRIORITY_FEE" \
+      --max-sign-attempts 15 \
+      --commitment confirmed \
+      --use-rpc; then
+      wb_ok=1
+      break
+    fi
+    if [[ "$wb_attempt" -lt 2 ]]; then
+      echo "write-buffer attempt ${wb_attempt} incomplete; resuming missing chunks in buffer ${buf_addr}..." >&2
+      sleep 3
+    fi
+  done
+  if [[ "$wb_ok" != "1" ]]; then
+    echo "write-buffer failed; closing buffer ${buf_addr} to reclaim SOL rent..." >&2
+    solana program close "$buf_addr" --url "$rpc_url" --keypair "$KEYPAIR" --authority "$KEYPAIR" --bypass-warning || true
     exit 1
   fi
 
@@ -551,6 +568,7 @@ deploy_cluster() {
     --program-id "$prog_arg" \
     --upgrade-authority "$KEYPAIR" \
     --with-compute-unit-price "$PRIORITY_FEE" \
+    --max-sign-attempts 15 \
     --use-rpc \
     --commitment confirmed; then
     echo "Deploy failed; closing temporary buffer $buf_addr to reclaim SOL rent..." >&2

@@ -1,13 +1,17 @@
 # Audren Release & Artifact Register (`v1.0.0`)
 
-Canonical reproducible build digests and live cluster addresses for **Audren `v1.0.0`** (`PROTOCOL_VERSION = 1`).
+Canonical reproducible Docker build digests, OtterSec `verify.osec.io` remote attestation, on-chain Solana Program Metadata PDAs, and live cluster receipts for **Audren `v1.0.0`** (`PROTOCOL_VERSION = 1`).
 
 ## Canonical Program & Artifact Digests
 
 | Artifact | Path / ID | Byte Size | SHA-256 / Detail |
 |---|---|---:|---|
 | Canonical Program ID | `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` | — | Shared across Mainnet & Devnet |
-| On-chain sBPFv3 Program | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` (canonical Agave `4.3.0` / platform-tools `v1.57` binary deployed on Mainnet & Devnet; `cargo-build-sbf` embeds build-path metadata, so rebuild SHA-256 matches on identical checkout paths; see on-chain `solana program dump` verification below) |
+| Docker Verifiable sBPFv3 ELF | `program/target/deploy/audren.so` | `521,240 B` | Raw SHA-256 `ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072` · **`solana-verify` executable hash `a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6`** · verified commit `3681140beaefb771737c60e4e77e5b83b68e2823` · embedded `.security.txt` V1 · `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` (Agave `4.3.0`, tools `v1.57`, `--arch v3`) |
+| OtterSec Remote Attestation | `https://verify.osec.io/status/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` | — | `is_verified: true` · Job `40948daf-f505-4d72-a025-3fe8a50527b6` · Otter Verify PDA tx `3gYv5rmew8P9YF23XqgqM3riEmMLvgSUXcCPUUcBdQZFopW8wPtggaUAmLLkh7szN56vHYZ457pbWgNfJrRJ7nNp` · [Solana Explorer Verified Build](https://explorer.solana.com/address/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De/verified-build) |
+| On-Chain Program Metadata (`idl`) | `AeLHpaeFFKsomEGS2fJK277iEWsUoJoA765ya9Zs782h` | `53,280 B` (min JSON) | Published & round-trip verified on Mainnet & Devnet via `@solana-program/program-metadata@0.11.0` (`idl/audren.codama.json`) |
+| On-Chain Program Metadata (`security`) | `CBwehmeNbMVqhRzV2nALq98RkojehutTusdUWnZQEdQ6` | `838 B` | Published & round-trip verified on Mainnet & Devnet via `@solana-program/program-metadata@0.11.0` (`idl/security.json`) |
+| GitHub Release | `https://github.com/audren-xyz/audren/releases/tag/v1.0.0` | — | Tag `v1.0.0` -> `3681140beaefb771737c60e4e77e5b83b68e2823` with `audren.so`, `audren.so.sha256`, `audren_prover.wasm`, `audren.codama.json`, `audren.anchor.json`, `security.json` |
 | Browser/Node WASM Prover | `packages/sdk/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Web WASM Prover Mirror | `apps/web/public/wasm/audren_prover.wasm` | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` |
 | Trusted Setup Proving Key | Transparent (`SmallWood+GKR`) | `0 B` | Zero ceremony files |
@@ -15,28 +19,46 @@ Canonical reproducible build digests and live cluster addresses for **Audren `v1
 | Anchor IDL (`v0.31+`) | `idl/audren.anchor.json` | Verified by `idl/verify-idl.py` | Exact parity with `crates/audren-core/src/lib.rs` |
 | Canonical Test Vectors | `spec/test-vectors.json` | `audren-test-vectors/v1` | Verified across Rust, UniFFI, TypeScript, Swift, Kotlin |
 
-### Verifying Deployed On-Chain Program Bytes
+### Independent Verification Commands (Anyone Can Run)
 
-`solana program dump` writes the entire allocated `ProgramData` byte buffer, including trailing zero padding on accounts allocated larger than the ELF:
+#### 1. Independently Reproduce & Verify On-Chain Binary (`solana-verify`)
+```bash
+solana-verify verify-from-repo -um \
+  --program-id AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De \
+  --commit-hash 3681140beaefb771737c60e4e77e5b83b68e2823 \
+  --workspace-path program \
+  --library-name audren \
+  --base-image solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
+  --arch v3 \
+  --cargo-build-sbf-args="--tools-version v1.57" \
+  https://github.com/audren-xyz/audren
+```
 
-- **Devnet (`-ud`):** `520,840 B` raw dump (`0 B` padding) — full SHA-256 matches `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` directly.
-- **Mainnet (`-um`):** `560,000 B` raw dump (`2ca861569031809c0afad0de4ef1ca53cbdb6c878ee30176bb4dd81968491cf4`), containing the exact `520,840 B` canonical ELF (`0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`) followed by `39,160` trailing `0x00` padding bytes.
-
-Verify either cluster (`-um` for Mainnet, `-ud` for Devnet) by hashing the first `520,840` bytes and asserting every remaining byte is `0x00`:
+#### 2. Verify On-Chain Bytes Directly (`solana program dump`)
+Both Mainnet (`-um`, slot `482734744`) and Devnet (`-ud`, slot `534172730`) hold the exact `521,240 B` Docker ELF (`0 B` trailing padding):
 
 ```bash
-CLUSTER="-um" # use -ud for Devnet
+CLUSTER="-um" # or -ud for Devnet
 DUMP="$(mktemp)"
 trap 'rm -f "$DUMP"' EXIT
 solana program dump "$CLUSTER" AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De "$DUMP"
 python3 - "$DUMP" << 'PY'
 import hashlib, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_bytes()
-assert len(raw) >= 520_840
-assert hashlib.sha256(raw[:520_840]).hexdigest() == "0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70"
-assert all(b == 0 for b in raw[520_840:]), "non-zero trailing bytes found"
-print(f"OK: {len(raw)} B dump verified (520,840 B canonical ELF + {len(raw) - 520_840} zero-pad bytes)")
+assert len(raw) >= 521_240
+assert hashlib.sha256(raw[:521_240]).hexdigest() == "ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072"
+assert hashlib.sha256(raw.rstrip(b"\x00")).hexdigest() == "a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6"
+assert all(b == 0 for b in raw[521_240:]), "non-zero trailing bytes found"
+print(f"OK: {len(raw)} B dump verified (521,240 B Docker ELF + {len(raw) - 521_240} zero-pad bytes)")
 PY
+```
+
+#### 3. Fetch On-Chain Solana Program Metadata (`idl` & `security`)
+```bash
+npx --yes @solana-program/program-metadata@0.11.0 fetch security AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De --rpc https://api.mainnet-beta.solana.com
+npx --yes @solana-program/program-metadata@0.11.0 fetch idl AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De --rpc https://api.mainnet-beta.solana.com
+./scripts/upgrade-program.sh check mainnet
+./scripts/upgrade-program.sh check devnet
 ```
 
 ## SDK & Package Distribution
@@ -49,15 +71,16 @@ PY
 
 ## Live Solana Mainnet Deployment & Verified Receipts
 
-- **Program ID:** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` (slot `481823051`, ProgramData `5WUt7FmjohiAXLtX1RvBnn3huKmabbHFZA1MdoZSunZE`)
+- **Program ID:** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` (slot `482734744`, ProgramData `5WUt7FmjohiAXLtX1RvBnn3huKmabbHFZA1MdoZSunZE`)
 - **Pool `#0` PDA:** `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a`
 - **Mainnet Gateway:** `https://gateway.audren.xyz` (`audren-gateway/v1`, `operator-signed`, `7/7` conformance)
 - **Web App & Live Sandbox:** `https://audren.xyz`
 
 | Mainnet Flow | Verified Signature | Evidence |
 |---|---|---|
-| Program Deploy (`520,840 B`) | `2joGRgEvbEbARPKiyDktPwMaXqyeYKsdPRNF7aNBhrE5cBPENLZ1MxFzXgnGy9BXyqD7LU9wBAoPmymct7JcxABP` | Slot `481823051` |
-| `0x01 InitPool` (Pool `#0`) | `22LvZg2KJgaVQCdGCxCvPaR72cgzJifzZTEFhBujtCYgeSGDkMCDRZY8EEkr8QnQknBRRrfHGWD6ju4pM3eZS4zb` | Slot `481823114` |
+| Deterministic Docker Verifiable Upgrade (`521,240 B`, `.security.txt`) | `44uynSnsQg61gyN1xW3XmTJ8htoSYehbqaPo9NaeSRewWbQP8agVSM3GqfN2ch16xwonou49ZqKjkoydKpYYU6zY` | Slot `482734744` · exec hash `a4c22d59...` · OtterSec `is_verified: true` |
+| Otter Verify On-Chain PDA Attestation | `3gYv5rmew8P9YF23XqgqM3riEmMLvgSUXcCPUUcBdQZFopW8wPtggaUAmLLkh7szN56vHYZ457pbWgNfJrRJ7nNp` | Commit `3681140beaef` · Job `40948daf-f505-4d72-a025-3fe8a50527b6` |
+| Initial Program Deploy & `0x01 InitPool` (Pool `#0`) | `2joGRgEvbEbARPKiyDktPwMaXqyeYKsdPRNF7aNBhrE5cBPENLZ1MxFzXgnGy9BXyqD7LU9wBAoPmymct7JcxABP` · `22LvZg2KJgaVQCdGCxCvPaR72cgzJifzZTEFhBujtCYgeSGDkMCDRZY8EEkr8QnQknBRRrfHGWD6ju4pM3eZS4zb` | Slots `481823051` / `481823114` |
 | `0x02 Deposit` (1-TX Native SOL) | `5ZRd4MZiKjfE5ijsPwx5wgTKi6NiowD1yaXZ27fGidwKhh5RRwehYYVKyJ2A7GwpVcNmjDMUX3CAa9pvdHizK57W` | `0.03 SOL` shielded |
 | Gateway-Relayed `0x09 Transact` | `5J57GstKAXXKMs8ZPDRCMWAXtRxbjEPYhVq5bEDRxbG9M9EhReagoQFUQjKx9iLvwoeX5493T496ewHBh3BK4SYg` | 10 txs via `gateway.audren.xyz` |
 | Live Jupiter Swap `SOL -> USDC` (`0x0A ExecViaEscrow`) | `2AWpa6oCxATF8p6TTowJYWXpgq3wHVPuBv7Z2hYAGt9p5RW1Yw31qHEda1SWQUBpSBLnBV9ZGGAMuW2AFbpNyYSH` | `0.014749496 SOL` -> `0.831324 USDC` shielded & `gMA`-recovered |
@@ -68,13 +91,13 @@ PY
 
 ## Live Solana Devnet Deployment & Verified Receipts
 
-- **Program ID:** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
+- **Program ID:** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` (slot `534172730`)
 - **Pool `#0` PDA:** `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a`
 - **Devnet Gateway:** `https://devnet-gateway.audren.xyz` (`audren-gateway/v1`, `operator-signed`, `7/7` conformance)
 
 | Devnet Flow | Verified Signature | Evidence |
 |---|---|---|
-| Hardened Program Upgrade (`520,840 B`) | `2GmVgBcCdzkhrH1pii1GgcYtCPXbgpeWeKyPRrB7RYySudx5Yd9FdoLFjXXf2bt42w5uVxuLpbtJfuUKhkAmNTTK` | `0ba9079a...` |
+| Deterministic Docker Verifiable Upgrade (`521,240 B`, `.security.txt`) | `47VHMnK5UK2YZsz5JQ7oK6qNs3YBgGrXJJdURzEQhkEcFwGrUwcnnaST8vSWkgHA7jzqguPYNZjxMhHmyE4ZfWT5` | Slot `534172730` · exec hash `a4c22d59...` + `idl`/`security` PDAs verified |
 | `0x02 Deposit` (0.05 SOL) | `4B979zpyGBLkz3cBt3vMhZUMBq547vvL3foiU9xBWh6CxJPNionfKv3GmHG9mUbm1oadL1YupW81gBZCB1FbXhpj` | 1-TX native SOL |
 | Gateway-Relayed `0x09 Transact` | `3B9eDErohjBuQBaYZLVDhpXCF7P5caNKqCTANVhSxFH6TMjjjW8yeEk2M5Pcj3gTLE8sBg5q72JRyWsKeggYuTCv` | 10 txs via `devnet-gateway.audren.xyz` |
 | Direct `0x09 Transact` + X-Wing KEM to Bob | `4TBp5wT49YAASJpu12oTzn3bh69gDSpboVJG7nNg8doPM619MxXFnosxFyipp2qHTWCMSbptPY5nrzk6j3ni218Y` | Bob cold-recovered `0.012374748 SOL` via `gMA` |
