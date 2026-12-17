@@ -615,8 +615,15 @@ export function planPaymentRoute(params: {
   expectedPurchaseCount?: number;
   cardAlreadyFunded?: boolean;
   poolPauseState?: number;
+  /** Token program owning `mint` (defaults to Classic SPL; Token-2022 mints are ineligible for Spending Cards). */
+  tokenProgramId?: string;
+  /** Optional on-chain `VaultGuard.max_single_tx` ceiling for `mint` (blocks Full Exit / escrow if exceeded). */
+  vaultGuardMaxSingleTx?: bigint;
+  /** Optional remaining capacity in the current fixed 150-slot `VaultGuard` window for `mint`. */
+  vaultGuardWindowRemaining?: bigint;
 }): PaymentPlan {
   const paused = params.poolPauseState ?? PAUSE_STATE.OPEN;
+  const isToken2022 = Boolean(params.tokenProgramId && params.tokenProgramId !== SPL_TOKEN_PROGRAM_ID);
   const emptySelection: NoteSelectionResult = {
     ok: false,
     needsConsolidation: false,
@@ -629,7 +636,7 @@ export function planPaymentRoute(params: {
   // Check BEFORE any note reads/selection so fragmented wallets never get told to approve a merge that will fail on-chain.
   // Note: Already-funded Spending Cards (`0x13 CardPay`) operate on their own LMS account without a pool pause check.
   if (paused >= PAUSE_STATE.HARD_FREEZE) {
-    if (params.intent === "everyday_card" && params.cardAlreadyFunded) {
+    if (params.intent === "everyday_card" && params.cardAlreadyFunded && !isToken2022) {
       const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
       return {
         route: "fund_card_then_tap",
@@ -787,9 +794,21 @@ export function planPaymentRoute(params: {
     };
   }
 
-  // Rule 2: Public payout or everyday recurring purchases.
+  // Rule 2: Public payout or everyday recurring purchases (Spending Cards support Classic SPL tokens only!).
   const purchases = Math.max(1, params.expectedPurchaseCount ?? 1);
-  if (params.intent === "everyday_card" || (purchases >= 2 && paused === PAUSE_STATE.OPEN)) {
+  if (params.intent === "everyday_card" && isToken2022) {
+    return {
+      route: "blocked",
+      visibility: "fully_shielded",
+      estimatedTxCount: 0,
+      selection,
+      kemCount: 0,
+      summary:
+        "Everyday Spending Cards support Classic SPL tokens only (Token-2022 assets stay in your Private Vault and can exit via Full Exit or one-way escrow).",
+      privacyNote: "No transaction prepared; your Token-2022 notes remain shielded in your Vault.",
+    };
+  }
+  if ((params.intent === "everyday_card" || (purchases >= 2 && paused === PAUSE_STATE.OPEN)) && !isToken2022) {
     if (params.cardAlreadyFunded) {
       return {
         route: "fund_card_then_tap",
@@ -818,9 +837,27 @@ export function planPaymentRoute(params: {
     };
   }
 
-  // Rule 3: Single public payout -> exact note match uses Full Exit (works even under PAUSE_SOFT!);
+  // Rule 3: Single public payout -> exact note match uses Full Exit (works even under PAUSE_SOFT within VaultGuard caps!);
   // partial amount requires One-Way Escrow Payout (blocked under PAUSE_SOFT!).
   if (selection.exactMatch) {
+    const exitGross = selection.totalSelected;
+    if (
+      (params.vaultGuardMaxSingleTx !== undefined && params.vaultGuardMaxSingleTx > 0n && exitGross > params.vaultGuardMaxSingleTx) ||
+      (params.vaultGuardWindowRemaining !== undefined && exitGross > params.vaultGuardWindowRemaining)
+    ) {
+      return {
+        route: "blocked",
+        visibility: "public_full_exit",
+        estimatedTxCount: 0,
+        selection,
+        kemCount: 0,
+        summary:
+          paused === PAUSE_STATE.SOFT
+            ? "Whole-note Full Exit exceeds this asset's active VaultGuard cap (single-tx or fixed 150-slot window), and partial withdrawals are blocked during PAUSE_SOFT until governance lifts pause or raises the cap."
+            : "This withdrawal exceeds the asset's active VaultGuard cap (single-tx or fixed 150-slot window). Split the note or wait for the 150-slot window reset.",
+        privacyNote: "No transaction prepared; your shielded notes remain untouched in custody.",
+      };
+    }
     return {
       route: "full_exit",
       visibility: "public_full_exit",
@@ -829,8 +866,8 @@ export function planPaymentRoute(params: {
       kemCount: 0,
       feeDeductedFromExit,
       summary: feeDeductedFromExit
-        ? "Exact note match: uses atomic Full Exit with the relay fee deducted from the exit payout (supports native SOL unwrap to a 0-SOL wallet)."
-        : "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed).",
+        ? "Exact note match: uses atomic Full Exit with the relay fee deducted from the exit payout (supports native SOL unwrap to a 0-SOL wallet, subject to per-mint VaultGuard caps)."
+        : "Exact note match: uses atomic Full Exit (supports native SOL unwrap to a 0-SOL wallet, zero private change needed, subject to per-mint VaultGuard caps).",
       privacyNote:
         "Destination address and withdrawal amount are public on Solana; sender history stays unlinked.",
     };
@@ -844,8 +881,8 @@ export function planPaymentRoute(params: {
       selection,
       kemCount: 0,
       summary:
-        "Pool is in soft-pause mode (PAUSE_SOFT = 1): partial withdrawals with private change require escrow (paused). Enter a whole note amount (or leave blank) to withdraw via Full Exit.",
-      privacyNote: "Exact whole-note Full Exits remain open on-chain during soft pause.",
+        "Pool is in soft-pause mode (PAUSE_SOFT = 1): partial withdrawals with private change require escrow (paused). Enter a whole note amount within per-mint VaultGuard caps (or leave blank) to withdraw via Full Exit.",
+      privacyNote: "Whole-note Full Exits remain open on-chain during soft pause within per-mint VaultGuard limits.",
     };
   }
 
@@ -1017,7 +1054,7 @@ const ERROR_CATALOG: Record<number, Omit<ExplainedAudrenError, "code">> = {
     name: "PoolPaused",
     title: "Pool temporarily paused",
     explanation: "Pool governance placed the pool into soft pause or emergency freeze.",
-    nextAction: "During soft pause, Full Exits remain open so you can always withdraw existing notes.",
+    nextAction: "During soft pause, whole-note Full Exits remain open within each mint's active VaultGuard limits (single-tx and fixed 150-slot window caps).",
     retryable: false,
   },
   [AUDREN_ERROR.TimelockNotReady]: {
@@ -1045,7 +1082,7 @@ const ERROR_CATALOG: Record<number, Omit<ExplainedAudrenError, "code">> = {
     name: "LmsIndexReplayed",
     title: "Spending Card index already used",
     explanation: "That one-time LMS spend index (0..1023) has already been consumed on-chain.",
-    nextAction: "Sync the Card account's live spend bitmap and sign with the next unused index.",
+    nextAction: "Sync the Card account's live on-chain next_q counter (bytes 56..60 of AUDRCARD) and sign with max(next_q, localMinNext).",
     retryable: true,
   },
   [AUDREN_ERROR.InvalidRecoveryPreimage]: {

@@ -19,6 +19,7 @@ const ALLOWED_RPC_METHODS = new Set([
   "getLatestBlockhash",
   "getBalance",
   "getSlot",
+  "getBlockHeight",
   "getEpochInfo",
   "getMinimumBalanceForRentExemption",
   "sendTransaction",
@@ -124,7 +125,7 @@ const worker = {
     for (const [k, v] of Object.entries(SECURITY_HEADERS)) {
       headers.set(k, v);
     }
-    if (url.pathname.startsWith("/wasm/")) {
+    if (assetResponse.ok && url.pathname.startsWith("/wasm/")) {
       headers.set("cache-control", "public, max-age=31536000, immutable");
       if (url.pathname.endsWith(".wasm")) {
         headers.set("content-type", "application/wasm");

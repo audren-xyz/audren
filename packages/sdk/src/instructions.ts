@@ -282,6 +282,11 @@ export function buildVerifyAndMintTicketData(params: {
   if (params.pubInputs.length !== PUB_INPUT_LEN) {
     throw new RangeError(`Expected ${PUB_INPUT_LEN}-byte pubInputs, got ${params.pubInputs.length}`);
   }
+  if (params.mode !== 2 && params.mode !== 3 && params.mode !== 4) {
+    throw new RangeError(
+      `Unsupported on-chain SmallWood mode ${params.mode}: on-chain verifier accepts modes 2 (SW128_DB), 3 (SW160_DB), or 4 (SW128_N16_DB)`,
+    );
+  }
   const hasAux = params.auxLen !== undefined && params.auxLen > 0;
   let modeFlags = params.mode & 0x0f;
   if (params.keepBufferOpen) modeFlags |= VERIFY_FLAGS.KEEP_BUFFER_OPEN;
@@ -414,6 +419,11 @@ export function buildExitData(params: {
   }
   if (params.imtWitness0.length !== IMT_WITNESS_LEN || params.imtWitness1.length !== IMT_WITNESS_LEN) {
     throw new RangeError(`Expected ${IMT_WITNESS_LEN}-byte IMT witnesses`);
+  }
+  if (params.mode !== 2 && params.mode !== 3 && params.mode !== 4) {
+    throw new RangeError(
+      `Unsupported on-chain SmallWood mode ${params.mode}: on-chain verifier accepts modes 2 (SW128_DB), 3 (SW160_DB), or 4 (SW128_N16_DB)`,
+    );
   }
   const modeFlags = (params.mode & 0x07) | ((params.flags ?? 0) & ~0x07);
   const parts: Uint8Array[] = [
@@ -868,6 +878,9 @@ export function createExecViaEscrowIx(params: {
       keys.push({ pubkey: kemPagePda(pid, kseq + 1).address, isSigner: false, isWritable: true });
     }
   }
+  if (params.routerAccounts.length === 0) {
+    throw new RangeError("createExecViaEscrowIx requires at least 1 routerAccount (program minimum is 22 accounts)");
+  }
   keys.push(...inHooks, ...outHooks);
   keys.push({ pubkey: params.routerProgramId, isSigner: false, isWritable: false });
   keys.push(...params.routerAccounts);
@@ -1112,6 +1125,9 @@ export function createCardSwapIx(params: {
   routerIxData: Uint8Array;
   programId?: string;
 }): SolanaInstruction {
+  if (params.routerAccounts.length === 0) {
+    throw new RangeError("createCardSwapIx requires at least 1 routerAccount (program minimum is 7 accounts)");
+  }
   return {
     programId: params.programId ?? DEFAULT_PROGRAM_ID,
     keys: [

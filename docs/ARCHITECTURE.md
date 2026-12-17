@@ -9,7 +9,7 @@ One 32-byte master seed deterministically derives every key in an Audren wallet:
 
 ## 2. Direct Solana RPC Sync (`CompactLedgerPage` & `KemPage`)
 
-Every Deposit, Transact, ExecViaEscrow, and Exit appends compact, self-describing records to fixed `10,240 B` `CompactLedgerPage` (`AUDRLEDG`) accounts and (only on first contact with a new recipient) `1,129 B` X-Wing ciphertexts to `10,240 B` `KemPage` (`AUDRKEMP`) accounts.
+Every Deposit, Transact, ExecViaEscrow, and Exit appends compact, self-describing records to fixed `10,240 B` `CompactLedgerPage` (`AUDRLEDG`) accounts and (only on first contact with a new recipient) `1,129 B` KEM entries (`9 B` header + `1,120 B` X-Wing ciphertext, `1,131 B` framed) to `10,240 B` `KemPage` (`AUDRKEMP`) accounts.
 
 - Wallets and Gateways fetch pages directly with ordinary Solana `getMultipleAccounts` (`gMA`) calls—zero proprietary indexer or external database required.
 - Memos begin with a 24-bit (`3 B`) view tag (`< 0.1` false candidate per `100,000` records).
@@ -18,7 +18,7 @@ Every Deposit, Transact, ExecViaEscrow, and Exit appends compact, self-describin
 
 ## 3. Shared-Escrow DeFi Isolation (`0x0A ExecViaEscrow`)
 
-Audren shards outbound DeFi execution across 16 system-owned zero-data escrow PDAs (`["audren_escrow", shard]`, `shard ∈ 0..16`). Before invoking an external router (Jupiter, DFlow, OKX, Titan, bloXroute, Kamino):
+Audren shards outbound DeFi execution across 16 system-owned zero-data escrow PDAs (`["audren_escrow", shard]`, `shard ∈ 0..16`). Before invoking an external router (Jupiter is empirically verified end-to-end on Mainnet; DFlow, OKX, Titan, Bedrock, bloXroute, and Kamino are provided as SDK integration templates):
 
 1. Both spend nullifiers are inserted into the Depth-30 IMT.
 2. All program-owned PDAs, vault custody ATAs, and fee accounts are rejected from `router_accounts`.
@@ -28,7 +28,7 @@ Audren shards outbound DeFi execution across 16 system-owned zero-data escrow PD
 ## 4. First-Class Proof Permissions (`audren-permission/v1`) & Neutral Integration
 
 - **Proof Permissions:** Separates snapshot time, proof validity (`proofTtlSec`), and permission duration (`validFromSec..validUntilSec`) across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) via domain-separated Mode 3 challenges (`audren/pq/disclose_perm/v1|`) with `0` Solana transactions per check, zero viewing-key exposure, and independent on-chain `PoolState` + `SysvarC1ock` RPC verification (no Gateway required).
-- **Neutral Solana Protocol:** Neither Audren’s SDKs nor any Gateway are ever required. Any wallet, backend, or Solana program can read `AUDRPOOL` / `AUDRLEDG` / `AUDRKEMP` directly via standard RPC and encode raw `0x01..=0x16` instructions straight from [`idl/audren.codama.json`](../idl/audren.codama.json), [`idl/audren.anchor.json`](../idl/audren.anchor.json), and [`docs/WIRE_STABILITY.md`](WIRE_STABILITY.md).
+- **Neutral Solana Protocol:** Neither Audren’s SDKs nor any Gateway are ever required. Any wallet, backend, or Solana program can read `AUDRPOOL` / `AUDRLEDG` / `AUDRKEMP` directly via standard RPC and encode raw `0x01..=0x16` instructions straight from [`idl/audren.codama.json`](../idl/audren.codama.json), [`idl/audren.anchor.json`](../idl/audren.anchor.json), [`docs/WIRE_STABILITY.md`](WIRE_STABILITY.md), and canonical field offsets in [`crates/audren-core/src/lib.rs`](../crates/audren-core/src/lib.rs).
 
 ## 5. Complete Instruction & Account Register
 

@@ -13,6 +13,7 @@ let wasmExports: {
   proof_ptr(): number;
   pub_out_ptr(): number;
   prove_joinsplit_wasm(mode: number, witnessLen: number): number;
+  verify_joinsplit_wasm(mode: number, proofLen: number): number;
 } | null = null;
 
 async function ensureWasm(wasmUrl: string) {
@@ -48,11 +49,13 @@ self.onmessage = async (ev: MessageEvent) => {
     const len = ex.prove_joinsplit_wasm(msg.mode, wire.length);
     const proveMs = performance.now() - t0;
     if (len === 0) throw new Error("WASM prover failed");
+    const verified = ex.verify_joinsplit_wasm(msg.mode, len) === 1;
+    if (!verified) throw new Error("WASM proof failed local verification");
     const post = new Uint8Array(ex.memory.buffer);
     const proofBytes = post.slice(ex.proof_ptr(), ex.proof_ptr() + len);
     const pubInputsBytes = post.slice(ex.pub_out_ptr(), ex.pub_out_ptr() + PUB_INPUT_LEN);
     (self as unknown as Worker).postMessage(
-      { id: msg.id, ok: true, proofBytes, pubInputsBytes, proveMs },
+      { id: msg.id, ok: true, verified: true, proofBytes, pubInputsBytes, proveMs },
       [proofBytes.buffer, pubInputsBytes.buffer],
     );
   } catch (err) {

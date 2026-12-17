@@ -54,14 +54,20 @@ function loadKeypair(path) {
   return createEd25519Signer(new Uint8Array(raw));
 }
 
-const cluster = argVal("--cluster", "devnet");
+const rawCluster = argVal("--cluster", "devnet").trim().toLowerCase();
+if (rawCluster !== "mainnet" && rawCluster !== "mainnet-beta" && rawCluster !== "devnet") {
+  console.error(`ERROR: Unsupported --cluster "${rawCluster}". Expected "mainnet-beta" (or "mainnet") or "devnet".`);
+  process.exit(1);
+}
+const cluster = rawCluster === "mainnet" ? "mainnet-beta" : rawCluster;
+const isMainnet = cluster === "mainnet-beta";
 const programId = process.env.AUDREN_PROGRAM_ID || DEFAULT_PROGRAM_ID;
-const rpcUrl = cluster === "mainnet" ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
+const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
 const relayerPath = process.env.RELAYER_KEYPAIR_PATH || payerPath;
 const numBuffers = Number(argVal("--buffers", "2"));
 const existingBuffersArg = argVal("--existing-buffers", "");
-const usdcMint = cluster === "mainnet" ? USDC_MINT : USDC_MINT_DEVNET;
+const usdcMint = isMainnet ? USDC_MINT : USDC_MINT_DEVNET;
 
 if (!rpcUrl || !payerPath) {
   console.error("ERROR: Set DEVNET_RPC_URL / MAINNET_RPC_URL and AUDREN_KEYPAIR_PATH.");
@@ -71,7 +77,7 @@ if (!rpcUrl || !payerPath) {
 const rpc = new SolanaRpcClient(rpcUrl);
 const payer = loadKeypair(payerPath);
 const relayer = loadKeypair(relayerPath);
-const cuPrice = cluster === "mainnet" ? 5_000n : 1_000n;
+const cuPrice = isMainnet ? 5_000n : 1_000n;
 
 async function sendLegacy(instructions, extraSigners = [], cuLimit = 300_000) {
   const { blockhash } = await rpc.getLatestBlockhash("confirmed");
@@ -181,7 +187,7 @@ if (!wgInfo) {
       authority: payer.publicKey,
       mint: WSOL_MINT,
       maxSingleTx: 100_000_000_000n, // 100 SOL
-      windowCap: 500_000_000_000n,   // 500 SOL / 10k-slot window
+      windowCap: 500_000_000_000n,   // 500 SOL / 150-slot window
       programId,
     }),
   );
@@ -192,7 +198,7 @@ if (!ugInfo) {
       authority: payer.publicKey,
       mint: usdcMint,
       maxSingleTx: 25_000_000_000n,  // 25,000 USDC
-      windowCap: 100_000_000_000n,   // 100,000 USDC / 10k-slot window
+      windowCap: 100_000_000_000n,   // 100,000 USDC / 150-slot window
       programId,
     }),
   );

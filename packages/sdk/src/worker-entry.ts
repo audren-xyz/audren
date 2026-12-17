@@ -18,7 +18,8 @@ export interface WorkerProveOptions {
 }
 
 export class AudrenWorkerProverClient {
-  private worker: Worker;
+  private worker: Worker | null;
+  private terminated = false;
   private readonly workerUrl: string | URL;
   private readonly wasmUrl: string;
   private reqId = 1;
@@ -33,28 +34,72 @@ export class AudrenWorkerProverClient {
     this.worker = this.spawnWorker();
   }
 
+  private failAndRetireWorker(w: Worker, err: Error): void {
+    if (this.worker === w) {
+      this.worker = null;
+    }
+    try {
+      w.terminate();
+    } catch {
+      // ignore terminate errors on dead worker
+    }
+    const entries = Array.from(this.pending.values());
+    this.pending.clear();
+    for (const p of entries) p.reject(err);
+  }
+
   private spawnWorker(): Worker {
     const w = new Worker(this.workerUrl, { type: "module" });
     w.onmessage = (ev: MessageEvent) => {
-      const { id, ok, proofBytes, pubInputsBytes, proveMs, error } = ev.data ?? {};
+      const { id, ok, verified, proofBytes, pubInputsBytes, proveMs, error } = ev.data ?? {};
       const slot = this.pending.get(id);
       if (!slot) return;
       this.pending.delete(id);
       if (ok) {
+        if (verified === false) {
+          slot.reject(new Error("Worker proof failed local verification"));
+          return;
+        }
         slot.onProgress?.("verified");
         slot.resolve({ proofBytes, pubInputsBytes, proveMs });
       } else {
         slot.reject(new Error(error ?? "Worker proving failed"));
       }
     };
+    w.onerror = (ev: ErrorEvent) => {
+      const err = new Error(ev?.message || "Worker runtime error");
+      this.failAndRetireWorker(w, err);
+    };
+    w.onmessageerror = () => {
+      this.failAndRetireWorker(w, new Error("Worker message deserialization failed"));
+    };
     w.postMessage({ type: "init", wasmUrl: this.wasmUrl });
     return w;
   }
 
+  private ensureWorker(): Worker {
+    if (this.terminated) {
+      throw new Error("Worker prover client has been terminated");
+    }
+    if (!this.worker) {
+      this.worker = this.spawnWorker();
+    }
+    return this.worker;
+  }
+
   prove(req: WasmJoinSplitRequest, opts?: WorkerProveOptions): Promise<WasmJoinSplitResult> {
+    if (this.terminated) {
+      return Promise.reject(new Error("Worker prover client has been terminated"));
+    }
     if (opts?.signal?.aborted) {
       opts.onProgress?.("cancelled");
       return Promise.reject(new Error("Proving cancelled before start"));
+    }
+    let activeWorker: Worker;
+    try {
+      activeWorker = this.ensureWorker();
+    } catch (err) {
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
     }
     const id = this.reqId++;
     const wire = serializeWitnessWire(req);
@@ -66,11 +111,22 @@ export class AudrenWorkerProverClient {
         if (!slot) return;
         this.pending.delete(id);
         slot.onProgress?.("cancelled");
-        // Terminate and cleanly respawn worker so cancelled WASM work does not tie up CPU!
-        this.worker.terminate();
-        for (const [, other] of this.pending) other.reject(new Error("Proving cancelled"));
+        // Terminate and retire worker so cancelled WASM work does not tie up CPU; next prove() spawns fresh!
+        const dead = this.worker;
+        this.worker = null;
+        if (dead) {
+          try {
+            dead.terminate();
+          } catch {
+            // ignore
+          }
+        }
+        const others = Array.from(this.pending.values());
         this.pending.clear();
-        this.worker = this.spawnWorker();
+        for (const other of others) other.reject(new Error("Proving cancelled"));
+        if (!this.terminated) {
+          this.worker = this.spawnWorker();
+        }
         reject(new Error("Proving cancelled before submission"));
       };
       if (opts?.signal) {
@@ -87,7 +143,7 @@ export class AudrenWorkerProverClient {
         },
         onProgress: opts?.onProgress,
       });
-      this.worker.postMessage(
+      activeWorker.postMessage(
         { type: "prove", id, mode: req.mode ?? SW_MODE.SW128_DB, wire, seed },
         [wire.buffer, seed.buffer],
       );
@@ -95,8 +151,18 @@ export class AudrenWorkerProverClient {
   }
 
   terminate(): void {
-    this.worker.terminate();
-    for (const [, p] of this.pending) p.reject(new Error("Worker terminated"));
+    this.terminated = true;
+    const w = this.worker;
+    this.worker = null;
+    if (w) {
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    const entries = Array.from(this.pending.values());
     this.pending.clear();
+    for (const p of entries) p.reject(new Error("Worker terminated"));
   }
 }

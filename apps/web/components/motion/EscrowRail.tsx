@@ -21,7 +21,7 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "dex",
     tab: "DEX swap",
     stops: ["Shared escrow", "DEX route"],
-    stopNotes: ["One of 16 shards", "Jupiter / DFlow / OKX / Titan"],
+    stopNotes: ["One of 16 shards", "Jupiter live · other DEX SDK templates"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
       "A swap moves 100 USDC through a shared escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
@@ -39,19 +39,19 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "lend",
     tab: "Lending",
     stops: ["Shared escrow", "Kamino Lending"],
-    stopNotes: ["Executes the supply", "Kamino Lending USDC"],
+    stopNotes: ["Executes the supply", "Kamino Lending (SDK template)"],
     chips: ["private note", "100 USDC", "cUSDC", "private note"],
     caption:
-      "Supply USDC to Kamino Lending. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC.",
+      "Illustrative SDK integration template: supply USDC to Kamino Lending via shared escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC (verify full withdraw lifecycle before production).",
   },
   {
     id: "vault",
     tab: "Yield vault",
     stops: ["Shared escrow", "Kamino Vault"],
-    stopNotes: ["Executes the deposit", "Kamino Prime USDC"],
+    stopNotes: ["Executes the deposit", "Kamino Vault (SDK template)"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
-      "Deposit into a Kamino yield vault through the escrow shard and receive yield-bearing vault shares directly inside a shielded note.",
+      "Illustrative SDK integration template: deposit into a Kamino yield vault through the escrow shard and receive yield-bearing vault shares inside a shielded note (verify full withdraw lifecycle before production).",
   },
   {
     id: "stake",

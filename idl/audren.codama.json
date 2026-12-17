@@ -162,7 +162,7 @@
         "name": "kemPage",
         "size": 10240,
         "docs": [
-          "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B first-contact X-Wing ciphertexts (9/page)."
+          "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B KEM entries (9 B header + 1,120 B X-Wing ciphertext, 1,131 B framed; 9/page)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -234,7 +234,7 @@
         "name": "vaultGuard",
         "size": 48,
         "docs": [
-          "Per-mint withdrawal circuit breaker (max_single_tx + rolling 150-slot window cap)."
+          "Per-mint withdrawal circuit breaker (max_single_tx + fixed 150-slot window cap)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -1601,7 +1601,7 @@
         "kind": "instructionNode",
         "name": "execViaEscrow",
         "docs": [
-          "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData."
+          "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Conditional accounts precede routerProgram in exact order: optional ledgerPageNext (flags2 NEXT_LEDGER), optional proofBuffer + kemPageCur + optional kemPageNext (flags OUT_KEM_CAPSULE / flags2 NEXT_KEM), optional inHookAccounts (inHookCount), optional outHookAccounts (outHookCount), followed by routerProgram and >=1 remaining routerAccounts (program minimum 22 accounts total). routerIxLen(u16) precedes raw routerIxData."
         ],
         "accounts": [
           {
@@ -2762,7 +2762,7 @@
         "kind": "instructionNode",
         "name": "cardSwap",
         "docs": [
-          "1-TX post-quantum DeFi CPI swap from a Spending Card (102k\u2013116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage)."
+          "1-TX post-quantum DeFi CPI swap from a Spending Card (102k\u2013116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage). Requires >=1 remaining routerAccounts after routerProgram (program minimum 7 accounts total)."
         ],
         "accounts": [
           {

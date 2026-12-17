@@ -172,7 +172,7 @@ function buildPoolCases(opts: {
     stageMeta: "Atomic escrow swap · SOL to JitoSOL (SDK / CPI)",
     title: "Swap through a shared escrow.",
     detail:
-      "Set your minimum output. Audren routes your trade through one of 16 shared escrows into Jupiter or Kamino and shields the proceeds straight back into a fresh private note.",
+      "Set your minimum output. Audren routes your trade through one of 16 shared escrows into Jupiter (verified end-to-end on Mainnet; additional aggregator & Kamino SDK templates available) and shields the proceeds straight back into a fresh private note.",
     steps: [
       { phase: "Fund", headline: "Move 1 SOL", detail: "Into shared escrow" },
       { phase: "Trade", headline: "Swap publicly", detail: "Strict min output" },
@@ -751,8 +751,9 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>The trade is public. The new note is private.</h2>
               <p>
-                For swaps, Kamino Lending, and yield vaults, Audren routes tokens through 16 shared escrow accounts and
-                shields the proceeds back into your pool—or swaps small amounts directly from a Spending Card in one
+                For swaps and DeFi CPI (Jupiter verified end-to-end on Mainnet; additional aggregator &amp; Kamino
+                integration templates in the SDK), Audren routes tokens through 16 shared escrow accounts and shields
+                the proceeds back into your pool—or swaps small amounts directly from a Spending Card in one
                 transaction.
               </p>
             </div>

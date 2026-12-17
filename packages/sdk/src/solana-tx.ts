@@ -543,6 +543,8 @@ export interface WalletTokenBalance {
 export interface DiscoveredWalletAssets {
   owner: string;
   solLamports: bigint;
+  /** True when the SOL `getBalance` RPC call failed (distinguishes RPC failure from a genuine 0 SOL balance). */
+  solUnavailable: boolean;
   /** All positive-balance Classic SPL & Token-2022 accounts (including WSOL distinct from native SOL!). */
   tokens: WalletTokenBalance[];
   /** Every initialized token account address held by `owner` (including 0-balance accounts). */
@@ -807,6 +809,7 @@ export class SolanaRpcClient {
       this.getTokenAccountsByOwner(owner, TOKEN_2022_PROGRAM_ID, "confirmed"),
       this.getEpochInfo("confirmed"),
     ]);
+    const solUnavailable = solRes.status === "rejected";
     const solLamports = solRes.status === "fulfilled" ? solRes.value : 0n;
     const splAccs = splRes.status === "fulfilled" ? splRes.value : [];
     const t22Accs = t22Res.status === "fulfilled" ? t22Res.value : [];
@@ -919,7 +922,7 @@ export class SolanaRpcClient {
         return rank(a) - rank(b) || a.descriptor.symbol.localeCompare(b.descriptor.symbol);
       });
 
-    return { owner, solLamports, tokens, existingTokenAccounts, mintDescriptors, partialTokens };
+    return { owner, solLamports, solUnavailable, tokens, existingTokenAccounts, mintDescriptors, partialTokens };
   }
 
   /**

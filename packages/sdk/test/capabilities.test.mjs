@@ -30,10 +30,14 @@ import {
   SolanaRpcClient,
   associatedTokenAddress,
   base58Decode,
+  buildExitData,
+  buildVerifyAndMintTicketData,
   bytesToHex,
   computeGrossForToken2022Net,
   computeNullifierKb,
   computeToken2022TransferFee,
+  createCardSwapIx,
+  createExecViaEscrowIx,
   formatTokenAmount,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
@@ -386,11 +390,20 @@ test("Encrypted Vault Backup, Pending Op Reconciliation, Mode 1 Post-Spend Recei
   assert.equal(restored.cardNextIndex.card0, 7);
   await assert.rejects(() => decryptVaultBackup(backup, "wrong passphrase here"), /wrong passphrase|corrupted/i);
 
-  // Card safe index tracker respects both on-chain bitmap and local reserved index
-  const bm = new Uint8Array(128);
-  bm[0] = 0b0000_0111; // indices 0,1,2 used on-chain
-  assert.equal(selectNextSafeCardIndex(bm, 0), 3);
-  assert.equal(selectNextSafeCardIndex(bm, 5), 5);
+  // Card safe index tracker decodes real 128-byte on-chain CardState (`AUDRCARD`, `next_q` u32 LE at bytes 56..60)
+  const makeCardState = (nextQ) => {
+    const buf = new Uint8Array(128);
+    buf.set(new TextEncoder().encode("AUDRCARD"), 0);
+    new DataView(buf.buffer).setUint32(56, nextQ, true);
+    return buf;
+  };
+  assert.equal(selectNextSafeCardIndex(makeCardState(0), 0), 0);
+  assert.equal(selectNextSafeCardIndex(makeCardState(2), 1), 2);
+  assert.equal(selectNextSafeCardIndex(makeCardState(17), 1), 17);
+  assert.equal(selectNextSafeCardIndex(makeCardState(500), 100), 500);
+  assert.equal(selectNextSafeCardIndex(makeCardState(3), 5), 5);
+  assert.equal(selectNextSafeCardIndex(null, 4), 4);
+  assert.throws(() => selectNextSafeCardIndex(makeCardState(1024), 0), /exhausted|tombstoned/i);
 
   // 2. Mode 1 Payment Receipt survives spending + Historical Statement passes while Live check fails!
   const usdcAsset = deriveAssetIdKb(USDC_MINT);
@@ -1594,4 +1607,193 @@ test("Proof Permissions enforce on-chain Solana SysvarClock + PoolState (zero Ga
   assert.equal(restoredFromBackup.contacts?.[0].nextCounter, 4);
   assert.equal(restoredFromBackup.cardNextIndex?.CardPdaExample, 7);
   assert.ok(restoredFromBackup.permissionsState);
+});
+
+test("Final sweep SDK hardening: Worker error respawn + verify_joinsplit_wasm, modes 2..4, non-empty routerAccounts, Token-2022 card block, VaultGuard cap, solUnavailable", async () => {
+  const { AudrenWorkerProverClient } = await import("../dist/worker-entry.js");
+
+  // 1. AudrenWorkerProverClient retires failed Worker, respawns on next prove(), rejects verified:false, and rejects after terminate()
+  const origWorker = globalThis.Worker;
+  let spawnCount = 0;
+  let terminateCount = 0;
+  let nextBehavior = "error";
+  class MockWorker {
+    constructor() {
+      spawnCount += 1;
+      this.id = spawnCount;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onmessageerror = null;
+    }
+    postMessage(msg) {
+      if (msg.type !== "prove") return;
+      const mode = nextBehavior;
+      queueMicrotask(() => {
+        if (mode === "error") {
+          this.onerror?.({ message: "Simulated worker crash" });
+        } else if (mode === "unverified") {
+          this.onmessage?.({ data: { id: msg.id, ok: true, verified: false, proofBytes: new Uint8Array(8), pubInputsBytes: new Uint8Array(8), proveMs: 1 } });
+        } else {
+          this.onmessage?.({ data: { id: msg.id, ok: true, verified: true, proofBytes: new Uint8Array(8), pubInputsBytes: new Uint8Array(8), proveMs: 2 } });
+        }
+      });
+    }
+    terminate() {
+      terminateCount += 1;
+    }
+  }
+  globalThis.Worker = MockWorker;
+  try {
+    const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x55));
+    const z8 = new Uint32Array(8);
+    const z4 = new Uint32Array(4);
+    const dummyReq = {
+      mode: 2,
+      spendSk: alice.spendSk,
+      txAssetId: z8,
+      cmRoot: z8,
+      pubOut: 0n,
+      fee: 0n,
+      ctxHash: new Uint8Array(32),
+      inputs: [
+        { eph: z8, amount: 0n, blind4: z4, leafIdx: 0, merkleSiblings: [], isDummy: true },
+        { eph: z8, amount: 0n, blind4: z4, leafIdx: 0, merkleSiblings: [], isDummy: true },
+      ],
+      outputs: [
+        { recipientPk: z8, amount: 0n, blind: z8 },
+        { recipientPk: z8, amount: 0n, blind: z8 },
+        { recipientPk: z8, amount: 0n, blind: z8 },
+      ],
+    };
+
+    const client = new AudrenWorkerProverClient("mock-worker.js", "/wasm/audren_prover.wasm");
+    assert.equal(spawnCount, 1);
+
+    // Crash worker #1 -> must reject in-flight AND terminate/retire it
+    nextBehavior = "error";
+    await assert.rejects(() => client.prove(dummyReq), /Simulated worker crash/);
+    assert.equal(terminateCount, 1);
+
+    // Next prove() MUST spawn fresh worker #2 and succeed with verified stage!
+    nextBehavior = "ok";
+    const stages = [];
+    const okRes = await client.prove(dummyReq, { onProgress: (s) => stages.push(s) });
+    assert.equal(spawnCount, 2, "Must spawn a fresh worker after retiring failed worker");
+    assert.deepEqual(stages, ["proving", "verified"]);
+    assert.equal(okRes.proveMs, 2);
+
+    // verified: false MUST fail closed
+    nextBehavior = "unverified";
+    await assert.rejects(() => client.prove(dummyReq), /failed local verification/i);
+
+    // After terminate(), prove() MUST reject immediately (never hang!)
+    client.terminate();
+    await assert.rejects(() => client.prove(dummyReq), /terminated/i);
+  } finally {
+    globalThis.Worker = origWorker;
+  }
+
+  // Verify prover-worker.ts invokes verify_joinsplit_wasm before reporting verified: true
+  const workerSrc = fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/prover-worker.ts"), "utf8");
+  assert.match(workerSrc, /verify_joinsplit_wasm\(msg\.mode,\s*len\)\s*===\s*1/);
+
+  // 2. On-chain proof builders reject offline modes 0 and 1, accept modes 2, 3, 4
+  const dummyPub = new Uint8Array(272);
+  const w0 = new Uint8Array(1040);
+  const w1 = new Uint8Array(1040);
+  assert.throws(() => buildVerifyAndMintTicketData({ mode: 0, ticketNonce: 1n, ticketBump: 255, pubInputs: dummyPub }), /Unsupported on-chain SmallWood mode/);
+  assert.throws(() => buildVerifyAndMintTicketData({ mode: 1, ticketNonce: 1n, ticketBump: 255, pubInputs: dummyPub }), /Unsupported on-chain SmallWood mode/);
+  assert.doesNotThrow(() => buildVerifyAndMintTicketData({ mode: 2, ticketNonce: 1n, ticketBump: 255, pubInputs: dummyPub }));
+  assert.throws(() => buildExitData({ mode: 0, pubInputs: dummyPub, imtWitness0: w0, imtWitness1: w1 }), /Unsupported on-chain SmallWood mode/);
+  assert.throws(() => buildExitData({ mode: 1, pubInputs: dummyPub, imtWitness0: w0, imtWitness1: w1 }), /Unsupported on-chain SmallWood mode/);
+  assert.doesNotThrow(() => buildExitData({ mode: 4, pubInputs: dummyPub, imtWitness0: w0, imtWitness1: w1 }));
+
+  // 3. Router instruction builders reject empty routerAccounts
+  const p = DEFAULT_PROGRAM_ID;
+  assert.throws(
+    () =>
+      createExecViaEscrowIx({
+        executor: p,
+        ticket: p,
+        ticketOwner: p,
+        shard: 0,
+        vaultIn: p,
+        escrowIn: p,
+        mintIn: WSOL_MINT,
+        vaultOutOrDst: p,
+        escrowOut: p,
+        mintOut: USDC_MINT,
+        feeAta: p,
+        nf0: new Uint8Array(32),
+        ledgerSeq: 0,
+        flags: 0,
+        header183: new Uint8Array(183),
+        imtWitness0: w0,
+        imtWitness1: w1,
+        routerProgramId: p,
+        routerAccounts: [],
+        routerIxData: new Uint8Array([1]),
+      }),
+    /at least 1 routerAccount/,
+  );
+  assert.throws(
+    () =>
+      createCardSwapIx({
+        payer: p,
+        cardAddress: p,
+        inAta: p,
+        outAta: p,
+        routerProgramId: p,
+        routerAccounts: [],
+        q: 0,
+        amtIn: 100n,
+        minOut: 90n,
+        lmsSig: new Uint8Array(1240),
+        routerIxData: new Uint8Array([1]),
+      }),
+    /at least 1 routerAccount/,
+  );
+
+  // 4. Planner blocks Token-2022 Spending Cards AND blocks soft-pause exits exceeding VaultGuard caps
+  const bigNote = {
+    leafIdx: 0,
+    bidx: 0n,
+    slot: 0,
+    assetId: deriveAssetIdKb(WSOL_MINT),
+    amount: 101_000_000_000n, // 101 SOL
+    eph: new Uint8Array(32).fill(1),
+    blind4: Array(4).fill(0),
+    cm: Array(8).fill(0),
+    nf: Array(8).fill(0),
+    txIndex: 0,
+  };
+  const t22Plan = planPaymentRoute({
+    intent: "pay_public_merchant",
+    mint: WSOL_MINT,
+    tokenProgramId: TOKEN_2022_PROGRAM_ID,
+    amount: 5_000_000n,
+    expectedPurchases: 5,
+    notes: [bigNote],
+  });
+  assert.notEqual(t22Plan.route, "fund_card_then_tap", "Token-2022 assets must NEVER recommend Spending Card funding");
+
+  const guardBlockedPlan = planPaymentRoute({
+    intent: "withdraw_public",
+    mint: WSOL_MINT,
+    amount: 101_000_000_000n,
+    notes: [bigNote],
+    poolPauseState: PAUSE_STATE.SOFT,
+    vaultGuardMaxSingleTx: 100_000_000_000n, // 100 SOL Mainnet WSOL cap
+  });
+  assert.equal(guardBlockedPlan.route, "blocked");
+  assert.match(guardBlockedPlan.summary, /VaultGuard|single-tx/i);
+
+  // 5. discoverWalletAssets sets solUnavailable: true when SOL getBalance RPC fails
+  const failingRpc = new SolanaRpcClient("https://rpc.fail.test", {
+    fetch: async () => new Response("RPC Down", { status: 503 }),
+  });
+  const discovered = await failingRpc.discoverWalletAssets(DEFAULT_PROGRAM_ID, "mainnet-beta");
+  assert.equal(discovered.solUnavailable, true);
+  assert.equal(discovered.partialTokens, true);
+  assert.equal(discovered.solLamports, 0n);
 });

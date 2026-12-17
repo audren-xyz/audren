@@ -62,8 +62,11 @@ export default function PrivacyPage() {
                     address and request timing unless you use a VPN, Tor, or self-hosted endpoint.
                   </li>
                   <li>
-                    <strong>Direct Self-Pay Vault Transfer:</strong> Your connected wallet is the public Solana fee
-                    payer; sender, recipient, token, and amount inside the pool stay hidden.
+                    <strong>Direct Self-Pay Vault Transfer:</strong> In local-signer SDK/CLI flows, your signer is the
+                    public Solana fee payer; in the hosted browser wallet (injected wallets like Phantom/Solflare), your
+                    connected wallet signs one public funding transfer to a temporary local signer that submits and pays
+                    the proof-upload and settlement fees (sweeping unused SOL back afterward). Sender note, recipient,
+                    token, and transfer amount inside the pool stay hidden with zero token-fee leg.
                   </li>
                   <li>
                     <strong>Token-Fee Gateway Vault Transfer:</strong> The Gateway is the SOL fee payer; sender,

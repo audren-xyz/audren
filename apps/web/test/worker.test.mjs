@@ -1,0 +1,81 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import worker from "../dist/test-lib/worker/index.js";
+
+test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC proxy and never marks 404 /wasm/ as immutable application/wasm", async () => {
+  const origFetch = globalThis.fetch;
+  const forwarded = [];
+  globalThis.fetch = async (url, init) => {
+    forwarded.push({ url: String(url), body: String(init?.body ?? "") });
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: 1001 }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const env = {
+    MAINNET_RPC_URL: "https://upstream-mainnet.test",
+    DEVNET_RPC_URL: "https://upstream-devnet.test",
+    ASSETS: {
+      async fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/wasm/audren_prover.wasm") {
+          return new Response(new Uint8Array([0, 97, 115, 109]), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" },
+          });
+        }
+        return new Response("Not Found", {
+          status: 404,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      },
+    },
+  };
+
+  try {
+    // 1. Both /api/rpc/mainnet and /api/rpc/devnet MUST allow getBlockHeight (required by Direct Self-Pay recovery!)
+    for (const [path, expectedUpstream] of [
+      ["/api/rpc/mainnet", "https://upstream-mainnet.test"],
+      ["/api/rpc/devnet", "https://upstream-devnet.test"],
+    ]) {
+      const res = await worker.fetch(
+        new Request(`https://audren.xyz${path}`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBlockHeight", params: [{ commitment: "confirmed" }] }),
+        }),
+        env,
+      );
+      assert.equal(res.status, 200, `${path} must allow getBlockHeight`);
+      const body = await res.json();
+      assert.equal(body.result, 1001);
+      assert.equal(forwarded[forwarded.length - 1].url, expectedUpstream);
+    }
+
+    // 2. Disallowed RPC methods MUST still fail closed with 403
+    const denied = await worker.fetch(
+      new Request("https://audren.xyz/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [] }),
+      }),
+      env,
+    );
+    assert.equal(denied.status, 403);
+
+    // 3. Valid 200 /wasm/audren_prover.wasm gets immutable + application/wasm
+    const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm"), env);
+    assert.equal(okWasm.status, 200);
+    assert.equal(okWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.equal(okWasm.headers.get("content-type"), "application/wasm");
+
+    // 4. Missing 404 /wasm/missing.wasm MUST NOT get immutable cache-control or application/wasm!
+    const missingWasm = await worker.fetch(new Request("https://audren.xyz/wasm/missing.wasm"), env);
+    assert.equal(missingWasm.status, 404);
+    assert.notEqual(missingWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
+    assert.notEqual(missingWasm.headers.get("content-type"), "application/wasm");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

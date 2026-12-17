@@ -115,17 +115,27 @@ function randomDummyInput() {
   };
 }
 
-const cluster = argVal("--cluster", "devnet");
+const rawCluster = argVal("--cluster", "devnet").trim().toLowerCase();
+if (rawCluster !== "mainnet" && rawCluster !== "mainnet-beta" && rawCluster !== "devnet") {
+  console.error(`ERROR: Unsupported --cluster "${rawCluster}". Expected "mainnet-beta" (or "mainnet") or "devnet".`);
+  process.exit(1);
+}
+const cluster = rawCluster === "mainnet" ? "mainnet-beta" : rawCluster;
+const isMainnet = cluster === "mainnet-beta";
 const programId = process.env.AUDREN_PROGRAM_ID || DEFAULT_PROGRAM_ID;
-const rpcUrl = cluster === "mainnet" ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
+const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
 const gatewayUrl = argVal(
   "--gateway",
-  cluster === "mainnet" ? "https://gateway.audren.xyz" : "https://devnet-gateway.audren.xyz",
+  isMainnet ? "https://gateway.audren.xyz" : "https://devnet-gateway.audren.xyz",
 );
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
 const withJupiterSwap = hasFlag("--with-jupiter-swap");
-const usdcMint = cluster === "mainnet" ? USDC_MINT : USDC_MINT_DEVNET;
+const usdcMint = isMainnet ? USDC_MINT : USDC_MINT_DEVNET;
 
+if (withJupiterSwap && !isMainnet) {
+  console.error("ERROR: --with-jupiter-swap requires --cluster mainnet-beta (or mainnet).");
+  process.exit(1);
+}
 if (!rpcUrl || !payerPath) {
   console.error("ERROR: Set DEVNET_RPC_URL / MAINNET_RPC_URL and AUDREN_KEYPAIR_PATH.");
   process.exit(1);
@@ -135,13 +145,13 @@ const payer = createEd25519Signer(new Uint8Array(JSON.parse(fs.readFileSync(paye
 const rpc = new SolanaRpcClient(rpcUrl);
 const gw = new AudrenGatewayClient(gatewayUrl);
 const prover = await AudrenWasmProver.fromBytes(wasmBytes);
-const cuPrice = cluster === "mainnet" ? 5_000n : 1_000n;
-const prioLam = cluster === "mainnet" ? 5_000n : 1_000n;
+const cuPrice = isMainnet ? 5_000n : 1_000n;
+const prioLam = isMainnet ? 5_000n : 1_000n;
 
 const receipts = [];
 function record(step, sig, extra = {}) {
   const explorer =
-    cluster === "mainnet"
+    isMainnet
       ? `https://solscan.io/tx/${sig}`
       : `https://solscan.io/tx/${sig}?cluster=devnet`;
   const entry = { step, sig, explorer, ...extra };
@@ -280,6 +290,7 @@ console.log(`=== Audren Live E2E (${cluster}) — Program ${programId} · Gatewa
 
 // 1. Probe Gateway /v1/info & /v1/health + live gMA state
 const [gwInfo, gwHealth] = await Promise.all([gw.info(), gw.health()]);
+assert.equal(gwInfo.cluster, cluster, `Gateway cluster mismatch: gateway=${gwInfo.cluster} != ${cluster}`);
 assert.equal(gwInfo.programId, programId, "Gateway programId mismatch");
 assert.equal(gwHealth.ok, true, "Gateway /v1/health failed");
 assert.equal(gwInfo.relayMode, "operator-signed", `Expected operator-signed gateway, got ${gwInfo.relayMode}`);
@@ -300,8 +311,8 @@ const usdcAssetHex = bytesToHex(digestToBytes(usdcAsset));
 const vaultWsol = associatedTokenAddress(vaultAuthPda(programId).address, WSOL_MINT).address;
 const vaultUsdc = associatedTokenAddress(vaultAuthPda(programId).address, usdcMint).address;
 
-// 2. Deposit 0.04 SOL (Mainnet) or 0.06 SOL (Devnet) via 0x02 Deposit (1-TX!)
-const depAmt = cluster === "mainnet" ? 30_000_000n : 50_000_000n;
+// 2. Deposit 0.03 SOL (Mainnet) or 0.05 SOL (Devnet) via 0x02 Deposit (1-TX!)
+const depAmt = isMainnet ? 30_000_000n : 50_000_000n;
 const s0 = await syncGma();
 const depSalt = crypto.getRandomValues(new Uint8Array(8));
 const encDep = encodeDepositMemo(alice.view.selfSs, depSalt, alice.view.spendPk, wsolAsset, depAmt);
@@ -409,7 +420,7 @@ const noteForExit = rec2.unspent[1];
 
 // 4. Optional Live Mainnet Jupiter Swap (WSOL -> USDC) via 0x0A ExecViaEscrow OR Direct X-Wing Transfer to Bob!
 if (withJupiterSwap) {
-  assert.equal(cluster, "mainnet", "--with-jupiter-swap requires --cluster mainnet");
+  assert.equal(isMainnet, true, "--with-jupiter-swap requires --cluster mainnet-beta (or mainnet)");
   const shard = 0;
   const esc = escrowPda(programId, shard);
   const escWsol = associatedTokenAddress(esc.address, WSOL_MINT).address;

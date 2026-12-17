@@ -1,6 +1,6 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`112.74 KiB` raw / `~39 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
+Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`116.50 KiB` raw / `~40 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
 
 Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)
 
@@ -19,7 +19,7 @@ Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audre
    npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc # optional; defaults to public cluster RPC
    ```
 4. Fund the derived operator address with `~0.22 SOL` (`~0.0932 SOL` refundable rent per `36,048 B` deterministic `CreateAccountWithSeed` proof buffer + `>= 0.020 SOL` working gas). You do **not** need to pre-create `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOL_PDA`, or `POOLED_BUFFERS`—every token fee ATA and seeded proof buffer is derived and created automatically on first use (`CreateAssociatedTokenAccountIdempotent` / `CreateAccountWithSeed`).
-5. Deploy (`npx wrangler deploy --config wrangler.prod.jsonc`) and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `npx @audren-xyz/gateway-conformance@1.2.4 --require-ready https://<your-worker>.workers.dev`.
+5. Deploy (`npx wrangler deploy --config wrangler.prod.jsonc`) and verify `GET /v1/health` (`ready: true`, `blockers: []`) plus `npx @audren-xyz/gateway-conformance@1.2.5 --require-ready https://<your-worker>.workers.dev`.
 
 Power operators can still override `FEE_OWNER`, `FEE_ATAS_JSON`, `FEE_ATA_WSOL`, `FEE_ATA_USDC`, `POOLED_BUFFERS`, `POOL_BUFFER_COUNT`, `MINT_POLICY=allowlist`, `SUPPORTED_MINTS`, `PRICING_MODE=subsidized`, `MAX_DAILY_SPONSORED_SOL`, `MARGIN_BPS`, `PRICE_ORACLE`, `SOL_PRICE_USD`, `MINT_RATES_JSON`, `AUTO_CREATE_ATAS`, `AUTO_PROVISION_BUFFERS`, and `CORS_ORIGINS`.
 
@@ -28,7 +28,7 @@ Power operators can still override `FEE_OWNER`, `FEE_ATAS_JSON`, `FEE_ATA_WSOL`,
 - `GET /v1/info` — Cluster, program ID, pool PDA, `mintPolicy` (`"any"` | `"allowlist"`), pricing mode, auto-ATA support, and buffer pool status.
 - `GET /v1/health` — Live `gMA` commitment + nullifier root verification, operator SOL balance, and actionable `ready` + `blockers[]` readiness diagnostics.
 - `POST /v1/quote` — On-chain SPL/Token-2022 inspection (blocking `PermanentDelegate` / `NonTransferable` / `DefaultFrozen` upfront with `422`), exact transfer-fee & missing-ATA rent pricing, and transparent `cost-recovery` or `subsidized` `$0` quotes.
-- `POST /v1/witness` — Fresh `1,040 B` Depth-30 IMT witness pair (cross-verified locally by every client).
+- `POST /v1/witness` — Fresh Depth-30 IMT witness pair (`2 × 1,040 B` = `2,080 B` total, cross-verified locally by every client).
 - `POST /v1/relay/vault` — Pre-upload fee policy validation, atomic `CreateAccountWithSeed + 0x04` buffer initialization, chunk upload, and either `0x08` verification + atomic `CreateIdempotent` ATA creation + settlement (`0x09`/`0x0A`) or fused verify-and-exit (`0x0B`).
 - `POST /v1/relay/card` — Relays a 1-TX Everyday Spending Card instruction (`0x13..=0x16`).
 - `GET /v1/operations/:id` — Idempotent operation lookup & receipt reconciliation.

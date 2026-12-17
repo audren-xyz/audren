@@ -120,7 +120,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrow": {
-        "docs": "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData.",
+        "docs": "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Conditional accounts precede routerProgram in exact order: optional ledgerPageNext (flags2 NEXT_LEDGER), optional proofBuffer + kemPageCur + optional kemPageNext (flags OUT_KEM_CAPSULE / flags2 NEXT_KEM), optional inHookAccounts (inHookCount), optional outHookAccounts (outHookCount), followed by routerProgram and >=1 remaining routerAccounts (program minimum 22 accounts total). routerIxLen(u16) precedes raw routerIxData.",
         "accounts": [
             ("executor", True, True), ("pool", False, True), ("ticket", False, True),
             ("ticketOwner", False, True), ("vaultAuth", False, False), ("escrow", False, True),
@@ -202,7 +202,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("q", "u32"), ("amount", "u64"), ("lmsSig", {"array": ["u8", 2496]})],
     },
     "CardSwap": {
-        "docs": "1-TX post-quantum DeFi CPI swap from a Spending Card (102k–116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage).",
+        "docs": "1-TX post-quantum DeFi CPI swap from a Spending Card (102k–116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage). Requires >=1 remaining routerAccounts after routerProgram (program minimum 7 accounts total).",
         "accounts": [
             ("payer", True, True), ("cardState", False, True), ("inAta", False, True),
             ("outAta", False, True), ("tokenProgram", False, False), ("routerProgram", False, False),
@@ -243,8 +243,8 @@ def account_specs(ticket_slots: int, guard_window_slots: int):
     return [
         ("PoolState", "MAGIC_POOL", 8384, "Singleton Audren pool: Depth-31 CM frontier, Depth-30 IMT frontier, 192-root history, governance & page counters."),
         ("CompactLedgerPage", "MAGIC_LEDGER", 10240, "Sequential 10,240 B zero-indexer gMA ledger page holding framed 54 B Deposit / 111-201 B Transact / 65 B Exit records."),
-        ("KemPage", "MAGIC_KEM_PAGE", 10240, "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B first-contact X-Wing ciphertexts (9/page)."),
-        ("VaultGuard", "MAGIC_GUARD", 48, f"Per-mint withdrawal circuit breaker (max_single_tx + rolling {guard_window_slots}-slot window cap)."),
+        ("KemPage", "MAGIC_KEM_PAGE", 10240, "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B KEM entries (9 B header + 1,120 B X-Wing ciphertext, 1,131 B framed; 9/page)."),
+        ("VaultGuard", "MAGIC_GUARD", 48, f"Per-mint withdrawal circuit breaker (max_single_tx + fixed {guard_window_slots}-slot window cap)."),
         ("KemKeyRegistry", "MAGIC_KEM_REG", 1224, "Idempotent on-chain anchor mapping SHA256(DOM_KEM_ID || xwing_pk) -> 1,216 B X-Wing public key."),
         ("CardState", "MAGIC_CARD", 128, "Everyday 1-TX Spending Card state (RFC 8554 §5.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."),
         ("ProofBuffer", "MAGIC_PROOF_BUF", 36048, "Reusable pooled SmallWood+GKR proof upload buffer (48 B header + payload; standard pooled size 36,048 B, supports any allocation >= 48 + payload_len)."),

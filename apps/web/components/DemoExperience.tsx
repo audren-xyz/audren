@@ -561,7 +561,9 @@ export function DemoExperience() {
   const [activeMint, setActiveMint] = useState<string>(WSOL_MINT);
   const [depositSourceKey, setDepositSourceKey] = useState<string>("native-sol");
   const [depositAmountInput, setDepositAmountInput] = useState("0.01");
-  const [walletAssets, setWalletAssets] = useState<DiscoveredWalletAssets | null>(null);
+  const [walletAssetsEntry, setWalletAssetsEntry] = useState<{ cluster: ClusterId; data: DiscoveredWalletAssets } | null>(null);
+  const walletAssets = walletAssetsEntry && walletAssetsEntry.cluster === cluster ? walletAssetsEntry.data : null;
+  const walletDiscoveryIncomplete = Boolean(walletAssets && (walletAssets.partialTokens || walletAssets.solUnavailable));
   const [mintRegistry, setMintRegistry] = useState<Record<string, TokenDescriptor>>(() => {
     const m: Record<string, TokenDescriptor> = {};
     for (const t of getWellKnownTokens("mainnet-beta")) m[t.mint] = t;
@@ -1361,8 +1363,8 @@ export function DemoExperience() {
         for (const t of wkTokens) nextReg[t.mint] = t;
         if (wAssets) {
           for (const [m, desc] of wAssets.mintDescriptors) nextReg[m] = desc;
-          setWalletAssets(wAssets);
-          setPublicSolBal(wAssets.solLamports);
+          setWalletAssetsEntry({ cluster: targetCluster, data: wAssets });
+          setPublicSolBal(wAssets.solUnavailable ? null : wAssets.solLamports);
         } else if (connectedPubkey) {
           const bal = await rpc.getBalance(connectedPubkey, "confirmed").catch(() => null);
           if (gen !== syncGenRef.current) return false;
@@ -1382,9 +1384,17 @@ export function DemoExperience() {
             ...customMints.filter((m) => !nextReg[m]),
           ]),
         );
-        for (const hm of heldMissingMints.slice(0, 12)) {
-          const desc = await rpc.getMintDescriptor(hm, targetCluster).catch(() => null);
-          if (desc) nextReg[hm] = desc;
+        // Hydrate ALL recovered/tracked unknown mints in parallel batches (no 12-mint truncation!)
+        for (let i = 0; i < heldMissingMints.length; i += 8) {
+          const batch = heldMissingMints.slice(i, i + 8);
+          const descs = await Promise.all(
+            batch.map((hm) => rpc.getMintDescriptor(hm, targetCluster).catch(() => null)),
+          );
+          if (gen !== syncGenRef.current) return false;
+          for (let j = 0; j < batch.length; j++) {
+            const desc = descs[j];
+            if (desc) nextReg[batch[j]] = desc;
+          }
         }
         if (gen !== syncGenRef.current) return false;
         setMintRegistry((prev) => ({ ...prev, ...nextReg }));
@@ -1598,10 +1608,17 @@ export function DemoExperience() {
 
   const activeUsdcMint = cluster === "mainnet-beta" ? USDC_MINT : USDC_MINT_DEVNET;
 
-  // Dynamic map of assetIdHex -> mint across all known/discovered tokens
+  // Dynamic map of assetIdHex -> mint across all known/discovered/recovered pool tokens
   const assetHexToMintMap = useMemo(() => {
     const map = new Map<string, string>();
-    const mints = new Set<string>([WSOL_MINT, activeUsdcMint, activeMint, ...Object.keys(mintRegistry), ...customMints]);
+    const mints = new Set<string>([
+      WSOL_MINT,
+      activeUsdcMint,
+      activeMint,
+      ...Object.keys(mintRegistry),
+      ...customMints,
+      ...(validLiveSync?.allMints ?? []),
+    ]);
     if (walletAssets) for (const t of walletAssets.tokens) mints.add(t.mint);
     for (const m of mints) {
       try {
@@ -1611,7 +1628,7 @@ export function DemoExperience() {
       }
     }
     return map;
-  }, [activeUsdcMint, activeMint, mintRegistry, customMints, walletAssets]);
+  }, [activeUsdcMint, activeMint, mintRegistry, customMints, walletAssets, validLiveSync]);
 
   // Dynamic shielded balances grouped by ANY mint (zero hardcoded 2-mint slots!)
   const shieldedByMint = useMemo(() => {
@@ -1721,7 +1738,13 @@ export function DemoExperience() {
     }
     for (const t of walletAssets?.tokens ?? []) {
       if (t.amount <= 0n) continue;
-      const desc = mintRegistry[t.mint] ?? t.descriptor;
+      const baseDesc = mintRegistry[t.mint] ?? t.descriptor;
+      const acctRestriction =
+        t.descriptor.unsupportedReason ??
+        (t.state !== "initialized"
+          ? `This token account is ${t.state} and cannot transfer.`
+          : baseDesc.unsupportedReason);
+      const desc = acctRestriction ? { ...baseDesc, unsupportedReason: acctRestriction } : baseDesc;
       const label =
         t.mint === WSOL_MINT
           ? `Wrapped SOL (WSOL · ${shortMintLabel(t.account)})`
@@ -1803,8 +1826,10 @@ export function DemoExperience() {
     for (const m of customMints) set.add(m);
     return Array.from(set)
       .map((mint) => {
-        const walletTok = walletAssets?.tokens.find((t) => t.mint === mint);
-        const publicBal = mint === WSOL_MINT ? (publicSolBal ?? 0n) + (walletTok?.amount ?? 0n) : (walletTok?.amount ?? 0n);
+        const walletTokTotal = (walletAssets?.tokens ?? [])
+          .filter((t) => t.mint === mint)
+          .reduce((acc, t) => acc + t.amount, 0n);
+        const publicBal = mint === WSOL_MINT ? (publicSolBal ?? 0n) + walletTokTotal : walletTokTotal;
         return {
           mint,
           descriptor: getDescriptor(mint),
@@ -2972,7 +2997,7 @@ export function DemoExperience() {
     setExitAmountInput("");
     setTransferRecipientInput("");
     setLiveSync(null);
-    setWalletAssets(null);
+    setWalletAssetsEntry(null);
     setLiveError(null);
     setLiveStatus(null);
     setFeePreview(null);
@@ -3431,7 +3456,7 @@ export function DemoExperience() {
     setConnectedPubkey(null);
     setWalletSource(null);
     setPublicSolBal(null);
-    setWalletAssets(null);
+    setWalletAssetsEntry(null);
     setDepositSourceKey("native-sol");
     try {
       getSafeLocalStorage()?.removeItem("audren_demo_payer_sk_hex");
@@ -6980,7 +7005,7 @@ export function DemoExperience() {
                       onClick={() => {
                         setCustomGatewayUrl(pendingGatewayBanner.url);
                         setSubmissionMode("custom");
-                        if (pendingGatewayBanner.cluster) setCluster(pendingGatewayBanner.cluster);
+                        if (pendingGatewayBanner.cluster) switchCluster(pendingGatewayBanner.cluster);
                         setPendingGatewayBanner(null);
                       }}
                     >
@@ -7177,9 +7202,21 @@ export function DemoExperience() {
                             >
                               <span>
                                 {connectedPubkey
-                                  ? `No positive balances detected in your connected wallet or Vault on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Paste any SPL or Token-2022 mint below to track it.`
+                                  ? walletDiscoveryIncomplete
+                                    ? `Wallet balances could not be fully loaded from Solana RPC on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} (partial discovery). Retry sync or paste a mint address below.`
+                                    : `No positive balances detected in your connected wallet or Vault on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet. Paste any SPL or Token-2022 mint below to track it.`
                                   : "Connect your Solana wallet to automatically load every SOL, SPL, and Token-2022 asset you hold—or track any mint address below."}
                               </span>
+                              {connectedPubkey && walletDiscoveryIncomplete && (
+                                <button
+                                  type="button"
+                                  className="lv-mini-btn is-active"
+                                  style={{ alignSelf: "flex-start" }}
+                                  onClick={() => void syncLiveCluster(cluster)}
+                                >
+                                  Retry wallet sync
+                                </button>
+                              )}
                               {!connectedPubkey && (
                                 <button
                                   type="button"
@@ -7606,9 +7643,21 @@ export function DemoExperience() {
                         <div className="lv-quote-card" style={{ padding: "10px 12px" }}>
                           <span style={{ fontSize: 12.5 }}>
                             {connectedPubkey
-                              ? `No positive balances detected in your connected wallet on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.`
+                              ? walletDiscoveryIncomplete
+                                ? `Wallet balance discovery was incomplete on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} due to an RPC error. Retry sync to load your wallet balances.`
+                                : `No positive balances detected in your connected wallet on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet.`
                               : "Connect your Solana wallet above to load your real SOL, SPL, and Token-2022 balances."}
                           </span>
+                          {connectedPubkey && walletDiscoveryIncomplete && (
+                            <button
+                              type="button"
+                              className="lv-mini-btn is-active"
+                              style={{ marginTop: 6 }}
+                              onClick={() => void syncLiveCluster(cluster)}
+                            >
+                              Retry wallet sync
+                            </button>
+                          )}
                         </div>
                       )}
 
@@ -8141,9 +8190,11 @@ export function DemoExperience() {
                                 {cardPricing.loading
                                   ? "Fetching…"
                                   : cardPricing.pricing?.cardPayUsdc
-                                    ? cardPricing.pricing.cardPayUsdc.feeMint === WSOL_MINT
-                                      ? `${formatTokenAmount(BigInt(cardPricing.pricing.cardPayUsdc.totalFeeAtomic), cardPricing.pricing.cardPayUsdc.mintDecimals, 6)} SOL · 1 TX`
-                                      : `${formatUsdcFee(cardPricing.pricing.cardPayUsdc)} · 1 TX`
+                                    ? BigInt(cardPricing.pricing.cardPayUsdc.totalFeeAtomic) === 0n
+                                      ? "$0.00 (sponsored) · 1 TX"
+                                      : cardPricing.pricing.cardPayUsdc.feeMint === WSOL_MINT
+                                        ? `${formatTokenAmount(BigInt(cardPricing.pricing.cardPayUsdc.totalFeeAtomic), cardPricing.pricing.cardPayUsdc.mintDecimals, 6)} SOL · 1 TX`
+                                        : `${formatUsdcFee(cardPricing.pricing.cardPayUsdc)} · 1 TX`
                                     : "Live quote unavailable · 1 TX"}
                               </span>
                             </div>
@@ -8543,7 +8594,7 @@ export function DemoExperience() {
                               ? `${activeExitPlan.summary} ${activeExitPlan.privacyNote}`
                               : quotingFee
                                 ? "Checking live token extensions & resolving exact route…"
-                                : "Full exits unwrap WSOL to native SOL atomically and remain open during soft pause. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
+                                : "Whole-note exits unwrap WSOL to native SOL atomically and remain open during soft pause within per-mint VaultGuard limits. Enter a partial amount to withdraw exact funds while keeping private change in your Vault."}
                           </p>
 
                           {parsedExitState && !parsedExitState.ok && (
@@ -8653,7 +8704,7 @@ export function DemoExperience() {
                     type="button"
                     className={cluster === "mainnet-beta" ? "is-active" : ""}
                     disabled={txBusy || permBusy}
-                    onClick={() => setCluster("mainnet-beta")}
+                    onClick={() => switchCluster("mainnet-beta")}
                   >
                     <span className="lv-live-dot" aria-hidden="true" /> Mainnet
                   </button>
@@ -8661,7 +8712,7 @@ export function DemoExperience() {
                     type="button"
                     className={cluster === "devnet" ? "is-active" : ""}
                     disabled={txBusy || permBusy}
-                    onClick={() => setCluster("devnet")}
+                    onClick={() => switchCluster("devnet")}
                   >
                     Devnet
                   </button>
@@ -8783,9 +8834,20 @@ export function DemoExperience() {
                           >
                             <span style={{ fontSize: 12.5, flex: "1 1 180px" }}>
                               {connectedPubkey
-                                ? `No positive Vault or wallet balances found on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet — paste any SPL or Token-2022 mint below.`
+                                ? walletDiscoveryIncomplete
+                                  ? `Wallet balances could not be fully loaded on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} (partial RPC response). Retry sync or paste any SPL or Token-2022 mint below.`
+                                  : `No positive Vault or wallet balances found on ${cluster === "mainnet-beta" ? "Mainnet" : "Devnet"} yet — paste any SPL or Token-2022 mint below.`
                                 : "Connect your Solana wallet to load your real tokens—or paste any SPL or Token-2022 mint below."}
                             </span>
+                            {connectedPubkey && walletDiscoveryIncomplete && (
+                              <button
+                                type="button"
+                                className="lv-mini-btn is-active"
+                                onClick={() => void syncLiveCluster(cluster)}
+                              >
+                                Retry wallet sync
+                              </button>
+                            )}
                             {!connectedPubkey && (
                               <button
                                 type="button"

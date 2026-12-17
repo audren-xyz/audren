@@ -8,12 +8,12 @@ All wire formats across `program/`, `crates/audren-core/`, `crates/audren-cpi/`,
 
 ## Account Discriminators & Exact Sizes (`<= 10,240 B` CPI Page Bound)
 
-- `PoolState` (`AUDRPOOL`): `8,384 B`, seed `["audren_pool"]`
+- `PoolState` (`AUDRPOOL`): `8,384 B`, seed `["audren_pool"]` (key offsets from `crates/audren-core/src/lib.rs`: `0..8` magic, `8` version, `13` paused, `16..24` `next_bundle_idx`, `24..56` `cm_root`, `72..104` `nf_root`, `104..112` `nf_next`, `112..116` `ledger_seq`, `116..120` `kem_seq`, `120..124` `active_guards`, `128..160` `authority`, `192..224` `guardian`, `224..232` `authority_epoch`)
 - `CompactLedgerPage` (`AUDRLEDG`): `10,240 B` (`16 B` header + length-prefixed records), seed `["audren_ledger", seq_le_u32]`
-- `KemPage` (`AUDRKEMP`): `10,240 B` (`16 B` header + `9 x 1,129 B` framed `1,131 B` X-Wing capsules), seed `["audren_kem", seq_le_u32]`
-- `VaultGuard` (`AUDRGRD0`): `48 B`, seed `["audren_guard", mint]`
+- `KemPage` (`AUDRKEMP`): `10,240 B` (`16 B` header + `9 × 1,129 B` KEM entries [`9 B` header + `1,120 B` X-Wing ciphertext], `1,131 B` framed), seed `["audren_kem", seq_le_u32]`
+- `VaultGuard` (`AUDRGRD0`): `48 B`, seed `["audren_guard", mint]` (`0..8` magic, `16..24` `max_single_tx`, `24..32` `window_cap`, `32..40` `window_used`, `40..48` `window_start_slot`; fixed `150`-slot window)
 - `KemKeyRegistry` (`AUDRKREG`): `1,224 B` (`8 B` magic + `1,216 B` X-Wing pk), seed `["audren_kem_key", kem_id]`
-- `CardState` (`AUDRCARD`): `128 B`, seed `["audren_card", lms_root, lms_i, recovery_hash]`
+- `CardState` (`AUDRCARD`): `128 B`, seed `["audren_card", lms_root, lms_i, rec_hash]` (`0..8` magic, `8..40` `lms_root`, `40..56` `lms_i`, `56..60` `next_q` u32 LE, `60` bump, `72..104` `rec_hash`)
 - `ProofBuffer` (`AUDRPBUF`): `36,048 B` (`48 B` header + `36,000 B` payload)
 - `CommittedProofBuffer` (`AUDRCBUF`): `36,432 B` (`432 B` header: `48 B` base + `12 x 32 B` chunk hashes + `36,000 B` payload)
 - `VerifiedTicket` (`AUDRTCKT`): `360 B`, seed `["audren_ticket", payer, nonce_le_u64]`

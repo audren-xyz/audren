@@ -119,7 +119,7 @@ export function DemoPrivacyLens({
       visibleTitle: "Public on Solscan",
       visible: [
         ["Pool #0", poolBundleCount ? `${poolBundleCount} sealed bundles` : "Syncing live…"],
-        ["Fee payer & fee leg", submissionMode === "direct" ? "Your wallet (Ed25519); no token fee transfer" : "Gateway fee payer + fee mint/amount/ATA when fee > 0"],
+        ["Fee payer & fee leg", submissionMode === "direct" ? "Connected wallet publicly funds a temporary signer (browser) or pays directly (CLI/SDK); no token fee leg" : "Gateway fee payer + fee mint/amount/ATA when fee > 0"],
         ["Deposit, exit, Card or DeFi", "Public account/escrow, token, amount & timing"],
       ],
       hiddenTitle: "Hidden in a private vault send",

@@ -48,7 +48,7 @@ export function LivePricingBar({
       ) : pricing ? (
         <>
           <span>
-            <strong style={{ color: "var(--ink)" }}>Live quote</strong> · USDC ({pricing.pricingMode === "subsidized" ? "sponsored / 0 fee" : "cost-recovery + 5% margin"}
+            <strong style={{ color: "var(--ink)" }}>Live quote</strong> · USDC ({pricing.pricingMode === "subsidized" ? "sponsored / 0 fee" : "cost-recovery"}
             {pricing.impliedSolUsd ? ` · ~$${pricing.impliedSolUsd.toFixed(2)}/SOL` : ""})
             {updatedTime ? ` · Updated ${updatedTime}` : ""}
           </span>

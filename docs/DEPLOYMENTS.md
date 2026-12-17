@@ -41,11 +41,11 @@ PY
 
 ## SDK & Package Distribution
 
-- **TypeScript SDK:** `@audren-xyz/sdk@1.10.7` (`.`, `/prover`, `/idl`, `/worker`) — optional npm registry & monorepo source
+- **TypeScript SDK:** `@audren-xyz/sdk@1.10.8` (`.`, `/prover`, `/idl`, `/worker`) — optional npm registry & monorepo source
 - **Rust Workspace Crates:** `audren-core`, `audren-stark-core`, `audren-prover`, `audren-cpi`, `audren-client`, `audren-ffi` — git workspace / Cargo git dependency (`github.com/audren-xyz/audren`)
 - **Swift SDK:** `AudrenSDK` (`packages/swift/`, UniFFI bridge over `audren-ffi`)
 - **Kotlin SDK:** `xyz.audren.sdk` (`packages/kotlin/`, UniFFI bridge over `audren-ffi`)
-- **Standalone Gateway:** `@audren-xyz/gateway-core@1.4.5`, `@audren-xyz/gateway-conformance@1.2.4` (`audren-gateway/v1`, `github.com/audren-xyz/gateway`)
+- **Standalone Gateway:** `@audren-xyz/gateway-core@1.4.6`, `@audren-xyz/gateway-conformance@1.2.5` (`audren-gateway/v1`, `github.com/audren-xyz/gateway`)
 
 ## Live Solana Mainnet Deployment & Verified Receipts
 

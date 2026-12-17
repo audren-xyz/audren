@@ -28,7 +28,8 @@ case "$CMD" in
       RPC_URL="${MAINNET_RPC_URL:-}"
     fi
     if [[ -z "$RPC_URL" || -z "${AUDREN_KEYPAIR_PATH:-}" ]]; then
-      echo "ERROR: Set ${CMD^^}_RPC_URL and AUDREN_KEYPAIR_PATH." >&2
+      CMD_UPPER="$(printf '%s' "$CMD" | tr '[:lower:]' '[:upper:]')"
+      echo "ERROR: Set ${CMD_UPPER}_RPC_URL and AUDREN_KEYPAIR_PATH." >&2
       exit 1
     fi
     python3 idl/verify-idl.py

@@ -13,7 +13,7 @@ Consult subsystem guides before touching specialized areas:
 - Engineering & Empirical Review: [`docs/ENGINEERING_REVIEW.md`](docs/ENGINEERING_REVIEW.md)
 - Gateway deployment guide: [`docs/DEPLOY_YOUR_OWN_RELAY.md`](docs/DEPLOY_YOUR_OWN_RELAY.md)
 - Release & artifact register: [`docs/DEPLOYMENTS.md`](docs/DEPLOYMENTS.md) · [`idl/README.md`](idl/README.md)
-- TypeScript SDK (`@audren-xyz/sdk@1.10.7`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
+- TypeScript SDK (`@audren-xyz/sdk@1.10.8`): [`packages/sdk/AGENTS.md`](packages/sdk/AGENTS.md) · [`packages/sdk/README.md`](packages/sdk/README.md)
 - Web App (`audren.xyz`): [`apps/web/AGENTS.md`](apps/web/AGENTS.md) · [`apps/web/README.md`](apps/web/README.md)
 
 ---
@@ -27,7 +27,7 @@ Consult subsystem guides before touching specialized areas:
 - **`program/`** — Isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 program manifest (`AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`, `audren.so`, `520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`, `0` curve syscalls, deployed on Solana Mainnet slot `481823051` & Devnet). Always check both root and `program/` Cargo manifests.
 - **`crates/audren-client/`** — Official Rust SDK (`AudrenWallet`, `ReadOnlyViewKey`, direct `gMA` scanner, Mode 1/2/3 selective disclosure + first-class Proof Permissions `audren-permission/v1`, and 8-suite LiteSVM E2E & adversarial matrix).
 - **`crates/audren-ffi/`** — Zero-panic UniFFI `0.32.2` native mobile bridge (`<REDACTED>` debug protection) generating Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) SDKs plus `cross_sdk_litesvm`.
-- **`packages/sdk/`** — Official optional TypeScript ESM SDK (`@audren-xyz/sdk@1.10.7`, `.`, `/prover`, `/idl`, `/worker`, dynamic wallet/pool asset discovery for any SPL & Token-2022 mint, Direct Self-Pay Vault executor, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Contact-Channel Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, `WalletPermissionController` & `PermissionProofVerifier`, `AudrenSwapRouter`, `AudrenGatewayClient` targeting `audren-gateway/v1`).
+- **`packages/sdk/`** — Official optional TypeScript ESM SDK (`@audren-xyz/sdk@1.10.8`, `.`, `/prover`, `/idl`, `/worker`, dynamic wallet/pool asset discovery for any SPL & Token-2022 mint, Direct Self-Pay Vault executor, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Contact-Channel Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, `WalletPermissionController` & `PermissionProofVerifier`, `AudrenSwapRouter`, `AudrenGatewayClient` targeting `audren-gateway/v1`).
 - **`apps/web/`** — Next.js 16 static export + Cloudflare Worker (`audren.xyz`) built on the Swiss Private Ledger Design System, with interactive animated walkthroughs, `/gateways/` Policy Builder, and live `0 B`-setup browser WASM `/demo/`.
 
 ---
@@ -52,7 +52,7 @@ Consult subsystem guides before touching specialized areas:
 3. **Escrow Custody Isolation (`0x0A ExecViaEscrow`):** Nullifiers insert into the Depth-30 IMT before external router CPI; only the active system-owned `audren_escrow` shard (`0..16`) signs; all vault custody accounts and program PDAs are blocked from `router_accounts`; exact vault delta + `VaultGuard` + Token-2022 `PermanentDelegate`/`CpiGuard` checks enforced.
 4. **Byte-for-Byte Cross-Language Parity:** `spec/test-vectors.json` (`audren-test-vectors/v1`) MUST pass across Rust (`audren-client`), UniFFI (`audren-ffi`), TypeScript (`@audren-xyz/sdk`), Swift (`AudrenSDK`), and Kotlin (`xyz.audren.sdk`).
 5. **WASM Mirror Parity:** `target/wasm32-unknown-unknown/release/audren_prover.wasm`, `packages/sdk/wasm/audren_prover.wasm`, and `apps/web/public/wasm/audren_prover.wasm` MUST stay byte-identical and match `CANONICAL_WASM_BYTES` / `CANONICAL_WASM_SHA256` pins.
-6. **Governance & Exit Safety:** Never renounce pool authority while finite `VaultGuard` caps remain active (`ActiveGuardsBlockRenounce = 7042` enforced on-chain). Full exits (`0x0B Exit`) remain open during `PAUSE_SOFT = 1`.
+6. **Governance & Exit Safety:** Never renounce pool authority while finite `VaultGuard` caps remain active (`ActiveGuardsBlockRenounce = 7042` enforced on-chain). Whole-note exits (`0x0B Exit`) remain open during `PAUSE_SOFT = 1` within per-mint `VaultGuard` limits (`0x15 CardSweepClose` is blocked; `0x16 EmergencySweepCard` remains open without a `VaultGuard` check).
 7. **Neutral Protocol & Usefulness-First Ergonomics (PERMANENT PRODUCT PRINCIPLE):**
    - **Neutrality first:** Audren is a permissionless Solana protocol—users and developers MUST NEVER be forced to use our SDKs, our web app, or any Gateway. Always keep raw Solana instructions, published Codama/Anchor IDLs, `docs/WIRE_STABILITY.md`, direct wallet self-pay, custom gateway URLs, and direct `#![no_std]` CPI as first-class paths alongside our optional SDKs and Gateways.
    - **Usefulness-first UI/UX:** Move work from the user to the system. Auto-sync live pool state on load, cluster switch, seed change, and post-transaction (NEVER force users to click a manual "Sync" button or learn internal jargon like `gMA`); auto-quote fees; silently warm WASM; pre-fill smart defaults; and use progressive disclosure (`<details>` / calm drawers) so power controls stay reachable without adding clicks or cognitive load to first-time users.
@@ -108,6 +108,6 @@ cargo +1.97.1 test -p audren-ffi --release --test conformance_ffi
 cargo +1.97.1 test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
 (cd packages/swift && swift test)
 (cd packages/kotlin && gradle test)
-CI=1 npx --yes pnpm@10 --dir packages/sdk typecheck && CI=1 npx --yes pnpm@10 --dir packages/sdk test
-CI=1 npx --yes pnpm@10 --dir apps/web check && CI=1 npx --yes pnpm@10 --dir apps/web deploy:dry-run
+CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir packages/sdk build && CI=1 npx --yes pnpm@10 --dir packages/sdk typecheck && CI=1 npx --yes pnpm@10 --dir packages/sdk test
+CI=1 npx --yes pnpm@10 --dir apps/web install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir apps/web check && CI=1 npx --yes pnpm@10 --dir apps/web deploy:dry-run
 ```

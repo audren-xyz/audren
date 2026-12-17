@@ -310,17 +310,44 @@ export async function reconcilePendingOperations(
 }
 
 /**
- * Safely compute the next unused RFC 8554 `LMS_H10` Spending Card index (`0..1023`) from BOTH:
- * - the authoritative on-chain 128-byte `used_bitmap` inside `CardState` (if account exists on-chain), AND
- * - any locally reserved index from pending/unconfirmed operations (prevents double-signing on restart!).
+ * Parse the authoritative on-chain monotonic `next_q` counter (`0..1024`) from a 128-byte
+ * `CardState` (`AUDRCARD`) account (`program/src/card.rs`: `next_q: u32` LE at bytes `56..60`).
+ * Returns `1024` when the Card has been permanently tombstoned.
  */
-export function selectNextSafeCardIndex(usedBitmap128: Uint8Array | null, localMinNext = 0): number {
-  let q = Math.max(0, Math.trunc(localMinNext));
-  while (q < 1024) {
-    if (!usedBitmap128 || usedBitmap128.length < 128) return q;
-    const isUsed = (usedBitmap128[q >> 3] & (1 << (q & 7))) !== 0;
-    if (!isUsed) return q;
-    q++;
+export function parseCardStateNextQ(cardAccountData: Uint8Array): number {
+  if (cardAccountData.length < 60) {
+    throw new RangeError(`CardState account too short: got ${cardAccountData.length} B, expected 128 B`);
   }
-  throw new Error("Spending Card exhausted all 1,024 one-time LMS_H10 spends; sweep and open a fresh Card nonce.");
+  const magic = new TextDecoder().decode(cardAccountData.subarray(0, 8));
+  if (magic !== "AUDRCARD") {
+    throw new RangeError(`Invalid CardState magic "${magic}" (expected "AUDRCARD")`);
+  }
+  const dv = new DataView(cardAccountData.buffer, cardAccountData.byteOffset, cardAccountData.byteLength);
+  return dv.getUint32(56, true);
+}
+
+/**
+ * Safely compute the next unused RFC 8554 `LMS_H10` Spending Card index (`0..1023`) from BOTH:
+ * - the authoritative on-chain `CardState` (`AUDRCARD`) monotonic `next_q` counter (at bytes `56..60`), OR a numeric `next_q`, AND
+ * - any locally reserved index floor from pending/unconfirmed operations (prevents double-signing on restart!).
+ */
+export function selectNextSafeCardIndex(
+  cardStateOrNextQ: Uint8Array | number | null,
+  localMinNext = 0,
+): number {
+  const localFloor = Math.max(0, Math.trunc(localMinNext));
+  let onChainNextQ = 0;
+  if (typeof cardStateOrNextQ === "number") {
+    if (!Number.isInteger(cardStateOrNextQ) || cardStateOrNextQ < 0) {
+      throw new RangeError(`Invalid on-chain next_q: ${cardStateOrNextQ}`);
+    }
+    onChainNextQ = cardStateOrNextQ;
+  } else if (cardStateOrNextQ instanceof Uint8Array) {
+    onChainNextQ = parseCardStateNextQ(cardStateOrNextQ);
+  }
+  const nextQ = Math.max(onChainNextQ, localFloor);
+  if (nextQ >= 1024) {
+    throw new Error("Spending Card exhausted or tombstoned (next_q >= 1,024); sweep and open a fresh Card nonce.");
+  }
+  return nextQ;
 }

@@ -59,9 +59,11 @@ export function ArchitectureExperience() {
               100,000 bundles/day ≈ 1.16/s; 147 years at 10k/day; ~62 days at continuous 100/s). If the tree reaches
               capacity, new appends reject cleanly while existing notes remain withdrawable via <code>0x0B Exit</code>.
               Governance note: pre-audit release with upgrade authority currently retained during beta; the escalation-only{" "}
-              <code>PoolGuardian</code> can escalate pause levels while only pool authority can unpause.{" "}
-              <code>PAUSE_SOFT (1)</code> blocks deposits/transfers while keeping whole-note <code>Exit</code> &amp;{" "}
-              <code>EmergencySweepCard</code> open within per-mint <code>VaultGuard</code> limits;{" "}
+              <code>PoolGuardian</code> can escalate pause levels up through hard freeze while only pool authority can
+              lower or unpause. <code>PAUSE_SOFT (1)</code> blocks deposits, transfers, DeFi escrow, and{" "}
+              <code>0x15 CardSweepClose</code> while keeping whole-note <code>0x0B Exit</code> (within per-mint{" "}
+              <code>VaultGuard</code> single-tx and fixed 150-slot window limits) and{" "}
+              <code>0x16 EmergencySweepCard</code> (not subject to <code>VaultGuard</code>) open;{" "}
               <code>PAUSE_HARD_FREEZE (2)</code> halts Vault flows, exits, <code>CardSweepClose</code>, and{" "}
               <code>EmergencySweepCard</code> until authority unpauses (already-funded Spending Cards keep working via{" "}
               <code>0x13 CardPay</code> and <code>0x14 CardSwap</code>).
@@ -128,7 +130,8 @@ export function ArchitectureExperience() {
                 Worker in the browser Sandbox). Full-transaction compute below is measured against the compiled sBPFv3
                 binary (<code>audren.so</code>, SHA-256 <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM
                 under Solana’s 1,400,000 CU per-transaction cap, including worst-case Token-2022 transfer-fee and 3×
-                Auto-ATA paths. Reproduce locally via{" "}
+                Auto-ATA paths. Reproduce locally after building the sBPFv3 binaries (<code>scripts/build-sbf.py</code>{" "}
+                — see the README Cold-Start Verification steps) via{" "}
                 <a
                   href={`${AUDREN.githubCore}/blob/main/crates/audren-client/tests/litesvm_e2e.rs`}
                   target="_blank"

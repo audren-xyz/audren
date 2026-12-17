@@ -304,7 +304,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.4.5+).",
+        fix: "Deploy from audren-xyz/gateway (v1.4.6+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -416,7 +416,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>112.74 KiB raw · ~39 KiB gzipped</span>
+                <span>116.50 KiB raw · ~40 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -754,7 +754,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
                             <span className={s.compareLabel}>Live Price Source (`PRICE_ORACLE`)</span>
                             <select
-                              value={priceOracle}
+                              value={cluster === "devnet" ? "static" : priceOracle}
+                              disabled={cluster === "devnet"}
                               onChange={(e) => {
                                 const next = e.target.value as "jupiter" | "static";
                                 setPriceOracle(next);
@@ -762,10 +763,16 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                                   setStaticSolUsd("60");
                                 }
                               }}
-                              style={INPUT_STYLE}
+                              style={{ ...INPUT_STYLE, opacity: cluster === "devnet" ? 0.7 : 1 }}
                             >
-                              <option value="jupiter">Live Jupiter Price API v3 (Mainnet liquid tokens)</option>
-                              <option value="static">Static rates only (SOL + stables + custom)</option>
+                              {cluster === "mainnet-beta" && (
+                                <option value="jupiter">Live Jupiter Price API v3 (Mainnet liquid tokens)</option>
+                              )}
+                              <option value="static">
+                                {cluster === "devnet"
+                                  ? "Static rates (Devnet — Jupiter v3 is Mainnet-only)"
+                                  : "Static rates only (SOL + stables + custom)"}
+                              </option>
                             </select>
                           </label>
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
@@ -1061,7 +1068,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/witness</code></td>
-                    <td>Supplies a fresh 1,040 B Depth-30 nullifier witness pair (cross-verified locally by wallets).</td>
+                    <td>Supplies a fresh Depth-30 nullifier witness pair (2 × 1,040 B = 2,080 B total; cross-verified locally by wallets).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/vault</code></td>

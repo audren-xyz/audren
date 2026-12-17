@@ -27,8 +27,8 @@ Audren `v1.0.0` (`PROTOCOL_VERSION = 1`) uses zero elliptic-curve zero-knowledge
 
 - **Pre-Audit Upgrade Posture:** Audren is currently pre-audit and retains on-chain program upgrade authority during beta hardening.
 - **Two-Level Emergency Pause (`0x10 SetPaused`):**
-  - Escalation-only `PoolGuardian` can escalate pause levels (`0 -> 1` or `1 -> 2`); only the pool authority can unpause (verified in `crates/audren-client/tests/litesvm_e2e.rs`).
-  - `PAUSE_SOFT = 1`: halts `Deposit`, `Transact`, and `ExecViaEscrow` while keeping whole-note `0x0B Exit` and `0x16 EmergencySweepCard` open within per-mint `VaultGuard` caps. Because `Exit` emits zero private change, a single note larger than its mint’s `VaultGuard.max_single_tx` cannot exit during soft pause until pause is lifted or the cap is adjusted.
+  - Escalation-only `PoolGuardian` can escalate pause levels (`0 -> 1`, `1 -> 2`, or directly `0 -> 2` hard freeze); only the pool authority can lower pause or unpause (verified in `crates/audren-client/tests/litesvm_e2e.rs`).
+  - `PAUSE_SOFT = 1`: halts `Deposit`, `Transact`, `ExecViaEscrow`, and `0x15 CardSweepClose` while keeping whole-note `0x0B Exit` (subject to per-mint `VaultGuard` caps) and `0x16 EmergencySweepCard` (not subject to `VaultGuard`) open. Because `Exit` emits zero private change, a single note larger than its mint’s `VaultGuard.max_single_tx` cannot exit during soft pause until pause is lifted or the cap is adjusted.
   - `PAUSE_HARD_FREEZE = 2`: halts Vault flows, `0x0B Exit`, `0x15 CardSweepClose`, and `0x16 EmergencySweepCard` until pool authority unpauses (already-funded Everyday Spending Cards keep working via `0x13 CardPay` and `0x14 CardSwap`, which do not check pool pause state).
-- **Per-Mint `VaultGuard` (`0x0F`):** Enforces single-tx and 150-slot rolling outflow ceilings on every withdrawal and escrow leg.
+- **Per-Mint `VaultGuard` (`0x0F`):** Enforces single-tx and fixed 150-slot window outflow ceilings on every Vault withdrawal and escrow leg (`program/src/token.rs` resets window usage to `0` once `150` slots elapse).
 - **Lost-Phone Spending Card Sweep (`0x16 EmergencySweepCard`):** Allows the holder of the master recovery seed to sweep unused card balances directly back into the Vault without needing the lost device’s OTS counter state.

@@ -191,7 +191,8 @@ export function HowItWorksExperience() {
             <div className={s.sectionIntro}>
               <h2>Use Solana DeFi without exposing your main wallet.</h2>
               <p>
-                Audren routes trades through 16 shared escrows into Jupiter, Kamino Lending, and yield vaults, enforcing
+                Audren routes trades through 16 shared escrows into external Solana routers (Jupiter verified end-to-end
+                on Mainnet; DFlow, OKX, Titan, bloXroute, and Kamino provided as SDK integration templates), enforcing
                 your minimum output atomically before shielding proceeds back into a fresh note. The pool does not
                 disclose which shielded note funded a trade or owns the output; however, exact amounts, token pairs,
                 adjacent timing, and fee payers can still create side-channel correlation.

@@ -66,18 +66,25 @@ console.log("Verified locally:", prover.verify(proof.proofBytes, proof.pubInputs
   },
   rust: {
     label: "Rust",
-    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
+    install: 'audren-client & audren-prover = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
     code: `use audren_client::AudrenWallet;
 use audren_prover::lms::verify_lms_h10;
+use audren_prover::sha256_slices;
 
-let alice = AudrenWallet::from_seed(master_seed);
-println!("Compact address: {}", alice.view.compact_address());
+fn main() {
+    // Example seed only — generate CSPRNG 32-byte seeds for real funds!
+    let master_seed = sha256_slices(&[b"audren/example/rust-quickstart"]);
+    let alice = AudrenWallet::from_seed(master_seed);
+    println!("Compact address: {}", alice.view.compact_address());
 
-// Derive Everyday Spending Card #0 (1,024 one-time RFC 8554 LMS_H10 spends + 2-step recovery)
-let (card_kp, _rec_close, _rec_sweep, _rec_hash) = alice.derive_spending_card(0);
-let sig = card_kp.sign(0, &card_pay_message, randomizer_c32).expect("q < 1024");
-assert!(verify_lms_h10(&card_kp.root(), &card_kp.lms_i, 0, &card_pay_message, &sig));`,
+    // Derive Everyday Spending Card #0 (1,024 one-time RFC 8554 LMS_H10 spends + 2-step recovery)
+    let (card_kp, _rec_close, _rec_sweep, _rec_hash) = alice.derive_spending_card(0);
+    let card_pay_message = sha256_slices(&[b"audren/example/card-pay-msg"]);
+    let randomizer_c32 = [0x42u8; 32];
+    let sig = card_kp.sign(0, &card_pay_message, randomizer_c32).expect("q < 1024");
+    assert!(verify_lms_h10(&card_kp.root(), &card_kp.lms_i, 0, &card_pay_message, &sig));
+}`,
   },
   swift: {
     label: "Swift (iOS / macOS)",
@@ -150,8 +157,9 @@ cpi_deposit_simple(
     install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
     file: "raw-solana.mjs",
     code: `// Talk directly to Audren on Solana with ZERO Audren SDK and ZERO Gateway!
-// Every instruction tag (0x01..=0x16), PDA seed, and account offset is published
-// in idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md.
+// Instruction tags (0x01..=0x16), PDA seeds, and account sizes are published in
+// idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md;
+// canonical byte-field offsets live in crates/audren-core/src/lib.rs.
 
 const PROGRAM_ID = "${AUDREN.programId}";
 const POOL_PDA = "ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a";
@@ -342,7 +350,7 @@ export function DevelopersExperience() {
           <div className={`container ${s.closingInner}`}>
             <div>
               <h2>Inspect the protocol specification or run the examples.</h2>
-              <p>Every instruction tag, account offset, and cryptographic primitive is documented cleanly.</p>
+              <p>Instruction tags, account layouts, PDA seeds, and cryptographic primitives are documented across the spec and <code>crates/audren-core</code>.</p>
             </div>
             <div className={s.closingActions}>
               <Link href="/architecture/" className="btn-paper">

@@ -48,7 +48,12 @@ jobs:
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
       - run: python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
-      - run: cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
+      - name: Build deterministic WASM prover & verify byte-for-bit mirror parity
+        run: |
+          CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
+          CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \
+            cargo build -p audren-prover --target wasm32-unknown-unknown --release --no-default-features --features wasm
+          python3 idl/verify-idl.py
       - run: cargo test -p audren-core --release
       - run: cargo test -p audren-stark-core --release --features prover
       - run: cargo test -p audren-prover --release
@@ -85,5 +90,5 @@ jobs:
       - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk test
       - run: CI=1 pnpm --dir apps/web install --frozen-lockfile
       - run: CI=1 pnpm --dir apps/web check
-      - run: node --check scripts/live-cluster-e2e.mjs
+      - run: node --check scripts/live-cluster-e2e.mjs && node --check scripts/bootstrap-cluster.mjs
       - run: python3 idl/verify-idl.py
