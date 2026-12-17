@@ -81,9 +81,12 @@ import {
   decodeDepositMemo,
   decryptVaultBackup,
   deriveAssetIdKb,
+  deriveChannelSs,
+  deriveDeterministicContactChannel,
   deserializeThresholdProof,
   digestToBytes,
   encodeDepositMemo,
+  encodeTxMemo,
   encryptVaultBackup,
   executeDirectSelfPayVault,
   explainAudrenError,
@@ -94,8 +97,10 @@ import {
   parseProofEnvelope,
   planPaymentRoute,
   poolPda,
+  prepareNextOutgoingContactChannel,
   prepareOneWayEscrowPayout,
   reconcilePendingOperations,
+  recoverOutgoingContactChannel,
   selectNextSafeCardIndex,
   selectSpendableNotes,
   serializePaymentReceiptEnvelope,
@@ -103,6 +108,7 @@ import {
   verifyMode3ThresholdProof,
   verifyMode3ThresholdProofAgainstRpc,
   verifyPaymentReceipt,
+  xwingDecapsulate,
   zeroDigestAt,
 } from "../dist/index.js";
 import { AudrenWasmProver, randomDummyInput } from "../dist/prover-entry.js";
@@ -2099,4 +2105,135 @@ test("SIMD-0742 (8 kB), Feb 2027 (12 kB), and SIMD-0759 TxV2 (0x82) ML-DSA-44 si
     assert.ok(wire.length <= SOLANA_TX_SIZE_12KB, `Emitted V2 TX ${wire.length} B exceeded 12,288 B`);
     assert.equal(verifyV2Transaction(wire).ok, true, "Every emitted ML-DSA-44 TxV2 MUST cryptographically verify!");
   }
+});
+
+test("15. Seed-recoverable, epoch-rotatable outgoing Contact Channels (zero backup, zero on-chain change)", () => {
+  const aliceSeed = new Uint8Array(32).fill(0x11);
+  const bobSeed = new Uint8Array(32).fill(0x22);
+  const alice = AudrenWallet.fromSeed(aliceSeed);
+  const bob = AudrenWallet.fromSeed(bobSeed);
+  const aliceSpendPk = digestToBytes(alice.view.spendPk);
+  const bobSpendPk = digestToBytes(bob.view.spendPk);
+  const usdcAsset = deriveAssetIdKb(USDC_MINT);
+
+  // First contact: nothing on KemPage yet -> needsKem=true, epoch=0, counter=0
+  const prepFirst = prepareNextOutgoingContactChannel({
+    senderSeed: aliceSeed,
+    recipientSpendPk: bobSpendPk,
+    recipientXwingPk: bob.view.xwingPk,
+    kemEntries: [],
+    ledgerRecords: [],
+    knownAssets: [usdcAsset],
+  });
+  assert.equal(prepFirst.needsKem, true);
+  assert.equal(prepFirst.epoch, 0);
+  assert.equal(prepFirst.counter, 0);
+  assert.equal(prepFirst.rotated, false);
+  assert.equal(prepFirst.kemCiphertext.length, 1120);
+
+  // Standard recipient X-Wing decapsulation recovers the exact same channelSecret (zero protocol change!)
+  const bobDecapSs = xwingDecapsulate(bob.view.xwingSeed, prepFirst.kemCiphertext);
+  assert.deepEqual(deriveChannelSs(bobDecapSs), prepFirst.channelSecret);
+
+  // Directional independence: Bob -> Alice derives a strictly different secret & ciphertext
+  const reverse = deriveDeterministicContactChannel(bobSeed, aliceSpendPk, alice.view.xwingPk, 0);
+  assert.notEqual(bytesToHex(reverse.channelSecret), bytesToHex(prepFirst.channelSecret));
+
+  // Simulate 3 outgoing payments on epoch 0 (first contact k=0 with KEM, then k=1 and k=2 with 0 B KEM!)
+  const nf0_a = new Uint32Array([11, 12, 13, 14, 15, 16, 17, 18]);
+  const nf0_b = new Uint32Array([21, 22, 23, 24, 25, 26, 27, 28]);
+  const nf0_c = new Uint32Array([31, 32, 33, 34, 35, 36, 37, 38]);
+  const pay0 = encodeTxMemo(prepFirst.channelSecret, nf0_a, 0, bob.view.spendPk, usdcAsset, 5_000_000n, 0);
+  const pay1 = encodeTxMemo(prepFirst.channelSecret, nf0_b, 0, bob.view.spendPk, usdcAsset, 12_500_000n, 1);
+  const pay2 = encodeTxMemo(prepFirst.channelSecret, nf0_c, 0, bob.view.spendPk, usdcAsset, 750_000n, 2);
+  const cm0 = digestToBytes(computeNoteCmKb(pay0.stealth, usdcAsset, 5_000_000n, pay0.effBlind4));
+  const cm1 = digestToBytes(computeNoteCmKb(pay1.stealth, usdcAsset, 12_500_000n, pay1.effBlind4));
+  const cm2 = digestToBytes(computeNoteCmKb(pay2.stealth, usdcAsset, 750_000n, pay2.effBlind4));
+
+  const kemEntries = [{ bidx: 10n, slot: 0, ct: prepFirst.kemCiphertext }];
+  const ledgerRecords = [
+    { kind: "transact", bidx: 10n, nOut: 1, nf0: digestToBytes(nf0_a), nf1: new Uint8Array(32), cms: [cm0], memos: [pay0.memo] },
+    { kind: "transact", bidx: 11n, nOut: 1, nf0: digestToBytes(nf0_b), nf1: new Uint8Array(32), cms: [cm1], memos: [pay1.memo] },
+    { kind: "transact", bidx: 12n, nOut: 1, nf0: digestToBytes(nf0_c), nf1: new Uint8Array(32), cms: [cm2], memos: [pay2.memo] },
+  ];
+
+  // Fresh device with ZERO encrypted backup recovers active epoch, secret, nextCounter=3, AND all 3 sent amounts!
+  const freshBook = new ContactChannelBook();
+  const recovered = freshBook.recoverFromSeed({
+    senderSeed: aliceSeed,
+    recipientSpendPk: bobSpendPk,
+    recipientXwingPk: bob.view.xwingPk,
+    kemEntries,
+    ledgerRecords,
+    knownAssets: [usdcAsset],
+    label: "Bob",
+  });
+  assert.equal(recovered.established, true);
+  assert.equal(recovered.activeEpoch, 0);
+  assert.deepEqual(recovered.establishedEpochs, [0]);
+  assert.equal(recovered.nextCounter, 3);
+  assert.equal(recovered.nextRotationEpoch, 1);
+  assert.deepEqual(recovered.channelSecret, prepFirst.channelSecret);
+  assert.deepEqual(
+    recovered.payments.map((p) => p.amount),
+    [5_000_000n, 12_500_000n, 750_000n],
+  );
+  const saved = freshBook.get(bytesToHex(bobSpendPk));
+  assert.equal(saved.nextCounter, 3);
+  assert.equal(saved.epoch, 0);
+  assert.equal(saved.seedRecoverable, true);
+
+  // Duplicate-ciphertext protection: next normal send reuses epoch 0 at counter=3 with 0 B KEM!
+  const prepRepeat = prepareNextOutgoingContactChannel({
+    senderSeed: aliceSeed,
+    recipientSpendPk: bobSpendPk,
+    recipientXwingPk: bob.view.xwingPk,
+    kemEntries,
+    ledgerRecords,
+    knownAssets: [usdcAsset],
+  });
+  assert.equal(prepRepeat.needsKem, false);
+  assert.equal(prepRepeat.kemCiphertext, undefined);
+  assert.equal(prepRepeat.epoch, 0);
+  assert.equal(prepRepeat.counter, 3);
+  assert.deepEqual(prepRepeat.channelSecret, prepFirst.channelSecret);
+
+  // Explicit key rotation: advances to epoch=1 with fresh independent ciphertext & counter=0
+  const prepRotate = prepareNextOutgoingContactChannel({
+    senderSeed: aliceSeed,
+    recipientSpendPk: bobSpendPk,
+    recipientXwingPk: bob.view.xwingPk,
+    kemEntries,
+    ledgerRecords,
+    knownAssets: [usdcAsset],
+    rotate: true,
+  });
+  assert.equal(prepRotate.needsKem, true);
+  assert.equal(prepRotate.rotated, true);
+  assert.equal(prepRotate.epoch, 1);
+  assert.equal(prepRotate.counter, 0);
+  assert.notEqual(bytesToHex(prepRotate.channelSecret), bytesToHex(prepFirst.channelSecret));
+  assert.notEqual(bytesToHex(prepRotate.kemCiphertext), bytesToHex(prepFirst.kemCiphertext));
+  assert.deepEqual(deriveChannelSs(xwingDecapsulate(bob.view.xwingSeed, prepRotate.kemCiphertext)), prepRotate.channelSecret);
+
+  // After publishing epoch=1 on KemPage + 1 payment, fresh-seed recovery automatically selects epoch=1 & nextCounter=1!
+  const nf0_d = new Uint32Array([41, 42, 43, 44, 45, 46, 47, 48]);
+  const payRot0 = encodeTxMemo(prepRotate.channelSecret, nf0_d, 0, bob.view.spendPk, usdcAsset, 99_000_000n, 0);
+  const cmRot0 = digestToBytes(computeNoteCmKb(payRot0.stealth, usdcAsset, 99_000_000n, payRot0.effBlind4));
+  const recAfterRotate = recoverOutgoingContactChannel({
+    senderSeed: aliceSeed,
+    recipientSpendPk: bobSpendPk,
+    recipientXwingPk: bob.view.xwingPk,
+    kemEntries: [...kemEntries, { bidx: 13n, slot: 0, ct: prepRotate.kemCiphertext }],
+    ledgerRecords: [
+      ...ledgerRecords,
+      { kind: "transact", bidx: 13n, nOut: 1, nf0: digestToBytes(nf0_d), nf1: new Uint8Array(32), cms: [cmRot0], memos: [payRot0.memo] },
+    ],
+    knownAssets: [usdcAsset],
+  });
+  assert.equal(recAfterRotate.activeEpoch, 1);
+  assert.deepEqual(recAfterRotate.establishedEpochs, [0, 1]);
+  assert.equal(recAfterRotate.nextCounter, 1);
+  assert.equal(recAfterRotate.payments.length, 1);
+  assert.equal(recAfterRotate.payments[0].amount, 99_000_000n);
 });

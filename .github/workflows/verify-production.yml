@@ -5,10 +5,14 @@ on:
   schedule:
     - cron: "0 6 * * *"
 
+permissions:
+  contents: read
+
 jobs:
   verify:
-    name: Live Production Website, WASM & Gateways Check
+    name: Live Production Website, WASM, Gateways, OtterSec & On-Chain Metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -17,7 +21,7 @@ jobs:
       - run: python3 idl/verify-idl.py
       - name: Verify all live audren.xyz routes & WASM SHA-256 parity
         run: |
-          set -e
+          set -euo pipefail
           for route in "/" "/demo/" "/how-it-works/" "/compare/" "/developers/" "/architecture/" "/gateways/" "/faq/" "/privacy/" "/terms/" "/llms.txt" "/llms-full.txt" "/robots.txt" "/sitemap.xml" "/manifest.webmanifest" "/.well-known/security.txt" "/icon.svg" "/apple-touch-icon.png" "/og-image.png"; do
             CODE=$(curl -sS -o /dev/null -w "%{http_code}" "https://audren.xyz${route}")
             echo "https://audren.xyz${route} -> HTTP ${CODE}"
@@ -29,10 +33,65 @@ jobs:
           test "$EXPECTED" = "$LIVE"
       - name: Verify live Mainnet & Devnet Gateways (7/7 conformance + ready=true)
         run: |
-          set -e
+          set -euo pipefail
           curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ok":true'
           curl -fsSL https://gateway.audren.xyz/v1/health | grep -q '"ready":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ok":true'
           curl -fsSL https://devnet-gateway.audren.xyz/v1/health | grep -q '"ready":true'
           npx --yes @audren-xyz/gateway-conformance@1.2.5 --require-ready https://gateway.audren.xyz
           npx --yes @audren-xyz/gateway-conformance@1.2.5 --require-ready https://devnet-gateway.audren.xyz
+      - name: Verify live OtterSec Verified Build (verify.osec.io) parity
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, pathlib, re, sys, urllib.request
+          proto = pathlib.Path("apps/web/lib/protocol.ts").read_text(encoding="utf-8")
+          m_pid = re.search(r'programId:\s*"([^"]+)"', proto)
+          m_hash = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
+          m_commit = re.search(r'verifiedCommit:\s*"([0-9a-f]{40})"', proto)
+          if not m_pid:
+              sys.exit("programId not found in apps/web/lib/protocol.ts")
+          if not (m_hash and m_commit):
+              print("OtterSec parity check pending Commit 2 promotion (verifiedCommit/programExecutableHash not yet pinned).")
+              sys.exit(0)
+          pid = m_pid.group(1)
+          url = f"https://verify.osec.io/status/{pid}"
+          with urllib.request.urlopen(url, timeout=20) as r:
+              d = json.loads(r.read().decode())
+          if d.get("is_verified") is not True:
+              sys.exit(f"OtterSec NOT verified for {pid}: {d}")
+          if d.get("on_chain_hash") != m_hash.group(1) or d.get("executable_hash") != m_hash.group(1):
+              sys.exit(f"OtterSec hash mismatch: live={d} != pinned={m_hash.group(1)}")
+          if d.get("commit") != m_commit.group(1):
+              sys.exit(f"OtterSec commit mismatch: live={d.get('commit')} != pinned={m_commit.group(1)}")
+          print(f"OtterSec Verified Build OK: program={pid} hash={d['on_chain_hash']} commit={d['commit']}")
+          PY
+      - name: Verify live On-Chain Solana Program Metadata (security + idl) on Mainnet & Devnet
+        run: |
+          set -euo pipefail
+          if ! grep -q 'programMetadataPublished: true' apps/web/lib/protocol.ts; then
+            echo "On-chain Program Metadata parity check pending Commit 2 promotion."
+            exit 0
+          fi
+          PROGRAM_ID="AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De"
+          for pair in "mainnet|https://api.mainnet-beta.solana.com" "devnet|https://api.devnet.solana.com"; do
+            IFS='|' read -r cluster rpc <<< "$pair"
+            for item in "security|idl/security.json" "idl|idl/audren.codama.json"; do
+              IFS='|' read -r seed expected <<< "$item"
+              OUT="$(mktemp)"
+              npx --yes @solana-program/program-metadata@0.11.0 fetch "$seed" "$PROGRAM_ID" --rpc "$rpc" > "$OUT"
+              python3 - "$expected" "$OUT" "$cluster" "$seed" <<'PY'
+          import json, pathlib, sys
+          exp = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+          raw = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8")
+          start = raw.find("{")
+          if start == -1:
+              sys.exit(f"No JSON found in on-chain {sys.argv[3]} {sys.argv[4]} metadata")
+          actual, _ = json.JSONDecoder().raw_decode(raw[start:])
+          if actual != exp:
+              sys.exit(f"On-chain {sys.argv[3]} {sys.argv[4]} metadata drifted from {sys.argv[1]}")
+          print(f"On-chain Program Metadata OK: {sys.argv[3]} {sys.argv[4]} == {sys.argv[1]}")
+          PY
+              rm -f "$OUT"
+            done
+          done

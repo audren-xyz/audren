@@ -211,6 +211,8 @@ export const DOM = {
   ASSET_ID: "audren/pq/asset_kb|",
   CHAN_SS: "audren/pq/chan|",
   CHAN_VT: "audren/pq/chan_vt|",
+  CHAN_ESEED0: "audren/pq/chan_eseed0|",
+  CHAN_ESEED1: "audren/pq/chan_eseed1|",
   DEP_VT: "audren/pq/dep_vt|",
   DEP_PAD: "audren/pq/dep_pad|",
   DEP_EPH: "audren/pq/dep_eph|",

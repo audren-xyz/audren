@@ -91,7 +91,7 @@ Audren is a **neutral protocol**: every operation works either **Direct Self-Pay
 
 ## 6. Solana Q1 2027 TX-Count & Base-Fee Trajectory (Zero Program Redeploy)
 
-Because frozen `audren.so` (`program/src/buffers.rs`) enforces **no hardcoded proof-chunk ceiling** and `SIMD-0759` leaves the Solana program ABI untouched, activating Anza’s accelerated Q1 2027 transaction size upgrades automatically shrinks Vault TX counts and base network fees via `@audren-xyz/sdk@1.11.0` (`maxTxSize`) and `@audren-xyz/gateway-core@1.5.0` (`MAX_TX_SIZE` / `RELAYER_SIGNER_SCHEME`):
+Because frozen `audren.so` (`program/src/buffers.rs`) enforces **no hardcoded proof-chunk ceiling** and `SIMD-0759` leaves the Solana program ABI untouched, activating Anza’s accelerated Q1 2027 transaction size upgrades automatically shrinks Vault TX counts and base network fees via `@audren-xyz/sdk@1.12.0` (`maxTxSize`) and `@audren-xyz/gateway-core@1.5.0` (`MAX_TX_SIZE` / `RELAYER_SIGNER_SCHEME`):
 
 | Solana L1 Envelope | Outer Signer | Max Chunk / TX | `0x0B` Exit TXs (Base Fee) | `0x09` Send / `0x0A` Swap TXs (Base Fee) | `0x13`/`0x14` Card TXs |
 |---|---|---:|---:|---:|---|

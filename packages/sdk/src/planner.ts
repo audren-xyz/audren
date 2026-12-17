@@ -26,7 +26,13 @@ import {
   createVerifyAndMintTicketIx,
   createWriteChunkIx,
 } from "./instructions.js";
-import { encodeTxMemo } from "./memos.js";
+import {
+  CHANNEL_LOOKAHEAD,
+  channelViewTag,
+  decodeDepositMemo,
+  decodeTxMemoBody,
+  encodeTxMemo,
+} from "./memos.js";
 import {
   associatedTokenAddress,
   bytesEqual,
@@ -37,7 +43,7 @@ import {
   hexToBytes,
   vaultAuthPda,
 } from "./pda.js";
-import { computeNullifierKb, digestToBytes, zeroDigestAt, type DigestKb } from "./poseidon2.js";
+import { computeNullifierKb, digestFromBytes, digestToBytes, zeroDigestAt, type DigestKb } from "./poseidon2.js";
 import type { WasmInputWitness, WasmJoinSplitRequest, WasmJoinSplitResult } from "./prover-entry.js";
 import {
   SOLANA_TX_V1_MAX_SIZE,
@@ -55,7 +61,8 @@ import {
 } from "./solana-tx.js";
 import { computeToken2022TransferFee } from "./tokens.js";
 import type { GatewayEnsureAtaSpec } from "./gateway-client.js";
-import type { AudrenWallet, CommitmentTree, IndexedNullifierTree, RecoveredNote } from "./trees.js";
+import type { AudrenWallet, CommitmentTree, IndexedNullifierTree, KemEntry, LedgerRecord, RecoveredNote } from "./trees.js";
+import { deriveDeterministicContactChannel } from "./xwing.js";
 
 // =============================================================================
 // 1. Automatic 1-or-2 Note Selection (never silently triggers extra consolidation proofs!)
@@ -184,10 +191,280 @@ export interface SavedContactChannel {
   spendPkHex: string;
   channelSsHex: string;
   nextCounter: number;
+  epoch?: number;
+  seedRecoverable?: boolean;
   address?: string;
   label?: string;
   createdAtMs: number;
   updatedAtMs: number;
+}
+
+export interface RecoveredOutgoingPayment {
+  epoch: number;
+  counter: number;
+  bidx: bigint;
+  slot: number;
+  kind: "deposit" | "transact";
+  amount?: bigint;
+  assetId?: DigestKb;
+}
+
+export interface RecoveredOutgoingContactChannel {
+  established: boolean;
+  /** Active epoch (`undefined` if never established on-chain). */
+  activeEpoch?: number;
+  /** All epochs (`0..=activeEpoch`) discovered on `KemPage`. */
+  establishedEpochs: number[];
+  /** Active channel secret (matches `activeEpoch` when established, or `epoch = 0` for first contact). */
+  channelSecret: Uint8Array;
+  /** Active X-Wing ciphertext (`1,120 B`) for `activeEpoch` (or `epoch = 0` if not yet established). */
+  ciphertext: Uint8Array;
+  /** Next unused `chanK` counter for `activeEpoch` (`0` if never established). */
+  nextCounter: number;
+  /** Next fresh epoch to use if explicitly rotating the contact channel key (`0` if not established, else `activeEpoch + 1`). */
+  nextRotationEpoch: number;
+  /** Outgoing payments recovered on the active epoch (`amount`/`assetId` populated when `knownAssets` is passed). */
+  payments: RecoveredOutgoingPayment[];
+}
+
+export interface PreparedOutgoingContactChannel {
+  /** `true` if a `1,120 B` X-Wing capsule must be attached to `KemPage`; `false` for `0 B` repeat contact reuse. */
+  needsKem: boolean;
+  epoch: number;
+  channelSecret: Uint8Array;
+  /** Present only when `needsKem === true` (never duplicates an existing on-chain ciphertext). */
+  kemCiphertext?: Uint8Array;
+  counter: number;
+  rotated: boolean;
+}
+
+/**
+ * Recover an outgoing Contact Channel directly from the sender's 32-byte master seed and
+ * already-synced `gMA` `KemPage` + `CompactLedgerPage` records — zero encrypted backup,
+ * zero public sender/recipient graph, and zero off-chain indexer required.
+ *
+ * Probes epochs `0, 1, 2, ...` deterministically against `kemEntries` until the first unseen
+ * epoch, then scans `ledgerRecords` to recover the exact `nextCounter` (and outgoing payment
+ * amounts when `knownAssets` is provided).
+ */
+export function recoverOutgoingContactChannel(params: {
+  senderSeed: Uint8Array;
+  recipientSpendPk: Uint8Array;
+  recipientXwingPk: Uint8Array;
+  kemEntries: readonly KemEntry[];
+  ledgerRecords: readonly LedgerRecord[];
+  knownAssets?: DigestKb[];
+  maxEpochs?: number;
+  lookahead?: number;
+}): RecoveredOutgoingContactChannel {
+  const maxEpochs = params.maxEpochs ?? 64;
+  const lookahead = params.lookahead ?? CHANNEL_LOOKAHEAD;
+  const recipientPkKb = digestFromBytes(params.recipientSpendPk);
+  if (!recipientPkKb) {
+    throw new RangeError("recipientSpendPk must be a canonical 32-byte KoalaBear digest");
+  }
+
+  // Index existing KemPage ciphertexts for O(1) presence lookup across epochs.
+  const kemCtSet = new Set<string>();
+  for (const ke of params.kemEntries) {
+    kemCtSet.add(bytesToHex(ke.ct));
+  }
+
+  const establishedEpochs: number[] = [];
+  let active = deriveDeterministicContactChannel(
+    params.senderSeed,
+    params.recipientSpendPk,
+    params.recipientXwingPk,
+    0,
+  );
+
+  for (let epoch = 0; epoch < maxEpochs; epoch++) {
+    const cand =
+      epoch === 0
+        ? active
+        : deriveDeterministicContactChannel(
+            params.senderSeed,
+            params.recipientSpendPk,
+            params.recipientXwingPk,
+            epoch,
+          );
+    if (!kemCtSet.has(bytesToHex(cand.ciphertext))) {
+      break;
+    }
+    establishedEpochs.push(epoch);
+    active = cand;
+  }
+
+  if (establishedEpochs.length === 0) {
+    return {
+      established: false,
+      activeEpoch: undefined,
+      establishedEpochs: [],
+      channelSecret: active.channelSecret,
+      ciphertext: active.ciphertext,
+      nextCounter: 0,
+      nextRotationEpoch: 0,
+      payments: [],
+    };
+  }
+
+  const activeEpoch = establishedEpochs[establishedEpochs.length - 1];
+  const chSs = active.channelSecret;
+  const knownAssets = params.knownAssets;
+  const payments: RecoveredOutgoingPayment[] = [];
+
+  // Sliding lookahead counter scanner mirroring recipient `ContactChannelTable` semantics.
+  const tagMap = new Map<number, number[]>();
+  const consumed = new Set<number>();
+  let baseK = 0;
+  let nextIndexK = 0;
+  let maxMatchedK = -1;
+
+  const vtKey = (vt: Uint8Array): number => vt[0] | (vt[1] << 8) | (vt[2] << 16);
+  const insertK = (k: number): void => {
+    const key = vtKey(channelViewTag(chSs, k));
+    const list = tagMap.get(key);
+    if (list) list.push(k);
+    else tagMap.set(key, [k]);
+  };
+  const removeK = (k: number): void => {
+    const key = vtKey(channelViewTag(chSs, k));
+    const list = tagMap.get(key);
+    if (!list) return;
+    const filtered = list.filter((x) => x !== k);
+    if (filtered.length === 0) tagMap.delete(key);
+    else tagMap.set(key, filtered);
+  };
+  const ensureWindow = (endExclusive: number): void => {
+    while (nextIndexK < endExclusive) {
+      insertK(nextIndexK);
+      nextIndexK++;
+    }
+  };
+  const markMatched = (k: number): void => {
+    removeK(k);
+    consumed.add(k);
+    if (k > maxMatchedK) maxMatchedK = k;
+    const minKeep = Math.max(0, k - lookahead);
+    while (baseK < minKeep) {
+      consumed.delete(baseK);
+      removeK(baseK);
+      baseK++;
+    }
+    while (consumed.has(baseK)) {
+      consumed.delete(baseK);
+      baseK++;
+    }
+    ensureWindow(Math.max(k + 1 + lookahead, baseK + lookahead));
+  };
+
+  ensureWindow(lookahead);
+
+  for (const r of params.ledgerRecords) {
+    if (r.kind === "deposit") {
+      const cands = tagMap.get(vtKey(r.memo21));
+      if (!cands) continue;
+      for (const k of [...cands]) {
+        if (knownAssets && knownAssets.length > 0) {
+          const dec = decodeDepositMemo(chSs, recipientPkKb, r.cm0, r.memo21, knownAssets, false);
+          if (!dec) continue;
+          markMatched(k);
+          payments.push({ epoch: activeEpoch, counter: k, bidx: r.bidx, slot: 0, kind: "deposit", amount: dec.amount, assetId: dec.assetId });
+          break;
+        } else {
+          markMatched(k);
+          payments.push({ epoch: activeEpoch, counter: k, bidx: r.bidx, slot: 0, kind: "deposit" });
+          break;
+        }
+      }
+    } else if (r.kind === "transact") {
+      for (let slot = 0; slot < r.nOut; slot++) {
+        const memo = r.memos[slot];
+        const cands = tagMap.get(vtKey(memo));
+        if (!cands) continue;
+        for (const k of [...cands]) {
+          if (knownAssets && knownAssets.length > 0) {
+            const dec = decodeTxMemoBody(chSs, r.nf0, slot, recipientPkKb, r.cms[slot], memo, knownAssets);
+            if (!dec) continue;
+            markMatched(k);
+            payments.push({ epoch: activeEpoch, counter: k, bidx: r.bidx, slot, kind: "transact", amount: dec.amount, assetId: dec.assetId });
+            break;
+          } else {
+            markMatched(k);
+            payments.push({ epoch: activeEpoch, counter: k, bidx: r.bidx, slot, kind: "transact" });
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    established: true,
+    activeEpoch,
+    establishedEpochs,
+    channelSecret: chSs,
+    ciphertext: active.ciphertext,
+    nextCounter: maxMatchedK + 1,
+    nextRotationEpoch: activeEpoch + 1,
+    payments,
+  };
+}
+
+/**
+ * Prepare the next outgoing Contact Channel payment from seed + synced `gMA` state.
+ *
+ * Guarantees a deterministic `kemCiphertext` is NEVER duplicated on `KemPage`:
+ * - First contact (`!established`): returns `needsKem: true, epoch: 0, counter: 0, kemCiphertext`.
+ * - Repeat contact (`established && !rotate`): returns `needsKem: false, epoch: activeEpoch, counter: nextCounter` (`0 B` KEM).
+ * - Key rotation (`established && rotate`): returns `needsKem: true, epoch: activeEpoch + 1, counter: 0, kemCiphertext`.
+ */
+export function prepareNextOutgoingContactChannel(params: {
+  senderSeed: Uint8Array;
+  recipientSpendPk: Uint8Array;
+  recipientXwingPk: Uint8Array;
+  kemEntries: readonly KemEntry[];
+  ledgerRecords: readonly LedgerRecord[];
+  knownAssets?: DigestKb[];
+  rotate?: boolean;
+  maxEpochs?: number;
+  lookahead?: number;
+}): PreparedOutgoingContactChannel {
+  const rec = recoverOutgoingContactChannel(params);
+  if (!rec.established) {
+    return {
+      needsKem: true,
+      epoch: 0,
+      channelSecret: rec.channelSecret,
+      kemCiphertext: rec.ciphertext,
+      counter: 0,
+      rotated: false,
+    };
+  }
+  if (!params.rotate) {
+    return {
+      needsKem: false,
+      epoch: rec.activeEpoch!,
+      channelSecret: rec.channelSecret,
+      counter: rec.nextCounter,
+      rotated: false,
+    };
+  }
+  const nextEpoch = rec.nextRotationEpoch;
+  const fresh = deriveDeterministicContactChannel(
+    params.senderSeed,
+    params.recipientSpendPk,
+    params.recipientXwingPk,
+    nextEpoch,
+  );
+  return {
+    needsKem: true,
+    epoch: nextEpoch,
+    channelSecret: fresh.channelSecret,
+    kemCiphertext: fresh.ciphertext,
+    counter: 0,
+    rotated: true,
+  };
 }
 
 export class ContactChannelBook {
@@ -224,6 +501,8 @@ export class ContactChannelBook {
     spendPkHex: string;
     channelSs: Uint8Array;
     nextCounter?: number;
+    epoch?: number;
+    seedRecoverable?: boolean;
     address?: string;
     label?: string;
     nowMs?: number;
@@ -235,6 +514,8 @@ export class ContactChannelBook {
       spendPkHex: key,
       channelSsHex: bytesToHex(params.channelSs),
       nextCounter: params.nextCounter ?? prev?.nextCounter ?? 1,
+      epoch: params.epoch ?? prev?.epoch,
+      seedRecoverable: params.seedRecoverable ?? prev?.seedRecoverable,
       address: params.address ?? prev?.address,
       label: params.label ?? prev?.label,
       createdAtMs: prev?.createdAtMs ?? now,
@@ -242,6 +523,37 @@ export class ContactChannelBook {
     };
     this.entries.set(key, entry);
     return entry;
+  }
+
+  /**
+   * Recover an outgoing Contact Channel directly from master seed + synced `gMA` state
+   * and persist it into this book (zero encrypted backup required).
+   */
+  recoverFromSeed(params: {
+    senderSeed: Uint8Array;
+    recipientSpendPk: Uint8Array;
+    recipientXwingPk: Uint8Array;
+    kemEntries: readonly KemEntry[];
+    ledgerRecords: readonly LedgerRecord[];
+    knownAssets?: DigestKb[];
+    address?: string;
+    label?: string;
+    nowMs?: number;
+  }): RecoveredOutgoingContactChannel {
+    const rec = recoverOutgoingContactChannel(params);
+    if (rec.established) {
+      this.save({
+        spendPkHex: bytesToHex(params.recipientSpendPk),
+        channelSs: rec.channelSecret,
+        nextCounter: rec.nextCounter,
+        epoch: rec.activeEpoch,
+        seedRecoverable: true,
+        address: params.address,
+        label: params.label,
+        nowMs: params.nowMs,
+      });
+    }
+    return rec;
   }
 
   advanceCounter(spendPkHex: string, nowMs = Date.now()): number {

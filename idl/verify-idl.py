@@ -15,15 +15,23 @@ Enforces:
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib.util
 import json
 import re
+import struct
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 EXPECTED_VERSION = "1.0.0"
+EXPECTED_VERIFY_BASE_IMAGE = (
+    "solanafoundation/solana-verifiable-build@sha256:"
+    "12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
+)
+EXPECTED_TOOLS_VERSION = "v1.57"
+EXPECTED_SBF_ARCH = "v3"
 
 FORBIDDEN_CURVE_TOKENS = (
     "ark-bls12-381",
@@ -287,19 +295,77 @@ def check_no_legacy_branding() -> list[str]:
     return errs
 
 
+def check_elf_artifact(bin_path: Path) -> list[str]:
+    errs: list[str] = []
+    if not bin_path.exists():
+        return [f"Missing required ELF artifact: {bin_path}"]
+    raw = bin_path.read_bytes()
+    if (
+        len(raw) < 64
+        or raw[:6] != b"\x7fELF\x02\x01"
+        or struct.unpack_from("<H", raw, 18)[0] != 247
+        or struct.unpack_from("<I", raw, 48)[0] != 3
+    ):
+        errs.append(f"ELF {bin_path} is not a little-endian ELF64 sBPFv3 program")
+    for sym in (b"sol_alt_bn128", b"sol_curve_pairing", b"ark_bls12_381", b"ark_bn254", b"groth16_solana"):
+        if sym in raw:
+            errs.append(f"Forbidden EC pairing/SNARK symbol {sym!r} in binary {bin_path}")
+    if bin_path.name == "audren.so":
+        for marker in (
+            b"=======BEGIN SECURITY.TXT V1=======\x00",
+            f"source_release\x00v{EXPECTED_VERSION}\x00".encode("utf-8"),
+            b"contacts\x00email:security@audren.xyz\x00",
+            b"=======END SECURITY.TXT V1=======\x00",
+        ):
+            if marker not in raw:
+                errs.append(f"ELF {bin_path} missing embedded .security.txt marker {marker!r}")
+    return errs
+
+
+def check_verifiable_toolchain_pins() -> list[str]:
+    errs: list[str] = []
+    pin_files = [
+        ROOT / "scripts" / "upgrade-program.sh",
+        ROOT / ".github" / "workflows" / "ci.yml",
+        ROOT / ".github" / "workflows" / "verifiable-build.yml",
+    ]
+    for p in pin_files:
+        if not p.exists():
+            errs.append(f"Missing required verifiable build pipeline file: {p.relative_to(ROOT)}")
+            continue
+        txt = p.read_text(encoding="utf-8")
+        if EXPECTED_VERIFY_BASE_IMAGE not in txt:
+            errs.append(f"{p.relative_to(ROOT)} does not pin VERIFY_BASE_IMAGE {EXPECTED_VERIFY_BASE_IMAGE}")
+        if EXPECTED_TOOLS_VERSION not in txt:
+            errs.append(f"{p.relative_to(ROOT)} does not pin platform-tools {EXPECTED_TOOLS_VERSION}")
+    return errs
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Audren zero-drift, zero-curve & verifiable artifact gate.")
+    ap.add_argument("--require-elf", type=Path, default=None, help="Explicitly validate an audren.so ELF artifact (sBPFv3, zero-curve, .security.txt)")
+    ap.add_argument("--skip-elf-check", action="store_true", help="Skip opportunistic local target/deploy/audren.so checks")
+    args = ap.parse_args()
+
     gen = load_generator()
     all_errs = []
     all_errs.extend(check_idl_parity(gen))
     all_errs.extend(check_zero_curve_supply_chain())
     all_errs.extend(check_wasm_mirrors_and_versions())
     all_errs.extend(check_no_legacy_branding())
+    all_errs.extend(check_verifiable_toolchain_pins())
+    if args.require_elf is not None:
+        all_errs.extend(check_elf_artifact(args.require_elf))
+    elif not args.skip_elf_check:
+        for cand in (ROOT / "program" / "target" / "deploy" / "audren.so", ROOT / "target" / "deploy" / "audren.so"):
+            if cand.exists():
+                all_errs.extend(check_elf_artifact(cand))
     if all_errs:
         print("AUDREN ZERO-DRIFT VERIFICATION FAILED:", file=sys.stderr)
         for e in all_errs:
             print(f"  - {e}", file=sys.stderr)
         return 1
-    print("OK: Audren IDL parity, zero-curve supply chain, 0 B setup, WASM mirrors, and version alignment verified.")
+    print("OK: Audren IDL parity, zero-curve supply chain, 0 B setup, WASM mirrors, verifiable Docker pins, and version alignment verified.")
     return 0
 
 

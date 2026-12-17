@@ -20,7 +20,7 @@ jobs:
       - run: bash -n scripts/upgrade-program.sh && bash -n scripts/build-mobile-sdks.sh
 
   rust-sbf-ffi-kotlin:
-    name: Rust Prover, WASM, sBPFv3, LiteSVM, CPI, FFI & Kotlin
+    name: Rust Prover, WASM, Docker sBPFv3, LiteSVM, CPI, FFI & Kotlin
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -38,16 +38,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Install Agave / Solana CLI (4.3.0) for sBPFv3 builds
-        run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v4.3.0/install)"
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - run: cargo clippy --manifest-path program/Cargo.toml -- -D warnings
       - run: cargo clippy --workspace --all-features --tests -- -D warnings
-      - run: python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
-      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-router/Cargo.toml --sbf-out-dir target/deploy
-      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-out-dir target/deploy
-      - run: python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
+      - name: Build deterministic sBPFv3 ELF & mock programs inside pinned OtterSec Docker image
+        run: |
+          set -euo pipefail
+          mkdir -p target/deploy
+          docker run --rm --entrypoint bash \
+            -v "${{ github.workspace }}:/build" \
+            -w /build \
+            solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
+            -c "set -euo pipefail; \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/program/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-router/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-hook/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              CARGO_TARGET_DIR=/tmp/sbf-target cargo-build-sbf --manifest-path /build/tests/mock-cpi-caller/Cargo.toml --sbf-out-dir /build/target/deploy --arch v3 --tools-version v1.57 -- --locked && \
+              chmod 644 /build/target/deploy/*.so" \
+            2>&1 | tee /tmp/sbf-build.log
+          if grep -q "Stack offset of" /tmp/sbf-build.log; then
+            echo "::error::sBPFv3 4 KiB stack-frame overflow warning detected during Docker cargo-build-sbf"
+            exit 1
+          fi
+          python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
+          python3 idl/verify-idl.py --require-elf target/deploy/audren.so
       - name: Build WASM prover (Linux x86_64) & verify byte-for-bit proof-output parity against canonical mirror
         run: |
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"

@@ -40,6 +40,29 @@ pinocchio::no_allocator!();
 #[cfg(any(target_os = "solana", target_arch = "bpf"))]
 pinocchio::nostd_panic_handler!();
 
+/// Embedded Neodyme `security.txt` V1 section (zero runtime CU; complements canonical
+/// Solana Program Metadata `security` account).
+/// Uses `&str` so LLVM places the 16 B descriptor in `PH[0]` (`.rodata`) rather than
+/// appending non-executable bytes into sBPFv3's strict `PH[1]` (`.text`) segment.
+#[cfg(any(target_os = "solana", target_arch = "bpf"))]
+#[link_section = ".security.txt"]
+#[allow(dead_code)]
+#[used]
+#[no_mangle]
+pub static SECURITY_TXT: &str = concat!(
+    "=======BEGIN SECURITY.TXT V1=======\0",
+    "name\0Audren\0",
+    "project_url\0https://audren.xyz\0",
+    "contacts\0email:security@audren.xyz\0",
+    "policy\0https://github.com/audren-xyz/audren/blob/main/SECURITY.md\0",
+    "preferred_languages\0en\0",
+    "source_code\0https://github.com/audren-xyz/audren\0",
+    "source_release\0v",
+    env!("CARGO_PKG_VERSION"),
+    "\0",
+    "=======END SECURITY.TXT V1=======\0"
+);
+
 #[cfg(any(target_os = "solana", target_arch = "bpf"))]
 const SBF_HEAP_START: usize = 0x3000_00000;
 

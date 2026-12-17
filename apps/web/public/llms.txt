@@ -51,7 +51,7 @@
 
 - [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.11.0`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. dynamic `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` FIPS 204 `ML-DSA-44` signers, zero-KEM Bearer Claim Links & delegated single-use/`N`-use Spending Cards).
+- [TypeScript SDK (`@audren-xyz/sdk@1.12.0`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. dynamic `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` FIPS 204 `ML-DSA-44` signers, seed-recoverable epoch-rotatable Contact Channels, zero-KEM Bearer Claim Links & delegated single-use/`N`-use Spending Cards).
 - [Gateway Core (`@audren-xyz/gateway-core@1.5.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (with dynamic `4/8/12 kB` chunking, quote scaling & `SIMD-0759` ML-DSA-44 TxV2 operator signer support).
 - [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.2.5`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 

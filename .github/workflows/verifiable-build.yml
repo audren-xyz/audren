@@ -1,0 +1,101 @@
+name: Verifiable Docker sBPFv3 Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to build deterministically"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verifiable-build:
+    name: Deterministic Docker sBPFv3 Build & Hash Attestation
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - name: Build audren.so inside pinned solanafoundation/solana-verifiable-build image
+        run: |
+          set -euo pipefail
+          mkdir -p program/target/deploy
+          # Match solana-verify container mount (/build) and workspace (--workspace-path program)
+          docker run --rm --entrypoint bash \
+            -v "${{ github.workspace }}:/build" \
+            -w /build/program \
+            solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd \
+            -c "set -euo pipefail; cargo-build-sbf --arch v3 --tools-version v1.57 -- --locked && chmod 644 /build/program/target/deploy/audren.so" \
+            2>&1 | tee /tmp/verifiable-build.log
+          if grep -q "Stack offset of" /tmp/verifiable-build.log; then
+            echo "::error::sBPFv3 stack-frame overflow warning detected"
+            exit 1
+          fi
+      - name: Validate ELF64 sBPFv3 header, zero-curve gate, embedded .security.txt & write manifest
+        run: |
+          set -euo pipefail
+          python3 scripts/build-sbf.py --check-elf program/target/deploy/audren.so > /tmp/elf-info.json
+          cat /tmp/elf-info.json
+          python3 idl/verify-idl.py --skip-elf-check --require-elf program/target/deploy/audren.so
+          COMMIT="$(git rev-parse HEAD)"
+          python3 - "$COMMIT" /tmp/elf-info.json <<'PY'
+          import datetime, json, pathlib, sys
+          commit = sys.argv[1]
+          info = json.loads(pathlib.Path(sys.argv[2]).read_text())
+          base_image = "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
+          meta = {
+              "head_commit": commit,
+              "elf_bytes": info["elf_bytes"],
+              "elf_sha256": info["elf_sha256"],
+              "executable_hash": info["executable_hash"],
+              "sbf_arch": "v3",
+              "tools_version": "v1.57",
+              "base_image": base_image,
+              "built_at_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          }
+          out_dir = pathlib.Path("program/target/deploy")
+          (out_dir / "audren.verifiable.json").write_text(json.dumps(meta, indent=2) + "\n")
+          (out_dir / "audren.so.sha256").write_text(
+              f"# Commit: {commit}\n"
+              f"# Base Image: {base_image}\n"
+              f"# solana-verify executable hash: {info['executable_hash']}\n"
+              f"{info['elf_sha256']}  audren.so\n"
+          )
+          summary = (
+              f"### Audren Deterministic Docker sBPFv3 Build\n\n"
+              f"| Field | Value |\n|---|---|\n"
+              f"| **Commit** | `{commit}` |\n"
+              f"| **ELF Size** | `{info['elf_bytes']:,} B` |\n"
+              f"| **Raw SHA-256** | `{info['elf_sha256']}` |\n"
+              f"| **`solana-verify` Executable Hash** | `{info['executable_hash']}` |\n"
+              f"| **Base Image** | `{base_image}` |\n"
+          )
+          with open(pathlib.Path(sys.argv[0]).parent if False else "/dev/null", "w"):
+              pass
+          print(summary)
+          PY
+          {
+            echo "### Audren Deterministic Docker sBPFv3 Build"
+            echo ""
+            echo "\`\`\`json"
+            cat program/target/deploy/audren.verifiable.json
+            echo "\`\`\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: audren-verifiable-sbf-${{ github.sha }}
+          path: |
+            program/target/deploy/audren.so
+            program/target/deploy/audren.so.sha256
+            program/target/deploy/audren.verifiable.json
+            idl/audren.codama.json
+            idl/audren.anchor.json
+            idl/security.json
+          retention-days: 90
