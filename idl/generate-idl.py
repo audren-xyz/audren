@@ -2,7 +2,7 @@
 """Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 1).
 
 Single source of truth: parses `crates/audren-core/src/lib.rs` directly so instruction tags
-(`0x01..=0x16`), error codes (`7000..=7049`), PDA seeds (`audren_*`), and account magics
+(`0x01..=0x16`), error codes (`7000..=7047`), PDA seeds (`audren_*`), and account magics
 (`AUDR*`) can never drift from the on-chain sBPFv3 binary.
 """
 
@@ -120,7 +120,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrow": {
-        "docs": "16-shard DeFi CPI router execution with ~83.6% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData.",
+        "docs": "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData.",
         "accounts": [
             ("executor", True, True), ("pool", False, True), ("ticket", False, True),
             ("ticketOwner", False, True), ("vaultAuth", False, False), ("escrow", False, True),

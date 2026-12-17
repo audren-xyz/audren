@@ -1,6 +1,6 @@
 # Deploy Your Own Audren Gateway (`audren-gateway/v1`)
 
-Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`112.33 KiB` raw / `~39 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
+Gateways are **100% optional**—users and integrators can always talk directly to Solana without any gateway. When you want sponsored fees, automatic ATA creation for 0-SOL recipients, or clean exits across **any supported Classic SPL or Token-2022 asset**, anyone can operate an independent, non-custodial Audren Gateway on **Cloudflare Workers** (`112.74 KiB` raw / `~39 KiB` gzipped) or **Node 22+** with **zero external database, zero indexer, and zero manual token-account setup**.
 
 Canonical standalone repository: [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)
 

@@ -416,7 +416,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>112.33 KiB raw · ~39 KiB gzipped</span>
+                <span>112.74 KiB raw · ~39 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -873,7 +873,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
 
               {/* RIGHT: Sticky Ready-to-Deploy Output */}
-              <div className={s.ledgerCell}>
+              <div className={s.ledgerCell} id="cloudflare" style={{ scrollMarginTop: 96 }}>
                 <span className={s.cellIndex}>Step 3 · Deploy</span>
                 <div style={{ display: "flex", gap: 6, marginTop: 8, marginBottom: 12, flexWrap: "wrap" }}>
                   {(

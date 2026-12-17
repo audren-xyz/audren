@@ -449,7 +449,7 @@
     {
       "name": "execViaEscrow",
       "docs": [
-        "16-shard DeFi CPI router execution with ~83.6% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData."
+        "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Optional rollover pages (ledgerPageNext, kemPageCur, kemPageNext) and Token-2022 hook accounts precede routerProgram when enabled via flags/flags2/hookCounts; routerIxLen(u16) precedes raw routerIxData."
       ],
       "discriminator": [
         10

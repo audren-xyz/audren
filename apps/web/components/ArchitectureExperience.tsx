@@ -45,16 +45,17 @@ export function ArchitectureExperience() {
                 <span>Depth {AUDREN.imtDepth} ({AUDREN.maxNullifiers} nullifiers)</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KB sBPFv3)</span>
+                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · {AUDREN.programSizeBytes.toLocaleString()} B)</span>
                 <code style={{ fontSize: 12, wordBreak: "break-all" }}>{AUDREN.programId}</code>
               </div>
               <div className={s.heroMetaCell}>
-                <span>WASM Prover</span>
-                <span>{(AUDREN.wasmBytes / 1024).toFixed(1)} KB · 0 B proving key</span>
+                <span>WASM Prover ({(AUDREN.wasmBytes / 1024).toFixed(1)} KiB)</span>
+                <span>{AUDREN.wasmBytes.toLocaleString()} B · 0 B proving key</span>
               </div>
             </div>
             <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
-              <strong>Capacity &amp; saturation:</strong> Depth 31 holds {AUDREN.maxBundles} 3-note bundles (14.7 years at
+              <strong>Capacity &amp; saturation:</strong> Depth 31 holds {AUDREN.maxBundles} 4-leaf bundles (up to 3
+              private outputs per transaction; 14.7 years at
               100,000 bundles/day ≈ 1.16/s; 147 years at 10k/day; ~62 days at continuous 100/s). If the tree reaches
               capacity, new appends reject cleanly while existing notes remain withdrawable via <code>0x0B Exit</code>.
               Governance note: pre-audit release with upgrade authority currently retained during beta; the escalation-only{" "}
@@ -115,15 +116,19 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* COMPUTE PROFILE */}
+        {/* WASM PROVER & COMPUTE PROFILE */}
         <section className={s.sectionAlt} id="wasm">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Empirical Solana Compute Unit Profile.</h2>
+              <h2>0 B-Setup WASM Prover &amp; Empirical Solana Compute Profile.</h2>
               <p>
-                Full-transaction compute measured against the compiled sBPFv3 binary (<code>audren.so</code>, SHA-256{" "}
-                <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM under Solana’s 1,400,000 CU per-transaction
-                cap, including worst-case Token-2022 transfer-fee and 3× Auto-ATA paths. Reproduce locally via{" "}
+                Client proving uses the integrity-verified WebAssembly module <code>audren_prover.wasm</code> (
+                <code>{AUDREN.wasmBytes.toLocaleString()} B</code> / <code>{(AUDREN.wasmBytes / 1024).toFixed(1)} KiB</code>,
+                SHA-256 <code>{AUDREN.wasmSha256.slice(0, 12)}…</code>, <code>0 B</code> proving key, off-thread Web
+                Worker in the browser Sandbox). Full-transaction compute below is measured against the compiled sBPFv3
+                binary (<code>audren.so</code>, SHA-256 <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM
+                under Solana’s 1,400,000 CU per-transaction cap, including worst-case Token-2022 transfer-fee and 3×
+                Auto-ATA paths. Reproduce locally via{" "}
                 <a
                   href={`${AUDREN.githubCore}/blob/main/crates/audren-client/tests/litesvm_e2e.rs`}
                   target="_blank"

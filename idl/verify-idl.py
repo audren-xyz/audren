@@ -4,7 +4,7 @@
 Enforces:
 1. Byte-for-byte deterministic reproduction of `idl/audren.codama.json` and `idl/audren.anchor.json`
 2. Exact parity with `crates/audren-core/src/lib.rs` (`PROTOCOL_VERSION=1`, `TREE_DEPTH=31`, `IMT_DEPTH=30`,
-   22 instructions `0x01..=0x16`, all `AudrenError 7000..=7049`, all `audren_*` seeds & `AUDR*` magics)
+   22 instructions `0x01..=0x16`, all `AudrenError 7000..=7047`, all `audren_*` seeds & `AUDR*` magics)
 3. ZERO elliptic-curve pairing/SNARK crates (`ark-bls12-381`, `ark-bn254`, `ark-groth16`, `groth16-solana`,
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)

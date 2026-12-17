@@ -81,7 +81,7 @@ assert!(verify_lms_h10(&card_kp.root(), &card_kp.lms_i, 0, &card_pay_message, &s
   },
   swift: {
     label: "Swift (iOS / macOS)",
-    install: '.package(url: "https://github.com/audren-xyz/audren.git", from: "1.0.0") // path: packages/swift',
+    install: '.package(path: "../audren/packages/swift") // clone audren-xyz/audren & build audren-ffi',
     file: "Quickstart.swift",
     code: `import AudrenSDK
 
@@ -289,7 +289,7 @@ export function DevelopersExperience() {
             </div>
             <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
               <strong>Runtime &amp; WASM asset notes:</strong> Tested on Node.js 22+ ESM, modern browsers (WebAssembly +
-              Web Workers), Rust 1.97+, Swift 5.10+ (iOS 16+/macOS 13+), and Kotlin/JVM (JDK 21). For browser apps, serve{" "}
+              Web Workers), Rust 1.97+, Swift 5.10+ (iOS 15+/macOS 13+), and Kotlin/JVM (JDK 21). For browser apps, serve{" "}
               <code>node_modules/@audren-xyz/sdk/wasm/audren_prover.wasm</code> ({AUDREN.wasmBytes.toLocaleString()} B,
               verified against <code>CANONICAL_WASM_SHA256</code> on load) from <code>/wasm/</code>. Cross-SDK parity is
               enforced in CI via <code>spec/test-vectors.json</code> across Rust, TypeScript, Swift, and Kotlin. Never

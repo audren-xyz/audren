@@ -2,7 +2,7 @@
  * Protocol-Agnostic DeFi Adapters (`AudrenSwapRouter` + `KaminoPrivateClient`).
  *
  * Works seamlessly with BOTH:
- * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `83.6%` CU free for DEX/lending routers)
+ * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `~80%` CU free for DEX/lending routers)
  * - `0x14 CardSwap` (1-TX Everyday PQ Spending Card DeFi CPI, `~92%` CU free!)
  *
  * Radical honesty on adapter maturity:

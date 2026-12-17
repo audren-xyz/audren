@@ -881,8 +881,8 @@ export function LandingExperience() {
                 <h3>Before using real funds</h3>
                 <p>
                   Audren is open-source and pre-audit. Always back up your recovery seed. Per-mint safety guards cap
-                  outflows, and full exits remain available even during a soft pause. Token issuers retain their
-                  underlying mint freeze controls.
+                  outflows, and whole-note exits remain available during a soft pause within those per-mint caps. Token
+                  issuers retain their underlying mint freeze controls.
                 </p>
                 <Link href="/architecture/">
                   Read the security model &amp; spec <ArrowRight size={14} />
