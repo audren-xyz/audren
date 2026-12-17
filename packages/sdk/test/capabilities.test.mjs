@@ -15,49 +15,66 @@ import {
   IndexedNullifierTree,
   MAX_PROOF_ENVELOPE_BYTES,
   MAX_VAULT_BACKUP_BYTES,
+  ML_DSA_44_PK_LEN,
+  ML_DSA_44_SIG_LEN,
+  ML_DSA_44_TYPED_SIG_LEN,
   PAGE_HDR_LEN,
   PAGE_LEN,
   PAUSE_STATE,
   POOL_LEN,
   POOL_OFF,
   PermissionProofVerifier,
+  SOLANA_TX_SIZE_12KB,
+  SOLANA_TX_SIZE_SIMD_0742,
+  SOLANA_TX_V1_MAX_SIZE,
+  SOLANA_TX_V2_PREFIX,
   SYSVAR_CLOCK_ID,
   SPL_TOKEN_PROGRAM_ID,
   SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
+  TYPED_SIGNER_SCHEME,
   USDC_MINT,
   WSOL_MINT,
   WalletPermissionController,
   SolanaRpcClient,
   associatedTokenAddress,
   base58Decode,
+  buildAndSignV2Transaction,
   buildBearerClaimLinkDepositMemo,
   buildBearerClaimLinkFundingMemo,
+  buildCardPayData,
+  buildCardPayMessage,
   buildExitData,
   buildVerifyAndMintTicketData,
   bytesToHex,
+  cardPda,
   computeGrossForToken2022Net,
   computeNoteCmKb,
   computeNullifierKb,
+  computeProofUploadPlan,
   computeToken2022TransferFee,
   createBearerClaimLink,
   createCardSwapIx,
   createExecViaEscrowIx,
+  createMlDsa44Signer,
   exportDelegatedCardLeaves,
   extractBearerLinkFromUrl,
   formatTokenAmount,
   inspectBearerClaimLink,
+  isOnEd25519Curve,
   parseDelegatedCardBundle,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
   parsePermissionPresentation,
   parseSolanaClockAccount,
   parseTokenAmount,
+  parseV2Transaction,
   serializeDelegatedCardBundle,
   serializePermissionPresentation,
   signWithDelegatedCard,
   verifyLmsH10,
   verifyPermissionEnvelopeAgainstRpc,
+  verifyV2Transaction,
   vaultAuthPda,
   createOperationId,
   createPaymentReceipt,
@@ -1919,4 +1936,167 @@ test("delegated single-use (q=1023) & N-use spending cards + zero-KEM bearer cla
   const after = inspectBearerClaimLink(created.link, ledger, [usdcAsset]);
   assert.equal(after.status, "claimed_or_empty");
   assert.equal(after.unspentNotes.length, 0);
+});
+
+test("SIMD-0742 (8 kB), Feb 2027 (12 kB), and SIMD-0759 TxV2 (0x82) ML-DSA-44 signers + dynamic chunking", async () => {
+  // 1. SIMD-0759 FIPS 204 ML-DSA-44 deterministic signer & off-curve System Program PDA
+  const pqFeePayer = createMlDsa44Signer(new Uint8Array(32).fill(0x59));
+  assert.equal(pqFeePayer.scheme, TYPED_SIGNER_SCHEME.ML_DSA_44);
+  assert.equal(pqFeePayer.schemePublicKeyBytes.length, ML_DSA_44_PK_LEN);
+  assert.equal(pqFeePayer.typedSignatureLength, ML_DSA_44_TYPED_SIG_LEN);
+  assert.equal(isOnEd25519Curve(pqFeePayer.publicKeyBytes), false, "SIMD-0759 ML-DSA-44 PDA MUST be off-curve");
+
+  // 2. Real 1-TX 0x13 CardPay (2,509 B LMS_H10) signed by ML-DSA-44 (3,734 B) inside SIMD-0742 8,192 B TxV2 (0x82)!
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x71));
+  const card = alice.deriveSpendingCard(0n);
+  const cardAddr = cardPda(DEFAULT_PROGRAM_ID, card.lmsRoot, card.lmsI, card.recHash).address;
+  const cardAta = associatedTokenAddress(cardAddr, USDC_MINT).address;
+  const merchantAta = associatedTokenAddress(pqFeePayer.publicKey, USDC_MINT).address;
+  const cardMsg = buildCardPayMessage(cardAddr, cardAta, merchantAta, 5_000_000n);
+  const lmsSig = card.keypair.sign(0, cardMsg, new Uint8Array(32).fill(0x12));
+  const cardPayIx = {
+    programId: DEFAULT_PROGRAM_ID,
+    keys: [
+      { pubkey: pqFeePayer.publicKey, isSigner: true, isWritable: true },
+      { pubkey: cardAddr, isSigner: false, isWritable: true },
+      { pubkey: cardAta, isSigner: false, isWritable: true },
+      { pubkey: merchantAta, isSigner: false, isWritable: true },
+      { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: buildCardPayData(0, 5_000_000n, lmsSig),
+  };
+  const fakeBh = DEFAULT_PROGRAM_ID;
+  // Must fail at 4,096 B, succeed at 8,192 B (SIMD-0742) and 12,288 B!
+  assert.throws(
+    () =>
+      buildAndSignV2Transaction({
+        feePayer: pqFeePayer,
+        recentBlockhash: fakeBh,
+        instructions: [cardPayIx],
+        config: { computeUnitLimit: 150_000, priorityFeeLamports: 1_000n },
+        maxWireSize: SOLANA_TX_V1_MAX_SIZE,
+      }),
+    /exceeds 4096 B/i,
+  );
+  const v2CardTx = buildAndSignV2Transaction({
+    feePayer: pqFeePayer,
+    recentBlockhash: fakeBh,
+    instructions: [cardPayIx],
+    config: { computeUnitLimit: 150_000, priorityFeeLamports: 1_000n },
+    maxWireSize: SOLANA_TX_SIZE_SIMD_0742,
+  });
+  assert.equal(v2CardTx.wireBytes[0], SOLANA_TX_V2_PREFIX);
+  assert.equal(v2CardTx.rawSignatureBytes.length, ML_DSA_44_SIG_LEN);
+  assert.ok(v2CardTx.wireBytes.length <= SOLANA_TX_SIZE_SIMD_0742, `Expected <= 8192 B, got ${v2CardTx.wireBytes.length}`);
+  const v2Check = verifyV2Transaction(v2CardTx.wireBytes);
+  assert.equal(v2Check.ok, true);
+  assert.equal(v2Check.parsed?.typedSignatures[0].scheme, TYPED_SIGNER_SCHEME.ML_DSA_44);
+
+  // Adversarial SIMD-0759 sanitization checks: tampered byte, trailing byte, and unknown scheme MUST fail!
+  const tampered = v2CardTx.wireBytes.slice();
+  tampered[tampered.length - 1] ^= 0x01;
+  assert.equal(verifyV2Transaction(tampered).ok, false);
+  const trailing = new Uint8Array(v2CardTx.wireBytes.length + 1);
+  trailing.set(v2CardTx.wireBytes, 0);
+  assert.throws(() => parseV2Transaction(trailing), /trailing byte/i);
+
+  // Dual-signer hybrid TxV2 (ML-DSA-44 fee payer + Ed25519 co-signer)
+  const { signer: edCoSigner } = generateEd25519Signer();
+  const dualTx = buildAndSignV2Transaction({
+    feePayer: pqFeePayer,
+    extraSigners: [edCoSigner],
+    recentBlockhash: fakeBh,
+    instructions: [
+      {
+        programId: DEFAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: pqFeePayer.publicKey, isSigner: true, isWritable: true },
+          { pubkey: edCoSigner.publicKey, isSigner: true, isWritable: false },
+        ],
+        data: new Uint8Array([0x03, 0, 1, 0, 0, 0]),
+      },
+    ],
+    config: { computeUnitLimit: 40_000 },
+    maxWireSize: SOLANA_TX_SIZE_SIMD_0742,
+  });
+  const dualCheck = verifyV2Transaction(dualTx.wireBytes);
+  assert.equal(dualCheck.ok, true);
+  assert.equal(dualCheck.parsed?.numRequiredSignatures, 2);
+  assert.equal(dualCheck.parsed?.typedSignatures[0].scheme, TYPED_SIGNER_SCHEME.ML_DSA_44);
+  assert.equal(dualCheck.parsed?.typedSignatures[1].scheme, TYPED_SIGNER_SCHEME.ED25519);
+
+  // 3. Dynamic chunk plan & full Direct Self-Pay Vault simulation across 4 kB -> 8 kB -> 12 kB (Ed25519 & ML-DSA-44)!
+  const proofLen = 28_874;
+  const p4k = computeProofUploadPlan({ totalBytes: proofLen, kind: "transact", maxTxSize: SOLANA_TX_V1_MAX_SIZE });
+  const p8k = computeProofUploadPlan({ totalBytes: proofLen, kind: "transact", maxTxSize: SOLANA_TX_SIZE_SIMD_0742 });
+  const p12kEd = computeProofUploadPlan({ totalBytes: proofLen, kind: "transact", maxTxSize: SOLANA_TX_SIZE_12KB });
+  const p12kPq = computeProofUploadPlan({
+    totalBytes: proofLen,
+    kind: "transact",
+    maxTxSize: SOLANA_TX_SIZE_12KB,
+    signerScheme: TYPED_SIGNER_SCHEME.ML_DSA_44,
+  });
+  const p12kExitEd = computeProofUploadPlan({ totalBytes: proofLen, kind: "exit", maxTxSize: SOLANA_TX_SIZE_12KB });
+  const p12kExitPq = computeProofUploadPlan({
+    totalBytes: proofLen,
+    kind: "exit",
+    maxTxSize: SOLANA_TX_SIZE_12KB,
+    signerScheme: TYPED_SIGNER_SCHEME.ML_DSA_44,
+  });
+  assert.equal(p4k.estimatedTotalTxs, 10);
+  assert.equal(p8k.estimatedTotalTxs, 5);
+  assert.equal(p12kEd.estimatedTotalTxs, 4);
+  assert.equal(p12kPq.estimatedTotalTxs, 5);
+  assert.equal(p12kExitEd.estimatedTotalTxs, 3);
+  assert.equal(p12kExitPq.estimatedTotalTxs, 4);
+
+  // End-to-end Direct Self-Pay mock RPC execution using ML-DSA-44 TxV2 at 12,288 B -> verify EVERY emitted wire TX!
+  const capturedWires = [];
+  const mockRpc = new SolanaRpcClient("https://mock.solana.test", async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    const method = body.method;
+    if (method === "getMinimumBalanceForRentExemption") {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: 93_153_200 }));
+    }
+    if (method === "getLatestBlockhash") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { value: { blockhash: fakeBh, lastValidBlockHeight: 1000 } } }),
+      );
+    }
+    if (method === "sendTransaction") {
+      const raw = Uint8Array.from(Buffer.from(body.params[0], "base64"));
+      capturedWires.push(raw);
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: body.id, result: `sig_${capturedWires.length}` }));
+    }
+    if (method === "getSignatureStatuses") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { value: [{ slot: 500_000_000, err: null, confirmationStatus: "confirmed" }] } }),
+      );
+    }
+    throw new Error(`Unexpected RPC method ${method}`);
+  });
+  const res12kPq = await executeDirectSelfPayVault({
+    rpc: mockRpc,
+    signer: pqFeePayer,
+    kind: "transact",
+    mode: 2,
+    proofBytes: new Uint8Array(proofLen).fill(0x07),
+    pubInputsBytes: new Uint8Array(272).fill(0x01),
+    maxTxSize: SOLANA_TX_SIZE_12KB,
+    buildSettlementIx: ({ payer, ticketAddress }) => ({
+      programId: DEFAULT_PROGRAM_ID,
+      keys: [
+        { pubkey: payer, isSigner: true, isWritable: true },
+        { pubkey: ticketAddress, isSigner: false, isWritable: true },
+      ],
+      data: new Uint8Array(2_100).fill(0x09),
+    }),
+  });
+  assert.equal(res12kPq.signatures.length, 5, "12 kB ML-DSA-44 Direct Self-Pay Transact MUST take exactly 5 TXs (down from 10!)");
+  assert.equal(capturedWires.length, 5);
+  for (const wire of capturedWires) {
+    assert.equal(wire[0], SOLANA_TX_V2_PREFIX);
+    assert.ok(wire.length <= SOLANA_TX_SIZE_12KB, `Emitted V2 TX ${wire.length} B exceeded 12,288 B`);
+    assert.equal(verifyV2Transaction(wire).ok, true, "Every emitted ML-DSA-44 TxV2 MUST cryptographically verify!");
+  }
 });

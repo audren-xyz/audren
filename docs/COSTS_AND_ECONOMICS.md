@@ -86,3 +86,18 @@ Audren is a **neutral protocol**: every operation works either **Direct Self-Pay
 2. **Never claim `CardState` rent is refunded:** Closing a Card (`0x15` or `0x16`) refunds **100% of the Card ATA rent (`754,475` lamports)**, while the `128 B` `CardState` account (`659,200` lamports) remains permanently tombstoned (`next_q = 1024`, `rec_hash = 0`) to guarantee historical LMS non-replay.
 3. **Zero-Config Seeded Buffers (`36,048 B` = `0.093153 SOL`):** Direct Self-Pay clients and Gateways can use `CreateAccountWithSeed("audren_buf_0")` + `0x04 InitOrResetBuf` in 1 TX (`3,868 B`, `257 CU`) and reclaim 100% via `0x0C CloseProofBuf` (or keep a small reusable pool for concurrent users).
 4. **First-Ever Deposit of a New Token Mint:** Audren supports any standard SPL or safe Token-2022 mint permissionlessly with zero listing step. The very first deposit of a new mint creates the pool's canonical `vault_auth` ATA (`754,475` lamports one-time via `CreateIdempotent`); every subsequent deposit of that mint pays `0` ATA rent.
+
+---
+
+## 6. Solana Q1 2027 TX-Count & Base-Fee Trajectory (Zero Program Redeploy)
+
+Because frozen `audren.so` (`program/src/buffers.rs`) enforces **no hardcoded proof-chunk ceiling** and `SIMD-0759` leaves the Solana program ABI untouched, activating Anza’s accelerated Q1 2027 transaction size upgrades automatically shrinks Vault TX counts and base network fees via `@audren-xyz/sdk@1.11.0` (`maxTxSize`) and `@audren-xyz/gateway-core@1.5.0` (`MAX_TX_SIZE` / `RELAYER_SIGNER_SCHEME`):
+
+| Solana L1 Envelope | Outer Signer | Max Chunk / TX | `0x0B` Exit TXs (Base Fee) | `0x09` Send / `0x0A` Swap TXs (Base Fee) | `0x13`/`0x14` Card TXs |
+|---|---|---:|---:|---:|---|
+| **Today (`4,096 B` TxV1)** | Ed25519 (`64 B`) | `~3,400 B` | `9–10 TX` (`60,000` lam) | `10–11 TX` (`65,000` lam) | `1 TX` |
+| **Jan 2027 (`8,192 B` · `SIMD-0742`)** | Ed25519 (`64 B`) | `~7,900 B` | **`4 TX`** (`24,000` lam) | **`5 TX`** (`30,000` lam) | `1 TX` |
+| **Feb 2027 (`12,288 B`)** | Ed25519 (`64 B`) | `~12,000 B` | **`3 TX`** (`18,000` lam) | **`4 TX`** (`24,000` lam) | `1 TX` |
+| **Feb 2027 (`12,288 B` + `SIMD-0759`)** | **ML-DSA-44 (`3,734 B`)** | `~8,250 B` | **`4 TX`** (`24,000` lam · **100% PQ**) | **`5 TX`** (`30,000` lam · **100% PQ**) | **`1 TX` (100% PQ)** |
+
+*(Amortized `CompactLedgerPage` and `KemPage` rent stay unchanged; base Solana signature fees drop by 50–70% as chunk counts halve.)*

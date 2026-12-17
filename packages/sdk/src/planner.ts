@@ -40,10 +40,15 @@ import {
 import { computeNullifierKb, digestToBytes, zeroDigestAt, type DigestKb } from "./poseidon2.js";
 import type { WasmInputWitness, WasmJoinSplitRequest, WasmJoinSplitResult } from "./prover-entry.js";
 import {
+  SOLANA_TX_V1_MAX_SIZE,
+  TYPED_SIGNER_SCHEME,
   buildCreateAccountWithSeedIx,
   buildCreateAtaIdempotentIx,
+  computeProofUploadPlan,
   deriveAddressWithSeed,
+  isTypedSigner,
   type AccountMeta,
+  type AnySolanaSigner,
   type Ed25519Signer,
   type SolanaInstruction,
   type SolanaRpcClient,
@@ -1239,7 +1244,7 @@ export function explainAudrenError(err: unknown): ExplainedAudrenError {
 
 export interface DirectSelfPayVaultParams {
   rpc: SolanaRpcClient;
-  signer: Ed25519Signer;
+  signer: AnySolanaSigner;
   kind: "transact" | "escrow" | "exit";
   mode: number;
   proofBytes: Uint8Array;
@@ -1261,6 +1266,10 @@ export interface DirectSelfPayVaultParams {
   setupInstructions?: SolanaInstruction[];
   computeUnitLimit?: number;
   priorityFeeLamports?: bigint;
+  /** Max Solana transaction wire size in bytes (`4,096` default today; `8,192` SIMD-0742 Jan 2027; `12,288` Feb 2027). */
+  maxTxSize?: number;
+  /** Transaction format version (`1` = `0x81` default for Ed25519; `2` = `0x82` SIMD-0759 auto-selected for ML-DSA-44). */
+  txVersion?: 1 | 2;
   programId?: string;
   /** Optional deterministic <=32-byte seed for `CreateAccountWithSeed` proof buffer recovery across interruptions. */
   bufferSeed?: string;
@@ -1320,9 +1329,36 @@ export async function executeDirectSelfPayVault(
     owner: pid,
   });
 
-  // For `exit`, keep a conservative 500 B tail budget when setup ATAs are included, or 800 B otherwise.
-  const maxTail = params.kind === "exit" ? (setupIxs.length > 0 ? 500 : 800) : 3_100;
-  const chunk0Len = Math.min(3_150, Math.max(0, totalLen - maxTail));
+  // Dynamically size chunks & tail for today's 4,096 B TxV1, Jan 2027 8,192 B (SIMD-0742), or Feb 2027 12,288 B (+ SIMD-0759 ML-DSA-44)!
+  const signerScheme = isTypedSigner(params.signer) ? params.signer.scheme : TYPED_SIGNER_SCHEME.ED25519;
+  const txVersion: 1 | 2 = params.txVersion ?? (signerScheme === TYPED_SIGNER_SCHEME.ML_DSA_44 ? 2 : 1);
+  const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
+  const uploadPlan = computeProofUploadPlan({
+    totalBytes: totalLen,
+    kind: params.kind,
+    maxTxSize,
+    txVersion,
+    signerScheme,
+    includesCreateBuffer: true,
+    hasSetupIxs: setupIxs.length > 0,
+  });
+  const sendTx = (instructions: SolanaInstruction[], computeUnitLimit: number) =>
+    txVersion === 2
+      ? params.rpc.sendAndConfirmV2({
+          feePayer: params.signer,
+          instructions,
+          config: { computeUnitLimit, priorityFeeLamports: prio },
+          maxWireSize: maxTxSize,
+        })
+      : params.rpc.sendAndConfirmV1({
+          feePayer: params.signer,
+          instructions,
+          config: { computeUnitLimit, priorityFeeLamports: prio },
+          maxWireSize: maxTxSize,
+        });
+
+  const maxTail = uploadPlan.tailMax;
+  const chunk0Len = Math.min(uploadPlan.chunk0Max, Math.max(0, totalLen - maxTail));
   const signatures: string[] = [];
   let bufferCreated = false;
   let mintedTicket: string | null = null;
@@ -1337,11 +1373,7 @@ export async function executeDirectSelfPayVault(
       chunk0: payload.subarray(0, chunk0Len),
       programId: pid,
     });
-    const r0 = await params.rpc.sendAndConfirmV1({
-      feePayer: params.signer,
-      instructions: [createBufIx, ix04],
-      config: { computeUnitLimit: 65_000, priorityFeeLamports: prio },
-    });
+    const r0 = await sendTx([createBufIx, ix04], 65_000);
     bufferCreated = true;
     signatures.push(r0.signature);
 
@@ -1349,7 +1381,7 @@ export async function executeDirectSelfPayVault(
     let off = chunk0Len;
     let ci = 1;
     while (totalLen - off > maxTail) {
-      const end = Math.min(off + 3_400, totalLen - maxTail);
+      const end = Math.min(off + uploadPlan.chunkMax, totalLen - maxTail);
       params.onProgress?.(`Uploading proof chunk ${ci} directly to Solana…`);
       const ix05 = createWriteChunkIx({
         owner: payer,
@@ -1360,11 +1392,7 @@ export async function executeDirectSelfPayVault(
         chunk: payload.subarray(off, end),
         programId: pid,
       });
-      const rc = await params.rpc.sendAndConfirmV1({
-        feePayer: params.signer,
-        instructions: [ix05],
-        config: { computeUnitLimit: 25_000, priorityFeeLamports: prio },
-      });
+      const rc = await sendTx([ix05], 25_000);
       signatures.push(rc.signature);
       off = end;
     }
@@ -1384,11 +1412,7 @@ export async function executeDirectSelfPayVault(
       });
       // Ensure keepBufferOpen bit (0x80) is cleared so buffer closes and returns ~0.093 SOL rent immediately!
       if (settleIx.data.length > 1) settleIx.data[1] &= ~0x80;
-      const rExit = await params.rpc.sendAndConfirmV1({
-        feePayer: params.signer,
-        instructions: [...setupIxs, settleIx],
-        config: { computeUnitLimit: params.computeUnitLimit ?? 1_400_000, priorityFeeLamports: prio },
-      });
+      const rExit = await sendTx([...setupIxs, settleIx], params.computeUnitLimit ?? 1_400_000);
       bufferCreated = false; // closed on-chain!
       signatures.push(rExit.signature);
       return { signatures, finalSignature: rExit.signature, slot: rExit.slot, bufferAddress, uploadTxCount };
@@ -1412,11 +1436,7 @@ export async function executeDirectSelfPayVault(
       programId: pid,
     });
     params.onTicketMinted?.(ticketAddress);
-    const r08 = await params.rpc.sendAndConfirmV1({
-      feePayer: params.signer,
-      instructions: [ix08],
-      config: { computeUnitLimit: 1_400_000, priorityFeeLamports: prio },
-    });
+    const r08 = await sendTx([ix08], 1_400_000);
     mintedTicket = ticketAddress;
     if (!hasAux) bufferCreated = false; // 0x08 already closed buffer & returned rent!
     signatures.push(r08.signature);
@@ -1429,31 +1449,16 @@ export async function executeDirectSelfPayVault(
 
     let finalRes: { signature: string; slot: number };
     try {
-      finalRes = await params.rpc.sendAndConfirmV1({
-        feePayer: params.signer,
-        instructions: [...setupIxs, settleIx],
-        config: {
-          computeUnitLimit: Math.min(1_400_000, (params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000)) + setupIxs.length * 40_000),
-          priorityFeeLamports: prio,
-        },
-      });
+      finalRes = await sendTx(
+        [...setupIxs, settleIx],
+        Math.min(1_400_000, (params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000)) + setupIxs.length * 40_000),
+      );
     } catch (firstErr) {
       // If oversized when combined with setupIxs, run setupIxs first then settleIx
-      if (setupIxs.length > 0 && /4,096|4096|exceeds/i.test(String(firstErr))) {
-        const rs = await params.rpc.sendAndConfirmV1({
-          feePayer: params.signer,
-          instructions: setupIxs,
-          config: { computeUnitLimit: Math.min(400_000, 60_000 + setupIxs.length * 40_000), priorityFeeLamports: prio },
-        });
+      if (setupIxs.length > 0 && /4,096|4096|8,192|8192|12,288|12288|exceeds/i.test(String(firstErr))) {
+        const rs = await sendTx(setupIxs, Math.min(400_000, 60_000 + setupIxs.length * 40_000));
         signatures.push(rs.signature);
-        finalRes = await params.rpc.sendAndConfirmV1({
-          feePayer: params.signer,
-          instructions: [settleIx],
-          config: {
-            computeUnitLimit: params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000),
-            priorityFeeLamports: prio,
-          },
-        });
+        finalRes = await sendTx([settleIx], params.computeUnitLimit ?? (params.kind === "escrow" ? 800_000 : 350_000));
       } else {
         throw firstErr;
       }
@@ -1466,22 +1471,14 @@ export async function executeDirectSelfPayVault(
     // Reclaim buffer & ticket rent automatically so Direct Self-Pay errors never trap SOL!
     if (bufferCreated) {
       try {
-        await params.rpc.sendAndConfirmV1({
-          feePayer: params.signer,
-          instructions: [createCloseProofBufIx(payer, bufferAddress, pid)],
-          config: { computeUnitLimit: 30_000, priorityFeeLamports: prio },
-        });
+        await sendTx([createCloseProofBufIx(payer, bufferAddress, pid)], 30_000);
       } catch {
         // Best-effort cleanup
       }
     }
     if (mintedTicket) {
       try {
-        await params.rpc.sendAndConfirmV1({
-          feePayer: params.signer,
-          instructions: [createCloseTicketIx(payer, mintedTicket, payer, pid)],
-          config: { computeUnitLimit: 30_000, priorityFeeLamports: prio },
-        });
+        await sendTx([createCloseTicketIx(payer, mintedTicket, payer, pid)], 30_000);
       } catch {
         // Best-effort cleanup
       }

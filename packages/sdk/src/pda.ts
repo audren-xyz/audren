@@ -100,13 +100,19 @@ export function pubkeyBytes(pk: string | Uint8Array): Uint8Array {
   return b;
 }
 
-function isOnEd25519Curve(bytes: Uint8Array): boolean {
+export function isOnEd25519Curve(bytes: Uint8Array): boolean {
   try {
     ed25519.Point.fromBytes(bytes);
     return true;
   } catch {
     return false;
   }
+}
+
+export function createProgramAddress(seeds: Uint8Array[], programId: string | Uint8Array): Uint8Array | null {
+  const pid = pubkeyBytes(programId);
+  const candidate = sha256Slices(...seeds, pid, PDA_MARKER);
+  return isOnEd25519Curve(candidate) ? null : candidate;
 }
 
 export interface PdaResult {

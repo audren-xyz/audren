@@ -51,7 +51,7 @@ Solana network fees and Gateway relay quotes move with live SOL/token prices, pr
 | [`crates/audren-cpi/`](crates/audren-cpi/) | Zero-allocation `#![no_std]` Solana Program CPI crate (`pinocchio` default + `--no-default-features` wire encoders) |
 | [`crates/audren-client/`](crates/audren-client/) | Official Rust SDK (`AudrenWallet`, direct `gMA` scanner, Mode 1/2/3 disclosure, LiteSVM E2E suites) |
 | [`crates/audren-ffi/`](crates/audren-ffi/) | Zero-panic UniFFI `0.32.2` native bridge with `<REDACTED>` secret debug protection |
-| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.10.9`, `/prover`, `/idl`, `/worker`, dynamic wallet & pool asset discovery for any SPL/Token-2022, Direct Self-Pay Vault settlement, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Zero-KEM Bearer Claim Links, Delegated Single-Use/`N`-Use Spending Cards, Contact Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, Proof Permissions, Jupiter + DeFi templates) |
+| [`packages/sdk/`](packages/sdk/) | TypeScript ESM SDK (`@audren-xyz/sdk@1.11.0`, `/prover`, `/idl`, `/worker`, dynamic `4/8/12 kB` proof chunking, `SIMD-0759` TxV2 `0x82` FIPS 204 `ML-DSA-44` signers, dynamic wallet & pool asset discovery for any SPL/Token-2022, Direct Self-Pay Vault settlement, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Zero-KEM Bearer Claim Links, Delegated Single-Use/`N`-Use Spending Cards, Contact Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, Proof Permissions, Jupiter + DeFi templates) |
 | [`packages/swift/`](packages/swift/) | Native Swift SDK (`AudrenSDK` for iOS / macOS) |
 | [`packages/kotlin/`](packages/kotlin/) | Native Kotlin SDK (`xyz.audren.sdk` for Android / JVM) |
 | [`apps/web/`](apps/web/) | Static-export Next.js 16 + Cloudflare Worker landing page, animated guides, `/gateways/` builder & live WASM `/demo/` |
@@ -60,7 +60,7 @@ Solana network fees and Gateway relay quotes move with live SOL/token prices, pr
 
 ## Companion Repositories
 
-- **Standalone Zero-Database Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Cloudflare Workers `116.50 KiB` raw / `~40 KiB` gzipped, zero manual ATAs/buffers, any-mint SPL/Token-2022 inspection + Node 22+ + `@audren-xyz/gateway-conformance@1.2.5`)
+- **Standalone Zero-Database Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (Cloudflare Workers `147.83 KiB` raw / `50.99 KiB` gzipped, dynamic `4/8/12 kB` chunking & `SIMD-0759` ML-DSA-44 TxV2 ready, zero manual ATAs/buffers, any-mint SPL/Token-2022 inspection + Node 22+ + `@audren-xyz/gateway-conformance@1.2.5`)
 - **Runnable Four-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin)
 
 ---

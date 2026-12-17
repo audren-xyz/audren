@@ -1,11 +1,13 @@
 /**
- * Zero-Dependency Solana Transaction v1 (`0x81`, `4,096 B`, SIMD-0385) + Legacy Compiler,
- * Ed25519 Signer, System/ATA/ComputeBudget Instruction Builders, and JSON-RPC Client.
+ * Zero-Dependency Solana Transaction v1 (`0x81`, SIMD-0385 / SIMD-0742 `8,192 B` / `12,288 B`),
+ * Transaction v2 (`0x82`, SIMD-0759 Typed Transaction Signers: Ed25519 `0x00` + FIPS 204 ML-DSA-44 `0x01`),
+ * Legacy Compiler, Dynamic Proof Chunk Planner, System/ATA/ComputeBudget Builders, and JSON-RPC Client.
  *
  * Works identically in browsers, Cloudflare Workers, and Node 22+.
  */
 
 import { ed25519 } from "@noble/curves/ed25519.js";
+import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
@@ -19,8 +21,11 @@ import {
   associatedTokenAddress,
   base58Decode,
   base58Encode,
+  bytesEqual,
   bytesToHex,
   concatBytes,
+  createProgramAddress,
+  findProgramAddress,
   pubkeyBytes,
   sha256Slices,
   utf8,
@@ -37,9 +42,27 @@ import {
 } from "./tokens.js";
 
 export const SOLANA_TX_V1_PREFIX = 0x81;
+export const SOLANA_TX_V2_PREFIX = 0x82; // SIMD-0759 Typed Transaction Signers (VersionByte = 130)
 export const SOLANA_TX_V1_MAX_SIZE = 4_096;
+export const SOLANA_TX_SIZE_SIMD_0742 = 8_192; // Jan 2027 (SIMD-0742)
+export const SOLANA_TX_SIZE_12KB = 12_288; // Feb 2027 (Anza PQ expressivity target)
+export const SOLANA_TX_V1_MAX_ACCOUNTS = 64;
+export const SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 = 128; // SIMD-0743 (merged Nov 30, 2026)
 export const SOLANA_TX_V1_MAX_SIGNATURES = 12;
 export const SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE = 64 * 1024 * 1024;
+
+export const TYPED_SIGNER_SCHEME = {
+  ED25519: 0x00,
+  ML_DSA_44: 0x01,
+} as const;
+export type TypedSignerScheme = (typeof TYPED_SIGNER_SCHEME)[keyof typeof TYPED_SIGNER_SCHEME];
+
+export const ED25519_TYPED_SIG_LEN = 1 + 64; // 65 B
+export const ML_DSA_44_PK_LEN = 1_312;
+export const ML_DSA_44_SIG_LEN = 2_420;
+export const ML_DSA_44_TYPED_SIG_LEN = 1 + 1 + ML_DSA_44_PK_LEN + ML_DSA_44_SIG_LEN; // 3,734 B
+const SIMD_0759_TYPED_SIGNER_SEED = "typed-signer";
+const SIMD_0759_ML_DSA_44_DERIVE_PREFIX = "solana-ml-dsa-44-key-derive-v1";
 
 const CONFIG_MASK_PRIORITY_FEE = 0b11;
 const CONFIG_MASK_COMPUTE_UNIT_LIMIT = 0b100;
@@ -81,6 +104,152 @@ export interface Ed25519Signer {
   readonly publicKey: string;
   readonly publicKeyBytes: Uint8Array;
   sign(message: Uint8Array): Uint8Array;
+}
+
+/**
+ * SIMD-0759 Typed Transaction Signer (`0x00` Ed25519 or `0x01` FIPS 204 ML-DSA-44).
+ * For `ML-DSA-44`, `publicKey` is the off-curve System Program PDA `["typed-signer", 0x01, sha256(pk), bump]`
+ * and `sign(msg)` passes `publicKeyBytes` as the FIPS 204 `ctx` signing context.
+ */
+export interface TypedSigner extends Ed25519Signer {
+  readonly scheme: TypedSignerScheme;
+  readonly bump: number;
+  readonly schemePublicKeyBytes: Uint8Array;
+  readonly typedSignatureLength: number;
+  signTyped(message: Uint8Array): Uint8Array;
+}
+
+export type AnySolanaSigner = Ed25519Signer | TypedSigner;
+
+export function isTypedSigner(signer: AnySolanaSigner): signer is TypedSigner {
+  return "scheme" in signer && typeof (signer as TypedSigner).signTyped === "function";
+}
+
+export function typedSignatureLengthForScheme(scheme: TypedSignerScheme): number {
+  return scheme === TYPED_SIGNER_SCHEME.ML_DSA_44 ? ML_DSA_44_TYPED_SIG_LEN : ED25519_TYPED_SIG_LEN;
+}
+
+/**
+ * SIMD-0759 §Key derivation: `xi = sha256("solana-ml-dsa-44-key-derive-v1" || seed32)` -> `ML-DSA.KeyGen_internal(xi)`.
+ */
+export function deriveMlDsa44KeypairFromSeed(seed32: Uint8Array): { publicKey: Uint8Array; secretKey: Uint8Array } {
+  if (seed32.length !== 32) {
+    throw new RangeError(`Expected 32-byte ML-DSA-44 seed, got ${seed32.length}`);
+  }
+  const xi = sha256Slices(utf8(SIMD_0759_ML_DSA_44_DERIVE_PREFIX), seed32);
+  return ml_dsa44.keygen(xi);
+}
+
+/**
+ * SIMD-0759 §Typed signer addresses:
+ * - Scheme `0x00` (Ed25519): raw 32-byte public key (`bump = 0`).
+ * - Scheme `0x01` (ML-DSA-44): canonical off-curve System Program PDA
+ *   `sha256("typed-signer" || scheme || sha256(public_key) || bump || SYSTEM_PROGRAM_ID || "ProgramDerivedAddress")`.
+ */
+export function deriveTypedSignerAddress(
+  scheme: TypedSignerScheme,
+  schemePublicKeyBytes: Uint8Array,
+): { address: string; addressBytes: Uint8Array; bump: number } {
+  if (scheme === TYPED_SIGNER_SCHEME.ED25519) {
+    if (schemePublicKeyBytes.length !== 32) {
+      throw new RangeError(`Expected 32-byte Ed25519 public key, got ${schemePublicKeyBytes.length}`);
+    }
+    return {
+      address: base58Encode(schemePublicKeyBytes),
+      addressBytes: schemePublicKeyBytes.slice(),
+      bump: 0,
+    };
+  }
+  if (scheme === TYPED_SIGNER_SCHEME.ML_DSA_44) {
+    if (schemePublicKeyBytes.length !== ML_DSA_44_PK_LEN) {
+      throw new RangeError(`Expected ${ML_DSA_44_PK_LEN}-byte ML-DSA-44 public key, got ${schemePublicKeyBytes.length}`);
+    }
+    const pkHash = sha256Slices(schemePublicKeyBytes);
+    const pda = findProgramAddress(
+      [utf8(SIMD_0759_TYPED_SIGNER_SEED), new Uint8Array([scheme]), pkHash],
+      SYSTEM_PROGRAM_ID,
+    );
+    return { address: pda.address, addressBytes: pda.bytes, bump: pda.bump };
+  }
+  throw new RangeError(`Unsupported SIMD-0759 signature scheme 0x${Number(scheme).toString(16)}`);
+}
+
+/** Create a SIMD-0759 FIPS 204 ML-DSA-44 (`0x01`) typed signer from a 32-byte seed. */
+export function createMlDsa44Signer(seed32: Uint8Array): TypedSigner {
+  const { publicKey: pk, secretKey: sk } = deriveMlDsa44KeypairFromSeed(seed32);
+  const { address, addressBytes, bump } = deriveTypedSignerAddress(TYPED_SIGNER_SCHEME.ML_DSA_44, pk);
+  return {
+    scheme: TYPED_SIGNER_SCHEME.ML_DSA_44,
+    publicKey: address,
+    publicKeyBytes: addressBytes,
+    bump,
+    schemePublicKeyBytes: pk,
+    typedSignatureLength: ML_DSA_44_TYPED_SIG_LEN,
+    sign(message: Uint8Array): Uint8Array {
+      return ml_dsa44.sign(message, sk, { context: addressBytes });
+    },
+    signTyped(message: Uint8Array): Uint8Array {
+      const sig = ml_dsa44.sign(message, sk, { context: addressBytes });
+      return concatBytes(new Uint8Array([TYPED_SIGNER_SCHEME.ML_DSA_44, bump]), pk, sig);
+    },
+  };
+}
+
+export function generateMlDsa44Signer(): { signer: TypedSigner; seed32: Uint8Array } {
+  const seed32 = crypto.getRandomValues(new Uint8Array(32));
+  return { signer: createMlDsa44Signer(seed32), seed32 };
+}
+
+/** Lift an `Ed25519Signer` (or pass through an existing `TypedSigner`) into a SIMD-0759 `TypedSigner`. */
+export function asTypedSigner(signer: AnySolanaSigner): TypedSigner {
+  if (isTypedSigner(signer)) return signer;
+  return {
+    scheme: TYPED_SIGNER_SCHEME.ED25519,
+    publicKey: signer.publicKey,
+    publicKeyBytes: signer.publicKeyBytes,
+    bump: 0,
+    schemePublicKeyBytes: signer.publicKeyBytes,
+    typedSignatureLength: ED25519_TYPED_SIG_LEN,
+    sign: (m) => signer.sign(m),
+    signTyped: (m) => concatBytes(new Uint8Array([TYPED_SIGNER_SCHEME.ED25519]), signer.sign(m)),
+  };
+}
+
+/**
+ * Verify a single SIMD-0759 typed signature against `signerAddressBytes` and `messageBytes`.
+ * Accepts any bump yielding an off-curve PDA matching `signerAddressBytes` per SIMD-0759.
+ */
+export function verifyTypedSignature(
+  signerAddressBytes: Uint8Array,
+  messageBytes: Uint8Array,
+  typedSigBytes: Uint8Array,
+): { ok: boolean; scheme: number; rawSignature?: Uint8Array } {
+  if (signerAddressBytes.length !== 32 || typedSigBytes.length < 1) {
+    return { ok: false, scheme: -1 };
+  }
+  const scheme = typedSigBytes[0];
+  if (scheme === TYPED_SIGNER_SCHEME.ED25519) {
+    if (typedSigBytes.length !== ED25519_TYPED_SIG_LEN) return { ok: false, scheme };
+    const sig = typedSigBytes.subarray(1, 65);
+    return { ok: ed25519.verify(sig, messageBytes, signerAddressBytes), scheme, rawSignature: sig };
+  }
+  if (scheme === TYPED_SIGNER_SCHEME.ML_DSA_44) {
+    if (typedSigBytes.length !== ML_DSA_44_TYPED_SIG_LEN) return { ok: false, scheme };
+    const bump = typedSigBytes[1];
+    const pk = typedSigBytes.subarray(2, 2 + ML_DSA_44_PK_LEN);
+    const sig = typedSigBytes.subarray(2 + ML_DSA_44_PK_LEN, ML_DSA_44_TYPED_SIG_LEN);
+    const pkHash = sha256Slices(pk);
+    const derived = createProgramAddress(
+      [utf8(SIMD_0759_TYPED_SIGNER_SEED), new Uint8Array([scheme]), pkHash, new Uint8Array([bump])],
+      SYSTEM_PROGRAM_ID,
+    );
+    if (!derived || !bytesEqual(derived, signerAddressBytes)) {
+      return { ok: false, scheme };
+    }
+    const ok = ml_dsa44.verify(sig, messageBytes, pk, { context: signerAddressBytes });
+    return { ok, scheme, rawSignature: sig };
+  }
+  return { ok: false, scheme };
 }
 
 function u16le(n: number): Uint8Array {
@@ -202,15 +371,17 @@ export function compileV1Message(params: {
   instructions: SolanaInstruction[];
   config: V1TransactionConfig;
   maxWireSize?: number;
+  maxAccountLocks?: number;
 }): CompiledV1Message {
   const maxWireSize = params.maxWireSize ?? SOLANA_TX_V1_MAX_SIZE;
+  const maxAccounts = params.maxAccountLocks ?? (maxWireSize > SOLANA_TX_V1_MAX_SIZE ? SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 : SOLANA_TX_V1_MAX_ACCOUNTS);
   const blockhash = pubkeyBytes(params.recentBlockhash);
   if (params.instructions.length === 0 || params.instructions.length > 64) {
     throw new RangeError(`V1 instruction count must be 1..=64, got ${params.instructions.length}`);
   }
   const { metas, numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned, indexByB58 } =
     collectOrderedAccounts(params.feePayer, params.instructions);
-  if (metas.length > 64) throw new Error(`V1 address count ${metas.length} exceeds 64`);
+  if (metas.length > maxAccounts) throw new Error(`V1 address count ${metas.length} exceeds ${maxAccounts}`);
   if (numRequiredSignatures > SOLANA_TX_V1_MAX_SIGNATURES) {
     throw new RangeError(`V1 required signatures ${numRequiredSignatures} exceeds ${SOLANA_TX_V1_MAX_SIGNATURES}`);
   }
@@ -287,12 +458,16 @@ export function buildAndSignV1Transaction(params: {
   recentBlockhash: string;
   instructions: SolanaInstruction[];
   config: V1TransactionConfig;
+  maxWireSize?: number;
+  maxAccountLocks?: number;
 }): { wireBytes: Uint8Array; signature: string; compiled: CompiledV1Message } {
   const compiled = compileV1Message({
     feePayer: params.feePayer.publicKey,
     recentBlockhash: params.recentBlockhash,
     instructions: params.instructions,
     config: params.config,
+    maxWireSize: params.maxWireSize,
+    maxAccountLocks: params.maxAccountLocks,
   });
   const byPk = new Map<string, Ed25519Signer>([[params.feePayer.publicKey, params.feePayer]]);
   for (const s of params.extraSigners ?? []) byPk.set(s.publicKey, s);
@@ -303,6 +478,347 @@ export function buildAndSignV1Transaction(params: {
   });
   const wireBytes = serializeV1Transaction(compiled, sigs);
   return { wireBytes, signature: base58Encode(sigs[0]), compiled };
+}
+
+export interface CompiledV2Message {
+  messageBytes: Uint8Array;
+  numRequiredSignatures: number;
+  signerPubkeys: string[];
+  signerSchemes: TypedSignerScheme[];
+}
+
+/**
+ * Compile a Solana Transaction v2 (`0x82`, SIMD-0759) message carrying typed signatures
+ * (`0x00` Ed25519 `65 B` or `0x01` FIPS 204 ML-DSA-44 `3,734 B`).
+ */
+export function compileV2Message(params: {
+  feePayer: string;
+  recentBlockhash: string;
+  instructions: SolanaInstruction[];
+  config: V1TransactionConfig;
+  signerSchemes?: Record<string, TypedSignerScheme>;
+  maxWireSize?: number;
+  maxAccountLocks?: number;
+}): CompiledV2Message {
+  const maxWireSize = params.maxWireSize ?? SOLANA_TX_SIZE_12KB;
+  const maxAccounts =
+    params.maxAccountLocks ??
+    (maxWireSize > SOLANA_TX_V1_MAX_SIZE ? SOLANA_TX_MAX_ACCOUNTS_SIMD_0743 : SOLANA_TX_V1_MAX_ACCOUNTS);
+  const blockhash = pubkeyBytes(params.recentBlockhash);
+  if (params.instructions.length === 0 || params.instructions.length > 64) {
+    throw new RangeError(`V2 instruction count must be 1..=64, got ${params.instructions.length}`);
+  }
+  const { metas, numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned, indexByB58 } =
+    collectOrderedAccounts(params.feePayer, params.instructions);
+  if (metas.length > maxAccounts) throw new Error(`V2 address count ${metas.length} exceeds ${maxAccounts}`);
+  if (numRequiredSignatures > SOLANA_TX_V1_MAX_SIGNATURES) {
+    throw new RangeError(`V2 required signatures ${numRequiredSignatures} exceeds ${SOLANA_TX_V1_MAX_SIGNATURES}`);
+  }
+
+  let configMask = 0;
+  const configValues: Uint8Array[] = [];
+  if (params.config.priorityFeeLamports !== undefined && params.config.priorityFeeLamports > 0n) {
+    configMask |= CONFIG_MASK_PRIORITY_FEE;
+    configValues.push(u64le(params.config.priorityFeeLamports));
+  }
+  if (!Number.isInteger(params.config.computeUnitLimit) || params.config.computeUnitLimit < 1 || params.config.computeUnitLimit > 1_400_000) {
+    throw new RangeError(`Invalid computeUnitLimit: ${params.config.computeUnitLimit}`);
+  }
+  configMask |= CONFIG_MASK_COMPUTE_UNIT_LIMIT;
+  configValues.push(u32le(params.config.computeUnitLimit));
+
+  const loaded = params.config.loadedAccountsDataSizeLimit ?? SOLANA_TX_V1_DEFAULT_LOADED_ACCOUNTS_DATA_SIZE;
+  configMask |= CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE;
+  configValues.push(u32le(loaded));
+
+  if (params.config.heapSize !== undefined) {
+    if (!Number.isInteger(params.config.heapSize) || params.config.heapSize < 32_768 || params.config.heapSize > 262_144 || params.config.heapSize % 1_024 !== 0) {
+      throw new RangeError(`Invalid V2 heapSize: ${params.config.heapSize}`);
+    }
+    configMask |= CONFIG_MASK_HEAP_SIZE;
+    configValues.push(u32le(params.config.heapSize));
+  }
+
+  const ixHeaders: Uint8Array[] = [];
+  const ixPayloads: Uint8Array[] = [];
+  for (const ix of params.instructions) {
+    const pidIdx = indexByB58.get(ix.programId)!;
+    if (pidIdx === 0) throw new Error("Program ID cannot be fee payer in a V2 transaction");
+    if (ix.keys.length > 255) throw new RangeError(`V2 instruction account count ${ix.keys.length} exceeds 255`);
+    const accIdx = new Uint8Array(ix.keys.map((k) => indexByB58.get(k.pubkey)!));
+    ixHeaders.push(concatBytes(new Uint8Array([pidIdx, accIdx.length]), u16le(ix.data.byteLength)));
+    ixPayloads.push(accIdx, ix.data);
+  }
+
+  const messageBytes = concatBytes(
+    new Uint8Array([SOLANA_TX_V2_PREFIX, numRequiredSignatures, numReadonlySigned, numReadonlyUnsigned]),
+    u32le(configMask),
+    blockhash,
+    new Uint8Array([params.instructions.length, metas.length]),
+    ...metas.map((m) => m.pubkey),
+    ...configValues,
+    ...ixHeaders,
+    ...ixPayloads,
+  );
+  const signerPubkeys = metas.slice(0, numRequiredSignatures).map((m) => m.b58);
+  const signerSchemes = signerPubkeys.map((pk) => params.signerSchemes?.[pk] ?? TYPED_SIGNER_SCHEME.ED25519);
+  const totalTypedSigBytes = signerSchemes.reduce<number>((acc, s) => acc + typedSignatureLengthForScheme(s), 0);
+  const wireLen = messageBytes.byteLength + totalTypedSigBytes;
+  if (wireLen > maxWireSize) {
+    throw new Error(`Compiled V2 transaction size ${wireLen} B exceeds ${maxWireSize} B limit`);
+  }
+  return { messageBytes, numRequiredSignatures, signerPubkeys, signerSchemes };
+}
+
+export function serializeV2Transaction(compiled: CompiledV2Message, typedSignatures: Uint8Array[]): Uint8Array {
+  if (typedSignatures.length !== compiled.numRequiredSignatures) {
+    throw new RangeError(`Expected ${compiled.numRequiredSignatures} typed signatures, got ${typedSignatures.length}`);
+  }
+  for (let i = 0; i < typedSignatures.length; i++) {
+    const expectedLen = typedSignatureLengthForScheme(compiled.signerSchemes[i]);
+    if (typedSignatures[i].length !== expectedLen || typedSignatures[i][0] !== compiled.signerSchemes[i]) {
+      throw new RangeError(
+        `Typed signature #${i} mismatch: expected scheme 0x${compiled.signerSchemes[i].toString(16)} (${expectedLen} B), got 0x${typedSignatures[i][0]?.toString(16)} (${typedSignatures[i].length} B)`,
+      );
+    }
+  }
+  return concatBytes(compiled.messageBytes, ...typedSignatures);
+}
+
+/**
+ * Compile and sign a SIMD-0759 Solana Transaction v2 (`0x82`) with Ed25519 and/or ML-DSA-44 signers.
+ * Note: `signature` is the base58 encoding of the first signer's raw signature bytes (`64 B` Ed25519 or `2,420 B` ML-DSA-44)
+ * matching SIMD-0759 §Entry hashing (never assuming a fixed 64-byte signature).
+ */
+export function buildAndSignV2Transaction(params: {
+  feePayer: AnySolanaSigner;
+  extraSigners?: AnySolanaSigner[];
+  recentBlockhash: string;
+  instructions: SolanaInstruction[];
+  config: V1TransactionConfig;
+  maxWireSize?: number;
+  maxAccountLocks?: number;
+}): { wireBytes: Uint8Array; signature: string; rawSignatureBytes: Uint8Array; compiled: CompiledV2Message } {
+  const feeTyped = asTypedSigner(params.feePayer);
+  const byPk = new Map<string, TypedSigner>([[feeTyped.publicKey, feeTyped]]);
+  const signerSchemes: Record<string, TypedSignerScheme> = { [feeTyped.publicKey]: feeTyped.scheme };
+  for (const s of params.extraSigners ?? []) {
+    const t = asTypedSigner(s);
+    byPk.set(t.publicKey, t);
+    signerSchemes[t.publicKey] = t.scheme;
+  }
+  const compiled = compileV2Message({
+    feePayer: feeTyped.publicKey,
+    recentBlockhash: params.recentBlockhash,
+    instructions: params.instructions,
+    config: params.config,
+    signerSchemes,
+    maxWireSize: params.maxWireSize,
+    maxAccountLocks: params.maxAccountLocks,
+  });
+  const typedSigs = compiled.signerPubkeys.map((pk) => {
+    const signer = byPk.get(pk);
+    if (!signer) throw new Error(`Missing typed signer for required account ${pk}`);
+    return signer.signTyped(compiled.messageBytes);
+  });
+  const wireBytes = serializeV2Transaction(compiled, typedSigs);
+  const rawSignatureBytes =
+    compiled.signerSchemes[0] === TYPED_SIGNER_SCHEME.ML_DSA_44
+      ? typedSigs[0].subarray(2 + ML_DSA_44_PK_LEN)
+      : typedSigs[0].subarray(1);
+  return { wireBytes, signature: base58Encode(rawSignatureBytes), rawSignatureBytes, compiled };
+}
+
+export interface ParsedV2Transaction {
+  version: 2;
+  messageBytes: Uint8Array;
+  numRequiredSignatures: number;
+  numReadonlySigned: number;
+  numReadonlyUnsigned: number;
+  configMask: number;
+  recentBlockhash: string;
+  accountKeys: string[];
+  accountKeyBytes: Uint8Array[];
+  typedSignatures: Array<{ scheme: TypedSignerScheme; bytes: Uint8Array; rawSignature: Uint8Array }>;
+}
+
+/**
+ * Parse a SIMD-0759 Solana Transaction v2 (`0x82`) enforcing exact wire boundaries
+ * (rejects unknown schemes, truncated fields, and trailing bytes per SIMD-0759 §Transaction format).
+ */
+export function parseV2Transaction(wireBytes: Uint8Array): ParsedV2Transaction {
+  if (wireBytes.length < 42 || wireBytes[0] !== SOLANA_TX_V2_PREFIX) {
+    throw new Error(`Invalid V2 transaction prefix 0x${wireBytes[0]?.toString(16) ?? "empty"} (expected 0x82)`);
+  }
+  const numRequiredSignatures = wireBytes[1];
+  const numReadonlySigned = wireBytes[2];
+  const numReadonlyUnsigned = wireBytes[3];
+  const dv = new DataView(wireBytes.buffer, wireBytes.byteOffset, wireBytes.byteLength);
+  const configMask = dv.getUint32(4, true);
+  const recentBlockhash = base58Encode(wireBytes.subarray(8, 40));
+  const numInstructions = wireBytes[40];
+  const numAccounts = wireBytes[41];
+  let p = 42;
+
+  const accountKeyBytes: Uint8Array[] = [];
+  const accountKeys: string[] = [];
+  for (let i = 0; i < numAccounts; i++) {
+    if (p + 32 > wireBytes.length) throw new Error("Truncated V2 account list");
+    const k = wireBytes.subarray(p, p + 32);
+    accountKeyBytes.push(k);
+    accountKeys.push(base58Encode(k));
+    p += 32;
+  }
+  // Config values per SIMD-0385 bitmask: bits 0..1 priorityFee (u64 if nonzero), bit 2 CU limit (u32), bit 3 loadedData (u32), bit 4 heap (u32)
+  if ((configMask & CONFIG_MASK_PRIORITY_FEE) !== 0) p += 8;
+  if ((configMask & CONFIG_MASK_COMPUTE_UNIT_LIMIT) !== 0) p += 4;
+  if ((configMask & CONFIG_MASK_LOADED_ACCOUNTS_DATA_SIZE) !== 0) p += 4;
+  if ((configMask & CONFIG_MASK_HEAP_SIZE) !== 0) p += 4;
+
+  const ixLengths: Array<{ accCount: number; dataLen: number }> = [];
+  for (let i = 0; i < numInstructions; i++) {
+    if (p + 4 > wireBytes.length) throw new Error("Truncated V2 instruction header");
+    const accCount = wireBytes[p + 1];
+    const dataLen = dv.getUint16(p + 2, true);
+    ixLengths.push({ accCount, dataLen });
+    p += 4;
+  }
+  for (const ix of ixLengths) {
+    p += ix.accCount + ix.dataLen;
+  }
+  if (p > wireBytes.length) throw new Error("Truncated V2 instruction payloads");
+  const messageBytes = wireBytes.subarray(0, p);
+
+  const typedSignatures: Array<{ scheme: TypedSignerScheme; bytes: Uint8Array; rawSignature: Uint8Array }> = [];
+  for (let i = 0; i < numRequiredSignatures; i++) {
+    if (p >= wireBytes.length) throw new Error(`Missing V2 typed signature #${i}`);
+    const scheme = wireBytes[p];
+    if (scheme !== TYPED_SIGNER_SCHEME.ED25519 && scheme !== TYPED_SIGNER_SCHEME.ML_DSA_44) {
+      throw new Error(`Unknown SIMD-0759 signature scheme 0x${scheme.toString(16)}`);
+    }
+    const len = typedSignatureLengthForScheme(scheme);
+    if (p + len > wireBytes.length) throw new Error(`Truncated V2 typed signature #${i}`);
+    const bytes = wireBytes.subarray(p, p + len);
+    const rawSignature =
+      scheme === TYPED_SIGNER_SCHEME.ML_DSA_44 ? bytes.subarray(2 + ML_DSA_44_PK_LEN) : bytes.subarray(1);
+    typedSignatures.push({ scheme, bytes, rawSignature });
+    p += len;
+  }
+  if (p !== wireBytes.length) {
+    throw new Error(`V2 transaction sanitization failed: ${wireBytes.length - p} trailing byte(s) after TypedSignatures`);
+  }
+  return {
+    version: 2,
+    messageBytes,
+    numRequiredSignatures,
+    numReadonlySigned,
+    numReadonlyUnsigned,
+    configMask,
+    recentBlockhash,
+    accountKeys,
+    accountKeyBytes,
+    typedSignatures,
+  };
+}
+
+/** Parse and cryptographically verify every typed signature on a SIMD-0759 V2 transaction (`0x82`). */
+export function verifyV2Transaction(wireBytes: Uint8Array): { ok: boolean; parsed?: ParsedV2Transaction; error?: string } {
+  try {
+    const parsed = parseV2Transaction(wireBytes);
+    for (let i = 0; i < parsed.numRequiredSignatures; i++) {
+      const check = verifyTypedSignature(
+        parsed.accountKeyBytes[i],
+        parsed.messageBytes,
+        parsed.typedSignatures[i].bytes,
+      );
+      if (!check.ok) {
+        return { ok: false, parsed, error: `Invalid typed signature #${i} (scheme 0x${parsed.typedSignatures[i].scheme.toString(16)})` };
+      }
+    }
+    return { ok: true, parsed };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+}
+
+export interface ProofUploadChunkPlan {
+  txVersion: 1 | 2;
+  maxTxSize: number;
+  signerScheme: TypedSignerScheme;
+  chunk0Max: number;
+  chunkMax: number;
+  tailMax: number;
+  estimatedUploadTxs: number;
+  estimatedTotalTxs: number;
+}
+
+/**
+ * Computes optimal dynamic proof chunking for `0x04 InitOrResetBuf` + `0x05 WriteChunk` + `0x08`/`0x0B` tail
+ * across today's `4,096 B` TxV1, Jan 2027 `8,192 B` (`SIMD-0742`), and Feb 2027 `12,288 B` (`SIMD-0759` ML-DSA-44).
+ *
+ * Because frozen `audren.so` (`program/src/buffers.rs`) enforces ZERO hardcoded chunk-size ceiling,
+ * raising `maxTxSize` automatically halves (8 kB) or cuts by 67% (12 kB) the upload TX count with zero program changes!
+ */
+export function computeProofUploadPlan(params: {
+  totalBytes: number;
+  kind: "transact" | "escrow" | "exit";
+  maxTxSize?: number;
+  txVersion?: 1 | 2;
+  signerScheme?: TypedSignerScheme;
+  includesCreateBuffer?: boolean;
+  hasSetupIxs?: boolean;
+}): ProofUploadChunkPlan {
+  const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
+  const signerScheme = params.signerScheme ?? TYPED_SIGNER_SCHEME.ED25519;
+  const txVersion: 1 | 2 = params.txVersion ?? (signerScheme === TYPED_SIGNER_SCHEME.ML_DSA_44 ? 2 : 1);
+  const sigBytes = txVersion === 2 ? typedSignatureLengthForScheme(signerScheme) : 64;
+  const includesCreateBuf = params.includesCreateBuffer ?? true;
+  const hasSetup = params.hasSetupIxs ?? false;
+
+  // Backwards-compatible conservative defaults for today's 4,096 B Ed25519 Mainnet/Devnet envelope.
+  if (maxTxSize === SOLANA_TX_V1_MAX_SIZE && signerScheme === TYPED_SIGNER_SCHEME.ED25519 && txVersion === 1) {
+    const tailMax = params.kind === "exit" ? (hasSetup ? 500 : 800) : 3_100;
+    const chunk0Max = includesCreateBuf ? 3_150 : 3_300;
+    const chunkMax = 3_400;
+    const remAfter0 = Math.max(0, params.totalBytes - tailMax - chunk0Max);
+    const midChunks = remAfter0 > 0 ? Math.ceil(remAfter0 / chunkMax) : 0;
+    const estimatedUploadTxs = 1 + midChunks;
+    const estimatedTotalTxs = estimatedUploadTxs + (params.kind === "exit" ? 1 : 2);
+    return { txVersion, maxTxSize, signerScheme, chunk0Max, chunkMax, tailMax, estimatedUploadTxs, estimatedTotalTxs };
+  }
+
+  // Exact V1/V2 envelope overhead (hdr 4 + mask 4 + bh 32 + counts 2 + cfg 16 + ix headers + accounts + safety pad):
+  // - 0x05 WriteChunk (3 accounts: payer, buf, pid; 10 B hdr): 170 B + sigBytes (+30 B safety)
+  // - 0x04 InitOrResetBuf (+ optional CreateAccountWithSeed ~175 B): 170 B (+175 B) + sigBytes (+45 B safety)
+  // - 0x08 VerifyAndMintTicket (5 accounts, ~318 B data): ~545 B + sigBytes (+80 B safety)
+  // - 0x0B Exit (14 accounts, 2,358 B data, + optional setup ATAs ~320 B): ~2,950 B (+320 B) + sigBytes (+80 B safety)
+  const chunkMax = maxTxSize - sigBytes - 200;
+  const chunk0Max = maxTxSize - sigBytes - (includesCreateBuf ? 390 : 215);
+  const tailMax =
+    params.kind === "exit"
+      ? Math.max(0, maxTxSize - sigBytes - (hasSetup ? 3_350 : 3_030))
+      : Math.max(0, maxTxSize - sigBytes - 625);
+
+  if (chunkMax < 512) {
+    throw new RangeError(
+      `maxTxSize (${maxTxSize} B) is too small for signer scheme 0x${signerScheme.toString(16)} (${sigBytes} B sig); need >= 8,192 B for ML-DSA-44`,
+    );
+  }
+  const effectiveChunk0 = Math.max(0, chunk0Max);
+  const remAfter0 = Math.max(0, params.totalBytes - tailMax - effectiveChunk0);
+  const midChunks = remAfter0 > 0 ? Math.ceil(remAfter0 / chunkMax) : 0;
+  const estimatedUploadTxs = params.totalBytes <= tailMax && !includesCreateBuf ? 0 : 1 + midChunks;
+  const estimatedTotalTxs = estimatedUploadTxs + (params.kind === "exit" ? 1 : 2);
+  return {
+    txVersion,
+    maxTxSize,
+    signerScheme,
+    chunk0Max: effectiveChunk0,
+    chunkMax,
+    tailMax,
+    estimatedUploadTxs,
+    estimatedTotalTxs,
+  };
 }
 
 /**
@@ -1027,6 +1543,8 @@ export class SolanaRpcClient {
     extraSigners?: Ed25519Signer[];
     instructions: SolanaInstruction[];
     config: V1TransactionConfig;
+    maxWireSize?: number;
+    maxAccountLocks?: number;
     skipPreflight?: boolean;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
@@ -1036,6 +1554,33 @@ export class SolanaRpcClient {
       recentBlockhash: blockhash,
       instructions: params.instructions,
       config: params.config,
+      maxWireSize: params.maxWireSize,
+      maxAccountLocks: params.maxAccountLocks,
+    });
+    const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
+    const conf = await this.confirmTransaction(signature, { commitment: "confirmed" });
+    return { signature, slot: conf.slot, wireBytes };
+  }
+
+  /** Build, sign, send, and confirm a SIMD-0759 Solana Transaction v2 (`0x82`, Ed25519 or ML-DSA-44). */
+  async sendAndConfirmV2(params: {
+    feePayer: AnySolanaSigner;
+    extraSigners?: AnySolanaSigner[];
+    instructions: SolanaInstruction[];
+    config: V1TransactionConfig;
+    maxWireSize?: number;
+    maxAccountLocks?: number;
+    skipPreflight?: boolean;
+  }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
+    const { blockhash } = await this.getLatestBlockhash("confirmed");
+    const { wireBytes } = buildAndSignV2Transaction({
+      feePayer: params.feePayer,
+      extraSigners: params.extraSigners,
+      recentBlockhash: blockhash,
+      instructions: params.instructions,
+      config: params.config,
+      maxWireSize: params.maxWireSize,
+      maxAccountLocks: params.maxAccountLocks,
     });
     const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
     const conf = await this.confirmTransaction(signature, { commitment: "confirmed" });

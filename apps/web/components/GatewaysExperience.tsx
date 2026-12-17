@@ -304,7 +304,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.4.6+).",
+        fix: "Deploy from audren-xyz/gateway (v1.5.0+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -416,7 +416,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>116.50 KiB raw · ~40 KiB gzipped</span>
+                <span>147.83 KiB raw · 50.99 KiB gzipped</span>
               </div>
             </div>
           </div>
