@@ -3,12 +3,15 @@ import { ArrowLeft } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { AUDREN } from "@/lib/protocol";
+import { buildPageMetadata } from "@/lib/metadata";
 import s from "@/components/SubpageShell.module.css";
 
-export const metadata = {
+export const metadata = buildPageMetadata({
   title: "Terms & Protocol Register",
-  description: "Open-source Apache-2.0 license, pre-audit notice, and protocol artifact register for Audren.",
-};
+  description:
+    "Open-source Apache-2.0 license, pre-audit notice, and verified Solana sBPFv3 ELF, WASM prover, SDK, and Gateway artifact register for Audren.",
+  path: "/terms/",
+});
 
 export default function TermsPage() {
   return (

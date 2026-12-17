@@ -1,4 +1,8 @@
 User-agent: *
 Allow: /
 
+# Machine-readable protocol documentation for AI agents and LLMs
+# Summary: https://audren.xyz/llms.txt
+# Complete Reference: https://audren.xyz/llms-full.txt
+
 Sitemap: https://audren.xyz/sitemap.xml

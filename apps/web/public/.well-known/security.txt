@@ -1,4 +1,5 @@
 Contact: https://github.com/audren-xyz/audren/security/advisories/new
+Contact: mailto:security@audren.xyz
 Policy: https://github.com/audren-xyz/audren/blob/main/SECURITY.md
 Preferred-Languages: en
 Canonical: https://audren.xyz/.well-known/security.txt

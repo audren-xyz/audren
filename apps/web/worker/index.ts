@@ -130,6 +130,17 @@ const worker = {
       if (url.pathname.endsWith(".wasm")) {
         headers.set("content-type", "application/wasm");
       }
+    } else if (
+      assetResponse.ok &&
+      (url.pathname === "/llms.txt" ||
+        url.pathname === "/llms-full.txt" ||
+        url.pathname === "/robots.txt" ||
+        url.pathname === "/.well-known/security.txt")
+    ) {
+      headers.set("content-type", "text/plain; charset=utf-8");
+      headers.set("cache-control", "public, max-age=300");
+    } else if (assetResponse.ok && url.pathname === "/manifest.webmanifest") {
+      headers.set("content-type", "application/manifest+json; charset=utf-8");
     }
     return new Response(assetResponse.body, {
       status: assetResponse.status,

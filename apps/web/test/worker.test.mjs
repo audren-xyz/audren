@@ -25,6 +25,12 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
             headers: { "content-type": "application/octet-stream" },
           });
         }
+        if (u.pathname === "/llms.txt" || u.pathname === "/llms-full.txt") {
+          return new Response("# Audren", { status: 200 });
+        }
+        if (u.pathname === "/manifest.webmanifest") {
+          return new Response("{}", { status: 200 });
+        }
         return new Response("Not Found", {
           status: 404,
           headers: { "content-type": "text/plain; charset=utf-8" },
@@ -75,6 +81,16 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     assert.equal(missingWasm.status, 404);
     assert.notEqual(missingWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.notEqual(missingWasm.headers.get("content-type"), "application/wasm");
+
+    // 5. /llms.txt, /llms-full.txt & /manifest.webmanifest receive canonical UTF-8 content-types
+    for (const p of ["/llms.txt", "/llms-full.txt"]) {
+      const r = await worker.fetch(new Request(`https://audren.xyz${p}`), env);
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("content-type"), "text/plain; charset=utf-8");
+    }
+    const man = await worker.fetch(new Request("https://audren.xyz/manifest.webmanifest"), env);
+    assert.equal(man.status, 200);
+    assert.equal(man.headers.get("content-type"), "application/manifest+json; charset=utf-8");
   } finally {
     globalThis.fetch = origFetch;
   }

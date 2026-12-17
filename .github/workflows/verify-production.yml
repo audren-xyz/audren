@@ -18,7 +18,7 @@ jobs:
       - name: Verify all live audren.xyz routes & WASM SHA-256 parity
         run: |
           set -e
-          for route in "/" "/demo/" "/how-it-works/" "/compare/" "/developers/" "/architecture/" "/gateways/" "/faq/" "/privacy/" "/terms/" "/llms.txt" "/llms-full.txt" "/sitemap.xml" "/.well-known/security.txt" "/icon.svg"; do
+          for route in "/" "/demo/" "/how-it-works/" "/compare/" "/developers/" "/architecture/" "/gateways/" "/faq/" "/privacy/" "/terms/" "/llms.txt" "/llms-full.txt" "/robots.txt" "/sitemap.xml" "/manifest.webmanifest" "/.well-known/security.txt" "/icon.svg" "/apple-touch-icon.png" "/og-image.png"; do
             CODE=$(curl -sS -o /dev/null -w "%{http_code}" "https://audren.xyz${route}")
             echo "https://audren.xyz${route} -> HTTP ${CODE}"
             test "$CODE" = "200"

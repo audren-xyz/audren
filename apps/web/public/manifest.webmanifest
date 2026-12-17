@@ -1,0 +1,31 @@
+{
+  "name": "Audren — Post-Quantum Privacy Protocol on Solana",
+  "short_name": "Audren",
+  "description": "Open-source post-quantum privacy protocol on Solana: Shielded Vault (0 B setup SmallWood+GKR), 1-TX Everyday Spending Cards (RFC 8554 LMS_H10), shared-escrow DeFi swaps, and Proof Permissions.",
+  "start_url": "/demo/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f1ea",
+  "theme_color": "#f4f1ea",
+  "lang": "en",
+  "categories": ["finance", "security", "utilities"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

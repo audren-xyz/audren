@@ -1,30 +1,295 @@
-# Audren — Complete Technical Reference (v1.0.0, PROTOCOL_VERSION = 1)
+# Audren — Complete Technical Reference & LLM Metadata (`v1.0.0`, `PROTOCOL_VERSION = 1`)
 
-## 1. Cryptographic Posture (Radical Honesty)
-- **Vault spend soundness:** Pure hash-based SmallWood+GKR (`SW128-DB`, `pow_bits = 20`) over KoalaBear (`p = 2^31 - 2^24 + 1`) `Poseidon2-KB(t=16)`. Zero elliptic curves, zero lattices, zero trusted setup (`0 B` proving key).
-- **Everyday Spending Cards:** Stateful hash-based `RFC 8554 §5.1 LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4` (`1,024` spends/card, `2,496 B` sig, 1 TX, `89k–114k CU`, Solana base fee when self-paid or live Gateway quote at `https://gateway.audren.xyz/v1/quote`, 2-step lost-phone preimage recovery; checkouts are public on Solana while unlinked from the main Vault).
-- **Confidentiality & privacy boundaries:** Hybrid post-quantum IETF Internet-Draft X-Wing (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`) for first-contact handshakes + SHA-256 symmetric stream + 24-bit view-tag Contact Channels (`13 B` repeat memos, `21 B` deposit memos). When a Gateway relay fee is paid in a token on-chain (`fee > 0`), the fee token mint, fee amount, and Gateway fee token account are public on Solana (Sponsored 0-fee relays and Direct Self-Pay avoid that public token-fee leg).
-- **Recovery scope:** Recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweep rights (executing `0x16 EmergencySweepCard` is a signed Solana transaction) directly via Solana `getMultipleAccounts` (zero indexer, zero tx fee for reads; bandwidth/CPU scale with ledger history). An encrypted wallet backup additionally preserves saved outgoing contact channels, receipts, labels, pending operation records, Proof Permissions, and local Card signing counters.
-- **Solana L1 envelope:** Solana validators currently authenticate outer transactions with Ed25519; Audren itself introduces zero elliptic-curve dependencies in spend proofs (hybrid X-Wing first-contact memos pair ML-KEM-768 with X25519) and is ready for native post-quantum Solana signers.
+> Canonical single-file technical specification, wire reference, cryptographic posture, API contract, and integration guide for **Audren** on Solana.
+> - **Website & Live App:** https://audren.xyz · **Summary:** https://audren.xyz/llms.txt
+> - **License:** Apache-2.0 (`github.com/audren-xyz/audren`, `github.com/audren-xyz/gateway`, `github.com/audren-xyz/examples`)
+> - **Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
+> - **Pool `#0` PDA:** `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a`
+> - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet) · `https://devnet-gateway.audren.xyz` (Devnet)
 
-## 2. Canonical Geometry & Verified Artifacts
-- Program ID: `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
-- `audren.so` (sBPFv3): `520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`, `0` curve syscalls
-- `audren_prover.wasm`: `420,792 B`, SHA-256 `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999`, `0 B` proving key
-- Commitment tree: Depth `31` (`536,870,912` 4-leaf bundles = `14.7 years` at `100,000` ops/day)
-- Nullifier Indexed Merkle Tree (IMT): Depth `30` (`1,073,741,824` nullifiers; zero per-spend nullifier accounts)
-- Escrows: `16` sharded system-owned escrow PDAs (`audren_escrow` shards `0..16`)
-- PDA Seeds: `audren_pool`, `audren_ledger`, `audren_kem`, `audren_guard`, `audren_kem_key`, `audren_card`, `audren_ticket`, `audren_vault`, `audren_escrow`, `audren_unwrap`, `audren_sink`, `audren_drain`
-- Account Magics: `AUDRPOOL`, `AUDRLEDG`, `AUDRKEMP`, `AUDRGRD0`, `AUDRKREG`, `AUDRCARD`, `AUDRPBUF`, `AUDRCBUF`, `AUDRTCKT`
-- Domain Separators: `audren/pq/*`
-- Instructions: 22 contiguous tags `0x01..=0x16` (fail-closed `7000 InvalidInstruction`)
-- Errors: `AudrenError` codes `7000..=7047`
+---
 
-## 3. SDKs & Gateway
-- TypeScript: `@audren-xyz/sdk@1.10.8` (optional — `.`, `/prover`, `/idl`, `/worker`, dynamic wallet & pool asset discovery for any SPL/Token-2022 mint, zero-gateway Direct Self-Pay Vault executor, warm incremental `gMA` sync, Intelligent Payment Planner, One-Way Escrow Payouts, Contact-Channel Reuse, Encrypted Vault Backup, Mode 1 Post-Spend Receipts, Proof Permissions `audren-permission/v1`; raw Solana RPC + published Codama/Anchor IDLs also supported with zero SDK and zero Gateway)
-- Rust: `audren-client@1.0.0`, `audren-core@1.0.0`, `audren-stark-core@1.0.0`, `audren-prover@1.0.0`, `#![no_std]` `audren-cpi@1.0.0`
-- Swift (iOS/macOS): `AudrenSDK` via UniFFI `0.32.2`
-- Kotlin (Android/JVM): `xyz.audren.sdk` (`1.0.0`) via UniFFI `0.32.2`
-- Standalone Gateway: `audren-gateway/v1` (`/v1/info`, `/v1/health`, `/v1/quote`, `/v1/witness`, `/v1/relay/vault`, `/v1/relay/card`, `/v1/operations/:id`) running on Cloudflare Workers (`116.50 KiB` raw / `~40 KiB` gzipped, zero database, zero manual ATAs/buffers, any-mint SPL/Token-2022 TLV inspection & auto-ATA creation) or Node 22+.
-- Proof Permissions (`audren-permission/v1` + `audren-permission-presentation/v1`): Cryptographically domain-separated Mode 3 disclosures (`audren/pq/disclose_perm/v1|`) separating snapshot time, proof expiration, and permission duration across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) with zero Solana transactions per disclosure and direct on-chain `PoolState` + `SysvarC1ock` RPC verification (zero Gateway required).
-- Live Endpoints: Web App & Sandbox `https://audren.xyz` · Mainnet Gateway `https://gateway.audren.xyz` · Devnet Gateway `https://devnet-gateway.audren.xyz` · Pool `#0` PDA `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a` (Mainnet slot `481823051`).
+## 1. Protocol Overview & Neutrality Principle
+
+Audren is an open-source, non-custodial, post-quantum privacy protocol on Solana built around **three independent capabilities** derived deterministically from a single 32-byte recovery seed:
+
+1. **Shielded Vault** — Private balances, private transfers (up to 3 outputs per proof), private DeFi swaps & CPI via 16 sharded escrows (`0x0A ExecViaEscrow`), and whole-note withdrawals (`0x0B Exit`), supporting native SOL, Classic SPL, and Token-2022 (including `TransferFeeConfig` mints). Spend soundness uses pure hash-based `SmallWood+GKR` (`0 B` trusted setup, zero elliptic curves, zero lattices).
+2. **Everyday Spending Cards** — Separate capped pocket balances authorized by stateful hash-based `RFC 8554 §5.1 LMS_SHA256_M32_H10` one-time signatures (`1,024` spends/card, `2,496 B` signature, **1 Solana transaction**, `89k–114k CU`) for Classic SPL tokens, with 2-step lost-phone preimage recovery (`0x16 EmergencySweepCard`) back into the Vault.
+3. **Proof Permissions (`audren-permission/v1`)** — Scoped, expiring, scheduled, historical, recurring, limited-use, recipient-bound, purpose-bound, and revocable proofs of holdings & payment receipts with **zero Solana transactions** per disclosure and direct RPC verification against Solana's `PoolState` + `SysvarC1ock` (no Gateway required, no permanent viewing key shared).
+
+### Protocol Neutrality (No Lock-In)
+- **Zero mandatory SDK:** Every instruction, account layout, seed, error code, and domain separator is defined in `crates/audren-core/src/lib.rs`, `idl/audren.anchor.json`, `idl/audren.codama.json`, and `docs/WIRE_STABILITY.md`. Any client can interact using raw Solana RPC and transactions.
+- **Zero mandatory Gateway:** Users and integrators can always submit directly on Solana (**Direct Self-Pay**) or run their own independent Gateway (`audren-gateway/v1`) with zero external database.
+- **Zero mandatory Indexer:** All ledger commitments, nullifiers, and encrypted memos live in compact `10,240 B` pages (`CompactLedgerPage` and `KemPage`) readable directly via standard Solana JSON-RPC `getMultipleAccounts` (`gMA`).
+
+---
+
+## 2. Cryptographic Posture (Radical Honesty)
+
+### 2.1 Quantum Security Matrix
+
+| Layer | Primitive | Posture | Concrete Parameters & Notes |
+|---|---|---|---|
+| Note ownership & nullifiers | `Poseidon2-KB(t=16)` over KoalaBear (`p = 2^31 - 2^24 + 1 = 0x7F000001`) | **Post-Quantum** | Pure hash-based key derivation, stealth addresses, commitments, and nullifiers. Zero elliptic curves. |
+| Shielded Vault spend soundness | `SmallWood+GKR` (`SW128-DB`, `pow_bits = 20`) | **Post-Quantum** | Pure hash-based polynomial commitments & GKR sumcheck (`95 <= 96` packed lanes for Depth-31). **`0 B` proving key**, zero trusted setup ceremony, zero curves, zero lattices. |
+| Everyday Spending Cards | `RFC 8554 §5.1 LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4` | **Post-Quantum** | Stateful hash-based one-time signatures (`1,024` spends/card, `2,496 B` sig = `2,176 B` LMOTS + `320 B` path, `1` Solana TX, `89k–114k CU`). Permanent tombstone (`next_q = 1024`) on close. |
+| First-contact recipient memos | IETF Internet-Draft X-Wing (`draft-connolly-cfrg-xwing-kem-11`) | **Hybrid PQ** | Hybrid `ML-KEM-768 + X25519` (`1,216 B` pk, `1,120 B` ct, `32 B` shared secret; Internet-Draft, not yet an RFC). Protects recorded first-contact memos against harvest-now, decrypt-later attacks. |
+| Repeat contacts & self-memos | `SHA-256` symmetric stream + `24-bit` (`3 B`) view tag | **Post-Quantum** | Derives fresh `13 B` transact memos (`21 B` deposit memos) with `0 B` extra KEM per repeat payment; `24-bit` tag skips `99.999994%` (`1 - 2^-24`) of unrelated memos. |
+| Nullifier non-membership | Depth-30 `SHA-256` Indexed Merkle Tree (IMT) | **Post-Quantum** | `1,073,741,824` nullifier slots; `1,040 B` witness each (`2,080 B` pair); zero per-spend nullifier accounts. |
+| Solana outer transaction envelope | Solana Ed25519 signature | **Solana L1** | Solana validators currently authenticate outer transactions with Ed25519 until L1 activates native PQ signers. Audren introduces zero elliptic-curve dependencies in spend proofs (`audren.so` uses `0` curve syscalls). |
+
+### 2.2 Privacy Boundaries Across All 6 Execution Modes
+1. **Direct Self-Pay Vault Transfer (local signer CLI/SDK):** Your local signer is the public Solana SOL fee payer; sender note, recipient, token mint, and transfer amount stay hidden inside the pool with zero public token-fee leg.
+2. **Direct Self-Pay Vault Transfer (hosted browser injected wallet, e.g. Phantom/Solflare):** Your connected wallet signs one public SOL funding transfer to a temporary local signer that pays proof-upload and settlement fees (sweeping unused SOL back afterward); sender note, recipient, token mint, and amount inside the pool stay hidden with zero token-fee leg.
+3. **Token-Fee Gateway Vault Transfer (`fee > 0`):** The Gateway is the public SOL fee payer; sender, recipient, and transfer amount stay hidden, while the **fee token mint, fee amount, and Gateway fee token account are public on Solana**.
+4. **Sponsored Gateway Vault Transfer (`fee = 0`):** The Gateway pays SOL fees with `fee = 0`, avoiding any public token-fee transfer leg.
+5. **Everyday Spending Card (`0x13 CardPay`, `0x14 CardSwap`):** Checkouts are **public on Solana** (amount, token, Card PDA, merchant/router), while remaining cryptographically unlinked from your main Vault balance once funded via private escrow.
+6. **Deposits (`0x02`), Full Exits (`0x0B`), & DeFi Escrow (`0x0A ExecViaEscrow`):** Entry/exit amounts, escrow shard (`0..16`), DEX router, and swap token pair/amounts are public on Solana; cryptographic note linkage stays hidden, though timing and exact-amount patterns can still correlate adjacent public actions. Any RPC node or Gateway sees client IP and request timing unless accessed over VPN/Tor/self-hosted infrastructure.
+
+### 2.3 Recovery Scope & Pre-Audit Notice
+- **Recovery seed alone (`32 B`):** Deterministically re-derives Vault spend/view keys and Spending Card sweep rights, scans `CompactLedgerPage` + `KemPage` directly via Solana RPC `getMultipleAccounts` (zero indexer, zero tx fee for reads; bandwidth/CPU scale with ledger history), and restores spendable Vault balances and spent marks. Sweeping an unused Spending Card back into the Vault (`0x16 EmergencySweepCard`) is a signed Solana transaction.
+- **Encrypted wallet backup (optional):** Additionally preserves saved outgoing contact channels (so repeat sends stay `0 B` KEM), payment receipts, contact labels, pending operation records, active Proof Permissions, and local Card signing counters.
+- **Pre-audit notice:** Audren is open-source Apache-2.0 software provided as-is without warranty and is currently pre-audit.
+
+---
+
+## 3. Canonical Program Identity, Verified Digests & Live Receipts
+
+| Artifact | Identifier / Path | Size | SHA-256 / Detail |
+|---|---|---:|---|
+| Program ID | `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` | — | Shared on Solana Mainnet (slot `481823051`, ProgramData `5WUt7FmjohiAXLtX1RvBnn3huKmabbHFZA1MdoZSunZE`) & Devnet |
+| On-chain sBPFv3 ELF | `target/deploy/audren.so` | `520,840 B` | `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70` (`0` curve syscalls; Agave `4.3.0`, platform-tools `v1.57`, `--arch v3`) |
+| Browser/Node WASM Prover | `apps/web/public/wasm/audren_prover.wasm` (mirror: `packages/sdk/wasm/audren_prover.wasm`) | `420,792 B` | `d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999` (`0 B` setup; Rust `1.97.1` `aarch64-apple-darwin` canonical build verified bit-for-bit on `macos-15` CI; Linux `x86_64` verified bit-for-bit on `SmallWood+GKR` proof output in CI) |
+| Proving Key | Transparent (`SmallWood+GKR`) | `0 B` | Zero ceremony / `.pk` / `.upk` files |
+| Pool `#0` PDA | `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a` | `8,384 B` | Seed `["audren_pool"]` |
+| Anchor & Codama IDLs | `idl/audren.anchor.json` · `idl/audren.codama.json` | — | `22` instructions, `9` accounts, `12` PDA seeds, `25` errors (enforced by `idl/verify-idl.py`) |
+| Test Vectors | `spec/test-vectors.json` | — | `audren-test-vectors/v1` (verified across Rust, UniFFI, TypeScript, Swift, Kotlin) |
+
+### Verifying On-Chain Program Bytes (`solana program dump`)
+- **Devnet (`-ud`):** `520,840 B` raw dump (`0 B` trailing pad), direct SHA-256 match `0ba9079a...`.
+- **Mainnet (`-um`):** `560,000 B` raw dump (`2ca861569031809c0afad0de4ef1ca53cbdb6c878ee30176bb4dd81968491cf4`) = exact `520,840 B` canonical ELF (`0ba9079a...`) + `39,160` trailing `0x00` bytes.
+
+### Verified Live Mainnet Receipts
+- Deploy (`520,840 B`, slot `481823051`): `2joGRgEvbEbARPKiyDktPwMaXqyeYKsdPRNF7aNBhrE5cBPENLZ1MxFzXgnGy9BXyqD7LU9wBAoPmymct7JcxABP`
+- `0x01 InitPool` (slot `481823114`): `22LvZg2KJgaVQCdGCxCvPaR72cgzJifzZTEFhBujtCYgeSGDkMCDRZY8EEkr8QnQknBRRrfHGWD6ju4pM3eZS4zb`
+- `0x02 Deposit` (`0.03 SOL`): `5ZRd4MZiKjfE5ijsPwx5wgTKi6NiowD1yaXZ27fGidwKhh5RRwehYYVKyJ2A7GwpVcNmjDMUX3CAa9pvdHizK57W`
+- Gateway-relayed `0x09 Transact` (10 txs via `gateway.audren.xyz`): `5J57GstKAXXKMs8ZPDRCMWAXtRxbjEPYhVq5bEDRxbG9M9EhReagoQFUQjKx9iLvwoeX5493T496ewHBh3BK4SYg`
+- Live Jupiter Swap `SOL -> USDC` (`0x0A ExecViaEscrow`, `0.014749496 SOL -> 0.831324 USDC`): `2AWpa6oCxATF8p6TTowJYWXpgq3wHVPuBv7Z2hYAGt9p5RW1Yw31qHEda1SWQUBpSBLnBV9ZGGAMuW2AFbpNyYSH`
+- `0x12 InitCard` (PDA `Cy3bRCHz4AunVKZqSEWyy8Gvr3Cgy6RbavZNWhWa3oBx`): `3BthznWQrnHL3XFqinZRm9V7zJYY48GHv2VSkZSyu5yKMLxWQ2xZ2xbqx8ugMrrui53VHkmNJNxdPjqeyaSvnH7w`
+- Gateway-relayed `0x13 CardPay` (`0.001 SOL` 1-TX `LMS_H10`): `5QQTE7W98eNpCpJX9mCrWc8sGMCykqwsiEehFLS3TVmxZZcThyCwNwBYTm3e7qo8nASmkcxU9ojctYaJRYKRde8c`
+- `0x15 CardSweepClose` (`0.003 SOL` returned + tombstoned): `4qRpg7jF6mbFCqVucAtA3npyB3XiGP8mSzAX826UWFBCFXWSttZPcSQSeT9gKLK9Kj8wFSjiKnhFGpUT8VAnxDkL`
+- Gateway-sponsored `0x0B Exit` (atomic WSOL unwrap to 0-SOL address): `5dqgqJDg7saziaCMPiNtSGBtGC6XLr6T4FnoRP5GXtyLaWi882uYqHm3DFEUTjTgN7orJaDqUGCTBewykNxyR5ce`
+
+---
+
+## 4. State Geometry, 12 PDA Seeds & 9 Account Layouts (`crates/audren-core/src/lib.rs`)
+
+### 4.1 Core Tree & Window Constants
+- `TREE_DEPTH = 31` (`2^31 = 2,147,483,648` leaves = `536,870,912` 4-leaf bundles = `14.7 years` at `100,000` Vault ops/day)
+- `IMT_DEPTH = 30` (`2^30 = 1,073,741,824` nullifiers; `IMT_WITNESS_LEN = 1,040 B` each = `low_idx(8) + low_val(32) + low_next_val(32) + low_next_idx(8) + 30*32`)
+- `GlobalRootHistory`: `HOT_RING_CAP = 64` + `MATURE_RING_CAP = 128` (`MATURE_BUCKET_SLOTS = 24`; `~10.94 min` at `4.68 slots/s`)
+- `TICKET_EXPIRY_SLOTS = 300` (slot-enforced; typically `~60–120 s` depending on cluster slot time)
+- `NUM_ESCROW_SHARDS = 16` (`0..16`)
+- `VAULT_GUARD_WINDOW_SLOTS = 150` (fixed `150`-slot window; `win_used` resets to `0` once `current_slot >= window_start_slot + 150`)
+- `MAX_EMERGENCY_RELAYER_TIP = 10_000` lamports (`0.00001 SOL`)
+- `PAGE_LEN = 10_240 B`, `PAGE_HDR_LEN = 16 B`, `PAGE_PREOPEN_CURSOR_THRESHOLD = 16 + (10_224 * 3) / 4 = 7,684` (`75%` of payload = `7,668 B`)
+
+### 4.2 All 12 Canonical PDA Seeds
+1. `["audren_pool"]` -> `PoolState` (`8,384 B`)
+2. `["audren_ledger", seq_le_u32]` -> `CompactLedgerPage` (`10,240 B`)
+3. `["audren_kem", seq_le_u32]` -> `KemPage` (`10,240 B`)
+4. `["audren_guard", mint_32]` -> `VaultGuard` (`48 B`)
+5. `["audren_kem_key", kem_id_32]` -> `KemKeyRegistry` (`1,224 B`)
+6. `["audren_card", lms_root_32, lms_i_16, rec_hash_32]` -> `CardState` (`128 B`)
+7. `["audren_ticket", payer_32, nonce_le_u64]` -> `VerifiedTicket` (`360 B`)
+8. `["audren_vault"]` -> Vault custody authority signer PDA (`0 B`)
+9. `["audren_escrow", shard_u8]` -> DeFi escrow shard signer PDA (`0 B`, `shard` in `0..16`)
+10. `["audren_unwrap", nf0_32]` -> Transient atomic WSOL unwrap PDA
+11. `["audren_sink"]` -> Protocol SOL sink PDA (`0 B`)
+12. `["audren_drain"]` -> Protocol drain/fee PDA (`0 B`)
+
+### 4.3 All 9 Account Layouts & Exact Byte Offsets
+- **`PoolState` (`AUDRPOOL`, `8,384 B`):**
+  `[0..8]` magic, `[8]` protocol_version (`1`), `[9]` pool_bump, `[10]` vault_bump, `[11]` drain_bump, `[12]` sink_bump, `[13]` paused (`0/1/2`), `[14]` tl_kind, `[16..24]` `next_bundle_idx: u64`, `[24..56]` `cm_root`, `[56..60]` `hot_head: u32`, `[60..64]` `mature_head: u32`, `[64..72]` `mature_bucket: u64`, `[72..104]` `nf_root`, `[104..112]` `nf_next: u64`, `[112..116]` `ledger_seq: u32`, `[116..120]` `kem_seq: u32`, `[120..124]` `active_guards: u32`, `[128..160]` `authority`, `[160..192]` `pending_authority`, `[192..224]` `guardian`, `[224..232]` `authority_epoch: u64`, `[232..240]` `guardian_epoch: u64`, `[240..248]` `tl_delay: u64`, `[248..256]` `tl_eta: u64`, `[256..288]` `tl_hash`, `[288..1280]` `cm_frontier` (`31 × 32 B`), `[1280..2240]` `nf_frontier` (`30 × 32 B`), `[2240..4288]` `hot_ring` (`64 × 32 B`), `[4288..8384]` `mature_ring` (`128 × 32 B`).
+- **`CompactLedgerPage` (`AUDRLEDG`, `10,240 B`):** `[0..8]` magic, `[8..12]` `seq: u32`, `[12..16]` `cursor: u32`, `[16..cursor]` `u16` LE length-prefixed records:
+  - `kind = 0x01` (**Deposit**): `1 B kind + 32 B cm0 + 21 B memo = 54 B` (`56 B` framed; `182` per page).
+  - `kind = 0x02` (**Transact / ExecViaEscrow**): `1 B kind + 1 B packed(n_out | (n_kem << 2)) + 64 B (nf0 || nf1) + n_out * 32 B cms + n_out * 13 B memos` (`111 B` 1-out [`113 B` framed; `90`/page], `156 B` 2-out [`158 B` framed; `64`/page], `201 B` 3-out [`203 B` framed; `50`/page]).
+  - `kind = 0x03` (**Exit**): `1 B kind + 64 B (nf0 || nf1) = 65 B` (`67 B` framed; `152` per page).
+- **`KemPage` (`AUDRKEMP`, `10,240 B`):** `[0..8]` magic, `[8..12]` `seq: u32`, `[12..16]` `cursor: u32`, `[16..cursor]` `u16` LE length-prefixed KEM records (`8 B bidx + 1 B slot + 1,120 B X-Wing ct = 1,129 B`, `1,131 B` framed; `9` per page).
+- **`VaultGuard` (`AUDRGRD0`, `48 B`):** `[0..8]` magic, `[8]` bump, `[16..24]` `max_single_tx: u64`, `[24..32]` `window_cap: u64`, `[32..40]` `window_used: u64`, `[40..48]` `window_start_slot: u64`.
+- **`KemKeyRegistry` (`AUDRKREG`, `1,224 B`):** `[0..8]` magic, `[8..1224]` `1,216 B` X-Wing public key.
+- **`CardState` (`AUDRCARD`, `128 B`):** `[0..8]` magic, `[8..40]` `lms_root`, `[40..56]` `lms_i`, `[56..60]` `next_q: u32` LE (monotonic counter, tombstoned to `1024`), `[60]` bump, `[72..104]` `rec_hash` (SHA-256 recovery preimage hash). No bitmap exists in `CardState`.
+- **`ProofBuffer` (`AUDRPBUF`, `36,048 B`):** `48 B` header + `36,000 B` proof/aux payload (refundable Solana rent).
+- **`CommittedProofBuffer` (`AUDRCBUF`, `36,432 B`):** `432 B` header (`48 B` base + `12 × 32 B` chunk SHA-256 commitments) + `36,000 B` payload.
+- **`VerifiedTicket` (`AUDRTCKT`, `360 B`):** `[0..8]` magic, `[8..40]` owner, `[40..48]` expiry_slot, `[48..80]` `auth_exec`, `[80..352]` `pub_inputs` (`272 B`).
+
+---
+
+## 5. All 22 Contiguous Instructions (`0x01..=0x16`), Proof Modes & Flags
+
+Unrecognized instruction tags outside `0x01..=0x16` fail closed with `7000 (InvalidInstruction)`.
+
+| Tag | Name | Lane | Measured / Typical CU | `CU_LIMIT_*` | Purpose |
+|---|---|---|---:|---:|---|
+| `0x01` | `InitPool` | Governance | `~35k` | `80,000` | Initialize singleton `8,384 B` `PoolState` (`Pool #0`). |
+| `0x02` | `Deposit` | Vault | `145k–229k` | `250,000` | 1-TX shield of native SOL, Classic SPL, or Token-2022 (`flags`: `0x01` NATIVE_SOL, `0x02` NEXT_LEDGER, `0x04` HAS_KEM, `0x08` NEXT_KEM, `0x10` SEPARATE_RENT_PAYER, `0x20` DYNAMIC_MEMO, `0x40` TOKEN_2022). |
+| `0x03` | `OpenPage` | Vault | `~28k` | `40,000` | Permissionlessly pre-open `CompactLedgerPage` (`kind=0`) or `KemPage` (`kind=1`) at `>= 75%` cursor fill. |
+| `0x04` | `InitOrResetBuf` | Proof Buffer | `~24k` | — | Create or reset reusable `36,048 B` `ProofBuffer`. |
+| `0x05` | `WriteChunk` | Proof Buffer | `~12k` | `15,000` | Upload proof chunk (up to `3,600 B`/tx) into `ProofBuffer`. |
+| `0x06` | `InitCommittedBuf` | Proof Buffer | `~25k` | — | Initialize SHA-256 chunk-committed `36,432 B` `CommittedProofBuffer`. |
+| `0x07` | `WriteCommittedChunk` | Proof Buffer | `~18k` | `15,000` | Upload hash-verified chunk with deduplication. |
+| `0x08` | `VerifyAndMintTicket` | Vault | `1,075,122` | `1,250,000` | Verify `SmallWood+GKR` proof (`mode` in `2 | 3 | 4`; `0, 1` rejected with `7000`) & mint `360 B` `VerifiedTicket` (`<= 300` slots). Flags: `0x80` KEEP_BUFFER_OPEN, `0x40` HAS_AUX. |
+| `0x09` | `Transact` | Vault | `214k–223k` | `260,000` | Consume `VerifiedTicket`, insert 2 IMT nullifiers, emit `1..3` shielded outputs (`n_out > n_kem` when `n_kem > 0`; slot 0 = private change). Flags: `0x01` NEXT_LEDGER, `0x02` NEXT_KEM, `0x04` HAS_FEE, `0x08` TOKEN_2022_FEE. |
+| `0x0A` | `ExecViaEscrow` | DeFi | `217k–284k` | `300,000`+ | Consume `VerifiedTicket`, insert nullifiers before CPI, execute arbitrary router CPI (`>= 22` accounts, `>= 1` `routerAccount`) via escrow shard `0..16`, re-shield or pay out exact delta. Flags: `0x01` IS_PUBLIC_OUT, `0x02` OUT_KEM_CAPSULE, `0x04` HAS_FEE, `0x08` FEE_ON_OUTPUT, `0x10` REFUND_LEFTOVER, `0x20` ZERO_OUTPUT, `0x40` NATIVE_SOL_IN, `0x80` NATIVE_SOL_OUT; `flags2`: `0x01` NEXT_LEDGER, `0x02` NEXT_KEM, `0x80` KEEP_BUF_OPEN. |
+| `0x0B` | `Exit` | Vault | `1,126,082` | `1,350,000` | Fused proof verify + whole-note withdrawal with optional atomic WSOL unwrap (`0x40`). Stays open during `PAUSE_SOFT = 1` within `VaultGuard` caps. Flags: `0x08` HAS_FEE, `0x10` NEXT_LEDGER, `0x20` TOKEN_2022, `0x40` UNWRAP_SOL. |
+| `0x0C` | `CloseProofBuf` | Proof Buffer | `~14k` | — | Close unused proof buffer and reclaim 100% of SOL rent. |
+| `0x0D` | `CloseTicket` | Proof Buffer | `~12k` | — | Reclaim rent from expired `VerifiedTicket` after `300` slots. |
+| `0x0E` | `RegisterKemKey` | Vault | `~22k` | `25,000` | Publish `1,216 B` X-Wing public key in `KemKeyRegistry` PDA to enable short `aud1…` compact addresses. |
+| `0x0F` | `InitVaultGuard` | Governance | `~24k` | — | Initialize per-mint `48 B` `VaultGuard` (`max_single_tx`, fixed 150-slot `window_cap`). |
+| `0x10` | `SetPaused` | Governance | `~18k` | — | `PoolGuardian` can escalate to any higher pause state (`0 -> 1`, `0 -> 2`, `1 -> 2`); only authority can lower/unpause. |
+| `0x11` | `UpdatePool` | Governance | `~25k` | — | Actions `1..8`: `1` ProposeAuthority, `2` AcceptAuthority, `3` RenounceAuthority (blocked by `7042` if `active_guards > 0`), `4` SetGuardian, `5` SetVaultGuard, `6` SetTimelockDelay, `7` QueueTimelock (`tl_kind` `1..6`), `8` CancelTimelock. |
+| `0x12` | `InitCard` | Spending Card | `~42k` | — | Initialize `128 B` `CardState` PDA (`lms_root`, `lms_i`, `rec_hash`; Classic SPL). |
+| `0x13` | `CardPay` | Spending Card | `89k–114k` | `150,000` | 1-TX Classic SPL payment authorized by `2,496 B` `LMS_H10` signature. No on-chain relayer token fee leg. |
+| `0x14` | `CardSwap` | Spending Card | `102k–116k` | `180,000`+ | 1-TX Classic SPL card swap via external router (`>= 7` accounts, `>= 1` `routerAccount`, ~92% CU free for DEX). |
+| `0x15` | `CardSweepClose` | Spending Card | `~125k` | `260,000` | Sweep remaining card balance privately into Vault & permanently tombstone `CardState` (`next_q = 1024`). Blocked during `PAUSE_SOFT = 1`. |
+| `0x16` | `EmergencySweepCard` | Spending Card | `~130k` | `260,000` | Lost-phone recovery using recovery preimage; sweeps card back to Vault & tombstones card. Stays open during `PAUSE_SOFT = 1` (Classic SPL; no `VaultGuard` check). |
+
+### Proof Modes & Transaction Wire Envelope
+- **On-chain accepted proof modes (`0x08`, `0x0B`):** `2` (`SW128_DB`), `3` (`SW160_DB`), `4` (`SW128_N16_DB`). Offline modes `0` and `1` are rejected on-chain with `7000`.
+- **Solana Transaction v1 (`0x81`, SIMD-0385, `4,096 B`):** Required for multi-kilobyte instructions (`Transact`, `ExecViaEscrow`, `Exit`, `CardPay`, `CardSwap`, `CardSweepClose`, `RegisterKemKey`). Compact operations (`InitPool`, `Deposit` without KEM, `OpenPage`, `InitCard`, `EmergencySweepCard`) fit in Legacy (`1,232 B`) or v1 (`4,096 B`).
+
+---
+
+## 6. All 25 Canonical `AudrenError` Codes (`7000..=7047`)
+
+| Code | Name | Meaning |
+|---:|---|---|
+| `7000` | `InvalidInstruction` | Unrecognized tag outside `0x01..=0x16` or unsupported on-chain proof mode (`!= 2, 3, 4`). |
+| `7001` | `Unauthorized` | Missing or wrong signer/authority/guardian/owner. |
+| `7002` | `InvalidAccountOrData` | Wrong account magic, length, PDA derivation, owner, or non-canonical KoalaBear field limb (`>= 0x7F000001`). |
+| `7010` | `InvalidPublicInputs` | Malformed or mismatched `272 B` public inputs. |
+| `7011` | `ProofVerifyFailed` | `SmallWood+GKR` proof verification failed. |
+| `7020` | `RootNotFound` | Commitment root not present in live `PoolState` or `192`-root `GlobalRootHistory`. |
+| `7021` | `NullifierAlreadySpent` | Double-spend attempt; nullifier already exists in Depth-30 IMT. |
+| `7022` | `InvalidImtWitness` | Invalid `1,040 B` Depth-30 IMT non-membership witness. |
+| `7023` | `TreeFull` | Depth-31 commitment tree or Depth-30 IMT capacity exhausted. |
+| `7030` | `InvalidTicket` | Missing, wrong-owner, wrong-executor, or already-consumed `VerifiedTicket`. |
+| `7031` | `TicketExpired` | Current slot exceeded `VerifiedTicket.expiry_slot` (`> 300` slots). |
+| `7032` | `ChunkHashMismatch` | Committed buffer chunk SHA-256 digest mismatch. |
+| `7033` | `ChunkDuplicate` | Committed buffer chunk index already written. |
+| `7034` | `ContextHashMismatch` | Settlement accounts/outputs/fee/router hash does not match proof `ctx_hash`. |
+| `7035` | `SlippageOrDustViolation` | Swap output below `min_out` or invalid dust/delta mismatch. |
+| `7036` | `UnsupportedMintOrAliasing` | Blocked mint extension (`PermanentDelegate`/`NonTransferable`/`CpiGuard`), aliased custody account, or blocked PDA in `router_accounts`. |
+| `7037` | `VaultGuardRequiredOrExceeded` | Missing `VaultGuard` or outflow exceeds `max_single_tx` or fixed `150`-slot `window_cap`. |
+| `7038` | `PageRolloverAccountRequired` | Active page full and next `CompactLedgerPage`/`KemPage` account was not passed. |
+| `7039` | `PageNotReadyToPreopen` | `0x03 OpenPage` called before active page reached `75%` payload fill (`7,668 B`). |
+| `7040` | `PoolPaused` | Operation blocked by active `PAUSE_SOFT = 1` or `PAUSE_HARD_FREEZE = 2`. |
+| `7041` | `TimelockNotReady` | Queued `UpdatePool` action has not reached `tl_eta`. |
+| `7042` | `ActiveGuardsBlockRenounce` | Cannot renounce authority while finite `VaultGuard` caps remain active (`active_guards > 0`). |
+| `7045` | `InvalidLmsSignature` | Invalid `RFC 8554 §5.1 LMS_SHA256_M32_H10` signature. |
+| `7046` | `LmsIndexReplayed` | Card index `q < CardState.next_q` or card exhausted/tombstoned (`>= 1024`). |
+| `7047` | `InvalidRecoveryPreimage` | Emergency card recovery preimage does not hash to `CardState.rec_hash`. |
+
+---
+
+## 7. Addresses, Field Encoding, Domain Separators & Memos
+
+- **Bech32m (BIP-350) Address HRPs (payload version `0x01`):**
+  - `aud1…` (`HRP = "aud"`): Compact shielded address (`spend_pk` + `kem_id`; requires `KemKeyRegistry` lookup for first-contact X-Wing key).
+  - `audpq1…` (`HRP = "audpq"`): Full self-contained PQ address embedding `spend_pk` + `1,216 B` X-Wing public key (zero registry lookup needed).
+  - `audb1…` (`HRP = "audb"`): Portable bearer note payload.
+- **KoalaBear Canonical Limbs:** Prime `p = 2^31 - 2^24 + 1 = 0x7F000001`. Every `u32` little-endian limb in `stealth_pk` (8 limbs = `32 B`) and `blind4` (4 limbs = `16 B`) MUST satisfy `limb < 0x7F000001`; non-canonical words fail with `7002`.
+- **Canonical Domain Separators (`audren/pq/*`):** `asset_kb|`, `imt_leaf|`, `imt_node|`, `kem_id|`, `self_ss|`, `xwing_seed|`, `spend_sk|`, `chan|`, `chan_vt|`, `dep_vt|`, `dep_pad|`, `dep_eph|`, `dep_bl4|`, `tx_vt|`, `tx_pad|`, `tx_eph|`, `tx_rawbl|`, `ctx_tx|`, `ctx_escrow|`, `ctx_exit|`, `ctx_exit_sol|`, `card_pay|`, `card_swap|`, `card_sweep|`, `rec_close|`, `rec_sweep|`, `rec_eph_t|`, `rec_bl_t|`, `rec_eph_r|`, `rec_bl_r|`, `rec_pad_t|`, `rec_pad_r|`, plus Proof Permissions `audren/pq/disclose_perm/v1|`.
+- **X-Wing Constant Label:** `[0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]` (`\./^\`).
+- **Memos:** Deposit self-memo = `21 B` (`3 B vt + 8 B dep_nonce + 8 B enc_amt + 2 B enc_mtag`); Transact memo = `13 B` (`3 B vt + 8 B enc_amt + 2 B enc_mtag`).
+
+---
+
+## 8. Proof Permissions (`audren-permission/v1`) & Selective Disclosure
+
+- **Three Selective Disclosure Modes:**
+  - **Mode 1 (Payment Receipt):** Proves a specific note commitment existed in the ledger for an exact mint & minimum amount — remains verifiable **even after the recipient spends the note**.
+  - **Mode 2 (Read-Only Viewing):** Deterministic viewing key (`ReadOnlyViewKey`) for full incoming scan (never required for temporary third-party balance checks).
+  - **Mode 3 (ZK Proof of Holdings & Proof Permissions):** Proves unspent balance `>= threshold` at a specific Solana snapshot slot while hiding exact balance and other notes (`0` Solana transactions per disclosure).
+- **Three Independent Dimensions in `audren-permission/v1`:**
+  1. **Snapshot time** (live Solana slot or authenticated historical snapshot slot)
+  2. **Proof expiration** (e.g., valid for 60s / 5m / 1h and single-use)
+  3. **Permission duration** (once, 24h, 7d, 30d, scheduled start, limited uses, recurring cadence, or ongoing until revoked)
+- **All 10 Supported Permission Controls:** one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, and ongoing — bound cryptographically via `audren/pq/disclose_perm/v1|`.
+- **Independent On-Chain Verification (Zero Gateway):** `verifyPermissionEnvelopeAgainstRpc` verifies `PoolState` (owned by `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`) roots and Solana `SysvarC1ock11111111111111111111111111111111` Unix timestamp/slot directly via any Solana RPC.
+- **Cryptographic Boundary:** Expiration and single-use are enforced by cooperating verifiers; revocation halts all future proofs immediately, while an already-copied proof remains mathematically verifiable against its original historical snapshot.
+
+---
+
+## 9. DeFi Escrow Isolation (`0x0A ExecViaEscrow`) & Multi-Asset Rules
+
+- **16 Sharded Escrows (`audren_escrow`, `0..16`):** Only the active zero-data system-owned escrow PDA signs external CPI. Nullifiers are inserted into the Depth-30 IMT **before** CPI. All program-owned PDAs, vault custody ATAs, `vault_auth`, `unwrap`, `vault_guard_in`, and relayer `fee_ata` are blocked from `router_accounts`.
+- **Classic SPL & Token-2022 Support:**
+  - Shielded Vault supports any compatible Classic SPL or Token-2022 mint (including `TransferFeeConfig` with exact gross-up & double-hop delta accounting).
+  - Automatically blocks dangerous Token-2022 extensions: `PermanentDelegate`, `NonTransferable`, `CpiGuard`, and default-frozen accounts (`7036`).
+  - **Everyday Spending Cards (`0x12..=0x16`) support Classic SPL tokens only** (`CARD_SPL_ONLY` for Token-2022).
+- **DEX & DeFi Integrations:**
+  - **Jupiter Swap:** Verified end-to-end on Solana Mainnet (see Section 3 receipt). Synced `JUPITER_CPI_EXCLUDED_DEXES`: `["SolFi", "SolFi V2", "Obric V2", "ZeroFi", "TesseraV", "HumidiFi", "GoonFi", "BisonFi", "AlphaQ"]`.
+  - **SDK Route Templates:** `AudrenSwapRouter` and `KaminoPrivateClient` also include instruction templates for DFlow, OKX, Titan, Bedrock, bloXroute, and Kamino (templates only; Jupiter is verified end-to-end on Mainnet).
+
+---
+
+## 10. Governance, Pause States & `VaultGuard` Safety
+
+- `PAUSE_OPEN = 0`: Normal operation.
+- `PAUSE_SOFT = 1`: Blocks `0x02 Deposit`, `0x09 Transact`, `0x0A ExecViaEscrow`, and `0x15 CardSweepClose`. Keeps **whole-note `0x0B Exit` open** within per-mint `VaultGuard` limits (`max_single_tx` & fixed `150`-slot `window_cap`), and keeps **`0x16 EmergencySweepCard` open** (no `VaultGuard` check).
+- `PAUSE_HARD_FREEZE = 2`: Halts all value movement.
+- **Escalation-only `PoolGuardian`:** Can escalate pause state upward (`0 -> 1`, `0 -> 2`, `1 -> 2`); only pool `authority` can lower/unpause. `AcceptAuthority` increments `authority_epoch` and auto-revokes prior guardian.
+- **Active Guard Renounce Lock:** `RenounceAuthority` fails closed with `7042 (ActiveGuardsBlockRenounce)` while any finite `VaultGuard` remains active (`active_guards > 0`).
+- **Initialized Cluster `VaultGuard`s (Mainnet & Devnet):** WSOL `100 SOL` single-tx / `500 SOL` fixed 150-slot window; USDC `25,000 USDC` single-tx / `100,000 USDC` fixed 150-slot window.
+
+---
+
+## 11. Standalone Zero-Database Gateway (`audren-gateway/v1`)
+
+- **Packages:** `@audren-xyz/gateway-core@1.4.6` · `@audren-xyz/gateway-conformance@1.2.5` · `@audren-xyz/gateway-cloudflare@1.0.0` (`116.50 KiB` raw / `~40 KiB` gzipped) · `audren-gateway-node@1.0.0` (`Node 22+`).
+- **OpenAPI 3.1 Spec:** `https://github.com/audren-xyz/gateway/blob/main/spec/openapi.json`
+- **HTTP Endpoints:**
+  - `GET /v1/info` — Cluster, `programId`, `poolPda`, `feePayer`, `feeOwner`, `feeAtas`, `mintPolicy` (`"any" | "allowlist"`), `pricingMode` (`"cost-recovery" | "subsidized"`), `autoCreateAtas`, `autoProvisionBuffers`, `pooledBuffersTotal`, `pooledBuffersAvailable`, `zeroIndexerGma: true`, `relayMode`.
+  - `GET /v1/health` — Syncs via Solana `gMA` (single-flight coalesced) and returns verified `cmRootHex`, `nfRootHex`, `nextBundleIdx`, page fill percentages (unrounded 85% pre-open check), `operatorBalanceLamports`, `ready`, and `blockers[]` (`503` if RPC unreachable).
+  - `POST /v1/quote` — On-chain SPL/Token-2022 inspection, rejects `PermanentDelegate`/`NonTransferable`/`DefaultFrozen` (`422 UNSUPPORTED_MINT`), rejects Token-2022 on `card_pay`/`card_swap`/`emergency_sweep` (`422 CARD_SPL_ONLY`), enforces `nOut > kemCount` when `kemCount > 0` on `transact` (`400`), computes amortized ledger rent (`1-out: 90/page`, `2-out: 64/page`, `3-out: 50/page`) + KEM rent (`9/page`) + missing ATA rent, and returns `0`-fee sponsored quotes (`totalFeeAtomic: "0"`, `baseFeeLamports: "6000"`) for card operations.
+  - `POST /v1/witness` — Returns fresh Depth-30 SHA-256 IMT non-membership witness pair (`2 × 1,040 B = 2,080 B`).
+  - `POST /v1/relay/vault` — Accepts `kind: "transact" | "escrow" | "exit"`, on-chain `mode: 2 | 3 | 4` (`0, 1` rejected with `400`), enforces quote-bound fee before chunk 0 (`402`/`422`), auto-provisions deterministic `CreateAccountWithSeed` `36,048 B` buffers & missing ATAs atomically, supports atomic idempotent `operationId` (`202 in_progress`), and preserves broadcast signatures as `status: "submitted"` on confirmation timeout.
+  - `POST /v1/relay/card` — Relays `0x13..=0x16` Spending Card instructions with daily operator sponsorship cap (`MAX_DAILY_SPONSORED_SOL`) enforced in all pricing modes (`429` when exhausted).
+  - `GET /v1/operations/:operationId` — Returns idempotent operation record and actively reconciles `submitted` signatures against Solana RPC (`200` / `404`).
+- **Node 22+ Safeguards:** Enforces `512 KiB` body limit returning HTTP `413` with configured CORS headers (draining stream cleanly without `EPIPE`), validates `CLUSTER` (`localnet` defaults to `http://127.0.0.1:8899`, never Mainnet), and ignores spoofed `X-Forwarded-For` unless `TRUST_PROXY=true`.
+- **Rung-0 Cloudflare Deployment:** Only `RELAYER_SECRET_KEY` and `SOLANA_RPC_URL` required; Pool PDA, `FEE_PAYER`, per-mint SPL/Token-2022 fee ATAs, and deterministic `36,048 B` ProofBuffers auto-derive and provision automatically. Verify with `npx @audren-xyz/gateway-conformance@1.2.5 --require-ready <URL>`.
+
+---
+
+## 12. SDKs, `#![no_std]` Program CPI & Runnable Examples
+
+- **TypeScript (`@audren-xyz/sdk@1.10.8`):**
+  - Entrypoints: `@audren-xyz/sdk`, `@audren-xyz/sdk/prover`, `@audren-xyz/sdk/idl`, `@audren-xyz/sdk/worker`.
+  - Key APIs: `AudrenWallet`, `GmaLedgerState` (warm incremental sync), `SolanaRpcClient` (`discoverWalletAssets` with `solUnavailable` & `partialTokens`), `executeDirectSelfPayVault`, `planPaymentRoute`, `selectNextSafeCardIndex` (decodes real 128 B `AUDRCARD` `next_q`), `AudrenWorkerProverClient` (auto-respawn on worker crash + local `verify_joinsplit_wasm`), `WalletPermissionController`, `PermissionProofVerifier`, `verifyPermissionEnvelopeAgainstRpc`, `createPaymentReceipt`, `encryptVaultBackup`/`decryptVaultBackup`, `ContactChannelBook`, `AudrenSwapRouter`, `KaminoPrivateClient`, `AudrenGatewayClient`.
+- **Rust Workspace (`1.0.0`):** `audren-core` (`#![no_std]`), `audren-stark-core` (`#![no_std]`), `audren-prover`, `audren-cpi` (`#![no_std]` zero-alloc Solana CPI crate with `pinocchio` default + `--no-default-features` pure encoders), `audren-client`, `audren-ffi` (UniFFI `0.32.2`, zero-panic, `<REDACTED>` sensitive debug).
+- **Swift (iOS/macOS):** `AudrenSDK` (`packages/swift/`, Swift 5.10+, UniFFI `0.32.2`).
+- **Kotlin (Android/JVM):** `xyz.audren.sdk` (`1.0.0`, JDK 21, Gradle `9.7.1`, UniFFI `0.32.2`).
+- **Four-Language Examples (`github.com/audren-xyz/examples`):**
+  - 12 TypeScript examples (incl. `raw-zero-sdk.mjs` validating Anchor + Codama IDLs & canonical KoalaBear limbs, `spending-card.mjs` `$5.00 USDC`, `proof-permissions.mjs`, `arbitrary-token2022.mjs`, `gma-scanner.mjs`).
+  - 5 Rust binaries (`quickstart`, `shielded_transfer`, `spending_card`, `institutional_audit`, `custom_escrow_cpi`).
+  - Swift (`examples/swift/quickstart`) & Kotlin (`examples/kotlin`).
+
+---
+
+## 13. Web App Routes, Hosted Proxy Disclosures & Verification
+
+- **Public Routes (`https://audren.xyz`):** `/` · `/how-it-works/` · `/compare/` · `/demo/` (`?mode=wallet|permissions|sandbox`) · `/developers/` · `/architecture/` · `/gateways/` · `/faq/` · `/privacy/` · `/terms/` · `/llms.txt` · `/llms-full.txt` · `/sitemap.xml` · `/robots.txt` · `/manifest.webmanifest` · `/.well-known/security.txt` · `/og-image.png` · `/wasm/audren_prover.wasm`.
+- **Hosted Cloudflare Worker Endpoints (`apps/web/worker/index.ts`):**
+  - `POST /api/rpc/mainnet` & `POST /api/rpc/devnet`: Strict JSON-RPC allowlist (`getAccountInfo`, `getMultipleAccounts`, `getLatestBlockhash`, `getBalance`, `getSlot`, `getBlockHeight`, `getEpochInfo`, `getMinimumBalanceForRentExemption`, `sendTransaction`, `simulateTransaction`, `getSignatureStatuses`, `getTokenAccountBalance`, `getTokenAccountsByOwner`).
+  - `GET /api/jupiter/quote` & `POST /api/jupiter/swap-instructions`: Hosted Mainnet Jupiter swap proxy.
+  - Self-hosting `apps/web` or using any SDK/CLI connects directly to your chosen RPC and omits Cloudflare's edge Web Analytics beacon.
+- **Cold-Start Verification Gate:**
+  ```bash
+  python3 idl/verify-idl.py
+  CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir packages/sdk build && CI=1 npx --yes pnpm@10 --dir packages/sdk test
+  CI=1 npx --yes pnpm@10 --dir apps/web install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir apps/web check
+  python3 scripts/build-sbf.py --manifest-path program/Cargo.toml --sbf-out-dir target/deploy
+  cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
+  ```
+- **Security Reporting:** https://github.com/audren-xyz/audren/security/advisories/new · `mailto:security@audren.xyz` · https://github.com/audren-xyz/audren/blob/main/SECURITY.md

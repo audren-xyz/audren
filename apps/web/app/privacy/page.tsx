@@ -2,12 +2,15 @@ import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { buildPageMetadata } from "@/lib/metadata";
 import s from "@/components/SubpageShell.module.css";
 
-export const metadata = {
-  title: "Privacy",
-  description: "How audren.xyz handles network metadata, local proving, RPC requests, and browser storage.",
-};
+export const metadata = buildPageMetadata({
+  title: "Privacy & Network Metadata",
+  description:
+    "How audren.xyz handles local browser storage, WebAssembly proving, RPC and Gateway metadata across all 6 execution modes, and hosted edge analytics.",
+  path: "/privacy/",
+});
 
 export default function PrivacyPage() {
   return (
