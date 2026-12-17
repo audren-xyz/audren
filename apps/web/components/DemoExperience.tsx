@@ -91,9 +91,11 @@ import {
   hexToBytes,
   planPaymentRoute,
   poolPda,
+  prepareNextOutgoingContactChannel,
   prepareOneWayEscrowPayout,
   randomDummyInput,
   reconcilePendingOperations,
+  recoverOutgoingContactChannel,
   selectSpendableNotes,
   serializeLegacyTransaction,
   serializePermissionPresentation,
@@ -1950,7 +1952,31 @@ export function DemoExperience() {
       let entry: ReturnType<ContactChannelBook["get"]> | undefined;
       if (lower.startsWith("audpq1")) {
         const d = decodeFullAddress(r);
-        if (d) entry = contactBook.get(bytesToHex(d.spendPk));
+        if (d) {
+          const spkHex = bytesToHex(d.spendPk);
+          entry = contactBook.get(spkHex);
+          if (!entry && validLiveSync && /^[0-9a-f]{64}$/i.test(seedHex)) {
+            const rec = recoverOutgoingContactChannel({
+              senderSeed: hexToBytes(seedHex),
+              recipientSpendPk: d.spendPk,
+              recipientXwingPk: d.xwingPk,
+              kemEntries: validLiveSync.gma.kems,
+              ledgerRecords: validLiveSync.gma.records,
+            });
+            if (rec.established) {
+              return {
+                spendPkHex: spkHex,
+                channelSsHex: bytesToHex(rec.channelSecret),
+                nextCounter: rec.nextCounter,
+                epoch: rec.activeEpoch,
+                seedRecoverable: true,
+                address: r,
+                createdAtMs: 0,
+                updatedAtMs: 0,
+              };
+            }
+          }
+        }
       } else if (lower.startsWith("aud1")) {
         const d = decodeCompactAddress(r);
         if (d) entry = contactBook.get(bytesToHex(d.spendPk));
@@ -1962,7 +1988,7 @@ export function DemoExperience() {
       return null;
     }
     return null;
-  }, [transferRecipientInput, contactBook]);
+  }, [transferRecipientInput, contactBook, validLiveSync, seedHex]);
 
   const currentSendKemCount: 0 | 1 =
     transferRecipientInput.trim().length > 0 && !savedSendChannel ? 1 : 0;
@@ -4428,6 +4454,7 @@ export function DemoExperience() {
         let auxKem: Uint8Array | undefined;
         let nKem: 0 | 1 | 2 = 0;
         let usedCounter = 0;
+        let usedChannelEpoch = 0;
         let reusedSavedChannel = false;
         let prevChannelUnconfirmedGap = 0;
         let establishedCounterAdvanced = false;
@@ -4476,6 +4503,7 @@ export function DemoExperience() {
           if (existingChan && shouldReuseSavedContactChannel(existingChan.entry as ContactChannelLike)) {
             recipientChanSs = existingChan.channelSs;
             usedCounter = existingChan.counter;
+            usedChannelEpoch = existingChan.entry.epoch ?? 0;
             const rawGap = (existingChan.entry as ContactChannelLike).unconfirmedGap;
             prevChannelUnconfirmedGap =
               typeof rawGap === "number" && Number.isFinite(rawGap) ? Math.max(0, Math.trunc(rawGap)) : 0;
@@ -4483,12 +4511,36 @@ export function DemoExperience() {
             nKem = 0;
           } else {
             if (!recipientXwingPk) throw new Error("Missing recipient X-Wing public key.");
-            const xw = xwingEncapsulate(recipientXwingPk);
-            recipientChanSs = deriveChannelSs(xw.sharedSecret);
-            auxKem = xw.ciphertext;
-            usedCounter = 0;
-            prevChannelUnconfirmedGap = 0;
-            nKem = 1;
+            const prep = prepareNextOutgoingContactChannel({
+              senderSeed: hexToBytes(seedHex),
+              recipientSpendPk: digestToBytes(recipientSpendPk),
+              recipientXwingPk,
+              kemEntries: validLiveSync.gma.kems,
+              ledgerRecords: validLiveSync.gma.records,
+              knownAssets: validLiveSync.allMints.map((m) => deriveAssetIdKb(m)),
+              rotate: Boolean(existingChan),
+            });
+            recipientChanSs = prep.channelSecret;
+            usedChannelEpoch = prep.epoch;
+            if (!prep.needsKem) {
+              sendContactBook.save({
+                spendPkHex: recipientSpendPkHex,
+                channelSs: prep.channelSecret,
+                nextCounter: prep.counter,
+                epoch: prep.epoch,
+                seedRecoverable: true,
+                address: recipientStr,
+              });
+              usedCounter = prep.counter;
+              prevChannelUnconfirmedGap = 0;
+              reusedSavedChannel = true;
+              nKem = 0;
+            } else {
+              auxKem = prep.kemCiphertext;
+              usedCounter = 0;
+              prevChannelUnconfirmedGap = 0;
+              nKem = 1;
+            }
           }
         }
 
@@ -5173,6 +5225,8 @@ export function DemoExperience() {
                 spendPkHex: recipientSpendPkHex,
                 channelSs: recipientChanSs,
                 nextCounter: 1,
+                epoch: usedChannelEpoch,
+                seedRecoverable: true,
                 address: recipientStr,
               });
               const updatedBase = draftBook.get(recipientSpendPkHex);

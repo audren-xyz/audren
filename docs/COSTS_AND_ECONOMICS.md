@@ -1,6 +1,6 @@
 # Audren Real-World Costs, Rent & Unit Economics
 
-> **Radical Honesty & Empirical Basis:** Every figure below is measured directly against the live Solana Mainnet program (`AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`), live Mainnet RPC `getMinimumBalanceForRentExemption` (`2,575` lamports/byte under `SIMD-0437-3`), live `https://gateway.audren.xyz/v1/quote` responses (measured 2026-12-17 at implied `SOL ≈ $57.03`), and LiteSVM execution against the exact Mainnet binary (`520,840 B`, SHA-256 `0ba9079a8dcfe36e95d8f56f898c3f9ee22acbb5ef28721a2720bf7db693fe70`). USD equivalents float with the SOL price; lamport counts and page capacities are protocol constants.
+> **Radical Honesty & Empirical Basis:** Every figure below is measured directly against the live Solana Mainnet program (`AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`), live Mainnet RPC `getMinimumBalanceForRentExemption` (`2,575` lamports/byte under `SIMD-0437-3`), live `https://gateway.audren.xyz/v1/quote` responses (measured 2026-12-17 at implied `SOL ≈ $57.03`), and LiteSVM execution against the exact OtterSec-verified Docker Mainnet binary (`521,240 B`, raw SHA-256 `ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072`, `solana-verify` hash `a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6`). USD equivalents float with the SOL price; lamport counts and page capacities are protocol constants.
 
 ---
 

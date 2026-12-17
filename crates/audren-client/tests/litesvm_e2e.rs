@@ -1127,7 +1127,7 @@ fn audren_full_clean_slate_e2e_and_adversarial_matrix() {
     );
 }
 
-/// Empirically proves against the UNMODIFIED frozen `520,840 B` `audren.so`:
+/// Empirically proves against the verified production `audren.so`:
 /// 1. Fresh self-deposit pool WITHOUT `KemPage #0` recovers via `from_pages_verified_optional(&[None])` while `&[]` fails closed.
 /// 2. Classic SPL partial payout & Spending Card funding via `0x0A ExecViaEscrow` (`ZERO_OUTPUT` + SPL `TransferChecked`):
 ///    100 USDC -> 5 USDC Card + 95 USDC private change -> 2 USDC 1-TX `CardPay` -> 3 USDC `CardSweepClose` -> 98 USDC seed-recovered!
