@@ -325,7 +325,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.6.2+).",
+        fix: "Deploy from audren-xyz/gateway (v1.7.0+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -345,7 +345,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
           label: "Operator signer, balance & zero-lockup relay",
           ok: Boolean(isReady),
           detail: isReady
-            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · compact=${health.allowCompactSuite ? "on" : "off"})`
+            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · checkpoints=${health.checkpointSeqs?.length ?? 0})`
             : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
           fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
         });
@@ -442,7 +442,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>207.66 KiB raw · 75.62 KiB gzipped</span>
+                <span>217.57 KiB raw · 77.79 KiB gzipped</span>
               </div>
             </div>
           </div>

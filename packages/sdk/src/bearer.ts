@@ -70,16 +70,17 @@ export function extractBearerLinkFromUrl(input: string): { link: string; viaFrag
   return null;
 }
 
-/** Encodes a `44 B` zero-KEM memo directly to the bearer wallet (`0x03 DepositMasp` or `0x04 SpendMasp`). */
+/** Encodes a `55 B` zero-KEM memo directly to the bearer wallet (`0x03 DepositMasp` or `0x04 SpendMasp`). */
 export function sealBearerFundingMemo(
   bearerWallet: AudrenWallet,
   amount: bigint,
   assetId: AssetIdKb,
   nonce12?: Uint8Array,
-): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup44: Uint8Array } {
+  invRef?: Uint8Array | string,
+): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup55: Uint8Array } {
   return nonce12
-    ? sealSelfBackupDeterministic(bearerWallet.spendSk, bearerWallet.ownerPk, amount, assetId, nonce12)
-    : sealSelfBackupRandom(bearerWallet.spendSk, bearerWallet.ownerPk, amount, assetId);
+    ? sealSelfBackupDeterministic(bearerWallet.selfBackupKey, bearerWallet.ownerPk, amount, assetId, nonce12, invRef)
+    : sealSelfBackupRandom(bearerWallet.selfBackupKey, bearerWallet.ownerPk, amount, assetId, invRef);
 }
 
 export interface BearerClaimLinkInspection {

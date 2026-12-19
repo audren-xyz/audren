@@ -126,7 +126,7 @@ export function DemoPrivacyLens({
       hidden: [
         ["Source note", "Zero-knowledge proof hides which note was spent"],
         ["Recipient", "Audren address never written on-chain"],
-        ["Payment amount & memo", "Encrypted amount & 44 B memo (subject to timing side channels)"],
+        ["Payment amount & memo", "Encrypted amount & 55 B memo (subject to timing side channels)"],
       ],
     },
   }[lens];

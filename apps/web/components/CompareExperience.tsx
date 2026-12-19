@@ -64,7 +64,7 @@ const COMPARE_ROWS = [
     audren: {
       label: "Yes",
       tone: "hidden" as const,
-      note: "Integrity-checked 617 KiB browser prover with no proving-key download",
+      note: "Integrity-checked 622 KiB browser prover with no proving-key download",
     },
   },
   {

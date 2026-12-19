@@ -2,7 +2,7 @@
 """Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 1).
 
 Single source of truth: parses `crates/audren-core/src/lib.rs` directly so instruction tags
-(`0x01..=0x12`), error codes (`7101..=7144`), PDA seeds (`audren_*`), and account magics
+(`0x01..=0x16`), error codes (`7101..=7149`), PDA seeds (`audren_*`), and account magics
 (`AUDR*`) can never drift from the on-chain sBPFv3 binary.
 """
 
@@ -47,18 +47,19 @@ def parse_core_ssot():
 
 IX_SPECS: dict[str, dict] = {
     "InitMaspEpoch": {
-        "docs": "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority.",
+        "docs": "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority.",
         "accounts": [
             ("authority", True, True), ("maspPool", False, True), ("rootHist", False, True),
-            ("poolConfig", False, True), ("systemProgram", False, False), ("authGate", False, False),
+            ("checkpointRing", False, True), ("poolConfig", False, True),
+            ("systemProgram", False, False), ("authGate", False, False),
         ],
         "args": [
-            ("epoch", "u32"), ("poolBump", "u8"), ("histBump", "u8"), ("cfgBump", "u8"),
-            ("allowCompactSuite", "u8"), ("timelockDelaySlots", "u64"), ("guardian", {"array": ["u8", 32]}),
+            ("epoch", "u32"), ("poolBump", "u8"), ("histBump", "u8"), ("ckptBump", "u8"), ("cfgBump", "u8"),
+            ("timelockDelaySlots", "u64"), ("minCkptIntervalSlots", "u64"), ("guardian", {"array": ["u8", 32]}),
         ],
     },
     "RegisterAssetVault": {
-        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
+        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
         "accounts": [
             ("payerOrAuthority", True, True), ("maspPool", False, False), ("poolConfig", False, False),
             ("assetVault", False, True), ("vaultAuth", False, True), ("systemProgram", False, False),
@@ -67,10 +68,11 @@ IX_SPECS: dict[str, dict] = {
             ("epoch", "u32"), ("assetKind", "u8"), ("vaultBump", "u8"), ("vaBump", "u8"),
             ("vataBump", "u8"), ("guardEnabled", "u8"), ("allowFreezable", "u8"),
             ("minDeposit", "u64"), ("guardMaxOutflow", "u64"), ("guardMaxSingle", "u64"), ("guardWindowSlots", "u64"),
+            ("vaultTvlCap", "u64"), ("depositAttester", {"array": ["u8", 32]}),
         ],
     },
     "DepositMasp": {
-        "docs": "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 44 B SelfBackup (`CompactMemoPage`) / 1,155 B Hybrid X-Wing stealth mail (`CiphertextPage`).",
+        "docs": "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 55 B SelfBackup (`CompactMemoPage`, incl. 88-bit encrypted inv_ref) / 1,166 B Hybrid X-Wing stealth mail (`CiphertextPage`).",
         "accounts": [
             ("depositor", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("assetVault", False, True), ("vaultAuth", False, True),
@@ -82,7 +84,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "SpendMasp": {
-        "docs": "Unified 1-in/2-out (SUITE_1IN_UNION zero-conjecture default or opt-in SUITE_1IN_COMPACT) & 2-in/2-out (SUITE_2IN_COMPACT) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent) and Dual-Ring RootHistory unwind.",
+        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, and optional `CheckpointRing` fallback.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -93,7 +95,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrowMasp": {
-        "docs": "Zero-dust private-to-private cross-asset DeFi swap via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, and mandatory ephemeral dynamic cold-recovery memos.",
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, and mandatory ephemeral dynamic cold-recovery memos.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -103,7 +105,7 @@ IX_SPECS: dict[str, dict] = {
             ("dstTokenProg", False, False), ("routerProgram", False, False),
         ],
         "args": [
-            ("suiteId", "u8"), ("flags", "u8"), ("reserved", "u8"), ("escrowBump", "u8"),
+            ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("escrowBump", "u8"),
             ("nRouter", "u8"), ("swapInAmount", "u64"), ("relayerFee", "u64"), ("minOut", "u64"),
             ("routerIxLen", "u16"), ("proofInlineLen", "u16"), ("targetSeq", "u32"),
             ("nf1", {"array": ["u8", 32]}), ("imtWit1Len", "u16"), ("variablePayload", "bytes"),
@@ -118,7 +120,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "InitCiphertextPage": {
-        "docs": "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,155 B Hybrid X-Wing first-contact stealth mails.",
+        "docs": "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,166 B Hybrid X-Wing first-contact stealth mails (incl. 88-bit encrypted inv_ref).",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("ctPage", False, True), ("systemProgram", False, False),
@@ -126,7 +128,7 @@ IX_SPECS: dict[str, dict] = {
         "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
     "InitCompactMemoPage": {
-        "docs": "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 × 44 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags).",
+        "docs": "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 x 55 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags + 88-bit inv_ref).",
         "accounts": [
             ("payer", True, True), ("poolConfig", False, False),
             ("memoPage", False, True), ("systemProgram", False, False),
@@ -220,21 +222,59 @@ IX_SPECS: dict[str, dict] = {
             ("routerIxData", "bytes"),
         ],
     },
+    "StartResumableSpend": {
+        "docs": "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing`, moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState).",
+        "accounts": [
+            ("payer", True, True), ("maspPool", False, False), ("histOrCheckpoint", False, False),
+            ("poolConfig", False, False), ("proofBuf", False, False), ("proofState", False, True),
+            ("systemProgram", False, False),
+        ],
+        "args": [
+            ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("pstateNonce", "u64"),
+            ("pstateBump", "u8"), ("ttlSlots", "u64"), ("nf1", {"array": ["u8", 32]}),
+            ("variablePayload", "bytes"),
+        ],
+    },
+    "FinishResumableSpend": {
+        "docs": "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent.",
+        "accounts": [
+            ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("proofState", False, True), ("proofBuf", False, True),
+            ("imtShard1", False, True), ("systemProgram", False, False),
+        ],
+        "args": [
+            ("finFlags", "u8"), ("imtWit1Len", "u16"), ("imtWit2Len", "u16"), ("variablePayload", "bytes"),
+        ],
+    },
+    "CloseProofState": {
+        "docs": "Reclaim 100% rent from an unused or expired `ProofState` PDA directly back to its creator payer.",
+        "accounts": [("payer", True, True), ("proofState", False, True)],
+        "args": [],
+    },
+    "PinCheckpoint": {
+        "docs": "Permissionless time-spaced checkpoint pin (~5.7k CU): snapshots active forest peaks into the 9,952 B `CheckpointRing` (6 slots) so spends remain immune to single-slot deposit-burst `RootHistory` evictions.",
+        "accounts": [
+            ("maspPool", False, False), ("poolConfig", False, False), ("checkpointRing", False, True),
+        ],
+        "args": [],
+    },
 }
 
 
 def account_specs():
     return [
-        ("PoolConfig", "MAGIC_CFG", 256, "Governance, pause level, compact-suite toggle, timelock state, and sequential active memo/ciphertext page cursors."),
+        ("PoolConfig", "MAGIC_CFG", 256, "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."),
         ("ImtShard", "MAGIC_IMT", 1056, "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."),
         ("MaspPool", "MAGIC_POOL", 8432, "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
         ("RootHistory", "MAGIC_HIST", 10048, "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
+        ("CheckpointRing", "MAGIC_CKPT", 9952, "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
+        ("ProofState", "MAGIC_PROOF_STATE", 4288, "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."),
         ("LeafPage", "MAGIC_LEAF", 8256, "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),
         ("NullifierPage", "MAGIC_NF_PAGE", 8256, "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."),
-        ("CompactMemoPage", "MAGIC_CMP", 8256, "Sequential 128-entry encrypted memo page storing 44 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags."),
-        ("CiphertextPage", "MAGIC_CTP", 9600, "Sequential encrypted stealth mailbox page storing 1,155 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules."),
+        ("CompactMemoPage", "MAGIC_CMP", 8256, "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."),
+        ("CiphertextPage", "MAGIC_CTP", 9600, "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."),
         ("StealthDir", "MAGIC_DIR", 1296, "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
-        ("AssetVault", "MAGIC_VAULT", 224, "Per-asset custody metadata and optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling)."),
+        ("AssetVault", "MAGIC_VAULT", 288, "Per-asset custody metadata, optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling), per-asset TVL cap, and optional deposit attester."),
         ("CardAccount", "MAGIC_CARD", 288, "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
         ("CardTombstone", "MAGIC_CARD_CLOSED", 16, "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
         ("DefiTicket", "MAGIC_TKT", 480, "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),
@@ -246,6 +286,7 @@ PDA_EXTRA_SEEDS: dict[str, list[tuple[str, object]]] = {
     "SEED_CFG": [("epoch", "u32")],
     "SEED_POOL": [("epoch", "u32")],
     "SEED_HIST": [("epoch", "u32")],
+    "SEED_CKPT": [("epoch", "u32")],
     "SEED_IMT": [("epoch", "u32"), ("shard", "u8")],
     "SEED_VAULT": [("epoch", "u32"), ("assetIdLo", "u32"), ("assetIdHi", "u32")],
     "SEED_VAULT_AUTH": [("epoch", "u32"), ("assetIdLo", "u32"), ("assetIdHi", "u32")],
@@ -256,6 +297,7 @@ PDA_EXTRA_SEEDS: dict[str, list[tuple[str, object]]] = {
     "SEED_CT_PAGE": [("epoch", "u32"), ("pageId", "u32")],
     "SEED_STEALTH_DIR": [("owner", "pubkey")],
     "SEED_PROOF_BUF": [("authority", "pubkey"), ("nonce", "u64")],
+    "SEED_PROOF_STATE": [("payer", "pubkey"), ("nonce", "u64")],
     "SEED_ESCROW_AUTH": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
     "SEED_DEFI_TICKET": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
     "SEED_CARD": [("cardId", {"array": ["u8", 32]}), ("configHash", {"array": ["u8", 32]})],
@@ -442,7 +484,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics) -> dict:
 
 def main() -> None:
     canonical_pid, ixs, errs, seeds, magics, _ = parse_core_ssot()
-    assert len(ixs) == 18, f"Expected 18 instructions (0x01..=0x12), got {len(ixs)}"
+    assert len(ixs) == 22, f"Expected 22 instructions (0x01..=0x16), got {len(ixs)}"
     for name, _ in ixs:
         assert name in IX_SPECS, f"Missing IX_SPECS entry for {name}"
     for skey in seeds:

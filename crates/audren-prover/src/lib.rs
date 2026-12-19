@@ -1,8 +1,10 @@
 //! `audren-prover` — Unified Native & WASM Post-Quantum Cryptography Suite for **Audren**.
 //!
-//! Zero elliptic-curve spend proofs, zero trusted setup (`0 B` proving key!),
-//! verbatim Plonky3 `Poseidon2-KoalaBear-t32`, `O(1)` redundant forest, Depth-30 IMT,
-//! Hybrid X-Wing + 44 B Contact Channels, 1,024-tap WOTS+ Spending Card, and BIP-350 Bech32m addresses.
+//! Zero-conjecture SmallWood+GKR spend proofs (`SUITE_1IN_UNION` & `SUITE_2IN_UNION`),
+//! zero trusted setup (`0 B` proving key!), verbatim Plonky3 `Poseidon2-KoalaBear-t32`,
+//! in-circuit split viewing key (`nk` vs cold `spend_sk`), `O(1)` redundant forest, Depth-30 IMT,
+//! Hybrid X-Wing + 55 B encrypted-invoice Contact Channels, 1,024-tap WOTS+ Spending Card,
+//! and BIP-350 Bech32m addresses & viewing keys (`aud1`, `audpq1`, `audfvk1`, `audivk1`, `audb1`).
 
 pub mod address;
 #[cfg(feature = "wasm")]
@@ -18,9 +20,10 @@ pub use audren_stark_core::gkr::{
         prove_mode3_permission, simulate_zk_gkr_transcript, AudrenComputedPublic,
         AudrenInputWitness, AudrenSpendWitness,
     },
-    suite_params, verify_audren_proof, verify_mode3_permission, AudrenPublicInputs,
-    AudrenVerifyScratch, FOREST_DIM, FOREST_SUBTREES, MERKLE_DEPTH_4ARY, SUITE_1IN_COMPACT,
-    SUITE_1IN_UNION, SUITE_2IN_COMPACT, ZERO_NOTE_DIGEST,
+    suite_params, verify_audren_proof, verify_audren_stage1, verify_audren_stage2,
+    verify_mode3_permission, AudrenPublicInputs, AudrenStage1Checkpoint, AudrenVerifyScratch,
+    FOREST_DIM, FOREST_SUBTREES, MERKLE_DEPTH_4ARY, SUITE_1IN_UNION, SUITE_2IN_UNION,
+    ZERO_NOTE_DIGEST,
 };
 pub use audren_stark_core::poseidon2::{
     hash_merkle_4ary, hash_note, hash_note_u64, hash_nullifier, hash_nullifier_checked, hash_pk,
@@ -28,8 +31,7 @@ pub use audren_stark_core::poseidon2::{
 };
 pub use audren_stark_core::sha_backend::{FsTranscript, HostSha256, Sha256Backend};
 pub use audren_stark_core::smallwood::{
-    SwParams, SwVerifyScratch, DEFAULT_MAX_GRIND_ITERS, SW_1IN_COMPACT, SW_1IN_UNION,
-    SW_2IN_COMPACT,
+    SwParams, SwVerifyScratch, DEFAULT_MAX_GRIND_ITERS, SW_1IN_UNION, SW_2IN_UNION,
 };
 pub use audren_stark_core::wallet::{
     asset_id_from_mint, build_full_base_pos,
@@ -42,21 +44,22 @@ pub use audren_stark_core::wallet::{
     forest::RedundantForestClient,
     forest_slot_height,
     imt::{
-        hash_imt_leaf, hash_imt_node, imt_active_depth, imt_witness_len, ImtClient, ImtLeaf,
-        ImtShardClient, ImtShardState, EMPTY_IMT_NODES, IMT_DEPTH, IMT_INIT_ROOT,
-        IMT_MAX_LEAVES_PER_SHARD, IMT_SENTINEL_LEAF, IMT_SHARDS,
+        build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, imt_active_depth,
+        imt_witness_len, ImtClient, ImtLeaf, ImtShardClient, ImtShardState, EMPTY_IMT_NODES,
+        IMT_DEPTH, IMT_INIT_ROOT, IMT_MAX_LEAVES_PER_SHARD, IMT_SENTINEL_LEAF, IMT_SHARDS,
     },
     pq_wallet::{
-        derive_defi_ephemeral, derive_defi_ephemeral_random, derive_self_view_key,
-        open_defi_dyn_memo, open_self_backup, open_self_backup_with_view_key,
-        receive_stealth_xwing, receive_stealth_xwing_with_view_keys, seal_self_backup,
-        seal_self_backup_deterministic, seal_self_backup_random,
-        send_stealth_xwing_deterministic, send_stealth_xwing_random, zeroize_bytes, AudrenIdentity,
-        AudrenPublicAddress, ContactChannel, DecryptedNote, EphemeralDefiBundle, CHANNEL_MEMO_LEN,
-        CH_DIR_INIT_TO_RESP, DEFI_MEMO_LEN, MLKEM768_CT_LEN, MLKEM768_EK_LEN, SELF_BACKUP_LEN,
-        STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, X25519_LEN, XWING_CT_LEN, XWING_LABEL, XWING_PK_LEN,
+        derive_defi_ephemeral, derive_defi_ephemeral_random, open_defi_dyn_memo,
+        receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
+        send_stealth_xwing_random, zeroize_bytes, AudrenIdentity, AudrenPublicAddress,
+        ContactChannel, DecryptedNote, EphemeralDefiBundle, FullViewingKey, IncomingViewingKey,
+        PaymentReceipt, XWingScanner, CHANNEL_MEMO_LEN, CH_DIR_INIT_TO_RESP,
+        COMPACT_MEMO_PAYLOAD_LEN, DEFI_MEMO_LEN, FVK_BYTES_LEN, INV_REF_LEN, IVK_BYTES_LEN,
+        MLKEM768_CT_LEN, MLKEM768_EK_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
+        X25519_LEN, XWING_CT_LEN, XWING_LABEL, XWING_PK_LEN,
     },
-    ForestUndoDelta, RedundantForest, ACTIVE_SLOTS, ACTIVE_SLOT_BASE, EPOCH_CAPACITY, SEALED_SLOTS,
+    ForestUndoDelta, RedundantForest, ACTIVE_CKPT_HDR, ACTIVE_CKPT_SIZE, ACTIVE_SLOTS,
+    ACTIVE_SLOT_BASE, CKPT_RING_CAP, CKPT_RING_HDR, CKPT_RING_SIZE, EPOCH_CAPACITY, SEALED_SLOTS,
     SUBTREE_CAPACITY, UNOCCUPIED_BASE_POS, UNOCCUPIED_ROOT,
 };
 

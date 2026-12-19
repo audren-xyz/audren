@@ -298,6 +298,16 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_decode_compact_address(RustBuffer ad
 RustBuffer uniffi_audren_ffi_fn_func_audren_decode_full_address(RustBuffer addr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_FVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_FVK
+RustBuffer uniffi_audren_ffi_fn_func_audren_decode_fvk(RustBuffer encoded, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_IVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_IVK
+RustBuffer uniffi_audren_ffi_fn_func_audren_decode_ivk(RustBuffer encoded, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_ASSET_ID
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_ASSET_ID
 RustBuffer uniffi_audren_ffi_fn_func_audren_derive_asset_id(RustBuffer mint_bytes, RustCallStatus *_Nonnull out_status
@@ -323,6 +333,16 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_encode_compact_address(RustBuffer ow
 RustBuffer uniffi_audren_ffi_fn_func_audren_encode_full_address(RustBuffer owner_pk, RustBuffer xwing_pk, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_FVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_FVK
+RustBuffer uniffi_audren_ffi_fn_func_audren_encode_fvk(RustBuffer fvk_bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_IVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_IVK
+RustBuffer uniffi_audren_ffi_fn_func_audren_encode_ivk(RustBuffer ivk_bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_GMA_RECOVER_WALLET
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_GMA_RECOVER_WALLET
 RustBuffer uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(RustBuffer master_seed, RustBuffer pool_data, RustBuffer cfg_data, RustBuffer leaf_pages, RustBuffer memo_pages, RustBuffer ct_pages, RustBuffer spent_nullifiers, uint32_t max_channel_rotations, RustCallStatus *_Nonnull out_status
@@ -340,12 +360,12 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_hash_note(RustBuffer owner_pk, RustB
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_NULLIFIER
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_NULLIFIER
-RustBuffer uniffi_audren_ffi_fn_func_audren_hash_nullifier(RustBuffer spend_sk, RustBuffer rho, uint32_t global_pos, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_hash_nullifier(RustBuffer nk, RustBuffer rho, uint32_t global_pos, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_PK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_PK
-RustBuffer uniffi_audren_ffi_fn_func_audren_hash_pk(RustBuffer spend_sk, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_hash_pk(RustBuffer spend_sk, RustBuffer nk, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_ASSET_VAULT
@@ -361,6 +381,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_pda_card(RustBuffer program_id, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_CARD_ATA
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_CARD_ATA
 RustBuffer uniffi_audren_ffi_fn_func_audren_pda_card_ata(RustBuffer program_id, RustBuffer card_pda, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_CHECKPOINT_RING
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_CHECKPOINT_RING
+RustBuffer uniffi_audren_ffi_fn_func_audren_pda_checkpoint_ring(RustBuffer program_id, uint32_t epoch, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_CT_PAGE
@@ -413,6 +438,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_pda_pool_config(RustBuffer program_i
 RustBuffer uniffi_audren_ffi_fn_func_audren_pda_proof_buf(RustBuffer program_id, RustBuffer authority, uint64_t nonce, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_PROOF_STATE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_PROOF_STATE
+RustBuffer uniffi_audren_ffi_fn_func_audren_pda_proof_state(RustBuffer program_id, RustBuffer payer, uint64_t nonce, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_ROOT_HIST
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PDA_ROOT_HIST
 RustBuffer uniffi_audren_ffi_fn_func_audren_pda_root_hist(RustBuffer program_id, uint32_t epoch, RustCallStatus *_Nonnull out_status
@@ -441,27 +471,27 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_protocol_constants(RustCallStatus *_
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PROVE_MODE3_THRESHOLD
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PROVE_MODE3_THRESHOLD
-RustBuffer uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(RustBuffer program_id, uint32_t epoch, RustBuffer leaves, RustBuffer spent_nullifiers, RustBuffer in1_spend_sk, RustBuffer in1_rho, uint64_t in1_amount, RustBuffer in1_asset_id, uint32_t in1_global_pos, uint64_t threshold, uint64_t expires_at_slot, RustBuffer recipient, RustBuffer purpose, RustBuffer mint_bytes, RustBuffer rng_seed, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(RustBuffer program_id, uint32_t epoch, RustBuffer leaves, RustBuffer spent_nullifiers, RustBuffer in1_spend_sk, RustBuffer in1_nk, RustBuffer in1_rho, uint64_t in1_amount, RustBuffer in1_asset_id, uint32_t in1_global_pos, uint64_t threshold, uint64_t expires_at_slot, RustBuffer recipient, RustBuffer purpose, RustBuffer mint_bytes, RustBuffer rng_seed, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PROVE_SPEND
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_PROVE_SPEND
-RustBuffer uniffi_audren_ffi_fn_func_audren_prove_spend(uint8_t suite_id, RustBuffer domain_ctx, RustBuffer leaves, RustBuffer in1_spend_sk, RustBuffer in1_rho, uint64_t in1_amount, RustBuffer in1_asset_id, uint32_t in1_global_pos, RustBuffer chg_owner_pk, RustBuffer chg_rho, uint64_t chg_amount, RustBuffer bob_owner_pk, RustBuffer bob_rho, uint64_t bob_amount, uint64_t pub_total, RustBuffer pub_asset_id, RustBuffer rng_seed, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_prove_spend(uint8_t suite_id, RustBuffer domain_ctx, RustBuffer leaves, RustBuffer in1_spend_sk, RustBuffer in1_nk, RustBuffer in1_rho, uint64_t in1_amount, RustBuffer in1_asset_id, uint32_t in1_global_pos, RustBuffer chg_owner_pk, RustBuffer chg_rho, uint64_t chg_amount, RustBuffer bob_owner_pk, RustBuffer bob_rho, uint64_t bob_amount, uint64_t pub_total, RustBuffer pub_asset_id, RustBuffer rng_seed, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SELF_BACKUP_OPEN
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SELF_BACKUP_OPEN
-RustBuffer uniffi_audren_ffi_fn_func_audren_self_backup_open(RustBuffer spend_sk, RustBuffer owner_pk, RustBuffer view_tag, RustBuffer memo_44, RustBuffer expected_cm, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_self_backup_open(RustBuffer fvk_bech32, RustBuffer view_tag, RustBuffer memo_55, RustBuffer expected_cm, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SELF_BACKUP_SEAL
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_SELF_BACKUP_SEAL
-RustBuffer uniffi_audren_ffi_fn_func_audren_self_backup_seal(RustBuffer spend_sk, RustBuffer owner_pk, uint64_t amount, RustBuffer asset_id, RustBuffer nonce_12, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_self_backup_seal(RustBuffer fvk_bech32, uint64_t amount, RustBuffer asset_id, RustBuffer inv_ref_11, RustBuffer nonce_12, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
-int8_t uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(uint32_t epoch, uint32_t global_pos, RustBuffer owner_pk, RustBuffer rho, uint64_t amount, RustBuffer mint_bytes, RustBuffer commitment, RustBuffer on_chain_leaf, RustCallStatus *_Nonnull out_status
+int8_t uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(uint32_t epoch, uint32_t global_pos, RustBuffer owner_pk, RustBuffer rho, uint64_t amount, RustBuffer mint_bytes, RustBuffer inv_ref_11, RustBuffer commitment, RustBuffer on_chain_leaf, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SPEND
@@ -476,12 +506,12 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_wallet_from_seed(RustBuffer master_s
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_XWING_RECEIVE
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_XWING_RECEIVE
-RustBuffer uniffi_audren_ffi_fn_func_audren_xwing_receive(RustBuffer bob_master_seed, RustBuffer mail_1155, RustBuffer expected_cm, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_xwing_receive(RustBuffer bob_master_seed, RustBuffer mail_1166, RustBuffer expected_cm, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_XWING_SEND_DETERMINISTIC
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_XWING_SEND_DETERMINISTIC
-RustBuffer uniffi_audren_ffi_fn_func_audren_xwing_send_deterministic(RustBuffer bob_owner_pk, RustBuffer bob_xwing_pk, uint64_t amount, RustBuffer asset_id, RustBuffer coins_64, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_xwing_send_deterministic(RustBuffer bob_owner_pk, RustBuffer bob_xwing_pk, uint64_t amount, RustBuffer asset_id, RustBuffer inv_ref_11, RustBuffer coins_64, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_FFI_AUDREN_FFI_RUSTBUFFER_ALLOC
@@ -810,6 +840,18 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_decode_full_address(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_FVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_FVK
+uint16_t uniffi_audren_ffi_checksum_func_audren_decode_fvk(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_IVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_IVK
+uint16_t uniffi_audren_ffi_checksum_func_audren_decode_ivk(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_ASSET_ID
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_ASSET_ID
 uint16_t uniffi_audren_ffi_checksum_func_audren_derive_asset_id(void
@@ -837,6 +879,18 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_encode_compact_address(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_FULL_ADDRESS
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_FULL_ADDRESS
 uint16_t uniffi_audren_ffi_checksum_func_audren_encode_full_address(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_FVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_FVK
+uint16_t uniffi_audren_ffi_checksum_func_audren_encode_fvk(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_IVK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_IVK
+uint16_t uniffi_audren_ffi_checksum_func_audren_encode_ivk(void
     
 );
 #endif
@@ -885,6 +939,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_pda_card(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_CARD_ATA
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_CARD_ATA
 uint16_t uniffi_audren_ffi_checksum_func_audren_pda_card_ata(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_CHECKPOINT_RING
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_CHECKPOINT_RING
+uint16_t uniffi_audren_ffi_checksum_func_audren_pda_checkpoint_ring(void
     
 );
 #endif
@@ -945,6 +1005,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_pda_pool_config(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_PROOF_BUF
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_PROOF_BUF
 uint16_t uniffi_audren_ffi_checksum_func_audren_pda_proof_buf(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_PROOF_STATE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_PDA_PROOF_STATE
+uint16_t uniffi_audren_ffi_checksum_func_audren_pda_proof_state(void
     
 );
 #endif

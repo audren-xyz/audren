@@ -2,7 +2,7 @@
  * `@audren-xyz/sdk/prover` — Standalone 100% Perfect-ZK `SmallWood+GKR` WASM Prover,
  * Verifier, Mode-3 Proof Permissions Prover/Verifier, and Isolated Sandbox (`0 B` proving key!).
  *
- * Verifies exact byte length (`632,236 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
+ * Verifies exact byte length (`636,513 B`) and SHA-256 integrity of `audren_prover.wasm` before instantiating.
  * Matches `crates/audren-prover/src/wasm.rs` byte-for-byte.
  */
 
@@ -63,10 +63,11 @@ function serializeForestSnapshot(
 }
 
 function serializeInputWitness(w: AudrenInputWitness): Uint8Array {
-  const out = new Uint8Array(32 + 32 + 8 + 8 + 2 + 4 + 4 + MERKLE_DEPTH_4ARY * 3 * 32); // 1,146 B
+  const out = new Uint8Array(32 + 32 + 32 + 8 + 8 + 2 + 4 + 4 + MERKLE_DEPTH_4ARY * 3 * 32); // 1,178 B
   const dv = new DataView(out.buffer);
   let p = 0;
   out.set(digestToBytes(w.spendSk), p); p += 32;
+  out.set(digestToBytes(w.nk), p); p += 32;
   out.set(digestToBytes(w.rho), p); p += 32;
   dv.setBigUint64(p, w.amount, true); p += 8;
   out.set(assetIdToBytes(w.assetId), p); p += 8;
@@ -385,7 +386,7 @@ export class AudrenWasmProver {
     return { proofLen, verified, proveMs };
   }
 
-  runSandboxWalletOp(opId: 1 | 2 | 3 | 4 | 5): boolean {
+  runSandboxWalletOp(opId: 1 | 2 | 3 | 4 | 5 | 6): boolean {
     this.ex.wasm_init();
     const r = new Uint32Array(8);
     crypto.getRandomValues(r);

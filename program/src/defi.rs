@@ -2,8 +2,8 @@ use audren_core::MAX_ROUTER_ACCOUNTS;
 use audren_stark_core::{
     field::{amount_to_limbs, digest_from_bytes, Digest, Kb},
     gkr::{
-        audren_max_proof_len, verify_audren_proof, AudrenPublicInputs, SUITE_1IN_COMPACT,
-        SUITE_1IN_UNION, SUITE_2IN_COMPACT, ZERO_NOTE_DIGEST,
+        audren_max_proof_len, verify_audren_proof, AudrenPublicInputs, SUITE_1IN_UNION,
+        ZERO_NOTE_DIGEST,
     },
     poseidon2::hash_note,
     sha_backend::Sha256Backend,
@@ -163,11 +163,9 @@ pub(crate) fn ix_exec_via_escrow_masp(
     check_sys_prog(&accounts[5])?;
 
     let suite_id = data[1];
-    let is_2in = match suite_id {
-        SUITE_1IN_UNION | SUITE_1IN_COMPACT => false,
-        SUITE_2IN_COMPACT => true,
-        _ => return Err(ProgramError::Custom(ERR_BAD_SUITE)),
-    };
+    if suite_id != SUITE_1IN_UNION {
+        return Err(ProgramError::Custom(ERR_BAD_SUITE));
+    }
     let max_proof_len = audren_max_proof_len(suite_id);
 
     let flags = data[2];
@@ -176,18 +174,20 @@ pub(crate) fn ix_exec_via_escrow_masp(
     }
     let proof_in_acc = (flags & 1) != 0;
     let has_chg = (flags & 2) != 0;
-    let has_sb44 = (flags & 4) != 0;
+    let has_sb55 = (flags & 4) != 0;
     let auto_close_proof = (flags & 16) != 0;
     let has_bound_relayer = (flags & 32) != 0;
     let refund_leftover = (flags & EXEC_FLAG_REFUND_LEFTOVER) != 0;
     let has_memo_page2 = (flags & EXEC_FLAG_MEMO_PAGE2) != 0;
-    if (auto_close_proof && !proof_in_acc) || (has_sb44 && !has_chg) {
+    if (auto_close_proof && !proof_in_acc) || (has_sb55 && !has_chg) {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
-    if data[3] != 0 {
+    let exec_ext_flags = data[3];
+    if (exec_ext_flags & !0x01) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
+    let use_checkpoint = (exec_ext_flags & 0x01) != 0;
     let escrow_bump = data[4];
     let n_router = data[5] as usize;
     if n_router == 0 || n_router > MAX_ROUTER_ACCOUNTS {
@@ -199,6 +199,9 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let router_ix_len = read_u16_le(data, 30) as usize;
     let proof_inline_len = read_u16_le(data, 32) as usize;
     let target_seq = read_u32_le(data, 34);
+    if use_checkpoint && target_seq == u32::MAX {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
     let nf1_bytes: [u8; 32] = data[38..70].try_into().unwrap();
     let imt_wit1_len = read_u16_le(data, 70) as usize;
     if is_all_zero(&nf1_bytes) {
@@ -220,21 +223,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     }
 
     let mut pos = FIXED_HDR;
-    let (nf2_bytes, nf2, imt_wit2_len): ([u8; 32], Digest, usize) = if is_2in {
-        if data.len() < pos + 34 {
-            return Err(ProgramError::Custom(ERR_BAD_IX));
-        }
-        let b: [u8; 32] = data[pos..pos + 32].try_into().unwrap();
-        let w2_len = read_u16_le(data, pos + 32) as usize;
-        pos += 34;
-        if is_all_zero(&b) || b == nf1_bytes {
-            return Err(ProgramError::Custom(ERR_DOUBLE_SPEND));
-        }
-        (b, digest_from_bytes(&b).map_err(ProgramError::Custom)?, w2_len)
-    } else {
-        ([0u8; 32], [Kb::ZERO; 8], 0)
-    };
-    let same_shard_2in = is_2in && nf2_bytes[0] == nf1_bytes[0];
+    let nf2: Digest = [Kb::ZERO; 8];
 
     let cm_chg: Digest = if has_chg {
         if data.len() < pos + 32 {
@@ -256,19 +245,17 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let (rec_b, ephem_pk, dst_rho, refund_rho) = DefiRecBundle::parse(&data[pos..pos + DEFI_REC_LEN])?;
     pos += DEFI_REC_LEN;
 
-    if data.len() < pos + imt_wit1_len + imt_wit2_len + router_ix_len + proof_inline_len {
+    if data.len() < pos + imt_wit1_len + router_ix_len + proof_inline_len {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let imt_wit1 = &data[pos..pos + imt_wit1_len];
     pos += imt_wit1_len;
-    let imt_wit2 = &data[pos..pos + imt_wit2_len];
-    pos += imt_wit2_len;
     let router_ix_data = &data[pos..pos + router_ix_len];
     pos += router_ix_len;
     let proof_inline = &data[pos..pos + proof_inline_len];
     pos += proof_inline_len;
 
-    let (vt_chg, sb44): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb44 {
+    let (vt_chg, sb55): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb55 {
         if data.len() < pos + VIEW_TAG_BYTES + SELF_BACKUP_BYTES {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
@@ -301,28 +288,53 @@ pub(crate) fn ix_exec_via_escrow_masp(
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
-    // 1. Load forest & enforce Governance Pause + Compact-Suite Gate
+    // Dynamic tail accounts
+    let mut cur = 17 + n_router;
+    let ckpt_idx = if use_checkpoint {
+        if accounts.len() <= cur {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let i = cur;
+        cur += 1;
+        Some(i)
+    } else {
+        None
+    };
+
+    // 1. Load forest (`RootHistory` OR `CheckpointRing`!) & enforce Governance Pause Gate
     let mut arena = AudrenArena::acquire(arena_token);
     let (sc, forest_roots, forest_base_pos, proof_asm, rbuf) = arena.split_mut_with_router();
-    let (epoch, live_next_seq) = load_forest_at_target_seq(
-        program_id,
-        &accounts[1],
-        &accounts[2],
-        target_seq,
-        forest_roots,
-        forest_base_pos,
-    )?;
+    let (epoch, live_next_seq) = if let Some(ci) = ckpt_idx {
+        let res = load_forest_from_checkpoint(
+            program_id,
+            &accounts[1],
+            &accounts[ci],
+            target_seq,
+            forest_roots,
+            forest_base_pos,
+        )?;
+        if !accounts[2].owned_by(program_id) {
+            return Err(ProgramError::Custom(ERR_BAD_OWNER));
+        }
+        let pd = accounts[1].try_borrow()?;
+        let ep_b = res.0.to_le_bytes();
+        check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        res
+    } else {
+        load_forest_at_target_seq(
+            program_id,
+            &accounts[1],
+            &accounts[2],
+            target_seq,
+            forest_roots,
+            forest_base_pos,
+        )?
+    };
     let cfg = read_pool_config(program_id, &accounts[3], epoch)?;
     if cfg.paused != PAUSE_LIVE {
         return Err(ProgramError::Custom(ERR_PAUSED));
     }
-    if (suite_id == SUITE_1IN_COMPACT || suite_id == SUITE_2IN_COMPACT) && !cfg.allow_compact_suite {
-        return Err(ProgramError::Custom(ERR_SUITE_DISABLED));
-    }
 
-    // Dynamic tail accounts
-    let mut cur = 17 + n_router;
-    let imt2_idx = if is_2in && !same_shard_2in { let i = cur; cur += 1; Some(i) } else { None };
     let fee_ata_idx = if relayer_fee > 0 { let i = cur; cur += 1; Some(i) } else { None };
     let dst_vault_base = cur;
     cur += 2;
@@ -340,13 +352,12 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let memo_idx2 = if has_memo_page2 { let i = cur; cur += 1; Some(i) } else { None };
     let nf_idx1 = cur;
     cur += 1;
-    let nf_idx2 = if is_2in && (live_nf_count & 255) == 255 { let i = cur; cur += 1; Some(i) } else { None };
     let prf_idx = if proof_in_acc { let i = cur; cur += 1; Some(i) } else { None };
     if accounts.len() < cur {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
-    // Preflight writable accounts (M-3: `dst_vault` writable for net-outflow inflow accounting!)
+    // Preflight writable accounts (M-3: `dst_vault` writable for net-outflow inflow & TVL accounting!)
     if !accounts[dst_vault_base].is_writable()
         || !accounts[dst_vault_base + 1].is_writable()
         || !accounts[leaf_idx1].is_writable()
@@ -355,10 +366,8 @@ pub(crate) fn ix_exec_via_escrow_masp(
     {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    if let Some(nfp2) = nf_idx2 { if !accounts[nfp2].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if let Some(li2) = leaf_idx2 { if !accounts[li2].is_writable() { return Err(ProgramError::Custom(ERR_LEAF_PAGE)); } }
     if let Some(mi2) = memo_idx2 { if !accounts[mi2].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
-    if let Some(n2i) = imt2_idx { if !accounts[n2i].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if let Some(fi) = fee_ata_idx { if !accounts[fi].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if auto_close_proof {
         if let Some(pi) = prf_idx { if !accounts[pi].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
@@ -434,7 +443,6 @@ pub(crate) fn ix_exec_via_escrow_masp(
             || a == accounts[leaf_idx1].address()
             || a == accounts[memo_idx1].address()
             || a == accounts[nf_idx1].address()
-            || nf_idx2.is_some_and(|i| a == accounts[i].address())
             || (a == accounts[11].address() && ra.is_writable())
             || ra.owned_by(program_id)
         {
@@ -445,8 +453,8 @@ pub(crate) fn ix_exec_via_escrow_masp(
                 return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
             }
         }
-        // Defense-in-depth router firewall: explicitly block optional IMT2, rollover pages, and proof buffer!
-        for oi in [imt2_idx, leaf_idx2, memo_idx2, prf_idx].into_iter().flatten() {
+        // Defense-in-depth router firewall: explicitly block optional CheckpointRing, rollover pages, and proof buffer!
+        for oi in [ckpt_idx, leaf_idx2, memo_idx2, prf_idx].into_iter().flatten() {
             if a == accounts[oi].address() {
                 return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
             }
@@ -465,7 +473,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let zero32 = [0u8; 32];
     let fee_key: &[u8] = fee_ata_idx.map(|i| accounts[i].address().as_ref()).unwrap_or(&zero32);
     let dst_v_key: &[u8] = accounts[dst_vault_base].address().as_ref();
-    let sb_hash = if has_sb44 { SolSha256.hash_slices(&[&vt_chg, sb44]) } else { zero32 };
+    let sb_hash = if has_sb55 { SolSha256.hash_slices(&[&vt_chg, sb55]) } else { zero32 };
     let rec_hash = rec_b.hash_for_ctx();
     let r_ix_hash = SolSha256.hash_one(router_ix_data);
     let semantic_flags = flags & !(1 | 16 | EXEC_FLAG_MEMO_PAGE2);
@@ -524,20 +532,10 @@ pub(crate) fn ix_exec_via_escrow_masp(
     };
     verify_audren_proof(SolSha256, &pub_in, proof_slice, sc).map_err(ProgramError::Custom)?;
 
-    // 5. Claim IMT nullifier(s) (`$0` rent!) & enforce `VaultGuard`
+    // 5. Claim IMT nullifier (`$0` rent!) + `NullifierPage` & enforce `VaultGuard`
     {
         let (left, right) = accounts.split_at_mut(4);
         claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf1_bytes, imt_wit1)?;
-    }
-    if is_2in {
-        if same_shard_2in {
-            let (left, right) = accounts.split_at_mut(4);
-            claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf2_bytes, imt_wit2)?;
-        } else {
-            let n2i = imt2_idx.unwrap();
-            let (left, right) = accounts.split_at_mut(n2i);
-            claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf2_bytes, imt_wit2)?;
-        }
     }
     record_nf_pages_and_bump_count(
         program_id,
@@ -545,9 +543,9 @@ pub(crate) fn ix_exec_via_escrow_masp(
         epoch,
         live_nf_count,
         nf_idx1,
-        nf_idx2,
+        None,
         &nf1_bytes,
-        if is_2in { Some(&nf2_bytes) } else { None },
+        None,
     )?;
     check_and_record_vault_guard(&mut accounts[6], pub_total)?;
 
@@ -612,7 +610,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
             if net_refund < src_vm.min_deposit_amount {
                 return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
             }
-            record_vault_inflow(&mut accounts[6], net_refund)?;
+            record_vault_inflow_and_tvl(&mut accounts[6], net_refund, true)?;
             let (r0, r1, r2) = amount_to_limbs(net_refund);
             refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_refund));
         }
@@ -638,7 +636,7 @@ pub(crate) fn ix_exec_via_escrow_masp(
     if net_credit < dst_vm.min_deposit_amount {
         return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
     }
-    record_vault_inflow(&mut accounts[dst_vault_base], net_credit)?;
+    record_vault_inflow_and_tvl(&mut accounts[dst_vault_base], net_credit, true)?;
     let (o0, o1, o2) = amount_to_limbs(net_credit);
     let dst_cm = hash_note(&ephem_pk, &dst_rho, o0, o1, o2, dst_vm.asset_id);
 
@@ -664,10 +662,10 @@ pub(crate) fn ix_exec_via_escrow_masp(
             append_note_to_masp(&mut p_s[1], &mut h_s[0], cm_chg)?
         };
         write_leaf_with_rollover(program_id, accounts, epoch, start_page, leaf_idx1, leaf_idx2, gp_chg, &cm_chg)?;
-        if has_sb44 {
+        if has_sb55 {
             let mi = active_memo_acc_idx(accounts, 3, memo_idx1, memo_idx2)?;
             let (left, right) = accounts.split_at_mut(mi);
-            append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, gp_chg, MEMO_FLAG_SPEND_CHG_SB, &vt_chg, sb44)?;
+            append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, gp_chg, MEMO_FLAG_SPEND_CHG_SB, &vt_chg, sb55)?;
         }
     }
     if let Some((rcm, net_refund)) = refund_opt {
@@ -749,24 +747,23 @@ pub(crate) fn ix_open_defi_escrow(
     check_sys_prog(&accounts[5])?;
 
     let suite_id = data[1];
-    let is_2in = match suite_id {
-        SUITE_1IN_UNION | SUITE_1IN_COMPACT => false,
-        SUITE_2IN_COMPACT => true,
-        _ => return Err(ProgramError::Custom(ERR_BAD_SUITE)),
-    };
+    if suite_id != SUITE_1IN_UNION {
+        return Err(ProgramError::Custom(ERR_BAD_SUITE));
+    }
     let max_proof_len = audren_max_proof_len(suite_id);
 
     let flags = data[2];
-    if (flags & !0x3F) != 0 {
+    if (flags & !0x7F) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let proof_in_acc = (flags & 1) != 0;
     let has_chg = (flags & 2) != 0;
-    let has_sb44 = (flags & 4) != 0;
+    let has_sb55 = (flags & 4) != 0;
     let refund_leftover = (flags & 8) != 0;
     let auto_close_proof = (flags & 16) != 0;
     let has_bound_relayer = (flags & 32) != 0;
-    if (auto_close_proof && !proof_in_acc) || (has_sb44 && !has_chg) {
+    let use_checkpoint = (flags & 64) != 0;
+    if (auto_close_proof && !proof_in_acc) || (has_sb55 && !has_chg) {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
@@ -777,6 +774,9 @@ pub(crate) fn ix_open_defi_escrow(
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let target_seq = read_u32_le(data, 6);
+    if use_checkpoint && target_seq == u32::MAX {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
     let swap_in_amount = read_u64_le(data, 10);
     let relayer_fee = read_u64_le(data, 18);
     let min_out = read_u64_le(data, 26);
@@ -814,21 +814,7 @@ pub(crate) fn ix_open_defi_escrow(
     }
 
     let mut pos = FIXED_HDR;
-    let (nf2_bytes, nf2, imt_wit2_len): ([u8; 32], Digest, usize) = if is_2in {
-        if data.len() < pos + 34 {
-            return Err(ProgramError::Custom(ERR_BAD_IX));
-        }
-        let b: [u8; 32] = data[pos..pos + 32].try_into().unwrap();
-        let w2 = read_u16_le(data, pos + 32) as usize;
-        pos += 34;
-        if is_all_zero(&b) || b == nf1_bytes {
-            return Err(ProgramError::Custom(ERR_DOUBLE_SPEND));
-        }
-        (b, digest_from_bytes(&b).map_err(ProgramError::Custom)?, w2)
-    } else {
-        ([0u8; 32], [Kb::ZERO; 8], 0)
-    };
-    let same_shard_2in = is_2in && nf2_bytes[0] == nf1_bytes[0];
+    let nf2: Digest = [Kb::ZERO; 8];
 
     let cm_chg: Digest = if has_chg {
         if data.len() < pos + 32 {
@@ -843,17 +829,15 @@ pub(crate) fn ix_open_defi_escrow(
     } else {
         ZERO_NOTE_DIGEST
     };
-    if data.len() < pos + imt_wit1_len + imt_wit2_len + proof_inline_len {
+    if data.len() < pos + imt_wit1_len + proof_inline_len {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let imt_wit1 = &data[pos..pos + imt_wit1_len];
     pos += imt_wit1_len;
-    let imt_wit2 = &data[pos..pos + imt_wit2_len];
-    pos += imt_wit2_len;
     let proof_inline = &data[pos..pos + proof_inline_len];
     pos += proof_inline_len;
 
-    let (vt_chg, sb44): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb44 {
+    let (vt_chg, sb55): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb55 {
         if data.len() < pos + VIEW_TAG_BYTES + SELF_BACKUP_BYTES {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
@@ -888,13 +872,12 @@ pub(crate) fn ix_open_defi_escrow(
 
     let mut cur = 16usize;
     let live_nf_count = read_masp_nf_count(program_id, &accounts[1])?;
-    let imt2_idx = if is_2in && !same_shard_2in { let i = cur; cur += 1; Some(i) } else { None };
+    let ckpt_idx = if use_checkpoint { let i = cur; cur += 1; Some(i) } else { None };
     let fee_ata_idx = if relayer_fee > 0 { let i = cur; cur += 1; Some(i) } else { None };
     let leaf_idx = if has_chg { let i = cur; cur += 1; Some(i) } else { None };
-    let memo_idx = if has_sb44 { let i = cur; cur += 1; Some(i) } else { None };
+    let memo_idx = if has_sb55 { let i = cur; cur += 1; Some(i) } else { None };
     let nf_idx1 = cur;
     cur += 1;
-    let nf_idx2 = if is_2in && (live_nf_count & 255) == 255 { let i = cur; cur += 1; Some(i) } else { None };
     let prf_idx = if proof_in_acc { let i = cur; cur += 1; Some(i) } else { None };
     if accounts.len() < cur {
         return Err(ProgramError::Custom(ERR_BAD_IX));
@@ -902,14 +885,12 @@ pub(crate) fn ix_open_defi_escrow(
     if !accounts[1].is_writable() || !accounts[nf_idx1].is_writable() {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    if let Some(nfp2) = nf_idx2 { if !accounts[nfp2].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if has_chg && (!accounts[2].is_writable() || !accounts[leaf_idx.unwrap()].is_writable()) {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    if has_sb44 && (!accounts[3].is_writable() || !accounts[memo_idx.unwrap()].is_writable()) {
+    if has_sb55 && (!accounts[3].is_writable() || !accounts[memo_idx.unwrap()].is_writable()) {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    if let Some(n2i) = imt2_idx { if !accounts[n2i].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if let Some(fi) = fee_ata_idx { if !accounts[fi].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
     if auto_close_proof {
         if let Some(pi) = prf_idx { if !accounts[pi].is_writable() { return Err(ProgramError::Custom(ERR_BAD_IX)); } }
@@ -917,20 +898,37 @@ pub(crate) fn ix_open_defi_escrow(
 
     let mut arena = AudrenArena::acquire(arena_token);
     let (sc, forest_roots, forest_base_pos, proof_asm) = arena.split_mut();
-    let (epoch, _) = load_forest_at_target_seq(
-        program_id,
-        &accounts[1],
-        &accounts[2],
-        target_seq,
-        forest_roots,
-        forest_base_pos,
-    )?;
+    let (epoch, _) = if let Some(ci) = ckpt_idx {
+        let res = load_forest_from_checkpoint(
+            program_id,
+            &accounts[1],
+            &accounts[ci],
+            target_seq,
+            forest_roots,
+            forest_base_pos,
+        )?;
+        if has_chg {
+            if !accounts[2].owned_by(program_id) {
+                return Err(ProgramError::Custom(ERR_BAD_OWNER));
+            }
+            let pd = accounts[1].try_borrow()?;
+            let ep_b = res.0.to_le_bytes();
+            check_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b, &[pd[13]]])?;
+        }
+        res
+    } else {
+        load_forest_at_target_seq(
+            program_id,
+            &accounts[1],
+            &accounts[2],
+            target_seq,
+            forest_roots,
+            forest_base_pos,
+        )?
+    };
     let cfg = read_pool_config(program_id, &accounts[3], epoch)?;
     if cfg.paused != PAUSE_LIVE {
         return Err(ProgramError::Custom(ERR_PAUSED));
-    }
-    if (suite_id == SUITE_1IN_COMPACT || suite_id == SUITE_2IN_COMPACT) && !cfg.allow_compact_suite {
-        return Err(ProgramError::Custom(ERR_SUITE_DISABLED));
     }
 
     let ep_b = epoch.to_le_bytes();
@@ -978,9 +976,9 @@ pub(crate) fn ix_open_defi_escrow(
 
     let zero32 = [0u8; 32];
     let fee_key: &[u8] = fee_ata_idx.map(|i| accounts[i].address().as_ref()).unwrap_or(&zero32);
-    let sb_hash = if has_sb44 { SolSha256.hash_slices(&[&vt_chg, sb44]) } else { zero32 };
+    let sb_hash = if has_sb55 { SolSha256.hash_slices(&[&vt_chg, sb55]) } else { zero32 };
     let rec_hash = rec_b.hash_for_ctx();
-    let semantic_flags = flags & !(1 | 16);
+    let semantic_flags = flags & !(1 | 16 | 64);
     let domain_ctx = SolSha256.hash_slices(&[
         b"AUDR-TKT-OPEN|",
         program_id.as_ref(),
@@ -1035,20 +1033,10 @@ pub(crate) fn ix_open_defi_escrow(
     };
     verify_audren_proof(SolSha256, &pub_in, proof_slice, sc).map_err(ProgramError::Custom)?;
 
-    // Claim IMT nullifier(s) (`$0` rent!) & enforce VaultGuard
+    // Claim IMT nullifier (`$0` rent!) + `NullifierPage` & enforce VaultGuard
     {
         let (left, right) = accounts.split_at_mut(4);
         claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf1_bytes, imt_wit1)?;
-    }
-    if is_2in {
-        if same_shard_2in {
-            let (left, right) = accounts.split_at_mut(4);
-            claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf2_bytes, imt_wit2)?;
-        } else {
-            let n2i = imt2_idx.unwrap();
-            let (left, right) = accounts.split_at_mut(n2i);
-            claim_nullifier_imt(program_id, &left[0], &mut right[0], epoch, &nf2_bytes, imt_wit2)?;
-        }
     }
     record_nf_pages_and_bump_count(
         program_id,
@@ -1056,9 +1044,9 @@ pub(crate) fn ix_open_defi_escrow(
         epoch,
         live_nf_count,
         nf_idx1,
-        nf_idx2,
+        None,
         &nf1_bytes,
-        if is_2in { Some(&nf2_bytes) } else { None },
+        None,
     )?;
     check_and_record_vault_guard(&mut accounts[7], pub_total)?;
 
@@ -1147,7 +1135,7 @@ pub(crate) fn ix_open_defi_escrow(
         append_leaf_to_page(program_id, &mut accounts[li], epoch, gp_chg, &cm_chg)?;
         if let Some(mi) = memo_idx {
             let (left, right) = accounts.split_at_mut(mi);
-            append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, gp_chg, MEMO_FLAG_SPEND_CHG_SB, &vt_chg, sb44)?;
+            append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, gp_chg, MEMO_FLAG_SPEND_CHG_SB, &vt_chg, sb55)?;
         }
     }
 
@@ -1347,7 +1335,7 @@ pub(crate) fn ix_settle_defi_escrow(
             if net_ref == 0 {
                 return Err(ProgramError::Custom(ERR_UNDER_CREDIT));
             }
-            record_vault_inflow(&mut accounts[5], net_ref)?;
+            record_vault_inflow_and_tvl(&mut accounts[5], net_ref, false)?;
             let (r0, r1, r2) = amount_to_limbs(net_ref);
             let refund_cm = hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id);
             let gp = {
@@ -1471,7 +1459,7 @@ pub(crate) fn ix_settle_defi_escrow(
                 if net_ref < src_vm.min_deposit_amount {
                     return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
                 }
-                record_vault_inflow(&mut accounts[5], net_ref)?;
+                record_vault_inflow_and_tvl(&mut accounts[5], net_ref, true)?;
                 let (r0, r1, r2) = amount_to_limbs(net_ref);
                 refund_opt = Some((hash_note(&ephem_pk, &refund_rho, r0, r1, r2, src_vm.asset_id), net_ref));
             }
@@ -1495,7 +1483,7 @@ pub(crate) fn ix_settle_defi_escrow(
         if net_credit < dst_vm.min_deposit_amount {
             return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
         }
-        record_vault_inflow(&mut accounts[12], net_credit)?;
+        record_vault_inflow_and_tvl(&mut accounts[12], net_credit, true)?;
         let (o0, o1, o2) = amount_to_limbs(net_credit);
         let dst_cm = hash_note(&ephem_pk, &dst_rho, o0, o1, o2, dst_vm.asset_id);
 

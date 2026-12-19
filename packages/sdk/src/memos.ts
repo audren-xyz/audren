@@ -1,19 +1,27 @@
 /**
- * Compact 24-Bit View-Tag Memos (`44 B` SelfBackup, `44 B` Rotatable Contact Channels,
- * `44 B` Dynamic DeFi Output/Refund Memos, and `1,155 B` Hybrid X-Wing First-Contact Mail).
+ * Compact 24-Bit View-Tag Memos (`55 B` SelfBackup, `55 B` Rotatable Contact Channels w/ 88-bit `invRef`,
+ * `55 B` Dynamic DeFi Output/Refund Memos, and `1,166 B` Hybrid X-Wing First-Contact Mail).
  */
 
 export {
   CH_DIR_INIT_TO_RESP,
   ContactChannel,
+  FullViewingKey,
+  IncomingViewingKey,
+  XWingScanner,
+  ZERO_INV_REF,
+  decodeInvRefUtf8,
   deriveDefiEphemeral,
   deriveDefiEphemeralRandom,
+  deriveDefiViewKey,
   deriveDeterministicContactChannelCoins,
-  deriveSelfViewKey,
   encodeDefiRecBundle,
   hashDefiRecBundle,
+  normalizeInvRef,
   openDefiDynMemo,
+  openDefiDynMemoWatchOnly,
   openSelfBackup,
+  openSelfBackupWithKey,
   openSelfBackupWithViewKey,
   receiveStealthXwing,
   receiveStealthXwingWithViewKeys,
@@ -23,4 +31,5 @@ export {
   sendStealthXwingRandom,
   type DecryptedNote,
   type EphemeralDefiBundle,
+  type ReadOnlyViewKey,
 } from "./xwing.js";

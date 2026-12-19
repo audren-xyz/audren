@@ -13,8 +13,8 @@ import {
   SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
   SPL_TOKEN_PROGRAM_ID,
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
+  SUITE_2IN_UNION,
   TOKEN_2022_PROGRAM_ID,
   TYPED_SIGNER_SCHEME,
   USDC_MINT,
@@ -46,15 +46,19 @@ import {
   ixCardReclaim,
   ixCardSwap,
   ixCloseProofBuf,
+  ixCloseProofState,
   ixDepositMasp,
+  ixFinishResumableSpend,
   ixInitCiphertextPage,
   ixInitCompactMemoPage,
   ixInitLeafPage,
   ixInitMaspEpoch,
   ixInitSpendingCard,
+  ixPinCheckpoint,
   ixRegisterAssetVault,
   ixRegisterStealthDir,
   ixSpendMasp,
+  ixStartResumableSpend,
   ixWriteProofChunk,
   parseTokenAmount,
   planProofChunks,
@@ -79,12 +83,12 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   const imt = new ImtClient();
   for (let i = 0; i < 16; i++) imt.insert(sha256Slices(utf8("spent|"), new Uint8Array([i])));
 
-  const n1 = sealSelfBackupDeterministic(alice.spendSk, alice.ownerPk, 68_000_000_000n, usdcAsset, new Uint8Array(12).fill(1));
-  const n2 = sealSelfBackupDeterministic(alice.spendSk, alice.ownerPk, 47_000_000_000n, usdcAsset, new Uint8Array(12).fill(2));
+  const n1 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 68_000_000_000n, usdcAsset, new Uint8Array(12).fill(1), "INV-001");
+  const n2 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 47_000_000_000n, usdcAsset, new Uint8Array(12).fill(2), "INV-002");
   const gp1 = forest.append(n1.cm);
   const gp2 = forest.append(n2.cm);
-  const nf1 = digestToBytes(hashNullifier(alice.spendSk, n1.rho, gp1));
-  const nf2 = digestToBytes(hashNullifier(alice.spendSk, n2.rho, gp2));
+  const nf1 = digestToBytes(hashNullifier(alice.nk, n1.rho, gp1));
+  const nf2 = digestToBytes(hashNullifier(alice.nk, n2.rho, gp2));
 
   // Mode 1 PaymentReceipt survives spending!
   const receipt = createPaymentReceipt({
@@ -140,8 +144,8 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     forestRoots: s0.roots,
     forestBasePos: s0.bp,
     imt,
-    in1: forest.witnessFor(alice.spendSk, n1.rho, 68_000_000_000n, usdcAsset, gp1),
-    in2: forest.witnessFor(alice.spendSk, n2.rho, 47_000_000_000n, usdcAsset, gp2),
+    in1: forest.witnessFor(alice.spendSk, alice.nk, n1.rho, 68_000_000_000n, usdcAsset, gp1),
+    in2: forest.witnessFor(alice.spendSk, alice.nk, n2.rho, 47_000_000_000n, usdcAsset, gp2),
     expiresAtSlot: s0.snap.slot + 10_000n,
     currentSnapshot: s0.snap,
   });
@@ -207,7 +211,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
     forestRoots: sSpent.roots,
     forestBasePos: sSpent.bp,
     imt,
-    in1: forest.witnessFor(alice.spendSk, n2.rho, 47_000_000_000n, usdcAsset, gp2),
+    in1: forest.witnessFor(alice.spendSk, alice.nk, n2.rho, 47_000_000_000n, usdcAsset, gp2),
     expiresAtSlot: sSpent.snap.slot + 1000n,
     currentSnapshot: sSpent.snap,
   });
@@ -215,7 +219,7 @@ test("Mode 1 PaymentReceipt + Mode 3 Proof Permissions (all 10 modes + post-spen
   assert.equal(aRev.code, "revoked");
 });
 
-test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Token-2022 math, Vault Backup & all 18 Ix builders", async () => {
+test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Token-2022 math, Vault Backup & all 22 Ix builders", async () => {
   const asset = deriveAssetId(USDC_MINT);
   const mk = (pos, amount) => ({ globalPos: pos, amount, assetId: asset, rho: new Uint32Array(8), cm: new Uint32Array(8), source: "self_backup" });
   const notes = [mk(0, 100n), mk(1, 250n), mk(2, 400n)];
@@ -271,13 +275,14 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
     feePayer: edSigner,
     recentBlockhash: dummyBh,
     instructions: [
-      ixInitMaspEpoch({ authorityPayer: edSigner.publicKey, epoch: 0, allowCompactSuite: true, timelockDelaySlots: 50n, guardian: edSigner.publicKey }),
+      ixInitMaspEpoch({ authorityPayer: edSigner.publicKey, epoch: 0, timelockDelaySlots: 100n, minCkptIntervalSlots: 60n, guardian: edSigner.publicKey }),
       ixRegisterAssetVault({ payerOrAuth: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL }),
       ixInitCompactMemoPage({ payer: edSigner.publicKey, epoch: 0, pageId: 0 }),
       ixInitCiphertextPage({ payer: edSigner.publicKey, epoch: 0, pageId: 0 }),
       ixWriteProofChunk({ authority: edSigner.publicKey, nonce: 1n, offset: 0, totalLen: 64, chunk: new Uint8Array(64) }),
       ixCloseProofBuf({ authority: edSigner.publicKey, nonce: 1n }),
       ixAdminControl({ signer: edSigner.publicKey, epoch: 0, action: 0, extraData: new Uint8Array([1]) }),
+      ixPinCheckpoint({ epoch: 0 }),
     ],
     config: { computeUnitLimit: 200_000 },
   });
@@ -285,6 +290,11 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   assert.equal(ixRegisterStealthDir({ owner: edSigner.publicKey, ownerPk: new Uint32Array(8), xwingPk: new Uint8Array(1216) }).data[0], IX_TAG.RegisterStealthDir);
   assert.equal(ixDepositMasp({ depositor: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 1000n, ownerPk: new Uint32Array(8), rho: new Uint32Array(8), leafPageId: 0 }).data[0], IX_TAG.DepositMasp);
   assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
+  const startRes = ixStartResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, nf1: new Uint8Array(32), nf2: new Uint8Array(32).fill(2), assetId: [1, 2], proofBuf: edSigner.publicKey });
+  assert.equal(startRes.instruction.data[0], IX_TAG.StartResumableSpend);
+  assert.equal(ixFinishResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: startRes.proofStateAddress, proofBuf: edSigner.publicKey, liveNextSeq: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) }, assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2] }).data[0], IX_TAG.FinishResumableSpend);
+  assert.equal(ixCloseProofState({ payer: edSigner.publicKey, proofState: startRes.proofStateAddress }).data[0], IX_TAG.CloseProofState);
+  assert.equal(ixPinCheckpoint({ epoch: 0 }).data[0], IX_TAG.PinCheckpoint);
   assert.equal(ixInitSpendingCard({ payer: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, cardId: new Uint8Array(32), wotsRoot: new Uint8Array(32), recoveryRoot: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 200n }).instruction.data[0], IX_TAG.InitSpendingCard);
   assert.equal(ixCardPay({ payer: edSigner.publicKey, cardPda: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, recipient: edSigner.publicKey, flags: 0, leafIdx: 0, amount: 100n, fee: 0n, expirySlot: 1000n, proof: new Uint8Array(896) }).data[0], IX_TAG.CardPay);
   assert.equal(ixCardReclaim({ payer: edSigner.publicKey, cardPda: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, reclaimDest: edSigner.publicKey, coldSig: new Uint8Array(576) }).data[0], IX_TAG.CardReclaim);
@@ -300,6 +310,8 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   assert.equal(dec.cardNextTap.card0, 3);
   assert.match(describeAudrenError(AUDREN_ERROR.DoubleSpend), /already spent/i);
   assert.match(describeAudrenError("Custom(7140)"), /SUITE_1IN_UNION/i);
+  assert.match(describeAudrenError(AUDREN_ERROR.VaultTvlCapExceeded), /TVL/i);
+  assert.match(describeAudrenError(AUDREN_ERROR.ProofStateMismatch), /ProofState/i);
 
   // Regression H6: Token-2022 CardReclaim defaults mint to writable so TransferFeeConfig harvests cleanly
   const t22Reclaim = ixCardReclaim({

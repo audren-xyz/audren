@@ -15,17 +15,19 @@ use audren_client::pda;
 use audren_client::trees::compute_forest_snapshot_hash;
 use audren_client::AudrenWallet;
 use audren_core::{
-    ASSET_SPL_TOKEN, CARD_MAX_TAPS, DEFAULT_PROGRAM_ID, EPOCH_CAPACITY, IMT_DEPTH,
-    MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SPEND_FLAG_HAS_CHG, SUITE_1IN_COMPACT, WSOL_MINT,
+    ASSET_SPL_TOKEN, CARD_MAX_TAPS, DEFAULT_PROGRAM_ID, EPOCH_CAPACITY, IMT_DEPTH, INV_REF_LEN,
+    MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SPEND_FLAG_HAS_CHG, SUITE_1IN_UNION, WSOL_MINT,
 };
 use audren_prover::{
-    address::{decode_bearer_link, decode_compact_address, decode_full_address},
+    address::{
+        decode_bearer_link, decode_compact_address, decode_full_address, decode_fvk, decode_ivk,
+    },
     compute_card_config_hash, derive_asset_id, digest_to_bytes, hash_merkle_4ary, hash_note_u64,
-    hash_nullifier, hash_pk, kem_id_from_xwing_pk, open_self_backup, prove_audren_proof,
-    receive_stealth_xwing, send_stealth_xwing_deterministic, sha256_slices, verify_audren_proof,
-    verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, AudrenPublicInputs,
-    AudrenSpendWitness, AudrenVerifyScratch, CH_DIR_INIT_TO_RESP, HostSha256, ImtClient, Kb,
-    RedundantForestClient,
+    hash_nullifier, hash_pk, kem_id_from_xwing_pk, prove_audren_proof,
+    receive_stealth_xwing_identity, send_stealth_xwing_deterministic, sha256_slices,
+    verify_audren_proof, verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig,
+    AudrenPublicInputs, AudrenSpendWitness, AudrenVerifyScratch, CH_DIR_INIT_TO_RESP, HostSha256,
+    ImtClient, Kb, RedundantForestClient,
 };
 use serde_json::{json, Value};
 use solana_address::Address;
@@ -71,50 +73,68 @@ fn build_canonical_vectors() -> Value {
     let bob_kem_id = kem_id_from_xwing_pk(&bob_pub.xwing_pk);
     let bob_dir_owner = Address::new_from_array([0x42u8; 32]);
 
-    // 2. KoalaBear Poseidon2-t32 Golden Primitives (with two-round SHA-256 tweaks)
-    let p2_pk = hash_pk(&alice.spend_sk());
+    // 2. KoalaBear Poseidon2-t32 Golden Primitives (with two-round SHA-256 tweaks + split nk!)
+    let p2_pk = hash_pk(&alice.spend_sk(), &alice.nk());
     assert_eq!(p2_pk, alice.owner_pk());
     let rho0 = audren_prover::digest_from_seed(HostSha256, b"vec-rho|", b"0");
     let amount0 = 1_500_000_000u64;
     let cm0 = hash_note_u64(&alice.owner_pk(), &rho0, amount0, wsol_asset);
-    let nf0 = hash_nullifier(&alice.spend_sk(), &rho0, 0);
+    let nf0 = hash_nullifier(&alice.nk(), &rho0, 0);
     let nf0_b = digest_to_bytes(&nf0);
     let m4 = hash_merkle_4ary(0, &cm0, &alice.owner_pk(), &bob.owner_pk(), &rho0);
 
-    // 3. Hybrid X-Wing (`1,155 B` mail) + Rotatable `44 B` Contact Channel
+    // 3. Hybrid X-Wing (`1,166 B` mail) + Rotatable `55 B` Contact Channel (with 88-bit encrypted `inv_ref`!)
+    let inv_ref_xw: [u8; INV_REF_LEN] = *b"INV-2026-01";
+    let inv_ref_ch: [u8; INV_REF_LEN] = *b"INV-2026-02";
+    let inv_ref_sb: [u8; INV_REF_LEN] = *b"SELF-REF-01";
     let xwing_coins: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(11));
-    let (xw_rho, xw_cm, xw_mail, mut ch_a2b) =
-        send_stealth_xwing_deterministic(&bob_pub.owner_pk, &bob_pub.xwing_pk, 750_000_000, wsol_asset, xwing_coins)
-            .unwrap();
-    let (dec_xw, bob_ch) = receive_stealth_xwing(bob.identity(), &xw_mail, Some(&xw_cm)).unwrap();
+    let (xw_rho, xw_cm, xw_mail, mut ch_a2b) = send_stealth_xwing_deterministic(
+        &bob_pub.owner_pk,
+        &bob_pub.xwing_pk,
+        750_000_000,
+        wsol_asset,
+        inv_ref_xw,
+        xwing_coins,
+    )
+    .unwrap();
+    let (dec_xw, bob_ch) = receive_stealth_xwing_identity(bob.identity(), &xw_mail, Some(&xw_cm)).unwrap();
     assert_eq!(dec_xw.amount, 750_000_000);
     assert_eq!(dec_xw.rho, xw_rho);
+    assert_eq!(dec_xw.inv_ref, inv_ref_xw);
 
-    // Rotate 2× -> rot_epoch = 2, seal 44 B ContactChannel payment, recover on Bob via `open_payment_any_epoch`
+    // Rotate 2× -> rot_epoch = 2, seal 55 B ContactChannel payment, recover on Bob via `open_payment_any_epoch`
     ch_a2b.rotate();
     ch_a2b.rotate();
     let ch_nonce = [0x21u8; 12];
     let (ch_rho, ch_cm, ch_vt, ch_memo) =
-        ch_a2b.seal_payment_deterministic(CH_DIR_INIT_TO_RESP, ch_nonce, 250_000_000, wsol_asset).unwrap();
+        ch_a2b.seal_payment_deterministic(CH_DIR_INIT_TO_RESP, ch_nonce, 250_000_000, wsol_asset, inv_ref_ch).unwrap();
     let (found_ep, dec_ch) = bob_ch.open_payment_any_epoch(CH_DIR_INIT_TO_RESP, &ch_vt, &ch_memo, 8, Some(&ch_cm)).unwrap();
     assert_eq!(found_ep, 2);
     assert_eq!(dec_ch.rho, ch_rho);
+    assert_eq!(dec_ch.inv_ref, inv_ref_ch);
 
-    // 4. `44 B` SelfBackup + `146 B` Ephemeral DeFi Bundle
+    // 4. `55 B` SelfBackup + `146 B` Ephemeral DeFi Bundle
     let sb_nonce = [0x33u8; 12];
-    let (sb_rho, sb_cm, sb_vt, sb_memo) = alice.seal_self_backup(amount0, wsol_asset, sb_nonce).unwrap();
-    let dec_sb = open_self_backup(&alice.spend_sk(), &alice.owner_pk(), &sb_vt, &sb_memo, Some(&sb_cm)).unwrap();
+    let (sb_rho, sb_cm, sb_vt, sb_memo) = alice.seal_self_backup_with_ref(amount0, wsol_asset, inv_ref_sb, sb_nonce).unwrap();
+    let dec_sb = alice.identity().fvk.open_self_backup(&sb_vt, &sb_memo, Some(&sb_cm)).unwrap();
     assert_eq!(dec_sb.rho, sb_rho);
     assert_eq!(dec_sb.amount, amount0);
+    assert_eq!(dec_sb.inv_ref, inv_ref_sb);
 
     let defi_nonce = [0x44u8; 12];
     let defi_b = alice.derive_defi_ephemeral(defi_nonce).unwrap();
     let defi_rec = encode_defi_rec_bundle(&defi_b);
     let defi_rec_h = hash_defi_rec_bundle(&defi_rec);
 
-    // 5. Bech32m Addresses & Bearer Claim Link (`ver = 0x01`)
+    // 5. Bech32m Addresses, Viewing Keys (`audfvk1`, `audivk1`) & Bearer Claim Link (`ver = 0x01`)
     let compact_addr = bob.compact_address(bob_dir_owner.as_array());
     let full_addr = bob.full_address();
+    let alice_fvk = alice.fvk_bech32();
+    let alice_ivk = alice.ivk_bech32();
+    let bob_fvk = bob.fvk_bech32();
+    let bob_ivk = bob.ivk_bech32();
+    assert_eq!(decode_fvk(&alice_fvk).unwrap(), *alice.identity().fvk.to_bytes());
+    assert_eq!(decode_ivk(&alice_ivk).unwrap(), *alice.identity().fvk.ivk.to_bytes());
     assert_eq!(decode_compact_address(&compact_addr).unwrap(), (digest_to_bytes(&bob.owner_pk()), *bob_dir_owner.as_array()));
     assert_eq!(decode_full_address(&full_addr).unwrap(), (digest_to_bytes(&bob.owner_pk()), bob_pub.xwing_pk));
     let bearer_seed = sha256_slices(&[b"audren/pq/vector/bearer_seed"]);
@@ -183,15 +203,15 @@ fn build_canonical_vectors() -> Value {
 
     let (chg_rho, chg_cm, _, _) = alice.seal_self_backup(500_000_000, wsol_asset, [0x77; 12]).unwrap();
     let ctx_spend = compute_spend_ctx(
-        &pid, 0, SUITE_1IN_COMPACT, SPEND_FLAG_HAS_CHG, 5, 1_000_000_000, 0,
+        &pid, 0, SUITE_1IN_UNION, SPEND_FLAG_HAS_CHG, 5, 1_000_000_000, 0,
         Some(&merchant_ata), None, Some(&pda::asset_vault_pda(&pid, 0, wsol_asset).0),
         None, None, None, None,
     );
-    let in_w = forest.witness_for(alice.spend_sk(), sb_rho, amount0, wsol_asset, gp0);
+    let in_w = forest.witness_for(alice.spend_sk(), alice.nk(), sb_rho, amount0, wsol_asset, gp0);
     let (sw_pf, sw_pub) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: ctx_spend.to_vec(),
             forest_roots: f_roots,
             forest_base_pos: f_bp,
@@ -216,7 +236,7 @@ fn build_canonical_vectors() -> Value {
     verify_audren_proof(
         HostSha256,
         &AudrenPublicInputs {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: &ctx_spend,
             forest_roots: &f_roots,
             forest_base_pos: &f_bp,
@@ -277,19 +297,22 @@ fn build_canonical_vectors() -> Value {
     };
     let perm_ch = compute_permission_challenge(&perm_grant, &perm_req);
 
-    // 8. All 16 Canonical `audren_*` PDAs
+    // 8. All 19 Canonical `audren_*` PDAs
     let (p_cfg, b_cfg) = pda::pool_config_pda(&pid, 0);
     let (p_pool, b_pool) = pda::masp_pool_pda(&pid, 0);
     let (p_hist, b_hist) = pda::root_hist_pda(&pid, 0);
+    let (p_ckpt, b_ckpt) = pda::checkpoint_ring_pda(&pid, 0);
     let (p_imt, b_imt) = pda::imt_shard_pda(&pid, 0, s1);
     let (p_vlt, b_vlt) = pda::asset_vault_pda(&pid, 0, wsol_asset);
     let (p_va, b_va) = pda::vault_auth_pda(&pid, 0, wsol_asset);
     let (p_vata, b_vata) = pda::vault_ata_pda(&pid, 0, wsol_asset);
     let (p_lp, b_lp) = pda::leaf_page_pda(&pid, 0, 0);
+    let (p_nfp, b_nfp) = pda::nf_page_pda(&pid, 0, 0);
     let (p_mp, b_mp) = pda::memo_page_pda(&pid, 0, 0);
     let (p_cp, b_cp) = pda::ct_page_pda(&pid, 0, 0);
     let (p_sdir, b_sdir) = pda::stealth_dir_pda(&pid, &bob_dir_owner);
     let (p_pbuf, b_pbuf) = pda::proof_buf_pda(&pid, &bob_dir_owner, 42);
+    let (p_pstate, b_pstate) = pda::proof_state_pda(&pid, &bob_dir_owner, 42);
     let (p_esca, b_esca) = pda::escrow_auth_pda(&pid, 0, &nf0_b);
     let (p_dtkt, b_dtkt) = pda::defi_ticket_pda(&pid, 0, &nf0_b);
 
@@ -310,22 +333,28 @@ fn build_canonical_vectors() -> Value {
             "alice": {
                 "master_seed_hex": hex_enc(&alice_seed),
                 "spend_sk_hex": hex_enc(&digest_to_bytes(&alice.spend_sk())),
+                "nk_hex": hex_enc(&digest_to_bytes(&alice.nk())),
                 "owner_pk_hex": hex_enc(&digest_to_bytes(&alice.owner_pk())),
-                "self_view_key_hex": hex_enc(&*alice.identity().self_view_key()),
+                "self_backup_key_hex": hex_enc(alice.identity().fvk.self_backup_key()),
                 "xwing_pk_hex": hex_enc(&alice_pub.xwing_pk),
                 "kem_id_hex": hex_enc(&alice_kem_id),
-                "full_address": alice.full_address()
+                "full_address": alice.full_address(),
+                "fvk_bech32": alice_fvk,
+                "ivk_bech32": alice_ivk
             },
             "bob": {
                 "master_seed_hex": hex_enc(&bob_seed),
                 "spend_sk_hex": hex_enc(&digest_to_bytes(&bob.spend_sk())),
+                "nk_hex": hex_enc(&digest_to_bytes(&bob.nk())),
                 "owner_pk_hex": hex_enc(&digest_to_bytes(&bob.owner_pk())),
-                "self_view_key_hex": hex_enc(&*bob.identity().self_view_key()),
+                "self_backup_key_hex": hex_enc(bob.identity().fvk.self_backup_key()),
                 "xwing_pk_hex": hex_enc(&bob_pub.xwing_pk),
                 "kem_id_hex": hex_enc(&bob_kem_id),
                 "dir_owner": bob_dir_owner.to_string(),
                 "compact_address": compact_addr,
-                "full_address": full_addr
+                "full_address": full_addr,
+                "fvk_bech32": bob_fvk,
+                "ivk_bech32": bob_ivk
             }
         },
         "poseidon2_kb": {
@@ -338,22 +367,25 @@ fn build_canonical_vectors() -> Value {
         "xwing_and_channels": {
             "coins_hex": hex_enc(&xwing_coins),
             "amount": 750_000_000u64,
+            "inv_ref_hex": hex_enc(&inv_ref_xw),
             "rho_hex": hex_enc(&digest_to_bytes(&xw_rho)),
             "cm_hex": hex_enc(&digest_to_bytes(&xw_cm)),
-            "mail_1155_hex": hex_enc(&xw_mail),
+            "mail_1166_hex": hex_enc(&xw_mail),
             "channel_rot2_nonce_hex": hex_enc(&ch_nonce),
             "channel_rot2_amount": 250_000_000u64,
+            "channel_rot2_inv_ref_hex": hex_enc(&inv_ref_ch),
             "channel_rot2_rho_hex": hex_enc(&digest_to_bytes(&ch_rho)),
             "channel_rot2_cm_hex": hex_enc(&digest_to_bytes(&ch_cm)),
             "channel_rot2_vt_hex": hex_enc(&ch_vt),
-            "channel_rot2_memo44_hex": hex_enc(&ch_memo)
+            "channel_rot2_memo55_hex": hex_enc(&ch_memo)
         },
         "self_backup_and_defi": {
             "sb_nonce_hex": hex_enc(&sb_nonce),
+            "sb_inv_ref_hex": hex_enc(&inv_ref_sb),
             "sb_rho_hex": hex_enc(&digest_to_bytes(&sb_rho)),
             "sb_cm_hex": hex_enc(&digest_to_bytes(&sb_cm)),
             "sb_vt_hex": hex_enc(&sb_vt),
-            "sb_memo44_hex": hex_enc(&sb_memo),
+            "sb_memo55_hex": hex_enc(&sb_memo),
             "defi_nonce_hex": hex_enc(&defi_nonce),
             "defi_rec_146_hex": hex_enc(&defi_rec),
             "defi_rec_hash_hex": hex_enc(&defi_rec_h)
@@ -390,25 +422,28 @@ fn build_canonical_vectors() -> Value {
             "imt_wit_nf0_hex": hex_enc(&wit_nf0),
             "imt_shard_root_after_nf0_hex": hex_enc(&imt_shard_root_after_nf0),
             "spend_ctx_hex": hex_enc(&ctx_spend),
-            "sw_compact_proof_len": sw_pf.len(),
-            "sw_compact_proof_sha256_hex": hex_enc(&sha256_slices(&[&sw_pf])),
-            "sw_compact_nf1_hex": hex_enc(&digest_to_bytes(&sw_pub.nf1)),
-            "sw_compact_cm_chg_hex": hex_enc(&digest_to_bytes(&chg_cm)),
+            "sw_union_proof_len": sw_pf.len(),
+            "sw_union_proof_sha256_hex": hex_enc(&sha256_slices(&[&sw_pf])),
+            "sw_union_nf1_hex": hex_enc(&digest_to_bytes(&sw_pub.nf1)),
+            "sw_union_cm_chg_hex": hex_enc(&digest_to_bytes(&chg_cm)),
             "permission_challenge_v2_hex": hex_enc(&perm_ch)
         },
         "pdas": {
             "pool_config_0": { "address": p_cfg.to_string(), "bump": b_cfg },
             "masp_pool_0": { "address": p_pool.to_string(), "bump": b_pool },
             "root_hist_0": { "address": p_hist.to_string(), "bump": b_hist },
+            "checkpoint_ring_0": { "address": p_ckpt.to_string(), "bump": b_ckpt },
             "imt_shard_0": { "address": p_imt.to_string(), "bump": b_imt, "shard": s1 },
             "asset_vault_wsol": { "address": p_vlt.to_string(), "bump": b_vlt },
             "vault_auth_wsol": { "address": p_va.to_string(), "bump": b_va },
             "vault_ata_wsol": { "address": p_vata.to_string(), "bump": b_vata },
             "leaf_page_0": { "address": p_lp.to_string(), "bump": b_lp },
+            "nf_page_0": { "address": p_nfp.to_string(), "bump": b_nfp },
             "memo_page_0": { "address": p_mp.to_string(), "bump": b_mp },
             "ct_page_0": { "address": p_cp.to_string(), "bump": b_cp },
             "stealth_dir_bob": { "address": p_sdir.to_string(), "bump": b_sdir },
             "proof_buf_42": { "address": p_pbuf.to_string(), "bump": b_pbuf },
+            "proof_state_42": { "address": p_pstate.to_string(), "bump": b_pstate },
             "escrow_auth_nf0": { "address": p_esca.to_string(), "bump": b_esca },
             "defi_ticket_nf0": { "address": p_dtkt.to_string(), "bump": b_dtkt },
             "card_0": { "address": card_addr.to_string(), "bump": card_bump },

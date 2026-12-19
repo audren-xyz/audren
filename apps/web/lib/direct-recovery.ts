@@ -1,5 +1,6 @@
 import {
   ixCloseProofBuf,
+  ixCloseProofState,
   proofBufPda,
   buildSystemTransferIx,
   type Ed25519Signer,
@@ -32,6 +33,7 @@ export interface PersistedDirectBurner {
   cluster: DirectClusterId;
   bufferAddress: string;
   bufferNonce?: string;
+  proofStateAddress?: string;
   ticketAddress?: string;
   fundingSubmitted: boolean;
   fundingConfirmed: boolean;
@@ -46,6 +48,7 @@ export interface PersistedDirectBurner {
 export interface PendingDirectBurnerState extends PersistedDirectBurner {
   lamports: bigint | null;
   bufferOpen: boolean | null;
+  proofStateOpen?: boolean | null;
   ticketOpen: boolean | null;
   cleanupWarning?: string;
 }
@@ -59,6 +62,7 @@ export type BurnerSnapshotKey = Pick<
   | "fundingSignature"
   | "fundingLastValidBlockHeight"
   | "bufferAddress"
+  | "proofStateAddress"
   | "ticketAddress"
 >;
 
@@ -196,6 +200,7 @@ function parseNormalizedRecord(
       cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
       bufferAddress: parsed.bufferAddress || proofBufPda(programId, parsed.pubkey, BigInt(parsed.bufferNonce ?? "0")).address,
       ...(parsed.bufferNonce ? { bufferNonce: parsed.bufferNonce } : {}),
+      ...(parsed.proofStateAddress ? { proofStateAddress: parsed.proofStateAddress } : {}),
       ...(parsed.ticketAddress ? { ticketAddress: parsed.ticketAddress } : {}),
       fundingSubmitted: parsed.fundingSubmitted ?? defaultFundingSubmitted,
       fundingConfirmed: parsed.fundingConfirmed ?? false,
@@ -369,6 +374,7 @@ export function sameBurnerSnapshot(a: BurnerSnapshotKey, b: BurnerSnapshotKey): 
     (a.fundingSignature ?? "") === (b.fundingSignature ?? "") &&
     (a.fundingLastValidBlockHeight ?? 0) === (b.fundingLastValidBlockHeight ?? 0) &&
     (a.bufferAddress ?? "") === (b.bufferAddress ?? "") &&
+    (a.proofStateAddress ?? "") === (b.proofStateAddress ?? "") &&
     (a.ticketAddress ?? "") === (b.ticketAddress ?? "")
   );
 }
@@ -506,6 +512,7 @@ export function mergeDirectBurnerPostBroadcast(
     cluster: record.cluster,
     bufferAddress: record.bufferAddress || cur?.bufferAddress || proofBufPda(programId, pk, BigInt(record.bufferNonce ?? cur?.bufferNonce ?? "0")).address,
     ...(record.bufferNonce || cur?.bufferNonce ? { bufferNonce: record.bufferNonce || cur?.bufferNonce } : {}),
+    ...(record.proofStateAddress || cur?.proofStateAddress ? { proofStateAddress: record.proofStateAddress || cur?.proofStateAddress } : {}),
     ...(record.ticketAddress || cur?.ticketAddress ? { ticketAddress: record.ticketAddress || cur?.ticketAddress } : {}),
     fundingSubmitted: true,
     fundingConfirmed: Boolean(cur?.fundingConfirmed || record.fundingConfirmed),
@@ -617,13 +624,14 @@ export function removeDirectBurnerIfMatches(
  */
 export function canAutoClearOnSync(
   entry: Pick<PersistedDirectBurner, "fundingConfirmed">,
-  live: { lamports: bigint | null; bufferOpen: boolean | null; ticketOpen: boolean | null },
+  live: { lamports: bigint | null; bufferOpen: boolean | null; proofStateOpen?: boolean | null; ticketOpen: boolean | null },
 ): boolean {
   return (
     entry.fundingConfirmed === true &&
     live.lamports !== null &&
     live.lamports <= 5_000n &&
     live.bufferOpen === false &&
+    (live.proofStateOpen ?? false) === false &&
     live.ticketOpen === false
   );
 }
@@ -669,8 +677,8 @@ export async function safelyClearEmptyDirectBurner(params: {
   entry: PersistedDirectBurner;
   storage: StorageLike | null | undefined;
   programId: string;
-  /** Receives the freshly-loaded persisted snapshot so RPC always checks the latest bufferAddress & ticketAddress! */
-  checkLive: (snapshot: PersistedDirectBurner) => Promise<{ lamports: bigint; bufferOpen: boolean; ticketOpen: boolean }>;
+  /** Receives the freshly-loaded persisted snapshot so RPC always checks the latest bufferAddress, proofStateAddress & ticketAddress! */
+  checkLive: (snapshot: PersistedDirectBurner) => Promise<{ lamports: bigint; bufferOpen: boolean; proofStateOpen?: boolean; ticketOpen: boolean }>;
   getBlockHeight?: () => Promise<number>;
   nowMs?: number;
 }): Promise<ClearEmptyOutcome> {
@@ -707,18 +715,18 @@ export async function safelyClearEmptyDirectBurner(params: {
       }
     }
   }
-  let live: { lamports: bigint; bufferOpen: boolean; ticketOpen: boolean };
+  let live: { lamports: bigint; bufferOpen: boolean; proofStateOpen?: boolean; ticketOpen: boolean };
   try {
     live = await params.checkLive(snapshot);
   } catch (err) {
     return { status: "rpc_error", message: err instanceof Error ? err.message : String(err) };
   }
-  if (live.lamports > 5_000n || live.bufferOpen || live.ticketOpen) {
+  if (live.lamports > 5_000n || live.bufferOpen || Boolean(live.proofStateOpen) || live.ticketOpen) {
     return {
       status: "still_has_funds",
       snapshot,
       lamports: live.lamports,
-      bufferOpen: live.bufferOpen,
+      bufferOpen: live.bufferOpen || Boolean(live.proofStateOpen),
       ticketOpen: live.ticketOpen,
     };
   }
@@ -745,20 +753,42 @@ export async function reclaimDirectBurnerOnChain(params: {
   dst: string;
   bufferAddress: string;
   bufferNonce?: string | bigint;
+  proofStateAddress?: string;
   ticketAddress?: string;
   programId: string;
 }): Promise<{
   sweptLamports: bigint;
   closedBuffer: boolean;
+  closedProofState: boolean;
   closedTicket: boolean;
   remainingLamports: bigint;
   bufferOpen: boolean;
+  proofStateOpen: boolean;
   ticketOpen: boolean;
 }> {
-  const { rpc, burnerSigner, dst, bufferAddress, bufferNonce, ticketAddress, programId: pid } = params;
+  const { rpc, burnerSigner, dst, bufferAddress, bufferNonce, proofStateAddress, ticketAddress, programId: pid } = params;
   let closedBuffer = false;
+  let closedProofState = false;
   const closedTicket = false;
   let sweptLamports = 0n;
+
+  if (proofStateAddress) {
+    const pstateInfo = await rpc.getAccountInfo(proofStateAddress, "confirmed");
+    if (pstateInfo !== null && pstateInfo.owner === pid) {
+      const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
+      if (preBal < 6_000n) {
+        throw new Error(
+          `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open ProofState (~0.032 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full balance.`,
+        );
+      }
+      await rpc.sendAndConfirmV1({
+        feePayer: burnerSigner,
+        instructions: [ixCloseProofState({ payer: burnerSigner.publicKey, proofState: proofStateAddress, programId: pid })],
+        config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
+      });
+      closedProofState = true;
+    }
+  }
 
   const bufInfo = await rpc.getAccountInfo(bufferAddress, "confirmed");
   if (bufInfo !== null && bufInfo.owner === pid) {
@@ -788,17 +818,20 @@ export async function reclaimDirectBurnerOnChain(params: {
     sweptLamports = rem - 5_000n;
   }
 
-  const [afterBuf, afterTkt, afterBal] = await Promise.all([
+  const [afterBuf, afterPstate, afterTkt, afterBal] = await Promise.all([
     rpc.getAccountInfo(bufferAddress, "confirmed"),
+    proofStateAddress ? rpc.getAccountInfo(proofStateAddress, "confirmed") : Promise.resolve(null),
     ticketAddress ? rpc.getAccountInfo(ticketAddress, "confirmed") : Promise.resolve(null),
     rpc.getBalance(burnerSigner.publicKey, "confirmed"),
   ]);
   return {
     sweptLamports,
     closedBuffer,
+    closedProofState,
     closedTicket,
     remainingLamports: afterBal,
     bufferOpen: afterBuf !== null,
+    proofStateOpen: afterPstate !== null,
     ticketOpen: afterTkt !== null,
   };
 }

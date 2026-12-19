@@ -13,27 +13,30 @@ use audren_client::disclosure::{
 use audren_client::ix::{
     compute_defi_ctx, compute_spend_ctx, compute_ticket_open_ctx, compute_timelock_hash,
     encode_defi_rec_bundle, hash_router_spec, ix_admin_control, ix_card_pay, ix_card_reclaim,
-    ix_card_swap, ix_close_proof_buf, ix_deposit_masp, ix_exec_via_escrow_masp,
-    ix_init_ciphertext_page, ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch,
-    ix_init_spending_card, ix_open_defi_escrow, ix_register_asset_vault, ix_register_stealth_dir,
-    ix_settle_defi_escrow, ix_spend_masp, ix_write_proof_chunk, plan_proof_chunks,
-    ExecViaEscrowParams, OpenDefiEscrowParams, SpendMaspParams,
+    ix_card_swap, ix_close_proof_buf, ix_close_proof_state, ix_deposit_masp,
+    ix_exec_via_escrow_masp, ix_finish_resumable_spend, ix_init_ciphertext_page,
+    ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch, ix_init_spending_card,
+    ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault, ix_register_stealth_dir,
+    ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend, ix_write_proof_chunk,
+    plan_proof_chunks, ExecViaEscrowParams, FinishResumableSpendParams, OpenDefiEscrowParams,
+    SpendMaspParams, StartResumableSpendParams,
 };
 use audren_client::pda;
 use audren_client::trees::{
-    AudrenLedgerState, ParsedCardState, ParsedImtShard, ParsedMaspPool, ParsedPoolConfig,
+    AudrenLedgerState, ParsedCardState, ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool,
+    ParsedPoolConfig,
 };
-use audren_client::{AudrenWallet, NoteRecoverySource};
+use audren_client::{scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource};
 use audren_core::{
     ADMIN_ACCEPT_AUTHORITY, ADMIN_CANCEL_TIMELOCK, ADMIN_EXECUTE_TIMELOCK,
     ADMIN_INSTANT_PAUSE_TIGHTEN, ADMIN_SCHEDULE_TIMELOCK, ASSET_NATIVE_SOL, ASSET_SPL_TOKEN,
     ASSET_TOKEN_2022, BPF_LOADER_UPGRADEABLE_ID, DEFAULT_PROGRAM_ID, IMT_DEPTH, IMT_SHARD_SIZE,
-    MAGIC_IMT, PAUSE_HARD, PAUSE_LIVE, PAUSE_SOFT, SPEND_FLAG_AUTO_CLOSE_PROOF,
-    SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH44,
-    SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB44, SPEND_FLAG_PROOF_IN_ACC,
-    SPL_TOKEN_PROGRAM_ID, SUITE_1IN_COMPACT, SUITE_1IN_UNION, SUITE_2IN_COMPACT, SYSTEM_PROGRAM_ID,
+    INV_REF_LEN, MAGIC_IMT, PAUSE_HARD, PAUSE_LIVE, PAUSE_SOFT, SPEND_FLAG_AUTO_CLOSE_PROOF,
+    SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55,
+    SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC,
+    SPL_TOKEN_PROGRAM_ID, SUITE_1IN_UNION, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID,
     TIMELOCK_GRACE_SLOTS, TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_PROOF_IN_ACC,
-    TKT_FLAG_REFUND_LEFTOVER, TL_SUB_SET_ALLOW_COMPACT, TL_SUB_SET_PAUSED,
+    TKT_FLAG_REFUND_LEFTOVER, TL_SUB_SET_MIN_CKPT_INTERVAL, TL_SUB_SET_PAUSED,
     TL_SUB_SET_PENDING_AUTHORITY, TOKEN_2022_PROGRAM_ID,
 };
 use audren_prover::{
@@ -317,16 +320,17 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let epoch = 0u32;
 
     // -------------------------------------------------------------------------
-    // T1: Epoch-0 Upgrade-Authority Gate + Permissionless Dynamic Vault Onboarding
+    // T1: Epoch-0 Upgrade-Authority Gate + Permissionless Dynamic Vault Onboarding + TVL Cap / Attester
     // -------------------------------------------------------------------------
     let impostor = Keypair::new();
+    let attester = Keypair::new();
     svm.airdrop(&impostor.pubkey(), 10_000_000_000).unwrap();
     assert_custom_err(
         send_ixs(
             &mut svm,
             &impostor,
             &[],
-            vec![ix_init_masp_epoch(&pid, &impostor.pubkey(), epoch, false, 50, &guardian.pubkey())],
+            vec![ix_init_masp_epoch(&pid, &impostor.pubkey(), epoch, 100, 10, &guardian.pubkey())],
         ),
         7137,
         "non-upgrade-authority epoch-0 init rejected",
@@ -337,28 +341,31 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, false, 50, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey()),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 1),
+            ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 2),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 1),
             ix_init_ciphertext_page(&pid, &authority.pubkey(), epoch, 0),
         ],
     )
     .expect("InitMaspEpoch + initial pages");
-    println!("[T1] InitMaspEpoch + initial pages: {init_cu} CU");
+    println!("[T1] InitMaspEpoch + CheckpointRing + initial pages: {init_cu} CU");
 
-    // Register Native SOL (governed guard), USDC (SPL), T22 (2.5% TransferFee), and test forbidden T22 / freezable rejection!
+    // Register Native SOL (governed guard), USDC (SPL), T22 (2.5% TransferFee), and an attested+TVL-capped mint!
     let usdc_mint = Address::new_from_array([0xA1u8; 32]);
     let t22_mint = Address::new_from_array([0xB2u8; 32]);
     let dyn_mint = Address::new_from_array([0xC3u8; 32]);
     let bad_t22_mint = Address::new_from_array([0xD4u8; 32]);
     let freeze_mint = Address::new_from_array([0xE5u8; 32]);
+    let attested_mint = Address::new_from_array([0xF6u8; 32]);
     create_spl_mint(&mut svm, usdc_mint, 6, None);
     create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% fee
     create_spl_mint(&mut svm, dyn_mint, 9, None);
     create_t22_mint(&mut svm, bad_t22_mint, 6, None, true); // PermanentDelegate forbidden!
     create_spl_mint(&mut svm, freeze_mint, 6, Some(impostor.pubkey()));
+    create_spl_mint(&mut svm, attested_mint, 6, Some(attester.pubkey()));
 
     assert_custom_err(
         send_ixs(
@@ -367,7 +374,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&bad_t22_mint), Some(&t22_id),
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
             )],
         ),
         7120,
@@ -380,13 +387,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&freeze_mint), Some(&spl_id),
-                false, false, 1, 0, 0, 0,
+                false, false, 1, 0, 0, 0, 0, None,
             )],
         ),
         7132,
         "Freezable mint rejected when allow_freezable=0",
     );
-    // Non-authority custom guard rejected, neutral default permissionless registration SUCCEEDS + is idempotent!
+    // Non-authority custom guard / TVL cap / attester rejected; neutral default permissionless registration SUCCEEDS + is idempotent!
     assert_custom_err(
         send_ixs(
             &mut svm,
@@ -394,7 +401,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_register_asset_vault(
                 &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
-                true, true, 1, 10_000, 5_000, 100,
+                true, true, 1, 10_000, 5_000, 100, 0, None,
             )],
         ),
         7137,
@@ -407,18 +414,18 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         vec![
             ix_register_asset_vault(
                 &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
             ),
             // Idempotent repeat in the same TX!
             ix_register_asset_vault(
                 &pid, &impostor.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&dyn_mint), Some(&spl_id),
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
             ),
         ],
     )
     .expect("Permissionless idempotent dynamic SPL asset vault onboarding");
 
-    // Register governed SOL (max_single=5 SOL, max_net_out=8 SOL, win=100 slots), USDC, and T22 vaults
+    // Register governed SOL (max_single=5 SOL, max_net_out=8 SOL, win=100 slots), USDC, T22, and Attested+TVL-capped vaults
     send_ixs(
         &mut svm,
         &authority,
@@ -426,27 +433,32 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         vec![
             ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None,
-                true, true, 1_000, 8_000_000_000, 5_000_000_000, 100,
+                true, true, 1_000, 8_000_000_000, 5_000_000_000, 100, 0, None,
             ),
             ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id),
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
             ),
             ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id),
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
+            ),
+            ix_register_asset_vault(
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id),
+                false, true, 1, 0, 0, 0, 50_000, Some(&attester.pubkey()),
             ),
         ],
     )
-    .expect("Register SOL, USDC, T22 vaults");
+    .expect("Register SOL, USDC, T22, and Attested vaults");
 
     let sol_asset = derive_asset_id(&[0u8; 32]);
     let usdc_asset = derive_asset_id(usdc_mint.as_array());
     let t22_asset = derive_asset_id(t22_mint.as_array());
     let dyn_asset = derive_asset_id(dyn_mint.as_array());
+    let att_asset = derive_asset_id(attested_mint.as_array());
 
     // -------------------------------------------------------------------------
-    // T2: O(1) Deposits (SOL, SPL, T22 TransferFee, Permissionless DYN, Full u64, & audren-cpi!)
+    // T2: O(1) Deposits (SOL, SPL, T22 TransferFee, Permissionless DYN, Full u64, Attester/TVL Cap & audren-cpi!)
     // -------------------------------------------------------------------------
     let alice = AudrenWallet::from_seed([0x11u8; 32]);
     let bob = AudrenWallet::from_seed([0x22u8; 32]);
@@ -457,12 +469,54 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let alice_usdc_ata = Address::new_from_array([0x31u8; 32]);
     let alice_t22_ata = Address::new_from_array([0x32u8; 32]);
     let alice_dyn_ata = Address::new_from_array([0x33u8; 32]);
+    let alice_att_ata = Address::new_from_array([0x34u8; 32]);
     let huge_u64_amt: u64 = (1u64 << 54) + 123_456_789; // > 2^53 full 64-bit u64 amount!
     create_token_account(&mut svm, alice_usdc_ata, spl_id, usdc_mint, authority.pubkey(), huge_u64_amt + 1_000_000_000, false);
     create_token_account(&mut svm, alice_t22_ata, t22_id, t22_mint, authority.pubkey(), 100_000_000, true);
     create_token_account(&mut svm, alice_dyn_ata, spl_id, dyn_mint, authority.pubkey(), 50_000_000, false);
+    create_token_account(&mut svm, alice_att_ata, spl_id, attested_mint, authority.pubkey(), 100_000, false);
 
-    // Note 0: SOL deposit (3 SOL)
+    // Verify `deposit_attester` (`7148`) and `vault_tvl_cap` (`7145`) enforcement!
+    let (rho_att, cm_att, _, _) = alice.seal_self_backup(40_000, att_asset, [99; 12]).unwrap();
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![ix_deposit_masp(
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+                40_000, &alice.owner_pk(), &rho_att, 0, None, None, None,
+            )],
+        ),
+        7148,
+        "Missing deposit_attester rejected",
+    );
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[&attester],
+            vec![ix_deposit_masp(
+                &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+                60_000, &alice.owner_pk(), &rho_att, 0, None, None, Some(&attester.pubkey()),
+            )],
+        ),
+        7145,
+        "Deposit exceeding vault_tvl_cap rejected",
+    );
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[&attester],
+        vec![ix_deposit_masp(
+            &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&attested_mint), Some(&spl_id), Some(&alice_att_ata),
+            40_000, &alice.owner_pk(), &rho_att, 0, None, None, Some(&attester.pubkey()),
+        )],
+    )
+    .expect("Attested deposit within TVL cap succeeds");
+    let _gp_att = forest.append(cm_att);
+
+    // Note 1: SOL deposit (3 SOL)
     let (rho0, cm0, vt0, sb0) = alice.seal_self_backup(3_000_000_000, sol_asset, [1; 12]).unwrap();
     let dep0_cu = send_ixs(
         &mut svm,
@@ -470,13 +524,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
-            3_000_000_000, &alice.owner_pk(), &rho0, 0, Some((vt0, sb0, 0)), None,
+            3_000_000_000, &alice.owner_pk(), &rho0, 0, Some((vt0, sb0, 0)), None, None,
         )],
     )
-    .expect("Deposit 0 SOL (0-hash)");
+    .expect("Deposit SOL (0-hash)");
     let gp0 = forest.append(cm0);
 
-    // Note 1: USDC deposit (100 USDC)
+    // Note 2: USDC deposit (100 USDC)
     let (rho1, cm1, vt1, sb1) = alice.seal_self_backup(100_000_000, usdc_asset, [2; 12]).unwrap();
     send_ixs(
         &mut svm,
@@ -484,13 +538,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), Some(&alice_usdc_ata),
-            100_000_000, &alice.owner_pk(), &rho1, 0, Some((vt1, sb1, 0)), None,
+            100_000_000, &alice.owner_pk(), &rho1, 0, Some((vt1, sb1, 0)), None, None,
         )],
     )
-    .expect("Deposit 1 USDC");
+    .expect("Deposit USDC");
     let gp1 = forest.append(cm1);
 
-    // Note 2: T22 deposit (10_000_000 gross -> 9_750_000 net after 2.5% fee!)
+    // Note 3: T22 deposit (10_000_000 gross -> 9_750_000 net after 2.5% fee!)
     let (rho2, cm2, vt2, sb2) = alice.seal_self_backup(9_750_000, t22_asset, [3; 12]).unwrap();
     send_ixs(
         &mut svm,
@@ -498,13 +552,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), Some(&alice_t22_ata),
-            10_000_000, &alice.owner_pk(), &rho2, 0, Some((vt2, sb2, 0)), None,
+            10_000_000, &alice.owner_pk(), &rho2, 0, Some((vt2, sb2, 0)), None, None,
         )],
     )
-    .expect("Deposit 2 T22 net credit");
+    .expect("Deposit T22 net credit");
     let gp2 = forest.append(cm2);
 
-    // Note 3: Full 64-bit u64 (> 2^53) USDC deposit!
+    // Note 4 (triggers 1-hash O(1) merge!): Full 64-bit u64 (> 2^53) USDC deposit!
     let (rho3, cm3, vt3, sb3) = alice.seal_self_backup(huge_u64_amt, usdc_asset, [4; 12]).unwrap();
     send_ixs(
         &mut svm,
@@ -512,15 +566,15 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id), Some(&alice_usdc_ata),
-            huge_u64_amt, &alice.owner_pk(), &rho3, 0, Some((vt3, sb3, 0)), None,
+            huge_u64_amt, &alice.owner_pk(), &rho3, 0, Some((vt3, sb3, 0)), None, None,
         )],
     )
-    .expect("Deposit 3 full 64-bit u64");
+    .expect("Deposit full 64-bit u64");
     let gp3 = forest.append(cm3);
 
-    // Note 4 (triggers 1-hash O(1) merge!): Permissionless DYN deposit via `audren-cpi` (`mock-cpi-caller`)!
+    // Note 5: Permissionless DYN deposit via `audren-cpi` (`mock-cpi-caller`, 55 B SelfBackup)!
     let (rho4, cm4, vt4, sb4) = alice.seal_self_backup(25_000_000, dyn_asset, [5; 12]).unwrap();
-    let mut cpi_data = Vec::with_capacity(120);
+    let mut cpi_data = Vec::with_capacity(131);
     cpi_data.push(1); // SPL/T22 mode
     cpi_data.extend_from_slice(&25_000_000u64.to_le_bytes());
     cpi_data.extend_from_slice(&digest_to_bytes(&alice.owner_pk()));
@@ -548,12 +602,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         ],
     );
     let dep4_cpi_cu = send_ixs(&mut svm, &authority, &[], vec![cpi_ix])
-        .expect("Deposit 4 via audren-cpi (1-hash O(1) merge!)");
+        .expect("Deposit DYN via audren-cpi");
     let gp4 = forest.append(cm4);
-    println!("[T2] Deposit SOL (0-hash): {dep0_cu} CU | Deposit DYN via audren-cpi (1-hash): {dep4_cpi_cu} CU");
-    assert_eq!((gp0, gp1, gp2, gp3, gp4), (0, 1, 2, 3, 4));
+    println!("[T2] Deposit SOL (0-hash): {dep0_cu} CU | Deposit DYN via audren-cpi: {dep4_cpi_cu} CU");
+    assert_eq!((gp0, gp1, gp2, gp3, gp4), (1, 2, 3, 4, 5));
 
-    // Note 5: Bearer Claim Link (`audb1...`) SOL deposit (0.5 SOL)
+    // Note 6: Bearer Claim Link (`audb1...`) SOL deposit (0.5 SOL)
     let (bearer_link, bearer_pk, bearer_rho) = AudrenWallet::create_bearer_link([0x55u8; 32], &[0u8; 32]);
     let bearer_cm = hash_note_u64(&bearer_pk, &bearer_rho, 500_000_000, sol_asset);
     send_ixs(
@@ -562,21 +616,21 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_deposit_masp(
             &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
-            500_000_000, &bearer_pk, &bearer_rho, 0, None, None,
+            500_000_000, &bearer_pk, &bearer_rho, 0, None, None, None,
         )],
     )
-    .expect("Deposit 5 Bearer Claim Link");
+    .expect("Deposit Bearer Claim Link");
     let gp_bearer = forest.append(bearer_cm);
 
     // -------------------------------------------------------------------------
-    // T3: Mainnet Default SUITE_1IN_UNION Spend + ProofBuf Auto-Close + Red-Team Checks
+    // T3: Zero-Conjecture SUITE_1IN_UNION Spend + ProofBuf Auto-Close + Red-Team Checks
     // -------------------------------------------------------------------------
     let sol_vault = pda::asset_vault_pda(&pid, epoch, sol_asset).0;
     let merchant_sol = Keypair::new().pubkey();
     let (chg_rho, chg_cm, chg_vt, chg_sb) = alice.seal_self_backup(1_990_000_000, sol_asset, [10; 12]).unwrap();
     let spend_flags = SPEND_FLAG_PROOF_IN_ACC
         | SPEND_FLAG_HAS_CHG
-        | SPEND_FLAG_HAS_SB44
+        | SPEND_FLAG_HAS_SB55
         | SPEND_FLAG_AUTO_CLOSE_PROOF
         | SPEND_FLAG_BOUND_RELAYER;
     let snap_t3 = forest.state.next_seq;
@@ -585,7 +639,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         Some(&merchant_sol), Some(&authority.pubkey()), Some(&sol_vault),
         Some((&chg_vt, &chg_sb)), None, None, Some(&authority.pubkey()),
     );
-    let in0 = forest.witness_for(alice.spend_sk(), rho0, 3_000_000_000, sol_asset, gp0);
+    let in0 = forest.witness_for(alice.spend_sk(), alice.nk(), rho0, 3_000_000_000, sol_asset, gp0);
     let wit_u = AudrenSpendWitness {
         suite_id: SUITE_1IN_UNION,
         domain_ctx: ctx_u.to_vec(),
@@ -610,7 +664,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let nf0_b = digest_to_bytes(&pub_u.nf1);
     assert_eq!(pub_u.cm_chg, chg_cm);
 
-    // Compact suite MUST fail (7140) while `allow_compact_suite == 0`!
+    // Unsupported suite (e.g. suite_id = 2) MUST fail closed with `7115`!
     let imt_w0 = imt.build_witness(&nf0_b).unwrap();
     assert_custom_err(
         send_ixs(
@@ -618,19 +672,19 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &authority,
             &[],
             vec![ix_spend_masp(&SpendMaspParams {
-                pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-                target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-                nf1: nf0_b, imt_wit1: &imt_w0, nf2: None,
+                pid: &pid, payer: &authority.pubkey(), epoch, suite_id: 2,
+                target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+                nf1: nf0_b, imt_wit1: &imt_w0,
                 cm_chg: Some(chg_cm), cm_bob: None, pub_amount: 1_000_000_000, relayer_fee: 10_000_000,
                 asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
                 recipient: Some(&merchant_sol), fee_dest: Some(&authority.pubkey()),
-                sb44: Some((chg_vt, chg_sb)), bob_ch44: None, bob_xwing: None,
+                sb55: Some((chg_vt, chg_sb)), bob_ch55: None, bob_xwing: None,
                 memo_page1: Some(0), memo_page2: None, ct_page: None,
                 proof_buf: None, proof_inline: &[1u8; 64], bound_relayer: Some(&authority.pubkey()),
             })],
         ),
-        7140,
-        "SUITE_1IN_COMPACT blocked when allow_compact_suite==0",
+        7115,
+        "Unsupported suite_id=2 rejected fail-closed",
     );
 
     // Upload SUITE_1IN_UNION proof in 4 kB chunks & execute with auto_close_proof!
@@ -643,12 +697,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_spend_masp(&SpendMaspParams {
                 pid: &pid, payer: &impostor.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
-                target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-                nf1: nf0_b, imt_wit1: &imt_w0, nf2: None,
+                target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+                nf1: nf0_b, imt_wit1: &imt_w0,
                 cm_chg: Some(chg_cm), cm_bob: None, pub_amount: 1_000_000_000, relayer_fee: 10_000_000,
                 asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
                 recipient: Some(&merchant_sol), fee_dest: Some(&authority.pubkey()),
-                sb44: Some((chg_vt, chg_sb)), bob_ch44: None, bob_xwing: None,
+                sb55: Some((chg_vt, chg_sb)), bob_ch55: None, bob_xwing: None,
                 memo_page1: Some(0), memo_page2: None, ct_page: None,
                 proof_buf: Some((pbuf_u.as_ref().unwrap(), false)), proof_inline: &tail_u,
                 bound_relayer: Some(&authority.pubkey()),
@@ -664,12 +718,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_spend_masp(&SpendMaspParams {
             pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
-            target_seq: Some(snap_t3), live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf0_b, imt_wit1: &imt_w0, nf2: None,
+            target_seq: Some(snap_t3), use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf0_b, imt_wit1: &imt_w0,
             cm_chg: Some(chg_cm), cm_bob: None, pub_amount: 1_000_000_000, relayer_fee: 10_000_000,
             asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
             recipient: Some(&merchant_sol), fee_dest: Some(&authority.pubkey()),
-            sb44: Some((chg_vt, chg_sb)), bob_ch44: None, bob_xwing: None,
+            sb55: Some((chg_vt, chg_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf_u.as_ref().unwrap(), true)), proof_inline: &tail_u,
             bound_relayer: Some(&authority.pubkey()),
@@ -686,7 +740,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     // Double-spend MUST fail with 7109 (replaying exact valid proof against historical `snap_t3` with current IMT witness len)!
     let imt_w0_after = imt.shards[nf0_b[0] as usize]
         .build_witness(&[0xFEu8; 32])
-        .unwrap(); // valid active_depth witness len for the populated shard, proving double-spend hits 7109!
+        .unwrap();
     let (pbuf_dup, tail_dup) = upload_proof_chunks(&mut svm, &pid, &authority, 1002, &pf_u, 3_600, 3_200);
     assert_custom_err(
         send_ixs(
@@ -695,12 +749,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_spend_masp(&SpendMaspParams {
                 pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
-                target_seq: Some(snap_t3), live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-                nf1: nf0_b, imt_wit1: &imt_w0_after, nf2: None,
+                target_seq: Some(snap_t3), use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+                nf1: nf0_b, imt_wit1: &imt_w0_after,
                 cm_chg: Some(chg_cm), cm_bob: None, pub_amount: 1_000_000_000, relayer_fee: 10_000_000,
                 asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
                 recipient: Some(&merchant_sol), fee_dest: Some(&authority.pubkey()),
-                sb44: Some((chg_vt, chg_sb)), bob_ch44: None, bob_xwing: None,
+                sb55: Some((chg_vt, chg_sb)), bob_ch55: None, bob_xwing: None,
                 memo_page1: Some(0), memo_page2: None, ct_page: None,
                 proof_buf: Some((pbuf_dup.as_ref().unwrap(), false)), proof_inline: &tail_dup,
                 bound_relayer: Some(&authority.pubkey()),
@@ -718,18 +772,18 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     // -------------------------------------------------------------------------
     // Guardian CANNOT set PAUSE_HARD (`7137`)!
     assert_custom_err(
-        send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_HARD, 0], None)]),
+        send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_HARD], None)]),
         7137,
         "Guardian PAUSE_HARD rejected",
     );
     // Guardian CAN set PAUSE_SOFT!
-    send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_SOFT, 0], None)])
+    send_ixs(&mut svm, &guardian, &[], vec![ix_admin_control(&pid, &guardian.pubkey(), epoch, ADMIN_INSTANT_PAUSE_TIGHTEN, &[PAUSE_SOFT], None)])
         .expect("Guardian PAUSE_SOFT");
     // Deposits rejected during PAUSE_SOFT (`7138`)!
     assert_custom_err(
         send_ixs(
             &mut svm, &authority, &[],
-            vec![ix_deposit_masp(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None, 10_000, &alice.owner_pk(), &rho0, 0, None, None)],
+            vec![ix_deposit_masp(&pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None, 10_000, &alice.owner_pk(), &rho0, 0, None, None, None)],
         ),
         7138,
         "Deposit blocked during PAUSE_SOFT",
@@ -741,7 +795,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &pid, epoch, SUITE_1IN_UNION, SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF,
         u32::MAX, 500_000_000, 0, Some(&bearer_dest), None, Some(&sol_vault), None, None, None, None,
     );
-    let in_b = forest.witness_for(bearer_id.spend_sk, dec_bearer_rho, 500_000_000, sol_asset, gp_bearer);
+    let in_b = forest.witness_for(bearer_id.spend_sk, bearer_id.nk(), dec_bearer_rho, 500_000_000, sol_asset, gp_bearer);
     let (pf_b, pub_b) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
@@ -775,12 +829,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &[],
         vec![ix_spend_masp(&SpendMaspParams {
             pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_b, imt_wit1: &imt_wb, nf2: None,
+            target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf_b, imt_wit1: &imt_wb,
             cm_chg: None, cm_bob: None, pub_amount: 500_000_000, relayer_fee: 0,
             asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
             recipient: Some(&bearer_dest), fee_dest: None,
-            sb44: None, bob_ch44: None, bob_xwing: None,
+            sb55: None, bob_ch55: None, bob_xwing: None,
             memo_page1: None, memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf_b.as_ref().unwrap(), true)), proof_inline: &tail_b,
             bound_relayer: None,
@@ -791,7 +845,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     spent_nfs.insert(nf_b);
     assert_eq!(svm.get_account(&bearer_dest).unwrap().lamports, 500_000_000);
 
-    // Timelock: unpause + enable compact suite + test early (7139), guardian-cancel blocked (7137), & expired (7144)!
+    // Timelock: unpause + update `min_ckpt_interval_slots` + test early (7139), guardian-cancel blocked (7137), & expired (7144)!
     let sub_unpause = [TL_SUB_SET_PAUSED, PAUSE_LIVE];
     let h_unpause = compute_timelock_hash(epoch, &sub_unpause);
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_unpause, None)])
@@ -806,17 +860,18 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         7139,
         "Early timelock execute rejected",
     );
-    warp_slots(&mut svm, &mut cur_slot, 55);
+    warp_slots(&mut svm, &mut cur_slot, 105);
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_unpause, None)])
         .expect("Execute unpause");
 
-    let sub_compact = [TL_SUB_SET_ALLOW_COMPACT, 1];
-    let h_compact = compute_timelock_hash(epoch, &sub_compact);
-    send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_compact, None)])
-        .expect("Schedule allow_compact=1");
-    warp_slots(&mut svm, &mut cur_slot, 55);
-    send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_compact, None)])
-        .expect("Execute allow_compact=1");
+    let mut sub_ckpt_iv = vec![TL_SUB_SET_MIN_CKPT_INTERVAL];
+    sub_ckpt_iv.extend_from_slice(&20u64.to_le_bytes());
+    let h_ckpt_iv = compute_timelock_hash(epoch, &sub_ckpt_iv);
+    send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_ckpt_iv, None)])
+        .expect("Schedule min_ckpt_interval_slots=20");
+    warp_slots(&mut svm, &mut cur_slot, 105);
+    send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_ckpt_iv, None)])
+        .expect("Execute min_ckpt_interval_slots=20");
 
     // Verify Timelock expiry (`7144`) + 2-step Authority Transfer + Epoch 1 chained init!
     let new_auth = Keypair::new();
@@ -825,7 +880,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     sub_auth.extend_from_slice(new_auth.pubkey().as_ref());
     let h_auth = compute_timelock_hash(epoch, &sub_auth);
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_auth, None)]).unwrap();
-    warp_slots(&mut svm, &mut cur_slot, 55 + TIMELOCK_GRACE_SLOTS + 1);
+    warp_slots(&mut svm, &mut cur_slot, 105 + TIMELOCK_GRACE_SLOTS + 1);
     assert_custom_err(
         send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_auth, None)]),
         7144,
@@ -834,17 +889,17 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     // Re-schedule and complete 2-step transfer + cancel test
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_CANCEL_TIMELOCK, &[], None)]).unwrap();
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_SCHEDULE_TIMELOCK, &h_auth, None)]).unwrap();
-    warp_slots(&mut svm, &mut cur_slot, 55);
+    warp_slots(&mut svm, &mut cur_slot, 105);
     send_ixs(&mut svm, &authority, &[], vec![ix_admin_control(&pid, &authority.pubkey(), epoch, ADMIN_EXECUTE_TIMELOCK, &sub_auth, None)]).unwrap();
     send_ixs(&mut svm, &new_auth, &[], vec![ix_admin_control(&pid, &new_auth.pubkey(), epoch, ADMIN_ACCEPT_AUTHORITY, &[], None)])
         .expect("AcceptAuthority");
     // New authority can init Epoch 1 (chained from Epoch 0 PoolConfig)!
-    send_ixs(&mut svm, &new_auth, &[], vec![ix_init_masp_epoch(&pid, &new_auth.pubkey(), 1, false, 50, &guardian.pubkey())])
+    send_ixs(&mut svm, &new_auth, &[], vec![ix_init_masp_epoch(&pid, &new_auth.pubkey(), 1, 100, 10, &guardian.pubkey())])
         .expect("Chained Epoch 1 init by accepted authority");
     println!("[T4] Governance, Guardian PAUSE_SOFT, Bearer Exit, Timelock Grace & 2-Step Authority Transfer PASS");
 
     // -------------------------------------------------------------------------
-    // T5: Hybrid X-Wing (`0x06` + `0x04`) + Rotatable 44 B Contact Channels (`SUITE_1IN_COMPACT`)
+    // T5: Hybrid X-Wing (`1,166 B` + `inv_ref`) + Rotatable `55 B` Contact Channels (`SUITE_1IN_UNION`)
     // -------------------------------------------------------------------------
     let bob_signer = Keypair::new();
     svm.airdrop(&bob_signer.pubkey(), 5_000_000_000).unwrap();
@@ -857,20 +912,22 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     )
     .expect("0x06 RegisterStealthDir");
 
+    let inv_ref_xw: [u8; INV_REF_LEN] = *b"INV-XWING-1";
+    let inv_ref_ch: [u8; INV_REF_LEN] = *b"INV-CHANN-2";
     // Alice sends 40 USDC to Bob via Hybrid X-Wing (60 USDC private change to Alice)
     let (chg1_rho, chg1_cm, chg1_vt, chg1_sb) = alice.seal_self_backup(60_000_000, usdc_asset, [11; 12]).unwrap();
     let (bob_rho1, bob_cm1, xw_mail, mut ch_a2b) =
-        send_stealth_xwing_deterministic(&bob_pub.owner_pk, &bob_pub.xwing_pk, 40_000_000, usdc_asset, [0x44; 64]).unwrap();
-    let f_xw = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB44 | SPEND_FLAG_HAS_BOB_XWING | SPEND_FLAG_AUTO_CLOSE_PROOF;
+        send_stealth_xwing_deterministic(&bob_pub.owner_pk, &bob_pub.xwing_pk, 40_000_000, usdc_asset, inv_ref_xw, [0x44; 64]).unwrap();
+    let f_xw = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_XWING | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx_xw = compute_spend_ctx(
-        &pid, epoch, SUITE_1IN_COMPACT, f_xw, u32::MAX, 0, 0,
+        &pid, epoch, SUITE_1IN_UNION, f_xw, u32::MAX, 0, 0,
         None, None, None, Some((&chg1_vt, &chg1_sb)), None, Some(&xw_mail), None,
     );
-    let in_u1 = forest.witness_for(alice.spend_sk(), rho1, 100_000_000, usdc_asset, gp1);
+    let in_u1 = forest.witness_for(alice.spend_sk(), alice.nk(), rho1, 100_000_000, usdc_asset, gp1);
     let (pf_xw, pub_xw) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: ctx_xw.to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
@@ -890,7 +947,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             target_auth_cap: None,
         },
     )
-    .expect("prove SUITE_1IN_COMPACT X-Wing");
+    .expect("prove SUITE_1IN_UNION X-Wing");
     let nf_xw = digest_to_bytes(&pub_xw.nf1);
     let wit_xw = imt.build_witness(&nf_xw).unwrap();
     let (pbuf_xw, tail_xw) = upload_proof_chunks(&mut svm, &pid, &authority, 1004, &pf_xw, 3_600, 2_000);
@@ -899,13 +956,13 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_xw, imt_wit1: &wit_xw, nf2: None,
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf_xw, imt_wit1: &wit_xw,
             cm_chg: Some(chg1_cm), cm_bob: Some(bob_cm1), pub_amount: 0, relayer_fee: 0,
             asset_kind: ASSET_SPL_TOKEN, asset_id: usdc_asset, mint: None, token_prog: None,
             recipient: None, fee_dest: None,
-            sb44: Some((chg1_vt, chg1_sb)), bob_ch44: None, bob_xwing: Some(&xw_mail),
+            sb55: Some((chg1_vt, chg1_sb)), bob_ch55: None, bob_xwing: Some(&xw_mail),
             memo_page1: Some(0), memo_page2: None, ct_page: Some(0),
             proof_buf: Some((pbuf_xw.as_ref().unwrap(), true)), proof_inline: &tail_xw,
             bound_relayer: None,
@@ -917,23 +974,23 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     imt.insert(HostSha256, &nf_xw).unwrap();
     spent_nfs.insert(nf_xw);
 
-    // Repeat payment to Bob over rotated `44 B` Contact Channel (rotate 3× -> rot_epoch = 3!)
+    // Repeat payment to Bob over rotated `55 B` Contact Channel (rotate 3× -> rot_epoch = 3!)
     ch_a2b.rotate();
     ch_a2b.rotate();
     ch_a2b.rotate();
     let (chg2_rho, chg2_cm, chg2_vt, chg2_sb) = alice.seal_self_backup(45_000_000, usdc_asset, [12; 12]).unwrap();
     let (bob_rho2, bob_cm2, bob_vt2, bob_ch2) =
-        ch_a2b.seal_payment_deterministic(CH_DIR_INIT_TO_RESP, [13; 12], 15_000_000, usdc_asset).unwrap();
-    let f_ch = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB44 | SPEND_FLAG_HAS_BOB_CH44 | SPEND_FLAG_AUTO_CLOSE_PROOF;
+        ch_a2b.seal_payment_deterministic(CH_DIR_INIT_TO_RESP, [13; 12], 15_000_000, usdc_asset, inv_ref_ch).unwrap();
+    let f_ch = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_BOB | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_HAS_BOB_CH55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx_ch = compute_spend_ctx(
-        &pid, epoch, SUITE_1IN_COMPACT, f_ch, u32::MAX, 0, 0,
+        &pid, epoch, SUITE_1IN_UNION, f_ch, u32::MAX, 0, 0,
         None, None, None, Some((&chg2_vt, &chg2_sb)), Some((&bob_vt2, &bob_ch2)), None, None,
     );
-    let in_c1 = forest.witness_for(alice.spend_sk(), chg1_rho, 60_000_000, usdc_asset, gp_chg1);
+    let in_c1 = forest.witness_for(alice.spend_sk(), alice.nk(), chg1_rho, 60_000_000, usdc_asset, gp_chg1);
     let (pf_ch, pub_ch) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: ctx_ch.to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
@@ -962,41 +1019,55 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_ch, imt_wit1: &wit_ch, nf2: None,
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf_ch, imt_wit1: &wit_ch,
             cm_chg: Some(chg2_cm), cm_bob: Some(bob_cm2), pub_amount: 0, relayer_fee: 0,
             asset_kind: ASSET_SPL_TOKEN, asset_id: usdc_asset, mint: None, token_prog: None,
             recipient: None, fee_dest: None,
-            sb44: Some((chg2_vt, chg2_sb)), bob_ch44: Some((bob_vt2, bob_ch2)), bob_xwing: None,
+            sb55: Some((chg2_vt, chg2_sb)), bob_ch55: Some((bob_vt2, bob_ch2)), bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((pbuf_ch.as_ref().unwrap(), true)), proof_inline: &tail_ch,
             bound_relayer: None,
         })],
     )
-    .expect("44 B ContactChannel repeat transfer");
+    .expect("55 B ContactChannel repeat transfer");
     let _gp_chg2 = forest.append(chg2_cm);
     let gp_bob2 = forest.append(bob_cm2);
     imt.insert(HostSha256, &nf_ch).unwrap();
     spent_nfs.insert(nf_ch);
-    println!("[T5] SUITE_1IN_COMPACT X-Wing ({} B): {xw_cu} CU | 44 B ContactChannel ({} B): {ch_cu} CU", pf_xw.len(), pf_ch.len());
+    println!("[T5] SUITE_1IN_UNION X-Wing ({} B): {xw_cu} CU | 55 B ContactChannel ({} B): {ch_cu} CU", pf_xw.len(), pf_ch.len());
 
     // -------------------------------------------------------------------------
-    // T6: 2-in/2-out Merge (`SUITE_2IN_COMPACT`) + 170-Append Dual-Ring RootHistory Race!
+    // T6: Zero-Conjecture 2-Stage Resumable `SUITE_2IN_UNION` (`0x13`/`0x14`/`0x15`) +
+    //     `0x16 PinCheckpoint` Surviving 270-Deposit 1-Slot RootHistory Eviction DoS!
     // -------------------------------------------------------------------------
+    let pin_cu = send_ixs(&mut svm, &authority, &[], vec![ix_pin_checkpoint(&pid, epoch)])
+        .expect("0x16 PinCheckpoint");
+    // Immediate second pin MUST fail with `7146` (`min_ckpt_interval_slots = 20`)!
+    svm.expire_blockhash();
+    assert_custom_err(
+        send_ixs(&mut svm, &authority, &[], vec![ix_pin_checkpoint(&pid, epoch)]),
+        7146,
+        "CheckpointTooSoon rejected",
+    );
+    let parsed_ckpt = ParsedCheckpointRing::parse(&svm.get_account(&pda::checkpoint_ring_pda(&pid, epoch).0).unwrap().data).unwrap();
+    assert_eq!(parsed_ckpt.count, 1);
+    assert_eq!(parsed_ckpt.entries[0].seq, forest.state.next_seq);
+
     let snap_seq = forest.state.next_seq;
     let (bob_m_rho, bob_m_cm, bob_m_vt, bob_m_sb) = bob.seal_self_backup(55_000_000, usdc_asset, [14; 12]).unwrap();
-    let f_2in = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB44 | SPEND_FLAG_AUTO_CLOSE_PROOF;
+    let f_2in = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
     let ctx_2in = compute_spend_ctx(
-        &pid, epoch, SUITE_2IN_COMPACT, f_2in, snap_seq, 0, 0,
+        &pid, epoch, SUITE_2IN_UNION, f_2in, snap_seq, 0, 0,
         None, None, None, Some((&bob_m_vt, &bob_m_sb)), None, None, None,
     );
-    let b_in1 = forest.witness_for(bob.spend_sk(), bob_rho1, 40_000_000, usdc_asset, gp_bob1);
-    let b_in2 = forest.witness_for(bob.spend_sk(), bob_rho2, 15_000_000, usdc_asset, gp_bob2);
+    let b_in1 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_rho1, 40_000_000, usdc_asset, gp_bob1);
+    let b_in2 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_rho2, 15_000_000, usdc_asset, gp_bob2);
     let (pf_2in, pub_2in) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_2IN_COMPACT,
+            suite_id: SUITE_2IN_UNION,
             domain_ctx: ctx_2in.to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
@@ -1016,10 +1087,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             target_auth_cap: None,
         },
     )
-    .expect("prove SUITE_2IN_COMPACT merge");
+    .expect("prove zero-conjecture SUITE_2IN_UNION merge");
 
-    // Append 170 concurrent SOL deposits BEFORE Bob broadcasts his pre-generated 2-in proof!
-    for i in 0u32..170 {
+    // Flood 270 concurrent SOL deposits in the SAME slot -> completely evicts `snap_seq` from `RootHistory`!
+    for i in 0u32..270 {
         let lp_id = forest.state.next_seq >> 8;
         let r = [Kb(1000 + i), Kb(2), Kb(3), Kb(4), Kb(5), Kb(6), Kb(7), Kb(8)];
         let c = hash_note_u64(&alice.owner_pk(), &r, 1_000, sol_asset);
@@ -1029,42 +1100,99 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
             &[],
             vec![ix_deposit_masp(
                 &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
-                1_000, &alice.owner_pk(), &r, lp_id, None, None,
+                1_000, &alice.owner_pk(), &r, lp_id, None, None, None,
             )],
         )
-        .expect("intervening deposit");
+        .expect("burst deposit");
         forest.append(c);
     }
 
     let nf_2a = digest_to_bytes(&pub_2in.nf1);
     let nf_2b = digest_to_bytes(&pub_2in.nf2);
+    // Upload full proof to ProofBuf (`max_inline = 0`) for 2-stage resumable verification!
+    let (pbuf_2in_opt, tail_2in) = upload_proof_chunks(&mut svm, &pid, &authority, 1006, &pf_2in, 3_600, 0);
+    assert!(tail_2in.is_empty());
+    let pbuf_2in = pbuf_2in_opt.unwrap();
+
+    // Against evicted `RootHistory` (`use_checkpoint: false`), TX A MUST fail with `7106`!
+    let (start_evicted_ix, _) = ix_start_resumable_spend(&StartResumableSpendParams {
+        pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+        pstate_nonce: 9001, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: false,
+        nf1: nf_2a, nf2: Some(nf_2b), cm_chg: Some(bob_m_cm), cm_bob: None,
+        pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
+        sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
+        proof_buf: &pbuf_2in, bound_relayer: None,
+    });
+    assert_custom_err(send_ixs(&mut svm, &authority, &[], vec![start_evicted_ix]), 7106, "Evicted RootHistory rejected");
+
+    // EXACT SAME proof via `CheckpointRing` (`use_checkpoint: true`) SUCCEEDS in TX A with ZERO re-proving!
+    let (start_abort_ix, pstate_abort) = ix_start_resumable_spend(&StartResumableSpendParams {
+        pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+        pstate_nonce: 9001, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: true,
+        nf1: nf_2a, nf2: Some(nf_2b), cm_chg: Some(bob_m_cm), cm_bob: None,
+        pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
+        sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
+        proof_buf: &pbuf_2in, bound_relayer: None,
+    });
+    let start_cu = send_ixs(&mut svm, &authority, &[], vec![start_abort_ix])
+        .expect("0x13 StartResumableSpend via CheckpointRing after 270-deposit flood");
+    // Prove `0x15 CloseProofState` refunds 100% rent on abort!
+    send_ixs(&mut svm, &authority, &[], vec![ix_close_proof_state(&pid, &authority.pubkey(), &pstate_abort)])
+        .expect("0x15 CloseProofState refunds rent");
+    assert_eq!(svm.get_account(&pstate_abort).map(|a| a.lamports).unwrap_or(0), 0);
+
+    // Now run full TX A -> intervening concurrent deposit -> TX B (`0x14 FinishResumableSpend`)!
+    let (start_ix, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
+        pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+        pstate_nonce: 9002, ttl_slots: 600, target_seq: Some(snap_seq), use_checkpoint: true,
+        nf1: nf_2a, nf2: Some(nf_2b), cm_chg: Some(bob_m_cm), cm_bob: None,
+        pub_amount: 0, relayer_fee: 0, asset_id: usdc_asset, recipient: None, fee_dest: None,
+        sb55: Some((&bob_m_vt, &bob_m_sb)), bob_ch55: None, bob_xwing: None,
+        proof_buf: &pbuf_2in, bound_relayer: None,
+    });
+    send_ixs(&mut svm, &authority, &[], vec![start_ix]).expect("TX A StartResumableSpend");
+    // Intervening concurrent deposit between TX A & TX B -> TX B still succeeds with zero re-proving!
+    let r_mid = [Kb(9999), Kb(2), Kb(3), Kb(4), Kb(5), Kb(6), Kb(7), Kb(8)];
+    let c_mid = hash_note_u64(&alice.owner_pk(), &r_mid, 1_000, sol_asset);
+    send_ixs(
+        &mut svm, &authority, &[],
+        vec![ix_deposit_masp(
+            &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
+            1_000, &alice.owner_pk(), &r_mid, forest.state.next_seq >> 8, None, None, None,
+        )],
+    ).unwrap();
+    forest.append(c_mid);
+
     let mut sim_imt = imt.clone();
     let wit_2a = sim_imt.build_witness_and_insert(HostSha256, &nf_2a).unwrap();
     let wit_2b = sim_imt.build_witness_and_insert(HostSha256, &nf_2b).unwrap();
-    let (pbuf_2in, tail_2in) = upload_proof_chunks(&mut svm, &pid, &authority, 1006, &pf_2in, 3_600, 3_000);
-    let merge_cu = send_ixs(
+    let finish_cu = send_ixs(
         &mut svm,
         &authority,
         &[],
-        vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_COMPACT,
-            target_seq: Some(snap_seq), live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+        vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+            proof_state: &pstate_pda, proof_buf: &pbuf_2in, auto_close_proof: true,
+            live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
             nf1: nf_2a, imt_wit1: &wit_2a, nf2: Some((nf_2b, &wit_2b)),
-            cm_chg: Some(bob_m_cm), cm_bob: None, pub_amount: 0, relayer_fee: 0,
+            has_chg: true, has_bob: false, pub_amount: 0, relayer_fee: 0,
             asset_kind: ASSET_SPL_TOKEN, asset_id: usdc_asset, mint: None, token_prog: None,
             recipient: None, fee_dest: None,
-            sb44: Some((bob_m_vt, bob_m_sb)), bob_ch44: None, bob_xwing: None,
+            sb55: Some((bob_m_vt, bob_m_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
-            proof_buf: Some((pbuf_2in.as_ref().unwrap(), true)), proof_inline: &tail_2in,
-            bound_relayer: None,
         })],
     )
-    .expect("2-in/2-out merge after 170 intervening appends!");
+    .expect("TX B 0x14 FinishResumableSpend settles & auto-closes ProofState + ProofBuf!");
+    assert_eq!(svm.get_account(&pstate_pda).map(|a| a.lamports).unwrap_or(0), 0);
+    assert_eq!(svm.get_account(&pbuf_2in).map(|a| a.lamports).unwrap_or(0), 0);
     let gp_bob_merged = forest.append(bob_m_cm);
     imt = sim_imt;
     spent_nfs.insert(nf_2a);
     spent_nfs.insert(nf_2b);
-    println!("[T6] SUITE_2IN_COMPACT ({} B) after 170 intervening appends: {merge_cu} CU", pf_2in.len());
+    println!(
+        "[T6] 0x16 PinCheckpoint={pin_cu} CU | Zero-Conjecture SUITE_2IN_UNION ({} B) after 270-deposit flood: TX_A={start_cu} CU | TX_B={finish_cu} CU",
+        pf_2in.len()
+    );
 
     // -------------------------------------------------------------------------
     // T7 & T8: Zero-Dust Private DeFi (`0x05`) + Partial-Fill Refund + Heavy-DeFi Ticket (`0x0D`/`0x0E`)
@@ -1096,10 +1224,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 500_000_000, true);
 
     // T7: Bob swaps 30 USDC (partial fill: router consumes 20 USDC, returns 18 T22 gross; 10 USDC auto-refunded!)
-    // via `0x05 ExecViaEscrowMasp` using EphemeralDeFiBundle!
+    // via `0x05 ExecViaEscrowMasp` using EphemeralDeFiBundle on zero-conjecture `SUITE_1IN_UNION`!
     let defi_b = bob.derive_defi_ephemeral([0x71; 12]).unwrap();
     let rec_b = encode_defi_rec_bundle(&defi_b);
-    let nf_defi1 = digest_to_bytes(&hash_nullifier(&bob.spend_sk(), &bob_m_rho, gp_bob_merged));
+    let nf_defi1 = digest_to_bytes(&hash_nullifier(&bob.nk(), &bob_m_rho, gp_bob_merged));
     let (esc_auth1, _) = pda::escrow_auth_pda(&pid, epoch, &nf_defi1);
     let esc_src_ata1 = Address::new_from_array([0x93u8; 32]);
     let esc_dst_ata1 = Address::new_from_array([0x94u8; 32]);
@@ -1127,22 +1255,22 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let (dchg_rho, dchg_cm, dchg_vt, dchg_sb) = bob.seal_self_backup(25_000_000, usdc_asset, [15; 12]).unwrap();
     let d_flags = audren_core::EXEC_FLAG_PROOF_IN_ACC
         | audren_core::EXEC_FLAG_HAS_CHG
-        | audren_core::EXEC_FLAG_HAS_SB44
+        | audren_core::EXEC_FLAG_HAS_SB55
         | audren_core::EXEC_FLAG_PRIVATE_OUT
         | audren_core::EXEC_FLAG_AUTO_CLOSE_PROOF
         | audren_core::EXEC_FLAG_REFUND_LEFTOVER;
     let usdc_vault = pda::asset_vault_pda(&pid, epoch, usdc_asset).0;
     let t22_vault = pda::asset_vault_pda(&pid, epoch, t22_asset).0;
     let ctx_d1 = compute_defi_ctx(
-        &pid, epoch, SUITE_1IN_COMPACT, d_flags, u32::MAX, 30_000_000, 0, 15_000_000,
+        &pid, epoch, SUITE_1IN_UNION, d_flags, u32::MAX, 30_000_000, 0, 15_000_000,
         &usdc_vault, &t22_vault, &esc_src_ata1, &esc_dst_ata1, &rec_b, None,
         &MOCK_ROUTER_ID, &router_ix1, &router_accs1, Some((&dchg_vt, &dchg_sb)), None,
     );
-    let in_d1 = forest.witness_for(bob.spend_sk(), bob_m_rho, 55_000_000, usdc_asset, gp_bob_merged);
+    let in_d1 = forest.witness_for(bob.spend_sk(), bob.nk(), bob_m_rho, 55_000_000, usdc_asset, gp_bob_merged);
     let (pf_d1, pub_d1) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: ctx_d1.to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
@@ -1171,10 +1299,10 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_exec_via_escrow_masp(&ExecViaEscrowParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-            target_seq: u32::MAX, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_defi1, imt_wit1: &wit_d1, nf2: None,
-            cm_chg: Some(dchg_cm), sb44: Some((dchg_vt, dchg_sb)),
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: u32::MAX, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf_defi1, imt_wit1: &wit_d1,
+            cm_chg: Some(dchg_cm), sb55: Some((dchg_vt, dchg_sb)),
             swap_in_amount: 30_000_000, relayer_fee: 0, min_out: 15_000_000, refund_leftover: true,
             src_asset_id: usdc_asset, src_mint: &usdc_mint, src_mint_writable: false, src_tok_prog: &spl_id,
             escrow_src_ata: &esc_src_ata1, escrow_dst_ata: &esc_dst_ata1,
@@ -1194,12 +1322,12 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let _gp_defi_ref = forest.append(hash_note_u64(&defi_b.ephem_pk, &defi_b.refund_rho, 10_000_000, usdc_asset));
     imt.insert(HostSha256, &nf_defi1).unwrap();
     spent_nfs.insert(nf_defi1);
-    println!("[T7] 0x05 ExecViaEscrowMasp (USDC->T22 2.5% fee + 10 USDC partial-fill refund): {defi_cu} CU");
+    println!("[T7] 0x05 ExecViaEscrowMasp (SUITE_1IN_UNION USDC->T22 2.5% fee + 10 USDC partial-fill refund): {defi_cu} CU");
 
-    // T8: 2-TX Heavy-DeFi Ticket (`0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow`)!
+    // T8: 2-TX Heavy-DeFi Ticket (`0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow`) on `SUITE_1IN_UNION`!
     let defi_b2 = bob.derive_defi_ephemeral([0x72; 12]).unwrap();
     let rec_b2 = encode_defi_rec_bundle(&defi_b2);
-    let nf_tkt = digest_to_bytes(&hash_nullifier(&bob.spend_sk(), &dchg_rho, gp_defi_chg));
+    let nf_tkt = digest_to_bytes(&hash_nullifier(&bob.nk(), &dchg_rho, gp_defi_chg));
     let (esc_auth2, _) = pda::escrow_auth_pda(&pid, epoch, &nf_tkt);
     let esc_src_ata2 = Address::new_from_array([0x95u8; 32]);
     let esc_dst_ata2 = Address::new_from_array([0x96u8; 32]);
@@ -1226,16 +1354,16 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let expiry_tkt = cur_slot + 500;
     let tkt_flags = TKT_FLAG_PROOF_IN_ACC | TKT_FLAG_AUTO_CLOSE_PROOF | TKT_FLAG_REFUND_LEFTOVER;
     let ctx_tkt = compute_ticket_open_ctx(
-        &pid, epoch, SUITE_1IN_COMPACT, tkt_flags, router_accs2.len() as u8, u32::MAX,
+        &pid, epoch, SUITE_1IN_UNION, tkt_flags, router_accs2.len() as u8, u32::MAX,
         25_000_000, 0, 18_000_000, expiry_tkt,
         &usdc_vault, &t22_vault, &esc_src_ata2, &esc_dst_ata2, &rec_b2, None,
         &MOCK_ROUTER_ID, &r_ix_h2, &r_acc_h2, None, None,
     );
-    let in_tkt = forest.witness_for(bob.spend_sk(), dchg_rho, 25_000_000, usdc_asset, gp_defi_chg);
+    let in_tkt = forest.witness_for(bob.spend_sk(), bob.nk(), dchg_rho, 25_000_000, usdc_asset, gp_defi_chg);
     let (pf_tkt, pub_tkt) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: ctx_tkt.to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
@@ -1264,9 +1392,9 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         &authority,
         &[],
         vec![ix_open_defi_escrow(&OpenDefiEscrowParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-            target_seq: u32::MAX, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
-            nf1: nf_tkt, imt_wit1: &wit_tkt, nf2: None, cm_chg: None, sb44: None,
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: u32::MAX, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: spent_nfs.len() as u32,
+            nf1: nf_tkt, imt_wit1: &wit_tkt, cm_chg: None, sb55: None,
             swap_in_amount: 25_000_000, relayer_fee: 0, min_out: 18_000_000, expiry_slot: expiry_tkt,
             refund_leftover: true, n_router: router_accs2.len() as u8,
             src_asset_id: usdc_asset, src_mint: &usdc_mint, src_tok_prog: &spl_id,
@@ -1519,21 +1647,30 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     assert_eq!(*alice_bals.get(&t22_asset).unwrap(), 9_750_000);
     assert_eq!(*alice_bals.get(&dyn_asset).unwrap(), 25_000_000);
 
-    // Verify Mode 2 ReadOnlyViewKey (ZERO spend_sk!) sees Bob's X-Wing + rotated ContactChannel credits!
-    let bob_view = bob.read_only_view_key();
-    let (bob_view_credits, _) = bob_view.scan_credits(&ledger, 16);
-    assert!(bob_view_credits.iter().any(|n| n.source == NoteRecoverySource::XWingStealth && n.amount == 40_000_000));
-    assert!(bob_view_credits.iter().any(|n| n.source == NoteRecoverySource::ContactChannel { rot_epoch: 3 } && n.amount == 15_000_000));
+    // Verify Watch-Only FullViewingKey (`audfvk1...`, ZERO `spend_sk`!) recovers EXACT unspent balance INCLUDING DeFi outputs/refunds!
+    let bob_fvk_str = bob.fvk_bech32();
+    let bob_view = audren_client::ReadOnlyViewKey::from_bech32(&bob_fvk_str).unwrap();
+    let (bob_view_unspent, _) = bob_view.scan_unspent_from_gma(&ledger, Some(&rebuilt_spent), 16);
+    assert_eq!(
+        AudrenWallet::balances_by_asset(&bob_view_unspent),
+        AudrenWallet::balances_by_asset(&bob_notes),
+        "Watch-only FullViewingKey exact balance matches full cold wallet INCLUDING DeFi!"
+    );
+    // Verify Merchant IncomingViewingKey (`audivk1...`, ZERO `nk`!) recovers incoming X-Wing + ContactChannel WITH 88-bit `inv_ref`!
+    let bob_ivk = audren_client::decode_ivk_bech32(&bob.ivk_bech32()).unwrap();
+    let (bob_ivk_in, _) = scan_incoming_with_ivk(&bob_ivk, &ledger, 16);
+    assert!(bob_ivk_in.iter().any(|n| n.source == NoteRecoverySource::XWingStealth && n.amount == 40_000_000 && n.inv_ref == inv_ref_xw));
+    assert!(bob_ivk_in.iter().any(|n| n.source == NoteRecoverySource::ContactChannel { rot_epoch: 3 } && n.amount == 15_000_000 && n.inv_ref == inv_ref_ch));
 
-    // Verify Mode 1 PaymentReceipt & Mode 3 2-in Proof Permission against live synced ledger!
-    let rcpt = PaymentReceipt::build(epoch, gp_bob1, &bob.owner_pk(), &bob_rho1, 40_000_000, *usdc_mint.as_array());
+    // Verify Mode 1 PaymentReceipt & Mode 3 2-in Zero-Conjecture (`SUITE_2IN_UNION`) Proof Permission against live synced ledger!
+    let rcpt = PaymentReceipt::build_with_ref(epoch, gp_bob1, &bob.owner_pk(), &bob_rho1, 40_000_000, *usdc_mint.as_array(), inv_ref_xw);
     assert!(rcpt.verify(Some(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize]))));
     let bob_defi_notes: Vec<_> = bob_notes.iter().filter(|n| n.source == NoteRecoverySource::DefiOutput).collect();
     assert_eq!(bob_defi_notes.len(), 2, "Bob recovered BOTH 0x05 and 0x0E ephemeral T22 outputs!");
     let dn0 = bob_defi_notes[0];
     let dn1 = bob_defi_notes[1];
-    let win0 = ledger.forest.witness_for(dn0.ephem_spend_sk.unwrap(), dn0.rho, dn0.amount, t22_asset, dn0.global_pos);
-    let win1 = ledger.forest.witness_for(dn1.ephem_spend_sk.unwrap(), dn1.rho, dn1.amount, t22_asset, dn1.global_pos);
+    let win0 = ledger.forest.witness_for(dn0.ephem_spend_sk.unwrap(), dn0.ephem_nk.unwrap(), dn0.rho, dn0.amount, t22_asset, dn0.global_pos);
+    let win1 = ledger.forest.witness_for(dn1.ephem_spend_sk.unwrap(), dn1.ephem_nk.unwrap(), dn1.rho, dn1.amount, t22_asset, dn1.global_pos);
     let s1 = dn0.nullifier.unwrap()[0];
     let s2 = dn1.nullifier.unwrap()[0];
     let mut snap_shards = vec![ImtShardSnapshot { shard_id: s1, next_idx: imt.shards[s1 as usize].next_idx(), root: imt.shards[s1 as usize].root() }];
@@ -1642,7 +1779,7 @@ fn build_worst_case_depth30_imt_shard(
 }
 
 #[test]
-fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
+fn litesvm_worst_case_depth30_imt_zero_conjecture_suites_cu_ceiling() {
     let (mut svm, pid, authority, guardian) = setup_env();
     let epoch = 0u32;
     send_ixs(
@@ -1650,12 +1787,12 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
         &authority,
         &[],
         vec![
-            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, true, 50, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey()),
             ix_init_leaf_page(&pid, &authority.pubkey(), epoch, 0),
             ix_init_compact_memo_page(&pid, &authority.pubkey(), epoch, 0),
             ix_register_asset_vault(
                 &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None,
-                false, true, 1, 0, 0, 0,
+                false, true, 1, 0, 0, 0, 0, None,
             ),
         ],
     )
@@ -1665,10 +1802,10 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
     let alice = AudrenWallet::from_seed([0x33u8; 32]);
     let mut forest = RedundantForestClient::new();
 
-    // Deposit 4 SOL notes so we can test SUITE_1IN_UNION, SUITE_1IN_COMPACT, and SUITE_2IN_COMPACT!
+    // Deposit 3 SOL notes: 1 for SUITE_1IN_UNION (`0x04`) + 2 for 2-stage resumable SUITE_2IN_UNION (`0x13`+`0x14`)!
     let mut rhos = Vec::new();
     let mut gps = Vec::new();
-    for i in 0u8..4 {
+    for i in 0u8..3 {
         let (rho, cm, vt, sb) = alice.seal_self_backup(1_000_000_000, sol_asset, [i + 1; 12]).unwrap();
         send_ixs(
             &mut svm,
@@ -1676,7 +1813,7 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
             &[],
             vec![ix_deposit_masp(
                 &pid, &authority.pubkey(), epoch, ASSET_NATIVE_SOL, None, None, None,
-                1_000_000_000, &alice.owner_pk(), &rho, 0, Some((vt, sb, 0)), None,
+                1_000_000_000, &alice.owner_pk(), &rho, 0, Some((vt, sb, 0)), None, None,
             )],
         )
         .unwrap();
@@ -1684,16 +1821,16 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
         rhos.push(rho);
     }
 
-    // 1. SUITE_1IN_UNION at `act_d = 30` (n = 1,073,741,823 — literally last slot before 2^30 full!)
+    // 1. SUITE_1IN_UNION at worst-case `act_d = 30` (n = 1,073,741,823 — literally last slot before 2^30 full!)
     let (c0_rho, c0_cm, c0_vt, c0_sb) = alice.seal_self_backup(1_000_000_000, sol_asset, [50; 12]).unwrap();
-    let f1 = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB44 | SPEND_FLAG_AUTO_CLOSE_PROOF;
+    let f1 = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let ctx1 = compute_spend_ctx(&pid, epoch, SUITE_1IN_UNION, f1, u32::MAX, 0, 0, None, None, None, Some((&c0_vt, &c0_sb)), None, None, None);
     let (pf1, pub1) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
             suite_id: SUITE_1IN_UNION, domain_ctx: ctx1.to_vec(),
             forest_roots: forest.forest_roots(), forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), rhos[0], 1_000_000_000, sol_asset, gps[0]),
+            in1: forest.witness_for(alice.spend_sk(), alice.nk(), rhos[0], 1_000_000_000, sol_asset, gps[0]),
             in2: None, chg_owner_pk: alice.owner_pk(), chg_rho: c0_rho, chg_amount: 1_000_000_000, has_chg: true,
             bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
             pub_total: 0, pub_asset: [Kb::ZERO; 2], rng_seed: [0x11; 32], target_auth_cap: None,
@@ -1708,11 +1845,11 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
         &mut svm, &authority, &[],
         vec![ix_spend_masp(&SpendMaspParams {
             pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_UNION,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: 0,
-            nf1, imt_wit1: &wit1, nf2: None, cm_chg: Some(c0_cm), cm_bob: None,
+            target_seq: None, use_checkpoint: false, live_next_seq: forest.state.next_seq, live_nf_count: 0,
+            nf1, imt_wit1: &wit1, cm_chg: Some(c0_cm), cm_bob: None,
             pub_amount: 0, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
             mint: None, token_prog: None, recipient: None, fee_dest: None,
-            sb44: Some((c0_vt, c0_sb)), bob_ch44: None, bob_xwing: None,
+            sb55: Some((c0_vt, c0_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((pb1.as_ref().unwrap(), true)), proof_inline: &t1, bound_relayer: None,
         })],
@@ -1721,89 +1858,69 @@ fn litesvm_worst_case_depth30_imt_all_3_suites_cu_ceiling() {
     forest.append(c0_cm);
     assert!(cu_union_d30 < 1_400_000);
 
-    // 2. SUITE_1IN_COMPACT at `act_d = 30`!
-    let (c1_rho, c1_cm, c1_vt, c1_sb) = alice.seal_self_backup(1_000_000_000, sol_asset, [51; 12]).unwrap();
-    let ctx2 = compute_spend_ctx(&pid, epoch, SUITE_1IN_COMPACT, f1, u32::MAX, 0, 0, None, None, None, Some((&c1_vt, &c1_sb)), None, None, None);
+    // 2. Zero-Conjecture `SUITE_2IN_UNION` (`0x13` + `0x14`) with TWO distinct `act_d = 30` shards (`2 × 1,032 B` witnesses)!
+    let (c2_rho, c2_cm, c2_vt, c2_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [52; 12]).unwrap();
+    let f2 = SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55;
+    let ctx2 = compute_spend_ctx(&pid, epoch, SUITE_2IN_UNION, f2, u32::MAX, 0, 0, None, None, None, Some((&c2_vt, &c2_sb)), None, None, None);
     let (pf2, pub2) = prove_audren_proof(
         HostSha256,
         &AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT, domain_ctx: ctx2.to_vec(),
+            suite_id: SUITE_2IN_UNION, domain_ctx: ctx2.to_vec(),
             forest_roots: forest.forest_roots(), forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), rhos[1], 1_000_000_000, sol_asset, gps[1]),
-            in2: None, chg_owner_pk: alice.owner_pk(), chg_rho: c1_rho, chg_amount: 1_000_000_000, has_chg: true,
-            bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
-            pub_total: 0, pub_asset: [Kb::ZERO; 2], rng_seed: [0x22; 32], target_auth_cap: None,
-        },
-    ).unwrap();
-    let nf2 = digest_to_bytes(&pub2.nf1);
-    let (sh2_pda, sh2_bump) = pda::imt_shard_pda(&pid, epoch, nf2[0]);
-    let (sh2_data, wit2) = build_worst_case_depth30_imt_shard(epoch, nf2[0], sh2_bump, &nf2);
-    svm.set_account(sh2_pda, Account { lamports: 10_000_000, data: sh2_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
-    let (pb2, t2) = upload_proof_chunks(&mut svm, &pid, &authority, 2002, &pf2, 3_600, 2_000);
-    let cu_compact_d30 = send_ixs(
-        &mut svm, &authority, &[],
-        vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_1IN_COMPACT,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: 1,
-            nf1: nf2, imt_wit1: &wit2, nf2: None, cm_chg: Some(c1_cm), cm_bob: None,
-            pub_amount: 0, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
-            mint: None, token_prog: None, recipient: None, fee_dest: None,
-            sb44: Some((c1_vt, c1_sb)), bob_ch44: None, bob_xwing: None,
-            memo_page1: Some(0), memo_page2: None, ct_page: None,
-            proof_buf: Some((pb2.as_ref().unwrap(), true)), proof_inline: &t2, bound_relayer: None,
-        })],
-    )
-    .expect("SUITE_1IN_COMPACT passes at worst-case Depth-30 IMT!");
-    forest.append(c1_cm);
-    assert!(cu_compact_d30 < 1_400_000);
-
-    // 3. SUITE_2IN_COMPACT with TWO distinct `act_d = 30` shards (`2 × 1,032 B` witnesses, `2 × 60` SHA-256 levels)!
-    let (c2_rho, c2_cm, c2_vt, c2_sb) = alice.seal_self_backup(2_000_000_000, sol_asset, [52; 12]).unwrap();
-    let ctx3 = compute_spend_ctx(&pid, epoch, SUITE_2IN_COMPACT, f1, u32::MAX, 0, 0, None, None, None, Some((&c2_vt, &c2_sb)), None, None, None);
-    let (pf3, pub3) = prove_audren_proof(
-        HostSha256,
-        &AudrenSpendWitness {
-            suite_id: SUITE_2IN_COMPACT, domain_ctx: ctx3.to_vec(),
-            forest_roots: forest.forest_roots(), forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk(), rhos[2], 1_000_000_000, sol_asset, gps[2]),
-            in2: Some(forest.witness_for(alice.spend_sk(), rhos[3], 1_000_000_000, sol_asset, gps[3])),
+            in1: forest.witness_for(alice.spend_sk(), alice.nk(), rhos[1], 1_000_000_000, sol_asset, gps[1]),
+            in2: Some(forest.witness_for(alice.spend_sk(), alice.nk(), rhos[2], 1_000_000_000, sol_asset, gps[2])),
             chg_owner_pk: alice.owner_pk(), chg_rho: c2_rho, chg_amount: 2_000_000_000, has_chg: true,
             bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
             pub_total: 0, pub_asset: [Kb::ZERO; 2], rng_seed: [0x33; 32], target_auth_cap: None,
         },
     ).unwrap();
-    let nf3a = digest_to_bytes(&pub3.nf1);
-    let nf3b = digest_to_bytes(&pub3.nf2);
-    assert_ne!(nf3a[0], nf3b[0], "distinct shards for 2-in worst-case Depth-30 test");
-    let (sh3a_pda, sh3a_bump) = pda::imt_shard_pda(&pid, epoch, nf3a[0]);
-    let (sh3a_data, wit3a) = build_worst_case_depth30_imt_shard(epoch, nf3a[0], sh3a_bump, &nf3a);
-    svm.set_account(sh3a_pda, Account { lamports: 10_000_000, data: sh3a_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
-    let (sh3b_pda, sh3b_bump) = pda::imt_shard_pda(&pid, epoch, nf3b[0]);
-    let (sh3b_data, wit3b) = build_worst_case_depth30_imt_shard(epoch, nf3b[0], sh3b_bump, &nf3b);
-    svm.set_account(sh3b_pda, Account { lamports: 10_000_000, data: sh3b_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
-    let (pb3, t3) = upload_proof_chunks(&mut svm, &pid, &authority, 2003, &pf3, 3_600, 1_500);
-    let cu_2in_d30 = send_ixs(
+    let nf2a = digest_to_bytes(&pub2.nf1);
+    let nf2b = digest_to_bytes(&pub2.nf2);
+    assert_ne!(nf2a[0], nf2b[0], "distinct shards for 2-in worst-case Depth-30 test");
+    let (sh2a_pda, sh2a_bump) = pda::imt_shard_pda(&pid, epoch, nf2a[0]);
+    let (sh2a_data, wit2a) = build_worst_case_depth30_imt_shard(epoch, nf2a[0], sh2a_bump, &nf2a);
+    svm.set_account(sh2a_pda, Account { lamports: 10_000_000, data: sh2a_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
+    let (sh2b_pda, sh2b_bump) = pda::imt_shard_pda(&pid, epoch, nf2b[0]);
+    let (sh2b_data, wit2b) = build_worst_case_depth30_imt_shard(epoch, nf2b[0], sh2b_bump, &nf2b);
+    svm.set_account(sh2b_pda, Account { lamports: 10_000_000, data: sh2b_data, owner: pid, executable: false, rent_epoch: 0 }).unwrap();
+
+    let (pb2_opt, tail2) = upload_proof_chunks(&mut svm, &pid, &authority, 2003, &pf2, 3_600, 0);
+    assert!(tail2.is_empty());
+    let pb2 = pb2_opt.unwrap();
+    let (start_ix, pstate_pda) = ix_start_resumable_spend(&StartResumableSpendParams {
+        pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+        pstate_nonce: 2003, ttl_slots: 600, target_seq: None, use_checkpoint: false,
+        nf1: nf2a, nf2: Some(nf2b), cm_chg: Some(c2_cm), cm_bob: None,
+        pub_amount: 0, relayer_fee: 0, asset_id: sol_asset, recipient: None, fee_dest: None,
+        sb55: Some((&c2_vt, &c2_sb)), bob_ch55: None, bob_xwing: None,
+        proof_buf: &pb2, bound_relayer: None,
+    });
+    let cu_2in_txa = send_ixs(&mut svm, &authority, &[], vec![start_ix])
+        .expect("SUITE_2IN_UNION TX A passes cleanly!");
+    let cu_2in_txb_d30 = send_ixs(
         &mut svm, &authority, &[],
-        vec![ix_spend_masp(&SpendMaspParams {
-            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_COMPACT,
-            target_seq: None, live_next_seq: forest.state.next_seq, live_nf_count: 2,
-            nf1: nf3a, imt_wit1: &wit3a, nf2: Some((nf3b, &wit3b)), cm_chg: Some(c2_cm), cm_bob: None,
-            pub_amount: 0, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
+        vec![ix_finish_resumable_spend(&FinishResumableSpendParams {
+            pid: &pid, payer: &authority.pubkey(), epoch, suite_id: SUITE_2IN_UNION,
+            proof_state: &pstate_pda, proof_buf: &pb2, auto_close_proof: true,
+            live_next_seq: forest.state.next_seq, live_nf_count: 1,
+            nf1: nf2a, imt_wit1: &wit2a, nf2: Some((nf2b, &wit2b)),
+            has_chg: true, has_bob: false, pub_amount: 0, relayer_fee: 0,
+            asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
             mint: None, token_prog: None, recipient: None, fee_dest: None,
-            sb44: Some((c2_vt, c2_sb)), bob_ch44: None, bob_xwing: None,
+            sb55: Some((c2_vt, c2_sb)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
-            proof_buf: Some((pb3.as_ref().unwrap(), true)), proof_inline: &t3, bound_relayer: None,
         })],
     )
-    .expect("SUITE_2IN_COMPACT passes with 2× worst-case Depth-30 IMT shards!");
-    assert!(cu_2in_d30 < 1_400_000);
-    assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh3a_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
-    assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh3b_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
+    .expect("SUITE_2IN_UNION TX B passes with 2× worst-case Depth-30 IMT shards!");
+    assert!(cu_2in_txa < 1_400_000);
+    assert!(cu_2in_txb_d30 < 1_400_000);
+    assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh2a_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
+    assert_eq!(ParsedImtShard::parse(&svm.get_account(&sh2b_pda).unwrap().data).unwrap().next_idx, 1u32 << 30);
 
     println!(
-        "[T11 WORST-CASE DEPTH-30 IMT (n=1,073,741,823, act_d=30)] UNION={cu_union_d30} CU (headroom {}) | COMPACT={cu_compact_d30} CU (headroom {}) | 2IN={cu_2in_d30} CU (headroom {})",
+        "[T11 WORST-CASE DEPTH-30 IMT (n=1,073,741,823, act_d=30)] 1IN_UNION={cu_union_d30} CU (headroom {}) | 2IN_UNION TX_A={cu_2in_txa} CU (headroom {}) | TX_B_2xD30={cu_2in_txb_d30} CU (headroom {})",
         1_400_000 - cu_union_d30,
-        1_400_000 - cu_compact_d30,
-        1_400_000 - cu_2in_d30,
+        1_400_000 - cu_2in_txa,
+        1_400_000 - cu_2in_txb_d30,
     );
 }

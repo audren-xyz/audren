@@ -9,8 +9,8 @@ import h from "./HowScenes.module.css";
 
 const MEMOS = 80;
 const MATCHES: Record<number, { amount: string; source: string }> = {
-  23: { amount: "+500 USDC", source: "repeat channel · 44 B" },
-  58: { amount: "+2 SOL", source: "self backup · 44 B" },
+  23: { amount: "+500 USDC", source: "repeat channel · 55 B" },
+  58: { amount: "+2 SOL", source: "self backup · 55 B" },
 };
 
 const STEPS = [

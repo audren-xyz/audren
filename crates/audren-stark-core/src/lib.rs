@@ -35,8 +35,8 @@ pub fn fill_os_random(dst: &mut [u8]) -> Result<(), u32> {
 mod tests {
     use crate::gkr::{
         audren_max_proof_len, gkr_kb4_count, gkr_pow_bytes, suite_params, verify_audren_proof,
-        verify_mode3_permission, AudrenPublicInputs, AudrenVerifyScratch, SUITE_1IN_COMPACT,
-        SUITE_1IN_UNION, SUITE_2IN_COMPACT, ZERO_NOTE_DIGEST,
+        verify_audren_stage1, verify_audren_stage2, verify_mode3_permission, AudrenPublicInputs,
+        AudrenVerifyScratch, SUITE_1IN_UNION, SUITE_2IN_UNION, ZERO_NOTE_DIGEST,
     };
     use crate::gkr::prover::{
         prove_audren_proof, prove_audren_proof_random, prove_audren_proof_with_budget,
@@ -54,7 +54,7 @@ mod tests {
     use crate::sha_backend::{FsTranscript, HostSha256, Sha256Backend};
     use crate::smallwood::{
         verify_decs_prefix, verify_lvcs_open, SwVerifyScratch, DEFAULT_MAX_GRIND_ITERS,
-        SW_1IN_COMPACT,
+        SW_1IN_UNION,
     };
     use crate::smallwood::prover::{
         smallwood_commit, smallwood_decs_prefix, smallwood_lvcs_open,
@@ -68,14 +68,14 @@ mod tests {
         digest_from_seed,
         forest::RedundantForestClient,
         imt::{
-            hash_imt_leaf, hash_imt_node, ImtClient, ImtShardClient, ImtShardState,
-            EMPTY_IMT_NODES, IMT_DEPTH, IMT_INIT_ROOT, IMT_SENTINEL_LEAF,
+            build_synthetic_depth_shard_and_witness, hash_imt_leaf, hash_imt_node, ImtClient,
+            ImtShardClient, ImtShardState, EMPTY_IMT_NODES, IMT_DEPTH, IMT_INIT_ROOT,
+            IMT_SENTINEL_LEAF,
         },
         pq_wallet::{
-            derive_defi_ephemeral, derive_defi_ephemeral_random, open_defi_dyn_memo,
-            open_self_backup, receive_stealth_xwing, seal_self_backup, seal_self_backup_random,
-            send_stealth_xwing_deterministic, send_stealth_xwing_random, AudrenIdentity,
-            CH_DIR_INIT_TO_RESP, DEFI_MEMO_LEN,
+            receive_stealth_xwing, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
+            send_stealth_xwing_random, AudrenIdentity, FullViewingKey, IncomingViewingKey,
+            PaymentReceipt, CH_DIR_INIT_TO_RESP, DEFI_MEMO_LEN, INV_REF_LEN,
         },
         ForestUndoDelta, RedundantForest,
     };
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn test_smallwood_decs_first_ntt_commit_open_verify() {
-        let p = SW_1IN_COMPACT;
+        let p = SW_1IN_UNION;
         let mut w_mat = vec![Kb::ZERO; p.data_rows * p.row_len];
         for r in 0..p.data_rows {
             for c in 0..p.row_len {
@@ -529,13 +529,18 @@ mod tests {
         assert_eq!(onchain.verify_and_insert(HostSha256, &fresh_nf, &bad_wit), Err(8512));
         assert_eq!(onchain, snap, "failed IMT insertion MUST NOT mutate shard state");
 
-        // 4. Test 256-shard router `ImtClient`
+        // 4. Test 256-shard router `ImtClient` + synthetic Depth-30 worst-case IMT verification!
         let mut multi = ImtClient::new();
         for i in 0u32..100 {
             let nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-MULTI|", &i.to_le_bytes()));
             let _w = multi.build_witness_and_insert(HostSha256, &nf).unwrap();
             assert!(multi.contains(&nf));
         }
+        let (mut deep_shard, deep_wit) = build_synthetic_depth_shard_and_witness(HostSha256, 30);
+        assert_eq!(deep_wit.len(), 72 + 30 * 32);
+        let deep_nf = digest_to_bytes(&digest_from_seed(HostSha256, b"IMT-DEEP30|", &[1, 2, 3, 4]));
+        let idx_deep = deep_shard.verify_and_insert(HostSha256, &deep_nf, &deep_wit).expect("Depth-30 IMT insert");
+        assert_eq!(idx_deep, (1u32 << 29) + 1);
     }
 
     #[test]
@@ -585,8 +590,10 @@ mod tests {
         let f_roots = forest.forest_roots();
         let f_bp = forest.forest_base_pos();
 
-        // 1. Test ALL 3 LIVE SUITES (1IN_UNION mainnet default, 1IN_COMPACT, 2IN_COMPACT)!
-        for &suite_id in &[SUITE_1IN_UNION, SUITE_1IN_COMPACT, SUITE_2IN_COMPACT] {
+        // 1. Test BOTH ZERO-CONJECTURE SUITES (`SUITE_1IN_UNION = 1` + `SUITE_2IN_UNION = 3`)!
+        assert!(suite_params(2).is_err(), "compact suite 2 MUST be compiled out");
+        assert!(suite_params(4).is_err(), "compact suite 4 MUST be compiled out");
+        for &suite_id in &[SUITE_1IN_UNION, SUITE_2IN_UNION] {
             let (sw_p, n_halves) = suite_params(suite_id).unwrap();
             let is_2in = n_halves == 2;
             let (pub_tot, chg_amt, bob_amt, has_chg, has_bob) = if !is_2in {
@@ -599,9 +606,9 @@ mod tests {
                 domain_ctx: b"TX-DOMAIN-BIND-AUDR".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc_asset, gp1),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc_asset, gp1),
                 in2: if is_2in {
-                    Some(forest.witness_for(alice.spend_sk, rho2, 18_500_000, usdc_asset, gp2))
+                    Some(forest.witness_for(alice.spend_sk, alice.nk(), rho2, 18_500_000, usdc_asset, gp2))
                 } else {
                     None
                 },
@@ -639,6 +646,15 @@ mod tests {
             let t1_v = std::time::Instant::now();
             verify_audren_proof(HostSha256, &pub_in, &proof, &mut sc).expect("verify_audren_proof MUST PASS");
             let ver_ms = t1_v.elapsed().as_secs_f64() * 1000.0;
+
+            // Verify 2-stage resumable Stage 1 + Stage 2 equivalence on BOTH suites!
+            let ckpt = verify_audren_stage1(HostSha256, &pub_in, &proof, &mut sc)
+                .expect("verify_audren_stage1 MUST PASS");
+            let rw_copy = sc.row_weights[..sw_p.data_rows].to_vec();
+            let cw_copy = sc.col_weights[..sw_p.row_len].to_vec();
+            let mut sc2 = Box::new(AudrenVerifyScratch::zeroed());
+            verify_audren_stage2(HostSha256, &ckpt, &rw_copy, &cw_copy, &proof, &mut sc2)
+                .expect("verify_audren_stage2 MUST PASS");
 
             let max_b = audren_max_proof_len(suite_id);
             println!(
@@ -700,14 +716,14 @@ mod tests {
             assert!(verify_audren_proof(HostSha256, &pub_in, &bad_pf, &mut sc).is_err());
         }
 
-        // 2. Spend HEIGHT-0 leaf + verify Mode 3 Proof Permissions (`1-in` AND `2-in` sum + expiry + scope)!
+        // 2. Spend HEIGHT-0 leaf + verify Mode 3 Proof Permissions (`1-in` AND `2-in` zero-conjecture sum + expiry + scope)!
         {
             let wit = AudrenSpendWitness {
-                suite_id: SUITE_1IN_COMPACT,
+                suite_id: SUITE_1IN_UNION,
                 domain_ctx: b"HEIGHT-0-UNMERGED".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho_h0, 12_000_000, usdc_asset, gp_h0),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho_h0, 12_000_000, usdc_asset, gp_h0),
                 in2: None,
                 chg_owner_pk: [Kb::ZERO; 8],
                 chg_rho: [Kb::ZERO; 8],
@@ -725,7 +741,7 @@ mod tests {
             let (pf, pc) = prove_audren_proof(HostSha256, &wit).expect("height-0 prove");
             assert_eq!(pc.cm_chg, ZERO_NOTE_DIGEST);
             let pi = AudrenPublicInputs {
-                suite_id: SUITE_1IN_COMPACT, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
+                suite_id: SUITE_1IN_UNION, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
                 forest_base_pos: &wit.forest_base_pos,
                 nf1: pc.nf1, nf2: pc.nf2, cm_chg: pc.cm_chg, has_chg: false, cm_bob: pc.cm_bob, has_bob: true,
                 pub_total: 0, pub_asset: [Kb::ZERO; 2],
@@ -738,7 +754,7 @@ mod tests {
             let chal = [0xCDu8; 32];
             let (m3_pf, m3_nf1, m3_nf2, m3_rem) = prove_mode3_permission(
                 HostSha256, SUITE_1IN_UNION, &prog, 0, f_roots, f_bp,
-                forest.witness_for(alice.spend_sk, rho_h0, 12_000_000, usdc_asset, gp_h0),
+                forest.witness_for(alice.spend_sk, alice.nk(), rho_h0, 12_000_000, usdc_asset, gp_h0),
                 None,
                 10_000_000, 50_000, &verifier_id, 7, &chal, [0x77u8; 32],
             ).expect("mode3 1-in prove");
@@ -759,15 +775,15 @@ mod tests {
                 &verifier_id, 8, &chal, &m3_pf, &mut sc,
             ).is_err());
 
-            // Mode 3 `2-in` Sum Proof Permission (`50M + 18.5M = 68.5M >= 60M`)!
+            // Mode 3 `2-in` Sum Proof Permission (zero-conjecture SUITE_2IN_UNION: `50M + 18.5M = 68.5M >= 60M`)!
             let (m3_2pf, m3_2nf1, m3_2nf2, m3_2rem) = prove_mode3_permission(
-                HostSha256, SUITE_2IN_COMPACT, &prog, 0, f_roots, f_bp,
-                forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc_asset, gp1),
-                Some(forest.witness_for(alice.spend_sk, rho2, 18_500_000, usdc_asset, gp2)),
+                HostSha256, SUITE_2IN_UNION, &prog, 0, f_roots, f_bp,
+                forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc_asset, gp1),
+                Some(forest.witness_for(alice.spend_sk, alice.nk(), rho2, 18_500_000, usdc_asset, gp2)),
                 60_000_000, 50_000, &verifier_id, 9, &chal, [0x78u8; 32],
             ).expect("mode3 2-in prove");
             verify_mode3_permission(
-                HostSha256, SUITE_2IN_COMPACT, &prog, 0, &f_roots, &f_bp,
+                HostSha256, SUITE_2IN_UNION, &prog, 0, &f_roots, &f_bp,
                 m3_2nf1, m3_2nf2, m3_2rem, 60_000_000, usdc_asset, 50_000, 49_000,
                 &verifier_id, 9, &chal, &m3_2pf, &mut sc,
             ).expect("mode3 2-in verify");
@@ -801,12 +817,13 @@ mod tests {
             r11[0] = cur;
             bp11[0] = 0;
             let wit = AudrenSpendWitness {
-                suite_id: SUITE_1IN_COMPACT,
+                suite_id: SUITE_1IN_UNION,
                 domain_ctx: b"HEIGHT-11-SEALED".to_vec(),
                 forest_roots: r11,
                 forest_base_pos: bp11,
                 in1: crate::gkr::prover::AudrenInputWitness {
                     spend_sk: alice.spend_sk,
+                    nk: alice.nk(),
                     rho: rho_h11,
                     amount: 99_000_000,
                     asset_id: usdc_asset,
@@ -832,7 +849,7 @@ mod tests {
             };
             let (pf, pc) = prove_audren_proof(HostSha256, &wit).expect("height-11 sealed prove");
             let pi = AudrenPublicInputs {
-                suite_id: SUITE_1IN_COMPACT, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
+                suite_id: SUITE_1IN_UNION, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
                 forest_base_pos: &wit.forest_base_pos,
                 nf1: pc.nf1, nf2: pc.nf2, cm_chg: pc.cm_chg, has_chg: true, cm_bob: pc.cm_bob, has_bob: false,
                 pub_total: 50_000_000, pub_asset: usdc_asset,
@@ -842,14 +859,12 @@ mod tests {
 
         // 4. Full 64-bit `u64::MAX` whale & carry extrema (`c0_out=2, c1_out=2` AND `u64::MAX + u64::MAX` -> `c0_in=1, c1_in=1`!)
         {
-            // c0_out = 2 AND c1_out = 2:
-            // chg = (b-1)*b + (b-1), bob = (b-1)*b + (b-1), pub = 2*b + 2 -> sum = 2*b^2 + 2*b!
             let wit = AudrenSpendWitness {
-                suite_id: SUITE_1IN_COMPACT,
+                suite_id: SUITE_1IN_UNION,
                 domain_ctx: b"CARRY-OUT-2-2".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho_c2, amt_c2, usdc_asset, gp_c2),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho_c2, amt_c2, usdc_asset, gp_c2),
                 in2: None,
                 chg_owner_pk: alice.owner_pk,
                 chg_rho: [Kb(511); 8],
@@ -866,7 +881,7 @@ mod tests {
             };
             let (pf, pc) = prove_audren_proof(HostSha256, &wit).expect("carry_out=2,2 prove");
             let pi = AudrenPublicInputs {
-                suite_id: SUITE_1IN_COMPACT, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
+                suite_id: SUITE_1IN_UNION, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
                 forest_base_pos: &wit.forest_base_pos,
                 nf1: pc.nf1, nf2: pc.nf2, cm_chg: pc.cm_chg, has_chg: true, cm_bob: pc.cm_bob, has_bob: true,
                 pub_total: 2 * b + 2, pub_asset: usdc_asset,
@@ -874,18 +889,18 @@ mod tests {
             verify_audren_proof(HostSha256, &pi, &pf, &mut sc).expect("carry_out=2,2 verify");
         }
         {
-            // Ultimate 64-bit stress: `u64::MAX + u64::MAX` (`2^65 - 2`) split across chg + bob + pub_total (`c0_in=1, c1_in=1, c0_out=2, c1_out=2`)!
+            // Ultimate 64-bit stress: `u64::MAX + u64::MAX` (`2^65 - 2`) on zero-conjecture `SUITE_2IN_UNION`!
             let chg_a = u64::MAX - 100;
             let bob_a = u64::MAX - 200;
             let pub_a = 300u64;
             assert_eq!(chg_a as u128 + bob_a as u128 + pub_a as u128, u64::MAX as u128 * 2);
             let wit = AudrenSpendWitness {
-                suite_id: SUITE_2IN_COMPACT,
+                suite_id: SUITE_2IN_UNION,
                 domain_ctx: b"U64-MAX-2IN-WHALE".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho_max1, u64::MAX, usdc_asset, gp_max1),
-                in2: Some(forest.witness_for(alice.spend_sk, rho_max2, u64::MAX, usdc_asset, gp_max2)),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho_max1, u64::MAX, usdc_asset, gp_max1),
+                in2: Some(forest.witness_for(alice.spend_sk, alice.nk(), rho_max2, u64::MAX, usdc_asset, gp_max2)),
                 chg_owner_pk: alice.owner_pk,
                 chg_rho: [Kb(611); 8],
                 chg_amount: chg_a,
@@ -901,7 +916,7 @@ mod tests {
             };
             let (pf, pc) = prove_audren_proof(HostSha256, &wit).expect("u64::MAX 2-in prove");
             let pi = AudrenPublicInputs {
-                suite_id: SUITE_2IN_COMPACT, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
+                suite_id: SUITE_2IN_UNION, domain_ctx: &wit.domain_ctx, forest_roots: &wit.forest_roots,
                 forest_base_pos: &wit.forest_base_pos,
                 nf1: pc.nf1, nf2: pc.nf2, cm_chg: pc.cm_chg, has_chg: true, cm_bob: pc.cm_bob, has_bob: true,
                 pub_total: pub_a, pub_asset: usdc_asset,
@@ -912,12 +927,12 @@ mod tests {
         // 5. M6 + M9: Reject duplicate input positions and impossible `target_auth_cap` BEFORE commitment!
         {
             let dup_wit = AudrenSpendWitness {
-                suite_id: SUITE_2IN_COMPACT,
+                suite_id: SUITE_2IN_UNION,
                 domain_ctx: b"DUP-POS".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc_asset, gp1),
-                in2: Some(forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc_asset, gp1)),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc_asset, gp1),
+                in2: Some(forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc_asset, gp1)),
                 chg_owner_pk: alice.owner_pk,
                 chg_rho: [Kb(301); 8],
                 chg_amount: 100_000_000,
@@ -934,11 +949,11 @@ mod tests {
             assert!(prove_audren_proof(HostSha256, &dup_wit).is_err(), "duplicate input position MUST fail");
 
             let bad_cap_wit = AudrenSpendWitness {
-                suite_id: SUITE_1IN_COMPACT,
+                suite_id: SUITE_1IN_UNION,
                 domain_ctx: b"BAD-CAP".to_vec(),
                 forest_roots: f_roots,
                 forest_base_pos: f_bp,
-                in1: forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc_asset, gp1),
+                in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc_asset, gp1),
                 in2: None,
                 chg_owner_pk: [Kb::ZERO; 8],
                 chg_rho: [Kb::ZERO; 8],
@@ -1029,30 +1044,61 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_wallet_xwing_contact_channels_view_tags_and_defi_ephem() {
+    fn test_pq_wallet_3tier_keys_xwing_channels_inv_ref_receipts_and_defi_ephem() {
         let alice = AudrenIdentity::from_seed([0x31u8; 32]);
         let bob = AudrenIdentity::from_seed([0x41u8; 32]);
         let bob_addr = bob.public_address();
         let usdc = asset_id_from_mint(HostSha256, &[0xBBu8; 32]);
         let sol = asset_id_from_mint(HostSha256, &[0x00u8; 32]);
+        let inv_order: [u8; INV_REF_LEN] = *b"INV-2026-42";
 
-        // 1. IETF Hybrid X-Wing (`ML-KEM-768 + X25519` + `SHA3-256`) first-contact payment -> recovers Note + ContactChannel!
+        // 0. Strict 3-Tier Key Hierarchy: serialization roundtrip of FVK (`192 B`) & IVK (`128 B`)!
+        let bob_fvk_bytes = bob.fvk.to_bytes();
+        let bob_fvk = FullViewingKey::from_bytes(&bob_fvk_bytes).expect("fvk roundtrip");
+        assert_eq!(bob_fvk.owner_pk, bob.owner_pk);
+        assert_eq!(bob_fvk.nk, bob.nk());
+        let bob_ivk_bytes = bob.export_ivk().to_bytes();
+        let bob_ivk = IncomingViewingKey::from_bytes(&bob_ivk_bytes).expect("ivk roundtrip");
+        assert_eq!(bob_ivk.owner_pk, bob.owner_pk);
+        assert_eq!(bob_ivk.xwing_pk, bob_addr.xwing_pk);
+        let bob_scanner = bob_ivk.build_xwing_scanner();
+
+        // 1. IETF Hybrid X-Wing (`1,166 B` w/ 88-bit `inv_ref`) -> read-only IVK `XWingScanner` recovers Note + inv_ref + ContactChannel!
         let (rxw, cmxw, mxw, mut alice_ch) =
-            send_stealth_xwing_random(&bob_addr.owner_pk, &bob_addr.xwing_pk, 87_654_321, usdc).unwrap();
-        let (dxw, mut bob_ch) = receive_stealth_xwing(&bob, &mxw, Some(&cmxw)).expect("bob xwing");
+            send_stealth_xwing_random(&bob_addr.owner_pk, &bob_addr.xwing_pk, 87_654_321, usdc, inv_order).unwrap();
+        let (dxw, mut bob_ch) = bob_scanner.scan_mail(&mxw, Some(&cmxw)).expect("bob ivk scanner");
         assert_eq!(dxw.rho, rxw);
         assert_eq!(dxw.amount, 87_654_321);
-        assert!(receive_stealth_xwing(&alice, &mxw, Some(&cmxw)).is_none());
-        // Keep an unrotated epoch-0 copy of Bob's channel to test cold-seed recovery across rotations (`L-8`)!
-        let (_, bob_ch_cold) = receive_stealth_xwing(&bob, &mxw, Some(&cmxw)).expect("bob xwing cold");
+        assert_eq!(dxw.inv_ref, inv_order);
+        let (dxw2, bob_ch_cold) = receive_stealth_xwing(&bob_ivk, &mxw, Some(&cmxw)).expect("bob ivk helper");
+        assert_eq!(dxw2.inv_ref, inv_order);
+        assert!(receive_stealth_xwing_identity(&alice, &mxw, Some(&cmxw)).is_none());
 
-        // 2. M-6 + L-8: Random-nonce direction-separated Contact Channel (`44 B` repeat memos + 24-bit view tags!)
+        // Per-payment cryptographic `PaymentReceipt` verification against on-chain leaf commitment!
+        let rcpt = PaymentReceipt {
+            epoch: 0,
+            global_pos: 42,
+            owner_pk: bob.owner_pk,
+            rho: rxw,
+            amount: 87_654_321,
+            asset_id: usdc,
+            inv_ref: inv_order,
+        };
+        assert!(rcpt.verify_against_leaf(&cmxw));
+        let mut bad_rcpt = rcpt.clone();
+        bad_rcpt.amount += 1;
+        assert!(!bad_rcpt.verify_against_leaf(&cmxw));
+
+        // 2. M-6 + L-8: Random-nonce direction-separated Contact Channel (`55 B` repeat memos + 88-bit `inv_ref` + 24-bit view tags!)
         for i in 0u64..10 {
             let amt = 1_000_000 + i * 555_555;
-            let (rc, cmc, vt, memo) = alice_ch.seal_payment_random(CH_DIR_INIT_TO_RESP, amt, usdc).unwrap();
+            let mut ref_i = [0u8; INV_REF_LEN];
+            ref_i[0..8].copy_from_slice(&i.to_le_bytes());
+            let (rc, cmc, vt, memo) = alice_ch.seal_payment_random(CH_DIR_INIT_TO_RESP, amt, usdc, ref_i).unwrap();
             let dc = bob_ch.open_payment(CH_DIR_INIT_TO_RESP, &vt, &memo, Some(&cmc)).expect("channel repeat");
             assert_eq!(dc.rho, rc);
             assert_eq!(dc.amount, amt);
+            assert_eq!(dc.inv_ref, ref_i);
             // Non-zero direction tag OR wrong view tag MUST reject instantly!
             assert!(bob_ch.open_payment(1, &vt, &memo, Some(&cmc)).is_none());
             let bad_vt = [vt[0] ^ 1, vt[1], vt[2]];
@@ -1064,7 +1110,7 @@ mod tests {
             alice_ch.rotate();
         }
         let (rc_rot, cmc_rot, vt_rot, memo_rot) =
-            alice_ch.seal_payment_random(CH_DIR_INIT_TO_RESP, 42_000_000, sol).unwrap();
+            alice_ch.seal_payment_random(CH_DIR_INIT_TO_RESP, 42_000_000, sol, inv_order).unwrap();
         assert!(bob_ch.open_payment(CH_DIR_INIT_TO_RESP, &vt_rot, &memo_rot, Some(&cmc_rot)).is_none());
         let (matched_ep, dc_cold) = bob_ch_cold
             .open_payment_any_epoch(CH_DIR_INIT_TO_RESP, &vt_rot, &memo_rot, 8, Some(&cmc_rot))
@@ -1072,32 +1118,34 @@ mod tests {
         assert_eq!(matched_ep, 5);
         assert_eq!(dc_cold.rho, rc_rot);
         assert_eq!(dc_cold.amount, 42_000_000);
+        assert_eq!(dc_cold.inv_ref, inv_order);
         for _ in 0..5 {
             bob_ch.rotate();
         }
         let dc_rot = bob_ch.open_payment(CH_DIR_INIT_TO_RESP, &vt_rot, &memo_rot, Some(&cmc_rot)).expect("rotated channel");
         assert_eq!(dc_rot.rho, rc_rot);
 
-        // 3. `44 B` Self-Backup + 24-bit view tag + full `u64::MAX`!
-        let (rs, cms, vts, bkps) = seal_self_backup_random(&alice.spend_sk, &alice.owner_pk, MAX_NOTE_AMOUNT, usdc).unwrap();
-        let ds = open_self_backup(&alice.spend_sk, &alice.owner_pk, &vts, &bkps, Some(&cms)).expect("random self");
+        // 3. `55 B` Self-Backup via watch-only `FullViewingKey` (zero `spend_sk`!) + 24-bit view tag + full `u64::MAX`!
+        let alice_fvk = alice.export_fvk();
+        let (rs, cms, vts, bkps) = alice_fvk.seal_self_backup_random(MAX_NOTE_AMOUNT, usdc, inv_order).unwrap();
+        let ds = alice_fvk.open_self_backup(&vts, &bkps, Some(&cms)).expect("random self fvk");
         assert_eq!(ds.rho, rs);
         assert_eq!(ds.amount, MAX_NOTE_AMOUNT);
-        assert!(open_self_backup(&alice.spend_sk, &alice.owner_pk, &[vts[0] ^ 1, vts[1], vts[2]], &bkps, Some(&cms)).is_none());
-        assert!(seal_self_backup(&alice.spend_sk, &bob.owner_pk, 1_000, usdc, [0x11; 12]).is_err());
-        assert!(send_stealth_xwing_deterministic(&bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000, [Kb(KB_P), Kb::ZERO], [0x22; 64]).is_err());
-        assert!(hash_nullifier_checked(&bob.spend_sk, &rs, 1u32 << 30).is_err());
+        assert_eq!(ds.inv_ref, inv_order);
+        assert!(alice_fvk.open_self_backup(&[vts[0] ^ 1, vts[1], vts[2]], &bkps, Some(&cms)).is_none());
+        assert!(bob_fvk.open_self_backup(&vts, &bkps, Some(&cms)).is_none());
+        assert!(send_stealth_xwing_deterministic(&bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000, [Kb(KB_P), Kb::ZERO], [0u8; INV_REF_LEN], [0x22; 64]).is_err());
+        assert!(hash_nullifier_checked(&bob.nk(), &rs, 1u32 << 30).is_err());
 
-        // 4. Unlinkable Ephemeral DeFi Keys (`derive_defi_ephemeral_random` + deterministic) & Dynamic Memo Cold Recovery!
-        let b_rand = derive_defi_ephemeral_random(&alice.spend_sk).unwrap();
+        // 4. Unlinkable Ephemeral DeFi Keys + Cold Recovery + Watch-Only FVK Recovery!
+        let b_rand = alice.derive_defi_ephemeral_random().unwrap();
         assert_ne!(b_rand.ephem_pk, alice.owner_pk);
         let defi_nonce = [0xDEu8; 12];
-        let b = derive_defi_ephemeral(&alice.spend_sk, defi_nonce).unwrap();
+        let b = alice.derive_defi_ephemeral(defi_nonce).unwrap();
         assert_ne!(b.ephem_pk, alice.owner_pk, "DeFi key MUST be unlinkable from static owner_pk!");
         let dst_amt = 12_345_678_901u64;
         let (v0, v1, v2) = amount_to_limbs(dst_amt);
         let dst_cm = hash_note(&b.ephem_pk, &b.dst_rho, v0, v1, v2, sol);
-        // Simulate on-chain program writing dynamic masked memo into CompactMemoPage!
         let mut raw_pt = [0u8; 16];
         raw_pt[0..8].copy_from_slice(&dst_amt.to_le_bytes());
         raw_pt[8..12].copy_from_slice(&sol[0].0.to_le_bytes());
@@ -1107,21 +1155,32 @@ mod tests {
         for i in 0..16 {
             dyn_memo[12 + i] = raw_pt[i] ^ b.mask_dst[i];
         }
-        let rec = open_defi_dyn_memo(&alice.spend_sk, false, &b.view_tag_dst, &dyn_memo, &dst_cm)
+        // Full cold recovery (recovers BOTH ephem_spend_sk AND ephem_nk)
+        let rec = alice.open_defi_dyn_memo(false, &b.view_tag_dst, &dyn_memo, &dst_cm)
             .expect("cold recover DeFi dst note");
         assert_eq!(rec.amount, dst_amt);
         assert_eq!(rec.asset_id, sol);
         assert_eq!(rec.rho, b.dst_rho);
         assert_eq!(rec.ephem_spend_sk, Some(b.ephem_sk));
-        // Wrong seed or tampered memo MUST fail commitment check!
-        assert!(open_defi_dyn_memo(&bob.spend_sk, false, &b.view_tag_dst, &dyn_memo, &dst_cm).is_none());
+        assert_eq!(rec.ephem_nk, Some(b.ephem_nk));
+        // Watch-only FVK recovery (zero spend_sk, recovers amount/asset/rho/ephem_nk for spentness!)
+        let rec_wo = alice_fvk.open_defi_dyn_memo_watch_only(false, &b.view_tag_dst, &dyn_memo, dst_cm)
+            .expect("watch-only FVK recover DeFi dst note");
+        assert_eq!(rec_wo.amount, dst_amt);
+        assert_eq!(rec_wo.asset_id, sol);
+        assert_eq!(rec_wo.rho, b.dst_rho);
+        assert_eq!(rec_wo.ephem_spend_sk, None);
+        assert_eq!(rec_wo.ephem_nk, Some(b.ephem_nk));
+        assert!(bob.open_defi_dyn_memo(false, &b.view_tag_dst, &dyn_memo, &dst_cm).is_none());
         let mut bad_memo = dyn_memo;
         bad_memo[12] ^= 1;
-        assert!(open_defi_dyn_memo(&alice.spend_sk, false, &b.view_tag_dst, &bad_memo, &dst_cm).is_none());
+        assert!(alice.open_defi_dyn_memo(false, &b.view_tag_dst, &bad_memo, &dst_cm).is_none());
 
-        let nf_pos0 = hash_nullifier(&bob.spend_sk, &rs, 42);
-        let nf_pos1 = hash_nullifier(&bob.spend_sk, &rs, 43);
+        // Nullifier computed purely via `FullViewingKey` matches `hash_nullifier(nk, rho, pos)` bit-for-bit!
+        let nf_pos0 = bob_fvk.compute_nullifier(&rs, 42).unwrap();
+        let nf_pos1 = bob_fvk.compute_nullifier(&rs, 43).unwrap();
+        assert_eq!(nf_pos0, hash_nullifier(&bob.nk(), &rs, 42));
         assert_ne!(nf_pos0, nf_pos1);
-        assert_eq!(hash_pk(&bob.spend_sk), bob.owner_pk);
+        assert_eq!(hash_pk(&bob.spend_sk, &bob.nk()), bob.owner_pk);
     }
 }

@@ -42,6 +42,12 @@ impl<H: Sha256Backend> FsTranscript<H> {
         Self { h, state }
     }
 
+    /// Resume a Fiat–Shamir transcript from a saved 32-byte authenticated state (2-stage resumable verifier).
+    #[inline]
+    pub fn from_state(h: H, state: [u8; 32]) -> Self {
+        Self { h, state }
+    }
+
     #[inline]
     pub fn absorb(&mut self, tag: &[u8], data: &[u8]) {
         let total = 32 + tag.len() + data.len();

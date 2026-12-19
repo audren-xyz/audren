@@ -18,11 +18,11 @@
 pub const PROTOCOL_VERSION: u8 = 1;
 pub const PROTOCOL_VERSION_STR: &str = "1.0.0";
 
-/// Canonical Audren Solana program ID (`AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`).
-pub const DEFAULT_PROGRAM_ID_STR: &str = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
+/// Canonical Audren Solana program ID (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`).
+pub const DEFAULT_PROGRAM_ID_STR: &str = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 pub const DEFAULT_PROGRAM_ID: [u8; 32] = [
-    140, 177, 172, 135, 56, 245, 140, 170, 42, 214, 134, 124, 149, 149, 141, 135,
-    54, 241, 233, 132, 9, 213, 102, 58, 29, 18, 204, 122, 135, 187, 0, 245,
+    140, 177, 233, 195, 58, 121, 12, 11, 164, 218, 173, 58, 109, 181, 220, 161,
+    101, 123, 147, 195, 98, 231, 27, 142, 67, 140, 75, 119, 6, 185, 127, 137,
 ];
 
 /// KoalaBear prime `p = 2^31 - 2^24 + 1 = 2,130,706,433`.
@@ -54,13 +54,11 @@ pub const HIST_OPS_CAP: usize = 256;
 pub const HIST_MERGES_CAP: usize = 64;
 pub const FOREST_UNDO_DELTA_LEN: usize = 148;
 
-/// Supported Proof Suites (all 100% Perfect-ZK SmallWood+GKR over verbatim Plonky3 `Poseidon2-KoalaBear-t32`):
-/// - `SUITE_1IN_UNION` (`1`): Zero proximity-gap conjecture (`eta = 26`, default).
-/// - `SUITE_1IN_COMPACT` (`2`): Governance-gated express 1-in/2-out (`eta = 6`, 1-TX @ 12 kB).
-/// - `SUITE_2IN_COMPACT` (`4`): Governance-gated 2-in/2-out note merge & 2-in Mode 3 sum permission (`eta = 6`).
+/// Supported Proof Suites (100% ZERO proximity-gap conjecture, Perfect-ZK SmallWood+GKR over verbatim Plonky3 `Poseidon2-KoalaBear-t32`):
+/// - `SUITE_1IN_UNION` (`1`): 1-in/2-out zero-conjecture union bound (`eta = 26`, `sec_open = 128.30b`, `sec_dec = 136.99b`, single-TX verify `<= 1.4M CU`).
+/// - `SUITE_2IN_UNION` (`3`): 2-in/2-out zero-conjecture direct payment, note merge & Mode 3 sum permission (`eta = 26`, 2-stage resumable verify via `ProofState` PDA).
 pub const SUITE_1IN_UNION: u8 = 1;
-pub const SUITE_1IN_COMPACT: u8 = 2;
-pub const SUITE_2IN_COMPACT: u8 = 4;
+pub const SUITE_2IN_UNION: u8 = 3;
 
 /// Maximum router CPI accounts supported across `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
 pub const MAX_ROUTER_ACCOUNTS: usize = 64;
@@ -72,6 +70,7 @@ pub const MAX_ROUTER_ACCOUNTS: usize = 64;
 pub const SEED_CFG: &[u8] = b"audren_cfg";
 pub const SEED_POOL: &[u8] = b"audren_masp";
 pub const SEED_HIST: &[u8] = b"audren_hist";
+pub const SEED_CKPT: &[u8] = b"audren_ckpt";
 pub const SEED_IMT: &[u8] = b"audren_imt";
 pub const SEED_VAULT: &[u8] = b"audren_avlt";
 pub const SEED_VAULT_AUTH: &[u8] = b"audren_vauth";
@@ -82,6 +81,7 @@ pub const SEED_MEMO_PAGE: &[u8] = b"audren_memo";
 pub const SEED_CT_PAGE: &[u8] = b"audren_ct";
 pub const SEED_STEALTH_DIR: &[u8] = b"audren_sdir";
 pub const SEED_PROOF_BUF: &[u8] = b"audren_pbuf";
+pub const SEED_PROOF_STATE: &[u8] = b"audren_pstate";
 pub const SEED_ESCROW_AUTH: &[u8] = b"audren_esca";
 pub const SEED_DEFI_TICKET: &[u8] = b"audren_dtkt";
 pub const SEED_CARD: &[u8] = b"audren_crd";
@@ -95,6 +95,8 @@ pub const MAGIC_CFG: [u8; 8] = *b"AUDRCFG1";
 pub const MAGIC_IMT: [u8; 8] = *b"AUDRIM30";
 pub const MAGIC_POOL: [u8; 8] = *b"AUDRMSP1";
 pub const MAGIC_HIST: [u8; 8] = *b"AUDRHST1";
+pub const MAGIC_CKPT: [u8; 8] = *b"AUDRCKP1";
+pub const MAGIC_PROOF_STATE: [u8; 8] = *b"AUDRPST1";
 pub const MAGIC_LEAF: [u8; 8] = *b"AUDRLFP1";
 pub const MAGIC_NF_PAGE: [u8; 8] = *b"AUDRNFP1";
 pub const MAGIC_CARD: [u8; 8] = *b"AUDRCRD1";
@@ -117,6 +119,17 @@ pub const HIST_OPS_OFF: usize = 64;
 pub const HIST_MERGES_OFF: usize = HIST_OPS_OFF + HIST_OPS_CAP * 2; // 576
 pub const ROOT_HIST_SIZE: usize = HIST_MERGES_OFF + HIST_MERGES_CAP * FOREST_UNDO_DELTA_LEN; // 10,048 B
 
+/// Compact Time-Pinned Active-Peaks `CheckpointRing` (`9,952 B <= 10,240 B`):
+/// `6` active-peaks snapshots (`1,648 B` each = `64 B` hdr + `44 * 4 B` base_pos + `44 * 32 B` active roots).
+pub const ACTIVE_CKPT_HDR: usize = 64;
+pub const ACTIVE_CKPT_SIZE: usize = ACTIVE_CKPT_HDR + ACTIVE_SLOTS * 32 + ACTIVE_SLOTS * 4; // 1,648 B
+pub const CKPT_RING_HDR: usize = 64;
+pub const CKPT_RING_CAP: usize = 6;
+pub const CHECKPOINT_RING_SIZE: usize = CKPT_RING_HDR + CKPT_RING_CAP * ACTIVE_CKPT_SIZE; // 9,952 B
+
+/// Authenticated 2-Stage Resumable Verification `ProofState` PDA (`4,288 B`, 100% rent-refunded on TX B or close!).
+pub const PROOF_STATE_SIZE: usize = 4_288;
+
 pub const LEAF_PAGE_HDR: usize = 64;
 pub const LEAF_PAGE_CAP: usize = 256;
 pub const LEAF_PAGE_SIZE: usize = LEAF_PAGE_HDR + LEAF_PAGE_CAP * 32; // 8,256 B
@@ -125,9 +138,10 @@ pub const NF_PAGE_CAP: usize = 256;
 pub const NF_PAGE_SIZE: usize = NF_PAGE_HDR + NF_PAGE_CAP * 32; // 8,256 B
 
 pub const VIEW_TAG_LEN: usize = 3;
-pub const SELF_BACKUP_LEN: usize = 44;
-pub const CHANNEL_MEMO_LEN: usize = 44;
-pub const DEFI_MEMO_LEN: usize = 44;
+pub const INV_REF_LEN: usize = 11;
+pub const SELF_BACKUP_LEN: usize = 55;
+pub const CHANNEL_MEMO_LEN: usize = 55;
+pub const DEFI_MEMO_LEN: usize = 55;
 pub const COMPACT_MEMO_HDR: usize = 64;
 pub const COMPACT_MEMO_ENTRY: usize = 64;
 pub const COMPACT_MEMO_CAP: usize = 128;
@@ -147,7 +161,7 @@ pub const XWING_PK_LEN: usize = MLKEM768_EK_LEN + X25519_LEN; // 1,216 B
 pub const XWING_CT_LEN: usize = MLKEM768_CT_LEN + X25519_LEN; // 1,120 B
 pub const XWING_SS_LEN: usize = 32;
 pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
-pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 32; // 1,155 B
+pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B
 
 pub const STEALTH_DIR_HDR: usize = 80;
 pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
@@ -156,7 +170,7 @@ pub const CT_PAGE_HDR: usize = 48;
 pub const CT_PAGE_SIZE: usize = 9_600;
 pub const CT_REC_HDR: usize = 12;
 
-pub const ASSET_VAULT_SIZE: usize = 224;
+pub const ASSET_VAULT_SIZE: usize = 288;
 pub const CARD_ACCOUNT_SIZE: usize = 288;
 pub const CARD_TOMBSTONE_SIZE: usize = 16;
 pub const DEFI_TICKET_SIZE: usize = 480;
@@ -169,21 +183,23 @@ pub const ASSET_NATIVE_SOL: u8 = 0;
 pub const ASSET_SPL_TOKEN: u8 = 1;
 pub const ASSET_TOKEN_2022: u8 = 2;
 
-/// Governance pause states & timelock/guard bounds.
+/// Governance pause states & timelock/guard bounds (`200 ms` Solana slot scale: `432,000` slots/day).
 pub const PAUSE_LIVE: u8 = 0;
 pub const PAUSE_SOFT: u8 = 1;
 pub const PAUSE_HARD: u8 = 2;
 
-pub const MAX_GUARD_SLOTS: u64 = 216_000 * 30;
+pub const SLOTS_PER_DAY: u64 = 432_000;
+pub const MAX_GUARD_SLOTS: u64 = SLOTS_PER_DAY * 30;
 pub const MIN_GUARD_SINGLE: u64 = 1_000;
 pub const MAX_GUARD_NET_OUTFLOW: u64 = u64::MAX / 4;
-pub const MIN_TIMELOCK_SLOTS: u64 = 50;
-pub const MAX_TIMELOCK_SLOTS: u64 = 216_000 * 14;
-pub const TIMELOCK_GRACE_SLOTS: u64 = 216_000;
-pub const MAX_TICKET_EXPIRY_SLOTS: u64 = 216_000;
+pub const MIN_TIMELOCK_SLOTS: u64 = 100;
+pub const MAX_TIMELOCK_SLOTS: u64 = SLOTS_PER_DAY * 14;
+pub const TIMELOCK_GRACE_SLOTS: u64 = SLOTS_PER_DAY;
+pub const MAX_TICKET_EXPIRY_SLOTS: u64 = SLOTS_PER_DAY;
+pub const MAX_PSTATE_TTL_SLOTS: u64 = 3_600;
 
 // =============================================================================
-// 4. Canonical Production Instruction Tags (`0x01..=0x12`, Fail-Closed)
+// 4. Canonical Production Instruction Tags (`0x01..=0x16`, Fail-Closed)
 // =============================================================================
 
 #[repr(u8)]
@@ -207,6 +223,10 @@ pub enum IxTag {
     AdminControl = 0x10,
     CardReclaim = 0x11,
     CardSwap = 0x12,
+    StartResumableSpend = 0x13,
+    FinishResumableSpend = 0x14,
+    CloseProofState = 0x15,
+    PinCheckpoint = 0x16,
 }
 
 impl IxTag {
@@ -231,21 +251,25 @@ impl IxTag {
             0x10 => Some(Self::AdminControl),
             0x11 => Some(Self::CardReclaim),
             0x12 => Some(Self::CardSwap),
+            0x13 => Some(Self::StartResumableSpend),
+            0x14 => Some(Self::FinishResumableSpend),
+            0x15 => Some(Self::CloseProofState),
+            0x16 => Some(Self::PinCheckpoint),
             _ => None,
         }
     }
 }
 
 /// `0x03 DepositMasp` flags.
-pub const DEP_FLAG_HAS_SB44: u8 = 0x01;
+pub const DEP_FLAG_HAS_SB55: u8 = 0x01;
 pub const DEP_FLAG_HAS_XWING: u8 = 0x02;
 
-/// `0x04 SpendMasp` primary & extended flags.
+/// `0x04 SpendMasp` & `0x13 StartResumableSpend` primary & extended flags.
 pub const SPEND_FLAG_PROOF_IN_ACC: u8 = 0x01;
 pub const SPEND_FLAG_HAS_CHG: u8 = 0x02;
 pub const SPEND_FLAG_HAS_BOB: u8 = 0x04;
-pub const SPEND_FLAG_HAS_SB44: u8 = 0x08;
-pub const SPEND_FLAG_HAS_BOB_CH44: u8 = 0x10;
+pub const SPEND_FLAG_HAS_SB55: u8 = 0x08;
+pub const SPEND_FLAG_HAS_BOB_CH55: u8 = 0x10;
 pub const SPEND_FLAG_HAS_BOB_XWING: u8 = 0x20;
 pub const SPEND_FLAG_AUTO_CLOSE_PROOF: u8 = 0x40;
 pub const SPEND_FLAG_BOUND_RELAYER: u8 = 0x80;
@@ -254,24 +278,31 @@ pub const SPEND_EXT_HAS_PUB_AMOUNT: u8 = 0x01;
 pub const SPEND_EXT_HAS_RELAYER_FEE: u8 = 0x02;
 pub const SPEND_EXT_HAS_TARGET_SEQ: u8 = 0x04;
 pub const SPEND_EXT_HAS_MEMO_PAGE2: u8 = 0x08;
+pub const SPEND_EXT_USE_CHECKPOINT: u8 = 0x10;
 
-/// `0x05 ExecViaEscrowMasp` flags.
+/// `0x14 FinishResumableSpend` flags.
+pub const FINISH_FLAG_AUTO_CLOSE_PROOF: u8 = 0x01;
+pub const FINISH_FLAG_HAS_MEMO_PAGE2: u8 = 0x02;
+
+/// `0x05 ExecViaEscrowMasp` flags & extended flags.
 pub const EXEC_FLAG_PROOF_IN_ACC: u8 = 0x01;
 pub const EXEC_FLAG_HAS_CHG: u8 = 0x02;
-pub const EXEC_FLAG_HAS_SB44: u8 = 0x04;
+pub const EXEC_FLAG_HAS_SB55: u8 = 0x04;
 pub const EXEC_FLAG_PRIVATE_OUT: u8 = 0x08;
 pub const EXEC_FLAG_AUTO_CLOSE_PROOF: u8 = 0x10;
 pub const EXEC_FLAG_BOUND_RELAYER: u8 = 0x20;
 pub const EXEC_FLAG_REFUND_LEFTOVER: u8 = 0x40;
 pub const EXEC_FLAG_MEMO_PAGE2: u8 = 0x80;
+pub const EXEC_EXT_USE_CHECKPOINT: u8 = 0x01;
 
 /// `0x0D OpenDefiEscrow` flags.
 pub const TKT_FLAG_PROOF_IN_ACC: u8 = 0x01;
 pub const TKT_FLAG_HAS_CHG: u8 = 0x02;
-pub const TKT_FLAG_HAS_SB44: u8 = 0x04;
+pub const TKT_FLAG_HAS_SB55: u8 = 0x04;
 pub const TKT_FLAG_REFUND_LEFTOVER: u8 = 0x08;
 pub const TKT_FLAG_AUTO_CLOSE_PROOF: u8 = 0x10;
 pub const TKT_FLAG_BOUND_RELAYER: u8 = 0x20;
+pub const TKT_FLAG_USE_CHECKPOINT: u8 = 0x40;
 
 /// `0x0F CardPay` & `0x12 CardSwap` flags.
 pub const CARD_FLAG_CLOSE_CARD: u8 = 0x01;
@@ -285,13 +316,13 @@ pub const ADMIN_ACCEPT_AUTHORITY: u8 = 3;
 pub const ADMIN_CANCEL_TIMELOCK: u8 = 4;
 
 pub const TL_SUB_SET_PAUSED: u8 = 0;
-pub const TL_SUB_SET_ALLOW_COMPACT: u8 = 1;
+pub const TL_SUB_SET_MIN_CKPT_INTERVAL: u8 = 1;
 pub const TL_SUB_SET_GUARDIAN: u8 = 2;
 pub const TL_SUB_SET_PENDING_AUTHORITY: u8 = 3;
 pub const TL_SUB_SET_VAULT_GUARD: u8 = 4;
 
 // =============================================================================
-// 5. Canonical Program Error Codes (`7101..=7144`)
+// 5. Canonical Program Error Codes (`7101..=7149`)
 // =============================================================================
 
 #[repr(u32)]
@@ -333,6 +364,11 @@ pub enum AudrenError {
     BadMemoPage = 7142,
     CardReclaimTooEarly = 7143,
     TimelockExpired = 7144,
+    VaultTvlCapExceeded = 7145,
+    CheckpointTooSoon = 7146,
+    BadCheckpoint = 7147,
+    MissingDepositAttester = 7148,
+    ProofStateMismatch = 7149,
 }
 
 impl AudrenError {
@@ -380,13 +416,18 @@ impl AudrenError {
             7142 => Some(Self::BadMemoPage),
             7143 => Some(Self::CardReclaimTooEarly),
             7144 => Some(Self::TimelockExpired),
+            7145 => Some(Self::VaultTvlCapExceeded),
+            7146 => Some(Self::CheckpointTooSoon),
+            7147 => Some(Self::BadCheckpoint),
+            7148 => Some(Self::MissingDepositAttester),
+            7149 => Some(Self::ProofStateMismatch),
             _ => None,
         }
     }
 }
 
 // =============================================================================
-// 6. Cryptographic Constants: 1,024-Tap WOTS+ Card & Bech32m Addresses
+// 6. Cryptographic Constants: 1,024-Tap WOTS+ Card & Bech32m Addresses / Keys
 // =============================================================================
 
 pub const CARD_TREE_HEIGHT: usize = 10;
@@ -397,10 +438,12 @@ pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
 pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 896 B
 pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B
 
-/// Bech32m address HRPs & version byte (`0x01`).
+/// Bech32m address & viewing-key HRPs & version byte (`0x01`).
 pub const HRP_ADDRESS_COMPACT: &str = "aud";
 pub const HRP_ADDRESS_FULL: &str = "audpq";
 pub const HRP_BEARER: &str = "audb";
+pub const HRP_FVK: &str = "audfvk";
+pub const HRP_IVK: &str = "audivk";
 pub const ADDRESS_PAYLOAD_VERSION: u8 = 0x01;
 
 // =============================================================================
@@ -442,14 +485,15 @@ pub const JUPITER_CPI_EXCLUDED_DEXES: &[&str] = &[
     "AlphaQ",
 ];
 
-pub const CU_LIMIT_INIT_EPOCH: u32 = 80_000;
+pub const CU_LIMIT_INIT_EPOCH: u32 = 90_000;
 pub const CU_LIMIT_REGISTER_VAULT: u32 = 80_000;
 pub const CU_LIMIT_DEPOSIT: u32 = 120_000;
 pub const CU_LIMIT_INIT_PAGE: u32 = 30_000;
 pub const CU_LIMIT_UPLOAD_CHUNK: u32 = 20_000;
 pub const CU_LIMIT_SPEND_UNION: u32 = 1_380_000;
-pub const CU_LIMIT_SPEND_COMPACT: u32 = 1_150_000;
-pub const CU_LIMIT_SPEND_2IN: u32 = 1_390_000;
+pub const CU_LIMIT_START_RESUMABLE: u32 = 1_300_000;
+pub const CU_LIMIT_FINISH_RESUMABLE: u32 = 950_000;
+pub const CU_LIMIT_PIN_CHECKPOINT: u32 = 25_000;
 pub const CU_LIMIT_EXEC_ESCROW_MAX: u32 = 1_400_000;
 pub const CU_LIMIT_OPEN_TICKET: u32 = 1_390_000;
 pub const CU_LIMIT_SETTLE_TICKET_MAX: u32 = 1_400_000;
@@ -467,13 +511,19 @@ mod tests {
     fn account_sizes_exact_and_within_cpi_cap() {
         assert_eq!(MASP_POOL_SIZE, 8_432);
         assert_eq!(ROOT_HIST_SIZE, 10_048);
+        assert_eq!(CHECKPOINT_RING_SIZE, 9_952);
+        assert_eq!(PROOF_STATE_SIZE, 4_288);
+        assert_eq!(ASSET_VAULT_SIZE, 288);
         assert_eq!(LEAF_PAGE_SIZE, 8_256);
         assert_eq!(COMPACT_MEMO_PAGE_SIZE, 8_256);
         assert_eq!(CT_PAGE_SIZE, 9_600);
         assert_eq!(STEALTH_DIR_SIZE, 1_296);
         assert_eq!(IMT_SHARD_SIZE, 1_056);
+        assert_eq!(STEALTH_XWING_MAIL_LEN, 1_166);
         const { assert!(MASP_POOL_SIZE <= 10_240) };
         const { assert!(ROOT_HIST_SIZE <= 10_240) };
+        const { assert!(CHECKPOINT_RING_SIZE <= 10_240) };
+        const { assert!(PROOF_STATE_SIZE <= 10_240) };
         const { assert!(LEAF_PAGE_SIZE <= 10_240) };
         const { assert!(COMPACT_MEMO_PAGE_SIZE <= 10_240) };
         const { assert!(CT_PAGE_SIZE <= 10_240) };
@@ -485,11 +535,11 @@ mod tests {
     #[test]
     fn instruction_tags_contiguous_and_fail_closed() {
         assert!(IxTag::from_u8(0x00).is_none());
-        for tag in 0x01..=0x12u8 {
+        for tag in 0x01..=0x16u8 {
             let parsed = IxTag::from_u8(tag).expect("valid Audren tag");
             assert_eq!(parsed as u8, tag);
         }
-        for tag in 0x13..=0xFFu8 {
+        for tag in 0x17..=0xFFu8 {
             assert!(IxTag::from_u8(tag).is_none());
         }
     }
@@ -533,11 +583,16 @@ mod tests {
             AudrenError::BadMemoPage,
             AudrenError::CardReclaimTooEarly,
             AudrenError::TimelockExpired,
+            AudrenError::VaultTvlCapExceeded,
+            AudrenError::CheckpointTooSoon,
+            AudrenError::BadCheckpoint,
+            AudrenError::MissingDepositAttester,
+            AudrenError::ProofStateMismatch,
         ];
         for e in all {
             assert_eq!(AudrenError::from_u32(e.code()), Some(e));
         }
         assert!(AudrenError::from_u32(7100).is_none());
-        assert!(AudrenError::from_u32(7145).is_none());
+        assert!(AudrenError::from_u32(7150).is_none());
     }
 }

@@ -13,7 +13,7 @@ use audren_client::ix::{
 use audren_client::pda;
 use audren_core::{
     ASSET_NATIVE_SOL, BPF_LOADER_UPGRADEABLE_ID, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
-    DEFAULT_PROGRAM_ID, SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB44,
+    DEFAULT_PROGRAM_ID, SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55,
     SPEND_FLAG_PROOF_IN_ACC, SUITE_1IN_UNION,
 };
 use audren_ffi::*;
@@ -84,10 +84,10 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         &mut svm,
         &auth,
         vec![
-            ix_init_masp_epoch(&pid, &auth.pubkey(), 0, true, 50, &guardian.pubkey()),
+            ix_init_masp_epoch(&pid, &auth.pubkey(), 0, 100, 10, &guardian.pubkey()),
             ix_init_leaf_page(&pid, &auth.pubkey(), 0, 0),
             ix_init_compact_memo_page(&pid, &auth.pubkey(), 0, 0),
-            ix_register_asset_vault(&pid, &auth.pubkey(), 0, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0),
+            ix_register_asset_vault(&pid, &auth.pubkey(), 0, ASSET_NATIVE_SOL, None, None, false, true, 1, 0, 0, 0, 0, None),
         ],
     );
 
@@ -97,7 +97,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     let sol_asset_bytes = audren_derive_asset_id(vec![0u8; 32]).unwrap();
     let sol_asset = audren_prover::derive_asset_id(&[0u8; 32]);
     let sb0 = audren_self_backup_seal(
-        alice.spend_sk.clone(), alice.owner_pk.clone(), 2_000_000_000, sol_asset_bytes.clone(), vec![1u8; 12],
+        alice.fvk_bech32.clone(), 2_000_000_000, sol_asset_bytes.clone(), vec![0u8; 11], vec![1u8; 12],
     )
     .unwrap();
     send_ixs(
@@ -107,7 +107,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
             &pid, &auth.pubkey(), 0, ASSET_NATIVE_SOL, None, None, None, 2_000_000_000,
             &digest_from_bytes(&<[u8; 32]>::try_from(alice.owner_pk.as_slice()).unwrap()).unwrap(),
             &digest_from_bytes(&<[u8; 32]>::try_from(sb0.rho.as_slice()).unwrap()).unwrap(),
-            0, Some((sb0.view_tag.try_into().unwrap(), sb0.memo_44.try_into().unwrap(), 0)), None,
+            0, Some((sb0.view_tag.try_into().unwrap(), sb0.memo_55.try_into().unwrap(), 0)), None, None,
         )],
     );
 
@@ -144,12 +144,12 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     send_ixs(&mut svm, &auth, vec![init_c_ix]);
 
     let sb_chg = audren_self_backup_seal(
-        alice.spend_sk.clone(), alice.owner_pk.clone(), 1_500_000_000, sol_asset_bytes.clone(), vec![2u8; 12],
+        alice.fvk_bech32.clone(), 1_500_000_000, sol_asset_bytes.clone(), vec![0u8; 11], vec![2u8; 12],
     )
     .unwrap();
-    let sflags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB44 | SPEND_FLAG_AUTO_CLOSE_PROOF;
+    let sflags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_HAS_CHG | SPEND_FLAG_HAS_SB55 | SPEND_FLAG_AUTO_CLOSE_PROOF;
     let vt_chg: [u8; 3] = sb_chg.view_tag.try_into().unwrap();
-    let m_chg: [u8; 44] = sb_chg.memo_44.try_into().unwrap();
+    let m_chg: [u8; 55] = sb_chg.memo_55.try_into().unwrap();
     let sol_vault = pda::asset_vault_pda(&pid, 0, sol_asset).0;
     let ctx = audren_client::ix::compute_spend_ctx(
         &pid, 0, SUITE_1IN_UNION, sflags, u32::MAX, 500_000_000, 0,
@@ -157,7 +157,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
     );
     let pf_res = audren_prove_spend(
         SUITE_1IN_UNION, ctx.to_vec(), vec![sb0.commitment],
-        alice.spend_sk.clone(), sb0.rho, 2_000_000_000, sol_asset_bytes.clone(), 0,
+        alice.spend_sk.clone(), alice.nk.clone(), sb0.rho, 2_000_000_000, sol_asset_bytes.clone(), 0,
         Some(alice.owner_pk.clone()), Some(sb_chg.rho), 1_500_000_000,
         None, None, 0, 500_000_000, sol_asset_bytes, Some(vec![0x55; 32]),
     )
@@ -176,12 +176,12 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
         &auth,
         vec![ix_spend_masp(&SpendMaspParams {
             pid: &pid, payer: &auth.pubkey(), epoch: 0, suite_id: SUITE_1IN_UNION,
-            target_seq: None, live_next_seq: 1, live_nf_count: 0, nf1: nf1_arr, imt_wit1: &wit1, nf2: None,
+            target_seq: None, use_checkpoint: false, live_next_seq: 1, live_nf_count: 0, nf1: nf1_arr, imt_wit1: &wit1,
             cm_chg: Some(digest_from_bytes(&<[u8; 32]>::try_from(sb_chg.commitment.as_slice()).unwrap()).unwrap()),
             cm_bob: None, pub_amount: 500_000_000, relayer_fee: 0,
             asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset, mint: None, token_prog: None,
             recipient: Some(&card_pda), fee_dest: None,
-            sb44: Some((vt_chg, m_chg)), bob_ch44: None, bob_xwing: None,
+            sb55: Some((vt_chg, m_chg)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((&pbuf, true)), proof_inline: &tail, bound_relayer: None,
         })],

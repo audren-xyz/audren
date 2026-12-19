@@ -15,14 +15,15 @@ import {
   MERKLE_DEPTH_4ARY,
   PROTOCOL_VERSION,
   SPEND_FLAGS,
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
   SUPPORTED_AGGREGATORS,
   WSOL_MINT,
   AudrenSwapRouter,
   AudrenWallet,
+  FullViewingKey,
   ImtClient,
+  IncomingViewingKey,
   KaminoPrivateClient,
   RedundantForestClient,
   assetIdToBytes,
@@ -33,6 +34,7 @@ import {
   cardPda,
   chacha20Poly1305DecryptDetached,
   chacha20Poly1305EncryptDetached,
+  checkpointRingPda,
   computeCardConfigHash,
   computeForestSnapshotHash,
   computePermissionChallenge,
@@ -42,6 +44,8 @@ import {
   decodeBearerLink,
   decodeCompactAddress,
   decodeFullAddress,
+  decodeFvk,
+  decodeIvk,
   defiTicketPda,
   deriveAssetId,
   deriveBearerNoteKeys,
@@ -61,10 +65,12 @@ import {
   leafPagePda,
   maspPoolPda,
   memoPagePda,
+  nfPagePda,
   openSelfBackup,
   openSelfBackupWithViewKey,
   poolConfigPda,
   proofBufPda,
+  proofStatePda,
   receiveStealthXwing,
   receiveStealthXwingWithViewKeys,
   rootHistPda,
@@ -165,88 +171,107 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   assert.equal(bytesToHex(assetIdToBytes(solAsset)), vectors.assets.native_sol_asset_id_hex);
   assert.equal(bytesToHex(assetIdToBytes(wsolAsset)), vectors.assets.wsol_asset_id_hex);
 
-  // 2. Wallets, Mode 2 Self-View Key & Bech32m Addresses
+  // 2. Wallets, 3-Tier Keys (`spendSk`, `nk`, `audfvk1`, `audivk1`) & Bech32m Addresses
   const alice = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.alice.master_seed_hex));
   const bob = AudrenWallet.fromSeed(hexToBytes(vectors.wallets.bob.master_seed_hex));
   assert.equal(bytesToHex(digestToBytes(alice.spendSk)), vectors.wallets.alice.spend_sk_hex);
+  assert.equal(bytesToHex(digestToBytes(alice.nk)), vectors.wallets.alice.nk_hex);
   assert.equal(bytesToHex(digestToBytes(alice.ownerPk)), vectors.wallets.alice.owner_pk_hex);
-  assert.equal(bytesToHex(alice.selfViewKey), vectors.wallets.alice.self_view_key_hex);
+  assert.equal(bytesToHex(alice.selfBackupKey), vectors.wallets.alice.self_backup_key_hex);
   assert.equal(bytesToHex(alice.xwingPk), vectors.wallets.alice.xwing_pk_hex);
   assert.equal(bytesToHex(alice.kemId), vectors.wallets.alice.kem_id_hex);
   assert.equal(alice.fullAddress(), vectors.wallets.alice.full_address);
+  assert.equal(alice.fvkBech32(), vectors.wallets.alice.fvk_bech32);
+  assert.equal(alice.ivkBech32(), vectors.wallets.alice.ivk_bech32);
+  assert.ok(decodeFvk(alice.fvkBech32()));
+  assert.ok(decodeIvk(alice.ivkBech32()));
+  assert.equal(FullViewingKey.fromBech32(alice.fvkBech32()).toBech32(), alice.fvkBech32());
+  assert.equal(IncomingViewingKey.fromBech32(alice.ivkBech32()).toBech32(), alice.ivkBech32());
 
   assert.equal(bytesToHex(digestToBytes(bob.spendSk)), vectors.wallets.bob.spend_sk_hex);
+  assert.equal(bytesToHex(digestToBytes(bob.nk)), vectors.wallets.bob.nk_hex);
   assert.equal(bytesToHex(digestToBytes(bob.ownerPk)), vectors.wallets.bob.owner_pk_hex);
-  assert.equal(bytesToHex(bob.selfViewKey), vectors.wallets.bob.self_view_key_hex);
+  assert.equal(bytesToHex(bob.selfBackupKey), vectors.wallets.bob.self_backup_key_hex);
   assert.equal(bytesToHex(bob.xwingPk), vectors.wallets.bob.xwing_pk_hex);
   assert.equal(bytesToHex(bob.kemId), vectors.wallets.bob.kem_id_hex);
+  assert.equal(bob.fvkBech32(), vectors.wallets.bob.fvk_bech32);
+  assert.equal(bob.ivkBech32(), vectors.wallets.bob.ivk_bech32);
   const bobDirOwner = base58Decode(vectors.wallets.bob.dir_owner);
   assert.equal(bob.compactAddress(bobDirOwner), vectors.wallets.bob.compact_address);
   assert.equal(bob.fullAddress(), vectors.wallets.bob.full_address);
   assert.ok(decodeCompactAddress(bob.compactAddress(bobDirOwner)));
   assert.ok(decodeFullAddress(bob.fullAddress()));
 
-  // 3. Verbatim Plonky3 Poseidon2-KoalaBear-t32 (with two-round SHA-256 tweaks)
-  assert.equal(bytesToHex(digestToBytes(hashPk(alice.spendSk))), vectors.wallets.alice.owner_pk_hex);
+  // 3. Verbatim Plonky3 Poseidon2-KoalaBear-t32 (with two-round SHA-256 tweaks & split nk!)
+  assert.equal(bytesToHex(digestToBytes(hashPk(alice.spendSk, alice.nk))), vectors.wallets.alice.owner_pk_hex);
   const rho0 = digestFromSeed("vec-rho|", utf8("0"));
   assert.equal(bytesToHex(digestToBytes(rho0)), vectors.poseidon2_kb.rho0_hex);
   const amount0 = BigInt(vectors.poseidon2_kb.amount0);
   const cm0 = hashNoteU64(alice.ownerPk, rho0, amount0, wsolAsset);
   assert.equal(bytesToHex(digestToBytes(cm0)), vectors.poseidon2_kb.cm0_hex);
-  const nf0 = hashNullifier(alice.spendSk, rho0, 0);
+  const nf0 = hashNullifier(alice.nk, rho0, 0);
   const nf0Bytes = digestToBytes(nf0);
   assert.equal(bytesToHex(nf0Bytes), vectors.poseidon2_kb.nf0_pos0_hex);
   const m4 = hashMerkle4ary(0, cm0, alice.ownerPk, bob.ownerPk, rho0);
   assert.equal(bytesToHex(digestToBytes(m4)), vectors.poseidon2_kb.merkle_4ary_l0_hex);
 
-  // 4. Hybrid X-Wing (1,155 B mail) + Rotatable 44 B ContactChannel (rot_epoch = 2) + Mode 2 ReadOnlyViewKey!
+  // 4. Hybrid X-Wing (1,166 B mail) + Rotatable 55 B ContactChannel (rot_epoch = 2, 88-bit inv_ref) + IVK/FVK!
+  const invRef1 = hexToBytes(vectors.xwing_and_channels.inv_ref_hex);
   const xw = sendStealthXwingDeterministic(
     bob.ownerPk,
     bob.xwingPk,
     BigInt(vectors.xwing_and_channels.amount),
     wsolAsset,
     hexToBytes(vectors.xwing_and_channels.coins_hex),
+    invRef1,
   );
   assert.equal(bytesToHex(digestToBytes(xw.rho)), vectors.xwing_and_channels.rho_hex);
   assert.equal(bytesToHex(digestToBytes(xw.cm)), vectors.xwing_and_channels.cm_hex);
-  assert.equal(bytesToHex(xw.mail1155), vectors.xwing_and_channels.mail_1155_hex);
-  const bobView = bob.exportReadOnlyViewKey();
-  const decXw = bobView.receiveStealthXwing(xw.mail1155, xw.cm);
+  assert.equal(bytesToHex(xw.mail1166), vectors.xwing_and_channels.mail_1166_hex);
+  const bobIvk = bob.exportIvk();
+  const decXw = bobIvk.receiveStealthXwing(xw.mail1166, xw.cm);
   assert.ok(decXw && decXw.note.amount === BigInt(vectors.xwing_and_channels.amount));
+  assert.equal(bytesToHex(decXw.note.invRef), vectors.xwing_and_channels.inv_ref_hex);
 
   xw.channel.rotate();
   xw.channel.rotate();
+  const invRef2 = hexToBytes(vectors.xwing_and_channels.channel_rot2_inv_ref_hex);
   const chPay = xw.channel.sealPaymentDeterministic(
     CH_DIR_INIT_TO_RESP,
     hexToBytes(vectors.xwing_and_channels.channel_rot2_nonce_hex),
     BigInt(vectors.xwing_and_channels.channel_rot2_amount),
     wsolAsset,
+    invRef2,
   );
   assert.equal(bytesToHex(digestToBytes(chPay.rho)), vectors.xwing_and_channels.channel_rot2_rho_hex);
   assert.equal(bytesToHex(digestToBytes(chPay.cm)), vectors.xwing_and_channels.channel_rot2_cm_hex);
   assert.equal(bytesToHex(chPay.viewTag), vectors.xwing_and_channels.channel_rot2_vt_hex);
-  assert.equal(bytesToHex(chPay.memo44), vectors.xwing_and_channels.channel_rot2_memo44_hex);
-  const recoveredCh = decXw.channel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, chPay.viewTag, chPay.memo44, 8, chPay.cm);
+  assert.equal(bytesToHex(chPay.memo55), vectors.xwing_and_channels.channel_rot2_memo55_hex);
+  const recoveredCh = decXw.channel.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, chPay.viewTag, chPay.memo55, 8, chPay.cm);
   assert.ok(recoveredCh && recoveredCh.rotEpoch === 2 && recoveredCh.note.amount === 250_000_000n);
+  assert.equal(bytesToHex(recoveredCh.note.invRef), vectors.xwing_and_channels.channel_rot2_inv_ref_hex);
 
-  // 5. 44 B SelfBackup (incl. Mode 2 ReadOnlyViewKey!) + 146 B Ephemeral DeFi Bundle
+  // 5. 55 B SelfBackup (incl. watch-only FullViewingKey & 88-bit inv_ref!) + 146 B Ephemeral DeFi Bundle
+  const sbInvRef = hexToBytes(vectors.self_backup_and_defi.sb_inv_ref_hex);
   const sb = sealSelfBackupDeterministic(
-    alice.spendSk,
+    alice.selfBackupKey,
     alice.ownerPk,
     amount0,
     wsolAsset,
     hexToBytes(vectors.self_backup_and_defi.sb_nonce_hex),
+    sbInvRef,
   );
   assert.equal(bytesToHex(digestToBytes(sb.rho)), vectors.self_backup_and_defi.sb_rho_hex);
   assert.equal(bytesToHex(digestToBytes(sb.cm)), vectors.self_backup_and_defi.sb_cm_hex);
   assert.equal(bytesToHex(sb.viewTag), vectors.self_backup_and_defi.sb_vt_hex);
-  assert.equal(bytesToHex(sb.backup44), vectors.self_backup_and_defi.sb_memo44_hex);
-  const aliceView = alice.exportReadOnlyViewKey();
-  const decSbRo = aliceView.openSelfBackup(sb.viewTag, sb.backup44, sb.cm);
+  assert.equal(bytesToHex(sb.backup55), vectors.self_backup_and_defi.sb_memo55_hex);
+  const aliceFvk = alice.exportFvk();
+  const decSbRo = aliceFvk.openSelfBackup(sb.viewTag, sb.backup55, sb.cm);
   assert.ok(decSbRo && decSbRo.amount === amount0);
-  assert.ok(openSelfBackup(alice.spendSk, alice.ownerPk, sb.viewTag, sb.backup44, sb.cm));
+  assert.equal(bytesToHex(decSbRo.invRef), vectors.self_backup_and_defi.sb_inv_ref_hex);
+  assert.ok(openSelfBackup(alice.selfBackupKey, alice.ownerPk, sb.viewTag, sb.backup55, sb.cm));
 
-  const defiB = deriveDefiEphemeral(alice.spendSk, hexToBytes(vectors.self_backup_and_defi.defi_nonce_hex));
+  const defiB = deriveDefiEphemeral(alice.spendSk, alice.defiViewKey, hexToBytes(vectors.self_backup_and_defi.defi_nonce_hex));
   const defiRec = encodeDefiRecBundle(defiB);
   assert.equal(bytesToHex(defiRec), vectors.self_backup_and_defi.defi_rec_146_hex);
   assert.equal(bytesToHex(hashDefiRecBundle(defiRec)), vectors.self_backup_and_defi.defi_rec_hash_hex);
@@ -372,20 +397,23 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
     true,
   );
 
-  // 8. All 16 Canonical PDAs
+  // 8. All 19 Canonical PDAs
   const s1 = nf0Bytes[0];
   assert.equal(poolConfigPda(pid, 0).address, vectors.pdas.pool_config_0.address);
   assert.equal(maspPoolPda(pid, 0).address, vectors.pdas.masp_pool_0.address);
   assert.equal(rootHistPda(pid, 0).address, vectors.pdas.root_hist_0.address);
+  assert.equal(checkpointRingPda(pid, 0).address, vectors.pdas.checkpoint_ring_0.address);
   assert.equal(imtShardPda(pid, 0, s1).address, vectors.pdas.imt_shard_0.address);
   assert.equal(assetVaultPda(pid, 0, wsolAsset).address, vectors.pdas.asset_vault_wsol.address);
   assert.equal(vaultAuthPda(pid, 0, wsolAsset).address, vectors.pdas.vault_auth_wsol.address);
   assert.equal(vaultAtaPda(pid, 0, wsolAsset).address, vectors.pdas.vault_ata_wsol.address);
   assert.equal(leafPagePda(pid, 0, 0).address, vectors.pdas.leaf_page_0.address);
+  assert.equal(nfPagePda(pid, 0, 0).address, vectors.pdas.nf_page_0.address);
   assert.equal(memoPagePda(pid, 0, 0).address, vectors.pdas.memo_page_0.address);
   assert.equal(ctPagePda(pid, 0, 0).address, vectors.pdas.ct_page_0.address);
   assert.equal(stealthDirPda(pid, bobDirOwner).address, vectors.pdas.stealth_dir_bob.address);
   assert.equal(proofBufPda(pid, bobDirOwner, 42n).address, vectors.pdas.proof_buf_42.address);
+  assert.equal(proofStatePda(pid, bobDirOwner, 42n).address, vectors.pdas.proof_state_42.address);
   assert.equal(escrowAuthPda(pid, 0, nf0Bytes).address, vectors.pdas.escrow_auth_nf0.address);
   assert.equal(defiTicketPda(pid, 0, nf0Bytes).address, vectors.pdas.defi_ticket_nf0.address);
 
@@ -410,7 +438,7 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   const ctxSpend = computeSpendCtx({
     programId: pid,
     epoch: 0,
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     flags: SPEND_FLAGS.HAS_CHG,
     targetSeq: 5,
     pubAmount: 1_000_000_000n,
@@ -458,12 +486,12 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   );
   assert.equal(bytesToHex(permCh), vectors.forest_imt_and_proof.permission_challenge_v2_hex);
 
-  // 10. LIVE Node V8 WASM Prover reproduces Rust proof SHA-256 bit-for-bit!
+  // 10. LIVE Node V8 WASM Prover reproduces Rust zero-conjecture SUITE_1IN_UNION proof SHA-256 bit-for-bit!
   const prover = await AudrenWasmProver.fromBytes(new Uint8Array(wasmBytes), true);
-  const chg = sealSelfBackupDeterministic(alice.spendSk, alice.ownerPk, 500_000_000n, wsolAsset, new Uint8Array(12).fill(0x77));
-  const inW = forest.witnessFor(alice.spendSk, sb.rho, amount0, wsolAsset, gp0);
+  const chg = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 500_000_000n, wsolAsset, new Uint8Array(12).fill(0x77));
+  const inW = forest.witnessFor(alice.spendSk, alice.nk, sb.rho, amount0, wsolAsset, gp0);
   const proved = prover.proveSpend({
-    suiteId: SUITE_1IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     forestRoots: fRoots,
     forestBasePos: fBp,
     domainCtx: ctxSpend,
@@ -476,14 +504,14 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
     pubAsset: wsolAsset,
     seed: sha256Slices(utf8("audren/pq/vector/sw_seed")),
   });
-  assert.equal(proved.proofBytes.length, vectors.forest_imt_and_proof.sw_compact_proof_len);
-  assert.equal(bytesToHex(proved.nf1), vectors.forest_imt_and_proof.sw_compact_nf1_hex);
-  assert.equal(bytesToHex(proved.cmChg), vectors.forest_imt_and_proof.sw_compact_cm_chg_hex);
-  assert.equal(bytesToHex(sha256(proved.proofBytes)), vectors.forest_imt_and_proof.sw_compact_proof_sha256_hex);
+  assert.equal(proved.proofBytes.length, vectors.forest_imt_and_proof.sw_union_proof_len);
+  assert.equal(bytesToHex(proved.nf1), vectors.forest_imt_and_proof.sw_union_nf1_hex);
+  assert.equal(bytesToHex(proved.cmChg), vectors.forest_imt_and_proof.sw_union_cm_chg_hex);
+  assert.equal(bytesToHex(sha256(proved.proofBytes)), vectors.forest_imt_and_proof.sw_union_proof_sha256_hex);
 
   assert.equal(
     prover.verifySpend({
-      suiteId: SUITE_1IN_COMPACT,
+      suiteId: SUITE_1IN_UNION,
       forestRoots: fRoots,
       forestBasePos: fBp,
       domainCtx: ctxSpend,
@@ -501,7 +529,7 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   tampered[12] ^= 0xff;
   assert.equal(
     prover.verifySpend({
-      suiteId: SUITE_1IN_COMPACT,
+      suiteId: SUITE_1IN_UNION,
       forestRoots: fRoots,
       forestBasePos: fBp,
       domainCtx: ctxSpend,
@@ -517,14 +545,14 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   );
 
   // Verify isolated sandbox suites + IDLs + DeFi helpers
-  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 18);
-  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 18);
+  assert.equal(AUDREN_CODAMA_IDL.program.instructions.length, 22);
+  assert.equal(AUDREN_ANCHOR_IDL.instructions.length, 22);
   assert.equal(SUPPORTED_AGGREGATORS.length, 6);
   const sbUnion = prover.runSandboxSuite(SUITE_1IN_UNION, false);
-  const sb2In = prover.runSandboxSuite(SUITE_2IN_COMPACT, true);
+  const sb2In = prover.runSandboxSuite(SUITE_2IN_UNION, true);
   assert.equal(sbUnion.verified, true);
   assert.equal(sb2In.verified, true);
-  assert.equal(prover.runSandboxWalletOp(5), true);
+  assert.equal(prover.runSandboxWalletOp(6), true);
   prover.clearSecrets();
 
   const router = new AudrenSwapRouter(pid);

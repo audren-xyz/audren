@@ -1,12 +1,16 @@
-//! BIP-350 Bech32m Address & Bearer Cash Link Encoding for Audren (`ver = 0x01`).
+//! BIP-350 Bech32m Address, Viewing Key & Bearer Cash Link Encoding for Audren (`ver = 0x01`).
 //!
 //! - Compact address (`aud1...`): `[0x01 | owner_pk(32) | dir_owner(32)]` (`65 B` payload)
 //! - Full offline address (`audpq1...`): `[0x01 | owner_pk(32) | xwing_pk(1,216)]` (`1,249 B` payload)
+//! - Watch-only Full Viewing Key (`audfvk1...`): `[0x01 | fvk_bytes(192)]` (`193 B` payload)
+//! - Merchant Incoming Viewing Key (`audivk1...`): `[0x01 | ivk_bytes(128)]` (`129 B` payload)
 //! - Portable bearer link (`audb1...`): `[0x01 | bearer_seed(32) | asset_hint(2)]` (`35 B` payload)
 
 use audren_core::{
-    ADDRESS_PAYLOAD_VERSION, HRP_ADDRESS_COMPACT, HRP_ADDRESS_FULL, HRP_BEARER, XWING_PK_LEN,
+    ADDRESS_PAYLOAD_VERSION, HRP_ADDRESS_COMPACT, HRP_ADDRESS_FULL, HRP_BEARER, HRP_FVK, HRP_IVK,
+    XWING_PK_LEN,
 };
+use audren_stark_core::wallet::pq_wallet::{FVK_BYTES_LEN, IVK_BYTES_LEN};
 
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 const BECH32M_CONST: u32 = 0x2bc8_30a3;
@@ -154,6 +158,36 @@ pub fn decode_bearer_link(link: &str) -> Option<([u8; 32], [u8; 2])> {
     Some((p[1..33].try_into().ok()?, [p[33], p[34]]))
 }
 
+pub fn encode_fvk(fvk_bytes: &[u8; FVK_BYTES_LEN]) -> String {
+    let mut buf = [0u8; 1 + FVK_BYTES_LEN];
+    buf[0] = ADDRESS_PAYLOAD_VERSION;
+    buf[1..].copy_from_slice(fvk_bytes);
+    encode_bech32m(HRP_FVK, &buf)
+}
+
+pub fn decode_fvk(encoded: &str) -> Option<[u8; FVK_BYTES_LEN]> {
+    let (hrp, p) = decode_bech32m(encoded)?;
+    if hrp != HRP_FVK || p.len() != 1 + FVK_BYTES_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
+        return None;
+    }
+    p[1..].try_into().ok()
+}
+
+pub fn encode_ivk(ivk_bytes: &[u8; IVK_BYTES_LEN]) -> String {
+    let mut buf = [0u8; 1 + IVK_BYTES_LEN];
+    buf[0] = ADDRESS_PAYLOAD_VERSION;
+    buf[1..].copy_from_slice(ivk_bytes);
+    encode_bech32m(HRP_IVK, &buf)
+}
+
+pub fn decode_ivk(encoded: &str) -> Option<[u8; IVK_BYTES_LEN]> {
+    let (hrp, p) = decode_bech32m(encoded)?;
+    if hrp != HRP_IVK || p.len() != 1 + IVK_BYTES_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
+        return None;
+    }
+    p[1..].try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +213,17 @@ mod tests {
         let b = encode_bearer_link(&[0x78u8; 32], [0xAB, 0xCD]);
         assert!(b.starts_with("audb1"));
         assert_eq!(decode_bearer_link(&b), Some(([0x78u8; 32], [0xAB, 0xCD])));
+
+        let fvk_raw = [0x91u8; FVK_BYTES_LEN];
+        let fvk_str = encode_fvk(&fvk_raw);
+        assert!(fvk_str.starts_with("audfvk1"));
+        assert_eq!(decode_fvk(&fvk_str), Some(fvk_raw));
+        assert!(decode_ivk(&fvk_str).is_none());
+
+        let ivk_raw = [0x92u8; IVK_BYTES_LEN];
+        let ivk_str = encode_ivk(&ivk_raw);
+        assert!(ivk_str.starts_with("audivk1"));
+        assert_eq!(decode_ivk(&ivk_str), Some(ivk_raw));
+        assert!(decode_fvk(&ivk_str).is_none());
     }
 }

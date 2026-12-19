@@ -11,9 +11,8 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
   type ProofSuiteId,
 } from "@audren-xyz/sdk";
 import { AUDREN, shortHash } from "@/lib/protocol";
@@ -36,21 +35,15 @@ const SUITES: ReadonlyArray<{
 }> = [
   {
     id: SUITE_1IN_UNION,
-    label: "Standard Spend (Default)",
-    sizeNote: "~15.0 KB proof",
-    detail: "Mainnet default private spend proof generated locally in your browser.",
+    label: "1-in Private Spend (Default)",
+    sizeNote: "~15.1 KB proof",
+    detail: "Zero-conjecture single-input private spend verified directly on Solana in one settlement step.",
   },
   {
-    id: SUITE_1IN_COMPACT,
-    label: "Compact Spend (Express)",
-    sizeNote: "~11.4 KB proof",
-    detail: "Governance-gated compact suite designed for upcoming 12 kB Solana transactions.",
-  },
-  {
-    id: SUITE_2IN_COMPACT,
+    id: SUITE_2IN_UNION,
     label: "2-in / 2-out Private Merge",
-    sizeNote: "~14.1 KB proof",
-    detail: "Combine two shielded notes privately in one proof without revealing balances.",
+    sizeNote: "~18.3 KB proof",
+    detail: "Zero-conjecture two-input merge & payment settled seamlessly via two-stage resumable verification.",
   },
 ];
 
@@ -82,7 +75,7 @@ export function DemoSandboxView(props: {
     await yieldToPaint();
     try {
       const { prover } = await loadVerifiedProver();
-      const out = prover.runSandboxSuite(selectedSuite, selectedSuite === SUITE_1IN_COMPACT);
+      const out = prover.runSandboxSuite(selectedSuite, false);
       const nextIdx = proofRuns + 1;
       setProofRuns(nextIdx);
       setProofResult({

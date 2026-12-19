@@ -1,14 +1,14 @@
 //! `audren-client` — Official Rust SDK for **Audren** (`PROTOCOL_VERSION = 1`).
 //!
 //! Provides:
-//! - `AudrenWallet` & `ReadOnlyViewKey` (100% deterministic from one 32-byte master seed; Mode 2 view keys
-//!   NEVER contain `spend_sk`!)
+//! - Strict 3-tier key hierarchy: `AudrenWallet` (cold `spend_sk`), watch-only `ReadOnlyViewKey` (`FullViewingKey` / `audfvk1...`
+//!   with `nk` for live spentness & DeFi tracking and ZERO `spend_sk`), and merchant `IncomingViewingKey` (`audivk1...`)
 //! - Zero-indexer pure `getMultipleAccounts` (`gMA`) sync (`trees::AudrenLedgerState::from_gma_verified`)
-//! - Hybrid X-Wing (`ML-KEM-768 + X25519`) + seed-recoverable rotatable `44 B` Contact Channels + 24-bit view tags
-//! - Unlinkable Ephemeral DeFi Keys + automatic on-chain dynamic output/refund recovery
+//! - Hybrid X-Wing (`ML-KEM-768 + X25519`, `1,166 B`) + seed-recoverable rotatable `55 B` Contact Channels w/ 88-bit encrypted `inv_ref` + 24-bit view tags
+//! - Unlinkable Ephemeral DeFi Keys + automatic on-chain dynamic output/refund recovery (including watch-only FVK tracking!)
 //! - `1,024`-tap tweaked-SHA-256 WOTS+ Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`) with deterministic stateless cold reclaim
 //! - Mode 1/2/3 Post-Quantum Selective Disclosure & 10-mode Proof Permissions (`disclosure`)
-//! - Canonical `audren_*` PDA derivations (`pda`) and complete `0x01..=0x12` Solana instruction builders (`ix`)
+//! - Canonical `audren_*` PDA derivations (`pda`) and complete `0x01..=0x16` Solana instruction builders (`ix`)
 
 pub mod disclosure;
 pub mod ix;
@@ -22,19 +22,18 @@ pub use audren_stark_core;
 use std::collections::{HashMap, HashSet};
 
 use audren_core::{
-    MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST, MEMO_FLAG_DEFI_REFUND, MEMO_FLAG_DEPOSIT_SB,
-    MEMO_FLAG_SPEND_CHG_SB, SELF_BACKUP_LEN, VIEW_TAG_LEN, XWING_PK_LEN,
+    INV_REF_LEN, MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST, MEMO_FLAG_DEFI_REFUND,
+    MEMO_FLAG_DEPOSIT_SB, MEMO_FLAG_SPEND_CHG_SB, SELF_BACKUP_LEN, VIEW_TAG_LEN,
 };
 use audren_prover::{
     address::{
-        decode_bearer_link, encode_bearer_link, encode_compact_address, encode_full_address,
+        decode_bearer_link, decode_fvk, decode_ivk, encode_bearer_link, encode_compact_address,
+        encode_full_address, encode_fvk, encode_ivk,
     },
-    derive_asset_id, derive_bearer_note_keys, derive_card_id, derive_defi_ephemeral,
-    derive_defi_ephemeral_random, digest_to_bytes, hash_nullifier, open_defi_dyn_memo,
-    open_self_backup_with_view_key, receive_stealth_xwing_with_view_keys,
-    seal_self_backup_deterministic, seal_self_backup_random, sha256_slices, AudrenIdentity,
-    AudrenPublicAddress, ContactChannel, Digest, EphemeralDefiBundle, HostSha256, Kb,
-    PqSpendingCard, CH_DIR_INIT_TO_RESP,
+    derive_asset_id, derive_bearer_note_keys, derive_card_id, digest_to_bytes, hash_nullifier,
+    sha256_slices, AudrenIdentity, AudrenPublicAddress, ContactChannel, Digest,
+    EphemeralDefiBundle, FullViewingKey, HostSha256, IncomingViewingKey, Kb, PqSpendingCard,
+    CH_DIR_INIT_TO_RESP,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -48,10 +47,14 @@ pub struct RecoveredNote {
     pub asset_id: [Kb; 2],
     pub rho: Digest,
     pub cm: Digest,
-    /// Populated when recovered via a full `AudrenWallet` (empty `None` on Mode 2 read-only view scans).
+    /// Optional 88-bit encrypted invoice reference (from SelfBackup, X-Wing mail, or Contact Channel).
+    pub inv_ref: [u8; INV_REF_LEN],
+    /// Populated by BOTH `AudrenWallet` and watch-only `ReadOnlyViewKey` (`FullViewingKey`) using `nk`!
     pub nullifier: Option<[u8; 32]>,
-    /// Populated for unlinkable Ephemeral DeFi output/refund notes so the wallet can spend them immediately!
+    /// Populated for unlinkable Ephemeral DeFi output/refund notes when recovered with cold `spend_sk`.
     pub ephem_spend_sk: Option<Digest>,
+    /// Populated for unlinkable Ephemeral DeFi output/refund notes (available to BOTH cold wallet and watch-only FVK!).
+    pub ephem_nk: Option<Digest>,
     pub source: NoteRecoverySource,
 }
 
@@ -83,37 +86,66 @@ fn hex_short(b: &[u8; 32]) -> String {
     format!("{:02x}{:02x}{:02x}{:02x}..", b[0], b[1], b[2], b[3])
 }
 
-/// Mode 2 Read-Only Viewing Key — can scan & audit incoming X-Wing stealth mails, Contact Channels,
-/// and SelfBackup deposits/changes from `gMA` pages with **ZERO `spend_sk` spend authority**!
+/// Mode 2 Watch-Only `FullViewingKey` Wrapper — scans ALL incoming X-Wing mails, rotated Contact Channels,
+/// SelfBackup deposits/changes, AND Ephemeral DeFi outputs/refunds, computes exact nullifiers via `nk` to filter
+/// spent notes, and holds **ZERO `spend_sk` spend authority**!
 pub struct ReadOnlyViewKey {
-    pub owner_pk: Digest,
-    pub xwing_pk: [u8; XWING_PK_LEN],
-    self_view_key: Zeroizing<[u8; 32]>,
-    kem768_seed: Zeroizing<[u8; 64]>,
-    x25519_sk: Zeroizing<[u8; 32]>,
+    fvk: FullViewingKey,
 }
 
 impl std::fmt::Debug for ReadOnlyViewKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadOnlyViewKey")
-            .field("owner_pk", &hex_short(&digest_to_bytes(&self.owner_pk)))
+            .field("owner_pk", &hex_short(&digest_to_bytes(&self.fvk.owner_pk)))
             .field("secrets", &"<REDACTED>")
             .finish()
     }
 }
 
 impl ReadOnlyViewKey {
+    pub fn from_fvk(fvk: FullViewingKey) -> Self {
+        Self { fvk }
+    }
+
+    pub fn from_bech32(encoded: &str) -> Result<Self, &'static str> {
+        let raw = decode_fvk(encoded).ok_or("invalid audfvk1 Bech32m key")?;
+        Ok(Self { fvk: FullViewingKey::from_bytes(&raw)? })
+    }
+
+    pub fn fvk(&self) -> &FullViewingKey {
+        &self.fvk
+    }
+
+    pub fn owner_pk(&self) -> Digest {
+        self.fvk.owner_pk
+    }
+
+    pub fn nk(&self) -> Digest {
+        self.fvk.nk
+    }
+
+    pub fn fvk_bech32(&self) -> String {
+        encode_fvk(&self.fvk.to_bytes())
+    }
+
+    pub fn ivk_bech32(&self) -> String {
+        encode_ivk(&self.fvk.ivk.to_bytes())
+    }
+
+    pub fn export_ivk(&self) -> IncomingViewingKey {
+        self.fvk.export_ivk()
+    }
+
     pub fn compact_address(&self, dir_owner: &[u8; 32]) -> String {
-        encode_compact_address(&digest_to_bytes(&self.owner_pk), dir_owner)
+        encode_compact_address(&digest_to_bytes(&self.fvk.owner_pk), dir_owner)
     }
 
     pub fn full_address(&self) -> String {
-        encode_full_address(&digest_to_bytes(&self.owner_pk), &self.xwing_pk)
+        encode_full_address(&digest_to_bytes(&self.fvk.owner_pk), &self.fvk.ivk.xwing_pk)
     }
 
-    /// Scan `AudrenLedgerState` for all incoming X-Wing stealth notes, rotated Contact Channel notes,
-    /// and SelfBackup deposits/changes (strictly read-only — ZERO `spend_sk`!).
-    /// Returns `(recovered_notes, discovered_contact_channels)`.
+    /// Scan `AudrenLedgerState` for ALL credits (X-Wing, rotated Contact Channels, SelfBackups, and watch-only DeFi)
+    /// WITH exact nullifiers computed strictly from `nk` (ZERO `spend_sk`!).
     pub fn scan_credits(
         &self,
         ledger: &AudrenLedgerState,
@@ -122,57 +154,55 @@ impl ReadOnlyViewKey {
         let mut out = Vec::new();
         let mut channels: Vec<ContactChannel> = Vec::new();
         let mut seen_pos = HashSet::new();
+        let scanner = self.fvk.ivk.build_xwing_scanner();
 
         // 1. Scan CiphertextPage for Hybrid X-Wing stealth mails -> recovers notes + ContactChannels!
         for entry in &ledger.mails {
             let expected_cm = ledger.leaves.get(entry.global_pos as usize);
-            if let Some((note, ch)) = receive_stealth_xwing_with_view_keys(
-                &self.owner_pk,
-                &self.xwing_pk,
-                &self.kem768_seed,
-                &self.x25519_sk,
-                &entry.mail,
-                expected_cm,
-            ) {
+            if let Some((note, ch)) = scanner.scan_mail(&entry.mail, expected_cm) {
                 channels.push(ch);
                 if seen_pos.insert(entry.global_pos) {
+                    let nf = self.fvk.compute_nullifier_bytes(&note.rho, entry.global_pos).ok();
                     out.push(RecoveredNote {
                         global_pos: entry.global_pos,
                         amount: note.amount,
                         asset_id: note.asset_id,
                         rho: note.rho,
                         cm: note.cm,
-                        nullifier: None,
+                        inv_ref: note.inv_ref,
+                        nullifier: nf,
                         ephem_spend_sk: None,
+                        ephem_nk: None,
                         source: NoteRecoverySource::XWingStealth,
                     });
                 }
             }
         }
 
-        // 2. Scan CompactMemoPage for SelfBackup deposits/changes + rotated ContactChannel repeat payments!
+        // 2. Scan CompactMemoPage for SelfBackup deposits/changes, ContactChannel repeat payments, AND watch-only DeFi!
         for memo in &ledger.memos {
             let Some(&leaf_cm) = ledger.leaves.get(memo.global_pos as usize) else {
                 continue;
             };
             match memo.flags {
                 MEMO_FLAG_DEPOSIT_SB | MEMO_FLAG_SPEND_CHG_SB => {
-                    if let Some(note) = open_self_backup_with_view_key(
-                        &self.self_view_key,
-                        &self.owner_pk,
+                    if let Some(note) = self.fvk.open_self_backup(
                         &memo.view_tag,
                         &memo.payload,
                         Some(&leaf_cm),
                     ) {
                         if seen_pos.insert(memo.global_pos) {
+                            let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
                             out.push(RecoveredNote {
                                 global_pos: memo.global_pos,
                                 amount: note.amount,
                                 asset_id: note.asset_id,
                                 rho: note.rho,
                                 cm: note.cm,
-                                nullifier: None,
+                                inv_ref: note.inv_ref,
+                                nullifier: nf,
                                 ephem_spend_sk: None,
+                                ephem_nk: None,
                                 source: if memo.flags == MEMO_FLAG_DEPOSIT_SB {
                                     NoteRecoverySource::SelfDeposit
                                 } else {
@@ -192,14 +222,17 @@ impl ReadOnlyViewKey {
                             Some(&leaf_cm),
                         ) {
                             if seen_pos.insert(memo.global_pos) {
+                                let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
                                 out.push(RecoveredNote {
                                     global_pos: memo.global_pos,
                                     amount: note.amount,
                                     asset_id: note.asset_id,
                                     rho: note.rho,
                                     cm: note.cm,
-                                    nullifier: None,
+                                    inv_ref: note.inv_ref,
+                                    nullifier: nf,
                                     ephem_spend_sk: None,
+                                    ephem_nk: None,
                                     source: NoteRecoverySource::ContactChannel { rot_epoch },
                                 });
                             }
@@ -207,11 +240,131 @@ impl ReadOnlyViewKey {
                         }
                     }
                 }
+                MEMO_FLAG_DEFI_DST | MEMO_FLAG_DEFI_REFUND => {
+                    let is_refund = memo.flags == MEMO_FLAG_DEFI_REFUND;
+                    if let Some(note) = self.fvk.open_defi_dyn_memo_watch_only(
+                        is_refund,
+                        &memo.view_tag,
+                        &memo.payload,
+                        leaf_cm,
+                    ) {
+                        if seen_pos.insert(memo.global_pos) {
+                            let ephem_nk = note.ephem_nk.expect("ephem_nk");
+                            let nf = digest_to_bytes(&hash_nullifier(&ephem_nk, &note.rho, memo.global_pos));
+                            out.push(RecoveredNote {
+                                global_pos: memo.global_pos,
+                                amount: note.amount,
+                                asset_id: note.asset_id,
+                                rho: note.rho,
+                                cm: note.cm,
+                                inv_ref: note.inv_ref,
+                                nullifier: Some(nf),
+                                ephem_spend_sk: None,
+                                ephem_nk: Some(ephem_nk),
+                                source: if is_refund {
+                                    NoteRecoverySource::DefiRefund
+                                } else {
+                                    NoteRecoverySource::DefiOutput
+                                },
+                            });
+                        }
+                    }
+                }
                 _ => {}
             }
         }
+        out.sort_by_key(|n| n.global_pos);
         (out, channels)
     }
+
+    /// Watch-only balance scan returning ONLY unspent notes filtered against `spent_nullifiers` (ZERO `spend_sk`!).
+    pub fn scan_unspent_from_gma(
+        &self,
+        ledger: &AudrenLedgerState,
+        spent_nullifiers: Option<&HashSet<[u8; 32]>>,
+        max_channel_rotations: u32,
+    ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
+        let (mut notes, chans) = self.scan_credits(ledger, max_channel_rotations);
+        if let Some(spent) = spent_nullifiers {
+            notes.retain(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true));
+        }
+        (notes, chans)
+    }
+}
+
+/// Merchant-Only `IncomingViewingKey` (`audivk1...`) — scans incoming X-Wing & Contact Channel payments
+/// (including 88-bit encrypted `inv_ref`!) with ZERO `spend_sk`, ZERO `nk`, and ZERO self-change visibility!
+pub fn scan_incoming_with_ivk(
+    ivk: &IncomingViewingKey,
+    ledger: &AudrenLedgerState,
+    max_channel_rotations: u32,
+) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
+    let mut out = Vec::new();
+    let mut channels: Vec<ContactChannel> = Vec::new();
+    let mut seen_pos = HashSet::new();
+    let scanner = ivk.build_xwing_scanner();
+
+    for entry in &ledger.mails {
+        let expected_cm = ledger.leaves.get(entry.global_pos as usize);
+        if let Some((note, ch)) = scanner.scan_mail(&entry.mail, expected_cm) {
+            channels.push(ch);
+            if seen_pos.insert(entry.global_pos) {
+                out.push(RecoveredNote {
+                    global_pos: entry.global_pos,
+                    amount: note.amount,
+                    asset_id: note.asset_id,
+                    rho: note.rho,
+                    cm: note.cm,
+                    inv_ref: note.inv_ref,
+                    nullifier: None,
+                    ephem_spend_sk: None,
+                    ephem_nk: None,
+                    source: NoteRecoverySource::XWingStealth,
+                });
+            }
+        }
+    }
+    for memo in &ledger.memos {
+        if memo.flags != MEMO_FLAG_CONTACT_CH {
+            continue;
+        }
+        let Some(&leaf_cm) = ledger.leaves.get(memo.global_pos as usize) else {
+            continue;
+        };
+        for ch in &channels {
+            if let Some((rot_epoch, note)) = ch.open_payment_any_epoch(
+                CH_DIR_INIT_TO_RESP,
+                &memo.view_tag,
+                &memo.payload,
+                max_channel_rotations,
+                Some(&leaf_cm),
+            ) {
+                if seen_pos.insert(memo.global_pos) {
+                    out.push(RecoveredNote {
+                        global_pos: memo.global_pos,
+                        amount: note.amount,
+                        asset_id: note.asset_id,
+                        rho: note.rho,
+                        cm: note.cm,
+                        inv_ref: note.inv_ref,
+                        nullifier: None,
+                        ephem_spend_sk: None,
+                        ephem_nk: None,
+                        source: NoteRecoverySource::ContactChannel { rot_epoch },
+                    });
+                }
+                break;
+            }
+        }
+    }
+    out.sort_by_key(|n| n.global_pos);
+    (out, channels)
+}
+
+/// Decode an `audivk1...` Bech32m merchant incoming viewing key.
+pub fn decode_ivk_bech32(encoded: &str) -> Result<IncomingViewingKey, &'static str> {
+    let raw = decode_ivk(encoded).ok_or("invalid audivk1 Bech32m key")?;
+    IncomingViewingKey::from_bytes(&raw)
 }
 
 /// Complete Audren Wallet derived deterministically from a single 32-byte `master_seed`.
@@ -243,6 +396,10 @@ impl AudrenWallet {
         self.identity.spend_sk
     }
 
+    pub fn nk(&self) -> Digest {
+        self.identity.nk()
+    }
+
     pub fn owner_pk(&self) -> Digest {
         self.identity.owner_pk
     }
@@ -259,29 +416,46 @@ impl AudrenWallet {
         encode_full_address(&digest_to_bytes(&self.identity.owner_pk), &self.identity.public_address().xwing_pk)
     }
 
-    /// Export Mode 2 Read-Only Viewing Key (ZERO `spend_sk`!).
-    pub fn read_only_view_key(&self) -> ReadOnlyViewKey {
-        let (self_view_key, kem768_seed, x25519_sk) = self.identity.export_view_secrets();
-        ReadOnlyViewKey {
-            owner_pk: self.identity.owner_pk,
-            xwing_pk: self.identity.public_address().xwing_pk,
-            self_view_key,
-            kem768_seed,
-            x25519_sk,
-        }
+    pub fn fvk_bech32(&self) -> String {
+        encode_fvk(&self.identity.fvk.to_bytes())
     }
 
-    /// Seal a `44 B` SelfBackup memo using OS CSPRNG.
+    pub fn ivk_bech32(&self) -> String {
+        encode_ivk(&self.identity.fvk.ivk.to_bytes())
+    }
+
+    /// Export Mode 2 Watch-Only `FullViewingKey` (ZERO `spend_sk`!).
+    pub fn read_only_view_key(&self) -> ReadOnlyViewKey {
+        ReadOnlyViewKey::from_fvk(self.identity.export_fvk())
+    }
+
+    /// Export Merchant-Only `IncomingViewingKey` (ZERO `spend_sk`, ZERO `nk`!).
+    pub fn incoming_view_key(&self) -> IncomingViewingKey {
+        self.identity.export_ivk()
+    }
+
+    /// Seal a `55 B` SelfBackup memo using OS CSPRNG (zero `inv_ref`).
     #[allow(clippy::type_complexity)]
     pub fn seal_self_backup_random(
         &self,
         amount: u64,
         asset_id: [Kb; 2],
     ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
-        seal_self_backup_random(&self.identity.spend_sk, &self.identity.owner_pk, amount, asset_id)
+        self.identity.fvk.seal_self_backup_random(amount, asset_id, [0u8; INV_REF_LEN])
     }
 
-    /// Seal a `44 B` SelfBackup memo with an explicit 96-bit nonce (deterministic/test use).
+    /// Seal a `55 B` SelfBackup memo with an explicit 88-bit `inv_ref` using OS CSPRNG.
+    #[allow(clippy::type_complexity)]
+    pub fn seal_self_backup_random_with_ref(
+        &self,
+        amount: u64,
+        asset_id: [Kb; 2],
+        inv_ref: [u8; INV_REF_LEN],
+    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+        self.identity.fvk.seal_self_backup_random(amount, asset_id, inv_ref)
+    }
+
+    /// Seal a `55 B` SelfBackup memo with an explicit 96-bit nonce (deterministic/test use, zero `inv_ref`).
     #[allow(clippy::type_complexity)]
     pub fn seal_self_backup(
         &self,
@@ -289,23 +463,29 @@ impl AudrenWallet {
         asset_id: [Kb; 2],
         nonce: [u8; 12],
     ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
-        seal_self_backup_deterministic(
-            &self.identity.spend_sk,
-            &self.identity.owner_pk,
-            amount,
-            asset_id,
-            nonce,
-        )
+        self.identity.fvk.seal_self_backup_deterministic(amount, asset_id, [0u8; INV_REF_LEN], nonce)
+    }
+
+    /// Seal a `55 B` SelfBackup memo with an explicit 88-bit `inv_ref` and 96-bit nonce.
+    #[allow(clippy::type_complexity)]
+    pub fn seal_self_backup_with_ref(
+        &self,
+        amount: u64,
+        asset_id: [Kb; 2],
+        inv_ref: [u8; INV_REF_LEN],
+        nonce: [u8; 12],
+    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+        self.identity.fvk.seal_self_backup_deterministic(amount, asset_id, inv_ref, nonce)
     }
 
     /// Derive a fresh unlinkable per-swap Ephemeral DeFi key bundle (OS CSPRNG).
     pub fn derive_defi_ephemeral_random(&self) -> Result<EphemeralDefiBundle, &'static str> {
-        derive_defi_ephemeral_random(&self.identity.spend_sk)
+        self.identity.derive_defi_ephemeral_random()
     }
 
     /// Derive an unlinkable per-swap Ephemeral DeFi key bundle from an explicit 96-bit nonce.
     pub fn derive_defi_ephemeral(&self, defi_nonce: [u8; 12]) -> Result<EphemeralDefiBundle, &'static str> {
-        derive_defi_ephemeral(&self.identity.spend_sk, defi_nonce)
+        self.identity.derive_defi_ephemeral(defi_nonce)
     }
 
     /// Derive a deterministic `1,024`-tap Post-Quantum WOTS+ Spending Card (`card_nonce`)
@@ -368,9 +548,9 @@ impl AudrenWallet {
     /// Recovers ALL 5 shielded note classes purely from `master_seed`:
     /// 1. SelfBackup deposits & changes (`flags = 0 | 1`)
     /// 2. Hybrid X-Wing stealth mails (`CiphertextPage`) + discovered `ContactChannel`s
-    /// 3. Rotated `44 B` Contact Channel repeat payments (`flags = 4`)
-    /// 4. Ephemeral DeFi swap outputs (`flags = 2`) & partial-fill/timeout refunds (`flags = 3`) WITH `ephem_spend_sk`!
-    /// 5. Filters out spent notes when `spent_nullifiers` (e.g. from `ImtClient`) is supplied.
+    /// 3. Rotated `55 B` Contact Channel repeat payments (`flags = 4`)
+    /// 4. Ephemeral DeFi swap outputs (`flags = 2`) & partial-fill/timeout refunds (`flags = 3`) WITH `ephem_spend_sk` & `ephem_nk`!
+    /// 5. Filters out spent notes when `spent_nullifiers` (e.g. from `NullifierPage` / `ImtClient`) is supplied.
     pub fn recover_all_from_gma(
         &self,
         ledger: &AudrenLedgerState,
@@ -379,15 +559,15 @@ impl AudrenWallet {
     ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
         let view = self.read_only_view_key();
         let (mut notes, channels) = view.scan_credits(ledger, max_channel_rotations);
-        let mut seen_pos: HashSet<u32> = notes.iter().map(|n| n.global_pos).collect();
 
-        // Populate exact nullifiers for owner_pk notes (`hash_nullifier(spend_sk, rho, global_pos)`)
-        for n in &mut notes {
-            let nf = digest_to_bytes(&hash_nullifier(&self.identity.spend_sk, &n.rho, n.global_pos));
-            n.nullifier = Some(nf);
+        // Upgrade watch-only DeFi notes with cold `ephem_spend_sk` and full commitment authentication!
+        let mut defi_by_pos: HashMap<u32, usize> = HashMap::new();
+        for (i, n) in notes.iter().enumerate() {
+            if matches!(n.source, NoteRecoverySource::DefiOutput | NoteRecoverySource::DefiRefund) {
+                defi_by_pos.insert(n.global_pos, i);
+            }
         }
-
-        // Recover Ephemeral DeFi output (`flags = 2`) and refund (`flags = 3`) dynamic memos!
+        let mut invalid_defi_pos: HashSet<u32> = HashSet::new();
         for memo in &ledger.memos {
             if memo.flags != MEMO_FLAG_DEFI_DST && memo.flags != MEMO_FLAG_DEFI_REFUND {
                 continue;
@@ -396,32 +576,25 @@ impl AudrenWallet {
                 continue;
             };
             let is_refund = memo.flags == MEMO_FLAG_DEFI_REFUND;
-            if let Some(note) = open_defi_dyn_memo(
-                &self.identity.spend_sk,
-                is_refund,
-                &memo.view_tag,
-                &memo.payload,
-                &leaf_cm,
-            ) {
-                if seen_pos.insert(memo.global_pos) {
-                    let sk = note.ephem_spend_sk.expect("ephem_spend_sk");
-                    let nf = digest_to_bytes(&hash_nullifier(&sk, &note.rho, memo.global_pos));
-                    notes.push(RecoveredNote {
-                        global_pos: memo.global_pos,
-                        amount: note.amount,
-                        asset_id: note.asset_id,
-                        rho: note.rho,
-                        cm: note.cm,
-                        nullifier: Some(nf),
-                        ephem_spend_sk: Some(sk),
-                        source: if is_refund {
-                            NoteRecoverySource::DefiRefund
-                        } else {
-                            NoteRecoverySource::DefiOutput
-                        },
-                    });
+            if let Some(&idx) = defi_by_pos.get(&memo.global_pos) {
+                if let Some(auth_note) = self.identity.open_defi_dyn_memo(
+                    is_refund,
+                    &memo.view_tag,
+                    &memo.payload,
+                    &leaf_cm,
+                ) {
+                    let nk = auth_note.ephem_nk.expect("ephem_nk");
+                    let nf = digest_to_bytes(&hash_nullifier(&nk, &auth_note.rho, memo.global_pos));
+                    notes[idx].ephem_spend_sk = auth_note.ephem_spend_sk;
+                    notes[idx].ephem_nk = Some(nk);
+                    notes[idx].nullifier = Some(nf);
+                } else {
+                    invalid_defi_pos.insert(memo.global_pos);
                 }
             }
+        }
+        if !invalid_defi_pos.is_empty() {
+            notes.retain(|n| !invalid_defi_pos.contains(&n.global_pos));
         }
 
         // Filter out already-spent notes if caller provided known spent nullifiers
@@ -429,7 +602,6 @@ impl AudrenWallet {
             notes.retain(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true));
         }
 
-        // Sort deterministically by `global_pos`
         notes.sort_by_key(|n| n.global_pos);
         (notes, channels)
     }

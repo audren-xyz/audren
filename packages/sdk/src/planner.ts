@@ -68,7 +68,7 @@ export function selectSpendableNotes(
       return { ok: true, selected: [n], totalSelected: n.amount, change: n.amount - targetAtomic, exactMatch: false };
     }
   }
-  // 4. Optimal 2-note pair with smallest surplus > targetAtomic (`SUITE_2IN_COMPACT`).
+  // 4. Optimal 2-note pair with smallest surplus > targetAtomic (`SUITE_2IN_UNION` 2-stage resumable).
   let bestPair: [RecoveredNote, RecoveredNote] | null = null;
   let bestSum = 0n;
   for (let i = 0; i < eligible.length; i++) {
@@ -105,7 +105,7 @@ export function selectSpendableNotes(
 }
 
 // =============================================================================
-// 2. Persistent Contact-Channel Book (`44 B` Repeat Memos, Forward-Secure Rotation)
+// 2. Persistent Contact-Channel Book (`55 B` Repeat Memos w/ 88-bit `invRef`, Forward-Secure Rotation)
 // =============================================================================
 
 export interface SavedContactChannel {
@@ -177,7 +177,7 @@ export class ContactChannelBook {
 }
 
 // =============================================================================
-// 3. Actionable On-Chain AudrenError Translation (`7101..=7144`)
+// 3. Actionable On-Chain AudrenError Translation (`7101..=7149`)
 // =============================================================================
 
 export function describeAudrenError(codeOrMessage: number | string): string {
@@ -198,7 +198,7 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.BadPda: return "Canonical PDA derivation mismatch — refresh wallet state and retry.";
     case AUDREN_ERROR.BadMagic: return "Unexpected on-chain account header magic.";
     case AUDREN_ERROR.EpochFull: return "Current epoch reached 889,192,448 notes — switch to the next epoch.";
-    case AUDREN_ERROR.BadHistory: return "Your proof snapshot fell behind the 168-append Dual-Ring RootHistory window — refresh and re-prove.";
+    case AUDREN_ERROR.BadHistory: return "Your proof snapshot fell behind the 168-append RootHistory window — retry against CheckpointRing or refresh state.";
     case AUDREN_ERROR.DoubleSpend: return "This private note was already spent (nullifier present in Depth-30 IMT shard).";
     case AUDREN_ERROR.BadNote: return "Note commitment or KoalaBear digest validation failed.";
     case AUDREN_ERROR.BadAmount: return "Amount is zero, below minimum deposit, or does not balance.";
@@ -224,11 +224,16 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.Unauthorized: return "Signer is not authorized for this governance or guardian action.";
     case AUDREN_ERROR.PoolPaused: return "Pool is currently paused (under Soft Pause, full public exits with zero private change remain open!).";
     case AUDREN_ERROR.TimelockNotReady: return "Governance timelock delay has not elapsed yet.";
-    case AUDREN_ERROR.SuiteDisabled: return "Express compact suite is currently disabled by PoolConfig governance; use SUITE_1IN_UNION.";
+    case AUDREN_ERROR.SuiteDisabled: return "Unsupported or disabled proof suite — use zero-conjecture SUITE_1IN_UNION (1) or SUITE_2IN_UNION (3).";
     case AUDREN_ERROR.BadImtWitness: return "Depth-30 IMT shard witness is stale — fetch fresh shard state and resubmit without re-proving!";
     case AUDREN_ERROR.BadMemoPage: return "CompactMemoPage or CiphertextPage ID mismatch — refresh PoolConfig active page IDs.";
     case AUDREN_ERROR.CardReclaimTooEarly: return "Spending Card inactivity timeout has not elapsed yet; use instant 576 B cold-seed reclaim (mode=0) instead.";
     case AUDREN_ERROR.TimelockExpired: return "Governance timelock 24-hour execution grace window has expired; re-schedule.";
+    case AUDREN_ERROR.VaultTvlCapExceeded: return "This deposit exceeds the asset's configured per-vault TVL safety cap.";
+    case AUDREN_ERROR.CheckpointTooSoon: return "Minimum CheckpointRing slot interval has not elapsed since the last checkpoint pin.";
+    case AUDREN_ERROR.BadCheckpoint: return "Target forest sequence was not found in CheckpointRing — refresh wallet state and retry.";
+    case AUDREN_ERROR.MissingDepositAttester: return "This asset vault requires its configured deposit attester signature.";
+    case AUDREN_ERROR.ProofStateMismatch: return "Resumable ProofState PDA expired, mismatched, or does not match the proof buffer.";
     default: return typeof codeOrMessage === "string" ? codeOrMessage : `Audren program error ${code}`;
   }
 }

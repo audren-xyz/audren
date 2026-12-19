@@ -11,7 +11,7 @@ pinocchio::no_allocator!();
 pinocchio::nostd_panic_handler!();
 
 /// Forwards an Audren `0x03 DepositMasp` CPI (`accounts[0] = audren_program`, `accounts[1..] = deposit accounts`).
-/// Data: `[mode(1: 0=SOL, 1=SPL/T22) | gross_amount(8) | owner_pk(32) | rho(32) | optional (vt(3) + sb44(44))]`.
+/// Data: `[mode(1: 0=SOL, 1=SPL/T22) | gross_amount(8) | owner_pk(32) | rho(32) | optional (vt(3) + sb55(55))]`.
 pub fn process(_program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     if data.len() != 73 && data.len() != 73 + VIEW_TAG_LEN + SELF_BACKUP_LEN {
         return Err(ProgramError::InvalidInstructionData);
@@ -22,7 +22,7 @@ pub fn process(_program_id: &Address, accounts: &mut [AccountView], data: &[u8])
     let rho: &[u8; 32] = data[41..73].try_into().unwrap();
     let sb = if data.len() > 73 {
         let vt: &[u8; VIEW_TAG_LEN] = data[73..76].try_into().unwrap();
-        let b: &[u8; SELF_BACKUP_LEN] = data[76..120].try_into().unwrap();
+        let b: &[u8; SELF_BACKUP_LEN] = data[76..76 + SELF_BACKUP_LEN].try_into().unwrap();
         Some((vt, b))
     } else {
         None

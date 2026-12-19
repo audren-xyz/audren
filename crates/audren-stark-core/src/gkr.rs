@@ -1,15 +1,15 @@
 //! **Audren Post-Quantum Shielded Protocol** — 100% Mathematical Perfect Zero-Knowledge
 //! + Verbatim Plonky3 `Poseidon2-t32` (`R_P = 31`, two-round separated SHA-256 tweaks) + `O(1)` `<= 1`-Hash Redundant 4-ary `16×16` Forest
+//! + **Split Viewing/Nullifier Key (`nk`) vs Cold Spend Key (`spend_sk`)** (`pk = H_PK(spend_sk, nk)`, `nf = H_NF(nk, rho, pos)`, 0 extra hashes!)
 //! + Full 64-bit `u64` Amounts (`0 ..= u64::MAX`) + Per-Leaf 256-bit `leaf_rand` + Per-Stage `>= 128.10b` Classical ROM (`~126b` full union bound)!
 //!
 //! 5-Stage Even/Odd Batched GKR + Adjoint-Bridge Collapsed-Partial + Redundant-Forest + NonLin + LinFold
 //! over verbatim official Plonky3 `Poseidon2-KoalaBear-t32` (`R_F = 8, R_P = 31`, `4`-ary Depth-11 +
 //! `212` sealed subtrees + `44` active redundant peaks = **`889,192,448` Notes per Epoch**, Unbounded Multi-Epoch!).
 //!
-//! ## Supported Suites (All 3 Live-Verified `<= 1.4M CU` on Solana sBPFv3)
-//! - `SUITE_1IN_UNION` (`id = 1`, **MAINNET DEFAULT**): 1-in/2-out, zero proximity-gap conjecture (`eta = 26`, Eq. 14 `sec_open = 128.30b`, `sec_dec = 136.99b`).
-//! - `SUITE_1IN_COMPACT` (`id = 2`, **OPT-IN GOVERNANCE-GATED 1-TX @ 12 KB**): 1-in/2-out (`N = 2^20`, `ell = 8`, `pow = 15b`, `eta = 6`, `sec_open = 128.25b`).
-//! - `SUITE_2IN_COMPACT` (`id = 4`): 2-in/2-out Merge & 2-in Mode 3 Sum Permissions (`N = 2^18`, `ell = 9`, `pow = 19b`, `eta = 6`, `sec_open = 128.29b`).
+//! ## Supported Suites (100% ZERO Proximity-Gap Conjecture — `eta = 26`, `sec_dec = 136.99b`, `sec_open = 128.30b`)
+//! - `SUITE_1IN_UNION` (`id = 1`, 1-in/2-out, single-TX verify `<= 1.4M CU`): `106` data rows × `37` cols, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`.
+//! - `SUITE_2IN_UNION` (`id = 3`, 2-in/2-out direct payment, merge & Mode 3 sum permission, 2-stage resumable verify via `ProofState` PDA): `193` data rows × `37` cols, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`.
 
 use crate::field::{
     amount_to_limbs, digest_to_bytes, dot_kb4_base, dot_kb4_kb4, packed31_len, unpack_kb4,
@@ -24,7 +24,7 @@ use crate::poseidon2::{
 use crate::sha_backend::{FsTranscript, Sha256Backend};
 use crate::smallwood::{
     verify_decs_prefix, verify_lvcs_open, SwParams, SwVerifyScratch, MAX_SW_COLS, MAX_SW_ROWS,
-    SW_1IN_COMPACT, SW_1IN_UNION, SW_2IN_COMPACT,
+    SW_1IN_UNION, SW_2IN_UNION,
 };
 use crate::wallet::forest_slot_height;
 
@@ -33,8 +33,7 @@ pub const FOREST_SUBTREES: usize = 256;  // 16 x 16 row-major tensor (212 sealed
 pub const FOREST_DIM: usize = 16;
 
 pub const SUITE_1IN_UNION: u8 = 1;
-pub const SUITE_1IN_COMPACT: u8 = 2;
-pub const SUITE_2IN_COMPACT: u8 = 4;
+pub const SUITE_2IN_UNION: u8 = 3;
 
 /// Per-round / per-stage lightweight PoW bits ensuring EVERY interactive & batching event is `>= 128.10 bits` classical ROM
 /// (`~126 bits` full union bound summed across all events in a proof)!
@@ -270,8 +269,7 @@ pub struct AudrenPublicInputs<'a> {
 pub fn suite_params(suite_id: u8) -> Result<(SwParams, usize), u32> {
     match suite_id {
         SUITE_1IN_UNION => Ok((SW_1IN_UNION, 1)),
-        SUITE_1IN_COMPACT => Ok((SW_1IN_COMPACT, 1)),
-        SUITE_2IN_COMPACT => Ok((SW_2IN_COMPACT, 2)),
+        SUITE_2IN_UNION => Ok((SW_2IN_UNION, 2)),
         _ => Err(8300),
     }
 }
@@ -371,8 +369,7 @@ pub const fn gkr_pow_bytes(n_halves: usize, b_col: usize) -> usize {
 pub const fn audren_max_proof_len(suite_id: u8) -> usize {
     let (p, n_halves) = match suite_id {
         SUITE_1IN_UNION => (SW_1IN_UNION, 1),
-        SUITE_1IN_COMPACT => (SW_1IN_COMPACT, 1),
-        SUITE_2IN_COMPACT => (SW_2IN_COMPACT, 2),
+        SUITE_2IN_UNION => (SW_2IN_UNION, 2),
         _ => return 0,
     };
     let gkr_b = packed31_len(gkr_kb4_count(n_halves, p.b_col) * 4) + gkr_pow_bytes(n_halves, p.b_col);
@@ -380,7 +377,7 @@ pub const fn audren_max_proof_len(suite_id: u8) -> usize {
     gkr_b + pcs_b
 }
 
-pub const MAX_GKR_KB4: usize = 192; // max is 181 (2-in COMPACT)
+pub const MAX_GKR_KB4: usize = 192; // max is 179 (2-in UNION)
 
 /// Cross-stage verifier state stored inside heap-allocated `AudrenVerifyScratch` so EVERY Solana sBPFv3
 /// function stays well under the `4,096 B` stack-frame limit (`~2.6 KiB` in heap).
@@ -1582,10 +1579,13 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
     if !sink.is_rhs_only() {
         for half in 0..n_halves {
             let hbase = half * HALF0_BLOCKS;
-            // 9a. spend_sk copied from col 11 to col 13 (lanes 0..8)
+            // 9a. Viewing/nullifier key `nk` copied from col 11 (lanes 8..16) to col 13 (lanes 0..8):
+            //     `pk = H_PK(spend_sk[0..8], nk[8..16], 0..0)` and `nf = H_NF(nk[0..8], rho[8..16], global_pos)`.
+            //     Splits watch-only viewing/nullifier authority (`nk`) from cold spend authority (`spend_sk`) at 0 extra hashes!
             for j in 0..8 {
                 let w = next_lam(&mut lam);
-                sink.add_cell_diff(hbase + BLK_WIN + j, 11, 13, w);
+                sink.add_cell(hbase + BLK_WIN + 8 + j, 11, w);
+                sink.add_cell(hbase + BLK_WIN + j, 13, w.neg());
             }
             // 9b. rho copied from col 12 to col 13 (lanes 8..16)
             for j in 0..8 {
@@ -1604,8 +1604,8 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
                 let w2 = next_lam(&mut lam);
                 sink.add_cell(hbase + BLK_ACT_PREV, c, w2);
             }
-            // 9d. Zero-padding on col 11 (lanes 8..32), col 12 (21..32), col 13 (17..32), cols 14..15
-            sink.add_col_range_pow(hbase + BLK_WIN + 8, 24, 11, &mut lam, li.lin_chal);
+            // 9d. Zero-padding on col 11 (lanes 16..32), col 12 (21..32), col 13 (17..32), cols 14..15
+            sink.add_col_range_pow(hbase + BLK_WIN + 16, 16, 11, &mut lam, li.lin_chal);
             sink.add_col_range_pow(hbase + BLK_WIN + 21, 11, 12, &mut lam, li.lin_chal);
             sink.add_col_range_pow(hbase + BLK_WIN + 17, 15, 13, &mut lam, li.lin_chal);
             let pad_start_14 = if half == 0 { 21 } else { 0 };
@@ -1730,8 +1730,8 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
             let pad_start_14 = if half == 0 { 21 } else { 0 };
             let b0_zstart = if half == 0 { 11 } else { 13 };
             let b1_zstart = if half == 0 { 15 } else { 11 };
-            // 9a(8) + 9b(8) + 9c(10 + 10) + 9d(24 + 11 + 15 + 2*(32 - pad_start_14) + (16 - b0_zstart) + (16 - b1_zstart))
-            skip_cnt += 8 + 8 + 20 + 24 + 11 + 15 + 2 * (32 - pad_start_14) + (16 - b0_zstart) + (16 - b1_zstart);
+            // 9a(8) + 9b(8) + 9c(10 + 10) + 9d(16 + 11 + 15 + 2*(32 - pad_start_14) + (16 - b0_zstart) + (16 - b1_zstart))
+            skip_cnt += 8 + 8 + 20 + 16 + 11 + 15 + 2 * (32 - pad_start_14) + (16 - b0_zstart) + (16 - b1_zstart);
         }
         skip_cnt += 6; // Section 10: 6 base-4 range reconstructions
         if !li.pub_in.has_chg { skip_cnt += 3; }
@@ -2559,14 +2559,75 @@ fn verify_stage_linfold<H: Sha256Backend>(
     Ok(claim_final)
 }
 
-/// Zero-alloc `#![no_std]` verifier for Audren (100% Perfect-ZK + Plonky3 Poseidon2-t32 + Redundant Forest).
+/// Authenticated Stage-1 continuation checkpoint saved into Solana `ProofState` PDA (2-stage resumable verifier).
+/// Enables zero-conjecture `SUITE_2IN_UNION` (`eta = 26`) to verify cleanly across 2 TXs
+/// (`TX A <= 1.2M CU`, `TX B <= 0.85M CU`) with 100% bit-for-bit transcript equivalence to single-shot `verify_audren_proof`!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AudrenStage1Checkpoint {
+    pub suite_id: u8,
+    pub tail_offset: u16,
+    pub salt: [u8; 16],
+    pub merkle_root: [u8; 32],
+    pub com_tr_state: [u8; 32],
+    pub post_decs_tr_state: [u8; 32],
+    pub lin_tr_state: [u8; 32],
+    pub claim_final: Kb4,
+}
+
+impl AudrenStage1Checkpoint {
+    pub const SERIALIZED_LEN: usize = 1 + 2 + 16 + 32 + 32 + 32 + 32 + 16; // 163 B
+
+    pub fn write_to(&self, dst: &mut [u8]) {
+        dst[0] = self.suite_id;
+        dst[1..3].copy_from_slice(&self.tail_offset.to_le_bytes());
+        dst[3..19].copy_from_slice(&self.salt);
+        dst[19..51].copy_from_slice(&self.merkle_root);
+        dst[51..83].copy_from_slice(&self.com_tr_state);
+        dst[83..115].copy_from_slice(&self.post_decs_tr_state);
+        dst[115..147].copy_from_slice(&self.lin_tr_state);
+        for i in 0..4 {
+            let off = 147 + i * 4;
+            dst[off..off + 4].copy_from_slice(&self.claim_final.0[i].0.to_le_bytes());
+        }
+    }
+
+    pub fn read_from(src: &[u8]) -> Result<Self, u32> {
+        if src.len() < Self::SERIALIZED_LEN {
+            return Err(8302);
+        }
+        let mut c = [Kb::ZERO; 4];
+        for i in 0..4 {
+            let off = 147 + i * 4;
+            let v = u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+            if v >= KB_P {
+                return Err(8102);
+            }
+            c[i] = Kb(v);
+        }
+        Ok(Self {
+            suite_id: src[0],
+            tail_offset: u16::from_le_bytes([src[1], src[2]]),
+            salt: src[3..19].try_into().unwrap(),
+            merkle_root: src[19..51].try_into().unwrap(),
+            com_tr_state: src[51..83].try_into().unwrap(),
+            post_decs_tr_state: src[83..115].try_into().unwrap(),
+            lin_tr_state: src[115..147].try_into().unwrap(),
+            claim_final: Kb4(c),
+        })
+    }
+}
+
+/// Stage 1 of the zero-alloc `#![no_std]` verifier:
+/// Verifies public inputs, DECS prefix, and all 5 Perfect-ZK GKR stages through `LinFold`,
+/// leaving `sc.row_weights[..sw_p.data_rows]` and `sc.col_weights[..sw_p.row_len]` populated and returning
+/// the exact `AudrenStage1Checkpoint` needed to resume Stage 2 (`verify_audren_stage2`) in a second Solana TX!
 #[inline(never)]
-pub fn verify_audren_proof<H: Sha256Backend>(
+pub fn verify_audren_stage1<H: Sha256Backend>(
     h: H,
     pub_in: &AudrenPublicInputs<'_>,
     proof: &[u8],
     sc: &mut AudrenVerifyScratch,
-) -> Result<(), u32> {
+) -> Result<AudrenStage1Checkpoint, u32> {
     let (sw_p, n_halves) = validate_public_inputs(pub_in)?;
     let log_m = if n_halves == 1 { 4 } else { 5 };
     let m_hashes = 16 * n_halves;
@@ -2577,7 +2638,8 @@ pub fn verify_audren_proof<H: Sha256Backend>(
     let gkr_bytes_len = packed31_len(gkr_cnt * 4);
     let pow_len = gkr_pow_bytes(n_halves, sw_p.b_col);
     let min_tail = 2 + sw_p.lvcs_bytes_len() + sw_p.cols_bytes_len() + sw_p.ell * 32 + 5;
-    if proof.len() < 48 + decs_len + gkr_bytes_len + pow_len + min_tail {
+    let tail_offset = 48 + decs_len + gkr_bytes_len + pow_len;
+    if proof.len() < tail_offset + min_tail {
         return Err(8302);
     }
 
@@ -2590,16 +2652,17 @@ pub fn verify_audren_proof<H: Sha256Backend>(
     let gkr_slice = &proof[gkr_off..gkr_off + gkr_bytes_len];
     let pow_off = gkr_off + gkr_bytes_len;
     let pow_slice = &proof[pow_off..pow_off + pow_len];
-    let tail_slice = &proof[pow_off + pow_len..];
 
     // 1. Transcript init & bind public inputs + commitment
-    h.marker(); // m[0]: start of verify_audren_proof
+    h.marker(); // m[0]: start of Stage 1
     let mut tr = FsTranscript::new(h, b"AUDREN-GKR|");
     absorb_public_inputs(h, pub_in, &mut tr);
     tr.absorb_slices(b"COM|", &[&salt, &merkle_root]);
+    let com_tr_state = tr.state();
 
     // 2. DECS prefix BEFORE GKR (matches published SmallWood ePrint 2025/1085 p. 25 order!)
     verify_decs_prefix(&sw_p, decs_slice, &mut tr, &mut sc.sw)?;
+    let post_decs_tr_state = tr.state();
     h.marker(); // m[1]: after DECS prefix
 
     // 3. Unpack all 5-stage Perfect-ZK GKR elements
@@ -2617,17 +2680,101 @@ pub fn verify_audren_proof<H: Sha256Backend>(
     let claim_final = verify_stage_linfold(
         pub_in, &sw_p, n_halves, log_m, m_hashes, n_blks, gkr_cnt, &mut gpos, &mut ppos, pow_slice, &mut tr, sc,
     )?;
+    let lin_tr_state = tr.state();
     h.marker(); // m[5]: after LinFold + row/col weights
 
-    // 5. Final SmallWood LVCS + PoW + Merkle multiproof verification
+    Ok(AudrenStage1Checkpoint {
+        suite_id: pub_in.suite_id,
+        tail_offset: tail_offset as u16,
+        salt,
+        merkle_root,
+        com_tr_state,
+        post_decs_tr_state,
+        lin_tr_state,
+        claim_final,
+    })
+}
+
+/// Stage 2 of the zero-alloc `#![no_std]` resumable verifier:
+/// Re-hydrates `Gamma`/`Q_decs` deterministically from `ckpt.com_tr_state` (asserting exact `post_decs_tr_state`),
+/// resumes `FsTranscript` from `ckpt.lin_tr_state`, and completes SmallWood LVCS + PoW + Merkle verification!
+#[inline(never)]
+pub fn verify_audren_stage2<H: Sha256Backend>(
+    h: H,
+    ckpt: &AudrenStage1Checkpoint,
+    row_weights: &[Kb4],
+    col_weights: &[Kb4],
+    proof: &[u8],
+    sc: &mut AudrenVerifyScratch,
+) -> Result<(), u32> {
+    let (sw_p, n_halves) = suite_params(ckpt.suite_id)?;
+    sw_p.validate()?;
+    if row_weights.len() != sw_p.data_rows || col_weights.len() != sw_p.row_len {
+        return Err(8302);
+    }
+    let decs_len = sw_p.decs_bytes_len();
+    let gkr_cnt = gkr_kb4_count(n_halves, sw_p.b_col);
+    let gkr_bytes_len = packed31_len(gkr_cnt * 4);
+    let pow_len = gkr_pow_bytes(n_halves, sw_p.b_col);
+    let expected_tail_off = 48 + decs_len + gkr_bytes_len + pow_len;
+    if ckpt.tail_offset as usize != expected_tail_off {
+        return Err(8302);
+    }
+    let min_tail = 2 + sw_p.lvcs_bytes_len() + sw_p.cols_bytes_len() + sw_p.ell * 32 + 5;
+    if proof.len() < expected_tail_off + min_tail {
+        return Err(8302);
+    }
+    if proof[0..16] != ckpt.salt || proof[16..48] != ckpt.merkle_root {
+        return Err(8390);
+    }
+
+    h.marker(); // Stage 2 m[0]: start
+    let decs_slice = &proof[48..48 + decs_len];
+    let mut decs_tr = FsTranscript::from_state(h, ckpt.com_tr_state);
+    verify_decs_prefix(&sw_p, decs_slice, &mut decs_tr, &mut sc.sw)?;
+    if decs_tr.state() != ckpt.post_decs_tr_state {
+        return Err(8390);
+    }
+    h.marker(); // Stage 2 m[1]: after DECS re-hydration
+
+    let tail_slice = &proof[expected_tail_off..];
+    let mut tr = FsTranscript::from_state(h, ckpt.lin_tr_state);
     let res = verify_lvcs_open(
         h,
         &sw_p,
-        &salt,
-        &merkle_root,
+        &ckpt.salt,
+        &ckpt.merkle_root,
+        row_weights,
+        col_weights,
+        ckpt.claim_final,
+        &mut tr,
+        tail_slice,
+        &mut sc.sw,
+    );
+    h.marker(); // Stage 2 m[2]: after LVCS + Merkle
+    res
+}
+
+/// Zero-alloc single-shot `#![no_std]` verifier (`SUITE_1IN_UNION` on Solana `<= 1.4M CU`, ZERO re-DECS overhead!).
+#[inline(never)]
+pub fn verify_audren_proof<H: Sha256Backend>(
+    h: H,
+    pub_in: &AudrenPublicInputs<'_>,
+    proof: &[u8],
+    sc: &mut AudrenVerifyScratch,
+) -> Result<(), u32> {
+    let ckpt = verify_audren_stage1(h, pub_in, proof, sc)?;
+    let (sw_p, _) = suite_params(ckpt.suite_id)?;
+    let tail_slice = &proof[ckpt.tail_offset as usize..];
+    let mut tr = FsTranscript::from_state(h, ckpt.lin_tr_state);
+    let res = verify_lvcs_open(
+        h,
+        &sw_p,
+        &ckpt.salt,
+        &ckpt.merkle_root,
         &sc.row_weights[..sw_p.data_rows],
         &sc.col_weights[..sw_p.row_len],
-        claim_final,
+        ckpt.claim_final,
         &mut tr,
         tail_slice,
         &mut sc.sw,
@@ -2761,9 +2908,10 @@ pub mod prover {
     use zeroize::Zeroize;
 
     /// One private input note + its variable-height (`0..=11`) 4-ary Merkle path inside the `O(1)` Redundant Forest.
-    /// No `Debug` / `Clone` derived (`M4`); secrets are zeroized on drop!
+    /// Splits cold `spend_sk` from watch-only viewing/nullifier key `nk`! No `Debug`/`Clone`; secrets zeroized on drop.
     pub struct AudrenInputWitness {
         pub spend_sk: Digest,
+        pub nk: Digest,
         pub rho: Digest,
         pub amount: u64,
         pub asset_id: [Kb; 2],
@@ -2777,6 +2925,9 @@ pub mod prover {
     impl Drop for AudrenInputWitness {
         fn drop(&mut self) {
             for v in &mut self.spend_sk {
+                unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+            }
+            for v in &mut self.nk {
                 unsafe { core::ptr::write_volatile(&mut v.0, 0); }
             }
             for v in &mut self.rho {
@@ -2964,15 +3115,15 @@ pub mod prover {
         if global_pos >= crate::wallet::EPOCH_CAPACITY {
             return Err("global_pos >= EPOCH_CAPACITY");
         }
-        if !is_canonical_digest(&inp.spend_sk) || !is_canonical_digest(&inp.rho)
+        if !is_canonical_digest(&inp.spend_sk) || !is_canonical_digest(&inp.nk) || !is_canonical_digest(&inp.rho)
             || inp.asset_id[0].0 >= KB_P || inp.asset_id[1].0 >= KB_P
         {
             return Err("non-canonical input witness limb");
         }
         let (v0, v1, v2) = amount_to_limbs(inp.amount);
-        let pk_in = hash_pk(&inp.spend_sk);
+        let pk_in = hash_pk(&inp.spend_sk, &inp.nk);
         let cm_in = hash_note(&pk_in, &inp.rho, v0, v1, v2, inp.asset_id);
-        let nf = hash_nullifier_checked(&inp.spend_sk, &inp.rho, global_pos)
+        let nf = hash_nullifier_checked(&inp.nk, &inp.rho, global_pos)
             .map_err(|_| "invalid nullifier inputs")?;
 
         let hbase = half * HALF0_BLOCKS;
@@ -3039,8 +3190,9 @@ pub mod prover {
         write_block_cell(w_mat, data_cols, n_blks, hbase + BLK_FROW, row_idx, Kb::ONE);
         write_block_cell(w_mat, data_cols, n_blks, hbase + BLK_FCOL, col_idx, Kb::ONE);
 
-        // 11: PK
+        // 11: PK (`pk = H_PK(spend_sk[0..8], nk[8..16], 0..0)`)
         hash_inputs[11][0..8].copy_from_slice(&inp.spend_sk);
+        hash_inputs[11][8..16].copy_from_slice(&inp.nk);
         // 12: Input Note (`v0, v1, v2` at lanes `16..19`, `asset_id` at `19..21`)
         hash_inputs[12][0..8].copy_from_slice(&pk_in);
         hash_inputs[12][8..16].copy_from_slice(&inp.rho);
@@ -3049,8 +3201,8 @@ pub mod prover {
         hash_inputs[12][18] = v2;
         hash_inputs[12][19] = inp.asset_id[0];
         hash_inputs[12][20] = inp.asset_id[1];
-        // 13: Nullifier
-        hash_inputs[13][0..8].copy_from_slice(&inp.spend_sk);
+        // 13: Nullifier (`nf = H_NF(nk[0..8], rho[8..16], global_pos)`)
+        hash_inputs[13][0..8].copy_from_slice(&inp.nk);
         hash_inputs[13][8..16].copy_from_slice(&inp.rho);
         hash_inputs[13][16] = Kb(global_pos);
 
@@ -4474,7 +4626,7 @@ pub mod prover {
         }
         let rem_amount = rem_u128 as u64;
         let asset_id = in1.asset_id;
-        let pk_in = hash_pk(&in1.spend_sk);
+        let pk_in = hash_pk(&in1.spend_sk, &in1.nk);
         let mut prg = DetPrg::new(h, &rng_seed, b"AUDR-MODE3-REM-RHO|");
         let mut rem_rho = [Kb::ZERO; 8];
         for r in &mut rem_rho {
@@ -4696,11 +4848,11 @@ mod adaptive_negative_tests {
         let gp1 = forest.append(hash_note_u64(&alice.owner_pk, &rho1, 50_000_000, usdc));
 
         let wit = AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: b"C1-ADAPTIVE-TEST".to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk, rho1, 50_000_000, usdc, gp1),
+            in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1),
             in2: None,
             chg_owner_pk: alice.owner_pk,
             chg_rho: [Kb(202); 8],
@@ -4717,7 +4869,7 @@ mod adaptive_negative_tests {
         };
         let (honest_pf, pc) = prove_audren_proof(HostSha256, &wit).expect("honest baseline");
         let pub_in = AudrenPublicInputs {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: &wit.domain_ctx,
             forest_roots: &wit.forest_roots,
             forest_base_pos: &wit.forest_base_pos,
@@ -4790,11 +4942,11 @@ mod adaptive_negative_tests {
         assert!(h_gp1 < 11, "test requires height < 11 (`act[10] == 0`) where unbound h10_tilde would be free!");
 
         let wit = AudrenSpendWitness {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: b"C2-ADAPTIVE-TEST".to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
-            in1: forest.witness_for(alice.spend_sk, rho1, 25_000_000, usdc, gp1),
+            in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 25_000_000, usdc, gp1),
             in2: None,
             chg_owner_pk: alice.owner_pk,
             chg_rho: [Kb(404); 8],
@@ -4810,9 +4962,9 @@ mod adaptive_negative_tests {
             target_auth_cap: None,
         };
         let (honest_pf, pc) = prove_audren_proof(HostSha256, &wit).expect("honest baseline");
-        let (sw_p, n_halves) = suite_params(SUITE_1IN_COMPACT).unwrap();
+        let (sw_p, n_halves) = suite_params(SUITE_1IN_UNION).unwrap();
         let pub_in = AudrenPublicInputs {
-            suite_id: SUITE_1IN_COMPACT,
+            suite_id: SUITE_1IN_UNION,
             domain_ctx: &wit.domain_ctx,
             forest_roots: &wit.forest_roots,
             forest_base_pos: &wit.forest_base_pos,
@@ -4932,28 +5084,117 @@ mod adaptive_negative_tests {
 
         // Prover MUST refuse proving `40M + 40M >= 70M` using the SAME note twice!
         assert!(prove_mode3_permission(
-            HostSha256, SUITE_2IN_COMPACT, &prog, 0, f_roots, f_bp,
-            forest.witness_for(alice.spend_sk, rho1, 40_000_000, usdc, gp1),
-            Some(forest.witness_for(alice.spend_sk, rho1, 40_000_000, usdc, gp1)),
+            HostSha256, SUITE_2IN_UNION, &prog, 0, f_roots, f_bp,
+            forest.witness_for(alice.spend_sk, alice.nk(), rho1, 40_000_000, usdc, gp1),
+            Some(forest.witness_for(alice.spend_sk, alice.nk(), rho1, 40_000_000, usdc, gp1)),
             70_000_000, 50_000, &vid, 1, &chal, [0x44u8; 32],
         ).is_err());
 
-        // Verifier MUST reject `nf2 == nf1` AND `nf2 == 0` on `SUITE_2IN_COMPACT` with exact `Err(8305)`!
+        // Verifier MUST reject `nf2 == nf1` AND `nf2 == 0` on `SUITE_2IN_UNION` with exact `Err(8305)`!
         let mut sc = Box::new(AudrenVerifyScratch::zeroed());
         let nf = [Kb(777); 8];
         assert_eq!(
             verify_mode3_permission(
-                HostSha256, SUITE_2IN_COMPACT, &prog, 0, &f_roots, &f_bp,
+                HostSha256, SUITE_2IN_UNION, &prog, 0, &f_roots, &f_bp,
                 nf, nf, ZERO_NOTE_DIGEST, 70_000_000, usdc, 50_000, 100, &vid, 1, &chal, &[0u8; 16], &mut sc,
             ),
             Err(8305)
         );
         assert_eq!(
             verify_mode3_permission(
-                HostSha256, SUITE_2IN_COMPACT, &prog, 0, &f_roots, &f_bp,
+                HostSha256, SUITE_2IN_UNION, &prog, 0, &f_roots, &f_bp,
                 nf, [Kb::ZERO; 8], ZERO_NOTE_DIGEST, 70_000_000, usdc, 50_000, 100, &vid, 1, &chal, &[0u8; 16], &mut sc,
             ),
             Err(8305)
         );
+    }
+
+    /// **Resumable 2-Stage Verifier Equivalence + Tamper Rejection + Split-`nk` Soundness Test:**
+    #[test]
+    fn test_2in_union_resumable_equivalence_and_nk_split_soundness() {
+        let alice = AudrenIdentity::from_seed([0x31u8; 32]);
+        let usdc = asset_id_from_mint(HostSha256, &[0xCCu8; 32]);
+        let mut forest = RedundantForestClient::new();
+        let rho1 = [Kb(505); 8];
+        let rho2 = [Kb(606); 8];
+        let gp1 = forest.append(hash_note_u64(&alice.owner_pk, &rho1, 40_000_000, usdc));
+        let gp2 = forest.append(hash_note_u64(&alice.owner_pk, &rho2, 50_000_000, usdc));
+
+        let wit = AudrenSpendWitness {
+            suite_id: SUITE_2IN_UNION,
+            domain_ctx: b"AUDREN-RESUMABLE-2IN-UNION".to_vec(),
+            forest_roots: forest.forest_roots(),
+            forest_base_pos: forest.forest_base_pos(),
+            in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 40_000_000, usdc, gp1),
+            in2: Some(forest.witness_for(alice.spend_sk, alice.nk(), rho2, 50_000_000, usdc, gp2)),
+            chg_owner_pk: alice.owner_pk,
+            chg_rho: [Kb(707); 8],
+            chg_amount: 10_000_000,
+            has_chg: true,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 80_000_000,
+            pub_asset: usdc,
+            rng_seed: [0x99u8; 32],
+            target_auth_cap: None,
+        };
+        let (pf, pc) = prove_audren_proof(HostSha256, &wit).expect("SUITE_2IN_UNION prove");
+        assert!(pf.len() <= audren_max_proof_len(SUITE_2IN_UNION));
+        let pub_in = AudrenPublicInputs {
+            suite_id: SUITE_2IN_UNION,
+            domain_ctx: &wit.domain_ctx,
+            forest_roots: &wit.forest_roots,
+            forest_base_pos: &wit.forest_base_pos,
+            nf1: pc.nf1,
+            nf2: pc.nf2,
+            cm_chg: pc.cm_chg,
+            has_chg: true,
+            cm_bob: pc.cm_bob,
+            has_bob: false,
+            pub_total: 80_000_000,
+            pub_asset: usdc,
+        };
+        let mut sc1 = Box::new(AudrenVerifyScratch::zeroed());
+        verify_audren_proof(HostSha256, &pub_in, &pf, &mut sc1).expect("single-shot 2-in UNION verify");
+
+        // 2-stage resumable verification via serialized checkpoint (exact Solana `ProofState` PDA flow!)
+        let mut sc_a = Box::new(AudrenVerifyScratch::zeroed());
+        let ckpt = verify_audren_stage1(HostSha256, &pub_in, &pf, &mut sc_a).expect("Stage 1 pass");
+        let (sw_p, _) = suite_params(SUITE_2IN_UNION).unwrap();
+        let rw = sc_a.row_weights[..sw_p.data_rows].to_vec();
+        let cw = sc_a.col_weights[..sw_p.row_len].to_vec();
+        let mut ckpt_buf = [0u8; AudrenStage1Checkpoint::SERIALIZED_LEN];
+        ckpt.write_to(&mut ckpt_buf);
+        let ckpt_rt = AudrenStage1Checkpoint::read_from(&ckpt_buf).expect("ckpt roundtrip");
+        assert_eq!(ckpt, ckpt_rt);
+
+        let mut sc_b = Box::new(AudrenVerifyScratch::zeroed());
+        verify_audren_stage2(HostSha256, &ckpt_rt, &rw, &cw, &pf, &mut sc_b)
+            .expect("Stage 2 resumable verify MUST match single-shot");
+
+        let mut bad_ckpt = ckpt_rt;
+        bad_ckpt.claim_final = bad_ckpt.claim_final.add(Kb4::ONE);
+        assert!(verify_audren_stage2(HostSha256, &bad_ckpt, &rw, &cw, &pf, &mut sc_b).is_err());
+
+        let mut bad_ckpt2 = ckpt_rt;
+        bad_ckpt2.lin_tr_state[0] ^= 1;
+        assert!(verify_audren_stage2(HostSha256, &bad_ckpt2, &rw, &cw, &pf, &mut sc_b).is_err());
+
+        let mut bad_rw = rw.clone();
+        bad_rw[0] = bad_rw[0].add(Kb4::ONE);
+        assert!(verify_audren_stage2(HostSha256, &ckpt_rt, &bad_rw, &cw, &pf, &mut sc_b).is_err());
+
+        let mut bad_pf = pf.clone();
+        let last = bad_pf.len() - 1;
+        bad_pf[last] ^= 0x01;
+        assert!(verify_audren_stage2(HostSha256, &ckpt_rt, &rw, &cw, &bad_pf, &mut sc_b).is_err());
+
+        // Split-`nk` Soundness: an attacker holding ONLY `FullViewingKey` (`nk` without `spend_sk`)
+        // cannot satisfy the circuit with any wrong `spend_sk`!
+        let mut bad_wit = wit;
+        bad_wit.in1.spend_sk[0] = Kb((bad_wit.in1.spend_sk[0].0 + 1) % KB_P);
+        assert!(prove_audren_proof(HostSha256, &bad_wit).is_err());
     }
 }

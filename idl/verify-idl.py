@@ -3,8 +3,8 @@
 
 Enforces:
 1. Byte-for-byte deterministic reproduction of `idl/audren.codama.json` and `idl/audren.anchor.json`
-2. Exact parity with `crates/audren-core/src/lib.rs` (`PROTOCOL_VERSION=1`, 18 instructions `0x01..=0x12`,
-   all 36 `AudrenError 7101..=7144`, all 17 `audren_*` seeds & 14 `AUDR*` magics)
+2. Exact parity with `crates/audren-core/src/lib.rs` (`PROTOCOL_VERSION=1`, 22 instructions `0x01..=0x16`,
+   all 41 `AudrenError 7101..=7149`, all 19 `audren_*` seeds & 16 `AUDR*` magics)
 3. ZERO elliptic-curve pairing/SNARK crates (`ark-bls12-381`, `ark-bn254`, `ark-groth16`, `groth16-solana`,
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
@@ -63,8 +63,8 @@ def load_generator():
 def check_idl_parity(gen) -> list[str]:
     errs: list[str] = []
     canonical_pid, ixs, ecodes, seeds, magics, rust_jup_dexes = gen.parse_core_ssot()
-    if len(ixs) != 18:
-        errs.append(f"Expected 18 instructions (0x01..=0x12), found {len(ixs)}")
+    if len(ixs) != 22:
+        errs.append(f"Expected 22 instructions (0x01..=0x16), found {len(ixs)}")
     for idx, (name, tag) in enumerate(ixs, start=1):
         if tag != idx:
             errs.append(f"Instruction tag non-contiguous: {name} = 0x{tag:02x} != 0x{idx:02x}")
@@ -269,9 +269,13 @@ def check_no_legacy_branding() -> list[str]:
         "legacy BLS12-381",
         "audren-test-vectors/v3",
         "APEX-1B",
+        "APX9",
+        "apx9",
         "APX8",
         "APX7",
         "v8.3",
+        "apex-v9",
+        "Audren v9",
         "LMS_H10",
         "LmsIndexReplayed",
         "AUD3",
@@ -295,6 +299,9 @@ def check_no_legacy_branding() -> list[str]:
             if tok in txt:
                 errs.append(f"Forbidden legacy branding token {tok!r} in {p.relative_to(ROOT)}")
                 break
+        else:
+            if re.search(r"(?<![A-Za-z0-9_])v9(?![A-Za-z0-9_])", txt):
+                errs.append(f"Forbidden legacy branding token 'v9' in {p.relative_to(ROOT)}")
     return errs
 
 

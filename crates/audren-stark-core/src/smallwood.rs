@@ -4,19 +4,14 @@
 //! Uses the published `ePrint 2025/1085` (p. 25) challenge order:
 //!   `COM|(salt, root) -> squeeze Gamma -> DECS Q_decs -> [5-Stage Perfect-ZK GKR] -> LVCS (y_B, rho, Y) -> PoW/Open`.
 //!
-//! Per-event Eq. 14 combinatorial security table (combinatorial cross-checks only; excludes full QROM/FS composition):
-//! - `SW_1IN_UNION` (`id = 1`, zero proximity-gap conjecture):
-//!   `L = 37 (32 data + 5 G_Lin)`, `data_rows = 105`, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`, `max_auth = 122`.
+//! Per-event Eq. 14 combinatorial security table (100% ZERO proximity-gap conjecture in BOTH mainnet suites!):
+//! - `SW_1IN_UNION` (`id = 1`, 1-in/2-out, single-TX verify `<= 1.4M CU`):
+//!   `L = 37 (32 data + 5 G_Lin)`, `data_rows = 106 (+4 B_zk = 110)`, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`, `max_auth = 122`.
 //!   `sec_open = log2 C(2^19,8) - log2 C(44,8) + 19 = 109.30 + 19 = 128.30 b` (per fresh counter attempt);
 //!   `sec_dec  = 26*log2(p) - log2 C(2^19,45) = 136.99 b`; LVCS `rho` batch = `123.95 + 6 = 129.95 b`.
-//! - `SW_1IN_COMPACT` (`id = 2`, experimental proximity-gap `eta = 6`, 1-TX @ 12 KB):
-//!   `L = 54 (48 data + 6 G_Lin)`, `data_rows = 72`, `N = 2^20`, `ell = 8`, `eta = 6`, `pow = 15b`, `max_auth = 128`.
-//!   `sec_open = log2 C(2^20,8) - log2 C(61,8) + 15 = 113.25 + 15 = 128.25 b` (per fresh counter attempt);
-//!   `sec_dec` union bound is vacuous (`eta = 6` relies on proximity-gap heuristic — explicitly experimental!);
-//!   LVCS `rho` batch = `123.95 + 6 = 129.95 b`.
-//! - `SW_2IN_COMPACT` (`id = 4`, 2-in/2-out Merge, experimental proximity-gap `eta = 6`):
-//!   `L = 54 (48 data + 6 G_Lin)`, `data_rows = 129`, `N = 2^18`, `ell = 9`, `eta = 6`, `pow = 19b`, `max_auth = 126`.
-//!   `sec_open = log2 C(2^18,9) - log2 C(62,9) + 19 = 109.29 + 19 = 128.29 b`; `eta = 6` proximity-gap heuristic.
+//! - `SW_2IN_UNION` (`id = 3`, 2-in/2-out direct payment & merge, 2-stage resumable verify via `ProofState` PDA):
+//!   `L = 37 (32 data + 5 G_Lin)`, `data_rows = 193 (+4 B_zk = 197)`, `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`, `max_auth = 122`.
+//!   `sec_open = 128.30 b`; `sec_dec = 136.99 b` (ZERO proximity-gap conjecture!); LVCS `rho` batch = `129.95 b`.
 //!
 //! Zero-alloc `#![no_std]` verifier (`<= 4 KB` stack) + 64-chunk pruned radix-2 coset NTT prover (`COSET_G = 32`).
 
@@ -43,12 +38,12 @@ pub const SW_RHO_POW_BITS: u8 = 6;
 pub const CAP_DEPTH: usize = 0; // Pure root-level deduplicated Merkle multiproof (zero cap waste)
 pub const CAP_NODES: usize = 0;
 
-pub const MAX_SW_ROWS: usize = 136; // covers 1-in (72+4=76, 105+4=109) and 2-in (129+4=133)
-pub const MAX_SW_COLS: usize = 54;  // covers L = 37 (UNION) and L = 54 (COMPACT)
-pub const MAX_SW_ELL: usize = 9;
+pub const MAX_SW_ROWS: usize = 200; // covers 1-in UNION (106+4=110) and 2-in UNION (193+4=197)
+pub const MAX_SW_COLS: usize = 37;  // L = 37 (32 data + 5 G_Lin) for BOTH zero-conjecture UNION suites!
+pub const MAX_SW_ELL: usize = 8;
 pub const MAX_SW_ETA: usize = 27;
-pub const MAX_SW_DEG_PLUS_1: usize = MAX_SW_COLS + MAX_SW_ELL; // 63 <= 64
-pub const MAX_SW_AUTH: usize = 128;
+pub const MAX_SW_DEG_PLUS_1: usize = MAX_SW_COLS + MAX_SW_ELL; // 45 <= 64
+pub const MAX_SW_AUTH: usize = 122;
 
 /// Default maximum PoW+auth counter iterations (`134,217,728`) so synchronous proving never hangs indefinitely (`M9`).
 pub const DEFAULT_MAX_GRIND_ITERS: u32 = 1 << 27;
@@ -174,7 +169,7 @@ impl SwParams {
     }
 }
 
-/// Suite 1 (`AUDREN_1IN_2OUT` — **PROVEN-UNION MAINNET DEFAULT**, zero proximity-gap conjecture, Eq. 14 `sec_open = 128.30b`, `sec_dec = 136.99b`, 256-bit `leaf_rand`):
+/// Suite 1 (`AUDREN_1IN_2OUT` — **PROVEN-UNION MAINNET**, zero proximity-gap conjecture, Eq. 14 `sec_open = 128.30b`, `sec_dec = 136.99b`, 256-bit `leaf_rand`):
 /// `106` data rows (`102` aligned 16-col witness+mask rows + `4` `G_Lin`) × `37` cols (`32` data + `5` `G_Lin`), `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`, `max_auth = 122`.
 pub const SW_1IN_UNION: SwParams = SwParams {
     id: 1,
@@ -189,34 +184,20 @@ pub const SW_1IN_UNION: SwParams = SwParams {
     max_auth_nodes: 122,
 };
 
-/// Suite 2 (`AUDREN_1IN_2OUT` — **OPT-IN COMPACT 1-TX @ 12 KB**, experimental proximity-gap `eta = 6`, Eq. 14 `sec_open = 128.25b` = `113.25b` comb + `15b` PoW, 256-bit `leaf_rand`!):
-/// `72` data rows (`68` witness+masks + `4` `G_Lin`) × `54` cols (`48` data + `6` `G_Lin`), `N = 2^20`, `ell = 8`, `eta = 6`, `pow = 15b`, `max_auth = 128`.
-pub const SW_1IN_COMPACT: SwParams = SwParams {
-    id: 2,
-    log_n: 20,
-    row_len: 54,
-    data_cols: 48,
-    b_col: 6,
-    data_rows: 72,
+/// Suite 3 (`AUDREN_2IN_2OUT` — **PROVEN-UNION MAINNET**, zero proximity-gap conjecture, Eq. 14 `sec_open = 128.30b`, `sec_dec = 136.99b`, 256-bit `leaf_rand`):
+/// `193` data rows (`189` aligned 16-col witness+mask rows covering 377 blocks incl. `D10` + `4` `G_Lin`) × `37` cols (`32` data + `5` `G_Lin`), `N = 2^19`, `ell = 8`, `eta = 26`, `pow = 19b`, `max_auth = 122`.
+/// Verified cleanly across 2 transactions via `ProofState` PDA (resumable verification after `LinFold`)!
+pub const SW_2IN_UNION: SwParams = SwParams {
+    id: 3,
+    log_n: 19,
+    row_len: 37,
+    data_cols: 32,
+    b_col: 5,
+    data_rows: 193,
     ell: 8,
-    eta: 6,
-    pow_bits: 15,
-    max_auth_nodes: 128,
-};
-
-/// Suite 4 (`AUDREN_2IN_2OUT` Merge — **COMPACT** experimental proximity-gap `eta = 6`, Eq. 14 `sec_open = 128.29b`, 256-bit `leaf_rand`):
-/// `130` data rows (`126` aligned 16-col witness+mask rows + `4` `G_Lin`) × `54` cols (`48` data + `6` `G_Lin`), `N = 2^18`, `ell = 9`, `eta = 6`, `pow = 19b`, `max_auth = 126`.
-pub const SW_2IN_COMPACT: SwParams = SwParams {
-    id: 4,
-    log_n: 18,
-    row_len: 54,
-    data_cols: 48,
-    b_col: 6,
-    data_rows: 130,
-    ell: 9,
-    eta: 6,
+    eta: 26,
     pow_bits: 19,
-    max_auth_nodes: 126,
+    max_auth_nodes: 122,
 };
 
 /// Scratch memory for zero-alloc `#![no_std]` SmallWood verification (`~26 KiB`, fits comfortably in Solana heap).

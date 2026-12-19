@@ -223,10 +223,11 @@ export function hashMerkle4ary(
   return poseidon2Compress(inp, TWK_MERKLE_BASE + level);
 }
 
-/** Static owner public key: `owner_pk = H_PK(spend_sk[8], 0..0)`. */
-export function hashPk(spendSk: DigestKb): DigestKb {
+/** Static owner public key binding BOTH cold spend key & watch-only nullifier key: `owner_pk = H_PK(spend_sk[8], nk[8], 0..0)`. */
+export function hashPk(spendSk: DigestKb, nk: DigestKb): DigestKb {
   const inp = new Uint32Array(P2_T);
   inp.set(spendSk, 0);
+  inp.set(nk, 8);
   return poseidon2Compress(inp, TWK_PK);
 }
 
@@ -252,13 +253,13 @@ export function hashNoteU64(
   return poseidon2Compress(inp, TWK_NOTE);
 }
 
-/** Position-bound nullifier: `nf = H_NF(spend_sk, rho, global_pos)`. */
-export function hashNullifier(spendSk: DigestKb, rho: DigestKb, globalPos: number): DigestKb {
+/** Position-bound nullifier (computable from watch-only `nk` without `spend_sk`!): `nf = H_NF(nk, rho, global_pos)`. */
+export function hashNullifier(nk: DigestKb, rho: DigestKb, globalPos: number): DigestKb {
   if (!Number.isInteger(globalPos) || globalPos < 0 || globalPos >= (1 << 30)) {
     throw new RangeError(`globalPos out of [0, 2^30): ${globalPos}`);
   }
   const inp = new Uint32Array(P2_T);
-  inp.set(spendSk, 0);
+  inp.set(nk, 0);
   inp.set(rho, 8);
   inp[16] = globalPos >>> 0;
   return poseidon2Compress(inp, TWK_NF);

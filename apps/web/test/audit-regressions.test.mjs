@@ -6,7 +6,8 @@ import {
   DEFAULT_PROGRAM_ID,
   SOLANA_TX_V1_MAX_SIZE,
   SPL_TOKEN_PROGRAM_ID,
-  SUITE_2IN_COMPACT,
+  SUITE_1IN_UNION,
+  SUITE_2IN_UNION,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
@@ -16,8 +17,10 @@ import {
   generateEd25519Signer,
   ixCardPay,
   ixCardReclaim,
+  ixFinishResumableSpend,
   ixOpenDefiEscrow,
   ixSpendMasp,
+  ixStartResumableSpend,
   ixWriteProofChunk,
   planProofChunks,
   proofBufPda,
@@ -28,7 +31,7 @@ import {
 test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
   const { signer: burner } = generateEd25519Signer();
   const recentBlockhash = "11111111111111111111111111111111";
-  for (const proofLen of [11_317, 14_055, 15_039, 15_103]) {
+  for (const proofLen of [15_039, 15_103, 18_293]) {
     const proof = new Uint8Array(proofLen).fill(0xab);
     const plan = planProofChunks(proof, 3_600, 0);
     assert.equal(plan.inlineTail.length, 0);
@@ -61,7 +64,7 @@ test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 
   }
 });
 
-test("H4 + H5 + H6 + Bearer: 2-in Spend/OpenDefiEscrow accept nf2, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take 32-byte mint", () => {
+test("H4 + H5 + H6 + Bearer: 1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take 32-byte mint", () => {
   const { signer: payer } = generateEd25519Signer();
   const { signer: other } = generateEd25519Signer();
   const buf = proofBufPda(DEFAULT_PROGRAM_ID, payer.publicKey, 1n).address;
@@ -69,13 +72,53 @@ test("H4 + H5 + H6 + Bearer: 2-in Spend/OpenDefiEscrow accept nf2, V1 SPL CardPa
   const nf2 = new Uint8Array(32).fill(2);
   const imtWit = new Uint8Array(72); // actD = 0 valid header
 
-  // H4: 2-in SpendMasp with nf2 builds cleanly
-  const spend2 = ixSpendMasp({
+  // H4: 1-in zero-conjecture SpendMasp builds cleanly
+  const spend1 = ixSpendMasp({
     programId: DEFAULT_PROGRAM_ID,
     payer: payer.publicKey,
     epoch: 0,
-    suiteId: SUITE_2IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     targetSeq: 10,
+    liveNextSeq: 10,
+    liveNfCount: 5,
+    nf1,
+    imtWit1: imtWit,
+    pubAmount: 100_000n,
+    relayerFee: 0n,
+    assetKind: ASSET_KIND.SPL_TOKEN,
+    assetId: deriveAssetId(USDC_MINT),
+    mint: USDC_MINT,
+    tokenProg: SPL_TOKEN_PROGRAM_ID,
+    recipient: other.publicKey,
+    proofBuf: { address: buf, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  assert.ok(spend1.data.length > 0 && spend1.keys.length >= 10);
+
+  // H4b: 2-in zero-conjecture Resumable Spend (`0x13` -> `0x14`) builds cleanly
+  const start2 = ixStartResumableSpend({
+    programId: DEFAULT_PROGRAM_ID,
+    payer: payer.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    pstateNonce: 1n,
+    targetSeq: 10,
+    nf1,
+    nf2,
+    pubAmount: 100_000n,
+    relayerFee: 0n,
+    assetId: deriveAssetId(USDC_MINT),
+    recipient: other.publicKey,
+    proofBuf: buf,
+  });
+  const fin2 = ixFinishResumableSpend({
+    programId: DEFAULT_PROGRAM_ID,
+    payer: payer.publicKey,
+    epoch: 0,
+    suiteId: SUITE_2IN_UNION,
+    proofState: start2.proofStateAddress,
+    proofBuf: buf,
+    autoCloseProof: true,
     liveNextSeq: 10,
     liveNfCount: 5,
     nf1,
@@ -88,23 +131,20 @@ test("H4 + H5 + H6 + Bearer: 2-in Spend/OpenDefiEscrow accept nf2, V1 SPL CardPa
     mint: USDC_MINT,
     tokenProg: SPL_TOKEN_PROGRAM_ID,
     recipient: other.publicKey,
-    proofBuf: { address: buf, autoClose: true },
-    proofInline: new Uint8Array(0),
   });
-  assert.ok(spend2.data.length > 0 && spend2.keys.length >= 10);
+  assert.ok(start2.instruction.data.length > 0 && fin2.data.length > 0 && fin2.keys.length >= 12);
 
-  // H4: 2-in OpenDefiEscrow with nf2 builds cleanly
-  const open2 = ixOpenDefiEscrow({
+  // H4c: 1-in zero-conjecture OpenDefiEscrow builds cleanly
+  const open1 = ixOpenDefiEscrow({
     programId: DEFAULT_PROGRAM_ID,
     payer: payer.publicKey,
     epoch: 0,
-    suiteId: SUITE_2IN_COMPACT,
+    suiteId: SUITE_1IN_UNION,
     targetSeq: 10,
     liveNextSeq: 10,
     liveNfCount: 5,
     nf1,
     imtWit1: imtWit,
-    nf2: { nf: nf2, imtWit },
     swapInAmount: 100_000n,
     relayerFee: 0n,
     minOut: 50_000n,
@@ -120,11 +160,11 @@ test("H4 + H5 + H6 + Bearer: 2-in Spend/OpenDefiEscrow accept nf2, V1 SPL CardPa
     routerProg: other.publicKey,
     routerIxHash: new Uint8Array(32).fill(3),
     routerAccsHash: new Uint8Array(32).fill(4),
-    recBundle: new Uint8Array(64).fill(5),
+    recBundle: new Uint8Array(146).fill(5),
     proofBuf: { address: buf, autoClose: true },
     proofInline: new Uint8Array(0),
   });
-  assert.ok(open2.data.length > 0 && open2.keys.length >= 12);
+  assert.ok(open1.data.length > 0 && open1.keys.length >= 12);
   void zeroDigest;
 
   // H5: Direct SPL CardPay compiled as Tx v1 (0x81) fits well below 4,096 B

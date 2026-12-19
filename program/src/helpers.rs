@@ -1,12 +1,14 @@
 use core::mem::MaybeUninit;
 use audren_core::MAX_ROUTER_ACCOUNTS;
 use audren_stark_core::{
-    field::{digest_from_bytes, digest_to_bytes, Digest, Kb},
+    field::{digest_from_bytes, digest_to_bytes, Digest, Kb, Kb4},
     gkr::{AudrenVerifyScratch, FOREST_SUBTREES, MERKLE_DEPTH_4ARY},
+    smallwood::{MAX_SW_COLS, MAX_SW_ROWS},
     wallet::{
         build_full_base_pos,
         imt::{ImtShardState, IMT_DEPTH, IMT_INIT_ROOT, IMT_SENTINEL_LEAF},
-        ForestUndoDelta, RedundantForest, ACTIVE_SLOTS, EPOCH_CAPACITY, UNOCCUPIED_BASE_POS,
+        ForestUndoDelta, RedundantForest, ACTIVE_CKPT_HDR, ACTIVE_CKPT_SIZE, ACTIVE_SLOTS,
+        CKPT_RING_CAP, CKPT_RING_HDR, CKPT_RING_SIZE, EPOCH_CAPACITY, UNOCCUPIED_BASE_POS,
         UNOCCUPIED_ROOT,
     },
 };
@@ -61,6 +63,8 @@ pub struct AudrenArenaStorage {
     pub base_pos: [u32; FOREST_SUBTREES],
     pub proof_asm: [u8; PROOF_ASM_CAP],
     pub router_raw: [u64; ROUTER_BUF_WORDS],
+    pub stage2_rw: [Kb4; MAX_SW_ROWS],
+    pub stage2_cw: [Kb4; MAX_SW_COLS],
 }
 
 const _: () = assert!(
@@ -157,6 +161,23 @@ impl AudrenArena {
         (&mut st.scratch, &mut st.roots, &mut st.base_pos, &mut st.proof_asm)
     }
 
+    /// Return disjoint borrows for `0x14 FinishResumableSpend` (Stage 2 LVCS/Merkle verification).
+    #[inline(always)]
+    pub fn split_mut_stage2(
+        &mut self,
+    ) -> (
+        &mut AudrenVerifyScratch,
+        &mut [Kb4; MAX_SW_ROWS],
+        &mut [Kb4; MAX_SW_COLS],
+        &mut [u8; PROOF_ASM_CAP],
+    ) {
+        #[cfg(any(target_os = "solana", target_arch = "bpf"))]
+        let st = unsafe { &mut *self.ptr };
+        #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
+        let st = &mut *self.storage;
+        (&mut st.scratch, &mut st.stage2_rw, &mut st.stage2_cw, &mut st.proof_asm)
+    }
+
     /// Return disjoint borrows including the `64`-account `RouterCpiBuf` for `0x05 ExecViaEscrowMasp`.
     #[inline(always)]
     pub fn split_mut_with_router<'a>(
@@ -221,24 +242,24 @@ pub fn invoke_router_cpi_buf<'a>(
 // ACCOUNT SIZES, LAYOUTS & MAGIC HEADERS (ALL <= 10,240 B!)
 // =============================================================================
 
-/// `PoolConfig` (`["audren_cfg", epoch_u32]`): **`256 B`** — Governance, Pause, Timelock, Compact-Suite Gate,
-/// and Sequential Memo/Ciphertext Page Pointers!
+/// `PoolConfig` (`["audren_cfg", epoch_u32]`): **`256 B`** — Governance, Pause, Timelock,
+/// Checkpoint Pinning Interval, and Sequential Memo/Ciphertext Page Pointers!
 /// Layout:
 /// - `[0..8]`     magic (`AUDRCFG1`)
 /// - `[8..12]`    epoch (u32)
 /// - `[12]`       cfg_bump (u8)
 /// - `[13]`       paused (u8: `0=Live, 1=SoftPause (full public exits+refunds+cards), 2=HardPause`)
-/// - `[14]`       allow_compact_suite (u8: `0=Union-Only Default, 1=Compact 1-TX/2-in Enabled`)
-/// - `[15]`       reserved
+/// - `[14..16]`   reserved
 /// - `[16..24]`   timelock_delay_slots (u64)
 /// - `[24..32]`   timelock_eta_slot (u64, `0` = no pending action)
 /// - `[32..64]`   authority (32 B)
-/// - `[64..96]`   guardian (32 B, instant pause / tighten ONLY)
+/// - `[64..96]`   guardian (32 B, instant pause ONLY — capped at `PAUSE_SOFT`)
 /// - `[96..128]`  pending_authority (32 B)
 /// - `[128..160]` pending_action_hash (32 B)
 /// - `[160..164]` active_memo_page (u32 — enforces sequential CompactMemoPage discovery!)
 /// - `[164..168]` active_ct_page (u32 — enforces sequential CiphertextPage discovery!)
-/// - `[168..256]` reserved
+/// - `[168..176]` min_ckpt_interval_slots (u64 — minimum slot spacing between permissionless checkpoints!)
+/// - `[176..256]` reserved
 pub const POOL_CONFIG_SIZE: usize = 256;
 pub const PAUSE_LIVE: u8 = 0;
 pub const PAUSE_SOFT: u8 = 1;
@@ -285,6 +306,22 @@ pub const HIST_OPS_OFF: usize = 64;
 pub const HIST_MERGES_OFF: usize = HIST_OPS_OFF + HIST_OPS_CAP * 2; // 576
 pub const ROOT_HIST_SIZE: usize = HIST_MERGES_OFF + HIST_MERGES_CAP * ForestUndoDelta::SERIALIZED_LEN; // 10,048 B <= 10,240 B!
 
+/// Compact Time-Pinned Active-Peaks `CheckpointRing` (`["audren_ckpt", epoch_u32]`): **`9,952 B <= 10,240 B`**!
+/// Stores `6` active-peaks-only snapshots (`1,648 B` each = `44` active roots + `44` active base positions + `64 B` hdr).
+/// Reconstructs the full `256`-slot forest from immutable sealed prefix + checkpoint active peaks in `< 10k CU` with 0 hashing!
+pub const CHECKPOINT_RING_SIZE: usize = CKPT_RING_SIZE; // 9,952 B <= 10,240 B!
+
+/// `ProofState` (`["audren_pstate", payer_32B, nonce_u64]`): **`4,288 B <= 10,240 B`**!
+/// Authenticated continuation state between TX A (`0x13 StartResumableSpend`) and TX B (`0x14 FinishResumableSpend`)
+/// for zero-conjecture `SUITE_2IN_UNION` (`eta = 26`, 2-in/2-out direct payment & merge!).
+pub const PROOF_STATE_SB_HASH_OFF: usize = 360;
+pub const PROOF_STATE_BOB_HASH_OFF: usize = 392;
+pub const PROOF_STATE_CKPT_OFF: usize = 424;
+pub const PROOF_STATE_RW_OFF: usize = 592;
+pub const PROOF_STATE_CW_OFF: usize = 3680;
+pub const PROOF_STATE_NONCE_OFF: usize = 4272;
+pub const PROOF_STATE_SIZE: usize = 4288;
+
 /// `LeafPage` (`["audren_leaf", epoch_u32, page_id_u32]`): **`8,256 B <= 10,240 B`** (`256` commitments/page)
 pub const LEAF_PAGE_HDR: usize = 64;
 pub const LEAF_PAGE_CAP: usize = 256;
@@ -306,13 +343,14 @@ pub const CARD_TOMBSTONE_SIZE: usize = 16;
 /// (2-TX `1.4M`-CU Heavy-DeFi Ticket + Dynamic Cold Recovery + bound `escrow_src_ata`/`escrow_dst_ata` + `funded_delta` — `H-2`/`M-5`!)
 pub const DEFI_TICKET_SIZE: usize = 480;
 
-/// `AssetVault` (`["audren_avlt", epoch_u32, asset_id_lo_u32, asset_id_hi_u32]`): **`224 B`**!
-pub const ASSET_VAULT_SIZE: usize = 224;
+/// `AssetVault` (`["audren_avlt", epoch_u32, asset_id_lo_u32, asset_id_hi_u32]`): **`288 B`**!
+/// Includes `vault_tvl_cap` (`[192..200]`), `tracked_tvl` (`[200..208]`), and optional `deposit_attester` (`[208..240]`)!
+pub const ASSET_VAULT_SIZE: usize = 288;
 
 pub const VIEW_TAG_BYTES: usize = 3;      // 24-bit PQ-safe fast scan filter!
-pub const SELF_BACKUP_BYTES: usize = 44;  // 12 B nonce + 16 B ChaCha20 + 16 B Poly1305 tag (or Contact Channel / DeFi dynamic memo)
+pub const SELF_BACKUP_BYTES: usize = 55;  // 12 B nonce + 27 B ct(amount+asset+inv_ref_11B) + 16 B Poly1305 tag (or Contact Channel / DeFi dynamic memo)
 pub const COMPACT_MEMO_HDR: usize = 64;
-pub const COMPACT_MEMO_ENTRY: usize = 64; // tree_idx[1] + global_pos[4] + flags[1] + view_tag[3] + pad[11] + payload_44[44]
+pub const COMPACT_MEMO_ENTRY: usize = 64; // tree_idx[1] + global_pos[4] + flags[1] + view_tag[3] + payload_55[55] -> 0 wasted bytes!
 pub const COMPACT_MEMO_CAP: usize = 128;
 pub const COMPACT_MEMO_PAGE_SIZE: usize = COMPACT_MEMO_HDR + COMPACT_MEMO_CAP * COMPACT_MEMO_ENTRY; // 8,256 B
 
@@ -324,32 +362,37 @@ pub const MEMO_FLAG_CONTACT_CH: u8 = 4;
 
 pub const KEM_MODE_XWING: u8 = 3;
 pub const XWING_PK_BYTES: usize = 1_216;          // 1,184 B ML-KEM-768 ek + 32 B X25519 pk
-pub const STEALTH_XWING_MAIL_BYTES: usize = 1_155; // 1,120 B X-Wing ct + 3 B view_tag + 32 B AEAD tail
+pub const STEALTH_XWING_MAIL_BYTES: usize = 1_166; // 1,120 B X-Wing ct + 3 B view_tag + 27 B ct(incl. 11B inv_ref) + 16 B tag
 
 /// Static Hybrid X-Wing Stealth Directory PDA (`["audren_sdir", owner_id]`): `1,296 B` (rotatable in-place!)
 pub const STEALTH_DIR_HDR: usize = 80;
 pub const STEALTH_DIR_SIZE: usize = STEALTH_DIR_HDR + XWING_PK_BYTES; // 1,296 B
 
-/// Shared Append-Only `CiphertextPage` (`["audren_ct", epoch, page_id]`): `9,600 B` (`8` X-Wing mails/page)!
+/// Shared Append-Only `CiphertextPage` (`["audren_ct", epoch, page_id]`): `9,600 B` (`8` X-Wing `1,166 B` mails/page)!
 /// Record header (`12 B`): `rec_len_u16(2) + tree_idx(1) + kem_mode(1) + global_pos(4) + view_tag(3) + pad(1)`
 pub const CT_PAGE_HDR: usize = 48;
 pub const CT_PAGE_SIZE: usize = 9_600;
 pub const CT_REC_HDR: usize = 12;
 
 pub const PROOF_BUF_HDR: usize = 48; // magic[8] + authority[32] + total_len[2] + rsv[6]
-pub const MAX_GUARD_SLOTS: u64 = 216_000 * 30;
+/// Solana `200 ms` target slot time (`5 slots/sec = 432,000 slots/day`)!
+pub const SLOTS_PER_DAY: u64 = 432_000;
+pub const MAX_GUARD_SLOTS: u64 = SLOTS_PER_DAY * 30;
 pub const MIN_GUARD_SINGLE: u64 = 1_000;
 /// Maximum `guard_max_out` such that the hard `4×` gross ceiling (`4 * guard_max_out`) always fits in `u64` without clamping!
 pub const MAX_GUARD_NET_OUTFLOW: u64 = u64::MAX / 4;
-pub const MIN_TIMELOCK_SLOTS: u64 = 50;             // H-3: prevents 0-slot instant timelock bypass
-pub const MAX_TIMELOCK_SLOTS: u64 = 216_000 * 14;   // H-3: <= 14 days so governance cannot self-brick
-pub const TIMELOCK_GRACE_SLOTS: u64 = 216_000;      // L-5: pending timelock expires 24h after eta
-pub const MAX_TICKET_EXPIRY_SLOTS: u64 = 216_000;   // L-7: DeFi ticket expiry <= 24h ahead
+pub const MIN_TIMELOCK_SLOTS: u64 = 100;             // >= 20s even in tests; production sets >= 432,000 (24h)
+pub const MAX_TIMELOCK_SLOTS: u64 = SLOTS_PER_DAY * 14;
+pub const TIMELOCK_GRACE_SLOTS: u64 = SLOTS_PER_DAY;
+pub const MAX_TICKET_EXPIRY_SLOTS: u64 = SLOTS_PER_DAY;
+pub const MAX_PSTATE_TTL_SLOTS: u64 = 3_600;         // ~12 min at 200ms slots for TX A -> TX B resumable settle!
 
 pub const MAGIC_CFG: [u8; 8] = *b"AUDRCFG1";
-pub const MAGIC_IMT: [u8; 8] = *b"AUDRIM30"; // M-4: Depth-30 shard layout magic bump!
+pub const MAGIC_IMT: [u8; 8] = *b"AUDRIM30";
 pub const MAGIC_POOL: [u8; 8] = *b"AUDRMSP1";
 pub const MAGIC_HIST: [u8; 8] = *b"AUDRHST1";
+pub const MAGIC_CKPT: [u8; 8] = *b"AUDRCKP1";
+pub const MAGIC_PSTATE: [u8; 8] = *b"AUDRPST1";
 pub const MAGIC_LEAF: [u8; 8] = *b"AUDRLFP1";
 pub const MAGIC_NF_PAGE: [u8; 8] = *b"AUDRNFP1";
 pub const MAGIC_CARD: [u8; 8] = *b"AUDRCRD1";
@@ -417,6 +460,11 @@ pub const ERR_BAD_IMT_WIT: u32 = 7141;
 pub const ERR_BAD_MEMO_PAGE: u32 = 7142;
 pub const ERR_CARD_RECLAIM_TOO_EARLY: u32 = 7143;
 pub const ERR_TIMELOCK_EXPIRED: u32 = 7144;
+pub const ERR_TVL_CAP: u32 = 7145;
+pub const ERR_CKPT_TOO_SOON: u32 = 7146;
+pub const ERR_BAD_CKPT: u32 = 7147;
+pub const ERR_ATTESTER_REQUIRED: u32 = 7148;
+pub const ERR_PSTATE_MISMATCH: u32 = 7149;
 
 #[inline]
 pub fn read_u16_le(b: &[u8], off: usize) -> u16 {
@@ -517,11 +565,11 @@ pub struct PoolConfigMeta {
     pub epoch: u32,
     pub cfg_bump: u8,
     pub paused: u8,
-    pub allow_compact_suite: bool,
     pub authority: [u8; 32],
     pub guardian: [u8; 32],
     pub active_memo_page: u32,
     pub active_ct_page: u32,
+    pub min_ckpt_interval_slots: u64,
 }
 
 #[inline(never)]
@@ -552,11 +600,11 @@ pub fn read_pool_config(
         epoch,
         cfg_bump,
         paused: d[13],
-        allow_compact_suite: d[14] != 0,
         authority,
         guardian,
         active_memo_page: read_u32_le(&d, 160),
         active_ct_page: read_u32_le(&d, 164),
+        min_ckpt_interval_slots: read_u64_le(&d, 168),
     })
 }
 
@@ -763,6 +811,161 @@ pub fn load_forest_at_target_seq(
 
     build_full_base_pos(&active_bp, sealed_count, base_pos);
     Ok((epoch, live_next_seq))
+}
+
+/// Reconstruct the exact `256`-slot forest for a time-pinned `target_seq` from `CheckpointRing` + immutable sealed prefix
+/// in `MaspPool` (`< 10k CU`, `0` hashing)! Defeats single-slot deposit-burst `RootHistory` eviction DoS!
+#[inline(never)]
+pub fn load_forest_from_checkpoint(
+    program_id: &Address,
+    pool_acc: &AccountView,
+    ckpt_acc: &AccountView,
+    target_seq: u32,
+    roots: &mut [Digest; FOREST_SUBTREES],
+    base_pos: &mut [u32; FOREST_SUBTREES],
+) -> Result<(u32, u32), ProgramError> {
+    if target_seq == u32::MAX {
+        return Err(ProgramError::Custom(ERR_BAD_CKPT));
+    }
+    if !pool_acc.owned_by(program_id) || !ckpt_acc.owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+    let pd = pool_acc.try_borrow()?;
+    if pd.len() != MASP_POOL_SIZE || pd[0..8] != MAGIC_POOL {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    let epoch = read_u32_le(&pd, 8);
+    let pool_bump = pd[12];
+    let live_sealed_count = pd[14];
+    let live_next_seq = read_u32_le(&pd, 16);
+    let ep_b = epoch.to_le_bytes();
+    check_pda(program_id, pool_acc, &[b"audren_masp", &ep_b, &[pool_bump]])?;
+
+    let cd = ckpt_acc.try_borrow()?;
+    if cd.len() != CHECKPOINT_RING_SIZE || cd[0..8] != MAGIC_CKPT || read_u32_le(&cd, 8) != epoch {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    let ckpt_bump = cd[12];
+    let count = (cd[14] as usize).min(CKPT_RING_CAP);
+    check_pda(program_id, ckpt_acc, &[b"audren_ckpt", &ep_b, &[ckpt_bump]])?;
+
+    let mut found_off: Option<usize> = None;
+    for i in 0..count {
+        let off = CKPT_RING_HDR + i * ACTIVE_CKPT_SIZE;
+        if read_u32_le(&cd, off) == target_seq {
+            found_off = Some(off);
+            break;
+        }
+    }
+    let off = found_off.ok_or(ProgramError::Custom(ERR_BAD_CKPT))?;
+    let ckpt_sealed = cd[off + 12];
+    if ckpt_sealed > live_sealed_count || target_seq > live_next_seq {
+        return Err(ProgramError::Custom(ERR_BAD_CKPT));
+    }
+
+    let sealed_n = ckpt_sealed as usize;
+    #[cfg(target_endian = "little")]
+    unsafe {
+        if sealed_n > 0 {
+            let dst = core::slice::from_raw_parts_mut(roots.as_mut_ptr() as *mut u8, sealed_n * 32);
+            dst.copy_from_slice(&pd[MASP_ROOTS_OFF..MASP_ROOTS_OFF + sealed_n * 32]);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    for i in 0..sealed_n {
+        let roff = MASP_ROOTS_OFF + i * 32;
+        let arr: &[u8; 32] = pd[roff..roff + 32].try_into().unwrap();
+        roots[i] = digest_from_bytes(arr).map_err(ProgramError::Custom)?;
+    }
+    for i in sealed_n..212 {
+        roots[i] = UNOCCUPIED_ROOT;
+    }
+
+    let mut active_bp = [UNOCCUPIED_BASE_POS; ACTIVE_SLOTS];
+    let bp_base = off + ACTIVE_CKPT_HDR;
+    for i in 0..ACTIVE_SLOTS {
+        active_bp[i] = read_u32_le(&cd, bp_base + i * 4);
+    }
+    let rt_base = bp_base + ACTIVE_SLOTS * 4;
+    #[cfg(target_endian = "little")]
+    unsafe {
+        let dst = core::slice::from_raw_parts_mut(roots[212..].as_mut_ptr() as *mut u8, ACTIVE_SLOTS * 32);
+        dst.copy_from_slice(&cd[rt_base..rt_base + ACTIVE_SLOTS * 32]);
+    }
+    #[cfg(not(target_endian = "little"))]
+    for i in 0..ACTIVE_SLOTS {
+        let roff = rt_base + i * 32;
+        let arr: &[u8; 32] = cd[roff..roff + 32].try_into().unwrap();
+        roots[212 + i] = digest_from_bytes(arr).map_err(ProgramError::Custom)?;
+    }
+
+    build_full_base_pos(&active_bp, ckpt_sealed, base_pos);
+    Ok((epoch, live_next_seq))
+}
+
+/// Pin a time-spaced `1,648 B` active-peaks-only checkpoint into `CheckpointRing` (permissionless!).
+#[inline(never)]
+pub fn pin_checkpoint_ring(
+    program_id: &Address,
+    pool_acc: &AccountView,
+    cfg_acc: &AccountView,
+    ckpt_acc: &mut AccountView,
+) -> Result<u32, ProgramError> {
+    if !pool_acc.owned_by(program_id) || !ckpt_acc.owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+    let pd = pool_acc.try_borrow()?;
+    if pd.len() != MASP_POOL_SIZE || pd[0..8] != MAGIC_POOL {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+    let epoch = read_u32_le(&pd, 8);
+    let pool_bump = pd[12];
+    let sealed_count = pd[14];
+    let live_next_seq = read_u32_le(&pd, 16);
+    let ep_b = epoch.to_le_bytes();
+    check_pda(program_id, pool_acc, &[b"audren_masp", &ep_b, &[pool_bump]])?;
+
+    let cfg = read_pool_config(program_id, cfg_acc, epoch)?;
+    let now_slot = Clock::get()?.slot;
+
+    let ckpt_bump = {
+        let cd = ckpt_acc.try_borrow()?;
+        if cd.len() != CHECKPOINT_RING_SIZE || cd[0..8] != MAGIC_CKPT || read_u32_le(&cd, 8) != epoch {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        cd[12]
+    };
+    check_pda(program_id, ckpt_acc, &[b"audren_ckpt", &ep_b, &[ckpt_bump]])?;
+
+    let mut cd = ckpt_acc.try_borrow_mut()?;
+    let head = cd[13] as usize;
+    let count = cd[14] as usize;
+    let last_pin_slot = read_u64_le(&cd, 16);
+    if count > 0 && now_slot < last_pin_slot.saturating_add(cfg.min_ckpt_interval_slots) {
+        return Err(ProgramError::Custom(ERR_CKPT_TOO_SOON));
+    }
+    if head >= CKPT_RING_CAP {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    }
+
+    let off = CKPT_RING_HDR + head * ACTIVE_CKPT_SIZE;
+    cd[off..off + ACTIVE_CKPT_HDR].fill(0);
+    cd[off..off + 4].copy_from_slice(&live_next_seq.to_le_bytes());
+    cd[off + 4..off + 12].copy_from_slice(&now_slot.to_le_bytes());
+    cd[off + 12] = sealed_count;
+    cd[off + 13..off + 13 + MERKLE_DEPTH_4ARY].copy_from_slice(&pd[20..20 + MERKLE_DEPTH_4ARY]);
+    let bp_base = off + ACTIVE_CKPT_HDR;
+    cd[bp_base..bp_base + ACTIVE_SLOTS * 4].copy_from_slice(&pd[MASP_ACT_BP_OFF..MASP_ACT_BP_OFF + ACTIVE_SLOTS * 4]);
+    let rt_base = bp_base + ACTIVE_SLOTS * 4;
+    let pool_act_rt_off = MASP_ROOTS_OFF + 212 * 32;
+    cd[rt_base..rt_base + ACTIVE_SLOTS * 32].copy_from_slice(&pd[pool_act_rt_off..pool_act_rt_off + ACTIVE_SLOTS * 32]);
+
+    cd[13] = ((head + 1) % CKPT_RING_CAP) as u8;
+    if count < CKPT_RING_CAP {
+        cd[14] = (count + 1) as u8;
+    }
+    cd[16..24].copy_from_slice(&now_slot.to_le_bytes());
+    Ok(live_next_seq)
 }
 
 /// Append ONE note commitment `cm` into `MaspPool` (`O(1)` `<= 1` Poseidon2 hash!) and push into Dual-Ring `RootHistory`!
@@ -1300,10 +1503,14 @@ pub fn transfer_native_from_vault(
     Ok(())
 }
 
-/// Record verified asset inflow into `AssetVault` rolling window (`M-3`: makes VaultGuard track NET outflow,
-/// defeating deposit+exit cycling griefing DoS!).
+/// Enforce optional per-asset `vault_tvl_cap` (when `enforce_tvl_cap = true`), increment `tracked_tvl`,
+/// and record verified inflow into `AssetVault` rolling window (`M-3`: VaultGuard tracks NET outflow!).
 #[inline(never)]
-pub fn record_vault_inflow(vault_acc: &mut AccountView, inflow: u64) -> ProgramResult {
+pub fn record_vault_inflow_and_tvl(
+    vault_acc: &mut AccountView,
+    inflow: u64,
+    enforce_tvl_cap: bool,
+) -> ProgramResult {
     if inflow == 0 {
         return Ok(());
     }
@@ -1311,6 +1518,19 @@ pub fn record_vault_inflow(vault_acc: &mut AccountView, inflow: u64) -> ProgramR
     if v.len() != ASSET_VAULT_SIZE || v[0..8] != MAGIC_VAULT {
         return Err(ProgramError::Custom(ERR_BAD_MAGIC));
     }
+    let tvl_cap = read_u64_le(&v, 192);
+    let tracked_tvl = read_u64_le(&v, 200);
+    let next_tvl = if enforce_tvl_cap {
+        let nt = tracked_tvl.checked_add(inflow).ok_or(ProgramError::Custom(ERR_TVL_CAP))?;
+        if tvl_cap > 0 && nt > tvl_cap {
+            return Err(ProgramError::Custom(ERR_TVL_CAP));
+        }
+        nt
+    } else {
+        tracked_tvl.saturating_add(inflow)
+    };
+    v[200..208].copy_from_slice(&next_tvl.to_le_bytes());
+
     if v[24] == 0 {
         return Ok(());
     }
@@ -1331,10 +1551,9 @@ pub fn record_vault_inflow(vault_acc: &mut AccountView, inflow: u64) -> ProgramR
     Ok(())
 }
 
-/// Enforce single-TX cap (`outflow <= max_single`) AND Dual-Cap rolling window (`M-3` + `N-3` + `N-5` fix!):
+/// Enforce single-TX cap (`outflow <= max_single`) AND Dual-Cap rolling window AND decrement `tracked_tvl`!
 /// 1. **Net Outflow Cap:** `win_out - win_in <= max_out` (defeats honest deposit+exit cycling DoS!), AND
-/// 2. **Hard Gross Outflow Ceiling:** `win_out <= 4 * max_out` using overflow-proof `u128` math
-///    (strictly bounds worst-case vault drain even during heavy third-party deposit inflow windows!).
+/// 2. **Hard Gross Outflow Ceiling:** `win_out <= 4 * max_out` using overflow-proof `u128` math.
 #[inline(never)]
 pub fn check_and_record_vault_guard(vault_acc: &mut AccountView, outflow: u64) -> ProgramResult {
     if outflow == 0 {
@@ -1344,38 +1563,38 @@ pub fn check_and_record_vault_guard(vault_acc: &mut AccountView, outflow: u64) -
     if v.len() != ASSET_VAULT_SIZE || v[0..8] != MAGIC_VAULT {
         return Err(ProgramError::Custom(ERR_BAD_MAGIC));
     }
-    if v[24] == 0 {
-        return Ok(());
+    if v[24] != 0 {
+        let max_out = read_u64_le(&v, 136);
+        let max_single = read_u64_le(&v, 144);
+        let win_slots = read_u64_le(&v, 152);
+        if outflow > max_single {
+            return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
+        }
+        let now_slot = Clock::get()?.slot;
+        let mut win_start = read_u64_le(&v, 160);
+        let mut win_out = read_u64_le(&v, 168);
+        let mut win_in = read_u64_le(&v, 176);
+        if now_slot >= win_start.saturating_add(win_slots) {
+            win_start = now_slot;
+            win_out = 0;
+            win_in = 0;
+        }
+        let next_out_128 = (win_out as u128) + (outflow as u128);
+        let max_gross_128 = (max_out as u128) * 4u128;
+        if next_out_128 > max_gross_128 {
+            return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
+        }
+        let net_out_128 = next_out_128.saturating_sub(win_in as u128);
+        if net_out_128 > (max_out as u128) {
+            return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
+        }
+        let next_out = next_out_128 as u64;
+        v[160..168].copy_from_slice(&win_start.to_le_bytes());
+        v[168..176].copy_from_slice(&next_out.to_le_bytes());
+        v[176..184].copy_from_slice(&win_in.to_le_bytes());
     }
-    let max_out = read_u64_le(&v, 136);
-    let max_single = read_u64_le(&v, 144);
-    let win_slots = read_u64_le(&v, 152);
-    if outflow > max_single {
-        return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
-    }
-    let now_slot = Clock::get()?.slot;
-    let mut win_start = read_u64_le(&v, 160);
-    let mut win_out = read_u64_le(&v, 168);
-    let mut win_in = read_u64_le(&v, 176);
-    if now_slot >= win_start.saturating_add(win_slots) {
-        win_start = now_slot;
-        win_out = 0;
-        win_in = 0;
-    }
-    let next_out_128 = (win_out as u128) + (outflow as u128);
-    let max_gross_128 = (max_out as u128) * 4u128;
-    if next_out_128 > max_gross_128 {
-        return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
-    }
-    let net_out_128 = next_out_128.saturating_sub(win_in as u128);
-    if net_out_128 > (max_out as u128) {
-        return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
-    }
-    // Since `max_out <= MAX_GUARD_NET_OUTFLOW (u64::MAX / 4)`, `next_out_128 <= 4 * max_out <= u64::MAX` exactly!
-    let next_out = next_out_128 as u64;
-    v[160..168].copy_from_slice(&win_start.to_le_bytes());
-    v[168..176].copy_from_slice(&next_out.to_le_bytes());
-    v[176..184].copy_from_slice(&win_in.to_le_bytes());
+    let tracked_tvl = read_u64_le(&v, 200).saturating_sub(outflow);
+    v[200..208].copy_from_slice(&tracked_tvl.to_le_bytes());
     Ok(())
 }
 
@@ -1389,6 +1608,9 @@ pub struct VaultMeta {
     pub tok_prog_key: [u8; 32],
     pub canon_vault_key: [u8; 32],
     pub min_deposit_amount: u64,
+    pub vault_tvl_cap: u64,
+    pub tracked_tvl: u64,
+    pub deposit_attester: [u8; 32],
 }
 
 #[inline(never)]
@@ -1412,9 +1634,11 @@ pub fn read_asset_vault(program_id: &Address, vault_acc: &AccountView, expected_
     let mut mint_key = [0u8; 32];
     let mut tok_prog_key = [0u8; 32];
     let mut canon_vault_key = [0u8; 32];
+    let mut deposit_attester = [0u8; 32];
     mint_key.copy_from_slice(&v[32..64]);
     tok_prog_key.copy_from_slice(&v[64..96]);
     canon_vault_key.copy_from_slice(&v[96..128]);
+    deposit_attester.copy_from_slice(&v[208..240]);
     Ok(VaultMeta {
         epoch,
         asset_id: [Kb(a0), Kb(a1)],
@@ -1425,10 +1649,14 @@ pub fn read_asset_vault(program_id: &Address, vault_acc: &AccountView, expected_
         tok_prog_key,
         canon_vault_key,
         min_deposit_amount: read_u64_le(&v, 128),
+        vault_tvl_cap: read_u64_le(&v, 192),
+        tracked_tvl: read_u64_le(&v, 200),
+        deposit_attester,
     })
 }
 
-/// Append one `44 B` encrypted memo + `3 B` 24-bit view tag into the STRICTLY SEQUENTIAL active `CompactMemoPage`!
+/// Append one `55 B` encrypted memo (carrying 88-bit encrypted `inv_ref`!) + `3 B` 24-bit view tag
+/// into the STRICTLY SEQUENTIAL active `CompactMemoPage` (`0` wasted padding bytes in `64 B` entry)!
 /// Enforces `page_id == cfg.active_memo_page` and canonical PDA, and auto-advances `cfg.active_memo_page` when full (`128`)!
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1440,9 +1668,9 @@ pub fn append_compact_memo(
     global_pos: u32,
     flags: u8,
     view_tag: &[u8; VIEW_TAG_BYTES],
-    payload_44: &[u8],
+    payload_55: &[u8],
 ) -> ProgramResult {
-    if !page_acc.owned_by(program_id) || payload_44.len() != SELF_BACKUP_BYTES {
+    if !page_acc.owned_by(program_id) || payload_55.len() != SELF_BACKUP_BYTES {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let active_page = {
@@ -1473,12 +1701,11 @@ pub fn append_compact_memo(
             return Err(ProgramError::Custom(ERR_MEMO_FULL));
         }
         let off = COMPACT_MEMO_HDR + count * COMPACT_MEMO_ENTRY;
-        d[off..off + COMPACT_MEMO_ENTRY].fill(0);
         d[off] = 0;
         d[off + 1..off + 5].copy_from_slice(&global_pos.to_le_bytes());
         d[off + 5] = flags;
         d[off + 6..off + 9].copy_from_slice(view_tag);
-        d[off + 20..off + 20 + SELF_BACKUP_BYTES].copy_from_slice(payload_44);
+        d[off + 9..off + 9 + SELF_BACKUP_BYTES].copy_from_slice(payload_55);
         let nc = count + 1;
         d[16..18].copy_from_slice(&(nc as u16).to_le_bytes());
         nc

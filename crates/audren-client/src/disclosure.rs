@@ -5,14 +5,14 @@
 //!   SelfBackup deposits/changes with ZERO `spend_sk` spend capability).
 //! - **Mode 3:** **Post-Quantum ZK Proof Permissions (`audren-permission/v2`)** — proves live or historical
 //!   unspent shielded holdings `>= threshold` for any SPL/T22/SOL asset WITHOUT revealing exact balance or
-//!   note secrets, using a real 100% Perfect-ZK `SmallWood+GKR` proof (`SUITE_1IN_UNION` or `SUITE_2IN_COMPACT`)
+//!   note secrets, using a real 100% Perfect-ZK zero-conjecture `SmallWood+GKR` proof (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`)
 //!   bound to a deterministic `challenge` PLUS Depth-30 `ImtShard` non-membership witnesses — supporting all 10
 //!   permission modes (`one-time`, `expiring`, `scheduled`, `historical`, `recurring`, `limited uses`,
 //!   `recipient-specific`, `purpose-specific`, `revocable`, `ongoing`) in **0 Solana transactions**!
 
 use std::collections::{HashMap, HashSet};
 
-use audren_core::{SUITE_1IN_UNION, SUITE_2IN_COMPACT};
+use audren_core::{INV_REF_LEN, SUITE_1IN_UNION, SUITE_2IN_UNION};
 use audren_prover::{
     derive_asset_id, digest_from_bytes, digest_to_bytes, hash_note_u64, prove_mode3_permission,
     sha256_slices, verify_mode3_permission, AudrenInputWitness, AudrenVerifyScratch, Digest,
@@ -36,6 +36,7 @@ pub struct PaymentReceipt {
     pub rho: [u8; 32],
     pub amount: u64,
     pub mint: [u8; 32],
+    pub inv_ref: [u8; INV_REF_LEN],
     pub commitment: [u8; 32],
 }
 
@@ -48,6 +49,18 @@ impl PaymentReceipt {
         amount: u64,
         mint: [u8; 32],
     ) -> Self {
+        Self::build_with_ref(epoch, global_pos, owner_pk, rho, amount, mint, [0u8; INV_REF_LEN])
+    }
+
+    pub fn build_with_ref(
+        epoch: u32,
+        global_pos: u32,
+        owner_pk: &Digest,
+        rho: &Digest,
+        amount: u64,
+        mint: [u8; 32],
+        inv_ref: [u8; INV_REF_LEN],
+    ) -> Self {
         let asset_id = derive_asset_id(&mint);
         let cm = hash_note_u64(owner_pk, rho, amount, asset_id);
         Self {
@@ -57,6 +70,7 @@ impl PaymentReceipt {
             rho: digest_to_bytes(rho),
             amount,
             mint,
+            inv_ref,
             commitment: digest_to_bytes(&cm),
         }
     }
@@ -244,7 +258,7 @@ pub struct ThresholdBalanceProof {
     pub challenge: [u8; 32],
 }
 
-/// Generate a Mode 3 PQ ZK Threshold Balance Proof (`SUITE_1IN_UNION` for 1 note, `SUITE_2IN_COMPACT` for 2 notes)
+/// Generate a Mode 3 PQ ZK Threshold Balance Proof (`SUITE_1IN_UNION` for 1 note, `SUITE_2IN_UNION` for 2 notes)
 /// paired with live Depth-30 `ImtShard` non-membership witnesses!
 #[allow(clippy::too_many_arguments)]
 pub fn generate_mode3_threshold_proof(
@@ -267,7 +281,7 @@ pub fn generate_mode3_threshold_proof(
     }
     let has_in2 = in2.is_some();
     let asset_id = in1.asset_id;
-    let suite_id = if has_in2 { SUITE_2IN_COMPACT } else { SUITE_1IN_UNION };
+    let suite_id = if has_in2 { SUITE_2IN_UNION } else { SUITE_1IN_UNION };
     let (proof, nf1, nf2, cm_rem) = prove_mode3_permission(
         audren_prover::HostSha256,
         suite_id,
@@ -623,8 +637,8 @@ mod tests {
         for i in 0u8..16 {
             imt.insert(HostSha256, &sha256_slices(&[b"spent|", &[i]])).unwrap();
         }
-        let in1 = forest.witness_for(w.spend_sk(), rho, 15_000_000_000, asset, gp);
-        let nf1 = digest_to_bytes(&audren_prover::hash_nullifier(&w.spend_sk(), &rho, gp));
+        let in1 = forest.witness_for(w.spend_sk(), w.nk(), rho, 15_000_000_000, asset, gp);
+        let nf1 = digest_to_bytes(&audren_prover::hash_nullifier(&w.nk(), &rho, gp));
         let shard1 = nf1[0];
         let s0 = make_snap(100, 0, &forest, &imt, &[shard1]);
 

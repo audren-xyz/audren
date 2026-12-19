@@ -8,14 +8,16 @@
 use std::collections::HashMap;
 
 use audren_core::{
-    ACTIVE_SLOTS, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
+    ACTIVE_CKPT_HDR, ACTIVE_CKPT_SIZE, ACTIVE_SLOTS, ASSET_VAULT_SIZE, CARD_ACCOUNT_SIZE,
+    CHECKPOINT_RING_SIZE, CKPT_RING_CAP, CKPT_RING_HDR, COMPACT_MEMO_CAP, COMPACT_MEMO_ENTRY,
     COMPACT_MEMO_HDR, COMPACT_MEMO_PAGE_SIZE, CT_PAGE_HDR, CT_PAGE_SIZE, CT_REC_HDR,
     DEFI_TICKET_SIZE, FOREST_SUBTREES, IMT_DEPTH, IMT_SHARD_SIZE, KEM_MODE_XWING, LEAF_PAGE_CAP,
-    LEAF_PAGE_HDR, LEAF_PAGE_SIZE, MAGIC_CARD, MAGIC_CARD_CLOSED, MAGIC_CFG, MAGIC_CMP, MAGIC_CTP,
-    MAGIC_DIR, MAGIC_IMT, MAGIC_LEAF, MAGIC_NF_PAGE, MAGIC_POOL, MAGIC_TKT, MAGIC_VAULT,
-    MASP_ACT_BP_OFF, MASP_POOL_SIZE, MASP_ROOTS_OFF, MERKLE_DEPTH_4ARY, NF_PAGE_CAP, NF_PAGE_HDR,
-    NF_PAGE_SIZE, POOL_CONFIG_SIZE, SELF_BACKUP_LEN,
-    STEALTH_DIR_HDR, STEALTH_DIR_SIZE, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, XWING_PK_LEN,
+    LEAF_PAGE_HDR, LEAF_PAGE_SIZE, MAGIC_CARD, MAGIC_CARD_CLOSED, MAGIC_CFG, MAGIC_CKPT,
+    MAGIC_CMP, MAGIC_CTP, MAGIC_DIR, MAGIC_IMT, MAGIC_LEAF, MAGIC_NF_PAGE, MAGIC_POOL,
+    MAGIC_PROOF_STATE, MAGIC_TKT, MAGIC_VAULT, MASP_ACT_BP_OFF, MASP_POOL_SIZE, MASP_ROOTS_OFF,
+    MERKLE_DEPTH_4ARY, NF_PAGE_CAP, NF_PAGE_HDR, NF_PAGE_SIZE, POOL_CONFIG_SIZE, PROOF_STATE_SIZE,
+    SELF_BACKUP_LEN, STEALTH_DIR_HDR, STEALTH_DIR_SIZE, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN,
+    XWING_PK_LEN,
 };
 use audren_prover::{
     digest_from_bytes, digest_to_bytes, hash_imt_leaf, hash_imt_node, imt_active_depth,
@@ -44,7 +46,6 @@ pub struct ParsedPoolConfig {
     pub epoch: u32,
     pub cfg_bump: u8,
     pub paused: u8,
-    pub allow_compact_suite: bool,
     pub timelock_delay_slots: u64,
     pub timelock_eta_slot: u64,
     pub authority: [u8; 32],
@@ -53,6 +54,7 @@ pub struct ParsedPoolConfig {
     pub pending_action_hash: [u8; 32],
     pub active_memo_page: u32,
     pub active_ct_page: u32,
+    pub min_ckpt_interval_slots: u64,
 }
 
 impl ParsedPoolConfig {
@@ -64,7 +66,6 @@ impl ParsedPoolConfig {
             epoch: r_u32(data, 8),
             cfg_bump: data[12],
             paused: data[13],
-            allow_compact_suite: data[14] != 0,
             timelock_delay_slots: r_u64(data, 16),
             timelock_eta_slot: r_u64(data, 24),
             authority: data[32..64].try_into().unwrap(),
@@ -73,6 +74,98 @@ impl ParsedPoolConfig {
             pending_action_hash: data[128..160].try_into().unwrap(),
             active_memo_page: r_u32(data, 160),
             active_ct_page: r_u32(data, 164),
+            min_ckpt_interval_slots: r_u64(data, 168),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCheckpointSlot {
+    pub seq: u32,
+    pub slot: u64,
+    pub sealed_count: u8,
+    pub digits: [u8; MERKLE_DEPTH_4ARY],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCheckpointRing {
+    pub epoch: u32,
+    pub bump: u8,
+    pub head: u8,
+    pub count: u8,
+    pub last_pin_slot: u64,
+    pub entries: Vec<ParsedCheckpointSlot>,
+}
+
+impl ParsedCheckpointRing {
+    pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
+        if data.len() != CHECKPOINT_RING_SIZE || data[0..8] != MAGIC_CKPT {
+            return Err("invalid CheckpointRing");
+        }
+        let count = data[14] as usize;
+        if count > CKPT_RING_CAP {
+            return Err("invalid CheckpointRing count");
+        }
+        let mut entries = Vec::with_capacity(count);
+        for i in 0..count {
+            let off = CKPT_RING_HDR + i * ACTIVE_CKPT_SIZE;
+            let mut digits = [0u8; MERKLE_DEPTH_4ARY];
+            digits.copy_from_slice(&data[off + 13..off + 13 + MERKLE_DEPTH_4ARY]);
+            entries.push(ParsedCheckpointSlot {
+                seq: r_u32(data, off),
+                slot: r_u64(data, off + 4),
+                sealed_count: data[off + 12],
+                digits,
+            });
+            let _ = ACTIVE_CKPT_HDR;
+        }
+        Ok(Self {
+            epoch: r_u32(data, 8),
+            bump: data[12],
+            head: data[13],
+            count: data[14],
+            last_pin_slot: r_u64(data, 16),
+            entries,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedProofStateHeader {
+    pub epoch: u32,
+    pub suite_id: u8,
+    pub flags: u8,
+    pub ext_flags: u8,
+    pub bump: u8,
+    pub expiry_slot: u64,
+    pub pub_amount: u64,
+    pub relayer_fee: u64,
+    pub payer: [u8; 32],
+    pub proof_hash: [u8; 32],
+    pub nf1: [u8; 32],
+    pub nf2: [u8; 32],
+    pub nonce: u64,
+}
+
+impl ParsedProofStateHeader {
+    pub fn parse(data: &[u8]) -> Result<Self, &'static str> {
+        if data.len() != PROOF_STATE_SIZE || data[0..8] != MAGIC_PROOF_STATE {
+            return Err("invalid ProofState");
+        }
+        Ok(Self {
+            epoch: r_u32(data, 8),
+            suite_id: data[12],
+            flags: data[13],
+            ext_flags: data[14],
+            bump: data[15],
+            expiry_slot: r_u64(data, 16),
+            pub_amount: r_u64(data, 24),
+            relayer_fee: r_u64(data, 32),
+            payer: data[40..72].try_into().unwrap(),
+            proof_hash: data[72..104].try_into().unwrap(),
+            nf1: data[104..136].try_into().unwrap(),
+            nf2: data[136..168].try_into().unwrap(),
+            nonce: r_u64(data, 4272),
         })
     }
 }
@@ -193,6 +286,9 @@ pub struct ParsedAssetVault {
     pub win_start: u64,
     pub win_out: u64,
     pub win_in: u64,
+    pub vault_tvl_cap: u64,
+    pub tracked_tvl: u64,
+    pub deposit_attester: [u8; 32],
 }
 
 impl ParsedAssetVault {
@@ -222,6 +318,9 @@ impl ParsedAssetVault {
             win_start: r_u64(data, 160),
             win_out: r_u64(data, 168),
             win_in: r_u64(data, 176),
+            vault_tvl_cap: r_u64(data, 192),
+            tracked_tvl: r_u64(data, 200),
+            deposit_attester: data[208..240].try_into().unwrap(),
         })
     }
 }
@@ -521,7 +620,7 @@ impl AudrenLedgerState {
                 let flags = d[off + 5];
                 let view_tag: [u8; VIEW_TAG_LEN] = d[off + 6..off + 9].try_into().unwrap();
                 let payload: [u8; SELF_BACKUP_LEN] =
-                    d[off + 20..off + 20 + SELF_BACKUP_LEN].try_into().unwrap();
+                    d[off + 9..off + 9 + SELF_BACKUP_LEN].try_into().unwrap();
                 memos.push(CompactMemoEntry { global_pos, flags, view_tag, payload });
             }
         }

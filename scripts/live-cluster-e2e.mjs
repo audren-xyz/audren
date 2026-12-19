@@ -6,15 +6,18 @@
  * (`0 B` trusted setup) and live Audren Gateway endpoints:
  *   1. Cluster Epoch 0 + Gateway health/info readiness verification
  *   2. 0x03 DepositMasp (1-TX real Native SOL into Epoch 0 MASP Forest) + pure-`gMA` recovery
- *   3. 0x04 SpendMasp (`SUITE_1IN_UNION` default 0-conjecture) + X-Wing first-contact mail to Bob
+ *   3. 0x16 PinCheckpoint (permissionless CheckpointRing snapshot)
+ *   4. 0x04 SpendMasp (`SUITE_1IN_UNION` zero-conjecture) + 1,166 B X-Wing first-contact mail w/ encrypted `inv_ref`
  *      (relayed through live Gateway `/v1/relay/vault` when `--gateway-url` is supplied, or direct!)
- *   4. 0x04 SpendMasp (`SUITE_1IN_COMPACT` express) + 44 B Contact Channel repeat payment to Bob
- *   5. 0x04 SpendMasp (`SUITE_2IN_COMPACT` 2-in merge) — Bob merges both notes & exits back cleanly
- *   6. Everyday Spending Card: 0x0C InitSpendingCard -> 0x0F CardPay (1-TX today!) ->
+ *      + Watch-Only `FullViewingKey` (`audfvk1…`) & Merchant `IncomingViewingKey` (`audivk1…`) recovery check
+ *   5. 0x04 SpendMasp (`SUITE_1IN_UNION`) + 55 B Contact Channel repeat payment w/ encrypted `inv_ref` to Bob
+ *   6. 2-Stage Resumable `0x13 StartResumableSpend` -> `0x14 FinishResumableSpend` (`SUITE_2IN_UNION` 2-in merge)
+ *      — Bob merges BOTH notes & exits cleanly back to payer (auto-closing `ProofState` & `ProofBuf`!)
+ *   7. Everyday Spending Card: 0x0C InitSpendingCard -> 0x0F CardPay (1-TX today!) ->
  *      0x11 CardReclaim (576 B cold-seed reclaim + permanent 16 B `AUDRCDCL` tombstone check)
- *   7. Optional (`--with-jupiter-swap` on Mainnet): Live 2-TX Private Jupiter Swap (`0x0D` + `0x0E`)
- *      from Private USDC -> Private WSOL with zero dust + pure-`gMA` output recovery
- *   8. Zero-TX Mode 3 Proof Permission verified against live on-chain `MaspPool` + IMT shards
+ *   8. Optional (`--with-jupiter-swap` on Mainnet): Live 2-TX Private Jupiter Swap (`0x0D` + `0x0E`)
+ *      from Private USDC -> Private WSOL with zero dust + watch-only FVK & cold-seed output recovery
+ *   9. Zero-TX Mode 3 Proof Permission verified against live on-chain `MaspPool` + IMT shards
  *
  * Credentials strictly via env vars (NEVER hardcoded):
  *   DEVNET_RPC_URL / MAINNET_RPC_URL
@@ -38,9 +41,8 @@ import {
   MAGIC,
   PermissionProofVerifier,
   SPEND_FLAGS,
-  SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
   SolanaRpcClient,
   TKT_FLAGS,
   SPL_TOKEN_PROGRAM_ID,
@@ -56,10 +58,12 @@ import {
   buildSetComputeUnitPriceIx,
   buildSystemTransferIx,
   bytesToBase64,
+  bytesToHex,
   computeForestSnapshotHash,
   computeSpendCtx,
   computeTicketOpenCtx,
   createEd25519Signer,
+  decodeInvRefUtf8,
   deriveAssetId,
   deriveDefiEphemeralRandom,
   digestEqual,
@@ -71,15 +75,20 @@ import {
   ixCardPay,
   ixCardReclaim,
   ixDepositMasp,
+  ixFinishResumableSpend,
   ixInitSpendingCard,
   ixOpenDefiEscrow,
+  ixPinCheckpoint,
   ixRegisterAssetVault,
   ixSettleDefiEscrow,
   ixSpendMasp,
+  ixStartResumableSpend,
   ixWriteProofChunk,
   maspPoolPda,
   normalizeRouterAccountsForHash,
   proofBufPda,
+  scanLedgerWithFvk,
+  scanLedgerWithIvk,
   sealSelfBackupRandom,
   sendStealthXwingRandom,
 } from "../packages/sdk/dist/index.js";
@@ -214,7 +223,7 @@ async function syncLedger() {
 // ---------------------------------------------------------------------------
 const initialLedger = await syncLedger();
 console.log(
-  `[INFO] Cluster ${cluster} Epoch ${epoch}: nextSeq=${initialLedger.pool.nextSeq}, nfCount=${initialLedger.pool.nfCount}, allowCompact=${initialLedger.config.allowCompactSuite}`,
+  `[INFO] Cluster ${cluster} Epoch ${epoch}: nextSeq=${initialLedger.pool.nextSeq}, nfCount=${initialLedger.pool.nfCount}, checkpoints=${initialLedger.checkpointRing?.entries.length ?? 0}`,
 );
 let gwInfo = null;
 if (gw) {
@@ -237,7 +246,7 @@ const solVaultAddr = assetVaultPda(programId, epoch, solAssetId).address;
 // 2. 0x03 DepositMasp (Native SOL) + Pure-gMA Recovery
 // ---------------------------------------------------------------------------
 const depositAmt = isMainnet ? 12_000_000n : 20_000_000n;
-const depSb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, depositAmt, solAssetId);
+const depSb = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, depositAmt, solAssetId, "DEP-E2E");
 const depIx = ixDepositMasp({
   programId,
   depositor: payer.publicKey,
@@ -247,16 +256,31 @@ const depIx = ixDepositMasp({
   ownerPk: alice.ownerPk,
   rho: depSb.rho,
   leafPageId: initialLedger.pool.nextSeq >>> 8,
-  sb44: {
+  sb55: {
     viewTag: depSb.viewTag,
-    backup44: depSb.backup44,
+    backup55: depSb.backup55,
     memoPageId: initialLedger.config.activeMemoPage,
   },
 });
 const depRes = await sendLegacy([depIx], [], 200_000);
-record("1. 0x03 DepositMasp (Native SOL, 1-TX)", depRes.sig, {
+record("1. 0x03 DepositMasp (Native SOL, 1-TX + 55 B SelfBackup)", depRes.sig, {
   detail: `${Number(depositAmt) / 1e9} SOL -> MaspPool Epoch ${epoch}`,
 });
+
+// Permissionless 0x16 PinCheckpoint (may return CheckpointTooSoon 7146 if pinned recently — handle gracefully!)
+try {
+  const ckptRes = await sendV1([ixPinCheckpoint({ programId, epoch })], 50_000);
+  record("1b. 0x16 PinCheckpoint (Permissionless CheckpointRing)", ckptRes.sig, {
+    detail: `pinned active-peaks snapshot into Epoch ${epoch} CheckpointRing`,
+  });
+} catch (ckptErr) {
+  const msg = String(ckptErr?.message ?? ckptErr);
+  if (msg.includes("0x1bea") || msg.includes("7146")) {
+    console.log("[INFO] 0x16 PinCheckpoint skipped: fresh checkpoint already pinned within min_ckpt_interval_slots");
+  } else {
+    throw ckptErr;
+  }
+}
 
 const ledgerAfterDep = await syncLedger();
 const aliceRec1 = alice.recoverFromLedger(ledgerAfterDep);
@@ -264,28 +288,30 @@ const aliceNote1 = aliceRec1.unspent.find(
   (n) => n.amount === depositAmt && n.assetId[0] === solAssetId[0] && n.assetId[1] === solAssetId[1],
 );
 assert.ok(aliceNote1, "Alice MUST recover her freshly deposited Native SOL note purely from gMA!");
+assert.equal(decodeInvRefUtf8(aliceNote1.invRef), "DEP-E2E", "Alice MUST decrypt 88-bit invRef from 55 B SelfBackup!");
 
 // ---------------------------------------------------------------------------
-// 3. 0x04 SpendMasp (SUITE_1IN_UNION default) + 1,155 B X-Wing Mail to Bob
+// 3. 0x04 SpendMasp (SUITE_1IN_UNION zero-conjecture) + 1,166 B X-Wing Mail to Bob
 // ---------------------------------------------------------------------------
 const payBob1Amt = depositAmt / 3n;
 let gwFee1 = 0n;
 let gwQuote1 = null;
 if (gw && gwInfo) {
-  gwQuote1 = await gw.quote({ operation: "spend", mint: WSOL_MINT, hasXwing: true });
+  gwQuote1 = await gw.quote({ operation: "spend", mint: WSOL_MINT, suiteId: SUITE_1IN_UNION, hasXwing: true });
   gwFee1 = BigInt(gwQuote1.totalFeeAtomic);
   if (gwFee1 + payBob1Amt >= aliceNote1.amount) gwFee1 = 0n;
 }
 const useGw1 = Boolean(gw && gwInfo && gwQuote1 && gwFee1 > 0n);
 const chg1Amt = aliceNote1.amount - payBob1Amt - (useGw1 ? gwFee1 : 0n);
 
-const chg1Sb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, chg1Amt, solAssetId);
-const bobMail = sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, payBob1Amt, solAssetId);
+const chg1Sb = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, chg1Amt, solAssetId);
+const bobMail = sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, payBob1Amt, solAssetId, "INV-XW-01");
 const aliceChanToBob = bobMail.channel;
 
 const imtWit1 = ledgerAfterDep.imt.buildWitness(aliceNote1.nullifierBytes);
 const fProof1 = ledgerAfterDep.forest.witnessFor(
   alice.spendSk,
+  alice.nk,
   aliceNote1.rho,
   aliceNote1.amount,
   aliceNote1.assetId,
@@ -294,7 +320,7 @@ const fProof1 = ledgerAfterDep.forest.witnessFor(
 const flags1 =
   SPEND_FLAGS.HAS_CHG |
   SPEND_FLAGS.HAS_BOB |
-  SPEND_FLAGS.HAS_SB44 |
+  SPEND_FLAGS.HAS_SB55 |
   SPEND_FLAGS.HAS_BOB_XWING |
   (useGw1 ? SPEND_FLAGS.BOUND_RELAYER : 0);
 const domainCtx1 = computeSpendCtx({
@@ -307,8 +333,8 @@ const domainCtx1 = computeSpendCtx({
   relayerFee: useGw1 ? gwFee1 : 0n,
   feeDest: useGw1 ? gwQuote1.feeDest : undefined,
   assetVault: useGw1 ? solVaultAddr : undefined,
-  sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
-  bobXwing: bobMail.mail1155,
+  sb55: { viewTag: chg1Sb.viewTag, backup55: chg1Sb.backup55 },
+  bobXwing: bobMail.mail1166,
   boundRelayer: useGw1 ? gwInfo.feePayer : undefined,
 });
 
@@ -351,8 +377,8 @@ if (useGw1) {
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAssetId,
     feeDest: gwQuote1.feeDest,
-    sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
-    bobXwing: bobMail.mail1155,
+    sb55: { viewTag: chg1Sb.viewTag, backup55: chg1Sb.backup55 },
+    bobXwing: bobMail.mail1166,
     memoPage1: ledgerAfterDep.config.activeMemoPage,
     ctPage: ledgerAfterDep.config.activeCtPage,
     proofBuf: { address: placeholderBuf, autoClose: true },
@@ -387,8 +413,8 @@ if (useGw1) {
     cmBob: bobMail.cm,
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAssetId,
-    sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
-    bobXwing: bobMail.mail1155,
+    sb55: { viewTag: chg1Sb.viewTag, backup55: chg1Sb.backup55 },
+    bobXwing: bobMail.mail1166,
     memoPage1: ledgerAfterDep.config.activeMemoPage,
     ctPage: ledgerAfterDep.config.activeCtPage,
     proofBuf: { address: up1.pbuf, autoClose: true },
@@ -397,7 +423,7 @@ if (useGw1) {
   const res1 = await sendLegacy([spendIxDirect], [], 1_400_000);
   sigUnion = res1.sig;
 }
-record(`2. 0x04 SpendMasp (SUITE_1IN_UNION + X-Wing Mail, ${useGw1 ? "Gateway" : "Direct"})`, sigUnion, {
+record(`2. 0x04 SpendMasp (SUITE_1IN_UNION + 1,166 B X-Wing Mail, ${useGw1 ? "Gateway" : "Direct"})`, sigUnion, {
   detail: `${proofUnion.proofBytes.length} B proof in ${unionMs} ms, Bob=${Number(payBob1Amt) / 1e9} SOL`,
 });
 
@@ -406,133 +432,170 @@ const aliceRec2 = alice.recoverFromLedger(ledgerAfterUnion);
 const bobRec1 = bob.recoverFromLedger(ledgerAfterUnion);
 const aliceChgNote = aliceRec2.unspent.find((n) => digestEqual(n.cm, chg1Sb.cm));
 const bobNote1 = bobRec1.unspent.find((n) => digestEqual(n.cm, bobMail.cm));
-assert.ok(aliceChgNote, "Alice MUST recover her 44 B SelfBackup change via pure gMA!");
-assert.ok(bobNote1, "Bob MUST recover his 1,155 B X-Wing first-contact mail purely from seed + gMA!");
+assert.ok(aliceChgNote, "Alice MUST recover her 55 B SelfBackup change via pure gMA!");
+assert.ok(bobNote1, "Bob MUST recover his 1,166 B X-Wing first-contact mail purely from seed + gMA!");
+assert.equal(decodeInvRefUtf8(bobNote1.invRef), "INV-XW-01", "Bob MUST decrypt 88-bit invRef from X-Wing mail!");
 assert.equal(bobRec1.incomingChannels.length, 1, "Bob MUST auto-discover the incoming Contact Channel!");
 
-// ---------------------------------------------------------------------------
-// 4. 0x04 SpendMasp (SUITE_1IN_COMPACT) + 44 B Contact Channel Repeat Payment to Bob!
-// ---------------------------------------------------------------------------
-if (ledgerAfterUnion.config.allowCompactSuite) {
-  const payBob2Amt = aliceChgNote.amount;
-  const repeatPay = aliceChanToBob.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payBob2Amt, solAssetId);
-  const imtWit2 = ledgerAfterUnion.imt.buildWitness(aliceChgNote.nullifierBytes);
-  const fProof2 = ledgerAfterUnion.forest.witnessFor(
-    alice.spendSk,
-    aliceChgNote.rho,
-    aliceChgNote.amount,
-    aliceChgNote.assetId,
-    aliceChgNote.globalPos,
-  );
-  const domainCtx2 = computeSpendCtx({
-    programId,
-    epoch,
-    suiteId: SUITE_1IN_COMPACT,
-    flags: SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH44,
-    targetSeq: ledgerAfterUnion.pool.nextSeq,
-    pubAmount: 0n,
-    relayerFee: 0n,
-    bobCh44: { viewTag: repeatPay.viewTag, memo44: repeatPay.memo44 },
-  });
-  const t0Compact = Date.now();
-  const proofCompact = prover.proveSpend({
-    suiteId: SUITE_1IN_COMPACT,
-    domainCtx: domainCtx2,
-    forestRoots: ledgerAfterUnion.forest.forestRoots(),
-    forestBasePos: ledgerAfterUnion.forest.forestBasePos(),
-    in1: fProof2,
-    bobOwnerPk: bob.ownerPk,
-    bobRho: repeatPay.rho,
-    bobAmount: payBob2Amt,
-    hasBob: true,
-    pubTotal: 0n,
-    pubAsset: [0, 0],
-  });
-  const compactMs = Date.now() - t0Compact;
-  const up2 = await uploadProofDirect(proofCompact.proofBytes);
-  const spendCompactIx = ixSpendMasp({
-    programId,
-    payer: payer.publicKey,
-    epoch,
-    suiteId: SUITE_1IN_COMPACT,
-    targetSeq: ledgerAfterUnion.pool.nextSeq,
-    liveNextSeq: ledgerAfterUnion.pool.nextSeq,
-    liveNfCount: ledgerAfterUnion.pool.nfCount,
-    nf1: aliceChgNote.nullifierBytes,
-    imtWit1: imtWit2,
-    cmBob: repeatPay.cm,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    assetId: solAssetId,
-    bobCh44: { viewTag: repeatPay.viewTag, memo44: repeatPay.memo44 },
-    memoPage1: ledgerAfterUnion.config.activeMemoPage,
-    proofBuf: { address: up2.pbuf, autoClose: true },
-    proofInline: new Uint8Array(0),
-  });
-  const res2 = await sendLegacy([spendCompactIx], [], 1_300_000);
-  record("3. 0x04 SpendMasp (SUITE_1IN_COMPACT + 44 B Contact Channel)", res2.sig, {
-    detail: `${proofCompact.proofBytes.length} B proof in ${compactMs} ms, 0 B X-Wing overhead`,
-  });
+// Verify 3-tier split viewing keys (`FullViewingKey` watch-only + `IncomingViewingKey` merchant)!
+const bobFvkScan = scanLedgerWithFvk(bob.exportFvk(), ledgerAfterUnion);
+const bobIvkScan = scanLedgerWithIvk(bob.exportIvk(), ledgerAfterUnion);
+assert.equal(bobFvkScan.unspent.length, 1, "Bob watch-only FVK MUST detect 1 unspent note with zero spendSk!");
+assert.equal(bobIvkScan.incoming.length, 1, "Bob merchant IVK MUST detect 1 incoming payment + invRef!");
+assert.equal(decodeInvRefUtf8(bobIvkScan.incoming[0].invRef), "INV-XW-01");
 
-  // ---------------------------------------------------------------------------
-  // 5. 0x04 SpendMasp (SUITE_2IN_COMPACT): Bob merges BOTH notes & exits back to payer!
-  // ---------------------------------------------------------------------------
-  const ledgerAfterRepeat = await syncLedger();
-  const bobRec2 = bob.recoverFromLedger(ledgerAfterRepeat);
-  assert.equal(bobRec2.unspent.length, 2, "Bob MUST recover both first-contact + 44 B repeat notes!");
-  const [bn1, bn2] = bobRec2.unspent;
-  const exitTotal = bn1.amount + bn2.amount;
+// ---------------------------------------------------------------------------
+// 4. 0x04 SpendMasp (SUITE_1IN_UNION) + 55 B Contact Channel Repeat Payment to Bob!
+// ---------------------------------------------------------------------------
+const payBob2Amt = aliceChgNote.amount;
+const repeatPay = aliceChanToBob.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payBob2Amt, solAssetId, "INV-CH-02");
+const imtWit2 = ledgerAfterUnion.imt.buildWitness(aliceChgNote.nullifierBytes);
+const fProof2 = ledgerAfterUnion.forest.witnessFor(
+  alice.spendSk,
+  alice.nk,
+  aliceChgNote.rho,
+  aliceChgNote.amount,
+  aliceChgNote.assetId,
+  aliceChgNote.globalPos,
+);
+const domainCtx2 = computeSpendCtx({
+  programId,
+  epoch,
+  suiteId: SUITE_1IN_UNION,
+  flags: SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH55,
+  targetSeq: ledgerAfterUnion.pool.nextSeq,
+  pubAmount: 0n,
+  relayerFee: 0n,
+  bobCh55: { viewTag: repeatPay.viewTag, memo55: repeatPay.memo55 },
+});
+const t0Rep = Date.now();
+const proofRep = prover.proveSpend({
+  suiteId: SUITE_1IN_UNION,
+  domainCtx: domainCtx2,
+  forestRoots: ledgerAfterUnion.forest.forestRoots(),
+  forestBasePos: ledgerAfterUnion.forest.forestBasePos(),
+  in1: fProof2,
+  bobOwnerPk: bob.ownerPk,
+  bobRho: repeatPay.rho,
+  bobAmount: payBob2Amt,
+  hasBob: true,
+  pubTotal: 0n,
+  pubAsset: [0, 0],
+});
+const repMs = Date.now() - t0Rep;
+const up2 = await uploadProofDirect(proofRep.proofBytes);
+const spendRepIx = ixSpendMasp({
+  programId,
+  payer: payer.publicKey,
+  epoch,
+  suiteId: SUITE_1IN_UNION,
+  targetSeq: ledgerAfterUnion.pool.nextSeq,
+  liveNextSeq: ledgerAfterUnion.pool.nextSeq,
+  liveNfCount: ledgerAfterUnion.pool.nfCount,
+  nf1: aliceChgNote.nullifierBytes,
+  imtWit1: imtWit2,
+  cmBob: repeatPay.cm,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  assetId: solAssetId,
+  bobCh55: { viewTag: repeatPay.viewTag, memo55: repeatPay.memo55 },
+  memoPage1: ledgerAfterUnion.config.activeMemoPage,
+  proofBuf: { address: up2.pbuf, autoClose: true },
+  proofInline: new Uint8Array(0),
+});
+const res2 = await sendLegacy([spendRepIx], [], 1_400_000);
+record("3. 0x04 SpendMasp (SUITE_1IN_UNION + 55 B Contact Channel + inv_ref)", res2.sig, {
+  detail: `${proofRep.proofBytes.length} B proof in ${repMs} ms, 0 B X-Wing overhead`,
+});
 
-  const imtWitB1 = ledgerAfterRepeat.imt.buildWitnessAndInsert(bn1.nullifierBytes);
-  const imtWitB2 = ledgerAfterRepeat.imt.buildWitness(bn2.nullifierBytes);
-  const fB1 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn1.rho, bn1.amount, bn1.assetId, bn1.globalPos);
-  const fB2 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn2.rho, bn2.amount, bn2.assetId, bn2.globalPos);
-  const domainCtxMerge = computeSpendCtx({
-    programId,
-    epoch,
-    suiteId: SUITE_2IN_COMPACT,
-    flags: 0,
-    targetSeq: ledgerAfterRepeat.pool.nextSeq,
-    pubAmount: exitTotal,
-    relayerFee: 0n,
-    recipient: payer.publicKey,
-    assetVault: solVaultAddr,
-  });
-  const t0Merge = Date.now();
-  const proofMerge = prover.proveSpend({
-    suiteId: SUITE_2IN_COMPACT,
-    domainCtx: domainCtxMerge,
-    forestRoots: ledgerAfterRepeat.forest.forestRoots(),
-    forestBasePos: ledgerAfterRepeat.forest.forestBasePos(),
-    in1: fB1,
-    in2: fB2,
-    pubTotal: exitTotal,
-    pubAsset: solAssetId,
-  });
-  const mergeMs = Date.now() - t0Merge;
-  const upMerge = await uploadProofDirect(proofMerge.proofBytes);
-  const mergeExitIx = ixSpendMasp({
-    programId,
-    payer: payer.publicKey,
-    epoch,
-    suiteId: SUITE_2IN_COMPACT,
-    targetSeq: ledgerAfterRepeat.pool.nextSeq,
-    liveNextSeq: ledgerAfterRepeat.pool.nextSeq,
-    liveNfCount: ledgerAfterRepeat.pool.nfCount,
-    nf1: bn1.nullifierBytes,
-    imtWit1: imtWitB1,
-    nf2: { nf: bn2.nullifierBytes, imtWit: imtWitB2 },
-    pubAmount: exitTotal,
-    assetKind: ASSET_KIND.NATIVE_SOL,
-    assetId: solAssetId,
-    recipient: payer.publicKey,
-    proofBuf: { address: upMerge.pbuf, autoClose: true },
-    proofInline: new Uint8Array(0),
-  });
-  const resMerge = await sendLegacy([mergeExitIx], [], 1_400_000);
-  record("4. 0x04 SpendMasp (SUITE_2IN_COMPACT 2-in Merge + Full Exit)", resMerge.sig, {
-    detail: `${proofMerge.proofBytes.length} B proof in ${mergeMs} ms, returned ${Number(exitTotal) / 1e9} SOL to payer`,
-  });
-}
+// ---------------------------------------------------------------------------
+// 5. 2-Stage Resumable `0x13 StartResumableSpend` -> `0x14 FinishResumableSpend`
+//    (`SUITE_2IN_UNION` Zero-Conjecture 2-in Merge + Full Exit!)
+// ---------------------------------------------------------------------------
+const ledgerAfterRepeat = await syncLedger();
+const bobRec2 = bob.recoverFromLedger(ledgerAfterRepeat);
+assert.equal(bobRec2.unspent.length, 2, "Bob MUST recover both first-contact + 55 B repeat notes!");
+assert.ok(
+  bobRec2.unspent.some((n) => decodeInvRefUtf8(n.invRef) === "INV-CH-02"),
+  "Bob MUST decrypt 88-bit invRef from 55 B Contact Channel memo!",
+);
+const [bn1, bn2] = bobRec2.unspent;
+const exitTotal = bn1.amount + bn2.amount;
+
+const fB1 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bob.nk, bn1.rho, bn1.amount, bn1.assetId, bn1.globalPos);
+const fB2 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bob.nk, bn2.rho, bn2.amount, bn2.assetId, bn2.globalPos);
+const domainCtxMerge = computeSpendCtx({
+  programId,
+  epoch,
+  suiteId: SUITE_2IN_UNION,
+  flags: 0,
+  targetSeq: ledgerAfterRepeat.pool.nextSeq,
+  pubAmount: exitTotal,
+  relayerFee: 0n,
+  recipient: payer.publicKey,
+  assetVault: solVaultAddr,
+});
+const t0Merge = Date.now();
+const proofMerge = prover.proveSpend({
+  suiteId: SUITE_2IN_UNION,
+  domainCtx: domainCtxMerge,
+  forestRoots: ledgerAfterRepeat.forest.forestRoots(),
+  forestBasePos: ledgerAfterRepeat.forest.forestBasePos(),
+  in1: fB1,
+  in2: fB2,
+  pubTotal: exitTotal,
+  pubAsset: solAssetId,
+});
+const mergeMs = Date.now() - t0Merge;
+const upMerge = await uploadProofDirect(proofMerge.proofBytes);
+const pstateNonce = randomU64();
+const { instruction: startIx, proofStateAddress } = ixStartResumableSpend({
+  programId,
+  payer: payer.publicKey,
+  epoch,
+  suiteId: SUITE_2IN_UNION,
+  pstateNonce,
+  targetSeq: ledgerAfterRepeat.pool.nextSeq,
+  nf1: bn1.nullifierBytes,
+  nf2: bn2.nullifierBytes,
+  pubAmount: exitTotal,
+  assetId: solAssetId,
+  recipient: payer.publicKey,
+  proofBuf: upMerge.pbuf,
+});
+const startRes = await sendV1([startIx], 1_350_000, 262_144);
+record("4a. 0x13 StartResumableSpend (TX A — SUITE_2IN_UNION Zero-Conjecture)", startRes.sig, {
+  detail: `${proofMerge.proofBytes.length} B proof in ${mergeMs} ms, ProofState=${proofStateAddress}`,
+});
+
+const ledgerPostStart = await syncLedger();
+const imtWitB1 = ledgerPostStart.imt.buildWitnessAndInsert(bn1.nullifierBytes);
+const imtWitB2 = ledgerPostStart.imt.buildWitness(bn2.nullifierBytes);
+const finIx = ixFinishResumableSpend({
+  programId,
+  payer: payer.publicKey,
+  epoch,
+  suiteId: SUITE_2IN_UNION,
+  proofState: proofStateAddress,
+  proofBuf: upMerge.pbuf,
+  autoCloseProof: true,
+  liveNextSeq: ledgerPostStart.pool.nextSeq,
+  liveNfCount: ledgerPostStart.pool.nfCount,
+  nf1: bn1.nullifierBytes,
+  imtWit1: imtWitB1,
+  nf2: { nf: bn2.nullifierBytes, imtWit: imtWitB2 },
+  pubAmount: exitTotal,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  assetId: solAssetId,
+  recipient: payer.publicKey,
+});
+const finRes = await sendV1([finIx], 1_050_000, 262_144);
+const [psAfter, pbAfter] = await rpc.getMultipleAccounts([proofStateAddress, upMerge.pbuf], "confirmed");
+assert.equal(psAfter, null, "ProofState MUST be unconditionally closed on TX B!");
+assert.equal(pbAfter, null, "ProofBuf MUST be auto-closed on TX B!");
+record("4b. 0x14 FinishResumableSpend (TX B — 2-in Merge + Full Exit + 100% Rent Refund)", finRes.sig, {
+  detail: `returned ${Number(exitTotal) / 1e9} SOL to payer, ProofState & ProofBuf closed`,
+});
+void bytesToHex;
 
 // ---------------------------------------------------------------------------
 // 6. Everyday 1,024-Tap PQ Spending Card (0x0C -> 0x0F 1-TX -> 0x11 Cold Reclaim + Tombstone!)
@@ -648,7 +711,7 @@ if (withJupiterSwap) {
   const swapAmt = 100_000n; // 0.10 USDC -> WSOL
 
   const ledgerPreSwap = await syncLedger();
-  const usdcSb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, swapAmt, usdcAssetId);
+  const usdcSb = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, swapAmt, usdcAssetId);
   const depUsdcIx = ixDepositMasp({
     programId,
     depositor: payer.publicKey,
@@ -661,9 +724,9 @@ if (withJupiterSwap) {
     ownerPk: alice.ownerPk,
     rho: usdcSb.rho,
     leafPageId: ledgerPreSwap.pool.nextSeq >>> 8,
-    sb44: {
+    sb55: {
       viewTag: usdcSb.viewTag,
-      backup44: usdcSb.backup44,
+      backup55: usdcSb.backup55,
       memoPageId: ledgerPreSwap.config.activeMemoPage,
     },
   });
@@ -699,12 +762,13 @@ if (withJupiterSwap) {
   const { routerIxHash, routerAccsHash } = hashRouterSpec(route.routerIxData, normAccs);
   const swapSlot = BigInt(await rpc.getSlot("confirmed"));
   const swapExpiry = swapSlot + 240n;
-  const eph = deriveDefiEphemeralRandom(alice.spendSk);
+  const eph = deriveDefiEphemeralRandom(alice.spendSk, alice.defiViewKey);
   const recBundle = encodeDefiRecBundle(eph);
 
   const imtWitSwap = ledgerForSwap.imt.buildWitness(aliceUsdc.nullifierBytes);
   const fSwap = ledgerForSwap.forest.witnessFor(
     alice.spendSk,
+    alice.nk,
     aliceUsdc.rho,
     aliceUsdc.amount,
     aliceUsdc.assetId,

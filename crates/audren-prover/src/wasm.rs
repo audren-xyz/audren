@@ -15,7 +15,7 @@ use audren_stark_core::gkr::prover::{
 };
 use audren_stark_core::gkr::{
     verify_audren_proof, verify_mode3_permission, AudrenPublicInputs, AudrenVerifyScratch,
-    FOREST_SUBTREES, MERKLE_DEPTH_4ARY, SUITE_1IN_COMPACT, SUITE_1IN_UNION, SUITE_2IN_COMPACT,
+    FOREST_SUBTREES, MERKLE_DEPTH_4ARY, SUITE_1IN_UNION, SUITE_2IN_UNION,
 };
 use audren_stark_core::poseidon2::hash_note_u64;
 use audren_stark_core::sha_backend::HostSha256;
@@ -24,13 +24,12 @@ use audren_stark_core::wallet::{
     card_pq::{derive_card_id, verify_card_reclaim_sig, verify_card_sig, PqSpendingCard},
     forest::RedundantForestClient,
     pq_wallet::{
-        open_self_backup, receive_stealth_xwing, seal_self_backup_deterministic,
-        send_stealth_xwing_deterministic, zeroize_bytes, AudrenIdentity, ContactChannel,
-        CH_DIR_INIT_TO_RESP,
+        receive_stealth_xwing, send_stealth_xwing_deterministic, zeroize_bytes, AudrenIdentity,
+        ContactChannel, PaymentReceipt, CH_DIR_INIT_TO_RESP, INV_REF_LEN,
     },
 };
 
-const MAX_WITNESS_LEN: usize = 16 * 1024;
+const MAX_WITNESS_LEN: usize = 20 * 1024;
 const MAX_PROOF_LEN: usize = 32 * 1024;
 const MAX_PUB_OUT_LEN: usize = 12 * 1024;
 
@@ -129,6 +128,7 @@ fn read_forest_snapshot(b: &[u8], off: &mut usize) -> Option<([Digest; FOREST_SU
 
 fn read_input_witness(b: &[u8], off: &mut usize) -> Option<AudrenInputWitness> {
     let spend_sk = read_digest(b, off)?;
+    let nk = read_digest(b, off)?;
     let rho = read_digest(b, off)?;
     let amount = read_u64_le(b, off)?;
     let asset_id = read_asset(b, off)?;
@@ -148,6 +148,7 @@ fn read_input_witness(b: &[u8], off: &mut usize) -> Option<AudrenInputWitness> {
     }
     Some(AudrenInputWitness {
         spend_sk,
+        nk,
         rho,
         amount,
         asset_id,
@@ -159,14 +160,14 @@ fn read_input_witness(b: &[u8], off: &mut usize) -> Option<AudrenInputWitness> {
     })
 }
 
-/// Dynamic production `SmallWood+GKR` prover (`suite_id ∈ {1, 2, 4}`).
+/// Dynamic production zero-conjecture `SmallWood+GKR` prover (`suite_id ∈ {1, 3}`).
 ///
 /// Reads serialized `AudrenSpendWitness` from `WITNESS_BUF[0..witness_len]` and 32-byte WebCrypto entropy from `SEED_BUF`:
 /// - `forest_roots[256 * 32 = 8,192 B]`
 /// - `forest_base_pos[256 * 4 = 1,024 B]`
 /// - `ctx_len: u16` + `domain_ctx[ctx_len]`
-/// - `in1: InputWitness (1,146 B)`
-/// - `has_in2: u8` + optional `in2: InputWitness (1,146 B)`
+/// - `in1: InputWitness (1,178 B = spend_sk(32) || nk(32) || rho(32) || amount(8) || asset(8) || slot(1) || height(1) || base_pos(4) || local_path(4) || siblings(1,056))`
+/// - `has_in2: u8` + optional `in2: InputWitness (1,178 B)`
 /// - `chg_owner_pk(32) + chg_rho(32) + chg_amount(8) + has_chg(1)`
 /// - `bob_owner_pk(32) + bob_rho(32) + bob_amount(8) + has_bob(1)`
 /// - `pub_total(8) + pub_asset(8) + target_auth_cap(2)` (`0` = default)
@@ -273,7 +274,7 @@ pub extern "C" fn prove_spend_wasm(suite_id: u32, witness_len: u32) -> u32 {
     proof.len() as u32
 }
 
-/// Dynamic production `SmallWood+GKR` verifier (`suite_id ∈ {1, 2, 4}`).
+/// Dynamic production zero-conjecture `SmallWood+GKR` verifier (`suite_id ∈ {1, 3}`).
 ///
 /// Reads serialized `AudrenPublicInputs` from `PUB_OUT_BUF[0..pub_len]` and proof from `PROOF_BUF[0..proof_len]`:
 /// - `forest_roots[8,192 B] || forest_base_pos[1,024 B] || ctx_len(2) || domain_ctx[ctx_len]`
@@ -337,7 +338,7 @@ pub extern "C" fn verify_spend_wasm(suite_id: u32, pub_len: u32, proof_len: u32)
 ///
 /// Reads request from `WITNESS_BUF[0..req_len]` and 32-byte WebCrypto entropy from `SEED_BUF`:
 /// - `program_id(32) || epoch(4) || forest_roots(8,192) || forest_base_pos(1,024)`
-/// - `in1(1,146) || has_in2(1) || [in2(1,146)]`
+/// - `in1(1,178) || has_in2(1) || [in2(1,178)]`
 /// - `min_threshold(8) || expires_at_slot(8) || verifier_id(32) || scope_id(4) || verifier_challenge(32)`
 ///
 /// Writes proof to `PROOF_BUF[0..proof_len]` and `nf1(32) || nf2(32) || rem_cm(32)` (`96 B`) to `PUB_OUT_BUF[0..96]`.
@@ -525,9 +526,9 @@ pub extern "C" fn wasm_init() -> u32 {
     let card = PqSpendingCard::from_persisted_state(HostSha256, [0x5Au8; 32], [0x6Bu8; 32], card_id, 0);
     let bob_addr = bob.public_address();
     let (_, cm_init, mail_init, alice_ch) = send_stealth_xwing_deterministic(
-        &bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000_000, usdc_asset, [0x33u8; 64],
+        &bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000_000, usdc_asset, [0u8; INV_REF_LEN], [0x33u8; 64],
     ).expect("xwing init");
-    let (_, bob_ch) = receive_stealth_xwing(&bob, &mail_init, Some(&cm_init)).expect("bob xwing init");
+    let (_, bob_ch) = receive_stealth_xwing(&bob.fvk.ivk, &mail_init, Some(&cm_init)).expect("bob xwing init");
 
     SANDBOX.with(|cell| {
         *cell.borrow_mut() = Some(SandboxState {
@@ -583,7 +584,7 @@ pub extern "C" fn wasm_clear_secrets() -> u32 {
     1
 }
 
-/// Prove one isolated sandbox Perfect-ZK suite (`suite_id ∈ {1, 2, 4}`).
+/// Prove one isolated sandbox zero-conjecture Perfect-ZK suite (`suite_id ∈ {1, 3}`).
 #[no_mangle]
 pub extern "C" fn wasm_prove_suite(
     suite_id: u8,
@@ -603,8 +604,8 @@ pub extern "C" fn wasm_prove_suite(
         st.last_suite = 0;
 
         let is_2in = match suite_id {
-            SUITE_1IN_UNION | SUITE_1IN_COMPACT => false,
-            SUITE_2IN_COMPACT => true,
+            SUITE_1IN_UNION => false,
+            SUITE_2IN_UNION => true,
             _ => return 0,
         };
         let (pub_total, chg_amt, bob_amt, has_chg, has_bob) = if is_2in {
@@ -614,9 +615,9 @@ pub extern "C" fn wasm_prove_suite(
         } else {
             (4_760_000u64, 45_240_000u64, 0u64, true, false)
         };
-        let in1 = st.forest.witness_for(st.alice.spend_sk, st.rho1, 50_000_000, st.usdc_asset, st.gp1);
+        let in1 = st.forest.witness_for(st.alice.spend_sk, st.alice.nk(), st.rho1, 50_000_000, st.usdc_asset, st.gp1);
         let in2 = if is_2in {
-            Some(st.forest.witness_for(st.alice.spend_sk, st.rho2, 18_500_000, st.usdc_asset, st.gp2))
+            Some(st.forest.witness_for(st.alice.spend_sk, st.alice.nk(), st.rho2, 18_500_000, st.usdc_asset, st.gp2))
         } else {
             None
         };
@@ -700,14 +701,14 @@ pub extern "C" fn wasm_mode3_permission(
         let challenge = [0x99u8; 32];
         let (suite_id, min_threshold, in2) = if is_2in != 0 {
             (
-                SUITE_2IN_COMPACT,
+                SUITE_2IN_UNION,
                 60_000_000u64,
-                Some(st.forest.witness_for(st.alice.spend_sk, st.rho2, 18_500_000, st.usdc_asset, st.gp2)),
+                Some(st.forest.witness_for(st.alice.spend_sk, st.alice.nk(), st.rho2, 18_500_000, st.usdc_asset, st.gp2)),
             )
         } else {
             (SUITE_1IN_UNION, 25_000_000u64, None)
         };
-        let in1 = st.forest.witness_for(st.alice.spend_sk, st.rho1, 50_000_000, st.usdc_asset, st.gp1);
+        let in1 = st.forest.witness_for(st.alice.spend_sk, st.alice.nk(), st.rho1, 50_000_000, st.usdc_asset, st.gp1);
         let roots = st.forest.forest_roots();
         let bp = st.forest.forest_base_pos();
         let Ok((pf, nf1, nf2, rem_cm)) = prove_mode3_permission(
@@ -744,17 +745,18 @@ pub extern "C" fn wasm_wallet_op(
             1 => {
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&seed[0..12]);
-                let Ok((rho, cm, vt, bkp)) = seal_self_backup_deterministic(
-                    &st.alice.spend_sk, &st.alice.owner_pk, 45_240_000, st.usdc_asset, nonce,
+                let inv_ref = *b"INV-SELF-01";
+                let Ok((rho, cm, vt, bkp)) = st.alice.fvk.seal_self_backup_deterministic(
+                    45_240_000, st.usdc_asset, inv_ref, nonce,
                 ) else { return 0; };
                 u32::from(matches!(
-                    open_self_backup(&st.alice.spend_sk, &st.alice.owner_pk, &vt, &bkp, Some(&cm)),
-                    Some(d) if d.rho == rho && d.amount == 45_240_000
+                    st.alice.fvk.open_self_backup(&vt, &bkp, Some(&cm)),
+                    Some(d) if d.rho == rho && d.amount == 45_240_000 && d.inv_ref == inv_ref
                 ))
             }
             2 => {
                 let id = AudrenIdentity::from_seed(seed);
-                u32::from(id.owner_pk != [Kb::ZERO; 8])
+                u32::from(id.owner_pk != [Kb::ZERO; 8] && id.nk() != [Kb::ZERO; 8])
             }
             3 => {
                 let addr = st.bob.public_address();
@@ -762,13 +764,27 @@ pub extern "C" fn wasm_wallet_op(
                 coins[0..32].copy_from_slice(&seed);
                 coins[32..64].copy_from_slice(&seed);
                 coins[32] ^= 0x5A;
+                let inv_ref = *b"INV-XW-0001";
                 let Ok((rho, cm, mail, _)) = send_stealth_xwing_deterministic(
-                    &addr.owner_pk, &addr.xwing_pk, 30_000_000, st.usdc_asset, coins,
+                    &addr.owner_pk, &addr.xwing_pk, 30_000_000, st.usdc_asset, inv_ref, coins,
                 ) else { return 0; };
-                let res = u32::from(matches!(
-                    receive_stealth_xwing(&st.bob, &mail, Some(&cm)),
-                    Some((d, _)) if d.rho == rho && d.amount == 30_000_000
-                ));
+                let scanner = st.bob.fvk.ivk.build_xwing_scanner();
+                let rcpt = PaymentReceipt {
+                    epoch: 0,
+                    global_pos: 0,
+                    owner_pk: addr.owner_pk,
+                    rho,
+                    amount: 30_000_000,
+                    asset_id: st.usdc_asset,
+                    inv_ref,
+                };
+                let res = u32::from(
+                    rcpt.verify_against_leaf(&cm)
+                        && matches!(
+                            scanner.scan_mail(&mail, Some(&cm)),
+                            Some((d, _)) if d.rho == rho && d.amount == 30_000_000 && d.inv_ref == inv_ref
+                        ),
+                );
                 zeroize_bytes(&mut coins);
                 zeroize_bytes(&mut seed);
                 res
@@ -776,12 +792,13 @@ pub extern "C" fn wasm_wallet_op(
             4 => {
                 let mut nonce = [0u8; 12];
                 nonce.copy_from_slice(&seed[0..12]);
+                let inv_ref = *b"INV-CH-0002";
                 let Ok((rho, cm, vt, memo)) = st.alice_ch.as_ref().unwrap().seal_payment_deterministic(
-                    CH_DIR_INIT_TO_RESP, nonce, 15_000_000, st.usdc_asset,
+                    CH_DIR_INIT_TO_RESP, nonce, 15_000_000, st.usdc_asset, inv_ref,
                 ) else { return 0; };
                 u32::from(matches!(
                     st.bob_ch.as_ref().unwrap().open_payment(CH_DIR_INIT_TO_RESP, &vt, &memo, Some(&cm)),
-                    Some(d) if d.rho == rho && d.amount == 15_000_000
+                    Some(d) if d.rho == rho && d.amount == 15_000_000 && d.inv_ref == inv_ref
                 ))
             }
             5 => {

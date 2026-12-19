@@ -1,10 +1,10 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.14.3`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.15.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.14.3`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.15.0`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -33,7 +33,7 @@ const { unspent, incomingChannels } = wallet.recoverFromLedger(ledger);
 
 // 3. Shield Native SOL (single Solana transaction, <= 1 hash)
 const solAssetId = deriveAssetId(new Uint8Array(32));
-const sb = sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, 100_000_000n, solAssetId);
+const sb = sealSelfBackupRandom(wallet.selfBackupKey, wallet.ownerPk, 100_000_000n, solAssetId);
 const depositIx = ixDepositMasp({
   depositor: payerPubkey,
   epoch: 0,
@@ -42,7 +42,7 @@ const depositIx = ixDepositMasp({
   ownerPk: wallet.ownerPk,
   rho: sb.rho,
   leafPageId: ledger.pool.nextSeq >>> 8,
-  sb44: { viewTag: sb.viewTag, backup44: sb.backup44, memoPageId: ledger.config.activeMemoPage },
+  sb55: { viewTag: sb.viewTag, backup55: sb.backup55, memoPageId: ledger.config.activeMemoPage },
 });
 ```
 
@@ -58,20 +58,20 @@ const prover = await AudrenWasmProver.fromUrl("/wasm/audren_prover.wasm");
 const domainCtx = computeSpendCtx({
   epoch: 0,
   suiteId: SUITE_1IN_UNION,
-  flags: SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_SB44 | SPEND_FLAGS.HAS_BOB_XWING,
+  flags: SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_SB55 | SPEND_FLAGS.HAS_BOB_XWING,
   targetSeq: ledger.pool.nextSeq,
   pubAmount: 0n,
   relayerFee: 0n,
-  sb44: { viewTag: chg.viewTag, backup44: chg.backup44 },
-  bobXwing: mail.mail1155,
+  sb55: { viewTag: chg.viewTag, backup55: chg.backup55 },
+  bobXwing: mail.mail1166,
 });
 
 const result = prover.proveSpend({
-  suiteId: SUITE_1IN_UNION, // mainnet default (~15.0 KB, no proving key)
+  suiteId: SUITE_1IN_UNION, // zero-conjecture 1-in (~15.1 KB, no proving key)
   forestRoots: ledger.forest.forestRoots(),
   forestBasePos: ledger.forest.forestBasePos(),
   domainCtx,
-  in1: ledger.forest.witnessFor(wallet.spendSk, note.rho, note.amount, note.assetId, note.globalPos),
+  in1: ledger.forest.witnessFor(wallet.spendSk, wallet.nk, note.rho, note.amount, note.assetId, note.globalPos),
   chgOwnerPk: wallet.ownerPk,
   chgRho: chg.rho,
   chgAmount: chgAmt,
@@ -83,17 +83,17 @@ const result = prover.proveSpend({
 });
 ```
 
-> **Mandatory Compute Budget for On-Chain ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` MUST set **`heapSize: 262_144` (`256 KiB`)** and `computeUnitLimit: 1_400_000`. Pass `config: { computeUnitLimit: 1_400_000, heapSize: 262_144 }` explicitly to `rpc.sendAndConfirmV1` (`audren-gateway/v1` sets both automatically when relaying).
+> **Mandatory Compute Budget for On-Chain ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`, `0x13 StartResumableSpend`, or `0x14 FinishResumableSpend` MUST set **`heapSize: 262_144` (`256 KiB`)** (`computeUnitLimit: 1_400_000` for single-stage / `1_300_000` TX A / `950_000` TX B). Pass `config: { computeUnitLimit: 1_400_000, heapSize: 262_144 }` explicitly to `rpc.sendAndConfirmV1` (`audren-gateway/v1` sets both automatically when relaying).
 
 For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk/worker`.
 
 ---
 
-## 3. First-Contact Stealth Mail & 44 B Contact Channels
+## 3. First-Contact Stealth Mail, 55 B Contact Channels & 3-Tier Viewing Keys
 
-1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, amount, assetId)`, and attach `bobXwing: sent.mail1155` (`1,155 B`).
-2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId)` (`44 B` memo + `24-bit` view tag — **`~83%` lower amortized memo page rent** under default Gateway page assumptions than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
-3. **Zero-Indexer Recovery:** On any fresh device, `wallet.recoverFromLedger(ledger)` scans `CompactMemoPage` (skipping `99.999994%` of non-matching memos via 24-bit view tags) and `CiphertextPage`, automatically decrypting incoming X-Wing mails, discovering Contact Channels, and reconstructing all unspent notes.
+1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, amount, assetId, "INV-1001")`, and attach `bobXwing: sent.mail1166` (`1,166 B`, carrying an encrypted 88-bit `inv_ref`).
+2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId, "INV-1002")` (`55 B` memo + `24-bit` view tag + encrypted `inv_ref` at `$0` extra rent — **`~83%` lower amortized memo page rent** under default Gateway page assumptions than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
+3. **Zero-Indexer Recovery & 3-Tier Keys:** On any fresh device, `wallet.recoverFromLedger(ledger)` (or `scanLedgerWithFvk(wallet.exportFvk(), ledger)` for watch-only balance tracking without `spendSk`, or `scanLedgerWithIvk(wallet.exportIvk(), ledger)` for merchant incoming detection) scans `CompactMemoPage` (skipping `99.999994%` of non-matching memos via 24-bit view tags) and `CiphertextPage`, automatically decrypting incoming X-Wing mails, discovering Contact Channels, and reconstructing all unspent notes.
 
 ---
 

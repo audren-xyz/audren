@@ -5,7 +5,7 @@
 
 export const PROTOCOL_VERSION = 1;
 export const PROTOCOL_VERSION_STR = "1.0.0";
-export const DEFAULT_PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
+export const DEFAULT_PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 
 /** KoalaBear prime `p = 2^31 - 2^24 + 1 = 2,130,706,433`. */
 export const KB_P = 0x7f00_0001;
@@ -39,15 +39,13 @@ export const HIST_OPS_CAP = 256;
 export const HIST_MERGES_CAP = 64;
 export const FOREST_UNDO_DELTA_LEN = 148;
 
-/** Supported 100% Perfect-ZK SmallWood+GKR Proof Suites (`0 B` proving key). */
+/** Supported 100% Zero-Conjecture Perfect-ZK SmallWood+GKR Proof Suites (`0 B` proving key). */
 export const SUITE_1IN_UNION = 1;
-export const SUITE_1IN_COMPACT = 2;
-export const SUITE_2IN_COMPACT = 4;
+export const SUITE_2IN_UNION = 3;
 
 export const PROOF_SUITE = {
   SUITE_1IN_UNION,
-  SUITE_1IN_COMPACT,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
 } as const;
 export type ProofSuiteId = (typeof PROOF_SUITE)[keyof typeof PROOF_SUITE];
 
@@ -55,15 +53,16 @@ export type ProofSuiteId = (typeof PROOF_SUITE)[keyof typeof PROOF_SUITE];
 export const MAX_ROUTER_ACCOUNTS = 64;
 
 /** Canonical `audren_prover.wasm` integrity pins (`0 B` proving key — zero trusted setup!). */
-export const CANONICAL_WASM_BYTES = 632236;
-export const CANONICAL_WASM_SHA256 = "8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c";
+export const CANONICAL_WASM_BYTES = 636_513;
+export const CANONICAL_WASM_SHA256 = "149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15";
 export const CANONICAL_PROVING_KEY_BYTES = 0;
 
-/** Canonical 17 PDA seeds (`audren_*`, 100% disjoint). */
+/** Canonical 19 PDA seeds (`audren_*`, 100% disjoint). */
 export const SEEDS = {
   CFG: "audren_cfg",
   POOL: "audren_masp",
   HIST: "audren_hist",
+  CKPT: "audren_ckpt",
   IMT: "audren_imt",
   VAULT: "audren_avlt",
   VAULT_AUTH: "audren_vauth",
@@ -74,18 +73,21 @@ export const SEEDS = {
   CT_PAGE: "audren_ct",
   STEALTH_DIR: "audren_sdir",
   PROOF_BUF: "audren_pbuf",
+  PROOF_STATE: "audren_pstate",
   ESCROW_AUTH: "audren_esca",
   DEFI_TICKET: "audren_dtkt",
   CARD: "audren_crd",
   CARD_ATA: "audren_crda",
 } as const;
 
-/** Canonical 8-byte account magics (`AUDR*`). */
+/** Canonical 16 8-byte account magics (`AUDR*`). */
 export const MAGIC = {
   CFG: "AUDRCFG1",
   IMT: "AUDRIM30",
   POOL: "AUDRMSP1",
   HIST: "AUDRHST1",
+  CKPT: "AUDRCKP1",
+  PROOF_STATE: "AUDRPST1",
   LEAF: "AUDRLFP1",
   NF_PAGE: "AUDRNFP1",
   CARD: "AUDRCRD1",
@@ -109,6 +111,13 @@ export const HIST_OPS_OFF = 64;
 export const HIST_MERGES_OFF = HIST_OPS_OFF + HIST_OPS_CAP * 2; // 576
 export const ROOT_HIST_SIZE = HIST_MERGES_OFF + HIST_MERGES_CAP * FOREST_UNDO_DELTA_LEN; // 10,048 B
 
+export const ACTIVE_CKPT_HDR = 64;
+export const ACTIVE_CKPT_SIZE = ACTIVE_CKPT_HDR + ACTIVE_SLOTS * 32 + ACTIVE_SLOTS * 4; // 1,648 B
+export const CKPT_RING_HDR = 64;
+export const CKPT_RING_CAP = 6;
+export const CHECKPOINT_RING_SIZE = CKPT_RING_HDR + CKPT_RING_CAP * ACTIVE_CKPT_SIZE; // 9,952 B
+export const PROOF_STATE_SIZE = 4_288;
+
 export const LEAF_PAGE_HDR = 64;
 export const LEAF_PAGE_CAP = 256;
 export const LEAF_PAGE_SIZE = LEAF_PAGE_HDR + LEAF_PAGE_CAP * 32; // 8,256 B
@@ -117,9 +126,10 @@ export const NF_PAGE_CAP = 256;
 export const NF_PAGE_SIZE = NF_PAGE_HDR + NF_PAGE_CAP * 32; // 8,256 B
 
 export const VIEW_TAG_LEN = 3;
-export const SELF_BACKUP_LEN = 44;
-export const CHANNEL_MEMO_LEN = 44;
-export const DEFI_MEMO_LEN = 44;
+export const INV_REF_LEN = 11;
+export const SELF_BACKUP_LEN = 55;
+export const CHANNEL_MEMO_LEN = 55;
+export const DEFI_MEMO_LEN = 55;
 export const COMPACT_MEMO_HDR = 64;
 export const COMPACT_MEMO_ENTRY = 64;
 export const COMPACT_MEMO_CAP = 128;
@@ -141,7 +151,7 @@ export const XWING_PK_LEN = MLKEM768_EK_LEN + X25519_LEN; // 1,216 B
 export const XWING_CT_LEN = MLKEM768_CT_LEN + X25519_LEN; // 1,120 B
 export const XWING_SS_LEN = 32;
 export const XWING_LABEL = new Uint8Array([0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c]);
-export const STEALTH_XWING_MAIL_LEN = XWING_CT_LEN + VIEW_TAG_LEN + 32; // 1,155 B
+export const STEALTH_XWING_MAIL_LEN = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B
 
 export const STEALTH_DIR_HDR = 80;
 export const STEALTH_DIR_SIZE = STEALTH_DIR_HDR + XWING_PK_LEN; // 1,296 B
@@ -150,7 +160,7 @@ export const CT_PAGE_HDR = 48;
 export const CT_PAGE_SIZE = 9_600;
 export const CT_REC_HDR = 12;
 
-export const ASSET_VAULT_SIZE = 224;
+export const ASSET_VAULT_SIZE = 288;
 export const CARD_ACCOUNT_SIZE = 288;
 export const CARD_TOMBSTONE_SIZE = 16;
 export const DEFI_TICKET_SIZE = 480;
@@ -172,15 +182,17 @@ export const PAUSE_STATE = {
   HARD: 2,
 } as const;
 
-export const MAX_GUARD_SLOTS = 216_000n * 30n;
+export const SLOTS_PER_DAY = 432_000n;
+export const MAX_GUARD_SLOTS = SLOTS_PER_DAY * 30n;
 export const MIN_GUARD_SINGLE = 1_000n;
 export const MAX_GUARD_NET_OUTFLOW = MAX_NOTE_AMOUNT / 4n;
-export const MIN_TIMELOCK_SLOTS = 50n;
-export const MAX_TIMELOCK_SLOTS = 216_000n * 14n;
-export const TIMELOCK_GRACE_SLOTS = 216_000n;
-export const MAX_TICKET_EXPIRY_SLOTS = 216_000n;
+export const MIN_TIMELOCK_SLOTS = 100n;
+export const MAX_TIMELOCK_SLOTS = SLOTS_PER_DAY * 14n;
+export const TIMELOCK_GRACE_SLOTS = SLOTS_PER_DAY;
+export const MAX_TICKET_EXPIRY_SLOTS = SLOTS_PER_DAY;
+export const MAX_PSTATE_TTL_SLOTS = 3_600n;
 
-/** Canonical production instruction tags (`0x01..=0x12`, fail-closed). */
+/** Canonical production instruction tags (`0x01..=0x16`, fail-closed). */
 export const IX_TAG = {
   InitMaspEpoch: 0x01,
   RegisterAssetVault: 0x02,
@@ -200,10 +212,14 @@ export const IX_TAG = {
   AdminControl: 0x10,
   CardReclaim: 0x11,
   CardSwap: 0x12,
+  StartResumableSpend: 0x13,
+  FinishResumableSpend: 0x14,
+  CloseProofState: 0x15,
+  PinCheckpoint: 0x16,
 } as const;
 
 export const DEP_FLAGS = {
-  HAS_SB44: 0x01,
+  HAS_SB55: 0x01,
   HAS_XWING: 0x02,
 } as const;
 
@@ -211,8 +227,8 @@ export const SPEND_FLAGS = {
   PROOF_IN_ACC: 0x01,
   HAS_CHG: 0x02,
   HAS_BOB: 0x04,
-  HAS_SB44: 0x08,
-  HAS_BOB_CH44: 0x10,
+  HAS_SB55: 0x08,
+  HAS_BOB_CH55: 0x10,
   HAS_BOB_XWING: 0x20,
   AUTO_CLOSE_PROOF: 0x40,
   BOUND_RELAYER: 0x80,
@@ -223,12 +239,18 @@ export const SPEND_EXT_FLAGS = {
   HAS_RELAYER_FEE: 0x02,
   HAS_TARGET_SEQ: 0x04,
   HAS_MEMO_PAGE2: 0x08,
+  USE_CHECKPOINT: 0x10,
+} as const;
+
+export const FINISH_FLAGS = {
+  AUTO_CLOSE_PROOF: 0x01,
+  HAS_MEMO_PAGE2: 0x02,
 } as const;
 
 export const EXEC_FLAGS = {
   PROOF_IN_ACC: 0x01,
   HAS_CHG: 0x02,
-  HAS_SB44: 0x04,
+  HAS_SB55: 0x04,
   PRIVATE_OUT: 0x08,
   AUTO_CLOSE_PROOF: 0x10,
   BOUND_RELAYER: 0x20,
@@ -236,13 +258,18 @@ export const EXEC_FLAGS = {
   MEMO_PAGE2: 0x80,
 } as const;
 
+export const EXEC_EXT_FLAGS = {
+  USE_CHECKPOINT: 0x01,
+} as const;
+
 export const TKT_FLAGS = {
   PROOF_IN_ACC: 0x01,
   HAS_CHG: 0x02,
-  HAS_SB44: 0x04,
+  HAS_SB55: 0x04,
   REFUND_LEFTOVER: 0x08,
   AUTO_CLOSE_PROOF: 0x10,
   BOUND_RELAYER: 0x20,
+  USE_CHECKPOINT: 0x40,
 } as const;
 
 export const CARD_FLAGS = {
@@ -260,13 +287,13 @@ export const ADMIN_ACTION = {
 
 export const TL_SUB = {
   SET_PAUSED: 0,
-  SET_ALLOW_COMPACT: 1,
+  SET_MIN_CKPT_INTERVAL: 1,
   SET_GUARDIAN: 2,
   SET_PENDING_AUTHORITY: 3,
   SET_VAULT_GUARD: 4,
 } as const;
 
-/** Canonical program error codes (`7101..=7144`). */
+/** Canonical program error codes (`7101..=7149`). */
 export const AUDREN_ERROR = {
   BadInstruction: 7101,
   BadOwner: 7102,
@@ -304,6 +331,11 @@ export const AUDREN_ERROR = {
   BadMemoPage: 7142,
   CardReclaimTooEarly: 7143,
   TimelockExpired: 7144,
+  VaultTvlCapExceeded: 7145,
+  CheckpointTooSoon: 7146,
+  BadCheckpoint: 7147,
+  MissingDepositAttester: 7148,
+  ProofStateMismatch: 7149,
 } as const;
 
 /** 1,024-Tap Tweaked-SHA-256 WOTS+ Spending Card Constants. */
@@ -315,10 +347,15 @@ export const WOTS_SIG_LEN = WOTS_CHAINS * WOTS_N; // 560 B
 export const CARD_PROOF_LEN = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 896 B
 export const CARD_RECLAIM_SIG_LEN = 16 + WOTS_SIG_LEN; // 576 B
 
+export const FVK_BYTES_LEN = 192;
+export const IVK_BYTES_LEN = 128;
+
 export const ADDRESS_PAYLOAD_VERSION = 0x01;
 export const HRP_ADDRESS_COMPACT = "aud";
 export const HRP_ADDRESS_FULL = "audpq";
 export const HRP_BEARER = "audb";
+export const HRP_FVK = "audfvk";
+export const HRP_IVK = "audivk";
 
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const BPF_LOADER_UPGRADEABLE_ID = "BPFLoaderUpgradeab1e11111111111111111111111";
@@ -345,16 +382,17 @@ export const JUPITER_CPI_EXCLUDED_DEXES = [
   "AlphaQ",
 ] as const;
 
-/** Empirically verified Compute Unit limits per instruction (`0x01..=0x12`, incl. worst-case Depth-30 IMT!). */
+/** Empirically verified Compute Unit limits per instruction (`0x01..=0x16`, incl. worst-case Depth-30 IMT!). */
 export const CU_LIMITS = {
-  INIT_EPOCH: 80_000,
+  INIT_EPOCH: 90_000,
   REGISTER_VAULT: 80_000,
   DEPOSIT: 120_000,
   INIT_PAGE: 30_000,
   UPLOAD_CHUNK: 20_000,
   SPEND_UNION: 1_380_000,
-  SPEND_COMPACT: 1_150_000,
-  SPEND_2IN: 1_390_000,
+  START_RESUMABLE: 1_300_000,
+  FINISH_RESUMABLE: 950_000,
+  PIN_CHECKPOINT: 25_000,
   EXEC_ESCROW_MAX: 1_400_000,
   OPEN_TICKET: 1_390_000,
   SETTLE_TICKET_MAX: 1_400_000,

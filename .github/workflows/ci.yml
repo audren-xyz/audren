@@ -78,21 +78,20 @@ jobs:
               const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
               assert.strictEqual(ex.wasm_init(), 1, "wasm_init must return 1");
               const uLen = ex.wasm_prove_suite(1, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
-              assert(uLen > 14000 && uLen < 16000, `expected ~15KB UNION proof, got ${uLen}`);
+              assert(uLen > 14000 && uLen < 16000, `expected ~15KB SUITE_1IN_UNION proof, got ${uLen}`);
               assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_1IN_UNION verify must return 1");
-              const cLen = ex.wasm_prove_suite(2, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
-              assert(cLen > 10000 && cLen < 12000, `expected ~11.4KB COMPACT proof, got ${cLen}`);
-              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_1IN_COMPACT verify must return 1");
-              const mLen = ex.wasm_prove_suite(4, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
-              assert(mLen > 13000 && mLen < 15000, `expected ~14.1KB 2IN proof, got ${mLen}`);
-              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_2IN_COMPACT verify must return 1");
-              return { uLen, cLen, mLen };
+              assert.strictEqual(ex.wasm_prove_suite(2, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "legacy compact suite 2 must be compiled out");
+              const mLen = ex.wasm_prove_suite(3, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
+              assert(mLen > 17000 && mLen < 19000, `expected ~18.3KB SUITE_2IN_UNION proof, got ${mLen}`);
+              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_2IN_UNION verify must return 1");
+              assert.strictEqual(ex.wasm_prove_suite(4, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88), 0, "legacy compact suite 4 must be compiled out");
+              return { uLen, mLen };
             };
             (async () => {
               const a = await run(built);
               const b = await run(mirror);
-              assert.deepStrictEqual(a, b, "Linux WASM proof sizes must match canonical mirror across all 3 suites");
-              console.log(`Linux WASM (${built.length} B) == canonical mirror (${mirror.length} B): UNION=${a.uLen} B, COMPACT=${a.cLen} B, 2IN=${a.mLen} B, verify=1`);
+              assert.deepStrictEqual(a, b, "Linux WASM proof sizes must match canonical mirror across both zero-conjecture suites");
+              console.log(`Linux WASM (${built.length} B) == canonical mirror (${mirror.length} B): 1IN_UNION=${a.uLen} B, 2IN_UNION=${a.mLen} B, verify=1`);
             })().catch((e) => { console.error(e); process.exit(1); });
           '
       - run: cargo test -p audren-core --release

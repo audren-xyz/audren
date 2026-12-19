@@ -5,8 +5,9 @@
 //!   `Poseidon2-KoalaBear-t32` (`0 B` proving key, `889,192,448` notes/epoch `O(1)` Redundant Forest)
 //! - **Zero required off-chain indexer:** Pure Solana `getMultipleAccounts` (`gMA`) sync & 256-shard
 //!   Depth-30 SHA-256 IMT non-membership witnesses (`$0` permanent nullifier rent)
-//! - **Hybrid PQ Confidentiality:** IETF `ML-KEM-768 + X25519` X-Wing (`1,155 B` first contact) +
-//!   Seed-Recoverable Rotatable `44 B` Contact Channels + 24-bit View Tags + Ephemeral DeFi Keys
+//! - **Hybrid PQ Confidentiality:** IETF `ML-KEM-768 + X25519` X-Wing (`1,166 B` first contact) +
+//!   Seed-Recoverable Rotatable `55 B` Contact Channels w/ 88-bit encrypted `inv_ref` + 24-bit View Tags +
+//!   3-Tier Viewing Keys (`audfvk1`, `audivk1`) + Ephemeral DeFi Keys
 //! - **1-TX Everyday Spending Cards:** `1,024`-tap tweaked-SHA-256 WOTS+ (`896 B` tap/swap sig) +
 //!   deterministic stateless `576 B` cold-seed lost-phone recovery (`0x11 CardReclaim`)
 //! - **Zero-leakage secret hygiene:** All secret-bearing records implement `<REDACTED>` `Debug`.
@@ -27,22 +28,25 @@ use audren_client::trees::{compute_forest_snapshot_hash, AudrenLedgerState};
 use audren_client::AudrenWallet;
 use audren_core::{
     CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CHANNEL_MEMO_LEN, DEFI_REC_LEN,
-    EPOCH_CAPACITY, IMT_DEPTH, MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SELF_BACKUP_LEN,
-    STEALTH_XWING_MAIL_LEN, SUITE_1IN_COMPACT, SUITE_1IN_UNION, SUITE_2IN_COMPACT, VIEW_TAG_LEN,
-    XWING_CT_LEN, XWING_PK_LEN,
+    EPOCH_CAPACITY, IMT_DEPTH, INV_REF_LEN, MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SELF_BACKUP_LEN,
+    STEALTH_XWING_MAIL_LEN, SUITE_1IN_UNION, SUITE_2IN_UNION, VIEW_TAG_LEN, XWING_CT_LEN,
+    XWING_PK_LEN,
 };
 use audren_prover::address::{
     decode_bearer_link as core_decode_bearer, decode_compact_address as core_decode_compact,
-    decode_full_address as core_decode_full, encode_bearer_link as core_encode_bearer,
+    decode_full_address as core_decode_full, decode_fvk as core_decode_fvk,
+    decode_ivk as core_decode_ivk, encode_bearer_link as core_encode_bearer,
     encode_compact_address as core_encode_compact, encode_full_address as core_encode_full,
+    encode_fvk as core_encode_fvk, encode_ivk as core_encode_ivk,
 };
 use audren_prover::{
     compute_card_config_hash, derive_asset_id, digest_from_bytes, digest_to_bytes,
     hash_merkle_4ary, hash_note_u64, hash_nullifier, hash_pk, kem_id_from_xwing_pk,
-    open_self_backup, prove_audren_proof, receive_stealth_xwing, seal_self_backup_deterministic,
-    send_stealth_xwing_deterministic, sha256_slices, verify_audren_proof, verify_card_reclaim_sig,
-    verify_card_sig, verify_card_swap_sig, AudrenIdentity, AudrenPublicInputs, AudrenSpendWitness,
-    AudrenVerifyScratch, Digest, HostSha256, ImtClient, Kb, RedundantForestClient,
+    prove_audren_proof, receive_stealth_xwing_identity, send_stealth_xwing_deterministic,
+    sha256_slices, verify_audren_proof, verify_card_reclaim_sig, verify_card_sig,
+    verify_card_swap_sig, AudrenIdentity, AudrenPublicInputs, AudrenSpendWitness,
+    AudrenVerifyScratch, Digest, FullViewingKey, HostSha256, ImtClient, Kb, RedundantForestClient,
+    FVK_BYTES_LEN, IVK_BYTES_LEN,
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -129,12 +133,12 @@ pub struct FfiProtocolConstants {
     pub stealth_xwing_mail_len: u32,
     pub self_backup_len: u32,
     pub channel_memo_len: u32,
+    pub inv_ref_len: u32,
     pub card_max_taps: u16,
     pub card_proof_len: u32,
     pub card_reclaim_sig_len: u32,
     pub suite_1in_union: u8,
-    pub suite_1in_compact: u8,
-    pub suite_2in_compact: u8,
+    pub suite_2in_union: u8,
 }
 
 #[derive(Clone, Debug, uniffi::Record)]
@@ -147,18 +151,24 @@ pub struct FfiPdaResult {
 #[derive(Clone, uniffi::Record)]
 pub struct FfiWalletKeys {
     pub spend_sk: Vec<u8>,
+    pub nk: Vec<u8>,
     pub owner_pk: Vec<u8>,
-    pub self_view_key: Vec<u8>,
+    pub self_backup_key: Vec<u8>,
     pub xwing_pk: Vec<u8>,
     pub kem_id: Vec<u8>,
     pub full_address: String,
+    pub fvk_bech32: String,
+    pub ivk_bech32: String,
 }
 
 impl fmt::Debug for FfiWalletKeys {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FfiWalletKeys")
             .field("spend_sk", &"<REDACTED>")
-            .field("self_view_key", &"<REDACTED>")
+            .field("nk", &"<REDACTED>")
+            .field("self_backup_key", &"<REDACTED>")
+            .field("fvk_bech32", &"<REDACTED>")
+            .field("ivk_bech32", &"<REDACTED>")
             .field("owner_pk_len", &self.owner_pk.len())
             .finish()
     }
@@ -198,14 +208,14 @@ impl fmt::Debug for FfiBearerLink {
 pub struct FfiXWingSendResult {
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
-    pub mail_1155: Vec<u8>,
+    pub mail_1166: Vec<u8>,
 }
 
 impl fmt::Debug for FfiXWingSendResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FfiXWingSendResult")
             .field("rho", &"<REDACTED>")
-            .field("mail_len", &self.mail_1155.len())
+            .field("mail_len", &self.mail_1166.len())
             .finish()
     }
 }
@@ -215,7 +225,7 @@ pub struct FfiSelfBackupResult {
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
     pub view_tag: Vec<u8>,
-    pub memo_44: Vec<u8>,
+    pub memo_55: Vec<u8>,
 }
 
 impl fmt::Debug for FfiSelfBackupResult {
@@ -233,7 +243,9 @@ pub struct FfiDecryptedNote {
     pub asset_id: Vec<u8>,
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
+    pub inv_ref: Vec<u8>,
     pub ephem_spend_sk: Option<Vec<u8>>,
+    pub ephem_nk: Option<Vec<u8>>,
 }
 
 impl fmt::Debug for FfiDecryptedNote {
@@ -242,6 +254,7 @@ impl fmt::Debug for FfiDecryptedNote {
             .field("amount", &self.amount)
             .field("rho", &"<REDACTED>")
             .field("ephem_spend_sk", &"<REDACTED>")
+            .field("ephem_nk", &"<REDACTED>")
             .finish()
     }
 }
@@ -250,6 +263,7 @@ impl fmt::Debug for FfiDecryptedNote {
 pub struct FfiDefiEphemeralResult {
     pub defi_nonce: Vec<u8>,
     pub ephem_sk: Vec<u8>,
+    pub ephem_nk: Vec<u8>,
     pub ephem_pk: Vec<u8>,
     pub dst_rho: Vec<u8>,
     pub refund_rho: Vec<u8>,
@@ -261,6 +275,7 @@ impl fmt::Debug for FfiDefiEphemeralResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FfiDefiEphemeralResult")
             .field("ephem_sk", &"<REDACTED>")
+            .field("ephem_nk", &"<REDACTED>")
             .field("dst_rho", &"<REDACTED>")
             .field("refund_rho", &"<REDACTED>")
             .finish()
@@ -274,8 +289,10 @@ pub struct FfiRecoveredNote {
     pub asset_id: Vec<u8>,
     pub rho: Vec<u8>,
     pub commitment: Vec<u8>,
+    pub inv_ref: Vec<u8>,
     pub nullifier: Option<Vec<u8>>,
     pub ephem_spend_sk: Option<Vec<u8>>,
+    pub ephem_nk: Option<Vec<u8>>,
     pub source_kind: String,
 }
 
@@ -365,12 +382,12 @@ pub fn audren_protocol_constants() -> FfiProtocolConstants {
         stealth_xwing_mail_len: STEALTH_XWING_MAIL_LEN as u32,
         self_backup_len: SELF_BACKUP_LEN as u32,
         channel_memo_len: CHANNEL_MEMO_LEN as u32,
+        inv_ref_len: INV_REF_LEN as u32,
         card_max_taps: CARD_MAX_TAPS,
         card_proof_len: CARD_PROOF_LEN as u32,
         card_reclaim_sig_len: CARD_RECLAIM_SIG_LEN as u32,
         suite_1in_union: SUITE_1IN_UNION,
-        suite_1in_compact: SUITE_1IN_COMPACT,
-        suite_2in_compact: SUITE_2IN_COMPACT,
+        suite_2in_union: SUITE_2IN_UNION,
     }
 }
 
@@ -401,6 +418,11 @@ pub fn audren_pda_masp_pool(program_id: String, epoch: u32) -> Result<FfiPdaResu
 #[uniffi::export]
 pub fn audren_pda_root_hist(program_id: String, epoch: u32) -> Result<FfiPdaResult, AudrenFfiError> {
     Ok(pda_res(pda::root_hist_pda(&parse_addr(&program_id, "program_id")?, epoch)))
+}
+
+#[uniffi::export]
+pub fn audren_pda_checkpoint_ring(program_id: String, epoch: u32) -> Result<FfiPdaResult, AudrenFfiError> {
+    Ok(pda_res(pda::checkpoint_ring_pda(&parse_addr(&program_id, "program_id")?, epoch)))
 }
 
 #[uniffi::export]
@@ -454,6 +476,11 @@ pub fn audren_pda_proof_buf(program_id: String, authority: String, nonce: u64) -
 }
 
 #[uniffi::export]
+pub fn audren_pda_proof_state(program_id: String, payer: String, nonce: u64) -> Result<FfiPdaResult, AudrenFfiError> {
+    Ok(pda_res(pda::proof_state_pda(&parse_addr(&program_id, "program_id")?, &parse_addr(&payer, "payer")?, nonce)))
+}
+
+#[uniffi::export]
 pub fn audren_pda_escrow_auth(program_id: String, epoch: u32, nf1: Vec<u8>) -> Result<FfiPdaResult, AudrenFfiError> {
     Ok(pda_res(pda::escrow_auth_pda(&parse_addr(&program_id, "program_id")?, epoch, &to_arr::<32>(&nf1, "nf1")?)))
 }
@@ -489,12 +516,37 @@ pub fn audren_wallet_from_seed(master_seed: Vec<u8>) -> Result<FfiWalletKeys, Au
     let kem_id = kem_id_from_xwing_pk(&pub_addr.xwing_pk);
     Ok(FfiWalletKeys {
         spend_sk: digest_to_bytes(&w.spend_sk()).to_vec(),
+        nk: digest_to_bytes(&w.nk()).to_vec(),
         owner_pk: digest_to_bytes(&w.owner_pk()).to_vec(),
-        self_view_key: w.identity().self_view_key().to_vec(),
+        self_backup_key: w.identity().fvk.self_backup_key().to_vec(),
         xwing_pk: pub_addr.xwing_pk.to_vec(),
         kem_id: kem_id.to_vec(),
         full_address: w.full_address(),
+        fvk_bech32: w.fvk_bech32(),
+        ivk_bech32: w.ivk_bech32(),
     })
+}
+
+#[uniffi::export]
+pub fn audren_encode_fvk(fvk_bytes: Vec<u8>) -> Result<String, AudrenFfiError> {
+    Ok(core_encode_fvk(&to_arr::<FVK_BYTES_LEN>(&fvk_bytes, "fvk_bytes")?))
+}
+
+#[uniffi::export]
+pub fn audren_decode_fvk(encoded: String) -> Result<Vec<u8>, AudrenFfiError> {
+    let raw = core_decode_fvk(&encoded).ok_or_else(|| err_in("invalid audfvk1 key"))?;
+    Ok(raw.to_vec())
+}
+
+#[uniffi::export]
+pub fn audren_encode_ivk(ivk_bytes: Vec<u8>) -> Result<String, AudrenFfiError> {
+    Ok(core_encode_ivk(&to_arr::<IVK_BYTES_LEN>(&ivk_bytes, "ivk_bytes")?))
+}
+
+#[uniffi::export]
+pub fn audren_decode_ivk(encoded: String) -> Result<Vec<u8>, AudrenFfiError> {
+    let raw = core_decode_ivk(&encoded).ok_or_else(|| err_in("invalid audivk1 key"))?;
+    Ok(raw.to_vec())
 }
 
 #[uniffi::export]
@@ -546,8 +598,8 @@ pub fn audren_decode_bearer_link(link: String) -> Result<FfiBearerLink, AudrenFf
 }
 
 #[uniffi::export]
-pub fn audren_hash_pk(spend_sk: Vec<u8>) -> Result<Vec<u8>, AudrenFfiError> {
-    Ok(digest_to_bytes(&hash_pk(&to_digest(&spend_sk, "spend_sk")?)).to_vec())
+pub fn audren_hash_pk(spend_sk: Vec<u8>, nk: Vec<u8>) -> Result<Vec<u8>, AudrenFfiError> {
+    Ok(digest_to_bytes(&hash_pk(&to_digest(&spend_sk, "spend_sk")?, &to_digest(&nk, "nk")?)).to_vec())
 }
 
 #[uniffi::export]
@@ -568,7 +620,7 @@ pub fn audren_hash_note(
 
 #[uniffi::export]
 pub fn audren_hash_nullifier(
-    spend_sk: Vec<u8>,
+    nk: Vec<u8>,
     rho: Vec<u8>,
     global_pos: u32,
 ) -> Result<Vec<u8>, AudrenFfiError> {
@@ -576,7 +628,7 @@ pub fn audren_hash_nullifier(
         return Err(err_in("global_pos >= 2^30"));
     }
     let nf = hash_nullifier(
-        &to_digest(&spend_sk, "spend_sk")?,
+        &to_digest(&nk, "nk")?,
         &to_digest(&rho, "rho")?,
         global_pos,
     );
@@ -610,6 +662,7 @@ pub fn audren_xwing_send_deterministic(
     bob_xwing_pk: Vec<u8>,
     amount: u64,
     asset_id: Vec<u8>,
+    inv_ref_11: Vec<u8>,
     coins_64: Vec<u8>,
 ) -> Result<FfiXWingSendResult, AudrenFfiError> {
     let (rho, cm, mail, _) = send_stealth_xwing_deterministic(
@@ -617,20 +670,21 @@ pub fn audren_xwing_send_deterministic(
         &to_arr::<XWING_PK_LEN>(&bob_xwing_pk, "bob_xwing_pk")?,
         amount,
         to_asset_id(&asset_id, "asset_id")?,
+        to_arr::<INV_REF_LEN>(&inv_ref_11, "inv_ref_11")?,
         to_arr::<64>(&coins_64, "coins_64")?,
     )
     .map_err(err_crypto)?;
     Ok(FfiXWingSendResult {
         rho: digest_to_bytes(&rho).to_vec(),
         commitment: digest_to_bytes(&cm).to_vec(),
-        mail_1155: mail.to_vec(),
+        mail_1166: mail.to_vec(),
     })
 }
 
 #[uniffi::export]
 pub fn audren_xwing_receive(
     bob_master_seed: Vec<u8>,
-    mail_1155: Vec<u8>,
+    mail_1166: Vec<u8>,
     expected_cm: Option<Vec<u8>>,
 ) -> Result<FfiDecryptedNote, AudrenFfiError> {
     let bob = AudrenIdentity::from_seed(to_arr::<32>(&bob_master_seed, "bob_master_seed")?);
@@ -638,67 +692,77 @@ pub fn audren_xwing_receive(
         Some(v) => Some(to_digest(&v, "expected_cm")?),
         None => None,
     };
-    let (note, _) = receive_stealth_xwing(&bob, &to_arr::<STEALTH_XWING_MAIL_LEN>(&mail_1155, "mail_1155")?, exp.as_ref())
-        .ok_or_else(|| err_crypto("X-Wing mail decryption failed"))?;
+    let (note, _) = receive_stealth_xwing_identity(
+        &bob,
+        &to_arr::<STEALTH_XWING_MAIL_LEN>(&mail_1166, "mail_1166")?,
+        exp.as_ref(),
+    )
+    .ok_or_else(|| err_crypto("X-Wing mail decryption failed"))?;
     Ok(FfiDecryptedNote {
         amount: note.amount,
         asset_id: asset_id_to_vec(note.asset_id),
         rho: digest_to_bytes(&note.rho).to_vec(),
         commitment: digest_to_bytes(&note.cm).to_vec(),
+        inv_ref: note.inv_ref.to_vec(),
         ephem_spend_sk: note.ephem_spend_sk.map(|d| digest_to_bytes(&d).to_vec()),
+        ephem_nk: note.ephem_nk.map(|d| digest_to_bytes(&d).to_vec()),
     })
 }
 
 #[uniffi::export]
 pub fn audren_self_backup_seal(
-    spend_sk: Vec<u8>,
-    owner_pk: Vec<u8>,
+    fvk_bech32: String,
     amount: u64,
     asset_id: Vec<u8>,
+    inv_ref_11: Vec<u8>,
     nonce_12: Vec<u8>,
 ) -> Result<FfiSelfBackupResult, AudrenFfiError> {
-    let (rho, cm, vt, memo) = seal_self_backup_deterministic(
-        &to_digest(&spend_sk, "spend_sk")?,
-        &to_digest(&owner_pk, "owner_pk")?,
-        amount,
-        to_asset_id(&asset_id, "asset_id")?,
-        to_arr::<12>(&nonce_12, "nonce_12")?,
-    )
-    .map_err(err_crypto)?;
+    let fvk_raw = core_decode_fvk(&fvk_bech32).ok_or_else(|| err_in("invalid audfvk1 key"))?;
+    let fvk = FullViewingKey::from_bytes(&fvk_raw).map_err(err_in)?;
+    let (rho, cm, vt, memo) = fvk
+        .seal_self_backup_deterministic(
+            amount,
+            to_asset_id(&asset_id, "asset_id")?,
+            to_arr::<INV_REF_LEN>(&inv_ref_11, "inv_ref_11")?,
+            to_arr::<12>(&nonce_12, "nonce_12")?,
+        )
+        .map_err(err_crypto)?;
     Ok(FfiSelfBackupResult {
         rho: digest_to_bytes(&rho).to_vec(),
         commitment: digest_to_bytes(&cm).to_vec(),
         view_tag: vt.to_vec(),
-        memo_44: memo.to_vec(),
+        memo_55: memo.to_vec(),
     })
 }
 
 #[uniffi::export]
 pub fn audren_self_backup_open(
-    spend_sk: Vec<u8>,
-    owner_pk: Vec<u8>,
+    fvk_bech32: String,
     view_tag: Vec<u8>,
-    memo_44: Vec<u8>,
+    memo_55: Vec<u8>,
     expected_cm: Option<Vec<u8>>,
 ) -> Result<FfiDecryptedNote, AudrenFfiError> {
+    let fvk_raw = core_decode_fvk(&fvk_bech32).ok_or_else(|| err_in("invalid audfvk1 key"))?;
+    let fvk = FullViewingKey::from_bytes(&fvk_raw).map_err(err_in)?;
     let exp = match expected_cm {
         Some(v) => Some(to_digest(&v, "expected_cm")?),
         None => None,
     };
-    let note = open_self_backup(
-        &to_digest(&spend_sk, "spend_sk")?,
-        &to_digest(&owner_pk, "owner_pk")?,
-        &to_arr::<VIEW_TAG_LEN>(&view_tag, "view_tag")?,
-        &to_arr::<SELF_BACKUP_LEN>(&memo_44, "memo_44")?,
-        exp.as_ref(),
-    )
-    .ok_or_else(|| err_crypto("SelfBackup decryption failed"))?;
+    let note = fvk
+        .open_self_backup(
+            &to_arr::<VIEW_TAG_LEN>(&view_tag, "view_tag")?,
+            &to_arr::<SELF_BACKUP_LEN>(&memo_55, "memo_55")?,
+            exp.as_ref(),
+        )
+        .ok_or_else(|| err_crypto("SelfBackup decryption failed"))?;
     Ok(FfiDecryptedNote {
         amount: note.amount,
         asset_id: asset_id_to_vec(note.asset_id),
         rho: digest_to_bytes(&note.rho).to_vec(),
         commitment: digest_to_bytes(&note.cm).to_vec(),
+        inv_ref: note.inv_ref.to_vec(),
         ephem_spend_sk: None,
+        ephem_nk: None,
     })
 }
 
@@ -717,6 +781,7 @@ pub fn audren_derive_defi_ephemeral(
     Ok(FfiDefiEphemeralResult {
         defi_nonce: b.defi_nonce.to_vec(),
         ephem_sk: digest_to_bytes(&b.ephem_sk).to_vec(),
+        ephem_nk: digest_to_bytes(&b.ephem_nk).to_vec(),
         ephem_pk: digest_to_bytes(&b.ephem_pk).to_vec(),
         dst_rho: digest_to_bytes(&b.dst_rho).to_vec(),
         refund_rho: digest_to_bytes(&b.refund_rho).to_vec(),
@@ -1035,8 +1100,10 @@ pub fn audren_gma_recover_wallet(
             asset_id: asset_id_to_vec(n.asset_id),
             rho: digest_to_bytes(&n.rho).to_vec(),
             commitment: digest_to_bytes(&n.cm).to_vec(),
+            inv_ref: n.inv_ref.to_vec(),
             nullifier: n.nullifier.map(|x| x.to_vec()),
             ephem_spend_sk: n.ephem_spend_sk.map(|d| digest_to_bytes(&d).to_vec()),
+            ephem_nk: n.ephem_nk.map(|d| digest_to_bytes(&d).to_vec()),
             source_kind: format!("{:?}", n.source),
         })
         .collect();
@@ -1056,6 +1123,7 @@ pub fn audren_prove_spend(
     domain_ctx: Vec<u8>,
     leaves: Vec<Vec<u8>>,
     in1_spend_sk: Vec<u8>,
+    in1_nk: Vec<u8>,
     in1_rho: Vec<u8>,
     in1_amount: u64,
     in1_asset_id: Vec<u8>,
@@ -1079,6 +1147,7 @@ pub fn audren_prove_spend(
     let in1 = forest
         .try_witness_for(
             to_digest(&in1_spend_sk, "in1_spend_sk")?,
+            to_digest(&in1_nk, "in1_nk")?,
             to_digest(&in1_rho, "in1_rho")?,
             in1_amount,
             to_asset_id(&in1_asset_id, "in1_asset_id")?,
@@ -1184,6 +1253,7 @@ pub fn audren_verify_payment_receipt(
     rho: Vec<u8>,
     amount: u64,
     mint_bytes: Vec<u8>,
+    inv_ref_11: Vec<u8>,
     commitment: Vec<u8>,
     on_chain_leaf: Option<Vec<u8>>,
 ) -> Result<bool, AudrenFfiError> {
@@ -1194,6 +1264,7 @@ pub fn audren_verify_payment_receipt(
         rho: to_arr::<32>(&rho, "rho")?,
         amount,
         mint: to_arr::<32>(&mint_bytes, "mint_bytes")?,
+        inv_ref: to_arr::<INV_REF_LEN>(&inv_ref_11, "inv_ref_11")?,
         commitment: to_arr::<32>(&commitment, "commitment")?,
     };
     let leaf = match on_chain_leaf {
@@ -1211,6 +1282,7 @@ pub fn audren_prove_mode3_threshold(
     leaves: Vec<Vec<u8>>,
     spent_nullifiers: Vec<Vec<u8>>,
     in1_spend_sk: Vec<u8>,
+    in1_nk: Vec<u8>,
     in1_rho: Vec<u8>,
     in1_amount: u64,
     in1_asset_id: Vec<u8>,
@@ -1237,6 +1309,7 @@ pub fn audren_prove_mode3_threshold(
     let in1 = forest
         .try_witness_for(
             to_digest(&in1_spend_sk, "in1_spend_sk")?,
+            to_digest(&in1_nk, "in1_nk")?,
             to_digest(&in1_rho, "in1_rho")?,
             in1_amount,
             to_asset_id(&in1_asset_id, "in1_asset_id")?,
@@ -1246,7 +1319,7 @@ pub fn audren_prove_mode3_threshold(
     let f_roots = forest.forest_roots();
     let f_bp = forest.forest_base_pos();
     let f_hash = compute_forest_snapshot_hash(&f_roots, &f_bp);
-    let nf_preview = digest_to_bytes(&hash_nullifier(&in1.spend_sk, &in1.rho, in1_global_pos));
+    let nf_preview = digest_to_bytes(&hash_nullifier(&in1.nk, &in1.rho, in1_global_pos));
     let s1 = nf_preview[0];
     let snap = PermissionSnapshot {
         slot: 0,

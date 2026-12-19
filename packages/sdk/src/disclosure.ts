@@ -10,7 +10,7 @@ import {
   MAGIC,
   MASP_POOL_SIZE,
   SUITE_1IN_UNION,
-  SUITE_2IN_COMPACT,
+  SUITE_2IN_UNION,
   SYSVAR_CLOCK_ID,
   SYSVAR_OWNER_ID,
   type ProofSuiteId,
@@ -67,6 +67,7 @@ export interface PaymentReceiptEnvelope {
   ownerPkHex: string;
   rhoHex: string;
   commitmentHex: string;
+  invRefHex?: string;
   txSignature?: string;
   createdAtMs: number;
 }
@@ -80,6 +81,7 @@ export function createPaymentReceipt(params: {
   amount: bigint;
   ownerPk: DigestKb;
   rho: DigestKb;
+  invRef?: Uint8Array;
   txSignature?: string;
   nowMs?: number;
 }): PaymentReceiptEnvelope {
@@ -98,6 +100,7 @@ export function createPaymentReceipt(params: {
     ownerPkHex: bytesToHex(digestToBytes(params.ownerPk)),
     rhoHex: bytesToHex(digestToBytes(params.rho)),
     commitmentHex: bytesToHex(digestToBytes(cm)),
+    ...(params.invRef ? { invRefHex: bytesToHex(params.invRef) } : {}),
     txSignature: params.txSignature,
     createdAtMs: params.nowMs ?? Date.now(),
   };
@@ -242,7 +245,7 @@ export interface ThresholdBalanceProof {
   proveMs?: number;
 }
 
-/** Generate a Mode 3 PQ ZK Threshold Balance Proof (`SUITE_1IN_UNION` for 1 note, `SUITE_2IN_COMPACT` for 2 notes). */
+/** Generate a Mode 3 PQ ZK Threshold Balance Proof (`SUITE_1IN_UNION` for 1 note, `SUITE_2IN_UNION` for 2 notes — 100% zero-conjecture!). */
 export function generateMode3ThresholdProof(params: {
   prover: AudrenWasmProver;
   programId?: string;
@@ -262,7 +265,7 @@ export function generateMode3ThresholdProof(params: {
   if (params.threshold <= 0n) throw new RangeError("Mode 3 threshold must be > 0");
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   const hasIn2 = Boolean(params.in2);
-  const suiteId: ProofSuiteId = hasIn2 ? SUITE_2IN_COMPACT : SUITE_1IN_UNION;
+  const suiteId: ProofSuiteId = hasIn2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
   const proved = params.prover.proveMode3({
     suiteId,
     programId: pid,

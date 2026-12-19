@@ -3,11 +3,11 @@
 Audren is a **neutral protocol**: users can pay Solana gas directly (`Direct Self-Pay`) or relay through any permissionless third-party Gateway implementing `audren-gateway/v1`. No Gateway can steal funds, forge a proof, or alter a payment destination — every destination, amount, fee, and router account list is bound inside the user's SmallWood+GKR `domain_ctx` or WOTS+ signature.
 
 Canonical standalone Gateway repository: **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**
-Published npm packages: **`@audren-xyz/gateway-core@1.6.2`** · **`@audren-xyz/gateway-conformance@1.3.0`**
+Published npm packages: **`@audren-xyz/gateway-core@1.7.0`** · **`@audren-xyz/gateway-conformance@1.4.0`**
 
 ## Zero-Lockup Ephemeral Architecture
 
-Because `0x09 WriteProofChunk` creates a per-proof `ProofBuf` PDA and `0x04`/`0x05`/`0x0D` automatically closes it back to the relayer (`AUTO_CLOSE_PROOF`), operators require **zero persistent ProofBuffer rent lockup**! You only fund a normal relayer wallet with a working SOL balance (`>= 0.10 SOL` readiness floor; `>= 0.25 SOL` recommended for 4 concurrent proofs) for priority fees and ephemeral chunk rent, set `MAX_CONCURRENT_PROOFS` (default `4`), and let the gateway auto-derive and auto-create fee ATAs for any SPL/Token-2022 assets on first use.
+Because `0x09 WriteProofChunk` creates a per-proof `ProofBuf` PDA and `0x04`/`0x05`/`0x0D`/`0x14` automatically closes both `ProofBuf` and `ProofState` back to the relayer (`AUTO_CLOSE_PROOF`), operators require **zero persistent ProofBuffer rent lockup**! You only fund a normal relayer wallet with a working SOL balance (`>= 0.10 SOL` readiness floor; `>= 0.25 SOL` recommended for 4 concurrent proofs) for priority fees and ephemeral chunk rent, set `MAX_CONCURRENT_PROOFS` (default `4`), and let the gateway auto-derive and auto-create fee ATAs for any SPL/Token-2022 assets on first use, relay both 1-in (`0x04`) and 2-in resumable (`0x13` -> `0x14`) spends, and pin permissionless `0x16 PinCheckpoint` snapshots automatically.
 
 ## Quickstart (Cloudflare Workers)
 
@@ -28,8 +28,8 @@ Or use the interactive zero-code policy builder at **[https://audren.xyz/gateway
 Verify any live Gateway (Mainnet or Devnet) with the open-source conformance harness:
 
 ```bash
-npx --yes @audren-xyz/gateway-conformance@1.3.0 --require-ready https://gateway.audren.xyz
-npx --yes @audren-xyz/gateway-conformance@1.3.0 --require-ready https://devnet-gateway.audren.xyz
+npx --yes @audren-xyz/gateway-conformance@1.4.0 --require-ready https://gateway.audren.xyz
+npx --yes @audren-xyz/gateway-conformance@1.4.0 --require-ready https://devnet-gateway.audren.xyz
 ```
 
 Checks enforced:

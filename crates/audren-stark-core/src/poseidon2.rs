@@ -552,14 +552,16 @@ pub const fn hash_merkle_4ary(level: usize, c0: &Digest, c1: &Digest, c2: &Diges
     poseidon2_compress(&inp, TWK_MERKLE_BASE + level)
 }
 
-/// Static public key: `pk = H_PK(spend_sk[8], 0..0)`.
+/// Static public key with split viewing/nullifier key (`nk`) vs cold spend authority (`spend_sk`):
+/// `pk = H_PK(spend_sk[0..8], nk[8..16], 0..0)`.
 #[inline]
-pub fn hash_pk(spend_sk: &Digest) -> Digest {
-    for &x in spend_sk {
-        assert!(x.0 < crate::field::KB_P, "non-canonical spend_sk limb");
+pub fn hash_pk(spend_sk: &Digest, nk: &Digest) -> Digest {
+    for &x in spend_sk.iter().chain(nk.iter()) {
+        assert!(x.0 < crate::field::KB_P, "non-canonical spend_sk/nk limb");
     }
     let mut inp = [Kb::ZERO; P2_T];
     inp[0..8].copy_from_slice(spend_sk);
+    inp[8..16].copy_from_slice(nk);
     poseidon2_compress(&inp, TWK_PK)
 }
 
@@ -593,29 +595,29 @@ pub fn hash_note_u64(owner_pk: &Digest, rho: &Digest, amount: u64, asset_id: [Kb
     hash_note(owner_pk, rho, v0, v1, v2, asset_id)
 }
 
-/// Position-bound nullifier (cryptographically eliminates duplicate-nullifier stealth griefing `L-1`!):
-/// `nf = H_NF(spend_sk[8], rho[8], global_pos_30bit, 0..0)`.
+/// Position-bound nullifier computed from the watch-only viewing/nullifier key `nk` (NO `spend_sk` required!):
+/// `nf = H_NF(nk[0..8], rho[8..16], global_pos_30bit, 0..0)`.
 /// Checked version rejecting non-canonical limbs or `global_pos >= 2^30`.
 #[inline]
-pub fn hash_nullifier_checked(spend_sk: &Digest, rho: &Digest, global_pos: u32) -> Result<Digest, u32> {
+pub fn hash_nullifier_checked(nk: &Digest, rho: &Digest, global_pos: u32) -> Result<Digest, u32> {
     if global_pos >= (1 << 30) {
         return Err(8106);
     }
-    for &x in spend_sk.iter().chain(rho.iter()) {
+    for &x in nk.iter().chain(rho.iter()) {
         if x.0 >= crate::field::KB_P {
             return Err(8102);
         }
     }
     let mut inp = [Kb::ZERO; P2_T];
-    inp[0..8].copy_from_slice(spend_sk);
+    inp[0..8].copy_from_slice(nk);
     inp[8..16].copy_from_slice(rho);
     inp[16] = Kb(global_pos);
     Ok(poseidon2_compress(&inp, TWK_NF))
 }
 
 #[inline]
-pub fn hash_nullifier(spend_sk: &Digest, rho: &Digest, global_pos: u32) -> Digest {
-    hash_nullifier_checked(spend_sk, rho, global_pos).expect("invalid hash_nullifier inputs")
+pub fn hash_nullifier(nk: &Digest, rho: &Digest, global_pos: u32) -> Digest {
+    hash_nullifier_checked(nk, rho, global_pos).expect("invalid hash_nullifier inputs")
 }
 
 /// Exact **Adjoint-Bridge** over all 31 partial rounds of `Poseidon2-t32`!

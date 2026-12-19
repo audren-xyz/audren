@@ -1,15 +1,14 @@
 # Audren — Complete Technical Reference for AI Agents & Integrators
 
 - **Protocol:** Audren (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0)
-- **Canonical Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
-- **Epoch 0 `PoolConfig` PDA:** `FX3LH2bRXi7f33fzs4feWbq7N1r8F6FeYu8eowFbeGHM`
-- **Epoch 0 `MaspPool` PDA:** `CH7EJdXX9hrBkBqCBHFsaswQinEutTQeToddgZdgjNYi`
-- **Epoch 0 `RootHistory` PDA:** `KCkt7uAmu9rVzDKX8fjLxLnY2tkEjsRifvys3rQaUEf`
-- **On-Chain Program Metadata PDAs:** `idl` = `AeLHpaeFFKsomEGS2fJK277iEWsUoJoA765ya9Zs782h`, `security` = `CBwehmeNbMVqhRzV2nALq98RkojehutTusdUWnZQEdQ6`
-- **Verifiable Build Status:** https://verify.osec.io/status/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De
-- **sBPFv3 Program ELF (`audren.so`):** `557,200 B`, SHA-256 `a9b54b64cfb5d9ea3600a0375a0087e4de87a83bd064cfa6286cd58940c25716`, `solana-verify` executable hash `73d6886f4da92a92beee7770eaae3d45858ffa6632b21670eb2f8ba5206b14b7`, verified commit `4cbc18302f4b12b50a3d763ef8cfc681419f6dc2`
-- **Browser WASM Prover (`audren_prover.wasm`):** `632,236 B`, SHA-256 `8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.14.3`, `@audren-xyz/gateway-core@1.6.2`, `@audren-xyz/gateway-conformance@1.3.0`
+- **Canonical Program ID (Mainnet & Devnet):** `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`
+- **Epoch 0 `PoolConfig` PDA:** `79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z`
+- **Epoch 0 `MaspPool` PDA:** `2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N`
+- **Epoch 0 `RootHistory` PDA:** `9SqeumXy7MZwGqRehnb9wTXqAwmNDuY7r98WrymLsqGL`
+- **Epoch 0 `CheckpointRing` PDA:** `9canPMF92peZAcJJkd4qHGrwF7P3hMXXEhuRE2yrB3mh`
+- **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
+- **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
+- **Published npm Packages:** `@audren-xyz/sdk@1.15.0`, `@audren-xyz/gateway-core@1.7.0`, `@audren-xyz/gateway-conformance@1.4.0`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -20,40 +19,43 @@
    - `212` sealed depth-11 subtrees (`4,194,304` leaves each) + `44` active peaks = **`889,192,448` notes per epoch** (`24.3 years` at `100k` notes/day), with unlimited epoch chaining via `0x01 InitMaspEpoch`.
    - Every deposit/output append performs at most **1** hash on Solana (`41.8k CU` 0-hash / `71.9k CU` 1-hash).
    - Hash function: **official Plonky3 `Poseidon2-KoalaBear-t32`** (verified 32/32 bit-for-bit against Plonky3 KAT) with two-round SHA-256 domain tweaks (`AUDREN-P2-TWEAK|`).
-2. **Zero-Setup Spend Proofs (`SmallWood+GKR`, `0 B` Proving Key):**
-   - `SUITE_1IN_UNION = 1` (Mainnet default, **zero proximity-gap conjecture**, `137`-bit union bound, `256`-bit leaf randomness): `~15,039 B` proof, `1,233k–1,258k CU` (even at worst-case Depth-30 IMT `act_d = 30`).
-   - `SUITE_1IN_COMPACT = 2` (governance-gated express suite): `~11,029–11,317 B` proof, `935k–967k CU` → **`1 TX` at planned `12 kB`** for self/repeat-channel spends with an Ed25519 fee-payer (`2 TX` for first-contact X-Wing mail or `ML-DSA-44` fee-payer).
-   - `SUITE_2IN_COMPACT = 4` (2-in/2-out private merge): `~14,055 B` proof, `1,214k–1,238k CU`.
-   - **Mandatory Compute Budget for Raw Integrators:** Every ZK settlement instruction (`0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`) requires a **`256 KiB` (`262,144 B`) heap frame** via Solana Transaction v1 `heapSize: 262_144` (or `ComputeBudget::RequestHeapFrame(262_144)`) and `computeUnitLimit: 1_400_000`.
-3. **256-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShard`) + `NullifierPage`:**
+2. **Zero-Setup, Zero-Conjecture Spend Proofs (`SmallWood+GKR`, `eta = 26`, `0 B` Proving Key):**
+   - `SUITE_1IN_UNION = 1` (1-in/2-out, **zero proximity-gap conjecture**, `137`-bit union bound, `256`-bit leaf randomness): `~15,039–15,103 B` proof, `~1,221k–1,258k CU` (even at worst-case Depth-30 IMT `act_d = 30`).
+   - `SUITE_2IN_UNION = 3` (2-in/2-out private merge & payment, **zero proximity-gap conjecture**, `eta = 26`): `~18,293 B` proof verified via **2-Stage Resumable Verification** (`0x13 StartResumableSpend` `~1,164k CU` -> `0x14 FinishResumableSpend` `~819k–850k CU` incl. `2×` Depth-30 IMT + `NullifierPage`, auto-closing BOTH `ProofState` & `ProofBuf` for 100% rent refund).
+   - **Mandatory Compute Budget for Raw Integrators:** Every ZK verification instruction (`0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`, `0x13 StartResumableSpend`, `0x14 FinishResumableSpend`) requires a **`256 KiB` (`262,144 B`) heap frame** via Solana Transaction v1 `heapSize: 262_144` (or `ComputeBudget::RequestHeapFrame(262_144)`).
+3. **In-Circuit Split Viewing Keys (3-Tier Key Hierarchy, `0` Extra Hashes):**
+   - `pk = H_PK(spend_sk, nk)` and `nf = H_NF(nk, rho, global_pos)`.
+   - Cold **`spend_sk`** (signs spends), Watch-only **`FullViewingKey` (`audfvk1…`, `192 B`)** (decrypts all incoming/self/DeFi notes & tracks live nullifiers without spending authority), and Merchant **`IncomingViewingKey` (`audivk1…`, `128 B`)** (decrypts incoming X-Wing/ContactChannel payments & encrypted 88-bit `inv_ref` without seeing change or spentness).
+4. **256-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShard`) + `NullifierPage`:**
    - `$0` permanent per-spend nullifier PDA rent (`256 × 1,073,741,824` nullifier capacity).
    - Every spend appends its nullifier(s) to lazy-auto-init sequential `NullifierPage` (`AUDRNFP1`, `8,256 B`, `256` nullifiers/page, `MaspPool.nf_count` at offset `32..36`), enabling **100% pure-`getMultipleAccounts` (`gMA`) reconstruction** of both the Forest and all 256 `ImtShard` trees forever with **zero indexer**.
-4. **Race Immunity (`RootHistory`):**
-   - Dual-Ring undo journal (`10,048 B`, `256` op entries + `64` merge undo deltas) guaranteeing **`>= 168` concurrent appends** worst-case (`256` typical).
-5. **1,024-Tap Everyday Spending Cards (`CardAccount`):**
+5. **Race & Deposit-Burst DoS Immunity (`RootHistory` + `CheckpointRing`):**
+   - Dual-Ring `RootHistory` (`10,048 B`, `256` op entries + `64` merge undo deltas) guarantees **`>= 168` concurrent appends** worst-case (`256` typical).
+   - `CheckpointRing` (`AUDRCKP1`, `9,952 B`, `6` time-spaced active-peaks snapshots pinned permissionlessly via `0x16 PinCheckpoint` in `~5.4k CU`) defeats single-slot deposit-burst `RootHistory` eviction with zero re-proving.
+6. **1,024-Tap Everyday Spending Cards (`CardAccount`):**
    - Tweaked-SHA-256 WOTS+ Merkle tree (`1,024` taps, `924 B` `0x0F CardPay`, `48k–57k CU`, `1 TX` today AND `1 TX` even under `SIMD-0759` `ML-DSA-44`).
    - Supports **Native SOL, Classic SPL, and Token-2022** with canonical `card_ata` PDA, `1-TX 0x12 CardSwap` (`~1.34M CU` free), deterministic stateless **`576 B` cold-seed reclaim (`0x11 mode=0`)**, inactivity timeout (`mode=1`), and permanent `16 B` `AUDRCDCL` tombstone.
-6. **Hybrid PQ Stealth Mail & Rotatable Contact Channels:**
-   - First contact: **IETF X-Wing** (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`, verified against all 3 IETF KATs), `1,155 B` in `CiphertextPage`.
-   - Repeat contacts & self-backups: `44 B` ChaCha20-Poly1305 memos with `24-bit` view tags (`99.999994%` skip rate) and forward-secure epoch rotation.
-7. **Zero-Dust Private DeFi (`0x05 ExecViaEscrowMasp` & `0x0D`/`0x0E` Heavy-DeFi Ticket):**
-   - One-time per-nullifier `escrow_auth` PDA (`["audren_esca", epoch, nf1]`), `64`-account router firewall, Token-2022 transfer-fee awareness, unlinkable ephemeral DeFi recovery (`146 B` `DefiRecBundle`), partial-fill re-shielding, and `2-TX` Heavy-DeFi Ticket leaving **`~1.33M CU` FREE** on TX 2 (`66.8k–72.6k CU` overhead) with permissionless timeout refund.
-8. **Proof Permissions (`audren-permission/v2`, `0` Solana TXs):**
+7. **Hybrid PQ Stealth Mail, Rotatable Contact Channels & Encrypted `inv_ref`:**
+   - First contact: **IETF X-Wing** (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`, verified against all 3 IETF KATs), `1,166 B` in `CiphertextPage` carrying an encrypted 88-bit (`11 B`) merchant invoice/order reference (`inv_ref`).
+   - Repeat contacts & self-backups: `55 B` ChaCha20-Poly1305 memos inside the fixed `64 B` `CompactMemoPage` slot (`$0` extra rent!) with `24-bit` view tags (`99.999994%` skip rate), encrypted `inv_ref`, and forward-secure epoch rotation.
+8. **Zero-Dust Private DeFi (`0x05 ExecViaEscrowMasp` & `0x0D`/`0x0E` Heavy-DeFi Ticket):**
+   - One-time per-nullifier `escrow_auth` PDA (`["audren_esca", epoch, nf1]`), `64`-account router firewall, Token-2022 transfer-fee awareness, unlinkable ephemeral DeFi recovery (`146 B` `DefiRecBundle`, watch-only FVK compatible), partial-fill re-shielding, and `2-TX` Heavy-DeFi Ticket leaving **`~1.33M CU` FREE** on TX 2 (`66.8k–72.6k CU` overhead) with permissionless timeout refund.
+9. **Proof Permissions (`audren-permission/v2`, `0` Solana TXs):**
    - 10 modes (one-time, expiring, scheduled, historical, recurring, max uses, recipient-bound, purpose-bound, revocable, ongoing) verified directly against Solana `MaspPool`, `ImtShard`, and `SysvarC1ock`.
-9. **Solana L1 Outer Signer Honesty:**
-   - Outer Solana transaction fee-payer envelopes currently use Ed25519 and transition to `ML-DSA-44` via `SIMD-0759` (`0x82` TxV2, already supported in `@audren-xyz/sdk` and `@audren-xyz/gateway-core`). All Audren spend proofs and Spending Card signatures use zero elliptic curves today.
+10. **Solana L1 Outer Signer Honesty:**
+    - Outer Solana transaction fee-payer envelopes currently use Ed25519 and transition to `ML-DSA-44` via `SIMD-0759` (`0x82` TxV2, already supported in `@audren-xyz/sdk` and `@audren-xyz/gateway-core`). All Audren spend proofs and Spending Card signatures use zero elliptic curves today.
 
 ---
 
-## 2. All 18 Instructions (`0x01..=0x12`)
+## 2. All 22 Instructions (`0x01..=0x16`)
 
 | Tag | Name | Measured CU (LiteSVM) | Description |
 |---|---|---|---|
-| `0x01` | `initMaspEpoch` | `~47k` | Initialize epoch `PoolConfig`, `MaspPool`, and `RootHistory` (`ProgramData` upgrade-authority gated on epoch 0; chained thereafter). |
-| `0x02` | `registerAssetVault` | `~42k` | Permissionlessly register Native SOL, Classic SPL, or Token-2022 `AssetVault` + `VaultGuard` caps. |
-| `0x03` | `depositMasp` | `42k–72k` | 1-TX shield with `O(1)` `<= 1`-hash append, Token-2022 fee accounting, and optional `44 B` SelfBackup / `1,155 B` X-Wing mail. |
-| `0x04` | `spendMasp` | `935k–1,258k` | Atomic SmallWood+GKR verify, Depth-30 IMT + `NullifierPage` update, private change/recipient outputs, direct public payout/exit, and `ProofBuf` auto-close. |
-| `0x05` | `execViaEscrowMasp` | `~1,064k` | Atomic 1-step private DeFi swap through per-nullifier escrow with `DefiRecBundle` output + partial-fill re-shielding. |
+| `0x01` | `initMaspEpoch` | `~55k` | Initialize epoch `PoolConfig`, `MaspPool`, `RootHistory`, and `CheckpointRing` (`ProgramData` upgrade-authority gated on epoch 0; chained thereafter). |
+| `0x02` | `registerAssetVault` | `~42k` | Permissionlessly register Native SOL, Classic SPL, or Token-2022 `AssetVault` + `VaultGuard` caps + `vault_tvl_cap` + optional `deposit_attester`. |
+| `0x03` | `depositMasp` | `42k–72k` | 1-TX shield with `O(1)` `<= 1`-hash append, Token-2022 fee accounting, optional `deposit_attester`, and `55 B` SelfBackup / `1,166 B` X-Wing mail. |
+| `0x04` | `spendMasp` | `~1,221k–1,258k` | Atomic zero-conjecture `SUITE_1IN_UNION` SmallWood+GKR verify, Depth-30 IMT + `NullifierPage` update, private change/recipient outputs, direct public payout/exit, optional `CheckpointRing`, and `ProofBuf` auto-close. |
+| `0x05` | `execViaEscrowMasp` | `~1,250k` | Atomic 1-step private DeFi swap (`SUITE_1IN_UNION`) through per-nullifier escrow with `DefiRecBundle` output + partial-fill re-shielding. |
 | `0x06` | `registerStealthDir` | `~28k` | Publish 1,216 B X-Wing public key + spend key (`StealthDir`) for compact `aud1…` / Solana address discovery. |
 | `0x07` | `initCiphertextPage` | `~24k` | Permissionlessly initialize sequential `9,600 B` `CiphertextPage`. |
 | `0x08` | `initCompactMemoPage` | `~24k` | Permissionlessly initialize sequential `8,256 B` `CompactMemoPage`. |
@@ -61,39 +63,45 @@
 | `0x0A` | `closeProofBuf` | `~12k` | Close abandoned `ProofBuf` PDA and refund 100% rent to `authority`. |
 | `0x0B` | `initLeafPage` | `~24k` | Permissionlessly initialize sequential `8,256 B` `LeafPage` (`256` commitments/page). |
 | `0x0C` | `initSpendingCard` | `~15k` | Create 1,024-tap tweaked-SHA-256 WOTS+ `CardAccount` + canonical `card_ata` (SOL, SPL, or Token-2022). |
-| `0x0D` | `openDefiEscrow` | `944k–1,258k` | TX 1 of 2-TX Heavy-DeFi Ticket: verify proof, insert nullifier(s), fund escrow, create `480 B` `DefiTicket`. |
+| `0x0D` | `openDefiEscrow` | `~1,235k–1,258k` | TX 1 of 2-TX Heavy-DeFi Ticket (`SUITE_1IN_UNION`): verify proof, insert nullifier, fund escrow, create `480 B` `DefiTicket`. |
 | `0x0E` | `settleDefiEscrow` | `67k–73k` | TX 2 of 2-TX Heavy-DeFi Ticket: execute router CPI (`~1.33M CU` free) & re-shield output (`mode=0`), or permissionless timeout refund (`mode=1`). |
 | `0x0F` | `cardPay` | `48k–57k` | 1-TX everyday WOTS+ Spending Card tap (`924 B` ix data, `$0` per-tap nullifier rent). |
-| `0x10` | `adminControl` | `~26k` | Escalation-only `PoolGuardian` (`PAUSE_SOFT` max), timelocked 2-step authority transfer, `VaultGuard` & suite governance. |
+| `0x10` | `adminControl` | `~26k` | Escalation-only `PoolGuardian` (`PAUSE_SOFT` max), timelocked (`100` slots–`14d` at 200ms slots) 2-step authority transfer, `VaultGuard` & `vault_tvl_cap`/`deposit_attester` governance. |
 | `0x11` | `cardReclaim` | `~46k` | Close Card via instant `576 B` stateless cold-seed proof (`mode=0`) or inactivity timeout (`mode=1`) + permanent `16 B` `AUDRCDCL` tombstone. |
 | `0x12` | `cardSwap` | `~55k` | 1-TX WOTS+ Spending Card DEX swap (`~1.34M CU` free). |
+| `0x13` | `startResumableSpend` | `~1,164k` | TX A of 2-Stage Resumable Verification (`SUITE_2IN_UNION` or `SUITE_1IN_UNION`): verifies proof up to checkpoint & writes `4,288 B` `ProofState` PDA (moves 0 funds). |
+| `0x14` | `finishResumableSpend` | `~819k–850k` | TX B of 2-Stage Resumable Verification: finishes GKR verification, inserts fresh Depth-30 IMT witness(es) + `NullifierPage`, settles outputs, and unconditionally closes `ProofState` & `ProofBuf` (100% rent refunded). |
+| `0x15` | `closeProofState` | `~12k` | Close abandoned `ProofState` PDA and refund 100% rent to creator `payer`. |
+| `0x16` | `pinCheckpoint` | `~5.4k` | Permissionless time-spaced active-peaks snapshot pin into `CheckpointRing` (`6` slots, defeats deposit-burst `RootHistory` eviction). |
 
 ---
 
-## 3. All 17 Canonical PDA Seeds & 14 Account Magics
+## 3. All 19 Canonical PDA Seeds & 16 Account Magics
 
-**17 PDA Seeds (`crates/audren-core/src/lib.rs`):**
-`audren_cfg`, `audren_masp`, `audren_hist`, `audren_imt`, `audren_avlt`, `audren_vauth`, `audren_vata`, `audren_leaf`, `audren_nfp`, `audren_memo`, `audren_ct`, `audren_sdir`, `audren_pbuf`, `audren_esca`, `audren_dtkt`, `audren_crd`, `audren_crda`.
+**19 PDA Seeds (`crates/audren-core/src/lib.rs`):**
+`audren_cfg`, `audren_masp`, `audren_hist`, `audren_ckpt`, `audren_imt`, `audren_avlt`, `audren_vauth`, `audren_vata`, `audren_leaf`, `audren_nfp`, `audren_memo`, `audren_ct`, `audren_sdir`, `audren_pbuf`, `audren_pstate`, `audren_esca`, `audren_dtkt`, `audren_crd`, `audren_crda`.
 
-**14 Account Magics (`[u8; 8]` at offset `0..8`):**
+**16 Account Magics (`[u8; 8]` at offset `0..8`):**
 - `AUDRCFG1` — `PoolConfig` (`256 B`)
 - `AUDRMSP1` — `MaspPool` (`8,432 B`; `next_seq: u32` at `16..20`, `nf_count: u32` at `32..36`)
 - `AUDRHST1` — `RootHistory` (`10,048 B`)
+- `AUDRCKP1` — `CheckpointRing` (`9,952 B`, `6` active-peaks snapshots)
 - `AUDRIM30` — `ImtShard` (`1,056 B`)
-- `AUDRVLT1` — `AssetVault` (`224 B`)
+- `AUDRVLT1` — `AssetVault` (`288 B`, incl. `vault_tvl_cap` & optional `deposit_attester`)
 - `AUDRLFP1` — `LeafPage` (`8,256 B`, `256` leaves)
 - `AUDRNFP1` — `NullifierPage` (`8,256 B`, `256` nullifiers, lazy auto-init)
-- `AUDRMEM1` — `CompactMemoPage` (`8,256 B`, `128 × 64 B` entries)
-- `AUDRCTP1` — `CiphertextPage` (`9,600 B`, `1,155 B` X-Wing mails)
+- `AUDRMEM1` — `CompactMemoPage` (`8,256 B`, `128 × 64 B` entries with `55 B` payload at `[9..64]`)
+- `AUDRCTP1` — `CiphertextPage` (`9,600 B`, `1,166 B` X-Wing mails)
 - `AUDRSDR1` — `StealthDir` (`1,296 B`)
-- `AUDRPBF1` — `ProofBuf` (dynamic `<= 32 KiB` cap, `~11.3–15.1 KB` typical, auto-created & auto-closed)
+- `AUDRPBF1` — `ProofBuf` (dynamic `<= 32 KiB` cap, `~15.1–18.3 KB`, auto-created & auto-closed)
+- `AUDRPST1` — `ProofState` (`4,288 B`, temporary 2-stage verification checkpoint, auto-closed on TX B)
 - `AUDRTKT1` — `DefiTicket` (`480 B`)
 - `AUDRCRD1` — `CardAccount` (`288 B`)
 - `AUDRCDCL` — `CardTombstone` (`16 B`)
 
 ---
 
-## 4. All 36 `AudrenError` Codes (`7101..=7144`)
+## 4. All 41 `AudrenError` Codes (`7101..=7149`)
 
 - `7101` `BadInstruction`
 - `7102` `BadOwner`
@@ -131,15 +139,20 @@
 - `7142` `BadMemoPage`
 - `7143` `CardReclaimTooEarly`
 - `7144` `TimelockExpired`
+- `7145` `VaultTvlCapExceeded`
+- `7146` `CheckpointTooSoon`
+- `7147` `BadCheckpoint`
+- `7148` `MissingDepositAttester`
+- `7149` `ProofStateMismatch`
 
 ---
 
 ## 5. Gateway v1 HTTP API (`audren-gateway/v1`)
 
-1. `GET /v1/info` — Cluster, program ID, Epoch 0 PDAs (`maspPoolPda`, `poolConfigPda`), `mintPolicy` (`any` | `allowlist`), `pricingMode`, `allowCompactSuite`, active page IDs, `zeroIndexerGma: true`.
-2. `GET /v1/health` — Live pure-`gMA` sync (Forest + `NullifierPage` + touched `ImtShard` verification), `forestRootHex`, `nextSeq`, `nfCount`, `operatorBalanceLamports`, `ready`, `blockers[]`.
-3. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`), auto-derived `feeDest` & ATA creation rent.
-4. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each), cross-verified by clients.
-5. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close; 0 upload chunks for repeat/self `SUITE_1IN_COMPACT` at `12 kB` with Ed25519 fee-payer) + settlement (`0x04`/`0x05`/`0x0D`/`0x0E`).
+1. `GET /v1/info` — Cluster, program ID, Epoch 0 PDAs (`maspPoolPda`, `poolConfigPda`), `mintPolicy` (`any` | `allowlist`), `pricingMode`, `checkpointSeqs[]`, active page IDs, `zeroIndexerGma: true`.
+2. `GET /v1/health` — Live pure-`gMA` sync (Forest + `NullifierPage` + `CheckpointRing` + touched `ImtShard` verification), `forestRootHex`, `nextSeq`, `nfCount`, `checkpointSeqs[]`, `operatorBalanceLamports`, `ready`, `blockers[]`.
+3. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`, `suiteId?: 1 | 3`), auto-derived `feeDest` & ATA creation rent.
+4. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each, plus `checkpointSeqs[]`), cross-verified by clients.
+5. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close) + single-stage (`0x04`/`0x05`/`0x0D`/`0x0E`) OR 2-stage resumable (`kind: "resumable_spend"`, `0x13` -> live post-TX-A IMT refresh -> `0x14` + automatic `0x15`/`0x0A` failure rent reclaim).
 6. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
 7. `GET /v1/operations/:id` — Idempotent operation status & transaction signatures.

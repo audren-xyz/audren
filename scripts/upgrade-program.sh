@@ -19,7 +19,7 @@ set -euo pipefail
 #   MAINNET_RPC_URL            Solana Mainnet RPC URL (default public RPC for read-only `check`)
 #   DEVNET_RPC_URL             Solana Devnet RPC URL (default public RPC for read-only `check`)
 #   AUDREN_KEYPAIR_PATH        Upgrade authority / deployer fee-payer keypair JSON (required for writes)
-#   AUDREN_PROGRAM_ID          Canonical program pubkey (default: AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De)
+#   AUDREN_PROGRAM_ID          Canonical program pubkey (default: AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt)
 #   AUDREN_PROGRAM_KEYPAIR_PATH Optional program keypair for brand-new deployments
 #   AUDREN_PRIORITY_FEE        Compute-unit price in micro-lamports (default: 100000)
 #   ALLOW_UNVERIFIED_DEPLOY=1  Allow deploying a local non-Docker ELF on devnet only (never mainnet)
@@ -49,7 +49,7 @@ REPO_URL="https://github.com/${REPO_OWNER_NAME}"
 PROGRAM_LIB_NAME="audren"
 PROGRAM_WORKSPACE_PATH="program"
 
-PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De}"
+PROGRAM_ID="${AUDREN_PROGRAM_ID:-AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt}"
 KEYPAIR="${AUDREN_KEYPAIR_PATH:-}"
 PROGRAM_KP="${AUDREN_PROGRAM_KEYPAIR_PATH:-}"
 PRIORITY_FEE="${AUDREN_PRIORITY_FEE:-100000}"

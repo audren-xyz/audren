@@ -34,9 +34,12 @@ class ConformanceTest {
         val bob = audrenWalletFromSeed(bobSeed)
 
         assertEquals(aliceV.getString("spend_sk_hex"), bytesToHex(alice.spendSk))
+        assertEquals(aliceV.getString("nk_hex"), bytesToHex(alice.nk))
         assertEquals(aliceV.getString("owner_pk_hex"), bytesToHex(alice.ownerPk))
         assertEquals(aliceV.getString("xwing_pk_hex"), bytesToHex(alice.xwingPk))
         assertEquals(aliceV.getString("full_address"), alice.fullAddress)
+        assertEquals(aliceV.getString("fvk_bech32"), alice.fvkBech32)
+        assertEquals(aliceV.getString("ivk_bech32"), alice.ivkBech32)
         assertEquals(bobV.getString("full_address"), bob.fullAddress)
 
         val compactAddr = bobV.getString("compact_address")
@@ -54,41 +57,48 @@ class ConformanceTest {
         assertEquals(pdas.getJSONObject("pool_config_0").getString("address"), audrenPdaPoolConfig(pid, 0u).address)
         assertEquals(pdas.getJSONObject("masp_pool_0").getString("address"), audrenPdaMaspPool(pid, 0u).address)
         assertEquals(pdas.getJSONObject("root_hist_0").getString("address"), audrenPdaRootHist(pid, 0u).address)
+        assertEquals(pdas.getJSONObject("checkpoint_ring_0").getString("address"), audrenPdaCheckpointRing(pid, 0u).address)
         assertEquals(pdas.getJSONObject("asset_vault_wsol").getString("address"), audrenPdaAssetVault(pid, 0u, wsolAsset).address)
         assertEquals(pdas.getJSONObject("vault_ata_wsol").getString("address"), audrenPdaVaultAta(pid, 0u, wsolAsset).address)
         assertEquals(pdas.getJSONObject("leaf_page_0").getString("address"), audrenPdaLeafPage(pid, 0u, 0u).address)
+        assertEquals(pdas.getJSONObject("nf_page_0").getString("address"), audrenPdaNfPage(pid, 0u, 0u).address)
         assertEquals(pdas.getJSONObject("memo_page_0").getString("address"), audrenPdaMemoPage(pid, 0u, 0u).address)
         assertEquals(pdas.getJSONObject("ct_page_0").getString("address"), audrenPdaCtPage(pid, 0u, 0u).address)
+        assertEquals(pdas.getJSONObject("proof_state_42").getString("address"), audrenPdaProofState(pid, bobV.getString("dir_owner"), 42uL).address)
 
         val p2 = v.getJSONObject("poseidon2_kb")
         val rho0 = hexToBytes(p2.getString("rho0_hex"))
         val amt0 = p2.getLong("amount0").toULong()
         val cm0 = audrenHashNote(alice.ownerPk, rho0, amt0, wsolAsset)
         assertEquals(p2.getString("cm0_hex"), bytesToHex(cm0))
-        val nf0 = audrenHashNullifier(alice.spendSk, rho0, 0u)
+        val nf0 = audrenHashNullifier(alice.nk, rho0, 0u)
         assertEquals(p2.getString("nf0_pos0_hex"), bytesToHex(nf0))
 
         val xw = v.getJSONObject("xwing_and_channels")
+        val xwRef = hexToBytes(xw.getString("inv_ref_hex"))
         val sent = audrenXwingSendDeterministic(
             bob.ownerPk,
             bob.xwingPk,
             xw.getLong("amount").toULong(),
             wsolAsset,
+            xwRef,
             hexToBytes(xw.getString("coins_hex")),
         )
-        assertEquals(xw.getString("mail_1155_hex"), bytesToHex(sent.mail1155))
-        val rec = audrenXwingReceive(bobSeed, sent.mail1155, sent.commitment)
+        assertEquals(xw.getString("mail_1166_hex"), bytesToHex(sent.mail1166))
+        val rec = audrenXwingReceive(bobSeed, sent.mail1166, sent.commitment)
         assertEquals(xw.getLong("amount").toULong(), rec.amount)
+        assertEquals(xw.getString("inv_ref_hex"), bytesToHex(rec.invRef))
 
         val sbV = v.getJSONObject("self_backup_and_defi")
+        val sbRef = hexToBytes(sbV.getString("sb_inv_ref_hex"))
         val sb = audrenSelfBackupSeal(
-            alice.spendSk,
-            alice.ownerPk,
+            alice.fvkBech32,
             amt0,
             wsolAsset,
+            sbRef,
             hexToBytes(sbV.getString("sb_nonce_hex")),
         )
-        assertEquals(sbV.getString("sb_memo44_hex"), bytesToHex(sb.memo44))
+        assertEquals(sbV.getString("sb_memo55_hex"), bytesToHex(sb.memo55))
 
         val cardV = v.getJSONObject("spending_card")
         val wsolMintBytes = byteArrayOf(

@@ -191,7 +191,7 @@ export function kemIdFromPk(xwingPk: Uint8Array): Uint8Array {
 }
 
 // =============================================================================
-// All 16 Canonical Audren PDAs + ProgramData + ATA
+// All 19 Canonical Audren PDAs + ProgramData + ATA
 // =============================================================================
 
 export const poolConfigPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
@@ -202,6 +202,9 @@ export const maspPoolPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
 
 export const rootHistPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
   findProgramAddress([utf8(SEEDS.HIST), u32le(epoch)], pid);
+
+export const checkpointRingPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
+  findProgramAddress([utf8(SEEDS.CKPT), u32le(epoch)], pid);
 
 export const imtShardPda = (pid: string | Uint8Array, epoch: number, shard: number): PdaResult => {
   if (!Number.isInteger(shard) || shard < 0 || shard > 255) throw new RangeError(`Invalid IMT shard ${shard}`);
@@ -234,6 +237,9 @@ export const stealthDirPda = (pid: string | Uint8Array, owner: string | Uint8Arr
 
 export const proofBufPda = (pid: string | Uint8Array, authority: string | Uint8Array, nonce: bigint): PdaResult =>
   findProgramAddress([utf8(SEEDS.PROOF_BUF), pubkeyBytes(authority), u64le(nonce)], pid);
+
+export const proofStatePda = (pid: string | Uint8Array, payer: string | Uint8Array, nonce: bigint): PdaResult =>
+  findProgramAddress([utf8(SEEDS.PROOF_STATE), pubkeyBytes(payer), u64le(nonce)], pid);
 
 export const escrowAuthPda = (pid: string | Uint8Array, epoch: number, nf1: Uint8Array): PdaResult => {
   if (nf1.length !== 32) throw new RangeError("nf1 must be 32 bytes");

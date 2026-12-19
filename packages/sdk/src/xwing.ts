@@ -1,7 +1,8 @@
 /**
  * Hybrid Post-Quantum X-Wing KEM (`draft-connolly-cfrg-xwing-kem-11`: ML-KEM-768 + X25519 + SHA3-256),
- * Audren Identity & Mode 2 Read-Only View Keys, `44 B` SelfBackup, `44 B` Rotatable Contact Channels,
- * and Unlinkable Ephemeral DeFi Keys + Dynamic Memos.
+ * Strict 3-Tier Audren Key Hierarchy (`AudrenIdentity` cold `spendSk` -> watch-only `FullViewingKey` -> merchant `IncomingViewingKey`),
+ * Cached `XWingScanner`, `55 B` SelfBackup & Rotatable Contact Channels with 88-bit Encrypted `invRef` (`$0` extra rent!),
+ * `1,166 B` First-Contact X-Wing Stealth Mails, and Unlinkable Ephemeral DeFi Keys + Dynamic Memos.
  *
  * Matches `crates/audren-stark-core/src/wallet.rs::pq_wallet` and official IETF X-Wing KATs byte-for-byte.
  */
@@ -14,10 +15,14 @@ import {
   chacha20Poly1305EncryptDetached,
   hkdfSha256,
 } from "./aead.js";
+import { decodeFvk, decodeIvk, encodeFvk, encodeIvk } from "./address.js";
 import {
   CHANNEL_MEMO_LEN,
   DEFI_MEMO_LEN,
   DEFI_REC_LEN,
+  FVK_BYTES_LEN,
+  INV_REF_LEN,
+  IVK_BYTES_LEN,
   KB_P,
   MLKEM768_CT_LEN,
   MLKEM768_EK_LEN,
@@ -31,14 +36,17 @@ import {
 import { bytesEqual, concatBytes, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
 import {
   digestEqual,
+  digestFromBytes,
   digestToBytes,
   hashNoteU64,
+  hashNullifier,
   hashPk,
   type AssetIdKb,
   type DigestKb,
 } from "./poseidon2.js";
 
 export const CH_DIR_INIT_TO_RESP = 0;
+export const ZERO_INV_REF = new Uint8Array(INV_REF_LEN);
 
 function u32le(v: number): Uint8Array {
   const b = new Uint8Array(4);
@@ -56,6 +64,26 @@ function isZero32(b: Uint8Array): boolean {
   let acc = 0;
   for (let i = 0; i < 32; i++) acc |= b[i];
   return acc === 0;
+}
+
+/** Normalize an optional 11-byte invoice/order reference (UTF-8 string `<= 11 B` or `Uint8Array` `<= 11 B`). */
+export function normalizeInvRef(invRef?: Uint8Array | string): Uint8Array {
+  const out = new Uint8Array(INV_REF_LEN);
+  if (!invRef) return out;
+  const raw = typeof invRef === "string" ? utf8(invRef) : invRef;
+  if (raw.length > INV_REF_LEN) {
+    throw new RangeError(`invRef exceeds ${INV_REF_LEN} bytes (got ${raw.length} B)`);
+  }
+  out.set(raw, 0);
+  return out;
+}
+
+/** Decode an 11-byte `invRef` as a trimmed UTF-8 string (returns `""` if all zero). */
+export function decodeInvRefUtf8(invRef: Uint8Array): string {
+  let end = invRef.length;
+  while (end > 0 && invRef[end - 1] === 0) end--;
+  if (end === 0) return "";
+  return new TextDecoder().decode(invRef.subarray(0, end));
 }
 
 export function xwingCombine(
@@ -119,7 +147,7 @@ export function xwingDecapsulate(seed32: Uint8Array, ct: Uint8Array): Uint8Array
 }
 
 // =============================================================================
-// 2. Audren Identity, Mode 2 Read-Only View Key & DecryptedNote
+// 2. Strict 3-Tier Key Hierarchy: `AudrenIdentity` -> `FullViewingKey` -> `IncomingViewingKey`
 // =============================================================================
 
 export interface DecryptedNote {
@@ -127,8 +155,12 @@ export interface DecryptedNote {
   amount: bigint;
   assetId: AssetIdKb;
   cm: DigestKb;
-  /** Set for unlinkable ephemeral DeFi output/refund notes so the wallet can spend them immediately. */
+  /** 88-bit encrypted merchant invoice/order reference (`11 B`, all-zero if unused). */
+  invRef: Uint8Array;
+  /** Set for unlinkable ephemeral DeFi output/refund notes when recovered with cold `spendSk`. */
   ephemSpendSk?: DigestKb;
+  /** Set for unlinkable ephemeral DeFi output/refund notes (available to BOTH cold wallet and watch-only `FullViewingKey`!). */
+  ephemNk?: DigestKb;
 }
 
 export interface AudrenPublicAddress {
@@ -136,32 +168,281 @@ export interface AudrenPublicAddress {
   xwingPk: Uint8Array; // 1,216 B
 }
 
-/** Derive non-spending 32-byte Mode 2 self-memo viewing key: `SHA256("AUDR-SELF-VIEW|" || spend_sk_bytes)`. */
-export function deriveSelfViewKey(spendSk: DigestKb): Uint8Array {
-  return sha256Slices(utf8("AUDR-SELF-VIEW|"), digestToBytes(spendSk));
+function deriveXwingPkFromSeeds(kem768Seed64: Uint8Array, x25519Sk32: Uint8Array): Uint8Array {
+  const { publicKey: pkM } = ml_kem768.keygen(kem768Seed64);
+  const pkX = x25519.getPublicKey(x25519Sk32);
+  return concatBytes(pkM, pkX);
 }
 
-export class AudrenIdentity {
-  readonly spendSk: DigestKb;
+/** Deterministic DeFi watch-only subkey derived from `selfBackupKey`: `SHA256("AUDR-DEFI-VK|" || selfBackupKey)`. */
+export function deriveDefiViewKey(selfBackupKey32: Uint8Array): Uint8Array {
+  if (selfBackupKey32.length !== 32) throw new RangeError("selfBackupKey must be 32 bytes");
+  return sha256Slices(utf8("AUDR-DEFI-VK|"), selfBackupKey32);
+}
+
+/** Reusable Hybrid X-Wing scanner caching the expanded ML-KEM-768 decapsulation key across batch scans. */
+export class XWingScanner {
+  readonly ownerPk: DigestKb;
+  readonly xwingPk: Uint8Array;
+  private readonly dk768: Uint8Array;
+  private readonly x25519Sk: Uint8Array;
+
+  constructor(ownerPk: DigestKb, xwingPk: Uint8Array, kem768Seed64: Uint8Array, x25519Sk32: Uint8Array) {
+    this.ownerPk = ownerPk.slice();
+    this.xwingPk = xwingPk.slice();
+    this.dk768 = ml_kem768.keygen(kem768Seed64).secretKey;
+    this.x25519Sk = x25519Sk32.slice();
+  }
+
+  scanMail(
+    mail1166: Uint8Array,
+    expectedCm?: DigestKb,
+  ): { note: DecryptedNote; channel: ContactChannel } | null {
+    if (mail1166.length !== STEALTH_XWING_MAIL_LEN || this.xwingPk.length !== XWING_PK_LEN) return null;
+    const ctM = mail1166.subarray(0, MLKEM768_CT_LEN);
+    const ctX = mail1166.subarray(MLKEM768_CT_LEN, XWING_CT_LEN);
+    const pkX = this.xwingPk.subarray(MLKEM768_EK_LEN, XWING_PK_LEN);
+
+    let ssX: Uint8Array;
+    try {
+      ssX = x25519.getSharedSecret(this.x25519Sk, ctX);
+    } catch {
+      return null;
+    }
+    if (isZero32(ssX)) return null;
+
+    const ssM = ml_kem768.decapsulate(ctM, this.dk768);
+    const ssXwing = xwingCombine(ssM, ssX, ctX, pkX);
+
+    const ctXwing = mail1166.subarray(0, XWING_CT_LEN);
+    const wireVt = mail1166.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
+    const { rho, aeadKey, nonce, viewTag: expVt } = deriveXwingNoteKeys(ssXwing, this.xwingPk, ctXwing);
+    if (!bytesEqual(wireVt, expVt)) return null;
+
+    const aad = sha256Slices(utf8("AUDR-XW-AAD|"), digestToBytes(this.ownerPk), ctXwing, wireVt);
+    const pt = chacha20Poly1305DecryptDetached(
+      aeadKey,
+      nonce,
+      aad,
+      mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 27),
+      mail1166.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 27, STEALTH_XWING_MAIL_LEN),
+    );
+    if (!pt) return null;
+
+    const dv = new DataView(pt.buffer, pt.byteOffset, 27);
+    const amount = dv.getBigUint64(0, true);
+    const a0 = dv.getUint32(8, true);
+    const a1 = dv.getUint32(12, true);
+    const invRef = pt.slice(16, 27);
+    if (a0 >= KB_P || a1 >= KB_P) return null;
+    const assetId: AssetIdKb = [a0, a1];
+    const cm = hashNoteU64(this.ownerPk, rho, amount, assetId);
+    if (expectedCm && !digestEqual(cm, expectedCm)) return null;
+
+    const channel = ContactChannel.fromXwingSharedSecret(this.ownerPk, ssXwing, ctXwing);
+    return { note: { rho, amount, assetId, cm, invRef }, channel };
+  }
+}
+
+/**
+ * Capability 1: Merchant Read-Only `IncomingViewingKey` (`audivk1…`, `128 B`).
+ * Can decrypt incoming Hybrid X-Wing mails, derive incoming Contact Channels, and read 88-bit `invRef`.
+ * CANNOT compute nullifiers (`nk`), CANNOT decrypt change/self-backups, and CANNOT spend!
+ */
+export class IncomingViewingKey {
   readonly ownerPk: DigestKb;
   readonly kem768Seed: Uint8Array; // 64 B
   readonly x25519Sk: Uint8Array; // 32 B
   readonly xwingPk: Uint8Array; // 1,216 B
-  readonly selfViewKey: Uint8Array; // 32 B
 
-  private constructor(
-    spendSk: DigestKb,
-    ownerPk: DigestKb,
-    kem768Seed: Uint8Array,
-    x25519Sk: Uint8Array,
-    xwingPk: Uint8Array,
-  ) {
+  constructor(ownerPk: DigestKb, kem768Seed64: Uint8Array, x25519Sk32: Uint8Array, xwingPk?: Uint8Array) {
+    if (kem768Seed64.length !== 64 || x25519Sk32.length !== 32) {
+      throw new RangeError("Invalid IncomingViewingKey material lengths");
+    }
+    this.ownerPk = ownerPk.slice();
+    this.kem768Seed = kem768Seed64.slice();
+    this.x25519Sk = x25519Sk32.slice();
+    this.xwingPk = xwingPk ? xwingPk.slice() : deriveXwingPkFromSeeds(kem768Seed64, x25519Sk32);
+  }
+
+  publicAddress(): AudrenPublicAddress {
+    return { ownerPk: this.ownerPk.slice(), xwingPk: this.xwingPk.slice() };
+  }
+
+  toBytes(): Uint8Array {
+    const out = new Uint8Array(IVK_BYTES_LEN);
+    out.set(digestToBytes(this.ownerPk), 0);
+    out.set(this.kem768Seed, 32);
+    out.set(this.x25519Sk, 96);
+    return out;
+  }
+
+  static fromBytes(bytes128: Uint8Array): IncomingViewingKey {
+    if (bytes128.length !== IVK_BYTES_LEN) throw new RangeError(`Expected ${IVK_BYTES_LEN} B IVK`);
+    const ownerPk = digestFromBytes(bytes128.subarray(0, 32));
+    if (!ownerPk) throw new Error("Non-canonical ownerPk in IncomingViewingKey");
+    return new IncomingViewingKey(ownerPk, bytes128.subarray(32, 96), bytes128.subarray(96, 128));
+  }
+
+  toBech32(): string {
+    return encodeIvk(this.toBytes());
+  }
+
+  static fromBech32(s: string): IncomingViewingKey {
+    const raw = decodeIvk(s);
+    if (!raw) throw new Error("Invalid audivk1 Bech32m IncomingViewingKey");
+    return IncomingViewingKey.fromBytes(raw);
+  }
+
+  buildXwingScanner(): XWingScanner {
+    return new XWingScanner(this.ownerPk, this.xwingPk, this.kem768Seed, this.x25519Sk);
+  }
+
+  receiveStealthXwing(
+    mail1166: Uint8Array,
+    expectedCm?: DigestKb,
+  ): { note: DecryptedNote; channel: ContactChannel } | null {
+    return this.buildXwingScanner().scanMail(mail1166, expectedCm);
+  }
+}
+
+/**
+ * Capability 2: Watch-Only `FullViewingKey` (`audfvk1…`, `192 B`) — ZERO `spendSk`!
+ * Can decrypt ALL incoming X-Wing mails, Contact Channels, `55 B` SelfBackups, AND DeFi swap memos,
+ * AND compute exact nullifiers `nf = H_NF(nk, rho, globalPos)` to track live spentness & exact balances!
+ */
+export class FullViewingKey {
+  readonly ownerPk: DigestKb;
+  readonly nk: DigestKb;
+  readonly selfBackupKey: Uint8Array; // 32 B
+  readonly ivk: IncomingViewingKey;
+
+  constructor(ownerPk: DigestKb, nk: DigestKb, selfBackupKey32: Uint8Array, ivk: IncomingViewingKey) {
+    if (selfBackupKey32.length !== 32) throw new RangeError("selfBackupKey must be 32 bytes");
+    this.ownerPk = ownerPk.slice();
+    this.nk = nk.slice();
+    this.selfBackupKey = selfBackupKey32.slice();
+    this.ivk = ivk;
+  }
+
+  get xwingPk(): Uint8Array {
+    return this.ivk.xwingPk;
+  }
+
+  get kem768Seed(): Uint8Array {
+    return this.ivk.kem768Seed;
+  }
+
+  get x25519Sk(): Uint8Array {
+    return this.ivk.x25519Sk;
+  }
+
+  /** Alias for `selfBackupKey` for ergonomic familiarity. */
+  get selfViewKey(): Uint8Array {
+    return this.selfBackupKey;
+  }
+
+  defiViewKey(): Uint8Array {
+    return deriveDefiViewKey(this.selfBackupKey);
+  }
+
+  publicAddress(): AudrenPublicAddress {
+    return this.ivk.publicAddress();
+  }
+
+  exportIvk(): IncomingViewingKey {
+    return new IncomingViewingKey(this.ivk.ownerPk, this.ivk.kem768Seed, this.ivk.x25519Sk, this.ivk.xwingPk);
+  }
+
+  toBytes(): Uint8Array {
+    const out = new Uint8Array(FVK_BYTES_LEN);
+    out.set(digestToBytes(this.ownerPk), 0);
+    out.set(digestToBytes(this.nk), 32);
+    out.set(this.selfBackupKey, 64);
+    out.set(this.ivk.kem768Seed, 96);
+    out.set(this.ivk.x25519Sk, 160);
+    return out;
+  }
+
+  static fromBytes(bytes192: Uint8Array): FullViewingKey {
+    if (bytes192.length !== FVK_BYTES_LEN) throw new RangeError(`Expected ${FVK_BYTES_LEN} B FVK`);
+    const ownerPk = digestFromBytes(bytes192.subarray(0, 32));
+    const nk = digestFromBytes(bytes192.subarray(32, 64));
+    if (!ownerPk || !nk) throw new Error("Non-canonical digest in FullViewingKey");
+    const ivk = new IncomingViewingKey(ownerPk, bytes192.subarray(96, 160), bytes192.subarray(160, 192));
+    return new FullViewingKey(ownerPk, nk, bytes192.subarray(64, 96), ivk);
+  }
+
+  toBech32(): string {
+    return encodeFvk(this.toBytes());
+  }
+
+  static fromBech32(s: string): FullViewingKey {
+    const raw = decodeFvk(s);
+    if (!raw) throw new Error("Invalid audfvk1 Bech32m FullViewingKey");
+    return FullViewingKey.fromBytes(raw);
+  }
+
+  computeNullifier(rho: DigestKb, globalPos: number): DigestKb {
+    return hashNullifier(this.nk, rho, globalPos);
+  }
+
+  computeNullifierBytes(rho: DigestKb, globalPos: number): Uint8Array {
+    return digestToBytes(this.computeNullifier(rho, globalPos));
+  }
+
+  sealSelfBackupRandom(
+    amount: bigint,
+    assetId: AssetIdKb,
+    invRef?: Uint8Array | string,
+  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup55: Uint8Array } {
+    return sealSelfBackupRandom(this.selfBackupKey, this.ownerPk, amount, assetId, invRef);
+  }
+
+  sealSelfBackupDeterministic(
+    amount: bigint,
+    assetId: AssetIdKb,
+    nonce12: Uint8Array,
+    invRef?: Uint8Array | string,
+  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup55: Uint8Array } {
+    return sealSelfBackupDeterministic(this.selfBackupKey, this.ownerPk, amount, assetId, nonce12, invRef);
+  }
+
+  openSelfBackup(viewTag3: Uint8Array, backup55: Uint8Array, expectedCm?: DigestKb): DecryptedNote | null {
+    return openSelfBackupWithKey(this.selfBackupKey, this.ownerPk, viewTag3, backup55, expectedCm);
+  }
+
+  receiveStealthXwing(
+    mail1166: Uint8Array,
+    expectedCm?: DigestKb,
+  ): { note: DecryptedNote; channel: ContactChannel } | null {
+    return this.ivk.receiveStealthXwing(mail1166, expectedCm);
+  }
+
+  openDefiDynMemoWatchOnly(
+    isRefund: boolean,
+    viewTag3: Uint8Array,
+    memo55: Uint8Array,
+    onchainCm: DigestKb,
+  ): DecryptedNote | null {
+    return openDefiDynMemoWatchOnly(this.defiViewKey(), isRefund, viewTag3, memo55, onchainCm);
+  }
+}
+
+/** Backwards-compatible alias for `FullViewingKey` (Mode 2 Watch-Only Key with zero `spendSk`). */
+export type ReadOnlyViewKey = FullViewingKey;
+
+export class AudrenIdentity {
+  readonly spendSk: DigestKb;
+  readonly nk: DigestKb;
+  readonly ownerPk: DigestKb;
+  readonly fvk: FullViewingKey;
+
+  private constructor(spendSk: DigestKb, fvk: FullViewingKey) {
     this.spendSk = spendSk;
-    this.ownerPk = ownerPk;
-    this.kem768Seed = kem768Seed;
-    this.x25519Sk = x25519Sk;
-    this.xwingPk = xwingPk;
-    this.selfViewKey = deriveSelfViewKey(spendSk);
+    this.nk = fvk.nk;
+    this.ownerPk = fvk.ownerPk;
+    this.fvk = fvk;
   }
 
   static fromSeed(masterSeed32: Uint8Array): AudrenIdentity {
@@ -169,76 +450,65 @@ export class AudrenIdentity {
       throw new RangeError(`Expected 32-byte master seed, got ${masterSeed32.length}`);
     }
     const spendSk = digestFromSeed("AUDR-SPEND-SK|", masterSeed32);
-    const ownerPk = hashPk(spendSk);
+    const nk = digestFromSeed("AUDR-NULLIFIER-NK|", masterSeed32);
+    const ownerPk = hashPk(spendSk, nk);
+    const selfBackupKey = sha256Slices(utf8("AUDR-SELF-BK|"), masterSeed32);
     const mA = sha256Slices(utf8("AUDR-XWING-M768-A|"), masterSeed32);
     const mB = sha256Slices(utf8("AUDR-XWING-M768-B|"), masterSeed32);
     const kem768Seed = concatBytes(mA, mB);
-    const { publicKey: pkM } = ml_kem768.keygen(kem768Seed);
     const x25519Sk = sha256Slices(utf8("AUDR-XWING-X25519|"), masterSeed32);
-    const pkX = x25519.getPublicKey(x25519Sk);
-    const xwingPk = concatBytes(pkM, pkX);
-    return new AudrenIdentity(spendSk, ownerPk, kem768Seed, x25519Sk, xwingPk);
+    const xwingPk = deriveXwingPkFromSeeds(kem768Seed, x25519Sk);
+    const ivk = new IncomingViewingKey(ownerPk, kem768Seed, x25519Sk, xwingPk);
+    const fvk = new FullViewingKey(ownerPk, nk, selfBackupKey, ivk);
+    return new AudrenIdentity(spendSk, fvk);
+  }
+
+  get kem768Seed(): Uint8Array {
+    return this.fvk.ivk.kem768Seed;
+  }
+
+  get x25519Sk(): Uint8Array {
+    return this.fvk.ivk.x25519Sk;
+  }
+
+  get xwingPk(): Uint8Array {
+    return this.fvk.ivk.xwingPk;
+  }
+
+  get selfBackupKey(): Uint8Array {
+    return this.fvk.selfBackupKey;
+  }
+
+  get selfViewKey(): Uint8Array {
+    return this.fvk.selfBackupKey;
+  }
+
+  defiViewKey(): Uint8Array {
+    return this.fvk.defiViewKey();
   }
 
   publicAddress(): AudrenPublicAddress {
-    return { ownerPk: this.ownerPk.slice(), xwingPk: this.xwingPk.slice() };
+    return this.fvk.publicAddress();
   }
 
-  /** Export Mode 2 read-only viewing material (ZERO `spendSk`!). */
-  exportReadOnlyViewKey(): ReadOnlyViewKey {
-    return new ReadOnlyViewKey(
-      this.ownerPk.slice(),
-      this.xwingPk.slice(),
-      this.selfViewKey.slice(),
-      this.kem768Seed.slice(),
-      this.x25519Sk.slice(),
-    );
-  }
-}
-
-/** Mode 2 Read-Only Viewing Key — scans incoming X-Wing, Contact Channels & SelfBackups with ZERO `spendSk`! */
-export class ReadOnlyViewKey {
-  readonly ownerPk: DigestKb;
-  readonly xwingPk: Uint8Array;
-  readonly selfViewKey: Uint8Array;
-  readonly kem768Seed: Uint8Array;
-  readonly x25519Sk: Uint8Array;
-
-  constructor(
-    ownerPk: DigestKb,
-    xwingPk: Uint8Array,
-    selfViewKey: Uint8Array,
-    kem768Seed: Uint8Array,
-    x25519Sk: Uint8Array,
-  ) {
-    this.ownerPk = ownerPk;
-    this.xwingPk = xwingPk;
-    this.selfViewKey = selfViewKey;
-    this.kem768Seed = kem768Seed;
-    this.x25519Sk = x25519Sk;
+  /** Export watch-only `FullViewingKey` (`audfvk1…`, ZERO `spendSk`!). */
+  exportFvk(): FullViewingKey {
+    return new FullViewingKey(this.fvk.ownerPk, this.fvk.nk, this.fvk.selfBackupKey, this.fvk.exportIvk());
   }
 
-  openSelfBackup(viewTag: Uint8Array, backup44: Uint8Array, expectedCm?: DigestKb): DecryptedNote | null {
-    return openSelfBackupWithViewKey(this.selfViewKey, this.ownerPk, viewTag, backup44, expectedCm);
+  /** Export merchant `IncomingViewingKey` (`audivk1…`, ZERO `spendSk`, ZERO `nk`!). */
+  exportIvk(): IncomingViewingKey {
+    return this.fvk.exportIvk();
   }
 
-  receiveStealthXwing(
-    mail1155: Uint8Array,
-    expectedCm?: DigestKb,
-  ): { note: DecryptedNote; channel: ContactChannel } | null {
-    return receiveStealthXwingWithViewKeys(
-      this.ownerPk,
-      this.xwingPk,
-      this.kem768Seed,
-      this.x25519Sk,
-      mail1155,
-      expectedCm,
-    );
+  /** Alias for `exportFvk()`. */
+  exportReadOnlyViewKey(): FullViewingKey {
+    return this.exportFvk();
   }
 }
 
 // =============================================================================
-// 3. Seed-Recoverable Rotatable Contact Channels (`44 B` Random-Nonce Memos!)
+// 3. Seed-Recoverable Rotatable Contact Channels (`55 B` Random-Nonce Memos w/ 88-bit `invRef`!)
 // =============================================================================
 
 export class ContactChannel {
@@ -292,9 +562,10 @@ export class ContactChannel {
     dir: number,
     amount: bigint,
     assetId: AssetIdKb,
-  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; memo44: Uint8Array } {
+    invRef?: Uint8Array | string,
+  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; memo55: Uint8Array } {
     const nonce = crypto.getRandomValues(new Uint8Array(12));
-    return this.sealPaymentDeterministic(dir, nonce, amount, assetId);
+    return this.sealPaymentDeterministic(dir, nonce, amount, assetId, invRef);
   }
 
   sealPaymentDeterministic(
@@ -302,19 +573,22 @@ export class ContactChannel {
     nonce12: Uint8Array,
     amount: bigint,
     assetId: AssetIdKb,
-  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; memo44: Uint8Array } {
+    invRef?: Uint8Array | string,
+  ): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; memo55: Uint8Array } {
     if (nonce12.length !== 12) throw new RangeError("Channel nonce must be 12 bytes");
+    const inv = normalizeInvRef(invRef);
     const info = concatBytes(utf8("AUDREN-CONTACT-CH-PAY|||"), u32le(this.rotEpoch), new Uint8Array([dir & 0xff]));
     const okm = hkdfSha256(this.chKey, nonce12, info, 64);
     const rho = digestFromSeed("AUDR-CH-RHO|", okm.subarray(0, 32));
     const aeadKey = okm.subarray(32, 64);
     const cm = hashNoteU64(this.peerOwnerPk, rho, amount, assetId);
 
-    const pt = new Uint8Array(16);
+    const pt = new Uint8Array(27);
     const dv = new DataView(pt.buffer);
     dv.setBigUint64(0, amount, true);
     dv.setUint32(8, assetId[0] >>> 0, true);
     dv.setUint32(12, assetId[1] >>> 0, true);
+    pt.set(inv, 16);
 
     const aad = sha256Slices(
       utf8("AUDR-CH-AAD|"),
@@ -324,22 +598,22 @@ export class ContactChannel {
       nonce12,
     );
     const { ciphertext, tag } = chacha20Poly1305EncryptDetached(aeadKey, nonce12, aad, pt);
-    const memo44 = new Uint8Array(CHANNEL_MEMO_LEN);
-    memo44.set(nonce12, 0);
-    memo44.set(ciphertext, 12);
-    memo44.set(tag, 28);
+    const memo55 = new Uint8Array(CHANNEL_MEMO_LEN);
+    memo55.set(nonce12, 0);
+    memo55.set(ciphertext, 12);
+    memo55.set(tag, 39);
     const viewTag = this.viewTagFor(dir, nonce12);
-    return { rho, cm, viewTag, memo44 };
+    return { rho, cm, viewTag, memo55 };
   }
 
   openPayment(
     dir: number,
     viewTag3: Uint8Array,
-    memo44: Uint8Array,
+    memo55: Uint8Array,
     expectedCm?: DigestKb,
   ): DecryptedNote | null {
-    if (viewTag3.length !== VIEW_TAG_LEN || memo44.length !== CHANNEL_MEMO_LEN) return null;
-    const nonce = memo44.subarray(0, 12);
+    if (viewTag3.length !== VIEW_TAG_LEN || memo55.length !== CHANNEL_MEMO_LEN) return null;
+    const nonce = memo55.subarray(0, 12);
     if (!bytesEqual(this.viewTagFor(dir, nonce), viewTag3)) return null;
 
     const info = concatBytes(utf8("AUDREN-CONTACT-CH-PAY|||"), u32le(this.rotEpoch), new Uint8Array([dir & 0xff]));
@@ -357,33 +631,34 @@ export class ContactChannel {
       aeadKey,
       nonce,
       aad,
-      memo44.subarray(12, 28),
-      memo44.subarray(28, 44),
+      memo55.subarray(12, 39),
+      memo55.subarray(39, 55),
     );
     if (!pt) return null;
 
-    const dv = new DataView(pt.buffer, pt.byteOffset, 16);
+    const dv = new DataView(pt.buffer, pt.byteOffset, 27);
     const amount = dv.getBigUint64(0, true);
     const a0 = dv.getUint32(8, true);
     const a1 = dv.getUint32(12, true);
+    const invRef = pt.slice(16, 27);
     if (a0 >= KB_P || a1 >= KB_P) return null;
     const assetId: AssetIdKb = [a0, a1];
     const cm = hashNoteU64(this.peerOwnerPk, rho, amount, assetId);
     if (expectedCm && !digestEqual(cm, expectedCm)) return null;
-    return { rho, amount, assetId, cm };
+    return { rho, amount, assetId, cm, invRef };
   }
 
   /** Cold-scan across `0..=maxForwardRotations` without mutating `this`. */
   openPaymentAnyEpoch(
     dir: number,
     viewTag3: Uint8Array,
-    memo44: Uint8Array,
+    memo55: Uint8Array,
     maxForwardRotations: number,
     expectedCm?: DigestKb,
   ): { rotEpoch: number; note: DecryptedNote } | null {
     const probe = this.clone();
     for (let step = 0; step <= maxForwardRotations; step++) {
-      const note = probe.openPayment(dir, viewTag3, memo44, expectedCm);
+      const note = probe.openPayment(dir, viewTag3, memo55, expectedCm);
       if (note) return { rotEpoch: probe.rotEpoch, note };
       if (step < maxForwardRotations) probe.rotate();
     }
@@ -392,7 +667,7 @@ export class ContactChannel {
 }
 
 // =============================================================================
-// 4. First-Contact Hybrid X-Wing Stealth Mail (`1,155 B`)
+// 4. First-Contact Hybrid X-Wing Stealth Mail (`1,166 B` w/ 88-bit Encrypted `invRef`)
 // =============================================================================
 
 function deriveXwingNoteKeys(ssXwing: Uint8Array, pkBytes: Uint8Array, ctBytes: Uint8Array) {
@@ -412,28 +687,31 @@ export function sendStealthXwingDeterministic(
   amount: bigint,
   assetId: AssetIdKb,
   coins64: Uint8Array,
-): { rho: DigestKb; cm: DigestKb; mail1155: Uint8Array; channel: ContactChannel } {
+  invRef?: Uint8Array | string,
+): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel } {
+  const inv = normalizeInvRef(invRef);
   const { sharedSecret: ssXwing, ciphertext: ctXwing } = xwingEncapsulateDeterministic(bobXwingPk, coins64);
   const { rho, aeadKey, nonce, viewTag } = deriveXwingNoteKeys(ssXwing, bobXwingPk, ctXwing);
   const cm = hashNoteU64(bobOwnerPk, rho, amount, assetId);
 
-  const pt = new Uint8Array(16);
+  const pt = new Uint8Array(27);
   const dv = new DataView(pt.buffer);
   dv.setBigUint64(0, amount, true);
   dv.setUint32(8, assetId[0] >>> 0, true);
   dv.setUint32(12, assetId[1] >>> 0, true);
+  pt.set(inv, 16);
 
   const aad = sha256Slices(utf8("AUDR-XW-AAD|"), digestToBytes(bobOwnerPk), ctXwing, viewTag);
   const { ciphertext, tag } = chacha20Poly1305EncryptDetached(aeadKey, nonce, aad, pt);
 
-  const mail1155 = new Uint8Array(STEALTH_XWING_MAIL_LEN);
-  mail1155.set(ctXwing, 0);
-  mail1155.set(viewTag, XWING_CT_LEN);
-  mail1155.set(ciphertext, XWING_CT_LEN + VIEW_TAG_LEN);
-  mail1155.set(tag, XWING_CT_LEN + VIEW_TAG_LEN + 16);
+  const mail1166 = new Uint8Array(STEALTH_XWING_MAIL_LEN);
+  mail1166.set(ctXwing, 0);
+  mail1166.set(viewTag, XWING_CT_LEN);
+  mail1166.set(ciphertext, XWING_CT_LEN + VIEW_TAG_LEN);
+  mail1166.set(tag, XWING_CT_LEN + VIEW_TAG_LEN + 27);
 
   const channel = ContactChannel.fromXwingSharedSecret(bobOwnerPk, ssXwing, ctXwing);
-  return { rho, cm, mail1155, channel };
+  return { rho, cm, mail1166, channel };
 }
 
 export function sendStealthXwingRandom(
@@ -441,9 +719,10 @@ export function sendStealthXwingRandom(
   bobXwingPk: Uint8Array,
   amount: bigint,
   assetId: AssetIdKb,
-): { rho: DigestKb; cm: DigestKb; mail1155: Uint8Array; channel: ContactChannel } {
+  invRef?: Uint8Array | string,
+): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel } {
   const coins64 = crypto.getRandomValues(new Uint8Array(64));
-  return sendStealthXwingDeterministic(bobOwnerPk, bobXwingPk, amount, assetId, coins64);
+  return sendStealthXwingDeterministic(bobOwnerPk, bobXwingPk, amount, assetId, coins64, invRef);
 }
 
 export function receiveStealthXwingWithViewKeys(
@@ -451,128 +730,86 @@ export function receiveStealthXwingWithViewKeys(
   xwingPk: Uint8Array,
   kem768Seed64: Uint8Array,
   x25519Sk32: Uint8Array,
-  mail1155: Uint8Array,
+  mail1166: Uint8Array,
   expectedCm?: DigestKb,
 ): { note: DecryptedNote; channel: ContactChannel } | null {
-  if (mail1155.length !== STEALTH_XWING_MAIL_LEN || xwingPk.length !== XWING_PK_LEN) return null;
-  const ctM = mail1155.subarray(0, MLKEM768_CT_LEN);
-  const ctX = mail1155.subarray(MLKEM768_CT_LEN, XWING_CT_LEN);
-  const pkX = xwingPk.subarray(MLKEM768_EK_LEN, XWING_PK_LEN);
-
-  let ssX: Uint8Array;
-  try {
-    ssX = x25519.getSharedSecret(x25519Sk32, ctX);
-  } catch {
-    return null;
-  }
-  if (isZero32(ssX)) return null;
-
-  const { secretKey: dkM } = ml_kem768.keygen(kem768Seed64);
-  const ssM = ml_kem768.decapsulate(ctM, dkM);
-  const ssXwing = xwingCombine(ssM, ssX, ctX, pkX);
-
-  const ctXwing = mail1155.subarray(0, XWING_CT_LEN);
-  const wireVt = mail1155.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
-  const { rho, aeadKey, nonce, viewTag: expVt } = deriveXwingNoteKeys(ssXwing, xwingPk, ctXwing);
-  if (!bytesEqual(wireVt, expVt)) return null;
-
-  const aad = sha256Slices(utf8("AUDR-XW-AAD|"), digestToBytes(ownerPk), ctXwing, wireVt);
-  const pt = chacha20Poly1305DecryptDetached(
-    aeadKey,
-    nonce,
-    aad,
-    mail1155.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 16),
-    mail1155.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 16, STEALTH_XWING_MAIL_LEN),
-  );
-  if (!pt) return null;
-
-  const dv = new DataView(pt.buffer, pt.byteOffset, 16);
-  const amount = dv.getBigUint64(0, true);
-  const a0 = dv.getUint32(8, true);
-  const a1 = dv.getUint32(12, true);
-  if (a0 >= KB_P || a1 >= KB_P) return null;
-  const assetId: AssetIdKb = [a0, a1];
-  const cm = hashNoteU64(ownerPk, rho, amount, assetId);
-  if (expectedCm && !digestEqual(cm, expectedCm)) return null;
-
-  const channel = ContactChannel.fromXwingSharedSecret(ownerPk, ssXwing, ctXwing);
-  return { note: { rho, amount, assetId, cm }, channel };
+  return new XWingScanner(ownerPk, xwingPk, kem768Seed64, x25519Sk32).scanMail(mail1166, expectedCm);
 }
 
 export function receiveStealthXwing(
-  bob: AudrenIdentity,
-  mail1155: Uint8Array,
+  bob: AudrenIdentity | FullViewingKey | IncomingViewingKey,
+  mail1166: Uint8Array,
   expectedCm?: DigestKb,
 ): { note: DecryptedNote; channel: ContactChannel } | null {
-  return receiveStealthXwingWithViewKeys(
-    bob.ownerPk,
-    bob.xwingPk,
-    bob.kem768Seed,
-    bob.x25519Sk,
-    mail1155,
-    expectedCm,
-  );
+  if (bob instanceof IncomingViewingKey) {
+    return bob.receiveStealthXwing(mail1166, expectedCm);
+  }
+  if (bob instanceof FullViewingKey) {
+    return bob.receiveStealthXwing(mail1166, expectedCm);
+  }
+  return bob.fvk.receiveStealthXwing(mail1166, expectedCm);
 }
 
 // =============================================================================
-// 5. `44 B` HD SelfBackup (`AUDREN-SELF|`, Mode 2 Read-Only View Key Compatible!)
+// 5. `55 B` HD SelfBackup (`AUDREN-SELF|`, Watch-Only `FullViewingKey` Compatible!)
 // =============================================================================
 
 export function sealSelfBackupDeterministic(
-  spendSk: DigestKb,
+  selfBackupKey32: Uint8Array,
   ownerPk: DigestKb,
   amount: bigint,
   assetId: AssetIdKb,
   nonce12: Uint8Array,
-): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup44: Uint8Array } {
+  invRef?: Uint8Array | string,
+): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup55: Uint8Array } {
+  if (selfBackupKey32.length !== 32) throw new RangeError("selfBackupKey must be 32 bytes");
   if (nonce12.length !== 12) throw new RangeError("SelfBackup nonce must be 12 bytes");
-  if (!digestEqual(hashPk(spendSk), ownerPk)) {
-    throw new Error("ownerPk does not match hashPk(spendSk)");
-  }
-  const svk = deriveSelfViewKey(spendSk);
-  const okm = hkdfSha256(svk, nonce12, utf8("AUDREN-SELF|"), 67);
+  const inv = normalizeInvRef(invRef);
+  const okm = hkdfSha256(selfBackupKey32, nonce12, utf8("AUDREN-SELF|"), 67);
   const rho = digestFromSeed("AUDR-SELF-RHO|", okm.subarray(0, 32));
   const aeadKey = okm.subarray(32, 64);
   const viewTag = okm.slice(64, 67);
   const cm = hashNoteU64(ownerPk, rho, amount, assetId);
 
-  const pt = new Uint8Array(16);
+  const pt = new Uint8Array(27);
   const dv = new DataView(pt.buffer);
   dv.setBigUint64(0, amount, true);
   dv.setUint32(8, assetId[0] >>> 0, true);
   dv.setUint32(12, assetId[1] >>> 0, true);
+  pt.set(inv, 16);
 
   const aad = sha256Slices(utf8("AUDR-SELF-AAD|"), digestToBytes(ownerPk), nonce12, viewTag);
   const { ciphertext, tag } = chacha20Poly1305EncryptDetached(aeadKey, nonce12, aad, pt);
-  const backup44 = new Uint8Array(SELF_BACKUP_LEN);
-  backup44.set(nonce12, 0);
-  backup44.set(ciphertext, 12);
-  backup44.set(tag, 28);
-  return { rho, cm, viewTag, backup44 };
+  const backup55 = new Uint8Array(SELF_BACKUP_LEN);
+  backup55.set(nonce12, 0);
+  backup55.set(ciphertext, 12);
+  backup55.set(tag, 39);
+  return { rho, cm, viewTag, backup55 };
 }
 
 export function sealSelfBackupRandom(
-  spendSk: DigestKb,
+  selfBackupKey32: Uint8Array,
   ownerPk: DigestKb,
   amount: bigint,
   assetId: AssetIdKb,
-): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup44: Uint8Array } {
+  invRef?: Uint8Array | string,
+): { rho: DigestKb; cm: DigestKb; viewTag: Uint8Array; backup55: Uint8Array } {
   const nonce12 = crypto.getRandomValues(new Uint8Array(12));
-  return sealSelfBackupDeterministic(spendSk, ownerPk, amount, assetId, nonce12);
+  return sealSelfBackupDeterministic(selfBackupKey32, ownerPk, amount, assetId, nonce12, invRef);
 }
 
-export function openSelfBackupWithViewKey(
-  selfViewKey32: Uint8Array,
+export function openSelfBackupWithKey(
+  selfBackupKey32: Uint8Array,
   ownerPk: DigestKb,
   viewTag3: Uint8Array,
-  backup44: Uint8Array,
+  backup55: Uint8Array,
   expectedCm?: DigestKb,
 ): DecryptedNote | null {
-  if (selfViewKey32.length !== 32 || viewTag3.length !== VIEW_TAG_LEN || backup44.length !== SELF_BACKUP_LEN) {
+  if (selfBackupKey32.length !== 32 || viewTag3.length !== VIEW_TAG_LEN || backup55.length !== SELF_BACKUP_LEN) {
     return null;
   }
-  const nonce = backup44.subarray(0, 12);
-  const okm = hkdfSha256(selfViewKey32, nonce, utf8("AUDREN-SELF|"), 67);
+  const nonce = backup55.subarray(0, 12);
+  const okm = hkdfSha256(selfBackupKey32, nonce, utf8("AUDREN-SELF|"), 67);
   if (viewTag3[0] !== okm[64] || viewTag3[1] !== okm[65] || viewTag3[2] !== okm[66]) return null;
   const rho = digestFromSeed("AUDR-SELF-RHO|", okm.subarray(0, 32));
   const aeadKey = okm.subarray(32, 64);
@@ -582,32 +819,26 @@ export function openSelfBackupWithViewKey(
     aeadKey,
     nonce,
     aad,
-    backup44.subarray(12, 28),
-    backup44.subarray(28, 44),
+    backup55.subarray(12, 39),
+    backup55.subarray(39, 55),
   );
   if (!pt) return null;
 
-  const dv = new DataView(pt.buffer, pt.byteOffset, 16);
+  const dv = new DataView(pt.buffer, pt.byteOffset, 27);
   const amount = dv.getBigUint64(0, true);
   const a0 = dv.getUint32(8, true);
   const a1 = dv.getUint32(12, true);
+  const invRef = pt.slice(16, 27);
   if (a0 >= KB_P || a1 >= KB_P) return null;
   const assetId: AssetIdKb = [a0, a1];
   const cm = hashNoteU64(ownerPk, rho, amount, assetId);
   if (expectedCm && !digestEqual(cm, expectedCm)) return null;
-  return { rho, amount, assetId, cm };
+  return { rho, amount, assetId, cm, invRef };
 }
 
-export function openSelfBackup(
-  spendSk: DigestKb,
-  ownerPk: DigestKb,
-  viewTag3: Uint8Array,
-  backup44: Uint8Array,
-  expectedCm?: DigestKb,
-): DecryptedNote | null {
-  if (!digestEqual(hashPk(spendSk), ownerPk)) return null;
-  return openSelfBackupWithViewKey(deriveSelfViewKey(spendSk), ownerPk, viewTag3, backup44, expectedCm);
-}
+/** Alias kept for compatibility with callers using `openSelfBackupWithViewKey`. */
+export const openSelfBackupWithViewKey = openSelfBackupWithKey;
+export const openSelfBackup = openSelfBackupWithKey;
 
 // =============================================================================
 // 6. Unlinkable Per-Swap Ephemeral DeFi Keys & On-Chain Dynamic Memos (`146 B`)
@@ -616,6 +847,7 @@ export function openSelfBackup(
 export interface EphemeralDefiBundle {
   defiNonce: Uint8Array; // 12 B
   ephemSk: DigestKb;
+  ephemNk: DigestKb;
   ephemPk: DigestKb;
   dstRho: DigestKb;
   refundRho: DigestKb;
@@ -625,19 +857,14 @@ export interface EphemeralDefiBundle {
   maskRef: Uint8Array; // 16 B
 }
 
-export function deriveDefiEphemeral(spendSk: DigestKb, defiNonce12: Uint8Array): EphemeralDefiBundle {
+function deriveDefiViewParts(defiViewKey32: Uint8Array, defiNonce12: Uint8Array) {
+  if (defiViewKey32.length !== 32) throw new RangeError("defiViewKey must be 32 bytes");
   if (defiNonce12.length !== 12) throw new RangeError("defiNonce must be 12 bytes");
-  const okm = hkdfSha256(digestToBytes(spendSk), defiNonce12, utf8("AUDREN-DEFI-EPHEM|"), 134);
-  const ephemSk = digestFromSeed("AUDR-DEFI-SK|", okm.subarray(0, 32));
-  const ephemPk = hashPk(ephemSk);
-  const dstRho = digestFromSeed("AUDR-DEFI-DRHO|", okm.subarray(32, 64));
-  const refundRho = digestFromSeed("AUDR-DEFI-RRHO|", okm.subarray(64, 96));
+  const okm = hkdfSha256(defiViewKey32, defiNonce12, utf8("AUDREN-DEFI-EPHEM|"), 134);
   return {
-    defiNonce: defiNonce12.slice(),
-    ephemSk,
-    ephemPk,
-    dstRho,
-    refundRho,
+    ephemNk: digestFromSeed("AUDR-DEFI-NK|", okm.subarray(0, 32)),
+    dstRho: digestFromSeed("AUDR-DEFI-DRHO|", okm.subarray(32, 64)),
+    refundRho: digestFromSeed("AUDR-DEFI-RRHO|", okm.subarray(64, 96)),
     maskDst: okm.slice(96, 112),
     maskRef: okm.slice(112, 128),
     viewTagDst: okm.slice(128, 131),
@@ -645,8 +872,32 @@ export function deriveDefiEphemeral(spendSk: DigestKb, defiNonce12: Uint8Array):
   };
 }
 
-export function deriveDefiEphemeralRandom(spendSk: DigestKb): EphemeralDefiBundle {
-  return deriveDefiEphemeral(spendSk, crypto.getRandomValues(new Uint8Array(12)));
+export function deriveDefiEphemeral(
+  spendSk: DigestKb,
+  defiViewKey32: Uint8Array,
+  defiNonce12: Uint8Array,
+): EphemeralDefiBundle {
+  if (defiNonce12.length !== 12) throw new RangeError("defiNonce must be 12 bytes");
+  const skSeed = sha256Slices(utf8("AUDR-DEFI-SK-SEED|"), digestToBytes(spendSk), defiNonce12);
+  const ephemSk = digestFromSeed("AUDR-DEFI-SK|", skSeed);
+  const view = deriveDefiViewParts(defiViewKey32, defiNonce12);
+  const ephemPk = hashPk(ephemSk, view.ephemNk);
+  return {
+    defiNonce: defiNonce12.slice(),
+    ephemSk,
+    ephemNk: view.ephemNk,
+    ephemPk,
+    dstRho: view.dstRho,
+    refundRho: view.refundRho,
+    maskDst: view.maskDst,
+    maskRef: view.maskRef,
+    viewTagDst: view.viewTagDst,
+    viewTagRef: view.viewTagRef,
+  };
+}
+
+export function deriveDefiEphemeralRandom(spendSk: DigestKb, defiViewKey32: Uint8Array): EphemeralDefiBundle {
+  return deriveDefiEphemeral(spendSk, defiViewKey32, crypto.getRandomValues(new Uint8Array(12)));
 }
 
 /** Serialize `EphemeralDefiBundle` into the canonical `146 B` on-chain `DefiRecBundle`. */
@@ -672,21 +923,22 @@ export function hashDefiRecBundle(rec146: Uint8Array): Uint8Array {
 /** Cold-recover a DeFi swap output (`isRefund=false`) or partial-fill/timeout refund (`isRefund=true`). */
 export function openDefiDynMemo(
   spendSk: DigestKb,
+  defiViewKey32: Uint8Array,
   isRefund: boolean,
   viewTag3: Uint8Array,
-  memo44: Uint8Array,
+  memo55: Uint8Array,
   expectedCm: DigestKb,
 ): DecryptedNote | null {
-  if (viewTag3.length !== VIEW_TAG_LEN || memo44.length !== DEFI_MEMO_LEN) return null;
-  const defiNonce = memo44.subarray(0, 12);
-  const b = deriveDefiEphemeral(spendSk, defiNonce);
+  if (viewTag3.length !== VIEW_TAG_LEN || memo55.length !== DEFI_MEMO_LEN) return null;
+  const defiNonce = memo55.subarray(0, 12);
+  const b = deriveDefiEphemeral(spendSk, defiViewKey32, defiNonce);
   const expVt = isRefund ? b.viewTagRef : b.viewTagDst;
   const mask = isRefund ? b.maskRef : b.maskDst;
   const rho = isRefund ? b.refundRho : b.dstRho;
   if (!bytesEqual(viewTag3, expVt)) return null;
 
   const pt = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) pt[i] = memo44[12 + i] ^ mask[i];
+  for (let i = 0; i < 16; i++) pt[i] = memo55[12 + i] ^ mask[i];
   const dv = new DataView(pt.buffer);
   const amount = dv.getBigUint64(0, true);
   const a0 = dv.getUint32(8, true);
@@ -695,7 +947,51 @@ export function openDefiDynMemo(
   const assetId: AssetIdKb = [a0, a1];
   const cm = hashNoteU64(b.ephemPk, rho, amount, assetId);
   if (!digestEqual(cm, expectedCm)) return null;
-  return { rho, amount, assetId, cm, ephemSpendSk: b.ephemSk };
+  return {
+    rho,
+    amount,
+    assetId,
+    cm,
+    invRef: new Uint8Array(INV_REF_LEN),
+    ephemSpendSk: b.ephemSk,
+    ephemNk: b.ephemNk,
+  };
+}
+
+/** Watch-only recovery of a DeFi swap output/refund using ONLY `defiViewKey` (`FullViewingKey`, zero `spendSk`!). */
+export function openDefiDynMemoWatchOnly(
+  defiViewKey32: Uint8Array,
+  isRefund: boolean,
+  viewTag3: Uint8Array,
+  memo55: Uint8Array,
+  onchainCm: DigestKb,
+): DecryptedNote | null {
+  if (viewTag3.length !== VIEW_TAG_LEN || memo55.length !== DEFI_MEMO_LEN) return null;
+  for (let i = 28; i < DEFI_MEMO_LEN; i++) {
+    if (memo55[i] !== 0) return null;
+  }
+  const defiNonce = memo55.subarray(0, 12);
+  const view = deriveDefiViewParts(defiViewKey32, defiNonce);
+  const expVt = isRefund ? view.viewTagRef : view.viewTagDst;
+  const mask = isRefund ? view.maskRef : view.maskDst;
+  const rho = isRefund ? view.refundRho : view.dstRho;
+  if (!bytesEqual(viewTag3, expVt)) return null;
+
+  const pt = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) pt[i] = memo55[12 + i] ^ mask[i];
+  const dv = new DataView(pt.buffer);
+  const amount = dv.getBigUint64(0, true);
+  const a0 = dv.getUint32(8, true);
+  const a1 = dv.getUint32(12, true);
+  if (a0 >= KB_P || a1 >= KB_P) return null;
+  return {
+    rho,
+    amount,
+    assetId: [a0, a1],
+    cm: onchainCm.slice(),
+    invRef: new Uint8Array(INV_REF_LEN),
+    ephemNk: view.ephemNk,
+  };
 }
 
 /** Deterministically derive a fresh 64-byte X-Wing encapsulation seed for outgoing Contact Channel recovery (`epoch = 0, 1, ...`). */

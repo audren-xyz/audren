@@ -37,7 +37,7 @@ export interface GatewayInfo {
   pricingMode?: "cost-recovery" | "subsidized";
   autoCreateAtas?: boolean;
   autoInitPages?: boolean;
-  allowCompactSuite?: boolean;
+  checkpointSeqs?: number[];
   maxConcurrentProofs?: number;
   availableProofSlots?: number;
   nextSeq: number;
@@ -61,7 +61,7 @@ export interface GatewayHealth {
   operatorBalanceLamports?: string;
   epoch: number;
   paused?: number;
-  allowCompactSuite?: boolean;
+  checkpointSeqs?: number[];
   forestRootHex?: string;
   cmRootHex?: string;
   nfRootHex?: string;
@@ -88,7 +88,7 @@ export interface GatewayQuoteRequest {
   operation: GatewayQuoteOperation;
   mint: string;
   amount?: string;
-  suiteId?: 1 | 2 | 4;
+  suiteId?: 1 | 3;
   hasXwing?: boolean;
   kemCount?: number;
   nOut?: 0 | 1 | 2 | 3;
@@ -135,6 +135,7 @@ export interface GatewayEnsureAtaSpec {
 
 export type GatewayRelayVaultKind =
   | "spend"
+  | "resumable_spend"
   | "transact"
   | "escrow"
   | "heavy_open"
@@ -144,17 +145,29 @@ export type GatewayRelayVaultKind =
 export interface GatewayRelayVaultRequest {
   operationId?: string;
   kind: GatewayRelayVaultKind;
-  suiteId?: 1 | 2 | 4;
+  suiteId?: 1 | 3;
   /** Optional proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before settling. */
   proofBase64?: string;
   /** Inline suffix length to keep inside the settlement instruction (`0` to put full proof in `ProofBuf`). */
   inlineTailBytes?: number;
-  /** Raw Audren settlement instruction data (base64). */
+  /** Raw Audren settlement instruction data (base64) — for `resumable_spend`, this is `0x14 FinishResumableSpend`. */
   settlementIxBase64: string;
   /** Full Solana AccountMeta list for the settlement instruction. */
   settlementAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
   /** Optional index in `settlementAccounts` to substitute with the operator's staged `ProofBuf` PDA. */
   proofBufAccountIndex?: number;
+  /** For `kind === "resumable_spend"`: raw `0x13 StartResumableSpend` instruction data (base64). */
+  startIxBase64?: string;
+  /** For `kind === "resumable_spend"`: Solana AccountMeta list for `0x13 StartResumableSpend`. */
+  startAccounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+  /** For `kind === "resumable_spend"`: index in `startAccounts` for operator's `ProofBuf` PDA (`default: 4`). */
+  startProofBufAccountIndex?: number;
+  /** For `kind === "resumable_spend"`: index in `startAccounts` for operator's `ProofState` PDA (`default: 5`). */
+  startProofStateAccountIndex?: number;
+  /** For `kind === "resumable_spend"`: index in `settlementAccounts` for operator's `ProofState` PDA (`default: 4`). */
+  proofStateAccountIndex?: number;
+  /** For `kind === "resumable_spend"`: nullifier hexes (`nf1Hex`, optional `nf2Hex`) so operator refreshes IMT witnesses right before TX B! */
+  resumableNullifiers?: { nf1Hex: string; nf2Hex?: string };
   computeUnitLimit?: number;
   ensureAtas?: GatewayEnsureAtaSpec[];
   /** Optional pre-settlement setup instructions (e.g. `0x02 RegisterAssetVault` or page init). */

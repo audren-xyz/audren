@@ -8,11 +8,15 @@
  */
 
 import {
+  ACTIVE_CKPT_SIZE,
   ACTIVE_SLOTS,
   ACTIVE_SLOT_BASE,
   ASSET_VAULT_SIZE,
   CARD_ACCOUNT_SIZE,
   CARD_TOMBSTONE_SIZE,
+  CHECKPOINT_RING_SIZE,
+  CKPT_RING_CAP,
+  CKPT_RING_HDR,
   COMPACT_MEMO_CAP,
   COMPACT_MEMO_ENTRY,
   COMPACT_MEMO_HDR,
@@ -42,6 +46,7 @@ import {
   NF_PAGE_HDR,
   NF_PAGE_SIZE,
   POOL_CONFIG_SIZE,
+  PROOF_STATE_SIZE,
   SEALED_SLOTS,
   SELF_BACKUP_LEN,
   STEALTH_DIR_HDR,
@@ -58,6 +63,7 @@ import {
   bytesCompare,
   bytesEqual,
   bytesToHex,
+  checkpointRingPda,
   ctPagePda,
   imtShardPda,
   kemIdFromPk,
@@ -84,12 +90,10 @@ import {
   AudrenIdentity,
   CH_DIR_INIT_TO_RESP,
   ContactChannel,
-  ReadOnlyViewKey,
+  FullViewingKey,
+  IncomingViewingKey,
   openDefiDynMemo,
-  openSelfBackup,
-  openSelfBackupWithViewKey,
-  receiveStealthXwing,
-  receiveStealthXwingWithViewKeys,
+  openSelfBackupWithKey,
   type DecryptedNote,
 } from "./xwing.js";
 
@@ -99,6 +103,7 @@ import {
 
 export interface AudrenInputWitness {
   spendSk: DigestKb;
+  nk: DigestKb;
   rho: DigestKb;
   amount: bigint;
   assetId: AssetIdKb;
@@ -255,6 +260,7 @@ export class RedundantForestClient {
 
   witnessFor(
     spendSk: DigestKb,
+    nk: DigestKb,
     rho: DigestKb,
     amount: bigint,
     assetId: AssetIdKb,
@@ -282,6 +288,7 @@ export class RedundantForestClient {
     }
     return {
       spendSk: spendSk.slice(),
+      nk: nk.slice(),
       rho: rho.slice(),
       amount,
       assetId: [assetId[0], assetId[1]],
@@ -519,7 +526,6 @@ export interface ParsedPoolConfig {
   epoch: number;
   cfgBump: number;
   paused: number;
-  allowCompactSuite: boolean;
   timelockDelaySlots: bigint;
   timelockEtaSlot: bigint;
   authority: string;
@@ -528,6 +534,7 @@ export interface ParsedPoolConfig {
   pendingActionHash: Uint8Array;
   activeMemoPage: number;
   activeCtPage: number;
+  minCkptIntervalSlots: bigint;
 }
 
 export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
@@ -539,7 +546,6 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     epoch: dv.getUint32(8, true),
     cfgBump: data[12],
     paused: data[13],
-    allowCompactSuite: data[14] !== 0,
     timelockDelaySlots: dv.getBigUint64(16, true),
     timelockEtaSlot: dv.getBigUint64(24, true),
     authority: base58Encode(data.subarray(32, 64)),
@@ -548,6 +554,88 @@ export function parsePoolConfig(data: Uint8Array): ParsedPoolConfig {
     pendingActionHash: data.slice(128, 160),
     activeMemoPage: dv.getUint32(160, true),
     activeCtPage: dv.getUint32(164, true),
+    minCkptIntervalSlots: dv.getBigUint64(168, true),
+  };
+}
+
+export interface ParsedCheckpointSlot {
+  seq: number;
+  slot: bigint;
+  sealedCount: number;
+  digits: Uint8Array;
+}
+
+export interface ParsedCheckpointRing {
+  epoch: number;
+  bump: number;
+  head: number;
+  count: number;
+  lastPinSlot: bigint;
+  entries: ParsedCheckpointSlot[];
+}
+
+export function parseCheckpointRing(data: Uint8Array): ParsedCheckpointRing {
+  if (data.length !== CHECKPOINT_RING_SIZE || !magicMatches(data, MAGIC.CKPT)) {
+    throw new Error("Invalid CheckpointRing account");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  const count = data[14];
+  if (count > CKPT_RING_CAP) throw new Error(`Invalid CheckpointRing count ${count}`);
+  const entries: ParsedCheckpointSlot[] = [];
+  for (let i = 0; i < count; i++) {
+    const off = CKPT_RING_HDR + i * ACTIVE_CKPT_SIZE;
+    entries.push({
+      seq: dv.getUint32(off, true),
+      slot: dv.getBigUint64(off + 4, true),
+      sealedCount: data[off + 12],
+      digits: data.slice(off + 13, off + 13 + MERKLE_DEPTH_4ARY),
+    });
+  }
+  return {
+    epoch: dv.getUint32(8, true),
+    bump: data[12],
+    head: data[13],
+    count,
+    lastPinSlot: dv.getBigUint64(16, true),
+    entries,
+  };
+}
+
+export interface ParsedProofStateHeader {
+  epoch: number;
+  suiteId: number;
+  flags: number;
+  extFlags: number;
+  bump: number;
+  expirySlot: bigint;
+  pubAmount: bigint;
+  relayerFee: bigint;
+  payer: string;
+  proofHash: Uint8Array;
+  nf1: Uint8Array;
+  nf2: Uint8Array;
+  nonce: bigint;
+}
+
+export function parseProofStateHeader(data: Uint8Array): ParsedProofStateHeader {
+  if (data.length !== PROOF_STATE_SIZE || !magicMatches(data, MAGIC.PROOF_STATE)) {
+    throw new Error("Invalid ProofState account");
+  }
+  const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    epoch: dv.getUint32(8, true),
+    suiteId: data[12],
+    flags: data[13],
+    extFlags: data[14],
+    bump: data[15],
+    expirySlot: dv.getBigUint64(16, true),
+    pubAmount: dv.getBigUint64(24, true),
+    relayerFee: dv.getBigUint64(32, true),
+    payer: base58Encode(data.subarray(40, 72)),
+    proofHash: data.slice(72, 104),
+    nf1: data.slice(104, 136),
+    nf2: data.slice(136, 168),
+    nonce: dv.getBigUint64(4272, true),
   };
 }
 
@@ -648,6 +736,9 @@ export interface ParsedAssetVault {
   winStart: bigint;
   winOut: bigint;
   winIn: bigint;
+  vaultTvlCap: bigint;
+  trackedTvl: bigint;
+  depositAttester: string;
 }
 
 export function parseAssetVault(data: Uint8Array): ParsedAssetVault {
@@ -675,6 +766,9 @@ export function parseAssetVault(data: Uint8Array): ParsedAssetVault {
     winStart: dv.getBigUint64(160, true),
     winOut: dv.getBigUint64(168, true),
     winIn: dv.getBigUint64(176, true),
+    vaultTvlCap: dv.getBigUint64(192, true),
+    trackedTvl: dv.getBigUint64(200, true),
+    depositAttester: base58Encode(data.subarray(208, 240)),
   };
 }
 
@@ -798,14 +892,14 @@ export interface CompactMemoEntry {
   globalPos: number;
   flags: number;
   viewTag: Uint8Array; // 3 B
-  payload: Uint8Array; // 44 B
+  payload: Uint8Array; // 55 B
 }
 
 export interface CiphertextMailEntry {
   globalPos: number;
   kemMode: number;
   viewTag: Uint8Array; // 3 B
-  mail: Uint8Array; // 1,155 B
+  mail: Uint8Array; // 1,166 B
 }
 
 export interface GmaRpcAccountReader {
@@ -824,6 +918,7 @@ export class AudrenLedgerState {
   readonly epoch: number;
   readonly pool: ParsedMaspPool;
   readonly config: ParsedPoolConfig;
+  readonly checkpointRing: ParsedCheckpointRing | null;
   readonly forest: RedundantForestClient;
   readonly imt: ImtClient;
   readonly leaves: DigestKb[];
@@ -836,6 +931,7 @@ export class AudrenLedgerState {
     epoch: number,
     pool: ParsedMaspPool,
     config: ParsedPoolConfig,
+    checkpointRing: ParsedCheckpointRing | null,
     forest: RedundantForestClient,
     imt: ImtClient,
     leaves: DigestKb[],
@@ -846,6 +942,7 @@ export class AudrenLedgerState {
     this.epoch = epoch;
     this.pool = pool;
     this.config = config;
+    this.checkpointRing = checkpointRing;
     this.forest = forest;
     this.imt = imt;
     this.leaves = leaves;
@@ -858,6 +955,7 @@ export class AudrenLedgerState {
   static fromGmaVerified(params: {
     poolData: Uint8Array;
     cfgData: Uint8Array;
+    ckptData?: Uint8Array | null;
     leafPages: readonly Uint8Array[];
     nfPages?: readonly Uint8Array[];
     memoPages: readonly (Uint8Array | null)[];
@@ -866,8 +964,12 @@ export class AudrenLedgerState {
   }): AudrenLedgerState {
     const pool = parseMaspPool(params.poolData);
     const config = parsePoolConfig(params.cfgData);
+    const checkpointRing = params.ckptData ? parseCheckpointRing(params.ckptData) : null;
     if (pool.epoch !== config.epoch) {
       throw new Error(`Epoch mismatch between MaspPool (${pool.epoch}) and PoolConfig (${config.epoch})`);
+    }
+    if (checkpointRing && checkpointRing.epoch !== pool.epoch) {
+      throw new Error(`Epoch mismatch between MaspPool (${pool.epoch}) and CheckpointRing (${checkpointRing.epoch})`);
     }
     const epoch = pool.epoch;
     if (params.leafPages.length !== pool.leafPageCount) {
@@ -940,7 +1042,7 @@ export class AudrenLedgerState {
           globalPos: dv.getUint32(off + 1, true),
           flags: d[off + 5],
           viewTag: d.slice(off + 6, off + 6 + VIEW_TAG_LEN),
-          payload: d.slice(off + 20, off + 20 + SELF_BACKUP_LEN),
+          payload: d.slice(off + 9, off + 9 + SELF_BACKUP_LEN),
         });
       }
     }
@@ -1016,7 +1118,18 @@ export class AudrenLedgerState {
       }
     }
 
-    const state = new AudrenLedgerState(epoch, pool, config, forest, imt, leaves, spentNullifiers, memos, mails);
+    const state = new AudrenLedgerState(
+      epoch,
+      pool,
+      config,
+      checkpointRing,
+      forest,
+      imt,
+      leaves,
+      spentNullifiers,
+      memos,
+      mails,
+    );
     if (params.imtShardAccounts) {
       for (const { shardId, data } of params.imtShardAccounts) {
         const parsed = parseImtShard(data);
@@ -1043,6 +1156,7 @@ export class AudrenLedgerState {
     const commitment = opts?.commitment ?? "confirmed";
     const poolKey = maspPoolPda(pid, epoch).address;
     const cfgKey = poolConfigPda(pid, epoch).address;
+    const ckptKey = checkpointRingPda(pid, epoch).address;
 
     const readMany = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
       if (keys.length === 0) return [];
@@ -1061,7 +1175,7 @@ export class AudrenLedgerState {
       return out;
     };
 
-    const [poolData, cfgData] = await readMany([poolKey, cfgKey]);
+    const [poolData, cfgData, ckptData] = await readMany([poolKey, cfgKey, ckptKey]);
     if (!poolData || !cfgData) {
       throw new Error(`Audren epoch #${epoch} is not initialized on RPC (missing MaspPool or PoolConfig)`);
     }
@@ -1088,6 +1202,7 @@ export class AudrenLedgerState {
     const state = AudrenLedgerState.fromGmaVerified({
       poolData,
       cfgData,
+      ckptData,
       leafPages: leafPagesRaw as Uint8Array[],
       nfPages: nfPagesRaw as Uint8Array[],
       memoPages,
@@ -1147,9 +1262,13 @@ export interface RecoveredNote {
   amount: bigint;
   assetId: AssetIdKb;
   cm: DigestKb;
-  /** Non-null only for ephemeral DeFi output/refund notes (`spendSkOverride`). */
+  /** 88-bit encrypted invoice/order reference (`11 B`, all-zero if unused). */
+  invRef: Uint8Array;
+  /** Non-null only for ephemeral DeFi output/refund notes when recovered with cold `spendSk`. */
   ephemSpendSk?: DigestKb;
-  /** Nullifier bytes (`32 B`) if spending key is present (`undefined` in Mode 2 read-only scan). */
+  /** Non-null only for ephemeral DeFi output/refund notes (available to BOTH cold wallet and watch-only `fvk`!). */
+  ephemNk?: DigestKb;
+  /** Nullifier bytes (`32 B`) if `nk` is present (`FullViewingKey` or full wallet; `undefined` for merchant `ivk`). */
   nullifierBytes?: Uint8Array;
   source: "self_backup" | "xwing" | "contact_channel" | "defi_dst" | "defi_refund";
 }
@@ -1181,16 +1300,36 @@ export class AudrenWallet {
     return this.identity.spendSk;
   }
 
+  get nk(): DigestKb {
+    return this.identity.nk;
+  }
+
   get ownerPk(): DigestKb {
     return this.identity.ownerPk;
+  }
+
+  get fvk(): FullViewingKey {
+    return this.identity.fvk;
+  }
+
+  get ivk(): IncomingViewingKey {
+    return this.identity.fvk.ivk;
   }
 
   get xwingPk(): Uint8Array {
     return this.identity.xwingPk;
   }
 
+  get selfBackupKey(): Uint8Array {
+    return this.identity.selfBackupKey;
+  }
+
   get selfViewKey(): Uint8Array {
-    return this.identity.selfViewKey;
+    return this.identity.selfBackupKey;
+  }
+
+  get defiViewKey(): Uint8Array {
+    return this.identity.defiViewKey();
   }
 
   get kemId(): Uint8Array {
@@ -1205,8 +1344,24 @@ export class AudrenWallet {
     return encodeCompactAddress(digestToBytes(this.ownerPk), dirOwnerPubkey32);
   }
 
-  exportReadOnlyViewKey(): ReadOnlyViewKey {
-    return this.identity.exportReadOnlyViewKey();
+  fvkBech32(): string {
+    return this.identity.fvk.toBech32();
+  }
+
+  ivkBech32(): string {
+    return this.identity.fvk.ivk.toBech32();
+  }
+
+  exportFvk(): FullViewingKey {
+    return this.identity.exportFvk();
+  }
+
+  exportIvk(): IncomingViewingKey {
+    return this.identity.exportIvk();
+  }
+
+  exportReadOnlyViewKey(): FullViewingKey {
+    return this.identity.exportFvk();
   }
 
   /** Derive deterministic 1,024-tap WOTS+ Spending Card (`cardNonce`) matching Rust `AudrenWallet::derive_spending_card`. */
@@ -1234,10 +1389,10 @@ export class AudrenWallet {
   /**
    * 100% Zero-Indexer Cold Seed Recovery directly from a verified `AudrenLedgerState`!
    * Recovers:
-   * - All `44 B` SelfBackup deposits & changes (`flags 0, 1`),
-   * - All `1,155 B` first-contact Hybrid X-Wing stealth mails (automatically instantiating incoming Contact Channels!),
-   * - All `44 B` repeat Contact Channel payments across rotated epochs (`flags 4`, scanning `0..=maxChannelRotations`),
-   * - All Ephemeral DeFi swap outputs & partial-fill/timeout refunds (`flags 2, 3`, with `ephemSpendSk`!).
+   * - All `55 B` SelfBackup deposits & changes (`flags 0, 1`, incl. 88-bit `invRef`),
+   * - All `1,166 B` first-contact Hybrid X-Wing stealth mails (automatically instantiating incoming Contact Channels!),
+   * - All `55 B` repeat Contact Channel payments across rotated epochs (`flags 4`, scanning `0..=maxChannelRotations`),
+   * - All Ephemeral DeFi swap outputs & partial-fill/timeout refunds (`flags 2, 3`, with `ephemSpendSk` + `ephemNk`!).
    */
   recoverFromLedger(
     ledger: AudrenLedgerState,
@@ -1261,25 +1416,28 @@ export class AudrenWallet {
     const pushNote = (globalPos: number, dec: DecryptedNote, source: RecoveredNote["source"]) => {
       if (seenPos.has(globalPos)) return;
       seenPos.add(globalPos);
-      const sk = dec.ephemSpendSk ?? this.spendSk;
-      const nf = digestToBytes(hashNullifier(sk, dec.rho, globalPos));
+      const nkUse = dec.ephemNk ?? this.nk;
+      const nf = digestToBytes(hashNullifier(nkUse, dec.rho, globalPos));
       notes.push({
         globalPos,
         rho: dec.rho,
         amount: dec.amount,
         assetId: dec.assetId,
         cm: dec.cm,
+        invRef: dec.invRef,
         ephemSpendSk: dec.ephemSpendSk,
+        ephemNk: dec.ephemNk,
         nullifierBytes: nf,
         source,
       });
     };
 
-    // 1. Scan CiphertextPages first so incoming ContactChannels are established BEFORE scanning ContactChannel memos!
+    // 1. Scan CiphertextPages with cached XWingScanner so incoming ContactChannels are established BEFORE CompactMemoPages!
+    const scanner = this.ivk.buildXwingScanner();
     for (const m of ledger.mails) {
       if (m.globalPos >= ledger.leaves.length) continue;
       const expectedCm = ledger.leaves[m.globalPos];
-      const rec = receiveStealthXwing(this.identity, m.mail, expectedCm);
+      const rec = scanner.scanMail(m.mail, expectedCm);
       if (rec) {
         incomingChannels.push(rec.channel);
         pushNote(m.globalPos, rec.note, "xwing");
@@ -1287,21 +1445,21 @@ export class AudrenWallet {
     }
 
     // 2. Scan CompactMemoPages (SelfBackups, DeFi outputs/refunds, ContactChannels).
+    const dvk = this.defiViewKey;
     for (const m of ledger.memos) {
       if (m.globalPos >= ledger.leaves.length) continue;
       const expectedCm = ledger.leaves[m.globalPos];
       if (m.flags === MEMO_FLAG.DEPOSIT_SB || m.flags === MEMO_FLAG.SPEND_CHG_SB) {
-        const dec = openSelfBackup(this.spendSk, this.ownerPk, m.viewTag, m.payload, expectedCm);
+        const dec = openSelfBackupWithKey(this.selfBackupKey, this.ownerPk, m.viewTag, m.payload, expectedCm);
         if (dec) pushNote(m.globalPos, dec, "self_backup");
       } else if (m.flags === MEMO_FLAG.DEFI_DST || m.flags === MEMO_FLAG.DEFI_REFUND) {
         const isRef = m.flags === MEMO_FLAG.DEFI_REFUND;
-        const dec = openDefiDynMemo(this.spendSk, isRef, m.viewTag, m.payload, expectedCm);
+        const dec = openDefiDynMemo(this.spendSk, dvk, isRef, m.viewTag, m.payload, expectedCm);
         if (dec) pushNote(m.globalPos, dec, isRef ? "defi_refund" : "defi_dst");
       } else if (m.flags === MEMO_FLAG.CONTACT_CH) {
         for (const ch of incomingChannels) {
           const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
           if (hit) {
-            // Advance this channel's scan cursor monotonically so arbitrarily long chains of rotated payments recover!
             while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
             pushNote(m.globalPos, hit.note, "contact_channel");
             break;
@@ -1316,27 +1474,98 @@ export class AudrenWallet {
   }
 }
 
-/** Mode 2 Read-Only Scanner (ZERO `spendSk`): recovers SelfBackups, incoming X-Wing mails & Contact Channel payments. */
-export function scanLedgerReadOnly(
-  viewKey: ReadOnlyViewKey,
+/** Watch-Only `FullViewingKey` Scanner (ZERO `spendSk`): recovers ALL notes (SelfBackups, X-Wing, ContactChannels, DeFi) AND exact live spentness via `nk`! */
+export function scanLedgerWithFvk(
+  fvk: FullViewingKey,
   ledger: AudrenLedgerState,
-  maxChannelRotations = 16,
+  opts?: {
+    spentNullifiers?: ReadonlySet<string> | ImtClient;
+    maxChannelRotations?: number;
+    extraChannels?: readonly ContactChannel[];
+  },
+): WalletRecoveryResult {
+  const maxRot = opts?.maxChannelRotations ?? 64;
+  const notes: RecoveredNote[] = [];
+  const incomingChannels: ContactChannel[] = (opts?.extraChannels ?? []).map((c) => c.clone());
+  const seenPos = new Set<number>();
+
+  const spentSource = opts?.spentNullifiers ?? ledger.imt;
+  const isSpent = (nf: Uint8Array): boolean => {
+    if (spentSource instanceof ImtClient) return spentSource.contains(nf);
+    return spentSource.has(bytesToHex(nf));
+  };
+
+  const pushNote = (globalPos: number, dec: DecryptedNote, source: RecoveredNote["source"]) => {
+    if (seenPos.has(globalPos)) return;
+    seenPos.add(globalPos);
+    const nkUse = dec.ephemNk ?? fvk.nk;
+    const nf = digestToBytes(hashNullifier(nkUse, dec.rho, globalPos));
+    notes.push({
+      globalPos,
+      rho: dec.rho,
+      amount: dec.amount,
+      assetId: dec.assetId,
+      cm: dec.cm,
+      invRef: dec.invRef,
+      ephemNk: dec.ephemNk,
+      nullifierBytes: nf,
+      source,
+    });
+  };
+
+  const scanner = fvk.ivk.buildXwingScanner();
+  for (const m of ledger.mails) {
+    if (m.globalPos >= ledger.leaves.length) continue;
+    const expectedCm = ledger.leaves[m.globalPos];
+    const rec = scanner.scanMail(m.mail, expectedCm);
+    if (rec) {
+      incomingChannels.push(rec.channel);
+      pushNote(m.globalPos, rec.note, "xwing");
+    }
+  }
+
+  for (const m of ledger.memos) {
+    if (m.globalPos >= ledger.leaves.length) continue;
+    const expectedCm = ledger.leaves[m.globalPos];
+    if (m.flags === MEMO_FLAG.DEPOSIT_SB || m.flags === MEMO_FLAG.SPEND_CHG_SB) {
+      const dec = fvk.openSelfBackup(m.viewTag, m.payload, expectedCm);
+      if (dec) pushNote(m.globalPos, dec, "self_backup");
+    } else if (m.flags === MEMO_FLAG.DEFI_DST || m.flags === MEMO_FLAG.DEFI_REFUND) {
+      const isRef = m.flags === MEMO_FLAG.DEFI_REFUND;
+      const dec = fvk.openDefiDynMemoWatchOnly(isRef, m.viewTag, m.payload, expectedCm);
+      if (dec) pushNote(m.globalPos, dec, isRef ? "defi_refund" : "defi_dst");
+    } else if (m.flags === MEMO_FLAG.CONTACT_CH) {
+      for (const ch of incomingChannels) {
+        const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
+        if (hit) {
+          while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
+          pushNote(m.globalPos, hit.note, "contact_channel");
+          break;
+        }
+      }
+    }
+  }
+
+  notes.sort((a, b) => a.globalPos - b.globalPos);
+  const unspent = notes.filter((n) => !n.nullifierBytes || !isSpent(n.nullifierBytes));
+  return { notes, unspent, incomingChannels };
+}
+
+/** Merchant `IncomingViewingKey` Scanner (ZERO `spendSk`, ZERO `nk`): detects incoming X-Wing + ContactChannel payments & 88-bit `invRef`! */
+export function scanLedgerWithIvk(
+  ivk: IncomingViewingKey,
+  ledger: AudrenLedgerState,
+  maxChannelRotations = 64,
 ): { notes: RecoveredNote[]; incomingChannels: ContactChannel[] } {
   const notes: RecoveredNote[] = [];
   const incomingChannels: ContactChannel[] = [];
   const seenPos = new Set<number>();
 
+  const scanner = ivk.buildXwingScanner();
   for (const m of ledger.mails) {
     if (m.globalPos >= ledger.leaves.length) continue;
     const expectedCm = ledger.leaves[m.globalPos];
-    const rec = receiveStealthXwingWithViewKeys(
-      viewKey.ownerPk,
-      viewKey.xwingPk,
-      viewKey.kem768Seed,
-      viewKey.x25519Sk,
-      m.mail,
-      expectedCm,
-    );
+    const rec = scanner.scanMail(m.mail, expectedCm);
     if (rec) {
       incomingChannels.push(rec.channel);
       if (!seenPos.has(m.globalPos)) {
@@ -1347,6 +1576,7 @@ export function scanLedgerReadOnly(
           amount: rec.note.amount,
           assetId: rec.note.assetId,
           cm: rec.note.cm,
+          invRef: rec.note.invRef,
           source: "xwing",
         });
       }
@@ -1356,23 +1586,11 @@ export function scanLedgerReadOnly(
   for (const m of ledger.memos) {
     if (m.globalPos >= ledger.leaves.length) continue;
     const expectedCm = ledger.leaves[m.globalPos];
-    if (m.flags === MEMO_FLAG.DEPOSIT_SB || m.flags === MEMO_FLAG.SPEND_CHG_SB) {
-      const dec = openSelfBackupWithViewKey(viewKey.selfViewKey, viewKey.ownerPk, m.viewTag, m.payload, expectedCm);
-      if (dec && !seenPos.has(m.globalPos)) {
-        seenPos.add(m.globalPos);
-        notes.push({
-          globalPos: m.globalPos,
-          rho: dec.rho,
-          amount: dec.amount,
-          assetId: dec.assetId,
-          cm: dec.cm,
-          source: "self_backup",
-        });
-      }
-    } else if (m.flags === MEMO_FLAG.CONTACT_CH) {
+    if (m.flags === MEMO_FLAG.CONTACT_CH) {
       for (const ch of incomingChannels) {
         const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxChannelRotations, expectedCm);
         if (hit && !seenPos.has(m.globalPos)) {
+          while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
           seenPos.add(m.globalPos);
           notes.push({
             globalPos: m.globalPos,
@@ -1380,6 +1598,7 @@ export function scanLedgerReadOnly(
             amount: hit.note.amount,
             assetId: hit.note.assetId,
             cm: hit.note.cm,
+            invRef: hit.note.invRef,
             source: "contact_channel",
           });
           break;
@@ -1389,4 +1608,13 @@ export function scanLedgerReadOnly(
   }
   notes.sort((a, b) => a.globalPos - b.globalPos);
   return { notes, incomingChannels };
+}
+
+/** Backwards-compatible alias for `scanLedgerWithFvk`. */
+export function scanLedgerReadOnly(
+  viewKey: FullViewingKey,
+  ledger: AudrenLedgerState,
+  maxChannelRotations = 64,
+): { notes: RecoveredNote[]; unspent: RecoveredNote[]; incomingChannels: ContactChannel[] } {
+  return scanLedgerWithFvk(viewKey, ledger, { maxChannelRotations });
 }

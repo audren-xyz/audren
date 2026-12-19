@@ -2,9 +2,9 @@
 
 use audren_core::{
     ASSOCIATED_TOKEN_PROGRAM_ID, BPF_LOADER_UPGRADEABLE_ID, SEED_CARD, SEED_CARD_ATA, SEED_CFG,
-    SEED_CT_PAGE, SEED_DEFI_TICKET, SEED_ESCROW_AUTH, SEED_HIST, SEED_IMT, SEED_LEAF_PAGE,
-    SEED_MEMO_PAGE, SEED_NF_PAGE, SEED_POOL, SEED_PROOF_BUF, SEED_STEALTH_DIR, SEED_VAULT, SEED_VAULT_ATA,
-    SEED_VAULT_AUTH, XWING_PK_LEN,
+    SEED_CKPT, SEED_CT_PAGE, SEED_DEFI_TICKET, SEED_ESCROW_AUTH, SEED_HIST, SEED_IMT,
+    SEED_LEAF_PAGE, SEED_MEMO_PAGE, SEED_NF_PAGE, SEED_POOL, SEED_PROOF_BUF, SEED_PROOF_STATE,
+    SEED_STEALTH_DIR, SEED_VAULT, SEED_VAULT_ATA, SEED_VAULT_AUTH, XWING_PK_LEN,
 };
 use audren_prover::{kem_id_from_xwing_pk, Kb};
 use solana_address::Address;
@@ -19,6 +19,10 @@ pub fn masp_pool_pda(pid: &Address, epoch: u32) -> (Address, u8) {
 
 pub fn root_hist_pda(pid: &Address, epoch: u32) -> (Address, u8) {
     Address::find_program_address(&[SEED_HIST, &epoch.to_le_bytes()], pid)
+}
+
+pub fn checkpoint_ring_pda(pid: &Address, epoch: u32) -> (Address, u8) {
+    Address::find_program_address(&[SEED_CKPT, &epoch.to_le_bytes()], pid)
 }
 
 pub fn imt_shard_pda(pid: &Address, epoch: u32, shard: u8) -> (Address, u8) {
@@ -83,6 +87,10 @@ pub fn stealth_dir_pda(pid: &Address, owner: &Address) -> (Address, u8) {
 
 pub fn proof_buf_pda(pid: &Address, authority: &Address, nonce: u64) -> (Address, u8) {
     Address::find_program_address(&[SEED_PROOF_BUF, authority.as_ref(), &nonce.to_le_bytes()], pid)
+}
+
+pub fn proof_state_pda(pid: &Address, payer: &Address, nonce: u64) -> (Address, u8) {
+    Address::find_program_address(&[SEED_PROOF_STATE, payer.as_ref(), &nonce.to_le_bytes()], pid)
 }
 
 pub fn escrow_auth_pda(pid: &Address, epoch: u32, nf1: &[u8; 32]) -> (Address, u8) {

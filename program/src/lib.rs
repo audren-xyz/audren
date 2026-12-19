@@ -1,9 +1,10 @@
 //! **Audren — Post-Quantum, Zero-Indexer Solana Shielded Protocol** —
-//! 100% Mathematical Perfect Zero-Knowledge, Official Plonky3 `Poseidon2-KoalaBear-t32` (two-round SHA-256 tweaks),
-//! `889,192,448`-Note `O(1)` `<= 1`-Hash Redundant-Forest MASP Pool,
-//! `256`-Shard Depth-30 SHA-256 IMT (`$0` Permanent Nullifier Rent!, `1.07B` leaves/shard),
+//! Zero-Conjecture Mathematical Perfect Zero-Knowledge (`SUITE_1IN_UNION` + 2-Stage Resumable `SUITE_2IN_UNION`),
+//! Official Plonky3 `Poseidon2-KoalaBear-t32` (two-round SHA-256 tweaks), In-Circuit Split Viewing Keys (`nk` vs cold `spend_sk`),
+//! `889,192,448`-Note `O(1)` `<= 1`-Hash Redundant-Forest MASP Pool + `1.6 KB` Active-Peaks `CheckpointRing`,
+//! `256`-Shard Depth-30 SHA-256 IMT (`$0` Permanent Nullifier Rent!, `1.07B` leaves/shard) + Sequential `NullifierPage` Zero-Indexer Recovery,
 //! Full 64-bit `u64` Amounts, Dual-Ring `>= 168`-Guaranteed (`<= 256`)-Append `RootHistory`,
-//! Hybrid X-Wing (`ML-KEM-768 + X25519`) + 96-bit-Nonce `44 B` Contact Channels + 24-bit View Tags,
+//! Hybrid X-Wing (`ML-KEM-768 + X25519`) + 55 B Encrypted-Invoice Contact Channels + 24-bit View Tags,
 //! Unlinkable Ephemeral DeFi Keys + On-Chain Dynamic Cold-Recovery Memos,
 //! `1,024`-Tap WOTS+ Spending Card (Canonical PDA Vault + Stateless Deterministic Cold Reclaim), and Timelocked Governance!
 
@@ -17,6 +18,7 @@ extern crate std;
 pub mod card;
 pub mod defi;
 pub mod helpers;
+pub mod resumable;
 pub mod spend;
 
 use audren_stark_core::{
@@ -123,7 +125,7 @@ impl Sha256Backend for SolSha256 {
 }
 
 // =============================================================================
-// ENTRYPOINT DISPATCH (`0x01..=0x12`, Fail-Closed)
+// ENTRYPOINT DISPATCH (`0x01..=0x16`, Fail-Closed)
 // =============================================================================
 pub fn process_instruction(
     program_id: &Address,
@@ -151,38 +153,45 @@ pub fn process_instruction(
         0x10 => ix_admin_control(program_id, accounts, data),
         0x11 => card::ix_card_reclaim(program_id, accounts, data),
         0x12 => card::ix_card_swap(program_id, accounts, data, arena_token),
+        0x13 => resumable::ix_start_resumable_spend(program_id, accounts, data, arena_token),
+        0x14 => resumable::ix_finish_resumable_spend(program_id, accounts, data, arena_token),
+        0x15 => resumable::ix_close_proof_state(program_id, accounts, data),
+        0x16 => ix_pin_checkpoint(program_id, accounts, data),
         _ => Err(ProgramError::Custom(ERR_BAD_IX)),
     }
 }
 
 // =============================================================================
 // 0x01 InitMaspEpoch (H-3 AUTHORITY-GATED: ProgramData upgrade_authority for epoch 0,
-//   prev PoolConfig.authority for epoch > 0; creates `PoolConfig` + `MaspPool` + Dual-Ring `RootHistory`):
-//   data: [disc(1), epoch(4), pool_bump(1), hist_bump(1), cfg_bump(1),
-//          allow_compact_suite(1), timelock_delay_slots(8), guardian(32)] = 49 B
-//   accounts: [authority_payer (signer, wr), masp_pool (wr), root_hist (wr), pool_config (wr),
-//              system_prog, auth_gate (ro: ProgramData PDA if epoch==0, prev PoolConfig if epoch>0)] (6)
+//   prev PoolConfig.authority for epoch > 0; creates `MaspPool` + Dual-Ring `RootHistory`
+//   + Active-Peaks `CheckpointRing` + `PoolConfig`):
+//   data: [disc(1), epoch(4), pool_bump(1), hist_bump(1), ckpt_bump(1), cfg_bump(1),
+//          timelock_delay_slots(8), min_ckpt_interval_slots(8), guardian(32)] = 57 B
+//   accounts: [authority_payer (signer, wr), masp_pool (wr), root_hist (wr), ckpt_ring (wr),
+//              pool_config (wr), system_prog, auth_gate (ro: ProgramData if ep==0, prev PoolConfig if ep>0)] (7)
 // =============================================================================
 #[inline(never)]
 fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != 49 || accounts.len() < 6 {
+    if data.len() != 57 || accounts.len() < 7 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    check_sys_prog(&accounts[4])?;
+    check_sys_prog(&accounts[5])?;
 
     let epoch = read_u32_le(data, 1);
     let pool_bump = data[5];
     let hist_bump = data[6];
-    let cfg_bump = data[7];
-    let allow_compact = data[8];
+    let ckpt_bump = data[7];
+    let cfg_bump = data[8];
     let timelock_delay = read_u64_le(data, 9);
-    let guardian: [u8; 32] = data[17..49].try_into().unwrap();
-    if allow_compact > 1
-        || is_all_zero(&guardian)
+    let min_ckpt_interval = read_u64_le(data, 17);
+    let guardian: [u8; 32] = data[25..57].try_into().unwrap();
+    if is_all_zero(&guardian)
         || !(MIN_TIMELOCK_SLOTS..=MAX_TIMELOCK_SLOTS).contains(&timelock_delay)
+        || min_ckpt_interval == 0
+        || min_ckpt_interval > SLOTS_PER_DAY
     {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -190,15 +199,15 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
     // H-3 FIX: Prevent permissionless epoch-0 / epoch-N authority squatting!
     if epoch == 0 {
         let bpf_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_ID);
-        if !accounts[5].owned_by(&bpf_id) {
+        if !accounts[6].owned_by(&bpf_id) {
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
         let (exp_pd, _) = Address::try_find_program_address(&[program_id.as_ref()], &bpf_id)
             .ok_or(ProgramError::Custom(ERR_BAD_PDA))?;
-        if accounts[5].address() != &exp_pd {
+        if accounts[6].address() != &exp_pd {
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
-        let pd = accounts[5].try_borrow()?;
+        let pd = accounts[6].try_borrow()?;
         if pd.len() < 45 || read_u32_le(&pd, 0) != 3 || pd[12] != 1 {
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
@@ -206,7 +215,7 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
     } else {
-        let prev_cfg = read_pool_config(program_id, &accounts[5], epoch - 1)?;
+        let prev_cfg = read_pool_config(program_id, &accounts[6], epoch - 1)?;
         if accounts[0].address().as_ref() != prev_cfg.authority {
             return Err(ProgramError::Custom(ERR_UNAUTHORIZED));
         }
@@ -215,7 +224,8 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
     let ep_b = epoch.to_le_bytes();
     check_canonical_pda(program_id, &accounts[1], &[b"audren_masp", &ep_b], pool_bump)?;
     check_canonical_pda(program_id, &accounts[2], &[b"audren_hist", &ep_b], hist_bump)?;
-    check_canonical_pda(program_id, &accounts[3], &[b"audren_cfg", &ep_b], cfg_bump)?;
+    check_canonical_pda(program_id, &accounts[3], &[b"audren_ckpt", &ep_b], ckpt_bump)?;
+    check_canonical_pda(program_id, &accounts[4], &[b"audren_cfg", &ep_b], cfg_bump)?;
 
     let pb = [pool_bump];
     let p_seeds = [Seed::from(b"audren_masp".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(pb.as_slice())];
@@ -225,9 +235,13 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
     let h_seeds = [Seed::from(b"audren_hist".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(hb.as_slice())];
     create_pda_account_safe(&accounts[0], &accounts[2], program_id, ROOT_HIST_SIZE, &[Signer::from(&h_seeds)])?;
 
+    let kb = [ckpt_bump];
+    let k_seeds = [Seed::from(b"audren_ckpt".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(kb.as_slice())];
+    create_pda_account_safe(&accounts[0], &accounts[3], program_id, CHECKPOINT_RING_SIZE, &[Signer::from(&k_seeds)])?;
+
     let cb = [cfg_bump];
     let c_seeds = [Seed::from(b"audren_cfg".as_slice()), Seed::from(ep_b.as_slice()), Seed::from(cb.as_slice())];
-    create_pda_account_safe(&accounts[0], &accounts[3], program_id, POOL_CONFIG_SIZE, &[Signer::from(&c_seeds)])?;
+    create_pda_account_safe(&accounts[0], &accounts[4], program_id, POOL_CONFIG_SIZE, &[Signer::from(&c_seeds)])?;
 
     let unoc_root_b = digest_to_bytes(&UNOCCUPIED_ROOT);
     let unoc_bp_b = UNOCCUPIED_BASE_POS.to_le_bytes();
@@ -254,39 +268,44 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
         hd[8..12].copy_from_slice(&ep_b);
     }
     {
+        let mut kd = accounts[3].try_borrow_mut()?;
+        kd.fill(0);
+        kd[0..8].copy_from_slice(&MAGIC_CKPT);
+        kd[8..12].copy_from_slice(&ep_b);
+        kd[12] = ckpt_bump;
+    }
+    {
         let auth_key: [u8; 32] = accounts[0].address().as_ref().try_into().unwrap();
-        let mut cd = accounts[3].try_borrow_mut()?;
+        let mut cd = accounts[4].try_borrow_mut()?;
         cd.fill(0);
         cd[0..8].copy_from_slice(&MAGIC_CFG);
         cd[8..12].copy_from_slice(&ep_b);
         cd[12] = cfg_bump;
         cd[13] = PAUSE_LIVE;
-        cd[14] = allow_compact;
         cd[16..24].copy_from_slice(&timelock_delay.to_le_bytes());
         cd[32..64].copy_from_slice(&auth_key);
         cd[64..96].copy_from_slice(&guardian);
-        // active_memo_page = 0, active_ct_page = 0
+        cd[168..176].copy_from_slice(&min_ckpt_interval.to_le_bytes());
     }
     Ok(())
 }
 
 // =============================================================================
-// 0x02 RegisterAssetVault (Permissionless Safe-Default + Governance Custom Guards + Canonical VaultAta PDA!):
+// 0x02 RegisterAssetVault (Permissionless Safe-Default + Governance Custom Guards/TVL/Attester + Canonical VaultAta PDA!):
 //   - Any signer may register ANY valid SOL / SPL / allowlisted Token-2022 mint with neutral safe defaults
-//     (`guard_enabled = 0, allow_freezable = 1, min_deposit = 1, guard_* = 0`), idempotent if already exists!
-//   - Only `PoolConfig.authority` may register with custom `guard_enabled = 1`, `min_deposit > 1`, or `allow_freezable = 0`.
-//   - For SPL/T22, atomically creates canonical program-derived `vault_ata = PDA(["audren_vata", ep, a0, a1])`
-//     owned by `vault_auth` (zero ATA front-running, zero hardcoded asset list!).
+//     (`guard_enabled = 0, allow_freezable = 1, min_deposit = 1, guard_* = 0, vault_tvl_cap = 0, deposit_attester = 0`), idempotent!
+//   - Only `PoolConfig.authority` may register with custom guards, `vault_tvl_cap > 0`, `deposit_attester != 0`, `min_deposit > 1`, or `allow_freezable = 0`.
 //   data: [disc(1), epoch(4), asset_kind(1), vault_bump(1), va_bump(1), vata_bump(1),
 //          guard_enabled(1), allow_freezable(1), min_deposit(8),
-//          guard_max_outflow(8), guard_max_single(8), guard_window_slots(8)] = 43 B
+//          guard_max_outflow(8), guard_max_single(8), guard_window_slots(8),
+//          vault_tvl_cap(8), deposit_attester(32)] = 83 B
 //   accounts (SOL):     [payer_or_auth, masp_pool, pool_config, asset_vault, vault_auth, system_prog] (6)
 //   accounts (SPL/T22): [payer_or_auth, masp_pool, pool_config, asset_vault, vault_auth, system_prog,
 //                        mint, token_prog, vault_ata] (9)
 // =============================================================================
 #[inline(never)]
 fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if data.len() != 43 || accounts.len() < 6 {
+    if data.len() != 83 || accounts.len() < 6 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     if !accounts[0].is_signer() {
@@ -305,6 +324,8 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     let guard_max_out = read_u64_le(data, 19);
     let guard_max_single = read_u64_le(data, 27);
     let guard_window = read_u64_le(data, 35);
+    let vault_tvl_cap = read_u64_le(data, 43);
+    let deposit_attester: [u8; 32] = data[51..83].try_into().unwrap();
 
     if guard_enabled > 1 || allow_freezable > 1 || min_deposit == 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
@@ -324,7 +345,9 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
         && min_deposit == 1
         && guard_max_out == 0
         && guard_max_single == 0
-        && guard_window == 0;
+        && guard_window == 0
+        && vault_tvl_cap == 0
+        && is_all_zero(&deposit_attester);
 
     let cfg = read_pool_config(program_id, &accounts[2], epoch)?;
     let is_auth = accounts[0].address().as_ref() == cfg.authority;
@@ -461,18 +484,22 @@ fn ix_register_asset_vault(program_id: &Address, accounts: &mut [AccountView], d
     d[136..144].copy_from_slice(&guard_max_out.to_le_bytes());
     d[144..152].copy_from_slice(&guard_max_single.to_le_bytes());
     d[152..160].copy_from_slice(&guard_window.to_le_bytes());
+    d[192..200].copy_from_slice(&vault_tvl_cap.to_le_bytes());
+    // d[200..208] = tracked_tvl = 0
+    d[208..240].copy_from_slice(&deposit_attester);
     Ok(())
 }
 
 // =============================================================================
-// 0x03 DepositMasp (1-TX today! Full u64 amounts, O(1) <= 1 Poseidon2 hash, pause-checked, sequential memos!):
+// 0x03 DepositMasp (1-TX today & with ML-DSA-44! Full u64 amounts, O(1) <= 1 Poseidon2 hash,
+//   optional vault_tvl_cap & deposit_attester, pause-checked, sequential 55 B / 1,166 B memos!):
 //   data: [disc(1), flags(1), gross_amount(8), owner_pk(32), rho(32),
-//          optional (view_tag(3) + sb44(44)), optional xwing_mail(1,155)]
-//     flags: bit 0 = has_sb44, bit 1 = has_xwing_mail
+//          optional (view_tag(3) + sb55(55)), optional xwing_mail(1,166)]
+//     flags: bit 0 = has_sb55, bit 1 = has_xwing_mail
 //   accounts (SOL):     [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, system_prog,
-//                        leaf_page, (memo_page?), (ct_page?)]
+//                        leaf_page, (memo_page?), (ct_page?), (deposit_attester?)]
 //   accounts (SPL/T22): [depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, system_prog,
-//                        user_ata, vault_ata, mint, token_prog, leaf_page, (memo_page?), (ct_page?)]
+//                        user_ata, vault_ata, mint, token_prog, leaf_page, (memo_page?), (ct_page?), (deposit_attester?)]
 // =============================================================================
 #[inline(never)]
 fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
@@ -489,7 +516,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     if (flags & !0x03) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    let has_sb44 = (flags & 1) != 0;
+    let has_sb55 = (flags & 1) != 0;
     let has_xwing = (flags & 2) != 0;
 
     let gross_amount = read_u64_le(data, 2);
@@ -505,7 +532,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     let rho = digest_from_bytes(&rho_b).map_err(ProgramError::Custom)?;
 
     let mut pos = HDR;
-    let (vt_sb, sb44): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb44 {
+    let (vt_sb, sb55): ([u8; VIEW_TAG_BYTES], &[u8]) = if has_sb55 {
         if data.len() < pos + VIEW_TAG_BYTES + SELF_BACKUP_BYTES {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
@@ -549,7 +576,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     if cfg.paused != PAUSE_LIVE {
         return Err(ProgramError::Custom(ERR_PAUSED));
     }
-    if (has_sb44 || has_xwing) && !accounts[3].is_writable() {
+    if (has_sb55 || has_xwing) && !accounts[3].is_writable() {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
@@ -563,6 +590,18 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
         &accounts[5],
         &[b"audren_vauth", &ep_b, &vm.asset_id[0].0.to_le_bytes(), &vm.asset_id[1].0.to_le_bytes(), &[vm.va_bump]],
     )?;
+
+    // Optional per-vault deposit attester co-signature gate (`[0; 32]` = 100% permissionless!)
+    if !is_all_zero(&vm.deposit_attester) {
+        let base_tail = if vm.asset_kind == ASSET_NATIVE_SOL { 7usize } else { 11usize };
+        let att_idx = base_tail + 1 + usize::from(has_sb55) + usize::from(has_xwing);
+        if accounts.len() <= att_idx
+            || !accounts[att_idx].is_signer()
+            || accounts[att_idx].address().as_ref() != vm.deposit_attester
+        {
+            return Err(ProgramError::Custom(ERR_ATTESTER_REQUIRED));
+        }
+    }
 
     let (net_credit, mut cur) = if vm.asset_kind == ASSET_NATIVE_SOL {
         Transfer { from: &accounts[0], to: &accounts[5], lamports: gross_amount }.invoke()?;
@@ -587,8 +626,7 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     if net_credit < vm.min_deposit_amount {
         return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
     }
-    // M-3 FIX: Track verified inflow so VaultGuard enforces NET outflow (zero deposit+exit DoS!).
-    record_vault_inflow(&mut accounts[4], net_credit)?;
+    record_vault_inflow_and_tvl(&mut accounts[4], net_credit, true)?;
 
     // Full 64-bit `amount_to_limbs` -> exact on-chain Poseidon2 note commitment!
     let (v0, v1, v2) = amount_to_limbs(net_credit);
@@ -603,12 +641,12 @@ fn ix_deposit_masp(program_id: &Address, accounts: &mut [AccountView], data: &[u
     append_leaf_to_page(program_id, &mut accounts[cur], epoch, global_pos, &cm)?;
     cur += 1;
 
-    if has_sb44 {
+    if has_sb55 {
         if accounts.len() <= cur || !accounts[cur].is_writable() {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
         let (left, right) = accounts.split_at_mut(cur);
-        append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, global_pos, MEMO_FLAG_DEPOSIT_SB, &vt_sb, sb44)?;
+        append_compact_memo(program_id, &mut left[3], &mut right[0], epoch, global_pos, MEMO_FLAG_DEPOSIT_SB, &vt_sb, sb55)?;
         cur += 1;
     }
     if has_xwing {
@@ -911,20 +949,21 @@ fn ix_close_proof_buf(program_id: &Address, accounts: &mut [AccountView], data: 
 }
 
 // =============================================================================
-// 0x10 AdminControl (Emergency Pause/Tighten + Selective Timelock + 2-Step Authority Transfer):
+// 0x10 AdminControl (Emergency Pause + Selective Timelock + 2-Step Authority Transfer):
 //   accounts: [signer, pool_config (wr), (asset_vault (wr) for execute sub=4)]
 //   data:
-//     action=0 (Instant Pause/Tighten; M-1: guardian capped at PAUSE_SOFT, authority can PAUSE_HARD):
-//       [0x10, 0, epoch(4), new_paused(1), disable_compact(1)] = 8 B
+//     action=0 (Instant Pause ONLY; M-1: guardian capped at PAUSE_SOFT, authority can PAUSE_HARD):
+//       [0x10, 0, epoch(4), new_paused(1)] = 7 B
 //     action=1 (Schedule Timelock, authority ONLY):
 //       [0x10, 1, epoch(4), action_hash(32)] = 38 B
 //     action=2 (Execute Timelock within [eta, eta + TIMELOCK_GRACE_SLOTS], authority ONLY):
 //       [0x10, 2, epoch(4), sub(1), payload(...)]
 //         sub=0: payload=[new_paused(1)]
-//         sub=1: payload=[allow_compact(1)]
+//         sub=1: payload=[min_ckpt_interval_slots(8)]
 //         sub=2: payload=[new_guardian(32)]
 //         sub=3: payload=[new_pending_authority(32)] (`[0; 32]` clears pending transfer!)
-//         sub=4: payload=[vault_addr(32), guard_enabled(1), min_deposit(8), max_out(8), max_single(8), win_slots(8)] (65 B) + accounts[2]=vault
+//         sub=4: payload=[vault_addr(32), guard_enabled(1), min_deposit(8), max_out(8), max_single(8),
+//                         win_slots(8), vault_tvl_cap(8), deposit_attester(32)] (105 B) + accounts[2]=vault
 //     action=3 (Accept Authority, pending_authority ONLY):
 //       [0x10, 3, epoch(4)] = 6 B
 //     action=4 (Cancel Pending Timelock, M-1: authority ONLY!):
@@ -947,14 +986,13 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
 
     match action {
         0 => {
-            // Instant emergency pause / tighten ONLY (never loosens!)
+            // Instant emergency pause ONLY (never loosens!)
             // M-1 FIX: Guardian is capped at `PAUSE_SOFT` (cannot HardPause/freeze exits!).
-            if data.len() != 8 || (!is_auth && !is_guard) {
+            if data.len() != 7 || (!is_auth && !is_guard) {
                 return Err(ProgramError::Custom(if !is_auth && !is_guard { ERR_UNAUTHORIZED } else { ERR_BAD_IX }));
             }
             let new_paused = data[6];
-            let disable_compact = data[7];
-            if new_paused > PAUSE_HARD || new_paused < cfg.paused || disable_compact > 1 {
+            if new_paused > PAUSE_HARD || new_paused < cfg.paused {
                 return Err(ProgramError::Custom(ERR_BAD_IX));
             }
             if !is_auth && new_paused > PAUSE_SOFT {
@@ -962,9 +1000,6 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
             }
             let mut cd = accounts[1].try_borrow_mut()?;
             cd[13] = new_paused;
-            if disable_compact == 1 {
-                cd[14] = 0;
-            }
             Ok(())
         }
         1 => {
@@ -1019,11 +1054,15 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
                     cd[128..160].fill(0);
                 }
                 1 => {
-                    if payload.len() != 1 || payload[0] > 1 {
+                    if payload.len() != 8 {
+                        return Err(ProgramError::Custom(ERR_BAD_IX));
+                    }
+                    let new_interval = read_u64_le(payload, 0);
+                    if new_interval == 0 || new_interval > SLOTS_PER_DAY {
                         return Err(ProgramError::Custom(ERR_BAD_IX));
                     }
                     let mut cd = accounts[1].try_borrow_mut()?;
-                    cd[14] = payload[0];
+                    cd[168..176].copy_from_slice(&new_interval.to_le_bytes());
                     cd[24..32].fill(0);
                     cd[128..160].fill(0);
                 }
@@ -1047,7 +1086,7 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
                     cd[128..160].fill(0);
                 }
                 4 => {
-                    if payload.len() != 65 || accounts.len() < 3 || !accounts[2].is_writable() {
+                    if payload.len() != 105 || accounts.len() < 3 || !accounts[2].is_writable() {
                         return Err(ProgramError::Custom(ERR_BAD_IX));
                     }
                     if accounts[2].address().as_ref() != &payload[0..32] {
@@ -1058,6 +1097,8 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
                     let max_out = read_u64_le(payload, 41);
                     let max_s = read_u64_le(payload, 49);
                     let win = read_u64_le(payload, 57);
+                    let tvl_cap = read_u64_le(payload, 65);
+                    let attester = &payload[73..105];
                     if ge > 1 || min_dep == 0 {
                         return Err(ProgramError::Custom(ERR_BAD_IX));
                     }
@@ -1078,6 +1119,8 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
                         v[136..144].copy_from_slice(&max_out.to_le_bytes());
                         v[144..152].copy_from_slice(&max_s.to_le_bytes());
                         v[152..160].copy_from_slice(&win.to_le_bytes());
+                        v[192..200].copy_from_slice(&tvl_cap.to_le_bytes());
+                        v[208..240].copy_from_slice(attester);
                     }
                     let mut cd = accounts[1].try_borrow_mut()?;
                     cd[24..32].fill(0);
@@ -1114,4 +1157,19 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
         }
         _ => Err(ProgramError::Custom(ERR_BAD_IX)),
     }
+}
+
+// =============================================================================
+// 0x16 PinCheckpoint (Permissionless time-spaced 1.6 KB Active-Peaks Pin):
+//   data: [0x16] (1 B)
+//   accounts: [masp_pool (ro), pool_config (ro), ckpt_ring (wr)] (3)
+// =============================================================================
+#[inline(never)]
+fn ix_pin_checkpoint(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    if data.len() != 1 || accounts.len() < 3 || !accounts[2].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let (left, right) = accounts.split_at_mut(2);
+    let _ = pin_checkpoint_ring(program_id, &left[0], &left[1], &mut right[0])?;
+    Ok(())
 }

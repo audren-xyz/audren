@@ -32,6 +32,7 @@ import {
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
+  checkpointRingPda,
   createEd25519Signer,
   ctPagePda,
   deriveAssetId,
@@ -83,8 +84,8 @@ const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
 const relayerPath = process.env.RELAYER_KEYPAIR_PATH || payerPath;
 const epoch = Number(argVal("--epoch", "0"));
-const allowCompactSuite = !hasFlag("--union-only");
-const timelockSlots = BigInt(argVal("--timelock-slots", isMainnet ? "216000" : "50"));
+const timelockSlots = BigInt(argVal("--timelock-slots", isMainnet ? "432000" : "100"));
+const minCkptIntervalSlots = BigInt(argVal("--ckpt-interval-slots", isMainnet ? "150" : "5"));
 const usdcMint = isMainnet ? USDC_MINT : USDC_MINT_DEVNET;
 const extraMints = argAll("--register-mint");
 
@@ -124,11 +125,12 @@ const report = {
   programId,
   authority: payer.publicKey,
   relayer: relayer.publicKey,
-  allowCompactSuite,
   timelockDelaySlots: timelockSlots.toString(),
+  minCkptIntervalSlots: minCkptIntervalSlots.toString(),
   poolConfigPda: poolConfigPda(programId, epoch).address,
   maspPoolPda: maspPoolPda(programId, epoch).address,
   rootHistPda: rootHistPda(programId, epoch).address,
+  checkpointRingPda: checkpointRingPda(programId, epoch).address,
   leafPage0: leafPagePda(programId, epoch, 0).address,
   nfPage0: nfPagePda(programId, epoch, 0).address,
   memoPage0: memoPagePda(programId, epoch, 0).address,
@@ -148,7 +150,7 @@ if (!progInfo || !progInfo.executable) {
   process.exit(1);
 }
 
-// 1. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory)
+// 1. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory + CheckpointRing)
 const [cfgInfo, poolInfo] = await rpc.getMultipleAccounts([report.poolConfigPda, report.maspPoolPda], "confirmed");
 if (!cfgInfo || cfgInfo.length < POOL_CONFIG_SIZE || !poolInfo || poolInfo.length < MASP_POOL_SIZE) {
   const r = await sendLegacy(
@@ -157,8 +159,8 @@ if (!cfgInfo || cfgInfo.length < POOL_CONFIG_SIZE || !poolInfo || poolInfo.lengt
         programId,
         authorityPayer: payer.publicKey,
         epoch,
-        allowCompactSuite,
         timelockDelaySlots: timelockSlots,
+        minCkptIntervalSlots,
         guardian: payer.publicKey,
       }),
     ],

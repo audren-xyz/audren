@@ -1,9 +1,10 @@
 //! **Audren Post-Quantum Shielded Protocol** — Shared `#![no_std]`:
-//! 1. `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` Tensor Forest (`889,192,448` Notes/Epoch, Unbounded Multi-Epoch).
+//! 1. `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` Tensor Forest (`889,192,448` Notes/Epoch, Unbounded Multi-Epoch) + `1.6 KB` Active-Peaks `CheckpointRing`.
 //! 2. `256`-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShardState` — `\$0.00` permanent nullifier rent, `1.07B` capacity PER SHARD > `889M` epoch capacity, ZERO `ins_path` wire bytes!).
-//! 3. IETF Hybrid X-Wing (`ML-KEM-768 + X25519` + `SHA3-256` combiner, `1,216 B` PK, `1,155 B` first-contact mail) +
-//!    Seed-Recoverable Unidirectional Rotatable Contact Channels (`44 B` random-nonce repeat memos -> `1 TX @ 12 KB`!) + 24-bit PQ-safe View Tags +
-//!    Unlinkable Ephemeral DeFi Keys & On-Chain Dynamic Encrypted Memos!
+//! 3. Strict 3-Tier Key Hierarchy (`AudrenIdentity` cold `spend_sk` -> watch-only `FullViewingKey` (`nk` + `self_backup_key` + `ivk`) -> merchant `IncomingViewingKey`) +
+//!    IETF Hybrid X-Wing (`ML-KEM-768 + X25519` + `SHA3-256` combiner, `1,216 B` PK, `1,166 B` first-contact mail) +
+//!    Seed-Recoverable Unidirectional Rotatable Contact Channels (`55 B` random-nonce repeat memos w/ 88-bit encrypted `inv_ref`!) + 24-bit PQ-safe View Tags +
+//!    Per-Payment `PaymentReceipt` + Unlinkable Ephemeral DeFi Keys & On-Chain Dynamic Encrypted Memos!
 //! 4. `1,024`-Tap Hash-Based WOTS+ Spending Card (`896 B` sig, skip-forward + `expiry_slot`, `1 TX` today) +
 //!    100% Deterministic Stateless Cold-Seed Lost-Phone Recovery (`576 B` sig, `0x11 CardReclaim`)!
 
@@ -400,10 +401,12 @@ pub mod forest {
         }
 
         /// Build exact `AudrenInputWitness` for `global_pos` against `self`'s current snapshot (works at ANY height `0..=11`!).
+        /// Takes BOTH cold `spend_sk` and viewing/nullifier key `nk` (split-key circuit).
         #[cfg(feature = "prover")]
         pub fn try_witness_for(
             &self,
             spend_sk: Digest,
+            nk: Digest,
             rho: Digest,
             amount: u64,
             asset_id: [Kb; 2],
@@ -427,6 +430,7 @@ pub mod forest {
             }
             Ok(AudrenInputWitness {
                 spend_sk,
+                nk,
                 rho,
                 amount,
                 asset_id,
@@ -442,12 +446,13 @@ pub mod forest {
         pub fn witness_for(
             &self,
             spend_sk: Digest,
+            nk: Digest,
             rho: Digest,
             amount: u64,
             asset_id: [Kb; 2],
             global_pos: u32,
         ) -> AudrenInputWitness {
-            self.try_witness_for(spend_sk, rho, amount, asset_id, global_pos)
+            self.try_witness_for(spend_sk, nk, rho, amount, asset_id, global_pos)
                 .expect("missing node for global_pos")
         }
 
@@ -471,6 +476,16 @@ pub mod forest {
         }
     }
 }
+
+/// Compact **Active-Peaks-Only Checkpoint (`1,648 B`)** (immune to 1-slot 200+ deposit-burst `RootHistory` eviction!).
+/// Because the `212` sealed height-11 subtrees are permanently immutable once sealed, storing ONLY the `44` active
+/// peaks (`44 × 32 = 1,408 B`) + `44` active base positions (`44 × 4 = 176 B`) + `64 B` header = **`1,648 B`**!
+/// Six time-pinned checkpoints + `64 B` ring header = **`9,952 B <= 10,240 B`** (one single CPI-creatable Solana PDA!).
+pub const ACTIVE_CKPT_HDR: usize = 64;
+pub const ACTIVE_CKPT_SIZE: usize = ACTIVE_CKPT_HDR + ACTIVE_SLOTS * 32 + ACTIVE_SLOTS * 4; // 1,648 B!
+pub const CKPT_RING_HDR: usize = 64;
+pub const CKPT_RING_CAP: usize = 6;
+pub const CKPT_RING_SIZE: usize = CKPT_RING_HDR + CKPT_RING_CAP * ACTIVE_CKPT_SIZE; // 9,952 B <= 10,240 B!
 
 // =============================================================================
 // 256-SHARD DEPTH-30 SHA-256 INDEXED MERKLE TREE (`$0` PERMANENT NULLIFIER RENT!)
@@ -973,17 +988,76 @@ pub mod imt {
             self.shards[nf[0] as usize].insert(h, nf)
         }
     }
+
+    /// Build a cryptographically valid synthetic `ImtShardState` at exact `active_depth ∈ 1..=30`
+    /// (`next_idx = (1 << (depth - 1)) + 1`) + its exact `72 + 32 * depth` witness for leaf `0`
+    /// (sentinel `(0, 0xFF..FF, 0)`), enabling true worst-case Depth-30 (`1,032 B`, 93 SHA-256 calls)
+    /// live LiteSVM benchmarking without looping over 536 million inserts.
+    #[cfg(feature = "std")]
+    pub fn build_synthetic_depth_shard_and_witness<H: Sha256Backend>(
+        h: H,
+        depth: usize,
+    ) -> (ImtShardState, std::vec::Vec<u8>) {
+        assert!((1..=IMT_DEPTH).contains(&depth));
+        let n: u32 = (1u32 << (depth - 1)) + 1;
+        assert_eq!(imt_active_depth(n), depth);
+        let synth_leaf = h.hash_one(b"AUDR-SYNTH-DEEP-LEAF|");
+
+        let mut left_sub = IMT_SENTINEL_LEAF;
+        for k in 0..(depth - 1) {
+            left_sub = hash_imt_node(h, k as u8, &left_sub, &EMPTY_IMT_NODES[k]);
+        }
+        let mut right_sub = synth_leaf;
+        for k in 0..(depth - 1) {
+            right_sub = hash_imt_node(h, k as u8, &right_sub, &EMPTY_IMT_NODES[k]);
+        }
+        let mut cur = hash_imt_node(h, (depth - 1) as u8, &left_sub, &right_sub);
+        for k in depth..IMT_DEPTH {
+            cur = hash_imt_node(h, k as u8, &cur, &EMPTY_IMT_NODES[k]);
+        }
+
+        let mut frontier = [[0u8; 32]; IMT_DEPTH];
+        if depth == 1 {
+            frontier[1] = hash_imt_node(h, 0, &IMT_SENTINEL_LEAF, &synth_leaf);
+        } else {
+            frontier[0] = synth_leaf;
+            frontier[depth - 1] = left_sub;
+        }
+        let state = ImtShardState {
+            next_idx: n,
+            root: cur,
+            frontier,
+        };
+
+        let mut wit = std::vec::Vec::with_capacity(72 + depth * 32);
+        wit.extend_from_slice(&[0u8; 32]);
+        wit.extend_from_slice(&[0xFFu8; 32]);
+        wit.extend_from_slice(&0u32.to_le_bytes());
+        wit.extend_from_slice(&0u32.to_le_bytes());
+        for k in 0..(depth - 1) {
+            wit.extend_from_slice(&EMPTY_IMT_NODES[k]);
+        }
+        wit.extend_from_slice(&right_sub);
+        assert_eq!(wit.len(), imt_witness_len(n));
+        (state, wit)
+    }
 }
 
 // =============================================================================
-// HYBRID X-WING (`ML-KEM-768 + X25519` + `SHA3-256`, IETF CFRG) OFFLINE STEALTH WALLET
-// + 24-BIT PQ-SAFE VIEW TAGS + SEED-RECOVERABLE CONTACT CHANNELS (`44 B` REPEAT MEMOS!)
-// + UNLINKABLE EPHEMERAL DEFI KEYS & DYNAMIC ENCRYPTED MEMOS (feature = "wallet")
+// AUDREN WALLET CRYPTOGRAPHY (`feature = "wallet"`):
+// - Strict 3-Tier Key Hierarchy: `AudrenIdentity` (cold `spend_sk`) ->
+//   `FullViewingKey` (`nk` + `self_backup_key` + `ivk`, `192 B` serialized) ->
+//   `IncomingViewingKey` (Hybrid X-Wing `ML-KEM-768 + X25519` + Contact Channels, `128 B` serialized)
+// - 55-Byte AEAD Compact Memos carrying 88-bit Encrypted Merchant Invoice/Order Ref (`inv_ref[11]`, `$0` extra rent!)
+// - 24-Bit PQ-Safe View Tags (`99.999994%` skip rate) + Cached `XWingScanner`
+// - Per-Payment Cryptographic `PaymentReceipt` (verifiable directly against on-chain `LeafPage`!)
+// - Unlinkable Ephemeral DeFi Keys & On-Chain Dynamic Encrypted Memos (both Cold Recovery & Watch-Only FVK!)
 // =============================================================================
 
 #[cfg(feature = "wallet")]
 pub mod pq_wallet {
     use super::*;
+    use crate::poseidon2::hash_nullifier_checked;
     use crate::sha_backend::HostSha256;
     use chacha20poly1305::{
         aead::{AeadInPlace, KeyInit},
@@ -1007,11 +1081,19 @@ pub mod pq_wallet {
     pub const XWING_PK_LEN: usize = MLKEM768_EK_LEN + X25519_LEN; // 1,216 B (`ek_768 || pk_X`)
     pub const XWING_CT_LEN: usize = MLKEM768_CT_LEN + X25519_LEN; // 1,120 B (`ct_768 || ct_X`)
     pub const VIEW_TAG_LEN: usize = 3;                             // 24-bit PQ-safe fast scan filter!
-    pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 32; // 1,155 B
+    pub const INV_REF_LEN: usize = 11;                             // 88-bit encrypted merchant invoice/order ref (`$0` extra rent!)
+    /// `1,166 B` = `1,120 B X-Wing ct || 3 B view_tag || 27 B ct(amount(8)+asset(8)+inv_ref(11)) || 16 B Poly1305 tag`!
+    pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 27 + 16; // 1,166 B!
+    /// `55 B` = `12 B random nonce || 27 B ct(amount(8)+asset(8)+inv_ref(11)) || 16 B Poly1305 tag`!
+    /// Fits EXACTLY into `CompactMemoPage` entry bytes `[9..64]` (`64 B` total -> `$0` extra rent for 88-bit invoice ref!).
+    pub const COMPACT_MEMO_PAYLOAD_LEN: usize = 55;
+    pub const SELF_BACKUP_LEN: usize = COMPACT_MEMO_PAYLOAD_LEN;
+    pub const CHANNEL_MEMO_LEN: usize = COMPACT_MEMO_PAYLOAD_LEN;
+    pub const DEFI_MEMO_LEN: usize = COMPACT_MEMO_PAYLOAD_LEN;
 
-    pub const SELF_BACKUP_LEN: usize = 44;  // 12 B nonce + 16 B ChaCha20(amount, asset) + 16 B Poly1305 tag
-    pub const CHANNEL_MEMO_LEN: usize = 44; // 12 B random nonce + 16 B ChaCha20(amount, asset) + 16 B Poly1305 tag
-    pub const DEFI_MEMO_LEN: usize = 44;    // 12 B defi_nonce + 16 B masked(amount, asset) + 16 B zero/reserved
+    /// Canonical serialized byte lengths for watch-only viewing keys.
+    pub const FVK_BYTES_LEN: usize = 192; // owner_pk(32) || nk(32) || self_backup_key(32) || kem768_seed(64) || x25519_sk(32)
+    pub const IVK_BYTES_LEN: usize = 128; // owner_pk(32) || kem768_seed(64) || x25519_sk(32)
 
     #[inline(never)]
     pub fn zeroize_bytes(buf: &mut [u8]) {
@@ -1060,20 +1142,417 @@ pub mod pq_wallet {
         out
     }
 
-    /// Published static Hybrid X-Wing address for `@bob` (`1,216 B` PK: `ML-KEM-768 || X25519`).
+    #[inline]
+    fn derive_xwing_pk(kem768_seed: &[u8; 64], x25519_sk: &[u8; 32]) -> [u8; XWING_PK_LEN] {
+        let dk768 = DecapsulationKey::<MlKem768>::from_seed((*kem768_seed).into());
+        let sk_x = X25519StaticSecret::from(*x25519_sk);
+        let pk_x = X25519PublicKey::from(&sk_x);
+        let mut xwing_pk = [0u8; XWING_PK_LEN];
+        xwing_pk[0..MLKEM768_EK_LEN].copy_from_slice(dk768.encapsulation_key().to_bytes().as_slice());
+        xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].copy_from_slice(pk_x.as_bytes());
+        drop(dk768);
+        drop(sk_x);
+        xwing_pk
+    }
+
+    /// Published static Hybrid X-Wing address for `@bob` (`1,216 B` PK: `ML-KEM-768 || X25519` + `owner_pk`).
     #[derive(Clone, Debug)]
     pub struct AudrenPublicAddress {
         pub owner_pk: Digest,
         pub xwing_pk: [u8; XWING_PK_LEN],
     }
 
-    /// Private user wallet identity (non-Clone, zeroizes all secrets on Drop!).
-    pub struct AudrenIdentity {
-        pub spend_sk: Digest,
+    /// **Capability 1: Read-Only `IncomingViewingKey` (`ivk`)** (for merchants, notifications, checkout reconciliation).
+    /// Can decrypt incoming Hybrid X-Wing mails, derive incoming Contact Channels, and read 88-bit invoice IDs.
+    /// **CANNOT** compute nullifiers (`nk`), **CANNOT** decrypt change/self-backups, and **CANNOT** spend!
+    pub struct IncomingViewingKey {
         pub owner_pk: Digest,
         kem768_seed: Zeroizing<[u8; 64]>,
         x25519_sk: Zeroizing<[u8; 32]>,
-        xwing_pk: [u8; XWING_PK_LEN],
+        pub xwing_pk: [u8; XWING_PK_LEN],
+    }
+
+    impl IncomingViewingKey {
+        pub fn public_address(&self) -> AudrenPublicAddress {
+            AudrenPublicAddress {
+                owner_pk: self.owner_pk,
+                xwing_pk: self.xwing_pk,
+            }
+        }
+
+        pub fn kem768_seed(&self) -> &[u8; 64] {
+            &self.kem768_seed
+        }
+
+        pub fn x25519_sk(&self) -> &[u8; 32] {
+            &self.x25519_sk
+        }
+
+        /// Serialize to `128 B` (`owner_pk(32) || kem768_seed(64) || x25519_sk(32)`).
+        pub fn to_bytes(&self) -> Zeroizing<[u8; IVK_BYTES_LEN]> {
+            let mut out = Zeroizing::new([0u8; IVK_BYTES_LEN]);
+            out[0..32].copy_from_slice(&digest_to_bytes(&self.owner_pk));
+            out[32..96].copy_from_slice(&*self.kem768_seed);
+            out[96..128].copy_from_slice(&*self.x25519_sk);
+            out
+        }
+
+        /// Deserialize from `128 B` canonical IVK bytes.
+        pub fn from_bytes(bytes: &[u8; IVK_BYTES_LEN]) -> Result<Self, &'static str> {
+            let pk_raw: [u8; 32] = bytes[0..32].try_into().unwrap();
+            let owner_pk = digest_from_bytes(&pk_raw).map_err(|_| "non-canonical owner_pk")?;
+            let kem768_seed = Zeroizing::new(bytes[32..96].try_into().unwrap());
+            let x25519_sk = Zeroizing::new(bytes[96..128].try_into().unwrap());
+            let xwing_pk = derive_xwing_pk(&kem768_seed, &x25519_sk);
+            Ok(Self { owner_pk, kem768_seed, x25519_sk, xwing_pk })
+        }
+
+        /// Build a reusable scanner that caches the expanded ML-KEM-768 decapsulation key across batch scans!
+        pub fn build_xwing_scanner(&self) -> XWingScanner {
+            let dk768 = DecapsulationKey::<MlKem768>::from_seed((*self.kem768_seed).into());
+            XWingScanner {
+                owner_pk: self.owner_pk,
+                dk768,
+                x25519_sk: Zeroizing::new(*self.x25519_sk),
+                xwing_pk: self.xwing_pk,
+            }
+        }
+    }
+
+    /// Reusable Hybrid X-Wing scanner with cached expanded `DecapsulationKey<MlKem768>` (eliminates repeated keygen!).
+    pub struct XWingScanner {
+        pub owner_pk: Digest,
+        dk768: DecapsulationKey<MlKem768>,
+        x25519_sk: Zeroizing<[u8; 32]>,
+        pub xwing_pk: [u8; XWING_PK_LEN],
+    }
+
+    impl XWingScanner {
+        pub fn scan_mail(
+            &self,
+            mail: &[u8; STEALTH_XWING_MAIL_LEN],
+            expected_cm: Option<&Digest>,
+        ) -> Option<(DecryptedNote, ContactChannel)> {
+            let ct_m_arr: [u8; MLKEM768_CT_LEN] = mail[0..MLKEM768_CT_LEN].try_into().ok()?;
+            let ct_x_arr: [u8; 32] = mail[MLKEM768_CT_LEN..XWING_CT_LEN].try_into().ok()?;
+            let pk_x_arr: [u8; 32] = self.xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].try_into().ok()?;
+
+            let sk_x = X25519StaticSecret::from(*self.x25519_sk);
+            let ss_x_raw = sk_x.diffie_hellman(&X25519PublicKey::from(ct_x_arr));
+            let ss_x = Zeroizing::new(ss_x_raw.to_bytes());
+            drop(sk_x);
+            if *ss_x == [0u8; 32] {
+                return None;
+            }
+
+            let ct_m: Ciphertext<MlKem768> = ct_m_arr.into();
+            let mut ss_m = self.dk768.decapsulate(&ct_m);
+
+            let ss_xwing = xwing_combine(ss_m.as_slice(), &ss_x, &ct_x_arr, &pk_x_arr);
+            zeroize_bytes(ss_m.as_mut_slice());
+
+            let ct_xwing: &[u8; XWING_CT_LEN] = mail[0..XWING_CT_LEN].try_into().ok()?;
+            let wire_vt: &[u8; VIEW_TAG_LEN] = mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].try_into().ok()?;
+            let (rho, aead_key, nonce, exp_vt) = derive_xwing_note_keys(&ss_xwing, &self.xwing_pk, ct_xwing);
+            if wire_vt != &exp_vt {
+                return None;
+            }
+
+            let aad = HostSha256.hash_slices(&[b"AUDR-XW-AAD|", &digest_to_bytes(&self.owner_pk), ct_xwing, wire_vt]);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+            let mut pt = Zeroizing::new([0u8; 27]);
+            pt.copy_from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 27]);
+            let tag = Tag::from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN + 27..STEALTH_XWING_MAIL_LEN]);
+            cipher.decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt, tag).ok()?;
+
+            let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+            let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+            let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+            let inv_ref: [u8; INV_REF_LEN] = pt[16..27].try_into().ok()?;
+            if a0 >= KB_P || a1 >= KB_P {
+                return None;
+            }
+            let (v0, v1, v2) = amount_to_limbs(amount);
+            let asset_id = [Kb(a0), Kb(a1)];
+            let cm = hash_note(&self.owner_pk, &rho, v0, v1, v2, asset_id);
+            if let Some(exp) = expected_cm {
+                if &cm != exp {
+                    return None;
+                }
+            }
+            let channel = ContactChannel::from_xwing_ss(self.owner_pk, &ss_xwing, ct_xwing);
+            Some((
+                DecryptedNote {
+                    rho,
+                    amount,
+                    asset_id,
+                    cm,
+                    inv_ref,
+                    ephem_spend_sk: None,
+                    ephem_nk: None,
+                },
+                channel,
+            ))
+        }
+    }
+
+    /// **Capability 2: Read-Only `FullViewingKey` (`fvk`)** (watch-only wallets, accounting, tax reporting!).
+    /// Holds ZERO `spend_sk`! Can decrypt ALL incoming payments + ALL change/deposit `SelfBackup` memos + DeFi swap memos
+    /// AND compute exact nullifiers `nf = H_NF(nk, rho, global_pos)` to determine spentness & exact live balance!
+    pub struct FullViewingKey {
+        pub owner_pk: Digest,
+        pub nk: Digest,
+        self_backup_key: Zeroizing<[u8; 32]>,
+        pub ivk: IncomingViewingKey,
+    }
+
+    impl Drop for FullViewingKey {
+        fn drop(&mut self) {
+            zeroize_digest(&mut self.nk);
+        }
+    }
+
+    impl FullViewingKey {
+        pub fn public_address(&self) -> AudrenPublicAddress {
+            self.ivk.public_address()
+        }
+
+        pub fn self_backup_key(&self) -> &[u8; 32] {
+            &self.self_backup_key
+        }
+
+        /// Deterministic subkey for watch-only DeFi swap memo & nullifier recovery (independent of `spend_sk`!).
+        pub fn defi_view_key(&self) -> Zeroizing<[u8; 32]> {
+            Zeroizing::new(HostSha256.hash_slices(&[b"AUDR-DEFI-VK|", &*self.self_backup_key]))
+        }
+
+        /// Serialize to `192 B` (`owner_pk(32) || nk(32) || self_backup_key(32) || kem768_seed(64) || x25519_sk(32)`).
+        pub fn to_bytes(&self) -> Zeroizing<[u8; FVK_BYTES_LEN]> {
+            let mut out = Zeroizing::new([0u8; FVK_BYTES_LEN]);
+            out[0..32].copy_from_slice(&digest_to_bytes(&self.owner_pk));
+            out[32..64].copy_from_slice(&digest_to_bytes(&self.nk));
+            out[64..96].copy_from_slice(&*self.self_backup_key);
+            out[96..160].copy_from_slice(&*self.ivk.kem768_seed);
+            out[160..192].copy_from_slice(&*self.ivk.x25519_sk);
+            out
+        }
+
+        /// Deserialize from `192 B` canonical FVK bytes.
+        pub fn from_bytes(bytes: &[u8; FVK_BYTES_LEN]) -> Result<Self, &'static str> {
+            let pk_raw: [u8; 32] = bytes[0..32].try_into().unwrap();
+            let nk_raw: [u8; 32] = bytes[32..64].try_into().unwrap();
+            let owner_pk = digest_from_bytes(&pk_raw).map_err(|_| "non-canonical owner_pk")?;
+            let nk = digest_from_bytes(&nk_raw).map_err(|_| "non-canonical nk")?;
+            let self_backup_key = Zeroizing::new(bytes[64..96].try_into().unwrap());
+            let mut ivk_bytes = Zeroizing::new([0u8; IVK_BYTES_LEN]);
+            ivk_bytes[0..32].copy_from_slice(&pk_raw);
+            ivk_bytes[32..128].copy_from_slice(&bytes[96..192]);
+            let ivk = IncomingViewingKey::from_bytes(&ivk_bytes)?;
+            Ok(Self { owner_pk, nk, self_backup_key, ivk })
+        }
+
+        /// Compute exact position-bound nullifier for any owned note using ONLY `FullViewingKey` (zero `spend_sk`!).
+        pub fn compute_nullifier(&self, rho: &Digest, global_pos: u32) -> Result<Digest, u32> {
+            hash_nullifier_checked(&self.nk, rho, global_pos)
+        }
+
+        /// Compute exact 32-byte nullifier bytes for IMT spentness lookup using ONLY `FullViewingKey`!
+        pub fn compute_nullifier_bytes(&self, rho: &Digest, global_pos: u32) -> Result<[u8; 32], u32> {
+            Ok(digest_to_bytes(&self.compute_nullifier(rho, global_pos)?))
+        }
+
+        /// Seal a `55 B` HD self-backup (deposit or change note + optional 88-bit `inv_ref`) using `FullViewingKey`!
+        pub fn seal_self_backup_random(
+            &self,
+            amount: u64,
+            asset_id: [Kb; 2],
+            inv_ref: [u8; INV_REF_LEN],
+        ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+            let mut nonce = [0u8; 12];
+            crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
+            self.seal_self_backup_deterministic(amount, asset_id, inv_ref, nonce)
+        }
+
+        /// Deterministic `55 B` HD self-backup (`nonce` MUST be fresh 96-bit random in production!).
+        pub fn seal_self_backup_deterministic(
+            &self,
+            amount: u64,
+            asset_id: [Kb; 2],
+            inv_ref: [u8; INV_REF_LEN],
+            nonce: [u8; 12],
+        ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+            check_canonical_digest(&self.owner_pk)?;
+            check_canonical_asset(asset_id)?;
+            let (v0, v1, v2) = amount_to_limbs(amount);
+            let h = HostSha256;
+            let hk = Hkdf::<Sha256>::new(Some(&nonce), &*self.self_backup_key);
+            let mut okm = Zeroizing::new([0u8; 67]); // rho_seed(32) || aead_key(32) || view_tag(3)
+            hk.expand(b"AUDREN-SELF|", &mut *okm).expect("okm");
+            let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
+            let mut aead_key = Zeroizing::new([0u8; 32]);
+            aead_key.copy_from_slice(&okm[32..64]);
+            let vt = [okm[64], okm[65], okm[66]];
+
+            let cm = hash_note(&self.owner_pk, &rho, v0, v1, v2, asset_id);
+            let mut pt = Zeroizing::new([0u8; 27]);
+            pt[0..8].copy_from_slice(&amount.to_le_bytes());
+            pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
+            pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+            pt[16..27].copy_from_slice(&inv_ref);
+
+            let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(&self.owner_pk), &nonce, &vt]);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt)
+                .map_err(|_| "self backup AEAD encrypt failed")?;
+
+            let mut out = [0u8; SELF_BACKUP_LEN];
+            out[0..12].copy_from_slice(&nonce);
+            out[12..39].copy_from_slice(&*pt);
+            out[39..55].copy_from_slice(tag.as_slice());
+            Ok((rho, cm, vt, out))
+        }
+
+        /// Decrypt a `55 B` HD self-backup using ONLY `FullViewingKey` (zero `spend_sk`!) with fast 24-bit view-tag pre-filter!
+        pub fn open_self_backup(
+            &self,
+            view_tag: &[u8; VIEW_TAG_LEN],
+            backup: &[u8; SELF_BACKUP_LEN],
+            expected_cm: Option<&Digest>,
+        ) -> Option<DecryptedNote> {
+            check_canonical_digest(&self.owner_pk).ok()?;
+            let h = HostSha256;
+            let nonce = &backup[0..12];
+            let hk = Hkdf::<Sha256>::new(Some(nonce), &*self.self_backup_key);
+            let mut okm = Zeroizing::new([0u8; 67]);
+            hk.expand(b"AUDREN-SELF|", &mut *okm).ok()?;
+            if view_tag != &[okm[64], okm[65], okm[66]] {
+                return None;
+            }
+            let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
+            let mut aead_key = Zeroizing::new([0u8; 32]);
+            aead_key.copy_from_slice(&okm[32..64]);
+
+            let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(&self.owner_pk), nonce, view_tag]);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+            let mut pt = Zeroizing::new([0u8; 27]);
+            pt.copy_from_slice(&backup[12..39]);
+            let tag = Tag::from_slice(&backup[39..55]);
+            cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), &aad, &mut *pt, tag).ok()?;
+
+            let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+            let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+            let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+            let inv_ref: [u8; INV_REF_LEN] = pt[16..27].try_into().ok()?;
+            if a0 >= KB_P || a1 >= KB_P {
+                return None;
+            }
+            let (v0, v1, v2) = amount_to_limbs(amount);
+            let asset_id = [Kb(a0), Kb(a1)];
+            let cm = hash_note(&self.owner_pk, &rho, v0, v1, v2, asset_id);
+            if let Some(exp) = expected_cm {
+                if &cm != exp {
+                    return None;
+                }
+            }
+            Some(DecryptedNote {
+                rho,
+                amount,
+                asset_id,
+                cm,
+                inv_ref,
+                ephem_spend_sk: None,
+                ephem_nk: None,
+            })
+        }
+
+        /// Watch-only recovery of a DeFi swap output/refund dynamic memo using ONLY `FullViewingKey` (zero `spend_sk`!).
+        /// Recovers `(amount, asset_id, rho, ephem_nk)` so watch-only wallets can track DeFi balances AND spentness!
+        pub fn open_defi_dyn_memo_watch_only(
+            &self,
+            is_refund: bool,
+            view_tag: &[u8; VIEW_TAG_LEN],
+            memo: &[u8; DEFI_MEMO_LEN],
+            onchain_cm: Digest,
+        ) -> Option<DecryptedNote> {
+            let defi_nonce: [u8; 12] = memo[0..12].try_into().ok()?;
+            if memo[28..DEFI_MEMO_LEN].iter().any(|&b| b != 0) {
+                return None;
+            }
+            let (ephem_nk, dst_rho, refund_rho, mask_dst, mask_ref, vt_dst, vt_ref) =
+                derive_defi_view_parts(&self.defi_view_key(), defi_nonce);
+            let (exp_vt, mask, rho) = if is_refund {
+                (vt_ref, mask_ref, refund_rho)
+            } else {
+                (vt_dst, mask_dst, dst_rho)
+            };
+            if view_tag != &exp_vt {
+                return None;
+            }
+            let mut pt = Zeroizing::new([0u8; 16]);
+            for i in 0..16 {
+                pt[i] = memo[12 + i] ^ mask[i];
+            }
+            let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+            let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+            let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+            if a0 >= KB_P || a1 >= KB_P {
+                return None;
+            }
+            Some(DecryptedNote {
+                rho,
+                amount,
+                asset_id: [Kb(a0), Kb(a1)],
+                cm: onchain_cm,
+                inv_ref: [0u8; INV_REF_LEN],
+                ephem_spend_sk: None,
+                ephem_nk: Some(ephem_nk),
+            })
+        }
+
+        /// Export an independent read-only clone of `IncomingViewingKey` (strips `nk` & `self_backup_key`!).
+        pub fn export_ivk(&self) -> IncomingViewingKey {
+            IncomingViewingKey {
+                owner_pk: self.ivk.owner_pk,
+                kem768_seed: Zeroizing::new(*self.ivk.kem768_seed),
+                x25519_sk: Zeroizing::new(*self.ivk.x25519_sk),
+                xwing_pk: self.ivk.xwing_pk,
+            }
+        }
+    }
+
+    /// **Capability 3: Per-Payment Cryptographic Receipt** (individual disclosure for exchanges, disputes, accounting).
+    /// Discloses ONLY this one payment (`{epoch, global_pos, owner_pk, rho, amount, asset_id, inv_ref}`) — ZERO key leak!
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct PaymentReceipt {
+        pub epoch: u32,
+        pub global_pos: u32,
+        pub owner_pk: Digest,
+        pub rho: Digest,
+        pub amount: u64,
+        pub asset_id: [Kb; 2],
+        pub inv_ref: [u8; INV_REF_LEN],
+    }
+
+    impl PaymentReceipt {
+        /// Verify this receipt directly against the canonical on-chain `LeafPage[global_pos]` commitment!
+        pub fn verify_against_leaf(&self, onchain_leaf_cm: &Digest) -> bool {
+            if check_canonical_digest(&self.owner_pk).is_err()
+                || check_canonical_digest(&self.rho).is_err()
+                || check_canonical_asset(self.asset_id).is_err()
+            {
+                return false;
+            }
+            let (v0, v1, v2) = amount_to_limbs(self.amount);
+            hash_note(&self.owner_pk, &self.rho, v0, v1, v2, self.asset_id) == *onchain_leaf_cm
+        }
+    }
+
+    /// Full user wallet identity (`spend_sk` kept strictly cold; `fvk` exported separately for watch-only/scanning!).
+    pub struct AudrenIdentity {
+        pub spend_sk: Digest,
+        pub owner_pk: Digest,
+        pub fvk: FullViewingKey,
     }
 
     impl Drop for AudrenIdentity {
@@ -1087,65 +1566,89 @@ pub mod pq_wallet {
             let seed = Zeroizing::new(master_seed);
             let h = HostSha256;
             let spend_sk = digest_from_seed(h, b"AUDR-SPEND-SK|", &*seed);
-            let owner_pk = hash_pk(&spend_sk);
+            let nk = digest_from_seed(h, b"AUDR-NULLIFIER-NK|", &*seed);
+            let owner_pk = hash_pk(&spend_sk, &nk);
+            let self_backup_key = Zeroizing::new(h.hash_slices(&[b"AUDR-SELF-BK|", &*seed]));
 
             let mut kem768_seed = Zeroizing::new([0u8; 64]);
             kem768_seed[0..32].copy_from_slice(&h.hash_slices(&[b"AUDR-XWING-M768-A|", &*seed]));
             kem768_seed[32..64].copy_from_slice(&h.hash_slices(&[b"AUDR-XWING-M768-B|", &*seed]));
-            let dk768 = DecapsulationKey::<MlKem768>::from_seed((*kem768_seed).into());
-
             let x25519_sk = Zeroizing::new(h.hash_slices(&[b"AUDR-XWING-X25519|", &*seed]));
-            let sk_x = X25519StaticSecret::from(*x25519_sk);
-            let pk_x = X25519PublicKey::from(&sk_x);
+            let xwing_pk = derive_xwing_pk(&kem768_seed, &x25519_sk);
 
-            let mut xwing_pk = [0u8; XWING_PK_LEN];
-            xwing_pk[0..MLKEM768_EK_LEN].copy_from_slice(dk768.encapsulation_key().to_bytes().as_slice());
-            xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].copy_from_slice(pk_x.as_bytes());
-            drop(dk768);
-            drop(sk_x);
+            let ivk = IncomingViewingKey {
+                owner_pk,
+                kem768_seed,
+                x25519_sk,
+                xwing_pk,
+            };
+            let fvk = FullViewingKey {
+                owner_pk,
+                nk,
+                self_backup_key,
+                ivk,
+            };
+            Self { spend_sk, owner_pk, fvk }
+        }
 
-            Self { spend_sk, owner_pk, kem768_seed, x25519_sk, xwing_pk }
+        #[inline]
+        pub fn nk(&self) -> Digest {
+            self.fvk.nk
         }
 
         pub fn public_address(&self) -> AudrenPublicAddress {
-            AudrenPublicAddress {
-                owner_pk: self.owner_pk,
-                xwing_pk: self.xwing_pk,
+            self.fvk.public_address()
+        }
+
+        /// Export an independent read-only `FullViewingKey` (zero `spend_sk`!).
+        pub fn export_fvk(&self) -> FullViewingKey {
+            FullViewingKey {
+                owner_pk: self.fvk.owner_pk,
+                nk: self.fvk.nk,
+                self_backup_key: Zeroizing::new(*self.fvk.self_backup_key),
+                ivk: self.fvk.export_ivk(),
             }
         }
 
-        /// Derive the non-spending 32-byte self-memo viewing key `SHA256("AUDR-SELF-VIEW|" || spend_sk)`
-        /// so Mode 2 read-only auditors can decrypt self-deposits & self-changes WITHOUT `spend_sk`!
-        pub fn self_view_key(&self) -> Zeroizing<[u8; 32]> {
-            derive_self_view_key(&self.spend_sk)
+        /// Export an independent read-only `IncomingViewingKey` (zero `spend_sk`, zero `nk`!).
+        pub fn export_ivk(&self) -> IncomingViewingKey {
+            self.fvk.export_ivk()
         }
 
-        /// Export Mode 2 read-only viewing material `(self_view_key, kem768_seed, x25519_sk)` — NEVER exports `spend_sk`.
-        pub fn export_view_secrets(&self) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 64]>, Zeroizing<[u8; 32]>) {
-            (
-                derive_self_view_key(&self.spend_sk),
-                Zeroizing::new(*self.kem768_seed),
-                Zeroizing::new(*self.x25519_sk),
-            )
+        /// Derive a fresh OS-CSPRNG unlinkable ephemeral DeFi key bundle.
+        pub fn derive_defi_ephemeral_random(&self) -> Result<EphemeralDefiBundle, &'static str> {
+            derive_defi_ephemeral_random(&self.spend_sk, &self.fvk.defi_view_key())
+        }
+
+        /// Derive a deterministic unlinkable ephemeral DeFi key bundle for `defi_nonce`.
+        pub fn derive_defi_ephemeral(&self, defi_nonce: [u8; 12]) -> Result<EphemeralDefiBundle, &'static str> {
+            derive_defi_ephemeral(&self.spend_sk, &self.fvk.defi_view_key(), defi_nonce)
+        }
+
+        /// Cold-recover a DeFi swap output/refund with full commitment authentication & spend keys!
+        pub fn open_defi_dyn_memo(
+            &self,
+            is_refund: bool,
+            view_tag: &[u8; VIEW_TAG_LEN],
+            memo: &[u8; DEFI_MEMO_LEN],
+            expected_cm: &Digest,
+        ) -> Option<DecryptedNote> {
+            open_defi_dyn_memo(&self.spend_sk, &self.fvk.defi_view_key(), is_refund, view_tag, memo, expected_cm)
         }
     }
 
-    /// Derive the non-spending 32-byte self-memo viewing key from `spend_sk`.
-    #[inline]
-    pub fn derive_self_view_key(spend_sk: &Digest) -> Zeroizing<[u8; 32]> {
-        let sk_b = Zeroizing::new(digest_to_bytes(spend_sk));
-        Zeroizing::new(HostSha256.hash_slices(&[b"AUDR-SELF-VIEW|", &*sk_b]))
-    }
-
-    /// Decrypted private note (`rho` and optional ephemeral `spend_sk_override` zeroized on Drop!).
+    /// Decrypted private note (`rho`, `ephem_spend_sk`, and `ephem_nk` zeroized on Drop!) including optional 88-bit `inv_ref`.
     #[derive(PartialEq, Eq)]
     pub struct DecryptedNote {
         pub rho: Digest,
         pub amount: u64,
         pub asset_id: [Kb; 2],
         pub cm: Digest,
-        /// Populated for unlinkable ephemeral DeFi output/refund notes so the wallet can spend them immediately!
+        pub inv_ref: [u8; INV_REF_LEN],
+        /// Populated for unlinkable ephemeral DeFi output/refund notes when recovered with cold `spend_sk`.
         pub ephem_spend_sk: Option<Digest>,
+        /// Populated for unlinkable ephemeral DeFi output/refund notes (available to BOTH cold wallet and watch-only `fvk`!).
+        pub ephem_nk: Option<Digest>,
     }
 
     impl Drop for DecryptedNote {
@@ -1154,19 +1657,18 @@ pub mod pq_wallet {
             if let Some(ref mut sk) = self.ephem_spend_sk {
                 zeroize_digest(sk);
             }
+            if let Some(ref mut nk) = self.ephem_nk {
+                zeroize_digest(nk);
+            }
         }
     }
 
-    /// Domain tag for unidirectional `ContactChannel` (`sender -> recipient`, `M-6` / Defect-2 fix!).
-    /// Because X-Wing first-contact handshakes intentionally hide the sender's identity (only the recipient's `owner_pk`
-    /// is carried), each ContactChannel is strictly **unidirectional (initiator -> responder)**. For reverse payments,
-    /// the responder opens their own independent X-Wing channel to the initiator's `StealthDirectory`.
+    /// Domain tag for unidirectional `ContactChannel` (`sender -> recipient`).
     pub const CH_DIR_INIT_TO_RESP: u8 = 0;
 
     /// Seed-recoverable rotatable Contact Channel derived from a Hybrid X-Wing handshake!
-    /// Uses 96-bit random nonces (`M-6`: zero cleartext `ctr`/`rot_epoch` leak, zero nonce-reuse hazard!),
-    /// explicit direction separation (`CH_DIR_*`), and `open_payment_any_epoch` cold scan across rotations (`L-8`)!
-    /// Eliminates `1,155 B` X-Wing capsules on repeat `@bob` payments -> **`44 B` memo (`1 TX @ 12 KB`!)**!
+    /// Uses 96-bit CSPRNG random nonces, 24-bit view tags, 88-bit encrypted invoice ref (`inv_ref[11]`),
+    /// and `open_payment_any_epoch` cold scan across forward-secure rotations!
     pub struct ContactChannel {
         pub peer_owner_pk: Digest,
         pub rot_epoch: u32,
@@ -1206,25 +1708,27 @@ pub mod pq_wallet {
             [d[0], d[1], d[2]]
         }
 
-        /// Production OS-CSPRNG `44 B` repeat `@bob` payment memo (`M-6`: fresh 96-bit random nonce, zero cleartext counter/epoch!).
+        /// Production OS-CSPRNG `55 B` repeat `@bob` payment memo (incl. 88-bit encrypted `inv_ref` at `$0` extra rent!).
         pub fn seal_payment_random(
             &self,
             dir: u8,
             amount: u64,
             asset_id: [Kb; 2],
+            inv_ref: [u8; INV_REF_LEN],
         ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; CHANNEL_MEMO_LEN]), &'static str> {
             let mut nonce = [0u8; 12];
             crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
-            self.seal_payment_deterministic(dir, nonce, amount, asset_id)
+            self.seal_payment_deterministic(dir, nonce, amount, asset_id, inv_ref)
         }
 
-        /// Low-level / test / WebCrypto-entropy-supplied `44 B` repeat `@bob` payment memo (`nonce` MUST be fresh 96-bit random!).
+        /// Low-level / test / WebCrypto-entropy-supplied `55 B` repeat `@bob` payment memo (`nonce` MUST be fresh 96-bit random!).
         pub fn seal_payment_deterministic(
             &self,
             dir: u8,
             nonce: [u8; 12],
             amount: u64,
             asset_id: [Kb; 2],
+            inv_ref: [u8; INV_REF_LEN],
         ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; CHANNEL_MEMO_LEN]), &'static str> {
             check_canonical_digest(&self.peer_owner_pk)?;
             check_canonical_asset(asset_id)?;
@@ -1243,10 +1747,11 @@ pub mod pq_wallet {
             aead_key.copy_from_slice(&okm[32..64]);
 
             let cm = hash_note(&self.peer_owner_pk, &rho, v0, v1, v2, asset_id);
-            let mut pt = Zeroizing::new([0u8; 16]);
+            let mut pt = Zeroizing::new([0u8; 27]);
             pt[0..8].copy_from_slice(&amount.to_le_bytes());
             pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
             pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+            pt[16..27].copy_from_slice(&inv_ref);
 
             let rot_b = self.rot_epoch.to_le_bytes();
             let dir_b = [dir];
@@ -1258,13 +1763,13 @@ pub mod pq_wallet {
 
             let mut memo = [0u8; CHANNEL_MEMO_LEN];
             memo[0..12].copy_from_slice(&nonce);
-            memo[12..28].copy_from_slice(&*pt);
-            memo[28..44].copy_from_slice(tag.as_slice());
+            memo[12..39].copy_from_slice(&*pt);
+            memo[39..55].copy_from_slice(tag.as_slice());
             let vt = self.view_tag_for(dir, &nonce);
             Ok((rho, cm, vt, memo))
         }
 
-        /// Open a `44 B` Contact Channel repeat memo at the channel's CURRENT `rot_epoch` (fast 24-bit view-tag pre-filter!).
+        /// Open a `55 B` Contact Channel repeat memo at the channel's CURRENT `rot_epoch` (fast 24-bit view-tag pre-filter!).
         pub fn open_payment(
             &self,
             dir: u8,
@@ -1292,14 +1797,15 @@ pub mod pq_wallet {
             let dir_b = [dir];
             let aad = h.hash_slices(&[b"AUDR-CH-AAD|", &digest_to_bytes(&self.peer_owner_pk), &rot_b, &dir_b, nonce]);
             let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
-            let mut pt = Zeroizing::new([0u8; 16]);
-            pt.copy_from_slice(&memo[12..28]);
-            let tag = Tag::from_slice(&memo[28..44]);
+            let mut pt = Zeroizing::new([0u8; 27]);
+            pt.copy_from_slice(&memo[12..39]);
+            let tag = Tag::from_slice(&memo[39..55]);
             cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), &aad, &mut *pt, tag).ok()?;
 
             let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
             let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
             let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+            let inv_ref: [u8; INV_REF_LEN] = pt[16..27].try_into().ok()?;
             if a0 >= KB_P || a1 >= KB_P {
                 return None;
             }
@@ -1311,12 +1817,18 @@ pub mod pq_wallet {
                     return None;
                 }
             }
-            Some(DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None })
+            Some(DecryptedNote {
+                rho,
+                amount,
+                asset_id,
+                cm,
+                inv_ref,
+                ephem_spend_sk: None,
+                ephem_nk: None,
+            })
         }
 
-        /// Seed-only cold recovery across rotated epochs (`L-8` fix!): scans `0..=max_forward_rotations`
-        /// via the one-way ratchet without mutating `self` (temporary ratchet key zeroized on drop!).
-        /// Returns `(matched_rot_epoch, DecryptedNote)` on hit!
+        /// Seed-only cold recovery across rotated epochs without mutating `self`.
         pub fn open_payment_any_epoch(
             &self,
             dir: u8,
@@ -1363,16 +1875,17 @@ pub mod pq_wallet {
     }
 
     /// Production OS-CSPRNG offline `@bob` **Hybrid X-Wing (`ML-KEM-768 + X25519`)** stealth encapsulation!
-    /// Returns `(rho, cm, mail_1155B, contact_channel)` — future payments to `@bob` use `contact_channel` (`44 B` memo!).
+    /// Returns `(rho, cm, mail_1166B, contact_channel)` — includes 88-bit encrypted `inv_ref`!
     pub fn send_stealth_xwing_random(
         bob_pk: &Digest,
         bob_xwing_pk: &[u8; XWING_PK_LEN],
         amount: u64,
         asset_id: [Kb; 2],
+        inv_ref: [u8; INV_REF_LEN],
     ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel), &'static str> {
         let mut coins = Zeroizing::new([0u8; 64]);
         crate::fill_os_random(&mut *coins).map_err(|_| "OS CSPRNG unavailable")?;
-        send_stealth_xwing_deterministic(bob_pk, bob_xwing_pk, amount, asset_id, *coins)
+        send_stealth_xwing_deterministic(bob_pk, bob_xwing_pk, amount, asset_id, inv_ref, *coins)
     }
 
     /// Low-level / test / WebCrypto-entropy-supplied Hybrid X-Wing encapsulation (`coins_64 = [mlkem_32 || x25519_32]`).
@@ -1381,6 +1894,7 @@ pub mod pq_wallet {
         bob_xwing_pk: &[u8; XWING_PK_LEN],
         amount: u64,
         asset_id: [Kb; 2],
+        inv_ref: [u8; INV_REF_LEN],
         coins_64: [u8; 64],
     ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel), &'static str> {
         check_canonical_digest(bob_pk)?;
@@ -1416,10 +1930,11 @@ pub mod pq_wallet {
         let (v0, v1, v2) = amount_to_limbs(amount);
         let cm = hash_note(bob_pk, &rho, v0, v1, v2, asset_id);
 
-        let mut pt = Zeroizing::new([0u8; 16]);
+        let mut pt = Zeroizing::new([0u8; 27]);
         pt[0..8].copy_from_slice(&amount.to_le_bytes());
         pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
         pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+        pt[16..27].copy_from_slice(&inv_ref);
 
         let aad = HostSha256.hash_slices(&[b"AUDR-XW-AAD|", &digest_to_bytes(bob_pk), &ct_xwing, &vt]);
         let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
@@ -1430,225 +1945,37 @@ pub mod pq_wallet {
         let mut mail = [0u8; STEALTH_XWING_MAIL_LEN];
         mail[0..XWING_CT_LEN].copy_from_slice(&ct_xwing);
         mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].copy_from_slice(&vt);
-        mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 16].copy_from_slice(&*pt);
-        mail[XWING_CT_LEN + VIEW_TAG_LEN + 16..STEALTH_XWING_MAIL_LEN].copy_from_slice(tag.as_slice());
+        mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 27].copy_from_slice(&*pt);
+        mail[XWING_CT_LEN + VIEW_TAG_LEN + 27..STEALTH_XWING_MAIL_LEN].copy_from_slice(tag.as_slice());
 
         let channel = ContactChannel::from_xwing_ss(*bob_pk, &ss_xwing, &ct_xwing);
         Ok((rho, cm, mail, channel))
     }
 
-    /// Scan/decrypt a `1,155 B` Hybrid X-Wing stealth mail using read-only viewing keys (ZERO `spend_sk`!).
-    pub fn receive_stealth_xwing_with_view_keys(
-        owner_pk: &Digest,
-        xwing_pk: &[u8; XWING_PK_LEN],
-        kem768_seed: &[u8; 64],
-        x25519_sk: &[u8; 32],
+    /// Scan/decrypt a `1,166 B` Hybrid X-Wing stealth mail using ONLY read-only `IncomingViewingKey` (zero `spend_sk`/`nk`!).
+    pub fn receive_stealth_xwing(
+        ivk: &IncomingViewingKey,
         mail: &[u8; STEALTH_XWING_MAIL_LEN],
         expected_cm: Option<&Digest>,
     ) -> Option<(DecryptedNote, ContactChannel)> {
-        let ct_m_arr: [u8; MLKEM768_CT_LEN] = mail[0..MLKEM768_CT_LEN].try_into().ok()?;
-        let ct_x_arr: [u8; 32] = mail[MLKEM768_CT_LEN..XWING_CT_LEN].try_into().ok()?;
-        let pk_x_arr: [u8; 32] = xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].try_into().ok()?;
-
-        let sk_x = X25519StaticSecret::from(*x25519_sk);
-        let ss_x_raw = sk_x.diffie_hellman(&X25519PublicKey::from(ct_x_arr));
-        let ss_x = Zeroizing::new(ss_x_raw.to_bytes());
-        drop(sk_x);
-        if *ss_x == [0u8; 32] {
-            return None;
-        }
-
-        let dk = DecapsulationKey::<MlKem768>::from_seed((*kem768_seed).into());
-        let ct_m: Ciphertext<MlKem768> = ct_m_arr.into();
-        let mut ss_m = dk.decapsulate(&ct_m);
-        drop(dk);
-
-        let ss_xwing = xwing_combine(ss_m.as_slice(), &ss_x, &ct_x_arr, &pk_x_arr);
-        zeroize_bytes(ss_m.as_mut_slice());
-
-        let ct_xwing: &[u8; XWING_CT_LEN] = mail[0..XWING_CT_LEN].try_into().ok()?;
-        let wire_vt: &[u8; VIEW_TAG_LEN] = mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].try_into().ok()?;
-        let (rho, aead_key, nonce, exp_vt) = derive_xwing_note_keys(&ss_xwing, xwing_pk, ct_xwing);
-        if wire_vt != &exp_vt {
-            return None;
-        }
-
-        let aad = HostSha256.hash_slices(&[b"AUDR-XW-AAD|", &digest_to_bytes(owner_pk), ct_xwing, wire_vt]);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
-        let mut pt = Zeroizing::new([0u8; 16]);
-        pt.copy_from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 16]);
-        let tag = Tag::from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN + 16..STEALTH_XWING_MAIL_LEN]);
-        cipher.decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt, tag).ok()?;
-
-        let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
-        let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
-        let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
-        if a0 >= KB_P || a1 >= KB_P {
-            return None;
-        }
-        let (v0, v1, v2) = amount_to_limbs(amount);
-        let asset_id = [Kb(a0), Kb(a1)];
-        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
-        if let Some(exp) = expected_cm {
-            if &cm != exp {
-                return None;
-            }
-        }
-        let channel = ContactChannel::from_xwing_ss(*owner_pk, &ss_xwing, ct_xwing);
-        Some((DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None }, channel))
+        ivk.build_xwing_scanner().scan_mail(mail, expected_cm)
     }
 
-    /// Scan/decrypt a `1,155 B` Hybrid X-Wing stealth mail on Bob's wallet.
-    /// Automatically recovers BOTH the `DecryptedNote` AND the seed-recoverable `ContactChannel` for repeat payments!
-    pub fn receive_stealth_xwing(
+    /// Convenience wrapper scanning a `1,166 B` Hybrid X-Wing stealth mail directly from `AudrenIdentity`.
+    pub fn receive_stealth_xwing_identity(
         bob: &AudrenIdentity,
         mail: &[u8; STEALTH_XWING_MAIL_LEN],
         expected_cm: Option<&Digest>,
     ) -> Option<(DecryptedNote, ContactChannel)> {
-        receive_stealth_xwing_with_view_keys(
-            &bob.owner_pk,
-            &bob.xwing_pk,
-            &bob.kem768_seed,
-            &bob.x25519_sk,
-            mail,
-            expected_cm,
-        )
-    }
-
-    /// Production OS-CSPRNG `44 B` HD self-change backup + `3 B` PQ-safe 24-bit view tag!
-    pub fn seal_self_backup_random(
-        spend_sk: &Digest,
-        owner_pk: &Digest,
-        amount: u64,
-        asset_id: [Kb; 2],
-    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
-        let mut nonce = [0u8; 12];
-        crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
-        seal_self_backup_deterministic(spend_sk, owner_pk, amount, asset_id, nonce)
-    }
-
-    /// Low-level / test / monotonic-counter `44 B` HD self-change backup + `3 B` PQ-safe 24-bit view tag!
-    pub fn seal_self_backup_deterministic(
-        spend_sk: &Digest,
-        owner_pk: &Digest,
-        amount: u64,
-        asset_id: [Kb; 2],
-        nonce: [u8; 12],
-    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
-        check_canonical_digest(spend_sk)?;
-        check_canonical_digest(owner_pk)?;
-        check_canonical_asset(asset_id)?;
-        if &hash_pk(spend_sk) != owner_pk {
-            return Err("owner_pk does not match hash_pk(spend_sk)");
-        }
-        let (v0, v1, v2) = amount_to_limbs(amount);
-        let h = HostSha256;
-        let svk = derive_self_view_key(spend_sk);
-        let hk = Hkdf::<Sha256>::new(Some(&nonce), &*svk);
-        let mut okm = Zeroizing::new([0u8; 67]); // rho_seed(32) || aead_key(32) || view_tag(3)
-        hk.expand(b"AUDREN-SELF|", &mut *okm).expect("okm");
-        let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
-        let mut aead_key = Zeroizing::new([0u8; 32]);
-        aead_key.copy_from_slice(&okm[32..64]);
-        let vt = [okm[64], okm[65], okm[66]];
-
-        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
-        let mut pt = Zeroizing::new([0u8; 16]);
-        pt[0..8].copy_from_slice(&amount.to_le_bytes());
-        pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
-        pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
-
-        let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(owner_pk), &nonce, &vt]);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
-        let tag = cipher
-            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt)
-            .map_err(|_| "self backup AEAD encrypt failed")?;
-
-        let mut out = [0u8; SELF_BACKUP_LEN];
-        out[0..12].copy_from_slice(&nonce);
-        out[12..28].copy_from_slice(&*pt);
-        out[28..44].copy_from_slice(tag.as_slice());
-        Ok((rho, cm, vt, out))
-    }
-
-    /// Explicit-nonce alias for `seal_self_backup_deterministic`.
-    pub fn seal_self_backup(
-        spend_sk: &Digest,
-        owner_pk: &Digest,
-        amount: u64,
-        asset_id: [Kb; 2],
-        nonce: [u8; 12],
-    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
-        seal_self_backup_deterministic(spend_sk, owner_pk, amount, asset_id, nonce)
-    }
-
-    /// Decrypt a `44 B` HD self-change backup using ONLY the non-spending `self_view_key` (Mode 2 read-only safe!).
-    pub fn open_self_backup_with_view_key(
-        self_view_key: &[u8; 32],
-        owner_pk: &Digest,
-        view_tag: &[u8; VIEW_TAG_LEN],
-        backup: &[u8; SELF_BACKUP_LEN],
-        expected_cm: Option<&Digest>,
-    ) -> Option<DecryptedNote> {
-        check_canonical_digest(owner_pk).ok()?;
-        let h = HostSha256;
-        let nonce = &backup[0..12];
-        let hk = Hkdf::<Sha256>::new(Some(nonce), self_view_key);
-        let mut okm = Zeroizing::new([0u8; 67]);
-        hk.expand(b"AUDREN-SELF|", &mut *okm).ok()?;
-        if view_tag != &[okm[64], okm[65], okm[66]] {
-            return None;
-        }
-        let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
-        let mut aead_key = Zeroizing::new([0u8; 32]);
-        aead_key.copy_from_slice(&okm[32..64]);
-
-        let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(owner_pk), nonce, view_tag]);
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
-        let mut pt = Zeroizing::new([0u8; 16]);
-        pt.copy_from_slice(&backup[12..28]);
-        let tag = Tag::from_slice(&backup[28..44]);
-        cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), &aad, &mut *pt, tag).ok()?;
-
-        let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
-        let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
-        let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
-        if a0 >= KB_P || a1 >= KB_P {
-            return None;
-        }
-        let (v0, v1, v2) = amount_to_limbs(amount);
-        let asset_id = [Kb(a0), Kb(a1)];
-        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
-        if let Some(exp) = expected_cm {
-            if &cm != exp {
-                return None;
-            }
-        }
-        Some(DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None })
-    }
-
-    /// Decrypt a `44 B` HD self-change backup with fast 24-bit view-tag pre-filter!
-    pub fn open_self_backup(
-        spend_sk: &Digest,
-        owner_pk: &Digest,
-        view_tag: &[u8; VIEW_TAG_LEN],
-        backup: &[u8; SELF_BACKUP_LEN],
-        expected_cm: Option<&Digest>,
-    ) -> Option<DecryptedNote> {
-        check_canonical_digest(spend_sk).ok()?;
-        check_canonical_digest(owner_pk).ok()?;
-        if &hash_pk(spend_sk) != owner_pk {
-            return None;
-        }
-        let svk = derive_self_view_key(spend_sk);
-        open_self_backup_with_view_key(&svk, owner_pk, view_tag, backup, expected_cm)
+        receive_stealth_xwing(&bob.fvk.ivk, mail, expected_cm)
     }
 
     /// Unlinkable per-swap ephemeral DeFi key bundle (prevents static `owner_pk` linkability AND
-    /// enables 100% seed-only cold recovery of DeFi swap outputs, partial-fill refunds, AND timeout refunds!).
+    /// enables 100% seed-only cold recovery AND watch-only `FullViewingKey` balance/spentness tracking!).
     pub struct EphemeralDefiBundle {
         pub defi_nonce: [u8; 12],
         pub ephem_sk: Digest,
+        pub ephem_nk: Digest,
         pub ephem_pk: Digest,
         pub dst_rho: Digest,
         pub refund_rho: Digest,
@@ -1661,6 +1988,7 @@ pub mod pq_wallet {
     impl Drop for EphemeralDefiBundle {
         fn drop(&mut self) {
             zeroize_digest(&mut self.ephem_sk);
+            zeroize_digest(&mut self.ephem_nk);
             zeroize_digest(&mut self.dst_rho);
             zeroize_digest(&mut self.refund_rho);
             zeroize_bytes(&mut self.mask_dst);
@@ -1668,24 +1996,16 @@ pub mod pq_wallet {
         }
     }
 
-    /// Production OS-CSPRNG ephemeral DeFi key derivation (`L-9`: fresh 96-bit random `defi_nonce`!).
-    pub fn derive_defi_ephemeral_random(spend_sk: &Digest) -> Result<EphemeralDefiBundle, &'static str> {
-        let mut nonce = [0u8; 12];
-        crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
-        derive_defi_ephemeral(spend_sk, nonce)
-    }
-
-    /// Derive a fresh unlinkable per-swap ephemeral DeFi key + dynamic memo masks from `(spend_sk, defi_nonce)`.
-    pub fn derive_defi_ephemeral(spend_sk: &Digest, defi_nonce: [u8; 12]) -> Result<EphemeralDefiBundle, &'static str> {
-        check_canonical_digest(spend_sk)?;
+    #[inline]
+    fn derive_defi_view_parts(
+        defi_view_key: &[u8; 32],
+        defi_nonce: [u8; 12],
+    ) -> (Digest, Digest, Digest, [u8; 16], [u8; 16], [u8; VIEW_TAG_LEN], [u8; VIEW_TAG_LEN]) {
         let h = HostSha256;
-        let sk_b = Zeroizing::new(digest_to_bytes(spend_sk));
-        let hk = Hkdf::<Sha256>::new(Some(&defi_nonce), &*sk_b);
-        let mut okm = Zeroizing::new([0u8; 134]); // ephem_sk(32) || dst_rho(32) || ref_rho(32) || mask_dst(16) || mask_ref(16) || vt_dst(3) || vt_ref(3)
+        let hk = Hkdf::<Sha256>::new(Some(&defi_nonce), defi_view_key);
+        let mut okm = Zeroizing::new([0u8; 134]); // ephem_nk(32) || dst_rho(32) || ref_rho(32) || mask_dst(16) || mask_ref(16) || vt_dst(3) || vt_ref(3)
         hk.expand(b"AUDREN-DEFI-EPHEM|", &mut *okm).expect("defi okm");
-
-        let ephem_sk = digest_from_seed(h, b"AUDR-DEFI-SK|", &okm[0..32]);
-        let ephem_pk = hash_pk(&ephem_sk);
+        let ephem_nk = digest_from_seed(h, b"AUDR-DEFI-NK|", &okm[0..32]);
         let dst_rho = digest_from_seed(h, b"AUDR-DEFI-DRHO|", &okm[32..64]);
         let refund_rho = digest_from_seed(h, b"AUDR-DEFI-RRHO|", &okm[64..96]);
         let mut mask_dst = [0u8; 16];
@@ -1694,10 +2014,39 @@ pub mod pq_wallet {
         mask_ref.copy_from_slice(&okm[112..128]);
         let view_tag_dst = [okm[128], okm[129], okm[130]];
         let view_tag_ref = [okm[131], okm[132], okm[133]];
+        (ephem_nk, dst_rho, refund_rho, mask_dst, mask_ref, view_tag_dst, view_tag_ref)
+    }
+
+    /// Production OS-CSPRNG ephemeral DeFi key derivation (fresh 96-bit random `defi_nonce`).
+    pub fn derive_defi_ephemeral_random(
+        spend_sk: &Digest,
+        defi_view_key: &[u8; 32],
+    ) -> Result<EphemeralDefiBundle, &'static str> {
+        let mut nonce = [0u8; 12];
+        crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
+        derive_defi_ephemeral(spend_sk, defi_view_key, nonce)
+    }
+
+    /// Derive a fresh unlinkable per-swap ephemeral DeFi key + dynamic memo masks from `(spend_sk, defi_view_key, defi_nonce)`.
+    /// `ephem_sk` requires cold `spend_sk`; `ephem_nk`, `dst_rho`, `refund_rho`, `mask_*`, `view_tag_*` derive from `defi_view_key` (`FullViewingKey`)!
+    pub fn derive_defi_ephemeral(
+        spend_sk: &Digest,
+        defi_view_key: &[u8; 32],
+        defi_nonce: [u8; 12],
+    ) -> Result<EphemeralDefiBundle, &'static str> {
+        check_canonical_digest(spend_sk)?;
+        let h = HostSha256;
+        let sk_b = Zeroizing::new(digest_to_bytes(spend_sk));
+        let sk_seed = Zeroizing::new(h.hash_slices(&[b"AUDR-DEFI-SK-SEED|", &*sk_b, &defi_nonce]));
+        let ephem_sk = digest_from_seed(h, b"AUDR-DEFI-SK|", &*sk_seed);
+        let (ephem_nk, dst_rho, refund_rho, mask_dst, mask_ref, view_tag_dst, view_tag_ref) =
+            derive_defi_view_parts(defi_view_key, defi_nonce);
+        let ephem_pk = hash_pk(&ephem_sk, &ephem_nk);
 
         Ok(EphemeralDefiBundle {
             defi_nonce,
             ephem_sk,
+            ephem_nk,
             ephem_pk,
             dst_rho,
             refund_rho,
@@ -1710,16 +2059,17 @@ pub mod pq_wallet {
 
     /// Cold-recover a DeFi swap output (`is_refund = false`, `flags = 2`) OR partial-fill / timeout refund
     /// (`is_refund = true`, `flags = 3`) from an on-chain `CompactMemoPage` entry + canonical `LeafPage` commitment!
-    /// Returns `DecryptedNote` WITH `ephem_spend_sk: Some(ephem_sk)` so the wallet can spend it immediately!
+    /// Returns `DecryptedNote` WITH `ephem_spend_sk` and `ephem_nk` so the wallet can spend it immediately!
     pub fn open_defi_dyn_memo(
         spend_sk: &Digest,
+        defi_view_key: &[u8; 32],
         is_refund: bool,
         view_tag: &[u8; VIEW_TAG_LEN],
         memo: &[u8; DEFI_MEMO_LEN],
         expected_cm: &Digest,
     ) -> Option<DecryptedNote> {
         let defi_nonce: [u8; 12] = memo[0..12].try_into().ok()?;
-        let b = derive_defi_ephemeral(spend_sk, defi_nonce).ok()?;
+        let b = derive_defi_ephemeral(spend_sk, defi_view_key, defi_nonce).ok()?;
         let (exp_vt, mask, rho) = if is_refund {
             (b.view_tag_ref, b.mask_ref, b.refund_rho)
         } else {
@@ -1749,7 +2099,9 @@ pub mod pq_wallet {
             amount,
             asset_id,
             cm,
+            inv_ref: [0u8; INV_REF_LEN],
             ephem_spend_sk: Some(b.ephem_sk),
+            ephem_nk: Some(b.ephem_nk),
         })
     }
 }

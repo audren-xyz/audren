@@ -117,7 +117,7 @@ import {
   writeSeedForEpoch,
 } from "../dist/test-lib/withdrawal-plan.js";
 
-const PROGRAM_ID = "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De";
+const PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
 const T22_MINT = "So11111111111111111111111111111111111111113"; // synthetic 6-decimal Token-2022 mint (5% transfer fee)
 const DIRECT_RECOVERY_URL = pathToFileURL(
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../dist/test-lib/direct-recovery.js"),
@@ -1372,7 +1372,7 @@ function buildVerifiedGmaWithDeposits(entries) {
     mdv.setUint32(off + 1, gpos, true);
     mp[off + 5] = MEMO_FLAG.DEPOSIT_SB;
     mp.set(e.viewTag, off + 6);
-    mp.set(e.backup44, off + 20);
+    mp.set(e.backup55, off + 9);
   }
 
   const pool = new Uint8Array(MASP_POOL_SIZE);
@@ -1415,8 +1415,8 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
   const dstOwner = "DestOwner11111111111111111111111111111111111";
 
   {
-    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, wsolAsset);
-    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
+    const dSol = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 2_000_000_000n, wsolAsset);
+    const dUsdc = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 100_000_000n, usdcAsset);
     const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
 
     const initialRec = alice.recoverFromLedger(gma);
@@ -1487,8 +1487,8 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
   }
 
   {
-    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 50_000_000n, wsolAsset);
-    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
+    const dSol = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 50_000_000n, wsolAsset);
+    const dUsdc = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 100_000_000n, usdcAsset);
     const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
     const freshRec = alice.recoverFromLedger(gma);
     const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
@@ -1497,8 +1497,8 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never d
   }
 
   {
-    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
-    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, wsolAsset);
+    const dUsdc = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 100_000_000n, usdcAsset);
+    const dSol = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 2_000_000_000n, wsolAsset);
     const gma = buildVerifiedGmaWithDeposits([dUsdc, dSol]);
     const rec1 = alice.recoverFromLedger(gma);
     const rec2 = alice.recoverFromLedger(gma);
@@ -2772,8 +2772,8 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
         const pay1 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 1_000_000n, assetId);
         chSend.rotate();
         const pay2 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, assetId);
-        const dec1 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay1.viewTag, pay1.memo44, 4, pay1.cm);
-        const dec2 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay2.viewTag, pay2.memo44, 4, pay2.cm);
+        const dec1 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay1.viewTag, pay1.memo55, 4, pay1.cm);
+        const dec2 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay2.viewTag, pay2.memo55, 4, pay2.cm);
         assert.equal(dec1?.note.amount, 1_000_000n);
         assert.equal(dec2?.note.amount, 2_000_000n, "recipient MUST detect second payment after channel rotation");
       }
@@ -2906,11 +2906,11 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
             chSend.rotate();
             const p2 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, assetId);
             assert.equal(
-              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p1.viewTag, p1.memo44, 4, p1.cm)?.note.amount,
+              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p1.viewTag, p1.memo55, 4, p1.cm)?.note.amount,
               1_000_000n,
             );
             assert.equal(
-              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p2.viewTag, p2.memo44, 4, p2.cm)?.note.amount,
+              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p2.viewTag, p2.memo55, 4, p2.cm)?.note.amount,
               2_000_000n,
             );
           }

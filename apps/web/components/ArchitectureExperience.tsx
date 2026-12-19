@@ -8,14 +8,14 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
+  { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "~5.4k CU", pct: 0.4, note: "6-slot active-peaks ring · defeats deposit-burst RootHistory eviction" },
   { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–72k CU", pct: 5.1, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
-  { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "48k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
+  { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "46k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
   { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for Jupiter/Kamino CPI" },
   { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "67k–73k CU", pct: 5.2, note: "~1.33M CU free for multi-hop DeFi routes" },
-  { name: "0x04 SpendMasp (Express 11.4 KB · Depth-30 IMT)", cu: "935k–967k CU", pct: 69.1, note: "433k+ CU headroom · single tx @ 12 kB (repeat compact spend)" },
-  { name: "0x05 ExecViaEscrowMasp (Private Swap + T22)", cu: "1,064k CU", pct: 76.0, note: "Zero-dust partial-fill refund + DefiRecBundle" },
-  { name: "0x04 SpendMasp (2-in/2-out Merge · Depth-30 IMT)", cu: "1,214k–1,238k CU", pct: 88.4, note: "162k–186k CU headroom · 14.1 KB proof" },
-  { name: "0x04 SpendMasp (Default Union · Depth-30 IMT)", cu: "1,233k–1,258k CU", pct: 89.9, note: "142k–167k CU headroom · 0-conjecture 15.0 KB" },
+  { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "846k CU", pct: 60.4, note: "554k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
+  { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,157k CU", pct: 82.6, note: "243k CU headroom · zero-conjecture 18.3 KB proof" },
+  { name: "0x04 SpendMasp (1-in SUITE_1IN_UNION · Depth-30 IMT)", cu: "1,229k–1,258k CU", pct: 89.9, note: "142k–171k CU headroom · zero-conjecture 15.1 KB" },
 ] as const;
 
 export function ArchitectureExperience() {
@@ -73,13 +73,14 @@ export function ArchitectureExperience() {
               {AUDREN.maxNotesPerEpoch} notes (24.3 years at 100,000 notes/day; 243 years at 10k/day), and new epochs
               chain cleanly via <code>0x01 InitMaspEpoch</code> so the protocol never saturates permanently. Dual-Ring{" "}
               <code>RootHistory</code> guarantees &ge;{AUDREN.rootHistoryMinAppends} concurrent appends of race immunity
-              (256 typical). Every spend appends its nullifier(s) to a lazy-auto-init sequential{" "}
-              <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to rebuild all
-              256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
+              (256 typical), backed by a 6-slot <code>CheckpointRing</code> (<code>0x16 PinCheckpoint</code>) that
+              defeats single-slot deposit-burst eviction. Every spend appends its nullifier(s) to a lazy-auto-init
+              sequential <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to
+              rebuild all 256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
               The escalation-only <code>guardian</code> is strictly capped at <code>PAUSE_SOFT (1)</code> (which blocks new private
-              mints while keeping full public exits via <code>0x04 SpendMasp</code> with zero private change open within
+              mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
               per-asset dual-cap <code>VaultGuard</code> limits); only authority can set <code>PAUSE_HARD (2)</code> or
-              unpause, and authority/parameter changes enforce a timelock delay (50 slots to 14 days, 24h execution grace).
+              unpause, and authority/parameter changes enforce a timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
             </p>
           </div>
         </section>
@@ -210,7 +211,7 @@ export function ArchitectureExperience() {
         <section className={s.sectionAlt} id="instructions">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x12).</h2>
+              <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x16).</h2>
               <p>Unrecognized instruction tags fail closed with <code>BadInstruction (7101)</code>.</p>
             </div>
             <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Complete instruction set">

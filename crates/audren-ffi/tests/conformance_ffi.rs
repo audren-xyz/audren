@@ -40,10 +40,17 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     let bob = audren_wallet_from_seed(hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap())).unwrap();
     assert!(format!("{alice:?}").contains("<REDACTED>"));
     assert_eq!(hex_enc(&alice.spend_sk), v["wallets"]["alice"]["spend_sk_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&alice.nk), v["wallets"]["alice"]["nk_hex"].as_str().unwrap());
     assert_eq!(hex_enc(&alice.owner_pk), v["wallets"]["alice"]["owner_pk_hex"].as_str().unwrap());
     assert_eq!(hex_enc(&alice.xwing_pk), v["wallets"]["alice"]["xwing_pk_hex"].as_str().unwrap());
     assert_eq!(alice.full_address, v["wallets"]["alice"]["full_address"].as_str().unwrap());
+    assert_eq!(alice.fvk_bech32, v["wallets"]["alice"]["fvk_bech32"].as_str().unwrap());
+    assert_eq!(alice.ivk_bech32, v["wallets"]["alice"]["ivk_bech32"].as_str().unwrap());
     assert_eq!(bob.full_address, v["wallets"]["bob"]["full_address"].as_str().unwrap());
+    assert_eq!(bob.fvk_bech32, v["wallets"]["bob"]["fvk_bech32"].as_str().unwrap());
+    assert_eq!(bob.ivk_bech32, v["wallets"]["bob"]["ivk_bech32"].as_str().unwrap());
+    assert_eq!(audren_encode_fvk(audren_decode_fvk(alice.fvk_bech32.clone()).unwrap()).unwrap(), alice.fvk_bech32);
+    assert_eq!(audren_encode_ivk(audren_decode_ivk(alice.ivk_bech32.clone()).unwrap()).unwrap(), alice.ivk_bech32);
 
     let compact = v["wallets"]["bob"]["compact_address"].as_str().unwrap().to_string();
     let dec_c = audren_decode_compact_address(compact.clone()).unwrap();
@@ -59,48 +66,52 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     let amount0 = v["poseidon2_kb"]["amount0"].as_u64().unwrap();
     let cm0 = audren_hash_note(alice.owner_pk.clone(), rho0.clone(), amount0, wsol_asset.clone()).unwrap();
     assert_eq!(hex_enc(&cm0), v["poseidon2_kb"]["cm0_hex"].as_str().unwrap());
-    let nf0 = audren_hash_nullifier(alice.spend_sk.clone(), rho0.clone(), 0).unwrap();
+    let nf0 = audren_hash_nullifier(alice.nk.clone(), rho0.clone(), 0).unwrap();
     assert_eq!(hex_enc(&nf0), v["poseidon2_kb"]["nf0_pos0_hex"].as_str().unwrap());
     let m4 = audren_hash_merkle_4ary(0, cm0.clone(), alice.owner_pk.clone(), bob.owner_pk.clone(), rho0).unwrap();
     assert_eq!(hex_enc(&m4), v["poseidon2_kb"]["merkle_4ary_l0_hex"].as_str().unwrap());
 
-    // Hybrid X-Wing
+    // Hybrid X-Wing (`1,166 B` with 88-bit `inv_ref`)
+    let xw_ref = hex_dec(v["xwing_and_channels"]["inv_ref_hex"].as_str().unwrap());
     let xw = audren_xwing_send_deterministic(
         bob.owner_pk.clone(),
         bob.xwing_pk.clone(),
         v["xwing_and_channels"]["amount"].as_u64().unwrap(),
         wsol_asset.clone(),
+        xw_ref.clone(),
         hex_dec(v["xwing_and_channels"]["coins_hex"].as_str().unwrap()),
     )
     .unwrap();
-    assert_eq!(hex_enc(&xw.mail_1155), v["xwing_and_channels"]["mail_1155_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&xw.mail_1166), v["xwing_and_channels"]["mail_1166_hex"].as_str().unwrap());
     let dec_xw = audren_xwing_receive(
         hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap()),
-        xw.mail_1155,
+        xw.mail_1166,
         Some(xw.commitment.clone()),
     )
     .unwrap();
     assert_eq!(dec_xw.amount, 750_000_000);
+    assert_eq!(dec_xw.inv_ref, xw_ref);
 
-    // SelfBackup & Ephemeral DeFi Bundle
+    // SelfBackup (`55 B` with 88-bit `inv_ref`) & Ephemeral DeFi Bundle
+    let sb_ref = hex_dec(v["self_backup_and_defi"]["sb_inv_ref_hex"].as_str().unwrap());
     let sb = audren_self_backup_seal(
-        alice.spend_sk.clone(),
-        alice.owner_pk.clone(),
+        alice.fvk_bech32.clone(),
         amount0,
         wsol_asset.clone(),
+        sb_ref.clone(),
         hex_dec(v["self_backup_and_defi"]["sb_nonce_hex"].as_str().unwrap()),
     )
     .unwrap();
-    assert_eq!(hex_enc(&sb.memo_44), v["self_backup_and_defi"]["sb_memo44_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&sb.memo_55), v["self_backup_and_defi"]["sb_memo55_hex"].as_str().unwrap());
     let dec_sb = audren_self_backup_open(
-        alice.spend_sk.clone(),
-        alice.owner_pk.clone(),
+        alice.fvk_bech32.clone(),
         sb.view_tag,
-        sb.memo_44,
+        sb.memo_55,
         Some(sb.commitment.clone()),
     )
     .unwrap();
     assert_eq!(dec_sb.amount, amount0);
+    assert_eq!(dec_sb.inv_ref, sb_ref);
 
     let defi = audren_derive_defi_ephemeral(
         hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
@@ -170,16 +181,19 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
         sc["reclaim_dest"].as_str().unwrap().to_string(), rec_sig,
     ).unwrap());
 
-    // All 16 PDAs
+    // All 19 PDAs
     assert_eq!(audren_pda_pool_config(pid.clone(), 0).unwrap().address, v["pdas"]["pool_config_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_masp_pool(pid.clone(), 0).unwrap().address, v["pdas"]["masp_pool_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_root_hist(pid.clone(), 0).unwrap().address, v["pdas"]["root_hist_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_checkpoint_ring(pid.clone(), 0).unwrap().address, v["pdas"]["checkpoint_ring_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_asset_vault(pid.clone(), 0, wsol_asset.clone()).unwrap().address, v["pdas"]["asset_vault_wsol"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_vault_ata(pid.clone(), 0, wsol_asset).unwrap().address, v["pdas"]["vault_ata_wsol"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_leaf_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["leaf_page_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_nf_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["nf_page_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_memo_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["memo_page_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_ct_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["ct_page_0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_proof_buf(pid.clone(), v["wallets"]["bob"]["dir_owner"].as_str().unwrap().to_string(), 42).unwrap().address, v["pdas"]["proof_buf_42"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_proof_state(pid.clone(), v["wallets"]["bob"]["dir_owner"].as_str().unwrap().to_string(), 42).unwrap().address, v["pdas"]["proof_state_42"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_escrow_auth(pid.clone(), 0, nf0.clone()).unwrap().address, v["pdas"]["escrow_auth_nf0"]["address"].as_str().unwrap());
     assert_eq!(audren_pda_defi_ticket(pid.clone(), 0, nf0).unwrap().address, v["pdas"]["defi_ticket_nf0"]["address"].as_str().unwrap());
 

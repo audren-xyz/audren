@@ -4,9 +4,13 @@
 
 import {
   ADDRESS_PAYLOAD_VERSION,
+  FVK_BYTES_LEN,
   HRP_ADDRESS_COMPACT,
   HRP_ADDRESS_FULL,
   HRP_BEARER,
+  HRP_FVK,
+  HRP_IVK,
+  IVK_BYTES_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
 
@@ -133,4 +137,40 @@ export function decodeBearerLink(link: string): { bearerSeed: Uint8Array; assetH
     return null;
   }
   return { bearerSeed: dec.payload.slice(1, 33), assetHint: dec.payload.slice(33, 35) };
+}
+
+/** Encode a 192-byte Watch-Only `FullViewingKey` (`audfvk1…`, BIP-350 Bech32m, `ver = 0x01`). */
+export function encodeFvk(fvkBytes192: Uint8Array): string {
+  if (fvkBytes192.length !== FVK_BYTES_LEN) throw new RangeError(`Expected ${FVK_BYTES_LEN} B FVK`);
+  const buf = new Uint8Array(1 + FVK_BYTES_LEN);
+  buf[0] = ADDRESS_PAYLOAD_VERSION;
+  buf.set(fvkBytes192, 1);
+  return encodeBech32m(HRP_FVK, buf);
+}
+
+/** Decode an `audfvk1…` Bech32m Watch-Only `FullViewingKey` into its canonical 192 bytes. */
+export function decodeFvk(s: string): Uint8Array | null {
+  const dec = decodeBech32m(s);
+  if (!dec || dec.hrp !== HRP_FVK || dec.payload.length !== 1 + FVK_BYTES_LEN || dec.payload[0] !== ADDRESS_PAYLOAD_VERSION) {
+    return null;
+  }
+  return dec.payload.slice(1);
+}
+
+/** Encode a 128-byte Merchant `IncomingViewingKey` (`audivk1…`, BIP-350 Bech32m, `ver = 0x01`). */
+export function encodeIvk(ivkBytes128: Uint8Array): string {
+  if (ivkBytes128.length !== IVK_BYTES_LEN) throw new RangeError(`Expected ${IVK_BYTES_LEN} B IVK`);
+  const buf = new Uint8Array(1 + IVK_BYTES_LEN);
+  buf[0] = ADDRESS_PAYLOAD_VERSION;
+  buf.set(ivkBytes128, 1);
+  return encodeBech32m(HRP_IVK, buf);
+}
+
+/** Decode an `audivk1…` Bech32m Merchant `IncomingViewingKey` into its canonical 128 bytes. */
+export function decodeIvk(s: string): Uint8Array | null {
+  const dec = decodeBech32m(s);
+  if (!dec || dec.hrp !== HRP_IVK || dec.payload.length !== 1 + IVK_BYTES_LEN || dec.payload[0] !== ADDRESS_PAYLOAD_VERSION) {
+    return null;
+  }
+  return dec.payload.slice(1);
 }

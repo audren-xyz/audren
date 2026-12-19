@@ -375,10 +375,24 @@ export function DemoPermissionsView(props: {
           imt.insert(nf);
         }
         const n1 = liveSel.selected[0];
-        in1 = ledger.forest.witnessFor(n1.ephemSpendSk ?? wallet.spendSk, n1.rho, n1.amount, n1.assetId, n1.globalPos);
+        in1 = ledger.forest.witnessFor(
+          n1.ephemSpendSk ?? wallet.spendSk,
+          n1.ephemNk ?? wallet.nk,
+          n1.rho,
+          n1.amount,
+          n1.assetId,
+          n1.globalPos,
+        );
         if (liveSel.selected.length === 2) {
           const n2 = liveSel.selected[1];
-          in2 = ledger.forest.witnessFor(n2.ephemSpendSk ?? wallet.spendSk, n2.rho, n2.amount, n2.assetId, n2.globalPos);
+          in2 = ledger.forest.witnessFor(
+            n2.ephemSpendSk ?? wallet.spendSk,
+            n2.ephemNk ?? wallet.nk,
+            n2.rho,
+            n2.amount,
+            n2.assetId,
+            n2.globalPos,
+          );
         }
       } else {
         // Explicit offline synthetic fixture (never confused with real wallet funds!)
@@ -392,18 +406,18 @@ export function DemoPermissionsView(props: {
         forestBasePos = f.forestBasePos();
         forestSeq = f.nextSeq;
         imt = new ImtClient();
-        in1 = f.witnessFor(syntheticWallet.spendSk, rho, syntheticAmt, aid, pos);
+        in1 = f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos);
         slot = 1n; // Offline synthetic fixture slot
         sourceLabel = "synthetic_fixture";
         sourceDetail = `Offline synthetic fixture (${formatTokenAmount(syntheticAmt, targetAsset.decimals, 4)} ${targetAsset.symbol} sample note — NOT your live wallet balance). Shield funds in Wallet to prove live holdings.`;
       }
 
       const nf1Pos = in1.basePos + in1.localPath;
-      const nf1 = digestToBytes(hashNullifier(in1.spendSk, in1.rho, nf1Pos));
+      const nf1 = digestToBytes(hashNullifier(in1.nk, in1.rho, nf1Pos));
       const shardIds = new Set<number>([nf1[0]]);
       if (in2) {
         const nf2Pos = in2.basePos + in2.localPath;
-        shardIds.add(digestToBytes(hashNullifier(in2.spendSk, in2.rho, nf2Pos))[0]);
+        shardIds.add(digestToBytes(hashNullifier(in2.nk, in2.rho, nf2Pos))[0]);
       }
       const makeSnapshot = (curImt: ImtClient, snapSlot: bigint): PermissionSnapshot => ({
         slot: snapSlot,

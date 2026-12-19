@@ -5,7 +5,7 @@
   "program": {
     "kind": "programNode",
     "name": "audren",
-    "publicKey": "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De",
+    "publicKey": "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
     "version": "1.0.0",
     "origin": "audren-core",
     "docs": [
@@ -18,7 +18,7 @@
         "name": "poolConfig",
         "size": 256,
         "docs": [
-          "Governance, pause level, compact-suite toggle, timelock state, and sequential active memo/ciphertext page cursors."
+          "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -303,6 +303,150 @@
       },
       {
         "kind": "accountNode",
+        "name": "checkpointRing",
+        "size": 9952,
+        "docs": [
+          "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCKP1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 9944
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCKP1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "proofState",
+        "size": 4288,
+        "docs": [
+          "Authenticated 2-stage resumable verification state PDA (payer-scoped, TTL-bounded, 100% rent-refunded on TX B or close)."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRPST1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 4280
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRPST1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
         "name": "leafPage",
         "size": 8256,
         "docs": [
@@ -450,7 +594,7 @@
         "name": "compactMemoPage",
         "size": 8256,
         "docs": [
-          "Sequential 128-entry encrypted memo page storing 44 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags."
+          "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -522,7 +666,7 @@
         "name": "ciphertextPage",
         "size": 9600,
         "docs": [
-          "Sequential encrypted stealth mailbox page storing 1,155 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules."
+          "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -664,9 +808,9 @@
       {
         "kind": "accountNode",
         "name": "assetVault",
-        "size": 224,
+        "size": 288,
         "docs": [
-          "Per-asset custody metadata and optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling)."
+          "Per-asset custody metadata, optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling), per-asset TVL cap, and optional deposit attester."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -705,7 +849,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 216
+                  "value": 280
                 }
               }
             }
@@ -1027,7 +1171,7 @@
         "kind": "instructionNode",
         "name": "initMaspEpoch",
         "docs": [
-          "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
+          "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `CheckpointRing` 9,952 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
         ],
         "accounts": [
           {
@@ -1047,6 +1191,13 @@
           {
             "kind": "instructionAccountNode",
             "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "checkpointRing",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -1117,6 +1268,15 @@
           },
           {
             "kind": "instructionArgumentNode",
+            "name": "ckptBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
             "name": "cfgBump",
             "type": {
               "kind": "numberTypeNode",
@@ -1126,16 +1286,16 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "allowCompactSuite",
+            "name": "timelockDelaySlots",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u8",
+              "format": "u64",
               "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "timelockDelaySlots",
+            "name": "minCkptIntervalSlots",
             "type": {
               "kind": "numberTypeNode",
               "format": "u64",
@@ -1182,7 +1342,7 @@
         "kind": "instructionNode",
         "name": "registerAssetVault",
         "docs": [
-          "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
+          "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
         ],
         "accounts": [
           {
@@ -1341,6 +1501,31 @@
               "format": "u64",
               "endian": "le"
             }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "vaultTvlCap",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "depositAttester",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
           }
         ],
         "discriminators": [
@@ -1366,7 +1551,7 @@
         "kind": "instructionNode",
         "name": "depositMasp",
         "docs": [
-          "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 44 B SelfBackup (`CompactMemoPage`) / 1,155 B Hybrid X-Wing stealth mail (`CiphertextPage`)."
+          "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 55 B SelfBackup (`CompactMemoPage`, incl. 88-bit encrypted inv_ref) / 1,166 B Hybrid X-Wing stealth mail (`CiphertextPage`)."
         ],
         "accounts": [
           {
@@ -1522,7 +1707,7 @@
         "kind": "instructionNode",
         "name": "spendMasp",
         "docs": [
-          "Unified 1-in/2-out (SUITE_1IN_UNION zero-conjecture default or opt-in SUITE_1IN_COMPACT) & 2-in/2-out (SUITE_2IN_COMPACT) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent) and Dual-Ring RootHistory unwind."
+          "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, and optional `CheckpointRing` fallback."
         ],
         "accounts": [
           {
@@ -1675,7 +1860,7 @@
         "kind": "instructionNode",
         "name": "execViaEscrowMasp",
         "docs": [
-          "Zero-dust private-to-private cross-asset DeFi swap via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, and mandatory ephemeral dynamic cold-recovery memos."
+          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, and mandatory ephemeral dynamic cold-recovery memos."
         ],
         "accounts": [
           {
@@ -1833,7 +2018,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "reserved",
+            "name": "extFlags",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -2082,7 +2267,7 @@
         "kind": "instructionNode",
         "name": "initCiphertextPage",
         "docs": [
-          "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,155 B Hybrid X-Wing first-contact stealth mails."
+          "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,166 B Hybrid X-Wing first-contact stealth mails (incl. 88-bit encrypted inv_ref)."
         ],
         "accounts": [
           {
@@ -2180,7 +2365,7 @@
         "kind": "instructionNode",
         "name": "initCompactMemoPage",
         "docs": [
-          "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 \u00d7 44 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags)."
+          "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 x 55 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags + 88-bit inv_ref)."
         ],
         "accounts": [
           {
@@ -3706,6 +3891,429 @@
             }
           }
         ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "startResumableSpend",
+        "docs": [
+          "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing`, moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState)."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "maspPool",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "histOrCheckpoint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofBuf",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofState",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 19
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "suiteId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "flags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "extFlags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "pstateNonce",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "pstateBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "ttlSlots",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "variablePayload",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 19
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "finishResumableSpend",
+        "docs": [
+          "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "maspPool",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofState",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofBuf",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "imtShard1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 20
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "finFlags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "imtWit1Len",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "imtWit2Len",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "variablePayload",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 20
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "closeProofState",
+        "docs": [
+          "Reclaim 100% rent from an unused or expired `ProofState` PDA directly back to its creator payer."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofState",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 21
+            },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 21
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "pinCheckpoint",
+        "docs": [
+          "Permissionless time-spaced checkpoint pin (~5.7k CU): snapshots active forest peaks into the 9,952 B `CheckpointRing` (6 slots) so spends remain immune to single-slot deposit-burst `RootHistory` evictions."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "maspPool",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "checkpointRing",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 22
+            },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 22
+              }
+            }
+          }
+        ]
       }
     ],
     "pdas": [
@@ -3795,6 +4403,32 @@
             "value": {
               "kind": "stringValueNode",
               "string": "audren_cfg"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "ckpt",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_ckpt"
             }
           },
           {
@@ -4137,6 +4771,39 @@
           {
             "kind": "variablePdaSeedNode",
             "name": "authority",
+            "type": {
+              "kind": "publicKeyTypeNode"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "nonce",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "proofState",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_pstate"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "payer",
             "type": {
               "kind": "publicKeyTypeNode"
             }
@@ -4633,6 +5300,51 @@
         "message": "TimelockExpired",
         "docs": [
           "TimelockExpired"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "vaultTvlCapExceeded",
+        "code": 7145,
+        "message": "VaultTvlCapExceeded",
+        "docs": [
+          "VaultTvlCapExceeded"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "checkpointTooSoon",
+        "code": 7146,
+        "message": "CheckpointTooSoon",
+        "docs": [
+          "CheckpointTooSoon"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "badCheckpoint",
+        "code": 7147,
+        "message": "BadCheckpoint",
+        "docs": [
+          "BadCheckpoint"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "missingDepositAttester",
+        "code": 7148,
+        "message": "MissingDepositAttester",
+        "docs": [
+          "MissingDepositAttester"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "proofStateMismatch",
+        "code": 7149,
+        "message": "ProofStateMismatch",
+        "docs": [
+          "ProofStateMismatch"
         ]
       }
     ]

@@ -32,7 +32,7 @@ console.log("Shareable address:", alice.fullAddress());
 
 // 2. Append a note to the shared pool and generate a browser proof (no proving-key download)
 const assetId = deriveAssetId(WSOL_MINT);
-const dep = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, assetId);
+const dep = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 2_000_000_000n, assetId);
 const forest = new RedundantForestClient();
 const pos = forest.append(dep.cm);
 
@@ -44,7 +44,7 @@ const proved = prover.proveSpend({
   forestRoots: forest.forestRoots(),
   forestBasePos: forest.forestBasePos(),
   domainCtx: new Uint8Array(32).fill(7),
-  in1: forest.witnessFor(alice.spendSk, dep.rho, 2_000_000_000n, assetId, pos),
+  in1: forest.witnessFor(alice.spendSk, alice.nk, dep.rho, 2_000_000_000n, assetId, pos),
   chgOwnerPk: alice.ownerPk,
   chgRho: dep.rho,
   chgAmount: 750_000_000n,
@@ -157,7 +157,7 @@ cpi_deposit_token(
     gross_amount,
     &owner_pk_32,
     &rho_32,
-    Some((&view_tag_3, &self_backup_44)),
+    Some((&view_tag_3, &self_backup_55)),
     signer_seeds,
 )?;`,
   },
@@ -166,7 +166,7 @@ cpi_deposit_token(
     install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
     file: "raw-solana.mjs",
     code: `// Talk directly to Audren on Solana with ZERO Audren SDK and ZERO Gateway!
-// Instruction tags (0x01..=0x12), 17 PDA seeds, and 14 account layouts are published in
+// Instruction tags (0x01..=0x16), 19 PDA seeds, and 16 account layouts are published in
 // idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md;
 // canonical byte-field offsets live in crates/audren-core/src/lib.rs.
 
@@ -198,8 +198,8 @@ initLeafData.writeUInt32LE(0, 1); // epoch: u32 LE
 initLeafData.writeUInt32LE(1, 5); // page_id: u32 LE
 initLeafData[9] = bump;           // PDA bump
 
-// Note: ZK settlement instructions (0x04 SpendMasp, 0x05 ExecViaEscrowMasp, 0x0D OpenDefiEscrow)
-// require a 256 KiB (262,144 B) heap frame via Tx v1 config heapSize=262144 (or RequestHeapFrame).
+// Note: ZK settlement instructions (0x04 SpendMasp, 0x05 ExecViaEscrowMasp, 0x0D OpenDefiEscrow,
+// 0x13 StartResumableSpend, 0x14 FinishResumableSpend) require a 256 KiB (262,144 B) heap frame via Tx v1 config heapSize=262144 (or RequestHeapFrame).
 // Submit with @solana/kit, @solana/web3.js, solana-sdk, or any custom client!`,
   },
 };
@@ -366,8 +366,8 @@ export function DevelopersExperience() {
                   <a href={`${AUDREN.githubCore}/blob/main/idl/audren.anchor.json`} target="_blank" rel="noreferrer">
                     <code>audren.anchor.json</code>
                   </a>{" "}
-                  directly (or import <code>@audren-xyz/sdk/idl</code>) covering all 18 instructions, 14 account types,
-                  and 36 error codes.
+                  directly (or import <code>@audren-xyz/sdk/idl</code>) covering all 22 instructions, 16 account types,
+                  and 41 error codes.
                 </p>
               </article>
               <article className={s.ledgerCell}>
