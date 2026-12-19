@@ -631,7 +631,7 @@ export function canAutoClearOnSync(
     live.lamports !== null &&
     live.lamports <= 5_000n &&
     live.bufferOpen === false &&
-    (live.proofStateOpen ?? false) === false &&
+    (live.proofStateOpen === undefined || live.proofStateOpen === false) &&
     live.ticketOpen === false
   );
 }

@@ -1,5 +1,7 @@
 import {
   PAUSE_STATE,
+  SUITE_1IN_UNION,
+  SUITE_2IN_UNION,
   WSOL_MINT,
   computeToken2022TransferFee,
   deriveAssetId,
@@ -8,6 +10,7 @@ import {
   selectSpendableNotes,
   stealthDirPda,
   type NoteSelectionResult,
+  type ProofSuiteId,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 
@@ -494,7 +497,7 @@ export async function resolveWithdrawalPlan(params: {
   transferFeeBps?: number;
   transferFeeMax?: bigint;
   transferFeeEpochUnknown?: boolean;
-  fetchQuote?: (op: "exit" | "spend") => Promise<WithdrawalQuoteInfo>;
+  fetchQuote?: (op: "exit" | "spend", suiteId: ProofSuiteId) => Promise<WithdrawalQuoteInfo>;
 }): Promise<ResolvedWithdrawalPlan> {
   const { mint, targetAmt, notes, poolPauseState, isDirect } = params;
   const t22Opts = {
@@ -545,17 +548,43 @@ export async function resolveWithdrawalPlan(params: {
     });
   }
 
-  // Case I: Exact gross match or Soft Pause -> quote `exit` FIRST!
-  if (initialPlan.route === "full_exit" || poolPauseState === PAUSE_STATE.SOFT) {
-    const exitQ = await params.fetchQuote("exit");
-    const exitPlan = planPaymentRoute({
+  const suiteForPlan = (p: PaymentPlan): ProofSuiteId =>
+    p.selection.ok && p.selection.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+
+  const quoteAndPlan = async (
+    op: "exit" | "spend",
+    initialSuite: ProofSuiteId,
+  ): Promise<{ quote: WithdrawalQuoteInfo; plan: PaymentPlan }> => {
+    const q1 = await params.fetchQuote!(op, initialSuite);
+    const p1 = planPaymentRoute({
       intent: "public_payout",
       mint,
       amount: targetAmt,
-      feeAtomic: exitQ.feeAmt,
+      feeAtomic: q1.feeAmt,
       notes,
       poolPauseState,
     });
+    const actualSuite = suiteForPlan(p1);
+    if (actualSuite !== initialSuite && p1.selection.ok) {
+      const q2 = await params.fetchQuote!(op, actualSuite);
+      const p2 = planPaymentRoute({
+        intent: "public_payout",
+        mint,
+        amount: targetAmt,
+        feeAtomic: q2.feeAmt,
+        notes,
+        poolPauseState,
+      });
+      return { quote: q2, plan: p2 };
+    }
+    return { quote: q1, plan: p1 };
+  };
+
+  const initialSuite = suiteForPlan(initialPlan);
+
+  // Case I: Exact gross match or Soft Pause -> quote `exit` FIRST!
+  if (initialPlan.route === "full_exit" || poolPauseState === PAUSE_STATE.SOFT) {
+    const { quote: exitQ, plan: exitPlan } = await quoteAndPlan("exit", initialSuite);
     if (exitPlan.route === "full_exit") {
       return finalizeResolved({
         route: "full_exit",
@@ -578,15 +607,7 @@ export async function resolveWithdrawalPlan(params: {
         ...t22Opts,
       });
     }
-    const spendQ = await params.fetchQuote("spend");
-    const spendPlan = planPaymentRoute({
-      intent: "public_payout",
-      mint,
-      amount: targetAmt,
-      feeAtomic: spendQ.feeAmt,
-      notes,
-      poolPauseState,
-    });
+    const { quote: spendQ, plan: spendPlan } = await quoteAndPlan("spend", suiteForPlan(exitPlan));
     if (spendPlan.route === "partial_spend_payout" || (spendPlan.route === "full_exit" && !spendPlan.feeDeductedFromExit)) {
       return finalizeResolved({
         route: "partial_spend_payout",
@@ -615,15 +636,7 @@ export async function resolveWithdrawalPlan(params: {
 
   // Case II: Live pool & non-exact gross amount -> quote `spend`, and check if any 1-or-2-note sum
   // falls in `(targetAmt, targetAmt + spendQ.feeAmt]` where `exit` avoids change completely.
-  const spendQ = await params.fetchQuote("spend");
-  const spendPlan = planPaymentRoute({
-    intent: "public_payout",
-    mint,
-    amount: targetAmt,
-    feeAtomic: spendQ.feeAmt,
-    notes,
-    poolPauseState,
-  });
+  const { quote: spendQ, plan: spendPlan } = await quoteAndPlan("spend", initialSuite);
 
   const couldBeExactExit =
     spendPlan.route === "full_exit" ||
@@ -632,15 +645,7 @@ export async function resolveWithdrawalPlan(params: {
     anyOneOrTwoNoteSumInRange(notes, mint, targetAmt, targetAmt + spendQ.feeAmt);
 
   if (couldBeExactExit) {
-    const exitQ = await params.fetchQuote("exit");
-    const exitPlan = planPaymentRoute({
-      intent: "public_payout",
-      mint,
-      amount: targetAmt,
-      feeAtomic: exitQ.feeAmt,
-      notes,
-      poolPauseState,
-    });
+    const { quote: exitQ, plan: exitPlan } = await quoteAndPlan("exit", suiteForPlan(spendPlan));
     if (exitPlan.route === "full_exit") {
       return finalizeResolved({
         route: "full_exit",

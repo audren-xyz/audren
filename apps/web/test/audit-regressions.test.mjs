@@ -4,16 +4,19 @@ import {
   ASSET_KIND,
   CARD_FLAGS,
   DEFAULT_PROGRAM_ID,
+  PAUSE_STATE,
   SOLANA_TX_V1_MAX_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
+  SYSTEM_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   USDC_MINT,
   WSOL_MINT,
   compileV1Message,
   createBearerClaimLink,
   deriveAssetId,
+  deriveNativeSolAssetId,
   generateEd25519Signer,
   ixCardPay,
   ixCardReclaim,
@@ -27,6 +30,8 @@ import {
   serializeV1Transaction,
   zeroDigest,
 } from "@audren-xyz/sdk";
+import { resolveWithdrawalPlan } from "../dist/test-lib/withdrawal-plan.js";
+import { canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
 
 test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
   const { signer: burner } = generateEd25519Signer();
@@ -212,4 +217,78 @@ test("H4 + H5 + H6 + Bearer: 1-in Spend/OpenDefiEscrow & 2-in Resumable Spend bu
   const bSol = createBearerClaimLink("11111111111111111111111111111111");
   const bUsdc = createBearerClaimLink(USDC_MINT);
   assert.ok(bSol.link.startsWith("audb1") && bUsdc.link.startsWith("audb1"));
+});
+
+test("A-2 + F-W: 2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), and RPC error never auto-clears Direct Self-Pay burner", async () => {
+  const solAsset = deriveNativeSolAssetId();
+  const makeNote = (pos, amount) => ({
+    globalPos: pos,
+    amount,
+    assetId: solAsset,
+    rho: zeroDigest(),
+    cm: zeroDigest(),
+    nullifierBytes: new Uint8Array(32).fill(pos + 1),
+    source: "self_backup",
+  });
+
+  // Case 1: 2-note full exit directly quotes SUITE_2IN_UNION (3)
+  const quotedSuites1 = [];
+  const plan2 = await resolveWithdrawalPlan({
+    mint: SYSTEM_PROGRAM_ID,
+    targetAmt: 1_500_000n,
+    notes: [makeNote(0, 1_000_000n), makeNote(1, 500_000n)],
+    poolPauseState: PAUSE_STATE.LIVE,
+    isDirect: false,
+    fetchQuote: async (op, suiteId) => {
+      quotedSuites1.push({ op, suiteId });
+      return {
+        operation: op,
+        feeAmt: suiteId === SUITE_2IN_UNION ? 221_197n : 120_048n,
+        feeDest: SYSTEM_PROGRAM_ID,
+        quoteId: `q_${op}_${suiteId}`,
+        ataRentLam: 0n,
+      };
+    },
+  });
+  assert.equal(plan2.route, "full_exit");
+  assert.equal(plan2.plan.selection.selected.length, 2);
+  assert.equal(plan2.feeAmt, 221_197n, "2-note full exit MUST receive SUITE_2IN_UNION fee");
+  assert.ok(quotedSuites1.some((q) => q.suiteId === SUITE_2IN_UNION));
+
+  // Case 2: 1-note target bumped to 2 notes by relay fee MUST automatically re-quote with SUITE_2IN_UNION (3)!
+  const quotedSuites2 = [];
+  const planBump = await resolveWithdrawalPlan({
+    mint: SYSTEM_PROGRAM_ID,
+    targetAmt: 950_000n, // fits in 1_000_000n alone, but 950_000 + 120_048 > 1_000_000 -> bumps to 2 notes!
+    notes: [makeNote(0, 1_000_000n), makeNote(1, 800_000n)],
+    poolPauseState: PAUSE_STATE.LIVE,
+    isDirect: false,
+    fetchQuote: async (op, suiteId) => {
+      quotedSuites2.push({ op, suiteId });
+      return {
+        operation: op,
+        feeAmt: suiteId === SUITE_2IN_UNION ? 221_197n : 120_048n,
+        feeDest: SYSTEM_PROGRAM_ID,
+        quoteId: `q_${op}_${suiteId}`,
+        ataRentLam: 0n,
+      };
+    },
+  });
+  assert.equal(planBump.route, "partial_spend_payout");
+  assert.equal(planBump.plan.selection.selected.length, 2);
+  assert.equal(planBump.feeAmt, 221_197n, "Fee-bumped 2-note withdrawal MUST re-quote with SUITE_2IN_UNION");
+  assert.equal(planBump.quote?.quoteId, `q_spend_${SUITE_2IN_UNION}`);
+  assert.ok(quotedSuites2.some((q) => q.suiteId === SUITE_2IN_UNION));
+
+  // RPC failure (bufferOpen: null) MUST NOT auto-clear persisted burner record
+  assert.equal(
+    canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: null, proofStateOpen: false, ticketOpen: false }),
+    false,
+    "RPC error reading bufferOpen must never auto-clear burner record",
+  );
+  assert.equal(
+    canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: false, proofStateOpen: null, ticketOpen: false }),
+    false,
+    "RPC error reading proofStateOpen must never auto-clear burner record",
+  );
 });

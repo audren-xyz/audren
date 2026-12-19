@@ -193,7 +193,7 @@ const vaultTargets = [
     guardEnabled: true,
     guardMaxOut: 500_000_000_000n, // 500 SOL / window
     guardMaxSingle: 100_000_000_000n, // 100 SOL / tx
-    guardWindowSlots: 9_000n, // ~1h window
+    guardWindowSlots: 9_000n, // ~30m at 200ms slots (~1h at 400ms slots)
   },
   {
     label: "USDC",

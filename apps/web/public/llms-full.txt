@@ -6,9 +6,11 @@
 - **Epoch 0 `MaspPool` PDA:** `2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N`
 - **Epoch 0 `RootHistory` PDA:** `9SqeumXy7MZwGqRehnb9wTXqAwmNDuY7r98WrymLsqGL`
 - **Epoch 0 `CheckpointRing` PDA:** `9canPMF92peZAcJJkd4qHGrwF7P3hMXXEhuRE2yrB3mh`
+- **On-Chain Program Metadata PDAs:** `idl` = `EeUffYRhnMo1ewWmeQLGVrRDoon5QuEh6NQc5CnV7Xk4`, `security` = `4paoPtQ9i7sQAaYCwrmEAKrQbasMhWXdB2QzoZSsTeRc`
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
+- **sBPFv3 Program ELF (`audren.so`):** `606,904 B`, SHA-256 `ad9b50552c5a4be4235d51eaa55c1c49a41f62b14c21e3e89d0dd40826ee353a`, `solana-verify` executable hash `bd1b7e5ed70e6e9f07c9ae402d096c6937811e314a7962fa9f73d72f74b0e118`, verified commit `5de7953d306f086fdd145de3bcc8e27be5a7e331`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.15.0`, `@audren-xyz/gateway-core@1.7.0`, `@audren-xyz/gateway-conformance@1.4.0`
+- **Published npm Packages:** `@audren-xyz/sdk@1.15.0`, `@audren-xyz/gateway-core@1.7.1`, `@audren-xyz/gateway-conformance@1.4.0`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -56,7 +58,7 @@
 | `0x03` | `depositMasp` | `42k–72k` | 1-TX shield with `O(1)` `<= 1`-hash append, Token-2022 fee accounting, optional `deposit_attester`, and `55 B` SelfBackup / `1,166 B` X-Wing mail. |
 | `0x04` | `spendMasp` | `~1,221k–1,258k` | Atomic zero-conjecture `SUITE_1IN_UNION` SmallWood+GKR verify, Depth-30 IMT + `NullifierPage` update, private change/recipient outputs, direct public payout/exit, optional `CheckpointRing`, and `ProofBuf` auto-close. |
 | `0x05` | `execViaEscrowMasp` | `~1,250k` | Atomic 1-step private DeFi swap (`SUITE_1IN_UNION`) through per-nullifier escrow with `DefiRecBundle` output + partial-fill re-shielding. |
-| `0x06` | `registerStealthDir` | `~28k` | Publish 1,216 B X-Wing public key + spend key (`StealthDir`) for compact `aud1…` / Solana address discovery. |
+| `0x06` | `registerStealthDir` | `~28k` | Publish 1,216 B X-Wing public key + owner key (`owner_pk`) in `StealthDir` for compact `aud1…` / Solana address discovery. |
 | `0x07` | `initCiphertextPage` | `~24k` | Permissionlessly initialize sequential `9,600 B` `CiphertextPage`. |
 | `0x08` | `initCompactMemoPage` | `~24k` | Permissionlessly initialize sequential `8,256 B` `CompactMemoPage`. |
 | `0x09` | `writeProofChunk` | `~14k` | Auto-create deterministic `ProofBuf` PDA on `offset == 0` and write proof chunk (`4 / 8 / 12 kB` adaptive). |
@@ -69,8 +71,8 @@
 | `0x10` | `adminControl` | `~26k` | Escalation-only `PoolGuardian` (`PAUSE_SOFT` max), timelocked (`100` slots–`14d` at 200ms slots) 2-step authority transfer, `VaultGuard` & `vault_tvl_cap`/`deposit_attester` governance. |
 | `0x11` | `cardReclaim` | `~46k` | Close Card via instant `576 B` stateless cold-seed proof (`mode=0`) or inactivity timeout (`mode=1`) + permanent `16 B` `AUDRCDCL` tombstone. |
 | `0x12` | `cardSwap` | `~55k` | 1-TX WOTS+ Spending Card DEX swap (`~1.34M CU` free). |
-| `0x13` | `startResumableSpend` | `~1,164k` | TX A of 2-Stage Resumable Verification (`SUITE_2IN_UNION` or `SUITE_1IN_UNION`): verifies proof up to checkpoint & writes `4,288 B` `ProofState` PDA (moves 0 funds). |
-| `0x14` | `finishResumableSpend` | `~819k–850k` | TX B of 2-Stage Resumable Verification: finishes GKR verification, inserts fresh Depth-30 IMT witness(es) + `NullifierPage`, settles outputs, and unconditionally closes `ProofState` & `ProofBuf` (100% rent refunded). |
+| `0x13` | `startResumableSpend` | `~1,164k` | TX A of 2-Stage Resumable Verification (`SUITE_2IN_UNION` or `SUITE_1IN_UNION`): verifies proof stage 1/2 up to checkpoint & writes `4,288 B` `ProofState` PDA (moves 0 funds; verification completes in `0x14`). |
+| `0x14` | `finishResumableSpend` | `~819k–850k` | TX B of 2-Stage Resumable Verification: completes proof verification, inserts fresh Depth-30 IMT witness(es) + `NullifierPage`, settles outputs, closes `ProofState` unconditionally, and auto-closes `ProofBuf` when `FINISH_FLAGS.AUTO_CLOSE_PROOF` is set (default in SDK & Gateway; 100% rent refunded). |
 | `0x15` | `closeProofState` | `~12k` | Close abandoned `ProofState` PDA and refund 100% rent to creator `payer`. |
 | `0x16` | `pinCheckpoint` | `~5.4k` | Permissionless time-spaced active-peaks snapshot pin into `CheckpointRing` (`6` slots, defeats deposit-burst `RootHistory` eviction). |
 
