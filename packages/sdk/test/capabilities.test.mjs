@@ -15,9 +15,11 @@ import {
   SPL_TOKEN_PROGRAM_ID,
   SUITE_1IN_COMPACT,
   SUITE_1IN_UNION,
+  TOKEN_2022_PROGRAM_ID,
   TYPED_SIGNER_SCHEME,
   USDC_MINT,
   WSOL_MINT,
+  AudrenGatewayClient,
   AudrenWallet,
   ImtClient,
   PermissionProofVerifier,
@@ -298,4 +300,77 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   assert.equal(dec.cardNextTap.card0, 3);
   assert.match(describeAudrenError(AUDREN_ERROR.DoubleSpend), /already spent/i);
   assert.match(describeAudrenError("Custom(7140)"), /SUITE_1IN_UNION/i);
+
+  // Regression H6: Token-2022 CardReclaim defaults mint to writable so TransferFeeConfig harvests cleanly
+  const t22Reclaim = ixCardReclaim({
+    payer: edSigner.publicKey,
+    cardPda: edSigner.publicKey,
+    assetKind: ASSET_KIND.TOKEN_2022,
+    cardAta: edSigner.publicKey,
+    mint: USDC_MINT,
+    tokenProg: TOKEN_2022_PROGRAM_ID,
+    reclaimDest: edSigner.publicKey,
+    coldSig: new Uint8Array(576),
+  });
+  assert.equal(t22Reclaim.keys[3].isWritable, true, "Token-2022 CardReclaim mint must default to writable");
+
+  // Regression H7: AudrenGatewayClient.witness sends nf0Hex/nf1Hex and parses witness0Base64/witness1Base64
+  let capturedWitnessReq = null;
+  const gwClient = new AudrenGatewayClient("https://gw.example", {
+    fetch: async (_url, init) => {
+      capturedWitnessReq = JSON.parse(String(init?.body ?? "{}"));
+      return new Response(
+        JSON.stringify({
+          epoch: 0,
+          nextSeq: 1,
+          nfCount: 0,
+          forestRootHex: "00".repeat(32),
+          cmRootHex: "00".repeat(32),
+          nfRootHex: "00".repeat(32),
+          witness0Base64: "AAAA",
+          witness1Base64: "BBBB",
+        }),
+        { status: 200 },
+      );
+    },
+  });
+  const wRes = await gwClient.witness("aa".repeat(32), "bb".repeat(32));
+  assert.equal(capturedWitnessReq.nf0Hex, "aa".repeat(32));
+  assert.equal(capturedWitnessReq.nf1Hex, "bb".repeat(32));
+  assert.equal(wRes.witness0Base64, "AAAA");
+  assert.equal(wRes.witness1Base64, "BBBB");
+
+  // Regression: concurrent signTapPersisted calls strictly serialize and never reuse a WOTS+ one-time leaf
+  const raceWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x33));
+  const raceCard = raceWallet.deriveSpendingCard({
+    cardNonce: 0,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    reclaimDest: edSigner.publicKey,
+    inactivitySlots: 1000n,
+  });
+  const [tapA, tapB] = await Promise.all([
+    raceCard.signTapPersisted({
+      cardPda: edSigner.publicKey,
+      recipient: edSigner.publicKey,
+      relayer: edSigner.publicKey,
+      amount: 10n,
+      fee: 0n,
+      flags: 2,
+      expirySlot: 500n,
+      persistNextTap: async () => { await new Promise((r) => setTimeout(r, 15)); },
+    }),
+    raceCard.signTapPersisted({
+      cardPda: edSigner.publicKey,
+      recipient: edSigner.publicKey,
+      relayer: edSigner.publicKey,
+      amount: 20n,
+      fee: 0n,
+      flags: 2,
+      expirySlot: 500n,
+      persistNextTap: async () => { await new Promise((r) => setTimeout(r, 5)); },
+    }),
+  ]);
+  assert.equal(tapA.leafIdx, 0);
+  assert.equal(tapB.leafIdx, 1);
 });

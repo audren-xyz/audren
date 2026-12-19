@@ -219,7 +219,7 @@ export function CompareExperience() {
                 <h3>Savings, payroll, private transfers &amp; DeFi</h3>
                 <p className={s.cellLead}>
                   Whenever you want the recipient and transfer amount hidden on Solana (and the token mint hidden under
-                  Direct Self-Pay or sponsored 0-fee relays), or want to swap via shared escrows without signing from
+                  Direct Self-Pay or sponsored 0-fee relays), or want to swap via one-time per-nullifier escrows without signing from
                   your primary wallet.
                 </p>
               </article>

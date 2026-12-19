@@ -21,7 +21,7 @@ set -euo pipefail
 #   AUDREN_KEYPAIR_PATH        Upgrade authority / deployer fee-payer keypair JSON (required for writes)
 #   AUDREN_PROGRAM_ID          Canonical program pubkey (default: AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De)
 #   AUDREN_PROGRAM_KEYPAIR_PATH Optional program keypair for brand-new deployments
-#   AUDREN_PRIORITY_FEE        Compute-unit price in micro-lamports (default: 25000)
+#   AUDREN_PRIORITY_FEE        Compute-unit price in micro-lamports (default: 100000)
 #   ALLOW_UNVERIFIED_DEPLOY=1  Allow deploying a local non-Docker ELF on devnet only (never mainnet)
 #
 # NEVER commit operator keypairs, private RPC URLs, or secrets to git!
@@ -111,6 +111,11 @@ Install pinned v0.5.2 with:
   cargo install solana-verify --git https://github.com/solana-foundation/solana-verifiable-build --tag v0.5.2 --locked
 EOF
     exit 1
+  fi
+  local sv_ver
+  sv_ver="$(solana-verify --version 2>/dev/null | awk '{print $2}' || true)"
+  if [[ -n "$sv_ver" && "$sv_ver" != "0.5.2" ]]; then
+    echo "Warning: solana-verify version is ${sv_ver} (pinned release version is 0.5.2)." >&2
   fi
 }
 
@@ -608,11 +613,21 @@ check_compliance() {
   python3 "$ROOT/idl/verify-idl.py" --skip-elf-check
 
   echo "1. Checking on-chain ProgramData executable hash..."
+  require_solana_verify
   local chain_hash=""
-  if command -v solana-verify >/dev/null 2>&1; then
-    chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
-    echo "   Live $cluster executable hash: $chain_hash"
-  fi
+  chain_hash="$(solana-verify get-program-hash --url "$rpc_url" "$PROGRAM_ID" | tail -n 1 | tr -d '[:space:]')"
+  echo "   Live $cluster executable hash: $chain_hash"
+  python3 - "$chain_hash" "$ROOT/apps/web/lib/protocol.ts" "$cluster" <<'PY'
+import pathlib, re, sys
+chain_hash, proto_path, cluster = sys.argv[1], sys.argv[2], sys.argv[3]
+proto = pathlib.Path(proto_path).read_text(encoding="utf-8")
+m_hash = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
+if not m_hash:
+    sys.exit("Error: programExecutableHash not pinned in apps/web/lib/protocol.ts")
+if chain_hash != m_hash.group(1):
+    sys.exit(f"Error: Live {cluster} executable hash ({chain_hash}) != pinned protocol.ts ({m_hash.group(1)})")
+print(f"   Live {cluster} executable hash matches pinned protocol.ts ({chain_hash})")
+PY
 
   echo "2. Checking on-chain Solana Program Metadata (security + idl)..."
   verify_metadata_roundtrip security "$SECURITY_PATH" "$rpc_url"

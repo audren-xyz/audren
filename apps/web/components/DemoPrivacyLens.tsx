@@ -102,7 +102,7 @@ export function DemoPrivacyLens({
       visible: [
         ["Pool sync", "Public page reads, IP address & timing (no secret keys sent)"],
         ["Transaction route", feePayerLabel],
-        ["External DeFi swap", "Escrow shard, router, token pair, and trade size"],
+        ["External DeFi swap", "One-time escrow PDA, router, token pair, and trade size"],
       ],
       hiddenTitle: "Excluded from every request",
       hidden: [

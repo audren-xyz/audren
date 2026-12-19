@@ -1247,9 +1247,9 @@ export class AudrenWallet {
       extraChannels?: readonly ContactChannel[];
     },
   ): WalletRecoveryResult {
-    const maxRot = opts?.maxChannelRotations ?? 16;
+    const maxRot = opts?.maxChannelRotations ?? 64;
     const notes: RecoveredNote[] = [];
-    const incomingChannels: ContactChannel[] = [...(opts?.extraChannels ?? [])];
+    const incomingChannels: ContactChannel[] = (opts?.extraChannels ?? []).map((c) => c.clone());
     const seenPos = new Set<number>();
 
     const spentSource = opts?.spentNullifiers ?? ledger.imt;
@@ -1301,6 +1301,8 @@ export class AudrenWallet {
         for (const ch of incomingChannels) {
           const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
           if (hit) {
+            // Advance this channel's scan cursor monotonically so arbitrarily long chains of rotated payments recover!
+            while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
             pushNote(m.globalPos, hit.note, "contact_channel");
             break;
           }

@@ -28,9 +28,10 @@ function makeMockQuote(op, overrides = {}) {
     exit: { totalFeeAtomic: "13456", quotedLamportsTotal: "247425" },
     spend_0: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
     spend_1: { totalFeeAtomic: "196918", quotedLamportsTotal: "3620977" },
-    defi: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
+    swap: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
   };
   const d = defaults[op];
+  if (!d) throw new Error(`Unexpected quote op in test: ${op}`);
   return {
     quoteId: `q-${op}`,
     operation: op.startsWith("spend") ? "spend" : op,

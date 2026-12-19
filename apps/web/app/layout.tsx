@@ -62,7 +62,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Audren — Private Payments, Everyday Cards & DeFi on Solana",
     description:
-      "Post-quantum private payments, 1-TX Everyday Spending Cards, shared-escrow DeFi swaps, and scoped zero-knowledge Proof Permissions on Solana.",
+      "Post-quantum private payments, 1-TX Everyday Spending Cards, per-nullifier escrow DeFi swaps, and scoped zero-knowledge Proof Permissions on Solana.",
     url: `${SITE_URL}/`,
     siteName: "Audren",
     locale: "en_US",
@@ -130,7 +130,7 @@ const JSON_LD = {
       inLanguage: "en",
       publisher: { "@id": `${SITE_URL}/#organization` },
       description:
-        "Open-source post-quantum privacy protocol on Solana featuring a Shielded Vault, 1-TX Everyday Spending Cards, shared-escrow DeFi, and Proof Permissions.",
+        "Open-source post-quantum privacy protocol on Solana featuring a Shielded Vault, 1-TX Everyday Spending Cards, per-nullifier escrow DeFi, and Proof Permissions.",
     },
     {
       "@type": "SoftwareApplication",

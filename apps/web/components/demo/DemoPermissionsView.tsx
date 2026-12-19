@@ -15,6 +15,7 @@ import {
   ImtClient,
   PermissionProofVerifier,
   RedundantForestClient,
+  SolanaRpcClient,
   WalletPermissionController,
   WSOL_MINT,
   computeForestSnapshotHash,
@@ -81,13 +82,14 @@ const INPUT_STYLE = {
 
 export function DemoPermissionsView(props: {
   cluster: ClusterId;
+  rpc: SolanaRpcClient;
   wallet: AudrenWallet | null;
   ledger: AudrenLedgerState | null;
   shieldedNotes: readonly RecoveredNote[];
   discoveredAssets: readonly DiscoveredAsset[];
   onAddCustomMint: (mint: string) => Promise<void>;
 }) {
-  const { cluster, wallet, ledger, shieldedNotes, discoveredAssets, onAddCustomMint } = props;
+  const { cluster, rpc, wallet, ledger, shieldedNotes, discoveredAssets, onAddCustomMint } = props;
 
   // Dynamic asset list: NEVER hardcode SOL/USDC — derive from connected wallet, shielded notes, and cluster catalog!
   const assetOptions = useMemo(() => {
@@ -102,7 +104,13 @@ export function DemoPermissionsView(props: {
       }
       out.push({ ...a, shieldedBalance });
     }
-    // Sort shielded balances first, then public balances, then symbol
+    // Sort shielded balances first, then public balances, then native SOL & named symbols before truncated mints
+    const symbolRank = (a: (typeof out)[number]) => {
+      if (a.isNativeSol) return 0;
+      if (a.symbol.includes("…")) return 3;
+      if (!/^[A-Za-z]/.test(a.symbol)) return 2;
+      return 1;
+    };
     return out.sort((a, b) => {
       const aSh = a.shieldedBalance > 0n ? 1 : 0;
       const bSh = b.shieldedBalance > 0n ? 1 : 0;
@@ -110,18 +118,29 @@ export function DemoPermissionsView(props: {
       const aPub = a.publicBalance > 0n ? 1 : 0;
       const bPub = b.publicBalance > 0n ? 1 : 0;
       if (aPub !== bPub) return bPub - aPub;
+      const rDiff = symbolRank(a) - symbolRank(b);
+      if (rDiff !== 0) return rDiff;
       return a.symbol.localeCompare(b.symbol);
     });
   }, [discoveredAssets, shieldedNotes]);
 
-  const [selectedMint, setSelectedMint] = useState<string>("");
+  const [selectedAssetKey, setSelectedAssetKey] = useState<string>("");
   const [customMintInput, setCustomMintInput] = useState("");
   const [addingMint, setAddingMint] = useState(false);
 
   const activeAsset = useMemo(() => {
-    const found = assetOptions.find((a) => a.mint === selectedMint);
+    const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
     return found ?? assetOptions[0] ?? null;
-  }, [assetOptions, selectedMint]);
+  }, [assetOptions, selectedAssetKey]);
+
+  const ownedAssets = useMemo(
+    () => assetOptions.filter((a) => a.shieldedBalance > 0n || a.publicBalance > 0n),
+    [assetOptions],
+  );
+  const otherAssets = useMemo(
+    () => assetOptions.filter((a) => a.shieldedBalance === 0n && a.publicBalance === 0n),
+    [assetOptions],
+  );
 
   const [recipient, setRecipient] = useState("Institutional Desk");
   const [purpose, setPurpose] = useState("Trading eligibility");
@@ -166,7 +185,7 @@ export function DemoPermissionsView(props: {
     setError(null);
     try {
       await onAddCustomMint(m);
-      setSelectedMint(m);
+      setSelectedAssetKey(m);
       setCustomMintInput("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -251,8 +270,10 @@ export function DemoPermissionsView(props: {
       let forestSeq = 1;
 
       if (liveSel && liveSel.ok && wallet && ledger) {
+        const liveSlot = await rpc.getSlot("confirmed");
+        slot = BigInt(liveSlot);
         sourceLabel = "live_vault";
-        sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your synced Epoch 0 Shielded Vault (${formatTokenAmount(liveSel.totalSelected, targetAsset.decimals, 4)} ${targetAsset.symbol} held — exact balance hidden).`;
+        sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your synced Epoch 0 Shielded Vault at slot #${slot.toString()} (${formatTokenAmount(liveSel.totalSelected, targetAsset.decimals, 4)} ${targetAsset.symbol} held — exact balance hidden).`;
         forestRoots = ledger.forest.forestRoots();
         forestBasePos = ledger.forest.forestBasePos();
         forestSeq = ledger.forest.nextSeq;
@@ -267,7 +288,6 @@ export function DemoPermissionsView(props: {
           const n2 = liveSel.selected[1];
           in2 = ledger.forest.witnessFor(n2.ephemSpendSk ?? wallet.spendSk, n2.rho, n2.amount, n2.assetId, n2.globalPos);
         }
-        slot = BigInt(Math.max(1, ledger.config.epoch) + 480_000_000);
       } else {
         // Explicit offline synthetic fixture (never confused with real wallet funds!)
         const syntheticWallet = AudrenWallet.fromSeed(randomBytes(32));
@@ -281,6 +301,7 @@ export function DemoPermissionsView(props: {
         forestSeq = f.nextSeq;
         imt = new ImtClient();
         in1 = f.witnessFor(syntheticWallet.spendSk, rho, syntheticAmt, aid, pos);
+        slot = 1n; // Offline synthetic fixture slot
         sourceLabel = "synthetic_fixture";
         sourceDetail = `Offline synthetic fixture (${formatTokenAmount(syntheticAmt, targetAsset.decimals, 4)} ${targetAsset.symbol} sample note — NOT your live wallet balance). Shield funds in Wallet to prove live holdings.`;
       }
@@ -425,16 +446,16 @@ export function DemoPermissionsView(props: {
         detail: `Rejected (${expiredVerdict.code}): ${expiredVerdict.reason ?? ""}`,
       });
 
-      // 5. Post-spend state rejected (simulate spending note #1 into IMT shard!)
-      if (snapshotKind === "live") {
-        const spentImt = new ImtClient();
-        for (const sid of shardIds) {
-          for (const leaf of imt.shards[sid].leaves) {
-            if (leaf.val.some((b) => b !== 0)) spentImt.insert(leaf.val);
-          }
+      // 5. Post-spend state check (simulate spending note #1 into IMT shard!)
+      const spentImt = new ImtClient();
+      for (const sid of shardIds) {
+        for (const leaf of imt.shards[sid].leaves) {
+          if (leaf.val.some((b) => b !== 0)) spentImt.insert(leaf.val);
         }
-        spentImt.insert(nf1);
-        const postSpendSnap = makeSnapshot(spentImt, slot + 1n);
+      }
+      spentImt.insert(nf1);
+      const postSpendSnap = makeSnapshot(spentImt, slot + 1n);
+      if (snapshotKind === "live") {
         const postSpendVerdict = freshVerifier.verifyPresentation({
           presentation: pres,
           prover,
@@ -451,10 +472,38 @@ export function DemoPermissionsView(props: {
           detail: `Rejected (${postSpendVerdict.code}): ${postSpendVerdict.reason ?? ""}`,
         });
       } else {
+        // Historical mode: MUST still verify against its pinned historical snapshot AND fail against post-spend live IMT!
+        const histVerifier = new PermissionProofVerifier();
+        histVerifier.registerGrant(grant);
+        const histVerdict = histVerifier.verifyPresentation({
+          presentation: pres,
+          prover,
+          forestRoots,
+          forestBasePos,
+          expectedRecipient: rec,
+          expectedPurpose: purp,
+          nowSec: evalNowSec,
+          trustedSnapshot: snapshot,
+        });
+        const liveVerifierAfterSpend = new PermissionProofVerifier();
+        liveVerifierAfterSpend.registerGrant({ ...grant, snapshotKind: "live", historicalSnapshot: undefined });
+        const postSpendLiveVerdict = liveVerifierAfterSpend.verifyPresentation({
+          presentation: pres,
+          prover,
+          forestRoots,
+          forestBasePos,
+          expectedRecipient: rec,
+          expectedPurpose: purp,
+          nowSec: evalNowSec,
+          trustedSnapshot: postSpendSnap,
+        });
         checks.push({
           label: "Historical snapshot pinned independently of later spends",
-          passed: true,
-          detail: `Bound to historical slot #${slot.toString()} — verifiable even after funds move later.`,
+          passed: histVerdict.ok && !postSpendLiveVerdict.ok,
+          detail:
+            histVerdict.ok && !postSpendLiveVerdict.ok
+              ? `Verified against pinned slot #${slot.toString()} while rejected (${postSpendLiveVerdict.code}) against post-spend slot #${(slot + 1n).toString()}.`
+              : `Unexpected historical check result (hist=${histVerdict.ok}, postSpendRejected=${!postSpendLiveVerdict.ok}).`,
         });
       }
 
@@ -597,21 +646,42 @@ export function DemoPermissionsView(props: {
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <select
               aria-label="Select asset for Proof Permission"
-              value={activeAsset?.mint ?? ""}
-              onChange={(e) => setSelectedMint(e.target.value)}
+              value={activeAsset?.assetKey ?? ""}
+              onChange={(e) => setSelectedAssetKey(e.target.value)}
               style={{ ...INPUT_STYLE, flex: "1 1 200px", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
             >
-              {assetOptions.map((a) => (
-                <option key={a.mint} value={a.mint}>
-                  {a.symbol} — {a.name}
-                  {a.shieldedBalance > 0n
-                    ? ` (Vault: ${formatTokenAmount(a.shieldedBalance, a.decimals, 4)})`
-                    : a.publicBalance > 0n
-                      ? ` (Wallet: ${formatTokenAmount(a.publicBalance, a.decimals, 4)})`
-                      : ""}
-                </option>
-              ))}
+              {ownedAssets.length > 0 && (
+                <optgroup label="Your Wallet &amp; Shielded Vault">
+                  {ownedAssets.map((a) => (
+                    <option key={a.assetKey} value={a.assetKey}>
+                      {a.symbol} — {a.name}
+                      {a.shieldedBalance > 0n
+                        ? ` (Vault: ${formatTokenAmount(a.shieldedBalance, a.decimals, 4)})`
+                        : ` (Wallet: ${formatTokenAmount(a.publicBalance, a.decimals, 4)})`}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {otherAssets.length > 0 && (
+                <optgroup label={ownedAssets.length > 0 ? "Other Cluster Assets" : "Cluster Assets"}>
+                  {otherAssets.map((a) => (
+                    <option key={a.assetKey} value={a.assetKey}>
+                      {a.symbol} — {a.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
+            {activeAsset && activeAsset.shieldedBalance > 0n && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ whiteSpace: "nowrap", fontSize: 12, padding: "7px 10px" }}
+                onClick={() => setMinThresholdInput(formatTokenAmount(activeAsset.shieldedBalance, activeAsset.decimals, 6))}
+              >
+                Use live Vault ({formatTokenAmount(activeAsset.shieldedBalance, activeAsset.decimals, 4)} {activeAsset.symbol})
+              </button>
+            )}
           </div>
           <div style={{ display: "flex", gap: 6 }}>
             <input

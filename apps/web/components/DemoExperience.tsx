@@ -27,7 +27,6 @@ import {
   ASSET_KIND,
   AudrenGatewayClient,
   AudrenLedgerState,
-  AudrenSwapRouter,
   AudrenWallet,
   CARD_FLAGS,
   CH_DIR_INIT_TO_RESP,
@@ -40,17 +39,18 @@ import {
   SUITE_2IN_COMPACT,
   SolanaRpcClient,
   TKT_FLAGS,
-  WSOL_MINT,
   assetVaultPda,
   associatedTokenAddress,
   base58Decode,
   buildCreateAtaIdempotentIx,
+  buildSetComputeUnitPriceIx,
   buildSystemTransferIx,
   bytesToBase64,
   bytesToHex,
   cardAtaPda,
   cardPda,
   compileLegacyMessage,
+  compileV1Message,
   computeCardConfigHash,
   computeSpendCtx,
   computeTicketOpenCtx,
@@ -72,7 +72,6 @@ import {
   encodeDefiRecBundle,
   encryptVaultBackup,
   escrowAuthPda,
-  formatTokenAmount,
   generateEd25519Signer,
   hashNoteU64,
   hashNullifier,
@@ -80,7 +79,6 @@ import {
   hexToBytes,
   ixCardPay,
   ixCardReclaim,
-  ixInitCiphertextPage,
   ixInitCompactMemoPage,
   ixInitLeafPage,
   ixInitSpendingCard,
@@ -94,8 +92,8 @@ import {
   leafPagePda,
   maspPoolPda,
   memoPagePda,
-  ctPagePda,
   parseCardAccountNextTap,
+  parseMintAccountData,
   parseStealthDir,
   planProofChunks,
   proofBufPda,
@@ -106,6 +104,7 @@ import {
   selectSpendableNotes,
   sendStealthXwingRandom,
   serializeLegacyTransaction,
+  serializeV1Transaction,
   shortMintLabel,
   stealthDirPda,
   vaultAuthPda,
@@ -113,6 +112,8 @@ import {
   verifyCardSig,
   type AccountMeta,
   type ContactChannel,
+  type GatewayInfo,
+  type GatewayRelayResponse,
   type ProofSuiteId,
   type RecoveredNote,
   type SolanaInstruction,
@@ -143,6 +144,7 @@ import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import {
+  NATIVE_SOL_ASSET_KEY,
   assetIdForToken,
   assetIdKey,
   discoverDynamicAssets,
@@ -203,6 +205,7 @@ export function DemoExperience() {
   const [cluster, setCluster] = useState<ClusterId>("mainnet-beta");
   const [submissionMode, setSubmissionMode] = useState<SubmissionMode>("gateway");
   const [customGatewayUrl, setCustomGatewayUrl] = useState("");
+  const [pendingCustomGatewayUrl, setPendingCustomGatewayUrl] = useState<string | null>(null);
   const [lens, setLens] = useState<PerspectiveLens>("owner");
 
   // Seed & Wallet
@@ -225,14 +228,15 @@ export function DemoExperience() {
   const [discoveredAssets, setDiscoveredAssets] = useState<DiscoveredAsset[]>([]);
   const [customMints, setCustomMints] = useState<string[]>([]);
   const [customMintInput, setCustomMintInput] = useState("");
+  const [showEmptyAssets, setShowEmptyAssets] = useState(false);
   const [stealthRegistered, setStealthRegistered] = useState(false);
 
   // Contact Channels
   const [contactBook, setContactBook] = useState<ContactChannelBook>(() => new ContactChannelBook());
   const incomingChannelsRef = useRef<ContactChannel[]>([]);
 
-  // Active Asset & Form Inputs
-  const [selectedMint, setSelectedMint] = useState<string>(WSOL_MINT);
+  // Active Asset & Form Inputs (keyed by distinct assetKey so Native SOL & SPL WSOL never collide!)
+  const [selectedAssetKey, setSelectedAssetKey] = useState<string>(NATIVE_SOL_ASSET_KEY);
   const [depositAmount, setDepositAmount] = useState("");
   const [sendRecipient, setSendRecipient] = useState("");
   const [sendAmount, setSendAmount] = useState("");
@@ -240,7 +244,7 @@ export function DemoExperience() {
 
   // Spending Card State
   const [cardNonce, setCardNonce] = useState<number>(0);
-  const [cardMint, setCardMint] = useState<string>(WSOL_MINT);
+  const [cardAssetKey, setCardAssetKey] = useState<string>(NATIVE_SOL_ASSET_KEY);
   const [cardFundAmount, setCardFundAmount] = useState("");
   const [cardPayRecipient, setCardPayRecipient] = useState("");
   const [cardPayAmount, setCardPayAmount] = useState("");
@@ -253,7 +257,7 @@ export function DemoExperience() {
   } | null>(null);
 
   // Swap State (Real Jupiter + 0x0D/0x0E Heavy-DeFi Escrow)
-  const [swapOutMint, setSwapOutMint] = useState<string>("");
+  const [swapOutAssetKey, setSwapOutAssetKey] = useState<string>("");
   const [swapAmount, setSwapAmount] = useState("");
   const [swapSlippageBps, setSwapSlippageBps] = useState("100");
   const [swapQuote, setSwapQuote] = useState<{
@@ -295,8 +299,8 @@ export function DemoExperience() {
       if (c === "devnet" || c === "mainnet-beta") setCluster(c);
       const gw = params.get("gateway");
       if (gw && /^https?:\/\//i.test(gw)) {
-        setSubmissionMode("custom");
-        setCustomGatewayUrl(gw);
+        // Never silently hijack relayer fees from an untrusted query parameter — require explicit confirmation!
+        setPendingCustomGatewayUrl(gw.trim());
       }
 
       const storage = getSafeLocalStorage();
@@ -363,7 +367,7 @@ export function DemoExperience() {
   }, [recoveredNotes]);
 
   const assetsWithShielded = useMemo(() => {
-    return discoveredAssets.map((a) => {
+    const mapped = discoveredAssets.map((a) => {
       const aid = assetIdForToken(a.mint, a.isNativeSol);
       return {
         ...a,
@@ -371,15 +375,47 @@ export function DemoExperience() {
         shieldedBalance: shieldedByAssetKey.get(assetIdKey(aid)) ?? 0n,
       };
     });
+    const symbolRank = (a: (typeof mapped)[number]) => {
+      if (a.isNativeSol) return 0;
+      if (a.symbol.includes("…")) return 3;
+      if (!/^[A-Za-z]/.test(a.symbol)) return 2;
+      return 1;
+    };
+    return mapped.sort((a, b) => {
+      const aSh = a.shieldedBalance > 0n ? 1 : 0;
+      const bSh = b.shieldedBalance > 0n ? 1 : 0;
+      if (aSh !== bSh) return bSh - aSh;
+      const aPub = a.publicBalance > 0n ? 1 : 0;
+      const bPub = b.publicBalance > 0n ? 1 : 0;
+      if (aPub !== bPub) return bPub - aPub;
+      const rDiff = symbolRank(a) - symbolRank(b);
+      if (rDiff !== 0) return rDiff;
+      return a.symbol.localeCompare(b.symbol);
+    });
   }, [discoveredAssets, shieldedByAssetKey]);
 
+  const visibleVaultAssets = useMemo(() => {
+    if (showEmptyAssets) return assetsWithShielded;
+    const customSet = new Set(customMints);
+    const nonEmpty = assetsWithShielded.filter(
+      (a) =>
+        a.isNativeSol ||
+        a.shieldedBalance > 0n ||
+        a.publicBalance > 0n ||
+        a.assetKey === selectedAssetKey ||
+        customSet.has(a.mint),
+    );
+    return nonEmpty.length > 0 ? nonEmpty : assetsWithShielded;
+  }, [assetsWithShielded, showEmptyAssets, selectedAssetKey, customMints]);
+  const hiddenEmptyAssetCount = Math.max(0, assetsWithShielded.length - visibleVaultAssets.length);
+
   const activeAsset = useMemo(() => {
-    return assetsWithShielded.find((a) => a.mint === selectedMint) ?? assetsWithShielded[0] ?? null;
-  }, [assetsWithShielded, selectedMint]);
+    return assetsWithShielded.find((a) => a.assetKey === selectedAssetKey) ?? assetsWithShielded[0] ?? null;
+  }, [assetsWithShielded, selectedAssetKey]);
 
   const activeCardAsset = useMemo(() => {
-    return assetsWithShielded.find((a) => a.mint === cardMint) ?? assetsWithShielded[0] ?? null;
-  }, [assetsWithShielded, cardMint]);
+    return assetsWithShielded.find((a) => a.assetKey === cardAssetKey) ?? assetsWithShielded[0] ?? null;
+  }, [assetsWithShielded, cardAssetKey]);
 
   // Silent Auto-Sync: syncs Epoch 0 MASP ledger via pure gMA AND discovers ALL connected-wallet assets!
   const syncAll = useCallback(
@@ -488,16 +524,17 @@ export function DemoExperience() {
     const cPda = cardPda(AUDREN.programId, card.cardId, cfgHash).address;
     const cAta = cardAtaPda(AUDREN.programId, cPda).address;
     try {
-      const [cInfo, balInfo] = await Promise.all([
+      const [cInfo, balInfo, cardRent] = await Promise.all([
         rpc.getAccountInfo(cPda, "confirmed"),
         isSol ? rpc.getBalance(cPda, "confirmed") : rpc.getAccountInfo(cAta, "confirmed"),
+        isSol ? rpc.getMinimumBalanceForRentExemption(288).catch(() => 1_071_200n) : Promise.resolve(0n),
       ]);
       const exists = Boolean(cInfo && cInfo.owner === AUDREN.programId && cInfo.data.length >= 288);
       const chainTap = exists && cInfo ? parseCardAccountNextTap(cInfo.data) : 0;
       const nextTap = Math.max(chainTap, getCardTapFloor(cPda));
       let balance = 0n;
       if (isSol && typeof balInfo === "bigint") {
-        balance = exists && balInfo > 3_000_000n ? balInfo - 3_000_000n : 0n;
+        balance = exists && balInfo > cardRent ? balInfo - cardRent : 0n;
       } else if (!isSol && balInfo && typeof balInfo !== "bigint" && balInfo.data.length >= 72) {
         balance = new DataView(balInfo.data.buffer, balInfo.data.byteOffset, balInfo.data.byteLength).getBigUint64(64, true);
       }
@@ -728,11 +765,75 @@ export function DemoExperience() {
     }
   }
 
+  async function verifyGatewayInfo(client: AudrenGatewayClient): Promise<GatewayInfo> {
+    const info = await client.info();
+    if (info.protocol !== "audren-gateway/v1") {
+      throw new Error(`Gateway returned unsupported protocol "${info.protocol}".`);
+    }
+    if (info.programId !== AUDREN.programId) {
+      throw new Error(`Gateway targets program ${shortMintLabel(info.programId)} instead of ${shortMintLabel(AUDREN.programId)}.`);
+    }
+    if (info.cluster !== cluster) {
+      throw new Error(`Gateway runs on "${info.cluster}", not selected cluster "${cluster}".`);
+    }
+    return info;
+  }
+
+  async function awaitGatewayRelay(
+    client: AudrenGatewayClient,
+    initial: GatewayRelayResponse,
+  ): Promise<{ confirmed: boolean; signatures: string[]; status: "confirmed" | "submitted" | "in_progress" }> {
+    if (initial.status === "confirmed") {
+      return { confirmed: true, signatures: initial.signatures, status: "confirmed" };
+    }
+    if (initial.operationId) {
+      setOpBusy("Waiting for on-chain confirmation via Gateway…");
+      const polled = await client.waitForOperation(initial.operationId, { timeoutMs: 45_000, pollMs: 1_500 });
+      if (polled) {
+        if (polled.status === "failed") {
+          throw new Error(polled.error ?? "Transaction failed on-chain.");
+        }
+        return {
+          confirmed: polled.status === "confirmed",
+          signatures: polled.signatures.length > 0 ? polled.signatures : initial.signatures,
+          status: polled.status,
+        };
+      }
+    }
+    return {
+      confirmed: false,
+      signatures: initial.signatures,
+      status: initial.status,
+    };
+  }
+
+  function buildImtWitnessPair(
+    freshLedger: AudrenLedgerState,
+    nf1: Uint8Array,
+    nf2?: Uint8Array,
+  ): { imtWit1: Uint8Array; imtWit2?: Uint8Array } {
+    const imtWit1 = freshLedger.imt.buildWitness(nf1);
+    if (!nf2) return { imtWit1 };
+    const s1 = nf1[0];
+    const s2 = nf2[0];
+    if (s1 === s2) {
+      const shard = freshLedger.imt.shards[s1];
+      const tempImt = new (freshLedger.imt.constructor as new () => typeof freshLedger.imt)();
+      for (const lf of shard.leaves) {
+        if (lf.val.some((b) => b !== 0)) tempImt.insert(lf.val);
+      }
+      tempImt.insert(nf1);
+      return { imtWit1, imtWit2: tempImt.buildWitness(nf2) };
+    }
+    return { imtWit1, imtWit2: freshLedger.imt.buildWitness(nf2) };
+  }
+
   async function signAndSendWithExtension(
     instructions: SolanaInstruction[],
     callbacks?: {
       onBeforeBroadcast?: (usedSignAndSendOnly: boolean, lastValidBlockHeight?: number) => Promise<void> | void;
       onSignature?: (sig: string, lastValidBlockHeight?: number) => Promise<void> | void;
+      computeUnitLimit?: number;
     },
   ): Promise<string> {
     if (!connectedPubkey) throw new Error("Connect your Solana wallet first.");
@@ -741,25 +842,81 @@ export function DemoExperience() {
       throw new Error("Connected wallet does not expose signTransaction.");
     }
     const bh = await rpc.getLatestBlockhash("confirmed");
-    const compiled = compileLegacyMessage({
-      feePayer: connectedPubkey,
-      recentBlockhash: bh.blockhash,
-      instructions,
-    });
-    const unsignedWire = serializeLegacyTransaction(compiled, [new Uint8Array(64)]);
-    const txShim = { serialize: () => unsignedWire, serializeMessage: () => compiled.messageBytes };
+    const COMPUTE_BUDGET_PID = "ComputeBudget111111111111111111111111111111";
+    const hasCb = instructions.some((ix) => ix.programId === COMPUTE_BUDGET_PID);
+    const prioMicro = cluster === "mainnet-beta" ? 25_000n : 2_000n;
+    let finalInstructions = instructions;
+    let useV1 = false;
+    let unsignedWire: Uint8Array;
+    let messageBytes: Uint8Array;
+
+    const tryCompileLegacy = (ixs: SolanaInstruction[]) => {
+      const c = compileLegacyMessage({ feePayer: connectedPubkey, recentBlockhash: bh.blockhash, instructions: ixs });
+      const w = serializeLegacyTransaction(c, [new Uint8Array(64)]);
+      return { compiled: c, wire: w };
+    };
+
+    try {
+      if (!hasCb) {
+        const withPrio = [buildSetComputeUnitPriceIx(prioMicro), ...instructions];
+        const probe = tryCompileLegacy(withPrio);
+        if (probe.wire.length <= 1_232) {
+          finalInstructions = withPrio;
+        }
+      }
+      const leg = tryCompileLegacy(finalInstructions);
+      if (leg.wire.length <= 1_232) {
+        unsignedWire = leg.wire;
+        messageBytes = leg.compiled.messageBytes;
+      } else {
+        useV1 = true;
+        const v1 = compileV1Message({
+          feePayer: connectedPubkey,
+          recentBlockhash: bh.blockhash,
+          instructions,
+          config: {
+            computeUnitLimit: callbacks?.computeUnitLimit ?? 200_000,
+            priorityFeeLamports: cluster === "mainnet-beta" ? 5_000n : 1_000n,
+          },
+        });
+        unsignedWire = serializeV1Transaction(v1, [new Uint8Array(64)]);
+        messageBytes = v1.messageBytes;
+      }
+    } catch {
+      useV1 = true;
+      const v1 = compileV1Message({
+        feePayer: connectedPubkey,
+        recentBlockhash: bh.blockhash,
+        instructions,
+        config: {
+          computeUnitLimit: callbacks?.computeUnitLimit ?? 200_000,
+          priorityFeeLamports: cluster === "mainnet-beta" ? 5_000n : 1_000n,
+        },
+      });
+      unsignedWire = serializeV1Transaction(v1, [new Uint8Array(64)]);
+      messageBytes = v1.messageBytes;
+    }
+
+    const txShim = { serialize: () => unsignedWire, serializeMessage: () => messageBytes };
     let sig: string;
+    let signedBytes: Uint8Array | null = null;
     if (inj.provider.signTransaction) {
       let signed: { serialize(): Uint8Array };
       try {
         signed = await inj.provider.signTransaction(txShim);
       } catch (signErr) {
+        if (useV1 && !isWalletPromptUserRejection(signErr)) {
+          throw new Error(
+            `This transaction is ${unsignedWire.length} B (Solana Transaction v1 0x81) and your browser wallet extension rejected v1 signing. Your full audpq1… address already works with zero on-chain registration, or submit via SDK/CLI.`,
+          );
+        }
         const tagged = signErr instanceof Error ? signErr : new Error(String(signErr));
         (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
         throw tagged;
       }
+      signedBytes = signed.serialize();
       await callbacks?.onBeforeBroadcast?.(false, bh.lastValidBlockHeight);
-      sig = await rpc.sendRawTransaction(signed.serialize());
+      sig = await rpc.sendRawTransaction(signedBytes);
       await callbacks?.onSignature?.(sig, bh.lastValidBlockHeight);
     } else {
       await callbacks?.onBeforeBroadcast?.(true, bh.lastValidBlockHeight);
@@ -767,6 +924,11 @@ export function DemoExperience() {
         const sent = await inj.provider.signAndSendTransaction!(txShim, { preflightCommitment: "confirmed" });
         sig = sent.signature;
       } catch (err) {
+        if (useV1 && !isWalletPromptUserRejection(err)) {
+          throw new Error(
+            `This transaction is ${unsignedWire.length} B (Solana Transaction v1 0x81) and your browser wallet extension rejected v1 signing. Your full audpq1… address already works with zero on-chain registration, or submit via SDK/CLI.`,
+          );
+        }
         if (isWalletPromptUserRejection(err)) {
           const tagged = err instanceof Error ? err : new Error(String(err));
           (tagged as Error & { __audrenWalletPromptRejected?: boolean }).__audrenWalletPromptRejected = true;
@@ -776,21 +938,49 @@ export function DemoExperience() {
       }
       await callbacks?.onSignature?.(sig, bh.lastValidBlockHeight);
     }
-    await rpc.confirmTransaction(sig, { commitment: "confirmed" });
+    let rebroadcastTimer: ReturnType<typeof setInterval> | null = null;
+    if (signedBytes) {
+      const wire = signedBytes;
+      rebroadcastTimer = setInterval(() => {
+        void rpc.sendRawTransaction(wire, { skipPreflight: true, maxRetries: 0 }).catch(() => {});
+      }, 3_000);
+    }
+    try {
+      await rpc.confirmTransaction(sig, { commitment: "confirmed", timeoutMs: 60_000 });
+    } catch (confErr) {
+      const curHeight = await rpc.getBlockHeight("confirmed").catch(() => 0);
+      if (curHeight > bh.lastValidBlockHeight) {
+        throw new Error(
+          `Transaction blockhash expired while waiting for wallet approval or confirmation (sig ${sig.slice(0, 10)}…). Please submit again now that your wallet is unlocked.`,
+        );
+      }
+      throw confErr;
+    } finally {
+      if (rebroadcastTimer !== null) clearInterval(rebroadcastTimer);
+    }
     return sig;
   }
 
   /**
    * Direct Self-Pay executor (zero gateway needed!): funds an ephemeral local Ed25519 burner with
    * exact SOL for temporary ProofBuf rent + tx fees (protected by `direct-recovery.ts`), uploads chunks
-   * via `0x09 WriteProofChunk`, executes settlement (which auto-closes `ProofBuf` and refunds 100% rent!),
-   * and immediately sweeps all leftover SOL back to the user's connected wallet!
+   * via `0x09 WriteProofChunk` (every V1 tx strictly <= 4,096 B), executes settlement (which auto-closes
+   * `ProofBuf` and refunds 100% rent!), optionally runs post-settlement V1 steps (e.g. `0x0E SettleDefiEscrow`
+   * with `1.4M CU`), and immediately sweeps all leftover SOL back to the user's connected wallet —
+   * including automatic reclaim on any mid-flow failure!
    */
   async function executeDirectSelfPay(params: {
     proofBytes: Uint8Array;
-    buildSettlementIx: (payer: string, proofBufAddr: string | null, proofInline: Uint8Array) => SolanaInstruction;
-    setupIxs?: (payer: string) => SolanaInstruction[];
+    buildSettlementIx: (
+      payer: string,
+      proofBufAddr: string | null,
+      proofInline: Uint8Array,
+    ) => SolanaInstruction | Promise<SolanaInstruction>;
+    setupIxs?: (payer: string) => SolanaInstruction[] | Promise<SolanaInstruction[]>;
+    postSettleSteps?: (payer: string) => Promise<Array<{ instructions: SolanaInstruction[]; computeUnitLimit: number; heapSize?: number; label?: string }>>;
     computeUnitLimit?: number;
+    heapSize?: number;
+    fundLamportsOverride?: bigint;
   }): Promise<string[]> {
     if (!connectedPubkey) throw new Error("Connect your Solana wallet first for Direct Self-Pay.");
     const existing = loadNormalizedDirectBurner(getSafeLocalStorage(), AUDREN.programId);
@@ -801,9 +991,14 @@ export function DemoExperience() {
     const { signer: burner, secretKey64 } = generateEd25519Signer();
     const nonce = BigInt(Date.now());
     const bufAddr = proofBufPda(AUDREN.programId, burner.publicKey, nonce).address;
-    const plan = planProofChunks(params.proofBytes, 4_096, 512);
+    // Chunk payload strictly <= 3,600 B with 0 B inline tail so every 0x09 V1 tx stays <= ~3,890 B (< 4,096 B)
+    // and ProofBuf.total_len equals the exact buffered proof length expected by `program/src/helpers.rs:1633`!
+    const plan = params.proofBytes.length > 0
+      ? planProofChunks(params.proofBytes, 3_600, 0)
+      : { chunks: [], inlineTail: new Uint8Array(0) };
     const needsBuf = plan.chunks.length > 0;
-    const fundLamports = needsBuf ? 65_000_000n : 10_000_000n; // ~0.065 SOL (most is auto-refunded when ProofBuf closes!)
+    const bufTotalLen = params.proofBytes.length - plan.inlineTail.length;
+    const fundLamports = params.fundLamportsOverride ?? (needsBuf ? 70_000_000n : 10_000_000n);
 
     const created = await withDirectBurnerLock(() =>
       createDirectBurnerRecord(
@@ -864,7 +1059,7 @@ export function DemoExperience() {
 
       const sigs: string[] = [fundSig];
       if (params.setupIxs) {
-        const setups = params.setupIxs(burner.publicKey);
+        const setups = await params.setupIxs(burner.publicKey);
         if (setups.length > 0) {
           const s = await rpc.sendAndConfirmV1({
             feePayer: burner,
@@ -883,7 +1078,7 @@ export function DemoExperience() {
               authority: burner.publicKey,
               nonce,
               offset: ch.offset,
-              totalLen: params.proofBytes.length,
+              totalLen: bufTotalLen,
               chunk: ch.data,
             }),
           ],
@@ -892,13 +1087,34 @@ export function DemoExperience() {
         sigs.push(s.signature);
       }
 
-      const settleIx = params.buildSettlementIx(burner.publicKey, needsBuf ? bufAddr : null, plan.inlineTail);
+      const settleIx = await params.buildSettlementIx(burner.publicKey, needsBuf ? bufAddr : null, plan.inlineTail);
       const settleRes = await rpc.sendAndConfirmV1({
         feePayer: burner,
         instructions: [settleIx],
-        config: { computeUnitLimit: params.computeUnitLimit ?? 1_400_000, priorityFeeLamports: 2_000n, heapSize: 262_144 },
+        config: {
+          computeUnitLimit: params.computeUnitLimit ?? 1_400_000,
+          priorityFeeLamports: 2_000n,
+          heapSize: params.heapSize ?? (needsBuf ? 262_144 : undefined),
+        },
       });
       sigs.push(settleRes.signature);
+
+      if (params.postSettleSteps) {
+        const extraSteps = await params.postSettleSteps(burner.publicKey);
+        for (const step of extraSteps) {
+          if (step.label) setOpBusy(step.label);
+          const stepRes = await rpc.sendAndConfirmV1({
+            feePayer: burner,
+            instructions: step.instructions,
+            config: {
+              computeUnitLimit: step.computeUnitLimit,
+              priorityFeeLamports: 2_000n,
+              heapSize: step.heapSize,
+            },
+          });
+          sigs.push(stepRes.signature);
+        }
+      }
 
       // Sweep leftover SOL (including auto-refunded ProofBuf rent!) back to connected wallet
       const reclaimed = await reclaimDirectBurnerOnChain({
@@ -917,6 +1133,32 @@ export function DemoExperience() {
     } catch (err) {
       if ((err as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
         await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getSafeLocalStorage(), curRec, AUDREN.programId));
+        setPendingBurner(null);
+      } else if (curRec.fundingConfirmed) {
+        // Auto-reclaim any open ProofBuf & leftover burner SOL immediately on failure, or surface the recovery banner!
+        try {
+          const recRes = await reclaimDirectBurnerOnChain({
+            rpc,
+            burnerSigner: burner,
+            dst: connectedPubkey,
+            bufferAddress: bufAddr,
+            bufferNonce: nonce,
+            programId: AUDREN.programId,
+          });
+          if (!recRes.bufferOpen && recRes.remainingLamports <= 5_000n) {
+            await withDirectBurnerLock(() => removeDirectBurnerIfMatches(getSafeLocalStorage(), curRec, AUDREN.programId));
+            setPendingBurner(null);
+          } else {
+            setPendingBurner({
+              ...curRec,
+              lamports: recRes.remainingLamports,
+              bufferOpen: recRes.bufferOpen,
+              ticketOpen: false,
+            });
+          }
+        } catch {
+          setPendingBurner({ ...curRec, lamports: null, bufferOpen: needsBuf, ticketOpen: false });
+        }
       }
       throw err;
     }
@@ -995,7 +1237,7 @@ export function DemoExperience() {
     const next = customMints.includes(m) ? customMints : [...customMints, m];
     setCustomMints(next);
     if (!overrideMint) {
-      setSelectedMint(m);
+      setSelectedAssetKey(m);
       setCustomMintInput("");
     }
     await syncAll({ extraMints: next });
@@ -1151,10 +1393,31 @@ export function DemoExperience() {
         ixs.push(ixInitCompactMemoPage({ programId: AUDREN.programId, payer: connectedPubkey, epoch: 0, pageId: memoPageId }));
       }
 
-      const netCredit =
-        !isSol && activeAsset.hasTransferFee && activeAsset.transferFeeBps
-          ? grossAmount - computeToken2022TransferFee(grossAmount, activeAsset.transferFeeBps, activeAsset.transferFeeMax)
-          : grossAmount;
+      let netCredit = grossAmount;
+      if (!isSol && activeAsset.isToken2022) {
+        // Re-read live Token-2022 mint extensions & current Solana epoch right before sealing backup (fail closed!)
+        const [liveMintInfo, liveEpochInfo] = await Promise.all([
+          rpc.getAccountInfo(activeAsset.mint, "confirmed"),
+          rpc.getEpochInfo("confirmed"),
+        ]);
+        if (!liveMintInfo) {
+          throw new Error("Could not read Token-2022 mint state on-chain — aborted before sealing deposit backup.");
+        }
+        const liveParsed = parseMintAccountData(
+          activeAsset.mint,
+          liveMintInfo.owner,
+          liveMintInfo.data,
+          BigInt(liveEpochInfo.epoch),
+        );
+        if (liveParsed.unsupportedReason) {
+          throw new Error(`Token cannot be shielded: ${liveParsed.unsupportedReason}`);
+        }
+        if (liveParsed.hasTransferFee && liveParsed.transferFeeBps) {
+          netCredit = grossAmount - computeToken2022TransferFee(grossAmount, liveParsed.transferFeeBps, liveParsed.transferFeeMax);
+        }
+      } else if (!isSol && activeAsset.hasTransferFee && activeAsset.transferFeeBps) {
+        netCredit = grossAmount - computeToken2022TransferFee(grossAmount, activeAsset.transferFeeBps, activeAsset.transferFeeMax);
+      }
       if (netCredit <= 0n) throw new Error("Net deposit amount after Token-2022 transfer fee must be > 0.");
 
       const sb = sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, netCredit, activeAsset.assetId);
@@ -1232,7 +1495,8 @@ export function DemoExperience() {
 
       const rawRecip = sendRecipient.trim();
       if (opts?.bearerMode) {
-        const created = createBearerClaimLink(new Uint8Array([activeAsset.assetId[0] & 0xff, activeAsset.assetId[1] & 0xff]));
+        const bearerMint = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
+        const created = createBearerClaimLink(bearerMint);
         bobOwnerPk = created.wallet.ownerPk;
         bearerLinkCreated = created.link;
         bearerWalletObj = created.wallet;
@@ -1274,7 +1538,7 @@ export function DemoExperience() {
       let boundRelayer: string | undefined;
       if (gatewayClient) {
         const [gwInfo, q] = await Promise.all([
-          gatewayClient.info(),
+          verifyGatewayInfo(gatewayClient),
           gatewayClient.quote({
             operation: "spend",
             mint: activeAsset.mint,
@@ -1335,7 +1599,7 @@ export function DemoExperience() {
         cmBob = selfBob.cm;
         bobCh44 = { viewTag: selfBob.viewTag, memo44: selfBob.backup44 };
       } else if (existingCh) {
-        existingCh.rotate();
+        // Reuse active Contact Channel epoch (fresh random nonce + 24-bit view tag per payment — no epoch drift!)
         const pay = existingCh.sealPaymentRandom(CH_DIR_INIT_TO_RESP, targetAmt, activeAsset.assetId);
         bobRho = pay.rho;
         cmBob = pay.cm;
@@ -1398,25 +1662,7 @@ export function DemoExperience() {
       });
 
       // Build Depth-30 IMT witness(es) from freshLedger
-      const imtWit1 = freshLedger.imt.buildWitness(proved.nf1);
-      let imtWit2: Uint8Array | undefined;
-      if (n2) {
-        // Non-mutating witness for input #2 (handles same-shard 2-in spends cleanly!)
-        const s1 = proved.nf1[0];
-        const s2 = proved.nf2[0];
-        if (s1 === s2) {
-          const clone = freshLedger.imt.shards[s1];
-          // Clone shard to compute post-nf1 witness
-          const tempImt = new (freshLedger.imt.constructor as new () => typeof freshLedger.imt)();
-          for (const lf of clone.leaves) {
-            if (lf.val.some((b) => b !== 0)) tempImt.insert(lf.val);
-          }
-          tempImt.insert(proved.nf1);
-          imtWit2 = tempImt.buildWitness(proved.nf2);
-        } else {
-          imtWit2 = freshLedger.imt.buildWitness(proved.nf2);
-        }
-      }
+      const { imtWit1, imtWit2 } = buildImtWitnessPair(freshLedger, proved.nf1, n2 ? proved.nf2 : undefined);
 
       const memoPage1 = freshLedger.config.activeMemoPage;
       const ctPage = freshLedger.config.activeCtPage;
@@ -1453,6 +1699,7 @@ export function DemoExperience() {
         });
 
       let sigs: string[];
+      let txConfirmed = true;
       if (gatewayClient && boundRelayer) {
         setOpBusy("Submitting private spend through Gateway…");
         const placeholderBuf = proofBufPda(AUDREN.programId, boundRelayer, 0n).address;
@@ -1470,7 +1717,9 @@ export function DemoExperience() {
           computeUnitLimit: 1_400_000,
           quoteId,
         });
-        sigs = relayed.signatures;
+        const settled = await awaitGatewayRelay(gatewayClient, relayed);
+        sigs = settled.signatures;
+        txConfirmed = settled.confirmed;
       } else {
         setOpBusy("Executing Direct Self-Pay private spend (zero gateway)…");
         sigs = await executeDirectSelfPay({
@@ -1487,11 +1736,15 @@ export function DemoExperience() {
       if (bearerLinkCreated) setGeneratedBearerLink(bearerLinkCreated);
       setSendAmount("");
       setOpSuccess({
-        title: bearerLinkCreated
-          ? `Bearer Claim Link funded (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
-          : `Private payment sent (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`,
+        title: txConfirmed
+          ? bearerLinkCreated
+            ? `Bearer Claim Link funded (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
+            : `Private payment sent (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
+          : `Private payment submitted — awaiting on-chain confirmation`,
         signatures: sigs,
-        detail: `Proved in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B SmallWood+GKR · 0 B setup).`,
+        detail: txConfirmed
+          ? `Proved in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B SmallWood+GKR · 0 B setup).`
+          : `Gateway accepted the proof (${proved.proofBytes.length.toLocaleString()} B); check Solscan or refresh shortly to verify final confirmation.`,
       });
       await syncAll();
     } catch (e) {
@@ -1602,7 +1855,7 @@ export function DemoExperience() {
       let boundRelayer: string | undefined;
       if (gatewayClient) {
         const [gwInfo, q] = await Promise.all([
-          gatewayClient.info(),
+          verifyGatewayInfo(gatewayClient),
           gatewayClient.quote({ operation: "spend", mint: activeCardAsset.mint, hasCompactMemo: true }),
         ]);
         relayerFee = BigInt(q.totalFeeAtomic);
@@ -1614,6 +1867,9 @@ export function DemoExperience() {
       if (!sel.ok) throw new Error("Insufficient shielded Vault balance to fund Card.");
       const n1 = sel.selected[0];
       const n2 = sel.selected.length === 2 ? sel.selected[1] : undefined;
+      if (n2 && !freshLedger.config.allowCompactSuite) {
+        throw new Error("2-in note merge requires compact suite enabled on PoolConfig; fund an amount covered by a single note.");
+      }
       const suiteId: ProofSuiteId = n2 ? SUITE_2IN_COMPACT : freshLedger.config.allowCompactSuite ? SUITE_1IN_COMPACT : SUITE_1IN_UNION;
       const hasChg = sel.change > 0n;
       const chgSb = hasChg ? sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, sel.change, activeCardAsset.assetId) : undefined;
@@ -1653,7 +1909,7 @@ export function DemoExperience() {
         pubTotal: amt + relayerFee,
         pubAsset: activeCardAsset.assetId,
       });
-      const imtWit1 = freshLedger.imt.buildWitness(proved.nf1);
+      const { imtWit1, imtWit2 } = buildImtWitnessPair(freshLedger, proved.nf1, n2 ? proved.nf2 : undefined);
       const buildIx = (payer: string, buf: string | null, inline: Uint8Array) =>
         ixSpendMasp({
           programId: AUDREN.programId,
@@ -1665,6 +1921,7 @@ export function DemoExperience() {
           liveNfCount: freshLedger.pool.nfCount,
           nf1: proved.nf1,
           imtWit1,
+          nf2: n2 && imtWit2 ? { nf: proved.nf2, imtWit: imtWit2 } : undefined,
           cmChg,
           pubAmount: amt,
           relayerFee,
@@ -1682,6 +1939,7 @@ export function DemoExperience() {
         });
 
       let sigs: string[];
+      let txConfirmed = true;
       if (gatewayClient && boundRelayer) {
         const placeholderBuf = proofBufPda(AUDREN.programId, boundRelayer, 0n).address;
         const settleIx = buildIx(boundRelayer, placeholderBuf, new Uint8Array(0));
@@ -1697,15 +1955,21 @@ export function DemoExperience() {
           computeUnitLimit: 1_400_000,
           quoteId,
         });
-        sigs = res.signatures;
+        const settled = await awaitGatewayRelay(gatewayClient, res);
+        sigs = settled.signatures;
+        txConfirmed = settled.confirmed;
       } else {
         sigs = await executeDirectSelfPay({ proofBytes: proved.proofBytes, buildSettlementIx: buildIx, computeUnitLimit: 1_400_000 });
       }
       setCardFundAmount("");
       setOpSuccess({
-        title: `Loaded ${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol} onto Spending Card`,
+        title: txConfirmed
+          ? `Loaded ${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol} onto Spending Card`
+          : `Card funding submitted — awaiting on-chain confirmation`,
         signatures: sigs,
-        detail: "Funded unlinkably from your Shielded Vault.",
+        detail: txConfirmed
+          ? "Funded unlinkably from your Shielded Vault."
+          : "Gateway accepted the proof; check Solscan or refresh shortly to confirm final arrival.",
       });
       await Promise.all([syncAll(), refreshCardInfo()]);
     } catch (e) {
@@ -1735,10 +1999,9 @@ export function DemoExperience() {
       let fee = 0n;
       let feeDest: string | undefined;
       let quoteId: string | undefined;
-      const flags = CARD_FLAGS.BIND_PAYER;
       if (gatewayClient) {
         const [gwInfo, q] = await Promise.all([
-          gatewayClient.info(),
+          verifyGatewayInfo(gatewayClient),
           gatewayClient.quote({ operation: "card_pay", mint: activeCardAsset.mint, createRecipientAta: !ctx.isSol }),
         ]);
         payer = gwInfo.feePayer;
@@ -1747,38 +2010,42 @@ export function DemoExperience() {
         quoteId = q.quoteId;
       }
       if (!payer) throw new Error("Connect wallet or select a Gateway to pay Solana base fee.");
-
-      const { leafIdx, proof } = await ctx.card.signTapPersisted({
-        cardPda: ctx.cPda,
-        recipient: recipientDest,
-        relayer: feeDest ?? payer,
-        amount: amt,
-        fee,
-        flags,
-        expirySlot,
-        persistNextTap: (nextTap) => setCardTapFloor(ctx.cPda, nextTap),
-      });
-
-      const payIx = ixCardPay({
-        programId: AUDREN.programId,
-        payer,
-        cardPda: ctx.cPda,
-        assetKind: ctx.assetKind,
-        cardAta: ctx.isSol ? undefined : ctx.cAta,
-        mint: ctx.isSol ? undefined : activeCardAsset.mint,
-        tokenProg: ctx.isSol ? undefined : activeCardAsset.tokenProgram,
-        recipient: recipientDest,
-        feeDest,
-        flags,
-        leafIdx,
-        amount: amt,
-        fee,
-        expirySlot,
-        proof,
-      });
+      // Per program/src/card.rs:260, BIND_PAYER cannot be combined with fee > 0!
+      const flags = fee > 0n ? 0 : CARD_FLAGS.BIND_PAYER;
 
       let sigs: string[];
+      let txConfirmed = true;
+      let usedLeafIdx = ctx.card.nextTap;
+
       if (gatewayClient) {
+        const { leafIdx, proof } = await ctx.card.signTapPersisted({
+          cardPda: ctx.cPda,
+          recipient: recipientDest,
+          relayer: fee > 0n ? feeDest! : payer,
+          amount: amt,
+          fee,
+          flags,
+          expirySlot,
+          persistNextTap: (nextTap) => setCardTapFloor(ctx.cPda, nextTap),
+        });
+        usedLeafIdx = leafIdx;
+        const payIx = ixCardPay({
+          programId: AUDREN.programId,
+          payer,
+          cardPda: ctx.cPda,
+          assetKind: ctx.assetKind,
+          cardAta: ctx.isSol ? undefined : ctx.cAta,
+          mint: ctx.isSol ? undefined : activeCardAsset.mint,
+          tokenProg: ctx.isSol ? undefined : activeCardAsset.tokenProgram,
+          recipient: recipientDest,
+          feeDest,
+          flags,
+          leafIdx,
+          amount: amt,
+          fee,
+          expirySlot,
+          proof,
+        });
         const res = await gatewayClient.relayCard({
           operationId: createOperationId("cardpay"),
           instructionBase64: bytesToBase64(payIx.data),
@@ -1789,31 +2056,94 @@ export function DemoExperience() {
             : [{ owner: recipOwner, mint: activeCardAsset.mint, tokenProgram: activeCardAsset.tokenProgram }],
           quoteId,
         });
-        sigs = res.signatures;
+        const settled = await awaitGatewayRelay(gatewayClient, res);
+        sigs = settled.signatures;
+        txConfirmed = settled.confirmed;
+      } else if (ctx.isSol) {
+        // Native SOL CardPay is 1,161 B <= 1,232 B Legacy — executes directly via wallet extension in 1 TX!
+        const { leafIdx, proof } = await ctx.card.signTapPersisted({
+          cardPda: ctx.cPda,
+          recipient: recipientDest,
+          relayer: payer,
+          amount: amt,
+          fee: 0n,
+          flags: CARD_FLAGS.BIND_PAYER,
+          expirySlot,
+          persistNextTap: (nextTap) => setCardTapFloor(ctx.cPda, nextTap),
+        });
+        usedLeafIdx = leafIdx;
+        const payIx = ixCardPay({
+          programId: AUDREN.programId,
+          payer,
+          cardPda: ctx.cPda,
+          assetKind: ctx.assetKind,
+          recipient: recipientDest,
+          flags: CARD_FLAGS.BIND_PAYER,
+          leafIdx,
+          amount: amt,
+          fee: 0n,
+          expirySlot,
+          proof,
+        });
+        sigs = [await signAndSendWithExtension([payIx])];
       } else {
-        sigs = [];
-        if (!ctx.isSol) {
-          const existingAta = await rpc.getAccountInfo(recipientDest, "confirmed");
-          if (!existingAta) {
-            sigs.push(
-              await signAndSendWithExtension([
+        // Direct (zero-gateway) SPL / Token-2022 CardPay is 1,260 B (> 1,232 B Legacy):
+        // execute via Transaction v1 (0x81) burner AFTER funding & ATA check so no WOTS+ leaf is ever burned on failure!
+        const existingAta = await rpc.getAccountInfo(recipientDest, "confirmed");
+        sigs = await executeDirectSelfPay({
+          proofBytes: new Uint8Array(0),
+          fundLamportsOverride: existingAta ? 5_000_000n : 10_000_000n,
+          computeUnitLimit: 140_000,
+          setupIxs: existingAta
+            ? undefined
+            : (burnerPayer) => [
                 buildCreateAtaIdempotentIx({
-                  payer: connectedPubkey!,
+                  payer: burnerPayer,
                   owner: recipOwner,
                   mint: activeCardAsset.mint,
                   tokenProgramId: activeCardAsset.tokenProgram,
                 }).instruction,
-              ]),
-            );
-          }
-        }
-        sigs.push(await signAndSendWithExtension([payIx]));
+              ],
+          buildSettlementIx: async (burnerPayer) => {
+            const { leafIdx, proof } = await ctx.card.signTapPersisted({
+              cardPda: ctx.cPda,
+              recipient: recipientDest,
+              relayer: burnerPayer,
+              amount: amt,
+              fee: 0n,
+              flags: CARD_FLAGS.BIND_PAYER,
+              expirySlot,
+              persistNextTap: (nextTap) => setCardTapFloor(ctx.cPda, nextTap),
+            });
+            usedLeafIdx = leafIdx;
+            return ixCardPay({
+              programId: AUDREN.programId,
+              payer: burnerPayer,
+              cardPda: ctx.cPda,
+              assetKind: ctx.assetKind,
+              cardAta: ctx.cAta,
+              mint: activeCardAsset.mint,
+              tokenProg: activeCardAsset.tokenProgram,
+              recipient: recipientDest,
+              flags: CARD_FLAGS.BIND_PAYER,
+              leafIdx,
+              amount: amt,
+              fee: 0n,
+              expirySlot,
+              proof,
+            });
+          },
+        });
       }
       setCardPayAmount("");
       setOpSuccess({
-        title: `1-TX Card Tap #${leafIdx + 1} paid (${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol})`,
+        title: txConfirmed
+          ? `1-TX Card Tap #${usedLeafIdx + 1} paid (${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol})`
+          : `Card Tap #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`,
         signatures: sigs,
-        detail: "Zero permanent nullifier rent · WOTS+ one-time signature verified on-chain.",
+        detail: txConfirmed
+          ? "Zero permanent nullifier rent · WOTS+ one-time signature verified on-chain."
+          : "Gateway accepted the tap; check Solscan or refresh shortly to verify final confirmation.",
       });
       await refreshCardInfo();
     } catch (e) {
@@ -1865,9 +2195,12 @@ export function DemoExperience() {
 
   async function handleQuoteJupiterSwap() {
     if (!activeAsset) return;
-    const dstMint = swapOutMint.trim() || assetsWithShielded.find((a) => a.mint !== activeAsset.mint)?.mint || "";
+    const dstAsset =
+      assetsWithShielded.find((a) => a.assetKey === swapOutAssetKey && !a.isNativeSol) ??
+      assetsWithShielded.find((a) => a.assetKey !== activeAsset.assetKey && !a.isNativeSol && a.mint !== activeAsset.mint);
+    const dstMint = dstAsset?.mint ?? "";
     if (!isValidSolanaPubkey(dstMint) || dstMint === activeAsset.mint) {
-      setOpError("Select a different output mint to quote a private swap.");
+      setOpError("Select a different SPL / Token-2022 output asset (e.g. USDC or WSOL) to quote a private swap.");
       return;
     }
     setQuotingSwap(true);
@@ -1888,7 +2221,7 @@ export function DemoExperience() {
         priceImpactPct: data.priceImpactPct ?? "0",
         rawQuote: data as Record<string, unknown>,
       });
-      if (!swapOutMint) setSwapOutMint(dstMint);
+      if (!swapOutAssetKey && dstAsset) setSwapOutAssetKey(dstAsset.assetKey);
     } catch (e) {
       setOpError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1906,11 +2239,10 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     try {
-      const dstMint = swapOutMint.trim();
-      const dstAsset = assetsWithShielded.find((a) => a.mint === dstMint);
-      if (!dstAsset) throw new Error("Add the output mint first so its Token program & decimals are verified on-chain.");
+      const dstAsset = assetsWithShielded.find((a) => a.assetKey === swapOutAssetKey);
+      if (!dstAsset) throw new Error("Select or add an output SPL / Token-2022 mint first.");
       if (activeAsset.isNativeSol || dstAsset.isNativeSol) {
-        throw new Error("Private DeFi Escrow swaps operate on SPL & Token-2022 mints (shield WSOL SPL or any SPL/Token-2022 token).");
+        throw new Error("Private DeFi Escrow swaps operate on SPL & Token-2022 mints (select WSOL SPL instead of Native SOL).");
       }
 
       const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed", verifyTouchedShards: true });
@@ -1920,6 +2252,9 @@ export function DemoExperience() {
 
       const n1 = sel.selected[0];
       const n2 = sel.selected.length === 2 ? sel.selected[1] : undefined;
+      if (n2 && !freshLedger.config.allowCompactSuite) {
+        throw new Error("2-in note merge requires compact suite enabled on PoolConfig.");
+      }
       const suiteId: ProofSuiteId = n2 ? SUITE_2IN_COMPACT : freshLedger.config.allowCompactSuite ? SUITE_1IN_COMPACT : SUITE_1IN_UNION;
       const nf1 = digestToBytes(hashNullifier(n1.ephemSpendSk ?? wallet.spendSk, n1.rho, n1.globalPos));
       const escAuth = escrowAuthPda(AUDREN.programId, 0, nf1).address;
@@ -2009,10 +2344,12 @@ export function DemoExperience() {
         pubTotal: swapQuote.inAmount,
         pubAsset: activeAsset.assetId,
       });
-      const imtWit1 = freshLedger.imt.buildWitness(proved.nf1);
+      const { imtWit1, imtWit2 } = buildImtWitnessPair(freshLedger, proved.nf1, n2 ? proved.nf2 : undefined);
 
+      // Run BOTH 0x0D OpenDefiEscrow AND 0x0E SettleDefiEscrow (V1 0x81, 1.4M CU, up to 4,096 B!) in one burner session!
       const sigs = await executeDirectSelfPay({
         proofBytes: proved.proofBytes,
+        fundLamportsOverride: 80_000_000n,
         setupIxs: (payer) => [
           buildCreateAtaIdempotentIx({ payer, owner: escAuth, mint: activeAsset.mint, tokenProgramId: activeAsset.tokenProgram }).instruction,
           buildCreateAtaIdempotentIx({ payer, owner: escAuth, mint: dstAsset.mint, tokenProgramId: dstAsset.tokenProgram }).instruction,
@@ -2028,6 +2365,7 @@ export function DemoExperience() {
             liveNfCount: freshLedger.pool.nfCount,
             nf1: proved.nf1,
             imtWit1,
+            nf2: n2 && imtWit2 ? { nf: proved.nf2, imtWit: imtWit2 } : undefined,
             cmChg,
             sb44,
             swapInAmount: swapQuote.inAmount,
@@ -2050,35 +2388,40 @@ export function DemoExperience() {
             proofBuf: buf ? { address: buf, autoClose: true } : undefined,
             proofInline: inline,
           }),
+        postSettleSteps: async (burnerPayer) => {
+          const postOpen = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" });
+          const settleIx = ixSettleDefiEscrow({
+            programId: AUDREN.programId,
+            payer: burnerPayer,
+            epoch: 0,
+            nf1: proved.nf1,
+            srcAssetId: activeAsset.assetId,
+            srcMint: activeAsset.mint,
+            srcTokProg: activeAsset.tokenProgram,
+            escrowSrcAta: escSrcAta,
+            escrowDstAta: escDstAta,
+            dstAssetId: dstAsset.assetId,
+            dstMint: dstAsset.mint,
+            dstTokProg: dstAsset.tokenProgram,
+            liveNextSeq: postOpen.pool.nextSeq,
+            refundLeftover: true,
+            memoPage1: postOpen.config.activeMemoPage,
+            executeRouter: { routerProg, routerAccs, routerIxData },
+          });
+          return [
+            {
+              label: "Settling Jupiter swap & re-shielding output privately (0x0E SettleDefiEscrow, 1.4M CU V1)…",
+              instructions: [settleIx],
+              computeUnitLimit: 1_400_000,
+            },
+          ];
+        },
       });
-
-      // Step 2: SettleDefiEscrow (0x0E) — executes Jupiter CPI with ~1.33M CU free & re-shields output privately!
-      setOpBusy("Settling Jupiter swap & re-shielding output privately (0x0E SettleDefiEscrow)…");
-      const postOpen = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" });
-      const settleIx = ixSettleDefiEscrow({
-        programId: AUDREN.programId,
-        payer: connectedPubkey!,
-        epoch: 0,
-        nf1: proved.nf1,
-        srcAssetId: activeAsset.assetId,
-        srcMint: activeAsset.mint,
-        srcTokProg: activeAsset.tokenProgram,
-        escrowSrcAta: escSrcAta,
-        escrowDstAta: escDstAta,
-        dstAssetId: dstAsset.assetId,
-        dstMint: dstAsset.mint,
-        dstTokProg: dstAsset.tokenProgram,
-        liveNextSeq: postOpen.pool.nextSeq,
-        refundLeftover: true,
-        memoPage1: postOpen.config.activeMemoPage,
-        executeRouter: { routerProg, routerAccs, routerIxData },
-      });
-      const settleSig = await signAndSendWithExtension([settleIx]);
       setSwapQuote(null);
       setSwapAmount("");
       setOpSuccess({
         title: `Private DeFi Swap settled (${activeAsset.symbol} → ${dstAsset.symbol})`,
-        signatures: [...sigs, settleSig],
+        signatures: sigs,
         detail: "Output note re-shielded directly to an unlinkable ephemeral key recoverable from your seed.",
       });
       await syncAll();
@@ -2118,7 +2461,7 @@ export function DemoExperience() {
 
       let boundRelayer: string | undefined;
       if (gatewayClient) {
-        const info = await gatewayClient.info();
+        const info = await verifyGatewayInfo(gatewayClient);
         boundRelayer = info.feePayer;
       }
 
@@ -2173,6 +2516,9 @@ export function DemoExperience() {
 
       const n1 = plan.plan.selection.selected[0];
       const n2 = plan.plan.selection.selected.length === 2 ? plan.plan.selection.selected[1] : undefined;
+      if (n2 && !freshLedger.config.allowCompactSuite) {
+        throw new Error("2-in note merge requires compact suite enabled on PoolConfig.");
+      }
       const suiteId: ProofSuiteId = n2 ? SUITE_2IN_COMPACT : freshLedger.config.allowCompactSuite ? SUITE_1IN_COMPACT : SUITE_1IN_UNION;
       const hasChg = plan.privateChange > 0n;
       const chgSb = hasChg ? sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, plan.privateChange, activeAsset.assetId) : undefined;
@@ -2217,7 +2563,7 @@ export function DemoExperience() {
         pubAsset: activeAsset.assetId,
       });
 
-      const imtWit1 = freshLedger.imt.buildWitness(proved.nf1);
+      const { imtWit1, imtWit2 } = buildImtWitnessPair(freshLedger, proved.nf1, n2 ? proved.nf2 : undefined);
       const buildIx = (payer: string, buf: string | null, inline: Uint8Array) =>
         ixSpendMasp({
           programId: AUDREN.programId,
@@ -2229,6 +2575,7 @@ export function DemoExperience() {
           liveNfCount: freshLedger.pool.nfCount,
           nf1: proved.nf1,
           imtWit1,
+          nf2: n2 && imtWit2 ? { nf: proved.nf2, imtWit: imtWit2 } : undefined,
           cmChg,
           pubAmount: plan.pubOut,
           relayerFee: plan.feeAmt,
@@ -2246,6 +2593,7 @@ export function DemoExperience() {
         });
 
       let sigs: string[];
+      let txConfirmed = true;
       if (gatewayClient && boundRelayer) {
         setOpBusy("Relaying withdrawal through Gateway…");
         const placeholderBuf = proofBufPda(AUDREN.programId, boundRelayer, 0n).address;
@@ -2263,7 +2611,9 @@ export function DemoExperience() {
           ensureAtas: isSol ? undefined : [{ owner: dstOwner, mint: activeAsset.mint, tokenProgram: activeAsset.tokenProgram }],
           quoteId: plan.quote?.quoteId,
         });
-        sigs = res.signatures;
+        const settled = await awaitGatewayRelay(gatewayClient, res);
+        sigs = settled.signatures;
+        txConfirmed = settled.confirmed;
       } else {
         setOpBusy("Executing Direct Self-Pay withdrawal (zero gateway)…");
         sigs = await executeDirectSelfPay({
@@ -2278,11 +2628,15 @@ export function DemoExperience() {
 
       setExitAmount("");
       setOpSuccess({
-        title: `Withdrew ${formatCompactBalance(plan.recipientNet, activeAsset.decimals, 6)} ${activeAsset.symbol}`,
+        title: txConfirmed
+          ? `Withdrew ${formatCompactBalance(plan.recipientNet, activeAsset.decimals, 6)} ${activeAsset.symbol}`
+          : `Withdrawal submitted — awaiting on-chain confirmation`,
         signatures: sigs,
-        detail: hasChg
-          ? `Remaining ${formatCompactBalance(plan.privateChange, activeAsset.decimals, 6)} ${activeAsset.symbol} stayed privately in your Vault.`
-          : "Full public exit confirmed (zero private change).",
+        detail: txConfirmed
+          ? hasChg
+            ? `Remaining ${formatCompactBalance(plan.privateChange, activeAsset.decimals, 6)} ${activeAsset.symbol} stayed privately in your Vault.`
+            : "Full public exit confirmed (zero private change)."
+          : "Gateway accepted the withdrawal; check Solscan or refresh shortly to verify final confirmation.",
       });
       await syncAll();
     } catch (e) {
@@ -2291,11 +2645,6 @@ export function DemoExperience() {
       setOpBusy(null);
     }
   }
-
-  // Keep AudrenSwapRouter referenced for TypeScript ergonomics / future multi-aggregator UI hooks
-  void AudrenSwapRouter;
-  void ixInitCiphertextPage;
-  void ctPagePda;
 
   function switchMode(next: AppMode) {
     setMode(next);
@@ -2396,6 +2745,7 @@ export function DemoExperience() {
           ) : mode === "permissions" ? (
             <DemoPermissionsView
               cluster={cluster}
+              rpc={rpc}
               wallet={wallet}
               ledger={ledger}
               shieldedNotes={recoveredNotes}
@@ -2504,6 +2854,51 @@ export function DemoExperience() {
                 </div>
               </div>
 
+              {/* Explicit confirmation banner for untrusted ?gateway= URL parameter */}
+              {pendingCustomGatewayUrl && (
+                <div
+                  style={{
+                    padding: "12px 16px",
+                    borderRadius: 8,
+                    border: "1.5px solid #c97a16",
+                    background: "rgba(201, 122, 22, 0.08)",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: 13,
+                  }}
+                >
+                  <div>
+                    <strong>Custom gateway link detected:</strong>{" "}
+                    <code>{pendingCustomGatewayUrl}</code>. Confirm before routing relayer fees through a third-party gateway.
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn-ink"
+                      style={{ fontSize: 12 }}
+                      onClick={() => {
+                        setCustomGatewayUrl(pendingCustomGatewayUrl);
+                        setSubmissionMode("custom");
+                        setPendingCustomGatewayUrl(null);
+                      }}
+                    >
+                      Use custom gateway
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12 }}
+                      onClick={() => setPendingCustomGatewayUrl(null)}
+                    >
+                      Keep default
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Pending Direct Self-Pay Burner Recovery Banner */}
               {pendingBurner && (
                 <div
@@ -2540,18 +2935,28 @@ export function DemoExperience() {
               {/* Shielded Balances + Shareable Address + Seed Backup Strip */}
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16 }}>
                 <div style={{ background: "var(--paper)", border: "1px solid var(--rule)", borderRadius: 8, padding: 18 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
                     <strong style={{ fontSize: 14 }}>Your assets (public wallet &amp; private vault)</strong>
-                    <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Discovered dynamically</span>
+                    {hiddenEmptyAssetCount > 0 || showEmptyAssets ? (
+                      <button
+                        type="button"
+                        onClick={() => setShowEmptyAssets((v) => !v)}
+                        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--accent)", textDecoration: "underline" }}
+                      >
+                        {showEmptyAssets ? "Hide empty" : `Show empty (${hiddenEmptyAssetCount})`}
+                      </button>
+                    ) : (
+                      <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Discovered dynamically</span>
+                    )}
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190, overflowY: "auto" }}>
-                    {assetsWithShielded.map((a) => {
-                      const active = activeAsset?.mint === a.mint;
+                    {visibleVaultAssets.map((a) => {
+                      const active = activeAsset?.assetKey === a.assetKey;
                       return (
                         <button
-                          key={a.mint}
+                          key={a.assetKey}
                           type="button"
-                          onClick={() => setSelectedMint(a.mint)}
+                          onClick={() => setSelectedAssetKey(a.assetKey)}
                           style={{
                             display: "flex",
                             justifyContent: "space-between",
@@ -2852,12 +3257,12 @@ export function DemoExperience() {
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
                       <select
                         aria-label="Spending Card asset"
-                        value={activeCardAsset.mint}
-                        onChange={(e) => setCardMint(e.target.value)}
+                        value={activeCardAsset.assetKey}
+                        onChange={(e) => setCardAssetKey(e.target.value)}
                         style={{ ...INPUT_STYLE, width: "auto", minWidth: 200, fontFamily: "var(--font-mono)", fontSize: 12.5 }}
                       >
                         {assetsWithShielded.map((a) => (
-                          <option key={a.mint} value={a.mint}>
+                          <option key={a.assetKey} value={a.assetKey}>
                             {a.symbol} {a.isToken2022 ? "(Token-2022)" : a.isNativeSol ? "(Native)" : "(SPL)"}
                           </option>
                         ))}
@@ -2964,18 +3369,18 @@ export function DemoExperience() {
                       <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
                         <span>Output asset</span>
                         <select
-                          value={swapOutMint}
+                          value={swapOutAssetKey}
                           onChange={(e) => {
-                            setSwapOutMint(e.target.value);
+                            setSwapOutAssetKey(e.target.value);
                             setSwapQuote(null);
                           }}
                           style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12.5 }}
                         >
                           <option value="">Choose output mint…</option>
                           {assetsWithShielded
-                            .filter((a) => a.mint !== activeAsset.mint)
+                            .filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint)
                             .map((a) => (
-                              <option key={a.mint} value={a.mint}>
+                              <option key={a.assetKey} value={a.assetKey}>
                                 {a.symbol} ({shortMintLabel(a.mint)})
                               </option>
                             ))}

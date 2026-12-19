@@ -259,7 +259,7 @@ export async function fetchLiveGatewayPricing(opts?: {
         postQuote({ operation: "exit", mint }),
         postQuote({ operation: "spend", mint, hasXwing: false, hasCompactMemo: true }),
         postQuote({ operation: "spend", mint, hasXwing: true, hasCompactMemo: true }),
-        postQuote({ operation: "defi", mint }),
+        postQuote({ operation: "swap", mint }),
       ]);
 
       const cardPayUsdc = normalizeQuote("card_pay", cardPayRaw);

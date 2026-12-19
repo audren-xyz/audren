@@ -1481,7 +1481,7 @@ export class SolanaRpcClient {
 
   async sendRawTransaction(
     wireBytes: Uint8Array,
-    opts?: { skipPreflight?: boolean; preflightCommitment?: "processed" | "confirmed" | "finalized" },
+    opts?: { skipPreflight?: boolean; preflightCommitment?: "processed" | "confirmed" | "finalized"; maxRetries?: number },
   ): Promise<string> {
     return this.call<string>("sendTransaction", [
       bytesToBase64(wireBytes),
@@ -1489,7 +1489,7 @@ export class SolanaRpcClient {
         encoding: "base64",
         skipPreflight: opts?.skipPreflight ?? false,
         preflightCommitment: opts?.preflightCommitment ?? "confirmed",
-        maxRetries: 5,
+        maxRetries: opts?.maxRetries ?? 5,
       },
     ]);
   }
@@ -1534,6 +1534,8 @@ export class SolanaRpcClient {
     maxWireSize?: number;
     maxAccountLocks?: number;
     skipPreflight?: boolean;
+    commitment?: "confirmed" | "finalized";
+    timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
     const { wireBytes } = buildAndSignV1Transaction({
@@ -1546,7 +1548,10 @@ export class SolanaRpcClient {
       maxAccountLocks: params.maxAccountLocks,
     });
     const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
-    const conf = await this.confirmTransaction(signature, { commitment: "confirmed" });
+    const conf = await this.confirmTransaction(signature, {
+      commitment: params.commitment ?? "confirmed",
+      timeoutMs: params.timeoutMs,
+    });
     return { signature, slot: conf.slot, wireBytes };
   }
 
@@ -1559,6 +1564,8 @@ export class SolanaRpcClient {
     maxWireSize?: number;
     maxAccountLocks?: number;
     skipPreflight?: boolean;
+    commitment?: "confirmed" | "finalized";
+    timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
     const { wireBytes } = buildAndSignV2Transaction({
@@ -1571,7 +1578,10 @@ export class SolanaRpcClient {
       maxAccountLocks: params.maxAccountLocks,
     });
     const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
-    const conf = await this.confirmTransaction(signature, { commitment: "confirmed" });
+    const conf = await this.confirmTransaction(signature, {
+      commitment: params.commitment ?? "confirmed",
+      timeoutMs: params.timeoutMs,
+    });
     return { signature, slot: conf.slot, wireBytes };
   }
 
@@ -1580,6 +1590,8 @@ export class SolanaRpcClient {
     extraSigners?: Ed25519Signer[];
     instructions: SolanaInstruction[];
     skipPreflight?: boolean;
+    commitment?: "confirmed" | "finalized";
+    timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
     const { wireBytes } = buildAndSignLegacyTransaction({
@@ -1589,7 +1601,10 @@ export class SolanaRpcClient {
       instructions: params.instructions,
     });
     const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
-    const conf = await this.confirmTransaction(signature, { commitment: "confirmed" });
+    const conf = await this.confirmTransaction(signature, {
+      commitment: params.commitment ?? "confirmed",
+      timeoutMs: params.timeoutMs,
+    });
     return { signature, slot: conf.slot, wireBytes };
   }
 }

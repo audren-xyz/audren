@@ -18,7 +18,7 @@
 - [Compare](https://audren.xyz/compare/): Side-by-side comparison of Public Solana, Centralized Exchanges, Classical Curve Privacy Pools, Multi-TX STARKs, and Audren.
 - [Developers & SDKs](https://audren.xyz/developers/): Quickstarts for TypeScript, Rust, Swift, Kotlin, `#![no_std]` Solana Program CPI, and raw zero-SDK Solana integration.
 - [Protocol Architecture](https://audren.xyz/architecture/): Complete technical specification, quantum posture matrix, all 14 account layouts, all 18 instructions (`0x01..=0x12`), and empirical LiteSVM compute profile.
-- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database, zero-buffer-lockup Cloudflare Workers (`168.06 KiB`, `SIMD-0759` `ML-DSA-44` ready) or Node 22+ Gateways.
+- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database, zero-buffer-lockup Cloudflare Workers (`207.66 KiB`, `SIMD-0759` `ML-DSA-44` ready) or Node 22+ Gateways.
 - [FAQ](https://audren.xyz/faq/): Plain-language answers on costs, seed vs encrypted-backup recovery, post-quantum security, DeFi, Proof Permissions, pause rules, and Gateways.
 - [Privacy & Network Metadata](https://audren.xyz/privacy/): Transparent disclosure of browser storage, RPC/Gateway visibility across all execution modes, and hosted site telemetry.
 - [Terms & Artifact Register](https://audren.xyz/terms/): Apache-2.0 open-source license, pre-audit notice, and verified binary/WASM digests.
@@ -51,8 +51,8 @@
 
 - [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.14.2`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. `O(1)` forest, `NullifierPage` pure-`gMA` IMT sync, adaptive `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` `ML-DSA-44` signers, rotatable Contact Channels, Bearer Claim Links, WOTS+ SPL/Token-2022 Spending Cards & Proof Permissions).
-- [Gateway Core (`@audren-xyz/gateway-core@1.6.1`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, dynamic SPL & Token-2022 Vault+Card relay).
+- [TypeScript SDK (`@audren-xyz/sdk@1.14.3`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. `O(1)` forest, `NullifierPage` pure-`gMA` IMT sync, adaptive `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` `ML-DSA-44` signers, rotatable Contact Channels, Bearer Claim Links, WOTS+ SPL/Token-2022 Spending Cards & Proof Permissions).
+- [Gateway Core (`@audren-xyz/gateway-core@1.6.2`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, dynamic SPL & Token-2022 Vault+Card relay).
 - [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.3.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 
 ## Source Repositories

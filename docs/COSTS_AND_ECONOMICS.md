@@ -11,7 +11,7 @@ All figures below are empirically measured against `audren.so` in LiteSVM 0.18.3
 | `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,257,516 CU` | `5` | `2` | `2` | **`$0` nullifier PDA rent**; amortized page rent (~`0.00024 SOL` repeat / `~0.008 SOL` w/ first-contact X-Wing) |
 | `0x04 SpendMasp` (`SUITE_1IN_COMPACT`, worst-case `act_d = 30`) | `935,368 CU` | `4` | `2` | **`1`** | Same amortized page rent |
 | `0x04 SpendMasp` (`SUITE_2IN_COMPACT`, worst-case `act_d = 30`) | `1,214,426 CU` | `4` | `2` | `2` | Same amortized page rent |
-| `0x0D` + `0x0E` Heavy-DeFi Ticket | `~1.26M` + `72,642 CU` (`1,327,358 CU` free for DEX!) | `5–6` | `3` | `2–3` | `DefiTicket` (`512 B`) refunded on settle/timeout |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket | `944k–1,258k` + `66.8k–72.6k CU` (`~1.33M CU` free for DEX!) | `5–6` | `3` | `2–3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
 | `0x11 CardReclaim` (`576 B` cold-seed) | `~45,000 CU` | `1` | `1` | `1` | Refunds card & `card_ata` rent (leaves `16 B` `AUDRCDCL` tombstone) |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | Off-chain (`0` on-chain CU) | **`0`** | **`0`** | **`0`** | **`0 lamports`** |
 
@@ -22,7 +22,7 @@ Instead of allocating a permanent `~0.001 SOL` PDA per spent nullifier, Audren i
 ## 3. Repeat Contact-Channel Savings (`1,155 B` -> `44 B`)
 
 - **First contact to `@bob`:** Appends `1,155 B` X-Wing mail into `CiphertextPage` (`9,600 B`, 8 mails/page) and establishes a symmetric Contact Channel automatically.
-- **Every subsequent payment to `@bob`:** Uses only a `44 B` memo in `CompactMemoPage` (`10,240 B`, 159 memos/page) — cutting per-payment page rent by **> 85%** while keeping forward-secure key rotation and `24-bit` view tags (`99.999994%` skip rate).
+- **Every subsequent payment to `@bob`:** Uses only a `44 B` memo in `CompactMemoPage` (`8,256 B`, `128` memos/page) — cutting per-payment page rent by **> 85%** while keeping forward-secure key rotation and `24-bit` view tags (`99.999994%` skip rate).
 
 ## 4. Everyday Micropayments via Spending Cards
 

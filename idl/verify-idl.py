@@ -274,6 +274,12 @@ def check_no_legacy_branding() -> list[str]:
         "v8.3",
         "LMS_H10",
         "AUD3",
+        "audren_pq1_",
+        "AUDQ",
+        "pending-verifiable-release",
+        "16-shard",
+        "16 sharded",
+        "One of 16 shards",
     )
     skip_dirs = {".git", "target", "node_modules", ".next", "out", "dist", "build", ".gradle", ".build"}
     for p in ROOT.rglob("*"):

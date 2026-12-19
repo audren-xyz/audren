@@ -20,11 +20,11 @@ const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: "dex",
     tab: "DEX swap",
-    stops: ["Shared escrow", "DEX route"],
-    stopNotes: ["One of 16 shards", "Jupiter live · other DEX SDK templates"],
+    stops: ["One-time escrow", "DEX route"],
+    stopNotes: ["Per-nullifier PDA", "Jupiter live · other DEX SDK templates"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "A swap moves 100 USDC through a shared escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
+      "A swap moves 100 USDC through a one-time per-nullifier escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
   },
   {
     id: "card-swap",
@@ -38,26 +38,26 @@ const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: "lend",
     tab: "Lending",
-    stops: ["Shared escrow", "Kamino Lending"],
-    stopNotes: ["Executes the supply", "Kamino Lending (SDK template)"],
+    stops: ["One-time escrow", "Kamino Lending"],
+    stopNotes: ["Per-nullifier PDA", "Kamino Lending (SDK template)"],
     chips: ["private note", "100 USDC", "cUSDC", "private note"],
     caption:
-      "Illustrative SDK integration template: supply USDC to Kamino Lending via shared escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC (verify full withdraw lifecycle before production).",
+      "Illustrative SDK integration template: supply USDC to Kamino Lending via a one-time per-nullifier escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC (verify full withdraw lifecycle before production).",
   },
   {
     id: "vault",
     tab: "Yield vault",
-    stops: ["Shared escrow", "Kamino Vault"],
-    stopNotes: ["Executes the deposit", "Kamino Vault (SDK template)"],
+    stops: ["One-time escrow", "Kamino Vault"],
+    stopNotes: ["Per-nullifier PDA", "Kamino Vault (SDK template)"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
-      "Illustrative SDK integration template: deposit into a Kamino yield vault through the escrow shard and receive yield-bearing vault shares inside a shielded note (verify full withdraw lifecycle before production).",
+      "Illustrative SDK integration template: deposit into a Kamino yield vault through a one-time escrow PDA and receive yield-bearing vault shares inside a shielded note (verify full withdraw lifecycle before production).",
   },
   {
     id: "stake",
     tab: "Liquid staking",
-    stops: ["Shared escrow", "LST route"],
-    stopNotes: ["Executes the swap", "SOL → JitoSOL"],
+    stops: ["One-time escrow", "LST route"],
+    stopNotes: ["Per-nullifier PDA", "SOL → JitoSOL"],
     chips: ["private note", "2 SOL", "JitoSOL", "private note"],
     caption:
       "Swap privately into liquid staking tokens like JitoSOL without ever exposing your primary funding wallet to the DEX router.",
@@ -65,8 +65,8 @@ const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: "lp",
     tab: "JLP token",
-    stops: ["Shared escrow", "JLP route"],
-    stopNotes: ["Executes the trade", "Buys or sells JLP"],
+    stops: ["One-time escrow", "JLP route"],
+    stopNotes: ["Per-nullifier PDA", "Buys or sells JLP"],
     chips: ["private note", "100 USDC", "JLP", "private note"],
     caption:
       "Acquire or exit Jupiter JLP through supported aggregator routes with strict on-chain slippage enforcement without exposing your funding wallet to the router (traded amounts, tokens, and timing remain public on Solana and can still create correlation risks).",

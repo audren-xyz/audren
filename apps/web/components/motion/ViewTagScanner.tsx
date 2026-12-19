@@ -53,7 +53,7 @@ export function ViewTagScanner() {
     <div ref={ref} className={h.scanner}>
       <div className={h.scanGridWrap}>
         <div className={h.scanGridHead}>
-          <span>CompactMemoPage · 10,240 B · 24-bit view tags</span>
+          <span>CompactMemoPage · 8,256 B (128 entries) · 24-bit view tags</span>
           <span className={h.scanLegend}>
             <span aria-hidden="true" data-kind="skip" /> skipped <span aria-hidden="true" data-kind="hit" />{" "}
             {step >= 3 ? "verified" : "candidate"}

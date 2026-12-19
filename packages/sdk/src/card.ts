@@ -455,8 +455,16 @@ export class PqSpendingCard {
     return proof;
   }
 
-  /** Persist-before-release `0x0F CardPay` signer (`persistNextTap` runs BEFORE any WOTS+ bytes are computed). */
-  async signTapPersisted(params: {
+  private _signQueue: Promise<unknown> = Promise.resolve();
+
+  private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this._signQueue.then(fn, fn);
+    this._signQueue = next.catch(() => {});
+    return next;
+  }
+
+  /** Persist-before-release `0x0F CardPay` signer (`persistNextTap` runs BEFORE any WOTS+ bytes are computed, serialized against concurrent calls). */
+  signTapPersisted(params: {
     cardPda: string | Uint8Array;
     leafIdx?: number;
     recipient: string | Uint8Array;
@@ -468,30 +476,32 @@ export class PqSpendingCard {
     rand16?: Uint8Array;
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
-    const leafIdx = params.leafIdx ?? this._nextTap;
-    if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
-      throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
-    }
-    const newNext = leafIdx + 1;
-    await params.persistNextTap(newNext);
-    this._nextTap = newNext;
-    const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
-    const digits = wotsMsgDigits(
-      pubkeyBytes(params.cardPda),
-      leafIdx,
-      params.expirySlot,
-      rand16,
-      pubkeyBytes(params.recipient),
-      pubkeyBytes(params.relayer),
-      params.amount,
-      params.fee,
-      params.flags,
-    );
-    return { leafIdx, proof: this.computeProofForDigits(leafIdx, rand16, digits) };
+    return this.runSerialized(async () => {
+      const leafIdx = params.leafIdx ?? this._nextTap;
+      if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
+        throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
+      }
+      const newNext = leafIdx + 1;
+      await params.persistNextTap(newNext);
+      this._nextTap = newNext;
+      const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
+      const digits = wotsMsgDigits(
+        pubkeyBytes(params.cardPda),
+        leafIdx,
+        params.expirySlot,
+        rand16,
+        pubkeyBytes(params.recipient),
+        pubkeyBytes(params.relayer),
+        params.amount,
+        params.fee,
+        params.flags,
+      );
+      return { leafIdx, proof: this.computeProofForDigits(leafIdx, rand16, digits) };
+    });
   }
 
-  /** Persist-before-release `0x12 CardSwap` signer (`persistNextTap` runs BEFORE any WOTS+ bytes are computed). */
-  async signSwapPersisted(params: {
+  /** Persist-before-release `0x12 CardSwap` signer (`persistNextTap` runs BEFORE any WOTS+ bytes are computed, serialized against concurrent calls). */
+  signSwapPersisted(params: {
     cardPda: string | Uint8Array;
     leafIdx?: number;
     dstAta: string | Uint8Array;
@@ -506,29 +516,31 @@ export class PqSpendingCard {
     rand16?: Uint8Array;
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
-    const leafIdx = params.leafIdx ?? this._nextTap;
-    if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
-      throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
-    }
-    const newNext = leafIdx + 1;
-    await params.persistNextTap(newNext);
-    this._nextTap = newNext;
-    const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
-    const digits = wotsSwapDigits(
-      pubkeyBytes(params.cardPda),
-      leafIdx,
-      params.expirySlot,
-      rand16,
-      pubkeyBytes(params.dstAta),
-      pubkeyBytes(params.routerProg),
-      pubkeyBytes(params.boundPayer),
-      params.maxIn,
-      params.minOut,
-      params.flags,
-      params.routerIxHash,
-      params.routerAccsHash,
-    );
-    return { leafIdx, proof: this.computeProofForDigits(leafIdx, rand16, digits) };
+    return this.runSerialized(async () => {
+      const leafIdx = params.leafIdx ?? this._nextTap;
+      if (leafIdx < this._nextTap || leafIdx >= CARD_MAX_TAPS) {
+        throw new Error(`Card tap index ${leafIdx} already used or exhausted (nextTap=${this._nextTap})`);
+      }
+      const newNext = leafIdx + 1;
+      await params.persistNextTap(newNext);
+      this._nextTap = newNext;
+      const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
+      const digits = wotsSwapDigits(
+        pubkeyBytes(params.cardPda),
+        leafIdx,
+        params.expirySlot,
+        rand16,
+        pubkeyBytes(params.dstAta),
+        pubkeyBytes(params.routerProg),
+        pubkeyBytes(params.boundPayer),
+        params.maxIn,
+        params.minOut,
+        params.flags,
+        params.routerIxHash,
+        params.routerAccsHash,
+      );
+      return { leafIdx, proof: this.computeProofForDigits(leafIdx, rand16, digits) };
+    });
   }
 
   /**

@@ -19,13 +19,15 @@ Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curve
 | `SUITE_1IN_COMPACT` (governance-gated express) | `2` | `~11.4 KB` | `935,368 CU` | `4 TX` | `2 TX` | **`1 TX`** |
 | `SUITE_2IN_COMPACT` (2-in/2-out merge) | `4` | `~14.1 KB` | `1,214,426 CU` | `4 TX` | `2 TX` | `2 TX` |
 
+> **Compute Budget Note:** All ZK settlement instructions (`0x04`, `0x05`, `0x0D`) require a **`256 KiB` (`262,144 B`) heap frame** (via Tx v1 `heapSize` or `ComputeBudget::RequestHeapFrame`) and a `1,400,000` CU limit.
+
 ## 3. `$0` Per-Spend Nullifier Rent & Pure-`gMA` Zero-Indexer Recovery
 
 - **Nullifiers:** `256`-shard Depth-30 SHA-256 Indexed Merkle Tree (`AUDRIM30`, `ImtShard`) eliminates permanent per-spend nullifier PDA rent (`0 lamports` per spend).
 - **Zero-Indexer `gMA` Pages:** Four sequential on-chain page families let any wallet reconstruct the entire Forest, all 256 IMT shards, and every balance using only `getMultipleAccounts` (`gMA`) and a 32-byte seed:
   - `LeafPage` (`AUDRLFP1`, `["audren_leaf", epoch, page_id]`, `8,256 B`, 256 commitments/page)
   - `NullifierPage` (`AUDRNFP1`, `["audren_nfp", epoch, page_id]`, `8,256 B`, 256 spent nullifiers/page, lazy-auto-initialized)
-  - `CompactMemoPage` (`AUDRMEM1`, `["audren_memo", epoch, page_id]`, `10,240 B`, `44 B` SelfBackup & Contact Channel memos with `24-bit` view tags skipping `99.999994%` of unrelated memos)
+  - `CompactMemoPage` (`AUDRMEM1`, `["audren_memo", epoch, page_id]`, `8,256 B`, `128 × 64 B` entries carrying `44 B` SelfBackup & Contact Channel memos with `24-bit` view tags skipping `99.999994%` of unrelated memos)
   - `CiphertextPage` (`AUDRCTP1`, `["audren_ct", epoch, page_id]`, `9,600 B`, `1,155 B` first-contact hybrid PQ X-Wing mails)
 
 ## 4. Everyday Spending Cards, Private DeFi CPI & Proof Permissions

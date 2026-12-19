@@ -43,12 +43,17 @@ export interface BrowserWalletProvider {
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
 }
 
+export const NATIVE_SOL_ASSET_KEY = "native:SOL";
+
 export interface DiscoveredAsset extends TokenDescriptor {
+  /** Distinct UI key: `"native:SOL"` for Native SOL, or Base58 mint pubkey for SPL/Token-2022 (incl. SPL WSOL). */
+  assetKey: string;
   publicBalance: bigint;
   isNativeSol?: boolean;
   hasTransferFee?: boolean;
   transferFeeBps?: number;
   transferFeeMax?: bigint;
+  transferFeeEpochUnknown?: boolean;
   unsupportedReason?: string;
 }
 
@@ -208,9 +213,9 @@ export async function discoverDynamicAssets(params: {
   extraMints?: readonly string[];
 }): Promise<DiscoveredAsset[]> {
   const { rpc, cluster, walletAddress, extraMints = [] } = params;
-  const byMint = new Map<string, DiscoveredAsset>();
+  const byKey = new Map<string, DiscoveredAsset>();
 
-  // 1. Native SOL entry (real balance if connected, 0n otherwise)
+  // 1. Native SOL entry (real balance if connected, 0n otherwise) — keyed separately from SPL WSOL!
   let solBalance = 0n;
   if (walletAddress) {
     try {
@@ -219,7 +224,8 @@ export async function discoverDynamicAssets(params: {
       solBalance = 0n;
     }
   }
-  byMint.set(WSOL_MINT, {
+  byKey.set(NATIVE_SOL_ASSET_KEY, {
+    assetKey: NATIVE_SOL_ASSET_KEY,
     mint: WSOL_MINT,
     symbol: "SOL",
     name: "Native Solana",
@@ -233,7 +239,7 @@ export async function discoverDynamicAssets(params: {
     publicBalance: solBalance,
   });
 
-  // 2. Discover EVERY Classic SPL and Token-2022 account held by the connected wallet!
+  // 2. Discover EVERY Classic SPL and Token-2022 account held by the connected wallet (including SPL WSOL!)
   const discoveredMintBalances = new Map<string, { balance: bigint; tokenProgram: string }>();
   if (walletAddress) {
     const fetchProgramTokens = async (tokenProgram: string) => {
@@ -267,18 +273,18 @@ export async function discoverDynamicAssets(params: {
     ]);
   }
 
-  // 3. Collect all mints to resolve metadata for: wallet-held mints + custom extra mints + cluster well-known fallback
+  // 3. Collect all mints to resolve metadata for: wallet-held mints (incl. WSOL SPL!) + custom extra mints + cluster catalog
   const wellKnown = getWellKnownTokens(cluster);
   const mintsToInspect = new Set<string>();
   for (const m of discoveredMintBalances.keys()) {
-    if (m !== WSOL_MINT) mintsToInspect.add(m);
+    mintsToInspect.add(m);
   }
   for (const m of extraMints) {
-    if (m && m !== WSOL_MINT && isValidSolanaPubkey(m)) mintsToInspect.add(m);
+    if (m && isValidSolanaPubkey(m)) mintsToInspect.add(m);
   }
-  // If wallet holds no SPL tokens yet (or disconnected), still offer well-known cluster tokens dynamically from SDK catalog
+  // Offer well-known cluster tokens dynamically from SDK catalog (including WSOL SPL for DeFi escrow swaps!)
   for (const wk of wellKnown) {
-    if (wk.mint !== WSOL_MINT) mintsToInspect.add(wk.mint);
+    mintsToInspect.add(wk.mint);
   }
 
   const mintList = Array.from(mintsToInspect);
@@ -287,31 +293,42 @@ export async function discoverDynamicAssets(params: {
       const [mintInfos, metaInfos, epochInfo] = await Promise.all([
         rpc.getMultipleAccountsRich(mintList, "confirmed"),
         rpc.getMultipleAccountsRich(mintList.map((m) => deriveMetaplexMetadataPda(m)), "confirmed").catch(() => mintList.map(() => null)),
-        rpc.getEpochInfo("confirmed").catch(() => ({ epoch: 0 })),
+        rpc.getEpochInfo("confirmed").catch(() => null),
       ]);
+      const currentEpoch = epochInfo ? BigInt(epochInfo.epoch) : undefined;
       for (let i = 0; i < mintList.length; i++) {
         const mint = mintList[i];
         const info = mintInfos[i];
         const metaInfo = metaInfos[i];
         const wk = lookupWellKnownToken(mint, cluster);
         const balRec = discoveredMintBalances.get(mint);
+        const isWsolSpl = mint === WSOL_MINT;
         if (!info) {
           if (wk) {
-            byMint.set(mint, { ...wk, publicBalance: balRec?.balance ?? 0n });
+            byKey.set(mint, {
+              ...wk,
+              assetKey: mint,
+              symbol: isWsolSpl ? "WSOL" : wk.symbol,
+              name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
+              isNativeSol: false,
+              publicBalance: balRec?.balance ?? 0n,
+            });
           }
           continue;
         }
-        const parsed = parseMintAccountData(mint, info.owner, info.data, BigInt(epochInfo.epoch ?? 0));
+        const parsed = parseMintAccountData(mint, info.owner, info.data, currentEpoch);
         const metaplex = metaInfo?.data ? parseMetaplexMetadataAccount(metaInfo.data) : null;
-        const symbol = parsed.embeddedSymbol || metaplex?.symbol || wk?.symbol || shortMintLabel(mint);
-        const name = parsed.embeddedName || metaplex?.name || wk?.name || `Token ${shortMintLabel(mint)}`;
-        byMint.set(mint, {
+        const symbol = isWsolSpl ? "WSOL" : (parsed.embeddedSymbol || metaplex?.symbol || wk?.symbol || shortMintLabel(mint));
+        const name = isWsolSpl ? "Wrapped SOL (SPL)" : (parsed.embeddedName || metaplex?.name || wk?.name || `Token ${shortMintLabel(mint)}`);
+        byKey.set(mint, {
+          assetKey: mint,
           mint,
           symbol,
           name,
           decimals: parsed.decimals,
           tokenProgram: info.owner,
           isToken2022: parsed.isToken2022,
+          isNativeSol: false,
           verified: Boolean(wk),
           shortMint: shortMintLabel(mint),
           isCardSupported: !parsed.unsupportedReason,
@@ -319,35 +336,33 @@ export async function discoverDynamicAssets(params: {
           hasTransferFee: parsed.hasTransferFee,
           transferFeeBps: parsed.transferFeeBps,
           transferFeeMax: parsed.transferFeeMax,
+          transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
           unsupportedReason: parsed.unsupportedReason,
         });
       }
     } catch {
       for (const wk of wellKnown) {
-        if (!byMint.has(wk.mint)) {
-          byMint.set(wk.mint, { ...wk, publicBalance: discoveredMintBalances.get(wk.mint)?.balance ?? 0n });
+        const isWsolSpl = wk.mint === WSOL_MINT;
+        if (!byKey.has(wk.mint)) {
+          byKey.set(wk.mint, {
+            ...wk,
+            assetKey: wk.mint,
+            symbol: isWsolSpl ? "WSOL" : wk.symbol,
+            name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
+            isNativeSol: false,
+            publicBalance: discoveredMintBalances.get(wk.mint)?.balance ?? 0n,
+          });
         }
       }
     }
   }
 
-  // Sort: wallet-held positive balances FIRST (Native SOL first if positive, then highest balance), then remaining catalog
-  return Array.from(byMint.values()).sort((a, b) => {
+  // Sort: wallet-held positive balances FIRST (Native SOL first if positive, then named symbols), then remaining catalog
+  return Array.from(byKey.values()).sort((a, b) => {
     const aHas = a.publicBalance > 0n ? 1 : 0;
     const bHas = b.publicBalance > 0n ? 1 : 0;
     if (aHas !== bHas) return bHas - aHas;
     if (a.isNativeSol !== b.isNativeSol) return a.isNativeSol ? -1 : 1;
     return a.symbol.localeCompare(b.symbol);
   });
-}
-
-/**
- * Wrap a serialized v0/v1/legacy transaction into the object interface Phantom/Solflare expect for `signTransaction` / `signAndSendTransaction`.
- */
-export function makeBrowserSignableTx(serializedBytes: Uint8Array): { serialize(): Uint8Array } {
-  // Phantom/Solflare accept a VersionedTransaction-compatible shape or legacy Transaction.
-  // If we load @solana/web3.js or build standard wire, we construct a clean wrapper or use direct sign.
-  return {
-    serialize: () => serializedBytes,
-  };
 }

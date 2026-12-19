@@ -22,6 +22,7 @@ import {
   SUITE_2IN_COMPACT,
   SYSTEM_PROGRAM_ID,
   TKT_FLAGS,
+  TOKEN_2022_PROGRAM_ID,
   VIEW_TAG_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
@@ -662,12 +663,12 @@ export function ixExecViaEscrowMasp(p: {
     { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAuthPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: false },
     { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
-    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? (p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
     { pubkey: escAuth.address, isSigner: false, isWritable: false },
     { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
     { pubkey: p.escrowDstAta, isSigner: false, isWritable: true },
-    { pubkey: p.dstMint, isSigner: false, isWritable: Boolean(p.dstMintWritable) },
+    { pubkey: p.dstMint, isSigner: false, isWritable: p.dstMintWritable ?? (p.dstTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
     { pubkey: p.routerProg, isSigner: false, isWritable: false },
     ...p.routerAccs,
@@ -1047,14 +1048,14 @@ export function ixSettleDefiEscrow(p: {
     { pubkey: defiTicketPda(pid, p.epoch, p.nf1).address, isSigner: false, isWritable: true },
     { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
-    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? (p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
     { pubkey: escrowAuthPda(pid, p.epoch, p.nf1).address, isSigner: false, isWritable: false },
     { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
     { pubkey: p.escrowDstAta, isSigner: false, isWritable: true },
     { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
     { pubkey: vaultAtaPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
-    { pubkey: p.dstMint, isSigner: false, isWritable: Boolean(p.dstMintWritable) },
+    { pubkey: p.dstMint, isSigner: false, isWritable: p.dstMintWritable ?? (p.dstTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
     { pubkey: leafPagePda(pid, p.epoch, lp1).address, isSigner: false, isWritable: true },
     { pubkey: memoPagePda(pid, p.epoch, p.memoPage1).address, isSigner: false, isWritable: true },
@@ -1111,7 +1112,7 @@ export function ixCardPay(p: {
   if (p.assetKind !== ASSET_KIND.NATIVE_SOL) {
     keys.push(
       { pubkey: p.cardAta!, isSigner: false, isWritable: true },
-      { pubkey: p.mint!, isSigner: false, isWritable: Boolean(p.mintWritable) },
+      { pubkey: p.mint!, isSigner: false, isWritable: p.mintWritable ?? ((p.flags & 1) !== 0 && p.tokenProg === TOKEN_2022_PROGRAM_ID) },
       { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
     );
   }
@@ -1177,7 +1178,7 @@ export function ixCardReclaim(p: {
   if (p.assetKind !== ASSET_KIND.NATIVE_SOL) {
     keys.push(
       { pubkey: p.cardAta!, isSigner: false, isWritable: true },
-      { pubkey: p.mint!, isSigner: false, isWritable: Boolean(p.mintWritable) },
+      { pubkey: p.mint!, isSigner: false, isWritable: p.mintWritable ?? (p.tokenProg === TOKEN_2022_PROGRAM_ID) },
       { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
     );
   }
@@ -1217,7 +1218,7 @@ export function ixCardSwap(p: {
     { pubkey: p.cardPda, isSigner: false, isWritable: true },
     { pubkey: p.cardAta, isSigner: false, isWritable: true },
     { pubkey: p.dstAta, isSigner: false, isWritable: true },
-    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcMint, isSigner: false, isWritable: p.srcMintWritable ?? ((p.flags & 1) !== 0 && p.srcTokProg === TOKEN_2022_PROGRAM_ID) },
     { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
     { pubkey: p.dstMint, isSigner: false, isWritable: false },
     { pubkey: p.dstTokProg, isSigner: false, isWritable: false },

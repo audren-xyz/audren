@@ -82,7 +82,7 @@ export default function PrivacyPage() {
                   </li>
                   <li>
                     <strong>Spending Card, Deposits, Exits &amp; DeFi:</strong> Spending Card checkouts (amount, token,
-                    Card PDA, merchant), Deposits, Full Exits, and DeFi escrow swaps (escrow shard, router, tokens,
+                    Card PDA, merchant), Deposits, Full Exits, and DeFi escrow swaps (one-time escrow PDA, router, tokens,
                     amounts) are public on Solana. Even when cryptographic linkage is hidden, timing and exact-amount
                     patterns can still correlate adjacent actions.
                   </li>

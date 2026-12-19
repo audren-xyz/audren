@@ -45,11 +45,19 @@ jobs:
           cat /tmp/elf-info.json
           python3 idl/verify-idl.py --skip-elf-check --require-elf program/target/deploy/audren.so
           COMMIT="$(git rev-parse HEAD)"
+          echo "BUILT_COMMIT=${COMMIT}" >> "$GITHUB_ENV"
           python3 - "$COMMIT" /tmp/elf-info.json <<'PY'
-          import datetime, json, pathlib, sys
+          import datetime, json, pathlib, re, sys
           commit = sys.argv[1]
           info = json.loads(pathlib.Path(sys.argv[2]).read_text())
           base_image = "solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd"
+          proto = pathlib.Path("apps/web/lib/protocol.ts").read_text(encoding="utf-8")
+          m_sha = re.search(r'programSha256:\s*"([0-9a-f]{64})"', proto)
+          m_exec = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
+          if m_sha and m_sha.group(1) != info["elf_sha256"]:
+              sys.exit(f"Built ELF SHA-256 ({info['elf_sha256']}) != pinned protocol.ts ({m_sha.group(1)})")
+          if m_exec and m_exec.group(1) != info["executable_hash"]:
+              sys.exit(f"Built ELF executable hash ({info['executable_hash']}) != pinned protocol.ts ({m_exec.group(1)})")
           meta = {
               "head_commit": commit,
               "elf_bytes": info["elf_bytes"],
@@ -77,8 +85,6 @@ jobs:
               f"| **`solana-verify` Executable Hash** | `{info['executable_hash']}` |\n"
               f"| **Base Image** | `{base_image}` |\n"
           )
-          with open(pathlib.Path(sys.argv[0]).parent if False else "/dev/null", "w"):
-              pass
           print(summary)
           PY
           {
@@ -90,7 +96,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: audren-verifiable-sbf-${{ github.sha }}
+          name: audren-verifiable-sbf-${{ env.BUILT_COMMIT }}
           path: |
             program/target/deploy/audren.so
             program/target/deploy/audren.so.sha256

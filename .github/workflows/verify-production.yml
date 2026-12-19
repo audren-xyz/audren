@@ -52,8 +52,7 @@ jobs:
           if not m_pid:
               sys.exit("programId not found in apps/web/lib/protocol.ts")
           if not (m_hash and m_commit):
-              print("OtterSec parity check pending Commit 2 promotion (verifiedCommit/programExecutableHash not yet pinned).")
-              sys.exit(0)
+              sys.exit("programExecutableHash and verifiedCommit MUST be pinned in apps/web/lib/protocol.ts")
           pid = m_pid.group(1)
           url = f"https://verify.osec.io/status/{pid}"
           with urllib.request.urlopen(url, timeout=20) as r:
@@ -70,8 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           if ! grep -q 'programMetadataPublished: true' apps/web/lib/protocol.ts; then
-            echo "On-chain Program Metadata parity check pending Commit 2 promotion."
-            exit 0
+            echo "::error::programMetadataPublished must be true in apps/web/lib/protocol.ts"
+            exit 1
           fi
           PROGRAM_ID="AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De"
           for pair in "mainnet|https://api.mainnet-beta.solana.com" "devnet|https://api.devnet.solana.com"; do

@@ -61,7 +61,7 @@ jobs:
           fi
           python3 scripts/build-sbf.py --check-elf target/deploy/audren.so
           python3 idl/verify-idl.py --require-elf target/deploy/audren.so
-      - name: Build WASM prover (Linux x86_64) & verify byte-for-bit proof-output parity against canonical mirror
+      - name: Build WASM prover (Linux x86_64) & verify cross-suite prove/verify parity against canonical mirror
         run: |
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
           CARGO_INCREMENTAL=0 RUSTFLAGS="--remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=$(pwd)=/audren" \

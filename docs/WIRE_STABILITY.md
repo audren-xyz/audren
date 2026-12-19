@@ -1,23 +1,23 @@
 # Wire Stability, Account Layouts & Transaction Budgets
 
-Single source of truth: `crates/audren-core/src/lib.rs`, enforced byte-for-byte by `python3 idl/verify-idl.py` across Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), Rust, TypeScript (`@audren-xyz/sdk@1.14.2`), Swift, and Kotlin.
+Single source of truth: `crates/audren-core/src/lib.rs`, enforced byte-for-byte by `python3 idl/verify-idl.py` across Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), Rust, TypeScript (`@audren-xyz/sdk@1.14.3`), Swift, and Kotlin.
 
 ## 1. Account Layouts (14 Canonical `AUDR*` Magics)
 
 | Account | Magic | PDA Seed | Exact Size |
 |---|---|---|---:|
 | `PoolConfig` | `AUDRCFG1` | `["audren_cfg", epoch]` | `256 B` |
-| `MaspPool` | `AUDRMSP1` | `["audren_masp", epoch]` | `8,448 B` |
+| `MaspPool` | `AUDRMSP1` | `["audren_masp", epoch]` | `8,432 B` (`next_seq` @ `16..20`, `nf_count` @ `32..36`) |
 | `RootHistory` | `AUDRHST1` | `["audren_hist", epoch]` | `10,048 B` |
 | `ImtShard` | `AUDRIM30` | `["audren_imt", epoch, shard_u8]` | `1,056 B` |
-| `AssetVault` | `AUDRVLT1` | `["audren_avlt", epoch, asset_id_8b]` | `256 B` |
-| `LeafPage` | `AUDRLFP1` | `["audren_leaf", epoch, page_id]` | `8,256 B` |
-| `NullifierPage` | `AUDRNFP1` | `["audren_nfp", epoch, page_id]` | `8,256 B` |
-| `CompactMemoPage` | `AUDRMEM1` | `["audren_memo", epoch, page_id]` | `10,240 B` |
-| `CiphertextPage` | `AUDRCTP1` | `["audren_ct", epoch, page_id]` | `9,600 B` |
-| `StealthDir` | `AUDRSDR1` | `["audren_sdir", owner_32b]` | `1,344 B` |
-| `ProofBuf` | `AUDRPBF1` | `["audren_pbuf", authority_32b, nonce_u64]` | `48 + proof_len` B (auto-closed!) |
-| `DefiTicket` | `AUDRTKT1` | `["audren_dtkt", epoch, nf1_32b]` | `512 B` (closed on settle/refund) |
+| `AssetVault` | `AUDRVLT1` | `["audren_avlt", epoch, asset_id_8b]` | `224 B` |
+| `LeafPage` | `AUDRLFP1` | `["audren_leaf", epoch, page_id]` | `8,256 B` (`256` leaves) |
+| `NullifierPage` | `AUDRNFP1` | `["audren_nfp", epoch, page_id]` | `8,256 B` (`256` nullifiers) |
+| `CompactMemoPage` | `AUDRMEM1` | `["audren_memo", epoch, page_id]` | `8,256 B` (`128 × 64 B` entries) |
+| `CiphertextPage` | `AUDRCTP1` | `["audren_ct", epoch, page_id]` | `9,600 B` (`8 × 1,155 B` mails) |
+| `StealthDir` | `AUDRSDR1` | `["audren_sdir", owner_32b]` | `1,296 B` |
+| `ProofBuf` | `AUDRPBF1` | `["audren_pbuf", authority_32b, nonce_u64]` | `48 + proof_len` B (`<= 32 KiB` cap, auto-closed!) |
+| `DefiTicket` | `AUDRTKT1` | `["audren_dtkt", epoch, nf1_32b]` | `480 B` (closed on settle/refund) |
 | `SpendingCard` | `AUDRCRD1` | `["audren_crd", card_id_32b, cfg_hash_32b]` | `288 B` |
 | `CardClosedTombstone` | `AUDRCDCL` | Same PDA as `SpendingCard` after `0x11` | `16 B` (permanent) |
 
@@ -44,4 +44,5 @@ Additional canonical signer/custody PDA seeds (no custom header):
 
 - Instruction tags `0x01..=0x12` and error codes `7101..=7144` are frozen for `PROTOCOL_VERSION = 1`.
 - Unrecognized instruction tags fail closed with `BadInstruction (7101)`.
+- **Mandatory `256 KiB` Heap Frame for ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` MUST request a **`262,144 B` (`256 KiB`) heap frame** (`heapSize: 262_144` in Solana Tx v1 `0x81` / v2 `0x82` config, or `ComputeBudget::RequestHeapFrame(262_144)`) plus `computeUnitLimit: 1_400_000`.
 - Ephemeral `ProofBuf` PDAs are created per proof by `0x09 WriteProofChunk` and automatically closed back to the fee-payer on `0x04`/`0x05`/`0x0D` (`AUTO_CLOSE_PROOF`), requiring **zero persistent relayer buffer lockup**.

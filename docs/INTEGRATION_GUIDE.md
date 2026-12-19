@@ -1,10 +1,10 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.14.2`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.14.3`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.14.2`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.14.3`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -52,22 +52,38 @@ const depositIx = ixDepositMasp({
 
 ```ts
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
-import { SUITE_1IN_UNION, computeSpendDomainCtx } from "@audren-xyz/sdk";
+import { SPEND_FLAGS, SUITE_1IN_UNION, computeSpendCtx } from "@audren-xyz/sdk";
 
 const prover = await AudrenWasmProver.fromUrl("/wasm/audren_prover.wasm");
-const result = prover.proveSpend({
-  suiteId: SUITE_1IN_UNION, // zero-conjecture default (~15.0 KB, 0 B setup)
-  spendSk: wallet.spendSk,
-  inNote1: note,
-  forestProof1: ledger.forest.prove(note.globalPos),
-  imtWitness1: ledger.imt.prepareInsert(note.nf).witness,
-  outChg: { ownerPk: wallet.ownerPk, amount: chgAmt, rho: chg.rho, assetId },
-  outBob: { ownerPk: bobPk, amount: payAmt, rho: mail.rho, assetId },
+const domainCtx = computeSpendCtx({
+  epoch: 0,
+  suiteId: SUITE_1IN_UNION,
+  flags: SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_SB44 | SPEND_FLAGS.HAS_BOB_XWING,
+  targetSeq: ledger.pool.nextSeq,
   pubAmount: 0n,
   relayerFee: 0n,
+  sb44: { viewTag: chg.viewTag, backup44: chg.backup44 },
+  bobXwing: mail.mail1155,
+});
+
+const result = prover.proveSpend({
+  suiteId: SUITE_1IN_UNION, // zero-conjecture default (~15.0 KB, 0 B setup)
+  forestRoots: ledger.forest.forestRoots(),
+  forestBasePos: ledger.forest.forestBasePos(),
   domainCtx,
+  in1: ledger.forest.witnessFor(wallet.spendSk, note.rho, note.amount, note.assetId, note.globalPos),
+  chgOwnerPk: wallet.ownerPk,
+  chgRho: chg.rho,
+  chgAmount: chgAmt,
+  hasChg: true,
+  bobOwnerPk: bobPk,
+  bobRho: mail.rho,
+  bobAmount: payAmt,
+  hasBob: true,
 });
 ```
+
+> **Mandatory Compute Budget for On-Chain ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` MUST set **`heapSize: 262_144` (`256 KiB`)** and `computeUnitLimit: 1_400_000` (handled automatically by `rpc.sendAndConfirmV1` and `audren-gateway/v1`).
 
 For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk/worker`.
 
@@ -75,8 +91,8 @@ For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk
 
 ## 3. Hybrid PQ First-Contact Mail & 44 B Contact Channels
 
-1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sealXwingMailRandom(bob.xwingPk, bob.ownerPk, amount, assetId)`, and attach `bobXwing` (`1,155 B`).
-2. **Repeat payments to `@bob`:** Construct `new ContactChannel(bob.ownerPk, mail.chKey, 0)` and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId)` (`44 B` memo + `24-bit` view tag — **> 85% cheaper** than a fresh handshake). Call `channel.rotate()` to advance forward-secure epochs.
+1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, amount, assetId)`, and attach `bobXwing: sent.mail1155` (`1,155 B`).
+2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId)` (`44 B` memo + `24-bit` view tag — **> 85% cheaper** than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
 3. **Zero-Indexer Recovery:** On any fresh device, `wallet.recoverFromLedger(ledger)` scans `CompactMemoPage` (skipping `99.999994%` of non-matching memos via 24-bit view tags) and `CiphertextPage`, automatically decrypting incoming X-Wing mails, discovering Contact Channels, and reconstructing all unspent notes.
 
 ---
@@ -84,25 +100,25 @@ For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk
 ## 4. Everyday 1,024-Tap PQ Spending Cards (`1 TX` Today)
 
 - **Create:** `ixInitSpendingCard` (`0x0C`) creates a `288 B` `SpendingCard` PDA (and canonical `card_ata` PDA for SPL/Token-2022 assets).
-- **Tap to Pay (`1 TX` today, `0.157 ms` WASM):** Call `card.signPay(...)` and submit `ixCardPay` (`0x0F`).
-- **Cold-Seed Reclaim:** Call `card.signColdReclaim(cardPda)` and submit `ixCardReclaim` (`0x11 mode=0`, `576 B`) — works purely from your 32-byte recovery seed even if your phone is lost, reclaiming all remaining funds + rent and shrinking the PDA to a permanent `16 B` `AUDRCDCL` tombstone.
+- **Tap to Pay (`1 TX` today, `0.157 ms` WASM):** Call `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` and submit `ixCardPay` (`0x0F`).
+- **Cold-Seed Reclaim:** Call `card.signReclaim(cardPda, reclaimDest)` and submit `ixCardReclaim` (`0x11 mode=0`, `576 B`) — works purely from your 32-byte recovery seed even if your phone is lost, reclaiming all remaining funds + rent and shrinking the PDA to a permanent `16 B` `AUDRCDCL` tombstone.
 
 ---
 
 ## 5. Private DeFi CPI (`0x05` 1-Step & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket)
 
 Use `AudrenSwapRouter` (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) or `KaminoPrivateClient` to build router accounts and call:
-- **`0x0D OpenDefiEscrow`** (TX 1: verifies ZK proof, locks ephemeral `audren_esca` PDA + `146 B` `DefiRecBundle` cold recovery)
+- **`0x0D OpenDefiEscrow`** (TX 1: verifies ZK proof with `256 KiB` heap frame, locks ephemeral `audren_esca` PDA + `146 B` `DefiRecBundle` cold recovery)
 - **`0x0E SettleDefiEscrow`** (TX 2: executes router CPI with **`~1.33M CU` free** for up to `64` router accounts, re-shields swap output + any leftover input privately with zero dust — or call `mode=1` permissionlessly after `expirySlot` for a full private refund!).
 
 ---
 
 ## 6. Zero-TX Proof Permissions (`audren-permission/v2`)
 
-Use `createPermissionProof` and `verifyPermissionProof` to generate recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions** without ever exposing your spending key or permanent viewing key.
+Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions** without ever exposing your spending key or permanent viewing key.
 
 ---
 
 ## 7. On-Chain Program CPI (`#![no_std]` `audren-cpi`)
 
-Solana programs can invoke `DepositMasp`, `SpendMasp`, `RegisterAssetVault`, `InitLeafPage`, and `CardPay` directly from `#![no_std]` Pinocchio/Anchor programs via `crates/audren-cpi` (verified E2E via `tests/mock-cpi-caller/`). See [`audren-xyz/examples`](https://github.com/audren-xyz/examples) for full runnable Rust, TypeScript, Swift, and Kotlin projects.
+Solana programs can invoke `cpi_deposit_sol` and `cpi_deposit_token` directly from `#![no_std]` Pinocchio programs via `crates/audren-cpi` (plus pure `--no-default-features` wire encoders for `DepositMasp`, `RegisterAssetVault`, `InitLeafPage`, `InitCompactMemoPage`, `InitCiphertextPage`, and `InitSpendingCard`, verified E2E via `tests/mock-cpi-caller/`). See [`audren-xyz/examples`](https://github.com/audren-xyz/examples) for full runnable Rust, TypeScript, Swift, and Kotlin projects.

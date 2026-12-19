@@ -60,11 +60,11 @@ export function GatewaysExperience() {
   const [cluster, setCluster] = useState<"mainnet-beta" | "devnet">("mainnet-beta");
   const [pricingMode, setPricingMode] = useState<"cost-recovery" | "subsidized">("cost-recovery");
   const [mintPolicy, setMintPolicy] = useState<"any" | "allowlist">("any");
-  const [selectedMints, setSelectedMints] = useState<string[]>([
-    WSOL_MINT,
-    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
-  ]);
+  const [selectedMints, setSelectedMints] = useState<string[]>(() =>
+    getWellKnownTokens("mainnet-beta")
+      .slice(0, 3)
+      .map((t) => t.mint),
+  );
   const [customMintInput, setCustomMintInput] = useState("");
 
   // Step 1: Optional in-browser operator keypair (strictly local memory — NEVER in config preview, URL, or localStorage!)
@@ -296,7 +296,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.6.1+).",
+        fix: "Deploy from audren-xyz/gateway (v1.6.2+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -329,12 +329,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
           fix: "Check /v1/health and ensure SOLANA_RPC_URL is reachable from the Worker.",
         });
       }
+      const catalogMints = getWellKnownTokens(info.cluster === "devnet" ? "devnet" : "mainnet-beta");
       const quoteMint =
-        info.mintPolicy === "any"
-          ? info.cluster === "devnet"
-            ? "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"
-            : "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
-          : (info.supportedMints[0] ?? WSOL_MINT);
+        info.supportedMints[0] ??
+        catalogMints.find((t) => t.mint !== WSOL_MINT)?.mint ??
+        WSOL_MINT;
       try {
         const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false, hasCompactMemo: true });
         if (seq !== probeSeqRef.current) return;
@@ -408,7 +407,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>168.06 KiB raw · 60.28 KiB gzipped</span>
+                <span>207.66 KiB raw · 75.62 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -556,13 +555,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               onClick={() => {
                                 setCluster(c);
                                 setSelectedMints(
-                                  c === "devnet"
-                                    ? [WSOL_MINT, "4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU"]
-                                    : [
-                                        WSOL_MINT,
-                                        "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
-                                        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
-                                      ],
+                                  getWellKnownTokens(c)
+                                    .slice(0, c === "devnet" ? 2 : 3)
+                                    .map((t) => t.mint),
                                 );
                                 setPriceOracle(c === "devnet" ? "static" : "jupiter");
                                 if (c === "mainnet-beta") setStaticSolUsd("");

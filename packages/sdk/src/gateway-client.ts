@@ -38,10 +38,13 @@ export interface GatewayInfo {
   autoCreateAtas?: boolean;
   autoInitPages?: boolean;
   allowCompactSuite?: boolean;
+  maxConcurrentProofs?: number;
+  availableProofSlots?: number;
   nextSeq: number;
-  activeLeafPage: number;
-  activeMemoPage: number;
-  activeCtPage: number;
+  nfCount?: number;
+  activeLeafPage?: number;
+  activeMemoPage?: number;
+  activeCtPage?: number;
   zeroIndexerGma: true;
   relayMode?: "operator-signed" | "passthrough";
 }
@@ -53,27 +56,45 @@ export interface GatewayHealth {
   relayMode?: "operator-signed" | "passthrough";
   pricingMode?: "cost-recovery" | "subsidized";
   mintPolicy?: "any" | "allowlist";
+  maxConcurrentProofs?: number;
+  availableProofSlots?: number;
   operatorBalanceLamports?: string;
   epoch: number;
-  paused: number;
-  allowCompactSuite: boolean;
-  forestSnapshotHashHex: string;
+  paused?: number;
+  allowCompactSuite?: boolean;
+  forestRootHex?: string;
+  cmRootHex?: string;
+  nfRootHex?: string;
+  forestSnapshotHashHex?: string;
   nextSeq: number;
-  activeLeafPage: number;
-  activeMemoPage: number;
-  activeCtPage: number;
+  nfCount?: number;
+  activeLeafPage?: number;
+  activeMemoPage?: number;
+  activeCtPage?: number;
   preopenActionsPending?: number;
 }
 
+export type GatewayQuoteOperation =
+  | "spend"
+  | "transact"
+  | "swap"
+  | "heavy_swap"
+  | "exit"
+  | "card_pay"
+  | "card_swap"
+  | "card_reclaim";
+
 export interface GatewayQuoteRequest {
-  operation: "spend" | "defi" | "heavy_defi" | "exit" | "card_pay" | "card_swap" | "card_reclaim";
+  operation: GatewayQuoteOperation;
   mint: string;
   amount?: string;
   suiteId?: 1 | 2 | 4;
   hasXwing?: boolean;
   kemCount?: number;
+  nOut?: 0 | 1 | 2 | 3;
   hasCompactMemo?: boolean;
   createRecipientAta?: boolean;
+  createEscrowAta?: boolean;
   createEscrowAtas?: boolean;
   extraAtaCount?: number;
 }
@@ -82,12 +103,17 @@ export interface GatewayQuoteResponse {
   quoteId: string;
   expiresAtMs: number;
   operation?: string;
+  suiteId?: number;
+  estimatedTxCount?: number;
   baseFeeLamports: string;
+  amortizedLedgerRentLamports?: string;
+  amortizedKemRentLamports?: string;
+  /** Convenience sum of `amortizedLedgerRentLamports + amortizedKemRentLamports`. */
   amortizedPageRentLamports: string;
   ataCreationRentLamports?: string;
   quotedLamportsTotal?: string;
   totalFeeAtomic: string;
-  feeDenomination?: "lamports" | "atomic";
+  feeDenomination?: "lamports" | "micro-usdc" | "atomic";
   feeMint: string;
   feeDest: string;
   feeDestExists?: boolean;
@@ -107,9 +133,17 @@ export interface GatewayEnsureAtaSpec {
   tokenProgram?: string;
 }
 
+export type GatewayRelayVaultKind =
+  | "spend"
+  | "transact"
+  | "escrow"
+  | "heavy_open"
+  | "heavy_settle"
+  | "exit";
+
 export interface GatewayRelayVaultRequest {
   operationId?: string;
-  kind: "spend" | "defi" | "open_defi_ticket" | "settle_defi_ticket";
+  kind: GatewayRelayVaultKind;
   suiteId?: 1 | 2 | 4;
   /** Optional proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before settling. */
   proofBase64?: string;
@@ -156,7 +190,7 @@ export interface GatewayRelayResponse {
 export interface GatewayOperationStatus {
   ok: true;
   operationId: string;
-  kind: "spend" | "defi" | "open_defi_ticket" | "settle_defi_ticket" | "card";
+  kind: GatewayRelayVaultKind | "card";
   status: "in_progress" | "submitted" | "confirmed" | "failed";
   signatures: string[];
   finalSignature?: string;
@@ -170,18 +204,15 @@ export interface GatewayOperationStatus {
 export interface GatewayWitnessResponse {
   epoch: number;
   nextSeq: number;
-  forestSnapshotHashHex: string;
-  activeLeafPage: number;
-  activeMemoPage: number;
-  activeCtPage: number;
-  shard1: number;
-  shard1NextIdx: number;
-  shard1RootHex: string;
-  witness1Base64: string;
-  shard2?: number;
-  shard2NextIdx?: number;
-  shard2RootHex?: string;
-  witness2Base64?: string;
+  nfCount: number;
+  forestRootHex: string;
+  cmRootHex: string;
+  nfRootHex: string;
+  activeLeafPage?: number;
+  activeMemoPage?: number;
+  activeCtPage?: number;
+  witness0Base64: string;
+  witness1Base64?: string;
 }
 
 export class AudrenGatewayClient {
@@ -240,19 +271,26 @@ export class AudrenGatewayClient {
     const wire = {
       ...body,
       ...(body.kemCount === undefined && body.hasXwing !== undefined ? { kemCount: body.hasXwing ? 1 : 0 } : {}),
+      ...(body.createEscrowAta === undefined && body.createEscrowAtas !== undefined
+        ? { createEscrowAta: body.createEscrowAtas }
+        : {}),
     };
     const res = await this.req<GatewayQuoteResponse>("POST", "/v1/quote", wire);
     const dest = res.feeDest ?? res.feeAta ?? "";
+    const ledgerRent = BigInt(res.amortizedLedgerRentLamports ?? "0");
+    const kemRent = BigInt(res.amortizedKemRentLamports ?? "0");
+    const combinedPageRent = res.amortizedPageRentLamports ?? (ledgerRent + kemRent).toString();
     return {
       ...res,
+      amortizedPageRentLamports: combinedPageRent,
       feeDest: dest,
       feeAta: res.feeAta ?? dest,
       feeDestExists: res.feeDestExists ?? res.feeAtaExists,
     };
   }
 
-  witness(nf1Hex: string, nf2Hex?: string): Promise<GatewayWitnessResponse> {
-    return this.req("POST", "/v1/witness", { nf1Hex, ...(nf2Hex ? { nf2Hex } : {}) });
+  witness(nf0Hex: string, nf1Hex?: string): Promise<GatewayWitnessResponse> {
+    return this.req("POST", "/v1/witness", { nf0Hex, ...(nf1Hex ? { nf1Hex } : {}) });
   }
 
   relayVault(body: GatewayRelayVaultRequest): Promise<GatewayRelayResponse> {
@@ -274,5 +312,26 @@ export class AudrenGatewayClient {
       throw new GatewayClientError(resp.status, `HTTP_${resp.status}`, `Gateway GET /v1/operations/${operationId} failed (${resp.status}): ${txt}`);
     }
     return (await resp.json()) as GatewayOperationStatus;
+  }
+
+  /**
+   * Poll `/v1/operations/:id` until the relayed operation reaches a terminal state (`confirmed` or `failed`)
+   * or `timeoutMs` elapses. Returns the latest observed status without ever mislabeling `submitted`/`in_progress` as confirmed.
+   */
+  async waitForOperation(
+    operationId: string,
+    opts?: { timeoutMs?: number; pollMs?: number },
+  ): Promise<GatewayOperationStatus | null> {
+    const deadline = Date.now() + (opts?.timeoutMs ?? 60_000);
+    const pollMs = opts?.pollMs ?? 1_500;
+    let latest: GatewayOperationStatus | null = null;
+    while (Date.now() < deadline) {
+      latest = await this.getOperation(operationId);
+      if (latest && (latest.status === "confirmed" || latest.status === "failed")) {
+        return latest;
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    return latest;
   }
 }

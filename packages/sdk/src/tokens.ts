@@ -264,6 +264,8 @@ export function parseMintAccountData(
   let transferHookProgram: string | undefined;
   let embeddedName: string | undefined;
   let embeddedSymbol: string | undefined;
+  let unsupportedExtType: number | null = null;
+  const ALLOWED_T22_EXTS = new Set([1, 18, 19]); // TransferFeeConfig, MetadataPointer, TokenMetadata (`program/src/helpers.rs`)
 
   if (isToken2022 && data.length > 166 && data[165] === 1) {
     const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
@@ -276,6 +278,9 @@ export function parseMintAccountData(
       const valEnd = valStart + extLen;
       if (extType === 0 && extLen === 0) break;
       if (valEnd > data.length) break;
+      if (!ALLOWED_T22_EXTS.has(extType) && unsupportedExtType === null) {
+        unsupportedExtType = extType;
+      }
 
       if (extType === T22_EXT_PERMANENT_DELEGATE && extLen >= 32) {
         if (isNonZero32(data.subarray(valStart, valStart + 32))) hasPermanentDelegate = true;
@@ -358,6 +363,10 @@ export function parseMintAccountData(
     unsupportedReason = "Can't be shielded: this token is non-transferable (soulbound).";
   } else if (defaultFrozen) {
     unsupportedReason = "Can't be shielded: new token accounts for this mint initialize as frozen by default.";
+  } else if (hasTransferHook) {
+    unsupportedReason = "Can't be shielded: this Token-2022 mint enforces an external TransferHook extension.";
+  } else if (unsupportedExtType !== null) {
+    unsupportedReason = `Can't be shielded: Token-2022 extension type ${unsupportedExtType} is outside the on-chain allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata).`;
   }
 
   return {

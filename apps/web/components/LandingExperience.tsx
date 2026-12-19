@@ -180,9 +180,9 @@ function buildPoolCases(opts: {
     ],
     resultText: "If a route returns less than your minimum, the entire transaction reverts atomically so your note stays untouched.",
     hiddenLabel: "Cryptographically hides which Vault note funded the swap and who controls the new output note (subject to timing/amount side channels)",
-    publicLabel: "Shared escrow shard, DeFi router, tokens, traded amounts, timing, fee payer, and any token relay fee",
+    publicLabel: "One-time escrow PDA, DeFi router, tokens, traded amounts, timing, fee payer, and any token relay fee",
     txHref: "/how-it-works/#defi",
-    txLabel: "See how shared escrows protect DeFi",
+    txLabel: "See how one-time escrows protect DeFi",
     tone: "pool",
   },
   {
@@ -536,7 +536,7 @@ export function LandingExperience() {
               <h1>Private payments on Solana.</h1>
               <p>
                 Keep your savings in a private pool, load a 1-TX Everyday Spending Card for coffee, and route Solana
-                DeFi through shared escrows—built without elliptic-curve spend proofs or trusted setup ceremonies.
+                DeFi through one-time per-nullifier escrows—built without elliptic-curve spend proofs or trusted setup ceremonies.
               </p>
               <div className={styles.actions}>
                 <Link href="/demo/" className="btn-ink">
@@ -759,7 +759,7 @@ export function LandingExperience() {
             </div>
             <EscrowRail />
             <p className={styles.editorialNote}>
-              On Solana, observers see the shared escrow shard, DeFi router, tokens, traded amounts, timing, and fee
+              On Solana, observers see the one-time escrow PDA, DeFi router, tokens, traded amounts, timing, and fee
               payer. Cryptographically, the pool does not reveal which shielded note funded the trade or owns the newly
               minted output note—though timing, unique trade sizes, and fee-payer metadata can still create correlation
               risks.

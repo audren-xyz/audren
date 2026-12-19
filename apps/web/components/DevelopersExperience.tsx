@@ -60,7 +60,8 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
     install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
     code: `use audren_client::AudrenWallet;
-use audren_core::ASSET_KIND_SPL;
+use audren_core::ASSET_SPL_TOKEN;
+use audren_stark_core::sha_backend::HostSha256;
 use audren_stark_core::wallet::card_pq::{verify_card_sig, verify_card_reclaim_sig};
 
 fn main() {
@@ -72,16 +73,17 @@ fn main() {
     // Derive 1,024-tap tweaked-SHA-256 WOTS+ Spending Card #0 (SPL & Token-2022)
     let mint = [0x11u8; 32];
     let reclaim_dest = [0x22u8; 32];
-    let mut card = alice.derive_spending_card(0, ASSET_KIND_SPL, mint, reclaim_dest, 216_000);
-    let (leaf_idx, proof) = card.sign_tap_persisted(
-        &[0x33u8; 32], &[0x44u8; 32], &[0x55u8; 32],
-        5_000_000, 0, 0, 500_000_000, |next| { let _ = next; Ok(()) },
+    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &mint, &reclaim_dest, 216_000, 0);
+    let rand16 = [0x99u8; 16]; // use OS CSPRNG rand16 in production
+    let proof = card.sign_tap_persisted(
+        HostSha256, &[0x33u8; 32], 0, &[0x44u8; 32], &[0x55u8; 32],
+        5_000_000, 0, 0, 500_000_000, rand16, |next| -> Result<(), ()> { let _ = next; Ok(()) },
     ).expect("tap < 1024");
-    assert!(verify_card_sig(&card.card_id, &[0x33u8; 32], &card.root, leaf_idx, 500_000_000, &[0x44u8; 32], &[0x55u8; 32], 5_000_000, 0, 0, &proof));
+    assert!(verify_card_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.root, 0, 500_000_000, &[0x44u8; 32], &[0x55u8; 32], 5_000_000, 0, 0, &proof).is_ok());
 
     // Deterministic stateless 576 B cold-seed reclaim
-    let reclaim_sig = card.sign_reclaim(&[0x33u8; 32], &reclaim_dest);
-    assert!(verify_card_reclaim_sig(&card.card_id, &[0x33u8; 32], &card.recovery_root, &reclaim_dest, &reclaim_sig));
+    let reclaim_sig = card.sign_reclaim(HostSha256, &[0x33u8; 32], &reclaim_dest);
+    assert!(verify_card_reclaim_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.recovery_root, &reclaim_dest, &reclaim_sig).is_ok());
 }`,
   },
   swift: {
@@ -90,18 +92,21 @@ fn main() {
     file: "Quickstart.swift",
     code: `import AudrenSDK
 
-let wallet = try deriveWalletFromSeed(masterSeed: masterSeedData)
+let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
 print("Full address:", wallet.fullAddress)
 
 // Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
-let card = try deriveSpendingCardFfi(
-    masterSeed: masterSeedData, cardNonce: 0, assetKind: 1,
-    mintKey: mintBytes, reclaimDest: reclaimDestBytes, inactivitySlots: 216_000
+let card = try audrenCardDerive(
+    programId: "${AUDREN.programId}", masterSeed: masterSeedData,
+    cardNonce: 0, assetKind: 1, mintBytes: mintData,
+    reclaimDest: reclaimDestPubkey, inactivitySlots: 216_000
 )
-let tap = try cardSignPayFfi(
-    cardSeed: card.cardSeed, cardId: card.cardId, leafIdx: 0,
-    cardPda: cardPdaBytes, recipient: merchantAtaBytes, relayer: relayerBytes,
-    amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16Opt: nil
+let tapProof = try audrenCardSignTap(
+    programId: "${AUDREN.programId}", masterSeed: masterSeedData,
+    cardNonce: 0, assetKind: 1, mintBytes: mintData,
+    reclaimDest: reclaimDestPubkey, inactivitySlots: 216_000,
+    leafIdx: 0, recipient: merchantAtaPubkey, relayer: relayerPubkey,
+    amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16: nil
 )`,
   },
   kotlin: {
@@ -110,16 +115,18 @@ let tap = try cardSignPayFfi(
     file: "Quickstart.kt",
     code: `import xyz.audren.sdk.*
 
-val wallet = deriveWalletFromSeed(masterSeed)
+val wallet = audrenWalletFromSeed(masterSeed)
 println("Full address: \${wallet.fullAddress}")
 
 // Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
-val card = deriveSpendingCardFfi(
-    masterSeed, 0uL, 1u, mintBytes, reclaimDestBytes, 216_000uL
+val card = audrenCardDerive(
+    "${AUDREN.programId}", masterSeed, 0uL, 1u,
+    mintBytes, reclaimDestPubkey, 216_000uL
 )
-val tap = cardSignPayFfi(
-    card.cardSeed, card.cardId, 0u,
-    cardPdaBytes, merchantAtaBytes, relayerBytes,
+val tapProof = audrenCardSignTap(
+    "${AUDREN.programId}", masterSeed, 0uL, 1u,
+    mintBytes, reclaimDestPubkey, 216_000uL,
+    0u, merchantAtaPubkey, relayerPubkey,
     5_000_000uL, 0uL, 0u, 500_000_000uL, null
 )`,
   },
@@ -128,22 +135,24 @@ val tap = cardSignPayFfi(
     install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" } # #![no_std], zero-alloc Pinocchio',
     file: "lib.rs",
     code: `#![no_std]
-use audren_cpi::cpi::cpi_deposit_spl;
+use audren_cpi::cpi::cpi_deposit_token;
 
-// Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, ~44k-76k CU)
-cpi_deposit_spl(
+// Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, ~42k-72k CU)
+cpi_deposit_token(
     audren_program_id,
     depositor,
     masp_pool,
     root_history,
     pool_config,
     asset_vault,
-    leaf_page,
+    vault_auth,
+    sys_prog,
+    user_ata,
     vault_ata,
-    src_ata,
     mint,
     token_program,
-    compact_memo_page,
+    leaf_page,
+    Some(compact_memo_page),
     gross_amount,
     &owner_pk_32,
     &rho_32,
@@ -177,16 +186,18 @@ const res = await fetch("https://api.mainnet-beta.solana.com", {
 const { result } = await res.json();
 const pool = Buffer.from(result.value.data[0], "base64");
 console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRMSP1"
-console.log("Notes:", pool.readUInt32LE(12));
-console.log("Nullifiers:", pool.readUInt32LE(32));
+console.log("Notes (next_seq):", pool.readUInt32LE(16));
+console.log("Nullifiers (nf_count):", pool.readUInt32LE(32));
 
 // 2. Encode raw 0x0B InitLeafPage (epoch=0, page_id=1) with zero external packages:
 const initLeafData = Buffer.alloc(10);
 initLeafData[0] = 0x0b;           // tag: InitLeafPage
 initLeafData.writeUInt32LE(0, 1); // epoch: u32 LE
 initLeafData.writeUInt32LE(1, 5); // page_id: u32 LE
-initLeafData[9] = bump;           // PDA bump
+initLeafData[9] = bump;           // PDA bump (255 for epoch=0, page_id=1)
 
+// Note: ZK settlement instructions (0x04 SpendMasp, 0x05 ExecViaEscrowMasp, 0x0D OpenDefiEscrow)
+// require a 256 KiB (262,144 B) heap frame via Tx v1 config heapSize=262144 (or RequestHeapFrame).
 // Submit with @solana/kit, @solana/web3.js, solana-sdk, or any custom client!`,
   },
 };

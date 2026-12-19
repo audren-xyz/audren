@@ -149,7 +149,7 @@ function buildScenes(opts?: {
       pulse: true,
       spend: 2,
       device: { note: "1 SOL note", detail: "Proof sent via gateway" },
-      outA: { title: "Shared escrow", body: "One of 16 shards", tone: "public" },
+      outA: { title: "One-time escrow", body: "Per-nullifier PDA", tone: "public" },
       outB: { title: "DeFi router", body: "Jupiter / Kamino", tone: "public" },
     },
     {
@@ -166,7 +166,7 @@ function buildScenes(opts?: {
         },
       ],
       device: { note: "1 SOL note", detail: "Spent" },
-      outA: { title: "Shared escrow", body: "One of 16 shards", tone: "public" },
+      outA: { title: "One-time escrow", body: "Per-nullifier PDA", tone: "public" },
       outB: { title: "DeFi router", body: "Running trade…", settled: "Output to escrow", tone: "public" },
     },
     {
@@ -184,7 +184,7 @@ function buildScenes(opts?: {
       ],
       append: 1,
       device: { note: "JitoSOL note", detail: "Private note" },
-      outA: { title: "Shared escrow", body: "Output returned", tone: "public" },
+      outA: { title: "One-time escrow", body: "Output returned", tone: "public" },
       outB: { title: "DeFi router", body: "Trade settled", tone: "public" },
     },
   ],
