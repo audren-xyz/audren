@@ -213,6 +213,31 @@ impl ReadOnlyViewKey {
                     }
                 }
                 MEMO_FLAG_CONTACT_CH => {
+                    // `bob_ch55` on `0x04 SpendMasp` / `0x14 FinishResumableSpend` writes flag
+                    // `MEMO_FLAG_CONTACT_CH` for both repeat ContactChannel payments and zero-KEM
+                    // SelfBackup memos (bearer claim links & self-splits).
+                    if let Some(note) = self.fvk.open_self_backup(
+                        &memo.view_tag,
+                        &memo.payload,
+                        Some(&leaf_cm),
+                    ) {
+                        if seen_pos.insert(memo.global_pos) {
+                            let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
+                            out.push(RecoveredNote {
+                                global_pos: memo.global_pos,
+                                amount: note.amount,
+                                asset_id: note.asset_id,
+                                rho: note.rho,
+                                cm: note.cm,
+                                inv_ref: note.inv_ref,
+                                nullifier: nf,
+                                ephem_spend_sk: None,
+                                ephem_nk: None,
+                                source: NoteRecoverySource::SelfChange,
+                            });
+                        }
+                        continue;
+                    }
                     for ch in &channels {
                         if let Some((rot_epoch, note)) = ch.open_payment_any_epoch(
                             CH_DIR_INIT_TO_RESP,
@@ -613,5 +638,91 @@ impl AudrenWallet {
             *map.entry(n.asset_id).or_insert(0u128) += n.amount as u128;
         }
         map
+    }
+}
+
+#[cfg(test)]
+mod contact_ch_self_backup_tests {
+    use super::*;
+    use crate::trees::{CompactMemoEntry, ParsedMaspPool, ParsedPoolConfig};
+    use audren_core::{ACTIVE_SLOTS, FOREST_SUBTREES, MERKLE_DEPTH_4ARY};
+    use audren_prover::RedundantForestClient;
+
+    #[test]
+    fn recovers_self_backup_and_bearer_memo_under_contact_ch_flag() {
+        let bearer_seed = [0x77u8; 32];
+        let (link, _, _) = AudrenWallet::create_bearer_link(bearer_seed, &[0u8; 32]);
+        let (bearer_id, _rho, _hint) = AudrenWallet::open_bearer_link(&link).expect("open bearer");
+        let bearer_fvk = bearer_id.export_fvk();
+        let asset_id = derive_asset_id(&[0u8; 32]);
+        let (rho, cm, vt, payload) = bearer_fvk
+            .seal_self_backup_deterministic(250_000, asset_id, *b"CLAIM-01\0\0\0", [9u8; 12])
+            .expect("seal bearer self-backup");
+        assert_ne!(rho, [Kb::ZERO; 8]);
+        let bearer_view = ReadOnlyViewKey::from_fvk(bearer_fvk);
+
+        let owner = AudrenWallet::from_seed([0x55u8; 32]);
+        let (_s_rho, s_cm, s_vt, s_payload) = owner
+            .identity()
+            .export_fvk()
+            .seal_self_backup_deterministic(750_000, asset_id, *b"SPLIT-01\0\0\0", [8u8; 12])
+            .expect("seal owner self-split");
+
+        let ledger = AudrenLedgerState {
+            epoch: 0,
+            pool: ParsedMaspPool {
+                epoch: 0,
+                pool_bump: 0,
+                hist_bump: 0,
+                sealed_count: 0,
+                is_full: false,
+                next_seq: 2,
+                nf_count: 0,
+                digits: [0u8; MERKLE_DEPTH_4ARY],
+                active_base_pos: [0u32; ACTIVE_SLOTS],
+                roots: [[Kb::ZERO; 8]; FOREST_SUBTREES],
+            },
+            config: ParsedPoolConfig {
+                epoch: 0,
+                cfg_bump: 0,
+                paused: 0,
+                timelock_delay_slots: 0,
+                timelock_eta_slot: 0,
+                authority: [0u8; 32],
+                guardian: [0u8; 32],
+                pending_authority: [0u8; 32],
+                pending_action_hash: [0u8; 32],
+                active_memo_page: 0,
+                active_ct_page: 0,
+                min_ckpt_interval_slots: 0,
+            },
+            forest: RedundantForestClient::new(),
+            leaves: vec![cm, s_cm],
+            memos: vec![
+                CompactMemoEntry {
+                    global_pos: 0,
+                    flags: MEMO_FLAG_CONTACT_CH,
+                    view_tag: vt,
+                    payload,
+                },
+                CompactMemoEntry {
+                    global_pos: 1,
+                    flags: MEMO_FLAG_CONTACT_CH,
+                    view_tag: s_vt,
+                    payload: s_payload,
+                },
+            ],
+            mails: vec![],
+            imt_shards: HashMap::new(),
+        };
+        let (bearer_notes, _) = bearer_view.scan_credits(&ledger, 8);
+        assert_eq!(bearer_notes.len(), 1);
+        assert_eq!(bearer_notes[0].amount, 250_000);
+        assert_eq!(bearer_notes[0].global_pos, 0);
+
+        let (owner_notes, _) = owner.recover_all_from_gma(&ledger, None, 8);
+        assert_eq!(owner_notes.len(), 1);
+        assert_eq!(owner_notes[0].amount, 750_000);
+        assert_eq!(owner_notes[0].global_pos, 1);
     }
 }

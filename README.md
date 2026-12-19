@@ -25,7 +25,7 @@
 | **Everyday Spending Cards** | Disposable 1,024-tap cards settling in a single Solana transaction across SOL, SPL, and compatible Token-2022, with cold-seed reclaim back to your configured wallet. |
 | **Zero-Dust Private DeFi CPI** | One-time per-swap escrows with watch-only-recoverable ephemeral notes, partial-fill re-shielding, and router firewall—leaving `~1.33M CU` free for Jupiter or Kamino on the settlement step. |
 | **Zero-TX Proof Permissions** | Scoped, expiring, recurring, historical, and revocable balance proofs (`audren-permission/v2`), plus Mode 1 payment receipts and 3-tier viewing keys (`audfvk1…` / `audivk1…`)—`0` Solana transactions. |
-| **Neutral Protocol** | Integrate via our optional Rust, TypeScript (`@audren-xyz/sdk@1.15.0`), Swift, Kotlin, or `#![no_std]` `audren-cpi` SDKs—or directly from raw Codama/Anchor IDLs with zero SDK or Gateway lock-in. |
+| **Neutral Protocol** | Integrate via our optional Rust, TypeScript (`@audren-xyz/sdk@1.15.1`), Swift, Kotlin, or `#![no_std]` `audren-cpi` SDKs—or directly from raw Codama/Anchor IDLs with zero SDK or Gateway lock-in. |
 
 ---
 
@@ -40,7 +40,7 @@
 | `crates/audren-cpi/` | `#![no_std]` zero-allocation Solana program CPI SDK (`pinocchio` + `--no-default-features`). |
 | `crates/audren-client/` | Native Rust SDK, `AudrenWallet`, `FullViewingKey`/`IncomingViewingKey`, `ContactChannel`, `AudrenSwapRouter`, and LiteSVM E2E suite. |
 | `crates/audren-ffi/` | Zero-panic UniFFI `0.32.2` native bridge for Swift & Kotlin (`<REDACTED>` secret types). |
-| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.15.0`, `/idl`, `/prover`, `/worker`). |
+| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.15.1`, `/idl`, `/prover`, `/worker`). |
 | `packages/swift/` | Native Swift SDK (`AudrenSDK`, iOS 15+ / macOS 13+). |
 | `packages/kotlin/` | Native Kotlin SDK (`xyz.audren.sdk`, Android / JVM 21). |
 | `apps/web/` | Static-exported Next.js 16 + Cloudflare Worker web app, Wallet Vault, Permissions, Sandbox & Gateways Builder (`https://audren.xyz`). |

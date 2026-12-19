@@ -1457,6 +1457,13 @@ export class AudrenWallet {
         const dec = openDefiDynMemo(this.spendSk, dvk, isRef, m.viewTag, m.payload, expectedCm);
         if (dec) pushNote(m.globalPos, dec, isRef ? "defi_refund" : "defi_dst");
       } else if (m.flags === MEMO_FLAG.CONTACT_CH) {
+        // `bobCh55` on `0x04 SpendMasp` / `0x14 FinishResumableSpend` writes flag `CONTACT_CH` for
+        // repeat ContactChannel payments AND zero-KEM SelfBackup memos (bearer claim links & self-splits).
+        const selfDec = openSelfBackupWithKey(this.selfBackupKey, this.ownerPk, m.viewTag, m.payload, expectedCm);
+        if (selfDec) {
+          pushNote(m.globalPos, selfDec, "self_backup");
+          continue;
+        }
         for (const ch of incomingChannels) {
           const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
           if (hit) {
@@ -1535,6 +1542,13 @@ export function scanLedgerWithFvk(
       const dec = fvk.openDefiDynMemoWatchOnly(isRef, m.viewTag, m.payload, expectedCm);
       if (dec) pushNote(m.globalPos, dec, isRef ? "defi_refund" : "defi_dst");
     } else if (m.flags === MEMO_FLAG.CONTACT_CH) {
+      // `bobCh55` on `0x04 SpendMasp` / `0x14 FinishResumableSpend` writes flag `CONTACT_CH` for
+      // repeat ContactChannel payments AND zero-KEM SelfBackup memos (bearer claim links & self-splits).
+      const selfDec = fvk.openSelfBackup(m.viewTag, m.payload, expectedCm);
+      if (selfDec) {
+        pushNote(m.globalPos, selfDec, "self_backup");
+        continue;
+      }
       for (const ch of incomingChannels) {
         const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
         if (hit) {

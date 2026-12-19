@@ -110,6 +110,49 @@ export function isDisplayableBalance(atomic: bigint, decimals: number): boolean 
   return atomic > 0n && formatTokenAmount(atomic, decimals, 6) !== "0";
 }
 
+/** True when `atomic` renders as a non-dust balance at 4-decimal compact display precision (>= 0.0001). */
+export function isCompactDisplayableBalance(atomic: bigint, decimals: number): boolean {
+  return atomic > 0n && formatTokenAmount(atomic, decimals, 4) !== "0";
+}
+
+/**
+ * Shared dynamic asset ordering for Wallet, Card/Swap dropdowns, and Proof Permissions:
+ * 1) Shielded Vault holdings first
+ * 2) Native SOL right at the top of its balance tier
+ * 3) Real usable public balances (>= 0.0001) before sub-0.0001 micro-dust
+ * 4) Verified well-known tokens ahead of unverified/unrecognized tokens
+ * 5) Named symbols before truncated mint labels, then alphabetical
+ */
+export function sortAssetsForDisplay<T extends DiscoveredAsset & { shieldedBalance: bigint }>(assets: readonly T[]): T[] {
+  const symbolRank = (a: T) => {
+    if (a.isNativeSol) return 0;
+    if (a.symbol.includes("…")) return 3;
+    if (!/^[A-Za-z]/.test(a.symbol)) return 2;
+    return 1;
+  };
+  return assets.slice().sort((a, b) => {
+    const aSh = a.shieldedBalance > 0n ? 1 : 0;
+    const bSh = b.shieldedBalance > 0n ? 1 : 0;
+    if (aSh !== bSh) return bSh - aSh;
+    if (a.isNativeSol !== b.isNativeSol) return a.isNativeSol ? -1 : 1;
+    const aCompact = isCompactDisplayableBalance(a.publicBalance, a.decimals) ? 1 : 0;
+    const bCompact = isCompactDisplayableBalance(b.publicBalance, b.decimals) ? 1 : 0;
+    if (aCompact !== bCompact) return bCompact - aCompact;
+    const aVis = isDisplayableBalance(a.publicBalance, a.decimals) ? 1 : 0;
+    const bVis = isDisplayableBalance(b.publicBalance, b.decimals) ? 1 : 0;
+    if (aVis !== bVis) return bVis - aVis;
+    const aPub = a.publicBalance > 0n ? 1 : 0;
+    const bPub = b.publicBalance > 0n ? 1 : 0;
+    if (aPub !== bPub) return bPub - aPub;
+    const aVer = a.verified ? 1 : 0;
+    const bVer = b.verified ? 1 : 0;
+    if (aVer !== bVer) return bVer - aVer;
+    const rDiff = symbolRank(a) - symbolRank(b);
+    if (rDiff !== 0) return rDiff;
+    return a.symbol.localeCompare(b.symbol);
+  });
+}
+
 export function yieldToPaint(): Promise<void> {
   return new Promise((resolve) => {
     if (typeof requestAnimationFrame === "function") {

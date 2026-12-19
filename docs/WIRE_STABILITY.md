@@ -1,6 +1,6 @@
 # Wire Stability, Account Layouts & Transaction Budgets
 
-Single source of truth: `crates/audren-core/src/lib.rs`, enforced byte-for-byte by `python3 idl/verify-idl.py` across Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), Rust, TypeScript (`@audren-xyz/sdk@1.15.0`), Swift, and Kotlin.
+Single source of truth: `crates/audren-core/src/lib.rs`, enforced byte-for-byte by `python3 idl/verify-idl.py` across Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), Rust, TypeScript (`@audren-xyz/sdk@1.15.1`), Swift, and Kotlin.
 
 ## 1. Account Layouts (16 Canonical `AUDR*` Magics)
 

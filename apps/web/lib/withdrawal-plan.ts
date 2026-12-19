@@ -9,6 +9,7 @@ import {
   parseTokenAmount,
   selectSpendableNotes,
   stealthDirPda,
+  type AssetIdKb,
   type NoteSelectionResult,
   type ProofSuiteId,
   type RecoveredNote,
@@ -861,6 +862,7 @@ export function verifyWithdrawalExecutionPlan(params: {
 export interface SendFeePreviewRecord {
   mint: string;
   kemCount: number;
+  suiteId?: ProofSuiteId;
   gatewayUrl: string;
   feeLam: bigint;
   quoteId?: string;
@@ -869,6 +871,33 @@ export interface SendFeePreviewRecord {
   quotedAtMs?: number;
   pricingMode?: "cost-recovery" | "subsidized";
   pricingSource?: string;
+}
+
+/**
+ * Resolves the exact spend proof suite (`SUITE_1IN_UNION` vs `SUITE_2IN_UNION`) and live Gateway
+ * quote for a private send or Card load, including the 1->2 note fee-bump case where `targetAmount`
+ * alone fits in 1 note but `targetAmount + fee` requires merging 2 notes. Shared by both the live
+ * fee preview and submission handler so previews always match execution on the first click.
+ */
+export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: string | number | bigint }>(params: {
+  notes: readonly RecoveredNote[];
+  assetId: AssetIdKb;
+  targetAmount: bigint;
+  fetchQuote: (suiteId: ProofSuiteId) => Promise<TQuote>;
+}): Promise<{ suiteId: ProofSuiteId; quote: TQuote }> {
+  const { notes, assetId, targetAmount, fetchQuote } = params;
+  const preSel = targetAmount > 0n ? selectSpendableNotes(notes, assetId, targetAmount) : null;
+  let suiteId: ProofSuiteId = preSel?.ok && preSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+  let quote = await fetchQuote(suiteId);
+  const fee1 = BigInt(quote.totalFeeAtomic);
+  const probeAmt = (targetAmount > 0n ? targetAmount : 1n) + fee1;
+  const postSel = selectSpendableNotes(notes, assetId, probeAmt);
+  const actualSuiteId: ProofSuiteId = postSel.ok && postSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+  if (actualSuiteId !== suiteId) {
+    suiteId = actualSuiteId;
+    quote = await fetchQuote(actualSuiteId);
+  }
+  return { suiteId, quote };
 }
 
 export type SendFeeConfirmationCheck =

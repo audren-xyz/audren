@@ -154,12 +154,18 @@ import {
   type PersistedDirectBurner,
 } from "@/lib/direct-recovery";
 import {
+  canReuseWithdrawalPreview,
+  formatTransferFeeKey,
+  formatWithdrawalNotesKey,
+  isSendQuoteReusable,
   parseStrictWebAmount,
+  resolveSpendFeeQuote,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
   type ResolvedWithdrawalPlan,
   type SendFeePreviewRecord,
+  type WithdrawalPreviewContext,
   type WithdrawalQuoteInfo,
 } from "@/lib/withdrawal-plan";
 import { SiteHeader } from "@/components/SiteHeader";
@@ -181,6 +187,7 @@ import {
   proveSpendInWorkerOrMain,
   randomBytes,
   solscanTxUrl,
+  sortAssetsForDisplay,
   type AppMode,
   type ClusterId,
   type DiscoveredAsset,
@@ -479,6 +486,7 @@ export function DemoExperience() {
   const [exitRecipient, setExitRecipient] = useState("");
   const [exitAmount, setExitAmount] = useState("");
   const [exitPreview, setExitPreview] = useState<ResolvedWithdrawalPlan | null>(null);
+  const [exitPreviewCtx, setExitPreviewCtx] = useState<(WithdrawalPreviewContext & { assetKey: string; plan: ResolvedWithdrawalPlan }) | null>(null);
 
   // Operation Feedback
   const [opBusy, setOpBusy] = useState<string | null>(null);
@@ -644,26 +652,7 @@ export function DemoExperience() {
         shieldedBalance: shieldedByAssetKey.get(assetIdKey(aid)) ?? 0n,
       };
     });
-    const symbolRank = (a: (typeof mapped)[number]) => {
-      if (a.isNativeSol) return 0;
-      if (a.symbol.includes("…")) return 3;
-      if (!/^[A-Za-z]/.test(a.symbol)) return 2;
-      return 1;
-    };
-    return mapped.sort((a, b) => {
-      const aSh = a.shieldedBalance > 0n ? 1 : 0;
-      const bSh = b.shieldedBalance > 0n ? 1 : 0;
-      if (aSh !== bSh) return bSh - aSh;
-      const aVis = isDisplayableBalance(a.publicBalance, a.decimals) ? 1 : 0;
-      const bVis = isDisplayableBalance(b.publicBalance, b.decimals) ? 1 : 0;
-      if (aVis !== bVis) return bVis - aVis;
-      const aPub = a.publicBalance > 0n ? 1 : 0;
-      const bPub = b.publicBalance > 0n ? 1 : 0;
-      if (aPub !== bPub) return bPub - aPub;
-      const rDiff = symbolRank(a) - symbolRank(b);
-      if (rDiff !== 0) return rDiff;
-      return a.symbol.localeCompare(b.symbol);
-    });
+    return sortAssetsForDisplay(mapped);
   }, [discoveredAssets, shieldedByAssetKey]);
 
   const visibleVaultAssets = useMemo(() => {
@@ -920,33 +909,39 @@ export function DemoExperience() {
         kemCount = 1;
       }
     }
-    let estimatedSuiteId: ProofSuiteId = SUITE_1IN_UNION;
+    let targetAmt = 0n;
     try {
       if (sendAmount.trim()) {
-        const parsed = parseStrictWebAmount(sendAmount, activeAsset.decimals);
-        const preSel = selectSpendableNotes(recoveredNotes, activeAsset.assetId, parsed);
-        if (preSel.ok && preSel.selected.length === 2) estimatedSuiteId = SUITE_2IN_UNION;
+        targetAmt = parseStrictWebAmount(sendAmount, activeAsset.decimals);
       }
     } catch {
-      // keep SUITE_1IN_UNION while user types
+      targetAmt = 0n;
     }
     const quoteMint = quoteMintForAsset(activeAsset);
     const timer = window.setTimeout(() => {
-      void gatewayClient
-        .quote({
-          operation: "spend",
-          mint: quoteMint,
-          suiteId: estimatedSuiteId,
-          hasXwing: kemCount > 0,
-          hasCompactMemo: true,
-        })
-        .then((q) => {
+      void resolveSpendFeeQuote({
+        notes: recoveredNotes,
+        assetId: activeAsset.assetId,
+        targetAmount: targetAmt,
+        fetchQuote: (suiteId) =>
+          gatewayClient.quote({
+            operation: "spend",
+            mint: quoteMint,
+            suiteId,
+            hasXwing: kemCount > 0,
+            hasCompactMemo: true,
+          }),
+      })
+        .then(({ suiteId, quote: q }) => {
           if (cancelled) return;
           setSendFeePreview({
             mint: quoteMint,
             kemCount,
+            suiteId,
             gatewayUrl: activeGatewayUrl,
             feeLam: BigInt(q.totalFeeAtomic),
+            quoteId: q.quoteId,
+            feeAta: q.feeDest,
             expiresAtMs: q.expiresAtMs,
             quotedAtMs: Date.now(),
           });
@@ -974,27 +969,33 @@ export function DemoExperience() {
         cancelled = true;
       };
     }
-    let cardFundSuiteId: ProofSuiteId = SUITE_1IN_UNION;
+    let cardFundTargetAmt = 0n;
     try {
       if (cardFundAmount.trim()) {
-        const parsed = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
-        const preSel = selectSpendableNotes(recoveredNotes, activeCardAsset.assetId, parsed);
-        if (preSel.ok && preSel.selected.length === 2) cardFundSuiteId = SUITE_2IN_UNION;
+        cardFundTargetAmt = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
       }
     } catch {
-      // keep SUITE_1IN_UNION while user types
+      cardFundTargetAmt = 0n;
     }
     const cardQuoteMint = quoteMintForAsset(activeCardAsset);
     const timer = window.setTimeout(() => {
-      void gatewayClient
-        .quote({ operation: "spend", mint: cardQuoteMint, suiteId: cardFundSuiteId, hasCompactMemo: true })
-        .then((q) => {
+      void resolveSpendFeeQuote({
+        notes: recoveredNotes,
+        assetId: activeCardAsset.assetId,
+        targetAmount: cardFundTargetAmt,
+        fetchQuote: (suiteId) =>
+          gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId, hasCompactMemo: true }),
+      })
+        .then(({ suiteId, quote: q }) => {
           if (cancelled) return;
           setCardFundFeePreview({
             mint: cardQuoteMint,
             kemCount: 0,
+            suiteId,
             gatewayUrl: activeGatewayUrl,
             feeLam: BigInt(q.totalFeeAtomic),
+            quoteId: q.quoteId,
+            feeAta: q.feeDest,
             expiresAtMs: q.expiresAtMs,
             quotedAtMs: Date.now(),
           });
@@ -1062,7 +1063,10 @@ export function DemoExperience() {
     let cancelled = false;
     if (mode !== "wallet" || walletTab !== "exit" || !activeAsset || !ledger) {
       queueMicrotask(() => {
-        if (!cancelled) setExitPreview(null);
+        if (!cancelled) {
+          setExitPreview(null);
+          setExitPreviewCtx(null);
+        }
       });
       return () => {
         cancelled = true;
@@ -1073,7 +1077,10 @@ export function DemoExperience() {
     );
     if (notesForAsset.length === 0) {
       queueMicrotask(() => {
-        if (!cancelled) setExitPreview(null);
+        if (!cancelled) {
+          setExitPreview(null);
+          setExitPreviewCtx(null);
+        }
       });
       return () => {
         cancelled = true;
@@ -1089,58 +1096,93 @@ export function DemoExperience() {
       }
     } catch {
       queueMicrotask(() => {
-        if (!cancelled) setExitPreview(null);
+        if (!cancelled) {
+          setExitPreview(null);
+          setExitPreviewCtx(null);
+        }
       });
       return () => {
         cancelled = true;
       };
     }
+    const exitAssetKeySnap = activeAsset.assetKey;
+    const exitMintSnap = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
     const dstOwner = (exitRecipient.trim() || connectedPubkey || "").trim();
-    void resolveWithdrawalPlan({
-      mint: activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint,
-      targetAmt,
-      notes: notesForAsset,
-      poolPauseState: ledger.config.paused,
-      isDirect: submissionMode === "direct",
+    const gwUrlSnap = activeGatewayUrl ?? "";
+    const notesKeySnap = formatWithdrawalNotesKey(notesForAsset);
+    const pauseSnap = ledger.config.paused;
+    const tfKeySnap = formatTransferFeeKey({
       hasTransferFee: activeAsset.hasTransferFee,
       transferFeeBps: activeAsset.transferFeeBps,
       transferFeeMax: activeAsset.transferFeeMax,
-      fetchQuote: gatewayClient
-        ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
-            let needsRecipientAta = false;
-            if (!activeAsset.isNativeSol && isValidSolanaPubkey(dstOwner)) {
-              const ata = associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
-              const info = await rpc.getAccountInfo(ata, "confirmed").catch(() => null);
-              needsRecipientAta = info === null;
+      transferFeeEpochUnknown: activeAsset.transferFeeEpochUnknown,
+    });
+    void (async () => {
+      let needsRecipientAta = false;
+      if (!activeAsset.isNativeSol && isValidSolanaPubkey(dstOwner)) {
+        const ata = associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
+        const info = await rpc.getAccountInfo(ata, "confirmed").catch(() => null);
+        needsRecipientAta = info === null;
+      }
+      const plan = await resolveWithdrawalPlan({
+        mint: exitMintSnap,
+        targetAmt,
+        notes: notesForAsset,
+        poolPauseState: pauseSnap,
+        isDirect: submissionMode === "direct",
+        hasTransferFee: activeAsset.hasTransferFee,
+        transferFeeBps: activeAsset.transferFeeBps,
+        transferFeeMax: activeAsset.transferFeeMax,
+        fetchQuote: gatewayClient
+          ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
+              const q = await gatewayClient.quote({
+                operation: op,
+                mint: quoteMintForAsset(activeAsset),
+                suiteId,
+                createRecipientAta: needsRecipientAta,
+              });
+              return {
+                operation: op,
+                feeAmt: BigInt(q.totalFeeAtomic),
+                feeDest: q.feeDest,
+                quoteId: q.quoteId,
+                ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+                expiresAtMs: q.expiresAtMs,
+                quotedAtMs: Date.now(),
+                pricingMode: q.pricingMode,
+                pricingSource: q.pricingSource,
+              };
             }
-            const q = await gatewayClient.quote({
-              operation: op,
-              mint: quoteMintForAsset(activeAsset),
-              suiteId,
-              createRecipientAta: needsRecipientAta,
-            });
-            return {
-              operation: op,
-              feeAmt: BigInt(q.totalFeeAtomic),
-              feeDest: q.feeDest,
-              quoteId: q.quoteId,
-              ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
-              expiresAtMs: q.expiresAtMs,
-              quotedAtMs: Date.now(),
-              pricingMode: q.pricingMode,
-              pricingSource: q.pricingSource,
-            };
-          }
-        : undefined,
-    }).then((plan) => {
-      if (!cancelled) setExitPreview(plan);
-    }).catch(() => {
-      if (!cancelled) setExitPreview(null);
+          : undefined,
+      });
+      if (!cancelled) {
+        setExitPreview(plan);
+        setExitPreviewCtx({
+          assetKey: exitAssetKeySnap,
+          mint: exitMintSnap,
+          targetAmt,
+          dstOwner,
+          gatewayUrl: gwUrlSnap,
+          dstAtaMissing: needsRecipientAta,
+          escrowAtaMissing: false,
+          notesKey: notesKeySnap,
+          poolPauseState: pauseSnap,
+          transferFeeKey: tfKeySnap,
+          decimals: activeAsset.decimals,
+          tokenProgram: activeAsset.tokenProgram,
+          plan,
+        });
+      }
+    })().catch(() => {
+      if (!cancelled) {
+        setExitPreview(null);
+        setExitPreviewCtx(null);
+      }
     });
     return () => {
       cancelled = true;
     };
-  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, exitRecipient, connectedPubkey, submissionMode, gatewayClient, rpc]);
+  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, exitRecipient, connectedPubkey, submissionMode, gatewayClient, activeGatewayUrl, rpc]);
 
   // =========================================================================
   // Isolated Sandbox Callbacks (NEVER touch production Card keys or localStorage!)
@@ -2530,8 +2572,6 @@ export function DemoExperience() {
       const bobPkHex = bytesToHex(digestToBytes(bobOwnerPk));
       const existingCh = isThirdParty && !bearerLinkCreated ? contactBook.getChannel(bobPkHex) : null;
       const needsXwing = Boolean(isThirdParty && !bearerLinkCreated && !existingCh && bobXwingPk);
-      const preSel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt);
-      let estimatedSuiteId: ProofSuiteId = preSel.ok && preSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
       const sendQuoteMint = quoteMintForAsset(activeAsset);
 
       // Quote Gateway fee & enforce explicit fee confirmation before broadcasting
@@ -2540,51 +2580,72 @@ export function DemoExperience() {
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
       if (gatewayClient && activeGatewayUrl) {
-        let [gwInfo, q] = await Promise.all([
-          verifyGatewayInfo(gatewayClient),
-          gatewayClient.quote({
-            operation: "spend",
+        const sendNowMs = currentTimestampMs();
+        const canReuseDisplayedSend =
+          sendFeePreview !== null &&
+          isSendQuoteReusable({
+            preview: sendFeePreview,
             mint: sendQuoteMint,
-            suiteId: estimatedSuiteId,
-            hasXwing: needsXwing,
-            hasCompactMemo: true,
-          }),
-        ]);
-        const postFeeSel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + BigInt(q.totalFeeAtomic));
-        const actualSuiteId: ProofSuiteId = postFeeSel.ok && postFeeSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-        if (actualSuiteId !== estimatedSuiteId) {
-          estimatedSuiteId = actualSuiteId;
-          q = await gatewayClient.quote({
-            operation: "spend",
+            kemCount: needsXwing ? 1 : 0,
+            gatewayUrl: activeGatewayUrl,
+            nowMs: sendNowMs,
+          }) &&
+          (() => {
+            const postSel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + sendFeePreview.feeLam);
+            const neededSuite: ProofSuiteId = postSel.ok && postSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+            return sendFeePreview.suiteId === neededSuite;
+          })();
+        if (canReuseDisplayedSend && sendFeePreview) {
+          const gwInfo = await verifyGatewayInfo(gatewayClient);
+          relayerFee = sendFeePreview.feeLam;
+          feeDest = relayerFee > 0n ? sendFeePreview.feeAta : undefined;
+          quoteId = sendFeePreview.quoteId;
+          boundRelayer = gwInfo.feePayer;
+        } else {
+          const [gwInfo, resolved] = await Promise.all([
+            verifyGatewayInfo(gatewayClient),
+            resolveSpendFeeQuote({
+              notes: rec.unspent,
+              assetId: activeAsset.assetId,
+              targetAmount: targetAmt,
+              fetchQuote: (suiteId) =>
+                gatewayClient.quote({
+                  operation: "spend",
+                  mint: sendQuoteMint,
+                  suiteId,
+                  hasXwing: needsXwing,
+                  hasCompactMemo: true,
+                }),
+            }),
+          ]);
+          const q = resolved.quote;
+          const freshPreview: SendFeePreviewRecord = {
             mint: sendQuoteMint,
-            suiteId: actualSuiteId,
-            hasXwing: needsXwing,
-            hasCompactMemo: true,
+            kemCount: needsXwing ? 1 : 0,
+            suiteId: resolved.suiteId,
+            gatewayUrl: activeGatewayUrl,
+            feeLam: BigInt(q.totalFeeAtomic),
+            quoteId: q.quoteId,
+            feeAta: q.feeDest,
+            expiresAtMs: q.expiresAtMs,
+            quotedAtMs: currentTimestampMs(),
+          };
+          const feeCheck = verifySendFeeConfirmation({
+            preview: sendFeePreview,
+            fresh: freshPreview,
+            format: { decimals: activeAsset.decimals, symbol: activeAsset.symbol },
+            nowMs: currentTimestampMs(),
           });
+          if (feeCheck.status === "reconfirm") {
+            setSendFeePreview(freshPreview);
+            setOpError(feeCheck.reason);
+            return;
+          }
+          relayerFee = freshPreview.feeLam;
+          feeDest = relayerFee > 0n ? q.feeDest : undefined;
+          quoteId = q.quoteId;
+          boundRelayer = gwInfo.feePayer;
         }
-        const freshPreview: SendFeePreviewRecord = {
-          mint: sendQuoteMint,
-          kemCount: needsXwing ? 1 : 0,
-          gatewayUrl: activeGatewayUrl,
-          feeLam: BigInt(q.totalFeeAtomic),
-          expiresAtMs: q.expiresAtMs,
-          quotedAtMs: currentTimestampMs(),
-        };
-        const feeCheck = verifySendFeeConfirmation({
-          preview: sendFeePreview,
-          fresh: freshPreview,
-          format: { decimals: activeAsset.decimals, symbol: activeAsset.symbol },
-          nowMs: currentTimestampMs(),
-        });
-        if (feeCheck.status === "reconfirm") {
-          setSendFeePreview(freshPreview);
-          setOpError(feeCheck.reason);
-          return;
-        }
-        relayerFee = freshPreview.feeLam;
-        feeDest = relayerFee > 0n ? q.feeDest : undefined;
-        quoteId = q.quoteId;
-        boundRelayer = gwInfo.feePayer;
       }
 
       const sel = selectSpendableNotes(rec.unspent, activeAsset.assetId, targetAmt + relayerFee);
@@ -3023,46 +3084,71 @@ export function DemoExperience() {
       const rec = wallet.recoverFromLedger(freshLedger);
       const dest = ctx.isSol ? ctx.cPda : ctx.cAta;
       const cardQuoteMint = quoteMintForAsset(activeCardAsset);
-      const preCardSel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt);
-      let cardSuiteId: ProofSuiteId = preCardSel.ok && preCardSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
       let relayerFee = 0n;
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
       if (gatewayClient && activeGatewayUrl) {
-        let [gwInfo, q] = await Promise.all([
-          verifyGatewayInfo(gatewayClient),
-          gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId: cardSuiteId, hasCompactMemo: true }),
-        ]);
-        const postCardSel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + BigInt(q.totalFeeAtomic));
-        const actualCardSuite: ProofSuiteId = postCardSel.ok && postCardSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
-        if (actualCardSuite !== cardSuiteId) {
-          cardSuiteId = actualCardSuite;
-          q = await gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId: actualCardSuite, hasCompactMemo: true });
+        const cardNowMs = currentTimestampMs();
+        const canReuseCardFund =
+          cardFundFeePreview !== null &&
+          isSendQuoteReusable({
+            preview: cardFundFeePreview,
+            mint: cardQuoteMint,
+            kemCount: 0,
+            gatewayUrl: activeGatewayUrl,
+            nowMs: cardNowMs,
+          }) &&
+          (() => {
+            const postSel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + cardFundFeePreview.feeLam);
+            const neededSuite: ProofSuiteId = postSel.ok && postSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+            return cardFundFeePreview.suiteId === neededSuite;
+          })();
+        if (canReuseCardFund && cardFundFeePreview) {
+          const gwInfo = await verifyGatewayInfo(gatewayClient);
+          relayerFee = cardFundFeePreview.feeLam;
+          feeDest = relayerFee > 0n ? cardFundFeePreview.feeAta : undefined;
+          quoteId = cardFundFeePreview.quoteId;
+          boundRelayer = gwInfo.feePayer;
+        } else {
+          const [gwInfo, resolved] = await Promise.all([
+            verifyGatewayInfo(gatewayClient),
+            resolveSpendFeeQuote({
+              notes: rec.unspent,
+              assetId: activeCardAsset.assetId,
+              targetAmount: amt,
+              fetchQuote: (suiteId) =>
+                gatewayClient.quote({ operation: "spend", mint: cardQuoteMint, suiteId, hasCompactMemo: true }),
+            }),
+          ]);
+          const q = resolved.quote;
+          const freshPreview: SendFeePreviewRecord = {
+            mint: cardQuoteMint,
+            kemCount: 0,
+            suiteId: resolved.suiteId,
+            gatewayUrl: activeGatewayUrl,
+            feeLam: BigInt(q.totalFeeAtomic),
+            quoteId: q.quoteId,
+            feeAta: q.feeDest,
+            expiresAtMs: q.expiresAtMs,
+            quotedAtMs: currentTimestampMs(),
+          };
+          const feeCheck = verifySendFeeConfirmation({
+            preview: cardFundFeePreview,
+            fresh: freshPreview,
+            format: { decimals: activeCardAsset.decimals, symbol: activeCardAsset.symbol },
+            nowMs: currentTimestampMs(),
+          });
+          if (feeCheck.status === "reconfirm") {
+            setCardFundFeePreview(freshPreview);
+            setOpError(feeCheck.reason);
+            return;
+          }
+          relayerFee = freshPreview.feeLam;
+          feeDest = relayerFee > 0n ? q.feeDest : undefined;
+          quoteId = q.quoteId;
+          boundRelayer = gwInfo.feePayer;
         }
-        const freshPreview: SendFeePreviewRecord = {
-          mint: cardQuoteMint,
-          kemCount: 0,
-          gatewayUrl: activeGatewayUrl,
-          feeLam: BigInt(q.totalFeeAtomic),
-          expiresAtMs: q.expiresAtMs,
-          quotedAtMs: currentTimestampMs(),
-        };
-        const feeCheck = verifySendFeeConfirmation({
-          preview: cardFundFeePreview,
-          fresh: freshPreview,
-          format: { decimals: activeCardAsset.decimals, symbol: activeCardAsset.symbol },
-          nowMs: currentTimestampMs(),
-        });
-        if (feeCheck.status === "reconfirm") {
-          setCardFundFeePreview(freshPreview);
-          setOpError(feeCheck.reason);
-          return;
-        }
-        relayerFee = freshPreview.feeLam;
-        feeDest = relayerFee > 0n ? q.feeDest : undefined;
-        quoteId = q.quoteId;
-        boundRelayer = gwInfo.feePayer;
       }
       const sel = selectSpendableNotes(rec.unspent, activeCardAsset.assetId, amt + relayerFee);
       if (!sel.ok) throw new Error("Insufficient shielded Vault balance to fund Card.");
@@ -3784,48 +3870,79 @@ export function DemoExperience() {
         boundRelayer = info.feePayer;
       }
 
-      const freshPlan = await resolveWithdrawalPlan({
-        mint: activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint,
+      const exitMintAddr = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
+      const freshCtx: WithdrawalPreviewContext = {
+        mint: exitMintAddr,
         targetAmt,
-        notes: notesForAsset,
+        dstOwner,
+        gatewayUrl: activeGatewayUrl ?? "",
+        dstAtaMissing: needsRecipientAta,
+        escrowAtaMissing: false,
+        notesKey: formatWithdrawalNotesKey(notesForAsset),
         poolPauseState: freshLedger.config.paused,
+        transferFeeKey: formatTransferFeeKey({
+          hasTransferFee: activeAsset.hasTransferFee,
+          transferFeeBps: activeAsset.transferFeeBps,
+          transferFeeMax: activeAsset.transferFeeMax,
+          transferFeeEpochUnknown: activeAsset.transferFeeEpochUnknown,
+        }),
+        decimals: activeAsset.decimals,
+        tokenProgram: activeAsset.tokenProgram,
+      };
+      const withdrawNowMs = currentTimestampMs();
+      const canReuseExit = canReuseWithdrawalPreview({
+        preview: exitPreviewCtx && exitPreviewCtx.assetKey === activeAsset.assetKey ? exitPreviewCtx : null,
+        fresh: freshCtx,
         isDirect: submissionMode === "direct",
-        hasTransferFee: activeAsset.hasTransferFee,
-        transferFeeBps: activeAsset.transferFeeBps,
-        transferFeeMax: activeAsset.transferFeeMax,
-        fetchQuote: gatewayClient
-          ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
-              const q = await gatewayClient.quote({
-                operation: op,
-                mint: quoteMintForAsset(activeAsset),
-                suiteId,
-                createRecipientAta: needsRecipientAta,
-              });
-              return {
-                operation: op,
-                feeAmt: BigInt(q.totalFeeAtomic),
-                feeDest: q.feeDest,
-                quoteId: q.quoteId,
-                ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
-                expiresAtMs: q.expiresAtMs,
-                quotedAtMs: Date.now(),
-                pricingMode: q.pricingMode,
-                pricingSource: q.pricingSource,
-              };
-            }
-          : undefined,
+        nowMs: withdrawNowMs,
       });
 
+      const freshPlan =
+        canReuseExit && exitPreviewCtx
+          ? exitPreviewCtx.plan
+          : await resolveWithdrawalPlan({
+              mint: exitMintAddr,
+              targetAmt,
+              notes: notesForAsset,
+              poolPauseState: freshLedger.config.paused,
+              isDirect: submissionMode === "direct",
+              hasTransferFee: activeAsset.hasTransferFee,
+              transferFeeBps: activeAsset.transferFeeBps,
+              transferFeeMax: activeAsset.transferFeeMax,
+              fetchQuote: gatewayClient
+                ? async (op, suiteId): Promise<WithdrawalQuoteInfo> => {
+                    const q = await gatewayClient.quote({
+                      operation: op,
+                      mint: quoteMintForAsset(activeAsset),
+                      suiteId,
+                      createRecipientAta: needsRecipientAta,
+                    });
+                    return {
+                      operation: op,
+                      feeAmt: BigInt(q.totalFeeAtomic),
+                      feeDest: q.feeDest,
+                      quoteId: q.quoteId,
+                      ataRentLam: BigInt(q.ataCreationRentLamports ?? "0"),
+                      expiresAtMs: q.expiresAtMs,
+                      quotedAtMs: Date.now(),
+                      pricingMode: q.pricingMode,
+                      pricingSource: q.pricingSource,
+                    };
+                  }
+                : undefined,
+            });
+
       const verdict = verifyWithdrawalExecutionPlan({
-        previewPlan: exitPreview,
+        previewPlan: exitPreviewCtx && exitPreviewCtx.assetKey === activeAsset.assetKey ? exitPreviewCtx.plan : null,
         freshPlan,
         isDirect: submissionMode === "direct",
         format: { decimals: activeAsset.decimals, symbol: activeAsset.symbol },
-        nowMs: currentTimestampMs(),
+        nowMs: withdrawNowMs,
       });
       if (verdict.status === "blocked") throw new Error(verdict.reason);
       if (verdict.status === "reconfirm") {
         setExitPreview(verdict.freshPlan);
+        setExitPreviewCtx({ ...freshCtx, assetKey: activeAsset.assetKey, plan: verdict.freshPlan });
         setOpError(verdict.reason);
         return;
       }
@@ -3991,12 +4108,35 @@ export function DemoExperience() {
       (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
     );
   }, [activeAsset, recoveredNotes]);
+  const activeSendFeePreview =
+    activeAsset &&
+    sendFeePreview &&
+    sendFeePreview.mint === quoteMintForAsset(activeAsset) &&
+    sendFeePreview.gatewayUrl === activeGatewayUrl
+      ? sendFeePreview
+      : null;
+  const activeCardFundFeePreview =
+    activeCardAsset &&
+    cardFundFeePreview &&
+    cardFundFeePreview.mint === quoteMintForAsset(activeCardAsset) &&
+    cardFundFeePreview.gatewayUrl === activeGatewayUrl
+      ? cardFundFeePreview
+      : null;
+  const activeCardPayFeePreview =
+    activeCardAsset &&
+    cardPayFeePreview &&
+    cardPayFeePreview.mint === quoteMintForAsset(activeCardAsset) &&
+    cardPayFeePreview.gatewayUrl === activeGatewayUrl
+      ? cardPayFeePreview
+      : null;
+  const activeExitPreview =
+    activeAsset && exitPreview && exitPreviewCtx?.assetKey === activeAsset.assetKey ? exitPreview : null;
   const coversAllExitNotes = Boolean(
-    exitPreview &&
-      exitPreview.route === "full_exit" &&
-      exitPreview.plan.selection.ok &&
+    activeExitPreview &&
+      activeExitPreview.route === "full_exit" &&
+      activeExitPreview.plan.selection.ok &&
       activeAssetNotes.length > 0 &&
-      exitPreview.plan.selection.selected.length === activeAssetNotes.length,
+      activeExitPreview.plan.selection.selected.length === activeAssetNotes.length,
   );
   const clusterSavedBearerLinks = useMemo(
     () => savedBearerLinks.filter((item) => item.cluster === cluster),
@@ -4467,7 +4607,7 @@ export function DemoExperience() {
                       <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Discovered dynamically</span>
                     )}
                   </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
                     {visibleVaultAssets.map((a) => {
                       const active = activeAsset?.assetKey === a.assetKey;
                       return (
@@ -4475,8 +4615,13 @@ export function DemoExperience() {
                           key={a.assetKey}
                           type="button"
                           onClick={() => {
-                            setSelectedAssetKey(a.assetKey);
-                            setSwapQuote(null);
+                            if (a.assetKey !== selectedAssetKey) {
+                              setSelectedAssetKey(a.assetKey);
+                              setSwapQuote(null);
+                              setSendFeePreview(null);
+                              setExitPreview(null);
+                              setExitPreviewCtx(null);
+                            }
                           }}
                           style={{
                             display: "flex",
@@ -4895,7 +5040,7 @@ export function DemoExperience() {
                               const maxAmt = computeMaxSpendable(
                                 recoveredNotes,
                                 activeAsset.assetId,
-                                sendFeePreview?.feeLam ?? 0n,
+                                activeSendFeePreview?.feeLam ?? 0n,
                               );
                               setSendAmount(formatTokenAmount(maxAmt, activeAsset.decimals, activeAsset.decimals));
                             }}
@@ -4930,13 +5075,19 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
                     </label>
-                    {sendFeePreview && (
+                    {activeSendFeePreview && (
                       <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
                         Gateway relay fee:{" "}
                         <strong>
-                          {formatCompactBalance(sendFeePreview.feeLam, activeAsset.decimals, 6)} {activeAsset.symbol}
+                          {formatCompactBalance(activeSendFeePreview.feeLam, activeAsset.decimals, 6)} {activeAsset.symbol}
                         </strong>
-                        {sendFeePreview.kemCount > 0 ? " (includes first-contact handshake)" : " (compact channel / self)"}
+                        {activeSendFeePreview.suiteId === SUITE_2IN_UNION
+                          ? activeSendFeePreview.kemCount > 0
+                            ? " (2-note merge · first-contact handshake)"
+                            : " (2-note merge · compact channel / self)"
+                          : activeSendFeePreview.kemCount > 0
+                            ? " (includes first-contact handshake)"
+                            : " (compact channel / self)"}
                       </div>
                     )}
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -5034,6 +5185,8 @@ export function DemoExperience() {
                         value={activeCardAsset.assetKey}
                         onChange={(e) => {
                           setCardAssetKey(e.target.value);
+                          setCardFundFeePreview(null);
+                          setCardPayFeePreview(null);
                           setConfirmCloseCard(false);
                         }}
                         style={{ ...INPUT_STYLE, width: "auto", minWidth: 200, maxWidth: "100%", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
@@ -5130,7 +5283,7 @@ export function DemoExperience() {
                                   const maxAmt = computeMaxSpendable(
                                     recoveredNotes,
                                     activeCardAsset.assetId,
-                                    cardFundFeePreview?.feeLam ?? 0n,
+                                    activeCardFundFeePreview?.feeLam ?? 0n,
                                   );
                                   setCardFundAmount(formatTokenAmount(maxAmt, activeCardAsset.decimals, activeCardAsset.decimals));
                                 }}
@@ -5150,9 +5303,10 @@ export function DemoExperience() {
                             placeholder={`Amount (${activeCardAsset.symbol})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
-                          {cardFundFeePreview && (
+                          {activeCardFundFeePreview && (
                             <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
-                              Gateway fee: {formatCompactBalance(cardFundFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
+                              Gateway fee: {formatCompactBalance(activeCardFundFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
+                              {activeCardFundFeePreview.suiteId === SUITE_2IN_UNION ? " (2-note merge)" : ""}
                             </span>
                           )}
                           <button
@@ -5187,9 +5341,9 @@ export function DemoExperience() {
                             placeholder={`Amount (${activeCardAsset.symbol})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
-                          {cardPayFeePreview && (
+                          {activeCardPayFeePreview && (
                             <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
-                              Gateway fee: {formatCompactBalance(cardPayFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
+                              Gateway fee: {formatCompactBalance(activeCardPayFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
                             </span>
                           )}
                           <button
@@ -5404,24 +5558,24 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
                     </label>
-                    {exitPreview && (
+                    {activeExitPreview && (
                       <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, lineHeight: 1.5 }}>
                         <div>
                           <strong>Route:</strong>{" "}
                           {coversAllExitNotes
                             ? "Full Exit (entire Vault balance for this asset)"
-                            : exitPreview.route === "full_exit"
-                              ? `Note Exit (${exitPreview.plan.selection.ok ? exitPreview.plan.selection.selected.length : 1} of ${activeAssetNotes.length} notes; remaining balance stays in Vault)`
-                              : exitPreview.route === "partial_spend_payout"
+                            : activeExitPreview.route === "full_exit"
+                              ? `Note Exit (${activeExitPreview.plan.selection.ok ? activeExitPreview.plan.selection.selected.length : 1} of ${activeAssetNotes.length} notes; remaining balance stays in Vault)`
+                              : activeExitPreview.route === "partial_spend_payout"
                                 ? "Partial Withdrawal (private change kept in Vault)"
-                                : exitPreview.route}
+                                : activeExitPreview.route}
                         </div>
-                        <div>{exitPreview.summary}</div>
-                        {(exitPreview.route === "full_exit" || exitPreview.route === "partial_spend_payout") && (
+                        <div>{activeExitPreview.summary}</div>
+                        {(activeExitPreview.route === "full_exit" || activeExitPreview.route === "partial_spend_payout") && (
                           <div style={{ fontFamily: "var(--font-mono)", marginTop: 4 }}>
-                            Recipient net: {formatCompactBalance(exitPreview.recipientNet, activeAsset.decimals, 6)} {activeAsset.symbol}
-                            {exitPreview.feeAmt > 0n ? ` · Fee: ${formatCompactBalance(exitPreview.feeAmt, activeAsset.decimals, 6)}` : ""}
-                            {exitPreview.privateChange > 0n ? ` · Private change: ${formatCompactBalance(exitPreview.privateChange, activeAsset.decimals, 6)}` : ""}
+                            Recipient net: {formatCompactBalance(activeExitPreview.recipientNet, activeAsset.decimals, 6)} {activeAsset.symbol}
+                            {activeExitPreview.feeAmt > 0n ? ` · Fee: ${formatCompactBalance(activeExitPreview.feeAmt, activeAsset.decimals, 6)}` : ""}
+                            {activeExitPreview.privateChange > 0n ? ` · Private change: ${formatCompactBalance(activeExitPreview.privateChange, activeAsset.decimals, 6)}` : ""}
                           </div>
                         )}
                       </div>

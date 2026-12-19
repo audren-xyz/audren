@@ -47,6 +47,7 @@ import {
   isValidSolanaPubkey,
   loadVerifiedProver,
   randomBytes,
+  sortAssetsForDisplay,
   yieldToPaint,
   type ClusterId,
   type DiscoveredAsset,
@@ -168,24 +169,7 @@ export function DemoPermissionsView(props: {
       }
       out.push({ ...a, shieldedBalance });
     }
-    // Sort shielded balances first, then public balances, then native SOL & named symbols before truncated mints
-    const symbolRank = (a: (typeof out)[number]) => {
-      if (a.isNativeSol) return 0;
-      if (a.symbol.includes("…")) return 3;
-      if (!/^[A-Za-z]/.test(a.symbol)) return 2;
-      return 1;
-    };
-    return out.sort((a, b) => {
-      const aSh = a.shieldedBalance > 0n ? 1 : 0;
-      const bSh = b.shieldedBalance > 0n ? 1 : 0;
-      if (aSh !== bSh) return bSh - aSh;
-      const aPub = a.publicBalance > 0n ? 1 : 0;
-      const bPub = b.publicBalance > 0n ? 1 : 0;
-      if (aPub !== bPub) return bPub - aPub;
-      const rDiff = symbolRank(a) - symbolRank(b);
-      if (rDiff !== 0) return rDiff;
-      return a.symbol.localeCompare(b.symbol);
-    });
+    return sortAssetsForDisplay(out);
   }, [discoveredAssets, shieldedNotes]);
 
   const [selectedAssetKey, setSelectedAssetKey] = useState<string>("");
@@ -836,12 +820,16 @@ export function DemoPermissionsView(props: {
               name="permissionAsset"
               aria-label="Select asset for Proof Permission"
               value={activeAsset?.assetKey ?? ""}
+              disabled={assetOptions.length === 0}
               onChange={(e) => {
                 setSelectedAssetKey(e.target.value);
                 setThresholdDirty(false);
               }}
               style={{ ...INPUT_STYLE, flex: "1 1 200px", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
             >
+              {assetOptions.length === 0 && (
+                <option value="">Loading wallet &amp; cluster assets…</option>
+              )}
               {ownedAssets.length > 0 && (
                 <optgroup label="Your Wallet & Shielded Vault">
                   {ownedAssets.map((a) => (

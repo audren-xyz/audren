@@ -30,7 +30,11 @@ import {
   serializeV1Transaction,
   zeroDigest,
 } from "@audren-xyz/sdk";
-import { resolveWithdrawalPlan } from "../dist/test-lib/withdrawal-plan.js";
+import {
+  resolveSpendFeeQuote,
+  resolveWithdrawalPlan,
+  verifySendFeeConfirmation,
+} from "../dist/test-lib/withdrawal-plan.js";
 import { canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
 
 test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
@@ -291,4 +295,87 @@ test("A-2 + F-W: 2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fe
     false,
     "RPC error reading proofStateOpen must never auto-clear burner record",
   );
+});
+
+test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION identically for preview & submit (no reconfirm loop)", async () => {
+  const solAsset = deriveNativeSolAssetId();
+  const makeNote = (pos, amount) => ({
+    globalPos: pos,
+    amount,
+    assetId: solAsset,
+    rho: zeroDigest(),
+    cm: zeroDigest(),
+    nullifierBytes: new Uint8Array(32).fill(pos + 11),
+    source: "self_backup",
+  });
+  const twoNotes = [makeNote(0, 3_000_000n), makeNote(1, 3_000_000n)];
+  const mockQuote = (calls) => async (suiteId) => {
+    calls.push(suiteId);
+    return {
+      totalFeeAtomic: suiteId === SUITE_2IN_UNION ? "3863150" : "3762001",
+      expiresAtMs: Date.now() + 60_000,
+    };
+  };
+
+  // Case 1: 0.0012 SOL fits in 1 note (0.003), but 0.0012 + 0.003762 > 0.003 -> bumps to SUITE_2IN_UNION
+  const previewCalls = [];
+  const previewRes = await resolveSpendFeeQuote({
+    notes: twoNotes,
+    assetId: solAsset,
+    targetAmount: 1_200_000n,
+    fetchQuote: mockQuote(previewCalls),
+  });
+  assert.deepEqual(previewCalls, [SUITE_1IN_UNION, SUITE_2IN_UNION]);
+  assert.equal(previewRes.suiteId, SUITE_2IN_UNION);
+  assert.equal(previewRes.quote.totalFeeAtomic, "3863150");
+
+  // Submission resolves identically -> verifySendFeeConfirmation MUST immediately proceed on 1st click!
+  const submitCalls = [];
+  const submitRes = await resolveSpendFeeQuote({
+    notes: twoNotes,
+    assetId: solAsset,
+    targetAmount: 1_200_000n,
+    fetchQuote: mockQuote(submitCalls),
+  });
+  const check = verifySendFeeConfirmation({
+    preview: {
+      mint: SYSTEM_PROGRAM_ID,
+      kemCount: 1,
+      suiteId: previewRes.suiteId,
+      gatewayUrl: "https://gateway.audren.xyz",
+      feeLam: BigInt(previewRes.quote.totalFeeAtomic),
+      expiresAtMs: previewRes.quote.expiresAtMs,
+    },
+    fresh: {
+      mint: SYSTEM_PROGRAM_ID,
+      kemCount: 1,
+      suiteId: submitRes.suiteId,
+      gatewayUrl: "https://gateway.audren.xyz",
+      feeLam: BigInt(submitRes.quote.totalFeeAtomic),
+      expiresAtMs: submitRes.quote.expiresAtMs,
+    },
+  });
+  assert.equal(check.status, "proceed");
+
+  // Case 2: Empty input (0n) when relay fee alone exceeds single note -> also resolves SUITE_2IN_UNION for Max spendable!
+  const emptyCalls = [];
+  const emptyRes = await resolveSpendFeeQuote({
+    notes: twoNotes,
+    assetId: solAsset,
+    targetAmount: 0n,
+    fetchQuote: mockQuote(emptyCalls),
+  });
+  assert.equal(emptyRes.suiteId, SUITE_2IN_UNION);
+  assert.equal(emptyRes.quote.totalFeeAtomic, "3863150");
+
+  // Case 3: Single large note covers target + fee -> single SUITE_1IN_UNION quote with zero redundant call!
+  const singleCalls = [];
+  const singleRes = await resolveSpendFeeQuote({
+    notes: [makeNote(0, 10_000_000n)],
+    assetId: solAsset,
+    targetAmount: 1_200_000n,
+    fetchQuote: mockQuote(singleCalls),
+  });
+  assert.deepEqual(singleCalls, [SUITE_1IN_UNION]);
+  assert.equal(singleRes.suiteId, SUITE_1IN_UNION);
 });

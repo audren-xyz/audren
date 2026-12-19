@@ -26,6 +26,7 @@ import {
   getWellKnownTokens,
   shortMintLabel,
   SolanaRpcClient,
+  SYSTEM_PROGRAM_ID,
   WSOL_MINT,
   type GatewayHealth,
   type GatewayInfo,
@@ -325,7 +326,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.7.0+).",
+        fix: "Deploy from audren-xyz/gateway (v1.7.1+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -359,20 +360,26 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         });
       }
       const catalogMints = getWellKnownTokens(info.cluster === "devnet" ? "devnet" : "mainnet-beta");
+      const nonWsolSupported = info.supportedMints.find((m) => m !== WSOL_MINT && m !== SYSTEM_PROGRAM_ID);
+      const nonWsolCatalog = catalogMints.find((t) => t.mint !== WSOL_MINT)?.mint;
       const quoteMint =
+        nonWsolSupported ??
+        (info.mintPolicy === "any" ? nonWsolCatalog : undefined) ??
         info.supportedMints[0] ??
-        catalogMints.find((t) => t.mint !== WSOL_MINT)?.mint ??
+        nonWsolCatalog ??
         WSOL_MINT;
       try {
         const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false, hasCompactMemo: true });
         if (seq !== probeSeqRef.current) return;
         const qFeeAtomic = BigInt(q.totalFeeAtomic ?? "0");
         const isSponsoredQuote = qFeeAtomic === 0n;
-        const quoteDecimals = q.mintDecimals ?? (quoteMint === WSOL_MINT ? 9 : 6);
+        const quoteDecimals = q.mintDecimals ?? (quoteMint === WSOL_MINT || quoteMint === SYSTEM_PROGRAM_ID ? 9 : 6);
         const quoteSymbol =
-          q.feeDenomination ??
-          catalogMints.find((t) => t.mint === quoteMint)?.symbol ??
-          shortMintLabel(quoteMint);
+          quoteMint === SYSTEM_PROGRAM_ID
+            ? "SOL"
+            : quoteMint === WSOL_MINT
+              ? "WSOL"
+              : (catalogMints.find((t) => t.mint === quoteMint)?.symbol ?? shortMintLabel(quoteMint));
         const formattedQuote = isSponsoredQuote ? "0" : formatTokenAmount(qFeeAtomic, quoteDecimals, 6);
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
@@ -442,7 +449,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>217.57 KiB raw · 77.79 KiB gzipped</span>
+                <span>220.56 KiB raw · 78.59 KiB gzipped</span>
               </div>
             </div>
           </div>

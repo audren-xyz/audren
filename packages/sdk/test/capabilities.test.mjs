@@ -9,6 +9,7 @@ import {
   AUDREN_ERROR,
   DEFAULT_PROGRAM_ID,
   IX_TAG,
+  MEMO_FLAG,
   SOLANA_TX_SIZE_12KB,
   SOLANA_TX_SIZE_SIMD_0742,
   SOLANA_TX_V1_MAX_SIZE,
@@ -31,6 +32,7 @@ import {
   computeGrossForToken2022Net,
   computeProofUploadPlan,
   computeToken2022TransferFee,
+  createBearerClaimLink,
   createMlDsa44Signer,
   createPaymentReceipt,
   decryptVaultBackup,
@@ -41,6 +43,7 @@ import {
   formatTokenAmount,
   generateEd25519Signer,
   hashNullifier,
+  inspectBearerClaimLink,
   ixAdminControl,
   ixCardPay,
   ixCardReclaim,
@@ -385,4 +388,42 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   ]);
   assert.equal(tapA.leafIdx, 0);
   assert.equal(tapB.leafIdx, 1);
+});
+
+test("Bearer claim links & self-splits funded via 0x04/0x14 bobCh55 (MEMO_FLAG.CONTACT_CH) recover cleanly via inspectBearerClaimLink, recoverFromLedger & FVK", async () => {
+  const { scanLedgerWithFvk, sealBearerFundingMemo, sealSelfBackupRandom } = await import("../dist/index.js");
+  const usdcAssetId = deriveAssetId(USDC_MINT);
+
+  // 1. Bearer claim link funded via SpendMasp bobCh55 (on-chain flag = MEMO_FLAG.CONTACT_CH = 4)
+  const created = createBearerClaimLink(USDC_MINT);
+  const bm = sealBearerFundingMemo(created.wallet, 250_000n, usdcAssetId, undefined, "CLAIM-01");
+
+  // 2. Self-split funded via SpendMasp bobCh55 (on-chain flag = MEMO_FLAG.CONTACT_CH = 4)
+  const owner = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x55));
+  const selfSplit = sealSelfBackupRandom(owner.selfBackupKey, owner.ownerPk, 750_000n, usdcAssetId, "SPLIT-01");
+
+  const mockLedger = {
+    leaves: [bm.cm, selfSplit.cm],
+    mails: [],
+    memos: [
+      { globalPos: 0, flags: MEMO_FLAG.CONTACT_CH, viewTag: bm.viewTag, payload: bm.backup55 },
+      { globalPos: 1, flags: MEMO_FLAG.CONTACT_CH, viewTag: selfSplit.viewTag, payload: selfSplit.backup55 },
+    ],
+    imt: new ImtClient(),
+  };
+
+  const insp = inspectBearerClaimLink(`https://audren.xyz/demo/#claim=${created.link}`, mockLedger);
+  assert.equal(insp.status, "claimable");
+  assert.equal(insp.unspentNotes.length, 1);
+  assert.equal(insp.unspentNotes[0].amount, 250_000n);
+  assert.equal(insp.unspentNotes[0].globalPos, 0);
+
+  const ownerRec = owner.recoverFromLedger(mockLedger);
+  assert.equal(ownerRec.unspent.length, 1);
+  assert.equal(ownerRec.unspent[0].amount, 750_000n);
+  assert.equal(ownerRec.unspent[0].globalPos, 1);
+
+  const fvkRec = scanLedgerWithFvk(owner.exportFvk(), mockLedger);
+  assert.equal(fvkRec.unspent.length, 1);
+  assert.equal(fvkRec.unspent[0].amount, 750_000n);
 });
