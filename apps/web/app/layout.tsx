@@ -31,11 +31,11 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   applicationName: "Audren",
   title: {
-    default: "Audren — Private Payments, Everyday Cards & DeFi on Solana",
+    default: "Audren — Private Payments on Solana",
     template: "%s · Audren",
   },
   description:
-    "Send USDC, SOL, SPL, and Token-2022 assets privately on Solana, tap to pay in 1 transaction with an Everyday Spending Card, swap through DeFi without exposing your vault, and share scoped balance proofs — built without elliptic-curve spend proofs or trusted setup ceremonies.",
+    "Send SOL, USDC, SPL, and Token-2022 assets privately on Solana, pay for everyday purchases with a Spending Card, swap through DeFi without exposing your vault, and share scoped balance proofs.",
   keywords: BASE_KEYWORDS,
   authors: [{ name: "Audren Contributors", url: AUDREN.githubCore }],
   creator: "Audren",
@@ -60,9 +60,9 @@ export const metadata: Metadata = {
     },
   },
   openGraph: {
-    title: "Audren — Private Payments, Everyday Cards & DeFi on Solana",
+    title: "Audren — Private Payments on Solana",
     description:
-      "Post-quantum private payments, 1-TX Everyday Spending Cards, per-nullifier escrow DeFi swaps, and scoped zero-knowledge Proof Permissions on Solana.",
+      "Private payments, Everyday Spending Cards, isolated DeFi swaps, and scoped zero-knowledge balance proofs on Solana.",
     url: `${SITE_URL}/`,
     siteName: "Audren",
     locale: "en_US",
@@ -71,9 +71,9 @@ export const metadata: Metadata = {
   },
   twitter: {
     card: "summary_large_image",
-    title: "Audren — Private Payments, Everyday Cards & DeFi on Solana",
+    title: "Audren — Private Payments on Solana",
     description:
-      "Zero elliptic-curve spend proofs, 0 B setup browser proving, 1-TX Everyday Spending Cards, DeFi escrow swaps, and Proof Permissions on Solana.",
+      "Private payments, Everyday Spending Cards, DeFi swaps, and scoped balance proofs on Solana — open-source with no trusted setup.",
     images: [OG_IMAGE.url],
   },
   robots: {
@@ -130,14 +130,14 @@ const JSON_LD = {
       inLanguage: "en",
       publisher: { "@id": `${SITE_URL}/#organization` },
       description:
-        "Open-source post-quantum privacy protocol on Solana featuring a Shielded Vault, 1-TX Everyday Spending Cards, per-nullifier escrow DeFi, and Proof Permissions.",
+        "Open-source private payments protocol on Solana featuring a Shielded Vault, Everyday Spending Cards, isolated DeFi swaps, and Proof Permissions.",
     },
     {
       "@type": "SoftwareApplication",
       "@id": `${SITE_URL}/#application`,
       name: "Audren",
       applicationCategory: "FinanceApplication",
-      operatingSystem: "Web, iOS, Android, macOS, Linux",
+      operatingSystem: "Web",
       url: `${SITE_URL}/`,
       image: `${SITE_URL}/og-image.png`,
       license: "https://www.apache.org/licenses/LICENSE-2.0",
@@ -149,13 +149,13 @@ const JSON_LD = {
       },
       publisher: { "@id": `${SITE_URL}/#organization` },
       description:
-        "Open-source post-quantum privacy protocol on Solana featuring an O(1) 889M-note Multi-Asset Shielded Pool (0 B setup SmallWood+GKR), 1-TX Everyday Spending Cards (tweaked-SHA-256 WOTS+), zero-dust DeFi escrow swaps, and scoped zero-knowledge Proof Permissions.",
+        "Open-source private payments protocol on Solana featuring a Multi-Asset Shielded Pool, Everyday Spending Cards, isolated DeFi escrow swaps, and scoped zero-knowledge Proof Permissions.",
       featureList: [
-        "Pure hash-based 100% Perfect-ZK SmallWood+GKR spend proofs over Plonky3 Poseidon2-KoalaBear-t32 (0 B trusted setup)",
-        "1-TX Everyday Spending Cards authorized by tweaked-SHA-256 WOTS+ (1,024 taps/card, SPL & Token-2022, 576 B stateless cold reclaim)",
-        "Zero-dust DeFi escrow CPI (ExecViaEscrowMasp & 2-TX ~1.33M CU Heavy-DeFi Ticket) supporting SPL and Token-2022 assets",
-        "Scoped, expiring, recurring, revocable Proof Permissions verified directly against Solana MaspPool, ImtShard, and SysvarClock",
-        "100% pure Solana getMultipleAccounts recovery (LeafPage + NullifierPage) with zero required indexer, SDK, or Gateway",
+        "Private SOL, SPL, and Token-2022 payments using hash-based zero-knowledge proofs with zero trusted setup",
+        "Everyday Spending Cards settling in a single Solana transaction (1,024 taps/card, SOL, SPL & Token-2022, cold-seed reclaim)",
+        "Isolated DeFi escrow swaps supporting SPL and Token-2022 assets with automatic partial-fill re-shielding",
+        "Scoped, expiring, recurring, and revocable Proof Permissions verified directly against Solana RPC (zero on-chain transaction)",
+        "Direct Solana RPC seed recovery with no required indexer, SDK, or Gateway",
       ],
     },
     {

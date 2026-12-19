@@ -773,7 +773,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   const notes = [makeNote(T22_MINT, 100_000_000n, 0), makeNote(T22_MINT, 20_000_000n, 1)];
   const targetAmt = 99_985_414n;
 
-  // Step 1: Preview resolves 0x0B Full Exit at exitFee = 14_586 (1 hop, recipientNet = 94_986_143)
+  // Step 1: Preview resolves `0x04 SpendMasp` full exit at exitFee = 14_586 (1 hop, recipientNet = 94_986_143)
   const preview = await resolveWithdrawalPlan({
     mint: T22_MINT,
     targetAmt,
@@ -1731,7 +1731,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
   const one = [makeNote(WSOL_MINT, 5_000_000n, 0)];
   assert.equal(defaultFullExitTarget(one), 5_000_000n);
 
-  // 2 notes -> combines BOTH notes (0.005 + 0.00908 = 0.01408 SOL) into one atomic 0x0B Full Exit!
+  // 2 notes -> combines BOTH notes (0.005 + 0.00908 = 0.01408 SOL) into one atomic `0x04 SpendMasp` full exit!
   const two = [makeNote(WSOL_MINT, 5_000_000n, 0), makeNote(WSOL_MINT, 9_080_000n, 1)];
   const targetTwo = defaultFullExitTarget(two);
   assert.equal(targetTwo, 14_080_000n);

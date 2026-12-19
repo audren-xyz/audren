@@ -1,6 +1,6 @@
 # AudrenSDK for Swift (iOS 15+ / macOS 13+)
 
-Native Swift bindings generated via UniFFI `0.32.2` over `audren-ffi` (`v1.0.0`, `PROTOCOL_VERSION = 1`) — zero elliptic-curve spend proofs (100% Perfect-ZK `SmallWood+GKR` over `Poseidon2-KoalaBear-t32`, `0 B` proving key), `889M`-note/epoch `O(1)` MASP forest, pure `gMA` zero-indexer sync, hybrid PQ X-Wing + 24-bit view-tag Contact Channels, and 1-TX 1,024-tap tweaked-SHA-256 WOTS+ Spending Cards.
+Optional native Swift SDK for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`), generated via UniFFI `0.32.2` over `audren-ffi`. Provides private Vault wallets, direct Solana RPC recovery, encrypted Contact Channels, Everyday Spending Cards, and local browser/native spend proofs.
 
 ```bash
 cargo +1.97.1 build -p audren-ffi --release

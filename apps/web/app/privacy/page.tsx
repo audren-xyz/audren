@@ -8,7 +8,7 @@ import s from "@/components/SubpageShell.module.css";
 export const metadata = buildPageMetadata({
   title: "Privacy & Network Metadata",
   description:
-    "How audren.xyz handles local browser storage, WebAssembly proving, RPC and Gateway metadata across all 6 execution modes, and hosted edge analytics.",
+    "How audren.xyz handles local browser storage, WebAssembly proving, RPC and Gateway metadata across payment modes, and hosted edge analytics.",
   path: "/privacy/",
 });
 
@@ -40,9 +40,9 @@ export default function PrivacyPage() {
                 <span className={s.cellIndex}>What stays on your device</span>
                 <h3>Keys, notes &amp; browser storage</h3>
                 <ul className={s.dashList}>
-                  <li>When you open the Wallet or Permissions modes in the hosted web app, your 32-byte recovery seed, saved outgoing contact channels, receipts, pending operation records, and live-vault permissions are persisted locally in browser <code>localStorage</code> on your device (never sent to any server); Sandbox mode stays strictly in memory with zero <code>localStorage</code> writes.</li>
-                  <li>All WebAssembly proof generation (SmallWood+GKR) and 24-bit view-tag scanning execute locally on your device; generated proof bytes and encrypted memos are then submitted to your chosen Gateway (or directly to Solana RPC in Direct Self-Pay).</li>
-                  <li>Exported encrypted backups let you move saved outgoing contact channels, receipts, pending operation records, Proof Permissions, and Card signing state to another device; your recovery seed alone restores spendable Vault balances, spent marks, and Card sweep rights from Solana RPC.</li>
+                  <li>When you open the Wallet or Permissions modes in the hosted web app, your 32-byte recovery seed, saved outgoing contact channels, unclaimed bearer links, open DeFi ticket recovery metadata, and local Spending Card counters are persisted locally in browser <code>localStorage</code> on your device (never sent to any server). Sandbox mode stays strictly in memory with zero <code>localStorage</code> writes and zero wallet-extension access.</li>
+                  <li>All WebAssembly proof generation and 24-bit view-tag scanning execute locally on your device; generated proof bytes and encrypted memos are then submitted to your chosen Gateway (or directly to Solana RPC in Direct Self-Pay).</li>
+                  <li>Exported encrypted backups let you move your recovery seed, saved outgoing contact channels, and local Spending Card counters to another device; your recovery seed alone restores spendable Vault balances, spent marks, and Spending Card reclaim rights directly from Solana RPC.</li>
                   <li>
                     <strong>Hosted site telemetry disclosure:</strong> No advertising cookies, cross-site trackers, or
                     session-replay scripts are loaded. However, the hosted <code>audren.xyz</code> Cloudflare zone
@@ -55,7 +55,7 @@ export default function PrivacyPage() {
               </article>
               <article className={s.ledgerCell}>
                 <span className={s.cellIndex}>What network peers can observe</span>
-                <h3>RPC, Gateway &amp; Solana (all 6 modes)</h3>
+                <h3>RPC, Gateway &amp; Solana visibility</h3>
                 <ul className={s.dashList}>
                   <li>
                     <strong>RPC &amp; Gateway metadata:</strong> The hosted <code>audren.xyz</code> web app routes

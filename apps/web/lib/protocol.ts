@@ -59,17 +59,17 @@ export const INSTRUCTIONS: readonly InstructionRow[] = [
   { tag: "0x04", name: "SpendMasp", lane: "Vault", cu: "935k–1,258k", summary: "Atomically verify SmallWood+GKR (1-in Union, 1-in Express, or 2-in Merge), update Depth-30 IMT + NullifierPage, write change/recipient outputs, and close ProofBuf." },
   { tag: "0x05", name: "ExecViaEscrowMasp", lane: "DeFi", cu: "1,064k", summary: "Atomically route a shielded spend through a one-time per-nullifier escrow into Jupiter or Kamino, re-shielding output + any partial fill privately." },
   { tag: "0x06", name: "RegisterStealthDir", lane: "Vault", cu: "~28k", summary: "Publish your 1,216 B X-Wing public key and spend key on-chain (StealthDir) so senders can resolve you from your Solana address." },
-  { tag: "0x07", name: "InitCtPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 9,600 B CiphertextPage for 1,155 B X-Wing first-contact mail." },
-  { tag: "0x08", name: "InitMemoPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 8,256 B CompactMemoPage for 44 B self-backups, repeat contact channels, and DeFi recovery records." },
-  { tag: "0x09", name: "WriteProofChunk", lane: "Proof Buffer", cu: "~14k", summary: "Auto-create deterministic ProofBuf PDA on offset 0 and upload proof chunks (adaptive 4 kB / 8 kB / 12 kB; 0 chunks needed at 12 kB Express)." },
+  { tag: "0x07", name: "InitCiphertextPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 9,600 B CiphertextPage for 1,155 B X-Wing first-contact mail." },
+  { tag: "0x08", name: "InitCompactMemoPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 8,256 B CompactMemoPage for 44 B self-backups, repeat contact channels, and DeFi recovery records." },
+  { tag: "0x09", name: "WriteProofChunk", lane: "Proof Buffer", cu: "~14k", summary: "Auto-create deterministic ProofBuf PDA on offset 0 and upload proof chunks (adaptive 4 kB / 8 kB / 12 kB; 0 chunks for repeat Express spends at 12 kB)." },
   { tag: "0x0A", name: "CloseProofBuf", lane: "Proof Buffer", cu: "~12k", summary: "Close an abandoned ProofBuf PDA and refund 100% of temporary Solana rent back to the payer." },
   { tag: "0x0B", name: "InitLeafPage", lane: "Vault", cu: "~24k", summary: "Permissionlessly open the next 8,256 B LeafPage (256 note commitments per page) for zero-indexer gMA wallet sync." },
-  { tag: "0x0C", name: "InitSpendingCard", lane: "Spending Card", cu: "~15k", summary: "Create a 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA + canonical Card ATA (supports both Classic SPL and Token-2022)." },
+  { tag: "0x0C", name: "InitSpendingCard", lane: "Spending Card", cu: "~15k", summary: "Create a 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA + canonical Card ATA (supports Native SOL, Classic SPL, and Token-2022)." },
   { tag: "0x0D", name: "OpenDefiEscrow", lane: "DeFi", cu: "944k–1,258k", summary: "Step 1 of 2-TX Heavy DeFi: verify proof and fund a bounded 480 B DefiTicket escrow for complex multi-hop routes." },
   { tag: "0x0E", name: "SettleDefiEscrow", lane: "DeFi", cu: "67k–73k", summary: "Step 2 of 2-TX Heavy DeFi: execute DEX CPI with ~1.33M CU free (or permissionlessly re-shield on expiry timeout)." },
-  { tag: "0x0F", name: "CardPay", lane: "Spending Card", cu: "48k–57k", summary: "1-TX everyday tap payment (1.3 KB v1 / 5.0 KB PQ v2) authorized by WOTS+ — zero per-tap nullifier rent." },
+  { tag: "0x0F", name: "CardPay", lane: "Spending Card", cu: "48k–57k", summary: "Single-transaction everyday tap payment (1.3 KB v1 / 5.0 KB PQ v2) authorized by WOTS+ — zero per-tap nullifier rent." },
   { tag: "0x10", name: "AdminControl", lane: "Governance", cu: "~26k", summary: "Guardian Soft Pause (full exits stay open), 2-step timelocked authority handover, VaultGuard updates, and suite governance." },
-  { tag: "0x11", name: "CardReclaim", lane: "Spending Card", cu: "~46k", summary: "Close a Spending Card via instant 576 B stateless cold-seed proof (mode=0) or inactivity timeout (mode=1), sweeping funds to Vault + 16 B tombstone." },
+  { tag: "0x11", name: "CardReclaim", lane: "Spending Card", cu: "~46k", summary: "Close a Spending Card via instant 576 B stateless cold-seed proof (mode=0) or inactivity timeout (mode=1), sweeping remaining balance + excess rent to the configured reclaim destination (leaving a 16 B tombstone)." },
   { tag: "0x12", name: "CardSwap", lane: "Spending Card", cu: "~55k", summary: "1-TX everyday card swap through any Solana DEX router (~1.34M CU free) with strict post-CPI balance and firewall checks." },
 ] as const;
 
@@ -94,7 +94,7 @@ export const ACCOUNTS: readonly AccountRow[] = [
   { name: "StealthDir", magic: "AUDRSDR1", seed: "audren_sdir + owner", bytes: "1,296 B", purpose: "Optional on-chain 1,216 B X-Wing key directory enabling compact aud1… addresses." },
   { name: "ProofBuf", magic: "AUDRPBF1", seed: "audren_pbuf + auth + nonce", bytes: "Dynamic (<=32 KiB)", purpose: "Temporary auto-created proof staging PDA (~11.3–15.1 KB typical, 32 KiB cap) auto-closed on settlement with 100% rent refunded." },
   { name: "DefiTicket", magic: "AUDRTKT1", seed: "audren_dtkt + epoch + nf1", bytes: "480 B", purpose: "Short-lived 2-TX Heavy-DeFi escrow ticket leaving ~1.33M CU free on TX 2 with permissionless timeout refund." },
-  { name: "CardAccount", magic: "AUDRCRD1", seed: "audren_crd + id + cfg", bytes: "288 B", purpose: "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state (SPL & Token-2022, spend caps, cold-reclaim root, inactivity timeout)." },
+  { name: "CardAccount", magic: "AUDRCRD1", seed: "audren_crd + id + cfg", bytes: "288 B", purpose: "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state (Native SOL, SPL & Token-2022, spend caps, cold-reclaim root, inactivity timeout)." },
   { name: "CardTombstone", magic: "AUDRCDCL", seed: "audren_crd + id + cfg", bytes: "16 B", purpose: "Permanent 16 B closed-card tombstone preventing card PDA resurrection after reclaim." },
 ] as const;
 
@@ -122,7 +122,7 @@ export const QUANTUM_MATRIX: readonly QuantumRow[] = [
     layer: "Everyday Spending Cards",
     primitive: "Tweaked-SHA-256 WOTS+ Merkle Tree (1,024 taps, 576 B stateless cold reclaim)",
     status: "Post-Quantum",
-    notes: "Hash-based one-time signatures (SLH-DSA / SPHINCS+ family): 1 TX today (48k–57k CU), 1 TX even with ML-DSA-44.",
+    notes: "Stateful hash-based one-time signature Merkle tree: single Solana tx today (48k–57k CU) and under draft ML-DSA-44 envelopes.",
   },
   {
     layer: "First-contact recipient memos",

@@ -17,7 +17,7 @@ const STEPS = [
   {
     label: "Fetch compact page",
     caption:
-      "Illustrative 80-memo example: your wallet fetches compact 10 KB ledger pages directly from Solana RPC (zero Solana tx fee, no proprietary indexer required; RPC still observes requested pages and timing, and bandwidth grows with pool history).",
+      "Illustrative 80-memo example: your wallet fetches compact 8 KB ledger pages directly from Solana RPC (zero transaction fee, no indexer required; RPC still observes requested pages and timing, and scan time grows with pool history).",
   },
   {
     label: "Filter 24-bit tags",
@@ -37,7 +37,7 @@ const STEPS = [
   {
     label: "Seed vs. backup scope",
     caption:
-      "Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweeps. Export an encrypted backup to also preserve outgoing contact channels, receipts, preferences, permissions, and Card signing state.",
+      "Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweeps. Export an encrypted backup to also preserve outgoing contact channels and local Spending Card counters.",
   },
 ] as const;
 

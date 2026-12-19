@@ -36,20 +36,20 @@ const SUITES: ReadonlyArray<{
 }> = [
   {
     id: SUITE_1IN_UNION,
-    label: "1-in Default (0-Conjecture Union)",
-    sizeNote: "~15.0 KB · 0 B setup",
-    detail: "Mainnet default with zero proximity-gap conjecture (137-bit union bound, 256-bit leaf randomness).",
+    label: "Standard Spend (Default)",
+    sizeNote: "~15.0 KB proof",
+    detail: "Mainnet default private spend proof generated locally in your browser.",
   },
   {
     id: SUITE_1IN_COMPACT,
-    label: "1-in Express (1-TX @ 12 kB)",
-    sizeNote: "~11.4 KB · 0 B setup",
-    detail: "Governance-gated compact suite reaching 1 single Solana transaction on 12 kB Feb 2027 transactions.",
+    label: "Compact Spend (Express)",
+    sizeNote: "~11.4 KB proof",
+    detail: "Governance-gated compact suite designed for upcoming 12 kB Solana transactions.",
   },
   {
     id: SUITE_2IN_COMPACT,
     label: "2-in / 2-out Private Merge",
-    sizeNote: "~14.1 KB · 0 B setup",
+    sizeNote: "~14.1 KB proof",
     detail: "Combine two shielded notes privately in one proof without revealing balances.",
   },
 ];
@@ -69,9 +69,11 @@ export function DemoSandboxView(props: {
 
   const [cardBusy, setCardBusy] = useState(false);
   const [cardRes, setCardRes] = useState<{ ok: boolean; tapNumber: number; detail: string; ms: number } | null>(null);
+  const [cardErr, setCardErr] = useState<string | null>(null);
 
   const [chanBusy, setChanBusy] = useState(false);
   const [chanRes, setChanRes] = useState<{ ok: boolean; detail: string; ms: number } | null>(null);
+  const [chanErr, setChanErr] = useState<string | null>(null);
 
   async function handleRunSandboxProof() {
     if (proving) return;
@@ -101,8 +103,11 @@ export function DemoSandboxView(props: {
   async function handleCardClick() {
     if (cardBusy) return;
     setCardBusy(true);
+    setCardErr(null);
     try {
       setCardRes(await onRunCardTap());
+    } catch (e) {
+      setCardErr(e instanceof Error ? e.message : String(e));
     } finally {
       setCardBusy(false);
     }
@@ -111,8 +116,11 @@ export function DemoSandboxView(props: {
   async function handleChannelClick() {
     if (chanBusy) return;
     setChanBusy(true);
+    setChanErr(null);
     try {
       setChanRes(await onRunContactChannel());
+    } catch (e) {
+      setChanErr(e instanceof Error ? e.message : String(e));
     } finally {
       setChanBusy(false);
     }
@@ -122,47 +130,47 @@ export function DemoSandboxView(props: {
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
       <div
         style={{
-          padding: "12px 16px",
+          padding: "13px 16px",
           borderRadius: 6,
-          background: "var(--paper-alt, #f6f4ef)",
+          background: "var(--sheet)",
           border: "1px solid var(--rule)",
           fontSize: 13,
           color: "var(--ink-secondary)",
           display: "flex",
           flexWrap: "wrap",
           justifyContent: "space-between",
+          alignItems: "center",
           gap: 8,
         }}
       >
         <span>
-          <strong>Zero-wallet local sandbox:</strong> Runs real post-quantum WASM cryptography locally in your browser.
-          No wallet connection, no funds, and strictly isolated from any live Vault or Card state.
+          <strong style={{ color: "var(--ink)" }}>Local browser sandbox:</strong> Runs real Audren cryptography locally
+          in WebAssembly—no wallet connection, no funds, and strictly isolated from any live Vault or Card state.
         </span>
-        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}>
-          WASM {(AUDREN.wasmBytes / 1024).toFixed(1)} KB · SHA-256 {shortHash(AUDREN.wasmSha256, 10, 6)} · 0 B proving key
+        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
+          WASM {(AUDREN.wasmBytes / 1024).toFixed(1)} KiB · SHA-256 {shortHash(AUDREN.wasmSha256, 10, 6)} · No proving-key download
         </span>
       </div>
 
-      {/* 1. SmallWood+GKR Browser Prover */}
+      {/* 1. Browser Prover */}
       <div
         style={{
-          background: "var(--paper)",
+          background: "var(--sheet)",
           border: "1px solid var(--rule)",
-          borderRadius: 8,
-          padding: 22,
+          borderRadius: 6,
+          padding: 24,
           display: "flex",
           flexDirection: "column",
           gap: 14,
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Cpu size={16} />
-          <strong style={{ fontSize: 15 }}>1. Post-quantum SmallWood+GKR spend prover (0 B proving key)</strong>
+          <Cpu size={16} color="var(--vault)" />
+          <strong style={{ fontSize: 15 }}>1. Browser spend prover</strong>
         </div>
-        <p style={{ fontSize: 13, color: "var(--ink-muted)", margin: 0, lineHeight: 1.55 }}>
-          Generates and independently verifies a 100% Perfect-ZK Plonky3 Poseidon2-KoalaBear-t32 SmallWood+GKR proof
-          directly inside single-threaded browser WASM. Typical desktop warm run: ~0.7–1.7 s (cold first compile and
-          mobile/low-power browsers may take several seconds).
+        <p style={{ fontSize: 13.5, color: "var(--muted)", margin: 0, lineHeight: 1.55 }}>
+          Generates and verifies a real hash-based zero-knowledge proof directly in browser WebAssembly. Typical warm
+          desktop run: ~0.7–1.7 s (cold first compile and mobile browsers may take longer).
         </p>
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 }}>
@@ -174,27 +182,29 @@ export function DemoSandboxView(props: {
               onClick={() => setSelectedSuite(st.id)}
               style={{
                 textAlign: "left",
-                padding: 12,
-                borderRadius: 6,
-                border: selectedSuite === st.id ? "1.5px solid var(--ink)" : "1px solid var(--rule)",
-                background: selectedSuite === st.id ? "var(--paper-alt, #f6f4ef)" : "var(--paper)",
+                padding: 13,
+                borderRadius: 4,
+                border: selectedSuite === st.id ? "1.5px solid var(--vault)" : "1px solid var(--rule)",
+                background: selectedSuite === st.id ? "var(--vault-tint)" : "var(--paper)",
                 cursor: proving ? "wait" : "pointer",
               }}
             >
-              <div style={{ fontWeight: 600, fontSize: 13 }}>{st.label}</div>
-              <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }}>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: selectedSuite === st.id ? "var(--vault)" : "var(--ink)" }}>
+                {st.label}
+              </div>
+              <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)", marginTop: 3 }}>
                 {st.sizeNote}
               </div>
-              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 5, lineHeight: 1.45 }}>{st.detail}</div>
+              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 6, lineHeight: 1.45 }}>{st.detail}</div>
             </button>
           ))}
         </div>
 
         <div>
-          <button type="button" className="btn-ink" disabled={proving} onClick={handleRunSandboxProof}>
+          <button type="button" className="btn-primary" disabled={proving} onClick={handleRunSandboxProof} style={{ padding: "10px 18px", fontSize: 14 }}>
             {proving ? (
               <>
-                <Loader2 size={14} className="animate-spin" /> Proving &amp; verifying in browser WASM…
+                <Loader2 size={14} className="animate-spin" /> Proving &amp; verifying in browser…
               </>
             ) : (
               <>
@@ -205,7 +215,7 @@ export function DemoSandboxView(props: {
         </div>
 
         {proofErr && (
-          <div style={{ color: "#9c2b28", fontSize: 13 }}>
+          <div style={{ color: "var(--vermilion)", fontSize: 13 }}>
             <XCircle size={14} style={{ display: "inline", verticalAlign: "text-bottom" }} /> {proofErr}
           </div>
         )}
@@ -214,9 +224,9 @@ export function DemoSandboxView(props: {
           <div
             style={{
               padding: 12,
-              borderRadius: 6,
-              border: proofResult.verified ? "1px solid #1a7f4b" : "1px solid #c0392b",
-              background: proofResult.verified ? "rgba(26, 127, 75, 0.06)" : "rgba(192, 57, 43, 0.06)",
+              borderRadius: 4,
+              border: proofResult.verified ? "1px solid var(--vault-rule)" : "1px solid var(--vermilion)",
+              background: proofResult.verified ? "var(--vault-tint)" : "var(--vermilion-tint)",
               fontSize: 13,
               display: "flex",
               flexWrap: "wrap",
@@ -225,53 +235,58 @@ export function DemoSandboxView(props: {
             }}
           >
             {proofResult.verified ? (
-              <CheckCircle2 size={16} color="#1a7f4b" />
+              <CheckCircle2 size={16} color="var(--vault)" />
             ) : (
-              <XCircle size={16} color="#c0392b" />
+              <XCircle size={16} color="var(--vermilion)" />
             )}
             <span>
               <strong>{proofResult.verified ? "Verified locally" : "Verification failed"}</strong> ({proofResult.suiteLabel} · Run #{proofResult.runIndex}
               {proofResult.runIndex === 1 ? " cold" : " warm"})
             </span>
             <span style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}>
-              {proofResult.proveMs.toFixed(1)} ms · {proofResult.proofLen.toLocaleString()} B · 0 B proving key · 0 elliptic curves
+              {proofResult.proveMs.toFixed(1)} ms · {proofResult.proofLen.toLocaleString()} B
             </span>
           </div>
         )}
       </div>
 
-      {/* 2 & 3. Spending Card + X-Wing Contact Channel */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 20 }}>
+      {/* 2 & 3. Spending Card + Encrypted Contact Channel */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 300px), 1fr))", gap: 20 }}>
         <div
           style={{
-            background: "var(--paper)",
+            background: "var(--sheet)",
             border: "1px solid var(--rule)",
-            borderRadius: 8,
-            padding: 20,
+            borderRadius: 6,
+            padding: 22,
             display: "flex",
             flexDirection: "column",
             gap: 12,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <CreditCard size={16} />
-            <strong style={{ fontSize: 14.5 }}>2. Isolated 1,024-tap WOTS+ Spending Card</strong>
+            <CreditCard size={16} color="var(--vault)" />
+            <strong style={{ fontSize: 14.5 }}>2. Isolated Spending Card signer</strong>
           </div>
-          <p style={{ fontSize: 13, color: "var(--ink-muted)", margin: 0, lineHeight: 1.5 }}>
-            Uses an ephemeral throwaway seed strictly isolated from your real wallet. Signs a 1-TX tweaked-SHA-256 WOTS+
-            tap, verifies it, confirms a tampered amount fails, confirms replay fails, and verifies 576 B stateless cold reclaim.
+          <p style={{ fontSize: 13, color: "var(--muted)", margin: 0, lineHeight: 1.55 }}>
+            Uses an ephemeral throwaway seed strictly isolated from your real wallet. Signs a one-time card tap,
+            verifies it, confirms a tampered amount fails, confirms replay fails, and verifies cold-seed reclaim.
           </p>
-          <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--ink-muted)" }}>
+          <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--muted)" }}>
             Sandbox throwaway card counter: {cardDemoCount} / 1,024 taps (live wallet untouched)
           </div>
           <div>
-            <button type="button" className="btn-secondary" disabled={cardBusy} onClick={handleCardClick}>
+            <button type="button" className="btn-secondary" disabled={cardBusy} onClick={handleCardClick} style={{ padding: "9px 14px", fontSize: 13 }}>
               {cardBusy ? <Loader2 size={13} className="animate-spin" /> : <CreditCard size={13} />}{" "}
-              {cardBusy ? "Testing…" : "Run isolated WOTS+ tap, tamper & replay test"}
+              {cardBusy ? "Testing…" : "Run isolated tap, tamper & replay test"}
             </button>
           </div>
+          {cardErr && (
+            <div role="alert" style={{ color: "var(--vermilion)", fontSize: 12.5 }}>
+              {cardErr}
+            </div>
+          )}
           {cardRes && (
-            <div style={{ fontSize: 12.5, padding: 10, borderRadius: 6, border: "1px solid var(--rule)", lineHeight: 1.5 }}>
+            <div style={{ fontSize: 12.5, padding: 11, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", lineHeight: 1.5 }}>
               <strong>{cardRes.ok ? "All checks passed" : "Check failed"}</strong> ({cardRes.ms.toFixed(2)} ms · Sandbox tap #{cardRes.tapNumber}) — {cardRes.detail}
             </div>
           )}
@@ -279,31 +294,36 @@ export function DemoSandboxView(props: {
 
         <div
           style={{
-            background: "var(--paper)",
+            background: "var(--sheet)",
             border: "1px solid var(--rule)",
-            borderRadius: 8,
-            padding: 20,
+            borderRadius: 6,
+            padding: 22,
             display: "flex",
             flexDirection: "column",
             gap: 12,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <KeyRound size={16} />
-            <strong style={{ fontSize: 14.5 }}>3. Hybrid X-Wing + 44 B Contact Channel</strong>
+            <KeyRound size={16} color="var(--vault)" />
+            <strong style={{ fontSize: 14.5 }}>3. Encrypted Contact Channel</strong>
           </div>
-          <p style={{ fontSize: 13, color: "var(--ink-muted)", margin: 0, lineHeight: 1.5 }}>
-            Runs IETF X-Wing (ML-KEM-768 + X25519) first-contact mail (1,155 B), establishes a forward-secure rotatable
-            Contact Channel, and verifies repeat 44 B memos with 24-bit view-tag filtering.
+          <p style={{ fontSize: 13, color: "var(--muted)", margin: 0, lineHeight: 1.55 }}>
+            Runs a first-contact handshake, establishes a forward-secure Contact Channel, and verifies compact repeat
+            memos with automatic view-tag filtering.
           </p>
           <div>
-            <button type="button" className="btn-secondary" disabled={chanBusy} onClick={handleChannelClick}>
+            <button type="button" className="btn-secondary" disabled={chanBusy} onClick={handleChannelClick} style={{ padding: "9px 14px", fontSize: 13 }}>
               {chanBusy ? <Loader2 size={13} className="animate-spin" /> : <KeyRound size={13} />}{" "}
-              {chanBusy ? "Testing…" : "Run X-Wing + 44 B Contact Channel test"}
+              {chanBusy ? "Testing…" : "Run first-contact & repeat memo test"}
             </button>
           </div>
+          {chanErr && (
+            <div role="alert" style={{ color: "var(--vermilion)", fontSize: 12.5 }}>
+              {chanErr}
+            </div>
+          )}
           {chanRes && (
-            <div style={{ fontSize: 12.5, padding: 10, borderRadius: 6, border: "1px solid var(--rule)", lineHeight: 1.5 }}>
+            <div style={{ fontSize: 12.5, padding: 11, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", lineHeight: 1.5 }}>
               <strong>{chanRes.ok ? "Channel verified" : "Check failed"}</strong> ({chanRes.ms.toFixed(2)} ms) — {chanRes.detail}
             </div>
           )}

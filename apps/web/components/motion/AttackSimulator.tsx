@@ -7,8 +7,8 @@ import h from "./HowScenes.module.css";
 import { usePhase } from "./useDocks";
 
 const CHECKS = [
-  { id: "root", label: "Pool root matches recent 192-slot / mature history" },
-  { id: "proof", label: "Post-quantum proof verifies ownership, value conservation & recipient binding" },
+  { id: "root", label: "Pool root matches dual-ring root history (>=168 appends)" },
+  { id: "proof", label: "Zero-knowledge proof verifies ownership, value conservation & recipient binding" },
   { id: "nullifier", label: "Insert spent marks into Depth-30 nullifier tree (rejects double spends)" },
   { id: "defi", label: "Escrow / Card checks pass (minimum output, guard limits, one-time counter)" },
   { id: "settle", label: "Write fresh sealed notes onto compact ledger page" },
@@ -37,7 +37,7 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "Spend the same note twice",
     failAt: 2,
     skip: [3],
-    error: "NullifierAlreadySpent · 7021",
+    error: "DoubleSpend · 7109",
     verdict:
       "The spend mark is already present in the Depth-30 indexed nullifier tree. The transaction rejects immediately and no duplicate funds can ever leave.",
   },
@@ -46,16 +46,16 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "Pay out more than the note holds",
     failAt: 1,
     skip: [3],
-    error: "ProofVerifyFailed · 7011",
+    error: "BadNote · 7110",
     verdict:
-      "The hash-based proof enforces strict 64-bit balance conservation across inputs, outputs, and fees. No forged proof can pass on-chain verification.",
+      "The zero-knowledge proof enforces strict 64-bit balance conservation across inputs, outputs, and fees. No forged proof can pass on-chain verification.",
   },
   {
     id: "tamper",
     tab: "Gateway swaps in its own recipient",
     failAt: 1,
     skip: [3],
-    error: "ContextHashMismatch · 7034",
+    error: "BadNote / RelayerMismatch · 7110 / 7131",
     verdict:
       "Your proof commits cryptographically to every output, destination, and gateway fee. Modifying a single byte in transit breaks verification.",
   },
@@ -64,7 +64,7 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "DeFi route returns less than promised",
     failAt: 3,
     skip: [],
-    error: "SlippageOrDustViolation · 7035",
+    error: "SlippageExceeded · 7124",
     verdict:
       "Audren measures the exact vault balance delta after the external swap. Below your minimum output, the entire transaction reverts so your note stays untouched.",
   },
@@ -73,7 +73,7 @@ const ATTEMPTS: readonly Attempt[] = [
     tab: "Replay a Spending Card tap",
     failAt: 3,
     skip: [0, 1, 2],
-    error: "LmsIndexReplayed · 7046",
+    error: "CardReplay · 7135",
     verdict:
       "Every Spending Card tap uses a strictly increasing one-time hash signature index (q = 0, 1, 2…). Replaying an already-used tap fails on-chain immediately.",
   },

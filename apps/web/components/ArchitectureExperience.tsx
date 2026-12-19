@@ -8,11 +8,11 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "44k–76k CU", pct: 5.4, note: "1-TX today & 1-TX w/ ML-DSA-44 · 889M pool" },
-  { name: "0x0F CardPay (1-TX WOTS+ 1,024-Tap)", cu: "48k–57k CU", pct: 4.1, note: "~96% free · SPL & Token-2022 · $0 nullifier rent" },
-  { name: "0x12 CardSwap (1-TX WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "~1.34M CU free for Jupiter/Kamino CPI" },
-  { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "67k CU", pct: 4.8, note: "~1.33M CU free for 5-hop DeFi routes" },
-  { name: "0x04 SpendMasp (Express 11.4 KB · Depth-30 IMT)", cu: "935k–967k CU", pct: 69.1, note: "433k+ CU headroom · 1 TX @ 12 kB" },
+  { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–72k CU", pct: 5.1, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
+  { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "48k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
+  { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for Jupiter/Kamino CPI" },
+  { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "67k–73k CU", pct: 5.2, note: "~1.33M CU free for multi-hop DeFi routes" },
+  { name: "0x04 SpendMasp (Express 11.4 KB · Depth-30 IMT)", cu: "935k–967k CU", pct: 69.1, note: "433k+ CU headroom · single tx @ 12 kB (repeat compact spend)" },
   { name: "0x05 ExecViaEscrowMasp (Private Swap + T22)", cu: "1,064k CU", pct: 76.0, note: "Zero-dust partial-fill refund + DefiRecBundle" },
   { name: "0x04 SpendMasp (2-in/2-out Merge · Depth-30 IMT)", cu: "1,214k–1,238k CU", pct: 88.4, note: "162k–186k CU headroom · 14.1 KB proof" },
   { name: "0x04 SpendMasp (Default Union · Depth-30 IMT)", cu: "1,233k–1,258k CU", pct: 89.9, note: "142k–167k CU headroom · 0-conjecture 15.0 KB" },
@@ -32,8 +32,8 @@ export function ArchitectureExperience() {
               <h1>Audren Protocol Architecture &amp; Technical Specification.</h1>
               <p className={s.heroLead}>
                 Complete wire, state, compute, and cryptographic reference for Audren v{AUDREN.version} (
-                <code>PROTOCOL_VERSION = {AUDREN.protocolVersion}</code>)—a zero-setup, 100% post-quantum Multi-Asset
-                Shielded Pool engineered for Solana’s sBPFv3 runtime.
+                <code>PROTOCOL_VERSION = {AUDREN.protocolVersion}</code>)—an open-source Multi-Asset Shielded Pool
+                engineered for Solana’s sBPFv3 runtime.
               </p>
             </div>
             <div className={s.heroMetaStrip}>
@@ -76,7 +76,7 @@ export function ArchitectureExperience() {
               (256 typical). Every spend appends its nullifier(s) to a lazy-auto-init sequential{" "}
               <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to rebuild all
               256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
-              <code>PoolGuardian</code> is strictly capped at <code>PAUSE_SOFT (1)</code> (which blocks new private
+              The escalation-only <code>guardian</code> is strictly capped at <code>PAUSE_SOFT (1)</code> (which blocks new private
               mints while keeping full public exits via <code>0x04 SpendMasp</code> with zero private change open within
               per-asset dual-cap <code>VaultGuard</code> limits); only authority can set <code>PAUSE_HARD (2)</code> or
               unpause, and authority/parameter changes enforce a timelock delay (50 slots to 14 days, 24h execution grace).
@@ -90,18 +90,18 @@ export function ArchitectureExperience() {
             <div className={s.sectionIntro}>
               <h2>Post-Quantum Readiness Matrix.</h2>
               <p>
-                Every cryptographic layer stated with radical honesty—distinguishing hash-based post-quantum primitives,
+                Every cryptographic layer documented explicitly—distinguishing hash-based post-quantum primitives,
                 hybrid KEMs, and Solana’s outer transaction signature roadmap.
               </p>
             </div>
-            <div className={s.tableWrap}>
+            <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Post-quantum readiness matrix">
               <table className={`${s.table} ${s.quantumTable}`}>
                 <thead>
                   <tr>
-                    <th>Protocol Layer</th>
-                    <th>Primitive</th>
-                    <th>Posture</th>
-                    <th>Engineering Notes</th>
+                    <th scope="col">Protocol Layer</th>
+                    <th scope="col">Primitive</th>
+                    <th scope="col">Posture</th>
+                    <th scope="col">Engineering Notes</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -135,7 +135,7 @@ export function ArchitectureExperience() {
         <section className={s.sectionAlt} id="wasm">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>0 B-Setup WASM Prover &amp; Empirical Solana Compute Profile.</h2>
+              <h2>WASM Prover &amp; Empirical Solana Compute Profile.</h2>
               <p>
                 Client proving uses the integrity-verified WebAssembly module <code>audren_prover.wasm</code> (
                 <code>{AUDREN.wasmBytes.toLocaleString()} B</code> / <code>{(AUDREN.wasmBytes / 1024).toFixed(1)} KiB</code>,
@@ -179,15 +179,15 @@ export function ArchitectureExperience() {
                 <code>audren_*</code> PDA seeds, and fits cleanly inside Solana’s CPI allocation boundaries.
               </p>
             </div>
-            <div className={s.tableWrap}>
+            <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Canonical on-chain accounts">
               <table className={`${s.table} ${s.specTable}`}>
                 <thead>
                   <tr>
-                    <th>Account</th>
-                    <th>Magic</th>
-                    <th>PDA Seed</th>
-                    <th>Size</th>
-                    <th>Role</th>
+                    <th scope="col">Account</th>
+                    <th scope="col">Magic</th>
+                    <th scope="col">PDA Seed</th>
+                    <th scope="col">Size</th>
+                    <th scope="col">Role</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -213,15 +213,15 @@ export function ArchitectureExperience() {
               <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x12).</h2>
               <p>Unrecognized instruction tags fail closed with <code>BadInstruction (7101)</code>.</p>
             </div>
-            <div className={s.tableWrap}>
+            <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Complete instruction set">
               <table className={`${s.table} ${s.specTable}`}>
                 <thead>
                   <tr>
-                    <th>Tag</th>
-                    <th>Instruction</th>
-                    <th>Lane</th>
-                    <th>CU</th>
-                    <th>Summary</th>
+                    <th scope="col">Tag</th>
+                    <th scope="col">Instruction</th>
+                    <th scope="col">Lane</th>
+                    <th scope="col">CU</th>
+                    <th scope="col">Summary</th>
                   </tr>
                 </thead>
                 <tbody>

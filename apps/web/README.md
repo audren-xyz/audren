@@ -1,6 +1,6 @@
 # Audren Web App (`audren.xyz`)
 
-Static-export Next.js 16 site + Cloudflare Worker (`worker/index.ts`) hosting the landing page, animated guides (`/how-it-works/`), honest comparison (`/compare/`), live `0 B`-setup WebAssembly prover & 1-TX Spending Card sandbox (`/demo/`), interactive Gateway Policy Builder (`/gateways/`), 4-SDK Developer hub (`/developers/`), and full technical specification (`/architecture/`).
+Static-export Next.js 16 site + Cloudflare Worker (`worker/index.ts`) hosting the Audren landing page, interactive guides (`/how-it-works/`), comparison matrix (`/compare/`), Shielded Wallet, Proof Permissions & Browser Sandbox (`/demo/`), Gateway Policy Builder (`/gateways/`), 4-SDK Developer hub (`/developers/`), and full protocol specification (`/architecture/`).
 
 ## Local Development & Verification
 

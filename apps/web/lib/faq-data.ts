@@ -1,0 +1,57 @@
+export interface FaqEntry {
+  id: string;
+  category: string;
+  q: string;
+  a: string;
+}
+
+export const FAQ_ENTRIES: readonly FaqEntry[] = [
+  {
+    id: "what-is-audren",
+    category: "Basics",
+    q: "What is Audren in plain English?",
+    a: "Audren is an open-source private payments protocol on Solana built around three tools derived from one recovery seed: a Shielded Vault for savings, private transfers, and DeFi swaps; Everyday Spending Cards for fast public checkout from a separate pocket balance; and Proof Permissions to prove a minimum balance to a counterparty without sharing your wallet or permanent keys.",
+  },
+  {
+    id: "costs",
+    category: "Costs",
+    q: "How much does a payment actually cost?",
+    a: "Spending Card taps settle in a single Solana transaction for fractions of a cent (Solana's base network fee, or $0 when sponsored by a gateway). Private Vault transfers and exits cost a few cents in Solana network and storage fees, or can be paid directly in SOL with no gateway fee. Sending to a brand-new recipient costs a bit more once to set up a private encrypted connection; repeat payments to that same person reuse the connection and drop to a fraction of that cost. Token-2022 assets with mint-level transfer fees still apply their issuer fee on deposits, exits, and swaps.",
+  },
+  {
+    id: "permissions",
+    category: "Permissions",
+    q: "How do Proof Permissions control expiration, recurring checks, and revocation?",
+    a: "Audren separates three choices: snapshot time (live or historical Solana state), proof expiration (for example, valid for 5 minutes and single-use), and permission duration (one-time, scheduled, daily for 30 days, limited checks, or ongoing until revoked). Each check binds the recipient, purpose, dates, and snapshot into a fresh zero-knowledge proof with zero Solana transactions. Verifiers check timestamps, expiry, and unspent state directly against Solana with no gateway required. Revoking stops all future checks immediately, though a proof someone already copied remains mathematically verifiable against its original snapshot—which is why Audren never shares a permanent viewing key for temporary checks.",
+  },
+  {
+    id: "recovery",
+    category: "Recovery",
+    q: "If I lose my phone or close my browser, can I recover my money?",
+    a: "Yes. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
+  },
+  {
+    id: "gateways",
+    category: "Gateways",
+    q: "Do I have to use Audren's SDK or Gateway? Can a Gateway steal my funds?",
+    a: "No. Audren is a neutral, permissionless Solana protocol. You can submit directly with your own Solana wallet (Direct Self-Pay), build raw Solana transactions from our published IDLs with no SDK, or use any independent Gateway. Gateways are non-custodial and cannot steal funds or change a recipient: your proof commits to every recipient, output amount, memo, and fee inside domain_ctx, so Solana rejects any tampered relay. When paying a gateway fee in a token, the fee token, fee amount, and gateway account are public on Solana; sponsored (0-fee) relays and Direct Self-Pay avoid that public fee leg.",
+  },
+  {
+    id: "defi",
+    category: "DeFi",
+    q: "How do private swaps and DeFi integrations work?",
+    a: "Audren moves only the amount you want to trade through a temporary one-time escrow into external Solana routers like Jupiter (with SDK templates for additional aggregators and Kamino), enforces your minimum output on-chain, handles Token-2022 transfer fees without dust, and automatically shields the swap output—and any leftover partial fill—back into a private note recoverable from your seed. The pool does not reveal which note funded the trade or owns the output, though the escrow account, router, token pair, traded amounts, timing, and fee payer are public on Solana and can still create correlation risks.",
+  },
+  {
+    id: "quantum",
+    category: "Security",
+    q: "How does Audren approach post-quantum security and trusted setups?",
+    a: "Classical elliptic-curve zero-knowledge pools rely on pairings vulnerable to future quantum computers and require multi-megabyte setup proving keys. Audren uses hash-based zero-knowledge proofs with no trusted setup and no proving-key download for the Vault, hash-based one-time signatures (a 1,024-tap WOTS+ Merkle tree across SOL, SPL, and Token-2022) for Spending Cards, and hybrid post-quantum X-Wing encryption for first-contact messages. Solana's outer transaction envelopes still use Ed25519 today; draft Solana proposals (such as SIMD-0759) aim to add native ML-DSA-44 signers over time. See the technical architecture page for the full primitive matrix.",
+  },
+  {
+    id: "pause",
+    category: "Safety",
+    q: "What happens if the pool enters an emergency pause?",
+    a: "Audren has two pause levels. The escalation-only guardian can only trigger a soft pause—it can never freeze withdrawals. During a soft pause, new deposits, private transfers, and DeFi swaps stop while full public withdrawals (within per-asset outflow caps) remain open. Only the timelocked pool authority can trigger a full hard pause or unpause, and already-funded Everyday Spending Cards continue working independently.",
+  },
+] as const;

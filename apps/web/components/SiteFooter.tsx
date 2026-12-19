@@ -12,12 +12,12 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
               <rect width="28" height="28" rx="2" fill="#121210" />
               <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
-              <rect x="11.5" y="19.2" width="5" height="2" fill="#C83E2B" />
+              <rect x="11.5" y="19.2" width="5" height="2" fill="#B8332A" />
             </svg>
             <span className="brand-name">Audren</span>
           </Link>
           <p className="footer-tagline">
-            Open-source post-quantum private payments, 1-TX Spending Cards, DeFi swaps, and scoped balance proofs on Solana.
+            Open-source private payments, Spending Cards, DeFi swaps, and scoped balance proofs on Solana.
           </p>
           <span className="footer-program-link mono">
             v{AUDREN.version} · {shortHash(AUDREN.programId, 8, 6)}
@@ -29,8 +29,10 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
             Open App &amp; Sandbox
           </Link>
-          <Link href="/demo/?mode=card">Everyday Spending Card</Link>
-          <Link href="/demo/?mode=permissions">Proof Permissions</Link>
+          <Link href="/demo/?tab=card">Everyday Spending Card</Link>
+          <Link href="/demo/?mode=permissions" aria-current={current === "permissions" ? "page" : undefined}>
+            Proof Permissions
+          </Link>
           <Link href="/how-it-works/" aria-current={current === "how-it-works" ? "page" : undefined}>
             How it works
           </Link>
@@ -73,8 +75,8 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/developers/#swift">Swift (iOS / macOS)</Link>
           <Link href="/developers/#kotlin">Kotlin (Android / JVM)</Link>
           <Link href="/developers/#raw">Raw Solana (Zero SDK)</Link>
-          <Link href="/architecture/#wasm">0 B Setup WASM Prover</Link>
-          <Link href="/gateways/#cloudflare">Cloudflare Workers Gateway</Link>
+          <Link href="/architecture/#wasm">Browser WASM Prover</Link>
+          <Link href="/gateways/#builder">Cloudflare Workers Gateway</Link>
         </div>
 
         <div className="footer-links-group">
@@ -85,7 +87,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/terms/" aria-current={current === "terms" ? "page" : undefined}>
             Terms &amp; register
           </Link>
-          <Link href="/architecture/#quantum-readiness">Quantum readiness</Link>
+          <Link href="/architecture/#quantum-readiness">Security &amp; cryptography</Link>
           <a href={`${AUDREN.githubCore}/blob/main/SECURITY.md`} target="_blank" rel="noreferrer">
             Security policy <ArrowUpRight size={12} />
           </a>
@@ -98,7 +100,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
 
       <div className="container footer-bottom">
         <span>Audren Protocol · Apache-2.0</span>
-        <span>Zero trusted setup · Pre-audit open-source release</span>
+        <span>Open-source · Pre-audit release</span>
       </div>
     </footer>
   );

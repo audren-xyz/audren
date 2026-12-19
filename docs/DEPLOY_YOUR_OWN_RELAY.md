@@ -18,7 +18,7 @@ pnpm install && pnpm -r build
 # Configure your RPC URL & relayer secret in Cloudflare Workers:
 #   npx wrangler secret put RELAYER_SECRET_KEY
 #   npx wrangler secret put SOLANA_RPC_URL
-pnpm --dir cloudflare deploy
+pnpm --dir cloudflare run deploy
 ```
 
 Or use the interactive zero-code policy builder at **[https://audren.xyz/gateways/](https://audren.xyz/gateways/)** to generate `wrangler.jsonc` and test live readiness.
@@ -33,10 +33,10 @@ npx --yes @audren-xyz/gateway-conformance@1.3.0 --require-ready https://devnet-g
 ```
 
 Checks enforced:
-1. `GET /v1/info` (`protocol: "audren-gateway/v1"`, `zeroIndexerGma: true`, canonical `programId`, `feePayer`, `mintPolicy`)
-2. `GET /v1/health` (`ok: true`, `ready: true`, verified `forestRootHex` & `nfRootHex`, `>= 0.10 SOL` operator balance)
-3. `POST /v1/quote` (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`, `0` ledger rent for `card_pay`, per-mint `feeDest`)
-4. `POST /v1/witness` (`{ nf0Hex, nf1Hex? }` returning valid variable-length Depth-30 IMT witness pair `witness0Base64`/`witness1Base64`)
+1. `GET /v1/info` (`protocol: "audren-gateway/v1"`, `protocolVersion: 1`, `zeroIndexerGma: true`, valid `mintPolicy` & non-empty `supportedMints` under allowlist mode)
+2. `GET /v1/health` (`ok: true`, 64-hex `cmRootHex` & `nfRootHex`, boolean `ready`, plus `ready === true` and empty `blockers[]` when `--require-ready` is set)
+3. `POST /v1/quote` (`card_pay` quotes `0` ledger rent; `spend` with `kemCount: 1` includes amortized KEM rent; subsidized gateways return `totalFeeAtomic: "0"`; distinct allowlisted mints resolve to distinct `feeAta` addresses)
+4. `POST /v1/witness` (`{ nf0Hex, nf1Hex }` returning valid variable-length Depth-30 IMT witnesses `72 + actD * 32` B each)
 5. `POST /v1/relay/vault` & `POST /v1/relay/card` strict input validation (`400`)
 6. CORS preflight `OPTIONS` returning `204`
 7. Unknown route & `GET /v1/operations/:id` unknown-id returning `404` JSON envelope

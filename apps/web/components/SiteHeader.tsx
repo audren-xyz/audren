@@ -11,6 +11,7 @@ export type NavSection =
   | "gateways"
   | "how-it-works"
   | "demo"
+  | "permissions"
   | "architecture"
   | "faq"
   | "privacy"
@@ -42,7 +43,11 @@ function NavigationLinks({ current }: { current: NavSection }) {
           {label}
         </Link>
       ))}
-      <Link href="/demo/?mode=permissions" onNavigate={closeMenu}>
+      <Link
+        href="/demo/?mode=permissions"
+        onNavigate={closeMenu}
+        aria-current={current === "permissions" ? "page" : undefined}
+      >
         Permissions
       </Link>
     </>
@@ -57,7 +62,7 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
           <svg className="brand-glyph" viewBox="0 0 28 28" fill="none" aria-hidden="true">
             <rect width="28" height="28" rx="2" fill="#121210" />
             <path d="M14 5.5L21 21.5H17.3L14 13.7L10.7 21.5H7L14 5.5Z" fill="#F4F1EA" />
-            <rect x="11.5" y="19.2" width="5" height="2" fill="#C83E2B" />
+            <rect x="11.5" y="19.2" width="5" height="2" fill="#B8332A" />
           </svg>
           <span className="brand-name">Audren</span>
         </Link>
@@ -89,7 +94,7 @@ export function SiteHeader({ current = "home" }: { current?: NavSection }) {
         </button>
         <NavigationLinks current={current} />
         <Link href="/demo/?mode=sandbox" onNavigate={closeMenu}>
-          Live WASM sandbox
+          Browser sandbox
         </Link>
       </nav>
     </header>

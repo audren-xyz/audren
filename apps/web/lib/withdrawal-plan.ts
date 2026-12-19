@@ -184,7 +184,7 @@ export function computeDefaultSelfSplitAmount(balance: bigint, feeAtomic: bigint
 /**
  * Default gross withdrawal target when the user leaves the Exit amount blank ("Full exit").
  * Sums up to the 2 largest unspent notes so 1-note and 2-note vaults exit 100% of their
- * balance in a single atomic 0x0B Full Exit proof (1 fee instead of 2), while 3+ note vaults
+ * balance in a single atomic `0x04 SpendMasp` full-exit proof (1 fee instead of 2), while 3+ note vaults
  * atomically exit their 2 largest notes (exact 2-input gross match) and leave smaller notes
  * safely untouched in the Vault.
  */
@@ -477,12 +477,12 @@ function finalizeResolved(params: {
  * Single Source of Truth for BOTH live withdrawal preview AND actual withdrawal execution.
  *
  * Invariants guaranteed across ALL assets (SOL, Classic SPL, Token-2022) and ALL pool states:
- * 1. Preview and click execution ALWAYS agree 100% on route (`0x0B Full Exit` vs `0x0A Escrow`),
+ * 1. Preview and click execution ALWAYS agree 100% on route (`0x04 SpendMasp` full exit vs partial/escrow payout),
  *    relay fee, private change, Token-2022 hop count (1 vs 2), and exact net recipient proceeds.
  * 2. When `route === "full_exit"`, `quote.operation` is ALWAYS `"exit"` (or `null` in Direct Self-Pay).
  * 3. When `route === "one_way_escrow_payout"`, `quote.operation` is ALWAYS `"swap"` (or `null` in Direct Self-Pay).
  * 4. Multi-note exact exits (`[100, 20]` or `[60, 40, 20]` requesting `100 - exitFee`) ALWAYS discover the
- *    cheaper exact `0x0B Full Exit` without unnecessarily selecting escrow or demanding consolidation!
+ *    cheaper exact `0x04 SpendMasp` full exit without unnecessarily selecting escrow or demanding consolidation!
  */
 export async function resolveWithdrawalPlan(params: {
   mint: string;
@@ -900,7 +900,7 @@ export function isSendQuoteReusable(params: {
 }
 
 /**
- * Confirmation gate for Send (`0x09 Transact`): requires explicit reconfirmation whenever the live
+ * Confirmation gate for Send (`0x04 SpendMasp`): requires explicit reconfirmation whenever the live
  * relay fee just loaded or changed relative to the displayed preview so Send can NEVER silently
  * execute at a higher fee than shown to the user.
  */

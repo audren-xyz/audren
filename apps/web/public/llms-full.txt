@@ -14,7 +14,7 @@
 
 ---
 
-## 1. Cryptographic Architecture & Radical Honesty Posture
+## 1. Cryptographic Architecture & Security Boundaries
 
 1. **Multi-Asset Shielded Pool (`MaspPool`, `O(1)` 4-ary `16×16` Forest):**
    - `212` sealed depth-11 subtrees (`4,194,304` leaves each) + `44` active peaks = **`889,192,448` notes per epoch** (`24.3 years` at `100k` notes/day), with unlimited epoch chaining via `0x01 InitMaspEpoch`.
@@ -22,7 +22,7 @@
    - Hash function: **official Plonky3 `Poseidon2-KoalaBear-t32`** (verified 32/32 bit-for-bit against Plonky3 KAT) with two-round SHA-256 domain tweaks (`AUDREN-P2-TWEAK|`).
 2. **Zero-Setup Spend Proofs (`SmallWood+GKR`, `0 B` Proving Key):**
    - `SUITE_1IN_UNION = 1` (Mainnet default, **zero proximity-gap conjecture**, `137`-bit union bound, `256`-bit leaf randomness): `~15,039 B` proof, `1,233k–1,258k CU` (even at worst-case Depth-30 IMT `act_d = 30`).
-   - `SUITE_1IN_COMPACT = 2` (governance-gated express suite): `~11,029–11,317 B` proof, `935k–967k CU` → **`1 TX` at `12 kB`** (Solana Feb 2027).
+   - `SUITE_1IN_COMPACT = 2` (governance-gated express suite): `~11,029–11,317 B` proof, `935k–967k CU` → **`1 TX` at planned `12 kB`** for self/repeat-channel spends with an Ed25519 fee-payer (`2 TX` for first-contact X-Wing mail or `ML-DSA-44` fee-payer).
    - `SUITE_2IN_COMPACT = 4` (2-in/2-out private merge): `~14,055 B` proof, `1,214k–1,238k CU`.
    - **Mandatory Compute Budget for Raw Integrators:** Every ZK settlement instruction (`0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`) requires a **`256 KiB` (`262,144 B`) heap frame** via Solana Transaction v1 `heapSize: 262_144` (or `ComputeBudget::RequestHeapFrame(262_144)`) and `computeUnitLimit: 1_400_000`.
 3. **256-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShard`) + `NullifierPage`:**
@@ -140,6 +140,6 @@
 2. `GET /v1/health` — Live pure-`gMA` sync (Forest + `NullifierPage` + touched `ImtShard` verification), `forestRootHex`, `nextSeq`, `nfCount`, `operatorBalanceLamports`, `ready`, `blockers[]`.
 3. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`), auto-derived `feeDest` & ATA creation rent.
 4. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each), cross-verified by clients.
-5. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close; 0 upload chunks at `12 kB` Express) + settlement (`0x04`/`0x05`/`0x0D`/`0x0E`).
-6. `POST /v1/relay/card` — 1-TX WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Classic SPL & Token-2022).
+5. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close; 0 upload chunks for repeat/self `SUITE_1IN_COMPACT` at `12 kB` with Ed25519 fee-payer) + settlement (`0x04`/`0x05`/`0x0D`/`0x0E`).
+6. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
 7. `GET /v1/operations/:id` — Idempotent operation status & transaction signatures.

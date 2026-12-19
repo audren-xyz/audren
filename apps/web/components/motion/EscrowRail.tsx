@@ -21,43 +21,43 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "dex",
     tab: "DEX swap",
     stops: ["One-time escrow", "DEX route"],
-    stopNotes: ["Per-nullifier PDA", "Jupiter live · other DEX SDK templates"],
+    stopNotes: ["Isolated temp account", "Jupiter live · other DEX templates"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "A swap moves 100 USDC through a one-time per-nullifier escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
+      "A swap moves 100 USDC through a temporary one-time escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
   },
   {
     id: "card-swap",
-    tab: "Card swap (1 TX)",
+    tab: "Card swap",
     stops: ["Spending Card", "DEX route"],
-    stopNotes: ["Hash-locked (1 TX)", "~92% compute free"],
+    stopNotes: ["Single-tx card", "~96% compute free"],
     chips: ["card balance", "20 USDC", "SOL ≥ min out", "card balance"],
     caption:
-      "Illustrative flow: an Everyday Spending Card swaps small amounts in one transaction with ~92% of Solana’s compute budget free for DEX routes (Card balances and swap amounts are public on Solana).",
+      "Illustrative flow: an Everyday Spending Card swaps small amounts in one transaction with ~96% of Solana’s compute budget free for DEX routes (Card balances and swap amounts are public on Solana).",
   },
   {
     id: "lend",
     tab: "Lending",
     stops: ["One-time escrow", "Kamino Lending"],
-    stopNotes: ["Per-nullifier PDA", "Kamino Lending (SDK template)"],
+    stopNotes: ["Isolated temp account", "Kamino Lending (SDK template)"],
     chips: ["private note", "100 USDC", "cUSDC", "private note"],
     caption:
-      "Illustrative SDK integration template: supply USDC to Kamino Lending via a one-time per-nullifier escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC (verify full withdraw lifecycle before production).",
+      "Illustrative SDK integration template: supply USDC to Kamino Lending via a temporary one-time escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC.",
   },
   {
     id: "vault",
     tab: "Yield vault",
     stops: ["One-time escrow", "Kamino Vault"],
-    stopNotes: ["Per-nullifier PDA", "Kamino Vault (SDK template)"],
+    stopNotes: ["Isolated temp account", "Kamino Vault (SDK template)"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
-      "Illustrative SDK integration template: deposit into a Kamino yield vault through a one-time escrow PDA and receive yield-bearing vault shares inside a shielded note (verify full withdraw lifecycle before production).",
+      "Illustrative SDK integration template: deposit into a Kamino yield vault through a temporary one-time escrow and receive yield-bearing vault shares inside a shielded note.",
   },
   {
     id: "stake",
     tab: "Liquid staking",
     stops: ["One-time escrow", "LST route"],
-    stopNotes: ["Per-nullifier PDA", "SOL → JitoSOL"],
+    stopNotes: ["Isolated temp account", "SOL → JitoSOL"],
     chips: ["private note", "2 SOL", "JitoSOL", "private note"],
     caption:
       "Swap privately into liquid staking tokens like JitoSOL without ever exposing your primary funding wallet to the DEX router.",
@@ -66,7 +66,7 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "lp",
     tab: "JLP token",
     stops: ["One-time escrow", "JLP route"],
-    stopNotes: ["Per-nullifier PDA", "Buys or sells JLP"],
+    stopNotes: ["Isolated temp account", "Buys or sells JLP"],
     chips: ["private note", "100 USDC", "JLP", "private note"],
     caption:
       "Acquire or exit Jupiter JLP through supported aggregator routes with strict on-chain slippage enforcement without exposing your funding wallet to the router (traded amounts, tokens, and timing remain public on Solana and can still create correlation risks).",

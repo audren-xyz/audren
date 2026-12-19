@@ -21,17 +21,17 @@ import {
   sealSelfBackupRandom,
 } from "@audren-xyz/sdk";
 
-// 1. Derive deterministic post-quantum wallet from a 32-byte seed
+// 1. Derive deterministic Audren wallet from a 32-byte seed
 const seed = crypto.getRandomValues(new Uint8Array(32));
 const wallet = AudrenWallet.fromSeed(seed);
-console.log("Full X-Wing address:", wallet.fullAddress());
+console.log("Shareable address:", wallet.fullAddress());
 
-// 2. Sync Epoch 0 purely from Solana RPC via getMultipleAccounts (zero indexer!)
+// 2. Sync Epoch 0 purely from Solana RPC via getMultipleAccounts (zero indexer)
 const rpc = new SolanaRpcClient("https://api.mainnet-beta.solana.com");
 const ledger = await AudrenLedgerState.syncFromRpc(rpc, { epoch: 0 });
 const { unspent, incomingChannels } = wallet.recoverFromLedger(ledger);
 
-// 3. Shield Native SOL (1 TX today, O(1) <= 1-hash)
+// 3. Shield Native SOL (single Solana transaction, <= 1 hash)
 const solAssetId = deriveAssetId(new Uint8Array(32));
 const sb = sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, 100_000_000n, solAssetId);
 const depositIx = ixDepositMasp({
@@ -48,7 +48,7 @@ const depositIx = ixDepositMasp({
 
 ---
 
-## 2. Browser & Node WASM Prover (`0 B` Proving Key)
+## 2. Browser & Node WASM Prover
 
 ```ts
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
@@ -67,7 +67,7 @@ const domainCtx = computeSpendCtx({
 });
 
 const result = prover.proveSpend({
-  suiteId: SUITE_1IN_UNION, // zero-conjecture default (~15.0 KB, 0 B setup)
+  suiteId: SUITE_1IN_UNION, // mainnet default (~15.0 KB, no proving key)
   forestRoots: ledger.forest.forestRoots(),
   forestBasePos: ledger.forest.forestBasePos(),
   domainCtx,
@@ -83,31 +83,31 @@ const result = prover.proveSpend({
 });
 ```
 
-> **Mandatory Compute Budget for On-Chain ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` MUST set **`heapSize: 262_144` (`256 KiB`)** and `computeUnitLimit: 1_400_000` (handled automatically by `rpc.sendAndConfirmV1` and `audren-gateway/v1`).
+> **Mandatory Compute Budget for On-Chain ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` MUST set **`heapSize: 262_144` (`256 KiB`)** and `computeUnitLimit: 1_400_000`. Pass `config: { computeUnitLimit: 1_400_000, heapSize: 262_144 }` explicitly to `rpc.sendAndConfirmV1` (`audren-gateway/v1` sets both automatically when relaying).
 
 For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk/worker`.
 
 ---
 
-## 3. Hybrid PQ First-Contact Mail & 44 B Contact Channels
+## 3. First-Contact Stealth Mail & 44 B Contact Channels
 
 1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, amount, assetId)`, and attach `bobXwing: sent.mail1155` (`1,155 B`).
-2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId)` (`44 B` memo + `24-bit` view tag — **> 85% cheaper** than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
+2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId)` (`44 B` memo + `24-bit` view tag — **`~83%` lower amortized memo page rent** under default Gateway page assumptions than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
 3. **Zero-Indexer Recovery:** On any fresh device, `wallet.recoverFromLedger(ledger)` scans `CompactMemoPage` (skipping `99.999994%` of non-matching memos via 24-bit view tags) and `CiphertextPage`, automatically decrypting incoming X-Wing mails, discovering Contact Channels, and reconstructing all unspent notes.
 
 ---
 
-## 4. Everyday 1,024-Tap PQ Spending Cards (`1 TX` Today)
+## 4. Everyday 1,024-Tap Spending Cards
 
-- **Create:** `ixInitSpendingCard` (`0x0C`) creates a `288 B` `SpendingCard` PDA (and canonical `card_ata` PDA for SPL/Token-2022 assets).
-- **Tap to Pay (`1 TX` today, `0.157 ms` WASM):** Call `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` and submit `ixCardPay` (`0x0F`).
-- **Cold-Seed Reclaim:** Call `card.signReclaim(cardPda, reclaimDest)` and submit `ixCardReclaim` (`0x11 mode=0`, `576 B`) — works purely from your 32-byte recovery seed even if your phone is lost, reclaiming all remaining funds + rent and shrinking the PDA to a permanent `16 B` `AUDRCDCL` tombstone.
+- **Create:** `ixInitSpendingCard` (`0x0C`) creates a `288 B` `CardAccount` (`AUDRCRD1`) PDA (and canonical `card_ata` PDA for SPL/Token-2022 assets).
+- **Tap to Pay (single Solana transaction, `0.157 ms` WASM):** Call `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` and submit `ixCardPay` (`0x0F`).
+- **Cold-Seed Reclaim:** Call `card.signReclaim(cardPda, reclaimDest)` and submit `ixCardReclaim` (`0x11 mode=0`, `576 B`) — works purely from your 32-byte recovery seed even if your phone is lost, returning remaining funds to `reclaimDest` and excess rent while shrinking the PDA to a permanent `16 B` `AUDRCDCL` tombstone.
 
 ---
 
 ## 5. Private DeFi CPI (`0x05` 1-Step & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket)
 
-Use `AudrenSwapRouter` (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) or `KaminoPrivateClient` to build router accounts and call:
+Use `AudrenSwapRouter` (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) for executable DEX routing or the `KaminoPrivateClient` planning helper (`planPrivateVaultDeposit`) alongside:
 - **`0x0D OpenDefiEscrow`** (TX 1: verifies ZK proof with `256 KiB` heap frame, locks ephemeral `audren_esca` PDA + `146 B` `DefiRecBundle` cold recovery)
 - **`0x0E SettleDefiEscrow`** (TX 2: executes router CPI with **`~1.33M CU` free** for up to `64` router accounts, re-shields swap output + any leftover input privately with zero dust — or call `mode=1` permissionlessly after `expirySlot` for a full private refund!).
 

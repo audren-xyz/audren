@@ -61,12 +61,12 @@ export function DemoPrivacyLens({
       shortHint: "Your browser syncs Solana pages directly and decrypts only your notes locally.",
       title: "Your private view",
       summary:
-        "Everything cryptographic runs locally on your device: 24-bit view tags filter 99.999994% of strangers’ memos before decryption, and zero-setup SmallWood+GKR proofs run offline without sharing your spending key.",
+        "Everything runs locally on your device: compact view tags skip unrelated memos before decryption, and private proofs are generated offline without your spending key ever leaving your browser.",
       visibleTitle: "Visible only to you",
       visible: [
         ["Unspent shielded notes", String(shieldedNoteCount)],
         ["Shareable address", shortHash(compactAddress, 10, 6)],
-        ["Everyday Card", "1,024 one-time hash taps (1 TX, public checkout)"],
+        ["Everyday Card", "1,024 one-time taps (single tx, public checkout)"],
       ],
       hiddenTitle: "Never leaves your device",
       hidden: [
@@ -79,12 +79,12 @@ export function DemoPrivacyLens({
       shortHint: "Choose whether to share a single receipt, a scoped permission, or a viewing key.",
       title: "What a recipient or verifier learns",
       summary:
-        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana MaspPool, ImtShard, and SysvarClock (no Gateway required).",
+        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana via RPC (no Gateway required).",
       visibleTitle: "Only what you authorize",
       visible: [
         ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
-        ["Payment receipt (Mode 1)", "One specific note’s token and amount"],
-        ["Viewing key (Mode 2)", "Full incoming history (zero spend rights)"],
+        ["Payment receipt", "One specific note’s token and amount"],
+        ["Viewing key", "Full incoming history (zero spend rights)"],
       ],
       hiddenTitle: "Stays sealed",
       hidden: [
@@ -124,7 +124,7 @@ export function DemoPrivacyLens({
       ],
       hiddenTitle: "Hidden in a private vault send",
       hidden: [
-        ["Source note", "SmallWood+GKR proof hides which note was spent"],
+        ["Source note", "Zero-knowledge proof hides which note was spent"],
         ["Recipient", "Audren address never written on-chain"],
         ["Payment amount & memo", "Encrypted amount & 44 B memo (subject to timing side channels)"],
       ],

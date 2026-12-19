@@ -1,14 +1,19 @@
+import { Suspense } from "react";
 import { DemoExperience } from "@/components/DemoExperience";
 import { buildPageMetadata } from "@/lib/metadata";
 
 export const metadata = buildPageMetadata({
-  title: "Live App & Sandbox",
+  title: "App & Sandbox",
   description:
-    "Run a live 0 B-setup post-quantum WebAssembly proof, use the Mainnet/Devnet Shielded Wallet Vault, test an isolated 1-TX Everyday Spending Card tap, try hybrid PQ Contact Channels, and issue scoped Proof Permissions in your browser.",
+    "Shield any SOL, SPL, or Token-2022 asset on Solana, send privately, use an Everyday Spending Card, swap through Jupiter, share scoped balance proofs, or try the local browser sandbox.",
   path: "/demo/",
-  keywords: ["Audren app", "WASM prover sandbox", "Solana shielded wallet", "Proof Permissions workbench"],
+  keywords: ["Audren app", "Solana private wallet", "Solana Spending Card", "Proof Permissions", "WASM sandbox"],
 });
 
 export default function DemoPage() {
-  return <DemoExperience />;
+  return (
+    <Suspense fallback={<div className="page-shell demo-page" aria-busy="true" />}>
+      <DemoExperience />
+    </Suspense>
+  );
 }

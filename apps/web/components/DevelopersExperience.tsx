@@ -5,6 +5,7 @@ import Link from "next/link";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy } from "lucide-react";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { selectTabWithKey } from "@/components/tabKeys";
 import { AUDREN } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
@@ -19,17 +20,17 @@ const SNIPPETS: Record<LangId, { label: string; install: string; file: string; c
     file: "quickstart.ts",
     code: `import {
   AudrenWallet, RedundantForestClient, SUITE_1IN_UNION, WSOL_MINT,
-  deriveAssetId, hashNoteU64, sealSelfBackupRandom,
+  deriveAssetId, sealSelfBackupRandom,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 
-// 1. Deterministic wallet from one 32-byte seed (Vault + WOTS+ Cards + X-Wing)
+// 1. Deterministic wallet from one 32-byte seed (Vault + Spending Cards + Stealth Mail)
 // Ephemeral demo seeds only — never use static or predictable byte arrays for real funds!
 const alice = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 console.log("Shareable address:", alice.fullAddress());
 
-// 2. Append a note to the O(1) 889M-note 4-ary forest and prove in zero-setup WASM (0 B proving key)
+// 2. Append a note to the shared pool and generate a browser proof (no proving-key download)
 const assetId = deriveAssetId(WSOL_MINT);
 const dep = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, assetId);
 const forest = new RedundantForestClient();
@@ -57,7 +58,7 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
   },
   rust: {
     label: "Rust",
-    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
+    install: 'audren-client, audren-core, audren-stark-core from https://github.com/audren-xyz/audren.git',
     file: "main.rs",
     code: `use audren_client::AudrenWallet;
 use audren_core::ASSET_SPL_TOKEN;
@@ -70,7 +71,7 @@ fn main() {
     let alice = AudrenWallet::from_seed(master_seed);
     println!("Full address: {}", alice.full_address());
 
-    // Derive 1,024-tap tweaked-SHA-256 WOTS+ Spending Card #0 (SPL & Token-2022)
+    // Derive 1,024-tap Everyday Spending Card #0 (SPL & Token-2022)
     let mint = [0x11u8; 32];
     let reclaim_dest = [0x22u8; 32];
     let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &mint, &reclaim_dest, 216_000, 0);
@@ -95,7 +96,7 @@ fn main() {
 let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
 print("Full address:", wallet.fullAddress)
 
-// Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
+// Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
 let card = try audrenCardDerive(
     programId: "${AUDREN.programId}", masterSeed: masterSeedData,
     cardNonce: 0, assetKind: 1, mintBytes: mintData,
@@ -118,7 +119,7 @@ let tapProof = try audrenCardSignTap(
 val wallet = audrenWalletFromSeed(masterSeed)
 println("Full address: \${wallet.fullAddress}")
 
-// Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
+// Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
 val card = audrenCardDerive(
     "${AUDREN.programId}", masterSeed, 0uL, 1u,
     mintBytes, reclaimDestPubkey, 216_000uL
@@ -190,11 +191,12 @@ console.log("Notes (next_seq):", pool.readUInt32LE(16));
 console.log("Nullifiers (nf_count):", pool.readUInt32LE(32));
 
 // 2. Encode raw 0x0B InitLeafPage (epoch=0, page_id=1) with zero external packages:
+const bump = 255; // canonical PDA bump for ["audren_leaf", epoch=0, page_id=1]
 const initLeafData = Buffer.alloc(10);
 initLeafData[0] = 0x0b;           // tag: InitLeafPage
 initLeafData.writeUInt32LE(0, 1); // epoch: u32 LE
 initLeafData.writeUInt32LE(1, 5); // page_id: u32 LE
-initLeafData[9] = bump;           // PDA bump (255 for epoch=0, page_id=1)
+initLeafData[9] = bump;           // PDA bump
 
 // Note: ZK settlement instructions (0x04 SpendMasp, 0x05 ExecViaEscrowMasp, 0x0D OpenDefiEscrow)
 // require a 256 KiB (262,144 B) heap frame via Tx v1 config heapSize=262144 (or RequestHeapFrame).
@@ -215,9 +217,24 @@ export function DevelopersExperience() {
         setLang(hash);
       }
     };
+    const handleDocClick = (event: MouseEvent) => {
+      const anchor = (event.target as HTMLElement | null)?.closest?.('a[href*="/developers/#"]');
+      if (!anchor) return;
+      const href = anchor.getAttribute("href") ?? "";
+      const hash = href.split("#")[1] as LangId | undefined;
+      if (hash && (VALID_LANGS as readonly string[]).includes(hash)) {
+        setLang(hash);
+      }
+    };
     syncFromHash();
     window.addEventListener("hashchange", syncFromHash);
-    return () => window.removeEventListener("hashchange", syncFromHash);
+    window.addEventListener("popstate", syncFromHash);
+    document.addEventListener("click", handleDocClick);
+    return () => {
+      window.removeEventListener("hashchange", syncFromHash);
+      window.removeEventListener("popstate", syncFromHash);
+      document.removeEventListener("click", handleDocClick);
+    };
   }, []);
 
   async function copyCode() {
@@ -283,7 +300,10 @@ export function DevelopersExperience() {
                   type="button"
                   role="tab"
                   aria-selected={lang === id}
+                  aria-controls="dev-quickstart-panel"
+                  tabIndex={lang === id ? 0 : -1}
                   className={`${s.tabBtn} ${lang === id ? s.tabBtnActive : ""}`}
+                  onKeyDown={selectTabWithKey}
                   onClick={() => {
                     setLang(id);
                     if (typeof window !== "undefined") window.history.replaceState(null, "", `#${id}`);
@@ -294,7 +314,7 @@ export function DevelopersExperience() {
               ))}
             </div>
 
-            <div className={s.codePanel}>
+            <div className={s.codePanel} id="dev-quickstart-panel" role="tabpanel" aria-labelledby={lang}>
               <div className={s.codeBar}>
                 <span>
                   {current.file} · <code>{current.install}</code>
@@ -338,9 +358,16 @@ export function DevelopersExperience() {
                 <span className={s.cellIndex}>Published IDLs</span>
                 <h3>Codama v1.8 &amp; Anchor v0.31+</h3>
                 <p className={s.cellLead}>
-                  Import <code>@audren-xyz/sdk/idl</code> for deterministic, zero-drift Codama and Anchor IDLs covering
-                  all 18 instructions, 14 account types, and 36 error codes, paired with typed Tx v1 (<code>0x81</code>)
-                  and PQ Tx v2 (<code>0x82</code>) builders for every instruction.
+                  Download{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/idl/audren.codama.json`} target="_blank" rel="noreferrer">
+                    <code>audren.codama.json</code>
+                  </a>{" "}
+                  or{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/idl/audren.anchor.json`} target="_blank" rel="noreferrer">
+                    <code>audren.anchor.json</code>
+                  </a>{" "}
+                  directly (or import <code>@audren-xyz/sdk/idl</code>) covering all 18 instructions, 14 account types,
+                  and 36 error codes.
                 </p>
               </article>
               <article className={s.ledgerCell}>

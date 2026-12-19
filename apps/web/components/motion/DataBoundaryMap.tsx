@@ -15,7 +15,7 @@ const ZONES = [
     items: [
       "Derives Vault & Card keys from one seed",
       "Scans compact pages & decrypts memos",
-      "Builds PQ proofs locally (0 B setup)",
+      "Builds proofs locally (no setup file)",
     ],
     foot: "Your spending keys never leave your device.",
   },
@@ -28,14 +28,14 @@ const ZONES = [
       "Gateway relays proofs & pays SOL fees",
       "Zero custody, zero database, replaceable anytime",
     ],
-    foot: "Run your own Cloudflare Gateway in one click.",
+    foot: "Deploy your own Cloudflare Gateway in three steps.",
   },
   {
     id: "chain",
     kicker: "Public on Solana",
     title: "Immutable settlement",
     items: [
-      "PQ proof verification & spent marks",
+      "On-chain proof verification & spent marks",
       "Sealed commitments & 44 B memos",
       "Fee mint/amount public if token relay fee > 0; deposit/exit/Card/DeFi public",
     ],
@@ -48,19 +48,19 @@ const STEPS = [
     label: "Derive locally",
     focus: "device",
     caption:
-      "One 32-byte seed deterministically derives your Vault spending key, viewing key, post-quantum encryption keys, and Everyday Spending Cards.",
+      "One 32-byte seed deterministically derives your Vault spending key, viewing key, encryption keys, and Everyday Spending Cards.",
   },
   {
     label: "Sync directly",
     focus: "infra",
     caption:
-      "Your device reads compact 10 KB ledger pages directly from Solana RPC and filters them locally with 24-bit view tags.",
+      "Your device reads compact 8–10 KB ledger pages directly from Solana RPC and filters them locally with 24-bit view tags.",
   },
   {
     label: "Prove or tap",
     focus: "infra",
     caption:
-      "Send a post-quantum Vault proof or a 1-TX Spending Card signature directly or via any Gateway. Gateways cannot redirect outputs or spend your funds.",
+      "Send a private Vault proof or a Spending Card signature directly or via any Gateway. Gateways cannot redirect outputs or spend your funds.",
   },
   {
     label: "Settle on Solana",
@@ -84,7 +84,7 @@ export function DataBoundaryMap() {
   if (step === 1) packet = { label: "compact pages", at: phase >= 1 ? "infra" : "device", tone: "public" };
   if (step === 2) {
     packet = {
-      label: phase >= 2 ? "settled tx" : "PQ proof / tap",
+      label: phase >= 2 ? "settled tx" : "private proof / tap",
       at: phase >= 2 ? "chain" : phase >= 1 ? "infra" : "device",
       tone: "proof",
     };

@@ -9,8 +9,6 @@ import {
   WSOL_MINT,
   base58Decode,
   base58Encode,
-  decodeCompactAddress,
-  decodeFullAddress,
   deriveAssetId,
   deriveMetaplexMetadataPda,
   formatTokenAmount,
@@ -22,8 +20,6 @@ import {
   shortMintLabel,
   type AssetIdKb,
   type TokenDescriptor,
-  type WasmMode3ProveRequest,
-  type WasmMode3ProveResult,
   type WasmSpendRequest,
   type WasmSpendResult,
 } from "@audren-xyz/sdk";
@@ -38,7 +34,7 @@ export interface BrowserWalletProvider {
   isPhantom?: boolean;
   isSolflare?: boolean;
   publicKey?: { toBase58(): string; toBytes?(): Uint8Array };
-  connect(): Promise<{ publicKey: { toBase58(): string } }>;
+  connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: { toBase58(): string } }>;
   signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
 }
@@ -100,7 +96,18 @@ export function parseSeedHex(hex: string): Uint8Array {
 }
 
 export function formatCompactBalance(atomic: bigint, decimals: number, maxFrac = 4): string {
-  return formatTokenAmount(atomic, decimals, maxFrac);
+  const formatted = formatTokenAmount(atomic, decimals, maxFrac);
+  if (atomic > 0n && formatted === "0") {
+    return maxFrac > 1 ? `<0.${"0".repeat(maxFrac - 1)}1` : "<1";
+  }
+  const [intPart, fracPart] = formatted.split(".");
+  const groupedInt = intPart.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  return fracPart !== undefined ? `${groupedInt}.${fracPart}` : groupedInt;
+}
+
+/** True when `atomic` renders as a visible non-zero balance at 6-decimal display precision (preserves small 8-decimal holdings). */
+export function isDisplayableBalance(atomic: bigint, decimals: number): boolean {
+  return atomic > 0n && formatTokenAmount(atomic, decimals, 6) !== "0";
 }
 
 export function yieldToPaint(): Promise<void> {
@@ -113,11 +120,6 @@ export function yieldToPaint(): Promise<void> {
   });
 }
 
-export function isValidAudrenAddress(value: string): boolean {
-  const t = value.trim();
-  return Boolean(decodeFullAddress(t) || decodeCompactAddress(t));
-}
-
 export function isValidSolanaPubkey(value: string): boolean {
   try {
     return base58Decode(value.trim()).length === 32;
@@ -127,10 +129,8 @@ export function isValidSolanaPubkey(value: string): boolean {
 }
 
 /**
- * Matches on-chain `AssetIdKb`: Native SOL (`mint === WSOL_MINT` with `isNativeSol`) uses `[0; 32]` asset ID,
- * while SPL & Token-2022 mints (including WSOL SPL) use `deriveAssetId(mint)`.
- * Wait: on-chain `0x03 DepositMasp` uses `ASSET_KIND.NativeSol` -> `deriveAssetId([0; 32])` for Native SOL,
- * and `deriveAssetId(mint)` for SPL/Token-2022!
+ * Matches on-chain `AssetIdKb`: Native SOL (`isNativeSol` or System Program placeholder) derives from `[0; 32]`,
+ * while SPL & Token-2022 mints (including SPL WSOL) derive from the 32-byte mint pubkey.
  */
 export function assetIdForToken(mint: string, isNativeSol = false): AssetIdKb {
   if (isNativeSol || mint === "11111111111111111111111111111111") {
@@ -186,20 +186,6 @@ export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<W
   await yieldToPaint();
   const { prover } = await loadVerifiedProver();
   return prover.proveSpend(req);
-}
-
-export async function proveMode3InWorkerOrMain(req: WasmMode3ProveRequest): Promise<WasmMode3ProveResult> {
-  const client = getWorkerClient();
-  if (client) {
-    try {
-      return await client.proveMode3(req);
-    } catch {
-      // Fallback to verified main-thread WASM prover
-    }
-  }
-  await yieldToPaint();
-  const { prover } = await loadVerifiedProver();
-  return prover.proveMode3(req);
 }
 
 // =============================================================================

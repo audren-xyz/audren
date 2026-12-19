@@ -273,6 +273,7 @@ def check_no_legacy_branding() -> list[str]:
         "APX7",
         "v8.3",
         "LMS_H10",
+        "LmsIndexReplayed",
         "AUD3",
         "audren_pq1_",
         "AUDQ",

@@ -7,25 +7,21 @@ export const OG_IMAGE = {
   url: "/og-image.png",
   width: 1200,
   height: 630,
-  alt: "Audren — Post-quantum private payments, 1-TX Everyday Spending Cards, DeFi escrow swaps, and Proof Permissions on Solana",
+  alt: "Audren — Private payments on Solana",
 } as const;
 
 export const BASE_KEYWORDS: string[] = [
   "Audren",
+  "Solana private payments",
   "Solana privacy",
-  "post-quantum privacy",
-  "SmallWood+GKR",
-  "zero trusted setup",
-  "hash-based zero-knowledge proofs",
-  "KoalaBear Poseidon2",
   "Everyday Spending Card",
-  "WOTS+ post-quantum signatures",
-  "X-Wing KEM",
   "Proof Permissions",
   "proof of holdings",
   "Solana DeFi privacy",
   "Token-2022 privacy",
   "zero-indexer Solana",
+  "post-quantum privacy",
+  "hash-based zero-knowledge proofs",
   "audren-gateway",
 ];
 
@@ -39,7 +35,7 @@ export function buildPageMetadata(opts: {
 }): Metadata {
   const canonicalPath = opts.path === "/" ? "/" : opts.path.endsWith("/") ? opts.path : `${opts.path}/`;
   const canonicalUrl = `${SITE_URL}${canonicalPath}`;
-  const fullTitle = opts.absoluteTitle ?? (opts.title ? `${opts.title} · Audren` : "Audren — Private Payments, Everyday Cards & DeFi on Solana");
+  const fullTitle = opts.absoluteTitle ?? (opts.title ? `${opts.title} · Audren` : "Audren — Private Payments on Solana");
 
   return {
     ...(opts.absoluteTitle ? { title: { absolute: opts.absoluteTitle } } : opts.title ? { title: opts.title } : {}),

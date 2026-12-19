@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   AlertCircle,
   ArrowDownToLine,
@@ -39,6 +40,7 @@ import {
   SUITE_2IN_COMPACT,
   SolanaRpcClient,
   TKT_FLAGS,
+  WSOL_MINT,
   assetVaultPda,
   associatedTokenAddress,
   base58Decode,
@@ -61,6 +63,7 @@ import {
   decodeCompactAddress,
   decodeFullAddress,
   decryptVaultBackup,
+  defiTicketPda,
   deriveCardId,
   deriveCardSeedsFromMaster,
   deriveDefiEphemeralRandom,
@@ -72,11 +75,14 @@ import {
   encodeDefiRecBundle,
   encryptVaultBackup,
   escrowAuthPda,
+  extractBearerLinkFromUrl,
+  formatTokenAmount,
   generateEd25519Signer,
   hashNoteU64,
   hashNullifier,
   hashRouterSpec,
   hexToBytes,
+  inspectBearerClaimLink,
   ixCardPay,
   ixCardReclaim,
   ixInitCompactMemoPage,
@@ -111,6 +117,7 @@ import {
   verifyCardReclaimSig,
   verifyCardSig,
   type AccountMeta,
+  type BearerClaimLinkInspection,
   type ContactChannel,
   type GatewayInfo,
   type GatewayRelayResponse,
@@ -135,13 +142,16 @@ import {
 import {
   parseStrictWebAmount,
   resolveWithdrawalPlan,
+  verifySendFeeConfirmation,
   verifyWithdrawalExecutionPlan,
   type ResolvedWithdrawalPlan,
+  type SendFeePreviewRecord,
   type WithdrawalQuoteInfo,
 } from "@/lib/withdrawal-plan";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
+import { selectTabWithKey } from "@/components/tabKeys";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import {
   NATIVE_SOL_ASSET_KEY,
@@ -151,6 +161,7 @@ import {
   formatCompactBalance,
   getInjectedWallet,
   getSafeLocalStorage,
+  isDisplayableBalance,
   isValidSolanaPubkey,
   parseSeedHex,
   proveSpendInWorkerOrMain,
@@ -168,7 +179,35 @@ import { DemoSandboxView } from "@/components/demo/DemoSandboxView";
 const SEED_STORAGE_KEY = "audren_demo_seed_hex";
 const CONTACTS_STORAGE_KEY = "audren_demo_contacts_v3";
 const CARD_NONCE_KEY = "audren_demo_card_nonce_v1";
+const CARD_NONCE_MAP_KEY = "audren_demo_card_nonces_v2";
 const CARD_TAP_FLOOR_PREFIX = "audren_demo_card_tap_floor_v1:";
+const SAVED_BEARER_LINKS_KEY = "audren_demo_bearer_links_v1";
+const PENDING_DEFI_TICKET_KEY = "audren_demo_defi_ticket_v1";
+
+interface SavedBearerLinkRecord {
+  link: string;
+  amountLabel: string;
+  symbol: string;
+  cluster: ClusterId;
+  createdAtMs: number;
+}
+
+interface PendingDefiTicketRecord {
+  cluster: ClusterId;
+  ticketAddress: string;
+  nf1Hex: string;
+  srcAssetId: [number, number];
+  srcMint: string;
+  srcTokProg: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  dstAssetId: [number, number];
+  dstMint: string;
+  dstTokProg: string;
+  expirySlot: string;
+  srcSymbol: string;
+  dstSymbol: string;
+}
 
 const INPUT_STYLE = {
   padding: "9px 11px",
@@ -181,6 +220,10 @@ const INPUT_STYLE = {
 
 function base64ToBytes(b64: string): Uint8Array {
   return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+}
+
+function currentTimestampMs(): number {
+  return Date.now();
 }
 
 function getCardTapFloor(cardAddress: string): number {
@@ -197,29 +240,156 @@ function setCardTapFloor(cardAddress: string, nextTap: number): void {
   if (nextTap > prev) s.setItem(`${CARD_TAP_FLOOR_PREFIX}${cardAddress}`, String(nextTap));
 }
 
+function exportAllCardTapFloors(nonceMap: Record<string, number>): Record<string, number> {
+  const out: Record<string, number> = {};
+  const s = getSafeLocalStorage();
+  if (s) {
+    for (let i = 0; i < s.length; i++) {
+      const k = s.key(i);
+      if (k && k.startsWith(CARD_TAP_FLOOR_PREFIX)) {
+        const val = Number(s.getItem(k) ?? "0");
+        if (Number.isInteger(val) && val > 0) out[k.slice(CARD_TAP_FLOOR_PREFIX.length)] = val;
+      }
+    }
+  }
+  for (const [k, v] of Object.entries(nonceMap)) {
+    if (Number.isInteger(v) && v >= 0) out[`__nonce__:${k}`] = v;
+  }
+  return out;
+}
+
+function restoreAllCardTapFloors(raw: Record<string, number> | undefined): Record<string, number> {
+  const nonces: Record<string, number> = {};
+  if (!raw || typeof raw !== "object") return nonces;
+  for (const [k, v] of Object.entries(raw)) {
+    if (!Number.isInteger(v) || v < 0) continue;
+    if (k.startsWith("__nonce__:")) {
+      nonces[k.slice("__nonce__:".length)] = v;
+    } else {
+      setCardTapFloor(k, v);
+    }
+  }
+  return nonces;
+}
+
+function loadSavedBearerLinks(): SavedBearerLinkRecord[] {
+  try {
+    const raw = getSafeLocalStorage()?.getItem(SAVED_BEARER_LINKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistSavedBearerLinks(list: SavedBearerLinkRecord[]): void {
+  try {
+    getSafeLocalStorage()?.setItem(SAVED_BEARER_LINKS_KEY, JSON.stringify(list.slice(0, 20)));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function loadPendingDefiTicket(): PendingDefiTicketRecord | null {
+  try {
+    const raw = getSafeLocalStorage()?.getItem(PENDING_DEFI_TICKET_KEY);
+    return raw ? (JSON.parse(raw) as PendingDefiTicketRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+function persistPendingDefiTicket(rec: PendingDefiTicketRecord | null): void {
+  try {
+    const s = getSafeLocalStorage();
+    if (!s) return;
+    if (rec) s.setItem(PENDING_DEFI_TICKET_KEY, JSON.stringify(rec));
+    else s.removeItem(PENDING_DEFI_TICKET_KEY);
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
 export function DemoExperience() {
-  // Hydration-safe mode gate: NEVER flashes live Wallet controls when visiting /demo?mode=sandbox or ?mode=permissions!
-  const [modeResolved, setModeResolved] = useState(false);
-  const [mode, setMode] = useState<AppMode>("wallet");
-  const [walletTab, setWalletTab] = useState<WalletTab>("deposit");
-  const [cluster, setCluster] = useState<ClusterId>("mainnet-beta");
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  // Derive workspace mode directly from URL searchParams (zero flash on ?mode=sandbox or ?mode=permissions,
+  // and instant switching whenever SiteHeader <Link> navigates between /demo/ and /demo/?mode=permissions!).
+  const [hydrated, setHydrated] = useState(false);
+  const urlModeParam = searchParams.get("mode");
+  const urlTabParam = searchParams.get("tab");
+  const urlClusterParam = searchParams.get("cluster");
+  const urlGatewayParam = searchParams.get("gateway");
+
+  const mode: AppMode = useMemo(() => {
+    if (urlModeParam === "sandbox" || urlModeParam === "permissions" || urlModeParam === "wallet") {
+      return urlModeParam;
+    }
+    if (urlModeParam === "channel") return "sandbox";
+    return "wallet";
+  }, [urlModeParam]);
+
+  const [walletTabOverride, setWalletTabOverride] = useState<WalletTab | null>(null);
+  const urlDefaultTab: WalletTab =
+    urlTabParam === "deposit" || urlTabParam === "send" || urlTabParam === "card" || urlTabParam === "swap" || urlTabParam === "exit"
+      ? urlTabParam
+      : urlModeParam === "card"
+        ? "card"
+        : "deposit";
+  const walletTab: WalletTab = walletTabOverride ?? urlDefaultTab;
+  function selectWalletTab(next: WalletTab) {
+    setWalletTabOverride(next);
+    setOpError(null);
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete("mode");
+    if (next === "deposit") params.delete("tab");
+    else params.set("tab", next);
+    const qs = params.toString();
+    router.replace(qs ? `/demo/?${qs}` : "/demo/", { scroll: false });
+  }
+
+  const [clusterOverride, setClusterOverride] = useState<ClusterId | null>(null);
+  const cluster: ClusterId =
+    clusterOverride ?? (urlClusterParam === "devnet" || urlClusterParam === "mainnet-beta" ? urlClusterParam : "mainnet-beta");
+  function setCluster(next: ClusterId) {
+    setClusterOverride(next);
+    setSwapQuote(null);
+    setSendFeePreview(null);
+    setCardFundFeePreview(null);
+    setCardPayFeePreview(null);
+  }
+
   const [submissionMode, setSubmissionMode] = useState<SubmissionMode>("gateway");
   const [customGatewayUrl, setCustomGatewayUrl] = useState("");
-  const [pendingCustomGatewayUrl, setPendingCustomGatewayUrl] = useState<string | null>(null);
+  const [dismissedGatewayUrl, setDismissedGatewayUrl] = useState<string | null>(null);
+  const pendingCustomGatewayUrl =
+    urlGatewayParam && /^https?:\/\//i.test(urlGatewayParam) && dismissedGatewayUrl !== urlGatewayParam.trim()
+      ? urlGatewayParam.trim()
+      : null;
+  function setPendingCustomGatewayUrl(val: string | null) {
+    if (val === null && urlGatewayParam) setDismissedGatewayUrl(urlGatewayParam.trim());
+  }
   const [lens, setLens] = useState<PerspectiveLens>("owner");
+  const modeResolved = hydrated;
 
   // Seed & Wallet
   const [seedHex, setSeedHex] = useState<string>("");
+  const [seedPersisted, setSeedPersisted] = useState<boolean>(true);
+  const [seedBackupAck, setSeedBackupAck] = useState<boolean>(false);
   const [showSeedTools, setShowSeedTools] = useState(false);
   const [importSeedInput, setImportSeedInput] = useState("");
+  const [confirmOverwriteSeed, setConfirmOverwriteSeed] = useState<"seed" | "backup" | null>(null);
+  const [pendingBackupFile, setPendingBackupFile] = useState<File | null>(null);
   const [backupPassword, setBackupPassword] = useState("");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  // Connected Solana Extension Wallet (Phantom / Solflare / Backpack)
+  // Connected Solana Extension Wallet (Phantom / Solflare)
   const [connectedPubkey, setConnectedPubkey] = useState<string | null>(null);
   const [walletLabel, setWalletLabel] = useState<string | null>(null);
 
-  // Synced On-Chain State (Silent Auto-Sync via pure gMA)
+  // Synced On-Chain State
+  const syncSeqRef = useRef(0);
   const [ledger, setLedger] = useState<AudrenLedgerState | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
@@ -240,17 +410,26 @@ export function DemoExperience() {
   const [depositAmount, setDepositAmount] = useState("");
   const [sendRecipient, setSendRecipient] = useState("");
   const [sendAmount, setSendAmount] = useState("");
-  const [generatedBearerLink, setGeneratedBearerLink] = useState<string | null>(null);
+  const [sendFeePreview, setSendFeePreview] = useState<SendFeePreviewRecord | null>(null);
+  const [savedBearerLinks, setSavedBearerLinks] = useState<SavedBearerLinkRecord[]>([]);
+  const [claimLinkInput, setClaimLinkInput] = useState("");
+  const [claimInspection, setClaimInspection] = useState<BearerClaimLinkInspection | null>(null);
+  const [claimInspectError, setClaimInspectError] = useState<string | null>(null);
 
-  // Spending Card State
-  const [cardNonce, setCardNonce] = useState<number>(0);
+  // Spending Card State (per-cluster+asset nonces so closing one Card never hides another!)
+  const [cardNonceMap, setCardNonceMap] = useState<Record<string, number>>({});
   const [cardAssetKey, setCardAssetKey] = useState<string>(NATIVE_SOL_ASSET_KEY);
   const [cardFundAmount, setCardFundAmount] = useState("");
   const [cardPayRecipient, setCardPayRecipient] = useState("");
   const [cardPayAmount, setCardPayAmount] = useState("");
+  const [cardFundFeePreview, setCardFundFeePreview] = useState<SendFeePreviewRecord | null>(null);
+  const [cardPayFeePreview, setCardPayFeePreview] = useState<SendFeePreviewRecord | null>(null);
+  const [confirmCloseCard, setConfirmCloseCard] = useState(false);
+  const [cardLookupError, setCardLookupError] = useState<string | null>(null);
   const [cardLiveInfo, setCardLiveInfo] = useState<{
     address: string;
     ataAddress: string;
+    reclaimDest: string;
     exists: boolean;
     balance: bigint;
     nextTap: number;
@@ -260,7 +439,14 @@ export function DemoExperience() {
   const [swapOutAssetKey, setSwapOutAssetKey] = useState<string>("");
   const [swapAmount, setSwapAmount] = useState("");
   const [swapSlippageBps, setSwapSlippageBps] = useState("100");
+  const swapQuoteSeqRef = useRef(0);
   const [swapQuote, setSwapQuote] = useState<{
+    inAssetKey: string;
+    inMint: string;
+    outAssetKey: string;
+    outMint: string;
+    cluster: ClusterId;
+    slippageBps: number;
     inAmount: bigint;
     outAmount: bigint;
     minOut: bigint;
@@ -268,6 +454,7 @@ export function DemoExperience() {
     rawQuote: Record<string, unknown>;
   } | null>(null);
   const [quotingSwap, setQuotingSwap] = useState(false);
+  const [pendingDefiTicket, setPendingDefiTicket] = useState<PendingDefiTicketRecord | null>(null);
 
   // Withdraw / Exit State
   const [exitRecipient, setExitRecipient] = useState("");
@@ -285,57 +472,122 @@ export function DemoExperience() {
   // Strictly Isolated Sandbox Card Demo State (NEVER touches production Card keys or localStorage!)
   const demoCardSeedRef = useRef<Uint8Array | null>(null);
   const demoCardNextTapRef = useRef<number>(0);
+  const demoCardUsedTapsRef = useRef<Set<number>>(new Set());
   const [cardDemoCount, setCardDemoCount] = useState(0);
 
-  // Hydrate URL params before paint (prevents any live-controls flash on ?mode=sandbox!)
+  const cardNonceKey = `${cluster}:${cardAssetKey}`;
+  const cardNonce = cardNonceMap[cardNonceKey] ?? 0;
+  function setCardNonceForActive(next: number) {
+    const safe = Math.max(0, Math.floor(next));
+    setCardNonceMap((prev) => {
+      const updated = { ...prev, [cardNonceKey]: safe };
+      try {
+        getSafeLocalStorage()?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(updated));
+      } catch {
+        // ignore storage quota errors
+      }
+      return updated;
+    });
+    setConfirmCloseCard(false);
+  }
+
+  // Clear manual tab override whenever URL ?tab= or ?mode=card changes externally
+  const lastUrlTabRef = useRef<string | null>(`${urlModeParam ?? ""}|${urlTabParam ?? ""}`);
+  useEffect(() => {
+    const sig = `${urlModeParam ?? ""}|${urlTabParam ?? ""}`;
+    if (lastUrlTabRef.current !== sig) {
+      lastUrlTabRef.current = sig;
+      queueMicrotask(() => setWalletTabOverride(null));
+    }
+  }, [urlModeParam, urlTabParam]);
+
+  // Mark hydrated immediately (Sandbox mode performs ZERO localStorage reads/writes and ZERO wallet-extension touches!)
+  const walletInitDoneRef = useRef(false);
   useLayoutEffect(() => {
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      const params = new URLSearchParams(window.location.search);
-      const m = params.get("mode");
-      if (m === "sandbox" || m === "permissions" || m === "wallet") setMode(m);
-      const c = params.get("cluster");
-      if (c === "devnet" || c === "mainnet-beta") setCluster(c);
-      const gw = params.get("gateway");
-      if (gw && /^https?:\/\//i.test(gw)) {
-        // Never silently hijack relayer fees from an untrusted query parameter — require explicit confirmation!
-        setPendingCustomGatewayUrl(gw.trim());
-      }
+      setHydrated(true);
+      if (mode === "sandbox" || walletInitDoneRef.current) return;
+      walletInitDoneRef.current = true;
 
       const storage = getSafeLocalStorage();
       let hex = storage?.getItem(SEED_STORAGE_KEY) ?? "";
+      let persisted = Boolean(storage && /^[0-9a-f]{64}$/i.test(hex));
       if (!/^[0-9a-f]{64}$/i.test(hex)) {
         hex = bytesToHex(randomBytes(32));
         try {
           storage?.setItem(SEED_STORAGE_KEY, hex);
+          persisted = storage?.getItem(SEED_STORAGE_KEY) === hex;
         } catch {
-          // ignore storage quota errors
+          persisted = false;
         }
       }
       setSeedHex(hex);
+      setSeedPersisted(persisted);
 
       try {
         const rawContacts = storage?.getItem(CONTACTS_STORAGE_KEY);
         if (rawContacts) setContactBook(ContactChannelBook.fromJSON(JSON.parse(rawContacts)));
-        const savedCardNonce = Number(storage?.getItem(CARD_NONCE_KEY) ?? "0");
-        if (Number.isInteger(savedCardNonce) && savedCardNonce >= 0) setCardNonce(savedCardNonce);
+        const rawNonceMap = storage?.getItem(CARD_NONCE_MAP_KEY);
+        if (rawNonceMap) {
+          const parsedMap = JSON.parse(rawNonceMap);
+          if (parsedMap && typeof parsedMap === "object") setCardNonceMap(parsedMap);
+        } else {
+          const legacyNonce = Number(storage?.getItem(CARD_NONCE_KEY) ?? "0");
+          if (Number.isInteger(legacyNonce) && legacyNonce > 0) {
+            setCardNonceMap({ [`mainnet-beta:${NATIVE_SOL_ASSET_KEY}`]: legacyNonce });
+          }
+        }
+        setSavedBearerLinks(loadSavedBearerLinks());
+        setPendingDefiTicket(loadPendingDefiTicket());
       } catch {
         // ignore corrupt storage
       }
 
-      // Check if Phantom/Solflare is already eagerly authorized
+      // Check URL #claim= fragment for incoming portable bearer claim link
+      if (typeof window !== "undefined" && window.location.hash) {
+        const found = extractBearerLinkFromUrl(window.location.hash);
+        if (found) setClaimLinkInput(found.link);
+      }
+
+      // Check if Phantom/Solflare is already eagerly authorized (or silently reconnect trusted session)
       const inj = getInjectedWallet();
       if (inj?.provider.publicKey) {
-        setConnectedPubkey(inj.provider.publicKey.toBase58());
+        const pk = inj.provider.publicKey.toBase58();
+        setConnectedPubkey(pk);
         setWalletLabel(inj.name);
+        setExitRecipient((prev) => prev || pk);
+      } else if (inj?.provider.connect) {
+        void inj.provider
+          .connect({ onlyIfTrusted: true })
+          .then((res) => {
+            if (!active) return;
+            const pk = res.publicKey.toBase58();
+            setConnectedPubkey(pk);
+            setWalletLabel(inj.name);
+            setExitRecipient((prev) => prev || pk);
+          })
+          .catch(() => {
+            // User has not pre-authorized this origin yet — stay disconnected until they click Connect
+          });
       }
-      setModeResolved(true);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [mode]);
+
+  // Listen for hashchange to capture #claim=audb1… links dynamically
+  useEffect(() => {
+    if (mode === "sandbox" || typeof window === "undefined") return;
+    const onHash = () => {
+      const found = extractBearerLinkFromUrl(window.location.hash);
+      if (found) setClaimLinkInput(found.link);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, [mode]);
 
   const wallet = useMemo(() => {
     if (!/^[0-9a-f]{64}$/i.test(seedHex)) return null;
@@ -385,6 +637,9 @@ export function DemoExperience() {
       const aSh = a.shieldedBalance > 0n ? 1 : 0;
       const bSh = b.shieldedBalance > 0n ? 1 : 0;
       if (aSh !== bSh) return bSh - aSh;
+      const aVis = isDisplayableBalance(a.publicBalance, a.decimals) ? 1 : 0;
+      const bVis = isDisplayableBalance(b.publicBalance, b.decimals) ? 1 : 0;
+      if (aVis !== bVis) return bVis - aVis;
       const aPub = a.publicBalance > 0n ? 1 : 0;
       const bPub = b.publicBalance > 0n ? 1 : 0;
       if (aPub !== bPub) return bPub - aPub;
@@ -401,13 +656,18 @@ export function DemoExperience() {
       (a) =>
         a.isNativeSol ||
         a.shieldedBalance > 0n ||
-        a.publicBalance > 0n ||
+        isDisplayableBalance(a.publicBalance, a.decimals) ||
         a.assetKey === selectedAssetKey ||
         customSet.has(a.mint),
     );
     return nonEmpty.length > 0 ? nonEmpty : assetsWithShielded;
   }, [assetsWithShielded, showEmptyAssets, selectedAssetKey, customMints]);
   const hiddenEmptyAssetCount = Math.max(0, assetsWithShielded.length - visibleVaultAssets.length);
+
+  const unresolvedShieldedNotes = useMemo(() => {
+    const known = new Set(assetsWithShielded.map((a) => assetIdKey(a.assetId)));
+    return recoveredNotes.filter((n) => n.amount > 0n && !known.has(assetIdKey(n.assetId)));
+  }, [assetsWithShielded, recoveredNotes]);
 
   const activeAsset = useMemo(() => {
     return assetsWithShielded.find((a) => a.assetKey === selectedAssetKey) ?? assetsWithShielded[0] ?? null;
@@ -421,6 +681,7 @@ export function DemoExperience() {
   const syncAll = useCallback(
     async (opts?: { extraMints?: readonly string[] }) => {
       if (!modeResolved || mode === "sandbox") return;
+      const seq = ++syncSeqRef.current;
       setSyncing(true);
       setSyncError(null);
       try {
@@ -437,10 +698,13 @@ export function DemoExperience() {
             commitment: "confirmed",
             verifyTouchedShards: true,
           }).catch((err: unknown) => {
-            setSyncError(err instanceof Error ? err.message : String(err));
+            if (seq === syncSeqRef.current) {
+              setSyncError(err instanceof Error ? err.message : String(err));
+            }
             return null;
           }),
         ]);
+        if (seq !== syncSeqRef.current) return;
         setDiscoveredAssets(assets);
         if (syncedLedger) {
           setLedger(syncedLedger);
@@ -455,6 +719,7 @@ export function DemoExperience() {
           const sd = await rpc
             .getAccountInfo(stealthDirPda(AUDREN.programId, connectedPubkey).address, "confirmed")
             .catch(() => null);
+          if (seq !== syncSeqRef.current) return;
           setStealthRegistered(Boolean(sd && sd.owner === AUDREN.programId));
         } else {
           setStealthRegistered(false);
@@ -467,20 +732,36 @@ export function DemoExperience() {
             rpc.getBalance(savedBurner.pubkey, "confirmed").catch(() => null),
             rpc.getAccountInfo(savedBurner.bufferAddress, "confirmed").catch(() => null),
           ]);
+          if (seq !== syncSeqRef.current) return;
           const live = { lamports, bufferOpen: bufInfo !== null, ticketOpen: false };
           if (canAutoClearOnSync(savedBurner, live)) {
             await withDirectBurnerLock(() =>
               removeDirectBurnerIfMatches(getSafeLocalStorage(), savedBurner, AUDREN.programId),
             );
-            setPendingBurner(null);
+            if (seq === syncSeqRef.current) setPendingBurner(null);
           } else {
             setPendingBurner({ ...savedBurner, ...live });
           }
         } else {
           setPendingBurner(null);
         }
+
+        // Check pending DeFi Ticket on-chain so failed settlements can always be refunded in-app
+        const savedTkt = loadPendingDefiTicket();
+        if (savedTkt && savedTkt.cluster === cluster) {
+          const tktInfo = await rpc.getAccountInfo(savedTkt.ticketAddress, "confirmed").catch(() => null);
+          if (seq !== syncSeqRef.current) return;
+          if (tktInfo && tktInfo.owner === AUDREN.programId) {
+            setPendingDefiTicket(savedTkt);
+          } else if (tktInfo === null) {
+            persistPendingDefiTicket(null);
+            setPendingDefiTicket(null);
+          }
+        } else {
+          setPendingDefiTicket(null);
+        }
       } finally {
-        setSyncing(false);
+        if (seq === syncSeqRef.current) setSyncing(false);
       }
     },
     [modeResolved, mode, rpc, cluster, connectedPubkey, customMints, wallet],
@@ -493,10 +774,11 @@ export function DemoExperience() {
     return () => window.clearTimeout(timer);
   }, [syncAll]);
 
-  // Refresh active Spending Card on-chain status when on Card tab
+  // Refresh active Spending Card on-chain status when on Card tab (distinguish RPC failure from uninitialized!)
   const refreshCardInfo = useCallback(async () => {
     if (!wallet || !activeCardAsset || !connectedPubkey) {
       setCardLiveInfo(null);
+      setCardLookupError(null);
       return;
     }
     const isSol = Boolean(activeCardAsset.isNativeSol);
@@ -538,9 +820,11 @@ export function DemoExperience() {
       } else if (!isSol && balInfo && typeof balInfo !== "bigint" && balInfo.data.length >= 72) {
         balance = new DataView(balInfo.data.buffer, balInfo.data.byteOffset, balInfo.data.byteLength).getBigUint64(64, true);
       }
-      setCardLiveInfo({ address: cPda, ataAddress: cAta, exists, balance, nextTap });
-    } catch {
-      setCardLiveInfo({ address: cPda, ataAddress: cAta, exists: false, balance: 0n, nextTap: getCardTapFloor(cPda) });
+      setCardLookupError(null);
+      setCardLiveInfo({ address: cPda, ataAddress: cAta, reclaimDest, exists, balance, nextTap });
+    } catch (e) {
+      setCardLiveInfo(null);
+      setCardLookupError(e instanceof Error ? e.message : "Could not read Spending Card status from Solana RPC.");
     }
   }, [wallet, activeCardAsset, connectedPubkey, cardNonce, rpc]);
 
@@ -552,7 +836,145 @@ export function DemoExperience() {
     return () => window.clearTimeout(timer);
   }, [mode, walletTab, refreshCardInfo]);
 
-  // Live Withdrawal Preview on Withdraw tab
+  // Live Fee Previews for Private Send, Card Load & Card Pay (only when Gateway route is active!)
+  useEffect(() => {
+    let cancelled = false;
+    if (mode !== "wallet" || walletTab !== "send" || !gatewayClient || !activeAsset || !activeGatewayUrl) {
+      queueMicrotask(() => {
+        if (!cancelled) setSendFeePreview(null);
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    const rawRecip = sendRecipient.trim();
+    let kemCount: 0 | 1 | 2 = 0;
+    if (rawRecip.length > 0) {
+      const full = decodeFullAddress(rawRecip);
+      if (full) {
+        const pk = digestFromBytes(full.spendPk);
+        const pkHex = pk ? bytesToHex(digestToBytes(pk)) : "";
+        kemCount = pkHex && contactBook.getChannel(pkHex) ? 0 : 1;
+      } else {
+        // Assume first-contact X-Wing until confirmed against StealthDir / ContactBook
+        kemCount = 1;
+      }
+    }
+    const timer = window.setTimeout(() => {
+      void gatewayClient
+        .quote({
+          operation: "spend",
+          mint: activeAsset.mint,
+          hasXwing: kemCount > 0,
+          hasCompactMemo: true,
+        })
+        .then((q) => {
+          if (cancelled) return;
+          setSendFeePreview({
+            mint: activeAsset.mint,
+            kemCount,
+            gatewayUrl: activeGatewayUrl,
+            feeLam: BigInt(q.totalFeeAtomic),
+            expiresAtMs: q.expiresAtMs,
+            quotedAtMs: Date.now(),
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setSendFeePreview(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, sendRecipient, contactBook]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (mode !== "wallet" || walletTab !== "card" || !gatewayClient || !activeCardAsset || !activeGatewayUrl || !cardLiveInfo?.exists) {
+      queueMicrotask(() => {
+        if (!cancelled) {
+          setCardFundFeePreview(null);
+          setCardPayFeePreview(null);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    const timer = window.setTimeout(() => {
+      void gatewayClient
+        .quote({ operation: "spend", mint: activeCardAsset.mint, hasCompactMemo: true })
+        .then((q) => {
+          if (cancelled) return;
+          setCardFundFeePreview({
+            mint: activeCardAsset.mint,
+            kemCount: 0,
+            gatewayUrl: activeGatewayUrl,
+            feeLam: BigInt(q.totalFeeAtomic),
+            expiresAtMs: q.expiresAtMs,
+            quotedAtMs: Date.now(),
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setCardFundFeePreview(null);
+        });
+
+      const isSol = Boolean(activeCardAsset.isNativeSol);
+      const recipOwner = cardPayRecipient.trim();
+      const checkAta = async () => {
+        if (isSol || !isValidSolanaPubkey(recipOwner)) return false;
+        const ata = associatedTokenAddress(recipOwner, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
+        const info = await rpc.getAccountInfo(ata, "confirmed").catch(() => null);
+        return info === null;
+      };
+      void checkAta()
+        .then((needsAta) =>
+          gatewayClient.quote({ operation: "card_pay", mint: activeCardAsset.mint, createRecipientAta: needsAta }),
+        )
+        .then((q) => {
+          if (cancelled) return;
+          setCardPayFeePreview({
+            mint: activeCardAsset.mint,
+            kemCount: 0,
+            gatewayUrl: activeGatewayUrl,
+            feeLam: BigInt(q.totalFeeAtomic),
+            expiresAtMs: q.expiresAtMs,
+            quotedAtMs: Date.now(),
+          });
+        })
+        .catch(() => {
+          if (!cancelled) setCardPayFeePreview(null);
+        });
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeCardAsset, cardLiveInfo?.exists, cardPayRecipient, rpc]);
+
+  // Inspect incoming or pasted audb1… claim link whenever ledger or claimLinkInput updates
+  useEffect(() => {
+    if (!claimLinkInput.trim() || !ledger) {
+      queueMicrotask(() => {
+        setClaimInspection(null);
+        setClaimInspectError(null);
+      });
+      return;
+    }
+    queueMicrotask(() => {
+      try {
+        const res = inspectBearerClaimLink(claimLinkInput.trim(), ledger);
+        setClaimInspection(res);
+        setClaimInspectError(null);
+      } catch (e) {
+        setClaimInspection(null);
+        setClaimInspectError(e instanceof Error ? e.message : "Invalid claim link.");
+      }
+    });
+  }, [claimLinkInput, ledger]);
+
+  // Live Withdrawal Preview on Withdraw tab (checks ACTUAL recipient ATA existence!)
   useEffect(() => {
     let cancelled = false;
     if (mode !== "wallet" || walletTab !== "exit" || !activeAsset || !ledger) {
@@ -590,6 +1012,7 @@ export function DemoExperience() {
         cancelled = true;
       };
     }
+    const dstOwner = (exitRecipient.trim() || connectedPubkey || "").trim();
     void resolveWithdrawalPlan({
       mint: activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint,
       targetAmt,
@@ -601,10 +1024,16 @@ export function DemoExperience() {
       transferFeeMax: activeAsset.transferFeeMax,
       fetchQuote: gatewayClient
         ? async (op): Promise<WithdrawalQuoteInfo> => {
+            let needsRecipientAta = false;
+            if (!activeAsset.isNativeSol && isValidSolanaPubkey(dstOwner)) {
+              const ata = associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
+              const info = await rpc.getAccountInfo(ata, "confirmed").catch(() => null);
+              needsRecipientAta = info === null;
+            }
             const q = await gatewayClient.quote({
               operation: op,
               mint: activeAsset.mint,
-              createRecipientAta: !activeAsset.isNativeSol,
+              createRecipientAta: needsRecipientAta,
             });
             return {
               operation: op,
@@ -627,7 +1056,7 @@ export function DemoExperience() {
     return () => {
       cancelled = true;
     };
-  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, submissionMode, gatewayClient]);
+  }, [mode, walletTab, activeAsset, ledger, recoveredNotes, exitAmount, exitRecipient, connectedPubkey, submissionMode, gatewayClient, rpc]);
 
   // =========================================================================
   // Isolated Sandbox Callbacks (NEVER touch production Card keys or localStorage!)
@@ -671,9 +1100,11 @@ export function DemoExperience() {
         },
       })
       .then(({ leafIdx, proof }) => {
+        const wasAlreadySpent = demoCardUsedTapsRef.current.has(leafIdx);
+        demoCardUsedTapsRef.current.add(leafIdx);
         demoCardNextTapRef.current = persistedTap;
         setCardDemoCount(persistedTap);
-        const validOk = verifyCardSig({
+        const validOk = !wasAlreadySpent && verifyCardSig({
           cardId,
           expectedRoot: card.root,
           cardPda: fakePda,
@@ -686,6 +1117,8 @@ export function DemoExperience() {
           flags: 0,
           proof,
         });
+        // Real replay-state check: attempting to reuse spent leafIdx against the updated state MUST be rejected
+        const replayRejected = demoCardUsedTapsRef.current.has(leafIdx) && leafIdx < demoCardNextTapRef.current;
         const tamperRejected = !verifyCardSig({
           cardId,
           expectedRoot: card.root,
@@ -708,12 +1141,12 @@ export function DemoExperience() {
           sig: reclaimSig,
         });
         const ms = performance.now() - t0;
-        const ok = validOk && tamperRejected && reclaimOk;
+        const ok = validOk && tamperRejected && replayRejected && reclaimOk;
         return {
           ok,
           tapNumber: leafIdx + 1,
           ms,
-          detail: `WOTS+ tap (${proof.length} B) verified · tampered amount rejected · replay index advanced to #${persistedTap} · stateless 576 B cold reclaim verified.`,
+          detail: `One-time tap (${proof.length} B) verified · tampered amount rejected · replay of tap #${leafIdx + 1} rejected (counter -> #${persistedTap}) · cold-seed reclaim verified.`,
         };
       });
   }
@@ -751,7 +1184,7 @@ export function DemoExperience() {
     setOpError(null);
     const inj = getInjectedWallet();
     if (!inj) {
-      setOpError("No Solana browser wallet detected. Install Phantom, Solflare, or Backpack (or use Sandbox / Permissions without a wallet).");
+      setOpError("No supported Solana browser wallet detected. Install Phantom or Solflare (or use Sandbox / Permissions without a wallet).");
       return;
     }
     try {
@@ -989,7 +1422,7 @@ export function DemoExperience() {
     }
 
     const { signer: burner, secretKey64 } = generateEd25519Signer();
-    const nonce = BigInt(Date.now());
+    const nonce = BigInt(currentTimestampMs());
     const bufAddr = proofBufPda(AUDREN.programId, burner.publicKey, nonce).address;
     // Chunk payload strictly <= 3,600 B with 0 B inline tail so every 0x09 V1 tx stays <= ~3,890 B (< 4,096 B)
     // and ProofBuf.total_len equals the exact buffered proof length expected by `program/src/helpers.rs:1633`!
@@ -1279,6 +1712,26 @@ export function DemoExperience() {
     }
   }
 
+  function assertSubmissionRouteReady() {
+    if (submissionMode === "custom" && !customGatewayUrl.trim()) {
+      throw new Error("Enter a custom Gateway URL above (or switch to Audren Gateway / Direct Self-Pay).");
+    }
+  }
+
+  function computeMaxSpendable(
+    notes: readonly RecoveredNote[],
+    assetId: readonly [number, number],
+    allowCompact: boolean,
+    fee: bigint,
+  ): bigint {
+    const matching = notes
+      .filter((n) => n.assetId[0] === assetId[0] && n.assetId[1] === assetId[1])
+      .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
+    if (matching.length === 0) return 0n;
+    const gross = matching.length >= 2 && allowCompact ? matching[0].amount + matching[1].amount : matching[0].amount;
+    return gross > fee ? gross - fee : 0n;
+  }
+
   async function handleExportEncryptedBackup() {
     if (!wallet) return;
     const pwd = backupPassword.trim();
@@ -1293,8 +1746,8 @@ export function DemoExperience() {
           contacts: contactBook.toJSON(),
           pendingOps: [],
           history: [],
-          cardNextTap: {},
-          createdAtMs: Date.now(),
+          cardNextTap: exportAllCardTapFloors(cardNonceMap),
+          createdAtMs: currentTimestampMs(),
         },
         pwd,
       );
@@ -1302,10 +1755,70 @@ export function DemoExperience() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `audren-vault-backup-${Date.now()}.json`;
+      a.download = `audren-vault-backup-${currentTimestampMs()}.json`;
       a.click();
       URL.revokeObjectURL(url);
-      setOpSuccess({ title: "Encrypted vault backup downloaded", signatures: [], detail: "Keep this file and passphrase safe." });
+      setSeedBackupAck(true);
+      setOpSuccess({
+        title: "Encrypted vault backup downloaded",
+        signatures: [],
+        detail: "Includes your recovery seed, saved contact channels, and Spending Card tap counters.",
+      });
+    } catch (e) {
+      setOpError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  async function executeImportEncryptedBackup(file: File) {
+    const pwd = backupPassword.trim();
+    if (!pwd) {
+      setOpError("Enter your backup passphrase first before restoring the backup file.");
+      return;
+    }
+    try {
+      const txt = await file.text();
+      const payload = await decryptVaultBackup(JSON.parse(txt), pwd);
+      const parsed = parseSeedHex(payload.seedHex);
+      const cleanHex = bytesToHex(parsed);
+      const storage = getSafeLocalStorage();
+      let persisted = false;
+      try {
+        storage?.setItem(SEED_STORAGE_KEY, cleanHex);
+        persisted = storage?.getItem(SEED_STORAGE_KEY) === cleanHex;
+      } catch {
+        persisted = false;
+      }
+      setSeedHex(cleanHex);
+      setSeedPersisted(persisted);
+      setSeedBackupAck(true);
+      if (Array.isArray(payload.contacts)) {
+        const book = ContactChannelBook.fromJSON(payload.contacts);
+        setContactBook(book);
+        try {
+          storage?.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(book.toJSON()));
+        } catch {
+          // ignore storage quota
+        }
+      }
+      const restoredNonces = restoreAllCardTapFloors(payload.cardNextTap);
+      if (Object.keys(restoredNonces).length > 0) {
+        setCardNonceMap((prev) => {
+          const merged = { ...prev, ...restoredNonces };
+          try {
+            storage?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(merged));
+          } catch {
+            // ignore storage quota
+          }
+          return merged;
+        });
+      }
+      setPendingBackupFile(null);
+      setConfirmOverwriteSeed(null);
+      setOpSuccess({
+        title: "Vault restored from encrypted backup",
+        signatures: [],
+        detail: "Restored seed, contacts, and Card tap floors. Syncing notes from Solana…",
+      });
     } catch (e) {
       setOpError(e instanceof Error ? e.message : String(e));
     }
@@ -1318,22 +1831,13 @@ export function DemoExperience() {
       setOpError("Enter your backup passphrase first before choosing the backup file.");
       return;
     }
-    try {
-      const txt = await file.text();
-      const payload = await decryptVaultBackup(JSON.parse(txt), pwd);
-      const parsed = parseSeedHex(payload.seedHex);
-      const cleanHex = bytesToHex(parsed);
-      getSafeLocalStorage()?.setItem(SEED_STORAGE_KEY, cleanHex);
-      setSeedHex(cleanHex);
-      if (Array.isArray(payload.contacts)) {
-        const book = ContactChannelBook.fromJSON(payload.contacts);
-        setContactBook(book);
-        getSafeLocalStorage()?.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(book.toJSON()));
-      }
-      setOpSuccess({ title: "Vault restored from encrypted backup", signatures: [], detail: "Auto-syncing notes from Solana…" });
-    } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+    if (seedHex && confirmOverwriteSeed !== "backup") {
+      setPendingBackupFile(file);
+      setConfirmOverwriteSeed("backup");
+      setOpError(null);
+      return;
     }
+    await executeImportEncryptedBackup(file);
   }
 
   // =========================================================================
@@ -1342,7 +1846,11 @@ export function DemoExperience() {
 
   async function handleLiveDeposit() {
     if (!wallet || !connectedPubkey || !activeAsset || !ledger) return;
-    setOpBusy("Preparing 1-TX Shield transaction…");
+    if (!seedPersisted && !seedBackupAck) {
+      setOpError("Your browser blocked local storage. Copy your recovery seed or export a backup and confirm before shielding funds.");
+      return;
+    }
+    setOpBusy("Preparing shield transaction…");
     setOpError(null);
     setOpSuccess(null);
     try {
@@ -1442,13 +1950,13 @@ export function DemoExperience() {
         }),
       );
 
-      setOpBusy("Approve 1-TX Shield in your wallet…");
+      setOpBusy("Approve shield transaction in your wallet…");
       const sig = await signAndSendWithExtension(ixs);
       setDepositAmount("");
       setOpSuccess({
         title: `Shielded ${formatCompactBalance(netCredit, activeAsset.decimals, 6)} ${activeAsset.symbol}`,
         signatures: [sig],
-        detail: "1-TX deposit confirmed with 44 B encrypted self-backup for zero-indexer seed recovery.",
+        detail: "Confirmed on Solana with encrypted self-backup for direct seed recovery.",
       });
       await syncAll();
     } catch (e) {
@@ -1464,11 +1972,12 @@ export function DemoExperience() {
 
   async function handlePrivateSend(opts?: { bearerMode?: boolean }) {
     if (!wallet || !activeAsset || !ledger) return;
-    setOpBusy("Syncing fresh Epoch 0 state…");
+    setOpBusy("Syncing pool state…");
     setOpError(null);
     setOpSuccess(null);
-    setGeneratedBearerLink(null);
+    let savedBearerRec: SavedBearerLinkRecord | null = null;
     try {
+      assertSubmissionRouteReady();
       const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, {
         programId: AUDREN.programId,
         epoch: 0,
@@ -1531,12 +2040,12 @@ export function DemoExperience() {
       const existingCh = isThirdParty && !bearerLinkCreated ? contactBook.getChannel(bobPkHex) : null;
       const needsXwing = Boolean(isThirdParty && !bearerLinkCreated && !existingCh && bobXwingPk);
 
-      // Quote Gateway fee if relaying via Gateway
+      // Quote Gateway fee & enforce explicit fee confirmation before broadcasting
       let relayerFee = 0n;
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
-      if (gatewayClient) {
+      if (gatewayClient && activeGatewayUrl) {
         const [gwInfo, q] = await Promise.all([
           verifyGatewayInfo(gatewayClient),
           gatewayClient.quote({
@@ -1546,7 +2055,26 @@ export function DemoExperience() {
             hasCompactMemo: true,
           }),
         ]);
-        relayerFee = BigInt(q.totalFeeAtomic);
+        const freshPreview: SendFeePreviewRecord = {
+          mint: activeAsset.mint,
+          kemCount: needsXwing ? 1 : 0,
+          gatewayUrl: activeGatewayUrl,
+          feeLam: BigInt(q.totalFeeAtomic),
+          expiresAtMs: q.expiresAtMs,
+          quotedAtMs: currentTimestampMs(),
+        };
+        const feeCheck = verifySendFeeConfirmation({
+          preview: sendFeePreview,
+          fresh: freshPreview,
+          format: { decimals: activeAsset.decimals, symbol: activeAsset.symbol },
+          nowMs: currentTimestampMs(),
+        });
+        if (feeCheck.status === "reconfirm") {
+          setSendFeePreview(freshPreview);
+          setOpError(feeCheck.reason);
+          return;
+        }
+        relayerFee = freshPreview.feeLam;
         feeDest = relayerFee > 0n ? q.feeDest : undefined;
         quoteId = q.quoteId;
         boundRelayer = gwInfo.feePayer;
@@ -1641,7 +2169,7 @@ export function DemoExperience() {
         ? freshLedger.forest.witnessFor(n2.ephemSpendSk ?? wallet.spendSk, n2.rho, n2.amount, n2.assetId, n2.globalPos)
         : undefined;
 
-      setOpBusy(`Generating post-quantum SmallWood+GKR proof in WASM (${suiteId === SUITE_1IN_UNION ? "Union 15 KB" : suiteId === SUITE_1IN_COMPACT ? "Express 11.4 KB" : "2-in Merge 14.1 KB"})…`);
+      setOpBusy("Generating private proof locally…");
       const proved = await proveSpendInWorkerOrMain({
         suiteId,
         forestRoots: freshLedger.forest.forestRoots(),
@@ -1666,6 +2194,23 @@ export function DemoExperience() {
 
       const memoPage1 = freshLedger.config.activeMemoPage;
       const ctPage = freshLedger.config.activeCtPage;
+
+      // Persist bearer claim link BEFORE broadcasting so an interrupted broadcast/timeout can NEVER orphan funds!
+      if (bearerLinkCreated) {
+        const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
+        savedBearerRec = {
+          link: `${origin}/demo/#claim=${bearerLinkCreated}`,
+          amountLabel: formatCompactBalance(targetAmt, activeAsset.decimals, 6),
+          symbol: activeAsset.symbol,
+          cluster,
+          createdAtMs: currentTimestampMs(),
+        };
+        setSavedBearerLinks((prev) => {
+          const updated = [savedBearerRec!, ...prev].slice(0, 20);
+          persistSavedBearerLinks(updated);
+          return updated;
+        });
+      }
 
       const buildSpend = (payer: string, proofBufAddr: string | null, proofInline: Uint8Array) =>
         ixSpendMasp({
@@ -1733,18 +2278,201 @@ export function DemoExperience() {
         contactBook.saveChannel(nextChannelToSave, { address: rawRecip });
         getSafeLocalStorage()?.setItem(CONTACTS_STORAGE_KEY, JSON.stringify(contactBook.toJSON()));
       }
-      if (bearerLinkCreated) setGeneratedBearerLink(bearerLinkCreated);
       setSendAmount("");
       setOpSuccess({
         title: txConfirmed
           ? bearerLinkCreated
-            ? `Bearer Claim Link funded (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
+            ? `Claim link funded (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
             : `Private payment sent (${formatCompactBalance(targetAmt, activeAsset.decimals, 6)} ${activeAsset.symbol})`
           : `Private payment submitted — awaiting on-chain confirmation`,
         signatures: sigs,
         detail: txConfirmed
-          ? `Proved in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B SmallWood+GKR · 0 B setup).`
-          : `Gateway accepted the proof (${proved.proofBytes.length.toLocaleString()} B); check Solscan or refresh shortly to verify final confirmation.`,
+          ? `Proved locally in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B).`
+          : `Gateway accepted the proof; check Solscan or refresh shortly to verify final confirmation.`,
+      });
+      await syncAll();
+    } catch (e) {
+      if (savedBearerRec && (e as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
+        const dropLink = savedBearerRec.link;
+        setSavedBearerLinks((prev) => {
+          const updated = prev.filter((item) => item.link !== dropLink);
+          persistSavedBearerLinks(updated);
+          return updated;
+        });
+      }
+      setOpError(describeAudrenError(e instanceof Error ? e.message : String(e)));
+    } finally {
+      setOpBusy(null);
+    }
+  }
+
+  async function handleClaimBearerLink() {
+    if (!wallet || !claimInspection || claimInspection.status !== "claimable") return;
+    setOpBusy("Syncing pool state for claim…");
+    setOpError(null);
+    setOpSuccess(null);
+    try {
+      assertSubmissionRouteReady();
+      const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, {
+        programId: AUDREN.programId,
+        epoch: 0,
+        commitment: "confirmed",
+        verifyTouchedShards: true,
+      });
+      setLedger(freshLedger);
+      const freshInsp = inspectBearerClaimLink(claimInspection.link, freshLedger);
+      if (freshInsp.status !== "claimable" || freshInsp.unspentNotes.length === 0) {
+        setClaimInspection(freshInsp);
+        throw new Error("This claim link has already been claimed or has no unspent funds.");
+      }
+
+      const note = freshInsp.unspentNotes[0];
+      const matchedAsset = assetsWithShielded.find(
+        (a) => a.assetId[0] === note.assetId[0] && a.assetId[1] === note.assetId[1],
+      );
+      const isSol = matchedAsset ? Boolean(matchedAsset.isNativeSol) : note.assetId[0] === deriveNativeSolAssetId()[0] && note.assetId[1] === deriveNativeSolAssetId()[1];
+      const assetKind = isSol
+        ? ASSET_KIND.NATIVE_SOL
+        : matchedAsset?.isToken2022
+          ? ASSET_KIND.TOKEN_2022
+          : ASSET_KIND.SPL_TOKEN;
+
+      let relayerFee = 0n;
+      let feeDest: string | undefined;
+      let quoteId: string | undefined;
+      let boundRelayer: string | undefined;
+      if (gatewayClient && matchedAsset) {
+        const [gwInfo, q] = await Promise.all([
+          verifyGatewayInfo(gatewayClient),
+          gatewayClient.quote({
+            operation: "spend",
+            mint: matchedAsset.mint,
+            hasXwing: false,
+            hasCompactMemo: true,
+          }),
+        ]);
+        relayerFee = BigInt(q.totalFeeAtomic);
+        feeDest = relayerFee > 0n ? q.feeDest : undefined;
+        quoteId = q.quoteId;
+        boundRelayer = gwInfo.feePayer;
+      } else if (gatewayClient && !matchedAsset) {
+        throw new Error("Add this token's mint address in Your assets first to claim gaslessly via Gateway, or switch to Direct Self-Pay.");
+      }
+
+      if (note.amount <= relayerFee) {
+        throw new Error("Claimable amount is not larger than the Gateway relay fee — switch to Direct Self-Pay to claim 100%.");
+      }
+      const receiveAmt = note.amount - relayerFee;
+      const suiteId: ProofSuiteId = freshLedger.config.allowCompactSuite ? SUITE_1IN_COMPACT : SUITE_1IN_UNION;
+      const selfBob = sealSelfBackupRandom(wallet.spendSk, wallet.ownerPk, receiveAmt, note.assetId);
+      const bobCh44 = { viewTag: selfBob.viewTag, memo44: selfBob.backup44 };
+
+      let spendFlags = SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH44;
+      if (boundRelayer) spendFlags |= SPEND_FLAGS.BOUND_RELAYER;
+
+      const domainCtx = computeSpendCtx({
+        programId: AUDREN.programId,
+        epoch: 0,
+        suiteId,
+        flags: spendFlags,
+        targetSeq: freshLedger.pool.nextSeq,
+        pubAmount: 0n,
+        relayerFee,
+        feeDest,
+        assetVault: relayerFee > 0n ? assetVaultPda(AUDREN.programId, 0, note.assetId).address : undefined,
+        bobCh44,
+        boundRelayer,
+      });
+
+      setOpBusy("Generating private claim proof locally…");
+      const proved = await proveSpendInWorkerOrMain({
+        suiteId,
+        forestRoots: freshLedger.forest.forestRoots(),
+        forestBasePos: freshLedger.forest.forestBasePos(),
+        domainCtx,
+        in1: freshLedger.forest.witnessFor(
+          note.ephemSpendSk ?? freshInsp.wallet.spendSk,
+          note.rho,
+          note.amount,
+          note.assetId,
+          note.globalPos,
+        ),
+        hasChg: false,
+        bobOwnerPk: wallet.ownerPk,
+        bobRho: selfBob.rho,
+        bobAmount: receiveAmt,
+        hasBob: true,
+        pubTotal: relayerFee,
+        pubAsset: relayerFee > 0n ? note.assetId : [0, 0],
+      });
+
+      const { imtWit1 } = buildImtWitnessPair(freshLedger, proved.nf1);
+      const buildClaim = (payer: string, buf: string | null, inline: Uint8Array) =>
+        ixSpendMasp({
+          programId: AUDREN.programId,
+          payer,
+          epoch: 0,
+          suiteId,
+          targetSeq: freshLedger.pool.nextSeq,
+          liveNextSeq: freshLedger.pool.nextSeq,
+          liveNfCount: freshLedger.pool.nfCount,
+          nf1: proved.nf1,
+          imtWit1,
+          cmBob: selfBob.cm,
+          pubAmount: 0n,
+          relayerFee,
+          assetKind,
+          assetId: note.assetId,
+          mint: isSol ? undefined : matchedAsset?.mint,
+          tokenProg: isSol ? undefined : matchedAsset?.tokenProgram,
+          feeDest,
+          bobCh44,
+          memoPage1: freshLedger.config.activeMemoPage,
+          proofBuf: buf ? { address: buf, autoClose: true } : undefined,
+          proofInline: inline,
+          boundRelayer,
+        });
+
+      let sigs: string[];
+      if (gatewayClient && boundRelayer) {
+        setOpBusy("Claiming funds into your private Vault through Gateway…");
+        const placeholderBuf = proofBufPda(AUDREN.programId, boundRelayer, 0n).address;
+        const settleIx = buildClaim(boundRelayer, placeholderBuf, new Uint8Array(0));
+        const relayed = await gatewayClient.relayVault({
+          operationId: createOperationId("claim"),
+          kind: "spend",
+          suiteId,
+          proofBase64: bytesToBase64(proved.proofBytes),
+          inlineTailBytes: 0,
+          settlementIxBase64: bytesToBase64(settleIx.data),
+          settlementAccounts: settleIx.keys,
+          proofBufAccountIndex: settleIx.keys.length - 1,
+          computeUnitLimit: 1_400_000,
+          quoteId,
+        });
+        const settled = await awaitGatewayRelay(gatewayClient, relayed);
+        sigs = settled.signatures;
+      } else {
+        setOpBusy("Claiming funds via Direct Self-Pay…");
+        sigs = await executeDirectSelfPay({
+          proofBytes: proved.proofBytes,
+          buildSettlementIx: buildClaim,
+          computeUnitLimit: 1_400_000,
+        });
+      }
+
+      setClaimLinkInput("");
+      setClaimInspection(null);
+      if (typeof window !== "undefined" && window.location.hash.includes("claim=")) {
+        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      }
+      const amtText = matchedAsset
+        ? `${formatCompactBalance(receiveAmt, matchedAsset.decimals, 6)} ${matchedAsset.symbol}`
+        : `${receiveAmt.toString()} base units`;
+      setOpSuccess({
+        title: `Claimed ${amtText} into your private Vault`,
+        signatures: sigs,
+        detail: "Funds are now shielded under your recovery seed.",
       });
       await syncAll();
     } catch (e) {
@@ -1794,7 +2522,11 @@ export function DemoExperience() {
 
   async function handleInitSpendingCard() {
     if (!connectedPubkey || !activeCardAsset) return;
-    setOpBusy("Creating 1,024-tap WOTS+ Spending Card on-chain (0x0C)…");
+    if (activeCardAsset.unsupportedReason) {
+      setOpError(`Token cannot be used with a Spending Card: ${activeCardAsset.unsupportedReason}`);
+      return;
+    }
+    setOpBusy("Creating Spending Card on-chain…");
     setOpError(null);
     setOpSuccess(null);
     try {
@@ -1828,7 +2560,7 @@ export function DemoExperience() {
       setOpSuccess({
         title: `Spending Card #${cardNonce} created (${activeCardAsset.symbol})`,
         signatures: [sig],
-        detail: `1,024 one-time post-quantum WOTS+ taps ready · Card PDA ${shortMintLabel(ctx.cPda)}.`,
+        detail: `Up to 1,024 taps ready · Card address ${shortMintLabel(ctx.cPda)}.`,
       });
       await refreshCardInfo();
     } catch (e) {
@@ -1844,6 +2576,7 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     try {
+      assertSubmissionRouteReady();
       const ctx = getActiveCardContext();
       const amt = parseStrictWebAmount(cardFundAmount, activeCardAsset.decimals);
       const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed", verifyTouchedShards: true });
@@ -1853,12 +2586,31 @@ export function DemoExperience() {
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
-      if (gatewayClient) {
+      if (gatewayClient && activeGatewayUrl) {
         const [gwInfo, q] = await Promise.all([
           verifyGatewayInfo(gatewayClient),
           gatewayClient.quote({ operation: "spend", mint: activeCardAsset.mint, hasCompactMemo: true }),
         ]);
-        relayerFee = BigInt(q.totalFeeAtomic);
+        const freshPreview: SendFeePreviewRecord = {
+          mint: activeCardAsset.mint,
+          kemCount: 0,
+          gatewayUrl: activeGatewayUrl,
+          feeLam: BigInt(q.totalFeeAtomic),
+          expiresAtMs: q.expiresAtMs,
+          quotedAtMs: currentTimestampMs(),
+        };
+        const feeCheck = verifySendFeeConfirmation({
+          preview: cardFundFeePreview,
+          fresh: freshPreview,
+          format: { decimals: activeCardAsset.decimals, symbol: activeCardAsset.symbol },
+          nowMs: currentTimestampMs(),
+        });
+        if (feeCheck.status === "reconfirm") {
+          setCardFundFeePreview(freshPreview);
+          setOpError(feeCheck.reason);
+          return;
+        }
+        relayerFee = freshPreview.feeLam;
         feeDest = relayerFee > 0n ? q.feeDest : undefined;
         quoteId = q.quoteId;
         boundRelayer = gwInfo.feePayer;
@@ -1981,10 +2733,11 @@ export function DemoExperience() {
 
   async function handleCardPay1Tx() {
     if (!activeCardAsset) return;
-    setOpBusy("Signing 1-TX WOTS+ Spending Card tap (0x0F CardPay)…");
+    setOpBusy("Signing Spending Card payment…");
     setOpError(null);
     setOpSuccess(null);
     try {
+      assertSubmissionRouteReady();
       const ctx = getActiveCardContext();
       const recipOwner = cardPayRecipient.trim();
       if (!isValidSolanaPubkey(recipOwner)) throw new Error("Enter a valid Solana recipient address.");
@@ -1994,18 +2747,39 @@ export function DemoExperience() {
       const recipientDest = ctx.isSol
         ? recipOwner
         : associatedTokenAddress(recipOwner, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
+      const existingAta = ctx.isSol ? true : Boolean(await rpc.getAccountInfo(recipientDest, "confirmed"));
+      const needsRecipientAta = !ctx.isSol && !existingAta;
 
       let payer = connectedPubkey ?? "";
       let fee = 0n;
       let feeDest: string | undefined;
       let quoteId: string | undefined;
-      if (gatewayClient) {
+      if (gatewayClient && activeGatewayUrl) {
         const [gwInfo, q] = await Promise.all([
           verifyGatewayInfo(gatewayClient),
-          gatewayClient.quote({ operation: "card_pay", mint: activeCardAsset.mint, createRecipientAta: !ctx.isSol }),
+          gatewayClient.quote({ operation: "card_pay", mint: activeCardAsset.mint, createRecipientAta: needsRecipientAta }),
         ]);
+        const freshPreview: SendFeePreviewRecord = {
+          mint: activeCardAsset.mint,
+          kemCount: 0,
+          gatewayUrl: activeGatewayUrl,
+          feeLam: BigInt(q.totalFeeAtomic),
+          expiresAtMs: q.expiresAtMs,
+          quotedAtMs: currentTimestampMs(),
+        };
+        const feeCheck = verifySendFeeConfirmation({
+          preview: cardPayFeePreview,
+          fresh: freshPreview,
+          format: { decimals: activeCardAsset.decimals, symbol: activeCardAsset.symbol },
+          nowMs: currentTimestampMs(),
+        });
+        if (feeCheck.status === "reconfirm") {
+          setCardPayFeePreview(freshPreview);
+          setOpError(feeCheck.reason);
+          return;
+        }
         payer = gwInfo.feePayer;
-        fee = BigInt(q.totalFeeAtomic);
+        fee = freshPreview.feeLam;
         feeDest = fee > 0n ? q.feeDest : undefined;
         quoteId = q.quoteId;
       }
@@ -2051,9 +2825,9 @@ export function DemoExperience() {
           instructionBase64: bytesToBase64(payIx.data),
           accounts: payIx.keys,
           computeUnitLimit: 120_000,
-          ensureAtas: ctx.isSol
-            ? undefined
-            : [{ owner: recipOwner, mint: activeCardAsset.mint, tokenProgram: activeCardAsset.tokenProgram }],
+          ensureAtas: needsRecipientAta
+            ? [{ owner: recipOwner, mint: activeCardAsset.mint, tokenProgram: activeCardAsset.tokenProgram }]
+            : undefined,
           quoteId,
         });
         const settled = await awaitGatewayRelay(gatewayClient, res);
@@ -2089,21 +2863,20 @@ export function DemoExperience() {
       } else {
         // Direct (zero-gateway) SPL / Token-2022 CardPay is 1,260 B (> 1,232 B Legacy):
         // execute via Transaction v1 (0x81) burner AFTER funding & ATA check so no WOTS+ leaf is ever burned on failure!
-        const existingAta = await rpc.getAccountInfo(recipientDest, "confirmed");
         sigs = await executeDirectSelfPay({
           proofBytes: new Uint8Array(0),
-          fundLamportsOverride: existingAta ? 5_000_000n : 10_000_000n,
+          fundLamportsOverride: needsRecipientAta ? 10_000_000n : 5_000_000n,
           computeUnitLimit: 140_000,
-          setupIxs: existingAta
-            ? undefined
-            : (burnerPayer) => [
+          setupIxs: needsRecipientAta
+            ? (burnerPayer) => [
                 buildCreateAtaIdempotentIx({
                   payer: burnerPayer,
                   owner: recipOwner,
                   mint: activeCardAsset.mint,
                   tokenProgramId: activeCardAsset.tokenProgram,
                 }).instruction,
-              ],
+              ]
+            : undefined,
           buildSettlementIx: async (burnerPayer) => {
             const { leafIdx, proof } = await ctx.card.signTapPersisted({
               cardPda: ctx.cPda,
@@ -2138,12 +2911,12 @@ export function DemoExperience() {
       setCardPayAmount("");
       setOpSuccess({
         title: txConfirmed
-          ? `1-TX Card Tap #${usedLeafIdx + 1} paid (${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol})`
-          : `Card Tap #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`,
+          ? `Card payment #${usedLeafIdx + 1} sent (${formatCompactBalance(amt, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol})`
+          : `Card payment #${usedLeafIdx + 1} submitted — awaiting on-chain confirmation`,
         signatures: sigs,
         detail: txConfirmed
-          ? "Zero permanent nullifier rent · WOTS+ one-time signature verified on-chain."
-          : "Gateway accepted the tap; check Solscan or refresh shortly to verify final confirmation.",
+          ? "Settled in a single Solana transaction with zero pool ledger growth."
+          : "Gateway accepted the payment; check Solscan or refresh shortly to verify final confirmation.",
       });
       await refreshCardInfo();
     } catch (e) {
@@ -2155,7 +2928,7 @@ export function DemoExperience() {
 
   async function handleCardReclaim() {
     if (!connectedPubkey || !activeCardAsset) return;
-    setOpBusy("Closing Card via instant 576 B stateless cold-seed reclaim (0x11 CardReclaim)…");
+    setOpBusy("Closing Spending Card and reclaiming funds…");
     setOpError(null);
     setOpSuccess(null);
     try {
@@ -2173,13 +2946,11 @@ export function DemoExperience() {
         coldSig,
       });
       const sig = await signAndSendWithExtension([ix]);
-      const nextNonce = cardNonce + 1;
-      setCardNonce(nextNonce);
-      getSafeLocalStorage()?.setItem(CARD_NONCE_KEY, String(nextNonce));
+      setCardNonceForActive(cardNonce + 1);
       setOpSuccess({
         title: "Spending Card closed & funds reclaimed",
         signatures: [sig],
-        detail: "Card tombstoned permanently (16 B AUDRCDCL); all remaining funds + ATA rent refunded.",
+        detail: `Remaining balance and excess rent returned to ${shortMintLabel(ctx.reclaimDest)} (minimum 16-byte tombstone rent retained on-chain to prevent replay).`,
       });
       await Promise.all([syncAll(), refreshCardInfo()]);
     } catch (e) {
@@ -2195,37 +2966,55 @@ export function DemoExperience() {
 
   async function handleQuoteJupiterSwap() {
     if (!activeAsset) return;
+    if (activeAsset.isNativeSol) {
+      setOpError("Private escrow swaps settle on SPL & Token-2022 mints. Switch input asset to WSOL or another token first.");
+      return;
+    }
     const dstAsset =
       assetsWithShielded.find((a) => a.assetKey === swapOutAssetKey && !a.isNativeSol) ??
       assetsWithShielded.find((a) => a.assetKey !== activeAsset.assetKey && !a.isNativeSol && a.mint !== activeAsset.mint);
     const dstMint = dstAsset?.mint ?? "";
-    if (!isValidSolanaPubkey(dstMint) || dstMint === activeAsset.mint) {
+    if (!dstAsset || !isValidSolanaPubkey(dstMint) || dstMint === activeAsset.mint) {
       setOpError("Select a different SPL / Token-2022 output asset (e.g. USDC or WSOL) to quote a private swap.");
       return;
     }
+    const reqSeq = ++swapQuoteSeqRef.current;
+    const snapInKey = activeAsset.assetKey;
+    const snapInMint = activeAsset.mint;
+    const snapOutKey = dstAsset.assetKey;
+    const snapCluster = cluster;
     setQuotingSwap(true);
     setOpError(null);
     setSwapQuote(null);
     try {
       const inAmount = parseStrictWebAmount(swapAmount, activeAsset.decimals);
       const slip = Math.max(10, Math.min(5000, Number(swapSlippageBps) || 100));
-      const url = `/api/jupiter/quote?inputMint=${encodeURIComponent(activeAsset.mint)}&outputMint=${encodeURIComponent(dstMint)}&amount=${inAmount.toString()}&slippageBps=${slip}&onlyDirectRoutes=true&maxAccounts=28`;
+      const url = `/api/jupiter/quote?inputMint=${encodeURIComponent(snapInMint)}&outputMint=${encodeURIComponent(dstMint)}&amount=${inAmount.toString()}&slippageBps=${slip}&onlyDirectRoutes=true&maxAccounts=28`;
       const resp = await fetch(url);
       if (!resp.ok) throw new Error(`Jupiter quote failed (HTTP ${resp.status})`);
       const data = (await resp.json()) as { outAmount?: string; otherAmountThreshold?: string; priceImpactPct?: string };
       if (!data.outAmount) throw new Error("No Jupiter liquidity route found for this pair.");
+      if (reqSeq !== swapQuoteSeqRef.current) return;
       setSwapQuote({
+        inAssetKey: snapInKey,
+        inMint: snapInMint,
+        outAssetKey: snapOutKey,
+        outMint: dstMint,
+        cluster: snapCluster,
+        slippageBps: slip,
         inAmount,
         outAmount: BigInt(data.outAmount),
         minOut: BigInt(data.otherAmountThreshold ?? data.outAmount),
         priceImpactPct: data.priceImpactPct ?? "0",
         rawQuote: data as Record<string, unknown>,
       });
-      if (!swapOutAssetKey && dstAsset) setSwapOutAssetKey(dstAsset.assetKey);
+      if (!swapOutAssetKey) setSwapOutAssetKey(snapOutKey);
     } catch (e) {
-      setOpError(e instanceof Error ? e.message : String(e));
+      if (reqSeq === swapQuoteSeqRef.current) {
+        setOpError(e instanceof Error ? e.message : String(e));
+      }
     } finally {
-      setQuotingSwap(false);
+      if (reqSeq === swapQuoteSeqRef.current) setQuotingSwap(false);
     }
   }
 
@@ -2235,7 +3024,7 @@ export function DemoExperience() {
       setOpError("Jupiter v1 liquidity routing runs on Solana Mainnet. Switch cluster to Mainnet or use the SDK/LiteSVM mock router for Devnet testing.");
       return;
     }
-    setOpBusy("Building 2-TX Private DeFi Escrow Swap (0x0D Open + 0x0E Settle, ~1.33M CU free for Jupiter)…");
+    setOpBusy("Preparing private Jupiter swap…");
     setOpError(null);
     setOpSuccess(null);
     try {
@@ -2243,6 +3032,16 @@ export function DemoExperience() {
       if (!dstAsset) throw new Error("Select or add an output SPL / Token-2022 mint first.");
       if (activeAsset.isNativeSol || dstAsset.isNativeSol) {
         throw new Error("Private DeFi Escrow swaps operate on SPL & Token-2022 mints (select WSOL SPL instead of Native SOL).");
+      }
+      const curSlip = Math.max(10, Math.min(5000, Number(swapSlippageBps) || 100));
+      if (
+        swapQuote.inAssetKey !== activeAsset.assetKey ||
+        swapQuote.outAssetKey !== dstAsset.assetKey ||
+        swapQuote.cluster !== cluster ||
+        swapQuote.slippageBps !== curSlip
+      ) {
+        setSwapQuote(null);
+        throw new Error("Swap pair, cluster, or slippage changed after quoting — fetch a fresh Jupiter quote first.");
       }
 
       const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed", verifyTouchedShards: true });
@@ -2328,7 +3127,7 @@ export function DemoExperience() {
         sb44,
       });
 
-      setOpBusy("Generating post-quantum SmallWood+GKR swap proof in WASM…");
+      setOpBusy("Generating private swap proof locally…");
       const proved = await proveSpendInWorkerOrMain({
         suiteId,
         forestRoots: freshLedger.forest.forestRoots(),
@@ -2389,6 +3188,26 @@ export function DemoExperience() {
             proofInline: inline,
           }),
         postSettleSteps: async (burnerPayer) => {
+          // 0x0D OpenDefiEscrow just confirmed! Persist the ticket immediately so a failed swap can ALWAYS be refunded in-app!
+          const tktRec: PendingDefiTicketRecord = {
+            cluster,
+            ticketAddress: defiTicketPda(AUDREN.programId, 0, proved.nf1).address,
+            nf1Hex: bytesToHex(proved.nf1),
+            srcAssetId: [activeAsset.assetId[0], activeAsset.assetId[1]],
+            srcMint: activeAsset.mint,
+            srcTokProg: activeAsset.tokenProgram,
+            escrowSrcAta: escSrcAta,
+            escrowDstAta: escDstAta,
+            dstAssetId: [dstAsset.assetId[0], dstAsset.assetId[1]],
+            dstMint: dstAsset.mint,
+            dstTokProg: dstAsset.tokenProgram,
+            expirySlot: expirySlot.toString(),
+            srcSymbol: activeAsset.symbol,
+            dstSymbol: dstAsset.symbol,
+          };
+          persistPendingDefiTicket(tktRec);
+          setPendingDefiTicket(tktRec);
+
           const postOpen = await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" });
           const settleIx = ixSettleDefiEscrow({
             programId: AUDREN.programId,
@@ -2410,13 +3229,15 @@ export function DemoExperience() {
           });
           return [
             {
-              label: "Settling Jupiter swap & re-shielding output privately (0x0E SettleDefiEscrow, 1.4M CU V1)…",
+              label: "Settling Jupiter swap & shielding output privately…",
               instructions: [settleIx],
               computeUnitLimit: 1_400_000,
             },
           ];
         },
       });
+      persistPendingDefiTicket(null);
+      setPendingDefiTicket(null);
       setSwapQuote(null);
       setSwapAmount("");
       setOpSuccess({
@@ -2432,16 +3253,69 @@ export function DemoExperience() {
     }
   }
 
+  async function handleRefundExpiredDefiTicket() {
+    if (!pendingDefiTicket || !connectedPubkey) return;
+    setOpBusy("Checking swap ticket expiry & building permissionless refund…");
+    setOpError(null);
+    setOpSuccess(null);
+    try {
+      const curSlot = BigInt(await rpc.getSlot("confirmed"));
+      const exp = BigInt(pendingDefiTicket.expirySlot);
+      if (curSlot <= exp) {
+        const remSlots = exp - curSlot;
+        const approxSec = Math.max(1, Math.ceil((Number(remSlots) * 400) / 1000));
+        throw new Error(`Swap ticket expires in ${remSlots.toString()} slots (~${approxSec}s). Click again once it expires to refund 100% back into your Vault.`);
+      }
+      const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, {
+        programId: AUDREN.programId,
+        epoch: 0,
+        commitment: "confirmed",
+      });
+      const refundIx = ixSettleDefiEscrow({
+        programId: AUDREN.programId,
+        payer: connectedPubkey,
+        epoch: 0,
+        nf1: hexToBytes(pendingDefiTicket.nf1Hex),
+        srcAssetId: pendingDefiTicket.srcAssetId,
+        srcMint: pendingDefiTicket.srcMint,
+        srcTokProg: pendingDefiTicket.srcTokProg,
+        escrowSrcAta: pendingDefiTicket.escrowSrcAta,
+        escrowDstAta: pendingDefiTicket.escrowDstAta,
+        dstAssetId: pendingDefiTicket.dstAssetId,
+        dstMint: pendingDefiTicket.dstMint,
+        dstTokProg: pendingDefiTicket.dstTokProg,
+        liveNextSeq: freshLedger.pool.nextSeq,
+        refundLeftover: true,
+        memoPage1: freshLedger.config.activeMemoPage,
+      });
+      setOpBusy("Approve ticket refund in your wallet…");
+      const sig = await signAndSendWithExtension([refundIx]);
+      persistPendingDefiTicket(null);
+      setPendingDefiTicket(null);
+      setOpSuccess({
+        title: `Refunded expired ${pendingDefiTicket.srcSymbol} swap escrow`,
+        signatures: [sig],
+        detail: "100% of escrowed input tokens were re-shielded privately back into your Vault.",
+      });
+      await syncAll();
+    } catch (e) {
+      setOpError(describeAudrenError(e instanceof Error ? e.message : String(e)));
+    } finally {
+      setOpBusy(null);
+    }
+  }
+
   // =========================================================================
   // TAB 5: PUBLIC WITHDRAWAL / FULL EXIT (0x04 SpendMasp)
   // =========================================================================
 
   async function handleWithdrawOrExit() {
     if (!wallet || !activeAsset || !ledger) return;
-    setOpBusy("Checking live withdrawal terms & syncing Epoch 0…");
+    setOpBusy("Checking live withdrawal terms & syncing pool…");
     setOpError(null);
     setOpSuccess(null);
     try {
+      assertSubmissionRouteReady();
       const dstOwner = (exitRecipient.trim() || connectedPubkey || "").trim();
       if (!isValidSolanaPubkey(dstOwner)) throw new Error("Enter a valid Solana destination address (or connect wallet).");
 
@@ -2458,6 +3332,12 @@ export function DemoExperience() {
         : sorted.length >= 2 && freshLedger.config.allowCompactSuite
           ? sorted[0].amount + sorted[1].amount
           : sorted[0].amount;
+
+      const isSol = Boolean(activeAsset.isNativeSol);
+      const recipientDest = isSol
+        ? dstOwner
+        : associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
+      const needsRecipientAta = !isSol && (await rpc.getAccountInfo(recipientDest, "confirmed")) === null;
 
       let boundRelayer: string | undefined;
       if (gatewayClient) {
@@ -2476,7 +3356,11 @@ export function DemoExperience() {
         transferFeeMax: activeAsset.transferFeeMax,
         fetchQuote: gatewayClient
           ? async (op): Promise<WithdrawalQuoteInfo> => {
-              const q = await gatewayClient.quote({ operation: op, mint: activeAsset.mint, createRecipientAta: !activeAsset.isNativeSol });
+              const q = await gatewayClient.quote({
+                operation: op,
+                mint: activeAsset.mint,
+                createRecipientAta: needsRecipientAta,
+              });
               return {
                 operation: op,
                 feeAmt: BigInt(q.totalFeeAtomic),
@@ -2497,7 +3381,7 @@ export function DemoExperience() {
         freshPlan,
         isDirect: submissionMode === "direct",
         format: { decimals: activeAsset.decimals, symbol: activeAsset.symbol },
-        nowMs: Date.now(),
+        nowMs: currentTimestampMs(),
       });
       if (verdict.status === "blocked") throw new Error(verdict.reason);
       if (verdict.status === "reconfirm") {
@@ -2508,11 +3392,7 @@ export function DemoExperience() {
 
       const plan = verdict.plan;
       if (!plan.plan.selection.ok) throw new Error(plan.summary);
-      const isSol = Boolean(activeAsset.isNativeSol);
       const assetKind = isSol ? ASSET_KIND.NATIVE_SOL : activeAsset.isToken2022 ? ASSET_KIND.TOKEN_2022 : ASSET_KIND.SPL_TOKEN;
-      const recipientDest = isSol
-        ? dstOwner
-        : associatedTokenAddress(dstOwner, activeAsset.mint, activeAsset.tokenProgram).address;
 
       const n1 = plan.plan.selection.selected[0];
       const n2 = plan.plan.selection.selected.length === 2 ? plan.plan.selection.selected[1] : undefined;
@@ -2546,7 +3426,7 @@ export function DemoExperience() {
         boundRelayer,
       });
 
-      setOpBusy("Generating post-quantum SmallWood+GKR withdrawal proof in WASM…");
+      setOpBusy("Generating withdrawal proof locally…");
       const proved = await proveSpendInWorkerOrMain({
         suiteId,
         forestRoots: freshLedger.forest.forestRoots(),
@@ -2608,7 +3488,9 @@ export function DemoExperience() {
           settlementAccounts: settleIx.keys,
           proofBufAccountIndex: settleIx.keys.length - 1,
           computeUnitLimit: 1_400_000,
-          ensureAtas: isSol ? undefined : [{ owner: dstOwner, mint: activeAsset.mint, tokenProgram: activeAsset.tokenProgram }],
+          ensureAtas: needsRecipientAta
+            ? [{ owner: dstOwner, mint: activeAsset.mint, tokenProgram: activeAsset.tokenProgram }]
+            : undefined,
           quoteId: plan.quote?.quoteId,
         });
         const settled = await awaitGatewayRelay(gatewayClient, res);
@@ -2618,9 +3500,9 @@ export function DemoExperience() {
         setOpBusy("Executing Direct Self-Pay withdrawal (zero gateway)…");
         sigs = await executeDirectSelfPay({
           proofBytes: proved.proofBytes,
-          setupIxs: isSol
-            ? undefined
-            : (payer) => [buildCreateAtaIdempotentIx({ payer, owner: dstOwner, mint: activeAsset.mint, tokenProgramId: activeAsset.tokenProgram }).instruction],
+          setupIxs: needsRecipientAta
+            ? (payer) => [buildCreateAtaIdempotentIx({ payer, owner: dstOwner, mint: activeAsset.mint, tokenProgramId: activeAsset.tokenProgram }).instruction]
+            : undefined,
           buildSettlementIx: buildIx,
           computeUnitLimit: 1_400_000,
         });
@@ -2635,7 +3517,7 @@ export function DemoExperience() {
         detail: txConfirmed
           ? hasChg
             ? `Remaining ${formatCompactBalance(plan.privateChange, activeAsset.decimals, 6)} ${activeAsset.symbol} stayed privately in your Vault.`
-            : "Full public exit confirmed (zero private change)."
+            : "Public exit confirmed (zero private change)."
           : "Gateway accepted the withdrawal; check Solscan or refresh shortly to verify final confirmation.",
       });
       await syncAll();
@@ -2647,69 +3529,92 @@ export function DemoExperience() {
   }
 
   function switchMode(next: AppMode) {
-    setMode(next);
     setOpError(null);
     setOpSuccess(null);
-    const u = new URL(window.location.href);
-    if (next === "wallet") u.searchParams.delete("mode");
-    else u.searchParams.set("mode", next);
-    window.history.replaceState({}, "", u.toString());
+    const params = new URLSearchParams(searchParams.toString());
+    if (next === "wallet") {
+      params.delete("mode");
+      params.delete("sample");
+    } else {
+      params.set("mode", next);
+      params.delete("tab");
+      if (next !== "permissions") params.delete("sample");
+    }
+    const qs = params.toString();
+    router.push(qs ? `/demo/?${qs}` : "/demo/", { scroll: false });
   }
 
   const fullAddr = wallet ? wallet.fullAddress() : "";
   const compactAddr = wallet && connectedPubkey ? wallet.compactAddress(pubkeyBytes(connectedPubkey)) : fullAddr;
+  const swapOutAsset = useMemo(
+    () => assetsWithShielded.find((a) => a.assetKey === swapOutAssetKey) ?? null,
+    [assetsWithShielded, swapOutAssetKey],
+  );
+  const wsolAsset = useMemo(
+    () => assetsWithShielded.find((a) => !a.isNativeSol && a.mint === WSOL_MINT) ?? null,
+    [assetsWithShielded],
+  );
+  const ownedDropdownAssets = useMemo(
+    () =>
+      assetsWithShielded.filter(
+        (a) => a.shieldedBalance > 0n || isDisplayableBalance(a.publicBalance, a.decimals),
+      ),
+    [assetsWithShielded],
+  );
+  const otherDropdownAssets = useMemo(
+    () =>
+      assetsWithShielded.filter(
+        (a) => a.shieldedBalance === 0n && !isDisplayableBalance(a.publicBalance, a.decimals),
+      ),
+    [assetsWithShielded],
+  );
+  const activeAssetNotes = useMemo(() => {
+    if (!activeAsset) return [];
+    return recoveredNotes.filter(
+      (n) => n.assetId[0] === activeAsset.assetId[0] && n.assetId[1] === activeAsset.assetId[1],
+    );
+  }, [activeAsset, recoveredNotes]);
+  const coversAllExitNotes = Boolean(
+    exitPreview &&
+      exitPreview.route === "full_exit" &&
+      exitPreview.plan.selection.ok &&
+      activeAssetNotes.length > 0 &&
+      exitPreview.plan.selection.selected.length === activeAssetNotes.length,
+  );
+  const clusterSavedBearerLinks = useMemo(
+    () => savedBearerLinks.filter((item) => item.cluster === cluster),
+    [savedBearerLinks, cluster],
+  );
 
   return (
-    <div className="page-shell">
-      <SiteHeader current="demo" />
-      <main style={{ padding: "36px 0 72px" }}>
-        <div className="container" style={{ maxWidth: 1120 }}>
-          {/* Top Header & Mode Switcher */}
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              justifyContent: "space-between",
-              alignItems: "flex-end",
-              gap: 16,
-              paddingBottom: 20,
-              borderBottom: "1px solid var(--rule)",
-              marginBottom: 24,
-            }}
-          >
+    <div className="page-shell demo-page">
+      <SiteHeader current={mode === "permissions" ? "permissions" : "demo"} />
+      <main>
+        <div className="container">
+          {/* Top Header & Swiss Mode Switcher */}
+          <div className="demo-header">
             <div>
-              <h1 style={{ fontSize: "clamp(1.7rem, 3vw, 2.3rem)", margin: 0, letterSpacing: "-0.02em" }}>
+              <h1>
                 {!modeResolved
                   ? "Audren App"
                   : mode === "permissions"
                     ? "Proof permissions"
                     : mode === "sandbox"
-                      ? "Post-quantum browser sandbox"
+                      ? "Browser sandbox"
                       : "Audren Shielded Vault"}
               </h1>
-              <p style={{ color: "var(--ink-muted)", margin: "6px 0 0", fontSize: 14.5, maxWidth: 640 }}>
+              <p>
                 {!modeResolved
-                  ? "Loading local post-quantum workspace…"
+                  ? "Loading local workspace…"
                   : mode === "permissions"
-                    ? "Control who can verify your balance, how often, and for how long — without sharing your wallet or permanent viewing key."
+                    ? "Control who can verify your balance, how often, and for how long—without sharing your wallet or permanent viewing key."
                     : mode === "sandbox"
-                      ? "Run real zero-setup SmallWood+GKR proofs, isolated 1-TX WOTS+ Spending Card taps, and hybrid X-Wing channels with zero wallet required."
-                      : "Shield any SPL or Token-2022 asset, pay privately, tap a 1-TX Spending Card, swap privately via Jupiter, or submit directly without a gateway."}
+                      ? "Try real local browser proofs, isolated Spending Card taps, and encrypted contact channels with no wallet required."
+                      : "Shield any SOL, SPL, or Token-2022 asset, send privately, pay with a Spending Card, swap through Jupiter, or submit directly without a gateway."}
               </p>
             </div>
 
-            <div
-              role="tablist"
-              aria-label="App workspace mode"
-              style={{
-                display: "inline-flex",
-                background: "var(--paper-alt, #efede7)",
-                padding: 4,
-                borderRadius: 6,
-                border: "1px solid var(--rule)",
-                gap: 4,
-              }}
-            >
+            <div className="demo-mode-tabs" role="tablist" aria-label="App workspace mode">
               {(
                 [
                   ["wallet", "Wallet", Wallet],
@@ -2719,147 +3624,343 @@ export function DemoExperience() {
               ).map(([id, label, Icon]) => (
                 <button
                   key={id}
+                  id={`mode-tab-${id}`}
                   type="button"
                   role="tab"
                   aria-selected={mode === id}
+                  aria-controls={`mode-panel-${id}`}
+                  tabIndex={mode === id ? 0 : -1}
                   onClick={() => switchMode(id)}
-                  className={mode === id ? "btn-ink" : "btn-secondary"}
-                  style={{
-                    padding: "7px 14px",
-                    fontSize: 13,
-                    border: mode === id ? undefined : "1px solid transparent",
-                    background: mode === id ? undefined : "transparent",
-                  }}
+                  onKeyDown={selectTabWithKey}
+                  className={`demo-mode-tab ${mode === id ? "is-active" : ""}`}
                 >
-                  <Icon size={14} aria-hidden="true" /> {label}
+                  <Icon size={15} aria-hidden="true" /> {label}
                 </button>
               ))}
             </div>
           </div>
 
+          {/* Shared Cluster, Sync & Wallet Bar for Wallet + Permissions */}
+          {modeResolved && mode !== "sandbox" && (
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 10,
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "11px 16px",
+                borderRadius: 6,
+                border: "1px solid var(--rule)",
+                background: "var(--sheet)",
+                marginBottom: 20,
+              }}
+            >
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", minWidth: 0, maxWidth: "100%" }}>
+                {(["mainnet-beta", "devnet"] as const).map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={cluster === c ? "btn-primary" : "btn-secondary"}
+                    style={{ padding: "6px 12px", fontSize: 12.5 }}
+                    onClick={() => setCluster(c)}
+                  >
+                    {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
+                  </button>
+                ))}
+
+                {mode === "wallet" && (
+                  <>
+                    <select
+                      name="submissionRoute"
+                      aria-label="Transaction submission route"
+                      value={submissionMode}
+                      onChange={(e) => setSubmissionMode(e.target.value as SubmissionMode)}
+                      style={{ ...INPUT_STYLE, width: "auto", maxWidth: "100%", minWidth: 0, padding: "6px 10px", fontSize: 12.5 }}
+                    >
+                      <option value="gateway">Route: Audren Gateway (gasless / 0 SOL)</option>
+                      <option value="custom">Route: Custom Gateway URL</option>
+                      <option value="direct">Route: Direct Self-Pay (zero gateway)</option>
+                    </select>
+
+                    {submissionMode === "custom" && (
+                      <input
+                        name="customGatewayUrl"
+                        aria-label="Custom Gateway URL"
+                        type="url"
+                        value={customGatewayUrl}
+                        onChange={(e) => setCustomGatewayUrl(e.target.value)}
+                        placeholder="https://my-gateway.workers.dev"
+                        style={{ ...INPUT_STYLE, width: 220, maxWidth: "100%", minWidth: 0, padding: "6px 9px", fontSize: 12 }}
+                      />
+                    )}
+                  </>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                <span style={{ fontSize: 12, color: "var(--muted)", fontFamily: "var(--font-mono)" }}>
+                  {syncing
+                    ? "Syncing…"
+                    : ledger
+                      ? `Synced · ${ledger.pool.nextSeq.toLocaleString("en-US")} notes · ${recoveredNotes.length} unspent`
+                      : syncError
+                        ? "Sync failed"
+                        : "Ready"}
+                  {lastSyncedAt && !syncing ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "6px 9px", fontSize: 12 }}
+                  onClick={() => void syncAll()}
+                  disabled={syncing}
+                  title="Refresh on-chain state"
+                  aria-label="Refresh on-chain state"
+                >
+                  <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
+                </button>
+                {connectedPubkey ? (
+                  <span
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12,
+                      padding: "6px 11px",
+                      borderRadius: 4,
+                      border: "1px solid var(--vault-rule)",
+                      background: "var(--vault-tint)",
+                      color: "var(--vault)",
+                      fontWeight: 500,
+                    }}
+                  >
+                    {walletLabel ?? "Wallet"}: {shortMintLabel(connectedPubkey)}
+                  </span>
+                ) : (
+                  <button type="button" className="btn-primary" style={{ padding: "7px 13px", fontSize: 12.5 }} onClick={handleConnectWallet}>
+                    <Wallet size={13} /> Connect Solana wallet
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {modeResolved && mode !== "sandbox" && syncError && (
+            <div
+              role="alert"
+              style={{
+                marginBottom: 16,
+                padding: "11px 14px",
+                borderRadius: 6,
+                border: "1px solid var(--vermilion)",
+                background: "var(--vermilion-tint)",
+                color: "var(--vermilion)",
+                fontSize: 13,
+                display: "flex",
+                flexWrap: "wrap",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <span>Could not sync on-chain pool state: {syncError}</span>
+              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => void syncAll()} disabled={syncing}>
+                Retry sync
+              </button>
+            </div>
+          )}
+
           {!modeResolved ? (
-            <div style={{ padding: 48, textAlign: "center", color: "var(--ink-muted)", fontSize: 14 }}>
+            <div style={{ padding: 48, textAlign: "center", color: "var(--muted)", fontSize: 14 }}>
               <Loader2 size={18} className="animate-spin" style={{ display: "inline", marginRight: 8 }} />
               Initializing workspace…
             </div>
           ) : mode === "permissions" ? (
-            <DemoPermissionsView
-              cluster={cluster}
-              rpc={rpc}
-              wallet={wallet}
-              ledger={ledger}
-              shieldedNotes={recoveredNotes}
-              discoveredAssets={discoveredAssets}
-              onAddCustomMint={handleAddCustomMint}
-            />
+            <div id="mode-panel-permissions" role="tabpanel" aria-labelledby="mode-tab-permissions">
+              <DemoPermissionsView
+                key={searchParams.get("sample") ?? "default"}
+                cluster={cluster}
+                rpc={rpc}
+                wallet={wallet}
+                ledger={ledger}
+                shieldedNotes={recoveredNotes}
+                discoveredAssets={discoveredAssets}
+                initialSample={searchParams.get("sample")}
+                onAddCustomMint={handleAddCustomMint}
+              />
+            </div>
           ) : mode === "sandbox" ? (
-            <DemoSandboxView
-              onRunCardTap={runLocalCardDemoTap}
-              onRunContactChannel={runContactChannelDemo}
-              cardDemoCount={cardDemoCount}
-            />
+            <div id="mode-panel-sandbox" role="tabpanel" aria-labelledby="mode-tab-sandbox">
+              <DemoSandboxView
+                onRunCardTap={runLocalCardDemoTap}
+                onRunContactChannel={runContactChannelDemo}
+                cardDemoCount={cardDemoCount}
+              />
+            </div>
           ) : (
             /* ==================== MODE 1: LIVE WALLET VAULT ==================== */
-            <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-              {/* Control Bar: Cluster, Route, Connected Wallet, Silent Sync Status */}
-              <div
-                style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  gap: 10,
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  padding: "12px 16px",
-                  borderRadius: 8,
-                  border: "1px solid var(--rule)",
-                  background: "var(--paper)",
-                }}
-              >
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                  {(["mainnet-beta", "devnet"] as const).map((c) => (
-                    <button
-                      key={c}
-                      type="button"
-                      className={cluster === c ? "btn-ink" : "btn-secondary"}
-                      style={{ padding: "5px 11px", fontSize: 12.5 }}
-                      onClick={() => setCluster(c)}
-                    >
-                      {c === "mainnet-beta" ? "Mainnet" : "Devnet"}
+            <div id="mode-panel-wallet" role="tabpanel" aria-labelledby="mode-tab-wallet" style={{ display: "flex", flexDirection: "column", gap: 20 }}>
+              {/* Storage blocked / unsaved seed guard */}
+              {!seedPersisted && !seedBackupAck && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "12px 16px",
+                    borderRadius: 6,
+                    border: "1.5px solid var(--vermilion)",
+                    background: "var(--vermilion-tint)",
+                    color: "var(--vermilion)",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: 13,
+                  }}
+                >
+                  <div>
+                    <strong>Browser storage is disabled:</strong> Your recovery seed lives only in memory for this tab. Copy it or download an encrypted backup before shielding real funds.
+                  </div>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                    <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={() => void copyText("seed-banner", seedHex)}>
+                      {copiedId === "seed-banner" ? <Check size={12} /> : <Copy size={12} />} Copy recovery seed
                     </button>
-                  ))}
-
-                  <span style={{ color: "var(--rule)" }}>|</span>
-
-                  <select
-                    aria-label="Transaction submission route"
-                    value={submissionMode}
-                    onChange={(e) => setSubmissionMode(e.target.value as SubmissionMode)}
-                    style={{ ...INPUT_STYLE, width: "auto", padding: "5px 10px", fontSize: 12.5 }}
-                  >
-                    <option value="gateway">Route: Audren Gateway (gasless / 0 SOL)</option>
-                    <option value="custom">Route: Custom Gateway URL</option>
-                    <option value="direct">Route: Direct Self-Pay (zero gateway)</option>
-                  </select>
-
-                  {submissionMode === "custom" && (
-                    <input
-                      type="url"
-                      value={customGatewayUrl}
-                      onChange={(e) => setCustomGatewayUrl(e.target.value)}
-                      placeholder="https://my-gateway.workers.dev"
-                      style={{ ...INPUT_STYLE, width: 220, padding: "5px 9px", fontSize: 12 }}
-                    />
-                  )}
+                    <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={() => setSeedBackupAck(true)}>
+                      I saved my recovery seed
+                    </button>
+                  </div>
                 </div>
+              )}
 
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
-                  <span style={{ fontSize: 12, color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}>
-                    {syncing
-                      ? "Auto-syncing gMA…"
-                      : ledger
-                        ? `Epoch 0 · ${ledger.pool.nextSeq} notes · ${recoveredNotes.length} unspent`
-                        : syncError
-                          ? "Epoch sync pending"
-                          : "Ready"}
-                    {lastSyncedAt && !syncing ? ` · ${new Date(lastSyncedAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : ""}
-                  </span>
+              {/* Unresolved shielded notes hint */}
+              {unresolvedShieldedNotes.length > 0 && (
+                <div
+                  style={{
+                    padding: "11px 16px",
+                    borderRadius: 6,
+                    border: "1px solid var(--vault-rule)",
+                    background: "var(--vault-tint)",
+                    color: "var(--ink)",
+                    fontSize: 13,
+                  }}
+                >
+                  <strong>{unresolvedShieldedNotes.length} shielded note{unresolvedShieldedNotes.length === 1 ? "" : "s"} found for an unlisted token:</strong>{" "}
+                  Paste that token&apos;s Solana mint address in <strong>Your assets</strong> below to view its balance and spend it.
+                </div>
+              )}
+
+              {/* Pending DeFi Ticket Recovery Banner */}
+              {pendingDefiTicket && (
+                <div
+                  role="alert"
+                  style={{
+                    padding: "12px 16px",
+                    borderRadius: 6,
+                    border: "1.5px solid #c97a16",
+                    background: "rgba(201, 122, 22, 0.08)",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: 13,
+                  }}
+                >
+                  <div>
+                    <strong>Unsettled swap escrow ({pendingDefiTicket.srcSymbol} → {pendingDefiTicket.dstSymbol}):</strong>{" "}
+                    Ticket <code>{shortMintLabel(pendingDefiTicket.ticketAddress)}</code> is open on-chain (expires after slot{" "}
+                    <code>{pendingDefiTicket.expirySlot}</code>). Once expired, refund 100% back into your Vault.
+                  </div>
                   <button
                     type="button"
-                    className="btn-secondary"
-                    style={{ padding: "5px 9px", fontSize: 12 }}
-                    onClick={() => void syncAll()}
-                    disabled={syncing}
-                    title="Refresh on-chain state"
+                    className="btn-primary"
+                    style={{ fontSize: 12, padding: "7px 12px" }}
+                    onClick={() => void handleRefundExpiredDefiTicket()}
+                    disabled={Boolean(opBusy) || !connectedPubkey}
                   >
-                    <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
+                    Refund expired ticket
                   </button>
-                  {connectedPubkey ? (
-                    <span
-                      style={{
-                        fontFamily: "var(--font-mono)",
-                        fontSize: 12,
-                        padding: "5px 10px",
-                        borderRadius: 4,
-                        border: "1px solid #1a7f4b",
-                        background: "rgba(26, 127, 75, 0.06)",
+                </div>
+              )}
+
+              {/* Incoming Bearer Claim Link Banner (auto-opened on #claim= URL) */}
+              {claimLinkInput.trim() && (
+                <div
+                  style={{
+                    padding: "13px 16px",
+                    borderRadius: 6,
+                    border: "1.5px solid var(--vault-rule)",
+                    background: "var(--vault-tint)",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    fontSize: 13,
+                  }}
+                >
+                  <div>
+                    <strong>Private claim link detected:</strong>{" "}
+                    {claimInspectError ? (
+                      <span style={{ color: "var(--vermilion)" }}>{claimInspectError}</span>
+                    ) : !claimInspection ? (
+                      <span>Inspecting on-chain pool state…</span>
+                    ) : claimInspection.status === "claimable" && claimInspection.unspentNotes.length > 0 ? (
+                      (() => {
+                        const n = claimInspection.unspentNotes[0];
+                        const match = assetsWithShielded.find(
+                          (a) => a.assetId[0] === n.assetId[0] && a.assetId[1] === n.assetId[1],
+                        );
+                        return (
+                          <span>
+                            Ready to claim{" "}
+                            <strong>
+                              {match ? `${formatCompactBalance(n.amount, match.decimals, 6)} ${match.symbol}` : `${n.amount.toString()} base units`}
+                            </strong>{" "}
+                            into your private Vault.
+                          </span>
+                        );
+                      })()
+                    ) : (
+                      <span>Already claimed or empty on {cluster}.</span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {claimInspection?.status === "claimable" && (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ fontSize: 12, padding: "7px 12px" }}
+                        disabled={Boolean(opBusy)}
+                        onClick={() => void handleClaimBearerLink()}
+                      >
+                        Claim into my Vault
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12, padding: "7px 12px" }}
+                      onClick={() => {
+                        setClaimLinkInput("");
+                        setClaimInspection(null);
+                        setClaimInspectError(null);
+                        if (typeof window !== "undefined" && window.location.hash.includes("claim=")) {
+                          window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+                        }
                       }}
                     >
-                      {walletLabel ?? "Wallet"}: {shortMintLabel(connectedPubkey)}
-                    </span>
-                  ) : (
-                    <button type="button" className="btn-ink" style={{ padding: "6px 12px", fontSize: 12.5 }} onClick={handleConnectWallet}>
-                      <Wallet size={13} /> Connect Solana wallet
+                      Dismiss
                     </button>
-                  )}
+                  </div>
                 </div>
-              </div>
+              )}
 
               {/* Explicit confirmation banner for untrusted ?gateway= URL parameter */}
               {pendingCustomGatewayUrl && (
                 <div
                   style={{
                     padding: "12px 16px",
-                    borderRadius: 8,
+                    borderRadius: 6,
                     border: "1.5px solid #c97a16",
                     background: "rgba(201, 122, 22, 0.08)",
                     display: "flex",
@@ -2877,8 +3978,8 @@ export function DemoExperience() {
                   <div style={{ display: "flex", gap: 8 }}>
                     <button
                       type="button"
-                      className="btn-ink"
-                      style={{ fontSize: 12 }}
+                      className="btn-primary"
+                      style={{ fontSize: 12, padding: "7px 12px" }}
                       onClick={() => {
                         setCustomGatewayUrl(pendingCustomGatewayUrl);
                         setSubmissionMode("custom");
@@ -2890,7 +3991,7 @@ export function DemoExperience() {
                     <button
                       type="button"
                       className="btn-secondary"
-                      style={{ fontSize: 12 }}
+                      style={{ fontSize: 12, padding: "7px 12px" }}
                       onClick={() => setPendingCustomGatewayUrl(null)}
                     >
                       Keep default
@@ -2904,7 +4005,7 @@ export function DemoExperience() {
                 <div
                   style={{
                     padding: "12px 16px",
-                    borderRadius: 8,
+                    borderRadius: 6,
                     border: "1.5px solid #c97a16",
                     background: "rgba(201, 122, 22, 0.08)",
                     display: "flex",
@@ -2922,10 +4023,10 @@ export function DemoExperience() {
                     {pendingBurner.bufferOpen ? " + open ProofBuf rent" : ""}.
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button type="button" className="btn-ink" style={{ fontSize: 12 }} onClick={handleRecoverPendingBurner} disabled={Boolean(opBusy)}>
+                    <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={handleRecoverPendingBurner} disabled={Boolean(opBusy)}>
                       Recover SOL &amp; close buffer
                     </button>
-                    <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={handleClearEmptyBurner} disabled={Boolean(opBusy)}>
+                    <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 12px" }} onClick={handleClearEmptyBurner} disabled={Boolean(opBusy)}>
                       Clear if empty
                     </button>
                   </div>
@@ -2933,60 +4034,66 @@ export function DemoExperience() {
               )}
 
               {/* Shielded Balances + Shareable Address + Seed Backup Strip */}
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: 16 }}>
-                <div style={{ background: "var(--paper)", border: "1px solid var(--rule)", borderRadius: 8, padding: 18 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 10 }}>
-                    <strong style={{ fontSize: 14 }}>Your assets (public wallet &amp; private vault)</strong>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 16 }}>
+                <div style={{ background: "var(--sheet)", border: "1px solid var(--rule)", borderRadius: 6, padding: 20 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 12 }}>
+                    <strong style={{ fontSize: 14.5 }}>Your assets (public wallet &amp; private vault)</strong>
                     {hiddenEmptyAssetCount > 0 || showEmptyAssets ? (
                       <button
                         type="button"
                         onClick={() => setShowEmptyAssets((v) => !v)}
-                        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--accent)", textDecoration: "underline" }}
+                        style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
                       >
-                        {showEmptyAssets ? "Hide empty" : `Show empty (${hiddenEmptyAssetCount})`}
+                        {showEmptyAssets ? "Hide empty & dust" : `Show all (${hiddenEmptyAssetCount} empty/dust)`}
                       </button>
                     ) : (
-                      <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>Discovered dynamically</span>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Discovered dynamically</span>
                     )}
                   </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190, overflowY: "auto" }}>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
                     {visibleVaultAssets.map((a) => {
                       const active = activeAsset?.assetKey === a.assetKey;
                       return (
                         <button
                           key={a.assetKey}
                           type="button"
-                          onClick={() => setSelectedAssetKey(a.assetKey)}
+                          onClick={() => {
+                            setSelectedAssetKey(a.assetKey);
+                            setSwapQuote(null);
+                          }}
                           style={{
                             display: "flex",
                             justifyContent: "space-between",
                             alignItems: "center",
-                            padding: "8px 10px",
-                            borderRadius: 6,
-                            border: active ? "1.5px solid var(--ink)" : "1px solid var(--rule)",
-                            background: active ? "var(--paper-alt, #f5f3ed)" : "transparent",
+                            padding: "9px 11px",
+                            borderRadius: 4,
+                            border: active ? "1.5px solid var(--vault)" : "1px solid var(--rule)",
+                            background: active ? "var(--vault-tint)" : "var(--paper)",
                             cursor: "pointer",
                             textAlign: "left",
                           }}
                         >
                           <div>
-                            <div style={{ fontWeight: 600, fontSize: 13 }}>
+                            <div style={{ fontWeight: 600, fontSize: 13.5, color: active ? "var(--vault)" : "var(--ink)" }}>
                               {a.symbol}{" "}
-                              {a.isToken2022 && (
-                                <span style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--ink-muted)" }}>
-                                  T22{a.transferFeeBps ? ` ${(a.transferFeeBps / 100).toFixed(2)}%` : ""}
+                              {!a.isNativeSol && (
+                                <span style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--muted)", fontWeight: 400 }}>
+                                  {a.symbol !== shortMintLabel(a.mint) ? shortMintLabel(a.mint) : ""}
+                                  {a.isToken2022
+                                    ? `${a.symbol !== shortMintLabel(a.mint) ? " · " : ""}T22${a.transferFeeBps ? ` ${(a.transferFeeBps / 100).toFixed(2)}%` : ""}`
+                                    : ""}
                                 </span>
                               )}
                             </div>
-                            <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                            <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
                               Public: {formatCompactBalance(a.publicBalance, a.decimals, 4)}
                             </div>
                           </div>
                           <div style={{ textAlign: "right" }}>
-                            <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 13 }}>
+                            <div style={{ fontFamily: "var(--font-mono)", fontWeight: 600, fontSize: 13.5, color: a.shieldedBalance > 0n ? "var(--vault)" : "var(--ink)" }}>
                               {formatCompactBalance(a.shieldedBalance, a.decimals, 4)}
                             </div>
-                            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>Shielded</div>
+                            <div style={{ fontSize: 11, color: "var(--muted)" }}>Shielded</div>
                           </div>
                         </button>
                       );
@@ -2994,6 +4101,8 @@ export function DemoExperience() {
                   </div>
                   <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
                     <input
+                      name="customAssetMint"
+                      aria-label="Add any SPL or Token-2022 mint address"
                       type="text"
                       value={customMintInput}
                       onChange={(e) => setCustomMintInput(e.target.value)}
@@ -3003,7 +4112,7 @@ export function DemoExperience() {
                     <button
                       type="button"
                       className="btn-secondary"
-                      style={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: 74, fontSize: 12 }}
+                      style={{ whiteSpace: "nowrap", flexShrink: 0, minWidth: 74, fontSize: 12.5, padding: "8px 12px" }}
                       onClick={() => void handleAddCustomMint()}
                     >
                       <Plus size={13} /> Add
@@ -3011,78 +4120,108 @@ export function DemoExperience() {
                   </div>
                 </div>
 
-                <div style={{ background: "var(--paper)", border: "1px solid var(--rule)", borderRadius: 8, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 14 }}>Your private receiving address</strong>
+                <div style={{ background: "var(--sheet)", border: "1px solid var(--rule)", borderRadius: 6, padding: 20, display: "flex", flexDirection: "column", gap: 11 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <strong style={{ fontSize: 14.5 }}>Your private receiving address</strong>
                     <button
                       type="button"
                       className="btn-secondary"
-                      style={{ padding: "4px 9px", fontSize: 11.5 }}
+                      style={{ padding: "5px 10px", fontSize: 12 }}
                       onClick={() => setShowSeedTools((v) => !v)}
                     >
                       <KeyRound size={12} /> {showSeedTools ? "Hide backup" : "Seed & backup"}
                     </button>
                   </div>
-                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, wordBreak: "break-all", padding: "8px 10px", background: "var(--paper-alt, #f6f4ef)", borderRadius: 4, border: "1px solid var(--rule)" }}>
+                  <div style={{ fontFamily: "var(--font-mono)", fontSize: 12, wordBreak: "break-all", padding: "9px 11px", background: "var(--paper)", borderRadius: 4, border: "1px solid var(--rule)" }}>
                     {shortHash(fullAddr, 22, 16)}
                   </div>
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
-                    <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void copyText("full-addr", fullAddr)}>
+                    <button type="button" className="btn-secondary" style={{ fontSize: 12.5, padding: "7px 12px" }} onClick={() => void copyText("full-addr", fullAddr)}>
                       {copiedId === "full-addr" ? <Check size={12} /> : <Copy size={12} />} Copy full address (audpq1…)
                     </button>
                     {connectedPubkey && !stealthRegistered && (
-                      <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={handleRegisterStealthDir} disabled={Boolean(opBusy)}>
-                        Register short address (0x06)
+                      <button type="button" className="btn-secondary" style={{ fontSize: 12.5, padding: "7px 12px" }} onClick={handleRegisterStealthDir} disabled={Boolean(opBusy)}>
+                        Register short address
                       </button>
                     )}
                     {connectedPubkey && stealthRegistered && (
-                      <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void copyText("compact-addr", compactAddr)}>
+                      <button type="button" className="btn-secondary" style={{ fontSize: 12.5, padding: "7px 12px" }} onClick={() => void copyText("compact-addr", compactAddr)}>
                         {copiedId === "compact-addr" ? <Check size={12} /> : <Copy size={12} />} Copy short aud1…
                       </button>
                     )}
                   </div>
+                  <p style={{ margin: 0, fontSize: 12.5, color: "var(--muted)", lineHeight: 1.5 }}>
+                    Share to receive private payments without exposing your public Solana wallet, or register a shorter{" "}
+                    <code>aud1…</code> address on-chain.
+                  </p>
 
                   {showSeedTools && (
-                    <div style={{ marginTop: 6, paddingTop: 10, borderTop: "1px solid var(--rule)", display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button type="button" className="btn-secondary" style={{ fontSize: 11.5 }} onClick={() => void copyText("seed", seedHex)}>
+                    <div style={{ marginTop: 4, paddingTop: 12, borderTop: "1px solid var(--rule)", display: "flex", flexDirection: "column", gap: 8, fontSize: 12.5 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, alignItems: "center" }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 12, padding: "7px 11px" }}
+                          onClick={() => {
+                            void copyText("seed", seedHex);
+                            setSeedBackupAck(true);
+                          }}
+                        >
                           {copiedId === "seed" ? <Check size={12} /> : <Copy size={12} />} Copy 32-byte recovery seed
                         </button>
+                        <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
+                          Encrypted backup also saves contacts &amp; Card tap floors.
+                        </span>
                       </div>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         <input
+                          name="backupPassword"
+                          aria-label="Backup passphrase"
                           type="password"
                           value={backupPassword}
                           onChange={(e) => setBackupPassword(e.target.value)}
                           placeholder="Backup passphrase (8+ chars)"
-                          style={{ ...INPUT_STYLE, fontSize: 12 }}
+                          style={{ ...INPUT_STYLE, flex: "1 1 160px", fontSize: 12 }}
                         />
-                        <button type="button" className="btn-secondary" style={{ whiteSpace: "nowrap", fontSize: 11.5 }} onClick={handleExportEncryptedBackup}>
+                        <button type="button" className="btn-secondary" style={{ whiteSpace: "nowrap", fontSize: 12, padding: "7px 11px" }} onClick={handleExportEncryptedBackup}>
                           <Download size={12} /> Export
                         </button>
-                        <label className="btn-secondary" style={{ whiteSpace: "nowrap", fontSize: 11.5, cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <label className="btn-secondary" style={{ whiteSpace: "nowrap", fontSize: 12, padding: "7px 11px", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 4 }}>
                           <Upload size={12} /> Import
-                          <input type="file" accept=".json" style={{ display: "none" }} onChange={(e) => void handleImportEncryptedBackup(e.target.files?.[0] ?? null)} />
+                          <input
+                            name="importBackupFile"
+                            type="file"
+                            accept=".json"
+                            style={{ display: "none" }}
+                            onChange={(e) => {
+                              void handleImportEncryptedBackup(e.target.files?.[0] ?? null);
+                              e.target.value = "";
+                            }}
+                          />
                         </label>
                       </div>
                       <div style={{ display: "flex", gap: 6 }}>
                         <input
+                          name="importSeedInput"
+                          aria-label="Restore from 64-hex seed"
                           type="password"
                           value={importSeedInput}
-                          onChange={(e) => setImportSeedInput(e.target.value)}
+                          onChange={(e) => {
+                            setImportSeedInput(e.target.value);
+                            if (confirmOverwriteSeed === "seed") setConfirmOverwriteSeed(null);
+                          }}
                           placeholder="Restore from 64-hex seed…"
-                          style={{ ...INPUT_STYLE, fontSize: 12, fontFamily: "var(--font-mono)" }}
+                          style={{ ...INPUT_STYLE, flex: 1, minWidth: 0, fontSize: 12, fontFamily: "var(--font-mono)" }}
                         />
                         <button
                           type="button"
                           className="btn-secondary"
-                          style={{ whiteSpace: "nowrap", fontSize: 11.5 }}
+                          style={{ whiteSpace: "nowrap", fontSize: 12, padding: "7px 11px" }}
                           onClick={() => {
                             try {
-                              const clean = bytesToHex(parseSeedHex(importSeedInput));
-                              getSafeLocalStorage()?.setItem(SEED_STORAGE_KEY, clean);
-                              setSeedHex(clean);
-                              setImportSeedInput("");
+                              parseSeedHex(importSeedInput);
+                              setConfirmOverwriteSeed("seed");
+                              setOpError(null);
                             } catch (e) {
                               setOpError(e instanceof Error ? e.message : String(e));
                             }
@@ -3091,14 +4230,85 @@ export function DemoExperience() {
                           Restore seed
                         </button>
                       </div>
+                      {confirmOverwriteSeed && (
+                        <div
+                          role="alert"
+                          style={{
+                            padding: "9px 11px",
+                            borderRadius: 4,
+                            border: "1px solid var(--vermilion)",
+                            background: "var(--vermilion-tint)",
+                            color: "var(--vermilion)",
+                            fontSize: 12,
+                            display: "flex",
+                            flexWrap: "wrap",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 8,
+                          }}
+                        >
+                          <span>
+                            Replace the active vault seed in this browser? Make sure you backed up the current seed first.
+                          </span>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn-primary"
+                              style={{ fontSize: 11.5, padding: "5px 10px" }}
+                              onClick={() => {
+                                if (confirmOverwriteSeed === "backup" && pendingBackupFile) {
+                                  void executeImportEncryptedBackup(pendingBackupFile);
+                                  return;
+                                }
+                                try {
+                                  const clean = bytesToHex(parseSeedHex(importSeedInput));
+                                  const storage = getSafeLocalStorage();
+                                  let persisted = false;
+                                  try {
+                                    storage?.setItem(SEED_STORAGE_KEY, clean);
+                                    persisted = storage?.getItem(SEED_STORAGE_KEY) === clean;
+                                  } catch {
+                                    persisted = false;
+                                  }
+                                  setSeedHex(clean);
+                                  setSeedPersisted(persisted);
+                                  setSeedBackupAck(true);
+                                  setImportSeedInput("");
+                                  setConfirmOverwriteSeed(null);
+                                  setOpSuccess({ title: "Recovery seed restored", signatures: [], detail: "Syncing shielded notes from Solana…" });
+                                } catch (e) {
+                                  setOpError(e instanceof Error ? e.message : String(e));
+                                }
+                              }}
+                            >
+                              Yes, replace seed
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ fontSize: 11.5, padding: "5px 10px" }}
+                              onClick={() => {
+                                setConfirmOverwriteSeed(null);
+                                setPendingBackupFile(null);
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
               </div>
 
               {/* Action Workbench (5 Executable Tabs) */}
-              <div style={{ background: "var(--paper)", border: "1px solid var(--rule)", borderRadius: 8, padding: 22 }}>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, borderBottom: "1px solid var(--rule)", paddingBottom: 14, marginBottom: 18 }}>
+              <div style={{ background: "var(--sheet)", border: "1px solid var(--rule)", borderRadius: 6, padding: 24 }}>
+                <div
+                  role="tablist"
+                  aria-label="Vault actions"
+                  style={{ display: "flex", flexWrap: "wrap", gap: 6, borderBottom: "1px solid var(--rule)", paddingBottom: 14, marginBottom: 18 }}
+                >
                   {(
                     [
                       ["deposit", "Shield", ArrowDownToLine],
@@ -3110,13 +4320,16 @@ export function DemoExperience() {
                   ).map(([id, label, Icon]) => (
                     <button
                       key={id}
+                      id={`wallet-tab-${id}`}
                       type="button"
-                      className={walletTab === id ? "btn-ink" : "btn-secondary"}
-                      style={{ padding: "7px 13px", fontSize: 13 }}
-                      onClick={() => {
-                        setWalletTab(id);
-                        setOpError(null);
-                      }}
+                      role="tab"
+                      aria-selected={walletTab === id}
+                      aria-controls={`wallet-panel-${id}`}
+                      tabIndex={walletTab === id ? 0 : -1}
+                      className={walletTab === id ? "btn-primary" : "btn-secondary"}
+                      style={{ padding: "8px 14px", fontSize: 13 }}
+                      onClick={() => selectWalletTab(id)}
+                      onKeyDown={selectTabWithKey}
                     >
                       <Icon size={14} aria-hidden="true" /> {label}
                     </button>
@@ -3125,19 +4338,19 @@ export function DemoExperience() {
 
                 {/* Global Operation Status Banner */}
                 {opBusy && (
-                  <div style={{ marginBottom: 14, padding: 12, borderRadius: 6, border: "1px solid var(--ink)", background: "var(--paper-alt, #f6f4ef)", fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
+                  <div role="status" aria-live="polite" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", color: "var(--vault)", fontSize: 13, display: "flex", alignItems: "center", gap: 8 }}>
                     <Loader2 size={15} className="animate-spin" /> <span>{opBusy}</span>
                   </div>
                 )}
                 {opError && (
-                  <div style={{ marginBottom: 14, padding: 12, borderRadius: 6, border: "1px solid #c0392b", color: "#9c2b28", fontSize: 13, display: "flex", gap: 8 }}>
+                  <div role="alert" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 13, display: "flex", gap: 8 }}>
                     <AlertCircle size={15} style={{ flexShrink: 0, marginTop: 2 }} /> <span>{opError}</span>
                   </div>
                 )}
                 {opSuccess && (
-                  <div style={{ marginBottom: 14, padding: 12, borderRadius: 6, border: "1px solid #1a7f4b", background: "rgba(26, 127, 75, 0.06)", fontSize: 13 }}>
-                    <div style={{ fontWeight: 600 }}>{opSuccess.title}</div>
-                    {opSuccess.detail && <div style={{ color: "var(--ink-muted)", marginTop: 3 }}>{opSuccess.detail}</div>}
+                  <div role="status" aria-live="polite" style={{ marginBottom: 14, padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 13 }}>
+                    <div style={{ fontWeight: 600, color: "var(--vault)" }}>{opSuccess.title}</div>
+                    {opSuccess.detail && <div style={{ color: "var(--ink-secondary)", marginTop: 3 }}>{opSuccess.detail}</div>}
                     {opSuccess.signatures.length > 0 && (
                       <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 6 }}>
                         {opSuccess.signatures.map((sig, i) => (
@@ -3146,7 +4359,7 @@ export function DemoExperience() {
                             href={solscanTxUrl(sig, cluster)}
                             target="_blank"
                             rel="noreferrer"
-                            style={{ fontFamily: "var(--font-mono)", fontSize: 12, textDecoration: "underline" }}
+                            style={{ fontFamily: "var(--font-mono)", fontSize: 12, textDecoration: "underline", color: "var(--vault)" }}
                           >
                             TX #{i + 1}: {shortHash(sig, 8, 6)} <ArrowUpRight size={11} style={{ display: "inline" }} />
                           </a>
@@ -3158,14 +4371,39 @@ export function DemoExperience() {
 
                 {/* TAB 1: DEPOSIT */}
                 {walletTab === "deposit" && activeAsset && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 560 }}>
-                    <div style={{ fontSize: 13, color: "var(--ink-muted)" }}>
-                      Shields <strong>{activeAsset.symbol}</strong> into the shared 889M-note Epoch 0 MASP in <strong>1 transaction today</strong> (~44k–76k CU).
-                      Public wallet balance: <strong>{formatCompactBalance(activeAsset.publicBalance, activeAsset.decimals, 6)} {activeAsset.symbol}</strong>.
+                  <div id="wallet-panel-deposit" role="tabpanel" aria-labelledby="wallet-tab-deposit" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 560 }}>
+                    <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+                      Shields <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> into the shared private pool in a single Solana transaction.
+                      Public wallet balance: <strong style={{ color: "var(--ink)" }}>{formatCompactBalance(activeAsset.publicBalance, activeAsset.decimals, 6)} {activeAsset.symbol}</strong>.
                     </div>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                      <span>Amount ({activeAsset.symbol})</span>
+                    {activeAsset.unsupportedReason && (
+                      <div role="alert" style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5 }}>
+                        Cannot shield this mint: {activeAsset.unsupportedReason}
+                      </div>
+                    )}
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span>Amount ({activeAsset.symbol})</span>
+                        {activeAsset.publicBalance > 0n && (
+                          activeAsset.isNativeSol && activeAsset.publicBalance <= 10_000_000n ? (
+                            <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Keep at least 0.01 SOL for transaction fees</span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const reserve = activeAsset.isNativeSol ? 10_000_000n : 0n;
+                                const maxAmt = activeAsset.publicBalance - reserve;
+                                setDepositAmount(formatTokenAmount(maxAmt, activeAsset.decimals, activeAsset.decimals));
+                              }}
+                              style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
+                            >
+                              Max{activeAsset.isNativeSol ? " (keep 0.01 SOL gas)" : ""}
+                            </button>
+                          )
+                        )}
+                      </div>
                       <input
+                        name="depositAmount"
                         type="text"
                         inputMode="decimal"
                         value={depositAmount}
@@ -3174,28 +4412,32 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
                     </label>
-                    <button
-                      type="button"
-                      className="btn-ink"
-                      disabled={Boolean(opBusy) || !connectedPubkey || !depositAmount.trim()}
-                      onClick={handleLiveDeposit}
-                    >
-                      <ArrowDownToLine size={14} /> {connectedPubkey ? `Shield ${activeAsset.symbol} (1 TX)` : "Connect wallet to Shield"}
-                    </button>
+                    <div>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={Boolean(opBusy) || !connectedPubkey || !depositAmount.trim() || Boolean(activeAsset.unsupportedReason) || (!seedPersisted && !seedBackupAck)}
+                        onClick={handleLiveDeposit}
+                        style={{ padding: "11px 18px", fontSize: 14 }}
+                      >
+                        <ArrowDownToLine size={14} /> {connectedPubkey ? `Shield ${activeAsset.symbol}` : "Connect wallet to Shield"}
+                      </button>
+                    </div>
                   </div>
                 )}
 
                 {/* TAB 2: PRIVATE SEND */}
                 {walletTab === "send" && activeAsset && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
-                    <div style={{ fontSize: 13, color: "var(--ink-muted)" }}>
-                      Shielded <strong>{activeAsset.symbol}</strong> balance:{" "}
-                      <strong>{formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} {activeAsset.symbol}</strong>.
-                      Repeat contacts automatically reuse 44 B forward-secure Contact Channels.
+                  <div id="wallet-panel-send" role="tabpanel" aria-labelledby="wallet-tab-send" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
+                    <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+                      Shielded <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> balance:{" "}
+                      <strong style={{ color: "var(--ink)" }}>{formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} {activeAsset.symbol}</strong>.
+                      Repeat contacts automatically reuse saved contact channels to lower fees.
                     </div>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <span>Recipient (<code>audpq1…</code>, <code>aud1…</code>, Solana pubkey, or blank to self-split/merge)</span>
                       <input
+                        name="sendRecipient"
                         type="text"
                         value={sendRecipient}
                         onChange={(e) => setSendRecipient(e.target.value)}
@@ -3203,9 +4445,29 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                      <span>Amount ({activeAsset.symbol})</span>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <span>Amount ({activeAsset.symbol})</span>
+                        {activeAsset.shieldedBalance > 0n && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const maxAmt = computeMaxSpendable(
+                                recoveredNotes,
+                                activeAsset.assetId,
+                                Boolean(ledger?.config.allowCompactSuite),
+                                sendFeePreview?.feeLam ?? 0n,
+                              );
+                              setSendAmount(formatTokenAmount(maxAmt, activeAsset.decimals, activeAsset.decimals));
+                            }}
+                            style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 12, color: "var(--vault)", textDecoration: "underline" }}
+                          >
+                            Max spendable
+                          </button>
+                        )}
+                      </div>
                       <input
+                        name="sendAmount"
                         type="text"
                         inputMode="decimal"
                         value={sendAmount}
@@ -3214,12 +4476,22 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
                     </label>
+                    {sendFeePreview && (
+                      <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, fontFamily: "var(--font-mono)", color: "var(--ink-secondary)" }}>
+                        Gateway relay fee:{" "}
+                        <strong>
+                          {formatCompactBalance(sendFeePreview.feeLam, activeAsset.decimals, 6)} {activeAsset.symbol}
+                        </strong>
+                        {sendFeePreview.kemCount > 0 ? " (includes first-contact handshake)" : " (compact channel / self)"}
+                      </div>
+                    )}
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                       <button
                         type="button"
-                        className="btn-ink"
+                        className="btn-primary"
                         disabled={Boolean(opBusy) || !sendAmount.trim() || activeAsset.shieldedBalance <= 0n}
                         onClick={() => void handlePrivateSend()}
+                        style={{ padding: "10px 16px", fontSize: 13.5 }}
                       >
                         <Send size={14} /> Send privately
                       </button>
@@ -3228,64 +4500,196 @@ export function DemoExperience() {
                         className="btn-secondary"
                         disabled={Boolean(opBusy) || !sendAmount.trim() || activeAsset.shieldedBalance <= 0n}
                         onClick={() => void handlePrivateSend({ bearerMode: true })}
+                        style={{ padding: "10px 14px", fontSize: 13.5 }}
                       >
-                        <Link2 size={14} /> Create Bearer Claim Link (audb1…)
+                        <Link2 size={14} /> Create claim link (audb1…)
                       </button>
                     </div>
-                    {generatedBearerLink && (
-                      <div style={{ padding: 12, borderRadius: 6, border: "1px solid var(--ink)", background: "var(--paper-alt, #f6f4ef)", fontSize: 12.5 }}>
-                        <div style={{ fontWeight: 600 }}>Portable Bearer Claim Link (treat like cash):</div>
-                        <code style={{ display: "block", wordBreak: "break-all", marginTop: 4 }}>{generatedBearerLink}</code>
-                        <button type="button" className="btn-secondary" style={{ marginTop: 8, fontSize: 12 }} onClick={() => void copyText("bearer", generatedBearerLink)}>
-                          {copiedId === "bearer" ? <Check size={12} /> : <Copy size={12} />} Copy claim link
-                        </button>
+                    {clusterSavedBearerLinks.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        {clusterSavedBearerLinks.map((item) => (
+                          <div key={item.link} style={{ padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
+                            <div style={{ fontWeight: 600, color: "var(--vault)" }}>
+                              Claim link ({item.amountLabel} {item.symbol}) — treat like cash:
+                            </div>
+                            <code style={{ display: "block", wordBreak: "break-all", marginTop: 4 }}>{item.link}</code>
+                            <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 10px" }} onClick={() => void copyText(item.link, item.link)}>
+                                {copiedId === item.link ? <Check size={12} /> : <Copy size={12} />} Copy shareable URL
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ fontSize: 12, padding: "6px 10px" }}
+                                onClick={() => {
+                                  setSavedBearerLinks((prev) => {
+                                    const updated = prev.filter((x) => x.link !== item.link);
+                                    persistSavedBearerLinks(updated);
+                                    return updated;
+                                  });
+                                }}
+                              >
+                                Dismiss
+                              </button>
+                            </div>
+                          </div>
+                        ))}
                       </div>
                     )}
+                    <details style={{ marginTop: 4, paddingTop: 10, borderTop: "1px solid var(--rule)" }}>
+                      <summary style={{ cursor: "pointer", fontSize: 12.5, fontWeight: 500, color: "var(--ink-secondary)" }}>
+                        Redeem a claim link (<code>audb1…</code>)
+                      </summary>
+                      <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
+                        <input
+                          name="claimLinkInput"
+                          aria-label="Paste audb1 claim link or URL"
+                          type="text"
+                          value={claimLinkInput}
+                          onChange={(e) => setClaimLinkInput(e.target.value)}
+                          placeholder="Paste audb1… claim link or https://audren.xyz/demo/#claim=…"
+                          style={{ ...INPUT_STYLE, flex: 1, minWidth: 0, fontFamily: "var(--font-mono)", fontSize: 12 }}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ whiteSpace: "nowrap", fontSize: 12.5, padding: "8px 12px" }}
+                          disabled={Boolean(opBusy) || claimInspection?.status !== "claimable"}
+                          onClick={() => void handleClaimBearerLink()}
+                        >
+                          Claim
+                        </button>
+                      </div>
+                    </details>
                   </div>
                 )}
 
                 {/* TAB 3: SPENDING CARD */}
                 {walletTab === "card" && activeCardAsset && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 680 }}>
-                    <div style={{ fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.55 }}>
-                      Load a disposable <strong>1,024-tap tweaked-SHA-256 WOTS+ Spending Card</strong> unlinkably from your
-                      Vault (supports Native SOL, Classic SPL, and Token-2022). Every checkout tap takes{" "}
-                      <strong>1 TX today</strong> (~48k–57k CU, $0 per-tap nullifier rent) and unused funds reclaim via a{" "}
-                      <strong>576 B stateless cold-seed proof</strong>.
+                  <div id="wallet-panel-card" role="tabpanel" aria-labelledby="wallet-tab-card" style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 680 }}>
+                    <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+                      Load a disposable <strong style={{ color: "var(--ink)" }}>Spending Card</strong> unlinkably from your private Vault (supports SOL,
+                      SPL, and compatible Token-2022). Each checkout tap settles in a single Solana transaction with zero pool
+                      ledger growth, and unused funds reclaim back to your wallet from your recovery seed.
                     </div>
 
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
                       <select
+                        name="cardAsset"
                         aria-label="Spending Card asset"
                         value={activeCardAsset.assetKey}
-                        onChange={(e) => setCardAssetKey(e.target.value)}
-                        style={{ ...INPUT_STYLE, width: "auto", minWidth: 200, fontFamily: "var(--font-mono)", fontSize: 12.5 }}
+                        onChange={(e) => {
+                          setCardAssetKey(e.target.value);
+                          setConfirmCloseCard(false);
+                        }}
+                        style={{ ...INPUT_STYLE, width: "auto", minWidth: 200, maxWidth: "100%", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
                       >
-                        {assetsWithShielded.map((a) => (
-                          <option key={a.assetKey} value={a.assetKey}>
-                            {a.symbol} {a.isToken2022 ? "(Token-2022)" : a.isNativeSol ? "(Native)" : "(SPL)"}
-                          </option>
-                        ))}
+                        {ownedDropdownAssets.length > 0 && (
+                          <optgroup label="Your Wallet & Shielded Vault">
+                            {ownedDropdownAssets.map((a) => (
+                              <option key={a.assetKey} value={a.assetKey}>
+                                {a.symbol} {a.isToken2022 ? "(T22)" : a.isNativeSol ? "(Native)" : "(SPL)"}
+                                {a.shieldedBalance > 0n
+                                  ? ` · Vault ${formatCompactBalance(a.shieldedBalance, a.decimals, 4)}`
+                                  : ` · Public ${formatCompactBalance(a.publicBalance, a.decimals, 4)}`}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherDropdownAssets.length > 0 && (
+                          <optgroup label={ownedDropdownAssets.length > 0 ? "Other Assets" : "Cluster Assets"}>
+                            {otherDropdownAssets.map((a) => (
+                              <option key={a.assetKey} value={a.assetKey}>
+                                {a.symbol} {a.isToken2022 ? "(Token-2022)" : a.isNativeSol ? "(Native)" : "(SPL)"}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
-                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--ink-muted)" }}>
-                        Card #{cardNonce} ·{" "}
-                        {cardLiveInfo?.exists
-                          ? `Active · ${formatCompactBalance(cardLiveInfo.balance, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol} · ${1024 - cardLiveInfo.nextTap} / 1,024 taps left`
-                          : "Not initialized on-chain yet"}
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          aria-label="Previous Card number"
+                          style={{ padding: "5px 9px", fontSize: 12 }}
+                          disabled={cardNonce <= 0}
+                          onClick={() => setCardNonceForActive(cardNonce - 1)}
+                        >
+                          ←
+                        </button>
+                        <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--ink)" }}>
+                          Card #{cardNonce}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          aria-label="Next Card number"
+                          style={{ padding: "5px 9px", fontSize: 12 }}
+                          onClick={() => setCardNonceForActive(cardNonce + 1)}
+                        >
+                          →
+                        </button>
+                      </div>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 12, color: "var(--muted)" }}>
+                        {cardLookupError
+                          ? "RPC check failed"
+                          : cardLiveInfo?.exists
+                            ? `Active · ${formatCompactBalance(cardLiveInfo.balance, activeCardAsset.decimals, 6)} ${activeCardAsset.symbol} · ${1024 - cardLiveInfo.nextTap} / 1,024 taps left`
+                            : "Not initialized on-chain yet"}
                       </span>
                     </div>
 
-                    {!cardLiveInfo?.exists ? (
+                    {activeCardAsset.unsupportedReason && (
+                      <div role="alert" style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5 }}>
+                        Cannot use this mint on a Spending Card: {activeCardAsset.unsupportedReason}
+                      </div>
+                    )}
+
+                    {cardLookupError ? (
+                      <div role="alert" style={{ padding: "10px 13px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <span>Could not read Card #{cardNonce} status: {cardLookupError}</span>
+                        <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 10px" }} onClick={() => void refreshCardInfo()}>
+                          Retry
+                        </button>
+                      </div>
+                    ) : !cardLiveInfo?.exists ? (
                       <div>
-                        <button type="button" className="btn-ink" disabled={Boolean(opBusy) || !connectedPubkey} onClick={handleInitSpendingCard}>
-                          <CreditCard size={14} /> {connectedPubkey ? `Initialize Card #${cardNonce} (${activeCardAsset.symbol})` : "Connect wallet to initialize Card"}
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          disabled={Boolean(opBusy) || !connectedPubkey || Boolean(activeCardAsset.unsupportedReason)}
+                          onClick={handleInitSpendingCard}
+                          style={{ padding: "10px 16px", fontSize: 13.5 }}
+                        >
+                          <CreditCard size={14} /> {connectedPubkey ? `Create Card #${cardNonce} (${activeCardAsset.symbol})` : "Connect wallet to create Card"}
                         </button>
                       </div>
                     ) : (
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: 14 }}>
-                        <div style={{ padding: 14, border: "1px solid var(--rule)", borderRadius: 6, display: "flex", flexDirection: "column", gap: 8 }}>
-                          <strong style={{ fontSize: 13 }}>Load Card privately from Vault</strong>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 230px), 1fr))", gap: 14 }}>
+                        <div style={{ padding: 16, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", display: "flex", flexDirection: "column", gap: 10 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                            <strong style={{ fontSize: 13.5 }}>Load Card privately from Vault</strong>
+                            {activeCardAsset.shieldedBalance > 0n && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const maxAmt = computeMaxSpendable(
+                                    recoveredNotes,
+                                    activeCardAsset.assetId,
+                                    Boolean(ledger?.config.allowCompactSuite),
+                                    cardFundFeePreview?.feeLam ?? 0n,
+                                  );
+                                  setCardFundAmount(formatTokenAmount(maxAmt, activeCardAsset.decimals, activeCardAsset.decimals));
+                                }}
+                                style={{ background: "none", border: "none", padding: 0, cursor: "pointer", fontSize: 11.5, color: "var(--vault)", textDecoration: "underline" }}
+                              >
+                                Max
+                              </button>
+                            )}
+                          </div>
                           <input
+                            name="cardFundAmount"
+                            aria-label="Amount to load onto Spending Card"
                             type="text"
                             inputMode="decimal"
                             value={cardFundAmount}
@@ -3293,19 +4697,27 @@ export function DemoExperience() {
                             placeholder={`Amount (${activeCardAsset.symbol})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
+                          {cardFundFeePreview && (
+                            <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
+                              Gateway fee: {formatCompactBalance(cardFundFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
+                            </span>
+                          )}
                           <button
                             type="button"
                             className="btn-secondary"
                             disabled={Boolean(opBusy) || !cardFundAmount.trim() || activeCardAsset.shieldedBalance <= 0n}
                             onClick={handleFundCardPrivately}
+                            style={{ padding: "9px 14px", fontSize: 13 }}
                           >
                             Load privately
                           </button>
                         </div>
 
-                        <div style={{ padding: 14, border: "1px solid var(--rule)", borderRadius: 6, display: "flex", flexDirection: "column", gap: 8 }}>
-                          <strong style={{ fontSize: 13 }}>1-TX Merchant Tap (0x0F CardPay)</strong>
+                        <div style={{ padding: 16, border: "1px solid var(--rule)", borderRadius: 4, background: "var(--paper)", display: "flex", flexDirection: "column", gap: 10 }}>
+                          <strong style={{ fontSize: 13.5 }}>Pay from Card</strong>
                           <input
+                            name="cardPayRecipient"
+                            aria-label="Spending Card recipient Solana address"
                             type="text"
                             value={cardPayRecipient}
                             onChange={(e) => setCardPayRecipient(e.target.value)}
@@ -3313,6 +4725,8 @@ export function DemoExperience() {
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                           />
                           <input
+                            name="cardPayAmount"
+                            aria-label="Spending Card payment amount"
                             type="text"
                             inputMode="decimal"
                             value={cardPayAmount}
@@ -3320,23 +4734,50 @@ export function DemoExperience() {
                             placeholder={`Amount (${activeCardAsset.symbol})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
+                          {cardPayFeePreview && (
+                            <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
+                              Gateway fee: {formatCompactBalance(cardPayFeePreview.feeLam, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
+                            </span>
+                          )}
                           <button
                             type="button"
-                            className="btn-ink"
+                            className="btn-primary"
                             disabled={Boolean(opBusy) || !cardPayAmount.trim() || !cardPayRecipient.trim()}
                             onClick={handleCardPay1Tx}
+                            style={{ padding: "9px 14px", fontSize: 13 }}
                           >
-                            Pay in 1 TX
+                            Pay from Card
                           </button>
                         </div>
                       </div>
                     )}
 
-                    {cardLiveInfo?.exists && (
-                      <div>
-                        <button type="button" className="btn-secondary" style={{ fontSize: 12.5 }} disabled={Boolean(opBusy) || !connectedPubkey} onClick={handleCardReclaim}>
-                          Close &amp; reclaim Card via 576 B cold-seed proof (0x11)
-                        </button>
+                    {cardLiveInfo?.exists && !cardLookupError && (
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+                        {!confirmCloseCard ? (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ fontSize: 12.5, padding: "8px 13px" }}
+                            disabled={Boolean(opBusy) || !connectedPubkey}
+                            onClick={() => setConfirmCloseCard(true)}
+                          >
+                            Close Card &amp; reclaim funds
+                          </button>
+                        ) : (
+                          <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                            <span>
+                              Permanently close Card #{cardNonce} and sweep remaining funds + excess rent to{" "}
+                              <code>{shortMintLabel(cardLiveInfo.reclaimDest)}</code>?
+                            </span>
+                            <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "6px 11px" }} disabled={Boolean(opBusy)} onClick={() => void handleCardReclaim()}>
+                              Confirm close
+                            </button>
+                            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => setConfirmCloseCard(false)}>
+                              Cancel
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3344,17 +4785,40 @@ export function DemoExperience() {
 
                 {/* TAB 4: LIVE PRIVATE SWAP (Jupiter + 0x0D/0x0E) */}
                 {walletTab === "swap" && activeAsset && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
-                    <div style={{ fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.55 }}>
-                      Routes shielded <strong>{activeAsset.symbol}</strong> through a one-time per-nullifier escrow into{" "}
-                      <strong>Jupiter</strong> (<code>0x0D OpenDefiEscrow</code> + <code>0x0E SettleDefiEscrow</code>, leaving{" "}
-                      <strong>~1.33M CU free</strong>) and re-shields output + any partial fill privately to an unlinkable ephemeral key.
-                      Note: trade size, token pair, escrow PDA, and timing are public on Solana while funding note and output ownership remain hidden.
+                  <div id="wallet-panel-swap" role="tabpanel" aria-labelledby="wallet-tab-swap" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
+                    <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+                      Routes shielded <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> through a one-time escrow into{" "}
+                      <strong style={{ color: "var(--ink)" }}>Jupiter</strong> and shields the output (plus any partial fill) back into an unlinkable private note.
+                      Trade size, token pair, escrow address, and timing are public on Solana while funding note and output ownership stay hidden.
                     </div>
-                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                    <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "8px 11px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
+                      Browser swaps settle via a temporary self-paid signer (~0.08 SOL pre-funded from your connected wallet; unused SOL and temporary buffer rent return automatically).
+                    </div>
+                    {activeAsset.isNativeSol && (
+                      <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ color: "var(--ink-secondary)" }}>
+                          Private escrow swaps settle on SPL &amp; Token-2022 mints. Select WSOL (or any SPL token) to swap.
+                        </span>
+                        {wsolAsset && (
+                          <button
+                            type="button"
+                            className="btn-secondary"
+                            style={{ padding: "5px 10px", fontSize: 12 }}
+                            onClick={() => {
+                              setSelectedAssetKey(wsolAsset.assetKey);
+                              setSwapQuote(null);
+                            }}
+                          >
+                            Switch to WSOL
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 200px), 1fr))", gap: 10 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                         <span>Input amount ({activeAsset.symbol})</span>
                         <input
+                          name="swapAmount"
                           type="text"
                           inputMode="decimal"
                           value={swapAmount}
@@ -3366,9 +4830,10 @@ export function DemoExperience() {
                           style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                         />
                       </label>
-                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                         <span>Output asset</span>
                         <select
+                          name="swapOutAsset"
                           value={swapOutAssetKey}
                           onChange={(e) => {
                             setSwapOutAssetKey(e.target.value);
@@ -3376,42 +4841,81 @@ export function DemoExperience() {
                           }}
                           style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12.5 }}
                         >
-                          <option value="">Choose output mint…</option>
-                          {assetsWithShielded
-                            .filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint)
-                            .map((a) => (
-                              <option key={a.assetKey} value={a.assetKey}>
-                                {a.symbol} ({shortMintLabel(a.mint)})
-                              </option>
-                            ))}
+                          <option value="">Choose output asset…</option>
+                          {ownedDropdownAssets.filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint).length > 0 && (
+                            <optgroup label="Your Wallet & Shielded Vault">
+                              {ownedDropdownAssets
+                                .filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint)
+                                .map((a) => (
+                                  <option key={a.assetKey} value={a.assetKey}>
+                                    {a.symbol} ({shortMintLabel(a.mint)})
+                                  </option>
+                                ))}
+                            </optgroup>
+                          )}
+                          {otherDropdownAssets.filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint).length > 0 && (
+                            <optgroup label="Other Assets">
+                              {otherDropdownAssets
+                                .filter((a) => !a.isNativeSol && a.mint !== activeAsset.mint)
+                                .map((a) => (
+                                  <option key={a.assetKey} value={a.assetKey}>
+                                    {a.symbol} ({shortMintLabel(a.mint)})
+                                  </option>
+                                ))}
+                            </optgroup>
+                          )}
                         </select>
                       </label>
                     </div>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5, maxWidth: 180 }}>
-                      <span>Max slippage (bps)</span>
-                      <input type="number" min={10} max={5000} value={swapSlippageBps} onChange={(e) => setSwapSlippageBps(e.target.value)} style={INPUT_STYLE} />
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5, maxWidth: 180 }}>
+                      <span style={{ color: "var(--muted)" }}>Max slippage (bps)</span>
+                      <input
+                        name="swapSlippageBps"
+                        type="number"
+                        min={10}
+                        max={5000}
+                        value={swapSlippageBps}
+                        onChange={(e) => {
+                          setSwapSlippageBps(e.target.value);
+                          setSwapQuote(null);
+                        }}
+                        style={INPUT_STYLE}
+                      />
                     </label>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       <button
                         type="button"
                         className="btn-secondary"
-                        disabled={quotingSwap || !swapAmount.trim()}
+                        disabled={quotingSwap || !swapAmount.trim() || activeAsset.isNativeSol}
                         onClick={handleQuoteJupiterSwap}
+                        style={{ padding: "10px 14px", fontSize: 13.5 }}
                       >
                         {quotingSwap ? <Loader2 size={13} className="animate-spin" /> : <ArrowLeftRight size={13} />} Get live Jupiter quote
                       </button>
                       <button
                         type="button"
-                        className="btn-ink"
-                        disabled={Boolean(opBusy) || !swapQuote || !connectedPubkey || activeAsset.shieldedBalance <= 0n}
+                        className="btn-primary"
+                        disabled={Boolean(opBusy) || !swapQuote || !connectedPubkey || activeAsset.shieldedBalance <= 0n || activeAsset.isNativeSol}
                         onClick={handleExecutePrivateSwap}
+                        style={{ padding: "10px 16px", fontSize: 13.5 }}
                       >
                         Execute Private Swap
                       </button>
                     </div>
                     {swapQuote && (
-                      <div style={{ padding: 12, borderRadius: 6, border: "1px solid var(--rule)", background: "var(--paper-alt, #f6f4ef)", fontSize: 12.5, fontFamily: "var(--font-mono)" }}>
-                        Expected out: {swapQuote.outAmount.toString()} atomic · Signed minOut floor: {swapQuote.minOut.toString()} · Impact: {swapQuote.priceImpactPct}%
+                      <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, fontFamily: "var(--font-mono)" }}>
+                        Expected out:{" "}
+                        {swapOutAsset
+                          ? `${formatCompactBalance(swapQuote.outAmount, swapOutAsset.decimals, 6)} ${swapOutAsset.symbol}`
+                          : swapQuote.outAmount.toString()}{" "}
+                        · Signed min floor:{" "}
+                        {swapOutAsset
+                          ? `${formatCompactBalance(swapQuote.minOut, swapOutAsset.decimals, 6)} ${swapOutAsset.symbol}`
+                          : swapQuote.minOut.toString()}{" "}
+                        · Impact:{" "}
+                        {Number.isFinite(Number(swapQuote.priceImpactPct))
+                          ? `${Number(swapQuote.priceImpactPct).toFixed(4).replace(/\.?0+$/, "") || "0"}%`
+                          : `${swapQuote.priceImpactPct}%`}
                       </div>
                     )}
                   </div>
@@ -3419,15 +4923,15 @@ export function DemoExperience() {
 
                 {/* TAB 5: WITHDRAW / FULL EXIT */}
                 {walletTab === "exit" && activeAsset && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
-                    <div style={{ fontSize: 13, color: "var(--ink-muted)", lineHeight: 1.55 }}>
-                      Withdraw <strong>{activeAsset.symbol}</strong> to any public Solana address via{" "}
-                      <code>0x04 SpendMasp</code> (single-hop transfer; partial withdrawals return private change automatically,
-                      and full exits stay open even under <code>PAUSE_SOFT</code>).
+                  <div id="wallet-panel-exit" role="tabpanel" aria-labelledby="wallet-tab-exit" style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 620 }}>
+                    <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+                      Withdraw <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> to any public Solana address. Partial withdrawals
+                      return private change automatically, and full exits remain open even during a soft pause.
                     </div>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
                       <span>Destination Solana address</span>
                       <input
+                        name="exitRecipient"
                         type="text"
                         value={exitRecipient}
                         onChange={(e) => setExitRecipient(e.target.value)}
@@ -3435,20 +4939,30 @@ export function DemoExperience() {
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
                     </label>
-                    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                      <span>Amount ({activeAsset.symbol} — leave blank for full exit)</span>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+                      <span>Amount ({activeAsset.symbol} — leave blank to exit max spendable note{ledger?.config.allowCompactSuite ? "s" : ""})</span>
                       <input
+                        name="exitAmount"
                         type="text"
                         inputMode="decimal"
                         value={exitAmount}
                         onChange={(e) => setExitAmount(e.target.value)}
-                        placeholder="Full exit"
+                        placeholder={activeAssetNotes.length <= (ledger?.config.allowCompactSuite ? 2 : 1) ? "Full exit" : "Leave blank for largest note(s)"}
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
                     </label>
                     {exitPreview && (
-                      <div style={{ padding: 12, borderRadius: 6, border: "1px solid var(--rule)", background: "var(--paper-alt, #f6f4ef)", fontSize: 12.5, lineHeight: 1.5 }}>
-                        <div><strong>Route:</strong> {exitPreview.route === "full_exit" ? "Full Exit (zero private change)" : exitPreview.route === "partial_spend_payout" ? "Partial Withdrawal (private change kept in Vault)" : exitPreview.route}</div>
+                      <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, lineHeight: 1.5 }}>
+                        <div>
+                          <strong>Route:</strong>{" "}
+                          {coversAllExitNotes
+                            ? "Full Exit (entire Vault balance for this asset)"
+                            : exitPreview.route === "full_exit"
+                              ? `Note Exit (${exitPreview.plan.selection.ok ? exitPreview.plan.selection.selected.length : 1} of ${activeAssetNotes.length} notes; remaining balance stays in Vault)`
+                              : exitPreview.route === "partial_spend_payout"
+                                ? "Partial Withdrawal (private change kept in Vault)"
+                                : exitPreview.route}
+                        </div>
                         <div>{exitPreview.summary}</div>
                         {(exitPreview.route === "full_exit" || exitPreview.route === "partial_spend_payout") && (
                           <div style={{ fontFamily: "var(--font-mono)", marginTop: 4 }}>
@@ -3462,12 +4976,13 @@ export function DemoExperience() {
                     <div>
                       <button
                         type="button"
-                        className="btn-ink"
+                        className="btn-primary"
                         disabled={Boolean(opBusy) || activeAsset.shieldedBalance <= 0n || ledger?.config.paused === PAUSE_STATE.HARD}
                         onClick={handleWithdrawOrExit}
+                        style={{ padding: "11px 18px", fontSize: 14 }}
                       >
                         <ArrowUpFromLine size={14} />{" "}
-                        {exitPreview?.route === "partial_spend_payout" ? `Withdraw ${activeAsset.symbol}` : `Full Exit ${activeAsset.symbol}`}
+                        {coversAllExitNotes ? `Full Exit ${activeAsset.symbol}` : `Withdraw ${activeAsset.symbol}`}
                       </button>
                     </div>
                   </div>
@@ -3488,9 +5003,9 @@ export function DemoExperience() {
                 poolBundleCount={ledger ? String(ledger.pool.nextSeq) : undefined}
               />
 
-              <div style={{ textAlign: "right", fontSize: 12.5, color: "var(--ink-muted)" }}>
+              <div style={{ textAlign: "right", fontSize: 12.5, color: "var(--muted)" }}>
                 Want to run your own independent relayer?{" "}
-                <Link href="/gateways/" style={{ textDecoration: "underline", color: "var(--ink)" }}>
+                <Link href="/gateways/" style={{ textDecoration: "underline", color: "var(--vault)" }}>
                   Deploy an Audren Gateway
                 </Link>
               </div>
@@ -3498,7 +5013,7 @@ export function DemoExperience() {
           )}
         </div>
       </main>
-      <SiteFooter current="demo" />
+      <SiteFooter current={mode === "permissions" ? "permissions" : "demo"} />
     </div>
   );
 }

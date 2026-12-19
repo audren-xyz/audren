@@ -5,14 +5,6 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { PAUSE_STATE, USDC_MINT, WSOL_MINT, deriveAssetId, zeroDigest } from "@audren-xyz/sdk";
 import {
-  computeFreshnessDeadlineMs,
-  computePaymentExampleArithmetic,
-  fetchLiveGatewayPricing,
-  formatUsdcFee,
-  isLivePricingFresh,
-  resetLivePricingCacheForTests,
-} from "../dist/test-lib/live-pricing.js";
-import {
   buildSendIntentKey,
   isSendQuoteReusable,
   resolveWithdrawalPlan,
@@ -21,34 +13,6 @@ import {
 } from "../dist/test-lib/withdrawal-plan.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-
-function makeMockQuote(op, overrides = {}) {
-  const defaults = {
-    card_pay: { totalFeeAtomic: "343", quotedLamportsTotal: "6300" },
-    exit: { totalFeeAtomic: "13456", quotedLamportsTotal: "247425" },
-    spend_0: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
-    spend_1: { totalFeeAtomic: "196918", quotedLamportsTotal: "3620977" },
-    swap: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
-  };
-  const d = defaults[op];
-  if (!d) throw new Error(`Unexpected quote op in test: ${op}`);
-  return {
-    quoteId: `q-${op}`,
-    operation: op.startsWith("spend") ? "spend" : op,
-    feeMint: USDC_MINT,
-    mintDecimals: 6,
-    feeDenomination: "atomic",
-    totalFeeAtomic: d.totalFeeAtomic,
-    baseFeeLamports: d.quotedLamportsTotal,
-    amortizedPageRentLamports: "0",
-    ataCreationRentLamports: "0",
-    quotedLamportsTotal: d.quotedLamportsTotal,
-    pricingMode: "cost-recovery",
-    pricingSource: "stablecoin",
-    expiresAtMs: 2_000_000_060_000,
-    ...overrides,
-  };
-}
 
 function makeNote(mint, amount, globalPos) {
   return {
@@ -61,121 +25,24 @@ function makeNote(mint, amount, globalPos) {
   };
 }
 
-test("Live Gateway pricing: fetches live quotes, computes exact 800->420 arithmetic, handles expiry & unavailable without static USD fallback", async () => {
-  resetLivePricingCacheForTests();
-  const t0 = 2_000_000_000_000;
-
-  // 1. Live quotes succeed
-  const liveSnap = await fetchLiveGatewayPricing({
-    nowMs: t0,
-    gatewayUrl: "https://gateway.audren.xyz",
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? "{}"));
-      const key =
-        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
-      return new Response(JSON.stringify(makeMockQuote(key, { expiresAtMs: t0 + 60_000 })), { status: 200 });
-    },
-  });
-  assert.equal(liveSnap.status, "live");
-  assert.equal(isLivePricingFresh(liveSnap, t0 + 10_000), true);
-  assert.equal(formatUsdcFee(liveSnap.cardPayUsdc), "$0.0003 USDC");
-  assert.equal(formatUsdcFee(liveSnap.repeatSendUsdc), "$0.028 USDC");
-  assert.equal(formatUsdcFee(liveSnap.firstContactSendUsdc), "$0.20 USDC");
-  assert.ok(liveSnap.impliedSolUsd && liveSnap.impliedSolUsd > 50 && liveSnap.impliedSolUsd < 60);
-
-  // 2. Exact integer arithmetic for 800 -> 420 example (zero rounding drift!)
-  const arithLive = computePaymentExampleArithmetic({
-    startUsdc: 800,
-    recipientUsdc: 420,
-    quote: liveSnap.repeatSendUsdc,
-  });
-  assert.equal(arithLive.isSponsored, false);
-  assert.equal(arithLive.feeAtomic, 27_532n);
-  assert.equal(arithLive.remainingAtomic, 379_972_468n);
-  assert.equal(420_000_000n + arithLive.feeAtomic + arithLive.remainingAtomic, 800_000_000n);
-  assert.equal(arithLive.feeUsdcLabel, "0.027532 USDC");
-  assert.equal(arithLive.remainingUsdcLabel, "379.972468 USDC");
-
-  // 3. Expiry detection fails closed within freshness margin or after cache TTL
-  assert.equal(isLivePricingFresh(liveSnap, t0 + 56_000), false);
-  assert.equal(isLivePricingFresh(liveSnap, t0 + 61_000), false);
-
-  // 4. Unavailable Gateway never falls back to static USD numbers
-  const downSnap = await fetchLiveGatewayPricing({
-    nowMs: t0,
-    gatewayUrl: "https://gateway.audren.xyz",
-    fetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
-  });
-  assert.equal(downSnap.status, "unavailable");
-  assert.equal(downSnap.cardPayUsdc, null);
-  assert.equal(downSnap.repeatSendUsdc, null);
-  assert.equal(formatUsdcFee(downSnap.cardPayUsdc), "live quote unavailable");
-  assert.equal(isLivePricingFresh(downSnap, t0), false);
-
-  // When quote is unavailable, payment walkthrough explicitly labels Sponsored (0 fee) and exact 380 USDC
-  const arithFallback = computePaymentExampleArithmetic({
-    startUsdc: 800,
-    recipientUsdc: 420,
-    quote: downSnap.repeatSendUsdc,
-  });
-  assert.equal(arithFallback.isSponsored, true);
-  assert.equal(arithFallback.feeAtomic, 0n);
-  assert.equal(arithFallback.remainingAtomic, 380_000_000n);
-  assert.equal(arithFallback.remainingUsdcLabel, "380 USDC");
-  assert.match(arithFallback.summaryLine, /sponsored example/i);
-
-  // 5. Sponsored (subsidized 0-fee) Gateway quote
-  const sponsoredSnap = await fetchLiveGatewayPricing({
-    nowMs: t0,
-    gatewayUrl: "https://sponsored.example",
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? "{}"));
-      const key =
-        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
-      return new Response(
-        JSON.stringify(makeMockQuote(key, { totalFeeAtomic: "0", pricingMode: "subsidized", expiresAtMs: t0 + 60_000 })),
-        { status: 200 },
-      );
-    },
-  });
-  assert.equal(sponsoredSnap.status, "live");
-  assert.equal(sponsoredSnap.pricingMode, "subsidized");
-  assert.equal(formatUsdcFee(sponsoredSnap.repeatSendUsdc), "$0.00 USDC (sponsored)");
-
-  // 6. Malicious/misconfigured subsidized quote with non-zero fee MUST NEVER render as "$0.00 (sponsored)"
-  const lyingSubSnap = await fetchLiveGatewayPricing({
-    nowMs: t0,
-    gatewayUrl: "https://lying-sub.example",
-    fetchImpl: async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? "{}"));
-      const key =
-        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
-      return new Response(
-        JSON.stringify(makeMockQuote(key, { totalFeeAtomic: "27532", pricingMode: "subsidized", expiresAtMs: t0 + 120_000 })),
-        { status: 200 },
-      );
-    },
-  });
-  assert.equal(lyingSubSnap.pricingMode, "cost-recovery");
-  assert.equal(formatUsdcFee(lyingSubSnap.repeatSendUsdc), "$0.028 USDC");
-  // Freshness deadline MUST cap a 120s quote at fetchedAtMs + 55_000!
-  assert.equal(computeFreshnessDeadlineMs(lyingSubSnap), t0 + 55_000);
-
-  // 7. Concurrent fetches to two distinct Gateways never cross-contaminate results
-  const [gwA, gwB] = await Promise.all([
-    fetchLiveGatewayPricing({
-      nowMs: t0,
-      gatewayUrl: "https://gw-a.example",
-      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("spend_0", { totalFeeAtomic: "11000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
-    }),
-    fetchLiveGatewayPricing({
-      nowMs: t0,
-      gatewayUrl: "https://gw-b.example",
-      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("spend_0", { totalFeeAtomic: "99000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
-    }),
-  ]);
-  assert.equal(gwA.repeatSendUsdc?.totalFeeAtomic, "11000");
-  assert.equal(gwB.repeatSendUsdc?.totalFeeAtomic, "99000");
+test("Marketing pages never fetch live Gateway quotes or render expiring quote bars", () => {
+  const marketingFiles = [
+    "../components/LandingExperience.tsx",
+    "../components/HowItWorksExperience.tsx",
+    "../components/CompareExperience.tsx",
+    "../components/FaqExperience.tsx",
+    "../components/motion/PoolScene.tsx",
+  ];
+  for (const rel of marketingFiles) {
+    const src = fs.readFileSync(path.resolve(__dirname, rel), "utf8");
+    assert.equal(
+      /LivePricingBar|useLiveGatewayPricing|live-pricing|\/v1\/quote/.test(src),
+      false,
+      `${rel} must not fetch live marketing quotes`,
+    );
+  }
+  assert.equal(fs.existsSync(path.resolve(__dirname, "../components/LivePricingBar.tsx")), false);
+  assert.equal(fs.existsSync(path.resolve(__dirname, "../lib/live-pricing.ts")), false);
 });
 
 test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, recipient change, token change, gateway change, expiry, sponsored 0-fee, insufficient balance)", async () => {

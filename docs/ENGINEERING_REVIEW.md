@@ -18,7 +18,7 @@ All on-chain CU measurements executed against `audren.so` (`557,200 B`, sBPFv3, 
 
 ## 2. Scaling, Concurrency & Capacity
 
-- **Epoch Capacity:** `889,192,448` notes per epoch (e.g., `~24.4 years` at `100,000` notes/day, or `~2.44 years` at `1,000,000` notes/day), with permissionless/governed rollover to Epoch `1, 2, …` so the protocol never fills up.
+- **Epoch Capacity:** `889,192,448` notes per epoch (e.g., `~24.4 years` at `100,000` notes/day, or `~2.44 years` at `1,000,000` notes/day), with authority-gated rollover (`0x01 InitMaspEpoch`, requiring the previous epoch's `PoolConfig.authority`) to Epoch `1, 2, …` so the protocol never fills up.
 - **Concurrent Append Race Immunity:** Dual-Ring `RootHistory` (`10,048 B`) guarantees **`>= 168` concurrent appends** (`256` typical) without invalidating in-flight proofs.
 - **Zero-Indexer `gMA` Reconstruction:** All 4 sequential page accounts (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`) are deterministic PDAs indexed `0..N`, allowing pure `getMultipleAccounts` synchronization without any centralized database or historical RPC `getTransaction` archive.
 - **Single-Hop Partial Withdrawals:** `0x04 SpendMasp` sends partial public withdrawals directly from `AssetVault` to the recipient while minting private change back into the pool in the same proof — avoiding double Token-2022 transfer fees on partial exits.

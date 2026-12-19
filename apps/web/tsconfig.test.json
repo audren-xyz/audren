@@ -12,7 +12,6 @@
   },
   "include": [
     "lib/direct-recovery.ts",
-    "lib/withdrawal-plan.ts",
-    "lib/live-pricing.ts"
+    "lib/withdrawal-plan.ts"
   ]
 }

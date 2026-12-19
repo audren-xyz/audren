@@ -5,7 +5,7 @@ import { AUDREN } from "@/lib/protocol";
 export const metadata = buildPageMetadata({
   title: "Protocol Architecture",
   description:
-    "Complete technical specification of Audren: 100% Perfect-ZK SmallWood+GKR spend proofs over Plonky3 Poseidon2-KoalaBear-t32 (0 B setup), O(1) 889M-note MASP forest, 256-shard Depth-30 IMT + NullifierPage, tweaked-SHA-256 WOTS+ Spending Cards, all 14 account layouts, and all 18 instructions (0x01–0x12).",
+    "Complete technical specification of Audren: hash-based SmallWood+GKR spend proofs over Plonky3 Poseidon2-KoalaBear-t32, O(1) 889M-note MASP forest, 256-shard Depth-30 IMT + NullifierPage, tweaked-SHA-256 WOTS+ Spending Cards, all 14 account layouts, and all 18 instructions (0x01–0x12).",
   path: "/architecture/",
   ogType: "article",
   keywords: ["Audren architecture", "O(1) MASP forest", "Depth-30 IMT", "Solana sBPFv3", "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De"],
