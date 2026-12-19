@@ -87,6 +87,8 @@ export type GatewayQuoteOperation =
 export interface GatewayQuoteRequest {
   operation: GatewayQuoteOperation;
   mint: string;
+  isNativeSol?: boolean;
+  isResumable?: boolean;
   amount?: string;
   suiteId?: 1 | 3;
   hasXwing?: boolean;
@@ -142,42 +144,47 @@ export type GatewayRelayVaultKind =
   | "heavy_settle"
   | "exit";
 
-export interface GatewayRelayVaultRequest {
+interface GatewayRelayVaultBase {
   operationId?: string;
-  kind: GatewayRelayVaultKind;
-  suiteId?: 1 | 3;
-  /** Optional proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before settling. */
-  proofBase64?: string;
-  /** Inline suffix length to keep inside the settlement instruction (`0` to put full proof in `ProofBuf`). */
-  inlineTailBytes?: number;
   /** Raw Audren settlement instruction data (base64) — for `resumable_spend`, this is `0x14 FinishResumableSpend`. */
   settlementIxBase64: string;
   /** Full Solana AccountMeta list for the settlement instruction. */
   settlementAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-  /** Optional index in `settlementAccounts` to substitute with the operator's staged `ProofBuf` PDA. */
-  proofBufAccountIndex?: number;
-  /** For `kind === "resumable_spend"`: raw `0x13 StartResumableSpend` instruction data (base64). */
-  startIxBase64?: string;
-  /** For `kind === "resumable_spend"`: Solana AccountMeta list for `0x13 StartResumableSpend`. */
-  startAccounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-  /** For `kind === "resumable_spend"`: index in `startAccounts` for operator's `ProofBuf` PDA (`default: 4`). */
-  startProofBufAccountIndex?: number;
-  /** For `kind === "resumable_spend"`: index in `startAccounts` for operator's `ProofState` PDA (`default: 5`). */
-  startProofStateAccountIndex?: number;
-  /** For `kind === "resumable_spend"`: index in `settlementAccounts` for operator's `ProofState` PDA (`default: 4`). */
-  proofStateAccountIndex?: number;
-  /** For `kind === "resumable_spend"`: nullifier hexes (`nf1Hex`, optional `nf2Hex`) so operator refreshes IMT witnesses right before TX B! */
-  resumableNullifiers?: { nf1Hex: string; nf2Hex?: string };
   computeUnitLimit?: number;
+  /** Optional allowlisted ATA creation specs (`owner`, `mint`, `tokenProgram`); arbitrary pre-settlement instructions are rejected by `audren-gateway/v1`. */
   ensureAtas?: GatewayEnsureAtaSpec[];
-  /** Optional pre-settlement setup instructions (e.g. `0x02 RegisterAssetVault` or page init). */
-  setupInstructions?: Array<{
-    programId: string;
-    keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-    dataBase64: string;
-  }>;
   quoteId?: string;
 }
+
+export type GatewayRelayVaultRequest =
+  | (GatewayRelayVaultBase & {
+      kind: "resumable_spend";
+      /** `1 = SUITE_1IN_UNION` or `3 = SUITE_2IN_UNION` (only `resumable_spend` supports `suiteId = 3`). */
+      suiteId?: 1 | 3;
+      /** Proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before TX A (`0x13`). */
+      proofBase64: string;
+      /** Raw `0x13 StartResumableSpend` instruction data (base64). */
+      startIxBase64: string;
+      /** Solana AccountMeta list for `0x13 StartResumableSpend`. */
+      startAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+      /** Index in `startAccounts` for operator's `ProofBuf` PDA (`default: 4`). */
+      startProofBufAccountIndex?: number;
+      /** Index in `startAccounts` for operator's `ProofState` PDA (`default: 5`). */
+      startProofStateAccountIndex?: number;
+      /** Index in `settlementAccounts` for operator's `ProofState` PDA (`default: 4`). */
+      proofStateAccountIndex?: number;
+    })
+  | (GatewayRelayVaultBase & {
+      kind: "heavy_settle";
+      suiteId?: 1;
+      proofBase64?: string;
+    })
+  | (GatewayRelayVaultBase & {
+      kind: "spend" | "transact" | "escrow" | "heavy_open" | "exit";
+      suiteId?: 1;
+      /** Proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before settling. */
+      proofBase64: string;
+    });
 
 export interface GatewayRelayCardRequest {
   operationId?: string;
@@ -339,9 +346,12 @@ export class AudrenGatewayClient {
     const pollMs = opts?.pollMs ?? 1_500;
     let latest: GatewayOperationStatus | null = null;
     while (Date.now() < deadline) {
-      latest = await this.getOperation(operationId);
-      if (latest && (latest.status === "confirmed" || latest.status === "failed")) {
-        return latest;
+      const next = await this.getOperation(operationId);
+      if (next) {
+        latest = next;
+        if (next.status === "confirmed" || next.status === "failed") {
+          return next;
+        }
       }
       await new Promise((r) => setTimeout(r, pollMs));
     }

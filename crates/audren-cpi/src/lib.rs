@@ -1,7 +1,7 @@
 //! `audren-cpi` — Zero-Allocation `#![no_std]` Solana Program CPI Crate for **Audren** (`PROTOCOL_VERSION = 1`).
 //!
 //! Works both:
-//! - With default `pinocchio` feature: direct zero-alloc CPI helpers (`cpi_register_asset_vault`, `cpi_deposit_sol`, `cpi_deposit_token`, `cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`, `cpi_register_stealth_dir`, `cpi_pin_checkpoint`)
+//! - With default `pinocchio` feature: direct zero-alloc CPI helpers (`cpi_deposit_sol`, `cpi_deposit_token`, `cpi_init_leaf_page`, `cpi_init_memo_or_ct_page`, `cpi_register_stealth_dir`, `cpi_pin_checkpoint`) alongside stack encoders (`encode_register_asset_vault`, `encode_deposit_*`, etc.)
 //! - With `--no-default-features`: pure `#![no_std]` zero-dependency stack wire encoders for Anchor / native Solana programs.
 
 #![no_std]
@@ -237,43 +237,48 @@ pub mod cpi {
         sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
         signers: &[Signer],
     ) -> ProgramResult {
-        if let (Some(mp), Some((vt, sb))) = (memo_page, sb55) {
-            let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::writable(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(mp.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page, mp],
-                signers,
-            )
-        } else {
-            let data = encode_deposit_bare(gross_amount, owner_pk, rho);
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::readonly(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::writable(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page],
-                signers,
-            )
+        match crate::validate_optional_memo_pair(memo_page, sb55)
+            .map_err(|_| pinocchio::error::ProgramError::InvalidArgument)?
+        {
+            Some((mp, (vt, sb))) => {
+                let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
+                let metas = [
+                    InstructionAccount::writable_signer(depositor.address()),
+                    InstructionAccount::writable(masp_pool.address()),
+                    InstructionAccount::writable(root_hist.address()),
+                    InstructionAccount::writable(pool_config.address()),
+                    InstructionAccount::writable(asset_vault.address()),
+                    InstructionAccount::writable(vault_auth.address()),
+                    InstructionAccount::readonly(sys_prog.address()),
+                    InstructionAccount::writable(leaf_page.address()),
+                    InstructionAccount::writable(mp.address()),
+                ];
+                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+                invoke_signed(
+                    &ix,
+                    &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page, mp],
+                    signers,
+                )
+            }
+            None => {
+                let data = encode_deposit_bare(gross_amount, owner_pk, rho);
+                let metas = [
+                    InstructionAccount::writable_signer(depositor.address()),
+                    InstructionAccount::writable(masp_pool.address()),
+                    InstructionAccount::writable(root_hist.address()),
+                    InstructionAccount::readonly(pool_config.address()),
+                    InstructionAccount::writable(asset_vault.address()),
+                    InstructionAccount::writable(vault_auth.address()),
+                    InstructionAccount::readonly(sys_prog.address()),
+                    InstructionAccount::writable(leaf_page.address()),
+                ];
+                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+                invoke_signed(
+                    &ix,
+                    &[depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog, leaf_page],
+                    signers,
+                )
+            }
         }
     }
 
@@ -300,57 +305,62 @@ pub mod cpi {
         sb55: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
         signers: &[Signer],
     ) -> ProgramResult {
-        if let (Some(mp), Some((vt, sb))) = (memo_page, sb55) {
-            let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::writable(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::readonly(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(user_ata.address()),
-                InstructionAccount::writable(vault_ata.address()),
-                InstructionAccount::readonly(mint.address()),
-                InstructionAccount::readonly(token_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-                InstructionAccount::writable(mp.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
-                    user_ata, vault_ata, mint, token_prog, leaf_page, mp,
-                ],
-                signers,
-            )
-        } else {
-            let data = encode_deposit_bare(gross_amount, owner_pk, rho);
-            let metas = [
-                InstructionAccount::writable_signer(depositor.address()),
-                InstructionAccount::writable(masp_pool.address()),
-                InstructionAccount::writable(root_hist.address()),
-                InstructionAccount::readonly(pool_config.address()),
-                InstructionAccount::writable(asset_vault.address()),
-                InstructionAccount::readonly(vault_auth.address()),
-                InstructionAccount::readonly(sys_prog.address()),
-                InstructionAccount::writable(user_ata.address()),
-                InstructionAccount::writable(vault_ata.address()),
-                InstructionAccount::readonly(mint.address()),
-                InstructionAccount::readonly(token_prog.address()),
-                InstructionAccount::writable(leaf_page.address()),
-            ];
-            let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
-            invoke_signed(
-                &ix,
-                &[
-                    depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
-                    user_ata, vault_ata, mint, token_prog, leaf_page,
-                ],
-                signers,
-            )
+        match crate::validate_optional_memo_pair(memo_page, sb55)
+            .map_err(|_| pinocchio::error::ProgramError::InvalidArgument)?
+        {
+            Some((mp, (vt, sb))) => {
+                let data = encode_deposit_with_sb55(gross_amount, owner_pk, rho, vt, sb);
+                let metas = [
+                    InstructionAccount::writable_signer(depositor.address()),
+                    InstructionAccount::writable(masp_pool.address()),
+                    InstructionAccount::writable(root_hist.address()),
+                    InstructionAccount::writable(pool_config.address()),
+                    InstructionAccount::writable(asset_vault.address()),
+                    InstructionAccount::readonly(vault_auth.address()),
+                    InstructionAccount::readonly(sys_prog.address()),
+                    InstructionAccount::writable(user_ata.address()),
+                    InstructionAccount::writable(vault_ata.address()),
+                    InstructionAccount::readonly(mint.address()),
+                    InstructionAccount::readonly(token_prog.address()),
+                    InstructionAccount::writable(leaf_page.address()),
+                    InstructionAccount::writable(mp.address()),
+                ];
+                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+                invoke_signed(
+                    &ix,
+                    &[
+                        depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
+                        user_ata, vault_ata, mint, token_prog, leaf_page, mp,
+                    ],
+                    signers,
+                )
+            }
+            None => {
+                let data = encode_deposit_bare(gross_amount, owner_pk, rho);
+                let metas = [
+                    InstructionAccount::writable_signer(depositor.address()),
+                    InstructionAccount::writable(masp_pool.address()),
+                    InstructionAccount::writable(root_hist.address()),
+                    InstructionAccount::readonly(pool_config.address()),
+                    InstructionAccount::writable(asset_vault.address()),
+                    InstructionAccount::readonly(vault_auth.address()),
+                    InstructionAccount::readonly(sys_prog.address()),
+                    InstructionAccount::writable(user_ata.address()),
+                    InstructionAccount::writable(vault_ata.address()),
+                    InstructionAccount::readonly(mint.address()),
+                    InstructionAccount::readonly(token_prog.address()),
+                    InstructionAccount::writable(leaf_page.address()),
+                ];
+                let ix = InstructionView { program_id: audren_program, accounts: &metas, data: &data };
+                invoke_signed(
+                    &ix,
+                    &[
+                        depositor, masp_pool, root_hist, pool_config, asset_vault, vault_auth, sys_prog,
+                        user_ata, vault_ata, mint, token_prog, leaf_page,
+                    ],
+                    signers,
+                )
+            }
         }
     }
 
@@ -394,6 +404,23 @@ pub mod cpi {
     }
 }
 
+/// Returned when a CPI caller supplies only one half of an optional `(memo_page, sb55)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IncompleteMemoPairError;
+
+/// Validate optional `(memo_page, sb55)` CPI pairing: both must be `Some` or both `None`.
+#[inline]
+pub fn validate_optional_memo_pair<A, B>(
+    memo_page: Option<A>,
+    sb55: Option<B>,
+) -> Result<Option<(A, B)>, IncompleteMemoPairError> {
+    match (memo_page, sb55) {
+        (Some(p), Some(s)) => Ok(Some((p, s))),
+        (None, None) => Ok(None),
+        _ => Err(IncompleteMemoPairError),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -433,5 +460,11 @@ mod tests {
         assert_eq!(dir.len(), 35 + XWING_PK_LEN);
         assert_eq!(dir[0], 0x06);
         assert_eq!(dir[1], KEM_MODE_XWING);
+
+        // Half-specified optional memo pairs MUST fail closed (matching cpi_deposit_sol / cpi_deposit_token)
+        assert_eq!(validate_optional_memo_pair(Some(1u8), Some(2u8)), Ok(Some((1, 2))));
+        assert_eq!(validate_optional_memo_pair::<u8, u8>(None, None), Ok(None));
+        assert_eq!(validate_optional_memo_pair::<u8, u8>(Some(1), None), Err(IncompleteMemoPairError));
+        assert_eq!(validate_optional_memo_pair::<u8, u8>(None, Some(2)), Err(IncompleteMemoPairError));
     }
 }

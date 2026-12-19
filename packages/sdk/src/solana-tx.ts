@@ -9,6 +9,7 @@
 import { ed25519 } from "@noble/curves/ed25519.js";
 import { ml_dsa44 } from "@noble/post-quantum/ml-dsa.js";
 import {
+  ASSET_VAULT_SIZE,
   ASSOCIATED_TOKEN_PROGRAM_ID,
   COMPUTE_BUDGET_PROGRAM_ID,
   DEFAULT_PROGRAM_ID,
@@ -1422,7 +1423,7 @@ export class SolanaRpcClient {
 
   /**
    * Discovers ALL registered `AssetVault` accounts (`AUDRVLT1`) on-chain for `epoch` via `getProgramAccounts`
-   * (with `dataSize = 224` + memcmp magic `"AUDRVLT1"`), returning every dynamic Native SOL, Classic SPL,
+   * (with `dataSize = ASSET_VAULT_SIZE (288 B)` + memcmp magic `"AUDRVLT1"`), returning every dynamic Native SOL, Classic SPL,
    * and Token-2022 mint registered in the pool — ZERO hardcoded mint list and ZERO off-chain indexer!
    */
   async discoverPoolMints(
@@ -1438,12 +1439,12 @@ export class SolanaRpcClient {
           encoding: "base64",
           commitment: "confirmed",
           filters: [
-            { dataSize: 224 },
+            { dataSize: ASSET_VAULT_SIZE },
             { memcmp: { offset: 0, bytes: base58Encode(utf8("AUDRVLT1")) } },
           ],
         },
       ],
-    ).catch(() => []);
+    );
 
     const poolAccounts: DiscoveredPoolMint[] = [];
     const seen = new Set<string>([WSOL_MINT]);
@@ -1451,7 +1452,7 @@ export class SolanaRpcClient {
 
     for (const item of r ?? []) {
       const raw = base64ToBytes(item.account.data[0]);
-      if (raw.length !== 224) continue;
+      if (raw.length !== ASSET_VAULT_SIZE) continue;
       const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
       if (dv.getUint32(8, true) !== epoch) continue;
       const assetKind = raw[20];

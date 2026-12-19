@@ -35,7 +35,7 @@ export const metadata: Metadata = {
     template: "%s · Audren",
   },
   description:
-    "Send SOL, USDC, SPL, and Token-2022 assets privately on Solana, pay for everyday purchases with a Spending Card, swap through DeFi without exposing your vault, and share scoped balance proofs.",
+    "Send compatible SOL, SPL, and Token-2022 assets privately on Solana, share Claim Links, pay for everyday purchases with a Spending Card, connect to Solana DeFi through isolated escrows, and share scoped balance proofs.",
   keywords: BASE_KEYWORDS,
   authors: [{ name: "Audren Contributors", url: AUDREN.githubCore }],
   creator: "Audren",
@@ -62,7 +62,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Audren — Private Payments on Solana",
     description:
-      "Private payments, Everyday Spending Cards, isolated DeFi swaps, and scoped zero-knowledge balance proofs on Solana.",
+      "Private payments, Claim Links, Everyday Spending Cards, composable DeFi escrows, and scoped zero-knowledge balance proofs on Solana.",
     url: `${SITE_URL}/`,
     siteName: "Audren",
     locale: "en_US",
@@ -73,7 +73,7 @@ export const metadata: Metadata = {
     card: "summary_large_image",
     title: "Audren — Private Payments on Solana",
     description:
-      "Private payments, Everyday Spending Cards, DeFi swaps, and scoped balance proofs on Solana — open-source with no trusted setup.",
+      "Private payments, Claim Links, Everyday Spending Cards, composable DeFi, and scoped balance proofs on Solana — open-source with no trusted setup.",
     images: [OG_IMAGE.url],
   },
   robots: {
@@ -130,7 +130,7 @@ const JSON_LD = {
       inLanguage: "en",
       publisher: { "@id": `${SITE_URL}/#organization` },
       description:
-        "Open-source private payments protocol on Solana featuring a Shielded Vault, Everyday Spending Cards, isolated DeFi swaps, and Proof Permissions.",
+        "Open-source private payments protocol on Solana featuring a Shielded Vault, Claim Links, Everyday Spending Cards, composable DeFi escrows, and Proof Permissions.",
     },
     {
       "@type": "SoftwareApplication",
@@ -152,8 +152,9 @@ const JSON_LD = {
         "Open-source private payments protocol on Solana featuring a Multi-Asset Shielded Pool, Everyday Spending Cards, isolated DeFi escrow swaps, and scoped zero-knowledge Proof Permissions.",
       featureList: [
         "Private SOL, SPL, and Token-2022 payments using hash-based zero-knowledge proofs with zero trusted setup",
+        "Shareable Claim Links (audb1…) that let anyone receive private funds without prior wallet setup",
         "Everyday Spending Cards settling in a single Solana transaction (1,024 taps/card, SOL, SPL & Token-2022, cold-seed reclaim)",
-        "Isolated DeFi escrow swaps supporting SPL and Token-2022 assets with automatic partial-fill re-shielding",
+        "Composable two-way Solana DeFi & program CPI (isolated outbound escrows with automatic partial-fill re-shielding + #![no_std] inbound CPI)",
         "Scoped, expiring, recurring, and revocable Proof Permissions verified directly against Solana RPC (zero on-chain transaction)",
         "Direct Solana RPC seed recovery with no required indexer, SDK, or Gateway",
       ],

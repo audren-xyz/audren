@@ -136,7 +136,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Escrow swap · Private WSOL to Private JitoSOL",
     title: "Swap through an isolated escrow.",
     detail:
-      "Set your minimum output. Audren routes your trade through a temporary one-time escrow into Jupiter—handling Token-2022 transfer fees and partial fills automatically—and shields the proceeds straight back into a private note.",
+      "Set your minimum output. Audren routes your trade through a temporary one-time escrow into any compatible Solana DEX aggregator or protocol (demonstrated live with Jupiter in the app)—handling Token-2022 transfer fees and partial fills automatically—and shields the proceeds straight back into a private note.",
     steps: [
       { phase: "Fund", headline: "Move 1 WSOL", detail: "Into one-time escrow" },
       { phase: "Trade", headline: "Swap publicly", detail: "Strict min output" },
@@ -233,7 +233,7 @@ function PrivacyComparisonCard() {
         <span>Recipient</span>
         <span>Amount / token</span>
       </div>
-      <div key={run} className={styles.ledgerRows}>
+      <div key={run}>
         {[
           { name: "Solana", route: "Public transfer", payer: "Alice", recipientHidden: false, amountText: "420 USDC", amountHidden: false },
           { name: "Audren", route: "Direct self-pay (SOL)", payer: "Alice", recipientHidden: true, amountText: "Hidden", amountHidden: true },
@@ -486,8 +486,9 @@ export function LandingExperience() {
             <div className={styles.heroCopy}>
               <h1>Private payments on Solana.</h1>
               <p>
-                Keep savings in a private pool, load a Spending Card for everyday purchases, swap through Solana DeFi,
-                and prove balances on your terms—open-source and built to stay secure long-term.
+                Keep savings in a private pool, send privately or share Claim Links, load a Spending Card for everyday
+                purchases, connect to Solana DeFi, and prove balances on your terms—open-source and built to stay secure
+                long-term.
               </p>
               <div className={styles.actions}>
                 <Link href="/demo/" className="btn-ink">
@@ -517,8 +518,9 @@ export function LandingExperience() {
               <p className={styles.assetHeading}>Built for both everyday coffee and institutional treasuries.</p>
               <p className={styles.assetNote}>
                 Pay for everyday purchases from a Spending Card in a single Solana transaction for fractions of a cent.
-                Keep savings in your private Vault, send privately to repeat contacts for a few cents (or $0 when
-                sponsored), and pay directly in SOL or through any optional Gateway.{" "}
+                Keep savings in your private Vault, share Claim Links with anyone, send to repeat contacts for a few
+                cents (or $0 when sponsored), and pay directly in SOL or through any optional Gateway—right inside
+                Solana instead of bridging to an isolated privacy chain.{" "}
                 <Link href="/faq/#costs">How fees work</Link>
               </p>
             </div>
@@ -674,10 +676,11 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>The trade is public. The new note is private.</h2>
               <p>
-                For swaps and Solana DeFi (Jupiter verified end-to-end; additional aggregator &amp; Kamino
-                integration templates in the SDK), Audren routes tokens through a temporary one-time escrow and shields
-                the proceeds (plus any partial fill) back into your pool—or swaps small amounts directly from a Spending Card in one
-                transaction.
+                Audren is an unopinionated Solana primitive: route shielded funds through a temporary one-time escrow
+                into any compatible Solana protocol—DEX aggregators, yield vaults, lending markets, or custom programs—and
+                shield the proceeds (plus any partial fill) back into your pool. The app demonstrates live aggregator
+                swaps with Jupiter, while the SDK ships protocol-agnostic escrow builders plus additional aggregator and
+                Kamino vault templates. Spending Cards can also swap small amounts directly in one transaction.
               </p>
             </div>
             <EscrowRail />
@@ -746,8 +749,14 @@ export function LandingExperience() {
                     <Link href="/demo/?mode=sandbox">
                       Browser Sandbox <ArrowRight size={13} />
                     </Link>
+                    <Link href="/demo/?tab=links">
+                      Claim Links <ArrowRight size={13} />
+                    </Link>
                     <Link href="/demo/?tab=card">
                       Everyday Spending Card <ArrowRight size={13} />
+                    </Link>
+                    <Link href="/demo/?tab=defi">
+                      Private DeFi <ArrowRight size={13} />
                     </Link>
                     <Link href="/demo/?mode=permissions">
                       Proof Permissions <ArrowRight size={13} />

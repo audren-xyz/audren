@@ -19,57 +19,57 @@ interface RailFlow {
 const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: "dex",
-    tab: "DEX swap",
-    stops: ["One-time escrow", "DEX route"],
-    stopNotes: ["Isolated temp account", "Jupiter live · other DEX templates"],
+    tab: "DEX aggregator",
+    stops: ["One-time escrow", "DEX aggregator"],
+    stopNotes: ["Isolated temp account", "Jupiter live · any compatible DEX"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "A swap moves 100 USDC through a temporary one-time escrow into a public Solana route. Audren verifies your minimum output and returns proceeds directly to a new private note.",
+      "A swap moves 100 USDC through a temporary one-time escrow into any compatible Solana DEX aggregator (demonstrated live with Jupiter). Audren verifies your minimum output and returns proceeds directly to a new private note.",
   },
   {
     id: "card-swap",
     tab: "Card swap",
-    stops: ["Spending Card", "DEX route"],
-    stopNotes: ["Single-tx card", "~96% compute free"],
-    chips: ["card balance", "20 USDC", "SOL ≥ min out", "card balance"],
+    stops: ["Spending Card", "DEX aggregator"],
+    stopNotes: ["Single-tx card (public)", "~96% compute free"],
+    chips: ["card balance", "20 USDC", "WSOL ≥ min out", "output token acct"],
     caption:
-      "Illustrative flow: an Everyday Spending Card swaps small amounts in one transaction with ~96% of Solana’s compute budget free for DEX routes (Card balances and swap amounts are public on Solana).",
+      "Illustrative flow: an Everyday Spending Card swaps small SPL/Token-2022 amounts in one transaction through any compatible DEX router with ~96% of Solana’s compute budget free, delivering proceeds to your configured output token account (Card balances and swap amounts are public on Solana).",
   },
   {
     id: "lend",
-    tab: "Lending",
-    stops: ["One-time escrow", "Kamino Lending"],
-    stopNotes: ["Isolated temp account", "Kamino Lending (SDK template)"],
-    chips: ["private note", "100 USDC", "cUSDC", "private note"],
+    tab: "Lending market",
+    stops: ["One-time escrow", "Lending protocol"],
+    stopNotes: ["Isolated temp account", "Any lending CPI (e.g. Kamino template)"],
+    chips: ["private note", "100 USDC", "deposit token", "private note"],
     caption:
-      "Illustrative SDK integration template: supply USDC to Kamino Lending via a temporary one-time escrow. The supply amount and cUSDC minted are public on Solana, while a fresh private note controls the resulting cUSDC.",
+      "Illustrative SDK integration pattern: supply USDC to a Solana lending protocol (such as Kamino Lending) via a temporary one-time escrow. The supply amount and minted receipt token are public on Solana, while a fresh private note controls the output.",
   },
   {
     id: "vault",
     tab: "Yield vault",
-    stops: ["One-time escrow", "Kamino Vault"],
-    stopNotes: ["Isolated temp account", "Kamino Vault (SDK template)"],
+    stops: ["One-time escrow", "Yield vault"],
+    stopNotes: ["Isolated temp account", "Any share vault (e.g. Kamino template)"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
-      "Illustrative SDK integration template: deposit into a Kamino yield vault through a temporary one-time escrow and receive yield-bearing vault shares inside a shielded note.",
+      "Illustrative SDK integration pattern: deposit into a Solana yield vault through a temporary one-time escrow and receive yield-bearing vault shares inside a shielded note.",
   },
   {
     id: "stake",
     tab: "Liquid staking",
     stops: ["One-time escrow", "LST route"],
-    stopNotes: ["Isolated temp account", "SOL → JitoSOL"],
-    chips: ["private note", "2 SOL", "JitoSOL", "private note"],
+    stopNotes: ["Isolated temp account", "Any LST (e.g. WSOL → JitoSOL)"],
+    chips: ["private note", "2 WSOL", "JitoSOL", "private note"],
     caption:
-      "Swap privately into liquid staking tokens like JitoSOL without ever exposing your primary funding wallet to the DEX router.",
+      "Swap privately from wrapped SOL (WSOL) into liquid staking tokens without exposing your primary funding wallet to the router (traded amounts, tokens, and timing remain public on Solana).",
   },
   {
-    id: "lp",
-    tab: "JLP token",
-    stops: ["One-time escrow", "JLP route"],
-    stopNotes: ["Isolated temp account", "Buys or sells JLP"],
-    chips: ["private note", "100 USDC", "JLP", "private note"],
+    id: "custom",
+    tab: "Custom program",
+    stops: ["One-time escrow", "Any Solana CPI"],
+    stopNotes: ["Isolated temp account", "Your contract or protocol"],
+    chips: ["private note", "100 USDC", "output token", "private note"],
     caption:
-      "Acquire or exit Jupiter JLP through supported aggregator routes with strict on-chain slippage enforcement without exposing your funding wallet to the router (traded amounts, tokens, and timing remain public on Solana and can still create correlation risks).",
+      "Audren is an unopinionated primitive: any Solana program that accepts SPL or Token-2022 tokens from an escrow account can receive shielded funds and return proceeds directly to a fresh private note (amounts, tokens, and timing remain public on Solana and can still create correlation risks).",
   },
 ];
 
@@ -113,13 +113,13 @@ export function EscrowRail() {
       <div className={r.scene}>
         <div ref={stageRef} className={r.stage} data-flow={flow.id} data-running={stepper.running} aria-hidden="true">
           <div className={r.privateBand} data-side="start">
-            <span className={r.bandLabel}>Private</span>
+            <span className={r.bandLabel}>{flow.id === "card-swap" ? "Public Card" : "Private"}</span>
           </div>
           <div className={r.publicBand}>
             <span className={r.bandLabel}>Public on Solana</span>
           </div>
           <div className={r.privateBand} data-side="end">
-            <span className={r.bandLabel}>Private</span>
+            <span className={r.bandLabel}>{flow.id === "card-swap" ? "Public Output" : "Private"}</span>
           </div>
 
           {[
@@ -127,8 +127,8 @@ export function EscrowRail() {
             { title: flow.stops[0], note: flow.stopNotes[0] },
             { title: flow.stops[1], note: flow.stopNotes[1] },
             {
-              title: flow.id === "card-swap" ? "Spending Card" : "Shared pool",
-              note: flow.id === "card-swap" ? "Updated card balance" : "Reshielded as private note",
+              title: flow.id === "card-swap" ? "Output Token Account" : "Shared pool",
+              note: flow.id === "card-swap" ? "Distinct SPL/T22 output" : "Reshielded as private note",
             },
           ].map((node, idx) => (
             <div key={idx} className={r.node} data-idx={idx} data-reached={phase >= idx ? "true" : "false"}>
@@ -141,7 +141,7 @@ export function EscrowRail() {
 
           <span
             className={`${m.chip} ${r.chip}`}
-            data-tone={phase === 0 || phase === 3 ? "sealed" : "public"}
+            data-tone={flow.id === "card-swap" ? "public" : phase === 0 || phase === 3 ? "sealed" : "public"}
             style={dockStyle(`n${phase}`)}
           >
             <span key={flow.chips[phase]} className={r.chipLabel}>

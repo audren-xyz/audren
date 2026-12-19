@@ -68,6 +68,7 @@ import {
   deriveAssetId,
   deriveDefiEphemeralRandom,
   digestEqual,
+  verifyMode3ThresholdProof,
   digestToBytes,
   encodeDefiRecBundle,
   escrowAuthPda,
@@ -971,9 +972,11 @@ if (withJupiterSwap || onlyJupiterSwap) {
 // 8. Zero-TX Mode 3 Proof Permission Verified Against Live On-Chain MaspPool + IMT
 // ---------------------------------------------------------------------------
 const finalLedger = await syncLedger();
+const liveSlotNow = BigInt(await rpc.call("getSlot", [{ commitment: "confirmed" }]));
+const slotBefore = liveSlotNow > 1n ? liveSlotNow - 1n : 1n;
 const shard1 = aliceNote1.nullifierBytes[0];
 const snapBefore = {
-  slot: 100n,
+  slot: slotBefore,
   epoch,
   forestSeq: ledgerAfterDep.pool.nextSeq,
   forestHash: computeForestSnapshotHash(ledgerAfterDep.forest.forestRoots(), ledgerAfterDep.forest.forestBasePos()),
@@ -986,7 +989,7 @@ const snapBefore = {
   ],
 };
 const snapAfter = {
-  slot: 101n,
+  slot: liveSlotNow,
   epoch,
   forestSeq: finalLedger.pool.nextSeq,
   forestHash: computeForestSnapshotHash(finalLedger.forest.forestRoots(), finalLedger.forest.forestBasePos()),
@@ -1000,7 +1003,8 @@ const snapAfter = {
 };
 const nowSec = Math.floor(Date.now() / 1000);
 const permCtrl = new WalletPermissionController();
-const permVer = new PermissionProofVerifier();
+const permVerBefore = new PermissionProofVerifier();
+const permVerAfter = new PermissionProofVerifier();
 const grant = permCtrl.approveGrant({
   cluster,
   programId,
@@ -1018,8 +1022,9 @@ const grant = permCtrl.approveGrant({
   snapshotKind: "live",
   singleUse: true,
 });
-permVer.registerGrant(grant);
-const permReq = permVer.issueRequest({ grantId: grant.grantId, snapshot: snapBefore, nowSec });
+permVerBefore.registerGrant(grant);
+permVerAfter.registerGrant(grant);
+const permReq = permVerBefore.issueRequest({ grantId: grant.grantId, snapshot: snapBefore, nowSec });
 const permAns = permCtrl.answerRequest({
   prover,
   grantId: grant.grantId,
@@ -1028,12 +1033,23 @@ const permAns = permCtrl.answerRequest({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   imt: ledgerAfterDep.imt,
   in1: fProof1,
-  expiresAtSlot: 10_000n,
+  expiresAtSlot: slotBefore + 10_000n,
   scopeId: 1,
   nowSec,
 });
 assert.equal(permAns.ok, true, "Mode 3 permission proof against pre-spend snapshot MUST generate");
-const livePostSpendCheck = permVer.verifyPresentation({
+const preSpendCheck = permVerBefore.verifyPresentation({
+  prover,
+  presentation: permAns.presentation,
+  forestRoots: ledgerAfterDep.forest.forestRoots(),
+  forestBasePos: ledgerAfterDep.forest.forestBasePos(),
+  expectedRecipient: "Audren Live E2E Verifier",
+  expectedPurpose: "Live Cluster Proof Permission Audit",
+  trustedSnapshot: snapBefore,
+  nowSec,
+});
+assert.equal(preSpendCheck.ok, true, `Pre-spend Mode 3 permission MUST verify cleanly against unspent snapshot: ${preSpendCheck.reason ?? ""}`);
+const livePostSpendCheck = permVerAfter.verifyPresentation({
   prover,
   presentation: permAns.presentation,
   forestRoots: finalLedger.forest.forestRoots(),
@@ -1043,9 +1059,35 @@ const livePostSpendCheck = permVer.verifyPresentation({
   trustedSnapshot: snapAfter,
   nowSec,
 });
-assert.equal(livePostSpendCheck.ok, false, "Post-spend Mode 3 permission MUST reject against live spent IMT!");
-record("7. Zero-TX Mode 3 Proof Permission (Post-Spend Rejection Against Live IMT)", "0-tx-offchain", {
-  detail: `live spent nullifiers=${finalLedger.spentNullifiers.length}, rejected=${livePostSpendCheck.code}`,
+assert.equal(livePostSpendCheck.ok, false, "Post-spend Mode 3 permission MUST reject against live spent snapshot!");
+assert.equal(
+  livePostSpendCheck.code,
+  "snapshot_mismatch",
+  `Expected post-spend permission presentation rejection code 'snapshot_mismatch', got '${livePostSpendCheck.code}'`,
+);
+// Also verify Mode 3 cryptographic IMT rejection directly against the post-spend IMT shard root
+// (keeping ledgerAfterDep's forest roots so verification passes the forest-root check and fails specifically on spent IMT!)
+const snapPostSpendImtOnly = {
+  ...snapBefore,
+  slot: liveSlotNow,
+  imtShards: snapAfter.imtShards,
+};
+const directPostSpendCrypto = verifyMode3ThresholdProof({
+  prover,
+  proof: permAns.presentation.proof,
+  forestRoots: ledgerAfterDep.forest.forestRoots(),
+  forestBasePos: ledgerAfterDep.forest.forestBasePos(),
+  snapshot: snapPostSpendImtOnly,
+  currentSlot: liveSlotNow,
+});
+assert.equal(directPostSpendCrypto.ok, false, "Direct Mode 3 threshold verification MUST reject spent note against live post-spend IMT!");
+assert.match(
+  String(directPostSpendCrypto.reason ?? ""),
+  /IMT|nullifier|spent|non-membership/i,
+  `Expected specific IMT post-spend rejection reason, got: ${directPostSpendCrypto.reason ?? "(none)"}`,
+);
+record("7. Zero-TX Mode 3 Proof Permission (Pre-Spend Verified + Post-Spend Snapshot & IMT Rejected)", "0-tx-offchain", {
+  detail: `live slot=${liveSlotNow.toString()}, spent nullifiers=${finalLedger.spentNullifiers.length}, preSpend=ok, permPostSpend=${livePostSpendCheck.code}, imtPostSpend=rejected`,
 });
 
 console.log("\n=== LIVE CLUSTER E2E SUMMARY ===");

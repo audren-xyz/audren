@@ -126,8 +126,9 @@ export function GatewaysExperience() {
 
   const clusterTokens = getWellKnownTokens(cluster);
   const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
-  // Runtime readiness requires >= 0.10 SOL minimum operator balance (plus buffer for concurrent in-flight proofs)
-  const suggestedStartSol = Math.max(0.1, maxConcurrentProofs * 0.04 + 0.03).toFixed(2);
+  // Peak transient rent per concurrent 2-in resumable proof: (18,293 + 48 + 128 + 4,288 + 128) * 2,575 ≈ 0.059 SOL, plus gas/ATA buffer
+  const suggestedStartSol = Math.max(0.1, maxConcurrentProofs * 0.065 + 0.05).toFixed(2);
+  const balSeqRef = useRef(0);
 
   async function copyText(id: string, text: string): Promise<boolean> {
     try {
@@ -143,6 +144,8 @@ export function GatewaysExperience() {
   }
 
   function handleGenerateKeypair() {
+    balSeqRef.current += 1;
+    setCheckingBal(false);
     const { signer, secretKey64 } = generateEd25519Signer();
     setGeneratedKey({
       publicKey: signer.publicKey,
@@ -167,22 +170,25 @@ export function GatewaysExperience() {
 
   async function handleCheckOperatorBalance() {
     if (!generatedKey) return;
+    const seq = ++balSeqRef.current;
     setCheckingBal(true);
     setOperatorBalanceError(null);
     try {
       const rpcUrl = cluster === "devnet" ? "/api/rpc/devnet" : "/api/rpc/mainnet";
       const rpc = new SolanaRpcClient(rpcUrl);
       const lamports = await rpc.getBalance(generatedKey.publicKey, "confirmed");
+      if (seq !== balSeqRef.current) return;
       if (lamports > 0n && lamports < 100_000n) {
         setOperatorBalanceSol("<0.0001");
       } else {
         setOperatorBalanceSol(formatTokenAmount(lamports, 9, 4));
       }
     } catch {
+      if (seq !== balSeqRef.current) return;
       setOperatorBalanceSol(null);
       setOperatorBalanceError("RPC balance check failed — try again in a moment.");
     } finally {
-      setCheckingBal(false);
+      if (seq === balSeqRef.current) setCheckingBal(false);
     }
   }
 
@@ -326,7 +332,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.7.1+).",
+        fix: "Deploy from audren-xyz/gateway (v1.7.4+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -449,7 +455,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>220.56 KiB raw · 78.59 KiB gzipped</span>
+                <span>222.63 KiB raw · 79.27 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -601,6 +607,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               className={cluster === c ? "btn-ink" : "btn-secondary"}
                               onClick={() => {
                                 setCluster(c);
+                                balSeqRef.current += 1;
+                                setCheckingBal(false);
                                 setOperatorBalanceSol(null);
                                 setOperatorBalanceError(null);
                                 setSelectedMints(
@@ -656,7 +664,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           >
                             <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "subsidized" ? "var(--vault)" : "var(--ink)" }}>Free / Subsidized ($0)</div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
-                              Relays compatible SPL or Token-2022 mints at $0 user fee with a {dailyCapSol || "0.25"} SOL/day safety cap.
+                              Relays compatible SPL or Token-2022 mints at $0 user fee with a per-instance {dailyCapSol || "0.25"} SOL/day safety cap (tracked in memory per Worker isolate / Node process).
                             </div>
                           </button>
                         </div>
@@ -793,7 +801,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           </label>
                         ) : (
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                            <span className={s.compareLabel}>Daily Sponsorship Cap (SOL/day)</span>
+                            <span className={s.compareLabel}>Daily Sponsorship Cap (SOL/day · per-instance)</span>
                             <input
                               name="dailyCapSol"
                               type="number"
@@ -1125,7 +1133,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                 <tbody>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/info</code></td>
-                    <td>Advertises cluster, program ID, epoch PDAs, <code>mintPolicy</code>, <code>pricingMode</code>, suite flags, and auto-ATA/page defaults.</td>
+                    <td>Advertises cluster, program ID, epoch PDAs, <code>mintPolicy</code>, <code>pricingMode</code>, <code>autoCreateAtas</code>, adaptive tx size/signer settings, concurrent slots, and active page cursors.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/health</code></td>

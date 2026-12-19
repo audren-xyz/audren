@@ -125,8 +125,11 @@ export function parseTokenAmount(uiInput: string, decimals: number): bigint {
   if (!Number.isInteger(decimals) || decimals < 0 || decimals > 18) {
     throw new RangeError(`Invalid token decimals: ${decimals}`);
   }
-  const s = uiInput.trim().replace(/,/g, "");
+  const s = uiInput.trim();
   if (!s) throw new Error("Amount is required.");
+  if (s.includes(",")) {
+    throw new Error("Use a period (.) for decimals — commas are not allowed.");
+  }
   if (!/^\d+(?:\.\d*)?$/.test(s) && !/^\.\d+$/.test(s)) {
     throw new Error(`Invalid numeric amount '${uiInput}'.`);
   }

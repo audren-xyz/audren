@@ -82,15 +82,39 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     assert.notEqual(missingWasm.headers.get("cache-control"), "public, max-age=31536000, immutable");
     assert.notEqual(missingWasm.headers.get("content-type"), "application/wasm");
 
-    // 5. /llms.txt, /llms-full.txt & /manifest.webmanifest receive canonical UTF-8 content-types
+    // 5. /llms.txt, /llms-full.txt & /manifest.webmanifest receive canonical UTF-8 content-types & CSP header
     for (const p of ["/llms.txt", "/llms-full.txt"]) {
       const r = await worker.fetch(new Request(`https://audren.xyz${p}`), env);
       assert.equal(r.status, 200);
       assert.equal(r.headers.get("content-type"), "text/plain; charset=utf-8");
+      const csp = r.headers.get("content-security-policy") ?? "";
+      assert.match(csp, /frame-ancestors 'none'/);
+      assert.match(csp, /https:\/\/static\.cloudflareinsights\.com/);
+      assert.match(csp, /http:\/\/localhost:\*/);
+      assert.match(csp, /http:\/\/127\.0\.0\.1:\*/);
     }
     const man = await worker.fetch(new Request("https://audren.xyz/manifest.webmanifest"), env);
     assert.equal(man.status, 200);
     assert.equal(man.headers.get("content-type"), "application/manifest+json; charset=utf-8");
+
+    // 6. Cross-origin requests to /api/rpc/* and /api/jupiter/* MUST be rejected with 403
+    const crossRpc = await worker.fetch(
+      new Request("https://audren.xyz/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json", origin: "https://evil.example" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+      }),
+      env,
+    );
+    assert.equal(crossRpc.status, 403);
+    const crossJup = await worker.fetch(
+      new Request("https://audren.xyz/api/jupiter/quote?inputMint=a&outputMint=b&amount=1", {
+        method: "GET",
+        headers: { origin: "https://evil.example" },
+      }),
+      env,
+    );
+    assert.equal(crossJup.status, 403);
   } finally {
     globalThis.fetch = origFetch;
   }

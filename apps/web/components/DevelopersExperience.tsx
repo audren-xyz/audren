@@ -91,24 +91,33 @@ fn main() {
     label: "Swift (iOS / macOS)",
     install: '.package(path: "../audren/packages/swift") // clone audren-xyz/audren & build audren-ffi',
     file: "Quickstart.swift",
-    code: `import AudrenSDK
+    code: `import Foundation
+import AudrenSDK
 
-let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
-print("Full address:", wallet.fullAddress)
+func quickstart(
+    masterSeedData: Data,
+    mintData: Data,
+    reclaimDestPubkey: String,
+    merchantAtaPubkey: String,
+    relayerPubkey: String
+) throws {
+    let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
+    print("Full address:", wallet.fullAddress)
 
-// Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
-let card = try audrenCardDerive(
-    programId: "${AUDREN.programId}", masterSeed: masterSeedData,
-    cardNonce: 0, assetKind: 1, mintBytes: mintData,
-    reclaimDest: reclaimDestPubkey, inactivitySlots: 216_000
-)
-let tapProof = try audrenCardSignTap(
-    programId: "${AUDREN.programId}", masterSeed: masterSeedData,
-    cardNonce: 0, assetKind: 1, mintBytes: mintData,
-    reclaimDest: reclaimDestPubkey, inactivitySlots: 216_000,
-    leafIdx: 0, recipient: merchantAtaPubkey, relayer: relayerPubkey,
-    amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16: nil
-)`,
+    // Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
+    let _ = try audrenCardDerive(
+        programId: "${AUDREN.programId}", masterSeed: masterSeedData,
+        cardNonce: 0, assetKind: 1, mintBytes: mintData,
+        reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000
+    )
+    let _ = try audrenCardSignTap(
+        programId: "${AUDREN.programId}", masterSeed: masterSeedData,
+        cardNonce: 0, assetKind: 1, mintBytes: mintData,
+        reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000,
+        leafIdx: 0, recipient: merchantAtaPubkey, relayer: relayerPubkey,
+        amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16: nil
+    )
+}`,
   },
   kotlin: {
     label: "Kotlin (Android / JVM)",
@@ -116,20 +125,29 @@ let tapProof = try audrenCardSignTap(
     file: "Quickstart.kt",
     code: `import xyz.audren.sdk.*
 
-val wallet = audrenWalletFromSeed(masterSeed)
-println("Full address: \${wallet.fullAddress}")
+fun quickstart(
+    masterSeed: ByteArray,
+    mintBytes: ByteArray,
+    reclaimDestPubkey: String,
+    merchantAtaPubkey: String,
+    relayerPubkey: String,
+) {
+    val wallet = audrenWalletFromSeed(masterSeed)
+    println("Full address: \${wallet.fullAddress}")
 
-// Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
-val card = audrenCardDerive(
-    "${AUDREN.programId}", masterSeed, 0uL, 1u,
-    mintBytes, reclaimDestPubkey, 216_000uL
-)
-val tapProof = audrenCardSignTap(
-    "${AUDREN.programId}", masterSeed, 0uL, 1u,
-    mintBytes, reclaimDestPubkey, 216_000uL,
-    0u, merchantAtaPubkey, relayerPubkey,
-    5_000_000uL, 0uL, 0u, 500_000_000uL, null
-)`,
+    // Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
+    val card = audrenCardDerive(
+        "${AUDREN.programId}", masterSeed, 0uL, 1u,
+        mintBytes, reclaimDestPubkey, 432_000uL
+    )
+    val tapProof = audrenCardSignTap(
+        "${AUDREN.programId}", masterSeed, 0uL, 1u,
+        mintBytes, reclaimDestPubkey, 432_000uL,
+        0u, merchantAtaPubkey, relayerPubkey,
+        5_000_000uL, 0uL, 0u, 500_000_000uL, null
+    )
+    check(card.cardPda.isNotEmpty() && tapProof.isNotEmpty())
+}`,
   },
   cpi: {
     label: "Solana Program CPI",
@@ -137,29 +155,27 @@ val tapProof = audrenCardSignTap(
     file: "lib.rs",
     code: `#![no_std]
 use audren_cpi::cpi::cpi_deposit_token;
+use pinocchio::{account::AccountView, cpi::Signer, error::ProgramError, Address};
 
 // Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, ~42k-72k CU)
-cpi_deposit_token(
-    audren_program_id,
-    depositor,
-    masp_pool,
-    root_history,
-    pool_config,
-    asset_vault,
-    vault_auth,
-    sys_prog,
-    user_ata,
-    vault_ata,
-    mint,
-    token_program,
-    leaf_page,
-    Some(compact_memo_page),
-    gross_amount,
-    &owner_pk_32,
-    &rho_32,
-    Some((&view_tag_3, &self_backup_55)),
-    signer_seeds,
-)?;`,
+#[allow(clippy::too_many_arguments)]
+pub fn shield_from_program(
+    audren_program_id: &Address,
+    depositor: &AccountView, masp_pool: &AccountView, root_history: &AccountView,
+    pool_config: &AccountView, asset_vault: &AccountView, vault_auth: &AccountView,
+    sys_prog: &AccountView, user_ata: &AccountView, vault_ata: &AccountView,
+    mint: &AccountView, token_program: &AccountView, leaf_page: &AccountView,
+    compact_memo_page: &AccountView, gross_amount: u64,
+    owner_pk_32: &[u8; 32], rho_32: &[u8; 32], view_tag_3: &[u8; 3], self_backup_55: &[u8; 55],
+    signer_seeds: &[Signer<'_, '_>],
+) -> Result<(), ProgramError> {
+    cpi_deposit_token(
+        audren_program_id, depositor, masp_pool, root_history, pool_config, asset_vault,
+        vault_auth, sys_prog, user_ata, vault_ata, mint, token_program, leaf_page,
+        Some(compact_memo_page), gross_amount, owner_pk_32, rho_32,
+        Some((view_tag_3, self_backup_55)), signer_seeds,
+    )
+}`,
   },
   raw: {
     label: "Raw Solana (Zero SDK)",
@@ -261,7 +277,8 @@ export function DevelopersExperience() {
               <p className={s.heroLead}>
                 Audren never locks you into an SDK or a gateway. Talk directly to the Solana program using published
                 Codama &amp; Anchor IDLs and raw transactions, invoke via zero-allocation <code>#![no_std]</code> CPI,
-                or pick any of four optional Apache-2.0 SDKs verified byte-for-byte against one test-vector suite.
+                or pick any of four optional Apache-2.0 SDKs covering private payments, shareable Claim Links
+                (<code>audb1…</code>), Everyday Spending Cards, composable DeFi escrows, and Proof Permissions.
               </p>
             </div>
             <div className={s.heroMetaStrip}>
@@ -341,44 +358,48 @@ export function DevelopersExperience() {
         <section className={s.sectionAlt}>
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Built-in DeFi &amp; wallet building blocks.</h2>
-              <p>Integrate private swaps, lending, and non-custodial gateway routing without reinventing protocol plumbing.</p>
+              <h2>Two-way Solana composability &amp; open specifications.</h2>
+              <p>
+                Compose Audren with any Solana program in both directions—outbound via isolated escrows, or inbound via{" "}
+                <code>#![no_std]</code> CPI—or bypass every SDK and talk straight to Solana from the published IDLs.
+              </p>
             </div>
             <div className={s.ledger3}>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>DeFi Routing</span>
-                <h3>Jupiter CPI + Protocol-Agnostic Escrows</h3>
+                <span className={s.cellIndex}>Outbound Escrow CPI (0x05 · 0x0D–0x0E · 0x12)</span>
+                <h3>Call Any Compatible Solana Program</h3>
                 <p className={s.cellLead}>
-                  <code>AudrenSwapRouter.fetchJupiterSwapRoute()</code> compiles executable Jupiter swap instructions
-                  automatically excluding CPI-incompatible venues, alongside quote planners for DFlow, OKX, Titan,
-                  Bedrock, bloXroute, and Kamino.
+                  Route shielded funds through a temporary one-time escrow into DEX aggregators, lending markets, yield
+                  vaults, or your own custom CPI contract with ~1.33M CU free on 2-step tickets and automatic
+                  partial-fill re-shielding. Includes a live Jupiter adapter (<code>AudrenSwapRouter</code>) plus
+                  templates for DFlow, OKX, Titan, Bedrock, bloXroute, and Kamino.
                 </p>
               </article>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>Published IDLs</span>
-                <h3>Codama v1.8 &amp; Anchor v0.31+</h3>
+                <span className={s.cellIndex}>Inbound Program CPI &amp; Zero-SDK IDLs</span>
+                <h3><code>audren-cpi</code> + Codama v1.8 &amp; Anchor</h3>
                 <p className={s.cellLead}>
-                  Download{" "}
+                  Shield Native SOL, Classic SPL, or compatible Token-2022 tokens straight from your Solana program with
+                  zero heap allocation, or build raw transactions directly from{" "}
                   <a href={`${AUDREN.githubCore}/blob/main/idl/audren.codama.json`} target="_blank" rel="noreferrer">
                     <code>audren.codama.json</code>
                   </a>{" "}
-                  or{" "}
+                  /{" "}
                   <a href={`${AUDREN.githubCore}/blob/main/idl/audren.anchor.json`} target="_blank" rel="noreferrer">
                     <code>audren.anchor.json</code>
                   </a>{" "}
-                  directly (or import <code>@audren-xyz/sdk/idl</code>) covering all 22 instructions, 16 account types,
-                  and 41 error codes.
+                  (all 22 instructions, 16 accounts, and 41 errors).
                 </p>
               </article>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>Integrator Docs &amp; AI Agents</span>
-                <h3>Costs, Guides, <code>llms.txt</code> &amp; Examples</h3>
+                <span className={s.cellIndex}>Integrator Docs, Capability Matrix &amp; AI Agents</span>
+                <h3>Guides, Costs, <code>llms.txt</code> &amp; Examples</h3>
                 <p className={s.cellLead}>
                   Read the{" "}
                   <a href={`${AUDREN.githubCore}/blob/main/docs/INTEGRATION_GUIDE.md`} target="_blank" rel="noreferrer">
-                    Integrator Guide
+                    Integrator Guide &amp; SDK Matrix
                   </a>{" "}
-                  &amp;{" "}
+                  and{" "}
                   <a href={`${AUDREN.githubCore}/blob/main/docs/COSTS_AND_ECONOMICS.md`} target="_blank" rel="noreferrer">
                     Measured Costs
                   </a>
@@ -386,7 +407,7 @@ export function DevelopersExperience() {
                   <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
                     audren-xyz/examples
                   </a>{" "}
-                  for tested Rust, TypeScript, Swift, and Kotlin starter apps.
+                  for tested Rust, TypeScript (incl. zero-SDK &amp; custom CPI), Swift, and Kotlin apps.
                 </p>
               </article>
             </div>

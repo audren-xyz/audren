@@ -2,17 +2,19 @@
 
 All figures below are empirically measured against `audren.so` in LiteSVM 0.18.3 (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`). Gateway quotes combine configured Solana fee/rent policy parameters with live or operator-configured asset prices; the `8 kB` and `12 kB` columns reflect planned Solana transaction-size proposals (`SIMD-0742` and follow-on `12 kB`).
 
-## 1. On-Chain Compute & Transaction Count
+## 1. On-Chain Compute & Protocol Transaction Count
 
-| Operation | Measured CU (`audren.so`) | TXs Today (`4 kB`) | Planned `8 kB` | Planned `12 kB` (Ed25519 / `ML-DSA-44`) | Permanent Per-Op Rent |
+The table below lists **protocol execution transactions** (as relayed by a Gateway or signed by a native keypair). When using **direct browser self-pay** without a Gateway, the web app streams proofs in `3,600 B` chunks (`0 B` inline tail so every chunk fits safely inside `4,096 B` Solana Tx v1) and adds two temporary wallet-orchestration transactions (funding a disposable session signer with a refundable temporary SOL advance—`0.070 SOL` 1-in, `0.105 SOL` 2-in, `0.095 SOL` swap or `0.125 SOL` when one-time vault/page setup is needed—and sweeping all unused SOL back afterward) so browser wallet extensions only ask for one approval instead of multiple popups (`8` transactions total for 1-in / `10` transactions for 2-in before any one-time account setup).
+
+| Operation | Measured CU (`audren.so`) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | Planned `12 kB` (Ed25519 / `ML-DSA-44`) | Permanent Per-Op Rent |
 |---|---:|---:|---:|---:|---|
-| `0x03 DepositMasp` (0-hash / 1-hash `O(1)`) | `41,822` / `71,940 CU` | `1` | `1` | `1` | Amortized `LeafPage` + `CompactMemoPage` (~`0.00024 SOL`) |
-| `0x0F CardPay` (1,024-tap WOTS+) | `48,364 CU` | `1` | `1` | `1` | **`0 lamports`** (`$0` permanent rent!) |
-| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,231,472–1,257,516 CU` | `5` | `2` | `2` | **`$0` nullifier PDA rent**; amortized page rent (~`0.00024 SOL` repeat / `~0.008 SOL` w/ first-contact X-Wing) |
-| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `~1,164k` · TX B `~819k–850k CU` | `7` | `5` | `4–5` | Same amortized page rent (`ProofBuf` + `ProofState` 100% refunded!) |
-| `0x0D` + `0x0E` Heavy-DeFi Ticket | `~1,235k–1,258k` + `66.8k–72.6k CU` (`~1.33M CU` free for DEX!) | `6` | `3` | `3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
-| `0x11 CardReclaim` (`576 B` cold-seed) | `~45,000 CU` | `1` | `1` | `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
-| `0x16 PinCheckpoint` (permissionless) | `~5,363 CU` | `1` | `1` | `1` | **`0 lamports`** (in-place ring overwrite) |
+| `0x03 DepositMasp` (0-hash / 1-hash `O(1)`) | `41,822` / `71,940 CU` | `1` | `1` / `1` | `1` / `1` | Amortized `LeafPage` + `CompactMemoPage` (~`0.00024 SOL`) |
+| `0x0F CardPay` (1,024-tap WOTS+) | `48,364 CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (`$0` permanent rent!) |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, worst-case `act_d = 30`) | `1,231,472–1,257,516 CU` | `5` | `2` / `4` | `2` / `2` | **`$0` nullifier PDA rent**; default 1-in/2-out amortized page rent at `2,575 lpb` (`~0.00059 SOL` / `590,322` lamports repeat Contact Channel vs `~0.00355 SOL` / `3,552,859` lamports first-contact X-Wing = **`83.38%`** reduction) |
+| `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, 2-in merge/pay, `2× act_d = 30`) | TX A `~1,164k` · TX B `~819k–850k CU` | `7` | `5` / `7` | `4` / `5` | Same amortized page rent (`ProofBuf` + `ProofState` 100% refunded!) |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket | `~1,235k–1,258k` + `66.8k–72.6k CU` (`~1.33M CU` free for router!) | `6` | `3` / `5` | `3` / `3` | `DefiTicket` (`480 B`) refunded on settle/timeout |
+| `0x11 CardReclaim` (`576 B` cold-seed) | `~45,000 CU` | `1` | `1` / `1` | `1` / `1` | Returns remaining balance & excess rent (leaves `16 B` `AUDRCDCL` tombstone) |
+| `0x16 PinCheckpoint` (permissionless) | `~5,363 CU` | `1` | `1` / `1` | `1` / `1` | **`0 lamports`** (in-place ring overwrite) |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | Off-chain (`0` on-chain CU) | **`0`** | **`0`** | **`0`** | **`0 lamports`** |
 
 ## 2. Why Nullifier Rent Is `$0` Per Spend

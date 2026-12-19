@@ -166,7 +166,7 @@ export function AttackSimulator() {
               </p>
             </>
           ) : (
-            <span className={h.verdictWait}>Evaluating transaction checks…</span>
+            <span className={h.verdictWaiting}>Evaluating transaction checks…</span>
           )}
         </div>
       </div>

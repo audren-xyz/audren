@@ -17,7 +17,7 @@ export function SiteFooter({ current }: { current?: NavSection }) {
             <span className="brand-name">Audren</span>
           </Link>
           <p className="footer-tagline">
-            Open-source private payments, Spending Cards, DeFi swaps, and scoped balance proofs on Solana.
+            Open-source private payments, Claim Links, Spending Cards, composable DeFi, and scoped balance proofs on Solana.
           </p>
           <span className="footer-program-link mono">
             v{AUDREN.version} · {shortHash(AUDREN.programId, 8, 6)}
@@ -29,7 +29,9 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <Link href="/demo/" aria-current={current === "demo" ? "page" : undefined}>
             Open App &amp; Sandbox
           </Link>
+          <Link href="/demo/?tab=links">Claim Links</Link>
           <Link href="/demo/?tab=card">Everyday Spending Card</Link>
+          <Link href="/demo/?tab=defi">Private DeFi</Link>
           <Link href="/demo/?mode=permissions" aria-current={current === "permissions" ? "page" : undefined}>
             Proof Permissions
           </Link>

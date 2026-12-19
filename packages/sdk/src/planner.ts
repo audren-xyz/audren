@@ -37,8 +37,10 @@ export function selectSpendableNotes(
   notes: readonly RecoveredNote[],
   assetId: AssetIdKb,
   targetAtomic: bigint,
+  opts?: { maxInputs?: 1 | 2 },
 ): NoteSelectionResult {
   if (targetAtomic <= 0n) throw new RangeError("targetAtomic must be strictly positive");
+  const maxInputs = opts?.maxInputs ?? 2;
   const eligible = notes
     .filter((n) => n.amount > 0n && n.assetId[0] === assetId[0] && n.assetId[1] === assetId[1])
     .slice()
@@ -53,12 +55,14 @@ export function selectSpendableNotes(
       return { ok: true, selected: [n], totalSelected: n.amount, change: 0n, exactMatch: true };
     }
   }
-  // 2. Exact two-note match (zero change).
-  for (let i = 0; i < eligible.length; i++) {
-    for (let j = i + 1; j < eligible.length; j++) {
-      const sum = eligible[i].amount + eligible[j].amount;
-      if (sum === targetAtomic) {
-        return { ok: true, selected: [eligible[j], eligible[i]], totalSelected: sum, change: 0n, exactMatch: true };
+  if (maxInputs >= 2) {
+    // 2. Exact two-note match (zero change).
+    for (let i = 0; i < eligible.length; i++) {
+      for (let j = i + 1; j < eligible.length; j++) {
+        const sum = eligible[i].amount + eligible[j].amount;
+        if (sum === targetAtomic) {
+          return { ok: true, selected: [eligible[j], eligible[i]], totalSelected: sum, change: 0n, exactMatch: true };
+        }
       }
     }
   }
@@ -68,29 +72,35 @@ export function selectSpendableNotes(
       return { ok: true, selected: [n], totalSelected: n.amount, change: n.amount - targetAtomic, exactMatch: false };
     }
   }
-  // 4. Optimal 2-note pair with smallest surplus > targetAtomic (`SUITE_2IN_UNION` 2-stage resumable).
-  let bestPair: [RecoveredNote, RecoveredNote] | null = null;
-  let bestSum = 0n;
-  for (let i = 0; i < eligible.length; i++) {
-    for (let j = i + 1; j < eligible.length; j++) {
-      const sum = eligible[i].amount + eligible[j].amount;
-      if (sum > targetAtomic && (bestPair === null || sum < bestSum)) {
-        bestPair = [eligible[j], eligible[i]];
-        bestSum = sum;
+  if (maxInputs >= 2) {
+    // 4. Optimal 2-note pair with smallest surplus > targetAtomic (`SUITE_2IN_UNION` 2-stage resumable).
+    let bestPair: [RecoveredNote, RecoveredNote] | null = null;
+    let bestSum = 0n;
+    for (let i = 0; i < eligible.length; i++) {
+      for (let j = i + 1; j < eligible.length; j++) {
+        const sum = eligible[i].amount + eligible[j].amount;
+        if (sum > targetAtomic && (bestPair === null || sum < bestSum)) {
+          bestPair = [eligible[j], eligible[i]];
+          bestSum = sum;
+        }
       }
     }
-  }
-  if (bestPair) {
-    return { ok: true, selected: bestPair, totalSelected: bestSum, change: bestSum - targetAtomic, exactMatch: false };
+    if (bestPair) {
+      return { ok: true, selected: bestPair, totalSelected: bestSum, change: bestSum - targetAtomic, exactMatch: false };
+    }
   }
 
   const maxTwoNoteAmount =
-    eligible.length >= 2
-      ? eligible[eligible.length - 1].amount + eligible[eligible.length - 2].amount
-      : eligible.length === 1
-        ? eligible[0].amount
-        : 0n;
-  const needsConsolidation = totalBalance >= targetAtomic && eligible.length >= 3;
+    maxInputs === 1
+      ? eligible.length >= 1
+        ? eligible[eligible.length - 1].amount
+        : 0n
+      : eligible.length >= 2
+        ? eligible[eligible.length - 1].amount + eligible[eligible.length - 2].amount
+        : eligible.length === 1
+          ? eligible[0].amount
+          : 0n;
+  const needsConsolidation = totalBalance >= targetAtomic && eligible.length >= (maxInputs === 1 ? 2 : 3);
   return {
     ok: false,
     needsConsolidation,
@@ -207,7 +217,7 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.BadProofLen: return "Proof length or ProofBuf size mismatch.";
     case AUDREN_ERROR.BadSuite: return "Unknown SmallWood+GKR proof suite ID.";
     case AUDREN_ERROR.BadTokenAccount: return "Token account mint, owner, or program mismatch.";
-    case AUDREN_ERROR.ForbiddenToken2022Ext: return "This Token-2022 mint carries a forbidden extension (PermanentDelegate, NonTransferable, or DefaultFrozen) and cannot be shielded.";
+    case AUDREN_ERROR.ForbiddenToken2022Ext: return "This Token-2022 mint carries an extension outside Audren's 3-extension allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata) and cannot be shielded.";
     case AUDREN_ERROR.UnderCredit: return "Net token amount credited after transfer fee did not match expected credit.";
     case AUDREN_ERROR.OutflowCapExceeded: return "This withdrawal exceeds the asset's VaultGuard single-tx or rolling window safety cap.";
     case AUDREN_ERROR.SlippageExceeded: return "DeFi swap output fell below your signed minOut slippage floor — transaction safely reverted.";

@@ -11,7 +11,7 @@ const CU_ROWS = [
   { name: "0x16 PinCheckpoint (CheckpointRing Snapshot)", cu: "~5.4k CU", pct: 0.4, note: "6-slot active-peaks ring · defeats deposit-burst RootHistory eviction" },
   { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "42k–72k CU", pct: 5.1, note: "Single tx today & w/ ML-DSA-44 · 889M pool" },
   { name: "0x0F CardPay (WOTS+ 1,024-Tap)", cu: "46k–57k CU", pct: 4.1, note: "Single tx · ~96% free · SOL, SPL & Token-2022 · $0 nullifier rent" },
-  { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for Jupiter/Kamino CPI" },
+  { name: "0x12 CardSwap (WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "Single tx · ~1.34M CU free for any compatible Solana DEX/CPI route" },
   { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "67k–73k CU", pct: 5.2, note: "~1.33M CU free for multi-hop DeFi routes" },
   { name: "0x14 FinishResumableSpend (2-in TX B · 2× Depth-30 IMT)", cu: "846k CU", pct: 60.4, note: "554k CU headroom · closes ProofState & ProofBuf (100% rent refund)" },
   { name: "0x13 StartResumableSpend (2-in TX A · SUITE_2IN_UNION)", cu: "1,157k CU", pct: 82.6, note: "243k CU headroom · zero-conjecture 18.3 KB proof" },
@@ -77,10 +77,12 @@ export function ArchitectureExperience() {
               defeats single-slot deposit-burst eviction. Every spend appends its nullifier(s) to a lazy-auto-init
               sequential <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to
               rebuild all 256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
-              The escalation-only <code>guardian</code> is strictly capped at <code>PAUSE_SOFT (1)</code> (which blocks new private
+              The escalation-only <code>guardian</code> is strictly capped at instant <code>PAUSE_SOFT (1)</code> (which blocks new private
               mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
-              per-asset dual-cap <code>VaultGuard</code> limits); only authority can set <code>PAUSE_HARD (2)</code> or
-              unpause, and authority/parameter changes enforce a timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
+              per-asset dual-cap <code>VaultGuard</code> limits); Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, while unpausing
+              and authority/parameter changes enforce the timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
+              Token-2022 mints pass a strict 3-extension allowlist (<code>TransferFeeConfig</code>, <code>MetadataPointer</code>,{" "}
+              <code>TokenMetadata</code>).
             </p>
           </div>
         </section>

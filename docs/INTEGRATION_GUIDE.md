@@ -1,10 +1,25 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.15.1`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.15.4`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.15.1`)
+## 0. SDK & Integration Capability Matrix
+
+| Surface / Capability | Status | Transport / Scope |
+|---|---|---|
+| TypeScript `@audren-xyz/sdk@1.15.4` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), WASM prover (`/prover`, `/worker`), all 22 ix builders, Claim Links, Cards, Permissions, Gateway client |
+| Rust `audren-client` | **Native SDK** | Native prover, wallet recovery, 3-tier keys, Spending Cards, DeFi escrow ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
+| `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
+| Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, Cards, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
+| Raw Solana + Codama/Anchor IDLs | **Zero-SDK Protocol Path** | Direct RPC + PDA derivation + wire encoding for any instruction (see Section 9; private spends require a compatible prover) |
+| Private DeFi Escrow (`0x05`, `0x0D`/`0x0E`, `0x12`) | **General Protocol Primitive** | Works with any escrow-compatible SPL/Token-2022 Solana program, aggregator, DEX, or vault (Native SOL wraps to WSOL) |
+| `AudrenSwapRouter` (TypeScript) | **Executable Integration (Jupiter) + Quote URL Builders** | Live route fetch & account normalization for Jupiter; quote URL builders for 6 venues (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) |
+| `KaminoPrivateClient` (TypeScript) | **Planning Helper** | Deterministic deposit/escrow planning helper for vault integrations (pair with your target vault's instruction accounts) |
+
+---
+
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.15.4`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -105,20 +120,46 @@ For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk
 
 ---
 
-## 5. Private DeFi CPI (`0x05` 1-Step & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket)
+## 5. Composable Private DeFi CPI (`0x05` 1-Step & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket)
 
-Use `AudrenSwapRouter` (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) for executable DEX routing or the `KaminoPrivateClient` planning helper (`planPrivateVaultDeposit`) alongside:
+Audren's outbound escrow CPI is **protocol-neutral** — your application chooses any escrow-compatible Solana program, DEX, aggregator, or vault (SPL or compatible Token-2022; wrap Native SOL to WSOL before invoking token escrows):
 - **`0x0D OpenDefiEscrow`** (TX 1: verifies ZK proof with `256 KiB` heap frame, locks ephemeral `audren_esca` PDA + `146 B` `DefiRecBundle` cold recovery)
-- **`0x0E SettleDefiEscrow`** (TX 2: executes router CPI with **`~1.33M CU` free** for up to `64` router accounts, re-shields swap output + any leftover input privately with zero dust — or call `mode=1` permissionlessly after `expirySlot` for a full private refund!).
+- **`0x0E SettleDefiEscrow`** (TX 2: executes your chosen router/program CPI with **`~1.33M CU` free** for up to `64` router accounts, re-shields swap output + any leftover input privately with zero dust — or call `mode=1` permissionlessly after `expirySlot` to refund unspent escrow balance back into your Vault).
+
+In TypeScript, `AudrenSwapRouter` provides a live executable route adapter for Jupiter alongside quote URL builders for 6 venues (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`), and `KaminoPrivateClient` provides a vault planning helper (`planPrivateVaultDeposit`). In Rust, `audren-client` exposes the raw `0x05` / `0x0D` / `0x0E` instruction builders directly for any custom program.
 
 ---
 
-## 6. Zero-TX Proof Permissions (`audren-permission/v2`)
+## 6. Portable Bearer Claim Links (`audb1…`)
 
-Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions** without ever exposing your spending key or permanent viewing key.
+Fund a private bearer note that anyone with the link can claim directly into their own shielded Vault (Native SOL, Classic SPL, or compatible Token-2022):
+- **Create:** `const created = createBearerClaimLink(mint)` derives an independent bearer wallet (`created.link` = `audb1…`); fund it via `sealBearerFundingMemo(created.wallet, amount, assetId)` attached to `0x04 SpendMasp` or `0x14 FinishResumableSpend` (`55 B` compact memo). Because the bearer seed is independent of the sender's wallet seed, persist `created.link` before broadcasting!
+- **Inspect & Redeem:** `inspectBearerClaimLink(linkOrUrl, ledger)` recovers all unspent bearer notes via direct `gMA` sync; spend them into the recipient's Vault using `created.wallet` via Gateway or direct self-pay.
 
 ---
 
-## 7. On-Chain Program CPI (`#![no_std]` `audren-cpi`)
+## 7. Zero-TX Proof Permissions (`audren-permission/v2`)
 
-Solana programs can invoke `cpi_deposit_sol` and `cpi_deposit_token` directly from `#![no_std]` Pinocchio programs via `crates/audren-cpi` (plus pure `--no-default-features` wire encoders for `DepositMasp`, `RegisterAssetVault`, `InitLeafPage`, `InitCompactMemoPage`, `InitCiphertextPage`, and `InitSpendingCard`, verified E2E via `tests/mock-cpi-caller/`). See [`audren-xyz/examples`](https://github.com/audren-xyz/examples) for full runnable Rust, TypeScript, Swift, and Kotlin projects.
+Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions** without ever exposing your spending key or permanent viewing key.
+
+---
+
+## 8. On-Chain Program CPI (`#![no_std]` `audren-cpi`)
+
+Solana programs can invoke `cpi_deposit_sol` and `cpi_deposit_token` directly from `#![no_std]` Pinocchio programs via `crates/audren-cpi` (passing either both memo payload and memo page, or neither — incomplete memo args fail closed with `InvalidArgument`), plus pure `--no-default-features` wire encoders for `DepositMasp`, `RegisterAssetVault`, `InitLeafPage`, `InitCompactMemoPage`, and `InitCiphertextPage`, verified E2E via `tests/mock-cpi-caller/`.
+
+---
+
+## 9. Zero-SDK Raw Solana Integration (Direct RPC + Published IDLs)
+
+You do **not** need `@audren-xyz/sdk`, `audren-client`, or any Gateway to talk to `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`:
+
+1. **Read live pool state over standard Solana RPC:** Fetch `PoolConfig` (`["audren_cfg", epoch_u32_le]`), `MaspPool` (`["audren_masp", epoch_u32_le]`, reading `next_seq` at byte offset `16..20` and `nf_count` at `32..36`), and sequential pages (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`) via `getMultipleAccounts`.
+2. **Derive canonical PDAs:** All 19 `audren_*` seeds are declared in `idl/audren.codama.json` and `crates/audren-core/src/lib.rs`.
+3. **Construct instruction data & conditional account lists:**
+   - Every instruction starts with its 1-byte tag (`0x01..=0x16`), followed by little-endian fields (variable-length tails for memos, proofs, and router CPI payloads).
+   - **Conditional account ordering (`0x03 DepositMasp`):** The base IDL account list shows Native SOL (`depositor`, `maspPool`, `rootHist`, `poolConfig` [writable if attaching a memo/mail], `assetVault`, `vaultAuth` [writable for SOL], `systemProgram`, `leafPage`, `[compactMemoPage]`, `[ciphertextPage]`, `[depositAttester]`). For **SPL / Token-2022 (`asset_kind = 1` or `2`)**, insert the 4 token accounts immediately after `systemProgram` and before `leafPage`: `[userAta (writable), vaultAta (writable), mint (readonly), tokenProgram]`.
+   - **Mandatory `256 KiB` heap frame:** Any transaction calling `0x04`, `0x05`, `0x0D`, `0x13`, or `0x14` MUST request `heapSize = 262_144` bytes (via `ComputeBudget::RequestHeapFrame` or Tx v1 `config.heapSize`).
+4. **Sign, submit & recover:** Submit with any Solana RPC client (`@solana/kit`, `@solana/web3.js`, `solana-client`, or raw JSON-RPC). Private spend instructions (`0x04`/`0x05`/`0x0D`/`0x13`/`0x14`) additionally require a compatible SmallWood+GKR prover (`audren_prover.wasm` or native `audren-prover`).
+
+See [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (`raw-zero-sdk.mjs` plus Rust, TypeScript, Swift, and Kotlin examples) for runnable code.

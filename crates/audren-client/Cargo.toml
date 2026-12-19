@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Audren Rust SDK: Zero-indexer gMA sync over O(1) 889M-note Redundant Forest & Depth-30 IMT, SmallWood+GKR prover, Hybrid X-Wing & 44 B Contact Channels, 1,024-tap WOTS+ Spending Cards, Mode 1/2/3 Proof Permissions, and Solana instruction builders."
+description = "Audren Rust SDK: Zero-indexer gMA sync over O(1) 889M-note Redundant Forest & Depth-30 IMT, SmallWood+GKR prover, Hybrid X-Wing & 55 B Contact Channels, 1,024-tap WOTS+ Spending Cards, Mode 1/2/3 Proof Permissions, and Solana instruction builders."
 
 [dependencies]
 audren-core = { path = "../audren-core" }

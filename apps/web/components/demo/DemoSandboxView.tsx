@@ -208,8 +208,13 @@ export function DemoSandboxView(props: {
         </div>
 
         {proofErr && (
-          <div style={{ color: "var(--vermilion)", fontSize: 13 }}>
-            <XCircle size={14} style={{ display: "inline", verticalAlign: "text-bottom" }} /> {proofErr}
+          <div style={{ color: "var(--vermilion)", fontSize: 13, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+            <span>
+              <XCircle size={14} style={{ display: "inline", verticalAlign: "text-bottom" }} /> {proofErr}
+            </span>
+            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "5px 10px" }} onClick={() => void handleRunSandboxProof()}>
+              Retry
+            </button>
           </div>
         )}
 

@@ -5,7 +5,7 @@ import { buildPageMetadata } from "@/lib/metadata";
 export const metadata = buildPageMetadata({
   title: "App & Sandbox",
   description:
-    "Shield any SOL, SPL, or Token-2022 asset on Solana, send privately, use an Everyday Spending Card, swap through Jupiter, share scoped balance proofs, or try the local browser sandbox.",
+    "Shield any compatible SOL, SPL, or Token-2022 asset on Solana, send privately, share Claim Links, use an Everyday Spending Card, run private DeFi swaps, share scoped balance proofs, or try the local browser sandbox.",
   path: "/demo/",
   keywords: ["Audren app", "Solana private wallet", "Solana Spending Card", "Proof Permissions", "WASM sandbox"],
 });

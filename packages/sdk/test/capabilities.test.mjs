@@ -427,3 +427,117 @@ test("Bearer claim links & self-splits funded via 0x04/0x14 bobCh55 (MEMO_FLAG.C
   assert.equal(fvkRec.unspent.length, 1);
   assert.equal(fvkRec.unspent[0].amount, 750_000n);
 });
+
+test("Regressions H7/M4/M5: discoverPoolMints 288 B layout + RPC error propagation, strict comma rejection, and maxInputs: 1 swap note selection", async () => {
+  const { ASSET_VAULT_SIZE, MAGIC, SolanaRpcClient, parseAssetVault, pubkeyBytes, base58Encode } = await import("../dist/index.js");
+
+  // M4: parseTokenAmount rejects European decimal commas instead of multiplying by 100
+  assert.throws(() => parseTokenAmount("0,01", 6), /commas are not allowed/i);
+  assert.throws(() => parseTokenAmount("1,000.50", 6), /commas are not allowed/i);
+  assert.equal(parseTokenAmount("0.01", 6), 10_000n);
+
+  // M5: selectSpendableNotes({ maxInputs: 1 }) picks smallest adequate single note without forcing consolidation
+  const asset = deriveAssetId(USDC_MINT);
+  const mk = (pos, amount) => ({ globalPos: pos, amount, assetId: asset, rho: new Uint32Array(8), cm: new Uint32Array(8), source: "self_backup" });
+  const swapNotes = [mk(0, 3n), mk(1, 4n), mk(2, 10n)];
+  const twoInDefault = selectSpendableNotes(swapNotes, asset, 7n);
+  assert.equal(twoInDefault.ok, true);
+  assert.equal(twoInDefault.selected.length, 2);
+  const oneInSwap = selectSpendableNotes(swapNotes, asset, 7n, { maxInputs: 1 });
+  assert.equal(oneInSwap.ok, true);
+  assert.equal(oneInSwap.selected.length, 1);
+  assert.equal(oneInSwap.selected[0].amount, 10n);
+  assert.equal(oneInSwap.change, 3n);
+
+  // H7: discoverPoolMints filters ASSET_VAULT_SIZE (288 B), matches parseAssetVault() on canonical AUDRVLT1, and propagates RPC errors
+  assert.equal(ASSET_VAULT_SIZE, 288);
+  const vaultBytes = new Uint8Array(ASSET_VAULT_SIZE);
+  vaultBytes.set(utf8(MAGIC.VAULT), 0);
+  const dv = new DataView(vaultBytes.buffer);
+  dv.setUint32(8, 0, true); // epoch 0
+  dv.setUint32(12, asset[0], true);
+  dv.setUint32(16, asset[1], true);
+  vaultBytes[20] = ASSET_KIND.SPL_TOKEN;
+  vaultBytes[21] = 6;
+  vaultBytes.set(pubkeyBytes(USDC_MINT), 32);
+  vaultBytes.set(pubkeyBytes(SPL_TOKEN_PROGRAM_ID), 64);
+  vaultBytes.set(pubkeyBytes(DEFAULT_PROGRAM_ID), 96);
+  dv.setBigUint64(128, 1_000_000n, true);
+  const parsedVault = parseAssetVault(vaultBytes);
+  assert.equal(parsedVault.mintKey, USDC_MINT);
+
+  let seenDataSize = null;
+  const okRpc = new SolanaRpcClient("https://rpc.example", async (_url, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}"));
+    assert.equal(body.method, "getProgramAccounts");
+    seenDataSize = body.params[1]?.filters?.[0]?.dataSize;
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: body.id,
+        result: [{ pubkey: base58Encode(new Uint8Array(32).fill(7)), account: { owner: DEFAULT_PROGRAM_ID, data: [Buffer.from(vaultBytes).toString("base64"), "base64"] } }],
+      }),
+      { status: 200 },
+    );
+  });
+  const found = await okRpc.discoverPoolMints(DEFAULT_PROGRAM_ID, [], 0);
+  assert.equal(seenDataSize, 288);
+  assert.equal(found.poolAccounts.length, 1);
+  assert.equal(found.poolAccounts[0].mint, USDC_MINT);
+  assert.equal(found.poolAccounts[0].tokenProgram, SPL_TOKEN_PROGRAM_ID);
+  assert.ok(found.mints.includes(USDC_MINT));
+  assert.ok(found.classicSplMints.includes(USDC_MINT));
+
+  const errRpc = new SolanaRpcClient("https://rpc.example", async () => new Response("upstream down", { status: 503 }));
+  await assert.rejects(() => errRpc.discoverPoolMints(DEFAULT_PROGRAM_ID, [], 0), /503/);
+});
+
+test("Regressions Pass-2 (H15 + M2): DeFi ix builders reject SUITE_2IN_UNION and waitForOperation retains last non-null status across 404s", async () => {
+  const { AudrenGatewayClient, ixExecViaEscrowMasp, ixOpenDefiEscrow, SUITE_2IN_UNION } = await import("../dist/index.js");
+  const dummyPk = DEFAULT_PROGRAM_ID;
+  const dummyAsset = deriveAssetId(USDC_MINT);
+  const z32 = new Uint8Array(32);
+
+  // H15: Both frozen DeFi entry points require SUITE_1IN_UNION
+  assert.throws(
+    () =>
+      ixOpenDefiEscrow({
+        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0,
+        nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+        expirySlot: 100n, refundLeftover: true, nRouter: 1, srcAssetId: dummyAsset, srcMint: USDC_MINT,
+        srcTokProg: SPL_TOKEN_PROGRAM_ID, escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset,
+        routerProg: dummyPk, routerIxHash: z32, routerAccsHash: z32, recBundle: new Uint8Array(146),
+        proofInline: new Uint8Array(0),
+      }),
+    /SUITE_1IN_UNION/,
+  );
+  assert.throws(
+    () =>
+      ixExecViaEscrowMasp({
+        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0,
+        nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+        refundLeftover: true, srcAssetId: dummyAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset, dstMint: WSOL_MINT,
+        dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: dummyPk, routerAccs: [], routerIxData: new Uint8Array(0),
+        recBundle: new Uint8Array(146), memoPage1: 0, proofInline: new Uint8Array(0),
+      }),
+    /SUITE_1IN_UNION/,
+  );
+
+  // M2: waitForOperation preserves last non-null observation if subsequent polls hit 404 on a cold isolate
+  let calls = 0;
+  const gw = new AudrenGatewayClient("https://gw.example", {
+    fetch: async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(
+          JSON.stringify({ ok: true, operationId: "op1", kind: "spend", status: "submitted", signatures: ["sig1"], createdAtMs: 1, updatedAtMs: 1 }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ error: "NOT_FOUND", message: "missing" }), { status: 404 });
+    },
+  });
+  const obs = await gw.waitForOperation("op1", { timeoutMs: 50, pollMs: 15 });
+  assert.ok(obs && obs.status === "submitted" && obs.signatures[0] === "sig1", "Must retain submitted observation across 404s");
+});

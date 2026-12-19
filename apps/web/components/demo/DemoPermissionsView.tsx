@@ -11,11 +11,13 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  AudrenLedgerState,
   AudrenWallet,
   ImtClient,
   PermissionProofVerifier,
   RedundantForestClient,
   SolanaRpcClient,
+  USDC_MINT,
   WalletPermissionController,
   WSOL_MINT,
   computeForestSnapshotHash,
@@ -27,10 +29,10 @@ import {
   hashNullifier,
   parseTokenAmount,
   selectSpendableNotes,
+  sha256Slices,
   shortMintLabel,
   verifyPaymentReceipt,
   type AudrenInputWitness,
-  type AudrenLedgerState,
   type DigestKb,
   type PermissionSnapshot,
   type PermissionedHoldingsProof,
@@ -38,7 +40,7 @@ import {
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { AUDREN } from "@/lib/protocol";
-import { parseStrictWebAmount } from "@/lib/withdrawal-plan";
+import { defaultFullExitTarget, parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import {
   NATIVE_SOL_ASSET_KEY,
   assetIdForToken,
@@ -134,6 +136,13 @@ const SAMPLE_PRESETS: Record<
   },
 };
 
+function formatThresholdDisplay(amount: bigint, decimals: number, symbol: string): string {
+  if (symbol === "SOL" && amount > 0n && amount < 10_000n) {
+    return `${amount.toString()} lamport${amount === 1n ? "" : "s"}`;
+  }
+  return `${formatTokenAmount(amount, decimals, decimals)} ${symbol}`;
+}
+
 const INPUT_STYLE = {
   padding: "9px 11px",
   border: "1px solid var(--rule)",
@@ -224,11 +233,20 @@ export function DemoPermissionsView(props: {
   const [activeResult, setActiveResult] = useState<ActivePermissionDemo | null>(null);
   const [receiptResult, setReceiptResult] = useState<{ ok: boolean; detail: string } | null>(null);
 
-  // Smart default: if the user has live shielded balance in the active asset and has not typed a custom threshold yet,
-  // preserve full decimal precision so even 1-lamport Vault holdings work cleanly on the first click.
+  // M10: Default to the maximum currently 2-note provable amount (not total across 3+ notes)
+  // so 3-note vaults never fail immediately or fall back silently to a synthetic sample.
+  const maxProvableLive = useMemo(() => {
+    if (!activeAsset) return 0n;
+    const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
+    const matching = shieldedNotes.filter(
+      (n) => n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1],
+    );
+    return defaultFullExitTarget(matching) ?? 0n;
+  }, [activeAsset, shieldedNotes]);
+
   const effectiveThresholdInput =
-    !thresholdDirty && activeAsset && activeAsset.shieldedBalance > 0n
-      ? formatTokenAmount(activeAsset.shieldedBalance, activeAsset.decimals, activeAsset.decimals)
+    !thresholdDirty && activeAsset && maxProvableLive > 0n
+      ? formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals)
       : minThresholdInput;
 
   // Determine whether the user's LIVE shielded Vault covers the requested threshold!
@@ -242,14 +260,23 @@ export function DemoPermissionsView(props: {
     }
   }, [activeAsset, effectiveThresholdInput]);
 
-  const liveEligibleSelection = useMemo(() => {
+  const liveSelectionResult = useMemo(() => {
     if (!activeAsset || !wallet || !ledger || parsedThreshold <= 0n) return null;
     const aid = assetIdForToken(activeAsset.mint, activeAsset.isNativeSol);
-    const sel = selectSpendableNotes(shieldedNotes, aid, parsedThreshold);
-    return sel.ok ? sel : null;
+    return selectSpendableNotes(shieldedNotes, aid, parsedThreshold);
   }, [activeAsset, wallet, ledger, parsedThreshold, shieldedNotes]);
 
+  const liveEligibleSelection = liveSelectionResult?.ok ? liveSelectionResult : null;
+  const needsNoteConsolidation = Boolean(
+    activeAsset &&
+      parsedThreshold > 0n &&
+      parsedThreshold <= activeAsset.shieldedBalance &&
+      liveSelectionResult &&
+      !liveSelectionResult.ok &&
+      liveSelectionResult.needsConsolidation,
+  );
   const isLiveBacked = Boolean(liveEligibleSelection);
+  const effectiveCadencePreset: CadencePreset = durationPreset === "once" ? "once" : cadencePreset;
 
   async function handleAddCustomPermissionMint() {
     const m = customMintInput.trim();
@@ -324,17 +351,13 @@ export function DemoPermissionsView(props: {
                 : durationPreset === "scheduled"
                   ? nowSec + 8 * 86_400
                   : null;
-      const cadenceSec = cadencePreset === "daily" ? 86_400 : 0;
-      const maxUses = durationPreset === "once" || cadencePreset === "once" ? 1 : cadencePreset === "max3" ? 3 : null;
+      const cadenceSec = effectiveCadencePreset === "daily" ? 86_400 : 0;
+      const maxUses = durationPreset === "once" || effectiveCadencePreset === "once" ? 1 : effectiveCadencePreset === "max3" ? 3 : null;
       const proofTtlSec = ttlPreset === "60s" ? 60 : ttlPreset === "5m" ? 300 : 3600;
 
-      // Choose LIVE shielded vault notes if available & sufficient; otherwise clearly construct an OFFLINE SYNTHETIC FIXTURE!
+      // M11: When proving live holdings, refresh ledger state and chain slot together so roots,
+      // IMT shards, and slot come from one consistent live snapshot.
       const aid = assetIdForToken(targetAsset.mint, targetAsset.isNativeSol);
-      const liveSel =
-        !overrideOpts?.forceSynthetic && wallet && ledger
-          ? selectSpendableNotes(shieldedNotes, aid, minAmount)
-          : null;
-
       let sourceLabel: "live_vault" | "synthetic_fixture" = "synthetic_fixture";
       let sourceDetail = "";
       let forestRoots: DigestKb[];
@@ -345,21 +368,38 @@ export function DemoPermissionsView(props: {
       let slot = 480_000_000n;
       let forestSeq = 1;
 
-      if (liveSel && liveSel.ok && wallet && ledger) {
-        const liveSlot = await rpc.getSlot("confirmed");
+      if (!overrideOpts?.forceSynthetic && wallet && ledger) {
+        const [freshLedger, liveSlot] = await Promise.all([
+          AudrenLedgerState.syncFromRpc(rpc, {
+            programId: AUDREN.programId,
+            epoch: 0,
+            commitment: "confirmed",
+            verifyTouchedShards: true,
+          }),
+          rpc.getSlot("confirmed"),
+        ]);
+        const freshRec = wallet.recoverFromLedger(freshLedger);
+        const liveSel = selectSpendableNotes(freshRec.unspent, aid, minAmount);
+        if (!liveSel.ok) {
+          throw new Error(
+            liveSel.needsConsolidation
+              ? `Your live ${targetAsset.symbol} balance spans 3+ notes. Lower the threshold to at most the top 2 notes, or combine notes in Private Send first.`
+              : `Your live Vault holds less than ${formatThresholdDisplay(minAmount, targetAsset.decimals, targetAsset.symbol)}. Lower the threshold or click "Try sample proof" instead.`,
+          );
+        }
         slot = BigInt(liveSlot);
         sourceLabel = "live_vault";
-        sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your synced Epoch 0 Shielded Vault at slot #${slot.toString()} (${formatTokenAmount(liveSel.totalSelected, targetAsset.decimals, 4)} ${targetAsset.symbol} held — exact balance hidden).`;
-        forestRoots = ledger.forest.forestRoots();
-        forestBasePos = ledger.forest.forestBasePos();
-        forestSeq = ledger.forest.nextSeq;
-        // Clone IMT so our post-spend test never mutates the live synced ledger!
+        sourceDetail = `Backed by ${liveSel.selected.length} live unspent note(s) in your freshly synced Epoch 0 Shielded Vault at slot #${slot.toString()} (${formatThresholdDisplay(liveSel.totalSelected, targetAsset.decimals, targetAsset.symbol)} held — exact balance hidden).`;
+        forestRoots = freshLedger.forest.forestRoots();
+        forestBasePos = freshLedger.forest.forestBasePos();
+        forestSeq = freshLedger.forest.nextSeq;
+        // Clone IMT so our post-spend simulation check never mutates the live synced ledger!
         imt = new ImtClient();
-        for (const nf of ledger.spentNullifiers) {
+        for (const nf of freshLedger.spentNullifiers) {
           imt.insert(nf);
         }
         const n1 = liveSel.selected[0];
-        in1 = ledger.forest.witnessFor(
+        in1 = freshLedger.forest.witnessFor(
           n1.ephemSpendSk ?? wallet.spendSk,
           n1.ephemNk ?? wallet.nk,
           n1.rho,
@@ -369,7 +409,7 @@ export function DemoPermissionsView(props: {
         );
         if (liveSel.selected.length === 2) {
           const n2 = liveSel.selected[1];
-          in2 = ledger.forest.witnessFor(
+          in2 = freshLedger.forest.witnessFor(
             n2.ephemSpendSk ?? wallet.spendSk,
             n2.ephemNk ?? wallet.nk,
             n2.rho,
@@ -393,7 +433,7 @@ export function DemoPermissionsView(props: {
         in1 = f.witnessFor(syntheticWallet.spendSk, syntheticWallet.nk, rho, syntheticAmt, aid, pos);
         slot = 1n; // Offline synthetic fixture slot
         sourceLabel = "synthetic_fixture";
-        sourceDetail = `Offline synthetic fixture (${formatTokenAmount(syntheticAmt, targetAsset.decimals, 4)} ${targetAsset.symbol} sample note — NOT your live wallet balance). Shield funds in Wallet to prove live holdings.`;
+        sourceDetail = `Offline synthetic fixture (${formatThresholdDisplay(syntheticAmt, targetAsset.decimals, targetAsset.symbol)} sample note — NOT your live wallet balance). Shield funds in Wallet to prove live holdings.`;
       }
 
       const nf1Pos = in1.basePos + in1.localPath;
@@ -478,7 +518,10 @@ export function DemoPermissionsView(props: {
         trustedSnapshot: snapshot,
       });
       checks.push({
-        label: "Valid balance proof accepted",
+        label:
+          durationPreset === "scheduled"
+            ? "Scheduled balance proof accepted (simulated future time: tomorrow + 1 min)"
+            : "Valid balance proof accepted",
         passed: okVerdict.ok,
         detail: okVerdict.ok ? "Proof, threshold, unspent state, recipient & purpose verified." : `${okVerdict.code}: ${okVerdict.reason}`,
       });
@@ -731,6 +774,122 @@ export function DemoPermissionsView(props: {
     });
   }
 
+  async function runDualAssetSample() {
+    setBusy(true);
+    setError(null);
+    setReceiptResult(null);
+    await yieldToPaint();
+    try {
+      const { prover } = await loadVerifiedProver();
+      const demoW = AudrenWallet.fromSeed(randomBytes(32));
+      const solAid = assetIdForToken(WSOL_MINT, true);
+      const usdcAid = assetIdForToken(USDC_MINT, false);
+      const solAmt = 42_800_000_000n; // 42.8 SOL
+      const usdcAmt = 18_400_000_000n; // 18,400 USDC
+      const rhoSol = digestFromSeed("AUDR-DUAL-SOL|", randomBytes(32));
+      const rhoUsdc = digestFromSeed("AUDR-DUAL-USDC|", randomBytes(32));
+      const cmSol = hashNoteU64(demoW.ownerPk, rhoSol, solAmt, solAid);
+      const cmUsdc = hashNoteU64(demoW.ownerPk, rhoUsdc, usdcAmt, usdcAid);
+      const f = new RedundantForestClient();
+      const posSol = f.append(cmSol);
+      const posUsdc = f.append(cmUsdc);
+      const forestRoots = f.forestRoots();
+      const forestBasePos = f.forestBasePos();
+      const imt = new ImtClient();
+      const inSol = f.witnessFor(demoW.spendSk, demoW.nk, rhoSol, solAmt, solAid, posSol);
+      const inUsdc = f.witnessFor(demoW.spendSk, demoW.nk, rhoUsdc, usdcAmt, usdcAid, posUsdc);
+      const nfSol = digestToBytes(hashNullifier(inSol.nk, inSol.rho, posSol));
+      const nfUsdc = digestToBytes(hashNullifier(inUsdc.nk, inUsdc.rho, posUsdc));
+      const shardIds = Array.from(new Set([nfSol[0], nfUsdc[0]]));
+      const snapshot: PermissionSnapshot = {
+        slot: 1n,
+        epoch: 0,
+        forestSeq: f.nextSeq,
+        forestHash: computeForestSnapshotHash(forestRoots, forestBasePos),
+        imtShards: shardIds.map((s) => ({ shardId: s, nextIdx: imt.shards[s].nextIdx(), root: imt.shards[s].root() })),
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+      const sessionChallenge = randomBytes(32);
+      const solNonce = sha256Slices(sessionChallenge, new TextEncoder().encode("|sol"));
+      const usdcNonce = sha256Slices(sessionChallenge, new TextEncoder().encode("|usdc"));
+      const rec = recipient.trim() || "Prime Venue";
+      const solPurp = `${purpose.trim() || "Dual-asset reserve eligibility"} (SOL leg)`;
+      const usdcPurp = `${purpose.trim() || "Dual-asset reserve eligibility"} (USDC leg)`;
+      const controller = new WalletPermissionController();
+      const verifier = new PermissionProofVerifier();
+      const grantSol = controller.approveGrant({
+        cluster,
+        programId: AUDREN.programId,
+        epoch: 0,
+        recipient: rec,
+        purpose: solPurp,
+        mint: "11111111111111111111111111111111",
+        minAmount: 20_000_000_000n,
+        validFromSec: nowSec - 10,
+        validUntilSec: nowSec + 7 * 86_400,
+        cadenceSec: 0,
+        maxUses: 3,
+        proofTtlSec: 300,
+        snapshotKind: "live",
+        singleUse: true,
+      });
+      const grantUsdc = controller.approveGrant({
+        cluster,
+        programId: AUDREN.programId,
+        epoch: 0,
+        recipient: rec,
+        purpose: usdcPurp,
+        mint: USDC_MINT,
+        minAmount: 10_000_000_000n,
+        validFromSec: nowSec - 10,
+        validUntilSec: nowSec + 7 * 86_400,
+        cadenceSec: 0,
+        maxUses: 3,
+        proofTtlSec: 300,
+        snapshotKind: "live",
+        singleUse: true,
+      });
+      verifier.registerGrant(grantSol);
+      verifier.registerGrant(grantUsdc);
+      const reqSol = verifier.issueRequest({ grantId: grantSol.grantId, nowSec, snapshot, requestNonce: solNonce });
+      const reqUsdc = verifier.issueRequest({ grantId: grantUsdc.grantId, nowSec, snapshot, requestNonce: usdcNonce });
+      const ansSol = controller.answerRequest({
+        grantId: grantSol.grantId, request: reqSol, nowSec, prover, forestRoots, forestBasePos, imt, in1: inSol,
+        expiresAtSlot: 1001n, currentSnapshot: snapshot,
+      });
+      const ansUsdc = controller.answerRequest({
+        grantId: grantUsdc.grantId, request: reqUsdc, nowSec, prover, forestRoots, forestBasePos, imt, in1: inUsdc,
+        expiresAtSlot: 1001n, currentSnapshot: snapshot,
+      });
+      if (!ansSol.ok || !ansSol.presentation || !ansUsdc.ok || !ansUsdc.presentation) {
+        throw new Error("Dual-asset proof generation failed");
+      }
+      const vSol = verifier.verifyPresentation({
+        prover, presentation: ansSol.presentation, forestRoots, forestBasePos,
+        expectedRecipient: rec, expectedPurpose: solPurp,
+        trustedSnapshot: snapshot, nowSec,
+      });
+      const vUsdc = verifier.verifyPresentation({
+        prover, presentation: ansUsdc.presentation, forestRoots, forestBasePos,
+        expectedRecipient: rec, expectedPurpose: usdcPurp,
+        trustedSnapshot: snapshot, nowSec,
+      });
+      const totalBytes = ansSol.presentation.proof.proofBytes.length + ansUsdc.presentation.proof.proofBytes.length;
+      const totalMs = (ansSol.presentation.proof.proveMs ?? 0) + (ansUsdc.presentation.proof.proveMs ?? 0);
+      setReceiptResult({
+        ok: vSol.ok && vUsdc.ok,
+        detail:
+          vSol.ok && vUsdc.ok
+            ? `Offline synthetic dual-asset sample verified (2 independent proofs sharing 1 verifier challenge, 0 Solana txs): >= 20 SOL (from 42.8 SOL sealed) AND >= 10,000 USDC (from 18,400 USDC sealed) · ${totalBytes.toLocaleString()} B total · ${totalMs.toFixed(1)} ms locally.`
+            : `Dual-asset verification failed: SOL=${vSol.ok ? "ok" : vSol.reason}, USDC=${vUsdc.ok ? "ok" : vUsdc.reason}`,
+      });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   return (
     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
       {/* LEFT: Share proof of funds builder */}
@@ -791,13 +950,45 @@ export function DemoPermissionsView(props: {
             color: isLiveBacked ? "var(--vault)" : "var(--ink-secondary)",
           }}
         >
-          <strong>{isLiveBacked ? "Live Vault:" : "Sample mode:"}</strong>{" "}
+          <strong>
+            {isLiveBacked ? "Live Vault:" : needsNoteConsolidation ? "Combine notes first:" : "Sample mode:"}
+          </strong>{" "}
           {isLiveBacked
-            ? `Backed by your shielded ${activeAsset!.symbol} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available — exact balance stays hidden).`
-            : activeAsset && activeAsset.shieldedBalance > 0n
-              ? `Threshold exceeds your shielded ${activeAsset.symbol} (${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)}). Lower it to prove live holdings, or run as a labeled sample.`
-              : `No shielded ${activeAsset?.symbol ?? "asset"} balance yet — proofs run against a clearly labeled offline sample until you shield funds in Wallet.`}
+            ? `Backed by your shielded ${activeAsset!.symbol} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — exact balance stays hidden).`
+            : needsNoteConsolidation && activeAsset
+              ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${activeAsset.symbol} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${activeAsset.symbol}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
+              : activeAsset && activeAsset.shieldedBalance > 0n
+                ? `Threshold exceeds your provable ${activeAsset.symbol} (${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} max right now). Lower it to prove live holdings, or try a clearly labeled offline sample.`
+                : `No shielded ${activeAsset?.symbol ?? "asset"} balance yet — you can try a clearly labeled offline sample now, or shield funds in Wallet to prove live holdings.`}
         </div>
+
+        {initialSample === "receipt" && (
+          <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ color: "var(--ink)" }}>
+              <strong>Mode 1 Payment Receipt sample:</strong> Prove a single payment&apos;s exact amount without exposing the rest of your Vault.
+            </span>
+            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
+              Verify Mode 1 receipt sample
+            </button>
+          </div>
+        )}
+
+        {initialSample === "portfolio-sol-usdc" && (
+          <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ color: "var(--ink)" }}>
+              <strong>Dual-asset reserve sample:</strong> Prove SOL and USDC reserve thresholds independently in 0 Solana transactions.
+            </span>
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ padding: "6px 11px", fontSize: 12 }}
+              disabled={busy}
+              onClick={() => void runDualAssetSample()}
+            >
+              Run dual-asset sample (20 SOL + 10k USDC)
+            </button>
+          </div>
+        )}
 
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
@@ -852,17 +1043,17 @@ export function DemoPermissionsView(props: {
                 </optgroup>
               )}
             </select>
-            {activeAsset && activeAsset.shieldedBalance > 0n && (
+            {activeAsset && maxProvableLive > 0n && (
               <button
                 type="button"
                 className="btn-secondary"
                 style={{ whiteSpace: "nowrap", fontSize: 12, padding: "8px 11px" }}
                 onClick={() => {
-                  setMinThresholdInput(formatTokenAmount(activeAsset.shieldedBalance, activeAsset.decimals, activeAsset.decimals));
+                  setMinThresholdInput(formatTokenAmount(maxProvableLive, activeAsset.decimals, activeAsset.decimals));
                   setThresholdDirty(true);
                 }}
               >
-                Use live Vault ({formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} {activeAsset.symbol})
+                Use live max ({formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} {activeAsset.symbol})
               </button>
             )}
           </div>
@@ -951,7 +1142,9 @@ export function DemoPermissionsView(props: {
 
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <span style={{ fontSize: 12.5, color: "var(--muted)" }}>Verification cadence</span>
+            <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+              Verification cadence{durationPreset === "once" ? " (locked to Once for one-time access)" : ""}
+            </span>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
               {(
                 [
@@ -959,17 +1152,22 @@ export function DemoPermissionsView(props: {
                   ["daily", "Once daily"],
                   ["max3", "Max 3 checks"],
                 ] as const
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  className={cadencePreset === id ? "btn-primary" : "btn-secondary"}
-                  style={{ padding: "8px 8px", fontSize: 12.5 }}
-                  onClick={() => setCadencePreset(id)}
-                >
-                  {label}
-                </button>
-              ))}
+              ).map(([id, label]) => {
+                const disabled = durationPreset === "once" && id !== "once";
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    disabled={disabled}
+                    title={disabled ? "Select a multi-use permission duration above to enable recurring checks" : undefined}
+                    className={effectiveCadencePreset === id ? "btn-primary" : "btn-secondary"}
+                    style={{ padding: "8px 8px", fontSize: 12.5, opacity: disabled ? 0.45 : 1 }}
+                    onClick={() => setCadencePreset(id)}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           </div>
           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -996,23 +1194,56 @@ export function DemoPermissionsView(props: {
           </div>
         </div>
 
-        <button
-          type="button"
-          className="btn-primary"
-          disabled={busy}
-          onClick={() => runApproveAndVerify()}
-          style={{ width: "100%", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
-        >
-          {busy ? (
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          {isLiveBacked ? (
             <>
-              <Loader2 size={15} className="animate-spin" /> Proving &amp; verifying…
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={() => void runApproveAndVerify()}
+                style={{ flex: "1 1 200px", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
+              >
+                {busy ? (
+                  <>
+                    <Loader2 size={15} className="animate-spin" /> Proving &amp; verifying…
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck size={15} /> Prove my live balance
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={busy}
+                onClick={() => void runApproveAndVerify({ forceSynthetic: true })}
+                style={{ padding: "12px 14px", fontSize: 13 }}
+              >
+                Try sample
+              </button>
             </>
           ) : (
-            <>
-              <ShieldCheck size={15} /> Approve permission &amp; issue proof
-            </>
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={busy}
+              onClick={() => void runApproveAndVerify({ forceSynthetic: true })}
+              style={{ width: "100%", justifyContent: "center", padding: "12px 16px", fontSize: 14 }}
+            >
+              {busy ? (
+                <>
+                  <Loader2 size={15} className="animate-spin" /> Proving &amp; verifying sample…
+                </>
+              ) : (
+                <>
+                  <ShieldCheck size={15} /> Try sample proof (offline fixture)
+                </>
+              )}
+            </button>
           )}
-        </button>
+        </div>
 
         {error && (
           <div
@@ -1060,9 +1291,10 @@ export function DemoPermissionsView(props: {
               color: "var(--ink-secondary)",
             }}
           >
-            Click <strong style={{ color: "var(--ink)" }}>Approve permission &amp; issue proof</strong> to generate a
-            real zero-knowledge proof in your browser bound to your exact recipient, purpose, cadence, and validity
-            window—then test replay, expiration, wrong recipient, post-spend invalidation, and instant revocation live.
+            Click <strong style={{ color: "var(--ink)" }}>Prove my live balance</strong> (or{" "}
+            <strong style={{ color: "var(--ink)" }}>Try sample proof</strong>) to generate a real zero-knowledge proof
+            in your browser bound to your exact recipient, purpose, cadence, and validity window—then test replay,
+            expiration, wrong recipient, post-spend invalidation, and instant revocation live.
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1122,7 +1354,7 @@ export function DemoPermissionsView(props: {
                 <div style={{ color: "var(--vermilion)", marginTop: 4, fontWeight: 500 }}>{activeResult.revokeCheckDetail}</div>
               )}
               <div style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, marginTop: 6 }}>
-                Threshold: &ge; {formatCompactBalance(activeResult.grant.minAmount, activeResult.decimals, 6)} {activeResult.assetSymbol} ·{" "}
+                Threshold: &ge; {formatThresholdDisplay(activeResult.grant.minAmount, activeResult.decimals, activeResult.assetSymbol)} ·{" "}
                 {activeResult.proofBytesLen.toLocaleString()} B proof · {activeResult.proveMs.toFixed(1)} ms locally
               </div>
             </div>
@@ -1168,6 +1400,22 @@ export function DemoPermissionsView(props: {
           viewing key for temporary checks.
         </p>
 
+        {receiptResult && (
+          <div
+            style={{
+              padding: "11px 13px",
+              borderRadius: 4,
+              border: receiptResult.ok ? "1px solid var(--vault-rule)" : "1px solid var(--vermilion)",
+              background: receiptResult.ok ? "var(--vault-tint)" : "var(--vermilion-tint)",
+              color: receiptResult.ok ? "var(--ink)" : "var(--vermilion)",
+              fontSize: 12.5,
+              lineHeight: 1.5,
+            }}
+          >
+            {receiptResult.detail}
+          </div>
+        )}
+
         <details style={{ borderTop: "1px solid var(--rule)", paddingTop: 14 }}>
           <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: "var(--ink)" }}>
             Try offline sample claims (synthetic)
@@ -1203,11 +1451,6 @@ export function DemoPermissionsView(props: {
               <Check size={12} /> Mode 1 Payment Receipt (fixture)
             </button>
           </div>
-          {receiptResult && (
-            <div style={{ marginTop: 10, padding: 10, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5 }}>
-              {receiptResult.detail}
-            </div>
-          )}
         </details>
       </div>
     </div>

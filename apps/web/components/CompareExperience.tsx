@@ -68,7 +68,7 @@ const COMPARE_ROWS = [
     },
   },
   {
-    feature: "Solana DeFi swaps & integrations",
+    feature: "Two-way Solana DeFi & program CPI",
     publicSol: { label: "Yes (public)", tone: "partial" as const, note: "Links main wallet directly" },
     cex: { label: "No on-chain DeFi", tone: "public" as const, note: "Closed orderbook" },
     curvePool: { label: "Varies", tone: "partial" as const, note: "Depends on escrow isolation & compute margin" },
@@ -78,9 +78,21 @@ const COMPARE_ROWS = [
       note: "On-chain STARK verification leaves limited room for multi-hop routers inside one transaction",
     },
     audren: {
-      label: "Yes (isolated escrow)",
+      label: "Outbound + Inbound CPI",
       tone: "hidden" as const,
-      note: "Single-step or 2-step DeFi ticket (~1.33M CU free for complex routes) plus direct Card swaps (~96% CU free); trade pair & amounts are public",
+      note: "Spend privately into any compatible Solana program via isolated escrow (~1.33M CU free on 2-step tickets, plus direct Card swaps), or deposit from your own program via #![no_std] CPI; trade pairs & amounts remain public",
+    },
+  },
+  {
+    feature: "Shareable Claim Links (no recipient setup)",
+    publicSol: { label: "Separate escrow app", tone: "partial" as const, note: "Publicly links funder & claimer" },
+    cex: { label: "Platform account only", tone: "public" as const, note: "Requires exchange login" },
+    curvePool: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
+    starkOnly: { label: "Rare", tone: "partial" as const, note: "Usually requires recipient keys upfront" },
+    audren: {
+      label: "Built-in (audb1…)",
+      tone: "hidden" as const,
+      note: "Send a single bearer link anyone can redeem straight into their private Vault with zero prior wallet setup",
     },
   },
   {
@@ -128,8 +140,10 @@ export function CompareExperience() {
               </Link>
               <h1>How Audren compares to other ways of paying on Solana.</h1>
               <p className={s.heroLead}>
-                Every privacy approach makes trade-offs across cost, everyday speed, DeFi access, and long-term
-                cryptographic assumptions. Here is how the main options compare in plain English.
+                Every privacy approach makes trade-offs across cost, everyday speed, ecosystem composability, and
+                long-term cryptographic assumptions. Building natively inside Solana lets Audren pair post-quantum
+                shielded savings with Claim Links, Spending Cards, Solana DeFi, and offline proofs—without bridging to
+                an isolated privacy chain.
               </p>
             </div>
           </div>
@@ -204,11 +218,11 @@ export function CompareExperience() {
             <div className={s.ledger3}>
               <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
                 <span className={s.cellIndex}>Use the Shielded Vault</span>
-                <h3>Savings, payroll, private transfers &amp; DeFi</h3>
+                <h3>Savings, private sends, Claim Links &amp; DeFi</h3>
                 <p className={s.cellLead}>
                   Whenever you want the recipient and transfer amount hidden on Solana (and the token hidden under
-                  Direct Self-Pay or sponsored 0-fee relays), or want to swap via a temporary one-time escrow without
-                  signing from your primary wallet.
+                  Direct Self-Pay or sponsored 0-fee relays), share Claim Links with recipients who do not have a wallet
+                  yet, or interact with compatible Solana programs through a temporary one-time escrow.
                 </p>
               </article>
               <article className={s.ledgerCell}>

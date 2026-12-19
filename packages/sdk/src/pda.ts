@@ -1,5 +1,5 @@
 /**
- * Pure-TS Base58, SHA-256 helpers, canonical Solana PDA derivation, and all 16 Audren PDAs.
+ * Pure-TS Base58, SHA-256 helpers, canonical Solana PDA derivation, and all 19 Audren PDAs.
  * Matches `crates/audren-client/src/pda.rs` and `program/src/lib.rs` byte-for-byte.
  */
 

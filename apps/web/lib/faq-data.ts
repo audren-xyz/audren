@@ -10,7 +10,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "what-is-audren",
     category: "Basics",
     q: "What is Audren in plain English?",
-    a: "Audren is an open-source private payments protocol on Solana built around three tools derived from one recovery seed: a Shielded Vault for savings, private transfers, and DeFi swaps; Everyday Spending Cards for fast public checkout from a separate pocket balance; and Proof Permissions to prove a minimum balance to a counterparty without sharing your wallet or permanent keys.",
+    a: "Audren is an open-source private payments protocol built natively on Solana. From one recovery seed, you get a Shielded Vault for savings, private transfers, shareable Claim Links, and composable Solana DeFi; Everyday Spending Cards for fast single-transaction checkout from a separate pocket balance; and Proof Permissions to prove a minimum balance without sharing your wallet or permanent keys.",
   },
   {
     id: "costs",
@@ -34,13 +34,13 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "gateways",
     category: "Gateways",
     q: "Do I have to use Audren's SDK or Gateway? Can a Gateway steal my funds?",
-    a: "No. Audren is a neutral, permissionless Solana protocol. You can submit directly with your own Solana wallet (Direct Self-Pay), build raw Solana transactions from our published IDLs with no SDK, or use any independent Gateway. Gateways are non-custodial and cannot steal funds or change a recipient: your proof commits to every recipient, output amount, memo, and fee inside domain_ctx, so Solana rejects any tampered relay. When paying a gateway fee in a token, the fee token, fee amount, and gateway account are public on Solana; sponsored (0-fee) relays and Direct Self-Pay avoid that public fee leg.",
+    a: "No. Audren is a neutral, permissionless Solana protocol. You can submit directly with your own Solana wallet (Direct Self-Pay), build raw Solana transactions from our published IDLs with no SDK, or use any independent Gateway. Gateways are non-custodial and cannot steal funds or change a recipient: your zero-knowledge proof cryptographically locks every recipient, output amount, memo, and fee before submission, so Solana rejects any tampered relay. When paying a gateway fee in a token, the fee token, fee amount, and gateway account are public on Solana; sponsored (0-fee) relays and Direct Self-Pay avoid that public fee leg.",
   },
   {
     id: "defi",
     category: "DeFi",
     q: "How do private swaps and DeFi integrations work?",
-    a: "Audren moves only the amount you want to trade through a temporary one-time escrow into external Solana routers like Jupiter (with SDK templates for additional aggregators and Kamino), enforces your minimum output on-chain, handles Token-2022 transfer fees without dust, and automatically shields the swap output—and any leftover partial fill—back into a private note recoverable from your seed. The pool does not reveal which note funded the trade or owns the output, though the escrow account, router, token pair, traded amounts, timing, and fee payer are public on Solana and can still create correlation risks.",
+    a: "Audren is a composable Solana primitive: it moves only the amount you want to use through a temporary one-time escrow into any compatible Solana program—such as a DEX aggregator (Jupiter is demonstrated live in the app, with additional aggregator and Kamino vault templates in the SDK) or a custom contract—enforces your minimum output on-chain, handles Token-2022 transfer fees without dust, and automatically shields the proceeds (and any leftover partial fill) back into a private note recoverable from your seed. The pool does not reveal which note funded the action or owns the output, though the escrow account, target program, token pair, traded amounts, timing, and fee payer are public on Solana and can still create correlation risks.",
   },
   {
     id: "quantum",
@@ -52,6 +52,6 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "pause",
     category: "Safety",
     q: "What happens if the pool enters an emergency pause?",
-    a: "Audren has two pause levels. The escalation-only guardian can only trigger a soft pause—it can never freeze withdrawals. During a soft pause, new deposits, private transfers, and DeFi swaps stop while full public withdrawals (within per-asset outflow caps) remain open. Only the timelocked pool authority can trigger a full hard pause or unpause, and already-funded Everyday Spending Cards continue working independently.",
+    a: "Audren has two pause levels. The escalation-only guardian can only trigger an immediate soft pause—it can never freeze withdrawals. During a soft pause, new deposits, private transfers, and DeFi swaps stop while full public withdrawals (within per-asset outflow caps) remain open. Only the pool authority can trigger an immediate hard pause (which halts all pool spends, including exits), and unpausing or changing pool parameters requires completing the governance timelock. Already-funded Everyday Spending Cards continue working independently.",
   },
 ] as const;

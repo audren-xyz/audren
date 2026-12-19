@@ -1,6 +1,6 @@
 # Audren
 
-> Open-source, neutral protocol for **private payments on Solana** (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0) built around three capabilities from one recovery seed: a **Shielded Multi-Asset Vault** (Native SOL, SPL, and compatible Token-2022 in a shared pool), **Everyday Spending Cards** (fast single-transaction retail checkout with cold-seed reclaim), and **Proof Permissions** (scoped, expiring, recurring, revocable balance proofs verified directly against Solana RPC with zero Gateway). Completely neutral and permissionless: works directly on Solana RPC with no required SDK, no required Gateway, and direct seed recovery without an indexer.
+> Open-source, neutral protocol for **private payments on Solana** (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0) built around composable primitives: a **Shielded Multi-Asset Vault** (Native SOL, SPL, and compatible Token-2022 in a shared pool), **Everyday Spending Cards** (fast single-transaction retail checkout with cold-seed reclaim), **Two-Way Solana DeFi & Program CPI** (outbound isolated escrows + inbound `#![no_std]` CPI), **Proof Permissions** (scoped, expiring, recurring, revocable balance proofs verified directly against Solana RPC with zero Gateway) — all derived from one recovery seed — plus **Shareable Claim Links (`audb1…`)** using independent random bearer seeds (preserved via saved links or encrypted wallet backups). Completely neutral and permissionless: works directly on Solana RPC with no required SDK, no required Gateway, and direct seed recovery without an indexer.
 
 - **Program ID (Mainnet & Devnet):** `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt` ([OtterSec Verified Build](https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt) · [Solana Explorer Verified Build](https://explorer.solana.com/address/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt/verified-build) · On-chain Program Metadata `idl`: `EeUffYRhnMo1ewWmeQLGVrRDoon5QuEh6NQc5CnV7Xk4`, `security`: `4paoPtQ9i7sQAaYCwrmEAKrQbasMhWXdB2QzoZSsTeRc`)
 - **Epoch 0 `MaspPool` PDA:** `2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N` · **`PoolConfig` PDA:** `79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z` · **`CheckpointRing` PDA:** `9canPMF92peZAcJJkd4qHGrwF7P3hMXXEhuRE2yrB3mh`
@@ -9,16 +9,16 @@
 
 ## Core Pages
 
-- [Overview](https://audren.xyz/): Plain-language overview of the Shielded Vault, Everyday Spending Cards, isolated DeFi swaps, and Proof Permissions.
-- [Live Web App & Sandbox](https://audren.xyz/demo/): Interactive Mainnet/Devnet Wallet Vault (with live Jupiter private swaps & dynamic multi-asset discovery), Proof Permissions workbench, and zero-wallet browser WASM Sandbox.
-- [Wallet Vault Mode](https://audren.xyz/demo/?mode=wallet): Connect a supported Solana browser wallet or restore from a recovery seed to shield, send, tap Spending Cards, swap via Jupiter escrow, or withdraw compatible SPL/Token-2022 assets.
+- [Overview](https://audren.xyz/): Plain-language overview of the Shielded Vault, Claim Links, Everyday Spending Cards, composable DeFi escrows, and Proof Permissions.
+- [Live Web App & Sandbox](https://audren.xyz/demo/): Interactive Mainnet/Devnet Wallet Vault (Shield, Private Send, Claim Links, Spending Card, Private DeFi with live aggregator swaps & dynamic multi-asset discovery, Withdraw), Proof Permissions workbench, and zero-wallet browser WASM Sandbox.
+- [Wallet Vault Mode](https://audren.xyz/demo/?mode=wallet): Connect a supported Solana browser wallet or restore from a recovery seed to shield, send, share Claim Links (`?tab=links`), tap Spending Cards (`?tab=card`), run Private DeFi (`?tab=defi`), or withdraw compatible SOL/SPL/Token-2022 assets.
 - [Proof Permissions Mode](https://audren.xyz/demo/?mode=permissions): Configure any asset, recipient, purpose, snapshot time, expiration, cadence, and revocation with direct on-chain Solana RPC verification.
 - [Offline Browser Sandbox](https://audren.xyz/demo/?mode=sandbox): Generate and verify real local browser proofs, test isolated Spending Card taps, and run encrypted Contact Channel handshakes strictly in memory with zero browser storage writes.
 - [How It Works](https://audren.xyz/how-it-works/): Visual walkthrough of shielded transfers, direct seed recovery, Everyday Spending Cards, isolated DeFi swaps, and on-chain safety checks.
 - [Compare](https://audren.xyz/compare/): Side-by-side comparison of Public Solana, Centralized Exchanges, Classical Curve Privacy Pools, Multi-TX STARKs, and Audren.
 - [Developers & SDKs](https://audren.xyz/developers/): Quickstarts for TypeScript, Rust, Swift, Kotlin, `#![no_std]` Solana Program CPI, and raw zero-SDK Solana integration.
 - [Protocol Architecture](https://audren.xyz/architecture/): Complete technical specification, cryptographic posture matrix, all 16 account layouts, all 22 instructions (`0x01..=0x16`), and empirical LiteSVM compute profile.
-- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database Cloudflare Workers (`220.56 KiB`) or Node 22+ Gateways.
+- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database Cloudflare Workers (`222.63 KiB`) or Node 22+ Gateways.
 - [FAQ](https://audren.xyz/faq/): Plain-language answers on costs, seed vs encrypted-backup recovery, post-quantum security, DeFi, Proof Permissions, pause rules, and Gateways.
 - [Privacy & Network Metadata](https://audren.xyz/privacy/): Transparent disclosure of browser storage, RPC/Gateway visibility across all execution modes, and hosted site telemetry.
 - [Terms & Artifact Register](https://audren.xyz/terms/): Apache-2.0 open-source license, pre-audit notice, and verified binary/WASM digests.
@@ -51,9 +51,9 @@
 
 - [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.15.1`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` for shielded transfers, direct RPC recovery, 3-tier viewing keys (`audfvk1…` / `audivk1…`), Contact Channels, Bearer Claim Links, Spending Cards, DeFi escrows, and Proof Permissions.
-- [Gateway Core (`@audren-xyz/gateway-core@1.7.1`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, 2-stage resumable `SUITE_2IN_UNION` relay, `CheckpointRing` pinning, dynamic SPL & Token-2022 Vault+Card relay).
-- [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.4.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
+- [TypeScript SDK (`@audren-xyz/sdk@1.15.4`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` for shielded transfers, direct RPC recovery, 3-tier viewing keys (`audfvk1…` / `audivk1…`), Contact Channels, Bearer Claim Links, Spending Cards, DeFi escrows, and Proof Permissions.
+- [Gateway Core (`@audren-xyz/gateway-core@1.7.4`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, 2-stage resumable `SUITE_2IN_UNION` relay, `CheckpointRing` pinning, dynamic SPL & Token-2022 Vault+Card relay).
+- [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.4.2`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 
 ## Source Repositories
 

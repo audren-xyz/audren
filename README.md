@@ -3,14 +3,14 @@
 [![CI](https://github.com/audren-xyz/audren/actions/workflows/ci.yml/badge.svg)](https://github.com/audren-xyz/audren/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
-**Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) is an open-source, neutral protocol for **private payments on Solana**. From one recovery seed, users can save and transfer SOL, SPL, and Token-2022 assets privately, load an Everyday Spending Card for fast retail checkout, route swaps through Solana DeFi via isolated escrows, and share scoped zero-knowledge balance proofs—without trusting a custodian, indexer, or gateway.
+**Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) is an open-source, neutral protocol for **private payments built natively into Solana**. From one recovery seed, users can keep SOL, SPL, and compatible Token-2022 assets in a shared shielded pool, send privately or via shareable Claim Links (`audb1…`), load an Everyday Spending Card for fast retail checkout, interact with compatible Solana apps and DeFi programs via isolated escrows, and share scoped zero-knowledge balance proofs—without trusting a custodian, indexer, or gateway.
 
-> **Cryptographic Posture:** Spend proofs, nullifier checks, and Spending Card signatures are hash-based with no trusted setup and no elliptic-curve spend proofs. First-contact recipient memos use hybrid post-quantum `X-Wing` (`ML-KEM-768 + X25519`), and repeat memos use compact symmetric channels. Outer Solana transaction envelopes still use Ed25519 at the validator layer today and align with Solana's planned `SIMD-0759` `ML-DSA-44` upgrade.
+> **Cryptographic Posture:** Spend proofs (`~126b` full union bound, `136.99b` decoding bound, zero proximity-gap conjecture), nullifier checks, and Spending Card signatures are hash-based with no trusted setup and no elliptic-curve spend proofs. First-contact recipient memos use hybrid post-quantum `X-Wing` (`ML-KEM-768 + X25519`), and repeat memos use compact `55 B` symmetric channels. Outer Solana transaction envelopes still use Ed25519 at the validator layer today and align with Solana's planned `SIMD-0759` `ML-DSA-44` upgrade.
 
-- **Web App & Sandbox:** [https://audren.xyz](https://audren.xyz) · [Wallet Vault](https://audren.xyz/demo/) · [Proof Permissions](https://audren.xyz/demo/?mode=permissions) · [Gateways](https://audren.xyz/gateways/)
+- **Web App & Sandbox:** [https://audren.xyz](https://audren.xyz) · [Wallet Vault](https://audren.xyz/demo/) · [Claim Links](https://audren.xyz/demo/?tab=links) · [Proof Permissions](https://audren.xyz/demo/?mode=permissions) · [Gateways](https://audren.xyz/gateways/)
 - **Program ID (Mainnet & Devnet):** `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt` ([OtterSec Verified Build](https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt))
-- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.7.0`, `@audren-xyz/gateway-conformance@1.4.0`)
-- **4-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin)
+- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.7.4`, `@audren-xyz/gateway-conformance@1.4.2`)
+- **4-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin — incl. zero-SDK raw Solana integration)
 
 ---
 
@@ -18,14 +18,14 @@
 
 | Capability | Overview |
 |---|---|
-| **Shielded Multi-Asset Pool** | Unified `889,192,448`-note/epoch `O(1)` pool (unlimited epochs) holding Native SOL, Classic SPL, and Token-2022 assets together; single-transaction deposits (`~41.8k–71.9k CU`). |
-| **Zero-Setup Spend Proofs** | Zero-conjecture hash-based `SmallWood+GKR` (`eta = 26`) verified directly on Solana with no proving key (`SUITE_1IN_UNION` 1-in single-stage and `SUITE_2IN_UNION` 2-in/2-out via 2-stage resumable verification). |
+| **Shielded Multi-Asset Pool** | Unified `889,192,448`-note/epoch `O(1)` pool (unlimited epochs) holding Native SOL, Classic SPL, and compatible Token-2022 (`TransferFeeConfig`, `MetadataPointer`, `TokenMetadata`) together; single-transaction deposits (`~41.8k–71.9k CU`). |
+| **Zero-Setup Spend Proofs** | Zero-conjecture hash-based `SmallWood+GKR` (`eta = 26`, `~126b` full union bound) verified directly on Solana with no proving key (`SUITE_1IN_UNION` 1-in single-stage and `SUITE_2IN_UNION` 2-in/2-out via 2-stage resumable verification). |
 | **Direct RPC Recovery (No Indexer)** | Shared on-chain commitment, nullifier, and memo pages readable directly via `getMultipleAccounts` from a 32-byte recovery seed or watch-only `FullViewingKey` (`audfvk1…`), with zero per-spend nullifier PDA rent. |
-| **Encrypted Contact Channels** | First contact establishes a rotatable symmetric channel with `24-bit` view tags (`99.999994%` skip rate) and encrypted 88-bit merchant invoice refs (`inv_ref`), cutting repeat memo page rent by ~83%. |
+| **Encrypted Contact Channels & Claim Links** | First contact establishes a rotatable `55 B` symmetric channel (`24-bit` view tags, `~83%` lower repeat memo rent, encrypted 88-bit `inv_ref`); shareable bearer Claim Links (`audb1…`) work even when the recipient has no Audren address yet. |
 | **Everyday Spending Cards** | Disposable 1,024-tap cards settling in a single Solana transaction across SOL, SPL, and compatible Token-2022, with cold-seed reclaim back to your configured wallet. |
-| **Zero-Dust Private DeFi CPI** | One-time per-swap escrows with watch-only-recoverable ephemeral notes, partial-fill re-shielding, and router firewall—leaving `~1.33M CU` free for Jupiter or Kamino on the settlement step. |
+| **Two-Way Solana Composability** | **Outbound Escrow CPI (`0x05` / `0x0D`–`0x0E`):** invoke any compatible Solana program, DEX, aggregator, or vault with `~1.33M CU` free, partial-fill re-shielding, and router firewall (demonstrated live with Jupiter). **Inbound Program CPI (`#![no_std]` `audren-cpi`):** any Solana program can deposit straight into the pool. |
 | **Zero-TX Proof Permissions** | Scoped, expiring, recurring, historical, and revocable balance proofs (`audren-permission/v2`), plus Mode 1 payment receipts and 3-tier viewing keys (`audfvk1…` / `audivk1…`)—`0` Solana transactions. |
-| **Neutral Protocol** | Integrate via our optional Rust, TypeScript (`@audren-xyz/sdk@1.15.1`), Swift, Kotlin, or `#![no_std]` `audren-cpi` SDKs—or directly from raw Codama/Anchor IDLs with zero SDK or Gateway lock-in. |
+| **Neutral Protocol (Zero Lock-In)** | Integrate directly from raw Solana RPC + published Codama/Anchor IDLs ([Zero-SDK Guide](docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls)), or optionally use our Rust, TypeScript (`@audren-xyz/sdk@1.15.4`), Swift, Kotlin, `#![no_std]` `audren-cpi`, or self-hosted Gateway packages. |
 
 ---
 
@@ -38,9 +38,9 @@
 | `crates/audren-stark-core/` | `#![no_std]` Plonky3 `Poseidon2-KoalaBear-t32`, zero-conjecture SmallWood+GKR (`SUITE_1IN_UNION`, `SUITE_2IN_UNION`), Depth-30 IMT, `O(1)` Forest, and WOTS+ Spending Card math. |
 | `crates/audren-prover/` | Native + `wasm32-unknown-unknown` prover (`audren_prover.wasm`, `636,513 B`, no proving key). |
 | `crates/audren-cpi/` | `#![no_std]` zero-allocation Solana program CPI SDK (`pinocchio` + `--no-default-features`). |
-| `crates/audren-client/` | Native Rust SDK, `AudrenWallet`, `FullViewingKey`/`IncomingViewingKey`, `ContactChannel`, `AudrenSwapRouter`, and LiteSVM E2E suite. |
+| `crates/audren-client/` | Native Rust SDK, `AudrenWallet`, `FullViewingKey`/`IncomingViewingKey`, `ContactChannel`, DeFi escrow instruction builders (`0x05`/`0x0D`/`0x0E`), and LiteSVM E2E suite. |
 | `crates/audren-ffi/` | Zero-panic UniFFI `0.32.2` native bridge for Swift & Kotlin (`<REDACTED>` secret types). |
-| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.15.1`, `/idl`, `/prover`, `/worker`). |
+| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.15.4`, `/idl`, `/prover`, `/worker`). |
 | `packages/swift/` | Native Swift SDK (`AudrenSDK`, iOS 15+ / macOS 13+). |
 | `packages/kotlin/` | Native Kotlin SDK (`xyz.audren.sdk`, Android / JVM 21). |
 | `apps/web/` | Static-exported Next.js 16 + Cloudflare Worker web app, Wallet Vault, Permissions, Sandbox & Gateways Builder (`https://audren.xyz`). |

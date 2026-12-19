@@ -57,26 +57,31 @@ export function HowItWorksExperience() {
               <h2>Savings Vault + Everyday Card, one seed.</h2>
               <p>
                 Different payments need different trade-offs. Audren separates long-term private balances from quick
-                everyday purchases while keeping one backup phrase.
+                everyday purchases while keeping one recovery seed or encrypted backup.
               </p>
             </div>
             <div className={s.ledger2}>
               <article className={`${s.ledgerCell} ${s.ledgerCellHighlight}`}>
                 <span className={s.cellIndex}>01 · Shielded Vault</span>
-                <h3>Private payments, DeFi swaps &amp; savings</h3>
+                <h3>Private payments, Claim Links, DeFi &amp; savings</h3>
                 <p className={s.cellLead}>
-                  Hold SOL, SPL, and compatible Token-2022 assets inside one shared pool. Under Direct Self-Pay and
-                  sponsored (0-fee) relays, sender, recipient, token, and amount inside the pool stay hidden; when
-                  paying a gateway relay fee in a token, the fee token, fee amount, and gateway account are public while
-                  the recipient and transfer amount stay hidden.
+                  Hold SOL, SPL, and compatible Token-2022 assets inside one shared pool. Deposits moving from a public
+                  wallet into the pool are public (carrying the deposit amount and recipient owner key), while private
+                  Vault sends hide sender, recipient, and transfer amount—and hide the token mint too under Direct
+                  Self-Pay or sponsored (0-fee) relays (paying a gateway relay fee in a token exposes the fee token, fee
+                  amount, and gateway account).
                 </p>
                 <ul className={s.dashList}>
                   <li>Hash-based zero-knowledge proofs with no trusted setup ceremony and no proving-key download.</li>
                   <li>
                     The first payment to a new recipient sets up a private encrypted connection; repeat payments reuse
-                    it at a fraction of the cost (an encrypted backup preserves saved connections across devices).
+                    it at a fraction of the cost—or share a single Claim Link (<code>audb1…</code>) when the recipient
+                    has no wallet ready yet.
                   </li>
-                  <li>Supports zero-dust DeFi swaps through one-time escrows and offline minimum-balance proofs.</li>
+                  <li>
+                    Supports protocol-agnostic DeFi escrows (any compatible Solana program or DEX), inbound{" "}
+                    <code>#![no_std]</code> program CPI, and offline minimum-balance proofs.
+                  </li>
                 </ul>
               </article>
               <article className={s.ledgerCell}>
@@ -141,9 +146,9 @@ export function HowItWorksExperience() {
             <div className={s.sectionIntro}>
               <h2>Watch how Solana stops invalid spends.</h2>
               <p>
-                The deployed program binds recipients, amounts, fees, and DeFi expectations inside the proof’s{" "}
-                <code>domain_ctx</code>—verified by automated security tests so a Gateway or router cannot alter a
-                signed spend without rejection. Threat-model note: Audren is pre-audit with upgrade authority currently
+                The deployed program cryptographically locks recipients, amounts, fees, and DeFi expectations inside
+                every spend proof—verified by automated security tests so a Gateway or router cannot alter a signed
+                spend without rejection. Threat-model note: Audren is pre-audit with upgrade authority currently
                 retained during beta, and on-chain checks do not eliminate network-level IP metadata, exact-amount or
                 timing correlation, or public token-fee visibility when paying a Gateway in a token. The interactive
                 selector below illustrates each on-chain check.
@@ -157,13 +162,14 @@ export function HowItWorksExperience() {
         <section className={s.section} id="defi">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Use Solana DeFi without exposing your main wallet.</h2>
+              <h2>Use any compatible Solana program without exposing your main wallet.</h2>
               <p>
-                Audren routes trades through temporary one-time escrows into external Solana routers (Jupiter verified
-                end-to-end; DFlow, OKX, Titan, bloXroute, and Kamino provided as SDK integration templates), enforcing
-                your minimum output before shielding proceeds and any partial fill back into an unlinkable note. The
-                pool does not disclose which shielded note funded a trade or owns the output; however, exact amounts,
-                token pairs, adjacent timing, and fee payers can still create side-channel correlation.
+                Audren routes funds through temporary one-time escrows into any compatible Solana program—DEX
+                aggregators, lending markets, yield vaults, or custom contracts—enforcing your minimum output before
+                shielding proceeds and any partial fill back into an unlinkable note. Jupiter is wired end-to-end as the
+                demonstrated live swap adapter, alongside optional SDK templates for DFlow, OKX, Titan, bloXroute, and
+                Kamino. The pool does not disclose which shielded note funded an action or owns the output; however,
+                exact amounts, token pairs, adjacent timing, and fee payers can still create side-channel correlation.
               </p>
             </div>
             <EscrowRail />

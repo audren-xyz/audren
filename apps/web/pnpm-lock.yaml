@@ -11,9 +11,6 @@ importers:
       '@audren-xyz/sdk':
         specifier: file:../../packages/sdk
         version: file:../../packages/sdk
-      '@noble/hashes':
-        specifier: ^2.4.0
-        version: 2.5.0
       lucide-react:
         specifier: ^1.80.0
         version: 1.92.0(@types/react@19.3.4)(react@19.3.1)

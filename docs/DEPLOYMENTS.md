@@ -26,9 +26,9 @@
 |---|---|---|
 | `audren.so` (Verifiable Docker sBPFv3 ELF) | `606,904 B` (`v1.0.0`, commit `5de7953d306f086fdd145de3bcc8e27be5a7e331`) | Raw SHA-256 `ad9b50552c5a4be4235d51eaa55c1c49a41f62b14c21e3e89d0dd40826ee353a` · `solana-verify` hash `bd1b7e5ed70e6e9f07c9ae402d096c6937811e314a7962fa9f73d72f74b0e118` · OtterSec `is_verified: true` |
 | `audren_prover.wasm` | `636,513 B` (`0 B` proving key) | SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15` |
-| `@audren-xyz/sdk` | `1.15.1` | Published on npm (`latest`) |
-| `@audren-xyz/gateway-core` | `1.7.1` | Published on npm (`latest`) |
-| `@audren-xyz/gateway-conformance` | `1.4.0` | Published on npm (`latest`) |
+| `@audren-xyz/sdk` | `1.15.4` | Published on npm (`latest`) |
+| `@audren-xyz/gateway-core` | `1.7.4` | Published on npm (`latest`) |
+| `@audren-xyz/gateway-conformance` | `1.4.2` | Published on npm (`latest`) |
 | Verifiable Docker Base Image | Pinned digest | `solanafoundation/solana-verifiable-build@sha256:12fd4c0a0790f0fc41ef74b0cdb6bccc167ba6137eb1adb749bac649481c86bd` |
 | GitHub Release | `v1.0.0` | `https://github.com/audren-xyz/audren/releases/tag/v1.0.0` |
 
@@ -58,7 +58,7 @@
 | `0x04 SpendMasp` (`SUITE_1IN_UNION` + `55 B` Contact Channel + `inv_ref`) | `3fLysPsKWcwQbFLE155n7jaDYPr7SqjEEZAaR3AT1jfnRdwmC7x8KMx1bibsNb8wuR3AsszMtczfbzTsw57g7v2x` |
 | `0x13`/`0x14` Resumable Spend (`SUITE_2IN_UNION` 2-in Merge + Full Exit, 7 TXs relayed via `gateway.audren.xyz`) | `5MFTm6GnPAw3UPAgGsXs9S46pYLPr9wsi8sXY7ApM1aUkPdFHZWkfBdqyQPbQpoPJC5LJ6FtvACX8BiRTNAG7o4i` |
 | `0x0C` / `0x0F` / `0x11` Spending Card (Init, Tap, `576 B` Cold Reclaim + `16 B` Tombstone) | `5hEgymbRWMMtKSv92BNhNt8Jd1UyYyo1ZWRMezzadvQRTWYrsevTrTAetRSZnFRjMiAazNUaYB5725yLZGJkTkDc` · `3qA3kqoWazQb6c7u2rJUYiaWACFTbJpmUyDCfFJFs66skCBGr3f7Pp25Wkzc5wfVaUo3CXXAWRXbnADSRNMfNGVn` · `c4ChBGCArhd7ysH1jzbpQK6m7RR415X75LuB3TFTWeXjCwDTdJZboWmDaTbF5cW6iNKvyJXSXz9CWeZLhCC2tH2` |
-| `0x03` / `0x0D` / `0x0E` Live Mainnet Private Jupiter Swap (`0.10 USDC -> 1,666,145 WSOL`, verified via Cold Seed + Watch-Only FVK) | `2fjxqpty9zR7sFcHzjWfxyJh3uK5R5HY3d76WS4AxTExQqpeWWoR5kjRYbeZKR8pjRcaK9LvZk35CNkVcCTqVWPT` · `4gPjSBSivn2VLyxcsixn2y8arwBqqJZKvs4VGNxr33VkNnb4T37KoTad4zB4poZfTXuAE2DJ4jhPehvCVEoJgwhr` · `qMiK2Pc6LLRLU6XDNkWeGyuCAQb6XhfCtyYVW7SRgR6v74qxneRixM3qCKqi8RESHKDGCRsev5uJHnBNN6xMcS6` |
+| `0x03` / `0x0D` / `0x0E` Live Mainnet Private Aggregator Swap via Jupiter (`0.10 USDC -> 0.001666145 WSOL` / `1,666,145` WSOL lamports, verified via Cold Seed + Watch-Only FVK) | `2fjxqpty9zR7sFcHzjWfxyJh3uK5R5HY3d76WS4AxTExQqpeWWoR5kjRYbeZKR8pjRcaK9LvZk35CNkVcCTqVWPT` · `4gPjSBSivn2VLyxcsixn2y8arwBqqJZKvs4VGNxr33VkNnb4T37KoTad4zB4poZfTXuAE2DJ4jhPehvCVEoJgwhr` · `qMiK2Pc6LLRLU6XDNkWeGyuCAQb6XhfCtyYVW7SRgR6v74qxneRixM3qCKqi8RESHKDGCRsev5uJHnBNN6xMcS6` |
 
 ### Devnet (`devnet`, verified commit `5de7953d306f086fdd145de3bcc8e27be5a7e331`)
 

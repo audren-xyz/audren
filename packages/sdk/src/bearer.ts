@@ -2,7 +2,7 @@
  * Zero-KEM Portable Bearer Claim Links (`audb1…`, BIP-350 Bech32m).
  *
  * Anyone can create a claim link for any SPL / Token-2022 / Native SOL asset, fund it with
- * ZERO `CiphertextPage` rent (1-TX `0x03 DepositMasp` or `0x04 SpendMasp` using a compact `44 B` SelfBackup
+ * ZERO `CiphertextPage` rent (1-TX `0x03 DepositMasp` or `0x04 SpendMasp` using a compact `55 B` SelfBackup
  * encrypted to the bearer wallet), and share the `audb1…` token in a URL `#fragment`.
  *
  * Matches `crates/audren-client/src/lib.rs::derive_bearer_note_keys` byte-for-byte.

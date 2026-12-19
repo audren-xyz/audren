@@ -3,7 +3,7 @@
  *
  * Works seamlessly with ALL THREE Audren DeFi lanes:
  * - `0x05 ExecViaEscrowMasp` (1-step Private Vault DeFi CPI with ephemeral DeFi keys & zero-dust refunds)
- * - `0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow` (2-TX Heavy-DeFi Ticket leaving **`1.33M CU`** free for Jupiter/Kamino!)
+ * - `0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow` (2-TX Heavy-DeFi Ticket leaving **`~1.33M CU`** free for any Solana DEX aggregator, lending protocol, or custom program!)
  * - `0x12 CardSwap` (1-TX Everyday WOTS+ Spending Card swap)
  */
 

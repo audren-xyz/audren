@@ -21,6 +21,7 @@ import {
   SPEND_EXT_FLAGS,
   SPEND_FLAGS,
   STEALTH_XWING_MAIL_LEN,
+  SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SYSTEM_PROGRAM_ID,
   TKT_FLAGS,
@@ -624,6 +625,9 @@ export function ixExecViaEscrowMasp(p: {
   proofInline: Uint8Array;
   boundRelayer?: string;
 }): SolanaInstruction {
+  if (p.suiteId !== SUITE_1IN_UNION) {
+    throw new Error(`0x05 ExecViaEscrowMasp only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
+  }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const escAuth = escrowAuthPda(pid, p.epoch, p.nf1);
   let flags = EXEC_FLAGS.PRIVATE_OUT;
@@ -930,6 +934,9 @@ export function ixOpenDefiEscrow(p: {
   proofInline: Uint8Array;
   boundRelayer?: string;
 }): SolanaInstruction {
+  if (p.suiteId !== SUITE_1IN_UNION) {
+    throw new Error(`0x0D OpenDefiEscrow only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
+  }
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const ticket = defiTicketPda(pid, p.epoch, p.nf1);
   const esc = escrowAuthPda(pid, p.epoch, p.nf1);
