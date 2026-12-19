@@ -3,14 +3,14 @@
 
 Enforces:
 1. Byte-for-byte deterministic reproduction of `idl/audren.codama.json` and `idl/audren.anchor.json`
-2. Exact parity with `crates/audren-core/src/lib.rs` (`PROTOCOL_VERSION=1`, `TREE_DEPTH=31`, `IMT_DEPTH=30`,
-   22 instructions `0x01..=0x16`, all `AudrenError 7000..=7047`, all `audren_*` seeds & `AUDR*` magics)
+2. Exact parity with `crates/audren-core/src/lib.rs` (`PROTOCOL_VERSION=1`, 18 instructions `0x01..=0x12`,
+   all 36 `AudrenError 7101..=7144`, all 17 `audren_*` seeds & 14 `AUDR*` magics)
 3. ZERO elliptic-curve pairing/SNARK crates (`ark-bls12-381`, `ark-bn254`, `ark-groth16`, `groth16-solana`,
    `blst`, `solana-bn254`, `alt_bn128`, `@noble/curves/bls12-381`) in production manifests, lockfiles, WASM, & sBPFv3 ELF!
 4. ZERO ceremony proving keys (`.pk` / `.upk`) shipped in SDK or Web assets (`0 B` proving key!)
 5. Byte-identical `audren_prover.wasm` mirrors across `target/`, `packages/sdk/wasm/`, and `apps/web/public/wasm/`
 6. Version alignment (`1.0.0`) across all present workspace manifests and `idl/security.json`
-7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `audren_v3_*`, `AUD3*`, `audren/v3/`)
+7. Zero legacy/internal version-history branding (`Audren v2`/`v3`, `APEX`, `APX8`, `v8.3`, `LMS_H10`, etc.)
 """
 
 from __future__ import annotations
@@ -62,15 +62,15 @@ def load_generator():
 
 def check_idl_parity(gen) -> list[str]:
     errs: list[str] = []
-    canonical_pid, ixs, ecodes, seeds, magics, ticket_slots, guard_window_slots, rust_jup_dexes = gen.parse_core_ssot()
-    if len(ixs) != 22:
-        errs.append(f"Expected 22 instructions (0x01..=0x16), found {len(ixs)}")
+    canonical_pid, ixs, ecodes, seeds, magics, rust_jup_dexes = gen.parse_core_ssot()
+    if len(ixs) != 18:
+        errs.append(f"Expected 18 instructions (0x01..=0x12), found {len(ixs)}")
     for idx, (name, tag) in enumerate(ixs, start=1):
         if tag != idx:
             errs.append(f"Instruction tag non-contiguous: {name} = 0x{tag:02x} != 0x{idx:02x}")
 
-    codama_obj = gen.build_codama(canonical_pid, ixs, ecodes, seeds, magics, ticket_slots, guard_window_slots)
-    anchor_obj = gen.build_anchor(canonical_pid, ixs, ecodes, magics, ticket_slots, guard_window_slots)
+    codama_obj = gen.build_codama(canonical_pid, ixs, ecodes, seeds, magics)
+    anchor_obj = gen.build_anchor(canonical_pid, ixs, ecodes, magics)
     exp_codama = json.dumps(codama_obj, indent=2) + "\n"
     exp_anchor = json.dumps(anchor_obj, indent=2) + "\n"
 
@@ -85,8 +85,6 @@ def check_idl_parity(gen) -> list[str]:
         elif path.read_text(encoding="utf-8") != expected:
             errs.append(f"Drift detected in {label}: {path.relative_to(ROOT)}")
 
-    # Independent cross-check: Anchor account body sizes exclude 8-byte discriminator; CardSwap has routerIxLen before lmsSig;
-    # Codama ledger/kem PDAs include variable `seq` seed; TypeScript AUDREN_ERROR matches Rust AudrenError 1-to-1!
     for acc_t in anchor_obj["types"]:
         body_len = acc_t["type"]["fields"][0]["type"]["array"][1]
         codama_acc = next(a for a in codama_obj["program"]["accounts"] if a["name"].lower() == acc_t["name"].lower())
@@ -95,17 +93,12 @@ def check_idl_parity(gen) -> list[str]:
 
     cs_ix = next(i for i in anchor_obj["instructions"] if i["name"] == "cardSwap")
     cs_arg_names = [a["name"] for a in cs_ix["args"]]
-    if cs_arg_names != ["q", "amountIn", "minOut", "routerIxLen", "lmsSig", "routerIxData"]:
+    if cs_arg_names != ["flags", "leafIdx", "maxIn", "minOut", "expirySlot", "routerIxLen", "proof", "routerIxData"]:
         errs.append(f"CardSwap IDL arg order drifted: {cs_arg_names}")
-
-    for pda_name in ("ledger", "kem"):
-        pnode = next(p for p in codama_obj["program"]["pdas"] if p["name"] == pda_name)
-        if not any(s.get("kind") == "variablePdaSeedNode" and s.get("name") == "seq" for s in pnode["seeds"]):
-            errs.append(f"Codama PDA {pda_name} missing variable u32 seq seed")
 
     card_pda_node = next(p for p in codama_obj["program"]["pdas"] if p["name"] == "card")
     card_var_seeds = [s["name"] for s in card_pda_node["seeds"] if s.get("kind") == "variablePdaSeedNode"]
-    if card_var_seeds != ["lmsRoot", "lmsI", "recHash"]:
+    if card_var_seeds != ["cardId", "configHash"]:
         errs.append(f"Codama PDA card variable seeds drifted: {card_var_seeds}")
 
     ts_const = ROOT / "packages" / "sdk" / "src" / "constants.ts"
@@ -160,7 +153,6 @@ def check_zero_curve_supply_chain() -> list[str]:
         if not p.exists():
             continue
         text = p.read_text(encoding="utf-8")
-        # Strip [dev-dependencies] in Cargo.toml (LiteSVM dev harness pulls Solana validator crates)
         if p.name == "Cargo.toml" and "[dev-dependencies]" in text:
             text = text.split("[dev-dependencies]")[0]
         for tok in FORBIDDEN_CURVE_TOKENS:
@@ -180,7 +172,6 @@ def check_zero_curve_supply_chain() -> list[str]:
             if sym in raw:
                 errs.append(f"Forbidden EC pairing/SNARK symbol {sym!r} in binary {bin_path.relative_to(ROOT)}")
 
-    # Assert 0 B proving keys (no .pk or .upk ceremony files!)
     for d in [ROOT / "packages" / "sdk", ROOT / "apps" / "web", ROOT / "crates"]:
         if not d.exists():
             continue
@@ -234,7 +225,6 @@ def check_wasm_mirrors_and_versions() -> list[str]:
                 if actual_sha not in pw_src:
                     errs.append(f"apps/web/public/wasm/prover-worker.js does not pin actual WASM SHA-256 {actual_sha}")
 
-    # Check Cargo workspace + program + npm versions
     root_toml = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
     m = re.search(r'version\s*=\s*"([^"]+)"', root_toml)
     if not m or m.group(1) != EXPECTED_VERSION:
@@ -278,6 +268,12 @@ def check_no_legacy_branding() -> list[str]:
         "v3.0.0",
         "legacy BLS12-381",
         "audren-test-vectors/v3",
+        "APEX-1B",
+        "APX8",
+        "APX7",
+        "v8.3",
+        "LMS_H10",
+        "AUD3",
     )
     skip_dirs = {".git", "target", "node_modules", ".next", "out", "dist", "build", ".gradle", ".build"}
     for p in ROOT.rglob("*"):

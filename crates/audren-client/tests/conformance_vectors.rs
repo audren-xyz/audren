@@ -6,31 +6,27 @@
 
 use std::path::PathBuf;
 
-use audren_client::pda::{
-    card_pda, escrow_pda, kem_id_from_pk, kem_key_registry_pda, kem_page_pda, ledger_page_pda,
-    pool_pda, sol_sink_pda, ticket_pda, unwrap_pda, vault_auth_pda, vault_guard_pda,
+use audren_client::disclosure::{
+    compute_permission_challenge, ImtShardSnapshot, PermissionSnapshot, ProofPermissionGrant,
+    ProofPermissionRequest, SnapshotKind,
 };
-use audren_client::trees::{CommitmentTree, IndexedNullifierTree};
-use audren_client::{compute_nullifier_kb, AudrenWallet};
+use audren_client::ix::{compute_spend_ctx, encode_defi_rec_bundle, hash_defi_rec_bundle};
+use audren_client::pda;
+use audren_client::trees::compute_forest_snapshot_hash;
+use audren_client::AudrenWallet;
 use audren_core::{
-    DOM_CARD_PAY, DOM_CTX_EXIT_SOL, DOM_CTX_TX, IMT_DEPTH, PROTOCOL_VERSION, TREE_DEPTH, WSOL_MINT,
+    ASSET_SPL_TOKEN, CARD_MAX_TAPS, DEFAULT_PROGRAM_ID, EPOCH_CAPACITY, IMT_DEPTH,
+    MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SPEND_FLAG_HAS_CHG, SUITE_1IN_COMPACT, WSOL_MINT,
 };
-use audren_prover::address::{
-    decode_bearer_link, decode_compact_address, decode_full_address, encode_bearer_link,
+use audren_prover::{
+    address::{decode_bearer_link, decode_compact_address, decode_full_address},
+    compute_card_config_hash, derive_asset_id, digest_to_bytes, hash_merkle_4ary, hash_note_u64,
+    hash_nullifier, hash_pk, kem_id_from_xwing_pk, open_self_backup, prove_audren_proof,
+    receive_stealth_xwing, send_stealth_xwing_deterministic, sha256_slices, verify_audren_proof,
+    verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig, AudrenPublicInputs,
+    AudrenSpendWitness, AudrenVerifyScratch, CH_DIR_INIT_TO_RESP, HostSha256, ImtClient, Kb,
+    RedundantForestClient,
 };
-use audren_prover::lms::verify_lms_h10;
-use audren_prover::memos::{
-    decode_deposit_memo, decode_tx_memo_body, derive_channel_ss, encode_deposit_memo,
-    encode_tx_memo,
-};
-use audren_prover::xwing::{decapsulate, encapsulate_deterministic};
-use audren_prover::{derive_asset_id_kb, prove_joinsplit, sha256_slices, verify_joinsplit};
-use audren_stark_core::field::Kb;
-use audren_stark_core::poseidon2::{
-    compute_note_cm_kb, digest_from_bytes, digest_to_bytes, merkle_compress_kb, sponge_hash_1,
-    sponge_hash_2, zero_digest_at, DOM_PK, DOM_STEALTH,
-};
-use audren_stark_core::witness::{InputNoteWitness, OptionAWitness, OutputNoteWitness};
 use serde_json::{json, Value};
 use solana_address::Address;
 
@@ -51,289 +47,398 @@ fn hex_dec(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn blind4_bytes(b: &[Kb; 4]) -> [u8; 16] {
-    let mut out = [0u8; 16];
-    for i in 0..4 {
-        out[i * 4..i * 4 + 4].copy_from_slice(&b[i].to_le_bytes());
-    }
-    out
+fn asset_hex(a: [Kb; 2]) -> String {
+    let mut out = [0u8; 8];
+    out[0..4].copy_from_slice(&a[0].0.to_le_bytes());
+    out[4..8].copy_from_slice(&a[1].0.to_le_bytes());
+    hex_enc(&out)
 }
 
 fn build_canonical_vectors() -> Value {
-    let program_id = Address::new_from_array(audren_core::DEFAULT_PROGRAM_ID);
+    let pid = Address::new_from_array(DEFAULT_PROGRAM_ID);
     let wsol_mint = Address::new_from_array(WSOL_MINT);
-    let wsol_asset = derive_asset_id_kb(&WSOL_MINT);
+    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let wsol_asset = derive_asset_id(&WSOL_MINT);
 
     // 1. Deterministic Wallets (Alice & Bob)
     let alice_seed = sha256_slices(&[b"audren/pq/vector/alice"]);
     let bob_seed = sha256_slices(&[b"audren/pq/vector/bob"]);
     let alice = AudrenWallet::from_seed(alice_seed);
     let bob = AudrenWallet::from_seed(bob_seed);
-    let alice_kem_id = kem_id_from_pk(&alice.view.xwing_pk);
-    let bob_kem_id = kem_id_from_pk(&bob.view.xwing_pk);
+    let alice_pub = alice.public_address();
+    let bob_pub = bob.public_address();
+    let alice_kem_id = kem_id_from_xwing_pk(&alice_pub.xwing_pk);
+    let bob_kem_id = kem_id_from_xwing_pk(&bob_pub.xwing_pk);
+    let bob_dir_owner = Address::new_from_array([0x42u8; 32]);
 
-    // 2. KoalaBear Poseidon2 Golden Primitives
-    let p2_a = digest_to_bytes(&alice.spend_sk);
-    let p2_b = digest_to_bytes(&bob.view.spend_pk);
-    let p2_s1 = digest_to_bytes(&sponge_hash_1(DOM_PK, &alice.spend_sk));
-    let p2_s2 = digest_to_bytes(&sponge_hash_2(DOM_STEALTH, &alice.view.spend_pk, &bob.view.spend_pk));
-    let p2_mc = digest_to_bytes(&merkle_compress_kb(&alice.view.spend_pk, &bob.view.spend_pk));
-    let zero_l0 = digest_to_bytes(&zero_digest_at(0));
-    let zero_l31 = digest_to_bytes(&zero_digest_at(TREE_DEPTH));
-
-    // 3. X-Wing Deterministic KEM + PQ Contact Channel
-    let xwing_eseed: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(11));
-    let (xwing_ss, xwing_ct) = encapsulate_deterministic(&bob.view.xwing_pk, &xwing_eseed).unwrap();
-    assert_eq!(decapsulate(&bob.view.xwing_seed, &xwing_ct), xwing_ss);
-    let channel_ss = derive_channel_ss(&xwing_ss);
-
-    // 4. Compact 24-bit View-Tag Memos (21 B Deposit + 13 B Transact)
-    let dep_nonce = 42u64.to_le_bytes();
-    let dep_amount = 1_500_000_000u64;
-    let (dep_st, dep_bl4, dep_memo21) =
-        encode_deposit_memo(&alice.view.self_ss, dep_nonce, &alice.view.spend_pk, &wsol_asset, dep_amount, None);
-    let dep_cm = compute_note_cm_kb(&dep_st, &wsol_asset, dep_amount, &dep_bl4);
-    let dep_cm_b = digest_to_bytes(&dep_cm);
-    let dep_dec = decode_deposit_memo(&alice.view.self_ss, &alice.view.spend_pk, &dep_cm_b, &dep_memo21, &[wsol_asset], true).unwrap();
-    assert_eq!(dep_dec.amount, dep_amount);
-    let nf0 = compute_nullifier_kb(&alice.view.nk, &dep_cm, 0);
+    // 2. KoalaBear Poseidon2-t32 Golden Primitives (with two-round SHA-256 tweaks)
+    let p2_pk = hash_pk(&alice.spend_sk());
+    assert_eq!(p2_pk, alice.owner_pk());
+    let rho0 = audren_prover::digest_from_seed(HostSha256, b"vec-rho|", b"0");
+    let amount0 = 1_500_000_000u64;
+    let cm0 = hash_note_u64(&alice.owner_pk(), &rho0, amount0, wsol_asset);
+    let nf0 = hash_nullifier(&alice.spend_sk(), &rho0, 0);
     let nf0_b = digest_to_bytes(&nf0);
+    let m4 = hash_merkle_4ary(0, &cm0, &alice.owner_pk(), &bob.owner_pk(), &rho0);
 
-    let tx_amount = 750_000_000u64;
-    let tx_enc = encode_tx_memo(&channel_ss, &nf0, 1, &bob.view.spend_pk, &wsol_asset, tx_amount, Some(1));
-    let tx_cm = compute_note_cm_kb(&tx_enc.stealth, &wsol_asset, tx_amount, &tx_enc.eff_blind4);
-    let tx_cm_b = digest_to_bytes(&tx_cm);
-    let tx_dec = decode_tx_memo_body(&channel_ss, &nf0_b, 1, &bob.view.spend_pk, &tx_cm_b, &tx_enc.memo, &[wsol_asset]).unwrap();
-    assert_eq!(tx_dec.amount, tx_amount);
+    // 3. Hybrid X-Wing (`1,155 B` mail) + Rotatable `44 B` Contact Channel
+    let xwing_coins: [u8; 64] = core::array::from_fn(|i| (i as u8).wrapping_mul(7).wrapping_add(11));
+    let (xw_rho, xw_cm, xw_mail, mut ch_a2b) =
+        send_stealth_xwing_deterministic(&bob_pub.owner_pk, &bob_pub.xwing_pk, 750_000_000, wsol_asset, xwing_coins)
+            .unwrap();
+    let (dec_xw, bob_ch) = receive_stealth_xwing(bob.identity(), &xw_mail, Some(&xw_cm)).unwrap();
+    assert_eq!(dec_xw.amount, 750_000_000);
+    assert_eq!(dec_xw.rho, xw_rho);
 
-    // 5. Bech32m Addresses & Bearer Link (ver = 0x01)
-    let compact_addr = bob.view.compact_address();
-    let full_addr = bob.view.full_address();
+    // Rotate 2× -> rot_epoch = 2, seal 44 B ContactChannel payment, recover on Bob via `open_payment_any_epoch`
+    ch_a2b.rotate();
+    ch_a2b.rotate();
+    let ch_nonce = [0x21u8; 12];
+    let (ch_rho, ch_cm, ch_vt, ch_memo) =
+        ch_a2b.seal_payment_deterministic(CH_DIR_INIT_TO_RESP, ch_nonce, 250_000_000, wsol_asset).unwrap();
+    let (found_ep, dec_ch) = bob_ch.open_payment_any_epoch(CH_DIR_INIT_TO_RESP, &ch_vt, &ch_memo, 8, Some(&ch_cm)).unwrap();
+    assert_eq!(found_ep, 2);
+    assert_eq!(dec_ch.rho, ch_rho);
+
+    // 4. `44 B` SelfBackup + `146 B` Ephemeral DeFi Bundle
+    let sb_nonce = [0x33u8; 12];
+    let (sb_rho, sb_cm, sb_vt, sb_memo) = alice.seal_self_backup(amount0, wsol_asset, sb_nonce).unwrap();
+    let dec_sb = open_self_backup(&alice.spend_sk(), &alice.owner_pk(), &sb_vt, &sb_memo, Some(&sb_cm)).unwrap();
+    assert_eq!(dec_sb.rho, sb_rho);
+    assert_eq!(dec_sb.amount, amount0);
+
+    let defi_nonce = [0x44u8; 12];
+    let defi_b = alice.derive_defi_ephemeral(defi_nonce).unwrap();
+    let defi_rec = encode_defi_rec_bundle(&defi_b);
+    let defi_rec_h = hash_defi_rec_bundle(&defi_rec);
+
+    // 5. Bech32m Addresses & Bearer Claim Link (`ver = 0x01`)
+    let compact_addr = bob.compact_address(bob_dir_owner.as_array());
+    let full_addr = bob.full_address();
+    assert_eq!(decode_compact_address(&compact_addr).unwrap(), (digest_to_bytes(&bob.owner_pk()), *bob_dir_owner.as_array()));
+    assert_eq!(decode_full_address(&full_addr).unwrap(), (digest_to_bytes(&bob.owner_pk()), bob_pub.xwing_pk));
     let bearer_seed = sha256_slices(&[b"audren/pq/vector/bearer_seed"]);
-    let bearer_hint = [0x00u8, 0x01u8];
-    let bearer_str = encode_bearer_link(&bearer_seed, bearer_hint);
-    assert_eq!(decode_bearer_link(&bearer_str).unwrap(), (bearer_seed, bearer_hint));
+    let (bearer_link, bearer_pk, bearer_rho) = AudrenWallet::create_bearer_link(bearer_seed, &WSOL_MINT);
+    let (dec_bseed, dec_bhint) = decode_bearer_link(&bearer_link).unwrap();
+    assert_eq!(dec_bseed, bearer_seed);
 
-    // 6. RFC 8554 / NIST SP 800-208 LMS_H10 Everyday Spending Card
-    let (card_kp, rec_close, rec_sweep, rec_hash) = alice.derive_spending_card(0);
-    let (card_addr, card_bump) = card_pda(&program_id, &card_kp.root(), &card_kp.lms_i, &rec_hash);
-    let src_ata = Address::new_from_array([0x44u8; 32]);
-    let dst_ata = Address::new_from_array([0x55u8; 32]);
-    let pay_amount = 5_000_000u64;
-    let pay_msg = [DOM_CARD_PAY, card_addr.as_ref(), src_ata.as_ref(), dst_ata.as_ref(), &pay_amount.to_le_bytes()].concat();
-    let lms_nonce_c = sha256_slices(&[b"audren/pq/vector/lms_c"]);
-    let lms_sig = card_kp.sign(0, &pay_msg, lms_nonce_c).unwrap();
-    assert!(verify_lms_h10(&card_kp.root(), &card_kp.lms_i, 0, &pay_msg, &lms_sig));
+    // 6. `1,024`-Tap WOTS+ Spending Card (`CardPay`, `CardSwap`, `576 B` Stateless `CardReclaim`)
+    let reclaim_dest = Address::new_from_array([0x55u8; 32]);
+    let merchant_ata = Address::new_from_array([0x66u8; 32]);
+    let router_prog = Address::new_from_array([0x77u8; 32]);
+    let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &WSOL_MINT, reclaim_dest.as_array(), 200, 0);
+    let cfg_hash = compute_card_config_hash(
+        HostSha256, ASSET_SPL_TOKEN, &WSOL_MINT, &card.root, &card.recovery_root, reclaim_dest.as_array(), 200,
+    );
+    let (card_addr, card_bump) = pda::card_pda(&pid, &card.card_id, &cfg_hash);
+    let (card_ata_addr, card_ata_bump) = pda::card_ata_pda(&pid, &card_addr);
+    let pay_pf = card
+        .sign_tap_persisted(
+            HostSha256, card_addr.as_array(), 0, merchant_ata.as_array(), &[0u8; 32],
+            5_000_000, 0, 0, 10_000, [0x99u8; 16], |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    verify_card_sig(
+        HostSha256, &card.card_id, card_addr.as_array(), &card.root, 0, 10_000,
+        merchant_ata.as_array(), &[0u8; 32], 5_000_000, 0, 0, &pay_pf,
+    )
+    .unwrap();
+    let r_ix_h = sha256_slices(&[b"vec-router-ix"]);
+    let r_acc_h = sha256_slices(&[b"vec-router-accs"]);
+    let swap_pf = card
+        .sign_swap_persisted(
+            HostSha256, card_addr.as_array(), 1, merchant_ata.as_array(), router_prog.as_array(),
+            &[0u8; 32], 10_000_000, 9_500_000, 0, 10_000, &r_ix_h, &r_acc_h, [0xAAu8; 16], |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    verify_card_swap_sig(
+        HostSha256, &card.card_id, card_addr.as_array(), &card.root, 1, 10_000,
+        merchant_ata.as_array(), router_prog.as_array(), &[0u8; 32], 10_000_000, 9_500_000,
+        0, &r_ix_h, &r_acc_h, &swap_pf,
+    )
+    .unwrap();
+    let reclaim_sig = card.sign_reclaim(HostSha256, card_addr.as_array(), reclaim_dest.as_array());
+    verify_card_reclaim_sig(
+        HostSha256, &card.card_id, card_addr.as_array(), &card.recovery_root, reclaim_dest.as_array(), &reclaim_sig,
+    )
+    .unwrap();
 
-    // 7. Depth-30 SHA-256 IMT + Depth-31 Commitment Tree + SmallWood+GKR Proof
-    let mut imt = IndexedNullifierTree::new();
-    let imt_empty_root = imt.root();
+    // 7. `O(1)` Redundant Forest (5 leaves -> 1-hash merge!) + Depth-30 IMT + SmallWood+GKR Proof + Mode 3 Challenge
+    let mut forest = RedundantForestClient::new();
+    let gp0 = forest.append(sb_cm);
+    forest.append(xw_cm);
+    forest.append(ch_cm);
+    forest.append(cm0);
+    forest.append(m4); // triggers 1-hash merge at level 0!
+    let f_roots = forest.forest_roots();
+    let f_bp = forest.forest_base_pos();
+    let f_hash = compute_forest_snapshot_hash(&f_roots, &f_bp);
+
+    let mut imt = ImtClient::new();
     let nf_vec_1 = sha256_slices(&[b"audren/pq/vector/nf1"]);
-    imt.insert(nf0_b).unwrap();
-    imt.insert(nf_vec_1).unwrap();
-    let imt_after_2_root = imt.root();
+    let s1 = nf0_b[0];
+    let wit_nf0 = imt.build_witness_and_insert(HostSha256, &nf0_b).unwrap();
+    let imt_shard_root_after_nf0 = imt.shards[s1 as usize].root();
+    imt.insert(HostSha256, &nf_vec_1).unwrap();
 
-    let mut cm_tree = CommitmentTree::new();
-    cm_tree.append_bundle(dep_cm, zero_digest_at(0), zero_digest_at(0));
-    let cm_root = cm_tree.root();
-    let ctx_exit_sol = sha256_slices(&[DOM_CTX_EXIT_SOL, dst_ata.as_ref()]);
-    let ctx_tx = sha256_slices(&[DOM_CTX_TX, &[2u8, 1u8], &tx_enc.memo, &[0u8; 32], &xwing_ct]);
+    let (chg_rho, chg_cm, _, _) = alice.seal_self_backup(500_000_000, wsol_asset, [0x77; 12]).unwrap();
+    let ctx_spend = compute_spend_ctx(
+        &pid, 0, SUITE_1IN_COMPACT, SPEND_FLAG_HAS_CHG, 5, 1_000_000_000, 0,
+        Some(&merchant_ata), None, Some(&pda::asset_vault_pda(&pid, 0, wsol_asset).0),
+        None, None, None, None,
+    );
+    let in_w = forest.witness_for(alice.spend_sk(), sb_rho, amount0, wsol_asset, gp0);
+    let (sw_pf, sw_pub) = prove_audren_proof(
+        HostSha256,
+        &AudrenSpendWitness {
+            suite_id: SUITE_1IN_COMPACT,
+            domain_ctx: ctx_spend.to_vec(),
+            forest_roots: f_roots,
+            forest_base_pos: f_bp,
+            in1: in_w,
+            in2: None,
+            chg_owner_pk: alice.owner_pk(),
+            chg_rho,
+            chg_amount: 500_000_000,
+            has_chg: true,
+            bob_owner_pk: [Kb::ZERO; 8],
+            bob_rho: [Kb::ZERO; 8],
+            bob_amount: 0,
+            has_bob: false,
+            pub_total: 1_000_000_000,
+            pub_asset: wsol_asset,
+            rng_seed: sha256_slices(&[b"audren/pq/vector/sw_seed"]),
+            target_auth_cap: None,
+        },
+    )
+    .unwrap();
+    let mut sc = Box::new(AudrenVerifyScratch::zeroed());
+    verify_audren_proof(
+        HostSha256,
+        &AudrenPublicInputs {
+            suite_id: SUITE_1IN_COMPACT,
+            domain_ctx: &ctx_spend,
+            forest_roots: &f_roots,
+            forest_base_pos: &f_bp,
+            nf1: sw_pub.nf1,
+            nf2: [Kb::ZERO; 8],
+            cm_chg: chg_cm,
+            has_chg: true,
+            cm_bob: audren_prover::ZERO_NOTE_DIGEST,
+            has_bob: false,
+            pub_total: 1_000_000_000,
+            pub_asset: wsol_asset,
+        },
+        &sw_pf,
+        &mut sc,
+    )
+    .unwrap();
 
-    let w_js = OptionAWitness {
-        spend_sk: alice.spend_sk,
-        tx_asset_id: wsol_asset,
-        inputs: [
-            InputNoteWitness {
-                eph: dep_dec.eph,
-                amount: dep_amount,
-                blind: dep_bl4,
-                leaf_idx: 0,
-                merkle_siblings: cm_tree.path(0),
-                is_dummy: false,
-            },
-            InputNoteWitness {
-                eph: zero_digest_at(0),
-                amount: 0,
-                blind: [Kb(1); 4],
-                leaf_idx: 0,
-                merkle_siblings: [[Kb::ZERO; 8]; 32],
-                is_dummy: true,
-            },
-        ],
-        outputs: [
-            OutputNoteWitness { recipient_pk: bob.view.spend_pk, amount: 500_000_000, blind: alice.view.spend_pk },
-            OutputNoteWitness { recipient_pk: alice.view.spend_pk, amount: 0, blind: zero_digest_at(0) },
-            OutputNoteWitness { recipient_pk: alice.view.spend_pk, amount: 0, blind: zero_digest_at(0) },
-        ],
-        pub_out: 1_000_000_000,
-        fee: 0,
-        ctx_hash: ctx_exit_sol,
+    // Mode 3 Permission Challenge golden vector
+    let perm_snap = PermissionSnapshot {
+        slot: 100,
+        epoch: 0,
+        forest_seq: 5,
+        forest_hash: f_hash,
+        imt_shards: vec![ImtShardSnapshot {
+            shard_id: s1,
+            next_idx: imt.shards[s1 as usize].next_idx(),
+            root: imt.shards[s1 as usize].root(),
+        }],
     };
-    let proof_seed = sha256_slices(&[b"audren/pq/vector/sw_seed"]);
-    let (sw_proof, sw_pi) = prove_joinsplit(2, &w_js, cm_root, proof_seed).unwrap();
-    let sw_pub = sw_pi.to_bytes();
-    verify_joinsplit(2, &sw_proof, &sw_pub).unwrap();
+    let perm_grant = ProofPermissionGrant {
+        grant_id: [0xaa; 32],
+        cluster: "mainnet-beta".into(),
+        program_id: DEFAULT_PROGRAM_ID,
+        pool_pda: *pda::masp_pool_pda(&pid, 0).0.as_array(),
+        epoch: 0,
+        recipient: "goldman.example".into(),
+        purpose: "Trading eligibility".into(),
+        mint: WSOL_MINT,
+        min_amount: 10_000_000_000,
+        valid_from_sec: 1_765_800_000,
+        valid_until_sec: Some(1_765_800_000 + 30 * 86_400),
+        cadence_sec: 86_400,
+        max_uses: Some(30),
+        proof_ttl_sec: 300,
+        snapshot_kind: SnapshotKind::Live,
+        historical_snapshot: None,
+        single_use: true,
+        revoked_at_sec: None,
+    };
+    let perm_req = ProofPermissionRequest {
+        grant_id: [0xaa; 32],
+        request_nonce: [0xbb; 32],
+        period_index: 0,
+        issued_at_sec: 1_765_800_000,
+        not_before_sec: 1_765_800_000,
+        expires_at_sec: 1_765_800_300,
+        snapshot: perm_snap.clone(),
+    };
+    let perm_ch = compute_permission_challenge(&perm_grant, &perm_req);
 
-    // 8. PDAs
-    let (p_pool, b_pool) = pool_pda(&program_id);
-    let (p_va, b_va) = vault_auth_pda(&program_id);
-    let (p_sink, b_sink) = sol_sink_pda(&program_id);
-    let (p_esc7, b_esc7) = escrow_pda(&program_id, 7);
-    let (p_lp0, b_lp0) = ledger_page_pda(&program_id, 0);
-    let (p_kp0, b_kp0) = kem_page_pda(&program_id, 0);
-    let (p_grd, b_grd) = vault_guard_pda(&program_id, &wsol_mint);
-    let (p_kreg, b_kreg) = kem_key_registry_pda(&program_id, &bob.view.xwing_pk);
-    let (p_tk, b_tk) = ticket_pda(&program_id, &src_ata, 9);
-    let (p_unw, b_unw) = unwrap_pda(&program_id, &nf0_b);
+    // 8. All 16 Canonical `audren_*` PDAs
+    let (p_cfg, b_cfg) = pda::pool_config_pda(&pid, 0);
+    let (p_pool, b_pool) = pda::masp_pool_pda(&pid, 0);
+    let (p_hist, b_hist) = pda::root_hist_pda(&pid, 0);
+    let (p_imt, b_imt) = pda::imt_shard_pda(&pid, 0, s1);
+    let (p_vlt, b_vlt) = pda::asset_vault_pda(&pid, 0, wsol_asset);
+    let (p_va, b_va) = pda::vault_auth_pda(&pid, 0, wsol_asset);
+    let (p_vata, b_vata) = pda::vault_ata_pda(&pid, 0, wsol_asset);
+    let (p_lp, b_lp) = pda::leaf_page_pda(&pid, 0, 0);
+    let (p_mp, b_mp) = pda::memo_page_pda(&pid, 0, 0);
+    let (p_cp, b_cp) = pda::ct_page_pda(&pid, 0, 0);
+    let (p_sdir, b_sdir) = pda::stealth_dir_pda(&pid, &bob_dir_owner);
+    let (p_pbuf, b_pbuf) = pda::proof_buf_pda(&pid, &bob_dir_owner, 42);
+    let (p_esca, b_esca) = pda::escrow_auth_pda(&pid, 0, &nf0_b);
+    let (p_dtkt, b_dtkt) = pda::defi_ticket_pda(&pid, 0, &nf0_b);
 
     json!({
         "schema": "audren-test-vectors/v1",
         "protocol_version": PROTOCOL_VERSION,
-        "tree_depth": TREE_DEPTH,
+        "merkle_depth_4ary": MERKLE_DEPTH_4ARY,
+        "epoch_capacity": EPOCH_CAPACITY,
         "imt_depth": IMT_DEPTH,
-        "program_id": program_id.to_string(),
-        "wsol_mint": wsol_mint.to_string(),
-        "wsol_asset_id_hex": hex_enc(&digest_to_bytes(&wsol_asset)),
+        "card_max_taps": CARD_MAX_TAPS,
+        "program_id": pid.to_string(),
+        "assets": {
+            "native_sol_asset_id_hex": asset_hex(sol_asset),
+            "wsol_mint": wsol_mint.to_string(),
+            "wsol_asset_id_hex": asset_hex(wsol_asset)
+        },
         "wallets": {
             "alice": {
                 "master_seed_hex": hex_enc(&alice_seed),
-                "spend_sk_hex": hex_enc(&digest_to_bytes(&alice.spend_sk)),
-                "spend_pk_hex": hex_enc(&digest_to_bytes(&alice.view.spend_pk)),
-                "nk_hex": hex_enc(&digest_to_bytes(&alice.view.nk)),
-                "self_ss_hex": hex_enc(&alice.view.self_ss),
-                "xwing_seed_hex": hex_enc(&alice.view.xwing_seed),
-                "xwing_pk_hex": hex_enc(&alice.view.xwing_pk),
+                "spend_sk_hex": hex_enc(&digest_to_bytes(&alice.spend_sk())),
+                "owner_pk_hex": hex_enc(&digest_to_bytes(&alice.owner_pk())),
+                "self_view_key_hex": hex_enc(&*alice.identity().self_view_key()),
+                "xwing_pk_hex": hex_enc(&alice_pub.xwing_pk),
                 "kem_id_hex": hex_enc(&alice_kem_id),
-                "compact_address": alice.view.compact_address(),
-                "full_address": alice.view.full_address()
+                "full_address": alice.full_address()
             },
             "bob": {
                 "master_seed_hex": hex_enc(&bob_seed),
-                "spend_sk_hex": hex_enc(&digest_to_bytes(&bob.spend_sk)),
-                "spend_pk_hex": hex_enc(&digest_to_bytes(&bob.view.spend_pk)),
-                "nk_hex": hex_enc(&digest_to_bytes(&bob.view.nk)),
-                "self_ss_hex": hex_enc(&bob.view.self_ss),
-                "xwing_seed_hex": hex_enc(&bob.view.xwing_seed),
-                "xwing_pk_hex": hex_enc(&bob.view.xwing_pk),
+                "spend_sk_hex": hex_enc(&digest_to_bytes(&bob.spend_sk())),
+                "owner_pk_hex": hex_enc(&digest_to_bytes(&bob.owner_pk())),
+                "self_view_key_hex": hex_enc(&*bob.identity().self_view_key()),
+                "xwing_pk_hex": hex_enc(&bob_pub.xwing_pk),
                 "kem_id_hex": hex_enc(&bob_kem_id),
+                "dir_owner": bob_dir_owner.to_string(),
                 "compact_address": compact_addr,
                 "full_address": full_addr
             }
         },
         "poseidon2_kb": {
-            "input_a_hex": hex_enc(&p2_a),
-            "input_b_hex": hex_enc(&p2_b),
-            "sponge1_dom_pk_hex": hex_enc(&p2_s1),
-            "sponge2_dom_stealth_hex": hex_enc(&p2_s2),
-            "merkle_compress_hex": hex_enc(&p2_mc),
-            "zero_level_0_hex": hex_enc(&zero_l0),
-            "zero_level_31_hex": hex_enc(&zero_l31)
+            "rho0_hex": hex_enc(&digest_to_bytes(&rho0)),
+            "amount0": amount0,
+            "cm0_hex": hex_enc(&digest_to_bytes(&cm0)),
+            "nf0_pos0_hex": hex_enc(&nf0_b),
+            "merkle_4ary_l0_hex": hex_enc(&digest_to_bytes(&m4))
         },
-        "xwing": {
-            "eseed_hex": hex_enc(&xwing_eseed),
-            "ciphertext_hex": hex_enc(&xwing_ct),
-            "shared_secret_hex": hex_enc(&xwing_ss),
-            "channel_ss_hex": hex_enc(&channel_ss)
+        "xwing_and_channels": {
+            "coins_hex": hex_enc(&xwing_coins),
+            "amount": 750_000_000u64,
+            "rho_hex": hex_enc(&digest_to_bytes(&xw_rho)),
+            "cm_hex": hex_enc(&digest_to_bytes(&xw_cm)),
+            "mail_1155_hex": hex_enc(&xw_mail),
+            "channel_rot2_nonce_hex": hex_enc(&ch_nonce),
+            "channel_rot2_amount": 250_000_000u64,
+            "channel_rot2_rho_hex": hex_enc(&digest_to_bytes(&ch_rho)),
+            "channel_rot2_cm_hex": hex_enc(&digest_to_bytes(&ch_cm)),
+            "channel_rot2_vt_hex": hex_enc(&ch_vt),
+            "channel_rot2_memo44_hex": hex_enc(&ch_memo)
         },
-        "memos": {
-            "deposit": {
-                "dep_nonce_hex": hex_enc(&dep_nonce),
-                "amount": dep_amount,
-                "stealth_hex": hex_enc(&digest_to_bytes(&dep_st)),
-                "eph_hex": hex_enc(&digest_to_bytes(&dep_dec.eph)),
-                "blind4_hex": hex_enc(&blind4_bytes(&dep_bl4)),
-                "memo21_hex": hex_enc(&dep_memo21),
-                "commitment_hex": hex_enc(&dep_cm_b),
-                "nullifier_leaf0_hex": hex_enc(&nf0_b)
-            },
-            "transact": {
-                "slot": 1,
-                "amount": tx_amount,
-                "stealth_hex": hex_enc(&digest_to_bytes(&tx_enc.stealth)),
-                "raw_blind_hex": hex_enc(&digest_to_bytes(&tx_enc.raw_blind)),
-                "eff_blind4_hex": hex_enc(&blind4_bytes(&tx_enc.eff_blind4)),
-                "memo13_hex": hex_enc(&tx_enc.memo),
-                "dyn_mask": tx_enc.dyn_mask,
-                "commitment_hex": hex_enc(&tx_cm_b),
-                "ctx_tx_hex": hex_enc(&ctx_tx),
-                "ctx_exit_sol_hex": hex_enc(&ctx_exit_sol)
-            }
+        "self_backup_and_defi": {
+            "sb_nonce_hex": hex_enc(&sb_nonce),
+            "sb_rho_hex": hex_enc(&digest_to_bytes(&sb_rho)),
+            "sb_cm_hex": hex_enc(&digest_to_bytes(&sb_cm)),
+            "sb_vt_hex": hex_enc(&sb_vt),
+            "sb_memo44_hex": hex_enc(&sb_memo),
+            "defi_nonce_hex": hex_enc(&defi_nonce),
+            "defi_rec_146_hex": hex_enc(&defi_rec),
+            "defi_rec_hash_hex": hex_enc(&defi_rec_h)
         },
-        "bearer_link": {
-            "encoded": bearer_str,
-            "bearer_seed_hex": hex_enc(&bearer_seed),
-            "asset_hint_hex": hex_enc(&bearer_hint)
+        "bearer": {
+            "seed_hex": hex_enc(&bearer_seed),
+            "hint_hex": hex_enc(&dec_bhint),
+            "link": bearer_link,
+            "owner_pk_hex": hex_enc(&digest_to_bytes(&bearer_pk)),
+            "rho_hex": hex_enc(&digest_to_bytes(&bearer_rho))
         },
-        "spending_card_lms_h10": {
-            "card_nonce": 0,
-            "lms_root_hex": hex_enc(&card_kp.root()),
-            "lms_i_hex": hex_enc(&card_kp.lms_i),
-            "rec_close_hex": hex_enc(&rec_close),
-            "rec_sweep_hex": hex_enc(&rec_sweep),
-            "rec_hash_hex": hex_enc(&rec_hash),
+        "spending_card": {
+            "card_nonce": 0u64,
+            "asset_kind": ASSET_SPL_TOKEN,
+            "inactivity_slots": 200u64,
+            "reclaim_dest": reclaim_dest.to_string(),
+            "merchant_ata": merchant_ata.to_string(),
+            "router_prog": router_prog.to_string(),
+            "card_id_hex": hex_enc(&card.card_id),
+            "wots_root_hex": hex_enc(&card.root),
+            "recovery_root_hex": hex_enc(&card.recovery_root),
+            "config_hash_hex": hex_enc(&cfg_hash),
             "card_pda": card_addr.to_string(),
             "card_bump": card_bump,
-            "src_ata": src_ata.to_string(),
-            "dst_ata": dst_ata.to_string(),
-            "q": 0,
-            "pay_amount": pay_amount,
-            "nonce_c_hex": hex_enc(&lms_nonce_c),
-            "sig_sha256_hex": hex_enc(&sha256_slices(&[&lms_sig])),
-            "sig_len": lms_sig.len()
+            "card_ata": card_ata_addr.to_string(),
+            "card_ata_bump": card_ata_bump,
+            "pay_tap0_proof_896_hex": hex_enc(&pay_pf),
+            "swap_tap1_proof_896_hex": hex_enc(&swap_pf),
+            "reclaim_sig_576_hex": hex_enc(&reclaim_sig)
         },
-        "trees": {
-            "imt_empty_root_hex": hex_enc(&imt_empty_root),
-            "imt_nf1_hex": hex_enc(&nf_vec_1),
-            "imt_after_2_root_hex": hex_enc(&imt_after_2_root),
-            "cm_root_after_dep_hex": hex_enc(&digest_to_bytes(&cm_root))
-        },
-        "smallwood_gkr": {
-            "mode": 2,
-            "proof_seed_hex": hex_enc(&proof_seed),
-            "pub_inputs_hex": hex_enc(&sw_pub),
-            "proof_len": sw_proof.len(),
-            "proof_sha256_hex": hex_enc(&sha256_slices(&[&sw_proof]))
+        "forest_imt_and_proof": {
+            "forest_snapshot_hash_hex": hex_enc(&f_hash),
+            "imt_shard": s1,
+            "imt_wit_nf0_hex": hex_enc(&wit_nf0),
+            "imt_shard_root_after_nf0_hex": hex_enc(&imt_shard_root_after_nf0),
+            "spend_ctx_hex": hex_enc(&ctx_spend),
+            "sw_compact_proof_len": sw_pf.len(),
+            "sw_compact_proof_sha256_hex": hex_enc(&sha256_slices(&[&sw_pf])),
+            "sw_compact_nf1_hex": hex_enc(&digest_to_bytes(&sw_pub.nf1)),
+            "sw_compact_cm_chg_hex": hex_enc(&digest_to_bytes(&chg_cm)),
+            "permission_challenge_v2_hex": hex_enc(&perm_ch)
         },
         "pdas": {
-            "pool": { "address": p_pool.to_string(), "bump": b_pool },
-            "vault_auth": { "address": p_va.to_string(), "bump": b_va },
-            "sol_sink": { "address": p_sink.to_string(), "bump": b_sink },
-            "escrow_7": { "address": p_esc7.to_string(), "bump": b_esc7 },
-            "ledger_page_0": { "address": p_lp0.to_string(), "bump": b_lp0 },
-            "kem_page_0": { "address": p_kp0.to_string(), "bump": b_kp0 },
-            "vault_guard_wsol": { "address": p_grd.to_string(), "bump": b_grd },
-            "kem_key_registry_bob": { "address": p_kreg.to_string(), "bump": b_kreg },
-            "ticket_9": { "address": p_tk.to_string(), "bump": b_tk },
-            "unwrap_nf0": { "address": p_unw.to_string(), "bump": b_unw }
+            "pool_config_0": { "address": p_cfg.to_string(), "bump": b_cfg },
+            "masp_pool_0": { "address": p_pool.to_string(), "bump": b_pool },
+            "root_hist_0": { "address": p_hist.to_string(), "bump": b_hist },
+            "imt_shard_0": { "address": p_imt.to_string(), "bump": b_imt, "shard": s1 },
+            "asset_vault_wsol": { "address": p_vlt.to_string(), "bump": b_vlt },
+            "vault_auth_wsol": { "address": p_va.to_string(), "bump": b_va },
+            "vault_ata_wsol": { "address": p_vata.to_string(), "bump": b_vata },
+            "leaf_page_0": { "address": p_lp.to_string(), "bump": b_lp },
+            "memo_page_0": { "address": p_mp.to_string(), "bump": b_mp },
+            "ct_page_0": { "address": p_cp.to_string(), "bump": b_cp },
+            "stealth_dir_bob": { "address": p_sdir.to_string(), "bump": b_sdir },
+            "proof_buf_42": { "address": p_pbuf.to_string(), "bump": b_pbuf },
+            "escrow_auth_nf0": { "address": p_esca.to_string(), "bump": b_esca },
+            "defi_ticket_nf0": { "address": p_dtkt.to_string(), "bump": b_dtkt },
+            "card_0": { "address": card_addr.to_string(), "bump": card_bump },
+            "card_ata_0": { "address": card_ata_addr.to_string(), "bump": card_ata_bump }
         }
     })
 }
 
 #[test]
-fn conformance_vectors_match_canonical_spec() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-    let vec_path = root.join("spec/test-vectors.json");
-    let generated = build_canonical_vectors();
+fn canonical_conformance_vectors_byte_for_byte() {
+    let vec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("spec/test-vectors.json");
 
-    if std::env::var("AUDREN_GENERATE_VECTORS").as_deref() == Ok("1") {
+    let generated = build_canonical_vectors();
+    if std::env::var("AUDREN_GENERATE_VECTORS").ok().as_deref() == Some("1") {
         std::fs::create_dir_all(vec_path.parent().unwrap()).unwrap();
         let pretty = serde_json::to_string_pretty(&generated).unwrap() + "\n";
         std::fs::write(&vec_path, pretty).unwrap();
+        println!("Wrote canonical vectors to {}", vec_path.display());
+        return;
     }
 
-    let raw = std::fs::read_to_string(&vec_path).expect("spec/test-vectors.json must exist");
-    let disk: Value = serde_json::from_str(&raw).expect("valid JSON");
-    assert_eq!(disk, generated, "spec/test-vectors.json drifted from canonical Rust implementation!");
-
-    // Extra decode checks against disk values
-    let (dec_pk, dec_kid) = decode_compact_address(disk["wallets"]["bob"]["compact_address"].as_str().unwrap()).unwrap();
-    assert_eq!(hex_enc(&dec_pk), disk["wallets"]["bob"]["spend_pk_hex"].as_str().unwrap());
-    assert_eq!(hex_enc(&dec_kid), disk["wallets"]["bob"]["kem_id_hex"].as_str().unwrap());
-
-    let (f_pk, f_xpk) = decode_full_address(disk["wallets"]["bob"]["full_address"].as_str().unwrap()).unwrap();
-    assert_eq!(hex_enc(&f_pk), disk["wallets"]["bob"]["spend_pk_hex"].as_str().unwrap());
-    assert_eq!(hex_enc(&f_xpk), disk["wallets"]["bob"]["xwing_pk_hex"].as_str().unwrap());
-
-    let cm_b: [u8; 32] = hex_dec(disk["memos"]["deposit"]["commitment_hex"].as_str().unwrap()).try_into().unwrap();
-    let _ = digest_from_bytes(&cm_b).unwrap();
+    let existing: Value = serde_json::from_str(
+        &std::fs::read_to_string(&vec_path).expect("spec/test-vectors.json missing"),
+    )
+    .expect("valid JSON");
+    assert_eq!(existing, generated, "spec/test-vectors.json drifted from canonical Rust implementation!");
+    assert_eq!(hex_dec(existing["spending_card"]["reclaim_sig_576_hex"].as_str().unwrap()).len(), 576);
 }

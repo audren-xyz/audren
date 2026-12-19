@@ -1,35 +1,58 @@
-# Audren Architecture (`v1.0.0`, `PROTOCOL_VERSION = 1`)
+# Audren Architecture (`PROTOCOL_VERSION = 1`)
 
-## 1. Two-Lane Unified Privacy Architecture
+Audren is a neutral, post-quantum shielded protocol on Solana designed around four clean layers:
 
-One 32-byte master seed deterministically derives every key in an Audren wallet:
+## 1. Unified `O(1)` Multi-Asset Shielded Pool (`MaspPool`)
 
-- **Shielded Vault (`0x02`, `0x08`–`0x0B`):** A shared multi-asset shielded pool (`SOL`, `USDC`, `SPL`, `Token-2022`) authenticated by a Depth-31 `Poseidon2-KB` commitment Merkle tree (`536,870,912` 4-leaf bundles = `14.7 years` at `100,000` ops/day) and a Depth-30 SHA-256 Indexed Nullifier Merkle Tree (`1,073,741,824` nullifier slots, zero per-spend nullifier accounts).
-- **Everyday Spending Cards (`0x12`–`0x16`):** Capped pocket-money accounts funded from the shielded Vault and authorized by `RFC 8554 §5.1 LMS_SHA256_M32_H10` + `LMOTS_SHA256_N32_W4` one-time hash signatures (`1,024` spends/card, 1 TX, Solana base fee when self-paid or live Gateway quote, `89k–114k CU`, `0 B` pool page growth, plus 2-step lost-phone recovery back into the Vault). Checkouts are public on Solana while unlinked from the main Vault.
+- **Capacity:** `889,192,448` notes per epoch (212 sealed depth-11 4-ary subtrees + 44 active peaks in a `16×16` Redundant Forest), with unlimited sequential epochs (`epoch = 0, 1, 2, …`).
+- **`O(1)` Deposits (`0x03 DepositMasp`):** Appending a note hashes at most **1** Plonky3 `Poseidon2-KoalaBear-t32` node (`~41.8k–71.9k CU`), fitting in **`1 TX` today** and **`1 TX` under `ML-DSA-44`**.
+- **Shared Multi-Asset Anonymity Set:** Native SOL, Classic SPL tokens, and Token-2022 assets (including transfer-fee mints) share one unified forest; `asset_id = Poseidon2(mint)` stays hidden inside private transfers.
+- **Race Immunity (`RootHistory`):** Dual-Ring `10,048 B` root history guarantees **`>= 168` concurrent appends** (`256` typical) without proof invalidation.
 
-## 2. Direct Solana RPC Sync (`CompactLedgerPage` & `KemPage`)
+## 2. 100% Perfect-ZK SmallWood+GKR Spend Proofs (`0 B` Setup)
 
-Every Deposit, Transact, ExecViaEscrow, and Exit appends compact, self-describing records to fixed `10,240 B` `CompactLedgerPage` (`AUDRLEDG`) accounts and (only on first contact with a new recipient) `1,129 B` KEM entries (`9 B` header + `1,120 B` X-Wing ciphertext, `1,131 B` framed) to `10,240 B` `KemPage` (`AUDRKEMP`) accounts.
+Verified directly on-chain by Solana (`program/src/`) with **zero elliptic curves**, **zero trusted setup**, and **`0 B` proving key**:
 
-- Wallets and Gateways fetch pages directly with ordinary Solana `getMultipleAccounts` (`gMA`) calls—zero proprietary indexer or external database required.
-- Memos begin with a 24-bit (`3 B`) view tag (`< 0.1` false candidate per `100,000` records).
-- Repeat payments between two contacts reuse their derived post-quantum Contact Channel (`13 B` memo, `0 B` extra KEM data).
-- At 75% page fill (`7,668 B`), permissionless `0x03 OpenPage(seq + 1)` pre-opens the next page without stalling traffic.
+| Suite | ID | Proof Size | Worst-Case Depth-30 IMT CU | Today (`4 kB`) | Jan '27 (`8 kB`) | Feb '27 (`12 kB`) |
+|---|---:|---:|---:|---|---|---|
+| `SUITE_1IN_UNION` (0-conjecture default) | `1` | `~15.0 KB` | `1,257,516 CU` | `5 TX` | `2 TX` | `2 TX` |
+| `SUITE_1IN_COMPACT` (governance-gated express) | `2` | `~11.4 KB` | `935,368 CU` | `4 TX` | `2 TX` | **`1 TX`** |
+| `SUITE_2IN_COMPACT` (2-in/2-out merge) | `4` | `~14.1 KB` | `1,214,426 CU` | `4 TX` | `2 TX` | `2 TX` |
 
-## 3. Shared-Escrow DeFi Isolation (`0x0A ExecViaEscrow`)
+## 3. `$0` Per-Spend Nullifier Rent & Pure-`gMA` Zero-Indexer Recovery
 
-Audren shards outbound DeFi execution across 16 system-owned zero-data escrow PDAs (`["audren_escrow", shard]`, `shard ∈ 0..16`). Before invoking an external router (Jupiter is empirically verified end-to-end on Mainnet; DFlow, OKX, Titan, Bedrock, bloXroute, and Kamino are provided as SDK integration templates):
+- **Nullifiers:** `256`-shard Depth-30 SHA-256 Indexed Merkle Tree (`AUDRIM30`, `ImtShard`) eliminates permanent per-spend nullifier PDA rent (`0 lamports` per spend).
+- **Zero-Indexer `gMA` Pages:** Four sequential on-chain page families let any wallet reconstruct the entire Forest, all 256 IMT shards, and every balance using only `getMultipleAccounts` (`gMA`) and a 32-byte seed:
+  - `LeafPage` (`AUDRLFP1`, `["audren_leaf", epoch, page_id]`, `8,256 B`, 256 commitments/page)
+  - `NullifierPage` (`AUDRNFP1`, `["audren_nfp", epoch, page_id]`, `8,256 B`, 256 spent nullifiers/page, lazy-auto-initialized)
+  - `CompactMemoPage` (`AUDRMEM1`, `["audren_memo", epoch, page_id]`, `10,240 B`, `44 B` SelfBackup & Contact Channel memos with `24-bit` view tags skipping `99.999994%` of unrelated memos)
+  - `CiphertextPage` (`AUDRCTP1`, `["audren_ct", epoch, page_id]`, `9,600 B`, `1,155 B` first-contact hybrid PQ X-Wing mails)
 
-1. Both spend nullifiers are inserted into the Depth-30 IMT.
-2. All program-owned PDAs, vault custody ATAs, and fee accounts are rejected from `router_accounts`.
-3. Only the active escrow shard signs the external CPI.
-4. Post-CPI, Audren checks exact vault balance delta `>= min_out` and immediately shields proceeds into a fresh note commitment.
+## 4. Everyday Spending Cards, Private DeFi CPI & Proof Permissions
 
-## 4. First-Class Proof Permissions (`audren-permission/v1`) & Neutral Integration
+- **1,024-Tap PQ Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`):** Tweaked-SHA-256 WOTS+ (`~48.4k CU`, `1,309 B` v1, **`1 TX` today & `1 TX` under `ML-DSA-44`**, `0.157 ms` WASM), supporting Native SOL, SPL & Token-2022 via canonical `card_ata` PDA. Reclaim anytime via stateless `576 B` deterministic cold-seed proof (`0x11 mode=0`) or inactivity timeout (`mode=1`), shrinking the PDA permanently to a `16 B` `AUDRCDCL` tombstone.
+- **Zero-Dust Private DeFi CPI (`0x05` & `0x0D`/`0x0E`):** Ephemeral per-swap `audren_esca` PDA + mandatory `146 B` `DefiRecBundle` cold recovery + `funded_delta` dust immunity + full router firewall. `0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow` gives external routers (Jupiter, Kamino, up to `64` accounts) **`~1.33M CU` free** on TX 2 with permissionless timeout refund (`0x0E mode=1`).
+- **Selective Disclosure & Proof Permissions:** Mode 1 receipts, Mode 2 separated `ReadOnlyViewKey`, Mode 3 unspent threshold proofs, and 10-mode Proof Permissions (`audren-permission/v2`) — `0` Solana transactions.
 
-- **Proof Permissions:** Separates snapshot time, proof validity (`proofTtlSec`), and permission duration (`validFromSec..validUntilSec`) across all 10 modes (one-time, expiring, scheduled, historical as-of slot, recurring, limited uses, recipient-specific, purpose-specific, revocable, ongoing) via domain-separated Mode 3 challenges (`audren/pq/disclose_perm/v1|`) with `0` Solana transactions per check, zero viewing-key exposure, and independent on-chain `PoolState` + `SysvarC1ock` RPC verification (no Gateway required).
-- **Neutral Solana Protocol:** Neither Audren’s SDKs nor any Gateway are ever required. Any wallet, backend, or Solana program can read `AUDRPOOL` / `AUDRLEDG` / `AUDRKEMP` directly via standard RPC and encode raw `0x01..=0x16` instructions straight from [`idl/audren.codama.json`](../idl/audren.codama.json), [`idl/audren.anchor.json`](../idl/audren.anchor.json), [`docs/WIRE_STABILITY.md`](WIRE_STABILITY.md), and canonical field offsets in [`crates/audren-core/src/lib.rs`](../crates/audren-core/src/lib.rs).
+## 5. On-Chain Program Surface (`18` Instructions, `0x01..=0x12`)
 
-## 5. Complete Instruction & Account Register
-
-See [`idl/audren.codama.json`](../idl/audren.codama.json) and [`crates/audren-core/src/lib.rs`](../crates/audren-core/src/lib.rs) for byte-exact offsets of all 9 `AUDR*` accounts and all 22 instructions (`0x01..=0x16`).
+| Tag | Instruction | Purpose |
+|---|---|---|
+| `0x01` | `InitMaspEpoch` | Initialize `PoolConfig`, `MaspPool`, `RootHistory` for an epoch |
+| `0x02` | `RegisterAssetVault` | Permissionless safe-default or governance-guarded `AssetVault` |
+| `0x03` | `DepositMasp` | `O(1)` 1-TX shielded deposit (SOL / SPL / Token-2022) |
+| `0x04` | `SpendMasp` | Private transfer, 2-in merge, partial public payout, or whole-note exit |
+| `0x05` | `ExecViaEscrowMasp` | 1-step atomic private DeFi CPI through ephemeral escrow |
+| `0x06` | `RegisterStealthDir` | Publish on-chain `X-Wing` (`1,216 B`) public key directory entry |
+| `0x07` | `InitCiphertextPage` | Open sequential `CiphertextPage` |
+| `0x08` | `InitCompactMemoPage` | Open sequential `CompactMemoPage` |
+| `0x09` | `WriteProofChunk` | Stream proof bytes into ephemeral per-proof `ProofBuf` PDA |
+| `0x0A` | `CloseProofBuf` | Reclaim rent from an abandoned `ProofBuf` PDA |
+| `0x0B` | `InitLeafPage` | Open sequential `LeafPage` |
+| `0x0C` | `InitSpendingCard` | Create `1,024`-tap WOTS+ Spending Card (+ canonical `card_ata`) |
+| `0x0D` | `OpenDefiEscrow` | TX 1 of 2-TX Heavy-DeFi Ticket (verify ZK proof & lock escrow) |
+| `0x0E` | `SettleDefiEscrow` | TX 2 of 2-TX Heavy-DeFi Ticket (`~1.33M CU` free) or timeout refund |
+| `0x0F` | `CardPay` | 1-TX post-quantum Spending Card payment |
+| `0x10` | `AdminControl` | Pause/guardian/timelock/compact-suite/authority governance |
+| `0x11` | `CardReclaim` | Cold-seed (`576 B`) or timeout reclaim + permanent `16 B` tombstone |
+| `0x12` | `CardSwap` | 1-TX post-quantum Spending Card DeFi swap CPI |

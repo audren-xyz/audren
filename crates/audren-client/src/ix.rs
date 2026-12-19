@@ -1,0 +1,1306 @@
+//! Canonical Solana Instruction Builders (`0x01..=0x12`), Fiat–Shamir `domain_ctx` Helpers,
+//! and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
+
+use audren_core::{
+    ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, DEFI_REC_LEN, DEP_FLAG_HAS_SB44,
+    DEP_FLAG_HAS_XWING, EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG,
+    EXEC_FLAG_HAS_SB44, EXEC_FLAG_MEMO_PAGE2, EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC,
+    EXEC_FLAG_REFUND_LEFTOVER, KEM_MODE_XWING, SELF_BACKUP_LEN, SPEND_EXT_HAS_MEMO_PAGE2,
+    SPEND_EXT_HAS_PUB_AMOUNT, SPEND_EXT_HAS_RELAYER_FEE, SPEND_EXT_HAS_TARGET_SEQ,
+    SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB,
+    SPEND_FLAG_HAS_BOB_CH44, SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB44,
+    SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_COMPACT, SYSTEM_PROGRAM_ID,
+    TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG, TKT_FLAG_HAS_SB44,
+    TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, VIEW_TAG_LEN, XWING_PK_LEN,
+};
+use audren_prover::{
+    digest_to_bytes, sha256_slices, Digest, EphemeralDefiBundle, Kb,
+};
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+
+use crate::pda;
+
+/// Compute exact `0x10 AdminControl` timelock action hash: `SHA256("AUDR-TL|" || epoch_le || sub_payload)`.
+pub fn compute_timelock_hash(epoch: u32, sub_payload: &[u8]) -> [u8; 32] {
+    sha256_slices(&[b"AUDR-TL|", &epoch.to_le_bytes(), sub_payload])
+}
+
+/// Serialize `EphemeralDefiBundle` into the canonical `146 B` on-chain `DefiRecBundle`.
+pub fn encode_defi_rec_bundle(b: &EphemeralDefiBundle) -> [u8; DEFI_REC_LEN] {
+    let mut out = [0u8; DEFI_REC_LEN];
+    out[0..32].copy_from_slice(&digest_to_bytes(&b.ephem_pk));
+    out[32..64].copy_from_slice(&digest_to_bytes(&b.dst_rho));
+    out[64..96].copy_from_slice(&digest_to_bytes(&b.refund_rho));
+    out[96..108].copy_from_slice(&b.defi_nonce);
+    out[108..111].copy_from_slice(&b.view_tag_dst);
+    out[111..114].copy_from_slice(&b.view_tag_ref);
+    out[114..130].copy_from_slice(&b.mask_dst);
+    out[130..146].copy_from_slice(&b.mask_ref);
+    out
+}
+
+/// Compute `SHA256("AUDR-DEFI-REC|" || bundle_fields)` matching `program/src/defi.rs` byte-for-byte.
+pub fn hash_defi_rec_bundle(rec: &[u8; DEFI_REC_LEN]) -> [u8; 32] {
+    sha256_slices(&[b"AUDR-DEFI-REC|", rec])
+}
+
+/// Compute `0x04 SpendMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/spend.rs` byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_spend_ctx(
+    program_id: &Address,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    target_seq: u32,
+    pub_amount: u64,
+    relayer_fee: u64,
+    recip: Option<&Address>,
+    fee_dest: Option<&Address>,
+    asset_vault: Option<&Address>,
+    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bob_ch44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bob_xwing: Option<&[u8; STEALTH_XWING_MAIL_LEN]>,
+    bound_relayer: Option<&Address>,
+) -> [u8; 32] {
+    let zero32 = [0u8; 32];
+    let recip_k: &[u8] = recip.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let fee_k: &[u8] = fee_dest.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let vault_k: &[u8] = asset_vault.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let sb_hash = match sb44 {
+        Some((vt, s)) => sha256_slices(&[vt, s]),
+        None => zero32,
+    };
+    let bob_mail_hash = if let Some((vt, s)) = bob_ch44 {
+        sha256_slices(&[b"CH|", vt, s])
+    } else if let Some(mail) = bob_xwing {
+        sha256_slices(&[b"XW|", mail])
+    } else {
+        zero32
+    };
+    let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let semantic_flags = flags & !(SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF);
+    sha256_slices(&[
+        b"AUDR-SPEND-CTX|",
+        program_id.as_ref(),
+        &epoch.to_le_bytes(),
+        &[suite_id, semantic_flags],
+        &target_seq.to_le_bytes(),
+        &pub_amount.to_le_bytes(),
+        &relayer_fee.to_le_bytes(),
+        recip_k,
+        fee_k,
+        vault_k,
+        &sb_hash,
+        &bob_mail_hash,
+        bound_k,
+    ])
+}
+
+/// Compute `(router_ix_hash, router_accs_hash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
+pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> ([u8; 32], [u8; 32]) {
+    let ix_h = sha256_slices(&[router_ix_data]);
+    let mut keys = Vec::with_capacity(router_accs.len() * 32);
+    let mut flags = Vec::with_capacity(router_accs.len());
+    for a in router_accs {
+        keys.extend_from_slice(a.pubkey.as_ref());
+        flags.push(u8::from(a.is_writable));
+    }
+    let accs_h = sha256_slices(&[&keys, &flags]);
+    (ix_h, accs_h)
+}
+
+/// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_defi_ctx(
+    program_id: &Address,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    target_seq: u32,
+    swap_in_amount: u64,
+    relayer_fee: u64,
+    min_out: u64,
+    src_vault: &Address,
+    dst_vault: &Address,
+    escrow_src_ata: &Address,
+    escrow_dst_ata: &Address,
+    rec_bundle: &[u8; DEFI_REC_LEN],
+    fee_ata: Option<&Address>,
+    router_prog: &Address,
+    router_ix_data: &[u8],
+    router_accs: &[AccountMeta],
+    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bound_relayer: Option<&Address>,
+) -> [u8; 32] {
+    let zero32 = [0u8; 32];
+    let fee_k: &[u8] = fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let sb_hash = match sb44 {
+        Some((vt, s)) => sha256_slices(&[vt, s]),
+        None => zero32,
+    };
+    let rec_hash = hash_defi_rec_bundle(rec_bundle);
+    let r_ix_hash = sha256_slices(&[router_ix_data]);
+    let mut keys = Vec::with_capacity(router_accs.len() * 32);
+    let mut wflags = Vec::with_capacity(router_accs.len());
+    for a in router_accs {
+        keys.extend_from_slice(a.pubkey.as_ref());
+        wflags.push(u8::from(a.is_writable));
+    }
+    let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let semantic_flags =
+        flags & !(EXEC_FLAG_PROOF_IN_ACC | EXEC_FLAG_AUTO_CLOSE_PROOF | EXEC_FLAG_MEMO_PAGE2);
+    sha256_slices(&[
+        b"AUDR-DEFI-CTX|",
+        program_id.as_ref(),
+        &epoch.to_le_bytes(),
+        &[suite_id, semantic_flags, router_accs.len() as u8],
+        &target_seq.to_le_bytes(),
+        &swap_in_amount.to_le_bytes(),
+        &relayer_fee.to_le_bytes(),
+        &min_out.to_le_bytes(),
+        src_vault.as_ref(),
+        dst_vault.as_ref(),
+        escrow_src_ata.as_ref(),
+        escrow_dst_ata.as_ref(),
+        &rec_hash,
+        fee_k,
+        router_prog.as_ref(),
+        &r_ix_hash,
+        &keys,
+        &wflags,
+        &sb_hash,
+        bound_k,
+    ])
+}
+
+/// Compute `0x0D OpenDefiEscrow` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_ticket_open_ctx(
+    program_id: &Address,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    n_router: u8,
+    target_seq: u32,
+    swap_in_amount: u64,
+    relayer_fee: u64,
+    min_out: u64,
+    expiry_slot: u64,
+    src_vault: &Address,
+    dst_vault: &Address,
+    escrow_src_ata: &Address,
+    escrow_dst_ata: &Address,
+    rec_bundle: &[u8; DEFI_REC_LEN],
+    fee_ata: Option<&Address>,
+    router_prog: &Address,
+    router_ix_hash: &[u8; 32],
+    router_accs_hash: &[u8; 32],
+    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bound_relayer: Option<&Address>,
+) -> [u8; 32] {
+    let zero32 = [0u8; 32];
+    let fee_k: &[u8] = fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let sb_hash = match sb44 {
+        Some((vt, s)) => sha256_slices(&[vt, s]),
+        None => zero32,
+    };
+    let rec_hash = hash_defi_rec_bundle(rec_bundle);
+    let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
+    let semantic_flags = flags & !(TKT_FLAG_PROOF_IN_ACC | TKT_FLAG_AUTO_CLOSE_PROOF);
+    sha256_slices(&[
+        b"AUDR-TKT-OPEN|",
+        program_id.as_ref(),
+        &epoch.to_le_bytes(),
+        &[suite_id, semantic_flags, n_router],
+        &target_seq.to_le_bytes(),
+        &swap_in_amount.to_le_bytes(),
+        &relayer_fee.to_le_bytes(),
+        &min_out.to_le_bytes(),
+        &expiry_slot.to_le_bytes(),
+        src_vault.as_ref(),
+        dst_vault.as_ref(),
+        escrow_src_ata.as_ref(),
+        escrow_dst_ata.as_ref(),
+        &rec_hash,
+        fee_k,
+        router_prog.as_ref(),
+        router_ix_hash,
+        router_accs_hash,
+        &sb_hash,
+        bound_k,
+    ])
+}
+
+/// Adaptive proof chunking planner for `4 kB` (today), `8 kB` (`SIMD-0742`), and `12 kB` Solana transactions.
+/// Returns `(uploaded_chunks_for_ProofBuf, inline_tail_bytes)`.
+/// If `proof.len() <= max_inline_bytes`, returns `(vec![], proof.to_vec())` -> **true 1-TX inline execution!**
+pub fn plan_proof_chunks(
+    proof: &[u8],
+    max_chunk_bytes: usize,
+    max_inline_bytes: usize,
+) -> (Vec<(usize, Vec<u8>)>, Vec<u8>) {
+    if proof.len() <= max_inline_bytes {
+        return (Vec::new(), proof.to_vec());
+    }
+    let tail_len = proof.len().min(max_inline_bytes);
+    let buf_len = proof.len() - tail_len;
+    let mut chunks = Vec::new();
+    let mut off = 0usize;
+    while off < buf_len {
+        let end = (off + max_chunk_bytes).min(buf_len);
+        chunks.push((off, proof[off..end].to_vec()));
+        off = end;
+    }
+    (chunks, proof[buf_len..].to_vec())
+}
+
+// =============================================================================
+// Instruction Builders (`0x01 ..= 0x12`)
+// =============================================================================
+
+/// `0x01 InitMaspEpoch` (`49 B`)
+pub fn ix_init_masp_epoch(
+    pid: &Address,
+    authority_payer: &Address,
+    epoch: u32,
+    allow_compact_suite: bool,
+    timelock_delay_slots: u64,
+    guardian: &Address,
+) -> Instruction {
+    let (pool, pool_bump) = pda::masp_pool_pda(pid, epoch);
+    let (hist, hist_bump) = pda::root_hist_pda(pid, epoch);
+    let (cfg, cfg_bump) = pda::pool_config_pda(pid, epoch);
+    let auth_gate = if epoch == 0 {
+        pda::program_data_pda(pid).0
+    } else {
+        pda::pool_config_pda(pid, epoch - 1).0
+    };
+    let mut data = Vec::with_capacity(49);
+    data.push(0x01);
+    data.extend_from_slice(&epoch.to_le_bytes());
+    data.push(pool_bump);
+    data.push(hist_bump);
+    data.push(cfg_bump);
+    data.push(u8::from(allow_compact_suite));
+    data.extend_from_slice(&timelock_delay_slots.to_le_bytes());
+    data.extend_from_slice(guardian.as_ref());
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*authority_payer, true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new(hist, false),
+            AccountMeta::new(cfg, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+            AccountMeta::new_readonly(auth_gate, false),
+        ],
+    )
+}
+
+/// `0x02 RegisterAssetVault` (`43 B`) — permissionless safe-default (`guard_enabled=false, allow_freezable=true, min_deposit=1`)
+/// OR governance custom guard! Atomically initializes canonical `vault_ata = PDA(["audren_vata", ep, a0, a1])` for SPL/T22.
+#[allow(clippy::too_many_arguments)]
+pub fn ix_register_asset_vault(
+    pid: &Address,
+    payer_or_auth: &Address,
+    epoch: u32,
+    asset_kind: u8,
+    mint: Option<&Address>,
+    token_prog: Option<&Address>,
+    guard_enabled: bool,
+    allow_freezable: bool,
+    min_deposit: u64,
+    guard_max_out: u64,
+    guard_max_single: u64,
+    guard_window_slots: u64,
+) -> Instruction {
+    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
+    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+    let (pool, _) = pda::masp_pool_pda(pid, epoch);
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (vault, vault_bump) = pda::asset_vault_pda(pid, epoch, asset_id);
+    let (vauth, va_bump) = pda::vault_auth_pda(pid, epoch, asset_id);
+    let (vata, vata_bump) = pda::vault_ata_pda(pid, epoch, asset_id);
+
+    let mut data = Vec::with_capacity(43);
+    data.push(0x02);
+    data.extend_from_slice(&epoch.to_le_bytes());
+    data.push(asset_kind);
+    data.push(vault_bump);
+    data.push(va_bump);
+    data.push(if asset_kind == ASSET_NATIVE_SOL { 0 } else { vata_bump });
+    data.push(u8::from(guard_enabled));
+    data.push(u8::from(allow_freezable));
+    data.extend_from_slice(&min_deposit.to_le_bytes());
+    data.extend_from_slice(&guard_max_out.to_le_bytes());
+    data.extend_from_slice(&guard_max_single.to_le_bytes());
+    data.extend_from_slice(&guard_window_slots.to_le_bytes());
+
+    let mut accounts = vec![
+        AccountMeta::new(*payer_or_auth, true),
+        AccountMeta::new_readonly(pool, false),
+        AccountMeta::new_readonly(cfg, false),
+        AccountMeta::new(vault, false),
+        AccountMeta::new(vauth, false),
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+    ];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new(vata, false));
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x03 DepositMasp` (Native SOL or SPL/Token-2022, 1-TX today!)
+#[allow(clippy::too_many_arguments)]
+pub fn ix_deposit_masp(
+    pid: &Address,
+    depositor: &Address,
+    epoch: u32,
+    asset_kind: u8,
+    mint: Option<&Address>,
+    token_prog: Option<&Address>,
+    user_ata: Option<&Address>,
+    gross_amount: u64,
+    owner_pk: &Digest,
+    rho: &Digest,
+    leaf_page_id: u32,
+    sb44: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN], u32)>,
+    xwing_mail: Option<([u8; STEALTH_XWING_MAIL_LEN], u32)>,
+) -> Instruction {
+    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
+    let asset_id = audren_prover::derive_asset_id(&mint_bytes);
+    let (pool, _) = pda::masp_pool_pda(pid, epoch);
+    let (hist, _) = pda::root_hist_pda(pid, epoch);
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (vault, _) = pda::asset_vault_pda(pid, epoch, asset_id);
+    let (vauth, _) = pda::vault_auth_pda(pid, epoch, asset_id);
+    let (vata, _) = pda::vault_ata_pda(pid, epoch, asset_id);
+    let (leaf_page, _) = pda::leaf_page_pda(pid, epoch, leaf_page_id);
+
+    let mut flags = 0u8;
+    if sb44.is_some() {
+        flags |= DEP_FLAG_HAS_SB44;
+    }
+    if xwing_mail.is_some() {
+        flags |= DEP_FLAG_HAS_XWING;
+    }
+
+    let mut data = Vec::with_capacity(74 + 47 + STEALTH_XWING_MAIL_LEN);
+    data.push(0x03);
+    data.push(flags);
+    data.extend_from_slice(&gross_amount.to_le_bytes());
+    data.extend_from_slice(&digest_to_bytes(owner_pk));
+    data.extend_from_slice(&digest_to_bytes(rho));
+    if let Some((vt, sb, _)) = sb44 {
+        data.extend_from_slice(&vt);
+        data.extend_from_slice(&sb);
+    }
+    if let Some((mail, _)) = xwing_mail {
+        data.extend_from_slice(&mail);
+    }
+
+    let cfg_w = sb44.is_some() || xwing_mail.is_some();
+    let mut accounts = vec![
+        AccountMeta::new(*depositor, true),
+        AccountMeta::new(pool, false),
+        AccountMeta::new(hist, false),
+        if cfg_w { AccountMeta::new(cfg, false) } else { AccountMeta::new_readonly(cfg, false) },
+        AccountMeta::new(vault, false),
+        if asset_kind == ASSET_NATIVE_SOL {
+            AccountMeta::new(vauth, false)
+        } else {
+            AccountMeta::new_readonly(vauth, false)
+        },
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+    ];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new(*user_ata.expect("user_ata"), false));
+        accounts.push(AccountMeta::new(vata, false));
+        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+    }
+    accounts.push(AccountMeta::new(leaf_page, false));
+    if let Some((_, _, mp_id)) = sb44 {
+        accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp_id).0, false));
+    }
+    if let Some((_, cp_id)) = xwing_mail {
+        accounts.push(AccountMeta::new(pda::ct_page_pda(pid, epoch, cp_id).0, false));
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// Parameters for `0x04 SpendMasp`.
+pub struct SpendMaspParams<'a> {
+    pub pid: &'a Address,
+    pub payer: &'a Address,
+    pub epoch: u32,
+    pub suite_id: u8,
+    pub target_seq: Option<u32>,
+    pub live_next_seq: u32,
+    pub live_nf_count: u32,
+    pub nf1: [u8; 32],
+    pub imt_wit1: &'a [u8],
+    pub nf2: Option<([u8; 32], &'a [u8])>,
+    pub cm_chg: Option<Digest>,
+    pub cm_bob: Option<Digest>,
+    pub pub_amount: u64,
+    pub relayer_fee: u64,
+    pub asset_kind: u8,
+    pub asset_id: [Kb; 2],
+    pub mint: Option<&'a Address>,
+    pub token_prog: Option<&'a Address>,
+    pub recipient: Option<&'a Address>,
+    pub fee_dest: Option<&'a Address>,
+    pub sb44: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
+    pub bob_ch44: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
+    pub bob_xwing: Option<&'a [u8; STEALTH_XWING_MAIL_LEN]>,
+    pub memo_page1: Option<u32>,
+    pub memo_page2: Option<u32>,
+    pub ct_page: Option<u32>,
+    pub proof_buf: Option<(&'a Address, bool)>,
+    pub proof_inline: &'a [u8],
+    pub bound_relayer: Option<&'a Address>,
+}
+
+/// `0x04 SpendMasp` builder.
+pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
+    let is_2in = p.suite_id == SUITE_2IN_COMPACT;
+    let has_chg = p.cm_chg.is_some();
+    let has_bob = p.cm_bob.is_some();
+    let has_sb44 = p.sb44.is_some();
+    let has_bob_ch44 = p.bob_ch44.is_some();
+    let has_bob_xwing = p.bob_xwing.is_some();
+    let (proof_in_acc, auto_close) = match p.proof_buf {
+        Some((_, ac)) => (true, ac),
+        None => (false, false),
+    };
+    let mut flags = 0u8;
+    if proof_in_acc { flags |= SPEND_FLAG_PROOF_IN_ACC; }
+    if has_chg { flags |= SPEND_FLAG_HAS_CHG; }
+    if has_bob { flags |= SPEND_FLAG_HAS_BOB; }
+    if has_sb44 { flags |= SPEND_FLAG_HAS_SB44; }
+    if has_bob_ch44 { flags |= SPEND_FLAG_HAS_BOB_CH44; }
+    if has_bob_xwing { flags |= SPEND_FLAG_HAS_BOB_XWING; }
+    if auto_close { flags |= SPEND_FLAG_AUTO_CLOSE_PROOF; }
+    if p.bound_relayer.is_some() { flags |= SPEND_FLAG_BOUND_RELAYER; }
+
+    let mut ext_flags = 0u8;
+    if p.pub_amount > 0 { ext_flags |= SPEND_EXT_HAS_PUB_AMOUNT; }
+    if p.relayer_fee > 0 { ext_flags |= SPEND_EXT_HAS_RELAYER_FEE; }
+    if p.target_seq.is_some() { ext_flags |= SPEND_EXT_HAS_TARGET_SEQ; }
+    if p.memo_page2.is_some() { ext_flags |= SPEND_EXT_HAS_MEMO_PAGE2; }
+
+    let mut data = Vec::with_capacity(256 + p.proof_inline.len());
+    data.push(0x04);
+    data.push(p.suite_id);
+    data.push(flags);
+    data.push(ext_flags);
+    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
+    data.extend_from_slice(&p.nf1);
+    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    if let Some(ts) = p.target_seq {
+        data.extend_from_slice(&ts.to_le_bytes());
+    }
+    if p.pub_amount > 0 {
+        data.extend_from_slice(&p.pub_amount.to_le_bytes());
+    }
+    if p.relayer_fee > 0 {
+        data.extend_from_slice(&p.relayer_fee.to_le_bytes());
+    }
+    let mut same_shard_2in = false;
+    if is_2in {
+        let (nf2, w2) = p.nf2.expect("nf2 required for SUITE_2IN_COMPACT");
+        same_shard_2in = nf2[0] == p.nf1[0];
+        data.extend_from_slice(&nf2);
+        data.extend_from_slice(&(w2.len() as u16).to_le_bytes());
+    }
+    if let Some(c) = p.cm_chg {
+        data.extend_from_slice(&digest_to_bytes(&c));
+    }
+    if let Some(c) = p.cm_bob {
+        data.extend_from_slice(&digest_to_bytes(&c));
+    }
+    data.extend_from_slice(p.imt_wit1);
+    if is_2in {
+        data.extend_from_slice(p.nf2.unwrap().1);
+    }
+    data.extend_from_slice(p.proof_inline);
+    if let Some((vt, sb)) = p.sb44 {
+        data.extend_from_slice(&vt);
+        data.extend_from_slice(&sb);
+    }
+    if let Some((vt, ch)) = p.bob_ch44 {
+        data.extend_from_slice(&vt);
+        data.extend_from_slice(&ch);
+    }
+    if let Some(mail) = p.bob_xwing {
+        data.extend_from_slice(mail);
+    }
+    if let Some(br) = p.bound_relayer {
+        data.extend_from_slice(br.as_ref());
+    }
+
+    let (pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
+    let (hist, _) = pda::root_hist_pda(p.pid, p.epoch);
+    let (cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
+    let (imt1, _) = pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]);
+    let pool_w = has_chg || has_bob;
+    let cfg_w = has_sb44 || has_bob_ch44 || has_bob_xwing;
+
+    let mut accounts = vec![
+        AccountMeta::new(*p.payer, true),
+        AccountMeta::new(pool, false),
+        if pool_w { AccountMeta::new(hist, false) } else { AccountMeta::new_readonly(hist, false) },
+        if cfg_w { AccountMeta::new(cfg, false) } else { AccountMeta::new_readonly(cfg, false) },
+        AccountMeta::new(imt1, false),
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+    ];
+    if is_2in && !same_shard_2in {
+        let nf2 = p.nf2.unwrap().0;
+        accounts.push(AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, nf2[0]).0, false));
+    }
+    if p.pub_amount.saturating_add(p.relayer_fee) > 0 {
+        let (vault, _) = pda::asset_vault_pda(p.pid, p.epoch, p.asset_id);
+        let (vauth, _) = pda::vault_auth_pda(p.pid, p.epoch, p.asset_id);
+        accounts.push(AccountMeta::new(vault, false));
+        accounts.push(if p.asset_kind == ASSET_NATIVE_SOL {
+            AccountMeta::new(vauth, false)
+        } else {
+            AccountMeta::new_readonly(vauth, false)
+        });
+        if p.asset_kind != ASSET_NATIVE_SOL {
+            accounts.push(AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.asset_id).0, false));
+            accounts.push(AccountMeta::new_readonly(*p.mint.expect("mint"), false));
+            accounts.push(AccountMeta::new_readonly(*p.token_prog.expect("token_prog"), false));
+        }
+        if p.pub_amount > 0 {
+            accounts.push(AccountMeta::new(*p.recipient.expect("recipient"), false));
+        }
+        if p.relayer_fee > 0 {
+            accounts.push(AccountMeta::new(*p.fee_dest.expect("fee_dest"), false));
+        }
+    }
+    if has_chg || has_bob {
+        let lp1 = p.live_next_seq >> 8;
+        accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, lp1).0, false));
+        if has_chg && has_bob && (p.live_next_seq & 255) == 255 {
+            accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, lp1 + 1).0, false));
+        }
+    }
+    if has_sb44 || has_bob_ch44 {
+        let mp1 = p.memo_page1.expect("memo_page1");
+        accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp1).0, false));
+        if let Some(mp2) = p.memo_page2 {
+            accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp2).0, false));
+        }
+    }
+    if has_bob_xwing {
+        let cp = p.ct_page.expect("ct_page");
+        accounts.push(AccountMeta::new(pda::ct_page_pda(p.pid, p.epoch, cp).0, false));
+    }
+    let nfp1 = p.live_nf_count >> 8;
+    accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1).0, false));
+    if is_2in && (p.live_nf_count & 255) == 255 {
+        accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1 + 1).0, false));
+    }
+    if let Some((pbuf, ac)) = p.proof_buf {
+        accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
+    }
+    Instruction::new_with_bytes(*p.pid, &data, accounts)
+}
+
+/// Parameters for `0x05 ExecViaEscrowMasp`.
+pub struct ExecViaEscrowParams<'a> {
+    pub pid: &'a Address,
+    pub payer: &'a Address,
+    pub epoch: u32,
+    pub suite_id: u8,
+    pub target_seq: u32,
+    pub live_next_seq: u32,
+    pub live_nf_count: u32,
+    pub nf1: [u8; 32],
+    pub imt_wit1: &'a [u8],
+    pub nf2: Option<([u8; 32], &'a [u8])>,
+    pub cm_chg: Option<Digest>,
+    pub sb44: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
+    pub swap_in_amount: u64,
+    pub relayer_fee: u64,
+    pub min_out: u64,
+    pub refund_leftover: bool,
+    pub src_asset_id: [Kb; 2],
+    pub src_mint: &'a Address,
+    pub src_mint_writable: bool,
+    pub src_tok_prog: &'a Address,
+    pub escrow_src_ata: &'a Address,
+    pub escrow_dst_ata: &'a Address,
+    pub dst_asset_id: [Kb; 2],
+    pub dst_mint: &'a Address,
+    pub dst_mint_writable: bool,
+    pub dst_tok_prog: &'a Address,
+    pub router_prog: &'a Address,
+    pub router_accs: &'a [AccountMeta],
+    pub router_ix_data: &'a [u8],
+    pub rec_bundle: [u8; DEFI_REC_LEN],
+    pub fee_ata: Option<&'a Address>,
+    pub memo_page1: u32,
+    pub memo_page2: Option<u32>,
+    pub proof_buf: Option<(&'a Address, bool)>,
+    pub proof_inline: &'a [u8],
+    pub bound_relayer: Option<&'a Address>,
+}
+
+/// `0x05 ExecViaEscrowMasp` builder.
+pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
+    let is_2in = p.suite_id == SUITE_2IN_COMPACT;
+    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1);
+    let mut flags = EXEC_FLAG_PRIVATE_OUT;
+    if p.proof_buf.is_some() { flags |= EXEC_FLAG_PROOF_IN_ACC; }
+    if p.cm_chg.is_some() { flags |= EXEC_FLAG_HAS_CHG; }
+    if p.sb44.is_some() { flags |= EXEC_FLAG_HAS_SB44; }
+    if matches!(p.proof_buf, Some((_, true))) { flags |= EXEC_FLAG_AUTO_CLOSE_PROOF; }
+    if p.bound_relayer.is_some() { flags |= EXEC_FLAG_BOUND_RELAYER; }
+    if p.refund_leftover { flags |= EXEC_FLAG_REFUND_LEFTOVER; }
+    if p.memo_page2.is_some() { flags |= EXEC_FLAG_MEMO_PAGE2; }
+
+    let mut data = Vec::with_capacity(512 + p.router_ix_data.len() + p.proof_inline.len());
+    data.push(0x05);
+    data.push(p.suite_id);
+    data.push(flags);
+    data.push(0);
+    data.push(esc_bump);
+    data.push(p.router_accs.len() as u8);
+    data.extend_from_slice(&p.swap_in_amount.to_le_bytes());
+    data.extend_from_slice(&p.relayer_fee.to_le_bytes());
+    data.extend_from_slice(&p.min_out.to_le_bytes());
+    data.extend_from_slice(&(p.router_ix_data.len() as u16).to_le_bytes());
+    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
+    data.extend_from_slice(&p.target_seq.to_le_bytes());
+    data.extend_from_slice(&p.nf1);
+    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    let mut same_shard_2in = false;
+    if is_2in {
+        let (nf2, w2) = p.nf2.expect("nf2");
+        same_shard_2in = nf2[0] == p.nf1[0];
+        data.extend_from_slice(&nf2);
+        data.extend_from_slice(&(w2.len() as u16).to_le_bytes());
+    }
+    if let Some(c) = p.cm_chg {
+        data.extend_from_slice(&digest_to_bytes(&c));
+    }
+    data.extend_from_slice(&p.rec_bundle);
+    data.extend_from_slice(p.imt_wit1);
+    if is_2in {
+        data.extend_from_slice(p.nf2.unwrap().1);
+    }
+    data.extend_from_slice(p.router_ix_data);
+    data.extend_from_slice(p.proof_inline);
+    if let Some((vt, sb)) = p.sb44 {
+        data.extend_from_slice(&vt);
+        data.extend_from_slice(&sb);
+    }
+    if let Some(br) = p.bound_relayer {
+        data.extend_from_slice(br.as_ref());
+    }
+
+    let mut accounts = vec![
+        AccountMeta::new(*p.payer, true),
+        AccountMeta::new(pda::masp_pool_pda(p.pid, p.epoch).0, false),
+        AccountMeta::new(pda::root_hist_pda(p.pid, p.epoch).0, false),
+        AccountMeta::new(pda::pool_config_pda(p.pid, p.epoch).0, false),
+        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]).0, false),
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        AccountMeta::new_readonly(pda::vault_auth_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        if p.src_mint_writable {
+            AccountMeta::new(*p.src_mint, false)
+        } else {
+            AccountMeta::new_readonly(*p.src_mint, false)
+        },
+        AccountMeta::new_readonly(*p.src_tok_prog, false),
+        AccountMeta::new_readonly(esc_auth, false),
+        AccountMeta::new(*p.escrow_src_ata, false),
+        AccountMeta::new(*p.escrow_dst_ata, false),
+        if p.dst_mint_writable {
+            AccountMeta::new(*p.dst_mint, false)
+        } else {
+            AccountMeta::new_readonly(*p.dst_mint, false)
+        },
+        AccountMeta::new_readonly(*p.dst_tok_prog, false),
+        AccountMeta::new_readonly(*p.router_prog, false),
+    ];
+    accounts.extend_from_slice(p.router_accs);
+    if is_2in && !same_shard_2in {
+        accounts.push(AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf2.unwrap().0[0]).0, false));
+    }
+    if p.relayer_fee > 0 {
+        accounts.push(AccountMeta::new(*p.fee_ata.expect("fee_ata"), false));
+    }
+    accounts.push(AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.dst_asset_id).0, false));
+    accounts.push(AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.dst_asset_id).0, false));
+    let lp1 = p.live_next_seq >> 8;
+    accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, lp1).0, false));
+    let max_outputs = 1 + usize::from(p.cm_chg.is_some()) + usize::from(p.refund_leftover);
+    if ((p.live_next_seq & 255) as usize + max_outputs) > 256 {
+        accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, lp1 + 1).0, false));
+    }
+    accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, p.memo_page1).0, false));
+    if let Some(mp2) = p.memo_page2 {
+        accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, mp2).0, false));
+    }
+    let nfp1 = p.live_nf_count >> 8;
+    accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1).0, false));
+    if is_2in && (p.live_nf_count & 255) == 255 {
+        accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1 + 1).0, false));
+    }
+    if let Some((pbuf, ac)) = p.proof_buf {
+        accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
+    }
+    Instruction::new_with_bytes(*p.pid, &data, accounts)
+}
+
+/// `0x06 RegisterStealthDir` (`1,251 B`)
+pub fn ix_register_stealth_dir(
+    pid: &Address,
+    owner: &Address,
+    owner_pk: &Digest,
+    xwing_pk: &[u8; XWING_PK_LEN],
+) -> Instruction {
+    let (sdir, bump) = pda::stealth_dir_pda(pid, owner);
+    let mut data = Vec::with_capacity(35 + XWING_PK_LEN);
+    data.push(0x06);
+    data.push(KEM_MODE_XWING);
+    data.push(bump);
+    data.extend_from_slice(&digest_to_bytes(owner_pk));
+    data.extend_from_slice(xwing_pk);
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*owner, true),
+            AccountMeta::new(sdir, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x07 InitCiphertextPage` (`10 B`, idempotent)
+pub fn ix_init_ciphertext_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (page, bump) = pda::ct_page_pda(pid, epoch, page_id);
+    let mut data = [0u8; 10];
+    data[0] = 0x07;
+    data[1..5].copy_from_slice(&epoch.to_le_bytes());
+    data[5..9].copy_from_slice(&page_id.to_le_bytes());
+    data[9] = bump;
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(page, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x08 InitCompactMemoPage` (`10 B`, idempotent)
+pub fn ix_init_compact_memo_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let (page, bump) = pda::memo_page_pda(pid, epoch, page_id);
+    let mut data = [0u8; 10];
+    data[0] = 0x08;
+    data[1..5].copy_from_slice(&epoch.to_le_bytes());
+    data[5..9].copy_from_slice(&page_id.to_le_bytes());
+    data[9] = bump;
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(cfg, false),
+            AccountMeta::new(page, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x09 WriteProofChunk` (`14 + chunk.len()` B)
+pub fn ix_write_proof_chunk(
+    pid: &Address,
+    authority: &Address,
+    nonce: u64,
+    offset: u16,
+    total_len: u16,
+    chunk: &[u8],
+) -> Instruction {
+    let (pbuf, bump) = pda::proof_buf_pda(pid, authority, nonce);
+    let mut data = Vec::with_capacity(14 + chunk.len());
+    data.push(0x09);
+    data.extend_from_slice(&nonce.to_le_bytes());
+    data.push(bump);
+    data.extend_from_slice(&offset.to_le_bytes());
+    data.extend_from_slice(&total_len.to_le_bytes());
+    data.extend_from_slice(chunk);
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*authority, true),
+            AccountMeta::new(pbuf, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x0A CloseProofBuf` (`1 B`)
+pub fn ix_close_proof_buf(pid: &Address, authority: &Address, nonce: u64) -> Instruction {
+    let (pbuf, _) = pda::proof_buf_pda(pid, authority, nonce);
+    Instruction::new_with_bytes(
+        *pid,
+        &[0x0A],
+        vec![AccountMeta::new(*authority, true), AccountMeta::new(pbuf, false)],
+    )
+}
+
+/// `0x0B InitLeafPage` (`10 B`, idempotent)
+pub fn ix_init_leaf_page(pid: &Address, payer: &Address, epoch: u32, page_id: u32) -> Instruction {
+    let (page, bump) = pda::leaf_page_pda(pid, epoch, page_id);
+    let mut data = [0u8; 10];
+    data[0] = 0x0B;
+    data[1..5].copy_from_slice(&epoch.to_le_bytes());
+    data[5..9].copy_from_slice(&page_id.to_le_bytes());
+    data[9] = bump;
+    Instruction::new_with_bytes(
+        *pid,
+        &data,
+        vec![
+            AccountMeta::new(*payer, true),
+            AccountMeta::new(page, false),
+            AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        ],
+    )
+}
+
+/// `0x0C InitSpendingCard` (`141 B`) — atomically creates canonical `card_ata = PDA(["audren_crda", card_pda])`!
+#[allow(clippy::too_many_arguments)]
+pub fn ix_init_spending_card(
+    pid: &Address,
+    payer: &Address,
+    asset_kind: u8,
+    allow_freezable: bool,
+    mint: Option<&Address>,
+    token_prog: Option<&Address>,
+    card_id: &[u8; 32],
+    wots_root: &[u8; 32],
+    recovery_root: &[u8; 32],
+    reclaim_dest: &Address,
+    inactivity_slots: u64,
+) -> (Instruction, Address, Address) {
+    let mint_bytes = mint.map(|m| *m.as_array()).unwrap_or([0u8; 32]);
+    let config_hash = audren_prover::compute_card_config_hash(
+        audren_prover::HostSha256,
+        asset_kind,
+        &mint_bytes,
+        wots_root,
+        recovery_root,
+        reclaim_dest.as_array(),
+        inactivity_slots,
+    );
+    let (card_pda, card_bump) = pda::card_pda(pid, card_id, &config_hash);
+    let (card_ata, card_ata_bump) = pda::card_ata_pda(pid, &card_pda);
+
+    let mut data = Vec::with_capacity(141);
+    data.push(0x0C);
+    data.push(asset_kind);
+    data.push(card_bump);
+    data.push(u8::from(allow_freezable));
+    data.push(if asset_kind == ASSET_NATIVE_SOL { 0 } else { card_ata_bump });
+    data.extend_from_slice(card_id);
+    data.extend_from_slice(wots_root);
+    data.extend_from_slice(recovery_root);
+    data.extend_from_slice(reclaim_dest.as_ref());
+    data.extend_from_slice(&inactivity_slots.to_le_bytes());
+
+    let mut accounts = vec![
+        AccountMeta::new(*payer, true),
+        AccountMeta::new(card_pda, false),
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+    ];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new_readonly(*mint.expect("mint"), false));
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+        accounts.push(AccountMeta::new(card_ata, false));
+        accounts.push(AccountMeta::new_readonly(*reclaim_dest, false));
+    }
+    (Instruction::new_with_bytes(*pid, &data, accounts), card_pda, card_ata)
+}
+
+/// Parameters for `0x0D OpenDefiEscrow`.
+pub struct OpenDefiEscrowParams<'a> {
+    pub pid: &'a Address,
+    pub payer: &'a Address,
+    pub epoch: u32,
+    pub suite_id: u8,
+    pub target_seq: u32,
+    pub live_next_seq: u32,
+    pub live_nf_count: u32,
+    pub nf1: [u8; 32],
+    pub imt_wit1: &'a [u8],
+    pub nf2: Option<([u8; 32], &'a [u8])>,
+    pub cm_chg: Option<Digest>,
+    pub sb44: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])>,
+    pub swap_in_amount: u64,
+    pub relayer_fee: u64,
+    pub min_out: u64,
+    pub expiry_slot: u64,
+    pub refund_leftover: bool,
+    pub n_router: u8,
+    pub src_asset_id: [Kb; 2],
+    pub src_mint: &'a Address,
+    pub src_tok_prog: &'a Address,
+    pub escrow_src_ata: &'a Address,
+    pub escrow_dst_ata: &'a Address,
+    pub dst_asset_id: [Kb; 2],
+    pub router_prog: &'a Address,
+    pub router_ix_hash: [u8; 32],
+    pub router_accs_hash: [u8; 32],
+    pub rec_bundle: [u8; DEFI_REC_LEN],
+    pub fee_ata: Option<&'a Address>,
+    pub memo_page: Option<u32>,
+    pub proof_buf: Option<(&'a Address, bool)>,
+    pub proof_inline: &'a [u8],
+    pub bound_relayer: Option<&'a Address>,
+}
+
+/// `0x0D OpenDefiEscrow` (TX 1 of 2-TX Heavy-DeFi Ticket)
+pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
+    let is_2in = p.suite_id == SUITE_2IN_COMPACT;
+    let (ticket_pda, ticket_bump) = pda::defi_ticket_pda(p.pid, p.epoch, &p.nf1);
+    let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1);
+    let has_chg = p.cm_chg.is_some();
+    let has_sb44 = p.sb44.is_some();
+
+    let mut flags = 0u8;
+    if p.proof_buf.is_some() { flags |= TKT_FLAG_PROOF_IN_ACC; }
+    if has_chg { flags |= TKT_FLAG_HAS_CHG; }
+    if has_sb44 { flags |= TKT_FLAG_HAS_SB44; }
+    if p.refund_leftover { flags |= TKT_FLAG_REFUND_LEFTOVER; }
+    if matches!(p.proof_buf, Some((_, true))) { flags |= TKT_FLAG_AUTO_CLOSE_PROOF; }
+    if p.bound_relayer.is_some() { flags |= TKT_FLAG_BOUND_RELAYER; }
+
+    let mut data = Vec::with_capacity(512 + p.proof_inline.len());
+    data.push(0x0D);
+    data.push(p.suite_id);
+    data.push(flags);
+    data.push(ticket_bump);
+    data.push(esc_bump);
+    data.push(p.n_router);
+    data.extend_from_slice(&p.target_seq.to_le_bytes());
+    data.extend_from_slice(&p.swap_in_amount.to_le_bytes());
+    data.extend_from_slice(&p.relayer_fee.to_le_bytes());
+    data.extend_from_slice(&p.min_out.to_le_bytes());
+    data.extend_from_slice(&p.expiry_slot.to_le_bytes());
+    data.extend_from_slice(&(p.proof_inline.len() as u16).to_le_bytes());
+    data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
+    data.extend_from_slice(&p.nf1);
+    data.extend_from_slice(p.router_prog.as_ref());
+    data.extend_from_slice(&p.router_ix_hash);
+    data.extend_from_slice(&p.router_accs_hash);
+    data.extend_from_slice(&p.rec_bundle);
+    let mut same_shard_2in = false;
+    if is_2in {
+        let (nf2, w2) = p.nf2.expect("nf2");
+        same_shard_2in = nf2[0] == p.nf1[0];
+        data.extend_from_slice(&nf2);
+        data.extend_from_slice(&(w2.len() as u16).to_le_bytes());
+    }
+    if let Some(c) = p.cm_chg {
+        data.extend_from_slice(&digest_to_bytes(&c));
+    }
+    data.extend_from_slice(p.imt_wit1);
+    if is_2in {
+        data.extend_from_slice(p.nf2.unwrap().1);
+    }
+    data.extend_from_slice(p.proof_inline);
+    if let Some((vt, sb)) = p.sb44 {
+        data.extend_from_slice(&vt);
+        data.extend_from_slice(&sb);
+    }
+    if let Some(br) = p.bound_relayer {
+        data.extend_from_slice(br.as_ref());
+    }
+
+    let (pool, _) = pda::masp_pool_pda(p.pid, p.epoch);
+    let (hist, _) = pda::root_hist_pda(p.pid, p.epoch);
+    let (cfg, _) = pda::pool_config_pda(p.pid, p.epoch);
+    let mut accounts = vec![
+        AccountMeta::new(*p.payer, true),
+        AccountMeta::new(pool, false),
+        if has_chg { AccountMeta::new(hist, false) } else { AccountMeta::new_readonly(hist, false) },
+        if has_sb44 { AccountMeta::new(cfg, false) } else { AccountMeta::new_readonly(cfg, false) },
+        AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf1[0]).0, false),
+        AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+        AccountMeta::new(ticket_pda, false),
+        AccountMeta::new(pda::asset_vault_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        AccountMeta::new_readonly(pda::vault_auth_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        AccountMeta::new(pda::vault_ata_pda(p.pid, p.epoch, p.src_asset_id).0, false),
+        AccountMeta::new_readonly(*p.src_mint, false),
+        AccountMeta::new_readonly(*p.src_tok_prog, false),
+        AccountMeta::new_readonly(esc_auth, false),
+        AccountMeta::new(*p.escrow_src_ata, false),
+        AccountMeta::new_readonly(*p.escrow_dst_ata, false),
+        AccountMeta::new_readonly(pda::asset_vault_pda(p.pid, p.epoch, p.dst_asset_id).0, false),
+    ];
+    if is_2in && !same_shard_2in {
+        accounts.push(AccountMeta::new(pda::imt_shard_pda(p.pid, p.epoch, p.nf2.unwrap().0[0]).0, false));
+    }
+    if p.relayer_fee > 0 {
+        accounts.push(AccountMeta::new(*p.fee_ata.expect("fee_ata"), false));
+    }
+    if has_chg {
+        accounts.push(AccountMeta::new(pda::leaf_page_pda(p.pid, p.epoch, p.live_next_seq >> 8).0, false));
+    }
+    if has_sb44 {
+        accounts.push(AccountMeta::new(pda::memo_page_pda(p.pid, p.epoch, p.memo_page.expect("memo_page")).0, false));
+    }
+    let nfp1 = p.live_nf_count >> 8;
+    accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1).0, false));
+    if is_2in && (p.live_nf_count & 255) == 255 {
+        accounts.push(AccountMeta::new(pda::nf_page_pda(p.pid, p.epoch, nfp1 + 1).0, false));
+    }
+    if let Some((pbuf, ac)) = p.proof_buf {
+        accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
+    }
+    Instruction::new_with_bytes(*p.pid, &data, accounts)
+}
+
+/// `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket — `mode=0` execute OR `mode=1` timeout refund!)
+#[allow(clippy::too_many_arguments)]
+pub fn ix_settle_defi_escrow(
+    pid: &Address,
+    payer: &Address,
+    epoch: u32,
+    nf1: &[u8; 32],
+    src_asset_id: [Kb; 2],
+    src_mint: &Address,
+    src_mint_writable: bool,
+    src_tok_prog: &Address,
+    escrow_src_ata: &Address,
+    escrow_dst_ata: &Address,
+    dst_asset_id: [Kb; 2],
+    dst_mint: &Address,
+    dst_mint_writable: bool,
+    dst_tok_prog: &Address,
+    live_next_seq: u32,
+    refund_leftover: bool,
+    memo_page1: u32,
+    memo_page2: Option<u32>,
+    execute_router: Option<(&Address, &[AccountMeta], &[u8])>,
+) -> Instruction {
+    let (ticket_pda, _) = pda::defi_ticket_pda(pid, epoch, nf1);
+    let (esc_auth, _) = pda::escrow_auth_pda(pid, epoch, nf1);
+    let lp1 = live_next_seq >> 8;
+
+    let mut accounts = vec![
+        AccountMeta::new(*payer, true),
+        AccountMeta::new(pda::masp_pool_pda(pid, epoch).0, false),
+        AccountMeta::new(pda::root_hist_pda(pid, epoch).0, false),
+        AccountMeta::new(pda::pool_config_pda(pid, epoch).0, false),
+        AccountMeta::new(ticket_pda, false),
+        AccountMeta::new(pda::asset_vault_pda(pid, epoch, src_asset_id).0, false),
+        AccountMeta::new(pda::vault_ata_pda(pid, epoch, src_asset_id).0, false),
+        if src_mint_writable { AccountMeta::new(*src_mint, false) } else { AccountMeta::new_readonly(*src_mint, false) },
+        AccountMeta::new_readonly(*src_tok_prog, false),
+        AccountMeta::new_readonly(esc_auth, false),
+        AccountMeta::new(*escrow_src_ata, false),
+        AccountMeta::new(*escrow_dst_ata, false),
+        AccountMeta::new(pda::asset_vault_pda(pid, epoch, dst_asset_id).0, false),
+        AccountMeta::new(pda::vault_ata_pda(pid, epoch, dst_asset_id).0, false),
+        if dst_mint_writable { AccountMeta::new(*dst_mint, false) } else { AccountMeta::new_readonly(*dst_mint, false) },
+        AccountMeta::new_readonly(*dst_tok_prog, false),
+        AccountMeta::new(pda::leaf_page_pda(pid, epoch, lp1).0, false),
+        AccountMeta::new(pda::memo_page_pda(pid, epoch, memo_page1).0, false),
+    ];
+
+    let mut data = Vec::new();
+    data.push(0x0E);
+    if let Some((router_prog, router_accs, router_ix)) = execute_router {
+        data.push(0); // mode = execute
+        data.push(u8::from(memo_page2.is_some()));
+        data.extend_from_slice(router_ix);
+        if refund_leftover && (live_next_seq & 255) == 255 {
+            accounts.push(AccountMeta::new(pda::leaf_page_pda(pid, epoch, lp1 + 1).0, false));
+        }
+        if let Some(mp2) = memo_page2 {
+            accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp2).0, false));
+        }
+        accounts.push(AccountMeta::new_readonly(*router_prog, false));
+        accounts.extend_from_slice(router_accs);
+    } else {
+        data.push(1); // mode = timeout refund
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x0F CardPay` (`924 B` exact!) — `1-TX` today, `~48k CU`, `$0` per-tap nullifier rent!
+#[allow(clippy::too_many_arguments)]
+pub fn ix_card_pay(
+    pid: &Address,
+    payer: &Address,
+    card_pda: &Address,
+    asset_kind: u8,
+    card_ata: Option<&Address>,
+    mint: Option<&Address>,
+    mint_writable: bool,
+    token_prog: Option<&Address>,
+    recipient: &Address,
+    fee_dest: Option<&Address>,
+    flags: u8,
+    leaf_idx: u16,
+    amount: u64,
+    fee: u64,
+    expiry_slot: u64,
+    proof: &[u8; CARD_PROOF_LEN],
+) -> Instruction {
+    let mut data = Vec::with_capacity(28 + CARD_PROOF_LEN);
+    data.push(0x0F);
+    data.push(flags);
+    data.extend_from_slice(&leaf_idx.to_le_bytes());
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&fee.to_le_bytes());
+    data.extend_from_slice(&expiry_slot.to_le_bytes());
+    data.extend_from_slice(proof);
+
+    let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
+        accounts.push(if mint_writable {
+            AccountMeta::new(*mint.expect("mint"), false)
+        } else {
+            AccountMeta::new_readonly(*mint.expect("mint"), false)
+        });
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+    }
+    accounts.push(AccountMeta::new(*recipient, false));
+    if fee > 0 {
+        accounts.push(AccountMeta::new(*fee_dest.expect("fee_dest"), false));
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x10 AdminControl` (action `0..=4`)
+pub fn ix_admin_control(
+    pid: &Address,
+    signer: &Address,
+    epoch: u32,
+    action: u8,
+    extra_data: &[u8],
+    asset_vault_opt: Option<&Address>,
+) -> Instruction {
+    let (cfg, _) = pda::pool_config_pda(pid, epoch);
+    let mut data = Vec::with_capacity(6 + extra_data.len());
+    data.push(0x10);
+    data.push(action);
+    data.extend_from_slice(&epoch.to_le_bytes());
+    data.extend_from_slice(extra_data);
+    let mut accounts = vec![AccountMeta::new(*signer, true), AccountMeta::new(cfg, false)];
+    if let Some(v) = asset_vault_opt {
+        accounts.push(AccountMeta::new(*v, false));
+    }
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x11 CardReclaim` (`mode=0`: `578 B` stateless deterministic cold-seed reclaim; `mode=1`: `2 B` inactivity timeout)
+#[allow(clippy::too_many_arguments)]
+pub fn ix_card_reclaim(
+    pid: &Address,
+    payer: &Address,
+    card_pda: &Address,
+    asset_kind: u8,
+    card_ata: Option<&Address>,
+    mint: Option<&Address>,
+    mint_writable: bool,
+    token_prog: Option<&Address>,
+    reclaim_dest: &Address,
+    cold_sig: Option<&[u8; CARD_RECLAIM_SIG_LEN]>,
+) -> Instruction {
+    let mut data = Vec::with_capacity(2 + CARD_RECLAIM_SIG_LEN);
+    data.push(0x11);
+    if let Some(sig) = cold_sig {
+        data.push(0);
+        data.extend_from_slice(sig);
+    } else {
+        data.push(1);
+    }
+    let mut accounts = vec![AccountMeta::new(*payer, true), AccountMeta::new(*card_pda, false)];
+    if asset_kind != ASSET_NATIVE_SOL {
+        accounts.push(AccountMeta::new(*card_ata.expect("card_ata"), false));
+        accounts.push(if mint_writable {
+            AccountMeta::new(*mint.expect("mint"), false)
+        } else {
+            AccountMeta::new_readonly(*mint.expect("mint"), false)
+        });
+        accounts.push(AccountMeta::new_readonly(*token_prog.expect("token_prog"), false));
+    }
+    accounts.push(AccountMeta::new(*reclaim_dest, false));
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}
+
+/// `0x12 CardSwap` (`926 + router_ix.len()` B) — 1-TX WOTS+ Spending Card -> DEX swap (`<= 64` router accounts)!
+#[allow(clippy::too_many_arguments)]
+pub fn ix_card_swap(
+    pid: &Address,
+    payer: &Address,
+    card_pda: &Address,
+    card_ata: &Address,
+    dst_ata: &Address,
+    src_mint: &Address,
+    src_mint_writable: bool,
+    src_tok_prog: &Address,
+    dst_mint: &Address,
+    dst_tok_prog: &Address,
+    router_prog: &Address,
+    router_accs: &[AccountMeta],
+    flags: u8,
+    leaf_idx: u16,
+    max_in: u64,
+    min_out: u64,
+    expiry_slot: u64,
+    proof: &[u8; CARD_PROOF_LEN],
+    router_ix_data: &[u8],
+) -> Instruction {
+    let mut data = Vec::with_capacity(30 + CARD_PROOF_LEN + router_ix_data.len());
+    data.push(0x12);
+    data.push(flags);
+    data.extend_from_slice(&leaf_idx.to_le_bytes());
+    data.extend_from_slice(&max_in.to_le_bytes());
+    data.extend_from_slice(&min_out.to_le_bytes());
+    data.extend_from_slice(&expiry_slot.to_le_bytes());
+    data.extend_from_slice(&(router_ix_data.len() as u16).to_le_bytes());
+    data.extend_from_slice(proof);
+    data.extend_from_slice(router_ix_data);
+
+    let mut accounts = vec![
+        AccountMeta::new(*payer, true),
+        AccountMeta::new(*card_pda, false),
+        AccountMeta::new(*card_ata, false),
+        AccountMeta::new(*dst_ata, false),
+        if src_mint_writable {
+            AccountMeta::new(*src_mint, false)
+        } else {
+            AccountMeta::new_readonly(*src_mint, false)
+        },
+        AccountMeta::new_readonly(*src_tok_prog, false),
+        AccountMeta::new_readonly(*dst_mint, false),
+        AccountMeta::new_readonly(*dst_tok_prog, false),
+        AccountMeta::new_readonly(*router_prog, false),
+    ];
+    accounts.extend_from_slice(router_accs);
+    Instruction::new_with_bytes(*pid, &data, accounts)
+}

@@ -2,6 +2,7 @@ import type { Metadata, Viewport } from "next";
 import { IBM_Plex_Mono, Instrument_Sans, Newsreader } from "next/font/google";
 import { AUDREN } from "@/lib/protocol";
 import { BASE_KEYWORDS, OG_IMAGE, SITE_URL } from "@/lib/metadata";
+import { RouteScrollReset } from "@/components/RouteScrollReset";
 import "./globals.css";
 
 const newsreader = Newsreader({
@@ -148,13 +149,13 @@ const JSON_LD = {
       },
       publisher: { "@id": `${SITE_URL}/#organization` },
       description:
-        "Open-source post-quantum privacy protocol on Solana featuring a Shielded Vault (0 B setup SmallWood+GKR), 1-TX Everyday Spending Cards (RFC 8554 LMS_H10), shared-escrow DeFi swaps, and scoped zero-knowledge Proof Permissions.",
+        "Open-source post-quantum privacy protocol on Solana featuring an O(1) 889M-note Multi-Asset Shielded Pool (0 B setup SmallWood+GKR), 1-TX Everyday Spending Cards (tweaked-SHA-256 WOTS+), zero-dust DeFi escrow swaps, and scoped zero-knowledge Proof Permissions.",
       featureList: [
-        "Pure hash-based SmallWood+GKR Vault spend proofs (0 B trusted setup, zero elliptic-curve spend proofs)",
-        "1-TX Everyday Spending Cards authorized by RFC 8554 LMS_SHA256_M32_H10 (1,024 spends/card)",
-        "16-shard DeFi escrow CPI (ExecViaEscrow) supporting Classic SPL and Token-2022 assets",
-        "Scoped, expiring, recurring, revocable Proof Permissions verified directly against Solana PoolState and SysvarClock",
-        "Direct Solana getMultipleAccounts recovery with zero required indexer, SDK, or Gateway",
+        "Pure hash-based 100% Perfect-ZK SmallWood+GKR spend proofs over Plonky3 Poseidon2-KoalaBear-t32 (0 B trusted setup)",
+        "1-TX Everyday Spending Cards authorized by tweaked-SHA-256 WOTS+ (1,024 taps/card, SPL & Token-2022, 576 B stateless cold reclaim)",
+        "Zero-dust DeFi escrow CPI (ExecViaEscrowMasp & 2-TX ~1.33M CU Heavy-DeFi Ticket) supporting SPL and Token-2022 assets",
+        "Scoped, expiring, recurring, revocable Proof Permissions verified directly against Solana MaspPool, ImtShard, and SysvarClock",
+        "100% pure Solana getMultipleAccounts recovery (LeafPage + NullifierPage) with zero required indexer, SDK, or Gateway",
       ],
     },
     {
@@ -191,7 +192,10 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
           dangerouslySetInnerHTML={{ __html: JSON.stringify(JSON_LD) }}
         />
       </head>
-      <body>{children}</body>
+      <body>
+        <RouteScrollReset />
+        {children}
+      </body>
     </html>
   );
 }

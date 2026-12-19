@@ -1,7 +1,7 @@
 {
   "name": "Audren",
   "logo": "https://audren.xyz/icon.svg",
-  "description": "Post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (SmallWood+GKR over KoalaBear Poseidon2, 0 B proving key), zero trusted setup, zero required off-chain indexer (gMA-native CompactLedgerPage & KemPage), hybrid PQ X-Wing + 24-bit view-tag Contact Channels, 16-shard DeFi CPI (ExecViaEscrow), and 1-TX RFC 8554 LMS_H10 Everyday Spending Cards.",
+  "description": "Post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (100% Perfect-ZK SmallWood+GKR over official Plonky3 Poseidon2-KoalaBear-t32, 0 B proving key), 889M-note/epoch O(1) MASP forest, 256-shard Depth-30 SHA-256 IMT ($0 per-spend nullifier rent), zero required off-chain indexer (pure gMA LeafPage, NullifierPage, CompactMemoPage & CiphertextPage), hybrid PQ X-Wing + 24-bit view-tag Contact Channels, zero-dust private DeFi CPI (1-step & 2-TX Heavy-DeFi Ticket), and 1-TX 1,024-tap tweaked-SHA-256 WOTS+ Spending Cards.",
   "sdk": "https://github.com/audren-xyz/audren/tree/main/packages/sdk",
   "project_url": "https://audren.xyz",
   "contacts": [

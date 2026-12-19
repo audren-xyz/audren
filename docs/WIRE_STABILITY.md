@@ -1,30 +1,47 @@
-# Audren Wire Stability Specification (`PROTOCOL_VERSION = 1`)
+# Wire Stability, Account Layouts & Transaction Budgets
 
-All wire formats across `program/`, `crates/audren-core/`, `crates/audren-cpi/`, `packages/sdk/`, `packages/swift/`, `packages/kotlin/`, and `audren-xyz/gateway` derive from `crates/audren-core/src/lib.rs`. IDL/error/seed parity and supply-chain checks are enforced by `python3 idl/verify-idl.py`, while byte-for-byte cross-language wire parity is verified in CI by the dedicated Rust (`conformance_vectors`), UniFFI (`conformance_ffi`), TypeScript, Swift, and Kotlin test-vector suites against `spec/test-vectors.json`.
+Single source of truth: `crates/audren-core/src/lib.rs`, enforced byte-for-byte by `python3 idl/verify-idl.py` across Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), Rust, TypeScript (`@audren-xyz/sdk@1.14.1`), Swift, and Kotlin.
 
-## Canonical Program Identity
+## 1. Account Layouts (14 Canonical `AUDR*` Magics)
 
-- **Program ID:** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
+| Account | Magic | PDA Seed | Exact Size |
+|---|---|---|---:|
+| `PoolConfig` | `AUDRCFG1` | `["audren_cfg", epoch]` | `256 B` |
+| `MaspPool` | `AUDRMSP1` | `["audren_masp", epoch]` | `8,448 B` |
+| `RootHistory` | `AUDRHST1` | `["audren_hist", epoch]` | `10,048 B` |
+| `ImtShard` | `AUDRIM30` | `["audren_imt", epoch, shard_u8]` | `1,056 B` |
+| `AssetVault` | `AUDRVLT1` | `["audren_avlt", epoch, asset_id_8b]` | `256 B` |
+| `LeafPage` | `AUDRLFP1` | `["audren_leaf", epoch, page_id]` | `8,256 B` |
+| `NullifierPage` | `AUDRNFP1` | `["audren_nfp", epoch, page_id]` | `8,256 B` |
+| `CompactMemoPage` | `AUDRMEM1` | `["audren_memo", epoch, page_id]` | `10,240 B` |
+| `CiphertextPage` | `AUDRCTP1` | `["audren_ct", epoch, page_id]` | `9,600 B` |
+| `StealthDir` | `AUDRSDR1` | `["audren_sdir", owner_32b]` | `1,344 B` |
+| `ProofBuf` | `AUDRPBF1` | `["audren_pbuf", authority_32b, nonce_u64]` | `48 + proof_len` B (auto-closed!) |
+| `DefiTicket` | `AUDRTKT1` | `["audren_dtkt", epoch, nf1_32b]` | `512 B` (closed on settle/refund) |
+| `SpendingCard` | `AUDRCRD1` | `["audren_crd", card_id_32b, cfg_hash_32b]` | `288 B` |
+| `CardClosedTombstone` | `AUDRCDCL` | Same PDA as `SpendingCard` after `0x11` | `16 B` (permanent) |
 
-## Account Discriminators & Exact Sizes (`<= 10,240 B` CPI Page Bound)
+Additional canonical signer/custody PDA seeds (no custom header):
+- `audren_vauth` (`["audren_vauth", epoch, asset_id_8b]`) — vault authority PDA
+- `audren_vata` (`["audren_vata", epoch, asset_id_8b]`) — vault token account PDA
+- `audren_esca` (`["audren_esca", epoch, nf1_32b]`) — ephemeral per-swap DeFi escrow signer PDA
+- `audren_crda` (`["audren_crda", card_pda]`) — canonical Spending Card token account PDA
 
-- `PoolState` (`AUDRPOOL`): `8,384 B`, seed `["audren_pool"]` (key offsets from `crates/audren-core/src/lib.rs`: `0..8` magic, `8` version, `13` paused, `16..24` `next_bundle_idx`, `24..56` `cm_root`, `72..104` `nf_root`, `104..112` `nf_next`, `112..116` `ledger_seq`, `116..120` `kem_seq`, `120..124` `active_guards`, `128..160` `authority`, `192..224` `guardian`, `224..232` `authority_epoch`)
-- `CompactLedgerPage` (`AUDRLEDG`): `10,240 B` (`16 B` header + length-prefixed records), seed `["audren_ledger", seq_le_u32]`
-- `KemPage` (`AUDRKEMP`): `10,240 B` (`16 B` header + `9 × 1,129 B` KEM entries [`9 B` header + `1,120 B` X-Wing ciphertext], `1,131 B` framed), seed `["audren_kem", seq_le_u32]`
-- `VaultGuard` (`AUDRGRD0`): `48 B`, seed `["audren_guard", mint]` (`0..8` magic, `16..24` `max_single_tx`, `24..32` `window_cap`, `32..40` `window_used`, `40..48` `window_start_slot`; fixed `150`-slot window)
-- `KemKeyRegistry` (`AUDRKREG`): `1,224 B` (`8 B` magic + `1,216 B` X-Wing pk), seed `["audren_kem_key", kem_id]`
-- `CardState` (`AUDRCARD`): `128 B`, seed `["audren_card", lms_root, lms_i, rec_hash]` (`0..8` magic, `8..40` `lms_root`, `40..56` `lms_i`, `56..60` `next_q` u32 LE, `60` bump, `72..104` `rec_hash`)
-- `ProofBuffer` (`AUDRPBUF`): `36,048 B` (`48 B` header + `36,000 B` payload)
-- `CommittedProofBuffer` (`AUDRCBUF`): `36,432 B` (`432 B` header: `48 B` base + `12 x 32 B` chunk hashes + `36,000 B` payload)
-- `VerifiedTicket` (`AUDRTCKT`): `360 B`, seed `["audren_ticket", payer, nonce_le_u64]`
+## 2. Solana Transaction Wire Sizing (Today `4 kB` -> `8 kB` -> `12 kB`)
 
-## Compact Ledger Record Packing
+| Flow | Wire Size (v1) | Today (`4 kB`) | Jan '27 (`8 kB`) | Feb '27 (`12 kB`) | Under `ML-DSA-44` (`+3,734 B`) |
+|---|---:|---|---|---|---|
+| `0x03 DepositMasp` (Native SOL / SPL / T22) | `624 B` | **`1 TX`** | **`1 TX`** | **`1 TX`** | **`1 TX`** (`4,294 B`) |
+| `0x0F CardPay` (1,024-tap WOTS+) | `1,309 B` | **`1 TX`** | **`1 TX`** | **`1 TX`** | **`1 TX`** (`4,979 B`) |
+| `0x11 CardReclaim` (`576 B` cold-seed) | `~850 B` | **`1 TX`** | **`1 TX`** | **`1 TX`** | **`1 TX`** |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, `~15.0 KB`) | chunked | `5 TX` | `2 TX` | `2 TX` | `2 TX` |
+| `0x04 SpendMasp` (`SUITE_1IN_COMPACT`, `~11.4 KB`) | `~11.8 KB` | `4 TX` | `2 TX` | **`1 TX`** | `2 TX` |
+| `0x04 SpendMasp` (`SUITE_2IN_COMPACT`, `~14.1 KB`) | chunked | `4 TX` | `2 TX` | `2 TX` | `2 TX` |
+| `0x0D` + `0x0E` Heavy-DeFi Ticket (`~1.33M CU` DEX) | `4/5 + 1` | `5–6 TX` | `3 TX` | `2–3 TX` | `3 TX` |
+| Mode 3 Proof Permissions (`audren-permission/v2`) | off-chain | **`0 TX`** | **`0 TX`** | **`0 TX`** | **`0 TX`** |
 
-Every record inside `CompactLedgerPage` is prefixed with a `u16` little-endian byte length (`2 B` framing):
+## 3. Stability Guarantees
 
-- **Deposit (`rec[0] == 0x01`):** `1 B kind + 32 B cm0 + 21 B memo = 54 B` payload (`56 B` framed; `182` deposits per `10,240 B` page).
-- **Transact / ExecViaEscrow (`rec[0] == 0x02`):** `1 B kind + 1 B packed(n_out | (n_kem << 2)) + 64 B (nf0 || nf1) + n_out * 32 B cms + n_out * 13 B memos` (`111 B` 1-out / `156 B` 2-out [`158 B` framed; `64`/page] / `201 B` 3-out [`203 B` framed; `50`/page]).
-- **Exit (`rec[0] == 0x03`):** `1 B kind + 64 B (nf0 || nf1) = 65 B` payload (`67 B` framed; `152` exits per `10,240 B` page).
-- **Fail-Closed Instruction Dispatch:** Unrecognized tags outside `0x01..=0x16` always fail closed with `AudrenError::InvalidInstruction (7000)`. Tags `0x17..=0xFF` and `mode` bytes `5..=127` in `0x08 VerifyAndMintTicket` / `0x0B Exit` are reserved for future cryptographic agility (new PQ proof profiles, optional trustless batch verifiers, or additional card signature schemes) without mutating existing `AUDR*` account layouts.
-- **Solana Transaction v1 (`0x81`, `4,096 B` → `8,192 B` `SIMD-0742` → `12,288 B`) & v2 (`0x82`, `SIMD-0759` `ML-DSA-44`):** Multi-kilobyte instructions (`Transact`, `ExecViaEscrow`, `Exit`, `CardPay`, `CardSwap`, `CardSweepClose`, `RegisterKemKey`) target Solana Transaction v1 (`0x81`, `4,096 B` today) and automatically scale to `8,192 B` / `12,288 B` and `SIMD-0759` TxV2 (`0x82`) with zero on-chain program changes (`program/src/buffers.rs` enforces no hardcoded per-chunk ceiling). Compact operations (`InitPool`, `Deposit` without KEM, `OpenPage`, `InitCard`, `EmergencySweepCard`) fit in Legacy (`1,232 B`), v1 (`0x81`), or v2 (`0x82`).
-- **Embedded `.security.txt` & On-Chain Program Metadata:** Production `audren.so` embeds an immutable Neodyme `.security.txt` V1 section (zero runtime CU) and mirrors `idl/security.json` and `idl/audren.codama.json` on-chain via `@solana-program/program-metadata@0.11.0`.
+- Instruction tags `0x01..=0x12` and error codes `7101..=7144` are frozen for `PROTOCOL_VERSION = 1`.
+- Unrecognized instruction tags fail closed with `BadInstruction (7101)`.
+- Ephemeral `ProofBuf` PDAs are created per proof by `0x09 WriteProofChunk` and automatically closed back to the fee-payer on `0x04`/`0x05`/`0x0D` (`AUTO_CLOSE_PROOF`), requiring **zero persistent relayer buffer lockup**.

@@ -6,38 +6,38 @@ import test from "node:test";
 import { Worker } from "node:worker_threads";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  ACTIVE_SLOTS,
+  AudrenLedgerState,
   AudrenWallet,
-  CommitmentTree,
+  CH_DIR_INIT_TO_RESP,
+  COMPACT_MEMO_ENTRY,
+  COMPACT_MEMO_HDR,
+  COMPACT_MEMO_PAGE_SIZE,
+  ContactChannel,
   ContactChannelBook,
-  ContactChannelTable,
-  DOM,
-  DOM_STEALTH,
-  GmaLedgerState,
-  IndexedNullifierTree,
-  PAGE_HDR_LEN,
-  PAGE_LEN,
+  FOREST_SUBTREES,
+  LEAF_PAGE_HDR,
+  LEAF_PAGE_SIZE,
+  MAGIC,
+  MASP_ACT_BP_OFF,
+  MASP_POOL_SIZE,
+  MASP_ROOTS_OFF,
+  MEMO_FLAG,
   PAUSE_STATE,
-  POOL_LEN,
-  POOL_OFF,
+  POOL_CONFIG_SIZE,
+  RedundantForestClient,
   USDC_MINT,
   WSOL_MINT,
-  base58Decode,
   bytesToHex,
-  computeNoteCmKb,
   decodeCompactAddress,
-  deriveAssetIdKb,
-  deriveKb4,
-  deriveKb8,
+  deriveAssetId,
   digestToBytes,
-  encodeDepositMemo,
-  encodeTxMemo,
   generateEd25519Signer,
   hexToBytes,
-  kemKeyRegistryPda,
-  sha256Slices,
-  spongeHash2,
+  sealSelfBackupRandom,
+  stealthDirPda,
   utf8,
-  zeroDigestAt,
+  zeroDigest,
 } from "@audren-xyz/sdk";
 import {
   DIRECT_BURNER_CLEAR_PREFIX,
@@ -79,7 +79,7 @@ import {
   isDefiniteGatewayPreBroadcastRefusal,
   isSendQuoteReusable,
   isWithdrawalQuoteReusable,
-  kemRegistryAddressFromKemId,
+  stealthDirAddressFromOwner,
   mergeContactChannels,
   mergePermissionStates,
   mergeReconciledPendingOps,
@@ -150,16 +150,14 @@ function makeMemoryStorage(initial = {}) {
   };
 }
 
-function makeNote(mint, amount, leafIdx) {
+function makeNote(mint, amount, globalPos) {
   return {
-    leafIdx,
-    assetId: deriveAssetIdKb(mint),
+    globalPos,
+    assetId: deriveAssetId(mint),
     amount,
-    eph: new Uint8Array(32).fill((leafIdx + 1) & 0xff),
-    blind4: zeroDigestAt(0),
-    cm: zeroDigestAt(0),
-    nf: zeroDigestAt(0),
-    txIndex: leafIdx,
+    rho: zeroDigest(),
+    cm: zeroDigest(),
+    source: "self_backup",
   };
 }
 
@@ -780,7 +778,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     mint: T22_MINT,
     targetAmt,
     notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 500,
@@ -808,12 +806,12 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
   assert.equal(unchangedClick.status, "proceed");
 
   // Step 2: 61s later, exit quote rises by 1 atomic unit (14_586 -> 14_587).
-  // Fresh click plan shifts to 0x0A Escrow (2 hops, fee 29_844, recipientNet 90_236_835 — 4.749308 fewer tokens!).
+  // Fresh click plan shifts to 0x04 partial withdrawal (1 hop, fee 29_844, private change 19_984_742).
   const driftedFresh = await resolveWithdrawalPlan({
     mint: T22_MINT,
     targetAmt,
     notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 500,
@@ -826,15 +824,15 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
       ataRentLam: 0n,
     }),
   });
-  assert.equal(driftedFresh.route, "one_way_escrow_payout");
+  assert.equal(driftedFresh.route, "partial_spend_payout");
   assert.equal(driftedFresh.feeAmt, 29_844n);
-  assert.equal(driftedFresh.recipientNet, 90_236_835n);
-  assert.equal(driftedFresh.transferFeeHops, 2);
+  assert.equal(driftedFresh.recipientNet, 94_986_143n);
+  assert.equal(driftedFresh.transferFeeHops, 1);
 
   // Drift detector MUST block silent execution and format human-readable amounts pointing to preview below!
   const drift = checkWithdrawalQuoteDrift(preview, driftedFresh, { decimals: 6, symbol: "T22" });
   assert.equal(drift.ok, false);
-  assert.ok(drift.changes.length >= 4);
+  assert.ok(drift.changes.length >= 3);
 
   const firstClick = verifyWithdrawalExecutionPlan({
     previewPlan: preview,
@@ -843,9 +841,8 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     format: { decimals: 6, symbol: "T22" },
   });
   assert.equal(firstClick.status, "reconfirm");
-  assert.equal(firstClick.freshPlan.recipientNet, 90_236_835n);
+  assert.equal(firstClick.freshPlan.recipientNet, 94_986_143n);
   assert.ok(firstClick.reason.includes("0.014586 T22 → 0.029844 T22"));
-  assert.ok(firstClick.reason.includes("94.986143 T22 → 90.236835 T22"));
   assert.ok(firstClick.reason.includes("preview below"));
   assert.ok(!firstClick.reason.includes("preview above"));
 
@@ -890,7 +887,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     mint: WSOL_MINT,
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: async (op) => ({
       operation: op,
@@ -904,7 +901,7 @@ test("Withdrawal SSOT: quote-drift between preview & click requires human-readab
     mint: WSOL_MINT,
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: async (op) => ({
       operation: op,
@@ -1007,11 +1004,11 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: USDC_MINT,
     targetAmt: 40_000_000n,
     notes: initialNotes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: quoteFetcher,
   });
-  assert.equal(previewPlan.route, "one_way_escrow_payout");
+  assert.equal(previewPlan.route, "partial_spend_payout");
 
   const baseCtx = {
     mint: USDC_MINT,
@@ -1021,7 +1018,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     dstAtaMissing: false,
     escrowAtaMissing: false,
     notesKey: formatWithdrawalNotesKey(initialNotes),
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     transferFeeKey: formatTransferFeeKey({}),
   };
   const previewRecord = { ...baseCtx, plan: previewPlan };
@@ -1052,7 +1049,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
   );
 
   // 2. Hard Freeze flips on-chain before click -> MUST NOT reuse; fresh resolve -> blocked!
-  const hardCtx = { ...baseCtx, poolPauseState: PAUSE_STATE.HARD_FREEZE };
+  const hardCtx = { ...baseCtx, poolPauseState: PAUSE_STATE.HARD };
   assert.equal(
     canReuseWithdrawalPreview({ preview: previewRecord, fresh: hardCtx, isDirect: false, nowMs: t0 + 16_000 }),
     false,
@@ -1061,7 +1058,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: USDC_MINT,
     targetAmt: 40_000_000n,
     notes: initialNotes,
-    poolPauseState: PAUSE_STATE.HARD_FREEZE,
+    poolPauseState: PAUSE_STATE.HARD,
     isDirect: false,
     fetchQuote: quoteFetcher,
   });
@@ -1081,7 +1078,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: USDC_MINT,
     targetAmt: 40_000_000n,
     notes: notesWithIncoming,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: quoteFetcher,
   });
@@ -1102,7 +1099,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: USDC_MINT,
     targetAmt: 40_000_000n,
     notes: replacementNotes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: quoteFetcher,
   });
@@ -1116,7 +1113,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: T22_MINT,
     targetAmt: 40_000_000n,
     notes: t22Notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 500,
@@ -1146,7 +1143,7 @@ test("Withdrawal SSOT: quote reuse blocks stale pause, spent/incoming notes, and
     mint: T22_MINT,
     targetAmt: 40_000_000n,
     notes: t22Notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 1000,
@@ -1169,38 +1166,38 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     const calls = [];
     const fetchQuote = async (op) => {
       calls.push(op);
-      const feeAmt = fees[op];
+      const feeAmt = op === "spend" ? (fees.spend ?? fees.swap) : fees[op];
       return {
         operation: op,
         feeAmt,
         feeAta: "FeeAta1111111111111111111111111111111111111",
         quoteId: `q-${op}-${calls.length}`,
-        ataRentLam: op === "swap" ? (fees.swapRent ?? 0n) : (fees.exitRent ?? 0n),
+        ataRentLam: op === "spend" ? (fees.swapRent ?? 0n) : (fees.exitRent ?? 0n),
       };
     };
     return { fetchQuote, calls };
   };
 
-  // 1. T22 5% note = 100, request = 99.920749 (100 - swapFee 79_251, exitFee 14_586)
+  // 1. T22 5% note = 100, request = 99.920749 (100 - spendFee 79_251, exitFee 14_586)
   {
     const { fetchQuote } = makeQuoteFetcher({ exit: 14_586n, swap: 79_251n });
     const res = await resolveWithdrawalPlan({
       mint: T22_MINT,
       targetAmt: 99_920_749n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       hasTransferFee: true,
       transferFeeBps: 500,
       transferFeeMax: 100_000_000_000n,
       fetchQuote,
     });
-    assert.equal(res.route, "one_way_escrow_payout");
-    assert.equal(res.quote?.operation, "swap");
+    assert.equal(res.route, "partial_spend_payout");
+    assert.equal(res.quote?.operation, "spend");
     assert.equal(res.feeAmt, 79_251n);
     assert.equal(res.privateChange, 0n);
-    assert.equal(res.transferFeeHops, 2);
-    assert.equal(res.recipientNet, 90_178_475n);
+    assert.equal(res.transferFeeHops, 1);
+    assert.equal(res.recipientNet, 94_924_711n);
   }
 
   // 2. USDC note = 100, request = 99.986144 (100 - exitFee 13_856)
@@ -1210,7 +1207,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: USDC_MINT,
       targetAmt: 99_986_144n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
@@ -1228,7 +1225,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: WSOL_MINT,
       targetAmt: 999_752_575n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
@@ -1239,11 +1236,11 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: WSOL_MINT,
       targetAmt: 999_493_743n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
-    assert.equal(resZeroEscrow.route, "one_way_escrow_payout");
+    assert.equal(resZeroEscrow.route, "partial_spend_payout");
     assert.equal(resZeroEscrow.feeAmt, 506_257n);
     assert.equal(resZeroEscrow.privateChange, 0n);
   }
@@ -1255,7 +1252,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
     [60_000_000n, 40_000_000n, 101_000_000n],
     [60_000_000n, 40_000_000n, 150_000_000n],
   ]) {
-    for (const pauseState of [PAUSE_STATE.OPEN, PAUSE_STATE.SOFT]) {
+    for (const pauseState of [PAUSE_STATE.LIVE, PAUSE_STATE.SOFT]) {
       const { fetchQuote } = makeQuoteFetcher({ exit: 13_856n, swap: 28_351n });
       const res = await resolveWithdrawalPlan({
         mint: USDC_MINT,
@@ -1280,12 +1277,12 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: USDC_MINT,
       targetAmt: 10_000n,
       notes: [makeNote(USDC_MINT, 10_000n, 0), makeNote(USDC_MINT, 100_000_000n, 1)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
-    assert.equal(res.route, "one_way_escrow_payout");
-    assert.equal(res.quote?.operation, "swap");
+    assert.equal(res.route, "partial_spend_payout");
+    assert.equal(res.quote?.operation, "spend");
     assert.equal(res.targetAmt, 10_000n);
     assert.equal(res.feeAmt, 28_351n);
     assert.equal(res.privateChange, 100_000_000n - 10_000n - 28_351n);
@@ -1309,7 +1306,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: USDC_MINT,
       targetAmt: 100_000_000n,
       notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.HARD_FREEZE,
+      poolPauseState: PAUSE_STATE.HARD,
       isDirect: false,
       fetchQuote,
     });
@@ -1323,7 +1320,7 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: T22_MINT,
       targetAmt: 100_000_000n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: true,
       hasTransferFee: true,
       transferFeeBps: 500,
@@ -1337,85 +1334,92 @@ test("Withdrawal SSOT: 100% preview-to-execution parity across all 20+ USDC, Tok
       mint: T22_MINT,
       targetAmt: 40_000_000n,
       notes: [makeNote(T22_MINT, 100_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: true,
       hasTransferFee: true,
       transferFeeBps: 500,
       transferFeeMax: 100_000_000_000n,
     });
-    assert.equal(partialDirect.route, "one_way_escrow_payout");
-    assert.equal(partialDirect.transferFeeHops, 2);
-    assert.equal(partialDirect.recipientNet, 36_100_000n);
+    assert.equal(partialDirect.route, "partial_spend_payout");
+    assert.equal(partialDirect.transferFeeHops, 1);
+    assert.equal(partialDirect.recipientNet, 38_000_000n);
     assert.equal(partialDirect.privateChange, 60_000_000n);
   }
 });
 
 function buildVerifiedGmaWithDeposits(entries) {
-  const z0 = zeroDigestAt(0);
-  const cmTree = new CommitmentTree();
-  const imt = new IndexedNullifierTree();
-  const lp = new Uint8Array(PAGE_LEN);
-  lp.set(new TextEncoder().encode("AUDRLEDG"), 0);
+  const forest = new RedundantForestClient();
+  const lp = new Uint8Array(LEAF_PAGE_SIZE);
+  lp.set(utf8(MAGIC.LEAF), 0);
   const ldv = new DataView(lp.buffer);
-  let pos = PAGE_HDR_LEN;
-  for (const e of entries) {
-    cmTree.appendBundle(e.commitment, z0, z0);
-    ldv.setUint16(pos, 54, true);
-    lp[pos + 2] = 1; // deposit record kind
-    lp.set(digestToBytes(e.commitment), pos + 3);
-    lp.set(e.memo, pos + 35);
-    pos += 56;
+  ldv.setUint32(8, 0, true);
+  ldv.setUint32(12, 0, true);
+  ldv.setUint16(16, entries.length, true);
+
+  const mp = new Uint8Array(COMPACT_MEMO_PAGE_SIZE);
+  mp.set(utf8(MAGIC.CMP), 0);
+  const mdv = new DataView(mp.buffer);
+  mdv.setUint32(8, 0, true);
+  mdv.setUint32(12, 0, true);
+  mdv.setUint16(16, entries.length, true);
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const gpos = forest.append(e.cm);
+    lp.set(digestToBytes(e.cm), LEAF_PAGE_HDR + i * 32);
+    const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+    mp[off] = 1;
+    mdv.setUint32(off + 1, gpos, true);
+    mp[off + 5] = MEMO_FLAG.DEPOSIT_SB;
+    mp.set(e.viewTag, off + 6);
+    mp.set(e.backup44, off + 20);
   }
-  ldv.setUint32(12, pos, true);
-  const pool = new Uint8Array(POOL_LEN);
-  pool.set(new TextEncoder().encode("AUDRPOOL"), 0);
+
+  const pool = new Uint8Array(MASP_POOL_SIZE);
+  pool.set(utf8(MAGIC.POOL), 0);
   const pdv = new DataView(pool.buffer);
-  pdv.setBigUint64(POOL_OFF.NEXT_BUNDLE, BigInt(entries.length), true);
-  pool.set(cmTree.rootBytes(), POOL_OFF.CM_ROOT);
-  pool.set(imt.root(), POOL_OFF.NF_ROOT);
-  return GmaLedgerState.fromPagesVerified(pool, [lp], [null]);
+  pdv.setUint32(8, 0, true);
+  pool[14] = forest.sealedCount;
+  pdv.setUint32(16, forest.nextSeq, true);
+  pool.set(forest.digits, 20);
+  pdv.setUint32(32, 0, true);
+  for (let i = 0; i < ACTIVE_SLOTS; i++) {
+    pdv.setUint32(MASP_ACT_BP_OFF + i * 4, forest.activeBasePos[i], true);
+  }
+  for (let i = 0; i < FOREST_SUBTREES; i++) {
+    pool.set(digestToBytes(forest.roots[i]), MASP_ROOTS_OFF + i * 32);
+  }
+
+  const cfg = new Uint8Array(POOL_CONFIG_SIZE);
+  cfg.set(utf8(MAGIC.CFG), 0);
+  const cdv = new DataView(cfg.buffer);
+  cdv.setUint32(8, 0, true);
+  cdv.setUint32(160, 0, true);
+  cdv.setUint32(164, 0, true);
+
+  return AudrenLedgerState.fromGmaVerified({
+    poolData: pool,
+    cfgData: cfg,
+    leafPages: [lp],
+    nfPages: [],
+    memoPages: [mp],
+    ctPages: [null],
+  });
 }
 
-function buildUsdcCardRentSweepDeposit(wallet, cardNonce, cardMint, rentLamports, closeCard = true) {
-  const cnb = new Uint8Array(8);
-  new DataView(cnb.buffer).setBigUint64(0, BigInt(cardNonce), true);
-  const recClose = sha256Slices(utf8(DOM.REC_CLOSE), wallet.masterSeed, cnb);
-  const recSweep = sha256Slices(utf8(DOM.REC_SWEEP), recClose);
-  const mintBytes = base58Decode(cardMint);
-  const rsalt = new Uint8Array(33);
-  rsalt.set(mintBytes, 0);
-  rsalt[32] = closeCard ? 1 : 0;
-  const padR = sha256Slices(utf8(DOM.REC_PAD_R), recSweep, rsalt);
-  const pdv = new DataView(padR.buffer, padR.byteOffset, padR.byteLength);
-  const wsolAsset = deriveAssetIdKb(WSOL_MINT);
-  const eph = deriveKb8(DOM.REC_EPH_R, recSweep, rsalt);
-  const bl4 = deriveKb4(DOM.REC_BL_R, recSweep, rsalt);
-  const st = spongeHash2(DOM_STEALTH, wallet.view.spendPk, eph);
-  const commitment = computeNoteCmKb(st, wsolAsset, rentLamports, bl4);
-  const memo = new Uint8Array(21);
-  memo.set(padR.subarray(0, 3), 0);
-  const mdv = new DataView(memo.buffer);
-  mdv.setBigUint64(11, rentLamports ^ pdv.getBigUint64(3, true), true);
-  mdv.setUint16(19, (wsolAsset[0] & 0xffff) ^ pdv.getUint16(11, true), true);
-  return { commitment, memo };
-}
-
-test("Withdrawal refresh: real mixed-wallet recovery filters by mint, preserves card rent sweeps, and never duplicates SOL", async () => {
+test("Withdrawal refresh: real mixed-wallet recovery filters by mint and never duplicates SOL", async () => {
   const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x52));
-  const wsolAsset = deriveAssetIdKb(WSOL_MINT);
-  const usdcAsset = deriveAssetIdKb(USDC_MINT);
-  const allMints = [WSOL_MINT, USDC_MINT];
-  const classicSplMints = [WSOL_MINT, USDC_MINT];
+  const wsolAsset = deriveAssetId(WSOL_MINT);
+  const usdcAsset = deriveAssetId(USDC_MINT);
   const tNow = 1_700_000_000_000;
   const dstOwner = "DestOwner11111111111111111111111111111111111";
 
-  // Scenario A: Older 2 SOL note + 100 USDC note, withdraw USDC with BLANK amount
   {
-    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([1, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 2_000_000_000n);
-    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([2, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
+    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, wsolAsset);
+    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
     const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
 
-    const initialRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const initialRec = alice.recoverFromLedger(gma);
     assert.equal(initialRec.unspent.length, 2, "real SDK recovers both SOL and USDC");
     const previewUsdcNotes = filterNotesByMint(initialRec.unspent, USDC_MINT);
     assert.equal(previewUsdcNotes.length, 1);
@@ -1426,7 +1430,7 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint, preserves 
       mint: USDC_MINT,
       targetAmt: previewTarget,
       notes: initialRec.unspent,
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote: async (op) => ({
         operation: op,
@@ -1449,13 +1453,12 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint, preserves 
       dstAtaMissing: false,
       escrowAtaMissing: false,
       notesKey: formatWithdrawalNotesKey(previewUsdcNotes),
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       transferFeeKey: formatTransferFeeKey({}),
       plan: previewPlan,
     };
 
-    // Click refresh recovers full mint set and filters strictly to USDC_MINT
-    const freshRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const freshRec = alice.recoverFromLedger(gma);
     const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
     assert.equal(freshUsdcNotes.length, 1);
     assert.equal(freshUsdcNotes[0].amount, 100_000_000n, "MUST select 100 USDC, NEVER the older 2 SOL note!");
@@ -1470,57 +1473,39 @@ test("Withdrawal refresh: real mixed-wallet recovery filters by mint, preserves 
       true,
       "unchanged mixed wallet reuses displayed USDC preview quote cleanly",
     );
-    // Direct Self-Pay also resolves cleanly to full_exit of 100 USDC (never blocked by 2 SOL!)
     const directPlan = await resolveWithdrawalPlan({
       mint: USDC_MINT,
       targetAmt: freshTarget,
       notes: freshUsdcNotes,
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: true,
     });
     assert.equal(directPlan.route, "full_exit");
     assert.equal(directPlan.recipientNet, 100_000_000n);
-    // Replacing liveSync.notes with freshRec.unspent keeps SOL balance at exactly 2 SOL (zero duplication!)
     assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT).length, 1);
     assert.equal(filterNotesByMint(freshRec.unspent, WSOL_MINT)[0].amount, 2_000_000_000n);
   }
 
-  // Scenario B: Older 0.05 SOL (50_000_000n) + 100 USDC (100_000_000n), withdraw USDC blank amount -> 100 USDC, NOT 50 USDC!
   {
-    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([3, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 50_000_000n);
-    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([4, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
+    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 50_000_000n, wsolAsset);
+    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
     const gma = buildVerifiedGmaWithDeposits([dSol, dUsdc]);
-    const freshRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const freshRec = alice.recoverFromLedger(gma);
     const freshUsdcNotes = filterNotesByMint(freshRec.unspent, USDC_MINT);
     assert.equal(freshUsdcNotes.length, 1);
     assert.equal(freshUsdcNotes[0].amount, 100_000_000n);
   }
 
-  // Scenario C: 100 USDC + 2 SOL, withdraw 40 USDC -> notesKey matches & quote reuses cleanly
   {
-    const dUsdc = encodeDepositMemo(alice.view.selfSs, new Uint8Array([5, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, usdcAsset, 100_000_000n);
-    const dSol = encodeDepositMemo(alice.view.selfSs, new Uint8Array([6, 0, 0, 0, 0, 0, 0, 0]), alice.view.spendPk, wsolAsset, 2_000_000_000n);
+    const dUsdc = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 100_000_000n, usdcAsset);
+    const dSol = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, wsolAsset);
     const gma = buildVerifiedGmaWithDeposits([dUsdc, dSol]);
-    const rec1 = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
-    const rec2 = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
+    const rec1 = alice.recoverFromLedger(gma);
+    const rec2 = alice.recoverFromLedger(gma);
     assert.equal(
       formatWithdrawalNotesKey(filterNotesByMint(rec1.unspent, USDC_MINT)),
       formatWithdrawalNotesKey(filterNotesByMint(rec2.unspent, USDC_MINT)),
     );
-  }
-
-  // Scenario D: Wallet whose ONLY SOL is rent swept from a USDC Spending Card -> full classicSplMints recovers it!
-  {
-    const cardRentDep = buildUsdcCardRentSweepDeposit(alice, 0, USDC_MINT, 2_039_280n, true);
-    const gma = buildVerifiedGmaWithDeposits([cardRentDep]);
-    // Regression check: passing only [WSOL_MINT] misses the USDC-card rent sweep note
-    const narrowRec = alice.recoverAllFromGma(gma, [WSOL_MINT], 16, 0, [WSOL_MINT]);
-    assert.equal(filterNotesByMint(narrowRec.unspent, WSOL_MINT).length, 0);
-    // Passing full recoveryMints & recoveryClassicSplMints recovers the exact swept SOL rent note!
-    const fullRec = alice.recoverAllFromGma(gma, allMints, 16, 0, classicSplMints);
-    const solNotes = filterNotesByMint(fullRec.unspent, WSOL_MINT);
-    assert.equal(solNotes.length, 1);
-    assert.equal(solNotes[0].amount, 2_039_280n);
   }
 });
 
@@ -1542,7 +1527,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     mint: T22_MINT,
     targetAmt: 100_000_000n,
     notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 500,
@@ -1553,7 +1538,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     mint: T22_MINT,
     targetAmt: 100_000_000n,
     notes,
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     hasTransferFee: true,
     transferFeeBps: 1000,
@@ -1573,7 +1558,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     dstAtaMissing: false,
     escrowAtaMissing: false,
     notesKey: formatWithdrawalNotesKey(notes),
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     transferFeeKey: preview5.transferFeeKey,
   };
   assert.equal(
@@ -1631,7 +1616,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     mint: WSOL_MINT,
     targetAmt: 1_000_000_000n,
     notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: true,
   });
   assert.equal(
@@ -1642,7 +1627,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     mint: USDC_MINT,
     targetAmt: 100_000_000n,
     notes: [makeNote(USDC_MINT, 100_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: true,
     hasTransferFee: false,
     transferFeeBps: 0,
@@ -1658,7 +1643,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
     mint: T22_MINT,
     targetAmt: 100_000_000n,
     notes: [makeNote(T22_MINT, 100_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: true,
     hasTransferFee: false,
     transferFeeBps: 0,
@@ -1732,7 +1717,7 @@ test("Withdrawal quote drift: capped Token-2022 5% -> 10% rate change and unknow
 test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 2 on 3+ note vaults", async () => {
   const makeLocalFetcher = (fees) => async (op) => ({
     operation: op,
-    feeAmt: fees[op],
+    feeAmt: op === "spend" ? (fees.spend ?? fees.swap) : fees[op],
     feeAta: PROGRAM_ID,
     quoteId: `q-${op}`,
     ataRentLam: 0n,
@@ -1756,7 +1741,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
       mint: WSOL_MINT,
       targetAmt: targetTwo,
       notes: two,
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
@@ -1777,7 +1762,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
   ];
   const targetThree = defaultFullExitTarget(three);
   assert.equal(targetThree, 14_000_000n);
-  for (const pauseState of [PAUSE_STATE.OPEN, PAUSE_STATE.SOFT]) {
+  for (const pauseState of [PAUSE_STATE.LIVE, PAUSE_STATE.SOFT]) {
     const fetchQuote = makeLocalFetcher({ exit: 247_425n, swap: 506_257n });
     const res = await resolveWithdrawalPlan({
       mint: WSOL_MINT,
@@ -1805,7 +1790,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
       mint: WSOL_MINT,
       targetAmt: targetSmallFirst,
       notes: smallFirst,
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
@@ -1821,7 +1806,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
       mint: T22_MINT,
       targetAmt: 14_587n,
       notes: [makeNote(T22_MINT, 14_587n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       hasTransferFee: true,
       transferFeeBps: 500,
@@ -1837,27 +1822,45 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
     });
     assert.equal(gate1.status, "blocked");
 
-    for (const tiny of [1n, 2n]) {
-      const zeroNetEscrow = await resolveWithdrawalPlan({
+    // Single-hop SpendMasp partial withdrawal: 1n loses 1n ceiling fee -> 0n net (blocked),
+    // while 2n pays 1n ceiling fee -> 1n net (succeeds cleanly).
+    {
+      const zeroNetTiny = await resolveWithdrawalPlan({
         mint: T22_MINT,
-        targetAmt: tiny,
+        targetAmt: 1n,
         notes: [makeNote(T22_MINT, 100_000n, 0)],
-        poolPauseState: PAUSE_STATE.OPEN,
+        poolPauseState: PAUSE_STATE.LIVE,
         isDirect: false,
         hasTransferFee: true,
         transferFeeBps: 500,
         transferFeeMax: 100_000_000n,
         fetchQuote,
       });
-      assert.equal(zeroNetEscrow.route, "insufficient_balance");
-      assert.equal(zeroNetEscrow.recipientNet, 0n);
+      assert.equal(zeroNetTiny.route, "insufficient_balance");
+      assert.equal(zeroNetTiny.recipientNet, 0n);
       const gate2 = verifyWithdrawalExecutionPlan({
-        previewPlan: zeroNetEscrow,
-        freshPlan: zeroNetEscrow,
+        previewPlan: zeroNetTiny,
+        freshPlan: zeroNetTiny,
         isDirect: false,
       });
       assert.equal(gate2.status, "blocked");
       assert.match(gate2.reason, /Token-2022 transfer fees is 0/i);
+    }
+    {
+      const oneNetTiny = await resolveWithdrawalPlan({
+        mint: T22_MINT,
+        targetAmt: 2n,
+        notes: [makeNote(T22_MINT, 100_000n, 0)],
+        poolPauseState: PAUSE_STATE.LIVE,
+        isDirect: false,
+        hasTransferFee: true,
+        transferFeeBps: 500,
+        transferFeeMax: 100_000_000n,
+        fetchQuote,
+      });
+      assert.equal(oneNetTiny.route, "partial_spend_payout");
+      assert.equal(oneNetTiny.transferFeeHops, 1);
+      assert.equal(oneNetTiny.recipientNet, 1n);
     }
 
     // Soft-pause partial withdrawal MUST preserve the soft-pause explanation (never overwritten by zero-net reason!)
@@ -1876,7 +1879,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
       isDirect: false,
     });
     assert.equal(gateSoft.status, "blocked");
-    assert.match(gateSoft.reason, /soft-pause/i, "soft-pause reason MUST be preserved");
+    assert.match(gateSoft.reason, /soft[- ]pause/i, "soft-pause reason MUST be preserved");
     assert.doesNotMatch(gateSoft.reason, /Net payout after fees is 0/i);
 
     // Independent defense-in-depth gate: synthetic runnable plan with recipientNet = 0n MUST be blocked
@@ -1884,7 +1887,7 @@ test("defaultFullExitTarget exits 1-2 notes in one atomic proof and selects top 
       mint: WSOL_MINT,
       targetAmt: 1_000_000_000n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       fetchQuote,
     });
@@ -1984,7 +1987,7 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
       mint: WSOL_MINT,
       targetAmt: 1_500_000_000n,
       notes: [makeNote(WSOL_MINT, 1_000_000_000n, 0), makeNote(WSOL_MINT, 500_000_000n, 1)],
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: true,
     });
     assert.equal(directGrown.route, "full_exit");
@@ -2006,14 +2009,16 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
   assert.equal(computeDefaultSelfSplitAmount(900_000n, 506_257n), 196_871n);
   assert.equal(computeDefaultSelfSplitAmount(506_257n, 506_257n), 0n);
 
-  // Compact aud1… KemKeyRegistry lookup MUST match registration PDA (zero double-hash of kemId!)
+  // Compact aud1… StealthDir lookup MUST match registration PDA!
   const w = AudrenWallet.fromSeed(new Uint8Array(32).fill(7));
-  const decCompact = decodeCompactAddress(w.view.compactAddress);
+  const dirOwner = new Uint8Array(32).fill(9);
+  const compactAddr = w.compactAddress(dirOwner);
+  const decCompact = decodeCompactAddress(compactAddr);
   assert.ok(decCompact);
   assert.equal(
-    kemRegistryAddressFromKemId(PROGRAM_ID, decCompact.kemId),
-    kemKeyRegistryPda(PROGRAM_ID, w.view.xwingPk).address,
-    "compact address kemId lookup MUST match registerKemKey PDA",
+    stealthDirAddressFromOwner(PROGRAM_ID, decCompact.kemId),
+    stealthDirPda(PROGRAM_ID, dirOwner).address,
+    "compact address StealthDir lookup MUST match registerStealthDir PDA",
   );
 
   // User-intent keys MUST survive background RPC refreshes (Token-2022 metadata / busy pool) while aborting on ANY user edit!
@@ -2024,7 +2029,7 @@ test("Send fee confirmation gate prevents silent higher fees on recipient change
     seedHex: "22".repeat(32),
     mint: WSOL_MINT,
     amountInput: "0.25",
-    recipientInput: w.view.compactAddress,
+    recipientInput: compactAddr,
     submissionMode: "default",
     gatewayUrl: "https://gateway.audren.xyz",
   };
@@ -2724,7 +2729,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
       {
         const stSendRace = makeMemoryStorage();
         const recipWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x42));
-        const recipPkHex = bytesToHex(digestToBytes(recipWallet.view.spendPk));
+        const recipPkHex = bytesToHex(digestToBytes(recipWallet.ownerPk));
         const chanSsBytes = new Uint8Array(32).fill(0x77);
         const chanSsHex = bytesToHex(chanSsBytes);
         const sameChan = (ctr, ts) => ({
@@ -2760,21 +2765,17 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
         assert.equal(liveAfter.some((c) => c.spendPkHex === "e".repeat(64)), false, "unknown channel MUST NOT leak across epoch");
         assert.equal(liveAfter.find((c) => c.spendPkHex === "b".repeat(64))?.nextCounter, 7);
 
-        // Verify cryptographically with real ContactChannelTable that payment #1 (counter 5) AND next payment #2 (counter 6)
-        // are BOTH decrypted by the recipient (whereas counter reuse 5 & 5 misses payment #2)!
-        const table = new ContactChannelTable();
-        table.registerChannel(chanSsBytes);
-        const assetId = deriveAssetIdKb(USDC_MINT);
-        const nfA = deriveKb8("test/nf/a", chanSsBytes, new Uint8Array([1]));
-        const nfB = deriveKb8("test/nf/b", chanSsBytes, new Uint8Array([2]));
-        const pay1 = encodeTxMemo(chanSsBytes, nfA, 1, recipWallet.view.spendPk, assetId, 1_000_000n, 5);
-        const cm1 = digestToBytes(computeNoteCmKb(pay1.stealth, assetId, 1_000_000n, pay1.effBlind4));
-        const pay2 = encodeTxMemo(chanSsBytes, nfB, 1, recipWallet.view.spendPk, assetId, 2_000_000n, recipEntry.nextCounter);
-        const cm2 = digestToBytes(computeNoteCmKb(pay2.stealth, assetId, 2_000_000n, pay2.effBlind4));
-        const dec1 = table.tryDecryptTx(recipWallet.view.selfSs, recipWallet.view.spendPk, digestToBytes(nfA), 1, cm1, pay1.memo, [assetId]);
-        const dec2 = table.tryDecryptTx(recipWallet.view.selfSs, recipWallet.view.spendPk, digestToBytes(nfB), 1, cm2, pay2.memo, [assetId]);
-        assert.equal(dec1?.amount, 1_000_000n);
-        assert.equal(dec2?.amount, 2_000_000n, "recipient MUST detect second payment after bumped counter 6");
+        // Verify cryptographically with real ContactChannel that rotated payments are BOTH decrypted cleanly!
+        const chSend = new ContactChannel(recipWallet.ownerPk, chanSsBytes, 5);
+        const chRecv = new ContactChannel(recipWallet.ownerPk, chanSsBytes, 5);
+        const assetId = deriveAssetId(USDC_MINT);
+        const pay1 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 1_000_000n, assetId);
+        chSend.rotate();
+        const pay2 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, assetId);
+        const dec1 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay1.viewTag, pay1.memo44, 4, pay1.cm);
+        const dec2 = chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, pay2.viewTag, pay2.memo44, 4, pay2.cm);
+        assert.equal(dec1?.note.amount, 1_000_000n);
+        assert.equal(dec2?.note.amount, 2_000_000n, "recipient MUST detect second payment after channel rotation");
       }
 
       // 2) Same-epoch concurrent contact writes (Astra Blocker #3):
@@ -2843,7 +2844,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
           const stRev = makeMemoryStorage();
           const seedS = "66".repeat(32);
           const recipWallet = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x51));
-          const recipPkHex = bytesToHex(digestToBytes(recipWallet.view.spendPk));
+          const recipPkHex = bytesToHex(digestToBytes(recipWallet.ownerPk));
           const chanSsBytes = new Uint8Array(32).fill(0x88);
           const chanSsHex = bytesToHex(chanSsBytes);
           const mkChan = (ctr, ts) => ({
@@ -2898,21 +2899,18 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
           assert.equal(retEntry?.nextCounter, 6, `trigger ${triggerIdx}: returned contacts MUST reflect catch-up 6`);
 
           if (triggerIdx === 4) {
-            const table = new ContactChannelTable();
-            table.registerChannel(chanSsBytes);
-            const assetId = deriveAssetIdKb(USDC_MINT);
-            const nf1 = deriveKb8("rev/nf/1", chanSsBytes, new Uint8Array([1]));
-            const nf2 = deriveKb8("rev/nf/2", chanSsBytes, new Uint8Array([2]));
-            const p1 = encodeTxMemo(chanSsBytes, nf1, 1, recipWallet.view.spendPk, assetId, 1_000_000n, 5);
-            const c1 = digestToBytes(computeNoteCmKb(p1.stealth, assetId, 1_000_000n, p1.effBlind4));
-            const p2 = encodeTxMemo(chanSsBytes, nf2, 1, recipWallet.view.spendPk, assetId, 2_000_000n, diskEntry.nextCounter);
-            const c2 = digestToBytes(computeNoteCmKb(p2.stealth, assetId, 2_000_000n, p2.effBlind4));
+            const chSend = new ContactChannel(recipWallet.ownerPk, chanSsBytes, 5);
+            const chRecv = new ContactChannel(recipWallet.ownerPk, chanSsBytes, 5);
+            const assetId = deriveAssetId(USDC_MINT);
+            const p1 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 1_000_000n, assetId);
+            chSend.rotate();
+            const p2 = chSend.sealPaymentRandom(CH_DIR_INIT_TO_RESP, 2_000_000n, assetId);
             assert.equal(
-              table.tryDecryptTx(recipWallet.view.selfSs, recipWallet.view.spendPk, digestToBytes(nf1), 1, c1, p1.memo, [assetId])?.amount,
+              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p1.viewTag, p1.memo44, 4, p1.cm)?.note.amount,
               1_000_000n,
             );
             assert.equal(
-              table.tryDecryptTx(recipWallet.view.selfSs, recipWallet.view.spendPk, digestToBytes(nf2), 1, c2, p2.memo, [assetId])?.amount,
+              chRecv.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, p2.viewTag, p2.memo44, 4, p2.cm)?.note.amount,
               2_000_000n,
             );
           }
@@ -3250,7 +3248,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
             seed: { seedHex: "ab".repeat(32), backedUp: true },
           });
           // Simulate 13 drops in both tabs, then Tab A hits drop 14 while Tab B still holds stale gap 13 in memory!
-          let tabBStaleBook = ContactChannelBook.fromJSON(readContactsForEpoch(stLife, epLife.epoch));
+          let tabBStaleBook = new Map(readContactsForEpoch(stLife, epLife.epoch).map((c) => [c.spendPkHex, c]));
           for (let i = 1; i <= 14; i++) {
             const cur = readContactsForEpoch(stLife, epLife.epoch)[0];
             assert.equal(shouldReuseSavedContactChannel(cur), true, `gap ${i - 1} must still reuse channel`);
@@ -3261,7 +3259,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
               updates: [{ ...cur, nextCounter: cur.nextCounter + 1, unconfirmedGap: (cur.unconfirmedGap ?? 0) + 1, updatedAtMs: 100 + i }],
             });
             if (i === 13) {
-              tabBStaleBook = ContactChannelBook.fromJSON(readContactsForEpoch(stLife, epLife.epoch));
+              tabBStaleBook = new Map(readContactsForEpoch(stLife, epLife.epoch).map((c) => [c.spendPkHex, c]));
             }
           }
           // Reload from storage: unconfirmedGap=14 MUST survive reload and force fresh X-Wing (kemCount=1)
@@ -3274,8 +3272,8 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
           // returns reconfirm with fresh kemCount=1 quote -> click 2 has preview kemCount=1 === fresh kemCount=1 -> PROCEEDS!
           const stalePreviewKem = shouldReuseSavedContactChannel(tabBStaleBook.get(reloadedLife.spendPkHex)) ? 0 : 1;
           assert.equal(stalePreviewKem, 0);
-          const mergedTabBBook = ContactChannelBook.fromJSON(
-            mergeContactChannels(readContactsForEpoch(stLife, epLife.epoch), tabBStaleBook.toJSON()),
+          const mergedTabBBook = new Map(
+            mergeContactChannels(readContactsForEpoch(stLife, epLife.epoch), [...tabBStaleBook.values()]).map((c) => [c.spendPkHex, c]),
           );
           const click1Kem = shouldReuseSavedContactChannel(mergedTabBBook.get(reloadedLife.spendPkHex)) ? 0 : 1;
           assert.equal(click1Kem, 1);
@@ -3477,7 +3475,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
           storage: stStaleImport,
           ops: [{ operationId: "a-old", status: "confirmed", createdAtMs: 150, updatedAtMs: 150, signatures: [] }],
           receipts: [{ sig: "old", timestampMs: 150 }],
-          contacts: ContactChannelBook.fromJSON(merged).toJSON(),
+          contacts: merged,
           seed: { seedHex: seedS, backedUp: true },
         });
         assert.equal(tabARestore.persisted, true);
@@ -3678,7 +3676,7 @@ test("mergeReconciledPendingOps & lock-free CRDT cross-tab journal preserve term
     mint: USDC_MINT,
     targetAmt: 1_000_000n,
     notes: [makeNote(USDC_MINT, 1_000_000n, 0)],
-    poolPauseState: PAUSE_STATE.OPEN,
+    poolPauseState: PAUSE_STATE.LIVE,
     isDirect: false,
     fetchQuote: async (op) => ({
       operation: op,

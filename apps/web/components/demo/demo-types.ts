@@ -1,0 +1,353 @@
+"use client";
+
+import {
+  AudrenWasmProver,
+  AudrenWorkerProverClient,
+  TOKEN_2022_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  SolanaRpcClient,
+  WSOL_MINT,
+  base58Decode,
+  base58Encode,
+  decodeCompactAddress,
+  decodeFullAddress,
+  deriveAssetId,
+  deriveMetaplexMetadataPda,
+  formatTokenAmount,
+  getWellKnownTokens,
+  hexToBytes,
+  lookupWellKnownToken,
+  parseMetaplexMetadataAccount,
+  parseMintAccountData,
+  shortMintLabel,
+  type AssetIdKb,
+  type TokenDescriptor,
+  type WasmMode3ProveRequest,
+  type WasmMode3ProveResult,
+  type WasmSpendRequest,
+  type WasmSpendResult,
+} from "@audren-xyz/sdk";
+import { AUDREN } from "@/lib/protocol";
+
+export type AppMode = "wallet" | "permissions" | "sandbox";
+export type WalletTab = "deposit" | "send" | "card" | "swap" | "exit";
+export type ClusterId = "mainnet-beta" | "devnet";
+export type SubmissionMode = "gateway" | "custom" | "direct";
+
+export interface BrowserWalletProvider {
+  isPhantom?: boolean;
+  isSolflare?: boolean;
+  publicKey?: { toBase58(): string; toBytes?(): Uint8Array };
+  connect(): Promise<{ publicKey: { toBase58(): string } }>;
+  signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
+  signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
+}
+
+export interface DiscoveredAsset extends TokenDescriptor {
+  publicBalance: bigint;
+  isNativeSol?: boolean;
+  hasTransferFee?: boolean;
+  transferFeeBps?: number;
+  transferFeeMax?: bigint;
+  unsupportedReason?: string;
+}
+
+export function getSafeLocalStorage(): Storage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function getInjectedWallet(): { name: string; provider: BrowserWalletProvider } | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as {
+    phantom?: { solana?: BrowserWalletProvider };
+    solflare?: BrowserWalletProvider;
+    solana?: BrowserWalletProvider;
+  };
+  if (w.phantom?.solana?.isPhantom) return { name: "Phantom", provider: w.phantom.solana };
+  if (w.solflare?.isSolflare) return { name: "Solflare", provider: w.solflare };
+  if (w.solana) return { name: w.solana.isPhantom ? "Phantom" : "Solana Wallet", provider: w.solana };
+  return null;
+}
+
+export function randomBytes(len: number): Uint8Array {
+  const b = new Uint8Array(len);
+  crypto.getRandomValues(b);
+  return b;
+}
+
+export function solscanTxUrl(sig: string, cluster: ClusterId): string {
+  return cluster === "devnet"
+    ? `https://solscan.io/tx/${sig}?cluster=devnet`
+    : `https://solscan.io/tx/${sig}`;
+}
+
+export function parseSeedHex(hex: string): Uint8Array {
+  const clean = hex.trim().replace(/^0x/i, "");
+  if (!/^[0-9a-f]{64}$/i.test(clean)) {
+    throw new Error("Recovery seed must be exactly 64 hex characters (32 bytes).");
+  }
+  return hexToBytes(clean);
+}
+
+export function formatCompactBalance(atomic: bigint, decimals: number, maxFrac = 4): string {
+  return formatTokenAmount(atomic, decimals, maxFrac);
+}
+
+export function yieldToPaint(): Promise<void> {
+  return new Promise((resolve) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => setTimeout(resolve, 0));
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
+}
+
+export function isValidAudrenAddress(value: string): boolean {
+  const t = value.trim();
+  return Boolean(decodeFullAddress(t) || decodeCompactAddress(t));
+}
+
+export function isValidSolanaPubkey(value: string): boolean {
+  try {
+    return base58Decode(value.trim()).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Matches on-chain `AssetIdKb`: Native SOL (`mint === WSOL_MINT` with `isNativeSol`) uses `[0; 32]` asset ID,
+ * while SPL & Token-2022 mints (including WSOL SPL) use `deriveAssetId(mint)`.
+ * Wait: on-chain `0x03 DepositMasp` uses `ASSET_KIND.NativeSol` -> `deriveAssetId([0; 32])` for Native SOL,
+ * and `deriveAssetId(mint)` for SPL/Token-2022!
+ */
+export function assetIdForToken(mint: string, isNativeSol = false): AssetIdKb {
+  if (isNativeSol || mint === "11111111111111111111111111111111") {
+    return deriveAssetId(new Uint8Array(32));
+  }
+  return deriveAssetId(mint);
+}
+
+export function assetIdKey(aid: AssetIdKb): string {
+  return `${aid[0]}:${aid[1]}`;
+}
+
+// =============================================================================
+// Cached Verified WASM Prover & Non-Blocking Worker Prover
+// =============================================================================
+
+let cachedProverPromise: Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> | null = null;
+let cachedWorkerClient: AudrenWorkerProverClient | null = null;
+
+export function loadVerifiedProver(): Promise<{ prover: AudrenWasmProver; wasmSha: string; wasmBytes: number }> {
+  if (!cachedProverPromise) {
+    const wasmUrl = `/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}`;
+    cachedProverPromise = AudrenWasmProver.fromUrl(wasmUrl, true).then((prover) => ({
+      prover,
+      wasmSha: AUDREN.wasmSha256,
+      wasmBytes: AUDREN.wasmBytes,
+    }));
+  }
+  return cachedProverPromise;
+}
+
+function getWorkerClient(): AudrenWorkerProverClient | null {
+  if (typeof window === "undefined" || typeof Worker === "undefined") return null;
+  if (!cachedWorkerClient) {
+    const ver = AUDREN.wasmSha256.slice(0, 8);
+    cachedWorkerClient = new AudrenWorkerProverClient(
+      `/wasm/prover-worker.js?v=${ver}`,
+      `/wasm/audren_prover.wasm?v=${ver}`,
+    );
+  }
+  return cachedWorkerClient;
+}
+
+export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<WasmSpendResult> {
+  const client = getWorkerClient();
+  if (client) {
+    try {
+      return await client.proveSpend(req);
+    } catch {
+      // Fallback to verified main-thread WASM prover
+    }
+  }
+  await yieldToPaint();
+  const { prover } = await loadVerifiedProver();
+  return prover.proveSpend(req);
+}
+
+export async function proveMode3InWorkerOrMain(req: WasmMode3ProveRequest): Promise<WasmMode3ProveResult> {
+  const client = getWorkerClient();
+  if (client) {
+    try {
+      return await client.proveMode3(req);
+    } catch {
+      // Fallback to verified main-thread WASM prover
+    }
+  }
+  await yieldToPaint();
+  const { prover } = await loadVerifiedProver();
+  return prover.proveMode3(req);
+}
+
+// =============================================================================
+// Dynamic Connected-Wallet Asset Discovery (Zero Hardcoded SOL/USDC Lists!)
+// =============================================================================
+
+export async function discoverDynamicAssets(params: {
+  rpc: SolanaRpcClient;
+  cluster: ClusterId;
+  walletAddress: string | null;
+  extraMints?: readonly string[];
+}): Promise<DiscoveredAsset[]> {
+  const { rpc, cluster, walletAddress, extraMints = [] } = params;
+  const byMint = new Map<string, DiscoveredAsset>();
+
+  // 1. Native SOL entry (real balance if connected, 0n otherwise)
+  let solBalance = 0n;
+  if (walletAddress) {
+    try {
+      solBalance = await rpc.getBalance(walletAddress, "confirmed");
+    } catch {
+      solBalance = 0n;
+    }
+  }
+  byMint.set(WSOL_MINT, {
+    mint: WSOL_MINT,
+    symbol: "SOL",
+    name: "Native Solana",
+    decimals: 9,
+    tokenProgram: SPL_TOKEN_PROGRAM_ID,
+    isToken2022: false,
+    isNativeSol: true,
+    verified: true,
+    shortMint: shortMintLabel(WSOL_MINT),
+    isCardSupported: true,
+    publicBalance: solBalance,
+  });
+
+  // 2. Discover EVERY Classic SPL and Token-2022 account held by the connected wallet!
+  const discoveredMintBalances = new Map<string, { balance: bigint; tokenProgram: string }>();
+  if (walletAddress) {
+    const fetchProgramTokens = async (tokenProgram: string) => {
+      try {
+        const res = (await rpc.call("getTokenAccountsByOwner", [
+          walletAddress,
+          { programId: tokenProgram },
+          { encoding: "base64", commitment: "confirmed" },
+        ])) as { value?: Array<{ account?: { data?: [string, string] } }> };
+        for (const item of res?.value ?? []) {
+          const b64 = item?.account?.data?.[0];
+          if (!b64) continue;
+          const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+          if (raw.length < 72) continue;
+          const mint = base58Encode(raw.slice(0, 32));
+          const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+          const amt = dv.getBigUint64(64, true);
+          const prev = discoveredMintBalances.get(mint);
+          discoveredMintBalances.set(mint, {
+            balance: (prev?.balance ?? 0n) + amt,
+            tokenProgram,
+          });
+        }
+      } catch {
+        // Ignore transient RPC error for one token program
+      }
+    };
+    await Promise.all([
+      fetchProgramTokens(SPL_TOKEN_PROGRAM_ID),
+      fetchProgramTokens(TOKEN_2022_PROGRAM_ID),
+    ]);
+  }
+
+  // 3. Collect all mints to resolve metadata for: wallet-held mints + custom extra mints + cluster well-known fallback
+  const wellKnown = getWellKnownTokens(cluster);
+  const mintsToInspect = new Set<string>();
+  for (const m of discoveredMintBalances.keys()) {
+    if (m !== WSOL_MINT) mintsToInspect.add(m);
+  }
+  for (const m of extraMints) {
+    if (m && m !== WSOL_MINT && isValidSolanaPubkey(m)) mintsToInspect.add(m);
+  }
+  // If wallet holds no SPL tokens yet (or disconnected), still offer well-known cluster tokens dynamically from SDK catalog
+  for (const wk of wellKnown) {
+    if (wk.mint !== WSOL_MINT) mintsToInspect.add(wk.mint);
+  }
+
+  const mintList = Array.from(mintsToInspect);
+  if (mintList.length > 0) {
+    try {
+      const [mintInfos, metaInfos, epochInfo] = await Promise.all([
+        rpc.getMultipleAccountsRich(mintList, "confirmed"),
+        rpc.getMultipleAccountsRich(mintList.map((m) => deriveMetaplexMetadataPda(m)), "confirmed").catch(() => mintList.map(() => null)),
+        rpc.getEpochInfo("confirmed").catch(() => ({ epoch: 0 })),
+      ]);
+      for (let i = 0; i < mintList.length; i++) {
+        const mint = mintList[i];
+        const info = mintInfos[i];
+        const metaInfo = metaInfos[i];
+        const wk = lookupWellKnownToken(mint, cluster);
+        const balRec = discoveredMintBalances.get(mint);
+        if (!info) {
+          if (wk) {
+            byMint.set(mint, { ...wk, publicBalance: balRec?.balance ?? 0n });
+          }
+          continue;
+        }
+        const parsed = parseMintAccountData(mint, info.owner, info.data, BigInt(epochInfo.epoch ?? 0));
+        const metaplex = metaInfo?.data ? parseMetaplexMetadataAccount(metaInfo.data) : null;
+        const symbol = parsed.embeddedSymbol || metaplex?.symbol || wk?.symbol || shortMintLabel(mint);
+        const name = parsed.embeddedName || metaplex?.name || wk?.name || `Token ${shortMintLabel(mint)}`;
+        byMint.set(mint, {
+          mint,
+          symbol,
+          name,
+          decimals: parsed.decimals,
+          tokenProgram: info.owner,
+          isToken2022: parsed.isToken2022,
+          verified: Boolean(wk),
+          shortMint: shortMintLabel(mint),
+          isCardSupported: !parsed.unsupportedReason,
+          publicBalance: balRec?.balance ?? 0n,
+          hasTransferFee: parsed.hasTransferFee,
+          transferFeeBps: parsed.transferFeeBps,
+          transferFeeMax: parsed.transferFeeMax,
+          unsupportedReason: parsed.unsupportedReason,
+        });
+      }
+    } catch {
+      for (const wk of wellKnown) {
+        if (!byMint.has(wk.mint)) {
+          byMint.set(wk.mint, { ...wk, publicBalance: discoveredMintBalances.get(wk.mint)?.balance ?? 0n });
+        }
+      }
+    }
+  }
+
+  // Sort: wallet-held positive balances FIRST (Native SOL first if positive, then highest balance), then remaining catalog
+  return Array.from(byMint.values()).sort((a, b) => {
+    const aHas = a.publicBalance > 0n ? 1 : 0;
+    const bHas = b.publicBalance > 0n ? 1 : 0;
+    if (aHas !== bHas) return bHas - aHas;
+    if (a.isNativeSol !== b.isNativeSol) return a.isNativeSol ? -1 : 1;
+    return a.symbol.localeCompare(b.symbol);
+  });
+}
+
+/**
+ * Wrap a serialized v0/v1/legacy transaction into the object interface Phantom/Solflare expect for `signTransaction` / `signAndSendTransaction`.
+ */
+export function makeBrowserSignableTx(serializedBytes: Uint8Array): { serialize(): Uint8Array } {
+  // Phantom/Solflare accept a VersionedTransaction-compatible shape or legacy Transaction.
+  // If we load @solana/web3.js or build standard wire, we construct a clean wrapper or use direct sign.
+  return {
+    serialize: () => serializedBytes,
+  };
+}

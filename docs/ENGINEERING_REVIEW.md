@@ -1,22 +1,25 @@
-# Audren Empirical Engineering & Scalability Review
+# Audren Empirical Engineering Review
 
-Summary of measured LiteSVM, WebAssembly, and Cloudflare Workers benchmarks for **Audren `v1.0.0`**.
+Institutional engineering record summarizing empirically measured compute, memory, wire-size, and recovery boundaries in `audren.so` (`PROTOCOL_VERSION = 1`).
 
-## 1. On-Chain Compute & Capacity
+## 1. Empirical Compute & WASM Proving Measurements
 
-- **Commitment Tree:** Depth `31` (`536,870,912` 4-leaf bundles = `14.7 years` at `100,000` Vault ops/day, `147 years` at `10,000` ops/day).
-- **Nullifier Tree (IMT):** Depth `30` (`1,073,741,824` nullifiers = `536,870,912` 2-input spends, exact 1:1 capacity match with zero per-spend rent accounts).
-- **Measured sBPFv3 Full-Transaction Compute (`audren.so`, `521,240 B` Docker verifiable ELF, LiteSVM `crates/audren-client/tests/litesvm_e2e.rs`):**
-  - `0x13 CardPay`: `89k–114k CU` (`91.9–93.7%` free)
-  - `0x14 CardSwap`: `102k–116k CU` (`91.7–92.7%` free for DEX routes)
-  - `0x02 Deposit`: `145k–229k CU` (incl. Token-2022 5% transfer-fee path)
-  - `0x09 Transact`: `214k–223k CU` (incl. 2-KEM first-contact split)
-  - `0x0A ExecViaEscrow`: `217k–284k CU` (incl. 3× Auto-ATA + Token-2022; `~80%` free for Jupiter / Kamino CPI)
-  - `0x08 VerifyAndMintTicket`: `1,074,942 CU` (`325k CU` headroom under `1.4M` cap)
-  - `0x0B Exit` (fused verify + WSOL unwrap + optional Gateway fee): `1,127,180 CU` (`273k CU` headroom under `1.4M` cap)
+All on-chain CU measurements executed against `audren.so` (`557,200 B`, sBPFv3, 0 warnings, 0 stack overflows) in `LiteSVM 0.18.3` including worst-case Depth-30 IMT (`act_d = 30`):
 
-## 2. Client Proving & Direct Recovery
+| Flow | Proof Size | On-Chain CU | Margin under `1.4M` | Single-Thread V8 WASM |
+|---|---:|---:|---:|---:|
+| `0x03 DepositMasp` (0-hash / 1-hash `O(1)`) | — | `41,822` / `71,940 CU` | `> 1.32M CU` | — |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`, `act_d = 30`) | `~15,039 B` | `1,257,516 CU` | `142,484 CU` | `~1.21 s` (`~37.7 MiB`) |
+| `0x04 SpendMasp` (`SUITE_1IN_COMPACT`, `act_d = 30`) | `~11,400 B` | `935,368 CU` | `464,632 CU` | `~1.5–1.6 s` |
+| `0x04 SpendMasp` (`SUITE_2IN_COMPACT`, `act_d = 30`) | `~14,055 B` | `1,214,426 CU` | `185,574 CU` | `~0.67 s` (`~35.8 MiB`) |
+| `0x0F CardPay` (`1,024`-tap WOTS+) | `896 B` | `48,364 CU` | `> 1.35M CU` | `0.157 ms` |
+| `0x0E SettleDefiEscrow` (TX 2 Heavy-DeFi overhead) | — | `72,642 CU` | **`1,327,358 CU` free for DEX** | — |
+| `0x0E SettleDefiEscrow` (`mode=1` timeout refund) | — | `52,579 CU` | `> 1.34M CU` | — |
 
-- **Browser / Node WASM Prover:** `420,792 B` (`0 B` proving key download), producing `~28.6–29.1 KB` `SW128-DB` proofs (`pow_bits = 20` geometric PoW grinding). Measured ~`260–800 ms` typical on desktop Node/Chrome (`3.1 ms` WASM load, `0.3 ms` verify), with multi-second tail or mobile/throttled-CPU runs; the browser Sandbox runs proving off-thread via Web Worker (`/wasm/prover-worker.js`) so controls stay responsive (live Wallet spend flows currently invoke WASM proving on-thread).
-- **24-Bit View-Tag Scanning & Recovery Split:** A 24-bit (3-byte) view tag eliminates `~99.999994%` of unrelated memos before decryption, enabling direct `getMultipleAccounts` wallet recovery with zero proprietary indexer (bandwidth/CPU scale with ledger history). Your recovery seed alone restores spendable Vault balances, incoming notes, spent marks, and Card sweep rights (executing `0x16 EmergencySweepCard` is a signed Solana transaction); an encrypted wallet backup additionally preserves saved outgoing contact channels, receipts, labels, pending operation records, Proof Permissions, and Card signing counters.
-- **Gateway Edge Footprint:** `@audren-xyz/gateway-cloudflare` bundles to `147.83 KiB` raw (`50.99 KiB` gzipped, including SIMD-0759 FIPS 204 `ML-DSA-44` TxV2 signing & dynamic `4/8/12 kB` chunking) with zero external database, on-chain SPL/Token-2022 TLV inspection & Jupiter v3 pricing, zero-config `CreateAccountWithSeed` buffers (`3,868 B`, `257 CU` atomic `0x04`), atomic `CreateIdempotent` 3-ATA + `0x0A` Token-2022 5%-fee double-hop settlement (`3,066 B`, `281,880 CU`), idempotent `operationId` reconciliation (`/v1/operations/:id`), and full live `wrangler dev` Miniflare conformance.
+## 2. Scaling, Concurrency & Capacity
+
+- **Epoch Capacity:** `889,192,448` notes per epoch (e.g., `~24.4 years` at `100,000` notes/day, or `~2.44 years` at `1,000,000` notes/day), with permissionless/governed rollover to Epoch `1, 2, …` so the protocol never fills up.
+- **Concurrent Append Race Immunity:** Dual-Ring `RootHistory` (`10,048 B`) guarantees **`>= 168` concurrent appends** (`256` typical) without invalidating in-flight proofs.
+- **Zero-Indexer `gMA` Reconstruction:** All 4 sequential page accounts (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`) are deterministic PDAs indexed `0..N`, allowing pure `getMultipleAccounts` synchronization without any centralized database or historical RPC `getTransaction` archive.
+- **Single-Hop Partial Withdrawals:** `0x04 SpendMasp` sends partial public withdrawals directly from `AssetVault` to the recipient while minting private change back into the pool in the same proof — avoiding double Token-2022 transfer fees on partial exits.
+- **Governance & Guard Invariants:** Dual-cap `VaultGuard` enforces both `net_out <= guard_max_out` and hard `gross_out <= 4 * guard_max_out`, while `PAUSE_SOFT = 1` keeps whole-note public exits, DeFi timeout refunds, and Spending Card taps/reclaims live.

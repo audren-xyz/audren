@@ -4,21 +4,25 @@ version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
 publish = false
-description = "Audren — Clean-Slate Post-Quantum, Zero-Indexer gMA-Native Solana sBPFv3 Shielded Protocol (SmallWood+GKR + RFC 8554 LMS_H10)."
+description = "Audren — Post-Quantum, Zero-Indexer Solana sBPFv3 Shielded Protocol (Perfect-ZK SmallWood+GKR, O(1) 889M Redundant Forest, Depth-30 IMT, Hybrid X-Wing, 1,024-Tap WOTS+ Spending Card)."
 
 [lib]
 name = "audren"
 crate-type = ["cdylib"]
 
+[features]
+default = []
+profile = []
+
 [dependencies]
 audren-core = { path = "../crates/audren-core" }
 audren-stark-core = { path = "../crates/audren-stark-core", default-features = false }
-pinocchio = { version = "=0.12.0", default-features = false, features = ["copy", "cpi", "sha2"] }
+pinocchio = { version = "=0.12.0", default-features = false, features = ["account-resize", "copy", "cpi", "sha2"] }
 pinocchio-system = "=0.7.1"
 
 [target.'cfg(not(any(target_os = "solana", target_arch = "bpf")))'.dependencies]
+sha2 = "0.10"
 solana-address = { version = "2", features = ["curve25519"] }
-solana-sha256-hasher = { version = "3.1.0", features = ["sha2"] }
 
 [workspace]
 resolver = "2"
@@ -28,12 +32,15 @@ members = ["."]
 solana = "4.3.0"
 
 [profile.release]
-overflow-checks = false
+overflow-checks = true
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+[profile.release.package.audren-stark-core]
+overflow-checks = false
 
 [profile.dev]
 overflow-checks = true

@@ -1,17 +1,18 @@
 /**
- * Pure-TS Base58, SHA-256 helpers, Solana PDA derivation, and Audren PDA seeds.
+ * Pure-TS Base58, SHA-256 helpers, canonical Solana PDA derivation, and all 16 Audren PDAs.
+ * Matches `crates/audren-client/src/pda.rs` and `program/src/lib.rs` byte-for-byte.
  */
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   ASSOCIATED_TOKEN_PROGRAM_ID,
-  DOM,
-  NUM_ESCROW_SHARDS,
+  BPF_LOADER_UPGRADEABLE_ID,
+  KB_P,
   SEEDS,
   SPL_TOKEN_PROGRAM_ID,
 } from "./constants.js";
-import { kbNew, type DigestKb } from "./poseidon2.js";
+import type { AssetIdKb, DigestKb } from "./poseidon2.js";
 
 const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 const B58_MAP = new Int8Array(128).fill(-1);
@@ -45,6 +46,14 @@ export function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
+}
+
+export function bytesCompare(a: Uint8Array, b: Uint8Array): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
 }
 
 export function bytesToHex(b: Uint8Array): string {
@@ -144,59 +153,108 @@ function u64le(v: bigint): Uint8Array {
   return b;
 }
 
-export function deriveAssetIdKb(mint: string | Uint8Array): DigestKb {
-  const d = sha256Slices(utf8(DOM.ASSET_ID), pubkeyBytes(mint));
+/** Derive a canonical 8-limb KoalaBear `DigestKb` from SHA-256 rejection sampling (`< KB_P`). */
+export function digestFromSeed(tag: string | Uint8Array, seed: Uint8Array): DigestKb {
+  const tagBytes = typeof tag === "string" ? utf8(tag) : tag;
   const out = new Uint32Array(8);
-  const dv = new DataView(d.buffer);
-  for (let i = 0; i < 8; i++) out[i] = kbNew(dv.getUint32(i * 4, true));
+  let ctr = 0;
+  let filled = 0;
+  while (filled < 8) {
+    const d = sha256Slices(tagBytes, seed, u32le(ctr));
+    ctr++;
+    const dv = new DataView(d.buffer, d.byteOffset, 32);
+    for (let i = 0; i < 8 && filled < 8; i++) {
+      const raw = dv.getUint32(i * 4, true) & 0x7fff_ffff;
+      if (raw < KB_P) {
+        out[filled++] = raw;
+      }
+    }
+  }
   return out;
 }
 
-export function kemIdFromPk(xwingPk: Uint8Array): Uint8Array {
-  return sha256Slices(utf8(DOM.KEM_ID), xwingPk);
+/**
+ * Derive collision-resistant 62-bit MASP `AssetIdKb` from a 32-byte Solana mint pubkey
+ * (or `[0; 32]` / `"11111111111111111111111111111111"` for Native SOL).
+ */
+export function deriveAssetId(mint: string | Uint8Array): AssetIdKb {
+  const d = digestFromSeed("AUDR-ASSET-ID|", pubkeyBytes(mint));
+  return [d[0], d[1]];
 }
 
-export const poolPda = (pid: string | Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.POOL)], pid);
+export function deriveNativeSolAssetId(): AssetIdKb {
+  return deriveAssetId(new Uint8Array(32));
+}
 
-export const vaultAuthPda = (pid: string | Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.VAULT)], pid);
+export function kemIdFromPk(xwingPk: Uint8Array): Uint8Array {
+  return sha256Slices(utf8("AUDR-KEM-ID|"), xwingPk);
+}
 
-export const solSinkPda = (pid: string | Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.SOL_SINK)], pid);
+// =============================================================================
+// All 16 Canonical Audren PDAs + ProgramData + ATA
+// =============================================================================
 
-export const escrowPda = (pid: string | Uint8Array, shard: number): PdaResult => {
-  if (shard < 0 || shard >= NUM_ESCROW_SHARDS) throw new Error(`Invalid shard ${shard}`);
-  return findProgramAddress([utf8(SEEDS.ESCROW), new Uint8Array([shard])], pid);
+export const poolConfigPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
+  findProgramAddress([utf8(SEEDS.CFG), u32le(epoch)], pid);
+
+export const maspPoolPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
+  findProgramAddress([utf8(SEEDS.POOL), u32le(epoch)], pid);
+
+export const rootHistPda = (pid: string | Uint8Array, epoch = 0): PdaResult =>
+  findProgramAddress([utf8(SEEDS.HIST), u32le(epoch)], pid);
+
+export const imtShardPda = (pid: string | Uint8Array, epoch: number, shard: number): PdaResult => {
+  if (!Number.isInteger(shard) || shard < 0 || shard > 255) throw new RangeError(`Invalid IMT shard ${shard}`);
+  return findProgramAddress([utf8(SEEDS.IMT), u32le(epoch), new Uint8Array([shard])], pid);
 };
 
-export const ledgerPagePda = (pid: string | Uint8Array, seq: number): PdaResult =>
-  findProgramAddress([utf8(SEEDS.LEDGER), u32le(seq)], pid);
+export const assetVaultPda = (pid: string | Uint8Array, epoch: number, assetId: AssetIdKb): PdaResult =>
+  findProgramAddress([utf8(SEEDS.VAULT), u32le(epoch), u32le(assetId[0]), u32le(assetId[1])], pid);
 
-export const kemPagePda = (pid: string | Uint8Array, seq: number): PdaResult =>
-  findProgramAddress([utf8(SEEDS.KEM), u32le(seq)], pid);
+export const vaultAuthPda = (pid: string | Uint8Array, epoch: number, assetId: AssetIdKb): PdaResult =>
+  findProgramAddress([utf8(SEEDS.VAULT_AUTH), u32le(epoch), u32le(assetId[0]), u32le(assetId[1])], pid);
 
-export const vaultGuardPda = (pid: string | Uint8Array, mint: string | Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.GUARD), pubkeyBytes(mint)], pid);
+export const vaultAtaPda = (pid: string | Uint8Array, epoch: number, assetId: AssetIdKb): PdaResult =>
+  findProgramAddress([utf8(SEEDS.VAULT_ATA), u32le(epoch), u32le(assetId[0]), u32le(assetId[1])], pid);
 
-export const kemKeyRegistryPda = (pid: string | Uint8Array, xwingPk: Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.KEM_KEY), kemIdFromPk(xwingPk)], pid);
+export const leafPagePda = (pid: string | Uint8Array, epoch: number, pageId: number): PdaResult =>
+  findProgramAddress([utf8(SEEDS.LEAF_PAGE), u32le(epoch), u32le(pageId)], pid);
 
-export const ticketPda = (pid: string | Uint8Array, owner: string | Uint8Array, nonce: bigint): PdaResult =>
-  findProgramAddress([utf8(SEEDS.TICKET), pubkeyBytes(owner), u64le(nonce)], pid);
+export const nfPagePda = (pid: string | Uint8Array, epoch: number, pageId: number): PdaResult =>
+  findProgramAddress([utf8(SEEDS.NF_PAGE), u32le(epoch), u32le(pageId)], pid);
 
-export const unwrapPda = (pid: string | Uint8Array, nf0: Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.UNWRAP), nf0], pid);
+export const memoPagePda = (pid: string | Uint8Array, epoch: number, pageId: number): PdaResult =>
+  findProgramAddress([utf8(SEEDS.MEMO_PAGE), u32le(epoch), u32le(pageId)], pid);
 
-export const cardPda = (
-  pid: string | Uint8Array,
-  lmsRoot: Uint8Array,
-  lmsI: Uint8Array,
-  recHash: Uint8Array,
-): PdaResult => findProgramAddress([utf8(SEEDS.CARD), lmsRoot, lmsI, recHash], pid);
+export const ctPagePda = (pid: string | Uint8Array, epoch: number, pageId: number): PdaResult =>
+  findProgramAddress([utf8(SEEDS.CT_PAGE), u32le(epoch), u32le(pageId)], pid);
 
-export const drainAuthPda = (pid: string | Uint8Array): PdaResult =>
-  findProgramAddress([utf8(SEEDS.DRAIN)], pid);
+export const stealthDirPda = (pid: string | Uint8Array, owner: string | Uint8Array): PdaResult =>
+  findProgramAddress([utf8(SEEDS.STEALTH_DIR), pubkeyBytes(owner)], pid);
+
+export const proofBufPda = (pid: string | Uint8Array, authority: string | Uint8Array, nonce: bigint): PdaResult =>
+  findProgramAddress([utf8(SEEDS.PROOF_BUF), pubkeyBytes(authority), u64le(nonce)], pid);
+
+export const escrowAuthPda = (pid: string | Uint8Array, epoch: number, nf1: Uint8Array): PdaResult => {
+  if (nf1.length !== 32) throw new RangeError("nf1 must be 32 bytes");
+  return findProgramAddress([utf8(SEEDS.ESCROW_AUTH), u32le(epoch), nf1], pid);
+};
+
+export const defiTicketPda = (pid: string | Uint8Array, epoch: number, nf1: Uint8Array): PdaResult => {
+  if (nf1.length !== 32) throw new RangeError("nf1 must be 32 bytes");
+  return findProgramAddress([utf8(SEEDS.DEFI_TICKET), u32le(epoch), nf1], pid);
+};
+
+export const cardPda = (pid: string | Uint8Array, cardId: Uint8Array, configHash: Uint8Array): PdaResult => {
+  if (cardId.length !== 32 || configHash.length !== 32) throw new RangeError("cardId and configHash must be 32 bytes");
+  return findProgramAddress([utf8(SEEDS.CARD), cardId, configHash], pid);
+};
+
+export const cardAtaPda = (pid: string | Uint8Array, cardAddress: string | Uint8Array): PdaResult =>
+  findProgramAddress([utf8(SEEDS.CARD_ATA), pubkeyBytes(cardAddress)], pid);
+
+export const programDataPda = (pid: string | Uint8Array): PdaResult =>
+  findProgramAddress([pubkeyBytes(pid)], BPF_LOADER_UPGRADEABLE_ID);
 
 export const associatedTokenAddress = (
   owner: string | Uint8Array,

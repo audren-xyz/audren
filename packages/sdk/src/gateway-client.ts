@@ -1,9 +1,10 @@
 /**
- * `AudrenGatewayClient` — Zero-Indexer, Multi-Asset `audren-gateway/v1` HTTP Client.
+ * `AudrenGatewayClient` — Zero-Indexer, Dynamic Multi-Asset `audren-gateway/v1` HTTP Client.
  *
  * Compatible with ANY independent community-operated Audren Gateway (`audren-xyz/gateway`),
- * supporting arbitrary Classic SPL & Token-2022 quotes (incl. missing ATA rent & amortized page rent),
- * automatic ATA & seeded ProofBuffer relay, 1-TX Card relay, readiness checks, and idempotent operations.
+ * supporting arbitrary Native SOL, Classic SPL, and Token-2022 quotes (zero hardcoded mints!),
+ * automatic ATA & sequential page initialization, `0x09 WriteProofChunk` relay (`4 kB / 8 kB / 12 kB`),
+ * `0x04`/`0x05`/`0x0D`/`0x0E` Vault/DeFi settlement, 1-TX `0x0F`/`0x11`/`0x12` Card relay, and idempotent operations.
  */
 
 export class GatewayClientError extends Error {
@@ -25,7 +26,9 @@ export interface GatewayInfo {
   protocolVersion: 1;
   cluster: "mainnet-beta" | "devnet" | "localnet";
   programId: string;
-  poolPda: string;
+  epoch: number;
+  maspPoolPda: string;
+  poolConfigPda: string;
   feePayer: string;
   feeOwner?: string;
   feeAtas?: Record<string, string>;
@@ -33,11 +36,12 @@ export interface GatewayInfo {
   mintPolicy?: "any" | "allowlist";
   pricingMode?: "cost-recovery" | "subsidized";
   autoCreateAtas?: boolean;
-  autoProvisionBuffers?: boolean;
-  pooledBuffersTotal?: number;
-  pooledBuffersAvailable: number;
-  ledgerPageSeq: number;
-  kemPageSeq: number;
+  autoInitPages?: boolean;
+  allowCompactSuite?: boolean;
+  nextSeq: number;
+  activeLeafPage: number;
+  activeMemoPage: number;
+  activeCtPage: number;
   zeroIndexerGma: true;
   relayMode?: "operator-signed" | "passthrough";
 }
@@ -49,27 +53,27 @@ export interface GatewayHealth {
   relayMode?: "operator-signed" | "passthrough";
   pricingMode?: "cost-recovery" | "subsidized";
   mintPolicy?: "any" | "allowlist";
-  pooledBuffersTotal?: number;
-  pooledBuffersAvailable?: number;
   operatorBalanceLamports?: string;
-  cmRootHex: string;
-  nfRootHex: string;
-  nextBundleIdx?: string;
-  ledgerPageSeq: number;
-  kemPageSeq: number;
-  ledgerPageFillPct?: number;
-  kemPageFillPct?: number;
+  epoch: number;
+  paused: number;
+  allowCompactSuite: boolean;
+  forestSnapshotHashHex: string;
+  nextSeq: number;
+  activeLeafPage: number;
+  activeMemoPage: number;
+  activeCtPage: number;
   preopenActionsPending?: number;
 }
 
 export interface GatewayQuoteRequest {
-  operation: "transact" | "swap" | "exit" | "card_pay" | "card_swap" | "emergency_sweep";
+  operation: "spend" | "defi" | "heavy_defi" | "exit" | "card_pay" | "card_swap" | "card_reclaim";
   mint: string;
   amount?: string;
-  nOut?: 1 | 2 | 3;
-  kemCount?: 0 | 1 | 2;
+  suiteId?: 1 | 2 | 4;
+  hasXwing?: boolean;
+  hasCompactMemo?: boolean;
   createRecipientAta?: boolean;
-  createEscrowAta?: boolean;
+  createEscrowAtas?: boolean;
   extraAtaCount?: number;
 }
 
@@ -78,15 +82,14 @@ export interface GatewayQuoteResponse {
   expiresAtMs: number;
   operation?: string;
   baseFeeLamports: string;
-  amortizedLedgerRentLamports: string;
-  amortizedKemRentLamports: string;
+  amortizedPageRentLamports: string;
   ataCreationRentLamports?: string;
   quotedLamportsTotal?: string;
   totalFeeAtomic: string;
-  feeDenomination?: "lamports" | "micro-usdc" | "atomic";
+  feeDenomination?: "lamports" | "atomic";
   feeMint: string;
-  feeAta: string;
-  feeAtaExists?: boolean;
+  feeDest: string;
+  feeDestExists?: boolean;
   mintDecimals?: number;
   tokenProgram?: string;
   pricingMode?: "cost-recovery" | "subsidized";
@@ -102,34 +105,33 @@ export interface GatewayEnsureAtaSpec {
 }
 
 export interface GatewayRelayVaultRequest {
-  /** Optional client-generated idempotency key (`4..96` URL-safe ASCII) for safe retry & status lookup. */
   operationId?: string;
-  kind: "transact" | "escrow" | "exit";
-  mode: number;
-  proofBase64: string;
-  pubInputsBase64: string;
-  auxBase64?: string;
-  /** Either a pre-signed Solana tx OR a raw Audren settlement instruction (`settlementAccounts` present). */
+  kind: "spend" | "defi" | "open_defi_ticket" | "settle_defi_ticket";
+  suiteId?: 1 | 2 | 4;
+  /** Optional proof bytes to stage via `0x09 WriteProofChunk` into the operator's `ProofBuf` before settling. */
+  proofBase64?: string;
+  /** Inline suffix length to keep inside the settlement instruction (`0` to put full proof in `ProofBuf`). */
+  inlineTailBytes?: number;
+  /** Raw Audren settlement instruction data (base64). */
   settlementIxBase64: string;
-  /** When supplied, the Gateway executes full pooled upload + `0x08` + settlement signing & confirmation! */
-  settlementAccounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-  /** For `0x09`/`0x0A`: the index in `settlementAccounts` to substitute with the minted `VerifiedTicket` PDA. */
-  ticketAccountIndex?: number;
-  /** For `0x09`/`0x0A` with KEMs or `0x0B`: the index in `settlementAccounts` to substitute with the leased `ProofBuffer`. */
-  bufferAccountIndex?: number;
-  /** Compute unit limit for the final settlement transaction. */
+  /** Full Solana AccountMeta list for the settlement instruction. */
+  settlementAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+  /** Optional index in `settlementAccounts` to substitute with the operator's staged `ProofBuf` PDA. */
+  proofBufAccountIndex?: number;
   computeUnitLimit?: number;
-  /** Optional typed ATA specs (e.g. fresh recipient wallet ATA) for atomic creation after proof verification. */
   ensureAtas?: GatewayEnsureAtaSpec[];
+  /** Optional pre-settlement setup instructions (e.g. `0x02 RegisterAssetVault` or page init). */
+  setupInstructions?: Array<{
+    programId: string;
+    keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+    dataBase64: string;
+  }>;
   quoteId?: string;
 }
 
 export interface GatewayRelayCardRequest {
-  /** Optional client-generated idempotency key (`4..96` URL-safe ASCII) for safe retry & status lookup. */
   operationId?: string;
-  /** Raw `CardPay`/`CardSwap` instruction bytes when `accounts` is set (operator-signed relay). */
   instructionBase64?: string;
-  /** Pre-signed serialized Solana tx (legacy or v1), or raw instruction bytes. */
   serializedTxBase64?: string;
   accounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
   computeUnitLimit?: number;
@@ -151,7 +153,7 @@ export interface GatewayRelayResponse {
 export interface GatewayOperationStatus {
   ok: true;
   operationId: string;
-  kind: "transact" | "escrow" | "exit" | "card";
+  kind: "spend" | "defi" | "open_defi_ticket" | "settle_defi_ticket" | "card";
   status: "in_progress" | "submitted" | "confirmed" | "failed";
   signatures: string[];
   finalSignature?: string;
@@ -163,12 +165,20 @@ export interface GatewayOperationStatus {
 }
 
 export interface GatewayWitnessResponse {
-  cmRootHex: string;
-  nfRootHex: string;
-  ledgerPageSeq: number;
-  kemPageSeq: number;
-  witness0Base64: string;
+  epoch: number;
+  nextSeq: number;
+  forestSnapshotHashHex: string;
+  activeLeafPage: number;
+  activeMemoPage: number;
+  activeCtPage: number;
+  shard1: number;
+  shard1NextIdx: number;
+  shard1RootHex: string;
   witness1Base64: string;
+  shard2?: number;
+  shard2NextIdx?: number;
+  shard2RootHex?: string;
+  witness2Base64?: string;
 }
 
 export class AudrenGatewayClient {
@@ -227,8 +237,8 @@ export class AudrenGatewayClient {
     return this.req("POST", "/v1/quote", body);
   }
 
-  witness(nf0Hex: string, nf1Hex: string): Promise<GatewayWitnessResponse> {
-    return this.req("POST", "/v1/witness", { nf0Hex, nf1Hex });
+  witness(nf1Hex: string, nf2Hex?: string): Promise<GatewayWitnessResponse> {
+    return this.req("POST", "/v1/witness", { nf1Hex, ...(nf2Hex ? { nf2Hex } : {}) });
   }
 
   relayVault(body: GatewayRelayVaultRequest): Promise<GatewayRelayResponse> {
@@ -239,7 +249,6 @@ export class AudrenGatewayClient {
     return this.req("POST", "/v1/relay/card", body);
   }
 
-  /** Fetch the status of a previously submitted idempotent `operationId`, or `null` if unknown (404). */
   async getOperation(operationId: string): Promise<GatewayOperationStatus | null> {
     const resp = await this.fetchImpl(
       `${this.baseUrl}/v1/operations/${encodeURIComponent(operationId)}`,

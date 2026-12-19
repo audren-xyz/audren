@@ -1,656 +1,858 @@
-//! Everyday `1`-TX `\$0.001` Post-Quantum Spending Card Lane (`RFC 8554 / NIST SP 800-208 LMS_H10`).
+//! **100% Post-Quantum Hash-Based Spending Card (`0x0C InitSpendingCard` + `0x0F CardPay` + `0x11 CardReclaim`)**
 //!
-//! - `0x12 InitCard`: Creates `128 B` `CardState` (`["audren_card", root, lms_i, rec_hash]`).
-//! - `0x13 CardPay`: `1`-TX `\$0.001` SPL payment (`0 B` LedgerPage, monotonic skip-ahead `q >= next_q`).
-//! - `0x14 CardSwap`: `1`-TX `\$0.001` DeFi CPI swap (`0 B` LedgerPage, `92%` CU free for Jupiter).
-//! - `0x15 CardSweepClose`: Sweeps card balance back to Vault -> writes `54 B` `CompactLedgerPage` -> closes ATA & tombstones CardState!
-//! - `0x16 EmergencySweepCard`: 2-step lost-phone recovery (`rec_secret_sweep = SHA256("audren/pq/rec_sweep|" || close)`)
-//!   sweeping tokens + ATA rent back to Vault via `SyncNative` -> writes `54 B` `CompactLedgerPage` & tombstones CardState! Allowed under `PAUSE_SOFT = 1`.
+//! - Tweaked-SHA-256 WOTS+ (`W = 16, N = 16 B, 35` chains, **Depth-10 Merkle tree = `1,024` taps**, `896 B` proof,
+//!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` — **`H-1` OTS-reuse-proof!**).
+//! - **Immutable PDA Seed `["audren_crd", card_id, config_hash]`**, canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`,
+//!   validated `reclaim_dest`, and permanent `16 B` `MAGIC_CARD_CLOSED` tombstone —
+//!   zero init squatting, zero `card_ata` front-running, zero substitute-ATA hijack, zero post-close re-init.
+//! - **1 TX EVEN TODAY on Solana's `4,096 B` cap (`~1.3 KB` wire)**, `< 65,000 CU`, **ZERO per-coffee nullifier rent**,
+//!   funded PRIVATELY & unlinkably from the `889M` `MaspPool` via a single `0x04 SpendMasp`!
+//! - **Lost-Phone Recovery (`0x11 CardReclaim`):**
+//!   - `mode = 0`: Instant **100% Deterministic Stateless Cold-Seed WOTS+ Reclaim** (`576 B` sig over immutable `(card_pda, reclaim_dest)`,
+//!     **`N-1` fix**: rebuilding from seed produces bit-for-bit identical signature -> mathematically ZERO OTS reuse possible!)
+//!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card immediately!
+//!   - `mode = 1`: Permissionless Inactivity Timeout Reclaim after `reclaim_after_slot`
+//!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card!
 
-use audren_core::{
-    AudrenError, CARD_LEN, COMPACT_DEP_MEMO_LEN, DOM_CARD_PAY, DOM_CARD_SWAP, DOM_CARD_SWEEP,
-    DOM_REC_BL_R, DOM_REC_BL_T, DOM_REC_EPH_R, DOM_REC_EPH_T, DOM_REC_PAD_R, DOM_REC_PAD_T,
-    DOM_REC_SWEEP, LEDGER_KIND_DEPOSIT, LEDGER_REC_DEPOSIT_LEN, LMOTS_P, LMOTS_SIG_LEN, LMS_D_INTR,
-    LMS_D_LEAF, LMS_D_MESG, LMS_D_PBLC, LMS_HEIGHT, LMS_LEAVES, LMS_TOTAL_SIG_LEN, MAGIC_CARD,
-    MAGIC_LEDGER, MAX_EMERGENCY_RELAYER_TIP, POOL_OFF_LEDGER_SEQ, POOL_OFF_VAULT_BUMP, SEED_CARD,
-    SEED_LEDGER, SEED_VAULT, WSOL_MINT,
-};
-use audren_stark_core::field::Kb;
-use audren_stark_core::poseidon2::{
-    compute_note_cm_kb, digest_from_bytes, digest_to_bytes, sponge_hash_2, zero_digest_at,
-    DigestKb, DOM_STEALTH,
+use audren_core::MAX_ROUTER_ACCOUNTS;
+use audren_stark_core::{
+    sha_backend::Sha256Backend,
+    wallet::card_pq::{
+        compute_card_config_hash, verify_card_reclaim_sig, verify_card_sig, verify_card_swap_sig,
+        CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN,
+    },
 };
 use pinocchio::{
     cpi::{Seed, Signer},
+    error::ProgramError,
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
-use pinocchio_system::instructions::Transfer as SysTransfer;
 
-use crate::state::{append_bundle_d31, append_paged_record, check_exit_allowed, check_not_paused};
-use crate::token::{
-    create_pda_safe, invoke_router_arena, read_tok_acc_secure, spl_close_account, spl_sync_native,
-    spl_transfer, validate_canonical_ata, validate_tok_acc, SPL_TOKEN_ID, TOKEN_2022_ID,
-};
-use crate::{cerr, derive_asset_id_kb, heap_lmots_pk_buf, sbf_sha256};
+use crate::helpers::*;
+use crate::SolSha256;
 
-#[inline(always)]
-fn lmots_coef_w4(q_hash: &[u8; 32], idx: usize, csum: [u8; 2]) -> u8 {
-    if idx < 64 {
-        let b = q_hash[idx >> 1];
-        if (idx & 1) == 0 { (b >> 4) & 0x0F } else { b & 0x0F }
-    } else {
-        match idx - 64 {
-            0 => (csum[0] >> 4) & 0x0F,
-            1 => csum[0] & 0x0F,
-            _ => (csum[1] >> 4) & 0x0F,
-        }
-    }
-}
-
+/// `0x0C InitSpendingCard` — Initialize a `1,024`-tap Post-Quantum WOTS+ Spending Card PDA
+/// (`["audren_crd", card_id_32B, config_hash_32B]`, `288 B`) + atomically create canonical `card_ata` (`["audren_crda", card_pda]`)!
+///
+/// Data (`141 B`):
+/// - `[0]`        `disc = 0x0C`
+/// - `[1]`        `asset_kind` (`0 = SOL, 1 = SPL, 2 = T22`)
+/// - `[2]`        `card_bump` (`u8`)
+/// - `[3]`        `allow_freezable` (`0` or `1`)
+/// - `[4]`        `card_ata_bump` (`u8`, canonical bump for `["audren_crda", card_pda]`; `0` for SOL)
+/// - `[5..37]`    `card_id` (`[u8; 32]`, unique config-bound ID via `derive_card_id`)
+/// - `[37..69]`   `wots_root` (`[u8; 32]`, Depth-10 Merkle root of 1,024 tweaked WOTS+ keys bound to `card_id`)
+/// - `[69..101]`  `recovery_root` (`[u8; 32]`, deterministic single-key Cold-Seed WOTS+ recovery PK)
+/// - `[101..133]` `reclaim_dest` (`[u8; 32]`, validated cold destination for both `mode=0` & `mode=1` reclaim!)
+/// - `[133..141]` `inactivity_slots` (`u64`: `0` = timeout disabled, `> 0` = slots after last tap)
+///
+/// Accounts:
+/// - SOL:     `[payer (signer, wr), card_pda (wr), system_prog]` (3)
+/// - SPL/T22: `[payer (signer, wr), card_pda (wr), system_prog, mint (ro), token_prog (ro), card_ata (wr), reclaim_dest_acc (ro)]` (7)
 #[inline(never)]
-fn verify_lms_h10(
-    root: &[u8; 32],
-    lms_i: &[u8; 16],
-    q: u32,
-    msg_slices: &[&[u8]],
-    sig: &[u8],
+pub(crate) fn ix_init_spending_card(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
 ) -> ProgramResult {
-    if q >= LMS_LEAVES || sig.len() != LMS_TOTAL_SIG_LEN {
-        return Err(cerr(AudrenError::InvalidLmsSignature));
+    if data.len() != 141 || accounts.len() < 3 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    let q_be = q.to_be_bytes();
-    let c = &sig[0..32];
-    let mut all_slices: [&[u8]; 12] = [&[]; 12];
-    if msg_slices.len() + 4 > all_slices.len() {
-        return Err(cerr(AudrenError::InvalidLmsSignature));
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
     }
-    all_slices[0] = lms_i;
-    all_slices[1] = &q_be;
-    all_slices[2] = &LMS_D_MESG;
-    all_slices[3] = c;
-    for (i, s) in msg_slices.iter().enumerate() {
-        all_slices[4 + i] = s;
-    }
-    let q_hash = sbf_sha256(&all_slices[..4 + msg_slices.len()]);
-    let mut sum: u16 = 0;
-    for &b in &q_hash {
-        sum += (15 - ((b >> 4) & 0x0F)) as u16;
-        sum += (15 - (b & 0x0F)) as u16;
-    }
-    let csum = (sum << 4).to_be_bytes();
+    check_sys_prog(&accounts[2])?;
 
-    let pk_buf = unsafe { heap_lmots_pk_buf() };
-    for i in 0..LMOTS_P {
-        let a = lmots_coef_w4(&q_hash, i, csum);
-        let i_be = (i as u16).to_be_bytes();
-        let mut tmp: [u8; 32] = sig[32 + i * 32..32 + (i + 1) * 32].try_into().unwrap();
-        for j in a..15u8 {
-            tmp = sbf_sha256(&[lms_i, &q_be, &i_be, &[j], &tmp]);
-        }
-        pk_buf[i * 32..(i + 1) * 32].copy_from_slice(&tmp);
+    let asset_kind = data[1];
+    let card_bump = data[2];
+    let allow_freezable = data[3];
+    let card_ata_bump = data[4];
+    if allow_freezable > 1 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
     }
-    let kc = sbf_sha256(&[lms_i, &q_be, &LMS_D_PBLC, &pk_buf[..]]);
-    let mut node_num = LMS_LEAVES + q;
-    let mut cur = sbf_sha256(&[lms_i, &node_num.to_be_bytes(), &LMS_D_LEAF, &kc]);
-    for h in 0..LMS_HEIGHT {
-        let sib = &sig[LMOTS_SIG_LEN + h * 32..LMOTS_SIG_LEN + (h + 1) * 32];
-        let parent = node_num >> 1;
-        cur = if (node_num & 1) == 0 {
-            sbf_sha256(&[lms_i, &parent.to_be_bytes(), &LMS_D_INTR, &cur, sib])
-        } else {
-            sbf_sha256(&[lms_i, &parent.to_be_bytes(), &LMS_D_INTR, sib, &cur])
-        };
-        node_num = parent;
+    let card_id: [u8; 32] = data[5..37].try_into().unwrap();
+    let wots_root: [u8; 32] = data[37..69].try_into().unwrap();
+    let recovery_root: [u8; 32] = data[69..101].try_into().unwrap();
+    let reclaim_dest: [u8; 32] = data[101..133].try_into().unwrap();
+    let inactivity_slots = read_u64_le(data, 133);
+    if is_all_zero(&card_id) || is_all_zero(&wots_root) || is_all_zero(&recovery_root) || is_all_zero(&reclaim_dest) {
+        return Err(ProgramError::Custom(ERR_BAD_NOTE));
     }
-    if &cur != root {
-        return Err(cerr(AudrenError::InvalidLmsSignature));
-    }
-    Ok(())
-}
 
-/// `0x12 InitCard(lms_root(32), lms_i(16), recovery_hash(32))` -> `128 B` `CardState` PDA.
-#[inline(never)]
-pub fn handle_init_card(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if accounts.len() < 3 || data.len() != 81 || !accounts[0].is_signer() {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let root = &data[1..33];
-    let lms_i = &data[33..49];
-    let rec_hash = &data[49..81];
-    if rec_hash == [0u8; 32] {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let (exp, bump) = Address::find_program_address(&[SEED_CARD, root, lms_i, rec_hash], program_id);
-    if accounts[1].address() != &exp {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let ba = [bump];
-    let seeds = [
-        Seed::from(SEED_CARD),
-        Seed::from(root),
-        Seed::from(lms_i),
-        Seed::from(rec_hash),
-        Seed::from(&ba[..]),
-    ];
-    create_pda_safe(&accounts[0], &accounts[1], CARD_LEN, program_id, &seeds)?;
-    let mut cd = accounts[1].try_borrow_mut()?;
-    cd[0..8].copy_from_slice(&MAGIC_CARD);
-    cd[8..40].copy_from_slice(root);
-    cd[40..56].copy_from_slice(lms_i);
-    cd[56..60].copy_from_slice(&0u32.to_le_bytes()); // next_q
-    cd[60] = bump;
-    cd[64..72].copy_from_slice(&0u64.to_le_bytes()); // ops_count
-    cd[72..104].copy_from_slice(rec_hash);
-    Ok(())
-}
-
-/// `0x13 CardPay(q(4), amount(8), sig(2496))` — 1-TX `\$0.001` PQ Payment (`0 B` LedgerPage!).
-/// Accounts: `0:payer(s,w), 1:card(w), 2:card_ata(w), 3:dst_ata(w), 4:token_prog`
-#[inline(never)]
-pub fn handle_card_pay(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if accounts.len() < 5
-        || data.len() != 13 + LMS_TOTAL_SIG_LEN
-        || !accounts[0].is_signer()
-        || !accounts[1].owned_by(program_id)
-    {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let tp = *accounts[4].address();
-    if tp != SPL_TOKEN_ID {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    if accounts[2].address() == accounts[3].address() {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let q = u32::from_le_bytes(data[1..5].try_into().unwrap());
-    let amount = u64::from_le_bytes(data[5..13].try_into().unwrap());
-    let sig = &data[13..];
-    let card_addr = *accounts[1].address();
-    let src_addr = *accounts[2].address();
-    let dst_addr = *accounts[3].address();
-    let src_snap = read_tok_acc_secure(&accounts[2], &tp)?;
-    if src_snap.owner != card_addr.as_ref()
-        || src_snap.is_frozen
-        || src_snap.has_delegate
-        || src_snap.has_close_auth
-        || src_snap.has_restrictive_ext
-    {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let dst_snap = read_tok_acc_secure(&accounts[3], &tp)?;
-    if dst_snap.mint != src_snap.mint || dst_snap.is_frozen {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let (root, lms_i, rec_hash, bump) = {
-        let mut cd = accounts[1].try_borrow_mut()?;
-        if cd.len() != CARD_LEN || cd[0..8] != MAGIC_CARD {
-            return Err(cerr(AudrenError::InvalidAccountOrData));
-        }
-        let next_q = u32::from_le_bytes(cd[56..60].try_into().unwrap());
-        if q < next_q || q >= LMS_LEAVES {
-            return Err(cerr(AudrenError::LmsIndexReplayed));
-        }
-        let root: [u8; 32] = cd[8..40].try_into().unwrap();
-        let lms_i: [u8; 16] = cd[40..56].try_into().unwrap();
-        let rec_hash: [u8; 32] = cd[72..104].try_into().unwrap();
-        let bump = cd[60];
-        verify_lms_h10(
-            &root,
-            &lms_i,
-            q,
-            &[DOM_CARD_PAY, card_addr.as_ref(), src_addr.as_ref(), dst_addr.as_ref(), &amount.to_le_bytes()],
-            sig,
-        )?;
-        cd[56..60].copy_from_slice(&(q + 1).to_le_bytes());
-        let ops = u64::from_le_bytes(cd[64..72].try_into().unwrap());
-        cd[64..72].copy_from_slice(&(ops + 1).to_le_bytes());
-        (root, lms_i, rec_hash, bump)
-    };
-    let ba = [bump];
-    let seeds = [
-        Seed::from(SEED_CARD),
-        Seed::from(&root[..]),
-        Seed::from(&lms_i[..]),
-        Seed::from(&rec_hash[..]),
-        Seed::from(&ba[..]),
-    ];
-    spl_transfer(&accounts[4], &accounts[2], &accounts[3], &accounts[1], amount, &[Signer::from(&seeds)])
-}
-
-/// `0x14 CardSwap(q(4), amt_in(8), min_out(8), rix_len(2), sig(2496), rix..)` — 1-TX `\$0.001` PQ DeFi Swap!
-/// Accounts: `0:payer(s,w), 1:card(w), 2:in_ata(w), 3:out_ata(w), 4:token_prog, 5:router_prog, 6..:router_accs`
-#[inline(never)]
-pub fn handle_card_swap(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if accounts.len() < 7
-        || data.len() < 23 + LMS_TOTAL_SIG_LEN
-        || !accounts[0].is_signer()
-        || !accounts[1].owned_by(program_id)
-    {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let tp = *accounts[4].address();
-    if tp != SPL_TOKEN_ID {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    if accounts[2].address() == accounts[3].address() {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let q = u32::from_le_bytes(data[1..5].try_into().unwrap());
-    let amt_in = u64::from_le_bytes(data[5..13].try_into().unwrap());
-    let min_out = u64::from_le_bytes(data[13..21].try_into().unwrap());
-    if min_out == 0 {
-        return Err(cerr(AudrenError::SlippageOrDustViolation));
-    }
-    let rix_len = u16::from_le_bytes(data[21..23].try_into().unwrap()) as usize;
-    if data.len() != 23 + LMS_TOTAL_SIG_LEN + rix_len {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let sig = &data[23..23 + LMS_TOTAL_SIG_LEN];
-    let rix = &data[23 + LMS_TOTAL_SIG_LEN..];
-    let card_addr = *accounts[1].address();
-    let in_addr = *accounts[2].address();
-    let out_addr = *accounts[3].address();
-    let router_addr = *accounts[5].address();
-
-    let in_snap = read_tok_acc_secure(&accounts[2], &tp)?;
-    if in_snap.owner != card_addr.as_ref()
-        || in_snap.is_frozen
-        || in_snap.has_delegate
-        || in_snap.has_close_auth
-        || in_snap.has_restrictive_ext
-    {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let out_snap = read_tok_acc_secure(&accounts[3], &tp)?;
-    if out_snap.owner != card_addr.as_ref()
-        || out_snap.is_frozen
-        || out_snap.has_delegate
-        || out_snap.has_close_auth
-        || out_snap.has_restrictive_ext
-    {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    // Block any third token account owned by `card_addr` from router CPI to isolate custody!
-    for racc in &accounts[6..] {
-        let rk = racc.address();
-        if rk != &in_addr
-            && rk != &out_addr
-            && (racc.owned_by(&SPL_TOKEN_ID) || racc.owned_by(&TOKEN_2022_ID))
-        {
-            let rd = racc.try_borrow()?;
-            if rd.len() >= 64 && &rd[32..64] == card_addr.as_ref() {
-                return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
+    let mut mint_key = [0u8; 32];
+    let mut tok_prog_key = [0u8; 32];
+    let decimals = match asset_kind {
+        ASSET_NATIVE_SOL => 9u8,
+        ASSET_SPL_TOKEN => {
+            if accounts.len() < 7 || accounts[4].address().as_ref() != SPL_TOKEN_ID {
+                return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
             }
+            let dec = validate_classic_spl_mint(&accounts[3], allow_freezable == 1)?;
+            mint_key.copy_from_slice(accounts[3].address().as_ref());
+            tok_prog_key = SPL_TOKEN_ID;
+            dec
         }
-    }
-
-    let (root, lms_i, rec_hash, bump) = {
-        let mut cd = accounts[1].try_borrow_mut()?;
-        if cd.len() != CARD_LEN || cd[0..8] != MAGIC_CARD {
-            return Err(cerr(AudrenError::InvalidAccountOrData));
+        ASSET_TOKEN_2022 => {
+            if accounts.len() < 7 || accounts[4].address().as_ref() != TOKEN_2022_ID {
+                return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+            }
+            let dec = validate_token_2022_mint(&accounts[3], allow_freezable == 1)?;
+            mint_key.copy_from_slice(accounts[3].address().as_ref());
+            tok_prog_key = TOKEN_2022_ID;
+            dec
         }
-        let next_q = u32::from_le_bytes(cd[56..60].try_into().unwrap());
-        if q < next_q || q >= LMS_LEAVES {
-            return Err(cerr(AudrenError::LmsIndexReplayed));
-        }
-        let root: [u8; 32] = cd[8..40].try_into().unwrap();
-        let lms_i: [u8; 16] = cd[40..56].try_into().unwrap();
-        let rec_hash: [u8; 32] = cd[72..104].try_into().unwrap();
-        let bump = cd[60];
-        let rix_h = sbf_sha256(&[rix]);
-        verify_lms_h10(
-            &root,
-            &lms_i,
-            q,
-            &[
-                DOM_CARD_SWAP,
-                card_addr.as_ref(),
-                in_addr.as_ref(),
-                out_addr.as_ref(),
-                router_addr.as_ref(),
-                &amt_in.to_le_bytes(),
-                &min_out.to_le_bytes(),
-                &rix_h,
-            ],
-            sig,
-        )?;
-        cd[56..60].copy_from_slice(&(q + 1).to_le_bytes());
-        let ops = u64::from_le_bytes(cd[64..72].try_into().unwrap());
-        cd[64..72].copy_from_slice(&(ops + 1).to_le_bytes());
-        (root, lms_i, rec_hash, bump)
-    };
-    let in_pre = in_snap.amount;
-    let out_pre = out_snap.amount;
-    let ba = [bump];
-    let seeds = [
-        Seed::from(SEED_CARD),
-        Seed::from(&root[..]),
-        Seed::from(&lms_i[..]),
-        Seed::from(&rec_hash[..]),
-        Seed::from(&ba[..]),
-    ];
-    invoke_router_arena(program_id, &accounts[5], &accounts[1], &[Signer::from(&seeds)], &[], &accounts[6..], rix)?;
-    // Post-CPI strict custody validation on BOTH in_ata and out_ata (blocks Approve/SetAuthority attacks)!
-    let in_post = validate_tok_acc(&accounts[2], &tp, &in_snap.mint, card_addr.as_array(), true)?;
-    if in_pre.saturating_sub(in_post) > amt_in {
-        return Err(cerr(AudrenError::SlippageOrDustViolation));
-    }
-    let out_post = validate_tok_acc(&accounts[3], &tp, &out_snap.mint, card_addr.as_array(), true)?;
-    let got = out_post.checked_sub(out_pre).ok_or(cerr(AudrenError::SlippageOrDustViolation))?;
-    if got < min_out {
-        return Err(cerr(AudrenError::SlippageOrDustViolation));
-    }
-    Ok(())
-}
-
-/// `0x15 CardSweepClose(q(4), close_card(1), flags(1: bit0=next_l), st(32), bl4(16), memo21(21), sig(2496))`
-/// Sweeps remaining token balance back to Vault -> writes `54 B` `CompactLedgerPage` -> refunds `100%` card rent!
-/// Accounts: `0:payer(s,w), 1:card(w), 2:card_ata(w), 3:pool(w), 4:vault_ata(w), 5:token_prog, 6:rent_dst(w),
-///            7:ledger_cur(w), 8:sys_prog, [opt 9:ledger_next(w)]`
-#[inline(never)]
-pub fn handle_card_sweep_close(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if accounts.len() < 9 || data.len() != 76 + LMS_TOTAL_SIG_LEN
-        || !accounts[0].is_signer() || !accounts[1].owned_by(program_id) || !accounts[3].owned_by(program_id)
-    {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let tp = *accounts[5].address();
-    if tp != SPL_TOKEN_ID {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let q = u32::from_le_bytes(data[1..5].try_into().unwrap());
-    let close_card = data[5] != 0;
-    let has_next_l = (data[6] & 1) != 0;
-    if has_next_l && accounts.len() < 10 {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let st = digest_from_bytes(&data[7..39]).ok_or(cerr(AudrenError::InvalidAccountOrData))?;
-    let mut bl4 = [Kb::ZERO; 4];
-    for i in 0..4 {
-        bl4[i] = Kb::from_canonical_bytes(data[39 + i * 4..43 + i * 4].try_into().unwrap())
-            .ok_or(cerr(AudrenError::InvalidAccountOrData))?;
-    }
-    let memo21 = &data[55..55 + COMPACT_DEP_MEMO_LEN];
-    let sig = &data[76..];
-
-    let card_addr = *accounts[1].address();
-    let card_ata_addr = *accounts[2].address();
-    let rent_dst_addr = *accounts[6].address();
-    let (root, lms_i, rec_hash, bump) = {
-        let mut cd = accounts[1].try_borrow_mut()?;
-        if cd.len() != CARD_LEN || cd[0..8] != MAGIC_CARD {
-            return Err(cerr(AudrenError::InvalidAccountOrData));
-        }
-        let next_q = u32::from_le_bytes(cd[56..60].try_into().unwrap());
-        if q < next_q || q >= LMS_LEAVES {
-            return Err(cerr(AudrenError::LmsIndexReplayed));
-        }
-        let root: [u8; 32] = cd[8..40].try_into().unwrap();
-        let lms_i: [u8; 16] = cd[40..56].try_into().unwrap();
-        let rec_hash: [u8; 32] = cd[72..104].try_into().unwrap();
-        let bump = cd[60];
-        verify_lms_h10(
-            &root,
-            &lms_i,
-            q,
-            &[
-                DOM_CARD_SWEEP,
-                card_addr.as_ref(),
-                card_ata_addr.as_ref(),
-                &data[5..76],
-                rent_dst_addr.as_ref(),
-            ],
-            sig,
-        )?;
-        cd[56..60].copy_from_slice(&(q + 1).to_le_bytes());
-        (root, lms_i, rec_hash, bump)
+        _ => return Err(ProgramError::Custom(ERR_BAD_IX)),
     };
 
-    if accounts[2].address() == accounts[4].address() || accounts[6].address() == accounts[1].address() {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
+    // C-3 + L-2 FIX: Bind ALL immutable Card parameters into PDA seed `config_hash`!
+    let config_hash = compute_card_config_hash(
+        SolSha256,
+        asset_kind,
+        &mint_key,
+        &wots_root,
+        &recovery_root,
+        &reclaim_dest,
+        inactivity_slots,
+    );
+    check_canonical_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash], card_bump)?;
+    // Rejects both live CardAccount AND `MAGIC_CARD_CLOSED` tombstones (`L-3`)!
+    if accounts[1].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
     }
-    let vb = {
-        let pd = accounts[3].try_borrow()?;
-        check_not_paused(&pd)?;
-        pd[POOL_OFF_VAULT_BUMP]
-    };
-    let csnap = read_tok_acc_secure(&accounts[2], &tp)?;
-    if csnap.owner != accounts[1].address().as_ref() || csnap.is_frozen {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let exp_va = Address::create_program_address(&[SEED_VAULT, &[vb]], program_id)
-        .map_err(|_| cerr(AudrenError::InvalidAccountOrData))?;
-    let v_pre = validate_canonical_ata(&accounts[4], &tp, &csnap.mint, exp_va.as_array(), true)?;
 
-    let ba = [bump];
-    let seeds = [
-        Seed::from(SEED_CARD),
-        Seed::from(&root[..]),
-        Seed::from(&lms_i[..]),
-        Seed::from(&rec_hash[..]),
-        Seed::from(&ba[..]),
-    ];
-    let rem = csnap.amount;
-    if rem > 0 {
-        spl_transfer(&accounts[5], &accounts[2], &accounts[4], &accounts[1], rem, &[Signer::from(&seeds)])?;
-        let v_post = read_tok_acc_secure(&accounts[4], &tp)?.amount;
-        let net_rem = v_post.checked_sub(v_pre).ok_or(cerr(AudrenError::SlippageOrDustViolation))?;
-        if net_rem != rem {
-            return Err(cerr(AudrenError::SlippageOrDustViolation));
+    let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
+    let mut card_ata_key = [0u8; 32];
+    if asset_kind == ASSET_NATIVE_SOL {
+        // L-11: prevent self-reclaim footgun!
+        if reclaim_dest == card_pda_key {
+            return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
         }
-        let asset_id = derive_asset_id_kb(&csnap.mint);
-        let cm = compute_note_cm_kb(&st, &asset_id, net_rem, &bl4);
-        let z0 = zero_digest_at(0);
-        {
-            let mut pd = accounts[3].try_borrow_mut()?;
-            check_not_paused(&pd)?;
-            append_bundle_d31(&mut pd, &cm, &z0, &z0)?;
-        }
-        let mut rec = [0u8; LEDGER_REC_DEPOSIT_LEN];
-        rec[0] = LEDGER_KIND_DEPOSIT;
-        rec[1..33].copy_from_slice(&digest_to_bytes(&cm));
-        rec[33..54].copy_from_slice(memo21);
-        let (h, t) = accounts.split_at_mut(7);
-        let (p0, p3) = h.split_at_mut(3);
-        if has_next_l {
-            let (ta, tb) = t.split_at_mut(2);
-            append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut ta[0], Some(&mut tb[0]), &rec)?;
-        } else {
-            append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut t[0], None, &rec)?;
-        }
-    }
-    spl_close_account(&accounts[5], &accounts[2], &accounts[6], &accounts[1], &[Signer::from(&seeds)])?;
-    if close_card {
-        // Permanently tombstone `CardState` (prevents InitCard re-creation and historical LMS signature replay)!
-        let mut cd = accounts[1].try_borrow_mut()?;
-        cd[56..60].copy_from_slice(&LMS_LEAVES.to_le_bytes());
-        cd[72..104].fill(0);
-    }
-    Ok(())
-}
-
-/// `0x16 EmergencySweepCard(close_card(1), flags(1: bit0=next_l), tip(8), owner_spend_pk(32), preimage(32))`
-/// 2-step lost-phone preimage recovery (`rec_secret_sweep = SHA256("audren/pq/rec_sweep|" || close)`)!
-/// Encrypts BOTH token & shielded-rent `21 B` memos on-chain under `rec_sweep` so an untrusted relayer cannot forge memos!
-/// Accounts: `0:relayer(s,w), 1:card(w), 2:card_ata(w), 3:pool(w), 4:vault_tok(w), 5:vault_wsol(w),
-///            6:token_prog, 7:ledger_cur(w), 8:sys_prog, [opt 9:ledger_next(w)]`
-#[inline(never)]
-pub fn handle_emergency_sweep_card(program_id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
-    if accounts.len() < 9 || data.len() != 75
-        || !accounts[0].is_signer() || !accounts[1].owned_by(program_id) || !accounts[3].owned_by(program_id)
-    {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    if accounts[0].address() == accounts[1].address()
-        || accounts[0].address() == accounts[5].address()
-        || accounts[2].address() == accounts[4].address()
-        || accounts[2].address() == accounts[5].address()
-    {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let close_card = data[1] != 0;
-    let has_next_l = (data[2] & 1) != 0;
-    if has_next_l && accounts.len() < 10 {
-        return Err(cerr(AudrenError::InvalidAccountOrData));
-    }
-    let tip = u64::from_le_bytes(data[3..11].try_into().unwrap());
-    if tip > MAX_EMERGENCY_RELAYER_TIP {
-        return Err(cerr(AudrenError::Unauthorized));
-    }
-    let owner_pk = digest_from_bytes(&data[11..43]).ok_or(cerr(AudrenError::InvalidAccountOrData))?;
-    let preimage: [u8; 32] = data[43..75].try_into().unwrap();
-
-    let rec_sweep = if close_card {
-        sbf_sha256(&[DOM_REC_SWEEP, &preimage])
     } else {
-        preimage
-    };
-    let expected_hash = sbf_sha256(&[b"audren/pq/rec_hash|", &rec_sweep, &data[11..43]]);
-
-    let (root, lms_i, bump) = {
-        let cd = accounts[1].try_borrow()?;
-        if cd.len() != CARD_LEN || cd[0..8] != MAGIC_CARD {
-            return Err(cerr(AudrenError::InvalidAccountOrData));
+        // N-2 FIX: Enforce UNIQUE canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`
+        // AND atomically create+initialize it inside `0x0C` (eliminates init front-running 100%!).
+        if !accounts[5].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
         }
-        if cd[72..104] != expected_hash || cd[72..104] == [0u8; 32] {
-            return Err(cerr(AudrenError::InvalidRecoveryPreimage));
-        }
-        (cd[8..40].try_into().unwrap(), cd[40..56].try_into().unwrap(), cd[60])
-    };
-    let root: [u8; 32] = root;
-    let lms_i: [u8; 16] = lms_i;
-    let vb = {
-        let pd = accounts[3].try_borrow()?;
-        check_exit_allowed(&pd)?;
-        pd[POOL_OFF_VAULT_BUMP]
-    };
-    let tp = *accounts[6].address();
-    if tp != SPL_TOKEN_ID {
-        return Err(cerr(AudrenError::UnsupportedMintOrAliasing));
-    }
-    let csnap = read_tok_acc_secure(&accounts[2], &tp)?;
-    let _ = validate_canonical_ata(&accounts[2], &tp, &csnap.mint, accounts[1].address().as_array(), false)?;
-    let exp_va = Address::create_program_address(&[SEED_VAULT, &[vb]], program_id)
-        .map_err(|_| cerr(AudrenError::InvalidAccountOrData))?;
-    let vt_pre = validate_canonical_ata(&accounts[4], &tp, &csnap.mint, exp_va.as_array(), true)?;
-    let _ = validate_canonical_ata(&accounts[5], &tp, &WSOL_MINT, exp_va.as_array(), true)?;
-    let ba = [bump];
-    let seeds = [
-        Seed::from(SEED_CARD),
-        Seed::from(&root[..]),
-        Seed::from(&lms_i[..]),
-        Seed::from(&expected_hash[..]),
-        Seed::from(&ba[..]),
-    ];
-
-    let rem = csnap.amount;
-    if rem > 0 {
-        spl_transfer(&accounts[6], &accounts[2], &accounts[4], &accounts[1], rem, &[Signer::from(&seeds)])?;
-        let vt_post = read_tok_acc_secure(&accounts[4], &tp)?.amount;
-        if vt_post.checked_sub(vt_pre) != Some(rem) {
-            return Err(cerr(AudrenError::SlippageOrDustViolation));
-        }
-    }
-    let rel_pre = accounts[0].lamports();
-    spl_close_account(&accounts[6], &accounts[2], &accounts[0], &accounts[1], &[Signer::from(&seeds)])?;
-    let ata_rent = accounts[0].lamports().saturating_sub(rel_pre);
-    let rent_shielded = if close_card { ata_rent.saturating_sub(tip) } else { ata_rent };
-    if rent_shielded > 0 {
-        SysTransfer { from: &accounts[0], to: &accounts[5], lamports: rent_shielded }.invoke()?;
-        spl_sync_native(&accounts[6], &accounts[5])?;
-    }
-
-    let derive_kb8 = |tag: &[u8], salt: &[u8]| -> DigestKb {
-        let h = sbf_sha256(&[tag, &rec_sweep, salt]);
-        core::array::from_fn(|i| Kb::new(u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap())))
-    };
-    let derive_kb4 = |tag: &[u8], salt: &[u8]| -> [Kb; 4] {
-        let h = sbf_sha256(&[tag, &rec_sweep, salt]);
-        core::array::from_fn(|i| Kb::new(u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().unwrap())))
-    };
-    let encode_rec_memo = |pad_dom: &[u8], salt: &[u8], amount: u64, asset_id: &DigestKb| -> [u8; COMPACT_DEP_MEMO_LEN] {
-        let pad = sbf_sha256(&[pad_dom, &rec_sweep, salt]);
-        let mask_amt = u64::from_le_bytes(pad[3..11].try_into().unwrap());
-        let mask_mtag = u16::from_le_bytes(pad[11..13].try_into().unwrap());
-        let mut m = [0u8; COMPACT_DEP_MEMO_LEN];
-        m[0..3].copy_from_slice(&pad[0..3]);
-        m[11..19].copy_from_slice(&(amount ^ mask_amt).to_le_bytes());
-        m[19..21].copy_from_slice(&((asset_id[0].0 as u16) ^ mask_mtag).to_le_bytes());
-        m
-    };
-    let z0 = zero_digest_at(0);
-
-    // Emit up to two `54 B` `Kind=1` Deposit records to `CompactLedgerPage` (token balance + shielded rent!).
-    let mut rolled = false;
-    if rem > 0 {
-        let eph = derive_kb8(DOM_REC_EPH_T, &csnap.mint);
-        let bl4 = derive_kb4(DOM_REC_BL_T, &csnap.mint);
-        let st = sponge_hash_2(DOM_STEALTH, &owner_pk, &eph);
-        let tok_asset = derive_asset_id_kb(&csnap.mint);
-        let cm = compute_note_cm_kb(&st, &tok_asset, rem, &bl4);
-        let memo_tok = encode_rec_memo(DOM_REC_PAD_T, &csnap.mint, rem, &tok_asset);
-        let pre_seq = {
-            let mut pd = accounts[3].try_borrow_mut()?;
-            check_exit_allowed(&pd)?;
-            append_bundle_d31(&mut pd, &cm, &z0, &z0)?;
-            u32::from_le_bytes(pd[POOL_OFF_LEDGER_SEQ..POOL_OFF_LEDGER_SEQ + 4].try_into().unwrap())
-        };
-        let mut rec = [0u8; LEDGER_REC_DEPOSIT_LEN];
-        rec[0] = LEDGER_KIND_DEPOSIT;
-        rec[1..33].copy_from_slice(&digest_to_bytes(&cm));
-        rec[33..54].copy_from_slice(&memo_tok);
-        let (h, t) = accounts.split_at_mut(7);
-        let (p0, p3) = h.split_at_mut(3);
-        if has_next_l {
-            let (ta, tb) = t.split_at_mut(2);
-            append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut ta[0], Some(&mut tb[0]), &rec)?;
-        } else {
-            append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut t[0], None, &rec)?;
-        }
-        let post_seq = u32::from_le_bytes(accounts[3].try_borrow()?[POOL_OFF_LEDGER_SEQ..POOL_OFF_LEDGER_SEQ + 4].try_into().unwrap());
-        if post_seq != pre_seq {
-            rolled = true;
-        }
-    }
-    if rent_shielded > 0 {
-        let mut rsalt = [0u8; 33];
-        rsalt[0..32].copy_from_slice(&csnap.mint);
-        rsalt[32] = u8::from(close_card);
-        let eph = derive_kb8(DOM_REC_EPH_R, &rsalt);
-        let bl4 = derive_kb4(DOM_REC_BL_R, &rsalt);
-        let st = sponge_hash_2(DOM_STEALTH, &owner_pk, &eph);
-        let wsol_asset = derive_asset_id_kb(&WSOL_MINT);
-        let cm = compute_note_cm_kb(&st, &wsol_asset, rent_shielded, &bl4);
-        let memo_rent = encode_rec_memo(DOM_REC_PAD_R, &rsalt, rent_shielded, &wsol_asset);
-        {
-            let mut pd = accounts[3].try_borrow_mut()?;
-            check_exit_allowed(&pd)?;
-            append_bundle_d31(&mut pd, &cm, &z0, &z0)?;
-        }
-        let mut rec = [0u8; LEDGER_REC_DEPOSIT_LEN];
-        rec[0] = LEDGER_KIND_DEPOSIT;
-        rec[1..33].copy_from_slice(&digest_to_bytes(&cm));
-        rec[33..54].copy_from_slice(&memo_rent);
-        if rolled {
-            let (h, t) = accounts.split_at_mut(9);
-            let (p0, p3) = h.split_at_mut(3);
-            append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut t[0], None, &rec)?;
-        } else {
-            let (h, t) = accounts.split_at_mut(7);
-            let (p0, p3) = h.split_at_mut(3);
-            if has_next_l {
-                let (ta, tb) = t.split_at_mut(2);
-                append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut ta[0], Some(&mut tb[0]), &rec)?;
+        check_canonical_pda(program_id, &accounts[5], &[b"audren_crda", &card_pda_key], card_ata_bump)?;
+        card_ata_key.copy_from_slice(accounts[5].address().as_ref());
+        if accounts[5].data_len() == 0 {
+            let ab = [card_ata_bump];
+            let ata_seeds = [
+                Seed::from(b"audren_crda".as_slice()),
+                Seed::from(card_pda_key.as_slice()),
+                Seed::from(ab.as_slice()),
+            ];
+            let space = if asset_kind == ASSET_TOKEN_2022 && t22_mint_has_transfer_fee(&accounts[3]) {
+                178usize
             } else {
-                append_paged_record(program_id, SEED_LEDGER, MAGIC_LEDGER, POOL_OFF_LEDGER_SEQ, &p0[0], &mut p3[0], &mut t[0], None, &rec)?;
+                165usize
+            };
+            create_pda_account_safe(
+                &accounts[0],
+                &accounts[5],
+                accounts[4].address(),
+                space,
+                &[Signer::from(&ata_seeds)],
+            )?;
+            spl_init_account3(&accounts[4], &accounts[5], &accounts[3], &card_pda_key)?;
+        } else {
+            let _ = read_verified_token_balance(
+                &accounts[5],
+                &tok_prog_key,
+                &mint_key,
+                Some(&card_pda_key),
+                true,
+            )?;
+        }
+        // L-11 FIX: Verify `reclaim_dest` IS a real initialized token account for `(tok_prog, mint)` and != `card_ata`!
+        if accounts[6].address().as_ref() != reclaim_dest || reclaim_dest == card_ata_key {
+            return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+        }
+        let _ = read_verified_token_balance(&accounts[6], &tok_prog_key, &mint_key, None, false)?;
+    }
+
+    let cb = [card_bump];
+    let seeds = [
+        Seed::from(b"audren_crd".as_slice()),
+        Seed::from(card_id.as_slice()),
+        Seed::from(config_hash.as_slice()),
+        Seed::from(cb.as_slice()),
+    ];
+    create_pda_account_safe(
+        &accounts[0],
+        &accounts[1],
+        program_id,
+        CARD_ACCOUNT_SIZE,
+        &[Signer::from(&seeds)],
+    )?;
+
+    let now_slot = Clock::get()?.slot;
+    let reclaim_after = if inactivity_slots > 0 {
+        now_slot.saturating_add(inactivity_slots)
+    } else {
+        u64::MAX
+    };
+
+    let mut d = accounts[1].try_borrow_mut()?;
+    d.fill(0);
+    d[0..8].copy_from_slice(&MAGIC_CARD);
+    d[8..40].copy_from_slice(&card_id);
+    d[40..72].copy_from_slice(&wots_root);
+    d[72] = asset_kind;
+    d[73] = decimals;
+    d[74] = card_bump;
+    d[75] = 0;
+    // d[76..78] = next_tap = 0, d[78..80] = reserved (0)
+    d[80..112].copy_from_slice(&mint_key);
+    d[112..144].copy_from_slice(&tok_prog_key);
+    d[144..176].copy_from_slice(&recovery_root);
+    d[176..208].copy_from_slice(&reclaim_dest);
+    d[208..216].copy_from_slice(&inactivity_slots.to_le_bytes());
+    d[216..224].copy_from_slice(&reclaim_after.to_le_bytes());
+    d[224..256].copy_from_slice(&card_ata_key);
+    d[256..288].copy_from_slice(&config_hash);
+    Ok(())
+}
+
+/// `0x0F CardPay` — Instant `1-TX` (`~1.3 KB` wire, `< 65k CU`, `0` Nullifier Rent) `1,024`-Tap WOTS+ Card Tap!
+///
+/// Data (`924 B` exact!):
+/// - `[0]`       `disc = 0x0F`
+/// - `[1]`       `flags`: `bit 0 = close_card`, `bit 1 = bind_payer` (only allowed when `fee == 0`)
+/// - `[2..4]`    `leaf_idx: u16` (**`H-1` monotonic skip-forward**: `card.next_tap <= leaf_idx < 1024`!)
+/// - `[4..12]`   `amount: u64`
+/// - `[12..20]`  `fee: u64`
+/// - `[20..28]`  `expiry_slot: u64` (**`H-1` expiry**: `Clock::slot <= expiry_slot`!)
+/// - `[28..924]` `proof: [u8; 896]` (`rand16 || 560 B WOTS+ sig || 320 B Depth-10 Merkle path`)
+#[inline(never)]
+pub(crate) fn ix_card_pay(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    const CARD_IX_LEN: usize = 28 + CARD_PROOF_LEN; // 924 B
+    if data.len() != CARD_IX_LEN || accounts.len() < 3 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !accounts[0].is_writable() || !accounts[1].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[1].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+
+    let flags = data[1];
+    if (flags & !0x03) != 0 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let close_card = (flags & 1) != 0;
+    let bind_payer = (flags & 2) != 0;
+    let leaf_idx = read_u16_le(data, 2);
+    let amount = read_u64_le(data, 4);
+    let fee = read_u64_le(data, 12);
+    let expiry_slot = read_u64_le(data, 20);
+    let proof = &data[28..CARD_IX_LEN];
+
+    if (fee > 0 && bind_payer) || (amount == 0 && fee == 0 && !close_card) {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let now_slot = Clock::get()?.slot;
+    if now_slot > expiry_slot {
+        return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
+    }
+    let _total = amount.checked_add(fee).ok_or(ProgramError::Custom(ERR_VAL_OVERFLOW))?;
+
+    let (
+        card_id, wots_root, asset_kind, decimals, card_bump, mint_key, tok_prog_key,
+        inactivity_slots, card_ata_key, config_hash,
+    ) = {
+        let d = accounts[1].try_borrow()?;
+        if d.len() != CARD_ACCOUNT_SIZE || d[0..8] != MAGIC_CARD {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        let next_tap = read_u16_le(&d, 76);
+        // H-1 FIX: Monotonic skip-forward (`next_tap <= leaf_idx < CARD_MAX_TAPS`) -> ZERO OTS reuse on retry!
+        if leaf_idx < next_tap || leaf_idx >= CARD_MAX_TAPS {
+            return Err(ProgramError::Custom(ERR_CARD_REPLAY));
+        }
+        (
+            <[u8; 32]>::try_from(&d[8..40]).unwrap(),
+            <[u8; 32]>::try_from(&d[40..72]).unwrap(),
+            d[72],
+            d[73],
+            d[74],
+            <[u8; 32]>::try_from(&d[80..112]).unwrap(),
+            <[u8; 32]>::try_from(&d[112..144]).unwrap(),
+            read_u64_le(&d, 208),
+            <[u8; 32]>::try_from(&d[224..256]).unwrap(),
+            <[u8; 32]>::try_from(&d[256..288]).unwrap(),
+        )
+    };
+    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+
+    let (recip_idx, fee_idx) = if asset_kind == ASSET_NATIVE_SOL {
+        let need = 3 + usize::from(fee > 0);
+        if accounts.len() < need {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        (2usize, if fee > 0 { Some(3usize) } else { None })
+    } else if asset_kind == ASSET_SPL_TOKEN || asset_kind == ASSET_TOKEN_2022 {
+        let need = 6 + usize::from(fee > 0);
+        if accounts.len() < need {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        // C-3 FIX: Strictly enforce exact bound `card_ata`!
+        if !accounts[2].is_writable()
+            || accounts[2].address().as_ref() != card_ata_key
+            || accounts[3].address().as_ref() != mint_key
+            || accounts[4].address().as_ref() != tok_prog_key
+        {
+            return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+        }
+        (5usize, if fee > 0 { Some(6usize) } else { None })
+    } else {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    };
+
+    if !accounts[recip_idx].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if let Some(fi) = fee_idx {
+        if !accounts[fi].is_writable() {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+    }
+
+    let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
+    let recip_key: [u8; 32] = accounts[recip_idx].address().as_ref().try_into().unwrap();
+    let relayer_key: [u8; 32] = if let Some(fi) = fee_idx {
+        accounts[fi].address().as_ref().try_into().unwrap()
+    } else if bind_payer {
+        accounts[0].address().as_ref().try_into().unwrap()
+    } else {
+        [0u8; 32]
+    };
+
+    // 1. Verify tweaked-SHA-256 WOTS+ + Depth-10 Merkle signature (`1,024` taps, bound to `card_id`, `card_pda`, `expiry_slot`!)
+    verify_card_sig(
+        SolSha256,
+        &card_id,
+        &card_pda_key,
+        &wots_root,
+        leaf_idx,
+        expiry_slot,
+        &recip_key,
+        &relayer_key,
+        amount,
+        fee,
+        flags,
+        proof,
+    )
+    .map_err(ProgramError::Custom)?;
+
+    // 2. Atomically advance `next_tap = leaf_idx + 1` + refresh `reclaim_after_slot` BEFORE transfers!
+    {
+        let mut d = accounts[1].try_borrow_mut()?;
+        d[76..78].copy_from_slice(&(leaf_idx + 1).to_le_bytes());
+        if inactivity_slots > 0 {
+            let next_rec = now_slot.saturating_add(inactivity_slots);
+            d[216..224].copy_from_slice(&next_rec.to_le_bytes());
+        }
+    }
+
+    // 3. Execute SOL or SPL/T22 transfers (+ optional permanent tombstone closure `L-3`!)
+    if asset_kind == ASSET_NATIVE_SOL {
+        let min_rent = Rent::get()?.try_minimum_balance(CARD_ACCOUNT_SIZE)?;
+        if amount > 0 {
+            if accounts[recip_idx].address() == accounts[1].address() {
+                return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+            }
+            let (left, right) = accounts.split_at_mut(recip_idx);
+            transfer_native_from_vault(&mut left[1], &mut right[0], amount, min_rent)?;
+        }
+        if let Some(fi) = fee_idx {
+            if accounts[fi].address() == accounts[1].address() {
+                return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+            }
+            let (left, right) = accounts.split_at_mut(fi);
+            transfer_native_from_vault(&mut left[1], &mut right[0], fee, min_rent)?;
+        }
+        if close_card {
+            // N-7 FIX: Require exact SOL balance sweep (no unintended excess SOL swept to merchant!)
+            // and return excess PDA rent above `Rent(16)` to `payer` (`accounts[0]`), symmetric with SPL close!
+            if accounts[1].lamports() != min_rent {
+                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
+            }
+            let (a0, a1) = accounts.split_at_mut(1);
+            tombstone_card_account(&mut a1[0], &mut a0[0])?;
+        }
+    } else {
+        let _bal = read_verified_token_balance(
+            &accounts[2],
+            &tok_prog_key,
+            &mint_key,
+            Some(&card_pda_key),
+            true,
+        )?;
+        let cb = [card_bump];
+        let seeds = [
+            Seed::from(b"audren_crd".as_slice()),
+            Seed::from(card_id.as_slice()),
+            Seed::from(config_hash.as_slice()),
+            Seed::from(cb.as_slice()),
+        ];
+        let signer = [Signer::from(&seeds)];
+        if amount > 0 {
+            if accounts[recip_idx].address() == accounts[2].address() {
+                return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+            }
+            spl_transfer_checked(
+                &accounts[4],
+                &accounts[2],
+                &accounts[3],
+                &accounts[recip_idx],
+                &accounts[1],
+                amount,
+                decimals,
+                &signer,
+            )?;
+        }
+        if let Some(fi) = fee_idx {
+            if accounts[fi].address() == accounts[2].address() {
+                return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+            }
+            spl_transfer_checked(
+                &accounts[4],
+                &accounts[2],
+                &accounts[3],
+                &accounts[fi],
+                &accounts[1],
+                fee,
+                decimals,
+                &signer,
+            )?;
+        }
+        if close_card {
+            let rem = read_verified_token_balance(
+                &accounts[2],
+                &tok_prog_key,
+                &mint_key,
+                Some(&card_pda_key),
+                true,
+            )?;
+            if rem != 0 {
+                return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
+            }
+            t22_harvest_if_withheld(&accounts[4], &accounts[3], &accounts[2])?;
+            spl_close_account(&accounts[4], &accounts[2], &accounts[0], &accounts[1], &signer)?;
+            let (a0, a1) = accounts.split_at_mut(1);
+            tombstone_card_account(&mut a1[0], &mut a0[0])?;
+        }
+    }
+    Ok(())
+}
+
+/// `0x11 CardReclaim` — **Lost-Phone Spending Card Recovery** (Sweeps 100% strictly to `card.reclaim_dest` & tombstones card!):
+/// - `mode == 0` (**Instant 100% Deterministic Stateless Cold-Seed WOTS+ Reclaim**, `N-1` fix!):
+///   - Data (`578 B`): `[0x11, 0, sig(576)]`
+///   - Enforces `dest == card.reclaim_dest` and verifies deterministic WOTS+ sig over immutable `(card_pda, reclaim_dest)`
+///     -> sweeps 100% of remaining balance to `card.reclaim_dest` & tombstones card!
+/// - `mode == 1` (**Permissionless Inactivity Timeout Reclaim**):
+///   - Data (`2 B`): `[0x11, 1]`
+///   - Requires `inactivity_slots > 0 && Clock::slot >= reclaim_after_slot && dest == card.reclaim_dest`!
+///   - Sweeps 100% of remaining balance strictly to `card.reclaim_dest` and tombstones card!
+///
+/// Accounts:
+/// - SOL:     `[payer (signer, wr), card_pda (wr), dest (wr)]` (3)
+/// - SPL/T22: `[payer (signer, wr), card_pda (wr), card_ata (wr), mint (ro, or wr if T22), token_prog (ro), dest_ata (wr)]` (6)
+#[inline(never)]
+pub(crate) fn ix_card_reclaim(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+) -> ProgramResult {
+    if data.len() < 2 || accounts.len() < 3 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !accounts[0].is_writable() || !accounts[1].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[1].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+
+    let mode = data[1];
+    let sig_opt: Option<&[u8]> = match mode {
+        0 => {
+            if data.len() != 2 + CARD_RECLAIM_SIG_LEN {
+                return Err(ProgramError::Custom(ERR_BAD_IX));
+            }
+            Some(&data[2..2 + CARD_RECLAIM_SIG_LEN])
+        }
+        1 => {
+            if data.len() != 2 {
+                return Err(ProgramError::Custom(ERR_BAD_IX));
+            }
+            None
+        }
+        _ => return Err(ProgramError::Custom(ERR_BAD_IX)),
+    };
+
+    let (
+        card_id, asset_kind, decimals, card_bump, mint_key, tok_prog_key,
+        recovery_root, reclaim_dest, inactivity_slots, reclaim_after_slot, card_ata_key, config_hash,
+    ) = {
+        let d = accounts[1].try_borrow()?;
+        if d.len() != CARD_ACCOUNT_SIZE || d[0..8] != MAGIC_CARD {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        (
+            <[u8; 32]>::try_from(&d[8..40]).unwrap(),
+            d[72],
+            d[73],
+            d[74],
+            <[u8; 32]>::try_from(&d[80..112]).unwrap(),
+            <[u8; 32]>::try_from(&d[112..144]).unwrap(),
+            <[u8; 32]>::try_from(&d[144..176]).unwrap(),
+            <[u8; 32]>::try_from(&d[176..208]).unwrap(),
+            read_u64_le(&d, 208),
+            read_u64_le(&d, 216),
+            <[u8; 32]>::try_from(&d[224..256]).unwrap(),
+            <[u8; 32]>::try_from(&d[256..288]).unwrap(),
+        )
+    };
+    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+
+    let dest_idx = if asset_kind == ASSET_NATIVE_SOL {
+        2usize
+    } else if asset_kind == ASSET_SPL_TOKEN || asset_kind == ASSET_TOKEN_2022 {
+        if accounts.len() < 6 {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        // C-3 + N-2 FIX: Strictly enforce exact canonical bound `card_ata`!
+        if !accounts[2].is_writable()
+            || accounts[2].address().as_ref() != card_ata_key
+            || accounts[3].address().as_ref() != mint_key
+            || accounts[4].address().as_ref() != tok_prog_key
+        {
+            return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+        }
+        5usize
+    } else {
+        return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+    };
+
+    if !accounts[dest_idx].is_writable() {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+
+    let now_slot = Clock::get()?.slot;
+    let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
+    let dest_key: [u8; 32] = accounts[dest_idx].address().as_ref().try_into().unwrap();
+    // N-1 FIX: BOTH mode=0 AND mode=1 sweep strictly to immutable `card.reclaim_dest`!
+    if dest_key != reclaim_dest {
+        return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+    }
+    if mode == 0 {
+        verify_card_reclaim_sig(
+            SolSha256,
+            &card_id,
+            &card_pda_key,
+            &recovery_root,
+            &reclaim_dest,
+            sig_opt.unwrap(),
+        )
+        .map_err(ProgramError::Custom)?;
+    } else if inactivity_slots == 0 || now_slot < reclaim_after_slot {
+        return Err(ProgramError::Custom(ERR_CARD_RECLAIM_TOO_EARLY));
+    }
+
+    // Sweep 100% of remaining funds to `reclaim_dest` & permanently tombstone CardAccount (+ close `card_ata` for SPL/T22)!
+    if asset_kind == ASSET_NATIVE_SOL {
+        if accounts[dest_idx].address() == accounts[1].address() {
+            return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+        }
+        let (left, right) = accounts.split_at_mut(dest_idx);
+        tombstone_card_account(&mut left[1], &mut right[0])?;
+    } else {
+        let bal = read_verified_token_balance(
+            &accounts[2],
+            &tok_prog_key,
+            &mint_key,
+            Some(&card_pda_key),
+            true,
+        )?;
+        let cb = [card_bump];
+        let seeds = [
+            Seed::from(b"audren_crd".as_slice()),
+            Seed::from(card_id.as_slice()),
+            Seed::from(config_hash.as_slice()),
+            Seed::from(cb.as_slice()),
+        ];
+        let signer = [Signer::from(&seeds)];
+        if bal > 0 {
+            if accounts[dest_idx].address() == accounts[2].address() {
+                return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
+            }
+            spl_transfer_checked(
+                &accounts[4],
+                &accounts[2],
+                &accounts[3],
+                &accounts[dest_idx],
+                &accounts[1],
+                bal,
+                decimals,
+                &signer,
+            )?;
+        }
+        t22_harvest_if_withheld(&accounts[4], &accounts[3], &accounts[2])?;
+        spl_close_account(&accounts[4], &accounts[2], &accounts[0], &accounts[1], &signer)?;
+        let (a0, a1) = accounts.split_at_mut(1);
+        tombstone_card_account(&mut a1[0], &mut a0[0])?;
+    }
+    Ok(())
+}
+
+/// `0x12 CardSwap` — Instant `1-TX` Post-Quantum WOTS+ Spending Card -> Jupiter / DEX Swap!
+/// Supports up to `64` router accounts via heap-backed `RouterArena` (`< 60k CU` overhead -> `~1.34M CU` free for DEX!).
+///
+/// Accounts:
+/// - `[0]` `payer` (signer, writable)
+/// - `[1]` `card_pda` (writable)
+/// - `[2]` `card_ata` (writable, canonical `card.card_ata_key`)
+/// - `[3]` `dst_ata` (writable, output token account for `(dst_tok_prog, dst_mint)`)
+/// - `[4]` `src_mint` (readonly, or writable if T22 close harvest)
+/// - `[5]` `src_tok_prog` (readonly)
+/// - `[6]` `dst_mint` (readonly)
+/// - `[7]` `dst_tok_prog` (readonly)
+/// - `[8]` `router_prog` (readonly)
+/// - `[9 .. 9 + n_router]` `router_accs` (`1..=64`)
+///
+/// Data (`30 + 896 + router_ix_len`):
+/// - `[0]`       `disc = 0x12`
+/// - `[1]`       `flags` (`bit 0 = close_card`, `bit 1 = bind_payer`)
+/// - `[2..4]`    `leaf_idx: u16` (`card.next_tap <= leaf_idx < 1024`)
+/// - `[4..12]`   `max_in: u64` (`> 0`)
+/// - `[12..20]`  `min_out: u64` (`> 0`)
+/// - `[20..28]`  `expiry_slot: u64` (`Clock::slot <= expiry_slot`)
+/// - `[28..30]`  `router_ix_len: u16`
+/// - `[30..926]` `proof: [u8; 896]`
+/// - `[926..]`   `router_ix_data`
+#[inline(never)]
+pub(crate) fn ix_card_swap(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    data: &[u8],
+    arena_token: ArenaToken,
+) -> ProgramResult {
+    const HDR_LEN: usize = 30 + CARD_PROOF_LEN; // 926 B
+    if data.len() < HDR_LEN || accounts.len() < 10 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[0].is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    if !accounts[0].is_writable()
+        || !accounts[1].is_writable()
+        || !accounts[2].is_writable()
+        || !accounts[3].is_writable()
+    {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    if !accounts[1].owned_by(program_id) {
+        return Err(ProgramError::Custom(ERR_BAD_OWNER));
+    }
+
+    let flags = data[1];
+    if (flags & !0x03) != 0 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    let close_card = (flags & 1) != 0;
+    let bind_payer = (flags & 2) != 0;
+    let leaf_idx = read_u16_le(data, 2);
+    let max_in = read_u64_le(data, 4);
+    let min_out = read_u64_le(data, 12);
+    let expiry_slot = read_u64_le(data, 20);
+    let router_ix_len = read_u16_le(data, 28) as usize;
+    if max_in == 0 || min_out == 0 || data.len() != HDR_LEN + router_ix_len {
+        return Err(ProgramError::Custom(if max_in == 0 || min_out == 0 { ERR_BAD_AMOUNT } else { ERR_BAD_IX }));
+    }
+    let proof = &data[30..HDR_LEN];
+    let router_ix_data = &data[HDR_LEN..];
+
+    let now_slot = Clock::get()?.slot;
+    if now_slot > expiry_slot {
+        return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
+    }
+
+    let n_router = accounts.len() - 9;
+    if n_router == 0 || n_router > MAX_ROUTER_ACCOUNTS {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+
+    let (
+        card_id, wots_root, asset_kind, _decimals, card_bump, mint_key, tok_prog_key,
+        inactivity_slots, card_ata_key, config_hash,
+    ) = {
+        let d = accounts[1].try_borrow()?;
+        if d.len() != CARD_ACCOUNT_SIZE || d[0..8] != MAGIC_CARD {
+            return Err(ProgramError::Custom(ERR_BAD_MAGIC));
+        }
+        let next_tap = read_u16_le(&d, 76);
+        if leaf_idx < next_tap || leaf_idx >= CARD_MAX_TAPS {
+            return Err(ProgramError::Custom(ERR_CARD_REPLAY));
+        }
+        (
+            <[u8; 32]>::try_from(&d[8..40]).unwrap(),
+            <[u8; 32]>::try_from(&d[40..72]).unwrap(),
+            d[72],
+            d[73],
+            d[74],
+            <[u8; 32]>::try_from(&d[80..112]).unwrap(),
+            <[u8; 32]>::try_from(&d[112..144]).unwrap(),
+            read_u64_le(&d, 208),
+            <[u8; 32]>::try_from(&d[224..256]).unwrap(),
+            <[u8; 32]>::try_from(&d[256..288]).unwrap(),
+        )
+    };
+    if asset_kind != ASSET_SPL_TOKEN && asset_kind != ASSET_TOKEN_2022 {
+        return Err(ProgramError::Custom(ERR_BAD_IX));
+    }
+    check_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash, &[card_bump]])?;
+
+    if accounts[2].address().as_ref() != card_ata_key
+        || accounts[4].address().as_ref() != mint_key
+        || accounts[5].address().as_ref() != tok_prog_key
+    {
+        return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+    }
+    let dst_mint_key: [u8; 32] = accounts[6].address().as_ref().try_into().unwrap();
+    let dst_tp_key: [u8; 32] = accounts[7].address().as_ref().try_into().unwrap();
+    if dst_tp_key != SPL_TOKEN_ID && dst_tp_key != TOKEN_2022_ID {
+        return Err(ProgramError::Custom(ERR_BAD_TOKEN_ACC));
+    }
+    let router_id = *accounts[8].address();
+    if &router_id == program_id || router_id == pinocchio_system::ID || accounts[2].address() == accounts[3].address() {
+        return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+    }
+
+    let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
+    let dst_ata_key: [u8; 32] = accounts[3].address().as_ref().try_into().unwrap();
+    let in_pre = read_verified_token_balance(&accounts[2], &tok_prog_key, &mint_key, Some(&card_pda_key), true)?;
+    let dst_owned_by_card = {
+        let d = accounts[3].try_borrow()?;
+        d.len() >= 64 && d[32..64] == card_pda_key
+    };
+    let out_pre = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, dst_owned_by_card)?;
+
+    // Firewall & router account digest (supports up to 64 accounts in heap RouterArena!)
+    let mut r_arena = RouterArena::acquire(arena_token);
+    let rbuf = r_arena.as_buf_mut();
+    for i in 0..n_router {
+        let ra = &accounts[9 + i];
+        let a = ra.address();
+        if ra.is_signer()
+            || a == accounts[0].address()
+            || (a != accounts[1].address() && ra.owned_by(program_id))
+        {
+            return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
+        }
+        if a != accounts[2].address()
+            && a != accounts[3].address()
+            && (ra.owner().as_ref() == SPL_TOKEN_ID || ra.owner().as_ref() == TOKEN_2022_ID)
+        {
+            let rd = ra.try_borrow()?;
+            if rd.len() >= 64 && rd[32..64] == card_pda_key {
+                return Err(ProgramError::Custom(ERR_ESCROW_FIREWALL));
             }
         }
+        rbuf.keys_buf[i * 32..(i + 1) * 32].copy_from_slice(a.as_ref());
+        // `invoke_router_cpi_buf` ALWAYS demotes `card_pda` to readonly-signer in the CPI, so hash exact CPI writability!
+        rbuf.flags_buf[i] = u8::from(ra.is_writable() && a != accounts[1].address());
     }
+    let router_ix_hash = SolSha256.hash_one(router_ix_data);
+    let router_accs_hash = SolSha256.hash_slices(&[&rbuf.keys_buf[..n_router * 32], &rbuf.flags_buf[..n_router]]);
+    let bound_payer: [u8; 32] = if bind_payer {
+        accounts[0].address().as_ref().try_into().unwrap()
+    } else {
+        [0u8; 32]
+    };
+
+    // 1. Verify tweaked-SHA-256 WOTS+ + Depth-10 Merkle swap signature
+    verify_card_swap_sig(
+        SolSha256,
+        &card_id,
+        &card_pda_key,
+        &wots_root,
+        leaf_idx,
+        expiry_slot,
+        &dst_ata_key,
+        router_id.as_ref().try_into().unwrap(),
+        &bound_payer,
+        max_in,
+        min_out,
+        flags,
+        &router_ix_hash,
+        &router_accs_hash,
+        proof,
+    )
+    .map_err(ProgramError::Custom)?;
+
+    // 2. Checks-Effects-Interactions: advance `next_tap` & refresh `reclaim_after_slot` BEFORE CPI!
+    {
+        let mut d = accounts[1].try_borrow_mut()?;
+        d[76..78].copy_from_slice(&(leaf_idx + 1).to_le_bytes());
+        if inactivity_slots > 0 {
+            let next_rec = now_slot.saturating_add(inactivity_slots);
+            d[216..224].copy_from_slice(&next_rec.to_le_bytes());
+        }
+    }
+
+    // 3. CPI into DEX router signed ONLY by `card_pda` (readonly-signer!)
+    let cb = [card_bump];
+    let seeds = [
+        Seed::from(b"audren_crd".as_slice()),
+        Seed::from(card_id.as_slice()),
+        Seed::from(config_hash.as_slice()),
+        Seed::from(cb.as_slice()),
+    ];
+    let signer = [Signer::from(&seeds)];
+    invoke_router_cpi_buf(
+        &router_id,
+        accounts[1].address(),
+        &accounts[9..9 + n_router],
+        router_ix_data,
+        &signer,
+        rbuf,
+    )?;
+
+    // 4. Post-CPI strict custody & slippage checks (blocks Approve/SetAuthority/drain!)
+    let in_post = read_verified_token_balance(&accounts[2], &tok_prog_key, &mint_key, Some(&card_pda_key), true)?;
+    if in_pre.saturating_sub(in_post) > max_in {
+        return Err(ProgramError::Custom(ERR_SLIPPAGE));
+    }
+    let out_post = read_verified_token_balance(&accounts[3], &dst_tp_key, &dst_mint_key, None, dst_owned_by_card)?;
+    let got = out_post.checked_sub(out_pre).ok_or(ProgramError::Custom(ERR_SLIPPAGE))?;
+    if got < min_out {
+        return Err(ProgramError::Custom(ERR_SLIPPAGE));
+    }
+
+    // 5. Optional card closure + permanent tombstone when emptied
     if close_card {
-        // Permanently tombstone `CardState` (prevents InitCard re-creation and historical LMS replay)!
-        let mut cd = accounts[1].try_borrow_mut()?;
-        cd[56..60].copy_from_slice(&LMS_LEAVES.to_le_bytes());
-        cd[72..104].fill(0);
+        if in_post != 0 {
+            return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
+        }
+        t22_harvest_if_withheld(&accounts[5], &accounts[4], &accounts[2])?;
+        spl_close_account(&accounts[5], &accounts[2], &accounts[0], &accounts[1], &signer)?;
+        let (a0, a1) = accounts.split_at_mut(1);
+        tombstone_card_account(&mut a1[0], &mut a0[0])?;
     }
     Ok(())
 }

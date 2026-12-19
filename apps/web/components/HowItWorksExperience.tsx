@@ -54,12 +54,12 @@ export function HowItWorksExperience() {
                 <span>Vault repeat payment</span>
                 <span>
                   {repeatQuote
-                    ? `${repeatQuote} · 13 B encrypted memo`
+                    ? `${repeatQuote} · 44 B encrypted memo`
                     : loading
-                      ? "Loading live quote… · 13 B memo"
+                      ? "Loading live quote… · 44 B memo"
                       : expired
-                        ? "Quote expired · 13 B memo"
-                        : "13 B encrypted memo · live quote"}
+                        ? "Quote expired · 44 B memo"
+                        : "44 B encrypted memo · live quote"}
                 </span>
               </div>
               <div className={s.heroMetaCell}>
@@ -110,7 +110,7 @@ export function HowItWorksExperience() {
                   <li>
                     First payment to a new contact attaches a one-time hybrid PQ setup ({firstQuote ? `${firstQuote} live quote` : "higher one-time rent"}); repeat payments reuse the channel ({repeatQuote ? `${repeatQuote} live quote` : "lower repeat fee"}). Restoring from seed alone without an encrypted backup loses saved outgoing channels, so the next send re-establishes one.
                   </li>
-                  <li>Supports atomic DeFi swaps through 16 shared escrows and offline minimum-balance proofs.</li>
+                  <li>Supports zero-dust DeFi swaps through one-time per-nullifier escrows (~1.33M CU free) and offline minimum-balance proofs.</li>
                 </ul>
               </article>
               <article className={s.ledgerCell}>
@@ -123,10 +123,10 @@ export function HowItWorksExperience() {
                 </p>
                 <ul className={s.dashList}>
                   <li>
-                    Settles in 1 Solana transaction using RFC 8554 LMS_H10 hash signatures (1,024 spends per card) for
+                    Settles in 1 Solana transaction using tweaked-SHA-256 WOTS+ hash signatures (1,024 taps per card, SPL &amp; Token-2022) for
                     the Solana base fee (self-paid) or {cardQuote ? `${cardQuote} (live Gateway quote)` : "a live Gateway quote"}.
                   </li>
-                  <li>Zero pool ledger growth per tap and ~92% compute budget free for 1-TX swaps.</li>
+                  <li>Zero pool ledger growth per tap and ~96% compute budget free (~1.34M CU) for 1-TX swaps.</li>
                   <li>Lost-phone safe: your backup seed sweeps unused card funds straight back into your Vault.</li>
                 </ul>
               </article>
@@ -191,9 +191,9 @@ export function HowItWorksExperience() {
             <div className={s.sectionIntro}>
               <h2>Use Solana DeFi without exposing your main wallet.</h2>
               <p>
-                Audren routes trades through 16 shared escrows into external Solana routers (Jupiter verified end-to-end
-                on Mainnet; DFlow, OKX, Titan, bloXroute, and Kamino provided as SDK integration templates), enforcing
-                your minimum output atomically before shielding proceeds back into a fresh note. The pool does not
+                Audren routes trades through one-time per-nullifier escrows into external Solana routers (Jupiter verified end-to-end;
+                DFlow, OKX, Titan, bloXroute, and Kamino provided as SDK integration templates), enforcing
+                your minimum output atomically before re-shielding proceeds and any partial fill back into an unlinkable note. The pool does not
                 disclose which shielded note funded a trade or owns the output; however, exact amounts, token pairs,
                 adjacent timing, and fee payers can still create side-channel correlation.
               </p>

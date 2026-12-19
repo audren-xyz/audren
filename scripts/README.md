@@ -8,8 +8,8 @@ Repeatable operator runbook for building deterministic Docker sBPFv3 artifacts, 
 |---|---|
 | `scripts/build-sbf.py` | Local sBPFv3 compiler wrapper (`--arch v3`, platform-tools `v1.57`, stack-overflow gate) and `--check-elf <path>` ELF64 header/hash verifier. |
 | `scripts/upgrade-program.sh` | Complete repeatable operator script for Docker verifiable builds (`solana-verify`), cluster upgrades, Program Metadata (`@solana-program/program-metadata@0.11.0`), OtterSec remote attestation (`verify.osec.io`), read-only compliance audits, and GitHub Releases. |
-| `scripts/bootstrap-cluster.mjs` | Idempotent cluster pool & guard initialization (`0x01 InitPool`, `0x0F InitVaultGuard`). |
-| `scripts/live-cluster-e2e.mjs` | Live Devnet/Mainnet end-to-end transaction verification suite. |
+| `scripts/bootstrap-cluster.mjs` | Idempotent Epoch 0 cluster initializer (`0x01 InitMaspEpoch`, `0x0B`/`0x08`/`0x07` initial pages, `0x02 RegisterAssetVault` for Native SOL, USDC, and custom mints). |
+| `scripts/live-cluster-e2e.mjs` | Live Devnet/Mainnet end-to-end transaction verification suite (`0x03`, `0x04` Union/Compact/2-in, X-Wing + 44 B Contact Channel, WOTS+ Spending Card `0x0C`/`0x0F`/`0x11`, optional live Jupiter `0x0D`/`0x0E`, and Mode 3 Permission verification). |
 | `scripts/build-mobile-sdks.sh` | Generates Swift (`packages/swift/`) and Kotlin (`packages/kotlin/`) UniFFI bindings from `audren-ffi`. |
 
 ---

@@ -9,8 +9,8 @@ import h from "./HowScenes.module.css";
 
 const MEMOS = 80;
 const MATCHES: Record<number, { amount: string; source: string }> = {
-  23: { amount: "+500 USDC", source: "repeat channel · 13 B" },
-  58: { amount: "+2 SOL", source: "self deposit · 21 B" },
+  23: { amount: "+500 USDC", source: "repeat channel · 44 B" },
+  58: { amount: "+2 SOL", source: "self backup · 44 B" },
 };
 
 const STEPS = [
@@ -22,7 +22,7 @@ const STEPS = [
   {
     label: "Filter 24-bit tags",
     caption:
-      "Each compact memo starts with a 3-byte (24-bit) view tag, skipping 99.999994% of unrelated memos locally before decryption. First-contact X-Wing capsules are decapsulated separately from KemPages.",
+      "Each compact memo starts with a 3-byte (24-bit) view tag, skipping 99.999994% of unrelated memos locally before decryption. First-contact X-Wing capsules are decapsulated separately from CiphertextPages.",
   },
   {
     label: "Decrypt matches",
@@ -53,7 +53,7 @@ export function ViewTagScanner() {
     <div ref={ref} className={h.scanner}>
       <div className={h.scanGridWrap}>
         <div className={h.scanGridHead}>
-          <span>CompactLedgerPage · 10,240 B · 24-bit view tags</span>
+          <span>CompactMemoPage · 10,240 B · 24-bit view tags</span>
           <span className={h.scanLegend}>
             <span aria-hidden="true" data-kind="skip" /> skipped <span aria-hidden="true" data-kind="hit" />{" "}
             {step >= 3 ? "verified" : "candidate"}

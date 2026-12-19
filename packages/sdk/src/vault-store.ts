@@ -1,33 +1,29 @@
 /**
  * Encrypted Vault Backup (`audren-vault-backup/v1`), Durable Pending Operation Journal,
- * Card One-Time Index Tracker, and Restart Reconciliation.
+ * Monotonic WOTS+ Card Tap Tracker, and Restart Reconciliation.
  *
  * Uses standard Web Crypto (`PBKDF2-SHA256` 210,000 iterations + `AES-256-GCM`) with zero
  * external dependencies — runs identically in browsers and Node 22+.
- *
- * Security boundary:
- * - Your 32-byte recovery seed ALWAYS recovers on-chain Vault + Card funds independently.
- * - This encrypted backup additionally preserves off-chain operational state that cannot be
- *   derived from the chain alone: saved Contact Channels (~86% repeat-fee savings), Card LMS
- *   spend counters (prevents accidental one-time index reuse across restarts), pending multi-tx
- *   operations, settled payment history, and active Proof Permission grants/nonces.
  */
 
+import { CARD_MAX_TAPS } from "./constants.js";
 import type { AudrenGatewayClient } from "./gateway-client.js";
+import { hexToBytes } from "./pda.js";
 import type { SavedContactChannel } from "./planner.js";
-import type { GmaLedgerState } from "./trees.js";
+import { parseCardState, type ImtClient } from "./trees.js";
 
 export const VAULT_BACKUP_VERSION = "audren-vault-backup/v1" as const;
-export const MAX_VAULT_BACKUP_BYTES = 2 * 1024 * 1024; // 2 MiB hard parse limit
+export const MAX_VAULT_BACKUP_BYTES = 2 * 1024 * 1024;
 
 export type PendingOpKind =
   | "deposit"
-  | "transact"
-  | "one_way_payout"
+  | "spend"
   | "card_fund"
   | "card_pay"
-  | "card_sweep"
+  | "card_swap"
+  | "card_reclaim"
   | "swap"
+  | "heavy_defi"
   | "exit";
 
 export type PendingOpStatus =
@@ -48,12 +44,10 @@ export interface PendingOperationRecord {
   amountAtomic: string;
   destination?: string;
   gatewayUrl?: string;
-  /** Proven nullifiers (64-hex each) — if observed in `gma.spentNfs`, settlement is definitively confirmed on-chain! */
-  nullifier0Hex?: string;
   nullifier1Hex?: string;
-  /** For Spending Card operations, the one-time LMS index reserved so restarts never reuse it. */
+  nullifier2Hex?: string;
   cardPda?: string;
-  cardLmsIndex?: number;
+  cardTapIndex?: number;
   status: PendingOpStatus;
   signatures: string[];
   finalSignature?: string;
@@ -75,7 +69,6 @@ export interface SettledPaymentHistoryItem {
   status?: "confirmed" | "submitted";
   slot?: number;
   timestampMs: number;
-  /** Optional portable Mode 1 receipt JSON string that survives spending. */
   receiptJson?: string;
 }
 
@@ -84,11 +77,10 @@ export interface VaultBackupPayload {
   createdAtMs: number;
   seedHex: string;
   contacts: SavedContactChannel[];
-  /** Map from Card PDA (or card nonce string) to next unused RFC 8554 LMS_H10 index (0..1024). */
-  cardNextIndex: Record<string, number>;
+  /** Map from Card PDA to next unused WOTS+ tap index (`0..1024`). */
+  cardNextTap: Record<string, number>;
   pendingOps: PendingOperationRecord[];
   history: SettledPaymentHistoryItem[];
-  /** Optional serialized `WalletPermissionController` / `PermissionProofVerifier` state. */
   permissionsState?: unknown;
 }
 
@@ -137,7 +129,6 @@ async function deriveAesKey(passphrase: string, salt: Uint8Array, iterations: nu
   );
 }
 
-/** Generate a stable URL-safe operation ID suitable for Gateway idempotency and local restart reconciliation. */
 export function createOperationId(prefix = "op"): string {
   const rnd = new Uint8Array(12);
   globalThis.crypto.getRandomValues(rnd);
@@ -146,7 +137,6 @@ export function createOperationId(prefix = "op"): string {
   return `${prefix}_${Date.now().toString(36)}_${hex}`;
 }
 
-/** Encrypt full vault seed + operational metadata into a portable password-protected JSON envelope. */
 export async function encryptVaultBackup(
   payload: Omit<VaultBackupPayload, "version" | "createdAtMs"> & { createdAtMs?: number },
   passphrase: string,
@@ -163,15 +153,13 @@ export async function encryptVaultBackup(
     createdAtMs: payload.createdAtMs ?? Date.now(),
     seedHex: payload.seedHex.toLowerCase(),
     contacts: payload.contacts,
-    cardNextIndex: payload.cardNextIndex,
+    cardNextTap: payload.cardNextTap,
     pendingOps: payload.pendingOps,
     history: payload.history,
     permissionsState: payload.permissionsState,
   };
-  const salt = new Uint8Array(16);
-  const iv = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(salt);
-  globalThis.crypto.getRandomValues(iv);
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveAesKey(passphrase, salt, iterations);
   const plain = new TextEncoder().encode(JSON.stringify(full));
   const ctBuf = await globalThis.crypto.subtle.encrypt(
@@ -190,7 +178,6 @@ export async function encryptVaultBackup(
   };
 }
 
-/** Decrypt and strictly validate an `audren-vault-backup/v1` envelope (rejecting wrong passphrase or tampering). */
 export async function decryptVaultBackup(
   envelopeOrJson: EncryptedVaultBackupEnvelope | string,
   passphrase: string,
@@ -199,7 +186,7 @@ export async function decryptVaultBackup(
   if (typeof envelopeOrJson === "string") {
     const utf8Bytes = new TextEncoder().encode(envelopeOrJson).byteLength;
     if (utf8Bytes > MAX_VAULT_BACKUP_BYTES) {
-      throw new Error(`Backup (${utf8Bytes} UTF-8 bytes) exceeds maximum allowed size (${MAX_VAULT_BACKUP_BYTES} bytes).`);
+      throw new Error(`Backup (${utf8Bytes} B) exceeds maximum allowed size (${MAX_VAULT_BACKUP_BYTES} B).`);
     }
     env = JSON.parse(envelopeOrJson) as EncryptedVaultBackupEnvelope;
   } else {
@@ -242,40 +229,34 @@ export async function decryptVaultBackup(
     createdAtMs: Number(parsed.createdAtMs) || Date.now(),
     seedHex: parsed.seedHex.toLowerCase(),
     contacts: Array.isArray(parsed.contacts) ? parsed.contacts : [],
-    cardNextIndex: parsed.cardNextIndex && typeof parsed.cardNextIndex === "object" ? parsed.cardNextIndex : {},
+    cardNextTap: parsed.cardNextTap && typeof parsed.cardNextTap === "object" ? parsed.cardNextTap : {},
     pendingOps: Array.isArray(parsed.pendingOps) ? parsed.pendingOps : [],
     history: Array.isArray(parsed.history) ? parsed.history : [],
     permissionsState: parsed.permissionsState,
   };
 }
 
-/**
- * Reconcile interrupted/in-flight operations after a browser refresh, crash, or network drop:
- * 1. If a Vault operation's `nullifier0Hex` is present in verified on-chain `gma.spentNfs`, it is
- *    definitively **confirmed on-chain** (never safe to re-submit!).
- * 2. Otherwise, if a `gatewayClient` is supplied and the operation has a Gateway `operationId`,
- *    query `GET /v1/operations/:operationId` to recover signatures/slot/final status cleanly.
- */
 export async function reconcilePendingOperations(
   ops: readonly PendingOperationRecord[],
-  gma: GmaLedgerState,
+  spentNullifiers: ReadonlySet<string> | ImtClient,
   gatewayClient?: Pick<AudrenGatewayClient, "getOperation">,
   nowMs = Date.now(),
 ): Promise<PendingOperationRecord[]> {
+  const isSpent = (hex: string): boolean => {
+    if (spentNullifiers instanceof Set || typeof (spentNullifiers as ReadonlySet<string>).has === "function") {
+      return (spentNullifiers as ReadonlySet<string>).has(hex.toLowerCase());
+    }
+    return (spentNullifiers as ImtClient).contains(hexToBytes(hex));
+  };
+
   const out: PendingOperationRecord[] = [];
   for (const op of ops) {
     if (op.status === "confirmed" || op.status === "cancelled_local") {
       out.push(op);
       continue;
     }
-    const nf0 = op.nullifier0Hex?.toLowerCase();
-    if (nf0 && gma.spentNfs.has(nf0)) {
-      out.push({
-        ...op,
-        status: "confirmed",
-        errorMessage: undefined,
-        updatedAtMs: nowMs,
-      });
+    if (op.nullifier1Hex && isSpent(op.nullifier1Hex)) {
+      out.push({ ...op, status: "confirmed", errorMessage: undefined, updatedAtMs: nowMs });
       continue;
     }
     if (gatewayClient && op.operationId) {
@@ -301,7 +282,7 @@ export async function reconcilePendingOperations(
           continue;
         }
       } catch {
-        // Keep local pending status if gateway is temporarily unreachable; on-chain gMA remains truth.
+        // On-chain IMT state remains authoritative when gateway is unreachable.
       }
     }
     out.push(op);
@@ -309,45 +290,30 @@ export async function reconcilePendingOperations(
   return out;
 }
 
-/**
- * Parse the authoritative on-chain monotonic `next_q` counter (`0..1024`) from a 128-byte
- * `CardState` (`AUDRCARD`) account (`program/src/card.rs`: `next_q: u32` LE at bytes `56..60`).
- * Returns `1024` when the Card has been permanently tombstoned.
- */
-export function parseCardStateNextQ(cardAccountData: Uint8Array): number {
-  if (cardAccountData.length < 60) {
-    throw new RangeError(`CardState account too short: got ${cardAccountData.length} B, expected 128 B`);
-  }
-  const magic = new TextDecoder().decode(cardAccountData.subarray(0, 8));
-  if (magic !== "AUDRCARD") {
-    throw new RangeError(`Invalid CardState magic "${magic}" (expected "AUDRCARD")`);
-  }
-  const dv = new DataView(cardAccountData.buffer, cardAccountData.byteOffset, cardAccountData.byteLength);
-  return dv.getUint32(56, true);
+/** Parse authoritative monotonic `next_tap` (`0..1024`) from `CardAccount` (`AUDRCRD1`) or `1024` for `AUDRCDCL` tombstone. */
+export function parseCardAccountNextTap(cardAccountData: Uint8Array): number {
+  const parsed = parseCardState(cardAccountData);
+  return parsed.tombstone ? CARD_MAX_TAPS : parsed.nextTap;
 }
 
-/**
- * Safely compute the next unused RFC 8554 `LMS_H10` Spending Card index (`0..1023`) from BOTH:
- * - the authoritative on-chain `CardState` (`AUDRCARD`) monotonic `next_q` counter (at bytes `56..60`), OR a numeric `next_q`, AND
- * - any locally reserved index floor from pending/unconfirmed operations (prevents double-signing on restart!).
- */
-export function selectNextSafeCardIndex(
-  cardStateOrNextQ: Uint8Array | number | null,
+/** Safely compute the next monotonic WOTS+ tap index (`0..1023`), NEVER rewinding below `localMinNext`. */
+export function selectNextSafeCardTap(
+  cardStateOrNextTap: Uint8Array | number | null,
   localMinNext = 0,
 ): number {
   const localFloor = Math.max(0, Math.trunc(localMinNext));
-  let onChainNextQ = 0;
-  if (typeof cardStateOrNextQ === "number") {
-    if (!Number.isInteger(cardStateOrNextQ) || cardStateOrNextQ < 0) {
-      throw new RangeError(`Invalid on-chain next_q: ${cardStateOrNextQ}`);
+  let onChainNext = 0;
+  if (typeof cardStateOrNextTap === "number") {
+    if (!Number.isInteger(cardStateOrNextTap) || cardStateOrNextTap < 0) {
+      throw new RangeError(`Invalid on-chain nextTap: ${cardStateOrNextTap}`);
     }
-    onChainNextQ = cardStateOrNextQ;
-  } else if (cardStateOrNextQ instanceof Uint8Array) {
-    onChainNextQ = parseCardStateNextQ(cardStateOrNextQ);
+    onChainNext = cardStateOrNextTap;
+  } else if (cardStateOrNextTap instanceof Uint8Array) {
+    onChainNext = parseCardAccountNextTap(cardStateOrNextTap);
   }
-  const nextQ = Math.max(onChainNextQ, localFloor);
-  if (nextQ >= 1024) {
-    throw new Error("Spending Card exhausted or tombstoned (next_q >= 1,024); sweep and open a fresh Card nonce.");
+  const nextTap = Math.max(onChainNext, localFloor);
+  if (nextTap >= CARD_MAX_TAPS) {
+    throw new Error("Spending Card exhausted or permanently closed (nextTap >= 1,024); reclaim or open a fresh Card.");
   }
-  return nextQ;
+  return nextTap;
 }

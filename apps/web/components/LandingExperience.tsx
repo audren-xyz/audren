@@ -108,7 +108,7 @@ function buildPoolCases(opts: {
   });
   const repeatFeeText = opts.repeatQuote
     ? formatUsdcFee(opts.repeatQuote)
-    : "a compact 13-byte memo with no new handshake storage";
+    : "a compact 44-byte encrypted memo with no new handshake storage";
   const cardFeeText = opts.cardQuote
     ? formatUsdcFee(opts.cardQuote)
     : "base Solana network execution (5,000 lamports + optional priority)";
@@ -148,7 +148,7 @@ function buildPoolCases(opts: {
     tab: "Tap-to-pay (1 TX)",
     stageMeta: "Everyday Spending Card · $5.00 coffee (illustrative)",
     title: "Pay $5 for coffee in one tap.",
-    detail: `Load an Everyday Spending Card once from your private Vault—like moving pocket money onto a prepaid debit card. Each tap signs a post-quantum one-time hash authorization (RFC 8554 LMS_H10, 1,024 positions) in 1 Solana transaction (${cardFeeText}).`,
+    detail: `Load an Everyday Spending Card once from your private Vault—like moving pocket money onto a prepaid debit card. Each tap signs a post-quantum one-time hash authorization (tweaked-SHA-256 WOTS+, 1,024 taps, Classic SPL & Token-2022) in 1 Solana transaction (${cardFeeText}).`,
     steps: [
       { phase: "Load", headline: "$50 USDC", detail: "Funded from Vault" },
       {
@@ -169,12 +169,12 @@ function buildPoolCases(opts: {
   {
     id: "swap",
     tab: "Swap tokens",
-    stageMeta: "Atomic escrow swap · SOL to JitoSOL (SDK / CPI)",
-    title: "Swap through a shared escrow.",
+    stageMeta: "Atomic escrow swap · Private SPL to Private Token-2022",
+    title: "Swap through an isolated escrow.",
     detail:
-      "Set your minimum output. Audren routes your trade through one of 16 shared escrows into Jupiter (verified end-to-end on Mainnet; additional aggregator & Kamino SDK templates available) and shields the proceeds straight back into a fresh private note.",
+      "Set your minimum output. Audren routes your trade through a one-time per-nullifier escrow into Jupiter (~1.33M CU free on 2-TX Heavy DeFi; Token-2022 fee & partial-fill aware) and shields the proceeds straight back into an unlinkable private note.",
     steps: [
-      { phase: "Fund", headline: "Move 1 SOL", detail: "Into shared escrow" },
+      { phase: "Fund", headline: "Move 1 SOL", detail: "Into one-time escrow" },
       { phase: "Trade", headline: "Swap publicly", detail: "Strict min output" },
       { phase: "Return", headline: "Receive JitoSOL", detail: "Fresh private note" },
     ],
@@ -210,10 +210,10 @@ function buildPoolCases(opts: {
     stageMeta: "Offline balance proof · 20 SOL minimum (illustrative)",
     title: "Prove a minimum balance.",
     detail:
-      "Share a scoped post-quantum proof with a venue, trading desk, or app. They verify your minimum against Solana’s live PoolState and SysvarClock directly via RPC (zero Gateway needed)—without connecting your wallet or revealing your exact balance.",
+      "Share a scoped post-quantum proof with a venue, trading desk, or app. They verify your minimum against Solana’s live MaspPool, ImtShard, and SysvarClock directly via RPC (zero Gateway needed)—without connecting your wallet or revealing your exact balance.",
     steps: [
       { phase: "Choose", headline: "At least 20 SOL", detail: "Recipient & expiry bound" },
-      { phase: "Check", headline: "Read Solana", detail: "PoolState & Clock" },
+      { phase: "Check", headline: "Read Solana", detail: "MaspPool & Clock" },
       { phase: "Result", headline: "Minimum met", detail: "0 Solana txs" },
     ],
     resultText:
@@ -579,7 +579,7 @@ export function LandingExperience() {
                   <>
                     Everyday Spending Card taps settle in 1 Solana transaction (5,000 lamports base Solana fee + optional
                     priority/gateway fee). Vault deposits &amp; exits fund compact ledger pages; repeat private transfers
-                    reuse saved 13-byte contact channels to skip first-contact handshake rent (or can be sponsored at 0
+                    reuse saved 44-byte contact channels to skip first-contact handshake rent (or can be sponsored at 0
                     user fee by any Gateway, or self-paid directly in SOL).{" "}
                     <Link href="/faq/#costs">Full fee breakdown</Link>
                   </>
@@ -751,9 +751,9 @@ export function LandingExperience() {
             <div className={styles.sectionIntro}>
               <h2>The trade is public. The new note is private.</h2>
               <p>
-                For swaps and DeFi CPI (Jupiter verified end-to-end on Mainnet; additional aggregator &amp; Kamino
-                integration templates in the SDK), Audren routes tokens through 16 shared escrow accounts and shields
-                the proceeds back into your pool—or swaps small amounts directly from a Spending Card in one
+                For swaps and DeFi CPI (Jupiter verified end-to-end; additional aggregator &amp; Kamino
+                integration templates in the SDK), Audren routes tokens through a one-time per-nullifier escrow and shields
+                the proceeds (plus any partial fill) back into your pool—or swaps small amounts directly from a Spending Card in one
                 transaction.
               </p>
             </div>
@@ -813,7 +813,7 @@ export function LandingExperience() {
             <div>
               <h2>Inspect every line and byte.</h2>
               <p>
-                Audren is open-source Apache-2.0 across its Solana program, browser WebAssembly prover (421 KB, 0 B
+                Audren is open-source Apache-2.0 across its Solana program, browser WebAssembly prover (617 KiB, 0 B
                 setup), four native SDKs (Rust, TypeScript, Swift, Kotlin), and zero-database Gateway.
               </p>
 

@@ -106,7 +106,7 @@ export function getWellKnownTokens(cluster: "mainnet-beta" | "devnet" | "localne
     isToken2022: t.tokenProgram === TOKEN_2022_PROGRAM_ID,
     shortMint: shortMintLabel(t.mint),
     ataSpace: t.tokenProgram === TOKEN_2022_PROGRAM_ID ? 170 : 165,
-    isCardSupported: t.tokenProgram === SPL_TOKEN_PROGRAM_ID,
+    isCardSupported: true,
   }));
 }
 
@@ -379,7 +379,7 @@ export function parseMintAccountData(
     embeddedSymbol: embeddedSymbol || undefined,
     ataSpace,
     unsupportedReason,
-    isCardSupported: !isToken2022 && !unsupportedReason,
+    isCardSupported: !unsupportedReason,
   };
 }
 

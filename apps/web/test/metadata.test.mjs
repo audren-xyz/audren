@@ -9,7 +9,7 @@ const webDir = path.resolve(__dirname, "..");
 const pubDir = path.join(webDir, "public");
 const repoRoot = path.resolve(webDir, "../..");
 
-test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, package versions, and all 22 opcodes / 25 errors", () => {
+test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, package versions, and all 18 opcodes / 36 errors", () => {
   const llms = fs.readFileSync(path.join(pubDir, "llms.txt"), "utf8");
   const llmsFull = fs.readFileSync(path.join(pubDir, "llms-full.txt"), "utf8");
   const sdkPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "packages/sdk/package.json"), "utf8"));
@@ -22,39 +22,38 @@ test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, packa
     ["llms-full.txt", llmsFull],
   ]) {
     assert.match(text, /AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De/, `${name} missing Program ID`);
-    assert.match(text, /ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a/, `${name} missing Pool #0 PDA`);
+    assert.match(text, /CH7EJdXX9hrBkBqCBHFsaswQinEutTQeToddgZdgjNYi/, `${name} missing Epoch 0 MaspPool PDA`);
+    assert.match(text, /FX3LH2bRXi7f33fzs4feWbq7N1r8F6FeYu8eowFbeGHM/, `${name} missing Epoch 0 PoolConfig PDA`);
     assert.ok(text.includes(`@audren-xyz/sdk@${sdkPkg.version}`), `${name} must match packages/sdk version ${sdkPkg.version}`);
     assert.match(text, /https:\/\/gateway\.audren\.xyz/, `${name} missing Mainnet Gateway URL`);
     assert.match(text, /https:\/\/devnet-gateway\.audren\.xyz/, `${name} missing Devnet Gateway URL`);
   }
 
-  // 2. Exact binary digests & verifiable build pins in llms-full.txt
-  assert.match(llmsFull, /ca65d4e21c015a9177b859d5c474004ec4f68592783980c4091eb8cdf23dc072/);
-  assert.match(llmsFull, /a4c22d59c87d652f9f8257f0e932bda14063df7ae3436317fe284934f91eb9d6/);
-  assert.match(llmsFull, /3681140beaefb771737c60e4e77e5b83b68e2823/);
-  assert.match(llmsFull, /d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999/);
+  // 2. Canonical WASM digest present in both llms.txt and llms-full.txt
+  assert.match(llms, /8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c/);
+  assert.match(llmsFull, /8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c/);
 
-  // 3. Every single one of the 22 instructions (0x01..=0x16) appears in llms-full.txt
-  for (let tag = 0x01; tag <= 0x16; tag++) {
+  // 3. Every single one of the 18 instructions (0x01..=0x12) appears in llms-full.txt
+  for (let tag = 0x01; tag <= 0x12; tag++) {
     const hex = `0x${tag.toString(16).toUpperCase().padStart(2, "0")}`;
     assert.ok(llmsFull.includes(`\`${hex}\``), `llms-full.txt missing instruction tag ${hex}`);
   }
 
-  // 4. Every single one of the 25 AudrenError codes from Anchor IDL appears in llms-full.txt
-  assert.equal(idl.errors.length, 25);
+  // 4. Every single one of the 36 AudrenError codes from Anchor IDL appears in llms-full.txt
+  assert.equal(idl.errors.length, 36);
   for (const err of idl.errors) {
     assert.ok(llmsFull.includes(`\`${err.code}\``), `llms-full.txt missing error code ${err.code} (${err.name})`);
     assert.ok(llmsFull.includes(`\`${err.name}\``), `llms-full.txt missing error name ${err.name}`);
   }
 
-  // 5. All 12 canonical PDA seeds & 9 account magics from crates/audren-core appear in llms-full.txt
-  const seeds = [...coreSrc.matchAll(/pub const SEED_[A-Z0-9_]+: &\[u8\] = b"([^"]+)";/g)].map((m) => m[1]);
-  assert.equal(seeds.length, 12);
+  // 5. All 17 canonical PDA seeds & 14 account magics from crates/audren-core appear in llms-full.txt
+  const seeds = [...coreSrc.matchAll(/pub const SEED_[A-Z0-9_]+:\s*&\[u8\]\s*=\s*b"([^"]+)";/g)].map((m) => m[1]);
+  assert.equal(seeds.length, 17);
   for (const seed of seeds) {
     assert.ok(llmsFull.includes(seed), `llms-full.txt missing PDA seed ${seed}`);
   }
-  const magics = [...coreSrc.matchAll(/pub const MAGIC_[A-Z0-9_]+: \[u8; 8\] = \*b"([^"]+)";/g)].map((m) => m[1]);
-  assert.equal(magics.length, 9);
+  const magics = [...coreSrc.matchAll(/pub const MAGIC_[A-Z0-9_]+:\s*\[u8;\s*8\]\s*=\s*\*b"([^"]+)";/g)].map((m) => m[1]);
+  assert.equal(magics.length, 14);
   for (const magic of magics) {
     assert.ok(llmsFull.includes(magic), `llms-full.txt missing account magic ${magic}`);
   }

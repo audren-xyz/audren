@@ -1,7 +1,8 @@
 // Standalone browser Web Worker for Audren SmallWood+GKR (`0 B` proving key).
-const EXPECTED_BYTES = 420792;
-const EXPECTED_SHA256 = "d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999";
-const WASM_URL = "/wasm/audren_prover.wasm?v=d5307228";
+const EXPECTED_BYTES = 632236;
+const EXPECTED_SHA256 = "8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c";
+const DEFAULT_WASM_URL = "/wasm/audren_prover.wasm?v=8b640d4c";
+let wasmUrl = DEFAULT_WASM_URL;
 let ex = null;
 
 async function sha256Hex(buf) {
@@ -11,33 +12,60 @@ async function sha256Hex(buf) {
 
 async function init() {
   if (ex) return ex;
-  const resp = await fetch(WASM_URL);
+  const resp = await fetch(wasmUrl);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching WASM prover`);
   const bytes = new Uint8Array(await resp.arrayBuffer());
-  if (bytes.byteLength !== EXPECTED_BYTES) throw new Error("WASM size mismatch");
+  if (bytes.byteLength !== EXPECTED_BYTES) throw new Error(`WASM size mismatch: got ${bytes.byteLength}, expected ${EXPECTED_BYTES}`);
   const digest = await sha256Hex(bytes);
-  if (digest !== EXPECTED_SHA256) throw new Error("WASM SHA-256 mismatch");
+  if (digest !== EXPECTED_SHA256) throw new Error(`WASM SHA-256 mismatch: got ${digest}`);
   const { instance } = await WebAssembly.instantiate(bytes, {});
   ex = instance.exports;
   return ex;
 }
 
 self.onmessage = async (ev) => {
-  const { id, mode, wire, seed } = ev.data || {};
+  const msg = ev.data || {};
+  if (msg.type === "init") {
+    if (typeof msg.wasmUrl === "string" && msg.wasmUrl.length > 0) {
+      wasmUrl = msg.wasmUrl;
+    }
+    try {
+      await init();
+    } catch {
+      // Deferred to proving call so caller receives a structured error.
+    }
+    return;
+  }
+
+  const { id, type = "prove_spend", suiteId = 1, wire, seed } = msg;
   try {
     const w = await init();
+    const wireBytes = new Uint8Array(wire);
+    const seedBytes = new Uint8Array(seed);
     const mem = new Uint8Array(w.memory.buffer);
-    mem.set(new Uint8Array(seed), w.seed_ptr());
-    mem.set(new Uint8Array(wire), w.witness_ptr());
+    mem.set(seedBytes, w.seed_ptr());
+    mem.set(wireBytes, w.witness_ptr());
+
     const t0 = performance.now();
-    const len = w.prove_joinsplit_wasm(mode ?? 2, wire.byteLength);
+    let len = 0;
+    let pubLen = 128;
+    if (type === "prove_mode3") {
+      len = w.prove_mode3_wasm(suiteId, wireBytes.byteLength);
+      pubLen = 96;
+    } else {
+      len = w.prove_spend_wasm(suiteId, wireBytes.byteLength);
+      pubLen = 128;
+    }
     const proveMs = performance.now() - t0;
-    if (!len) throw new Error("SmallWood+GKR prover returned 0");
+    if (!len) throw new Error(`SmallWood+GKR WASM prover returned 0 (${type}, suite=${suiteId})`);
+
     const post = new Uint8Array(w.memory.buffer);
     const proofBytes = post.slice(w.proof_ptr(), w.proof_ptr() + len);
-    const pubInputsBytes = post.slice(w.pub_out_ptr(), w.pub_out_ptr() + 272);
-    const verified = w.verify_joinsplit_wasm(mode ?? 2, len) === 1;
-    self.postMessage({ id, ok: true, proofBytes, pubInputsBytes, proveMs, verified }, [proofBytes.buffer, pubInputsBytes.buffer]);
+    const pubOutBytes = post.slice(w.pub_out_ptr(), w.pub_out_ptr() + pubLen);
+    self.postMessage(
+      { id, ok: true, proofBytes, pubOutBytes, proveMs },
+      [proofBytes.buffer, pubOutBytes.buffer],
+    );
   } catch (err) {
     self.postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
   }

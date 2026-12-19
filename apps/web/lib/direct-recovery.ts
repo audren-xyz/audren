@@ -1,8 +1,7 @@
 import {
-  createCloseProofBufIx,
-  createCloseTicketIx,
+  ixCloseProofBuf,
+  proofBufPda,
   buildSystemTransferIx,
-  deriveAddressWithSeed,
   type Ed25519Signer,
   type SolanaRpcClient,
 } from "@audren-xyz/sdk";
@@ -32,6 +31,7 @@ export interface PersistedDirectBurner {
   owner: string;
   cluster: DirectClusterId;
   bufferAddress: string;
+  bufferNonce?: string;
   ticketAddress?: string;
   fundingSubmitted: boolean;
   fundingConfirmed: boolean;
@@ -194,7 +194,8 @@ function parseNormalizedRecord(
       pubkey: parsed.pubkey,
       owner: parsed.owner,
       cluster: parsed.cluster === "devnet" ? "devnet" : "mainnet-beta",
-      bufferAddress: parsed.bufferAddress || deriveAddressWithSeed(parsed.pubkey, "aud_sp_0", programId),
+      bufferAddress: parsed.bufferAddress || proofBufPda(programId, parsed.pubkey, BigInt(parsed.bufferNonce ?? "0")).address,
+      ...(parsed.bufferNonce ? { bufferNonce: parsed.bufferNonce } : {}),
       ...(parsed.ticketAddress ? { ticketAddress: parsed.ticketAddress } : {}),
       fundingSubmitted: parsed.fundingSubmitted ?? defaultFundingSubmitted,
       fundingConfirmed: parsed.fundingConfirmed ?? false,
@@ -503,7 +504,8 @@ export function mergeDirectBurnerPostBroadcast(
     pubkey: pk,
     owner: record.owner,
     cluster: record.cluster,
-    bufferAddress: record.bufferAddress || cur?.bufferAddress || deriveAddressWithSeed(pk, "aud_sp_0", programId),
+    bufferAddress: record.bufferAddress || cur?.bufferAddress || proofBufPda(programId, pk, BigInt(record.bufferNonce ?? cur?.bufferNonce ?? "0")).address,
+    ...(record.bufferNonce || cur?.bufferNonce ? { bufferNonce: record.bufferNonce || cur?.bufferNonce } : {}),
     ...(record.ticketAddress || cur?.ticketAddress ? { ticketAddress: record.ticketAddress || cur?.ticketAddress } : {}),
     fundingSubmitted: true,
     fundingConfirmed: Boolean(cur?.fundingConfirmed || record.fundingConfirmed),
@@ -742,6 +744,7 @@ export async function reclaimDirectBurnerOnChain(params: {
   burnerSigner: Ed25519Signer;
   dst: string;
   bufferAddress: string;
+  bufferNonce?: string | bigint;
   ticketAddress?: string;
   programId: string;
 }): Promise<{
@@ -752,9 +755,9 @@ export async function reclaimDirectBurnerOnChain(params: {
   bufferOpen: boolean;
   ticketOpen: boolean;
 }> {
-  const { rpc, burnerSigner, dst, bufferAddress, ticketAddress, programId: pid } = params;
+  const { rpc, burnerSigner, dst, bufferAddress, bufferNonce, ticketAddress, programId: pid } = params;
   let closedBuffer = false;
-  let closedTicket = false;
+  const closedTicket = false;
   let sweptLamports = 0n;
 
   const bufInfo = await rpc.getAccountInfo(bufferAddress, "confirmed");
@@ -762,33 +765,16 @@ export async function reclaimDirectBurnerOnChain(params: {
     const preBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
     if (preBal < 6_000n) {
       throw new Error(
-        `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open 36 KB proof buffer (~0.0932 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full ~0.094 SOL.`,
+        `Temporary session key ${burnerSigner.publicKey} has 0 SOL to pay the ~0.00001 SOL transaction fee needed to close its open proof buffer (~0.04 SOL refundable rent). Send 0.001 SOL to ${burnerSigner.publicKey}, then click "Recover SOL & close buffer" to reclaim the full balance.`,
       );
     }
+    const nonce = typeof bufferNonce === "bigint" ? bufferNonce : BigInt(bufferNonce ?? "0");
     await rpc.sendAndConfirmV1({
       feePayer: burnerSigner,
-      instructions: [createCloseProofBufIx(burnerSigner.publicKey, bufferAddress, pid)],
+      instructions: [ixCloseProofBuf({ authority: burnerSigner.publicKey, nonce, programId: pid })],
       config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
     });
     closedBuffer = true;
-  }
-
-  if (ticketAddress) {
-    const tktInfo = await rpc.getAccountInfo(ticketAddress, "confirmed");
-    if (tktInfo !== null && tktInfo.owner === pid) {
-      const preTktBal = await rpc.getBalance(burnerSigner.publicKey, "confirmed");
-      if (preTktBal < 6_000n) {
-        throw new Error(
-          `Temporary session key ${burnerSigner.publicKey} needs ~0.00001 SOL to close its open verification ticket. Send 0.001 SOL to ${burnerSigner.publicKey} and retry recovery.`,
-        );
-      }
-      await rpc.sendAndConfirmV1({
-        feePayer: burnerSigner,
-        instructions: [createCloseTicketIx(burnerSigner.publicKey, ticketAddress, burnerSigner.publicKey, pid)],
-        config: { computeUnitLimit: 30_000, priorityFeeLamports: 1_000n },
-      });
-      closedTicket = true;
-    }
   }
 
   const rem = await rpc.getBalance(burnerSigner.publicKey, "confirmed");

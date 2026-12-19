@@ -4,13 +4,13 @@
     "name": "audren",
     "version": "1.0.0",
     "spec": "0.1.0",
-    "description": "Audren \u2014 Post-Quantum Zero-Indexer gMA-Native Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Note: variable-length instructions use raw unprefixed wire encoding (exceeding Anchor's 1,000 B default Borsh buffer); use @audren-xyz/sdk builders or audren-cpi for instruction encoding."
+    "description": "Audren \u2014 Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders."
   },
   "instructions": [
     {
-      "name": "initPool",
+      "name": "initMaspEpoch",
       "docs": [
-        "Initialize singleton PoolState (8,384 B, TREE_DEPTH=31, IMT_DEPTH=30, zero-crank)."
+        "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
       ],
       "discriminator": [
         1
@@ -22,7 +22,98 @@
           "writable": true
         },
         {
-          "name": "pool",
+          "name": "maspPool",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "rootHist",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "poolConfig",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "authGate",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "epoch",
+          "type": "u32"
+        },
+        {
+          "name": "poolBump",
+          "type": "u8"
+        },
+        {
+          "name": "histBump",
+          "type": "u8"
+        },
+        {
+          "name": "cfgBump",
+          "type": "u8"
+        },
+        {
+          "name": "allowCompactSuite",
+          "type": "u8"
+        },
+        {
+          "name": "timelockDelaySlots",
+          "type": "u64"
+        },
+        {
+          "name": "guardian",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "registerAssetVault",
+      "docs": [
+        "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
+      ],
+      "discriminator": [
+        2
+      ],
+      "accounts": [
+        {
+          "name": "payerOrAuthority",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "maspPool",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "poolConfig",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "assetVault",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "vaultAuth",
           "signer": false,
           "writable": true
         },
@@ -32,15 +123,60 @@
           "writable": false
         }
       ],
-      "args": []
+      "args": [
+        {
+          "name": "epoch",
+          "type": "u32"
+        },
+        {
+          "name": "assetKind",
+          "type": "u8"
+        },
+        {
+          "name": "vaultBump",
+          "type": "u8"
+        },
+        {
+          "name": "vaBump",
+          "type": "u8"
+        },
+        {
+          "name": "vataBump",
+          "type": "u8"
+        },
+        {
+          "name": "guardEnabled",
+          "type": "u8"
+        },
+        {
+          "name": "allowFreezable",
+          "type": "u8"
+        },
+        {
+          "name": "minDeposit",
+          "type": "u64"
+        },
+        {
+          "name": "guardMaxOutflow",
+          "type": "u64"
+        },
+        {
+          "name": "guardMaxSingle",
+          "type": "u64"
+        },
+        {
+          "name": "guardWindowSlots",
+          "type": "u64"
+        }
+      ]
     },
     {
-      "name": "deposit",
+      "name": "depositMasp",
       "docs": [
-        "1-TX shielded deposit (classic SPL, native SOL, or Token-2022 TransferChecked+Hook) appending 54 B record to CompactLedgerPage. Raw trailing bytes carry optional dynMask(8) if DYNAMIC_MEMO and optional xwingCt(1120) if HAS_KEM (use @audren-xyz/sdk builders; raw trailing sections are unprefixed, not Borsh Vec<u8>)."
+        "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 44 B SelfBackup (`CompactMemoPage`) / 1,155 B Hybrid X-Wing stealth mail (`CiphertextPage`)."
       ],
       "discriminator": [
-        2
+        3
       ],
       "accounts": [
         {
@@ -49,32 +185,27 @@
           "writable": true
         },
         {
-          "name": "pool",
+          "name": "maspPool",
           "signer": false,
           "writable": true
         },
         {
-          "name": "srcAtaOrSys",
+          "name": "rootHist",
           "signer": false,
           "writable": true
         },
         {
-          "name": "mint",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "vaultAta",
+          "name": "poolConfig",
           "signer": false,
           "writable": true
         },
         {
-          "name": "tokenProgram",
+          "name": "assetVault",
           "signer": false,
-          "writable": false
+          "writable": true
         },
         {
-          "name": "ledgerPageCur",
+          "name": "vaultAuth",
           "signer": false,
           "writable": true
         },
@@ -82,6 +213,11 @@
           "name": "systemProgram",
           "signer": false,
           "writable": false
+        },
+        {
+          "name": "leafPage",
+          "signer": false,
+          "writable": true
         }
       ],
       "args": [
@@ -90,7 +226,11 @@
           "type": "u8"
         },
         {
-          "name": "stealthPk",
+          "name": "grossAmount",
+          "type": "u64"
+        },
+        {
+          "name": "ownerPk",
           "type": {
             "array": [
               "u8",
@@ -99,40 +239,27 @@
           }
         },
         {
-          "name": "blind4",
+          "name": "rho",
           "type": {
             "array": [
               "u8",
-              16
+              32
             ]
           }
         },
         {
-          "name": "amount",
-          "type": "u64"
-        },
-        {
-          "name": "memo21",
-          "type": {
-            "array": [
-              "u8",
-              21
-            ]
-          }
-        },
-        {
-          "name": "optionalRawTail",
+          "name": "optionalMemos",
           "type": "bytes"
         }
       ]
     },
     {
-      "name": "openPage",
+      "name": "spendMasp",
       "docs": [
-        "Permissionless page pre-opener unlocked at >=75% page occupancy so rollover never spikes user rent."
+        "Unified 1-in/2-out (SUITE_1IN_UNION zero-conjecture default or opt-in SUITE_1IN_COMPACT) & 2-in/2-out (SUITE_2IN_COMPACT) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent) and Dual-Ring RootHistory unwind."
       ],
       "discriminator": [
-        3
+        4
       ],
       "accounts": [
         {
@@ -141,206 +268,22 @@
           "writable": true
         },
         {
-          "name": "pool",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "curPage",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "nextPage",
+          "name": "maspPool",
           "signer": false,
           "writable": true
         },
         {
-          "name": "systemProgram",
-          "signer": false,
-          "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "pageKind",
-          "type": "u8"
-        },
-        {
-          "name": "targetSeq",
-          "type": "u32"
-        }
-      ]
-    },
-    {
-      "name": "initOrResetBuf",
-      "docs": [
-        "Reset or initialize a reusable pooled 36 KB ProofBuffer (0 B ongoing rent) with optional fused chunk0."
-      ],
-      "discriminator": [
-        4
-      ],
-      "accounts": [
-        {
-          "name": "owner",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "proofBuffer",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": [
-        {
-          "name": "totalLen",
-          "type": "u32"
-        },
-        {
-          "name": "sessionId",
-          "type": "u32"
-        },
-        {
-          "name": "chunkIdx",
-          "type": "u8"
-        },
-        {
-          "name": "chunk0",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "writeChunk",
-      "docs": [
-        "Upload a chunk of a SmallWood+GKR proof (+ optional X-Wing CTs) into a pooled ProofBuffer."
-      ],
-      "discriminator": [
-        5
-      ],
-      "accounts": [
-        {
-          "name": "owner",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "proofBuffer",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": [
-        {
-          "name": "sessionId",
-          "type": "u32"
-        },
-        {
-          "name": "chunkIdx",
-          "type": "u8"
-        },
-        {
-          "name": "offset",
-          "type": "u32"
-        },
-        {
-          "name": "chunk",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "initCommittedBuf",
-      "docs": [
-        "Initialize a parallel out-of-order CommittedProofBuffer bound to SHA-256 chunk hashes (`totalLen(4) | nChunks(1) | hashes(n*32) | raw chunk0`)."
-      ],
-      "discriminator": [
-        6
-      ],
-      "accounts": [
-        {
-          "name": "owner",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "committedBuffer",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": [
-        {
-          "name": "totalLen",
-          "type": "u32"
-        },
-        {
-          "name": "chunkCount",
-          "type": "u8"
-        },
-        {
-          "name": "chunkHashesAndChunk0",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "writeCommittedChunk",
-      "docs": [
-        "Upload any chunk in parallel verified against its precommitted SHA-256 digest (raw unprefixed bytes)."
-      ],
-      "discriminator": [
-        7
-      ],
-      "accounts": [
-        {
-          "name": "owner",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "committedBuffer",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": [
-        {
-          "name": "chunkIndex",
-          "type": "u8"
-        },
-        {
-          "name": "offset",
-          "type": "u32"
-        },
-        {
-          "name": "chunk",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "verifyAndMintTicket",
-      "docs": [
-        "Fused tail-chunk + SmallWood+GKR (TREE_DEPTH=31) verification minting a short-lived VerifiedTicket PDA (~1.07M CU). Raw trailing bytes carry optional auxLen(u16 if VERIFY_FLAG_HAS_AUX) followed by optional tailOff(u32)+tail."
-      ],
-      "discriminator": [
-        8
-      ],
-      "accounts": [
-        {
-          "name": "owner",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "proofBuffer",
+          "name": "rootHist",
           "signer": false,
           "writable": true
         },
         {
-          "name": "ticket",
+          "name": "poolConfig",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "imtShard1",
           "signer": false,
           "writable": true
         },
@@ -352,19 +295,23 @@
       ],
       "args": [
         {
-          "name": "modeFlags",
+          "name": "suiteId",
           "type": "u8"
         },
         {
-          "name": "nonce",
-          "type": "u64"
-        },
-        {
-          "name": "ticketBump",
+          "name": "flags",
           "type": "u8"
         },
         {
-          "name": "authExec",
+          "name": "extFlags",
+          "type": "u8"
+        },
+        {
+          "name": "proofInlineLen",
+          "type": "u16"
+        },
+        {
+          "name": "nf1",
           "type": {
             "array": [
               "u8",
@@ -373,51 +320,46 @@
           }
         },
         {
-          "name": "pubInputs",
-          "type": {
-            "array": [
-              "u8",
-              272
-            ]
-          }
+          "name": "imtWit1Len",
+          "type": "u16"
         },
         {
-          "name": "optionalAuxAndTail",
+          "name": "variablePayload",
           "type": "bytes"
         }
       ]
     },
     {
-      "name": "transact",
+      "name": "execViaEscrowMasp",
       "docs": [
-        "Settle a VerifiedTicket private transfer: Depth-30 IMT nullifier updates, Depth-31 CM append, CompactLedgerPage + optional KemPage. Memos slice is exact `nOut * 13` raw bytes followed by 2 * 1,040 B IMT witnesses."
+        "Zero-dust private-to-private cross-asset DeFi swap via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, and mandatory ephemeral dynamic cold-recovery memos."
       ],
       "discriminator": [
-        9
+        5
       ],
       "accounts": [
         {
-          "name": "executor",
+          "name": "payer",
           "signer": true,
           "writable": true
         },
         {
-          "name": "pool",
+          "name": "maspPool",
           "signer": false,
           "writable": true
         },
         {
-          "name": "ticket",
+          "name": "rootHist",
           "signer": false,
           "writable": true
         },
         {
-          "name": "ticketOwner",
+          "name": "poolConfig",
           "signer": false,
           "writable": true
         },
         {
-          "name": "ledgerPageCur",
+          "name": "imtShard1",
           "signer": false,
           "writable": true
         },
@@ -425,133 +367,54 @@
           "name": "systemProgram",
           "signer": false,
           "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "nOut",
-          "type": "u8"
         },
         {
-          "name": "nKem",
-          "type": "u8"
-        },
-        {
-          "name": "flags",
-          "type": "u8"
-        },
-        {
-          "name": "memosAndImtWitnesses",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "execViaEscrow",
-      "docs": [
-        "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Conditional accounts precede routerProgram in exact order: optional ledgerPageNext (flags2 NEXT_LEDGER), optional proofBuffer + kemPageCur + optional kemPageNext (flags OUT_KEM_CAPSULE / flags2 NEXT_KEM), optional inHookAccounts (inHookCount), optional outHookAccounts (outHookCount), followed by routerProgram and >=1 remaining routerAccounts (program minimum 22 accounts total). routerIxLen(u16) precedes raw routerIxData."
-      ],
-      "discriminator": [
-        10
-      ],
-      "accounts": [
-        {
-          "name": "executor",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "pool",
+          "name": "srcVault",
           "signer": false,
           "writable": true
         },
         {
-          "name": "ticket",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "ticketOwner",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "vaultAuth",
+          "name": "srcVaultAuth",
           "signer": false,
           "writable": false
         },
         {
-          "name": "escrow",
+          "name": "srcVaultAta",
           "signer": false,
           "writable": true
         },
         {
-          "name": "vaultIn",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "escrowIn",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "mintIn",
+          "name": "srcMint",
           "signer": false,
           "writable": false
         },
         {
-          "name": "tokenProgIn",
+          "name": "srcTokenProg",
           "signer": false,
           "writable": false
         },
         {
-          "name": "vaultOutOrDst",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "escrowOut",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "mintOut",
+          "name": "escrowAuth",
           "signer": false,
           "writable": false
         },
         {
-          "name": "tokenProgOut",
+          "name": "escrowSrcAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "escrowDstAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "dstMint",
           "signer": false,
           "writable": false
         },
         {
-          "name": "feeAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "guardIn",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "unwrapPda",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "solSink",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "ledgerPageCur",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "systemProgram",
+          "name": "dstTokenProg",
           "signer": false,
           "writable": false
         },
@@ -563,11 +426,7 @@
       ],
       "args": [
         {
-          "name": "shard",
-          "type": "u8"
-        },
-        {
-          "name": "escrowBump",
+          "name": "suiteId",
           "type": "u8"
         },
         {
@@ -575,164 +434,67 @@
           "type": "u8"
         },
         {
-          "name": "flags2",
+          "name": "reserved",
           "type": "u8"
         },
         {
-          "name": "inHookCount",
+          "name": "escrowBump",
           "type": "u8"
         },
         {
-          "name": "outHookCount",
+          "name": "nRouter",
           "type": "u8"
         },
         {
-          "name": "header183",
-          "type": {
-            "array": [
-              "u8",
-              183
-            ]
-          }
+          "name": "swapInAmount",
+          "type": "u64"
         },
         {
-          "name": "imtWitness0",
-          "type": {
-            "array": [
-              "u8",
-              1040
-            ]
-          }
+          "name": "relayerFee",
+          "type": "u64"
         },
         {
-          "name": "imtWitness1",
-          "type": {
-            "array": [
-              "u8",
-              1040
-            ]
-          }
+          "name": "minOut",
+          "type": "u64"
         },
         {
           "name": "routerIxLen",
           "type": "u16"
         },
         {
-          "name": "routerIxData",
+          "name": "proofInlineLen",
+          "type": "u16"
+        },
+        {
+          "name": "targetSeq",
+          "type": "u32"
+        },
+        {
+          "name": "nf1",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "imtWit1Len",
+          "type": "u16"
+        },
+        {
+          "name": "variablePayload",
           "type": "bytes"
         }
       ]
     },
     {
-      "name": "exit",
+      "name": "registerStealthDir",
       "docs": [
-        "Fused SmallWood+GKR verify + Depth-30 IMT + VaultGuard + SPL/Native-SOL Unwrap/Token-2022 Hook withdrawal with optional Gateway fee (`EXIT_FLAG_HAS_FEE=0x08`). Raw trailing bytes carry optional tailOff(u32)+tail."
+        "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses."
       ],
       "discriminator": [
-        11
-      ],
-      "accounts": [
-        {
-          "name": "payer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "pool",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "proofBuffer",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "vaultAuth",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "vaultAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "mint",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "destination",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "tokenProgram",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "vaultGuard",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "ledgerPageCur",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "systemProgram",
-          "signer": false,
-          "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "modeFlags",
-          "type": "u8"
-        },
-        {
-          "name": "pubInputs",
-          "type": {
-            "array": [
-              "u8",
-              272
-            ]
-          }
-        },
-        {
-          "name": "imtWitness0",
-          "type": {
-            "array": [
-              "u8",
-              1040
-            ]
-          }
-        },
-        {
-          "name": "imtWitness1",
-          "type": {
-            "array": [
-              "u8",
-              1040
-            ]
-          }
-        },
-        {
-          "name": "optionalTailOffAndBytes",
-          "type": "bytes"
-        }
-      ]
-    },
-    {
-      "name": "closeProofBuf",
-      "docs": [
-        "Reclaim 100% rent from an idle ProofBuffer or CommittedProofBuffer directly back to owner."
-      ],
-      "discriminator": [
-        12
+        6
       ],
       "accounts": [
         {
@@ -741,56 +503,7 @@
           "writable": true
         },
         {
-          "name": "proofBuffer",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": []
-    },
-    {
-      "name": "closeTicket",
-      "docs": [
-        "Reclaim rent from an unconsumed or expired VerifiedTicket PDA."
-      ],
-      "discriminator": [
-        13
-      ],
-      "accounts": [
-        {
-          "name": "caller",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "ticket",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "ticketOwner",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": []
-    },
-    {
-      "name": "registerKemKey",
-      "docs": [
-        "Idempotently anchor a 1,216 B X-Wing public key on-chain for compact aud1... addresses."
-      ],
-      "discriminator": [
-        14
-      ],
-      "accounts": [
-        {
-          "name": "payer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "kemKeyRegistry",
+          "name": "stealthDir",
           "signer": false,
           "writable": true
         },
@@ -801,6 +514,23 @@
         }
       ],
       "args": [
+        {
+          "name": "kemMode",
+          "type": "u8"
+        },
+        {
+          "name": "bump",
+          "type": "u8"
+        },
+        {
+          "name": "ownerPk",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
         {
           "name": "xwingPk",
           "type": {
@@ -813,26 +543,26 @@
       ]
     },
     {
-      "name": "initVaultGuard",
+      "name": "initCiphertextPage",
       "docs": [
-        "Authority-gated initialization of per-mint VaultGuard withdrawal circuit-breaker limits."
+        "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,155 B Hybrid X-Wing first-contact stealth mails."
       ],
       "discriminator": [
-        15
+        7
       ],
       "accounts": [
         {
-          "name": "authority",
+          "name": "payer",
           "signer": true,
           "writable": true
         },
         {
-          "name": "pool",
+          "name": "poolConfig",
           "signer": false,
-          "writable": true
+          "writable": false
         },
         {
-          "name": "vaultGuard",
+          "name": "ctPage",
           "signer": false,
           "writable": true
         },
@@ -844,27 +574,620 @@
       ],
       "args": [
         {
-          "name": "mint",
-          "type": "pubkey"
+          "name": "epoch",
+          "type": "u32"
         },
         {
-          "name": "maxSingleTx",
-          "type": "u64"
+          "name": "pageId",
+          "type": "u32"
         },
         {
-          "name": "windowCap",
-          "type": "u64"
-        },
-        {
-          "name": "guardBump",
+          "name": "bump",
           "type": "u8"
         }
       ]
     },
     {
-      "name": "setPaused",
+      "name": "initCompactMemoPage",
       "docs": [
-        "Escalation-only pause (OPEN=0 -> PAUSE_SOFT=1 -> PAUSE_HARD_FREEZE=2) or authority timelocked unpause."
+        "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 \u00d7 44 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags)."
+      ],
+      "discriminator": [
+        8
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "poolConfig",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "memoPage",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "epoch",
+          "type": "u32"
+        },
+        {
+          "name": "pageId",
+          "type": "u32"
+        },
+        {
+          "name": "bump",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "writeProofChunk",
+      "docs": [
+        "Upload <= 10,240 B chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (auto-resized up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund)."
+      ],
+      "discriminator": [
+        9
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "proofBuf",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "nonce",
+          "type": "u64"
+        },
+        {
+          "name": "bump",
+          "type": "u8"
+        },
+        {
+          "name": "offset",
+          "type": "u16"
+        },
+        {
+          "name": "totalLen",
+          "type": "u16"
+        },
+        {
+          "name": "chunk",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "closeProofBuf",
+      "docs": [
+        "Reclaim 100% rent from an unused `ProofBuf` PDA directly back to its authority."
+      ],
+      "discriminator": [
+        10
+      ],
+      "accounts": [
+        {
+          "name": "authority",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "proofBuf",
+          "signer": false,
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "initLeafPage",
+      "docs": [
+        "Idempotently initialize sequential 8,256 B `LeafPage` PDA storing 256 canonical 32 B note commitments for zero-indexer `getMultipleAccounts` reconstruction."
+      ],
+      "discriminator": [
+        11
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "leafPage",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "epoch",
+          "type": "u32"
+        },
+        {
+          "name": "pageId",
+          "type": "u32"
+        },
+        {
+          "name": "bump",
+          "type": "u8"
+        }
+      ]
+    },
+    {
+      "name": "initSpendingCard",
+      "docs": [
+        "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key and atomic canonical `cardAta` PDA creation."
+      ],
+      "discriminator": [
+        12
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "cardPda",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "assetKind",
+          "type": "u8"
+        },
+        {
+          "name": "cardBump",
+          "type": "u8"
+        },
+        {
+          "name": "allowFreezable",
+          "type": "u8"
+        },
+        {
+          "name": "cardAtaBump",
+          "type": "u8"
+        },
+        {
+          "name": "cardId",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "wotsRoot",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "recoveryRoot",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "reclaimDest",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "inactivitySlots",
+          "type": "u64"
+        }
+      ]
+    },
+    {
+      "name": "openDefiEscrow",
+      "docs": [
+        "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle."
+      ],
+      "discriminator": [
+        13
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "maspPool",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "rootHist",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "poolConfig",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "imtShard1",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "systemProgram",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "ticketPda",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcVault",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcVaultAuth",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "srcVaultAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcMint",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "srcTokenProg",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "escrowAuth",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "escrowSrcAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "escrowDstAta",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "dstVault",
+          "signer": false,
+          "writable": false
+        }
+      ],
+      "args": [
+        {
+          "name": "suiteId",
+          "type": "u8"
+        },
+        {
+          "name": "flags",
+          "type": "u8"
+        },
+        {
+          "name": "ticketBump",
+          "type": "u8"
+        },
+        {
+          "name": "escrowBump",
+          "type": "u8"
+        },
+        {
+          "name": "nRouter",
+          "type": "u8"
+        },
+        {
+          "name": "targetSeq",
+          "type": "u32"
+        },
+        {
+          "name": "swapInAmount",
+          "type": "u64"
+        },
+        {
+          "name": "relayerFee",
+          "type": "u64"
+        },
+        {
+          "name": "minOut",
+          "type": "u64"
+        },
+        {
+          "name": "expirySlot",
+          "type": "u64"
+        },
+        {
+          "name": "proofInlineLen",
+          "type": "u16"
+        },
+        {
+          "name": "imtWit1Len",
+          "type": "u16"
+        },
+        {
+          "name": "nf1",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "routerProg",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "routerIxHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "routerAccsHash",
+          "type": {
+            "array": [
+              "u8",
+              32
+            ]
+          }
+        },
+        {
+          "name": "defiRecBundle",
+          "type": {
+            "array": [
+              "u8",
+              146
+            ]
+          }
+        },
+        {
+          "name": "variablePayload",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "settleDefiEscrow",
+      "docs": [
+        "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry."
+      ],
+      "discriminator": [
+        14
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "maspPool",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "rootHist",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "poolConfig",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "ticketPda",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcVault",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcVaultAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "srcMint",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "srcTokenProg",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "escrowAuth",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "escrowSrcAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "escrowDstAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "dstVault",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "dstVaultAta",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "dstMint",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "dstTokenProg",
+          "signer": false,
+          "writable": false
+        },
+        {
+          "name": "leafPage1",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "memoPage1",
+          "signer": false,
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "mode",
+          "type": "u8"
+        },
+        {
+          "name": "optionalFlagsAndRouterIx",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "cardPay",
+      "docs": [
+        "1-TX (~1.3 KB wire, ~48\u201357k CU, $0 per-tap nullifier rent) post-quantum WOTS+ Spending Card payment with monotonic skip-forward (`next_tap <= leaf_idx < 1024`), slot expiry, and optional permanent 16 B tombstone closure."
+      ],
+      "discriminator": [
+        15
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "cardPda",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "recipientOrCardAta",
+          "signer": false,
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "flags",
+          "type": "u8"
+        },
+        {
+          "name": "leafIdx",
+          "type": "u16"
+        },
+        {
+          "name": "amount",
+          "type": "u64"
+        },
+        {
+          "name": "fee",
+          "type": "u64"
+        },
+        {
+          "name": "expirySlot",
+          "type": "u64"
+        },
+        {
+          "name": "proof",
+          "type": {
+            "array": [
+              "u8",
+              896
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "name": "adminControl",
+      "docs": [
+        "Timelocked governance & emergency pause control: action 0 instant pause/tighten (guardian capped at PAUSE_SOFT preserving full public exits); action 1 schedule timelock; action 2 execute within [eta, eta+24h]; action 3 accept 2-step authority; action 4 authority-only cancel."
       ],
       "discriminator": [
         16
@@ -876,34 +1199,7 @@
           "writable": true
         },
         {
-          "name": "pool",
-          "signer": false,
-          "writable": true
-        }
-      ],
-      "args": [
-        {
-          "name": "newState",
-          "type": "u8"
-        }
-      ]
-    },
-    {
-      "name": "updatePool",
-      "docs": [
-        "2-step authority transfer (auto-revoking guardian), guardian management, VaultGuard adjustment (action 5 appends writable vaultGuard account at index 2), selective timelock, or guarded renounce."
-      ],
-      "discriminator": [
-        17
-      ],
-      "accounts": [
-        {
-          "name": "signer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "pool",
+          "name": "poolConfig",
           "signer": false,
           "writable": true
         }
@@ -914,15 +1210,55 @@
           "type": "u8"
         },
         {
+          "name": "epoch",
+          "type": "u32"
+        },
+        {
           "name": "payload",
           "type": "bytes"
         }
       ]
     },
     {
-      "name": "initCard",
+      "name": "cardReclaim",
       "docs": [
-        "Create a 128 B Everyday Spending Card PDA bound to an RFC 8554 LMS_H10 root and 2-step emergency recovery hash."
+        "Lost-phone Spending Card recovery sweeping 100% strictly to immutable `card.reclaim_dest` and writing permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ reclaim; mode=1 permissionless inactivity timeout reclaim."
+      ],
+      "discriminator": [
+        17
+      ],
+      "accounts": [
+        {
+          "name": "payer",
+          "signer": true,
+          "writable": true
+        },
+        {
+          "name": "cardPda",
+          "signer": false,
+          "writable": true
+        },
+        {
+          "name": "destOrCardAta",
+          "signer": false,
+          "writable": true
+        }
+      ],
+      "args": [
+        {
+          "name": "mode",
+          "type": "u8"
+        },
+        {
+          "name": "optionalColdSig576",
+          "type": "bytes"
+        }
+      ]
+    },
+    {
+      "name": "cardSwap",
+      "docs": [
+        "1-TX post-quantum WOTS+ Spending Card DEX swap (`<= 64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for Jupiter/Kamino) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure."
       ],
       "discriminator": [
         18
@@ -934,62 +1270,7 @@
           "writable": true
         },
         {
-          "name": "cardState",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "systemProgram",
-          "signer": false,
-          "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "lmsRoot",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "lmsI",
-          "type": {
-            "array": [
-              "u8",
-              16
-            ]
-          }
-        },
-        {
-          "name": "recoveryHash",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "name": "cardPay",
-      "docs": [
-        "1-TX post-quantum everyday SPL payment verified with RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 (89k\u2013114k CU, 0 B LedgerPage)."
-      ],
-      "discriminator": [
-        19
-      ],
-      "accounts": [
-        {
-          "name": "payer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "cardState",
+          "name": "cardPda",
           "signer": false,
           "writable": true
         },
@@ -1004,62 +1285,22 @@
           "writable": true
         },
         {
-          "name": "tokenProgram",
+          "name": "srcMint",
           "signer": false,
           "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "q",
-          "type": "u32"
         },
         {
-          "name": "amount",
-          "type": "u64"
-        },
-        {
-          "name": "lmsSig",
-          "type": {
-            "array": [
-              "u8",
-              2496
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "name": "cardSwap",
-      "docs": [
-        "1-TX post-quantum DeFi CPI swap from a Spending Card (102k\u2013116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage). Requires >=1 remaining routerAccounts after routerProgram (program minimum 7 accounts total)."
-      ],
-      "discriminator": [
-        20
-      ],
-      "accounts": [
-        {
-          "name": "payer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "cardState",
+          "name": "srcTokenProg",
           "signer": false,
-          "writable": true
+          "writable": false
         },
         {
-          "name": "inAta",
+          "name": "dstMint",
           "signer": false,
-          "writable": true
+          "writable": false
         },
         {
-          "name": "outAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "tokenProgram",
+          "name": "dstTokenProg",
           "signer": false,
           "writable": false
         },
@@ -1071,11 +1312,15 @@
       ],
       "args": [
         {
-          "name": "q",
-          "type": "u32"
+          "name": "flags",
+          "type": "u8"
         },
         {
-          "name": "amountIn",
+          "name": "leafIdx",
+          "type": "u16"
+        },
+        {
+          "name": "maxIn",
           "type": "u64"
         },
         {
@@ -1083,15 +1328,19 @@
           "type": "u64"
         },
         {
+          "name": "expirySlot",
+          "type": "u64"
+        },
+        {
           "name": "routerIxLen",
           "type": "u16"
         },
         {
-          "name": "lmsSig",
+          "name": "proof",
           "type": {
             "array": [
               "u8",
-              2496
+              896
             ]
           }
         },
@@ -1100,283 +1349,180 @@
           "type": "bytes"
         }
       ]
-    },
-    {
-      "name": "cardSweepClose",
-      "docs": [
-        "Sweep remaining SPL Spending Card tokens back into Vault (54 B CompactLedgerPage). When closeCard=1, closes cardAta for rent refund and permanently tombstones CardState (next_q=LMS_LEAVES, rec_hash=0) to prevent LMS replay."
-      ],
-      "discriminator": [
-        21
-      ],
-      "accounts": [
-        {
-          "name": "payer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "cardState",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "cardAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "pool",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "vaultAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "tokenProgram",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "rentDestination",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "ledgerPageCur",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "systemProgram",
-          "signer": false,
-          "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "q",
-          "type": "u32"
-        },
-        {
-          "name": "closeCard",
-          "type": "u8"
-        },
-        {
-          "name": "flags",
-          "type": "u8"
-        },
-        {
-          "name": "stealthPk",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "blind4",
-          "type": {
-            "array": [
-              "u8",
-              16
-            ]
-          }
-        },
-        {
-          "name": "memo21",
-          "type": {
-            "array": [
-              "u8",
-              21
-            ]
-          }
-        },
-        {
-          "name": "lmsSig",
-          "type": {
-            "array": [
-              "u8",
-              2496
-            ]
-          }
-        }
-      ]
-    },
-    {
-      "name": "emergencySweepCard",
-      "docs": [
-        "2-step lost-phone recovery sweeping SPL Card tokens + closed cardAta rent back to owner's Vault with on-chain rec_sweep-encrypted memos in CompactLedgerPage and permanent CardState tombstone (allowed under PAUSE_SOFT)."
-      ],
-      "discriminator": [
-        22
-      ],
-      "accounts": [
-        {
-          "name": "relayer",
-          "signer": true,
-          "writable": true
-        },
-        {
-          "name": "cardState",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "cardAta",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "pool",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "vaultTok",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "vaultWsol",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "tokenProgram",
-          "signer": false,
-          "writable": false
-        },
-        {
-          "name": "ledgerPageCur",
-          "signer": false,
-          "writable": true
-        },
-        {
-          "name": "systemProgram",
-          "signer": false,
-          "writable": false
-        }
-      ],
-      "args": [
-        {
-          "name": "closeCard",
-          "type": "u8"
-        },
-        {
-          "name": "flags",
-          "type": "u8"
-        },
-        {
-          "name": "relayerTip",
-          "type": "u64"
-        },
-        {
-          "name": "ownerSpendPk",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        },
-        {
-          "name": "preimage",
-          "type": {
-            "array": [
-              "u8",
-              32
-            ]
-          }
-        }
-      ]
     }
   ],
   "accounts": [
     {
-      "name": "PoolState",
+      "name": "PoolConfig",
       "discriminator": [
         65,
         85,
         68,
         82,
-        80,
-        79,
-        79,
-        76
+        67,
+        70,
+        71,
+        49
       ]
     },
     {
-      "name": "CompactLedgerPage",
+      "name": "ImtShard",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        73,
+        77,
+        51,
+        48
+      ]
+    },
+    {
+      "name": "MaspPool",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        77,
+        83,
+        80,
+        49
+      ]
+    },
+    {
+      "name": "RootHistory",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        72,
+        83,
+        84,
+        49
+      ]
+    },
+    {
+      "name": "LeafPage",
       "discriminator": [
         65,
         85,
         68,
         82,
         76,
-        69,
-        68,
-        71
+        70,
+        80,
+        49
       ]
     },
     {
-      "name": "KemPage",
+      "name": "NullifierPage",
       "discriminator": [
         65,
         85,
         68,
         82,
-        75,
+        78,
+        70,
+        80,
+        49
+      ]
+    },
+    {
+      "name": "CompactMemoPage",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        77,
         69,
         77,
-        80
+        49
       ]
     },
     {
-      "name": "VaultGuard",
-      "discriminator": [
-        65,
-        85,
-        68,
-        82,
-        71,
-        82,
-        68,
-        48
-      ]
-    },
-    {
-      "name": "KemKeyRegistry",
-      "discriminator": [
-        65,
-        85,
-        68,
-        82,
-        75,
-        82,
-        69,
-        71
-      ]
-    },
-    {
-      "name": "CardState",
+      "name": "CiphertextPage",
       "discriminator": [
         65,
         85,
         68,
         82,
         67,
-        65,
-        82,
-        68
+        84,
+        80,
+        49
       ]
     },
     {
-      "name": "ProofBuffer",
+      "name": "StealthDir",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        83,
+        68,
+        82,
+        49
+      ]
+    },
+    {
+      "name": "AssetVault",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        86,
+        76,
+        84,
+        49
+      ]
+    },
+    {
+      "name": "CardAccount",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        67,
+        82,
+        68,
+        49
+      ]
+    },
+    {
+      "name": "CardTombstone",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        67,
+        68,
+        67,
+        76
+      ]
+    },
+    {
+      "name": "DefiTicket",
+      "discriminator": [
+        65,
+        85,
+        68,
+        82,
+        84,
+        75,
+        84,
+        49
+      ]
+    },
+    {
+      "name": "ProofBuf",
       "discriminator": [
         65,
         85,
@@ -1384,42 +1530,16 @@
         82,
         80,
         66,
-        85,
-        70
-      ]
-    },
-    {
-      "name": "CommittedProofBuffer",
-      "discriminator": [
-        65,
-        85,
-        68,
-        82,
-        67,
-        66,
-        85,
-        70
-      ]
-    },
-    {
-      "name": "VerifiedTicket",
-      "discriminator": [
-        65,
-        85,
-        68,
-        82,
-        84,
-        67,
-        75,
-        84
+        70,
+        49
       ]
     }
   ],
   "types": [
     {
-      "name": "PoolState",
+      "name": "PoolConfig",
       "docs": [
-        "Singleton Audren pool: Depth-31 CM frontier, Depth-30 IMT frontier, 192-root history, governance & page counters."
+        "Governance, pause level, compact-suite toggle, timelock state, and sequential active memo/ciphertext page cursors."
       ],
       "type": {
         "kind": "struct",
@@ -1429,7 +1549,7 @@
             "type": {
               "array": [
                 "u8",
-                8376
+                248
               ]
             }
           }
@@ -1437,9 +1557,9 @@
       }
     },
     {
-      "name": "CompactLedgerPage",
+      "name": "ImtShard",
       "docs": [
-        "Sequential 10,240 B zero-indexer gMA ledger page holding framed 54 B Deposit / 111-201 B Transact / 65 B Exit records."
+        "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."
       ],
       "type": {
         "kind": "struct",
@@ -1449,7 +1569,7 @@
             "type": {
               "array": [
                 "u8",
-                10232
+                1048
               ]
             }
           }
@@ -1457,9 +1577,9 @@
       }
     },
     {
-      "name": "KemPage",
+      "name": "MaspPool",
       "docs": [
-        "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B KEM entries (9 B header + 1,120 B X-Wing ciphertext, 1,131 B framed; 9/page)."
+        "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."
       ],
       "type": {
         "kind": "struct",
@@ -1469,7 +1589,7 @@
             "type": {
               "array": [
                 "u8",
-                10232
+                8424
               ]
             }
           }
@@ -1477,9 +1597,209 @@
       }
     },
     {
-      "name": "VaultGuard",
+      "name": "RootHistory",
       "docs": [
-        "Per-mint withdrawal circuit breaker (max_single_tx + fixed 150-slot window cap)."
+        "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                10040
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "LeafPage",
+      "docs": [
+        "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                8248
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "NullifierPage",
+      "docs": [
+        "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                8248
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "CompactMemoPage",
+      "docs": [
+        "Sequential 128-entry encrypted memo page storing 44 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                8248
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "CiphertextPage",
+      "docs": [
+        "Sequential encrypted stealth mailbox page storing 1,155 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                9592
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "StealthDir",
+      "docs": [
+        "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                1288
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "AssetVault",
+      "docs": [
+        "Per-asset custody metadata and optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling)."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                216
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "CardAccount",
+      "docs": [
+        "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                280
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "CardTombstone",
+      "docs": [
+        "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                8
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "DefiTicket",
+      "docs": [
+        "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."
+      ],
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "body",
+            "type": {
+              "array": [
+                "u8",
+                472
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "name": "ProofBuf",
+      "docs": [
+        "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."
       ],
       "type": {
         "kind": "struct",
@@ -1495,233 +1815,188 @@
           }
         ]
       }
-    },
-    {
-      "name": "KemKeyRegistry",
-      "docs": [
-        "Idempotent on-chain anchor mapping SHA256(DOM_KEM_ID || xwing_pk) -> 1,216 B X-Wing public key."
-      ],
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "body",
-            "type": {
-              "array": [
-                "u8",
-                1216
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "name": "CardState",
-      "docs": [
-        "Everyday 1-TX Spending Card state (RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."
-      ],
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "body",
-            "type": {
-              "array": [
-                "u8",
-                120
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "name": "ProofBuffer",
-      "docs": [
-        "Reusable pooled SmallWood+GKR proof upload buffer (48 B header + payload; standard pooled size 36,048 B, supports any allocation >= 48 + payload_len)."
-      ],
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "body",
-            "type": {
-              "array": [
-                "u8",
-                36040
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "name": "CommittedProofBuffer",
-      "docs": [
-        "Parallel out-of-order proof buffer with up to 12 precommitted SHA-256 chunk hashes."
-      ],
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "body",
-            "type": {
-              "array": [
-                "u8",
-                36424
-              ]
-            }
-          }
-        ]
-      }
-    },
-    {
-      "name": "VerifiedTicket",
-      "docs": [
-        "Short-lived (<=300-slot) verified SmallWood+GKR ticket consumed atomically by 0x09 Transact or 0x0A ExecViaEscrow."
-      ],
-      "type": {
-        "kind": "struct",
-        "fields": [
-          {
-            "name": "body",
-            "type": {
-              "array": [
-                "u8",
-                352
-              ]
-            }
-          }
-        ]
-      }
     }
   ],
   "errors": [
     {
-      "code": 7000,
-      "name": "InvalidInstruction",
-      "msg": "InvalidInstruction"
+      "code": 7101,
+      "name": "BadInstruction",
+      "msg": "BadInstruction"
     },
     {
-      "code": 7001,
-      "name": "Unauthorized",
-      "msg": "Unauthorized"
+      "code": 7102,
+      "name": "BadOwner",
+      "msg": "BadOwner"
     },
     {
-      "code": 7002,
-      "name": "InvalidAccountOrData",
-      "msg": "InvalidAccountOrData"
+      "code": 7103,
+      "name": "BadPda",
+      "msg": "BadPda"
     },
     {
-      "code": 7010,
-      "name": "InvalidPublicInputs",
-      "msg": "InvalidPublicInputs"
+      "code": 7104,
+      "name": "BadMagic",
+      "msg": "BadMagic"
     },
     {
-      "code": 7011,
-      "name": "ProofVerifyFailed",
-      "msg": "ProofVerifyFailed"
+      "code": 7105,
+      "name": "EpochFull",
+      "msg": "EpochFull"
     },
     {
-      "code": 7020,
-      "name": "RootNotFound",
-      "msg": "RootNotFound"
+      "code": 7106,
+      "name": "BadHistory",
+      "msg": "BadHistory"
     },
     {
-      "code": 7021,
-      "name": "NullifierAlreadySpent",
-      "msg": "NullifierAlreadySpent"
+      "code": 7109,
+      "name": "DoubleSpend",
+      "msg": "DoubleSpend"
     },
     {
-      "code": 7022,
-      "name": "InvalidImtWitness",
-      "msg": "InvalidImtWitness"
+      "code": 7110,
+      "name": "BadNote",
+      "msg": "BadNote"
     },
     {
-      "code": 7023,
-      "name": "TreeFull",
-      "msg": "TreeFull"
+      "code": 7111,
+      "name": "BadAmount",
+      "msg": "BadAmount"
     },
     {
-      "code": 7030,
-      "name": "InvalidTicket",
-      "msg": "InvalidTicket"
+      "code": 7112,
+      "name": "BadRecipient",
+      "msg": "BadRecipient"
     },
     {
-      "code": 7031,
+      "code": 7113,
+      "name": "InsufficientVault",
+      "msg": "InsufficientVault"
+    },
+    {
+      "code": 7114,
+      "name": "BadProofLen",
+      "msg": "BadProofLen"
+    },
+    {
+      "code": 7115,
+      "name": "BadSuite",
+      "msg": "BadSuite"
+    },
+    {
+      "code": 7119,
+      "name": "BadTokenAccount",
+      "msg": "BadTokenAccount"
+    },
+    {
+      "code": 7120,
+      "name": "ForbiddenToken2022Ext",
+      "msg": "ForbiddenToken2022Ext"
+    },
+    {
+      "code": 7121,
+      "name": "UnderCredit",
+      "msg": "UnderCredit"
+    },
+    {
+      "code": 7122,
+      "name": "OutflowCapExceeded",
+      "msg": "OutflowCapExceeded"
+    },
+    {
+      "code": 7124,
+      "name": "SlippageExceeded",
+      "msg": "SlippageExceeded"
+    },
+    {
+      "code": 7125,
+      "name": "EscrowFirewall",
+      "msg": "EscrowFirewall"
+    },
+    {
+      "code": 7126,
+      "name": "MemoPageFull",
+      "msg": "MemoPageFull"
+    },
+    {
+      "code": 7127,
+      "name": "PartialFillDisallowed",
+      "msg": "PartialFillDisallowed"
+    },
+    {
+      "code": 7130,
+      "name": "ValueOverflow",
+      "msg": "ValueOverflow"
+    },
+    {
+      "code": 7131,
+      "name": "RelayerMismatch",
+      "msg": "RelayerMismatch"
+    },
+    {
+      "code": 7132,
+      "name": "FreezableMint",
+      "msg": "FreezableMint"
+    },
+    {
+      "code": 7133,
+      "name": "EpochMismatch",
+      "msg": "EpochMismatch"
+    },
+    {
+      "code": 7134,
+      "name": "BadLeafPage",
+      "msg": "BadLeafPage"
+    },
+    {
+      "code": 7135,
+      "name": "CardReplay",
+      "msg": "CardReplay"
+    },
+    {
+      "code": 7136,
       "name": "TicketExpired",
       "msg": "TicketExpired"
     },
     {
-      "code": 7032,
-      "name": "ChunkHashMismatch",
-      "msg": "ChunkHashMismatch"
+      "code": 7137,
+      "name": "Unauthorized",
+      "msg": "Unauthorized"
     },
     {
-      "code": 7033,
-      "name": "ChunkDuplicate",
-      "msg": "ChunkDuplicate"
-    },
-    {
-      "code": 7034,
-      "name": "ContextHashMismatch",
-      "msg": "ContextHashMismatch"
-    },
-    {
-      "code": 7035,
-      "name": "SlippageOrDustViolation",
-      "msg": "SlippageOrDustViolation"
-    },
-    {
-      "code": 7036,
-      "name": "UnsupportedMintOrAliasing",
-      "msg": "UnsupportedMintOrAliasing"
-    },
-    {
-      "code": 7037,
-      "name": "VaultGuardRequiredOrExceeded",
-      "msg": "VaultGuardRequiredOrExceeded"
-    },
-    {
-      "code": 7038,
-      "name": "PageRolloverAccountRequired",
-      "msg": "PageRolloverAccountRequired"
-    },
-    {
-      "code": 7039,
-      "name": "PageNotReadyToPreopen",
-      "msg": "PageNotReadyToPreopen"
-    },
-    {
-      "code": 7040,
+      "code": 7138,
       "name": "PoolPaused",
       "msg": "PoolPaused"
     },
     {
-      "code": 7041,
+      "code": 7139,
       "name": "TimelockNotReady",
       "msg": "TimelockNotReady"
     },
     {
-      "code": 7042,
-      "name": "ActiveGuardsBlockRenounce",
-      "msg": "ActiveGuardsBlockRenounce"
+      "code": 7140,
+      "name": "SuiteDisabled",
+      "msg": "SuiteDisabled"
     },
     {
-      "code": 7045,
-      "name": "InvalidLmsSignature",
-      "msg": "InvalidLmsSignature"
+      "code": 7141,
+      "name": "BadImtWitness",
+      "msg": "BadImtWitness"
     },
     {
-      "code": 7046,
-      "name": "LmsIndexReplayed",
-      "msg": "LmsIndexReplayed"
+      "code": 7142,
+      "name": "BadMemoPage",
+      "msg": "BadMemoPage"
     },
     {
-      "code": 7047,
-      "name": "InvalidRecoveryPreimage",
-      "msg": "InvalidRecoveryPreimage"
+      "code": 7143,
+      "name": "CardReclaimTooEarly",
+      "msg": "CardReclaimTooEarly"
+    },
+    {
+      "code": 7144,
+      "name": "TimelockExpired",
+      "msg": "TimelockExpired"
     }
   ]
 }

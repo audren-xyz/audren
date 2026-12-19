@@ -9,16 +9,16 @@
     "version": "1.0.0",
     "origin": "audren-core",
     "docs": [
-      "Audren \u2014 Clean-Slate Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
-      "PROTOCOL_VERSION = 1 | TREE_DEPTH = 31 | IMT_DEPTH = 30 | SmallWood+GKR + RFC 8554 LMS_H10."
+      "Audren \u2014 Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
+      "PROTOCOL_VERSION = 1 | O(1) 889M-Note MASP Forest | 256-Shard Depth-30 IMT | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card."
     ],
     "accounts": [
       {
         "kind": "accountNode",
-        "name": "poolState",
-        "size": 8384,
+        "name": "poolConfig",
+        "size": 256,
         "docs": [
-          "Singleton Audren pool: Depth-31 CM frontier, Depth-30 IMT frontier, 192-root history, governance & page counters."
+          "Governance, pause level, compact-suite toggle, timelock state, and sequential active memo/ciphertext page cursors."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -41,7 +41,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPOOL"
+                "data": "AUDRCFG1"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -57,7 +57,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 8376
+                  "value": 248
                 }
               }
             }
@@ -79,7 +79,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRPOOL"
+                "data": "AUDRCFG1"
               }
             }
           }
@@ -87,10 +87,10 @@
       },
       {
         "kind": "accountNode",
-        "name": "compactLedgerPage",
-        "size": 10240,
+        "name": "imtShard",
+        "size": 1056,
         "docs": [
-          "Sequential 10,240 B zero-indexer gMA ledger page holding framed 54 B Deposit / 111-201 B Transact / 65 B Exit records."
+          "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -113,7 +113,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRLEDG"
+                "data": "AUDRIM30"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -129,7 +129,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 10232
+                  "value": 1048
                 }
               }
             }
@@ -151,7 +151,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRLEDG"
+                "data": "AUDRIM30"
               }
             }
           }
@@ -159,10 +159,10 @@
       },
       {
         "kind": "accountNode",
-        "name": "kemPage",
-        "size": 10240,
+        "name": "maspPool",
+        "size": 8432,
         "docs": [
-          "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B KEM entries (9 B header + 1,120 B X-Wing ciphertext, 1,131 B framed; 9/page)."
+          "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -185,7 +185,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRKEMP"
+                "data": "AUDRMSP1"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -201,7 +201,7 @@
                 },
                 "count": {
                   "kind": "fixedCountNode",
-                  "value": 10232
+                  "value": 8424
                 }
               }
             }
@@ -223,7 +223,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRKEMP"
+                "data": "AUDRMSP1"
               }
             }
           }
@@ -231,10 +231,730 @@
       },
       {
         "kind": "accountNode",
-        "name": "vaultGuard",
+        "name": "rootHistory",
+        "size": 10048,
+        "docs": [
+          "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRHST1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 10040
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRHST1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "leafPage",
+        "size": 8256,
+        "docs": [
+          "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRLFP1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8248
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRLFP1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "nullifierPage",
+        "size": 8256,
+        "docs": [
+          "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRNFP1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8248
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRNFP1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "compactMemoPage",
+        "size": 8256,
+        "docs": [
+          "Sequential 128-entry encrypted memo page storing 44 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRMEM1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8248
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRMEM1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "ciphertextPage",
+        "size": 9600,
+        "docs": [
+          "Sequential encrypted stealth mailbox page storing 1,155 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCTP1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 9592
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCTP1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "stealthDir",
+        "size": 1296,
+        "docs": [
+          "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRSDR1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 1288
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRSDR1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "assetVault",
+        "size": 224,
+        "docs": [
+          "Per-asset custody metadata and optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling)."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRVLT1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 216
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRVLT1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "cardAccount",
+        "size": 288,
+        "docs": [
+          "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCRD1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 280
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCRD1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "cardTombstone",
+        "size": 16,
+        "docs": [
+          "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCDCL"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRCDCL"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "defiTicket",
+        "size": 480,
+        "docs": [
+          "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."
+        ],
+        "data": {
+          "kind": "structTypeNode",
+          "fields": [
+            {
+              "kind": "structFieldTypeNode",
+              "name": "magic",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 8
+                }
+              },
+              "defaultValue": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRTKT1"
+              },
+              "defaultValueStrategy": "omitted"
+            },
+            {
+              "kind": "structFieldTypeNode",
+              "name": "body",
+              "type": {
+                "kind": "arrayTypeNode",
+                "item": {
+                  "kind": "numberTypeNode",
+                  "format": "u8",
+                  "endian": "le"
+                },
+                "count": {
+                  "kind": "fixedCountNode",
+                  "value": 472
+                }
+              }
+            }
+          ]
+        },
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "fixedSizeTypeNode",
+                "size": 8,
+                "type": {
+                  "kind": "bytesTypeNode"
+                }
+              },
+              "value": {
+                "kind": "bytesValueNode",
+                "encoding": "utf8",
+                "data": "AUDRTKT1"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "accountNode",
+        "name": "proofBuf",
         "size": 48,
         "docs": [
-          "Per-mint withdrawal circuit breaker (max_single_tx + fixed 150-slot window cap)."
+          "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -257,7 +977,7 @@
               "defaultValue": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRGRD0"
+                "data": "AUDRPBF1"
               },
               "defaultValueStrategy": "omitted"
             },
@@ -295,367 +1015,7 @@
               "value": {
                 "kind": "bytesValueNode",
                 "encoding": "utf8",
-                "data": "AUDRGRD0"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "accountNode",
-        "name": "kemKeyRegistry",
-        "size": 1224,
-        "docs": [
-          "Idempotent on-chain anchor mapping SHA256(DOM_KEM_ID || xwing_pk) -> 1,216 B X-Wing public key."
-        ],
-        "data": {
-          "kind": "structTypeNode",
-          "fields": [
-            {
-              "kind": "structFieldTypeNode",
-              "name": "magic",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 8
-                }
-              },
-              "defaultValue": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRKREG"
-              },
-              "defaultValueStrategy": "omitted"
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "body",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 1216
-                }
-              }
-            }
-          ]
-        },
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              },
-              "value": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRKREG"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "accountNode",
-        "name": "cardState",
-        "size": 128,
-        "docs": [
-          "Everyday 1-TX Spending Card state (RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."
-        ],
-        "data": {
-          "kind": "structTypeNode",
-          "fields": [
-            {
-              "kind": "structFieldTypeNode",
-              "name": "magic",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 8
-                }
-              },
-              "defaultValue": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRCARD"
-              },
-              "defaultValueStrategy": "omitted"
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "body",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 120
-                }
-              }
-            }
-          ]
-        },
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              },
-              "value": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRCARD"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "accountNode",
-        "name": "proofBuffer",
-        "size": 36048,
-        "docs": [
-          "Reusable pooled SmallWood+GKR proof upload buffer (48 B header + payload; standard pooled size 36,048 B, supports any allocation >= 48 + payload_len)."
-        ],
-        "data": {
-          "kind": "structTypeNode",
-          "fields": [
-            {
-              "kind": "structFieldTypeNode",
-              "name": "magic",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 8
-                }
-              },
-              "defaultValue": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRPBUF"
-              },
-              "defaultValueStrategy": "omitted"
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "body",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 36040
-                }
-              }
-            }
-          ]
-        },
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              },
-              "value": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRPBUF"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "accountNode",
-        "name": "committedProofBuffer",
-        "size": 36432,
-        "docs": [
-          "Parallel out-of-order proof buffer with up to 12 precommitted SHA-256 chunk hashes."
-        ],
-        "data": {
-          "kind": "structTypeNode",
-          "fields": [
-            {
-              "kind": "structFieldTypeNode",
-              "name": "magic",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 8
-                }
-              },
-              "defaultValue": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRCBUF"
-              },
-              "defaultValueStrategy": "omitted"
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "body",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 36424
-                }
-              }
-            }
-          ]
-        },
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              },
-              "value": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRCBUF"
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "accountNode",
-        "name": "verifiedTicket",
-        "size": 360,
-        "docs": [
-          "Short-lived (<=300-slot) verified SmallWood+GKR ticket consumed atomically by 0x09 Transact or 0x0A ExecViaEscrow."
-        ],
-        "data": {
-          "kind": "structTypeNode",
-          "fields": [
-            {
-              "kind": "structFieldTypeNode",
-              "name": "magic",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 8
-                }
-              },
-              "defaultValue": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRTCKT"
-              },
-              "defaultValueStrategy": "omitted"
-            },
-            {
-              "kind": "structFieldTypeNode",
-              "name": "body",
-              "type": {
-                "kind": "arrayTypeNode",
-                "item": {
-                  "kind": "numberTypeNode",
-                  "format": "u8",
-                  "endian": "le"
-                },
-                "count": {
-                  "kind": "fixedCountNode",
-                  "value": 352
-                }
-              }
-            }
-          ]
-        },
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "fixedSizeTypeNode",
-                "size": 8,
-                "type": {
-                  "kind": "bytesTypeNode"
-                }
-              },
-              "value": {
-                "kind": "bytesValueNode",
-                "encoding": "utf8",
-                "data": "AUDRTCKT"
+                "data": "AUDRPBF1"
               }
             }
           }
@@ -665,9 +1025,9 @@
     "instructions": [
       {
         "kind": "instructionNode",
-        "name": "initPool",
+        "name": "initMaspEpoch",
         "docs": [
-          "Initialize singleton PoolState (8,384 B, TREE_DEPTH=31, IMT_DEPTH=30, zero-crank)."
+          "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority."
         ],
         "accounts": [
           {
@@ -679,7 +1039,21 @@
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
+            "name": "maspPool",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -687,6 +1061,13 @@
           {
             "kind": "instructionAccountNode",
             "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "authGate",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
@@ -706,6 +1087,76 @@
               "number": 1
             },
             "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "poolBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "histBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "cfgBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "allowCompactSuite",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "timelockDelaySlots",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "guardian",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
           }
         ],
         "discriminators": [
@@ -729,56 +1180,42 @@
       },
       {
         "kind": "instructionNode",
-        "name": "deposit",
+        "name": "registerAssetVault",
         "docs": [
-          "1-TX shielded deposit (classic SPL, native SOL, or Token-2022 TransferChecked+Hook) appending 54 B record to CompactLedgerPage. Raw trailing bytes carry optional dynMask(8) if DYNAMIC_MEMO and optional xwingCt(1120) if HAS_KEM (use @audren-xyz/sdk builders; raw trailing sections are unprefixed, not Borsh Vec<u8>)."
+          "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "depositor",
+            "name": "payerOrAuthority",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "srcAtaOrSys",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "mint",
+            "name": "maspPool",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "vaultAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgram",
+            "name": "poolConfig",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
+            "name": "assetVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "vaultAuth",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -808,7 +1245,16 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "flags",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "assetKind",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -817,39 +1263,52 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "stealthPk",
+            "name": "vaultBump",
             "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "blind4",
+            "name": "vaBump",
             "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 16
-              }
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "amount",
+            "name": "vataBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "guardEnabled",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "allowFreezable",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "minDeposit",
             "type": {
               "kind": "numberTypeNode",
               "format": "u64",
@@ -858,25 +1317,29 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "memo21",
+            "name": "guardMaxOutflow",
             "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 21
-              }
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "optionalRawTail",
+            "name": "guardMaxSingle",
             "type": {
-              "kind": "bytesTypeNode"
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "guardWindowSlots",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
             }
           }
         ],
@@ -901,35 +1364,49 @@
       },
       {
         "kind": "instructionNode",
-        "name": "openPage",
+        "name": "depositMasp",
         "docs": [
-          "Permissionless page pre-opener unlocked at >=75% page occupancy so rollover never spikes user rent."
+          "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 44 B SelfBackup (`CompactMemoPage`) / 1,155 B Hybrid X-Wing stealth mail (`CiphertextPage`)."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "payer",
+            "name": "depositor",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": false,
+            "name": "maspPool",
+            "isWritable": true,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "curPage",
-            "isWritable": false,
+            "name": "rootHist",
+            "isWritable": true,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "nextPage",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "assetVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "vaultAuth",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -938,6 +1415,13 @@
             "kind": "instructionAccountNode",
             "name": "systemProgram",
             "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "leafPage",
+            "isWritable": true,
             "isSigner": false,
             "isOptional": false
           }
@@ -959,7 +1443,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "pageKind",
+            "name": "flags",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -968,11 +1452,50 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "targetSeq",
+            "name": "grossAmount",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u32",
+              "format": "u64",
               "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "ownerPk",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "rho",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "optionalMemos",
+            "type": {
+              "kind": "bytesTypeNode"
             }
           }
         ],
@@ -997,22 +1520,50 @@
       },
       {
         "kind": "instructionNode",
-        "name": "initOrResetBuf",
+        "name": "spendMasp",
         "docs": [
-          "Reset or initialize a reusable pooled 36 KB ProofBuffer (0 B ongoing rent) with optional fused chunk0."
+          "Unified 1-in/2-out (SUITE_1IN_UNION zero-conjecture default or opt-in SUITE_1IN_COMPACT) & 2-in/2-out (SUITE_2IN_COMPACT) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent) and Dual-Ring RootHistory unwind."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "owner",
+            "name": "payer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "proofBuffer",
+            "name": "maspPool",
             "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "imtShard1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           }
@@ -1034,25 +1585,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "totalLen",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "sessionId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "chunkIdx",
+            "name": "suiteId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -1061,7 +1594,59 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "chunk0",
+            "name": "flags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "extFlags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "proofInlineLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "imtWit1Len",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "variablePayload",
             "type": {
               "kind": "bytesTypeNode"
             }
@@ -1088,22 +1673,127 @@
       },
       {
         "kind": "instructionNode",
-        "name": "writeChunk",
+        "name": "execViaEscrowMasp",
         "docs": [
-          "Upload a chunk of a SmallWood+GKR proof (+ optional X-Wing CTs) into a pooled ProofBuffer."
+          "Zero-dust private-to-private cross-asset DeFi swap via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, and mandatory ephemeral dynamic cold-recovery memos."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "owner",
+            "name": "payer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "proofBuffer",
+            "name": "maspPool",
             "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "imtShard1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVaultAuth",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVaultAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcTokenProg",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowAuth",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowSrcAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowDstAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstTokenProg",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "routerProgram",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           }
@@ -1125,16 +1815,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "sessionId",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "chunkIdx",
+            "name": "suiteId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -1143,7 +1824,88 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "offset",
+            "name": "flags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "reserved",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "escrowBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nRouter",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "swapInAmount",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "relayerFee",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "minOut",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "routerIxLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "proofInlineLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "targetSeq",
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
@@ -1152,7 +1914,32 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "chunk",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "imtWit1Len",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "variablePayload",
             "type": {
               "kind": "bytesTypeNode"
             }
@@ -1179,9 +1966,9 @@
       },
       {
         "kind": "instructionNode",
-        "name": "initCommittedBuf",
+        "name": "registerStealthDir",
         "docs": [
-          "Initialize a parallel out-of-order CommittedProofBuffer bound to SHA-256 chunk hashes (`totalLen(4) | nChunks(1) | hashes(n*32) | raw chunk0`)."
+          "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses."
         ],
         "accounts": [
           {
@@ -1193,8 +1980,15 @@
           },
           {
             "kind": "instructionAccountNode",
-            "name": "committedBuffer",
+            "name": "stealthDir",
             "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           }
@@ -1216,16 +2010,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "totalLen",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "chunkCount",
+            "name": "kemMode",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -1234,71 +2019,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "chunkHashesAndChunk0",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 6
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "writeCommittedChunk",
-        "docs": [
-          "Upload any chunk in parallel verified against its precommitted SHA-256 digest (raw unprefixed bytes)."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "owner",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "committedBuffer",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 7
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "chunkIndex",
+            "name": "bump",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -1307,121 +2028,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "offset",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "chunk",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 7
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "verifyAndMintTicket",
-        "docs": [
-          "Fused tail-chunk + SmallWood+GKR (TREE_DEPTH=31) verification minting a short-lived VerifiedTicket PDA (~1.07M CU). Raw trailing bytes carry optional auxLen(u16 if VERIFY_FLAG_HAS_AUX) followed by optional tailOff(u32)+tail."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "owner",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "proofBuffer",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticket",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 8
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "modeFlags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "nonce",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "ticketBump",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "authExec",
+            "name": "ownerPk",
             "type": {
               "kind": "arrayTypeNode",
               "item": {
@@ -1434,825 +2041,6 @@
                 "value": 32
               }
             }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "pubInputs",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 272
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "optionalAuxAndTail",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 8
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "transact",
-        "docs": [
-          "Settle a VerifiedTicket private transfer: Depth-30 IMT nullifier updates, Depth-31 CM append, CompactLedgerPage + optional KemPage. Memos slice is exact `nOut * 13` raw bytes followed by 2 * 1,040 B IMT witnesses."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "executor",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticket",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticketOwner",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 9
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "nOut",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "nKem",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "flags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "memosAndImtWitnesses",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 9
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "execViaEscrow",
-        "docs": [
-          "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Conditional accounts precede routerProgram in exact order: optional ledgerPageNext (flags2 NEXT_LEDGER), optional proofBuffer + kemPageCur + optional kemPageNext (flags OUT_KEM_CAPSULE / flags2 NEXT_KEM), optional inHookAccounts (inHookCount), optional outHookAccounts (outHookCount), followed by routerProgram and >=1 remaining routerAccounts (program minimum 22 accounts total). routerIxLen(u16) precedes raw routerIxData."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "executor",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticket",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticketOwner",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultAuth",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "escrow",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultIn",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "escrowIn",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "mintIn",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgIn",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultOutOrDst",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "escrowOut",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "mintOut",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgOut",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "feeAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "guardIn",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "unwrapPda",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "solSink",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "routerProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 10
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "shard",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "escrowBump",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "flags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "flags2",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "inHookCount",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "outHookCount",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "header183",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 183
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "imtWitness0",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 1040
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "imtWitness1",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 1040
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "routerIxLen",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u16",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "routerIxData",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 10
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "exit",
-        "docs": [
-          "Fused SmallWood+GKR verify + Depth-30 IMT + VaultGuard + SPL/Native-SOL Unwrap/Token-2022 Hook withdrawal with optional Gateway fee (`EXIT_FLAG_HAS_FEE=0x08`). Raw trailing bytes carry optional tailOff(u32)+tail."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "payer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "proofBuffer",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultAuth",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "mint",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "destination",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultGuard",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 11
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "modeFlags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "pubInputs",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 272
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "imtWitness0",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 1040
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "imtWitness1",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 1040
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "optionalTailOffAndBytes",
-            "type": {
-              "kind": "bytesTypeNode"
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 11
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "closeProofBuf",
-        "docs": [
-          "Reclaim 100% rent from an idle ProofBuffer or CommittedProofBuffer directly back to owner."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "owner",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "proofBuffer",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 12
-            },
-            "defaultValueStrategy": "omitted"
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 12
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "closeTicket",
-        "docs": [
-          "Reclaim rent from an unconsumed or expired VerifiedTicket PDA."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "caller",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticket",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ticketOwner",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 13
-            },
-            "defaultValueStrategy": "omitted"
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 13
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "registerKemKey",
-        "docs": [
-          "Idempotently anchor a 1,216 B X-Wing public key on-chain for compact aud1... addresses."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "payer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "kemKeyRegistry",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 14
-            },
-            "defaultValueStrategy": "omitted"
           },
           {
             "kind": "instructionArgumentNode",
@@ -2284,7 +2072,7 @@
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 14
+                "number": 6
               }
             }
           }
@@ -2292,28 +2080,28 @@
       },
       {
         "kind": "instructionNode",
-        "name": "initVaultGuard",
+        "name": "initCiphertextPage",
         "docs": [
-          "Authority-gated initialization of per-mint VaultGuard withdrawal circuit-breaker limits."
+          "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,155 B Hybrid X-Wing first-contact stealth mails."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "authority",
+            "name": "payer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
+            "name": "poolConfig",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "vaultGuard",
+            "name": "ctPage",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -2337,42 +2125,1221 @@
             },
             "defaultValue": {
               "kind": "numberValueNode",
+              "number": 7
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "pageId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "bump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 7
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "initCompactMemoPage",
+        "docs": [
+          "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 \u00d7 44 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags)."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "memoPage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 8
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "pageId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "bump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 8
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "writeProofChunk",
+        "docs": [
+          "Upload <= 10,240 B chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (auto-resized up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund)."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "authority",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofBuf",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 9
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nonce",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "bump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "offset",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "totalLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "chunk",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 9
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "closeProofBuf",
+        "docs": [
+          "Reclaim 100% rent from an unused `ProofBuf` PDA directly back to its authority."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "authority",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "proofBuf",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 10
+            },
+            "defaultValueStrategy": "omitted"
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 10
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "initLeafPage",
+        "docs": [
+          "Idempotently initialize sequential 8,256 B `LeafPage` PDA storing 256 canonical 32 B note commitments for zero-indexer `getMultipleAccounts` reconstruction."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "leafPage",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 11
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "pageId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "bump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 11
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "initSpendingCard",
+        "docs": [
+          "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key and atomic canonical `cardAta` PDA creation."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "cardPda",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 12
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "assetKind",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "cardBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "allowFreezable",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "cardAtaBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "cardId",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "wotsRoot",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "recoveryRoot",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "reclaimDest",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "inactivitySlots",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 12
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "openDefiEscrow",
+        "docs": [
+          "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "maspPool",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "imtShard1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "systemProgram",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "ticketPda",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVaultAuth",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVaultAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcTokenProg",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowAuth",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowSrcAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowDstAta",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstVault",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 13
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "suiteId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "flags",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "ticketBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "escrowBump",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nRouter",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "targetSeq",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "swapInAmount",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "relayerFee",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "minOut",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "expirySlot",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "proofInlineLen",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "imtWit1Len",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "routerProg",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "routerIxHash",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "routerAccsHash",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "defiRecBundle",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 146
+              }
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "variablePayload",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 13
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "settleDefiEscrow",
+        "docs": [
+          "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "maspPool",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "rootHist",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "poolConfig",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "ticketPda",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcVaultAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "srcTokenProg",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowAuth",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowSrcAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "escrowDstAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstVault",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstVaultAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstMint",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "dstTokenProg",
+            "isWritable": false,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "leafPage1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "memoPage1",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
+              "number": 14
+            },
+            "defaultValueStrategy": "omitted"
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "mode",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "optionalFlagsAndRouterIx",
+            "type": {
+              "kind": "bytesTypeNode"
+            }
+          }
+        ],
+        "discriminators": [
+          {
+            "kind": "constantDiscriminatorNode",
+            "offset": 0,
+            "constant": {
+              "kind": "constantValueNode",
+              "type": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "value": {
+                "kind": "numberValueNode",
+                "number": 14
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "instructionNode",
+        "name": "cardPay",
+        "docs": [
+          "1-TX (~1.3 KB wire, ~48\u201357k CU, $0 per-tap nullifier rent) post-quantum WOTS+ Spending Card payment with monotonic skip-forward (`next_tap <= leaf_idx < 1024`), slot expiry, and optional permanent 16 B tombstone closure."
+        ],
+        "accounts": [
+          {
+            "kind": "instructionAccountNode",
+            "name": "payer",
+            "isWritable": true,
+            "isSigner": true,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "cardPda",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "recipientOrCardAta",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          }
+        ],
+        "arguments": [
+          {
+            "kind": "instructionArgumentNode",
+            "name": "tag",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u8",
+              "endian": "le"
+            },
+            "defaultValue": {
+              "kind": "numberValueNode",
               "number": 15
             },
             "defaultValueStrategy": "omitted"
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "mint",
-            "type": {
-              "kind": "publicKeyTypeNode"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "maxSingleTx",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "windowCap",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "guardBump",
+            "name": "flags",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "leafIdx",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "amount",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "fee",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "expirySlot",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "proof",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 896
+              }
             }
           }
         ],
@@ -2397,9 +3364,9 @@
       },
       {
         "kind": "instructionNode",
-        "name": "setPaused",
+        "name": "adminControl",
         "docs": [
-          "Escalation-only pause (OPEN=0 -> PAUSE_SOFT=1 -> PAUSE_HARD_FREEZE=2) or authority timelocked unpause."
+          "Timelocked governance & emergency pause control: action 0 instant pause/tighten (guardian capped at PAUSE_SOFT preserving full public exits); action 1 schedule timelock; action 2 execute within [eta, eta+24h]; action 3 accept 2-step authority; action 4 authority-only cancel."
         ],
         "accounts": [
           {
@@ -2411,7 +3378,7 @@
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
+            "name": "poolConfig",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -2434,11 +3401,27 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "newState",
+            "name": "action",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
               "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "payload",
+            "type": {
+              "kind": "bytesTypeNode"
             }
           }
         ],
@@ -2463,21 +3446,28 @@
       },
       {
         "kind": "instructionNode",
-        "name": "updatePool",
+        "name": "cardReclaim",
         "docs": [
-          "2-step authority transfer (auto-revoking guardian), guardian management, VaultGuard adjustment (action 5 appends writable vaultGuard account at index 2), selective timelock, or guarded renounce."
+          "Lost-phone Spending Card recovery sweeping 100% strictly to immutable `card.reclaim_dest` and writing permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ reclaim; mode=1 permissionless inactivity timeout reclaim."
         ],
         "accounts": [
           {
             "kind": "instructionAccountNode",
-            "name": "signer",
+            "name": "payer",
             "isWritable": true,
             "isSigner": true,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "pool",
+            "name": "cardPda",
+            "isWritable": true,
+            "isSigner": false,
+            "isOptional": false
+          },
+          {
+            "kind": "instructionAccountNode",
+            "name": "destOrCardAta",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -2500,7 +3490,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "action",
+            "name": "mode",
             "type": {
               "kind": "numberTypeNode",
               "format": "u8",
@@ -2509,7 +3499,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "payload",
+            "name": "optionalColdSig576",
             "type": {
               "kind": "bytesTypeNode"
             }
@@ -2536,9 +3526,9 @@
       },
       {
         "kind": "instructionNode",
-        "name": "initCard",
+        "name": "cardSwap",
         "docs": [
-          "Create a 128 B Everyday Spending Card PDA bound to an RFC 8554 LMS_H10 root and 2-step emergency recovery hash."
+          "1-TX post-quantum WOTS+ Spending Card DEX swap (`<= 64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for Jupiter/Kamino) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure."
         ],
         "accounts": [
           {
@@ -2550,119 +3540,7 @@
           },
           {
             "kind": "instructionAccountNode",
-            "name": "cardState",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 18
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "lmsRoot",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "lmsI",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 16
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "recoveryHash",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 18
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "cardPay",
-        "docs": [
-          "1-TX post-quantum everyday SPL payment verified with RFC 8554 \u00a75.1 LMS_SHA256_M32_H10 (89k\u2013114k CU, 0 B LedgerPage)."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "payer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "cardState",
+            "name": "cardPda",
             "isWritable": true,
             "isSigner": false,
             "isOptional": false
@@ -2683,119 +3561,28 @@
           },
           {
             "kind": "instructionAccountNode",
-            "name": "tokenProgram",
+            "name": "srcMint",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 19
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "q",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "amount",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "lmsSig",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 2496
-              }
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 19
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "cardSwap",
-        "docs": [
-          "1-TX post-quantum DeFi CPI swap from a Spending Card (102k\u2013116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage). Requires >=1 remaining routerAccounts after routerProgram (program minimum 7 accounts total)."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "payer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "cardState",
-            "isWritable": true,
+            "name": "srcTokenProg",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "inAta",
-            "isWritable": true,
+            "name": "dstMint",
+            "isWritable": false,
             "isSigner": false,
             "isOptional": false
           },
           {
             "kind": "instructionAccountNode",
-            "name": "outAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgram",
+            "name": "dstTokenProg",
             "isWritable": false,
             "isSigner": false,
             "isOptional": false
@@ -2819,22 +3606,31 @@
             },
             "defaultValue": {
               "kind": "numberValueNode",
-              "number": 20
+              "number": 18
             },
             "defaultValueStrategy": "omitted"
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "q",
+            "name": "flags",
             "type": {
               "kind": "numberTypeNode",
-              "format": "u32",
+              "format": "u8",
               "endian": "le"
             }
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "amountIn",
+            "name": "leafIdx",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u16",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
+            "name": "maxIn",
             "type": {
               "kind": "numberTypeNode",
               "format": "u64",
@@ -2852,6 +3648,15 @@
           },
           {
             "kind": "instructionArgumentNode",
+            "name": "expirySlot",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u64",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "instructionArgumentNode",
             "name": "routerIxLen",
             "type": {
               "kind": "numberTypeNode",
@@ -2861,7 +3666,7 @@
           },
           {
             "kind": "instructionArgumentNode",
-            "name": "lmsSig",
+            "name": "proof",
             "type": {
               "kind": "arrayTypeNode",
               "item": {
@@ -2871,7 +3676,7 @@
               },
               "count": {
                 "kind": "fixedCountNode",
-                "value": 2496
+                "value": 896
               }
             }
           },
@@ -2896,369 +3701,7 @@
               },
               "value": {
                 "kind": "numberValueNode",
-                "number": 20
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "cardSweepClose",
-        "docs": [
-          "Sweep remaining SPL Spending Card tokens back into Vault (54 B CompactLedgerPage). When closeCard=1, closes cardAta for rent refund and permanently tombstones CardState (next_q=LMS_LEAVES, rec_hash=0) to prevent LMS replay."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "payer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "cardState",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "cardAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "rentDestination",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 21
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "q",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u32",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "closeCard",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "flags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "stealthPk",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "blind4",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 16
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "memo21",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 21
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "lmsSig",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 2496
-              }
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 21
-              }
-            }
-          }
-        ]
-      },
-      {
-        "kind": "instructionNode",
-        "name": "emergencySweepCard",
-        "docs": [
-          "2-step lost-phone recovery sweeping SPL Card tokens + closed cardAta rent back to owner's Vault with on-chain rec_sweep-encrypted memos in CompactLedgerPage and permanent CardState tombstone (allowed under PAUSE_SOFT)."
-        ],
-        "accounts": [
-          {
-            "kind": "instructionAccountNode",
-            "name": "relayer",
-            "isWritable": true,
-            "isSigner": true,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "cardState",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "cardAta",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "pool",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultTok",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "vaultWsol",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "tokenProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "ledgerPageCur",
-            "isWritable": true,
-            "isSigner": false,
-            "isOptional": false
-          },
-          {
-            "kind": "instructionAccountNode",
-            "name": "systemProgram",
-            "isWritable": false,
-            "isSigner": false,
-            "isOptional": false
-          }
-        ],
-        "arguments": [
-          {
-            "kind": "instructionArgumentNode",
-            "name": "tag",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            },
-            "defaultValue": {
-              "kind": "numberValueNode",
-              "number": 22
-            },
-            "defaultValueStrategy": "omitted"
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "closeCard",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "flags",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u8",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "relayerTip",
-            "type": {
-              "kind": "numberTypeNode",
-              "format": "u64",
-              "endian": "le"
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "ownerSpendPk",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
-            }
-          },
-          {
-            "kind": "instructionArgumentNode",
-            "name": "preimage",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
-            }
-          }
-        ],
-        "discriminators": [
-          {
-            "kind": "constantDiscriminatorNode",
-            "offset": 0,
-            "constant": {
-              "kind": "constantValueNode",
-              "type": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "value": {
-                "kind": "numberValueNode",
-                "number": 22
+                "number": 18
               }
             }
           }
@@ -3278,12 +3721,12 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_card"
+              "string": "audren_crd"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "lmsRoot",
+            "name": "cardId",
             "type": {
               "kind": "arrayTypeNode",
               "item": {
@@ -3299,23 +3742,7 @@
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "lmsI",
-            "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 16
-              }
-            }
-          },
-          {
-            "kind": "variablePdaSeedNode",
-            "name": "recHash",
+            "name": "configHash",
             "type": {
               "kind": "arrayTypeNode",
               "item": {
@@ -3333,7 +3760,7 @@
       },
       {
         "kind": "pdaNode",
-        "name": "drain",
+        "name": "cardAta",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3343,14 +3770,21 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_drain"
+              "string": "audren_crda"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "cardPda",
+            "type": {
+              "kind": "publicKeyTypeNode"
             }
           }
         ]
       },
       {
         "kind": "pdaNode",
-        "name": "escrow",
+        "name": "cfg",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3360,7 +3794,187 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_escrow"
+              "string": "audren_cfg"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "ctPage",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_ct"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "pageId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "defiTicket",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_dtkt"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "escrowAuth",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_esca"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "nf1",
+            "type": {
+              "kind": "arrayTypeNode",
+              "item": {
+                "kind": "numberTypeNode",
+                "format": "u8",
+                "endian": "le"
+              },
+              "count": {
+                "kind": "fixedCountNode",
+                "value": 32
+              }
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "hist",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_hist"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "imt",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_imt"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
             }
           },
           {
@@ -3376,7 +3990,7 @@
       },
       {
         "kind": "pdaNode",
-        "name": "guard",
+        "name": "leafPage",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3386,36 +4000,21 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_guard"
+              "string": "audren_leaf"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "mint",
+            "name": "epoch",
             "type": {
-              "kind": "publicKeyTypeNode"
-            }
-          }
-        ]
-      },
-      {
-        "kind": "pdaNode",
-        "name": "kem",
-        "seeds": [
-          {
-            "kind": "constantPdaSeedNode",
-            "type": {
-              "kind": "stringTypeNode",
-              "encoding": "utf8"
-            },
-            "value": {
-              "kind": "stringValueNode",
-              "string": "audren_kem"
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "seq",
+            "name": "pageId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
@@ -3426,7 +4025,7 @@
       },
       {
         "kind": "pdaNode",
-        "name": "kemKey",
+        "name": "memoPage",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3436,30 +4035,32 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_kem_key"
+              "string": "audren_memo"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "kemId",
+            "name": "epoch",
             "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "pageId",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
             }
           }
         ]
       },
       {
         "kind": "pdaNode",
-        "name": "ledger",
+        "name": "nfPage",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3469,12 +4070,21 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_ledger"
+              "string": "audren_nfp"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "seq",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "pageId",
             "type": {
               "kind": "numberTypeNode",
               "format": "u32",
@@ -3495,46 +4105,38 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_pool"
-            }
-          }
-        ]
-      },
-      {
-        "kind": "pdaNode",
-        "name": "solSink",
-        "seeds": [
-          {
-            "kind": "constantPdaSeedNode",
-            "type": {
-              "kind": "stringTypeNode",
-              "encoding": "utf8"
-            },
-            "value": {
-              "kind": "stringValueNode",
-              "string": "audren_sink"
-            }
-          }
-        ]
-      },
-      {
-        "kind": "pdaNode",
-        "name": "ticket",
-        "seeds": [
-          {
-            "kind": "constantPdaSeedNode",
-            "type": {
-              "kind": "stringTypeNode",
-              "encoding": "utf8"
-            },
-            "value": {
-              "kind": "stringValueNode",
-              "string": "audren_ticket"
+              "string": "audren_masp"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "owner",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "proofBuf",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_pbuf"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "authority",
             "type": {
               "kind": "publicKeyTypeNode"
             }
@@ -3552,7 +4154,7 @@
       },
       {
         "kind": "pdaNode",
-        "name": "unwrap",
+        "name": "stealthDir",
         "seeds": [
           {
             "kind": "constantPdaSeedNode",
@@ -3562,23 +4164,14 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_unwrap"
+              "string": "audren_sdir"
             }
           },
           {
             "kind": "variablePdaSeedNode",
-            "name": "nf0",
+            "name": "owner",
             "type": {
-              "kind": "arrayTypeNode",
-              "item": {
-                "kind": "numberTypeNode",
-                "format": "u8",
-                "endian": "le"
-              },
-              "count": {
-                "kind": "fixedCountNode",
-                "value": 32
-              }
+              "kind": "publicKeyTypeNode"
             }
           }
         ]
@@ -3595,7 +4188,122 @@
             },
             "value": {
               "kind": "stringValueNode",
-              "string": "audren_vault"
+              "string": "audren_avlt"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdLo",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdHi",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "vaultAta",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_vata"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdLo",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdHi",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          }
+        ]
+      },
+      {
+        "kind": "pdaNode",
+        "name": "vaultAuth",
+        "seeds": [
+          {
+            "kind": "constantPdaSeedNode",
+            "type": {
+              "kind": "stringTypeNode",
+              "encoding": "utf8"
+            },
+            "value": {
+              "kind": "stringValueNode",
+              "string": "audren_vauth"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "epoch",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdLo",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
+            }
+          },
+          {
+            "kind": "variablePdaSeedNode",
+            "name": "assetIdHi",
+            "type": {
+              "kind": "numberTypeNode",
+              "format": "u32",
+              "endian": "le"
             }
           }
         ]
@@ -3605,98 +4313,251 @@
     "errors": [
       {
         "kind": "errorNode",
-        "name": "invalidInstruction",
-        "code": 7000,
-        "message": "InvalidInstruction",
+        "name": "badInstruction",
+        "code": 7101,
+        "message": "BadInstruction",
         "docs": [
-          "InvalidInstruction"
+          "BadInstruction"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "unauthorized",
-        "code": 7001,
-        "message": "Unauthorized",
+        "name": "badOwner",
+        "code": 7102,
+        "message": "BadOwner",
         "docs": [
-          "Unauthorized"
+          "BadOwner"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidAccountOrData",
-        "code": 7002,
-        "message": "InvalidAccountOrData",
+        "name": "badPda",
+        "code": 7103,
+        "message": "BadPda",
         "docs": [
-          "InvalidAccountOrData"
+          "BadPda"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidPublicInputs",
-        "code": 7010,
-        "message": "InvalidPublicInputs",
+        "name": "badMagic",
+        "code": 7104,
+        "message": "BadMagic",
         "docs": [
-          "InvalidPublicInputs"
+          "BadMagic"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "proofVerifyFailed",
-        "code": 7011,
-        "message": "ProofVerifyFailed",
+        "name": "epochFull",
+        "code": 7105,
+        "message": "EpochFull",
         "docs": [
-          "ProofVerifyFailed"
+          "EpochFull"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "rootNotFound",
-        "code": 7020,
-        "message": "RootNotFound",
+        "name": "badHistory",
+        "code": 7106,
+        "message": "BadHistory",
         "docs": [
-          "RootNotFound"
+          "BadHistory"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "nullifierAlreadySpent",
-        "code": 7021,
-        "message": "NullifierAlreadySpent",
+        "name": "doubleSpend",
+        "code": 7109,
+        "message": "DoubleSpend",
         "docs": [
-          "NullifierAlreadySpent"
+          "DoubleSpend"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidImtWitness",
-        "code": 7022,
-        "message": "InvalidImtWitness",
+        "name": "badNote",
+        "code": 7110,
+        "message": "BadNote",
         "docs": [
-          "InvalidImtWitness"
+          "BadNote"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "treeFull",
-        "code": 7023,
-        "message": "TreeFull",
+        "name": "badAmount",
+        "code": 7111,
+        "message": "BadAmount",
         "docs": [
-          "TreeFull"
+          "BadAmount"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidTicket",
-        "code": 7030,
-        "message": "InvalidTicket",
+        "name": "badRecipient",
+        "code": 7112,
+        "message": "BadRecipient",
         "docs": [
-          "InvalidTicket"
+          "BadRecipient"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "insufficientVault",
+        "code": 7113,
+        "message": "InsufficientVault",
+        "docs": [
+          "InsufficientVault"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "badProofLen",
+        "code": 7114,
+        "message": "BadProofLen",
+        "docs": [
+          "BadProofLen"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "badSuite",
+        "code": 7115,
+        "message": "BadSuite",
+        "docs": [
+          "BadSuite"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "badTokenAccount",
+        "code": 7119,
+        "message": "BadTokenAccount",
+        "docs": [
+          "BadTokenAccount"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "forbiddenToken2022Ext",
+        "code": 7120,
+        "message": "ForbiddenToken2022Ext",
+        "docs": [
+          "ForbiddenToken2022Ext"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "underCredit",
+        "code": 7121,
+        "message": "UnderCredit",
+        "docs": [
+          "UnderCredit"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "outflowCapExceeded",
+        "code": 7122,
+        "message": "OutflowCapExceeded",
+        "docs": [
+          "OutflowCapExceeded"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "slippageExceeded",
+        "code": 7124,
+        "message": "SlippageExceeded",
+        "docs": [
+          "SlippageExceeded"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "escrowFirewall",
+        "code": 7125,
+        "message": "EscrowFirewall",
+        "docs": [
+          "EscrowFirewall"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "memoPageFull",
+        "code": 7126,
+        "message": "MemoPageFull",
+        "docs": [
+          "MemoPageFull"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "partialFillDisallowed",
+        "code": 7127,
+        "message": "PartialFillDisallowed",
+        "docs": [
+          "PartialFillDisallowed"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "valueOverflow",
+        "code": 7130,
+        "message": "ValueOverflow",
+        "docs": [
+          "ValueOverflow"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "relayerMismatch",
+        "code": 7131,
+        "message": "RelayerMismatch",
+        "docs": [
+          "RelayerMismatch"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "freezableMint",
+        "code": 7132,
+        "message": "FreezableMint",
+        "docs": [
+          "FreezableMint"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "epochMismatch",
+        "code": 7133,
+        "message": "EpochMismatch",
+        "docs": [
+          "EpochMismatch"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "badLeafPage",
+        "code": 7134,
+        "message": "BadLeafPage",
+        "docs": [
+          "BadLeafPage"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "cardReplay",
+        "code": 7135,
+        "message": "CardReplay",
+        "docs": [
+          "CardReplay"
         ]
       },
       {
         "kind": "errorNode",
         "name": "ticketExpired",
-        "code": 7031,
+        "code": 7136,
         "message": "TicketExpired",
         "docs": [
           "TicketExpired"
@@ -3704,80 +4565,17 @@
       },
       {
         "kind": "errorNode",
-        "name": "chunkHashMismatch",
-        "code": 7032,
-        "message": "ChunkHashMismatch",
+        "name": "unauthorized",
+        "code": 7137,
+        "message": "Unauthorized",
         "docs": [
-          "ChunkHashMismatch"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "chunkDuplicate",
-        "code": 7033,
-        "message": "ChunkDuplicate",
-        "docs": [
-          "ChunkDuplicate"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "contextHashMismatch",
-        "code": 7034,
-        "message": "ContextHashMismatch",
-        "docs": [
-          "ContextHashMismatch"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "slippageOrDustViolation",
-        "code": 7035,
-        "message": "SlippageOrDustViolation",
-        "docs": [
-          "SlippageOrDustViolation"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "unsupportedMintOrAliasing",
-        "code": 7036,
-        "message": "UnsupportedMintOrAliasing",
-        "docs": [
-          "UnsupportedMintOrAliasing"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "vaultGuardRequiredOrExceeded",
-        "code": 7037,
-        "message": "VaultGuardRequiredOrExceeded",
-        "docs": [
-          "VaultGuardRequiredOrExceeded"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "pageRolloverAccountRequired",
-        "code": 7038,
-        "message": "PageRolloverAccountRequired",
-        "docs": [
-          "PageRolloverAccountRequired"
-        ]
-      },
-      {
-        "kind": "errorNode",
-        "name": "pageNotReadyToPreopen",
-        "code": 7039,
-        "message": "PageNotReadyToPreopen",
-        "docs": [
-          "PageNotReadyToPreopen"
+          "Unauthorized"
         ]
       },
       {
         "kind": "errorNode",
         "name": "poolPaused",
-        "code": 7040,
+        "code": 7138,
         "message": "PoolPaused",
         "docs": [
           "PoolPaused"
@@ -3786,7 +4584,7 @@
       {
         "kind": "errorNode",
         "name": "timelockNotReady",
-        "code": 7041,
+        "code": 7139,
         "message": "TimelockNotReady",
         "docs": [
           "TimelockNotReady"
@@ -3794,38 +4592,47 @@
       },
       {
         "kind": "errorNode",
-        "name": "activeGuardsBlockRenounce",
-        "code": 7042,
-        "message": "ActiveGuardsBlockRenounce",
+        "name": "suiteDisabled",
+        "code": 7140,
+        "message": "SuiteDisabled",
         "docs": [
-          "ActiveGuardsBlockRenounce"
+          "SuiteDisabled"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidLmsSignature",
-        "code": 7045,
-        "message": "InvalidLmsSignature",
+        "name": "badImtWitness",
+        "code": 7141,
+        "message": "BadImtWitness",
         "docs": [
-          "InvalidLmsSignature"
+          "BadImtWitness"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "lmsIndexReplayed",
-        "code": 7046,
-        "message": "LmsIndexReplayed",
+        "name": "badMemoPage",
+        "code": 7142,
+        "message": "BadMemoPage",
         "docs": [
-          "LmsIndexReplayed"
+          "BadMemoPage"
         ]
       },
       {
         "kind": "errorNode",
-        "name": "invalidRecoveryPreimage",
-        "code": 7047,
-        "message": "InvalidRecoveryPreimage",
+        "name": "cardReclaimTooEarly",
+        "code": 7143,
+        "message": "CardReclaimTooEarly",
         "docs": [
-          "InvalidRecoveryPreimage"
+          "CardReclaimTooEarly"
+        ]
+      },
+      {
+        "kind": "errorNode",
+        "name": "timelockExpired",
+        "code": 7144,
+        "message": "TimelockExpired",
+        "docs": [
+          "TimelockExpired"
         ]
       }
     ]

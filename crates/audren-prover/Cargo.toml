@@ -5,22 +5,18 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-description = "Audren Post-Quantum Cryptography & Prover Suite (SmallWood+GKR native + WASM 0 B key, RFC 8554 LMS_H10, X-Wing KEM, 24-bit view-tag compact memos, PQ Contact Channels, Bech32m addresses)."
+description = "Audren Post-Quantum Cryptography & Prover Suite (Perfect-ZK SmallWood+GKR native + WASM 0 B key, Hybrid X-Wing, Contact Channels, 1,024-tap WOTS+ Spending Card, Bech32m addresses)."
 
 [lib]
 crate-type = ["rlib", "cdylib"]
 
 [features]
-default = ["xwing"]
-xwing = ["dep:ml-kem", "dep:x25519-dalek", "dep:sha3", "dep:zeroize", "dep:rand"]
-wasm = []
+default = ["wallet"]
+wallet = ["audren-stark-core/wallet"]
+wasm = ["audren-stark-core/wallet"]
 
 [dependencies]
 audren-core = { path = "../audren-core" }
-audren-stark-core = { path = "../audren-stark-core", features = ["prover"] }
+audren-stark-core = { path = "../audren-stark-core", features = ["prover", "wallet"] }
 sha2 = "0.10"
-ml-kem = { version = "0.3.5", features = ["hazmat", "zeroize"], optional = true }
-x25519-dalek = { version = "2", features = ["static_secrets"], optional = true }
-sha3 = { version = "0.10.9", optional = true }
-zeroize = { version = "1.9", features = ["derive"], optional = true }
-rand = { version = "0.8.5", default-features = false, features = ["std", "std_rng", "getrandom"], optional = true }
+zeroize = { version = "1.9", features = ["derive"] }

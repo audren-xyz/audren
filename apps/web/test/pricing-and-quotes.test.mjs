@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { PAUSE_STATE, USDC_MINT, WSOL_MINT, deriveAssetIdKb, zeroDigestAt } from "@audren-xyz/sdk";
+import { PAUSE_STATE, USDC_MINT, WSOL_MINT, deriveAssetId, zeroDigest } from "@audren-xyz/sdk";
 import {
   computeFreshnessDeadlineMs,
   computePaymentExampleArithmetic,
@@ -26,21 +26,20 @@ function makeMockQuote(op, overrides = {}) {
   const defaults = {
     card_pay: { totalFeeAtomic: "343", quotedLamportsTotal: "6300" },
     exit: { totalFeeAtomic: "13456", quotedLamportsTotal: "247425" },
-    transact_0: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
-    transact_1: { totalFeeAtomic: "196918", quotedLamportsTotal: "3620977" },
-    swap: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
+    spend_0: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
+    spend_1: { totalFeeAtomic: "196918", quotedLamportsTotal: "3620977" },
+    defi: { totalFeeAtomic: "27532", quotedLamportsTotal: "506257" },
   };
   const d = defaults[op];
   return {
     quoteId: `q-${op}`,
-    operation: op.startsWith("transact") ? "transact" : op,
+    operation: op.startsWith("spend") ? "spend" : op,
     feeMint: USDC_MINT,
     mintDecimals: 6,
-    feeDenomination: "micro-usdc",
+    feeDenomination: "atomic",
     totalFeeAtomic: d.totalFeeAtomic,
     baseFeeLamports: d.quotedLamportsTotal,
-    amortizedLedgerRentLamports: "0",
-    amortizedKemRentLamports: "0",
+    amortizedPageRentLamports: "0",
     ataCreationRentLamports: "0",
     quotedLamportsTotal: d.quotedLamportsTotal,
     pricingMode: "cost-recovery",
@@ -50,16 +49,14 @@ function makeMockQuote(op, overrides = {}) {
   };
 }
 
-function makeNote(mint, amount, leafIdx) {
+function makeNote(mint, amount, globalPos) {
   return {
-    leafIdx,
-    assetId: deriveAssetIdKb(mint),
+    globalPos,
+    assetId: deriveAssetId(mint),
     amount,
-    eph: new Uint8Array(32).fill((leafIdx + 1) & 0xff),
-    blind4: zeroDigestAt(0),
-    cm: zeroDigestAt(0),
-    nf: zeroDigestAt(0),
-    txIndex: leafIdx,
+    rho: zeroDigest(),
+    cm: zeroDigest(),
+    source: "self_backup",
   };
 }
 
@@ -74,7 +71,7 @@ test("Live Gateway pricing: fetches live quotes, computes exact 800->420 arithme
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}"));
       const key =
-        body.operation === "transact" ? (body.kemCount > 0 ? "transact_1" : "transact_0") : body.operation;
+        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
       return new Response(JSON.stringify(makeMockQuote(key, { expiresAtMs: t0 + 60_000 })), { status: 200 });
     },
   });
@@ -133,7 +130,7 @@ test("Live Gateway pricing: fetches live quotes, computes exact 800->420 arithme
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}"));
       const key =
-        body.operation === "transact" ? (body.kemCount > 0 ? "transact_1" : "transact_0") : body.operation;
+        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
       return new Response(
         JSON.stringify(makeMockQuote(key, { totalFeeAtomic: "0", pricingMode: "subsidized", expiresAtMs: t0 + 60_000 })),
         { status: 200 },
@@ -151,7 +148,7 @@ test("Live Gateway pricing: fetches live quotes, computes exact 800->420 arithme
     fetchImpl: async (_url, init) => {
       const body = JSON.parse(String(init?.body ?? "{}"));
       const key =
-        body.operation === "transact" ? (body.kemCount > 0 ? "transact_1" : "transact_0") : body.operation;
+        body.operation === "spend" ? (body.hasXwing ? "spend_1" : "spend_0") : body.operation;
       return new Response(
         JSON.stringify(makeMockQuote(key, { totalFeeAtomic: "27532", pricingMode: "subsidized", expiresAtMs: t0 + 120_000 })),
         { status: 200 },
@@ -168,12 +165,12 @@ test("Live Gateway pricing: fetches live quotes, computes exact 800->420 arithme
     fetchLiveGatewayPricing({
       nowMs: t0,
       gatewayUrl: "https://gw-a.example",
-      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("transact_0", { totalFeeAtomic: "11000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
+      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("spend_0", { totalFeeAtomic: "11000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
     }),
     fetchLiveGatewayPricing({
       nowMs: t0,
       gatewayUrl: "https://gw-b.example",
-      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("transact_0", { totalFeeAtomic: "99000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
+      fetchImpl: async () => new Response(JSON.stringify(makeMockQuote("spend_0", { totalFeeAtomic: "99000", expiresAtMs: t0 + 60_000 })), { status: 200 }),
     }),
   ]);
   assert.equal(gwA.repeatSendUsdc?.totalFeeAtomic, "11000");
@@ -278,7 +275,7 @@ test("Wallet Quote Consistency: covers all 8 scenarios (first-contact, repeat, r
       mint: USDC_MINT,
       targetAmt: 50_000_000n,
       notes: exitNotes,
-      poolPauseState: PAUSE_STATE.OPEN,
+      poolPauseState: PAUSE_STATE.LIVE,
       isDirect: false,
       hasTransferFee: false,
       transferFeeBps: 0,

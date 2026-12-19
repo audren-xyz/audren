@@ -36,7 +36,7 @@ const ZONES = [
     title: "Immutable settlement",
     items: [
       "PQ proof verification & spent marks",
-      "Sealed commitments & 13–21 B memos",
+      "Sealed commitments & 44 B memos",
       "Fee mint/amount public if token relay fee > 0; deposit/exit/Card/DeFi public",
     ],
     foot: "Direct & sponsored sends hide asset; token-fee sends expose fee mint/amount.",

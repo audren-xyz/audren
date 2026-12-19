@@ -1,50 +1,63 @@
 /**
- * Complete Wire Instruction Data & Typed Solana Instruction Builders for ALL 22 Audren Instructions (`0x01..=0x16`)
- * plus Context Hash & LMS Message Helpers — bit-for-bit aligned with `program/src/`.
+ * Canonical Solana Instruction Builders (`0x01..=0x12`), Fiat-Shamir `domain_ctx` Helpers,
+ * and Adaptive `4 kB / 8 kB / 12 kB` Proof Upload Chunk Planner.
+ *
+ * Matches `crates/audren-client/src/ix.rs` and `program/src/` byte-for-byte.
  */
 
 import {
-  COMPACT_DEP_MEMO_LEN,
-  COMPACT_TX_MEMO_LEN,
+  ASSET_KIND,
+  CARD_PROOF_LEN,
+  CARD_RECLAIM_SIG_LEN,
   DEFAULT_PROGRAM_ID,
+  DEFI_REC_LEN,
   DEP_FLAGS,
-  DOM,
-  ESCROW_FLAGS,
-  ESCROW_FLAGS2,
-  EXIT_FLAGS,
-  IMT_WITNESS_LEN,
+  EXEC_FLAGS,
   IX_TAG,
-  LMS_TOTAL_SIG_LEN,
-  PUB_INPUT_LEN,
-  SPL_TOKEN_PROGRAM_ID,
+  KEM_MODE_XWING,
+  SELF_BACKUP_LEN,
+  SPEND_EXT_FLAGS,
+  SPEND_FLAGS,
+  STEALTH_XWING_MAIL_LEN,
+  SUITE_2IN_COMPACT,
   SYSTEM_PROGRAM_ID,
-  TX_FLAGS,
-  VERIFY_FLAGS,
-  XWING_CT_LEN,
+  TKT_FLAGS,
+  VIEW_TAG_LEN,
   XWING_PK_LEN,
 } from "./constants.js";
+import { computeCardConfigHash } from "./card.js";
 import {
+  assetVaultPda,
+  cardAtaPda,
   cardPda,
   concatBytes,
-  escrowPda,
-  kemKeyRegistryPda,
-  kemPagePda,
-  ledgerPagePda,
-  poolPda,
+  ctPagePda,
+  defiTicketPda,
+  deriveAssetId,
+  escrowAuthPda,
+  imtShardPda,
+  leafPagePda,
+  maspPoolPda,
+  memoPagePda,
+  nfPagePda,
+  poolConfigPda,
+  programDataPda,
+  proofBufPda,
   pubkeyBytes,
+  rootHistPda,
   sha256Slices,
-  solSinkPda,
-  ticketPda,
-  unwrapPda,
+  stealthDirPda,
   utf8,
+  vaultAtaPda,
   vaultAuthPda,
-  vaultGuardPda,
 } from "./pda.js";
+import { digestToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import type { AccountMeta, SolanaInstruction } from "./solana-tx.js";
+import { hashDefiRecBundle } from "./xwing.js";
 
 function u16le(v: number): Uint8Array {
   const b = new Uint8Array(2);
-  new DataView(b.buffer).setUint16(0, v, true);
+  new DataView(b.buffer).setUint16(0, v & 0xffff, true);
   return b;
 }
 
@@ -60,1154 +73,1171 @@ function u64le(v: bigint): Uint8Array {
   return b;
 }
 
-// =============================================================================
-// Context Hash & LMS Signing Message Builders
-// =============================================================================
+const ZERO32 = new Uint8Array(32);
 
-export function computeTxCtxHash(
-  nOut: number,
-  nKem: number,
-  memos: Uint8Array,
-  feeAta?: string | Uint8Array,
-  kemCts: Uint8Array = new Uint8Array(0),
-): Uint8Array {
-  const feeB = feeAta ? pubkeyBytes(feeAta) : new Uint8Array(32);
-  return sha256Slices(utf8(DOM.CTX_TX), new Uint8Array([nOut, nKem]), memos, feeB, kemCts);
+/** Compute exact `0x10 AdminControl` timelock action hash: `SHA256("AUDR-TL|" || epoch_le || sub_payload)`. */
+export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint8Array {
+  return sha256Slices(utf8("AUDR-TL|"), u32le(epoch), subPayload);
 }
 
-export function computeExitCtxHash(
-  dst: string | Uint8Array,
-  unwrapSol: boolean,
-  feeAta?: string | Uint8Array,
-): Uint8Array {
-  const dom = utf8(unwrapSol ? DOM.CTX_EXIT_SOL : DOM.CTX_EXIT);
-  return feeAta
-    ? sha256Slices(dom, pubkeyBytes(dst), pubkeyBytes(feeAta))
-    : sha256Slices(dom, pubkeyBytes(dst));
-}
-
-export function computeEscrowCtxHash(
-  flags: number,
-  header183: Uint8Array,
-  feeAta?: string | Uint8Array,
-  kemCt: Uint8Array = new Uint8Array(0),
-  pubDst?: string | Uint8Array,
-  zeroOutRouterProg?: string | Uint8Array,
-  zeroOutRouterIx?: Uint8Array,
-  zeroOutRouterAccounts?: AccountMeta[],
-): Uint8Array {
-  if (header183.length !== 183) throw new RangeError(`Expected 183-byte escrow header, got ${header183.length}`);
-  const isPub = (flags & ESCROW_FLAGS.IS_PUBLIC_OUT) !== 0;
-  const zeroOut = (flags & ESCROW_FLAGS.ZERO_OUTPUT) !== 0;
-  const feeB = feeAta ? pubkeyBytes(feeAta) : new Uint8Array(32);
-  const pubDstB = isPub && pubDst ? pubkeyBytes(pubDst) : new Uint8Array(32);
-  let zeroOutH: Uint8Array = new Uint8Array(32);
-  if (zeroOut && zeroOutRouterProg && zeroOutRouterIx) {
-    let accH: Uint8Array = new Uint8Array(32);
-    for (const a of zeroOutRouterAccounts ?? []) {
-      accH = sha256Slices(accH, pubkeyBytes(a.pubkey), new Uint8Array([a.isWritable ? 1 : 0]));
-    }
-    zeroOutH = sha256Slices(pubkeyBytes(zeroOutRouterProg), accH, zeroOutRouterIx);
-  }
-  return sha256Slices(utf8(DOM.CTX_ESCROW), new Uint8Array([flags]), header183, feeB, kemCt, pubDstB, zeroOutH);
-}
-
-export function buildCardPayMessage(
-  cardPdaAddr: string | Uint8Array,
-  cardAta: string | Uint8Array,
-  dstAta: string | Uint8Array,
-  amount: bigint,
-): Uint8Array {
-  return concatBytes(
-    utf8(DOM.CARD_PAY),
-    pubkeyBytes(cardPdaAddr),
-    pubkeyBytes(cardAta),
-    pubkeyBytes(dstAta),
-    u64le(amount),
-  );
-}
-
-export function buildCardSwapMessage(
-  cardPdaAddr: string | Uint8Array,
-  inAta: string | Uint8Array,
-  outAta: string | Uint8Array,
-  routerProg: string | Uint8Array,
-  amtIn: bigint,
-  minOut: bigint,
+/** Compute `(routerIxHash, routerAccsHash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`. */
+export function hashRouterSpec(
   routerIxData: Uint8Array,
-): Uint8Array {
-  return concatBytes(
-    utf8(DOM.CARD_SWAP),
-    pubkeyBytes(cardPdaAddr),
-    pubkeyBytes(inAta),
-    pubkeyBytes(outAta),
-    pubkeyBytes(routerProg),
-    u64le(amtIn),
-    u64le(minOut),
-    sha256Slices(routerIxData),
-  );
+  routerAccs: readonly AccountMeta[],
+): { routerIxHash: Uint8Array; routerAccsHash: Uint8Array } {
+  const routerIxHash = sha256Slices(routerIxData);
+  const keys = new Uint8Array(routerAccs.length * 32);
+  const flags = new Uint8Array(routerAccs.length);
+  for (let i = 0; i < routerAccs.length; i++) {
+    keys.set(pubkeyBytes(routerAccs[i].pubkey), i * 32);
+    flags[i] = routerAccs[i].isWritable ? 1 : 0;
+  }
+  const routerAccsHash = sha256Slices(keys, flags);
+  return { routerIxHash, routerAccsHash };
 }
 
-export function buildCardSweepMessage(
-  cardPdaAddr: string | Uint8Array,
-  cardAta: string | Uint8Array,
-  sweepBody71: Uint8Array,
-  rentDst: string | Uint8Array,
-): Uint8Array {
-  if (sweepBody71.length !== 71) throw new RangeError(`Expected 71-byte sweep body, got ${sweepBody71.length}`);
-  return concatBytes(
-    utf8(DOM.CARD_SWEEP),
-    pubkeyBytes(cardPdaAddr),
-    pubkeyBytes(cardAta),
-    sweepBody71,
-    pubkeyBytes(rentDst),
-  );
-}
-
-/** Domain-bound chunk hash for `0x06 InitCommittedBuf` / `0x07 WriteCommittedChunk` (`SHA256(idx || offset_le || chunk)`). */
-export function computeCommittedChunkHash(chunkIdx: number, offset: number, chunk: Uint8Array): Uint8Array {
-  return sha256Slices(new Uint8Array([chunkIdx & 0xff]), u32le(offset), chunk);
-}
-
-// =============================================================================
-// Raw Instruction Data Builders for ALL 22 Instructions (`0x01..=0x16`)
-// =============================================================================
-
-/** `0x01 InitPool` */
-export function buildInitPoolData(): Uint8Array {
-  return new Uint8Array([IX_TAG.InitPool]);
-}
-
-/** `0x02 Deposit` */
-export function buildDepositData(params: {
+/** Compute `0x04 SpendMasp` 32-byte Fiat-Shamir `domain_ctx` matching `program/src/spend.rs` byte-for-byte. */
+export function computeSpendCtx(params: {
+  programId?: string;
+  epoch: number;
+  suiteId: number;
   flags: number;
-  stealth: Uint8Array;
-  blind4: Uint8Array;
-  amount: bigint;
-  memo21: Uint8Array;
-  dynMask?: bigint;
-  kemCt?: Uint8Array;
+  targetSeq: number;
+  pubAmount: bigint;
+  relayerFee: bigint;
+  recipient?: string;
+  feeDest?: string;
+  assetVault?: string;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  bobCh44?: { viewTag: Uint8Array; memo44: Uint8Array };
+  bobXwing?: Uint8Array;
+  boundRelayer?: string;
 }): Uint8Array {
-  if (params.stealth.length !== 32 || params.blind4.length !== 16 || params.memo21.length !== COMPACT_DEP_MEMO_LEN) {
-    throw new RangeError("Invalid deposit field lengths");
-  }
-  const hasDyn = (params.flags & DEP_FLAGS.DYNAMIC_MEMO) !== 0;
-  const hasKem = (params.flags & DEP_FLAGS.HAS_KEM) !== 0;
-  if (hasDyn !== (params.dynMask !== undefined)) {
-    throw new RangeError("DEP_FLAGS.DYNAMIC_MEMO must match dynMask presence");
-  }
-  if (hasKem !== (params.kemCt !== undefined)) {
-    throw new RangeError("DEP_FLAGS.HAS_KEM must match kemCt presence");
-  }
-  const parts: Uint8Array[] = [
-    new Uint8Array([IX_TAG.Deposit, params.flags]),
-    params.stealth,
-    params.blind4,
-    u64le(params.amount),
-    params.memo21,
-  ];
-  if (params.dynMask !== undefined) parts.push(u64le(params.dynMask));
-  if (params.kemCt) {
-    if (params.kemCt.length !== XWING_CT_LEN) throw new RangeError("Invalid X-Wing CT length");
-    parts.push(params.kemCt);
-  }
-  return concatBytes(...parts);
-}
-
-/** `0x03 OpenPage` */
-export function buildOpenPageData(pageKind: 0 | 1, targetSeq: number): Uint8Array {
-  return concatBytes(new Uint8Array([IX_TAG.OpenPage, pageKind]), u32le(targetSeq));
-}
-
-/** `0x04 InitOrResetBuf` */
-export function buildInitOrResetBufData(totalLen: number, sessionId: number, chunk0: Uint8Array): Uint8Array {
-  return concatBytes(
-    new Uint8Array([IX_TAG.InitOrResetBuf]),
-    u32le(totalLen),
-    u32le(sessionId),
-    new Uint8Array([0]),
-    chunk0,
+  const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
+  const recipK = params.recipient ? pubkeyBytes(params.recipient) : ZERO32;
+  const feeK = params.feeDest ? pubkeyBytes(params.feeDest) : ZERO32;
+  const vaultK = params.assetVault ? pubkeyBytes(params.assetVault) : ZERO32;
+  const sbHash = params.sb44 ? sha256Slices(params.sb44.viewTag, params.sb44.backup44) : ZERO32;
+  const bobMailHash = params.bobCh44
+    ? sha256Slices(utf8("CH|"), params.bobCh44.viewTag, params.bobCh44.memo44)
+    : params.bobXwing
+      ? sha256Slices(utf8("XW|"), params.bobXwing)
+      : ZERO32;
+  const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
+  const semanticFlags = params.flags & ~(SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF);
+  return sha256Slices(
+    utf8("AUDR-SPEND-CTX|"),
+    pid,
+    u32le(params.epoch),
+    new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff]),
+    u32le(params.targetSeq),
+    u64le(params.pubAmount),
+    u64le(params.relayerFee),
+    recipK,
+    feeK,
+    vaultK,
+    sbHash,
+    bobMailHash,
+    boundK,
   );
 }
 
-/** `0x05 WriteChunk` */
-export function buildWriteChunkData(sessionId: number, chunkIdx: number, offset: number, chunk: Uint8Array): Uint8Array {
-  return concatBytes(
-    new Uint8Array([IX_TAG.WriteChunk]),
-    u32le(sessionId),
-    new Uint8Array([chunkIdx]),
-    u32le(offset),
-    chunk,
-  );
-}
-
-/** `0x06 InitCommittedBuf` */
-export function buildInitCommittedBufData(totalLen: number, chunkHashes: Uint8Array[], chunk0: Uint8Array): Uint8Array {
-  if (chunkHashes.length === 0 || chunkHashes.length > 12) {
-    throw new RangeError(`chunkHashes count must be 1..=12, got ${chunkHashes.length}`);
-  }
-  for (const h of chunkHashes) {
-    if (h.length !== 32) throw new RangeError("Each chunk hash must be 32 bytes");
-  }
-  return concatBytes(
-    new Uint8Array([IX_TAG.InitCommittedBuf]),
-    u32le(totalLen),
-    new Uint8Array([chunkHashes.length]),
-    ...chunkHashes,
-    chunk0,
-  );
-}
-
-/** `0x07 WriteCommittedChunk` */
-export function buildWriteCommittedChunkData(chunkIdx: number, offset: number, chunk: Uint8Array): Uint8Array {
-  return concatBytes(
-    new Uint8Array([IX_TAG.WriteCommittedChunk, chunkIdx]),
-    u32le(offset),
-    chunk,
-  );
-}
-
-/** `0x08 VerifyAndMintTicket` */
-export function buildVerifyAndMintTicketData(params: {
-  mode: number;
-  keepBufferOpen?: boolean;
-  auxLen?: number;
-  ticketNonce: bigint;
-  ticketBump: number;
-  authExec?: string | Uint8Array;
-  pubInputs: Uint8Array;
-  tailOffset?: number;
-  tailBytes?: Uint8Array;
-}): Uint8Array {
-  if (params.pubInputs.length !== PUB_INPUT_LEN) {
-    throw new RangeError(`Expected ${PUB_INPUT_LEN}-byte pubInputs, got ${params.pubInputs.length}`);
-  }
-  if (params.mode !== 2 && params.mode !== 3 && params.mode !== 4) {
-    throw new RangeError(
-      `Unsupported on-chain SmallWood mode ${params.mode}: on-chain verifier accepts modes 2 (SW128_DB), 3 (SW160_DB), or 4 (SW128_N16_DB)`,
-    );
-  }
-  const hasAux = params.auxLen !== undefined && params.auxLen > 0;
-  let modeFlags = params.mode & 0x0f;
-  if (params.keepBufferOpen) modeFlags |= VERIFY_FLAGS.KEEP_BUFFER_OPEN;
-  if (hasAux) modeFlags |= VERIFY_FLAGS.HAS_AUX;
-  const authExec = params.authExec ? pubkeyBytes(params.authExec) : new Uint8Array(32);
-  const parts: Uint8Array[] = [
-    new Uint8Array([IX_TAG.VerifyAndMintTicket, modeFlags]),
-    u64le(params.ticketNonce),
-    new Uint8Array([params.ticketBump]),
-    authExec,
-    params.pubInputs,
-  ];
-  if (hasAux) parts.push(u16le(params.auxLen!));
-  if (params.tailBytes && params.tailBytes.length > 0) {
-    if (params.tailOffset === undefined) throw new RangeError("tailOffset required when tailBytes is provided");
-    parts.push(u32le(params.tailOffset), params.tailBytes);
-  }
-  return concatBytes(...parts);
-}
-
-/** `0x09 Transact` */
-export function buildTransactData(params: {
-  nOut: 1 | 2 | 3;
-  nKem: 0 | 1 | 2;
-  flags?: number;
-  memos: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
-}): Uint8Array {
-  if (params.nKem > 0 && params.nOut <= params.nKem) {
-    throw new RangeError(`nOut (${params.nOut}) must exceed nKem (${params.nKem}) because slot 0 is reserved for change`);
-  }
-  if (params.memos.length !== params.nOut * COMPACT_TX_MEMO_LEN) {
-    throw new RangeError(`Expected ${params.nOut * COMPACT_TX_MEMO_LEN}-byte memos, got ${params.memos.length}`);
-  }
-  if (params.imtWitness0.length !== IMT_WITNESS_LEN || params.imtWitness1.length !== IMT_WITNESS_LEN) {
-    throw new RangeError(`Expected ${IMT_WITNESS_LEN}-byte IMT witnesses`);
-  }
-  return concatBytes(
-    new Uint8Array([IX_TAG.Transact, params.nOut, params.nKem, params.flags ?? 0]),
-    params.memos,
-    params.imtWitness0,
-    params.imtWitness1,
-  );
-}
-
-/** `0x0A ExecViaEscrow` */
-export function buildExecViaEscrowHeader183(params: {
-  outFee: bigint;
+/** Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat-Shamir `domain_ctx` matching `program/src/defi.rs`. */
+export function computeDefiCtx(params: {
+  programId?: string;
+  epoch: number;
+  suiteId: number;
+  flags: number;
+  targetSeq: number;
+  swapInAmount: bigint;
+  relayerFee: bigint;
   minOut: bigint;
-  outStealth?: Uint8Array;
-  outAsset: Uint8Array;
-  outBlind4?: Uint8Array;
-  chgMemo13: Uint8Array;
-  outViewTag3?: Uint8Array;
-  outDynMask?: bigint;
-  outMtag2?: Uint8Array;
-  refStealth?: Uint8Array;
-  refBlind4?: Uint8Array;
-  refViewTag3?: Uint8Array;
-  refDynMask?: bigint;
-  refMtag2?: Uint8Array;
-}): Uint8Array {
-  const hdr = concatBytes(
-    u64le(params.outFee),
-    u64le(params.minOut),
-    params.outStealth ?? new Uint8Array(32),
-    params.outAsset,
-    params.outBlind4 ?? new Uint8Array(16),
-    params.chgMemo13,
-    params.outViewTag3 ?? new Uint8Array(3),
-    u64le(params.outDynMask ?? 0n),
-    params.outMtag2 ?? new Uint8Array(2),
-    params.refStealth ?? new Uint8Array(32),
-    params.refBlind4 ?? new Uint8Array(16),
-    params.refViewTag3 ?? new Uint8Array(3),
-    u64le(params.refDynMask ?? 0n),
-    params.refMtag2 ?? new Uint8Array(2),
-  );
-  if (hdr.length !== 183) throw new Error(`Internal escrow header length error: ${hdr.length} != 183`);
-  return hdr;
-}
-
-export function buildExecViaEscrowData(params: {
-  shard: number;
-  escrowBump: number;
-  flags: number;
-  flags2?: number;
-  inHookCount?: number;
-  outHookCount?: number;
-  header183: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
+  srcVault: string;
+  dstVault: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  recBundle: Uint8Array;
+  feeAta?: string;
+  routerProg: string;
   routerIxData: Uint8Array;
+  routerAccs: readonly AccountMeta[];
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  boundRelayer?: string;
 }): Uint8Array {
-  if (params.header183.length !== 183) throw new RangeError("header183 must be 183 bytes");
-  if (params.imtWitness0.length !== IMT_WITNESS_LEN || params.imtWitness1.length !== IMT_WITNESS_LEN) {
-    throw new RangeError(`Expected ${IMT_WITNESS_LEN}-byte IMT witnesses`);
+  const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
+  const feeK = params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const sbHash = params.sb44 ? sha256Slices(params.sb44.viewTag, params.sb44.backup44) : ZERO32;
+  const recHash = hashDefiRecBundle(params.recBundle);
+  const rIxHash = sha256Slices(params.routerIxData);
+  const keys = new Uint8Array(params.routerAccs.length * 32);
+  const wflags = new Uint8Array(params.routerAccs.length);
+  for (let i = 0; i < params.routerAccs.length; i++) {
+    keys.set(pubkeyBytes(params.routerAccs[i].pubkey), i * 32);
+    wflags[i] = params.routerAccs[i].isWritable ? 1 : 0;
   }
-  return concatBytes(
-    new Uint8Array([
-      IX_TAG.ExecViaEscrow,
-      params.shard,
-      params.escrowBump,
-      params.flags,
-      params.flags2 ?? 0,
-      params.inHookCount ?? 0,
-      params.outHookCount ?? 0,
-    ]),
-    params.header183,
-    params.imtWitness0,
-    params.imtWitness1,
-    u16le(params.routerIxData.length),
-    params.routerIxData,
+  const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
+  const semanticFlags =
+    params.flags & ~(EXEC_FLAGS.PROOF_IN_ACC | EXEC_FLAGS.AUTO_CLOSE_PROOF | EXEC_FLAGS.MEMO_PAGE2);
+  return sha256Slices(
+    utf8("AUDR-DEFI-CTX|"),
+    pid,
+    u32le(params.epoch),
+    new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff, params.routerAccs.length & 0xff]),
+    u32le(params.targetSeq),
+    u64le(params.swapInAmount),
+    u64le(params.relayerFee),
+    u64le(params.minOut),
+    pubkeyBytes(params.srcVault),
+    pubkeyBytes(params.dstVault),
+    pubkeyBytes(params.escrowSrcAta),
+    pubkeyBytes(params.escrowDstAta),
+    recHash,
+    feeK,
+    pubkeyBytes(params.routerProg),
+    rIxHash,
+    keys,
+    wflags,
+    sbHash,
+    boundK,
   );
 }
 
-/** `0x0B Exit` */
-export function buildExitData(params: {
-  mode: number;
-  flags?: number;
-  pubInputs: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
-  tailOffset?: number;
-  tailBytes?: Uint8Array;
+/** Compute `0x0D OpenDefiEscrow` 32-byte Fiat-Shamir `domain_ctx` matching `program/src/defi.rs`. */
+export function computeTicketOpenCtx(params: {
+  programId?: string;
+  epoch: number;
+  suiteId: number;
+  flags: number;
+  nRouter: number;
+  targetSeq: number;
+  swapInAmount: bigint;
+  relayerFee: bigint;
+  minOut: bigint;
+  expirySlot: bigint;
+  srcVault: string;
+  dstVault: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  recBundle: Uint8Array;
+  feeAta?: string;
+  routerProg: string;
+  routerIxHash: Uint8Array;
+  routerAccsHash: Uint8Array;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  boundRelayer?: string;
 }): Uint8Array {
-  if (params.pubInputs.length !== PUB_INPUT_LEN) {
-    throw new RangeError(`Expected ${PUB_INPUT_LEN}-byte pubInputs, got ${params.pubInputs.length}`);
-  }
-  if (params.imtWitness0.length !== IMT_WITNESS_LEN || params.imtWitness1.length !== IMT_WITNESS_LEN) {
-    throw new RangeError(`Expected ${IMT_WITNESS_LEN}-byte IMT witnesses`);
-  }
-  if (params.mode !== 2 && params.mode !== 3 && params.mode !== 4) {
-    throw new RangeError(
-      `Unsupported on-chain SmallWood mode ${params.mode}: on-chain verifier accepts modes 2 (SW128_DB), 3 (SW160_DB), or 4 (SW128_N16_DB)`,
-    );
-  }
-  const modeFlags = (params.mode & 0x07) | ((params.flags ?? 0) & ~0x07);
-  const parts: Uint8Array[] = [
-    new Uint8Array([IX_TAG.Exit, modeFlags]),
-    params.pubInputs,
-    params.imtWitness0,
-    params.imtWitness1,
-  ];
-  if (params.tailBytes && params.tailBytes.length > 0) {
-    if (params.tailOffset === undefined) throw new RangeError("tailOffset required when tailBytes is provided");
-    parts.push(u32le(params.tailOffset), params.tailBytes);
-  }
-  return concatBytes(...parts);
-}
-
-/** `0x0C CloseProofBuf` */
-export function buildCloseProofBufData(): Uint8Array {
-  return new Uint8Array([IX_TAG.CloseProofBuf]);
-}
-
-/** `0x0D CloseTicket` */
-export function buildCloseTicketData(): Uint8Array {
-  return new Uint8Array([IX_TAG.CloseTicket]);
-}
-
-/** `0x0E RegisterKemKey` */
-export function buildRegisterKemKeyData(xwingPk: Uint8Array): Uint8Array {
-  if (xwingPk.length !== XWING_PK_LEN) throw new RangeError("Invalid X-Wing pk length");
-  return concatBytes(new Uint8Array([IX_TAG.RegisterKemKey]), xwingPk);
-}
-
-/** `0x0F InitVaultGuard` */
-export function buildInitVaultGuardData(params: {
-  mint: string | Uint8Array;
-  maxSingleTx: bigint;
-  windowCap: bigint;
-  guardBump: number;
-}): Uint8Array {
-  return concatBytes(
-    new Uint8Array([IX_TAG.InitVaultGuard]),
-    pubkeyBytes(params.mint),
-    u64le(params.maxSingleTx),
-    u64le(params.windowCap),
-    new Uint8Array([params.guardBump]),
+  const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
+  const feeK = params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
+  const sbHash = params.sb44 ? sha256Slices(params.sb44.viewTag, params.sb44.backup44) : ZERO32;
+  const recHash = hashDefiRecBundle(params.recBundle);
+  const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
+  const semanticFlags = params.flags & ~(TKT_FLAGS.PROOF_IN_ACC | TKT_FLAGS.AUTO_CLOSE_PROOF);
+  return sha256Slices(
+    utf8("AUDR-TKT-OPEN|"),
+    pid,
+    u32le(params.epoch),
+    new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff, params.nRouter & 0xff]),
+    u32le(params.targetSeq),
+    u64le(params.swapInAmount),
+    u64le(params.relayerFee),
+    u64le(params.minOut),
+    u64le(params.expirySlot),
+    pubkeyBytes(params.srcVault),
+    pubkeyBytes(params.dstVault),
+    pubkeyBytes(params.escrowSrcAta),
+    pubkeyBytes(params.escrowDstAta),
+    recHash,
+    feeK,
+    pubkeyBytes(params.routerProg),
+    params.routerIxHash,
+    params.routerAccsHash,
+    sbHash,
+    boundK,
   );
 }
 
-/** `0x10 SetPaused` */
-export function buildSetPausedData(newState: 0 | 1 | 2): Uint8Array {
-  return new Uint8Array([IX_TAG.SetPaused, newState]);
-}
-
-/** `0x11 UpdatePool` */
-export function buildUpdatePoolData(action: number, payload: Uint8Array = new Uint8Array(0)): Uint8Array {
-  return concatBytes(new Uint8Array([IX_TAG.UpdatePool, action]), payload);
-}
-
-/** `0x12 InitCard` */
-export function buildInitCardData(lmsRoot: Uint8Array, lmsI: Uint8Array, recHash: Uint8Array): Uint8Array {
-  return concatBytes(new Uint8Array([IX_TAG.InitCard]), lmsRoot, lmsI, recHash);
-}
-
-/** `0x13 CardPay` */
-export function buildCardPayData(q: number, amount: bigint, lmsSig: Uint8Array): Uint8Array {
-  if (lmsSig.length !== LMS_TOTAL_SIG_LEN) throw new RangeError("Invalid LMS signature length");
-  return concatBytes(new Uint8Array([IX_TAG.CardPay]), u32le(q), u64le(amount), lmsSig);
-}
-
-/** `0x14 CardSwap` */
-export function buildCardSwapData(
-  q: number,
-  amtIn: bigint,
-  minOut: bigint,
-  lmsSig: Uint8Array,
-  routerIxData: Uint8Array,
-): Uint8Array {
-  if (lmsSig.length !== LMS_TOTAL_SIG_LEN) throw new RangeError("Invalid LMS signature length");
-  return concatBytes(
-    new Uint8Array([IX_TAG.CardSwap]),
-    u32le(q),
-    u64le(amtIn),
-    u64le(minOut),
-    u16le(routerIxData.length),
-    lmsSig,
-    routerIxData,
-  );
-}
-
-/** `0x15 CardSweepClose` */
-export function buildCardSweepBody71(params: {
-  closeCard: boolean;
-  nextLedger?: boolean;
-  stealth: Uint8Array;
-  blind4: Uint8Array;
-  memo21: Uint8Array;
-}): Uint8Array {
-  if (params.stealth.length !== 32 || params.blind4.length !== 16 || params.memo21.length !== COMPACT_DEP_MEMO_LEN) {
-    throw new RangeError("Invalid CardSweepClose field lengths");
+/**
+ * Adaptive proof chunking planner for `4 kB` (today), `8 kB` (`SIMD-0742`), and `12 kB` Solana transactions.
+ * If `proof.length <= maxInlineBytes`, returns `{ chunks: [], inlineTail: proof }` -> true 1-TX inline execution!
+ */
+export function planProofChunks(
+  proof: Uint8Array,
+  maxChunkBytes: number,
+  maxInlineBytes: number,
+): { chunks: Array<{ offset: number; data: Uint8Array }>; inlineTail: Uint8Array } {
+  if (proof.length <= maxInlineBytes) {
+    return { chunks: [], inlineTail: proof.slice() };
   }
-  return concatBytes(
-    new Uint8Array([params.closeCard ? 1 : 0, params.nextLedger ? 1 : 0]),
-    params.stealth,
-    params.blind4,
-    params.memo21,
-  );
-}
-
-export function buildCardSweepCloseData(q: number, sweepBody71: Uint8Array, lmsSig: Uint8Array): Uint8Array {
-  if (sweepBody71.length !== 71 || lmsSig.length !== LMS_TOTAL_SIG_LEN) {
-    throw new RangeError("Invalid CardSweepClose body or LMS sig length");
+  const tailLen = Math.min(proof.length, maxInlineBytes);
+  const bufLen = proof.length - tailLen;
+  const chunks: Array<{ offset: number; data: Uint8Array }> = [];
+  for (let off = 0; off < bufLen; off += maxChunkBytes) {
+    const end = Math.min(off + maxChunkBytes, bufLen);
+    chunks.push({ offset: off, data: proof.slice(off, end) });
   }
-  return concatBytes(new Uint8Array([IX_TAG.CardSweepClose]), u32le(q), sweepBody71, lmsSig);
-}
-
-/** `0x16 EmergencySweepCard` (`75 B`; memos are encrypted on-chain under `rec_sweep`) */
-export function buildEmergencySweepCardData(params: {
-  closeCard: boolean;
-  nextLedger?: boolean;
-  relayerTip: bigint;
-  ownerSpendPk: Uint8Array;
-  preimage: Uint8Array;
-}): Uint8Array {
-  if (params.ownerSpendPk.length !== 32 || params.preimage.length !== 32) {
-    throw new RangeError("Invalid EmergencySweepCard spendPk or preimage length");
-  }
-  return concatBytes(
-    new Uint8Array([IX_TAG.EmergencySweepCard, params.closeCard ? 1 : 0, params.nextLedger ? 1 : 0]),
-    u64le(params.relayerTip),
-    params.ownerSpendPk,
-    params.preimage,
-  );
+  return { chunks, inlineTail: proof.slice(bufLen) };
 }
 
 // =============================================================================
-// High-Level Typed SolanaInstruction Builders (Program ID + Exact Account Metas)
+// All 18 Canonical Solana Instruction Builders (`0x01 ..= 0x12`)
 // =============================================================================
 
-export function createInitPoolIx(payer: string, programId = DEFAULT_PROGRAM_ID): SolanaInstruction {
+/** `0x01 InitMaspEpoch` (`49 B`) */
+export function ixInitMaspEpoch(params: {
+  programId?: string;
+  authorityPayer: string;
+  epoch: number;
+  allowCompactSuite: boolean;
+  timelockDelaySlots: bigint;
+  guardian: string;
+}): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const pool = maspPoolPda(pid, params.epoch);
+  const hist = rootHistPda(pid, params.epoch);
+  const cfg = poolConfigPda(pid, params.epoch);
+  const authGate = params.epoch === 0 ? programDataPda(pid).address : poolConfigPda(pid, params.epoch - 1).address;
+  const data = concatBytes(
+    new Uint8Array([IX_TAG.InitMaspEpoch]),
+    u32le(params.epoch),
+    new Uint8Array([pool.bump, hist.bump, cfg.bump, params.allowCompactSuite ? 1 : 0]),
+    u64le(params.timelockDelaySlots),
+    pubkeyBytes(params.guardian),
+  );
   return {
-    programId,
+    programId: pid,
     keys: [
-      { pubkey: payer, isSigner: true, isWritable: true },
-      { pubkey: poolPda(programId).address, isSigner: false, isWritable: true },
+      { pubkey: params.authorityPayer, isSigner: true, isWritable: true },
+      { pubkey: pool.address, isSigner: false, isWritable: true },
+      { pubkey: hist.address, isSigner: false, isWritable: true },
+      { pubkey: cfg.address, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+      { pubkey: authGate, isSigner: false, isWritable: false },
     ],
-    data: buildInitPoolData(),
+    data,
   };
 }
 
-export function createOpenPageIx(params: {
-  payer: string;
-  pageKind: 0 | 1;
-  curSeq: number;
-  targetSeq: number;
+/** `0x02 RegisterAssetVault` (`43 B`) — permissionless safe-default OR governance custom guard! */
+export function ixRegisterAssetVault(params: {
   programId?: string;
+  payerOrAuth: string;
+  epoch: number;
+  assetKind: number;
+  mint?: string;
+  tokenProg?: string;
+  guardEnabled?: boolean;
+  allowFreezable?: boolean;
+  minDeposit?: bigint;
+  guardMaxOut?: bigint;
+  guardMaxSingle?: bigint;
+  guardWindowSlots?: bigint;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const curPage = params.pageKind === 0 ? ledgerPagePda(pid, params.curSeq).address : kemPagePda(pid, params.curSeq).address;
-  const targetPage = params.pageKind === 0 ? ledgerPagePda(pid, params.targetSeq).address : kemPagePda(pid, params.targetSeq).address;
+  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
+  const assetId = deriveAssetId(mintBytes);
+  const pool = maspPoolPda(pid, params.epoch);
+  const cfg = poolConfigPda(pid, params.epoch);
+  const vault = assetVaultPda(pid, params.epoch, assetId);
+  const vauth = vaultAuthPda(pid, params.epoch, assetId);
+  const vata = vaultAtaPda(pid, params.epoch, assetId);
+
+  const data = concatBytes(
+    new Uint8Array([IX_TAG.RegisterAssetVault]),
+    u32le(params.epoch),
+    new Uint8Array([
+      params.assetKind & 0xff,
+      vault.bump,
+      vauth.bump,
+      isSol ? 0 : vata.bump,
+      params.guardEnabled ? 1 : 0,
+      params.allowFreezable === false ? 0 : 1,
+    ]),
+    u64le(params.minDeposit ?? 1n),
+    u64le(params.guardMaxOut ?? 0n),
+    u64le(params.guardMaxSingle ?? 0n),
+    u64le(params.guardWindowSlots ?? 0n),
+  );
+  const keys: AccountMeta[] = [
+    { pubkey: params.payerOrAuth, isSigner: true, isWritable: true },
+    { pubkey: pool.address, isSigner: false, isWritable: false },
+    { pubkey: cfg.address, isSigner: false, isWritable: false },
+    { pubkey: vault.address, isSigner: false, isWritable: true },
+    { pubkey: vauth.address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ];
+  if (!isSol) {
+    keys.push(
+      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
+      { pubkey: vata.address, isSigner: false, isWritable: true },
+    );
+  }
+  return { programId: pid, keys, data };
+}
+
+/** `0x03 DepositMasp` (Native SOL or SPL/Token-2022, 1-TX today!) */
+export function ixDepositMasp(params: {
+  programId?: string;
+  depositor: string;
+  epoch: number;
+  assetKind: number;
+  mint?: string;
+  tokenProg?: string;
+  userAta?: string;
+  grossAmount: bigint;
+  ownerPk: DigestKb;
+  rho: DigestKb;
+  leafPageId: number;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array; memoPageId: number };
+  xwingMail?: { mail1155: Uint8Array; ctPageId: number };
+}): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
+  const assetId = deriveAssetId(mintBytes);
+  let flags = 0;
+  if (params.sb44) flags |= DEP_FLAGS.HAS_SB44;
+  if (params.xwingMail) flags |= DEP_FLAGS.HAS_XWING;
+
+  const parts: Uint8Array[] = [
+    new Uint8Array([IX_TAG.DepositMasp, flags]),
+    u64le(params.grossAmount),
+    digestToBytes(params.ownerPk),
+    digestToBytes(params.rho),
+  ];
+  if (params.sb44) parts.push(params.sb44.viewTag, params.sb44.backup44);
+  if (params.xwingMail) parts.push(params.xwingMail.mail1155);
+
+  const cfgW = Boolean(params.sb44 || params.xwingMail);
+  const keys: AccountMeta[] = [
+    { pubkey: params.depositor, isSigner: true, isWritable: true },
+    { pubkey: maspPoolPda(pid, params.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: rootHistPda(pid, params.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: cfgW },
+    { pubkey: assetVaultPda(pid, params.epoch, assetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAuthPda(pid, params.epoch, assetId).address, isSigner: false, isWritable: isSol },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ];
+  if (!isSol) {
+    keys.push(
+      { pubkey: params.userAta!, isSigner: false, isWritable: true },
+      { pubkey: vaultAtaPda(pid, params.epoch, assetId).address, isSigner: false, isWritable: true },
+      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
+    );
+  }
+  keys.push({ pubkey: leafPagePda(pid, params.epoch, params.leafPageId).address, isSigner: false, isWritable: true });
+  if (params.sb44) {
+    keys.push({ pubkey: memoPagePda(pid, params.epoch, params.sb44.memoPageId).address, isSigner: false, isWritable: true });
+  }
+  if (params.xwingMail) {
+    keys.push({ pubkey: ctPagePda(pid, params.epoch, params.xwingMail.ctPageId).address, isSigner: false, isWritable: true });
+  }
+  return { programId: pid, keys, data: concatBytes(...parts) };
+}
+
+/** `0x04 SpendMasp` (private transfers, exits, 2-in merges, 44 B ContactChannel, 1,155 B X-Wing) */
+export function ixSpendMasp(p: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  suiteId: number;
+  targetSeq?: number;
+  liveNextSeq: number;
+  liveNfCount?: number;
+  nf1: Uint8Array;
+  imtWit1: Uint8Array;
+  nf2?: { nf: Uint8Array; imtWit: Uint8Array };
+  cmChg?: DigestKb;
+  cmBob?: DigestKb;
+  pubAmount?: bigint;
+  relayerFee?: bigint;
+  assetKind: number;
+  assetId: AssetIdKb;
+  mint?: string;
+  tokenProg?: string;
+  recipient?: string;
+  feeDest?: string;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  bobCh44?: { viewTag: Uint8Array; memo44: Uint8Array };
+  bobXwing?: Uint8Array;
+  memoPage1?: number;
+  memoPage2?: number;
+  ctPage?: number;
+  proofBuf?: { address: string; autoClose: boolean };
+  proofInline: Uint8Array;
+  boundRelayer?: string;
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const is2In = p.suiteId === SUITE_2IN_COMPACT;
+  const pubAmount = p.pubAmount ?? 0n;
+  const relayerFee = p.relayerFee ?? 0n;
+  const hasChg = Boolean(p.cmChg);
+  const hasBob = Boolean(p.cmBob);
+  const hasSb44 = Boolean(p.sb44);
+  const hasBobCh44 = Boolean(p.bobCh44);
+  const hasBobXwing = Boolean(p.bobXwing);
+
+  let flags = 0;
+  if (p.proofBuf) flags |= SPEND_FLAGS.PROOF_IN_ACC;
+  if (hasChg) flags |= SPEND_FLAGS.HAS_CHG;
+  if (hasBob) flags |= SPEND_FLAGS.HAS_BOB;
+  if (hasSb44) flags |= SPEND_FLAGS.HAS_SB44;
+  if (hasBobCh44) flags |= SPEND_FLAGS.HAS_BOB_CH44;
+  if (hasBobXwing) flags |= SPEND_FLAGS.HAS_BOB_XWING;
+  if (p.proofBuf?.autoClose) flags |= SPEND_FLAGS.AUTO_CLOSE_PROOF;
+  if (p.boundRelayer) flags |= SPEND_FLAGS.BOUND_RELAYER;
+
+  let extFlags = 0;
+  if (pubAmount > 0n) extFlags |= SPEND_EXT_FLAGS.HAS_PUB_AMOUNT;
+  if (relayerFee > 0n) extFlags |= SPEND_EXT_FLAGS.HAS_RELAYER_FEE;
+  if (p.targetSeq !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_TARGET_SEQ;
+  if (p.memoPage2 !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_MEMO_PAGE2;
+
+  const parts: Uint8Array[] = [
+    new Uint8Array([IX_TAG.SpendMasp, p.suiteId & 0xff, flags, extFlags]),
+    u16le(p.proofInline.length),
+    p.nf1,
+    u16le(p.imtWit1.length),
+  ];
+  if (p.targetSeq !== undefined) parts.push(u32le(p.targetSeq));
+  if (pubAmount > 0n) parts.push(u64le(pubAmount));
+  if (relayerFee > 0n) parts.push(u64le(relayerFee));
+  let sameShard2In = false;
+  if (is2In) {
+    if (!p.nf2) throw new Error("nf2 required for SUITE_2IN_COMPACT");
+    sameShard2In = p.nf2.nf[0] === p.nf1[0];
+    parts.push(p.nf2.nf, u16le(p.nf2.imtWit.length));
+  }
+  if (p.cmChg) parts.push(digestToBytes(p.cmChg));
+  if (p.cmBob) parts.push(digestToBytes(p.cmBob));
+  parts.push(p.imtWit1);
+  if (is2In && p.nf2) parts.push(p.nf2.imtWit);
+  parts.push(p.proofInline);
+  if (p.sb44) parts.push(p.sb44.viewTag, p.sb44.backup44);
+  if (p.bobCh44) parts.push(p.bobCh44.viewTag, p.bobCh44.memo44);
+  if (p.bobXwing) parts.push(p.bobXwing);
+  if (p.boundRelayer) parts.push(pubkeyBytes(p.boundRelayer));
+
+  const poolW = hasChg || hasBob;
+  const cfgW = hasSb44 || hasBobCh44 || hasBobXwing;
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: poolW },
+    { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: cfgW },
+    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+  ];
+  if (is2In && p.nf2 && !sameShard2In) {
+    keys.push({ pubkey: imtShardPda(pid, p.epoch, p.nf2.nf[0]).address, isSigner: false, isWritable: true });
+  }
+  if (pubAmount + relayerFee > 0n) {
+    const isSol = p.assetKind === ASSET_KIND.NATIVE_SOL;
+    keys.push(
+      { pubkey: assetVaultPda(pid, p.epoch, p.assetId).address, isSigner: false, isWritable: true },
+      { pubkey: vaultAuthPda(pid, p.epoch, p.assetId).address, isSigner: false, isWritable: isSol },
+    );
+    if (!isSol) {
+      keys.push(
+        { pubkey: vaultAtaPda(pid, p.epoch, p.assetId).address, isSigner: false, isWritable: true },
+        { pubkey: p.mint!, isSigner: false, isWritable: false },
+        { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
+      );
+    }
+    if (pubAmount > 0n) keys.push({ pubkey: p.recipient!, isSigner: false, isWritable: true });
+    if (relayerFee > 0n) keys.push({ pubkey: p.feeDest!, isSigner: false, isWritable: true });
+  }
+  if (hasChg || hasBob) {
+    const lp1 = p.liveNextSeq >>> 8;
+    keys.push({ pubkey: leafPagePda(pid, p.epoch, lp1).address, isSigner: false, isWritable: true });
+    if (hasChg && hasBob && (p.liveNextSeq & 255) === 255) {
+      keys.push({ pubkey: leafPagePda(pid, p.epoch, lp1 + 1).address, isSigner: false, isWritable: true });
+    }
+  }
+  if (hasSb44 || hasBobCh44) {
+    keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage1!).address, isSigner: false, isWritable: true });
+    if (p.memoPage2 !== undefined) {
+      keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage2).address, isSigner: false, isWritable: true });
+    }
+  }
+  if (hasBobXwing) {
+    keys.push({ pubkey: ctPagePda(pid, p.epoch, p.ctPage!).address, isSigner: false, isWritable: true });
+  }
+  const liveNfCount = p.liveNfCount ?? 0;
+  const nfp1 = liveNfCount >>> 8;
+  keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
+  if (is2In && (liveNfCount & 255) === 255) {
+    keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1 + 1).address, isSigner: false, isWritable: true });
+  }
+  if (p.proofBuf) {
+    keys.push({ pubkey: p.proofBuf.address, isSigner: false, isWritable: p.proofBuf.autoClose });
+  }
+  return { programId: pid, keys, data: concatBytes(...parts) };
+}
+
+/** `0x05 ExecViaEscrowMasp` (zero-dust Private-to-Private DeFi CPI, up to 64 router accounts) */
+export function ixExecViaEscrowMasp(p: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  suiteId: number;
+  targetSeq: number;
+  liveNextSeq: number;
+  liveNfCount?: number;
+  nf1: Uint8Array;
+  imtWit1: Uint8Array;
+  nf2?: { nf: Uint8Array; imtWit: Uint8Array };
+  cmChg?: DigestKb;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  swapInAmount: bigint;
+  relayerFee: bigint;
+  minOut: bigint;
+  refundLeftover: boolean;
+  srcAssetId: AssetIdKb;
+  srcMint: string;
+  srcMintWritable?: boolean;
+  srcTokProg: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  dstAssetId: AssetIdKb;
+  dstMint: string;
+  dstMintWritable?: boolean;
+  dstTokProg: string;
+  routerProg: string;
+  routerAccs: readonly AccountMeta[];
+  routerIxData: Uint8Array;
+  recBundle: Uint8Array;
+  feeAta?: string;
+  memoPage1: number;
+  memoPage2?: number;
+  proofBuf?: { address: string; autoClose: boolean };
+  proofInline: Uint8Array;
+  boundRelayer?: string;
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const is2In = p.suiteId === SUITE_2IN_COMPACT;
+  const escAuth = escrowAuthPda(pid, p.epoch, p.nf1);
+  let flags = EXEC_FLAGS.PRIVATE_OUT;
+  if (p.proofBuf) flags |= EXEC_FLAGS.PROOF_IN_ACC;
+  if (p.cmChg) flags |= EXEC_FLAGS.HAS_CHG;
+  if (p.sb44) flags |= EXEC_FLAGS.HAS_SB44;
+  if (p.proofBuf?.autoClose) flags |= EXEC_FLAGS.AUTO_CLOSE_PROOF;
+  if (p.boundRelayer) flags |= EXEC_FLAGS.BOUND_RELAYER;
+  if (p.refundLeftover) flags |= EXEC_FLAGS.REFUND_LEFTOVER;
+  if (p.memoPage2 !== undefined) flags |= EXEC_FLAGS.MEMO_PAGE2;
+
+  const parts: Uint8Array[] = [
+    new Uint8Array([IX_TAG.ExecViaEscrowMasp, p.suiteId & 0xff, flags, 0, escAuth.bump, p.routerAccs.length & 0xff]),
+    u64le(p.swapInAmount),
+    u64le(p.relayerFee),
+    u64le(p.minOut),
+    u16le(p.routerIxData.length),
+    u16le(p.proofInline.length),
+    u32le(p.targetSeq),
+    p.nf1,
+    u16le(p.imtWit1.length),
+  ];
+  let sameShard2In = false;
+  if (is2In) {
+    if (!p.nf2) throw new Error("nf2 required for SUITE_2IN_COMPACT");
+    sameShard2In = p.nf2.nf[0] === p.nf1[0];
+    parts.push(p.nf2.nf, u16le(p.nf2.imtWit.length));
+  }
+  if (p.cmChg) parts.push(digestToBytes(p.cmChg));
+  parts.push(p.recBundle, p.imtWit1);
+  if (is2In && p.nf2) parts.push(p.nf2.imtWit);
+  parts.push(p.routerIxData, p.proofInline);
+  if (p.sb44) parts.push(p.sb44.viewTag, p.sb44.backup44);
+  if (p.boundRelayer) parts.push(pubkeyBytes(p.boundRelayer));
+
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAuthPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: false },
+    { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
+    { pubkey: escAuth.address, isSigner: false, isWritable: false },
+    { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
+    { pubkey: p.escrowDstAta, isSigner: false, isWritable: true },
+    { pubkey: p.dstMint, isSigner: false, isWritable: Boolean(p.dstMintWritable) },
+    { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
+    { pubkey: p.routerProg, isSigner: false, isWritable: false },
+    ...p.routerAccs,
+  ];
+  if (is2In && p.nf2 && !sameShard2In) {
+    keys.push({ pubkey: imtShardPda(pid, p.epoch, p.nf2.nf[0]).address, isSigner: false, isWritable: true });
+  }
+  if (p.relayerFee > 0n) keys.push({ pubkey: p.feeAta!, isSigner: false, isWritable: true });
+  keys.push(
+    { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAtaPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
+  );
+  const lp1 = p.liveNextSeq >>> 8;
+  keys.push({ pubkey: leafPagePda(pid, p.epoch, lp1).address, isSigner: false, isWritable: true });
+  const maxOutputs = 1 + (p.cmChg ? 1 : 0) + (p.refundLeftover ? 1 : 0);
+  if ((p.liveNextSeq & 255) + maxOutputs > 256) {
+    keys.push({ pubkey: leafPagePda(pid, p.epoch, lp1 + 1).address, isSigner: false, isWritable: true });
+  }
+  keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage1).address, isSigner: false, isWritable: true });
+  if (p.memoPage2 !== undefined) {
+    keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage2).address, isSigner: false, isWritable: true });
+  }
+  const liveNfCount = p.liveNfCount ?? 0;
+  const nfp1 = liveNfCount >>> 8;
+  keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
+  if (is2In && (liveNfCount & 255) === 255) {
+    keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1 + 1).address, isSigner: false, isWritable: true });
+  }
+  if (p.proofBuf) {
+    keys.push({ pubkey: p.proofBuf.address, isSigner: false, isWritable: p.proofBuf.autoClose });
+  }
+  return { programId: pid, keys, data: concatBytes(...parts) };
+}
+
+/** `0x06 RegisterStealthDir` (`1,251 B`) */
+export function ixRegisterStealthDir(params: {
+  programId?: string;
+  owner: string;
+  ownerPk: DigestKb;
+  xwingPk: Uint8Array;
+}): SolanaInstruction {
+  if (params.xwingPk.length !== XWING_PK_LEN) throw new RangeError(`Expected ${XWING_PK_LEN} B xwingPk`);
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const sdir = stealthDirPda(pid, params.owner);
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: params.owner, isSigner: true, isWritable: true },
+      { pubkey: sdir.address, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes(
+      new Uint8Array([IX_TAG.RegisterStealthDir, KEM_MODE_XWING, sdir.bump]),
+      digestToBytes(params.ownerPk),
+      params.xwingPk,
+    ),
+  };
+}
+
+/** `0x07 InitCiphertextPage` (`10 B`, idempotent) */
+export function ixInitCiphertextPage(params: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  pageId: number;
+}): SolanaInstruction {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const page = ctPagePda(pid, params.epoch, params.pageId);
   return {
     programId: pid,
     keys: [
       { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: poolPda(pid).address, isSigner: false, isWritable: false },
-      { pubkey: curPage, isSigner: false, isWritable: false },
-      { pubkey: targetPage, isSigner: false, isWritable: true },
+      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: false },
+      { pubkey: page.address, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
-    data: buildOpenPageData(params.pageKind, params.targetSeq),
+    data: concatBytes(new Uint8Array([IX_TAG.InitCiphertextPage]), u32le(params.epoch), u32le(params.pageId), new Uint8Array([page.bump])),
   };
 }
 
-export function createDepositIx(params: {
-  depositor: string;
-  srcAtaOrSys: string;
-  mint: string;
-  vaultAta: string;
-  tokenProgram?: string;
-  ledgerSeq: number;
-  flags: number;
-  stealth: Uint8Array;
-  blind4: Uint8Array;
-  amount: bigint;
-  memo21: Uint8Array;
-  dynMask?: bigint;
-  kemCt?: Uint8Array;
-  kemSeq?: number;
-  rentPayer?: string;
-  hookAccounts?: AccountMeta[];
+/** `0x08 InitCompactMemoPage` (`10 B`, idempotent) */
+export function ixInitCompactMemoPage(params: {
   programId?: string;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const keys: AccountMeta[] = [
-    { pubkey: params.depositor, isSigner: true, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.srcAtaOrSys, isSigner: false, isWritable: (params.flags & DEP_FLAGS.NATIVE_SOL) === 0 },
-    { pubkey: params.mint, isSigner: false, isWritable: false },
-    { pubkey: params.vaultAta, isSigner: false, isWritable: true },
-    { pubkey: params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if ((params.flags & DEP_FLAGS.SEPARATE_RENT_PAYER) !== 0 && params.rentPayer) {
-    keys.push({ pubkey: params.rentPayer, isSigner: true, isWritable: true });
-  }
-  if ((params.flags & DEP_FLAGS.NEXT_LEDGER) !== 0) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  if ((params.flags & DEP_FLAGS.HAS_KEM) !== 0) {
-    const kseq = params.kemSeq ?? 0;
-    keys.push({ pubkey: kemPagePda(pid, kseq).address, isSigner: false, isWritable: true });
-    if ((params.flags & DEP_FLAGS.NEXT_KEM) !== 0) {
-      keys.push({ pubkey: kemPagePda(pid, kseq + 1).address, isSigner: false, isWritable: true });
-    }
-  }
-  if (params.hookAccounts) keys.push(...params.hookAccounts);
-  return {
-    programId: pid,
-    keys,
-    data: buildDepositData(params),
-  };
-}
-
-export function createInitOrResetBufIx(params: {
-  owner: string;
-  buffer: string;
-  totalLen: number;
-  sessionId: number;
-  chunk0: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.owner, isSigner: true, isWritable: true },
-      { pubkey: params.buffer, isSigner: false, isWritable: true },
-    ],
-    data: buildInitOrResetBufData(params.totalLen, params.sessionId, params.chunk0),
-  };
-}
-
-export function createWriteChunkIx(params: {
-  owner: string;
-  buffer: string;
-  sessionId: number;
-  chunkIdx: number;
-  offset: number;
-  chunk: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.owner, isSigner: true, isWritable: true },
-      { pubkey: params.buffer, isSigner: false, isWritable: true },
-    ],
-    data: buildWriteChunkData(params.sessionId, params.chunkIdx, params.offset, params.chunk),
-  };
-}
-
-export function createInitCommittedBufIx(params: {
-  owner: string;
-  buffer: string;
-  totalLen: number;
-  chunkHashes: Uint8Array[];
-  chunk0: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.owner, isSigner: true, isWritable: true },
-      { pubkey: params.buffer, isSigner: false, isWritable: true },
-    ],
-    data: buildInitCommittedBufData(params.totalLen, params.chunkHashes, params.chunk0),
-  };
-}
-
-export function createWriteCommittedChunkIx(params: {
-  uploader: string;
-  buffer: string;
-  chunkIdx: number;
-  offset: number;
-  chunk: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.uploader, isSigner: true, isWritable: true },
-      { pubkey: params.buffer, isSigner: false, isWritable: true },
-    ],
-    data: buildWriteCommittedChunkData(params.chunkIdx, params.offset, params.chunk),
-  };
-}
-
-export function createVerifyAndMintTicketIx(params: {
-  owner: string;
-  buffer: string;
-  mode: number;
-  keepBufferOpen?: boolean;
-  auxLen?: number;
-  ticketNonce: bigint;
-  authExec?: string | Uint8Array;
-  pubInputs: Uint8Array;
-  tailOffset?: number;
-  tailBytes?: Uint8Array;
-  programId?: string;
-}): { instruction: SolanaInstruction; ticketAddress: string } {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const tk = ticketPda(pid, params.owner, params.ticketNonce);
-  return {
-    ticketAddress: tk.address,
-    instruction: {
-      programId: pid,
-      keys: [
-        { pubkey: params.owner, isSigner: true, isWritable: true },
-        { pubkey: params.buffer, isSigner: false, isWritable: true },
-        { pubkey: tk.address, isSigner: false, isWritable: true },
-        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-      ],
-      data: buildVerifyAndMintTicketData({ ...params, ticketBump: tk.bump }),
-    },
-  };
-}
-
-export function createTransactIx(params: {
-  executor: string;
-  ticket: string;
-  ticketOwner: string;
-  ledgerSeq: number;
-  nOut: 1 | 2 | 3;
-  nKem: 0 | 1 | 2;
-  flags?: number;
-  memos: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
-  buffer?: string;
-  kemSeq?: number;
-  feeAccounts?: {
-    vaultAta: string;
-    mint: string;
-    feeAta: string;
-    tokenProgram?: string;
-    hookAccounts?: AccountMeta[];
-  };
-  programId?: string;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const flags = params.flags ?? 0;
-  const keys: AccountMeta[] = [
-    { pubkey: params.executor, isSigner: true, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.ticket, isSigner: false, isWritable: true },
-    { pubkey: params.ticketOwner, isSigner: false, isWritable: true },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if ((flags & TX_FLAGS.NEXT_LEDGER) !== 0) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  if (params.nKem > 0) {
-    if (!params.buffer) throw new Error("buffer required when nKem > 0");
-    const kseq = params.kemSeq ?? 0;
-    keys.push({ pubkey: params.buffer, isSigner: false, isWritable: true });
-    keys.push({ pubkey: kemPagePda(pid, kseq).address, isSigner: false, isWritable: true });
-    if ((flags & TX_FLAGS.NEXT_KEM) !== 0) {
-      keys.push({ pubkey: kemPagePda(pid, kseq + 1).address, isSigner: false, isWritable: true });
-    }
-  }
-  if ((flags & TX_FLAGS.HAS_FEE) !== 0) {
-    if (!params.feeAccounts) throw new Error("feeAccounts required when TX_FLAGS.HAS_FEE is set");
-    keys.push(
-      { pubkey: vaultAuthPda(pid).address, isSigner: false, isWritable: false },
-      { pubkey: params.feeAccounts.vaultAta, isSigner: false, isWritable: true },
-      { pubkey: params.feeAccounts.mint, isSigner: false, isWritable: false },
-      { pubkey: params.feeAccounts.feeAta, isSigner: false, isWritable: true },
-      { pubkey: params.feeAccounts.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: vaultGuardPda(pid, params.feeAccounts.mint).address, isSigner: false, isWritable: true },
-    );
-    if (params.feeAccounts.hookAccounts) keys.push(...params.feeAccounts.hookAccounts);
-  }
-  return { programId: pid, keys, data: buildTransactData(params) };
-}
-
-export function createExecViaEscrowIx(params: {
-  executor: string;
-  ticket: string;
-  ticketOwner: string;
-  shard: number;
-  vaultIn: string;
-  escrowIn: string;
-  mintIn: string;
-  tokenProgIn?: string;
-  vaultOutOrDst: string;
-  escrowOut: string;
-  mintOut: string;
-  tokenProgOut?: string;
-  feeAta: string;
-  nf0: Uint8Array;
-  ledgerSeq: number;
-  flags: number;
-  flags2?: number;
-  header183: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
-  routerProgramId: string;
-  routerAccounts: AccountMeta[];
-  routerIxData: Uint8Array;
-  buffer?: string;
-  kemSeq?: number;
-  inHookAccounts?: AccountMeta[];
-  outHookAccounts?: AccountMeta[];
-  programId?: string;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const esc = escrowPda(pid, params.shard);
-  const flags2 = params.flags2 ?? 0;
-  const inHooks = params.inHookAccounts ?? [];
-  const outHooks = params.outHookAccounts ?? [];
-  const keys: AccountMeta[] = [
-    { pubkey: params.executor, isSigner: true, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.ticket, isSigner: false, isWritable: true },
-    { pubkey: params.ticketOwner, isSigner: false, isWritable: true },
-    { pubkey: vaultAuthPda(pid).address, isSigner: false, isWritable: false },
-    { pubkey: esc.address, isSigner: false, isWritable: true },
-    { pubkey: params.vaultIn, isSigner: false, isWritable: true },
-    { pubkey: params.escrowIn, isSigner: false, isWritable: true },
-    { pubkey: params.mintIn, isSigner: false, isWritable: false },
-    { pubkey: params.tokenProgIn ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: params.vaultOutOrDst, isSigner: false, isWritable: true },
-    { pubkey: params.escrowOut, isSigner: false, isWritable: true },
-    { pubkey: params.mintOut, isSigner: false, isWritable: false },
-    { pubkey: params.tokenProgOut ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: params.feeAta, isSigner: false, isWritable: true },
-    { pubkey: vaultGuardPda(pid, params.mintIn).address, isSigner: false, isWritable: true },
-    { pubkey: unwrapPda(pid, params.nf0).address, isSigner: false, isWritable: true },
-    { pubkey: solSinkPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if ((flags2 & ESCROW_FLAGS2.NEXT_LEDGER) !== 0) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  if ((params.flags & ESCROW_FLAGS.OUT_KEM_CAPSULE) !== 0) {
-    if (!params.buffer) throw new Error("buffer required when OUT_KEM_CAPSULE is set");
-    const kseq = params.kemSeq ?? 0;
-    keys.push({ pubkey: params.buffer, isSigner: false, isWritable: true });
-    keys.push({ pubkey: kemPagePda(pid, kseq).address, isSigner: false, isWritable: true });
-    if ((flags2 & ESCROW_FLAGS2.NEXT_KEM) !== 0) {
-      keys.push({ pubkey: kemPagePda(pid, kseq + 1).address, isSigner: false, isWritable: true });
-    }
-  }
-  if (params.routerAccounts.length === 0) {
-    throw new RangeError("createExecViaEscrowIx requires at least 1 routerAccount (program minimum is 22 accounts)");
-  }
-  keys.push(...inHooks, ...outHooks);
-  keys.push({ pubkey: params.routerProgramId, isSigner: false, isWritable: false });
-  keys.push(...params.routerAccounts);
-  return {
-    programId: pid,
-    keys,
-    data: buildExecViaEscrowData({
-      shard: params.shard,
-      escrowBump: esc.bump,
-      flags: params.flags,
-      flags2,
-      inHookCount: inHooks.length,
-      outHookCount: outHooks.length,
-      header183: params.header183,
-      imtWitness0: params.imtWitness0,
-      imtWitness1: params.imtWitness1,
-      routerIxData: params.routerIxData,
-    }),
-  };
-}
-
-export function createExitIx(params: {
   payer: string;
-  buffer: string;
-  vaultAta: string;
-  mint: string;
-  destination: string;
-  tokenProgram?: string;
-  ledgerSeq: number;
-  mode: number;
-  flags?: number;
-  pubInputs: Uint8Array;
-  imtWitness0: Uint8Array;
-  imtWitness1: Uint8Array;
-  nf0?: Uint8Array;
-  feeAta?: string;
-  tailOffset?: number;
-  tailBytes?: Uint8Array;
-  hookAccounts?: AccountMeta[];
-  programId?: string;
+  epoch: number;
+  pageId: number;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const flags = params.flags ?? 0;
-  const keys: AccountMeta[] = [
-    { pubkey: params.payer, isSigner: true, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.buffer, isSigner: false, isWritable: true },
-    { pubkey: vaultAuthPda(pid).address, isSigner: false, isWritable: false },
-    { pubkey: params.vaultAta, isSigner: false, isWritable: true },
-    { pubkey: params.mint, isSigner: false, isWritable: false },
-    { pubkey: params.destination, isSigner: false, isWritable: true },
-    { pubkey: params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: vaultGuardPda(pid, params.mint).address, isSigner: false, isWritable: true },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if ((flags & EXIT_FLAGS.UNWRAP_SOL) !== 0) {
-    const nf0 = params.nf0 ?? params.pubInputs.subarray(32, 64);
-    keys.push(
-      { pubkey: unwrapPda(pid, nf0).address, isSigner: false, isWritable: true },
-      { pubkey: solSinkPda(pid).address, isSigner: false, isWritable: true },
-    );
-  }
-  if ((flags & EXIT_FLAGS.NEXT_LEDGER) !== 0) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  if ((flags & EXIT_FLAGS.HAS_FEE) !== 0) {
-    if (!params.feeAta) throw new Error("feeAta required when EXIT_FLAGS.HAS_FEE is set");
-    keys.push({ pubkey: params.feeAta, isSigner: false, isWritable: true });
-  }
-  if (params.hookAccounts) keys.push(...params.hookAccounts);
-  return { programId: pid, keys, data: buildExitData(params) };
-}
-
-export function createCloseProofBufIx(owner: string, buffer: string, programId = DEFAULT_PROGRAM_ID): SolanaInstruction {
+  const page = memoPagePda(pid, params.epoch, params.pageId);
   return {
-    programId,
+    programId: pid,
     keys: [
-      { pubkey: owner, isSigner: true, isWritable: true },
-      { pubkey: buffer, isSigner: false, isWritable: true },
-    ],
-    data: buildCloseProofBufData(),
-  };
-}
-
-export function createCloseTicketIx(
-  caller: string,
-  ticket: string,
-  ticketOwner: string,
-  programId = DEFAULT_PROGRAM_ID,
-): SolanaInstruction {
-  return {
-    programId,
-    keys: [
-      { pubkey: caller, isSigner: true, isWritable: true },
-      { pubkey: ticket, isSigner: false, isWritable: true },
-      { pubkey: ticketOwner, isSigner: false, isWritable: true },
-    ],
-    data: buildCloseTicketData(),
-  };
-}
-
-export function createRegisterKemKeyIx(
-  payer: string,
-  xwingPk: Uint8Array,
-  programId = DEFAULT_PROGRAM_ID,
-): SolanaInstruction {
-  return {
-    programId,
-    keys: [
-      { pubkey: payer, isSigner: true, isWritable: true },
-      { pubkey: kemKeyRegistryPda(programId, xwingPk).address, isSigner: false, isWritable: true },
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: poolConfigPda(pid, params.epoch).address, isSigner: false, isWritable: false },
+      { pubkey: page.address, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
-    data: buildRegisterKemKeyData(xwingPk),
+    data: concatBytes(new Uint8Array([IX_TAG.InitCompactMemoPage]), u32le(params.epoch), u32le(params.pageId), new Uint8Array([page.bump])),
   };
 }
 
-export function createInitVaultGuardIx(params: {
-  authority: string;
-  mint: string;
-  maxSingleTx: bigint;
-  windowCap: bigint;
+/** `0x09 WriteProofChunk` (`14 + chunk.length` B) */
+export function ixWriteProofChunk(params: {
   programId?: string;
+  authority: string;
+  nonce: bigint;
+  offset: number;
+  totalLen: number;
+  chunk: Uint8Array;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const g = vaultGuardPda(pid, params.mint);
+  const pbuf = proofBufPda(pid, params.authority, params.nonce);
   return {
     programId: pid,
     keys: [
       { pubkey: params.authority, isSigner: true, isWritable: true },
-      { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-      { pubkey: g.address, isSigner: false, isWritable: true },
+      { pubkey: pbuf.address, isSigner: false, isWritable: true },
       { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
     ],
-    data: buildInitVaultGuardData({
-      mint: params.mint,
-      maxSingleTx: params.maxSingleTx,
-      windowCap: params.windowCap,
-      guardBump: g.bump,
-    }),
+    data: concatBytes(
+      new Uint8Array([IX_TAG.WriteProofChunk]),
+      u64le(params.nonce),
+      new Uint8Array([pbuf.bump]),
+      u16le(params.offset),
+      u16le(params.totalLen),
+      params.chunk,
+    ),
   };
 }
 
-export function createSetPausedIx(params: {
-  signer: string;
-  newState: 0 | 1 | 2;
+/** `0x0A CloseProofBuf` (`1 B`) */
+export function ixCloseProofBuf(params: {
   programId?: string;
+  authority: string;
+  nonce: bigint;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
   return {
     programId: pid,
     keys: [
-      { pubkey: params.signer, isSigner: true, isWritable: true },
-      { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
+      { pubkey: params.authority, isSigner: true, isWritable: true },
+      { pubkey: proofBufPda(pid, params.authority, params.nonce).address, isSigner: false, isWritable: true },
     ],
-    data: buildSetPausedData(params.newState),
+    data: new Uint8Array([IX_TAG.CloseProofBuf]),
   };
 }
 
-export function createUpdatePoolIx(params: {
-  authority: string;
-  action: number;
-  payload?: Uint8Array;
-  vaultGuardMint?: string;
+/** `0x0B InitLeafPage` (`10 B`, idempotent) */
+export function ixInitLeafPage(params: {
   programId?: string;
+  payer: string;
+  epoch: number;
+  pageId: number;
 }): SolanaInstruction {
   const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const page = leafPagePda(pid, params.epoch, params.pageId);
+  return {
+    programId: pid,
+    keys: [
+      { pubkey: params.payer, isSigner: true, isWritable: true },
+      { pubkey: page.address, isSigner: false, isWritable: true },
+      { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    ],
+    data: concatBytes(new Uint8Array([IX_TAG.InitLeafPage]), u32le(params.epoch), u32le(params.pageId), new Uint8Array([page.bump])),
+  };
+}
+
+/** `0x0C InitSpendingCard` (`141 B`) — atomically creates canonical `card_ata = PDA(["audren_crda", card_pda])`. */
+export function ixInitSpendingCard(params: {
+  programId?: string;
+  payer: string;
+  assetKind: number;
+  allowFreezable?: boolean;
+  mint?: string;
+  tokenProg?: string;
+  cardId: Uint8Array;
+  wotsRoot: Uint8Array;
+  recoveryRoot: Uint8Array;
+  reclaimDest: string;
+  inactivitySlots: bigint;
+}): { instruction: SolanaInstruction; cardAddress: string; cardAtaAddress: string } {
+  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
+  const isSol = params.assetKind === ASSET_KIND.NATIVE_SOL;
+  const mintBytes = isSol ? ZERO32 : pubkeyBytes(params.mint!);
+  const configHash = computeCardConfigHash({
+    assetKind: params.assetKind,
+    mintKey: mintBytes,
+    wotsRoot: params.wotsRoot,
+    recoveryRoot: params.recoveryRoot,
+    reclaimDest: params.reclaimDest,
+    inactivitySlots: params.inactivitySlots,
+  });
+  const card = cardPda(pid, params.cardId, configHash);
+  const cAta = cardAtaPda(pid, card.address);
+  const data = concatBytes(
+    new Uint8Array([
+      IX_TAG.InitSpendingCard,
+      params.assetKind & 0xff,
+      card.bump,
+      params.allowFreezable === false ? 0 : 1,
+      isSol ? 0 : cAta.bump,
+    ]),
+    params.cardId,
+    params.wotsRoot,
+    params.recoveryRoot,
+    pubkeyBytes(params.reclaimDest),
+    u64le(params.inactivitySlots),
+  );
   const keys: AccountMeta[] = [
-    { pubkey: params.authority, isSigner: true, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
+    { pubkey: params.payer, isSigner: true, isWritable: true },
+    { pubkey: card.address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
   ];
-  if (params.vaultGuardMint) {
-    keys.push({ pubkey: vaultGuardPda(pid, params.vaultGuardMint).address, isSigner: false, isWritable: true });
+  if (!isSol) {
+    keys.push(
+      { pubkey: params.mint!, isSigner: false, isWritable: false },
+      { pubkey: params.tokenProg!, isSigner: false, isWritable: false },
+      { pubkey: cAta.address, isSigner: false, isWritable: true },
+      { pubkey: params.reclaimDest, isSigner: false, isWritable: false },
+    );
   }
+  return {
+    instruction: { programId: pid, keys, data },
+    cardAddress: card.address,
+    cardAtaAddress: cAta.address,
+  };
+}
+
+/** `0x0D OpenDefiEscrow` (TX 1 of 2-TX Heavy-DeFi Ticket) */
+export function ixOpenDefiEscrow(p: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  suiteId: number;
+  targetSeq: number;
+  liveNextSeq: number;
+  liveNfCount?: number;
+  nf1: Uint8Array;
+  imtWit1: Uint8Array;
+  nf2?: { nf: Uint8Array; imtWit: Uint8Array };
+  cmChg?: DigestKb;
+  sb44?: { viewTag: Uint8Array; backup44: Uint8Array };
+  swapInAmount: bigint;
+  relayerFee: bigint;
+  minOut: bigint;
+  expirySlot: bigint;
+  refundLeftover: boolean;
+  nRouter: number;
+  srcAssetId: AssetIdKb;
+  srcMint: string;
+  srcTokProg: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  dstAssetId: AssetIdKb;
+  routerProg: string;
+  routerIxHash: Uint8Array;
+  routerAccsHash: Uint8Array;
+  recBundle: Uint8Array;
+  feeAta?: string;
+  memoPage?: number;
+  proofBuf?: { address: string; autoClose: boolean };
+  proofInline: Uint8Array;
+  boundRelayer?: string;
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const is2In = p.suiteId === SUITE_2IN_COMPACT;
+  const ticket = defiTicketPda(pid, p.epoch, p.nf1);
+  const esc = escrowAuthPda(pid, p.epoch, p.nf1);
+  const hasChg = Boolean(p.cmChg);
+  const hasSb44 = Boolean(p.sb44);
+
+  let flags = 0;
+  if (p.proofBuf) flags |= TKT_FLAGS.PROOF_IN_ACC;
+  if (hasChg) flags |= TKT_FLAGS.HAS_CHG;
+  if (hasSb44) flags |= TKT_FLAGS.HAS_SB44;
+  if (p.refundLeftover) flags |= TKT_FLAGS.REFUND_LEFTOVER;
+  if (p.proofBuf?.autoClose) flags |= TKT_FLAGS.AUTO_CLOSE_PROOF;
+  if (p.boundRelayer) flags |= TKT_FLAGS.BOUND_RELAYER;
+
+  const parts: Uint8Array[] = [
+    new Uint8Array([IX_TAG.OpenDefiEscrow, p.suiteId & 0xff, flags, ticket.bump, esc.bump, p.nRouter & 0xff]),
+    u32le(p.targetSeq),
+    u64le(p.swapInAmount),
+    u64le(p.relayerFee),
+    u64le(p.minOut),
+    u64le(p.expirySlot),
+    u16le(p.proofInline.length),
+    u16le(p.imtWit1.length),
+    p.nf1,
+    pubkeyBytes(p.routerProg),
+    p.routerIxHash,
+    p.routerAccsHash,
+    p.recBundle,
+  ];
+  let sameShard2In = false;
+  if (is2In) {
+    if (!p.nf2) throw new Error("nf2 required for SUITE_2IN_COMPACT");
+    sameShard2In = p.nf2.nf[0] === p.nf1[0];
+    parts.push(p.nf2.nf, u16le(p.nf2.imtWit.length));
+  }
+  if (p.cmChg) parts.push(digestToBytes(p.cmChg));
+  parts.push(p.imtWit1);
+  if (is2In && p.nf2) parts.push(p.nf2.imtWit);
+  parts.push(p.proofInline);
+  if (p.sb44) parts.push(p.sb44.viewTag, p.sb44.backup44);
+  if (p.boundRelayer) parts.push(pubkeyBytes(p.boundRelayer));
+
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: hasChg },
+    { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: hasSb44 },
+    { pubkey: imtShardPda(pid, p.epoch, p.nf1[0]).address, isSigner: false, isWritable: true },
+    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+    { pubkey: ticket.address, isSigner: false, isWritable: true },
+    { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAuthPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: false },
+    { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: p.srcMint, isSigner: false, isWritable: false },
+    { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
+    { pubkey: esc.address, isSigner: false, isWritable: false },
+    { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
+    { pubkey: p.escrowDstAta, isSigner: false, isWritable: false },
+    { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: false },
+  ];
+  if (is2In && p.nf2 && !sameShard2In) {
+    keys.push({ pubkey: imtShardPda(pid, p.epoch, p.nf2.nf[0]).address, isSigner: false, isWritable: true });
+  }
+  if (p.relayerFee > 0n) keys.push({ pubkey: p.feeAta!, isSigner: false, isWritable: true });
+  if (hasChg) {
+    keys.push({ pubkey: leafPagePda(pid, p.epoch, p.liveNextSeq >>> 8).address, isSigner: false, isWritable: true });
+  }
+  if (hasSb44) {
+    keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage!).address, isSigner: false, isWritable: true });
+  }
+  const liveNfCount = p.liveNfCount ?? 0;
+  const nfp1 = liveNfCount >>> 8;
+  keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
+  if (is2In && (liveNfCount & 255) === 255) {
+    keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1 + 1).address, isSigner: false, isWritable: true });
+  }
+  if (p.proofBuf) {
+    keys.push({ pubkey: p.proofBuf.address, isSigner: false, isWritable: p.proofBuf.autoClose });
+  }
+  return { programId: pid, keys, data: concatBytes(...parts) };
+}
+
+/** `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket — `executeRouter` set for `mode=0`, omitted for `mode=1` timeout refund) */
+export function ixSettleDefiEscrow(p: {
+  programId?: string;
+  payer: string;
+  epoch: number;
+  nf1: Uint8Array;
+  srcAssetId: AssetIdKb;
+  srcMint: string;
+  srcMintWritable?: boolean;
+  srcTokProg: string;
+  escrowSrcAta: string;
+  escrowDstAta: string;
+  dstAssetId: AssetIdKb;
+  dstMint: string;
+  dstMintWritable?: boolean;
+  dstTokProg: string;
+  liveNextSeq: number;
+  refundLeftover: boolean;
+  memoPage1: number;
+  memoPage2?: number;
+  executeRouter?: { routerProg: string; routerAccs: readonly AccountMeta[]; routerIxData: Uint8Array };
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const lp1 = p.liveNextSeq >>> 8;
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: maspPoolPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: rootHistPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+    { pubkey: defiTicketPda(pid, p.epoch, p.nf1).address, isSigner: false, isWritable: true },
+    { pubkey: assetVaultPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAtaPda(pid, p.epoch, p.srcAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
+    { pubkey: escrowAuthPda(pid, p.epoch, p.nf1).address, isSigner: false, isWritable: false },
+    { pubkey: p.escrowSrcAta, isSigner: false, isWritable: true },
+    { pubkey: p.escrowDstAta, isSigner: false, isWritable: true },
+    { pubkey: assetVaultPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: vaultAtaPda(pid, p.epoch, p.dstAssetId).address, isSigner: false, isWritable: true },
+    { pubkey: p.dstMint, isSigner: false, isWritable: Boolean(p.dstMintWritable) },
+    { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
+    { pubkey: leafPagePda(pid, p.epoch, lp1).address, isSigner: false, isWritable: true },
+    { pubkey: memoPagePda(pid, p.epoch, p.memoPage1).address, isSigner: false, isWritable: true },
+  ];
+
+  if (p.executeRouter) {
+    if (p.refundLeftover && (p.liveNextSeq & 255) === 255) {
+      keys.push({ pubkey: leafPagePda(pid, p.epoch, lp1 + 1).address, isSigner: false, isWritable: true });
+    }
+    if (p.memoPage2 !== undefined) {
+      keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage2).address, isSigner: false, isWritable: true });
+    }
+    keys.push(
+      { pubkey: p.executeRouter.routerProg, isSigner: false, isWritable: false },
+      ...p.executeRouter.routerAccs,
+    );
+    return {
+      programId: pid,
+      keys,
+      data: concatBytes(
+        new Uint8Array([IX_TAG.SettleDefiEscrow, 0, p.memoPage2 !== undefined ? 1 : 0]),
+        p.executeRouter.routerIxData,
+      ),
+    };
+  }
+  return { programId: pid, keys, data: new Uint8Array([IX_TAG.SettleDefiEscrow, 1]) };
+}
+
+/** `0x0F CardPay` (`924 B` exact!) */
+export function ixCardPay(p: {
+  programId?: string;
+  payer: string;
+  cardPda: string;
+  assetKind: number;
+  cardAta?: string;
+  mint?: string;
+  mintWritable?: boolean;
+  tokenProg?: string;
+  recipient: string;
+  feeDest?: string;
+  flags: number;
+  leafIdx: number;
+  amount: bigint;
+  fee: bigint;
+  expirySlot: bigint;
+  proof: Uint8Array;
+}): SolanaInstruction {
+  if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B Card proof`);
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: p.cardPda, isSigner: false, isWritable: true },
+  ];
+  if (p.assetKind !== ASSET_KIND.NATIVE_SOL) {
+    keys.push(
+      { pubkey: p.cardAta!, isSigner: false, isWritable: true },
+      { pubkey: p.mint!, isSigner: false, isWritable: Boolean(p.mintWritable) },
+      { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
+    );
+  }
+  keys.push({ pubkey: p.recipient, isSigner: false, isWritable: true });
+  if (p.fee > 0n) keys.push({ pubkey: p.feeDest!, isSigner: false, isWritable: true });
   return {
     programId: pid,
     keys,
-    data: buildUpdatePoolData(params.action, params.payload),
+    data: concatBytes(
+      new Uint8Array([IX_TAG.CardPay, p.flags & 0xff]),
+      u16le(p.leafIdx),
+      u64le(p.amount),
+      u64le(p.fee),
+      u64le(p.expirySlot),
+      p.proof,
+    ),
   };
 }
 
-export function createInitCardIx(params: {
-  payer: string;
-  lmsRoot: Uint8Array;
-  lmsI: Uint8Array;
-  recHash: Uint8Array;
+/** `0x10 AdminControl` (action `0..=4`) */
+export function ixAdminControl(p: {
   programId?: string;
-}): { instruction: SolanaInstruction; cardAddress: string } {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const c = cardPda(pid, params.lmsRoot, params.lmsI, params.recHash);
+  signer: string;
+  epoch: number;
+  action: number;
+  extraData: Uint8Array;
+  assetVault?: string;
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const keys: AccountMeta[] = [
+    { pubkey: p.signer, isSigner: true, isWritable: true },
+    { pubkey: poolConfigPda(pid, p.epoch).address, isSigner: false, isWritable: true },
+  ];
+  if (p.assetVault) keys.push({ pubkey: p.assetVault, isSigner: false, isWritable: true });
   return {
-    cardAddress: c.address,
-    instruction: {
-      programId: pid,
-      keys: [
-        { pubkey: params.payer, isSigner: true, isWritable: true },
-        { pubkey: c.address, isSigner: false, isWritable: true },
-        { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-      ],
-      data: buildInitCardData(params.lmsRoot, params.lmsI, params.recHash),
-    },
+    programId: pid,
+    keys,
+    data: concatBytes(new Uint8Array([IX_TAG.AdminControl, p.action & 0xff]), u32le(p.epoch), p.extraData),
   };
 }
 
-export function createCardPayIx(params: {
+/** `0x11 CardReclaim` (`mode=0`: `578 B` stateless deterministic cold-seed reclaim; `mode=1`: `2 B` inactivity timeout) */
+export function ixCardReclaim(p: {
+  programId?: string;
   payer: string;
-  cardAddress: string;
+  cardPda: string;
+  assetKind: number;
+  cardAta?: string;
+  mint?: string;
+  mintWritable?: boolean;
+  tokenProg?: string;
+  reclaimDest: string;
+  coldSig?: Uint8Array;
+}): SolanaInstruction {
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  if (p.coldSig && p.coldSig.length !== CARD_RECLAIM_SIG_LEN) {
+    throw new RangeError(`Expected ${CARD_RECLAIM_SIG_LEN} B CardReclaim cold signature`);
+  }
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: p.cardPda, isSigner: false, isWritable: true },
+  ];
+  if (p.assetKind !== ASSET_KIND.NATIVE_SOL) {
+    keys.push(
+      { pubkey: p.cardAta!, isSigner: false, isWritable: true },
+      { pubkey: p.mint!, isSigner: false, isWritable: Boolean(p.mintWritable) },
+      { pubkey: p.tokenProg!, isSigner: false, isWritable: false },
+    );
+  }
+  keys.push({ pubkey: p.reclaimDest, isSigner: false, isWritable: true });
+  const data = p.coldSig
+    ? concatBytes(new Uint8Array([IX_TAG.CardReclaim, 0]), p.coldSig)
+    : new Uint8Array([IX_TAG.CardReclaim, 1]);
+  return { programId: pid, keys, data };
+}
+
+/** `0x12 CardSwap` (`926 + routerIxData.length` B) */
+export function ixCardSwap(p: {
+  programId?: string;
+  payer: string;
+  cardPda: string;
   cardAta: string;
   dstAta: string;
-  tokenProgram?: string;
-  q: number;
-  amount: bigint;
-  lmsSig: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: params.cardAddress, isSigner: false, isWritable: true },
-      { pubkey: params.cardAta, isSigner: false, isWritable: true },
-      { pubkey: params.dstAta, isSigner: false, isWritable: true },
-      { pubkey: params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    ],
-    data: buildCardPayData(params.q, params.amount, params.lmsSig),
-  };
-}
-
-export function createCardSwapIx(params: {
-  payer: string;
-  cardAddress: string;
-  inAta: string;
-  outAta: string;
-  tokenProgram?: string;
-  routerProgramId: string;
-  routerAccounts: AccountMeta[];
-  q: number;
-  amtIn: bigint;
+  srcMint: string;
+  srcMintWritable?: boolean;
+  srcTokProg: string;
+  dstMint: string;
+  dstTokProg: string;
+  routerProg: string;
+  routerAccs: readonly AccountMeta[];
+  flags: number;
+  leafIdx: number;
+  maxIn: bigint;
   minOut: bigint;
-  lmsSig: Uint8Array;
+  expirySlot: bigint;
+  proof: Uint8Array;
   routerIxData: Uint8Array;
-  programId?: string;
 }): SolanaInstruction {
-  if (params.routerAccounts.length === 0) {
-    throw new RangeError("createCardSwapIx requires at least 1 routerAccount (program minimum is 7 accounts)");
-  }
+  if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B CardSwap proof`);
+  const pid = p.programId ?? DEFAULT_PROGRAM_ID;
+  const keys: AccountMeta[] = [
+    { pubkey: p.payer, isSigner: true, isWritable: true },
+    { pubkey: p.cardPda, isSigner: false, isWritable: true },
+    { pubkey: p.cardAta, isSigner: false, isWritable: true },
+    { pubkey: p.dstAta, isSigner: false, isWritable: true },
+    { pubkey: p.srcMint, isSigner: false, isWritable: Boolean(p.srcMintWritable) },
+    { pubkey: p.srcTokProg, isSigner: false, isWritable: false },
+    { pubkey: p.dstMint, isSigner: false, isWritable: false },
+    { pubkey: p.dstTokProg, isSigner: false, isWritable: false },
+    { pubkey: p.routerProg, isSigner: false, isWritable: false },
+    ...p.routerAccs,
+  ];
   return {
-    programId: params.programId ?? DEFAULT_PROGRAM_ID,
-    keys: [
-      { pubkey: params.payer, isSigner: true, isWritable: true },
-      { pubkey: params.cardAddress, isSigner: false, isWritable: true },
-      { pubkey: params.inAta, isSigner: false, isWritable: true },
-      { pubkey: params.outAta, isSigner: false, isWritable: true },
-      { pubkey: params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-      { pubkey: params.routerProgramId, isSigner: false, isWritable: false },
-      ...params.routerAccounts,
-    ],
-    data: buildCardSwapData(params.q, params.amtIn, params.minOut, params.lmsSig, params.routerIxData),
+    programId: pid,
+    keys,
+    data: concatBytes(
+      new Uint8Array([IX_TAG.CardSwap, p.flags & 0xff]),
+      u16le(p.leafIdx),
+      u64le(p.maxIn),
+      u64le(p.minOut),
+      u64le(p.expirySlot),
+      u16le(p.routerIxData.length),
+      p.proof,
+      p.routerIxData,
+    ),
   };
 }
 
-export function createCardSweepCloseIx(params: {
-  payer: string;
-  cardAddress: string;
-  cardAta: string;
-  vaultAta: string;
-  tokenProgram?: string;
-  rentDst: string;
-  ledgerSeq: number;
-  nextLedger?: boolean;
-  q: number;
-  sweepBody71: Uint8Array;
-  lmsSig: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const bodyNextLedger = (params.sweepBody71[1] & 1) !== 0;
-  const nextLedger = params.nextLedger ?? bodyNextLedger;
-  if (nextLedger !== bodyNextLedger) {
-    throw new RangeError("createCardSweepCloseIx: nextLedger must match sweepBody71[1] & 1");
-  }
-  const keys: AccountMeta[] = [
-    { pubkey: params.payer, isSigner: true, isWritable: true },
-    { pubkey: params.cardAddress, isSigner: false, isWritable: true },
-    { pubkey: params.cardAta, isSigner: false, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.vaultAta, isSigner: false, isWritable: true },
-    { pubkey: params.tokenProgram ?? SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: params.rentDst, isSigner: false, isWritable: true },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if (nextLedger) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  return { programId: pid, keys, data: buildCardSweepCloseData(params.q, params.sweepBody71, params.lmsSig) };
-}
-
-export function createEmergencySweepCardIx(params: {
-  relayer: string;
-  cardAddress: string;
-  cardAta: string;
-  vaultTok: string;
-  vaultWsol: string;
-  ledgerSeq: number;
-  closeCard: boolean;
-  nextLedger?: boolean;
-  relayerTip: bigint;
-  ownerSpendPk: Uint8Array;
-  preimage: Uint8Array;
-  programId?: string;
-}): SolanaInstruction {
-  const pid = params.programId ?? DEFAULT_PROGRAM_ID;
-  const keys: AccountMeta[] = [
-    { pubkey: params.relayer, isSigner: true, isWritable: true },
-    { pubkey: params.cardAddress, isSigner: false, isWritable: true },
-    { pubkey: params.cardAta, isSigner: false, isWritable: true },
-    { pubkey: poolPda(pid).address, isSigner: false, isWritable: true },
-    { pubkey: params.vaultTok, isSigner: false, isWritable: true },
-    { pubkey: params.vaultWsol, isSigner: false, isWritable: true },
-    { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
-    { pubkey: ledgerPagePda(pid, params.ledgerSeq).address, isSigner: false, isWritable: true },
-    { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
-  ];
-  if (params.nextLedger) {
-    keys.push({ pubkey: ledgerPagePda(pid, params.ledgerSeq + 1).address, isSigner: false, isWritable: true });
-  }
-  return { programId: pid, keys, data: buildEmergencySweepCardData(params) };
-}
+export { DEFI_REC_LEN, SELF_BACKUP_LEN, STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN };

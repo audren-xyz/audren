@@ -1,23 +1,117 @@
 import {
   PAUSE_STATE,
-  SEEDS,
   WSOL_MINT,
-  bytesEqual,
   computeToken2022TransferFee,
-  deriveAssetIdKb,
-  digestToBytes,
-  findProgramAddress,
+  deriveAssetId,
   formatTokenAmount,
   parseTokenAmount,
-  planPaymentRoute,
-  utf8,
-  type PaymentPlan,
+  selectSpendableNotes,
+  stealthDirPda,
+  type NoteSelectionResult,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 
+export type PaymentPlanRoute =
+  | "full_exit"
+  | "partial_spend_payout"
+  | "blocked"
+  | "insufficient_balance"
+  | "consolidate_first";
+
+export interface PaymentPlan {
+  route: PaymentPlanRoute;
+  selection: NoteSelectionResult;
+  feeDeductedFromExit: boolean;
+  summary: string;
+  privacyNote: string;
+}
+
+function planPaymentRoute(params: {
+  intent: "public_payout";
+  mint: string;
+  amount: bigint;
+  feeAtomic: bigint;
+  notes: readonly RecoveredNote[];
+  poolPauseState: number;
+}): PaymentPlan {
+  const { mint, amount, feeAtomic, notes, poolPauseState } = params;
+  const assetId = deriveAssetId(mint);
+  if (poolPauseState >= PAUSE_STATE.HARD) {
+    const sel = selectSpendableNotes(notes, assetId, amount);
+    return {
+      route: "blocked",
+      selection: sel,
+      feeDeductedFromExit: false,
+      summary: "Pool is hard-frozen by governance — withdrawals are temporarily paused.",
+      privacyNote: "Your shielded notes remain intact and verifiable via seed recovery.",
+    };
+  }
+
+  // First check exact 1-or-2-note match for full exit (gross == amount, fee deducted from exit).
+  const grossSel = selectSpendableNotes(notes, assetId, amount);
+  if (grossSel.ok && grossSel.exactMatch && grossSel.totalSelected > feeAtomic) {
+    return {
+      route: "full_exit",
+      selection: grossSel,
+      feeDeductedFromExit: true,
+      summary: "Full public exit via SpendMasp (zero private change; stays open under Soft Pause).",
+      privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
+    };
+  }
+
+  // Next check `amount + feeAtomic` (exact match -> zero-change full exit; surplus -> partial spend with private change).
+  const withFeeSel = selectSpendableNotes(notes, assetId, amount + feeAtomic);
+  if (withFeeSel.ok) {
+    if (withFeeSel.exactMatch) {
+      return {
+        route: "full_exit",
+        selection: withFeeSel,
+        feeDeductedFromExit: false,
+        summary: "Full public exit via SpendMasp (exact note match, zero private change).",
+        privacyNote: "Public payout amount and recipient are visible on Solana; input note origin stays hidden.",
+      };
+    }
+    if (poolPauseState === PAUSE_STATE.SOFT) {
+      return {
+        route: "blocked",
+        selection: withFeeSel,
+        feeDeductedFromExit: false,
+        summary: "Soft Pause is active — full exits (exact 1-or-2-note balance with zero private change) remain open; partial payouts with new private change are paused.",
+        privacyNote: "Select an exact note balance or leave amount blank for a full exit.",
+      };
+    }
+    return {
+      route: "partial_spend_payout",
+      selection: withFeeSel,
+      feeDeductedFromExit: false,
+      summary: "Direct partial public withdrawal via SpendMasp (single-hop payout + private change back to your Vault).",
+      privacyNote: "Public payout amount and recipient are visible on Solana; your remaining Vault change stays private.",
+    };
+  }
+
+  if (withFeeSel.needsConsolidation) {
+    return {
+      route: "consolidate_first",
+      selection: withFeeSel,
+      feeDeductedFromExit: false,
+      summary: "Balance spans 3+ small notes — merge 2 notes privately first (2-in/1-out SpendMasp), then withdraw.",
+      privacyNote: "Merging keeps your combined balance completely shielded.",
+    };
+  }
+
+  return {
+    route: "insufficient_balance",
+    selection: withFeeSel,
+    feeDeductedFromExit: false,
+    summary: "Insufficient shielded balance to cover withdrawal amount plus relay fee.",
+    privacyNote: "Shield additional funds or lower the withdrawal amount.",
+  };
+}
+
 export interface WithdrawalQuoteInfo {
-  operation: "exit" | "swap";
+  operation: "exit" | "spend";
   feeAmt: bigint;
+  feeDest?: string;
   feeAta?: string;
   quoteId?: string;
   ataRentLam: bigint;
@@ -49,17 +143,17 @@ export interface WithdrawalPreviewContext {
 }
 
 export function formatWithdrawalNotesKey(notes: readonly RecoveredNote[]): string {
-  return notes.map((n) => `${n.leafIdx}:${n.amount}`).join(",");
+  return notes.map((n) => `${n.globalPos}:${n.amount}`).join(",");
 }
 
 /**
  * Strictly filters recovered unspent notes to those belonging to `mint` with positive amount,
  * preserving recovery order so single-asset operations (e.g. blank-amount Withdraw) never mix
- * WSOL/other-asset notes returned by `wallet.recoverAllFromGma`.
+ * WSOL/other-asset notes returned by `AudrenLedgerState.recoverFromLedger`.
  */
 export function filterNotesByMint(notes: readonly RecoveredNote[], mint: string): RecoveredNote[] {
-  const aidBytes = digestToBytes(deriveAssetIdKb(mint));
-  return notes.filter((n) => n.amount > 0n && bytesEqual(digestToBytes(n.assetId), aidBytes));
+  const aid = deriveAssetId(mint);
+  return notes.filter((n) => n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1]);
 }
 
 /**
@@ -130,7 +224,7 @@ export function isWithdrawalQuoteReusable(
   nowMs = Date.now(),
 ): boolean {
   if (!plan || !plan.quote || !plan.quote.quoteId) return false;
-  if (plan.route !== "full_exit" && plan.route !== "one_way_escrow_payout") return false;
+  if (plan.route !== "full_exit" && plan.route !== "partial_spend_payout") return false;
   if (!plan.plan.selection.ok) return false;
   const { expiresAtMs, quotedAtMs } = plan.quote;
   if (typeof quotedAtMs === "number" && Number.isFinite(quotedAtMs) && nowMs - quotedAtMs >= 55_000) {
@@ -184,7 +278,7 @@ export function canReuseWithdrawalPreview(params: {
 
 export type ResolvedWithdrawalRoute =
   | "full_exit"
-  | "one_way_escrow_payout"
+  | "partial_spend_payout"
   | "blocked"
   | "insufficient_balance"
   | "consolidate_first";
@@ -194,13 +288,13 @@ export interface ResolvedWithdrawalPlan {
   plan: PaymentPlan;
   quote: WithdrawalQuoteInfo | null;
   feeAmt: bigint;
-  /** Exact withdrawal amount passed into `0x0A` (or `totalSelected - feeAmt` on `0x0B`). */
+  /** Exact withdrawal amount passed into `0x04 SpendMasp` (`pubOut` = `targetAmt`, or `totalSelected - feeAmt` on exact gross exit). */
   targetAmt: bigint;
   selectedTotal: bigint;
   privateChange: bigint;
   pubOut: bigint;
   recipientNet: bigint;
-  transferFeeHops: 0 | 1 | 2;
+  transferFeeHops: 0 | 1;
   transferFeeWithheld: bigint;
   transferFeeBps: number;
   transferFeeMax?: bigint;
@@ -216,10 +310,10 @@ function anyOneOrTwoNoteSumInRange(
   hiInclusive: bigint,
 ): boolean {
   if (hiInclusive <= loExclusive) return false;
-  const aidBytes = digestToBytes(deriveAssetIdKb(mint));
+  const aid = deriveAssetId(mint);
   const eligible: bigint[] = [];
   for (const n of notes) {
-    if (n.amount > 0n && bytesEqual(digestToBytes(n.assetId), aidBytes)) {
+    if (n.amount > 0n && n.assetId[0] === aid[0] && n.assetId[1] === aid[1]) {
       eligible.push(n.amount);
     }
   }
@@ -307,17 +401,13 @@ function finalizeResolved(params: {
     };
   }
 
-  if (params.route === "one_way_escrow_payout" && params.plan.selection.ok) {
+  if (params.route === "partial_spend_payout" && params.plan.selection.ok) {
     const pubOut = params.targetAmt;
     const privateChange = selectedTotal >= pubOut + feeAmt ? selectedTotal - pubOut - feeAmt : 0n;
     const h1 = applyT22
       ? computeToken2022TransferFee(pubOut, effectiveBps, effectiveMax)
       : 0n;
-    const afterH1 = pubOut > h1 ? pubOut - h1 : 0n;
-    const h2 = applyT22
-      ? computeToken2022TransferFee(afterH1, effectiveBps, effectiveMax)
-      : 0n;
-    const recipientNet = afterH1 > h2 ? afterH1 - h2 : 0n;
+    const recipientNet = pubOut > h1 ? pubOut - h1 : 0n;
     if (recipientNet <= 0n) {
       return {
         route: "insufficient_balance",
@@ -329,8 +419,8 @@ function finalizeResolved(params: {
         privateChange: 0n,
         pubOut: 0n,
         recipientNet: 0n,
-        transferFeeHops: applyT22 ? 2 : 0,
-        transferFeeWithheld: h1 + h2,
+        transferFeeHops: applyT22 ? 1 : 0,
+        transferFeeWithheld: h1,
         transferFeeBps: effectiveBps,
         transferFeeMax: effectiveMax,
         transferFeeKey,
@@ -340,10 +430,10 @@ function finalizeResolved(params: {
     }
     const zeroChangeSummary =
       privateChange === 0n
-        ? "Exact-amount payout via one-way escrow (zero private change left in Vault)."
+        ? "Exact-amount public withdrawal via SpendMasp (zero private change left in Vault)."
         : params.plan.summary;
     return {
-      route: "one_way_escrow_payout",
+      route: "partial_spend_payout",
       plan: params.plan,
       quote: params.quote,
       feeAmt,
@@ -352,8 +442,8 @@ function finalizeResolved(params: {
       privateChange,
       pubOut,
       recipientNet,
-      transferFeeHops: applyT22 ? 2 : 0,
-      transferFeeWithheld: h1 + h2,
+      transferFeeHops: applyT22 ? 1 : 0,
+      transferFeeWithheld: h1,
       transferFeeBps: effectiveBps,
       transferFeeMax: effectiveMax,
       transferFeeKey,
@@ -404,7 +494,7 @@ export async function resolveWithdrawalPlan(params: {
   transferFeeBps?: number;
   transferFeeMax?: bigint;
   transferFeeEpochUnknown?: boolean;
-  fetchQuote?: (op: "exit" | "swap") => Promise<WithdrawalQuoteInfo>;
+  fetchQuote?: (op: "exit" | "spend") => Promise<WithdrawalQuoteInfo>;
 }): Promise<ResolvedWithdrawalPlan> {
   const { mint, targetAmt, notes, poolPauseState, isDirect } = params;
   const t22Opts = {
@@ -423,7 +513,7 @@ export async function resolveWithdrawalPlan(params: {
     poolPauseState,
   });
 
-  if (poolPauseState >= PAUSE_STATE.HARD_FREEZE) {
+  if (poolPauseState >= PAUSE_STATE.HARD) {
     return finalizeResolved({
       route: "blocked",
       plan: initialPlan,
@@ -438,8 +528,8 @@ export async function resolveWithdrawalPlan(params: {
     const r: ResolvedWithdrawalRoute =
       initialPlan.route === "full_exit"
         ? "full_exit"
-        : initialPlan.route === "one_way_escrow_payout"
-          ? "one_way_escrow_payout"
+        : initialPlan.route === "partial_spend_payout"
+          ? "partial_spend_payout"
           : initialPlan.route === "blocked"
             ? "blocked"
             : initialPlan.route === "consolidate_first"
@@ -488,71 +578,58 @@ export async function resolveWithdrawalPlan(params: {
         ...t22Opts,
       });
     }
-    // Pool is Open and `targetAmt <= exitFee` shifted a small exact note (e.g. [0.01, 100] req 0.01) to escrow!
-    const swapQ = await params.fetchQuote("swap");
-    const swapPlan = planPaymentRoute({
+    const spendQ = await params.fetchQuote("spend");
+    const spendPlan = planPaymentRoute({
       intent: "public_payout",
       mint,
       amount: targetAmt,
-      feeAtomic: swapQ.feeAmt,
+      feeAtomic: spendQ.feeAmt,
       notes,
       poolPauseState,
     });
-    if (swapPlan.route === "one_way_escrow_payout") {
+    if (spendPlan.route === "partial_spend_payout" || (spendPlan.route === "full_exit" && !spendPlan.feeDeductedFromExit)) {
       return finalizeResolved({
-        route: "one_way_escrow_payout",
-        plan: swapPlan,
-        quote: swapQ,
-        targetAmt,
-        mint,
-        ...t22Opts,
-      });
-    }
-    if (swapPlan.route === "full_exit" && !swapPlan.feeDeductedFromExit) {
-      // `targetAmt + swapFee === totalSelected`: execute zero-change 0x0A escrow under swapQ!
-      return finalizeResolved({
-        route: "one_way_escrow_payout",
-        plan: swapPlan,
-        quote: swapQ,
+        route: "partial_spend_payout",
+        plan: spendPlan,
+        quote: spendQ,
         targetAmt,
         mint,
         ...t22Opts,
       });
     }
     const fallbackRoute: ResolvedWithdrawalRoute =
-      swapPlan.route === "consolidate_first"
+      spendPlan.route === "consolidate_first"
         ? "consolidate_first"
-        : swapPlan.route === "blocked"
+        : spendPlan.route === "blocked"
           ? "blocked"
           : "insufficient_balance";
     return finalizeResolved({
       route: fallbackRoute,
-      plan: swapPlan,
-      quote: swapQ,
+      plan: spendPlan,
+      quote: spendQ,
       targetAmt,
       mint,
       ...t22Opts,
     });
   }
 
-  // Case II: Open pool & non-exact gross amount -> quote `swap` first, then check whether any 1-or-2-note sum
-  // falls in `(targetAmt, targetAmt + swapQ.feeAmt]` (the exact mathematical window where `exitFee <= swapFee`
-  // can satisfy `targetAmt + exitFee === noteSum`!).
-  const swapQ = await params.fetchQuote("swap");
-  const swapPlan = planPaymentRoute({
+  // Case II: Live pool & non-exact gross amount -> quote `spend`, and check if any 1-or-2-note sum
+  // falls in `(targetAmt, targetAmt + spendQ.feeAmt]` where `exit` avoids change completely.
+  const spendQ = await params.fetchQuote("spend");
+  const spendPlan = planPaymentRoute({
     intent: "public_payout",
     mint,
     amount: targetAmt,
-    feeAtomic: swapQ.feeAmt,
+    feeAtomic: spendQ.feeAmt,
     notes,
     poolPauseState,
   });
 
   const couldBeExactExit =
-    swapPlan.route === "full_exit" ||
-    swapPlan.route === "insufficient_balance" ||
-    swapPlan.route === "consolidate_first" ||
-    anyOneOrTwoNoteSumInRange(notes, mint, targetAmt, targetAmt + swapQ.feeAmt);
+    spendPlan.route === "full_exit" ||
+    spendPlan.route === "insufficient_balance" ||
+    spendPlan.route === "consolidate_first" ||
+    anyOneOrTwoNoteSumInRange(notes, mint, targetAmt, targetAmt + spendQ.feeAmt);
 
   if (couldBeExactExit) {
     const exitQ = await params.fetchQuote("exit");
@@ -576,24 +653,11 @@ export async function resolveWithdrawalPlan(params: {
     }
   }
 
-  if (swapPlan.route === "one_way_escrow_payout") {
+  if (spendPlan.route === "partial_spend_payout" || (spendPlan.route === "full_exit" && !spendPlan.feeDeductedFromExit)) {
     return finalizeResolved({
-      route: "one_way_escrow_payout",
-      plan: swapPlan,
-      quote: swapQ,
-      targetAmt,
-      mint,
-      ...t22Opts,
-    });
-  }
-
-  if (swapPlan.route === "full_exit" && !swapPlan.feeDeductedFromExit) {
-    // `targetAmt + swapQ.feeAmt === totalSelected`, while `exitFee < swapFee` did not yield an exact Full Exit:
-    // execute zero-change `0x0A ExecViaEscrow` under `swapQ` so preview & execution agree 100% (including 2-hop T22 net!).
-    return finalizeResolved({
-      route: "one_way_escrow_payout",
-      plan: swapPlan,
-      quote: swapQ,
+      route: "partial_spend_payout",
+      plan: spendPlan,
+      quote: spendQ,
       targetAmt,
       mint,
       ...t22Opts,
@@ -601,15 +665,15 @@ export async function resolveWithdrawalPlan(params: {
   }
 
   const endRoute: ResolvedWithdrawalRoute =
-    swapPlan.route === "consolidate_first"
+    spendPlan.route === "consolidate_first"
       ? "consolidate_first"
-      : swapPlan.route === "blocked"
+      : spendPlan.route === "blocked"
         ? "blocked"
         : "insufficient_balance";
   return finalizeResolved({
     route: endRoute,
-    plan: swapPlan,
-    quote: swapQ,
+    plan: spendPlan,
+    quote: spendQ,
     targetAmt,
     mint,
     ...t22Opts,
@@ -635,7 +699,7 @@ function fmtDriftPair(before: bigint, after: bigint, fmt?: WithdrawalFormatOptio
 
 function fmtRouteLabel(route: ResolvedWithdrawalRoute): string {
   if (route === "full_exit") return "Full Exit";
-  if (route === "one_way_escrow_payout") return "Escrow Payout";
+  if (route === "partial_spend_payout") return "Partial Withdrawal (SpendMasp)";
   return route;
 }
 
@@ -883,11 +947,10 @@ export function verifySendFeeConfirmation(params: {
 }
 
 /**
- * Derives the on-chain `KemKeyRegistry` PDA directly from a decoded compact address's 32-byte `kemId`
- * (which is already `kemIdFromPk(xwingPk)`), avoiding the double-hash bug of passing `kemId` into `kemKeyRegistryPda(pid, xwingPk)`.
+ * Derives the on-chain `StealthDir` PDA for a Solana owner pubkey (or 32-byte key).
  */
-export function kemRegistryAddressFromKemId(programId: string, kemId: Uint8Array): string {
-  return findProgramAddress([utf8(SEEDS.KEM_KEY), kemId], programId).address;
+export function stealthDirAddressFromOwner(programId: string, owner: string | Uint8Array): string {
+  return stealthDirPda(programId, owner).address;
 }
 
 /**
@@ -2412,7 +2475,7 @@ function cardClaimPrefix(cardPda: string, index: number): string {
 /**
  * Browser-kernel W3C Web Lock (`navigator.locks`) keyed strictly by `cardPda`:
  * eliminates multi-process Chrome/WebKit `localStorage` IPC lag when two tabs tap
- * the same one-time RFC 8554 `LMS_H10` Spending Card concurrently.
+ * the same one-time tweaked-SHA-256 WOTS+ Spending Card concurrently.
  */
 export async function withCardTapLock<T>(params: {
   cardPda: string;
@@ -2441,8 +2504,8 @@ export async function withCardTapLock<T>(params: {
 
 /**
  * Synchronous 2-key (`fixedKey` + disjoint `opId` key) exclusive reservation + permanent floor advance
- * for a one-time RFC 8554 `LMS_H10` Spending Card index:
- * - Guarantees two concurrent tabs / worker threads NEVER sign the same one-time LMS index `q`!
+ * for a one-time tweaked-SHA-256 WOTS+ Spending Card index:
+ * - Guarantees two concurrent tabs / worker threads NEVER sign the same one-time WOTS+ index `q`!
  * - Advances and persists `cardFloorKey(cardPda) = q + 1` BEFORE returning `{ reserved: true, index: q }`,
  *   failing closed (`reason: "storage_full"`) if storage quota rejects the permanent floor!
  */
@@ -2456,7 +2519,7 @@ export function reserveCardTapIndex(params: {
 }): { reserved: true; index: number } | { reserved: false; reason: "busy" | "storage_full" | "storage_unavailable" | "exhausted" } {
   const minIdx = Math.max(0, Math.trunc(params.minIndex));
   const maxIdx = params.maxIndex ?? 1024;
-  // Fail closed when durable storage is unavailable: never sign a one-time RFC 8554 LMS_H10 index
+  // Fail closed when durable storage is unavailable: never sign a one-time tweaked-SHA-256 WOTS+ index
   // without first persisting its permanent monotonic floor!
   if (!params.storage) {
     return { reserved: false, reason: "storage_unavailable" };

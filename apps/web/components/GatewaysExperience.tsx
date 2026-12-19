@@ -79,8 +79,7 @@ export function GatewaysExperience() {
   // Advanced overrides (all optional — only written to generated config when non-default!)
   const [feeOwner, setFeeOwner] = useState("");
   const [marginPct, setMarginPct] = useState("5");
-  const [bufferCount, setBufferCount] = useState(2);
-  const [manualBuffers, setManualBuffers] = useState("");
+  const [maxConcurrentProofs, setMaxConcurrentProofs] = useState(4);
   const [priceOracle, setPriceOracle] = useState<"jupiter" | "static">("jupiter");
   const [staticSolUsd, setStaticSolUsd] = useState("");
   const [dailyCapSol, setDailyCapSol] = useState("0.25");
@@ -115,13 +114,7 @@ export function GatewaysExperience() {
 
   const clusterTokens = getWellKnownTokens(cluster);
   const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
-  const manualBufferList = manualBuffers
-    .split(",")
-    .map((x) => x.trim())
-    .filter(Boolean);
-  const effectiveBufferCount = manualBufferList.length > 0 ? manualBufferList.length : bufferCount;
-  const approxBufferRentSol = (effectiveBufferCount * 0.0932).toFixed(3);
-  const suggestedStartSol = (effectiveBufferCount * 0.0932 + 0.03).toFixed(2);
+  const suggestedStartSol = (maxConcurrentProofs * 0.04 + 0.03).toFixed(2);
 
   async function copyText(id: string, text: string): Promise<boolean> {
     try {
@@ -205,8 +198,7 @@ export function GatewaysExperience() {
     PRICING_MODE: pricingMode,
     MINT_POLICY: mintPolicy,
   };
-  if (bufferCount !== 2 && manualBufferList.length === 0) vars.POOL_BUFFER_COUNT = String(bufferCount);
-  if (manualBufferList.length > 0) vars.POOLED_BUFFERS = manualBufferList.join(",");
+  if (maxConcurrentProofs !== 4) vars.MAX_CONCURRENT_PROOFS = String(maxConcurrentProofs);
   if (mintPolicy === "allowlist") {
     vars.SUPPORTED_MINTS = (selectedMints.length > 0 ? selectedMints : [WSOL_MINT]).join(",");
   }
@@ -255,7 +247,7 @@ cd gateway && pnpm install && pnpm -r build
 cd cloudflare
 
 # 2. Save the wrangler.prod.jsonc shown in Tab 1, then attach your secrets
-#    (Pool PDA, fee-payer address, SPL & Token-2022 fee ATAs, and 36 KB buffers derive automatically!)
+#    (Epoch 0 PDAs, fee-payer address, SPL & Token-2022 fee ATAs, and temporary ProofBuf PDAs derive automatically!)
 #    Note: Solana's public api.mainnet-beta.solana.com may rate-limit or return HTTP 403 to Cloudflare edge IPs;
 #    for Mainnet Cloudflare Workers, use a dedicated RPC (e.g. QuickNode, Helius, Triton, or Alchemy) with sufficient sendTransaction throughput.
 npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
@@ -263,7 +255,7 @@ npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
 
 # 3. Deploy to Cloudflare Workers and verify live conformance
 npx wrangler deploy --config wrangler.prod.jsonc
-npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
+npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-ready`;
 
   const nodeEnv = [
     ...Object.entries(vars).map(([k, v]) => `${k}=${v}`),
@@ -303,8 +295,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
       results.push({
         label: "Protocol & zero-indexer gMA",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
-        detail: `${info.protocol} · ${info.cluster} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.5.0+).",
+        detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
+        fix: "Deploy from audren-xyz/gateway (v1.6.0+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -321,17 +313,17 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
             : "unchecked";
         const isReady = health.ready !== undefined ? health.ready : health.ok && info.relayMode === "operator-signed";
         results.push({
-          label: "Operator signer, balance & buffers",
+          label: "Operator signer, balance & zero-lockup relay",
           ok: Boolean(isReady),
           detail: isReady
-            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · ${info.pooledBuffersAvailable}/${info.pooledBuffersTotal ?? info.pooledBuffersAvailable} buffers · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"})`
+            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · compact=${health.allowCompactSuite ? "on" : "off"})`
             : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
           fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
         });
       } catch (healthErr) {
         if (seq !== probeSeqRef.current) return;
         results.push({
-          label: "Operator signer, balance & buffers",
+          label: "Operator signer, balance & zero-lockup relay",
           ok: false,
           detail: healthErr instanceof Error ? healthErr.message : String(healthErr),
           fix: "Check /v1/health and ensure SOLANA_RPC_URL is reachable from the Worker.",
@@ -344,16 +336,16 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
             : "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
           : (info.supportedMints[0] ?? WSOL_MINT);
       try {
-        const q: GatewayQuoteResponse = await client.quote({ operation: "transact", mint: quoteMint, kemCount: 0 });
+        const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false, hasCompactMemo: true });
         if (seq !== probeSeqRef.current) return;
         const qFeeAtomic = BigInt(q.totalFeeAtomic ?? "0");
         const isSponsoredQuote = qFeeAtomic === 0n;
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
-          ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeAta)),
+          ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeDest)),
           detail: isSponsoredQuote
             ? `Quoted 0 (${q.feeDenomination ?? "atomic"} · sponsored)`
-            : `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"} · ${q.pricingSource ?? "live"}) · feeAta ${shortMintLabel(q.feeAta)}${q.feeAtaExists === false ? " (auto-creates on first tx)" : ""}`,
+            : `Quoted ${q.totalFeeAtomic} (${q.feeDenomination ?? "atomic"} · ${q.pricingSource ?? "live"}) · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""}`,
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {
@@ -407,8 +399,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                 <span>1 Keypair + SOL</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>ATAs &amp; Proof Buffers</span>
-                <span>Auto-derived &amp; auto-created</span>
+                <span>Proof Buffers</span>
+                <span>Zero permanent lockup</span>
               </div>
               <div className={s.heroMetaCell}>
                 <span>Asset Support</span>
@@ -416,7 +408,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>147.83 KiB raw · 50.99 KiB gzipped</span>
+                <span>168.06 KiB raw · 60.28 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -427,8 +419,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
             <div className={s.sectionIntro}>
               <h2>Zero-manual-ATA Gateway Builder.</h2>
               <p>
-                Pool PDA, fee-payer pubkey, Classic SPL &amp; Token-2022 fee token accounts, and deterministic 36 KB
-                proof buffers are derived and created automatically from <code>RELAYER_SECRET_KEY</code>.
+                Epoch PDAs, fee-payer pubkey, Classic SPL &amp; Token-2022 fee token accounts, and temporary auto-closed{" "}
+                <code>ProofBuf</code> PDAs are derived automatically from <code>RELAYER_SECRET_KEY</code> — zero pre-funded buffers required.
               </p>
             </div>
 
@@ -517,7 +509,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                               </button>
                             </div>
                             <span style={{ fontSize: 12.5, color: "var(--ink-subtle)" }}>
-                              Covers ~{approxBufferRentSol} SOL refundable rent for {effectiveBufferCount} auto-provisioned 36 KB buffers + gas liquidity.
+                              Covers temporary in-flight ProofBuf rent (auto-refunded on settlement, 0 SOL locked idle) + gas liquidity for {maxConcurrentProofs} concurrent relays.
                             </span>
                           </div>
                         ) : (
@@ -543,8 +535,8 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                     >
                       <Sparkles size={15} style={{ flexShrink: 0, marginTop: 2 }} />
                       <span>
-                        <strong>Zero manual ATAs or buffers:</strong> Your Gateway automatically derives and creates
-                        fee token accounts (Classic SPL &amp; Token-2022) and 36 KB proof buffers on first use.
+                        <strong>Zero manual ATAs or permanent buffer lockup:</strong> Your Gateway automatically derives and creates
+                        fee token accounts (Classic SPL &amp; Token-2022) and temporary ProofBuf PDAs that auto-close on settlement.
                       </span>
                     </div>
                   </div>
@@ -738,13 +730,13 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                           </label>
                         )}
                         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                          <span className={s.compareLabel}>Concurrent 36 KB Buffers ({bufferCount})</span>
+                          <span className={s.compareLabel}>Max Concurrent Relays ({maxConcurrentProofs})</span>
                           <input
                             type="range"
                             min={1}
                             max={16}
-                            value={bufferCount}
-                            onChange={(e) => setBufferCount(Number(e.target.value))}
+                            value={maxConcurrentProofs}
+                            onChange={(e) => setMaxConcurrentProofs(Number(e.target.value))}
                           />
                         </label>
                       </div>
@@ -860,17 +852,6 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                           value={corsOrigins}
                           onChange={(e) => setCorsOrigins(e.target.value)}
                           placeholder="* or https://app.example.com"
-                          style={INPUT_STYLE}
-                        />
-                      </label>
-
-                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
-                        <span className={s.compareLabel}>Explicit `POOLED_BUFFERS` Override (optional)</span>
-                        <input
-                          type="text"
-                          value={manualBuffers}
-                          onChange={(e) => setManualBuffers(e.target.value)}
-                          placeholder="Leave blank to auto-derive & auto-provision via CreateAccountWithSeed"
                           style={INPUT_STYLE}
                         />
                       </label>
@@ -1056,27 +1037,27 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev`;
                 <tbody>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/info</code></td>
-                    <td>Advertises cluster, program ID, pool PDA, <code>mintPolicy</code>, <code>pricingMode</code>, auto-ATA/buffer flags, and pooled buffers.</td>
+                    <td>Advertises cluster, program ID, epoch PDAs, <code>mintPolicy</code>, <code>pricingMode</code>, suite flags, and auto-ATA/page defaults.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/health</code></td>
-                    <td>Syncs directly from Solana RPC and returns verified roots, operator SOL balance, and <code>ready / blockers[]</code>.</td>
+                    <td>Syncs directly from Solana RPC via pure <code>gMA</code> (incl. <code>NullifierPage</code>), returning verified forest snapshot hash, operator SOL balance, and <code>ready / blockers[]</code>.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/quote</code></td>
-                    <td>Inspects any SPL or Token-2022 mint on-chain, derives per-mint fee ATAs automatically, and quotes fees + one-time ATA rent.</td>
+                    <td>Inspects any SPL or Token-2022 mint on-chain, derives per-mint fee destinations automatically, and quotes fees + one-time ATA rent.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/witness</code></td>
-                    <td>Supplies a fresh Depth-30 nullifier witness pair (2 × 1,040 B = 2,080 B total; cross-verified locally by wallets).</td>
+                    <td>Supplies fresh Depth-30 IMT shard non-membership witnesses (72–1,032 B/input, cross-verified locally by wallets).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/vault</code></td>
-                    <td>Enforces fee policy before chunk 0, auto-provisions buffers &amp; missing ATAs atomically, and confirms settlement (supports idempotent <code>operationId</code>).</td>
+                    <td>Enforces fee policy before upload, adaptively chunks proofs (4 / 8 / 12 kB; 1 TX at 12 kB Express), auto-closes temporary ProofBuf, and confirms settlement.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/card</code></td>
-                    <td>Relays a signed 1-TX Everyday Spending Card transaction (Classic SPL · 5,000 lamports base Solana fee + optional priority/operator fee).</td>
+                    <td>Relays a signed 1-TX Everyday Spending Card transaction (Classic SPL &amp; Token-2022 · 5,000 lamports base Solana fee + optional operator fee).</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>GET /v1/operations/:id</code></td>

@@ -1,496 +1,670 @@
-//! Canonical `#![no_std]` `Poseidon2-KB(t=16, d=3, R_F=8, R_P=20)` over KoalaBear (`p = 2^31 - 2^24 + 1`)
-//! shared identically across the Host SDK, Option A AIR, and sBPFv3 on-chain pool!
-//!
-//! Uses Plonky3's KoalaBear `t=16` external MDS (4x4 circulant `[2,3,1,1]` blocks + cross-block sum),
-//! Plonky3's KoalaBear `t=16` internal diagonal `V`, and deterministic nothing-up-my-sleeve round constants.
+//! Verbatim official Plonky3 `Poseidon2-KoalaBear-t32` (`R_F = 8`, `R_P = 31`, `alpha = 3`, `248`-bit digest)
+//! with exact Plonky3 Grain-LFSR round constants & inverse-power-of-2 diagonal `V`,
+//! post-Round-0-S-box domain-separation tweak (`TWEAK_RC`), and exact Adjoint-Bridge helpers for
+//! Collapsed-Partial GKR!
 
-#![allow(clippy::needless_range_loop)]
+use crate::field::{reduce_u38, reduce_u38_u64, reduce_u62_u64, Digest, Kb, Kb4, KB_P, KB_P_U64};
+use crate::p2_consts::{RC_EXT, RC_INT, TWEAK_RC, TWEAK_RC_5};
 
-use crate::field::{Kb, Kb4, KB_P, KB_P64};
+pub const P2_T: usize = 32;
+pub const P2_RF_HALF: usize = 4;
+pub const P2_RF: usize = 8;
+pub const P2_RP: usize = 31;
 
-pub const T: usize = 16;
-pub const R_F_HALF: usize = 4;
-pub const R_F: usize = 8;
-pub const R_P: usize = 20;
+// Domain tweak indices (injected into Round 1 AFTER Round 0's non-linear x^3 S-box + M_ext!)
+pub const TWK_MERKLE_BASE: usize = 0; // 0..=10 for 4-ary Merkle levels 0..=10
+pub const TWK_PK: usize = 11;
+pub const TWK_NOTE: usize = 12;
+pub const TWK_NF: usize = 13;
 
-/// Domain tags for sponge hashing (placed in `cap[0]`; `cap[1..8] = SPONGE_IV`).
-pub const DOM_PK: u32 = 1;
-pub const DOM_NK: u32 = 2;
-pub const DOM_STEALTH: u32 = 3;
-pub const DOM_NOTE: u32 = 4;
-pub const DOM_NF: u32 = 5;
-pub const DOM_BLIND_0: u32 = 6;
-pub const DOM_BLIND_1: u32 = 7;
-pub const DOM_BLIND_2: u32 = 8;
-
-/// Non-zero nothing-up-my-sleeve sponge capacity IV (`cap[1..8]`), ensuring zero overlap with Merkle compression.
-pub const SPONGE_IV: [u32; 7] = [
-    0x1337_A001, 0x2448_B002, 0x3559_C003, 0x466A_D004,
-    0x577B_E005, 0x688C_F006, 0x799D_0007,
-];
-
-const fn kb_neg(x: u32) -> u32 {
-    if x == 0 { 0 } else { KB_P - x }
-}
-
-const fn kb_pow_const(mut base: u64, mut exp: u64) -> u32 {
-    let mut res = 1u64;
-    while exp > 0 {
-        if (exp & 1) != 0 { res = (res * base) % KB_P64; }
-        base = (base * base) % KB_P64;
-        exp >>= 1;
-    }
-    res as u32
-}
-
-const fn kb_inv_pow2(k: u32) -> u32 {
-    kb_pow_const(1u64 << k, (KB_P - 2) as u64)
-}
-
-/// Plonky3 KoalaBear `t=16` internal diagonal:
-/// `[-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4, 1/2^8, 1/8, 1/2^24, -1/2^8, -1/8, -1/16, -1/2^24]`
-pub const INTERNAL_DIAG: [u32; T] = [
-    kb_neg(2),
-    1,
-    2,
-    kb_inv_pow2(1),
-    3,
-    4,
-    kb_neg(kb_inv_pow2(1)),
-    kb_neg(3),
-    kb_neg(4),
-    kb_inv_pow2(8),
-    kb_inv_pow2(3),
-    kb_inv_pow2(24),
-    kb_neg(kb_inv_pow2(8)),
-    kb_neg(kb_inv_pow2(3)),
-    kb_neg(kb_inv_pow2(4)),
-    kb_neg(kb_inv_pow2(24)),
-];
-
-/// Official Plonky3 Grain-LFSR external initial round constants for KoalaBear width-16
-/// (`field_type=1, alpha=3, n=31, t=16, R_F=8, R_P=20`, sourced directly from `Plonky3/koala-bear/src/poseidon2.rs`).
-pub const EXT_RC_INIT: [[u32; T]; R_F_HALF] = [
-    [
-        0x7ee56a48, 0x11367045, 0x12e41941, 0x7ebbc12b, 0x1970b7d5, 0x662b60e8, 0x3e4990c6,
-        0x679f91f5, 0x350813bb, 0x00874ad4, 0x28a0081a, 0x18fa5872, 0x5f25b071, 0x5e5d5998,
-        0x5e6fd3e7, 0x5b2e2660,
-    ],
-    [
-        0x6f1837bf, 0x3fe6182b, 0x1edd7ac5, 0x57470d00, 0x43d486d5, 0x1982c70f, 0x0ea53af9,
-        0x61d6165b, 0x51639c00, 0x2dec352c, 0x2950e531, 0x2d2cb947, 0x08256cef, 0x1a0109f6,
-        0x1f51faf3, 0x5cef1c62,
-    ],
-    [
-        0x3d65e50e, 0x33d91626, 0x133d5a1e, 0x0ff49b0d, 0x38900cd1, 0x2c22cc3f, 0x28852bb2,
-        0x06c65a02, 0x7b2cf7bc, 0x68016e1a, 0x15e16bc0, 0x5248149a, 0x6dd212a0, 0x18d6830a,
-        0x5001be82, 0x64dac34e,
-    ],
-    [
-        0x5902b287, 0x426583a0, 0x0c921632, 0x3fe028a5, 0x245f8e49, 0x43bb297e, 0x7873dbd9,
-        0x3cc987df, 0x286bb4ce, 0x640a8dcd, 0x512a8e36, 0x03a4cf55, 0x481837a2, 0x03d6da84,
-        0x73726ac7, 0x760e7fdf,
-    ],
-];
-
-/// Official Plonky3 Grain-LFSR external final round constants for KoalaBear width-16.
-pub const EXT_RC_FINAL: [[u32; T]; R_F_HALF] = [
-    [
-        0x43e7dc24, 0x259a5d61, 0x27e85a3b, 0x1b9133fa, 0x343e5628, 0x485cd4c2, 0x16e269f5,
-        0x165b60c6, 0x25f683d9, 0x124f81f9, 0x174331f9, 0x77344dc5, 0x5a821dba, 0x5fc4177f,
-        0x54153bf5, 0x5e3f1194,
-    ],
-    [
-        0x3bdbf191, 0x088c84a3, 0x68256c9b, 0x3c90bbc6, 0x6846166a, 0x03f4238d, 0x463335fb,
-        0x5e3d3551, 0x6e59ae6f, 0x32d06cc0, 0x596293f3, 0x6c87edb2, 0x08fc60b5, 0x34bcca80,
-        0x24f007f3, 0x62731c6f,
-    ],
-    [
-        0x1e1db6c6, 0x0ca409bb, 0x585c1e78, 0x56e94edc, 0x16d22734, 0x18e11467, 0x7b2c3730,
-        0x770075e4, 0x35d1b18c, 0x22be3db5, 0x4fb1fbb7, 0x477cb3ed, 0x7d5311c6, 0x5b62ae7d,
-        0x559c5fa8, 0x77f15048,
-    ],
-    [
-        0x3211570b, 0x490fef6a, 0x77ec311f, 0x2247171b, 0x4e0ac711, 0x2edf69c9, 0x3b5a8850,
-        0x65809421, 0x5619b4aa, 0x362019a7, 0x6bf9d4ed, 0x5b413dff, 0x617e181e, 0x5e7ab57b,
-        0x33ad7833, 0x3466c7ca,
-    ],
-];
-
-/// Official Plonky3 Grain-LFSR internal round constants for KoalaBear width-16 (20 rounds).
-pub const INT_RC: [u32; R_P] = [
-    0x54dfeb5d, 0x7d40afd6, 0x722cb316, 0x106a4573, 0x45a7ccdb, 0x44061375, 0x154077a5, 0x45744faa,
-    0x4eb5e5ee, 0x3794e83f, 0x47c7093c, 0x5694903c, 0x69cb6299, 0x373df84c, 0x46a0df58, 0x46b8758a,
-    0x3241ebcb, 0x0b09d233, 0x1af42357, 0x1e66cec2,
-];
-
-// =============================================================================
-// Base-field `Kb` Poseidon2 (used by Host SDK, Prover witness gen, and sBPFv3 on-chain!)
-// =============================================================================
-
-/// 4x4 HorizenLabs Poseidon2 MDS matrix `[[2,3,1,1],[1,2,3,1],[1,1,2,3],[3,1,1,2]]`.
+/// Exact zero-multiply, zero-Barrett division by `2^k` (`1 <= k <= 24`) in KoalaBear `p = 1 + 127 * 2^24`.
+/// Proof: for `x = hi * 2^k + lo` with `lo < 2^k`, `x / 2^k ≡ hi - 127 * lo * 2^(24 - k) (mod p)`.
 #[inline(always)]
-fn apply_mds4_kb(x: &mut [Kb; 4]) {
-    let t01 = x[0].add(x[1]);
-    let t23 = x[2].add(x[3]);
-    let t0123 = t01.add(t23);
-    let t01123 = t0123.add(x[1]);
-    let t01233 = t0123.add(x[3]);
-    let x0_2 = x[0].add(x[0]);
-    let x2_2 = x[2].add(x[2]);
-    x[3] = t01233.add(x0_2);
-    x[1] = t01123.add(x2_2);
-    x[0] = t01123.add(t01);
-    x[2] = t01233.add(t23);
+const fn div_pow2_u64(x: u64, k: u32) -> u64 {
+    let hi = x >> k;
+    let lo = x & ((1u64 << k) - 1);
+    let sub = ((lo << 7) - lo) << (24 - k);
+    if hi >= sub { hi - sub } else { hi + KB_P_U64 - sub }
 }
 
+/// Exact `(x / 2^k + sum) mod p` for canonical `x, sum < p`, `1 <= k <= 24` (ZERO multiplies, ZERO Barretts!).
 #[inline(always)]
-pub fn apply_external_mds_kb(s: &mut [Kb; T]) {
-    for blk in 0..4 {
-        let mut v = [s[blk * 4], s[blk * 4 + 1], s[blk * 4 + 2], s[blk * 4 + 3]];
-        apply_mds4_kb(&mut v);
-        s[blk * 4] = v[0];
-        s[blk * 4 + 1] = v[1];
-        s[blk * 4 + 2] = v[2];
-        s[blk * 4 + 3] = v[3];
-    }
-    let mut col_sum = [Kb::ZERO; 4];
-    for j in 0..4 {
-        col_sum[j] = s[j].add(s[4 + j]).add(s[8 + j]).add(s[12 + j]);
-    }
-    for i in 0..T {
-        s[i] = s[i].add(col_sum[i & 3]);
+const fn add_div_pow2_sum(x: u64, k: u32, sum: u64) -> u64 {
+    let hi = x >> k;
+    let lo = x & ((1u64 << k) - 1);
+    let sub = ((lo << 7) - lo) << (24 - k);
+    let mut v = hi + sum;
+    if v >= sub {
+        v -= sub;
+        if v >= KB_P_U64 { v - KB_P_U64 } else { v }
+    } else {
+        v + KB_P_U64 - sub
     }
 }
 
+/// Exact `(sum - x / 2^k) mod p` for canonical `x, sum < p`, `1 <= k <= 24` (ZERO multiplies, ZERO Barretts!).
 #[inline(always)]
-pub fn apply_internal_mds_kb(s: &mut [Kb; T]) {
-    let mut sum = Kb::ZERO;
-    for i in 0..T {
-        sum = sum.add(s[i]);
-    }
-    for i in 0..T {
-        s[i] = s[i].mul(Kb(INTERNAL_DIAG[i])).add(sum);
-    }
-}
-
-#[inline(never)]
-pub fn poseidon2_permute_kb(s: &mut [Kb; T]) {
-    // Textbook HorizenLabs Poseidon2: initial external MDS linear layer, then R_F/2 full rounds,
-    // R_P partial rounds, and R_F/2 final full rounds.
-    apply_external_mds_kb(s);
-    for r in 0..R_F_HALF {
-        for i in 0..T {
-            s[i] = s[i].add(Kb(EXT_RC_INIT[r][i])).cube();
-        }
-        apply_external_mds_kb(s);
-    }
-    for r in 0..R_P {
-        s[0] = s[0].add(Kb(INT_RC[r])).cube();
-        apply_internal_mds_kb(s);
-    }
-    for r in 0..R_F_HALF {
-        for i in 0..T {
-            s[i] = s[i].add(Kb(EXT_RC_FINAL[r][i])).cube();
-        }
-        apply_external_mds_kb(s);
+const fn sub_div_pow2_sum(x: u64, k: u32, sum: u64) -> u64 {
+    let hi = x >> k;
+    let lo = x & ((1u64 << k) - 1);
+    let sub = ((lo << 7) - lo) << (24 - k);
+    let mut v = sub + sum;
+    if v >= hi {
+        v -= hi;
+        if v >= KB_P_U64 { v - KB_P_U64 } else { v }
+    } else {
+        v + KB_P_U64 - hi
     }
 }
 
-/// Extension-field `Kb4` external MDS (used inside AIR OOD evaluation!).
-#[inline(always)]
-pub fn apply_external_mds_kb4(s: &mut [Kb4; T]) {
-    for blk in 0..4 {
-        let i0 = blk * 4;
-        let x0 = s[i0];
-        let x1 = s[i0 + 1];
-        let x2 = s[i0 + 2];
-        let x3 = s[i0 + 3];
-        let t01 = x0.add(x1);
-        let t23 = x2.add(x3);
-        let t0123 = t01.add(t23);
-        let t01123 = t0123.add(x1);
-        let t01233 = t0123.add(x3);
-        s[i0 + 3] = t01233.add(x0.add(x0));
-        s[i0 + 1] = t01123.add(x2.add(x2));
-        s[i0] = t01123.add(t01);
-        s[i0 + 2] = t01233.add(t23);
-    }
-    let mut col_sum = [Kb4::ZERO; 4];
-    for j in 0..4 {
-        col_sum[j] = s[j].add(s[4 + j]).add(s[8 + j]).add(s[12 + j]);
-    }
-    for i in 0..T {
-        s[i] = s[i].add(col_sum[i & 3]);
-    }
-}
-
-/// Extension-field `Kb4` internal linear layer (used inside AIR OOD evaluation!).
-#[inline(always)]
-pub fn apply_internal_mds_kb4(s: &mut [Kb4; T]) {
-    let mut sum = Kb4::ZERO;
-    for i in 0..T {
-        sum = sum.add(s[i]);
-    }
-    for i in 0..T {
-        s[i] = s[i].scale(Kb(INTERNAL_DIAG[i])).add(sum);
-    }
-}
-
-// =============================================================================
-// Protocol Hash Primitives (Exact Match with Option A AIR & sBPFv3 Forest!)
-// =============================================================================
-
-pub type DigestKb = [Kb; 8];
-
-#[inline(always)]
-pub fn sponge_init(dom: u32) -> [Kb; T] {
-    let mut s = [Kb::ZERO; T];
-    s[8] = Kb(dom);
-    for i in 0..7 {
-        s[9 + i] = Kb(SPONGE_IV[i]);
-    }
-    s
-}
-
-#[inline(never)]
-pub fn sponge_hash_1(dom: u32, b0: &DigestKb) -> DigestKb {
-    let mut s = sponge_init(dom);
-    for i in 0..8 { s[i] = b0[i]; }
-    poseidon2_permute_kb(&mut s);
-    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
-}
-
-#[inline(never)]
-pub fn sponge_hash_2(dom: u32, b0: &DigestKb, b1: &DigestKb) -> DigestKb {
-    let mut s = sponge_init(dom);
-    for i in 0..8 { s[i] = b0[i]; }
-    poseidon2_permute_kb(&mut s);
-    for i in 0..8 { s[i] = s[i].add(b1[i]); }
-    poseidon2_permute_kb(&mut s);
-    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
-}
-
-#[inline(never)]
-pub fn sponge_hash_3(dom: u32, b0: &DigestKb, b1: &DigestKb, b2: &DigestKb) -> DigestKb {
-    let mut s = sponge_init(dom);
-    for i in 0..8 { s[i] = b0[i]; }
-    poseidon2_permute_kb(&mut s);
-    for i in 0..8 { s[i] = s[i].add(b1[i]); }
-    poseidon2_permute_kb(&mut s);
-    for i in 0..8 { s[i] = s[i].add(b2[i]); }
-    poseidon2_permute_kb(&mut s);
-    [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]
-}
-
-/// Davies-Meyer 2-to-1 Merkle compression: `P2(left || right)[0..8] + left[0..8]`.
-#[inline(never)]
-pub fn merkle_compress_kb(left: &DigestKb, right: &DigestKb) -> DigestKb {
-    let mut s = [Kb::ZERO; T];
-    for i in 0..8 {
-        s[i] = left[i];
-        s[8 + i] = right[i];
-    }
-    poseidon2_permute_kb(&mut s);
-    let mut out = [Kb::ZERO; 8];
-    for i in 0..8 {
-        out[i] = s[i].add(left[i]);
-    }
-    out
-}
-
-pub fn digest_to_bytes(d: &DigestKb) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    for i in 0..8 {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&d[i].to_le_bytes());
-    }
-    out
-}
-
-pub fn digest_from_bytes(b: &[u8]) -> Option<DigestKb> {
-    if b.len() < 32 { return None; }
-    let mut out = [Kb::ZERO; 8];
-    for i in 0..8 {
-        out[i] = Kb::from_canonical_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])?;
-    }
-    Some(out)
-}
-
-pub fn u64_to_limbs16(v: u64) -> [Kb; 4] {
+/// Verbatim official Plonky3 `KoalaBear32` internal diagonal `V` (`M_int = diag(V) + 1*1^T`):
+/// `V = [-2, 1, 2, 1/2, 3, 4, -1/2, -3, -4,`
+/// `     1/2^8, 1/4, 1/8, 1/16, 1/32, 1/64, 1/2^10, 1/2^12, 1/2^14, 1/2^16, 1/2^24,`
+/// `    -1/2^8, -1/8, -1/16, -1/32, -1/64, -1/2^7, -1/2^9, -1/2^10, -1/2^12, -1/2^14, -1/2^16, -1/2^24]`.
+pub const P2_INT_DIAG: [u32; P2_T] = {
+    const fn pos(k: u32) -> u32 { div_pow2_u64(1, k) as u32 }
+    const fn neg(k: u32) -> u32 { KB_P - (div_pow2_u64(1, k) as u32) }
     [
-        Kb((v & 0xFFFF) as u32),
-        Kb(((v >> 16) & 0xFFFF) as u32),
-        Kb(((v >> 32) & 0xFFFF) as u32),
-        Kb(((v >> 48) & 0xFFFF) as u32),
+        KB_P - 2, 1, 2, pos(1), 3, 4, neg(1), KB_P - 3, KB_P - 4,
+        pos(8), pos(2), pos(3), pos(4), pos(5), pos(6), pos(10), pos(12), pos(14), pos(16), pos(24),
+        neg(8), neg(3), neg(4), neg(5), neg(6), neg(7), neg(9), neg(10), neg(12), neg(14), neg(16), neg(24),
     ]
-}
+};
 
-/// `#![no_std]` canonical note commitment shared identically across Host SDK, AIR, and sBPFv3
-/// dynamic DeFi output settlement (`ExecViaEscrowWithTicket`!):
-/// `cm = Sponge(DOM_NOTE, stealth, asset_id, [limbs16(amount) || blind4])`.
-#[inline(never)]
-pub fn compute_note_cm_kb(
-    stealth: &DigestKb,
-    asset_id: &DigestKb,
-    amount: u64,
-    blind4: &[Kb; 4],
-) -> DigestKb {
-    let l = u64_to_limbs16(amount);
-    let b2 = [l[0], l[1], l[2], l[3], blind4[0], blind4[1], blind4[2], blind4[3]];
-    sponge_hash_3(DOM_NOTE, stealth, asset_id, &b2)
-}
+/// Pre-added Round-1 constants `RC_EXT[1][l] + TWEAK_RC[twk][l]` so Round 1 needs ONE lookup + ZERO extra add!
+const TWEAK_RC_R1: [[u32; P2_T]; 14] = {
+    let mut out = [[0u32; P2_T]; 14];
+    let mut t = 0;
+    while t < 14 {
+        let mut l = 0;
+        while l < P2_T {
+            let s = (RC_EXT[1][l] as u64) + (TWEAK_RC[t][l] as u64);
+            out[t][l] = (if s >= KB_P_U64 { s - KB_P_U64 } else { s }) as u32;
+            l += 1;
+        }
+        t += 1;
+    }
+    out
+};
 
-// =============================================================================
-// Compile-time Depth-32 Binary Merkle Zero Hashes (`ZERO_HASHES_D32[0..=32]`)
-// =============================================================================
+/// Pre-added Round-5 constants `RC_EXT[5][l] + TWEAK_RC_5[twk][l]` (35 nonlinear rounds after Round 1,
+/// eliminating single-round tweak cancellation M-2!).
+const TWEAK_RC_R5: [[u32; P2_T]; 14] = {
+    let mut out = [[0u32; P2_T]; 14];
+    let mut t = 0;
+    while t < 14 {
+        let mut l = 0;
+        while l < P2_T {
+            let s = (RC_EXT[5][l] as u64) + (TWEAK_RC_5[t][l] as u64);
+            out[t][l] = (if s >= KB_P_U64 { s - KB_P_U64 } else { s }) as u32;
+            l += 1;
+        }
+        t += 1;
+    }
+    out
+};
 
-const fn kb_add_c(a: u32, b: u32) -> u32 {
+#[inline(always)]
+const fn add_mod_u64(a: u64, b: u64) -> u64 {
     let s = a + b;
-    if s >= KB_P { s - KB_P } else { s }
+    if s >= KB_P_U64 { s - KB_P_U64 } else { s }
 }
-const fn kb_mul_c(a: u32, b: u32) -> u32 {
-    (((a as u64) * (b as u64)) % KB_P64) as u32
-}
-const fn kb_cube_c(a: u32) -> u32 {
-    kb_mul_c(kb_mul_c(a, a), a)
-}
-const fn apply_ext_mds_c(mut s: [u32; T]) -> [u32; T] {
-    let mut blk = 0;
-    while blk < 4 {
-        let i0 = blk * 4;
-        let x0 = s[i0];
-        let x1 = s[i0 + 1];
-        let x2 = s[i0 + 2];
-        let x3 = s[i0 + 3];
-        let t01 = kb_add_c(x0, x1);
-        let t23 = kb_add_c(x2, x3);
-        let t0123 = kb_add_c(t01, t23);
-        let t01123 = kb_add_c(t0123, x1);
-        let t01233 = kb_add_c(t0123, x3);
-        s[i0 + 3] = kb_add_c(t01233, kb_add_c(x0, x0));
-        s[i0 + 1] = kb_add_c(t01123, kb_add_c(x2, x2));
-        s[i0] = kb_add_c(t01123, t01);
-        s[i0 + 2] = kb_add_c(t01233, t23);
-        blk += 1;
+
+/// Apply Plonky3 external linear layer `M_ext = (I_8 + J_8) ⊗ M4` IN-PLACE on 32 canonical `u64` elements
+/// (ZERO temporary `[u64; 32]` stack buffer -> eliminates 64 memory ops per call!).
+#[inline(never)]
+const fn apply_m_ext_u64(s: &mut [u64; P2_T]) {
+    let mut sums = [0u64; 4];
+    let mut b = 0;
+    while b < 8 {
+        let x0 = s[b * 4];
+        let x1 = s[b * 4 + 1];
+        let x2 = s[b * 4 + 2];
+        let x3 = s[b * 4 + 3];
+        let t01 = x0 + x1;
+        let t23 = x2 + x3;
+        let t0123 = t01 + t23;
+        let y0 = t0123 + t01 + x1;       // <= 7*(p-1)
+        let y1 = t0123 + x1 + (x2 << 1); // <= 7*(p-1)
+        let y2 = t0123 + t23 + x3;       // <= 7*(p-1)
+        let y3 = t0123 + x3 + (x0 << 1); // <= 7*(p-1)
+        s[b * 4] = y0;
+        s[b * 4 + 1] = y1;
+        s[b * 4 + 2] = y2;
+        s[b * 4 + 3] = y3;
+        sums[0] += y0;
+        sums[1] += y1;
+        sums[2] += y2;
+        sums[3] += y3;
+        b += 1;
     }
-    let mut cs = [0u32; 4];
-    let mut j = 0;
-    while j < 4 {
-        cs[j] = kb_add_c(kb_add_c(s[j], s[4 + j]), kb_add_c(s[8 + j], s[12 + j]));
-        j += 1;
+    let mut b = 0;
+    while b < 8 {
+        s[b * 4] = reduce_u38_u64(s[b * 4] + sums[0]);
+        s[b * 4 + 1] = reduce_u38_u64(s[b * 4 + 1] + sums[1]);
+        s[b * 4 + 2] = reduce_u38_u64(s[b * 4 + 2] + sums[2]);
+        s[b * 4 + 3] = reduce_u38_u64(s[b * 4 + 3] + sums[3]);
+        b += 1;
     }
+}
+
+/// Apply Plonky3 external linear layer `M_ext = (I_8 + J_8) ⊗ M4` on 32 base elements.
+#[inline]
+pub const fn apply_m_ext_kb(s: &mut [Kb; P2_T]) {
+    let mut raw = [0u64; P2_T];
     let mut i = 0;
-    while i < T {
-        s[i] = kb_add_c(s[i], cs[i & 3]);
+    while i < P2_T {
+        raw[i] = s[i].0 as u64;
         i += 1;
     }
-    s
-}
-const fn apply_int_mds_c(mut s: [u32; T]) -> [u32; T] {
-    let mut sum = 0u32;
+    apply_m_ext_u64(&mut raw);
     let mut i = 0;
-    while i < T {
-        sum = kb_add_c(sum, s[i]);
+    while i < P2_T {
+        s[i] = Kb(raw[i] as u32);
         i += 1;
     }
-    let mut j = 0;
-    while j < T {
-        s[j] = kb_add_c(kb_mul_c(s[j], INTERNAL_DIAG[j]), sum);
-        j += 1;
-    }
-    s
 }
-const fn permute_c(mut s: [u32; T]) -> [u32; T] {
-    s = apply_ext_mds_c(s);
-    let mut r = 0;
-    while r < R_F_HALF {
-        let mut i = 0;
-        while i < T {
-            s[i] = kb_cube_c(kb_add_c(s[i], EXT_RC_INIT[r][i]));
-            i += 1;
+
+/// Apply `M_ext^T = (I_8 + J_8) ⊗ M4^T` on 32 `Kb4` extension elements (used by GKR verifier & prover!).
+#[inline(never)]
+pub fn apply_m_ext_transpose_kb4(s: &mut [Kb4; P2_T]) {
+    let mut sums = [[0u64; 4]; 4];
+    for b in 0..8 {
+        for j in 0..4 {
+            let v = s[b * 4 + j].0;
+            sums[j][0] += v[0].0 as u64;
+            sums[j][1] += v[1].0 as u64;
+            sums[j][2] += v[2].0 as u64;
+            sums[j][3] += v[3].0 as u64;
         }
-        s = apply_ext_mds_c(s);
-        r += 1;
     }
-    let mut r = 0;
-    while r < R_P {
-        s[0] = kb_cube_c(kb_add_c(s[0], INT_RC[r]));
-        s = apply_int_mds_c(s);
-        r += 1;
+    let mut sums_c = [[0u64; 4]; 4];
+    for j in 0..4 {
+        sums_c[j] = [
+            reduce_u38_u64(sums[j][0]),
+            reduce_u38_u64(sums[j][1]),
+            reduce_u38_u64(sums[j][2]),
+            reduce_u38_u64(sums[j][3]),
+        ];
     }
-    let mut r = 0;
-    while r < R_F_HALF {
-        let mut i = 0;
-        while i < T {
-            s[i] = kb_cube_c(kb_add_c(s[i], EXT_RC_FINAL[r][i]));
-            i += 1;
+    for b in 0..8 {
+        let mut y = [[0u64; 4]; 4];
+        for j in 0..4 {
+            for l in 0..4 {
+                y[j][l] = (s[b * 4 + j].0[l].0 as u64) + sums_c[j][l]; // < 2*p
+            }
         }
-        s = apply_ext_mds_c(s);
-        r += 1;
+        for l in 0..4 {
+            let (y0, y1, y2, y3) = (y[0][l], y[1][l], y[2][l], y[3][l]);
+            let t0123 = y0 + y1 + y2 + y3;
+            s[b * 4].0[l] = reduce_u38(t0123 + y0 + (y3 << 1));
+            s[b * 4 + 1].0[l] = reduce_u38(t0123 + (y0 << 1) + y1);
+            s[b * 4 + 2].0[l] = reduce_u38(t0123 + (y1 << 1) + y2);
+            s[b * 4 + 3].0[l] = reduce_u38(t0123 + (y2 << 1) + y3);
+        }
     }
-    s
 }
-const fn compress_c(l: [u32; 8], r: [u32; 8]) -> [u32; 8] {
-    let mut s = [0u32; T];
+
+/// Apply verbatim official Plonky3 symmetric `M_int = diag(V) + 1*1^T` on 32 canonical `u64` elements:
+/// ALL 32 lanes use ZERO multiplications and ZERO Barrett reductions!
+#[inline(never)]
+const fn apply_m_int_u64(s: &mut [u64; P2_T]) {
+    let mut acc = 0u64;
+    let mut i = 0;
+    while i < P2_T {
+        acc += s[i];
+        i += 1;
+    }
+    let sum = reduce_u38_u64(acc);
+
+    s[0] = reduce_u38_u64(((KB_P_U64 - s[0]) << 1) + sum);
+    s[1] = add_mod_u64(s[1], sum);
+    s[2] = reduce_u38_u64((s[2] << 1) + sum);
+    s[3] = add_div_pow2_sum(s[3], 1, sum);
+    s[4] = reduce_u38_u64(s[4] + (s[4] << 1) + sum);
+    s[5] = reduce_u38_u64((s[5] << 2) + sum);
+    s[6] = sub_div_pow2_sum(s[6], 1, sum);
+    let n7 = KB_P_U64 - s[7];
+    s[7] = reduce_u38_u64(n7 + (n7 << 1) + sum);
+    s[8] = reduce_u38_u64(((KB_P_U64 - s[8]) << 2) + sum);
+
+    s[9] = add_div_pow2_sum(s[9], 8, sum);
+    s[10] = add_div_pow2_sum(s[10], 2, sum);
+    s[11] = add_div_pow2_sum(s[11], 3, sum);
+    s[12] = add_div_pow2_sum(s[12], 4, sum);
+    s[13] = add_div_pow2_sum(s[13], 5, sum);
+    s[14] = add_div_pow2_sum(s[14], 6, sum);
+    s[15] = add_div_pow2_sum(s[15], 10, sum);
+    s[16] = add_div_pow2_sum(s[16], 12, sum);
+    s[17] = add_div_pow2_sum(s[17], 14, sum);
+    s[18] = add_div_pow2_sum(s[18], 16, sum);
+    s[19] = add_div_pow2_sum(s[19], 24, sum);
+
+    s[20] = sub_div_pow2_sum(s[20], 8, sum);
+    s[21] = sub_div_pow2_sum(s[21], 3, sum);
+    s[22] = sub_div_pow2_sum(s[22], 4, sum);
+    s[23] = sub_div_pow2_sum(s[23], 5, sum);
+    s[24] = sub_div_pow2_sum(s[24], 6, sum);
+    s[25] = sub_div_pow2_sum(s[25], 7, sum);
+    s[26] = sub_div_pow2_sum(s[26], 9, sum);
+    s[27] = sub_div_pow2_sum(s[27], 10, sum);
+    s[28] = sub_div_pow2_sum(s[28], 12, sum);
+    s[29] = sub_div_pow2_sum(s[29], 14, sum);
+    s[30] = sub_div_pow2_sum(s[30], 16, sum);
+    s[31] = sub_div_pow2_sum(s[31], 24, sum);
+}
+
+/// Apply symmetric `M_int = diag(V) + 1*1^T` on 32 base elements.
+#[inline]
+pub const fn apply_m_int_kb(s: &mut [Kb; P2_T]) {
+    let mut raw = [0u64; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        raw[i] = s[i].0 as u64;
+        i += 1;
+    }
+    apply_m_int_u64(&mut raw);
+    let mut i = 0;
+    while i < P2_T {
+        s[i] = Kb(raw[i] as u32);
+        i += 1;
+    }
+}
+
+/// Apply verbatim official Plonky3 symmetric `M_int^T == M_int` on 32 `Kb4` elements:
+/// ALL 32 lanes × 4 limbs use ZERO multiplications and ZERO Barrett reductions!
+#[inline(never)]
+pub fn apply_m_int_kb4(s: &mut [Kb4; P2_T]) {
+    let mut acc = [0u64; 4];
+    for i in 0..P2_T {
+        let v = s[i].0;
+        acc[0] += v[0].0 as u64;
+        acc[1] += v[1].0 as u64;
+        acc[2] += v[2].0 as u64;
+        acc[3] += v[3].0 as u64;
+    }
+    let sum = [
+        reduce_u38_u64(acc[0]),
+        reduce_u38_u64(acc[1]),
+        reduce_u38_u64(acc[2]),
+        reduce_u38_u64(acc[3]),
+    ];
+    for l in 0..4 {
+        let sm = sum[l];
+        let v0 = s[0].0[l].0 as u64;
+        s[0].0[l] = Kb(reduce_u38_u64(((KB_P_U64 - v0) << 1) + sm) as u32);
+        let v1 = s[1].0[l].0 as u64;
+        s[1].0[l] = Kb(add_mod_u64(v1, sm) as u32);
+        let v2 = s[2].0[l].0 as u64;
+        s[2].0[l] = Kb(reduce_u38_u64((v2 << 1) + sm) as u32);
+        s[3].0[l] = Kb(add_div_pow2_sum(s[3].0[l].0 as u64, 1, sm) as u32);
+        let v4 = s[4].0[l].0 as u64;
+        s[4].0[l] = Kb(reduce_u38_u64(v4 + (v4 << 1) + sm) as u32);
+        let v5 = s[5].0[l].0 as u64;
+        s[5].0[l] = Kb(reduce_u38_u64((v5 << 2) + sm) as u32);
+        s[6].0[l] = Kb(sub_div_pow2_sum(s[6].0[l].0 as u64, 1, sm) as u32);
+        let n7 = KB_P_U64 - (s[7].0[l].0 as u64);
+        s[7].0[l] = Kb(reduce_u38_u64(n7 + (n7 << 1) + sm) as u32);
+        s[8].0[l] = Kb(reduce_u38_u64(((KB_P_U64 - (s[8].0[l].0 as u64)) << 2) + sm) as u32);
+
+        s[9].0[l] = Kb(add_div_pow2_sum(s[9].0[l].0 as u64, 8, sm) as u32);
+        s[10].0[l] = Kb(add_div_pow2_sum(s[10].0[l].0 as u64, 2, sm) as u32);
+        s[11].0[l] = Kb(add_div_pow2_sum(s[11].0[l].0 as u64, 3, sm) as u32);
+        s[12].0[l] = Kb(add_div_pow2_sum(s[12].0[l].0 as u64, 4, sm) as u32);
+        s[13].0[l] = Kb(add_div_pow2_sum(s[13].0[l].0 as u64, 5, sm) as u32);
+        s[14].0[l] = Kb(add_div_pow2_sum(s[14].0[l].0 as u64, 6, sm) as u32);
+        s[15].0[l] = Kb(add_div_pow2_sum(s[15].0[l].0 as u64, 10, sm) as u32);
+        s[16].0[l] = Kb(add_div_pow2_sum(s[16].0[l].0 as u64, 12, sm) as u32);
+        s[17].0[l] = Kb(add_div_pow2_sum(s[17].0[l].0 as u64, 14, sm) as u32);
+        s[18].0[l] = Kb(add_div_pow2_sum(s[18].0[l].0 as u64, 16, sm) as u32);
+        s[19].0[l] = Kb(add_div_pow2_sum(s[19].0[l].0 as u64, 24, sm) as u32);
+
+        s[20].0[l] = Kb(sub_div_pow2_sum(s[20].0[l].0 as u64, 8, sm) as u32);
+        s[21].0[l] = Kb(sub_div_pow2_sum(s[21].0[l].0 as u64, 3, sm) as u32);
+        s[22].0[l] = Kb(sub_div_pow2_sum(s[22].0[l].0 as u64, 4, sm) as u32);
+        s[23].0[l] = Kb(sub_div_pow2_sum(s[23].0[l].0 as u64, 5, sm) as u32);
+        s[24].0[l] = Kb(sub_div_pow2_sum(s[24].0[l].0 as u64, 6, sm) as u32);
+        s[25].0[l] = Kb(sub_div_pow2_sum(s[25].0[l].0 as u64, 7, sm) as u32);
+        s[26].0[l] = Kb(sub_div_pow2_sum(s[26].0[l].0 as u64, 9, sm) as u32);
+        s[27].0[l] = Kb(sub_div_pow2_sum(s[27].0[l].0 as u64, 10, sm) as u32);
+        s[28].0[l] = Kb(sub_div_pow2_sum(s[28].0[l].0 as u64, 12, sm) as u32);
+        s[29].0[l] = Kb(sub_div_pow2_sum(s[29].0[l].0 as u64, 14, sm) as u32);
+        s[30].0[l] = Kb(sub_div_pow2_sum(s[30].0[l].0 as u64, 16, sm) as u32);
+        s[31].0[l] = Kb(sub_div_pow2_sum(s[31].0[l].0 as u64, 24, sm) as u32);
+    }
+}
+
+/// Effective round constant for full round `r ∈ 0..8`, lane `l ∈ 0..32`, and tweak `twk ∈ 0..14`.
+/// Rounds 1 AND 5 inject independent deterministic SHA-256 domain-separation tweaks (35 nonlinear rounds apart, fixing M-2!).
+#[inline(always)]
+pub const fn full_round_rc(r: usize, l: usize, twk: usize) -> Kb {
+    if r == 1 {
+        Kb(TWEAK_RC_R1[twk][l])
+    } else if r == 5 {
+        Kb(TWEAK_RC_R5[twk][l])
+    } else {
+        Kb(RC_EXT[r][l])
+    }
+}
+
+#[inline(never)]
+const fn full_round_sbox_u64(s: &mut [u64; P2_T], rcs: &[u32; P2_T]) {
+    let mut l = 0;
+    while l < P2_T {
+        let u = add_mod_u64(s[l], rcs[l] as u64);
+        let u2 = reduce_u62_u64(u.wrapping_mul(u));
+        s[l] = reduce_u62_u64(u2.wrapping_mul(u));
+        l += 1;
+    }
+}
+
+/// Pure-`u64` Barrett `Poseidon2-t32` permutation (ZERO `lsh64/rsh64`, ZERO `to_monty`, hoisted `KB_BARRETT_MU`!).
+#[inline(never)]
+const fn poseidon2_permute_u64_in_place(s: &mut [u64; P2_T], twk: usize) {
+    apply_m_ext_u64(s);
+
+    // Top 4 full rounds (`r = 0..4`; `r = 1` uses pre-added `TWEAK_RC_R1[twk]`!)
+    let mut r = 0;
+    while r < P2_RF_HALF {
+        let rcs: &[u32; P2_T] = if r == 1 { &TWEAK_RC_R1[twk] } else { &RC_EXT[r] };
+        full_round_sbox_u64(s, rcs);
+        apply_m_ext_u64(s);
+        r += 1;
+    }
+
+    // 31 partial rounds
+    let mut p = 0;
+    while p < P2_RP {
+        let u = add_mod_u64(s[0], RC_INT[p] as u64);
+        let u2 = reduce_u62_u64(u.wrapping_mul(u));
+        s[0] = reduce_u62_u64(u2.wrapping_mul(u));
+        apply_m_int_u64(s);
+        p += 1;
+    }
+
+    // Bottom 4 full rounds (`r = 4..8`; `r = 5` uses pre-added `TWEAK_RC_R5[twk]`!)
+    let mut r = P2_RF_HALF;
+    while r < P2_RF {
+        let rcs: &[u32; P2_T] = if r == 5 { &TWEAK_RC_R5[twk] } else { &RC_EXT[r] };
+        full_round_sbox_u64(s, rcs);
+        apply_m_ext_u64(s);
+        r += 1;
+    }
+}
+
+/// Untweaked verbatim official Plonky3 `default_koalabear_poseidon2_32()` permutation (for KAT cross-checks).
+#[inline(never)]
+pub const fn poseidon2_permute_untweaked(s: [Kb; P2_T]) -> [Kb; P2_T] {
+    let mut m = [0u64; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        m[i] = s[i].0 as u64;
+        i += 1;
+    }
+    apply_m_ext_u64(&mut m);
+    let mut r = 0;
+    while r < P2_RF_HALF {
+        full_round_sbox_u64(&mut m, &RC_EXT[r]);
+        apply_m_ext_u64(&mut m);
+        r += 1;
+    }
+    let mut p = 0;
+    while p < P2_RP {
+        let u = add_mod_u64(m[0], RC_INT[p] as u64);
+        let u2 = reduce_u62_u64(u.wrapping_mul(u));
+        m[0] = reduce_u62_u64(u2.wrapping_mul(u));
+        apply_m_int_u64(&mut m);
+        p += 1;
+    }
+    let mut r = P2_RF_HALF;
+    while r < P2_RF {
+        full_round_sbox_u64(&mut m, &RC_EXT[r]);
+        apply_m_ext_u64(&mut m);
+        r += 1;
+    }
+    let mut out = [Kb::ZERO; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        out[i] = Kb(m[i] as u32);
+        i += 1;
+    }
+    out
+}
+
+/// Full forward `Poseidon2-t32` permutation with post-S-box domain tweak `twk`, returning canonical full state.
+#[inline(never)]
+pub const fn poseidon2_permute(s: [Kb; P2_T], twk: usize) -> [Kb; P2_T] {
+    let mut m = [0u64; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        m[i] = s[i].0 as u64;
+        i += 1;
+    }
+    poseidon2_permute_u64_in_place(&mut m, twk);
+    let mut out = [Kb::ZERO; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        out[i] = Kb(m[i] as u32);
+        i += 1;
+    }
+    out
+}
+
+/// Record the full trace of one `Poseidon2-t32` permutation for GKR proving:
+/// - `full_in[r]` (`r = 0..8`): state BEFORE adding `full_round_rc(r, ., twk)` and cubing (`full_in[0] = M_ext(input)`!)
+/// - `s4`: state entering the 31 partial rounds (`s4 = full_out[3]`)
+/// - `part_u[0..31]`: exact partial-round S-box inputs `u_p = s_0 + RC_INT[p]` (committed in SmallWood-PCS!)
+/// - `s35`: state exiting the 31 partial rounds (`s35 == full_in[4]`)
+/// - `out_digest`: `trunc_8(perm_out + input)` (Davies–Meyer feed-forward!)
+#[cfg(feature = "std")]
+pub struct P2Trace {
+    pub full_in: [[Kb; P2_T]; P2_RF],
+    pub part_u: [Kb; P2_RP],
+    pub perm_out: [Kb; P2_T],
+    pub out_digest: Digest,
+}
+
+#[cfg(feature = "std")]
+impl Drop for P2Trace {
+    fn drop(&mut self) {
+        for r in &mut self.full_in {
+            for v in r.iter_mut() {
+                unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+            }
+        }
+        for v in &mut self.part_u {
+            unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+        }
+        for v in &mut self.perm_out {
+            unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+        }
+        for v in &mut self.out_digest {
+            unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(feature = "std")]
+pub fn poseidon2_trace(input: &[Kb; P2_T], twk: usize) -> P2Trace {
+    let mut s = *input;
+    apply_m_ext_kb(&mut s);
+    let mut full_in = [[Kb::ZERO; P2_T]; P2_RF];
+    for r in 0..P2_RF_HALF {
+        full_in[r] = s;
+        for l in 0..P2_T {
+            s[l] = s[l].add(full_round_rc(r, l, twk)).cube();
+        }
+        apply_m_ext_kb(&mut s);
+    }
+    let mut part_u = [Kb::ZERO; P2_RP];
+    for p in 0..P2_RP {
+        let u = s[0].add(Kb(RC_INT[p]));
+        part_u[p] = u;
+        s[0] = u.cube();
+        apply_m_int_kb(&mut s);
+    }
+    for r in P2_RF_HALF..P2_RF {
+        full_in[r] = s;
+        for l in 0..P2_T {
+            s[l] = s[l].add(full_round_rc(r, l, twk)).cube();
+        }
+        apply_m_ext_kb(&mut s);
+    }
+    let mut out_digest = [Kb::ZERO; 8];
+    for i in 0..8 {
+        out_digest[i] = s[i].add(input[i]);
+    }
+    P2Trace { full_in, part_u, perm_out: s, out_digest }
+}
+
+/// Truncated Davies–Meyer `Poseidon2-t32` compression: `trunc_8(P(input, twk) + input)`.
+#[inline(never)]
+pub const fn poseidon2_compress(input: &[Kb; P2_T], twk: usize) -> Digest {
+    let mut m = [0u64; P2_T];
+    let mut i = 0;
+    while i < P2_T {
+        m[i] = input[i].0 as u64;
+        i += 1;
+    }
+    poseidon2_permute_u64_in_place(&mut m, twk);
+    let mut out = [Kb::ZERO; 8];
     let mut i = 0;
     while i < 8 {
-        s[i] = l[i];
-        s[8 + i] = r[i];
+        out[i] = Kb(add_mod_u64(m[i], input[i].0 as u64) as u32);
         i += 1;
-    }
-    let p = permute_c(s);
-    let mut out = [0u32; 8];
-    let mut j = 0;
-    while j < 8 {
-        out[j] = kb_add_c(p[j], l[j]);
-        j += 1;
     }
     out
 }
-const fn build_zero_hashes_d32() -> [[u32; 8]; 33] {
-    let mut z = [[0u32; 8]; 33];
-    let mut lvl = 0;
-    while lvl < 32 {
-        z[lvl + 1] = compress_c(z[lvl], z[lvl]);
-        lvl += 1;
+
+/// 4-ary Merkle node hash at `level ∈ 0..=10`: `H_level(c0, c1, c2, c3)`.
+#[inline]
+pub const fn hash_merkle_4ary(level: usize, c0: &Digest, c1: &Digest, c2: &Digest, c3: &Digest) -> Digest {
+    let mut inp = [Kb::ZERO; P2_T];
+    let mut i = 0;
+    while i < 8 {
+        inp[i] = c0[i];
+        inp[8 + i] = c1[i];
+        inp[16 + i] = c2[i];
+        inp[24 + i] = c3[i];
+        i += 1;
     }
-    z
+    poseidon2_compress(&inp, TWK_MERKLE_BASE + level)
 }
 
-/// Compile-time exact Depth-32 Davies-Meyer Plonky3 `Poseidon2-KB` zero hashes (`ZERO_HASHES_D32[32]` = empty root!).
-pub const ZERO_HASHES_D32: [[u32; 8]; 33] = build_zero_hashes_d32();
-
-#[inline(always)]
-pub fn zero_digest_at(lvl: usize) -> DigestKb {
-    let r = ZERO_HASHES_D32[lvl];
-    [Kb(r[0]), Kb(r[1]), Kb(r[2]), Kb(r[3]), Kb(r[4]), Kb(r[5]), Kb(r[6]), Kb(r[7])]
+/// Static public key: `pk = H_PK(spend_sk[8], 0..0)`.
+#[inline]
+pub fn hash_pk(spend_sk: &Digest) -> Digest {
+    for &x in spend_sk {
+        assert!(x.0 < crate::field::KB_P, "non-canonical spend_sk limb");
+    }
+    let mut inp = [Kb::ZERO; P2_T];
+    inp[0..8].copy_from_slice(spend_sk);
+    poseidon2_compress(&inp, TWK_PK)
 }
 
-#[cfg(test)]
-mod p3_golden_tests {
-    use super::*;
+/// Unified note commitment (full `u64` amounts via `(v0, v1, v2)` base-`2^22` limbs!):
+/// `cm = H_NOTE(owner_pk[8], rho[8], v0, v1, v2, asset_id[2], 0..0)`.
+#[inline]
+pub fn hash_note(owner_pk: &Digest, rho: &Digest, v0: Kb, v1: Kb, v2: Kb, asset_id: [Kb; 2]) -> Digest {
+    for &x in owner_pk.iter().chain(rho.iter()) {
+        assert!(x.0 < crate::field::KB_P, "non-canonical digest limb in hash_note");
+    }
+    assert!(
+        v0.0 < (1 << 22) && v1.0 < (1 << 22) && v2.0 < (1 << 20)
+            && asset_id[0].0 < crate::field::KB_P && asset_id[1].0 < crate::field::KB_P,
+        "non-canonical field limb in hash_note"
+    );
+    let mut inp = [Kb::ZERO; P2_T];
+    inp[0..8].copy_from_slice(owner_pk);
+    inp[8..16].copy_from_slice(rho);
+    inp[16] = v0;
+    inp[17] = v1;
+    inp[18] = v2;
+    inp[19] = asset_id[0];
+    inp[20] = asset_id[1];
+    poseidon2_compress(&inp, TWK_NOTE)
+}
 
-    /// Exact official golden test vector from `Plonky3/koala-bear/src/poseidon2.rs::test_default_koalabear_poseidon2_width_16`.
-    #[test]
-    fn test_matches_official_plonky3_golden_vector() {
-        let mut s: [Kb; 16] = [
-            894848333, 1437655012, 1200606629, 1690012884, 71131202, 1749206695, 1717947831,
-            120589055, 19776022, 42382981, 1831865506, 724844064, 171220207, 1299207443, 227047920,
-            1783754913,
-        ].map(Kb);
-        let expected: [Kb; 16] = [
-            1934285469, 604889435, 133449501, 1026180808, 1830659359, 176667110, 1391183747,
-            351743874, 1238264085, 1292768839, 2023573270, 1201586780, 1360691759, 1230682461,
-            748270449, 651545025,
-        ].map(Kb);
-        poseidon2_permute_kb(&mut s);
-        assert_eq!(s, expected, "MUST match official Plonky3 default_koalabear_poseidon2_16() bit-for-bit!");
-        // Also verify compile-time ZERO_HASHES_D32 matches runtime merkle_compress_kb!
-        let mut cur = [Kb::ZERO; 8];
-        for lvl in 0..32 {
-            assert_eq!(cur, zero_digest_at(lvl));
-            cur = merkle_compress_kb(&cur, &cur);
+/// Convenience helper computing `hash_note` directly from a `u64` amount.
+#[inline]
+pub fn hash_note_u64(owner_pk: &Digest, rho: &Digest, amount: u64, asset_id: [Kb; 2]) -> Digest {
+    let (v0, v1, v2) = crate::field::amount_to_limbs(amount);
+    hash_note(owner_pk, rho, v0, v1, v2, asset_id)
+}
+
+/// Position-bound nullifier (cryptographically eliminates duplicate-nullifier stealth griefing `L-1`!):
+/// `nf = H_NF(spend_sk[8], rho[8], global_pos_30bit, 0..0)`.
+/// Checked version rejecting non-canonical limbs or `global_pos >= 2^30`.
+#[inline]
+pub fn hash_nullifier_checked(spend_sk: &Digest, rho: &Digest, global_pos: u32) -> Result<Digest, u32> {
+    if global_pos >= (1 << 30) {
+        return Err(8106);
+    }
+    for &x in spend_sk.iter().chain(rho.iter()) {
+        if x.0 >= crate::field::KB_P {
+            return Err(8102);
         }
-        assert_eq!(cur, zero_digest_at(32));
     }
+    let mut inp = [Kb::ZERO; P2_T];
+    inp[0..8].copy_from_slice(spend_sk);
+    inp[8..16].copy_from_slice(rho);
+    inp[16] = Kb(global_pos);
+    Ok(poseidon2_compress(&inp, TWK_NF))
+}
+
+#[inline]
+pub fn hash_nullifier(spend_sk: &Digest, rho: &Digest, global_pos: u32) -> Digest {
+    hash_nullifier_checked(spend_sk, rho, global_pos).expect("invalid hash_nullifier inputs")
+}
+
+/// Exact **Adjoint-Bridge** over all 31 partial rounds of `Poseidon2-t32`!
+///
+/// Given:
+/// - `w_s28[0..32]`: linear claim weights on `s^{(35)}` (exiting partial rounds, entering round 4)
+/// - `w_chk[0..31]`: random linear batching weights checking `u_p == s^{(4+p)}_0 + RC_INT[p]` for `p = 0..31`
+///
+/// Computes in ONE exact backward linear pass (`31 × apply_m_int_kb4`, `~6,000 CU` on Solana!):
+/// - `a_s4[0..32]`: exact linear weights on `s^{(4)}` (entering partial rounds)
+/// - `b_u3[0..31]`: exact linear weights on `u_p^3` (`p = 0..31`)
+/// - `c_u1[0..31]`: exact linear weights on `u_p` (`c_u1[p] = -w_chk[p]`)
+/// - `const_term`: exact constant offset `sum_p w_chk[p] * RC_INT[p]`
+///
+/// Identity (holds identically for EVERY valid partial-round execution):
+/// ```text
+///   sum_l w_s28[l]*s28[l] + sum_p w_chk[p]*(s_{4+p,0} + RC_INT[p] - u_p)
+///     == sum_l a_s4[l]*s4[l] + sum_p b_u3[p]*u_p^3 + sum_p c_u1[p]*u_p + const_term
+/// ```
+#[inline(never)]
+pub fn partial_rounds_adjoint_bridge_into(
+    w_s28: &[Kb4; P2_T],
+    w_chk: &[Kb4; P2_RP],
+    a_s4_out: &mut [Kb4; P2_T],
+    b_u3_out: &mut [Kb4; P2_RP],
+    c_u1_out: &mut [Kb4; P2_RP],
+) -> Kb4 {
+    *a_s4_out = *w_s28;
+    let mut const_term = Kb4::ZERO;
+    let mut p = P2_RP;
+    while p > 0 {
+        p -= 1;
+        apply_m_int_kb4(a_s4_out);
+        b_u3_out[p] = a_s4_out[0];
+        a_s4_out[0] = w_chk[p];
+        c_u1_out[p] = w_chk[p].neg();
+        const_term = const_term.add(w_chk[p].scale(Kb(RC_INT[p])));
+    }
+    const_term
+}
+
+#[inline]
+pub fn partial_rounds_adjoint_bridge(
+    w_s28: &[Kb4; P2_T],
+    w_chk: &[Kb4; P2_RP],
+) -> ([Kb4; P2_T], [Kb4; P2_RP], [Kb4; P2_RP], Kb4) {
+    let mut a_s4 = [Kb4::ZERO; P2_T];
+    let mut b_u3 = [Kb4::ZERO; P2_RP];
+    let mut c_u1 = [Kb4::ZERO; P2_RP];
+    let const_term = partial_rounds_adjoint_bridge_into(w_s28, w_chk, &mut a_s4, &mut b_u3, &mut c_u1);
+    (a_s4, b_u3, c_u1, const_term)
 }

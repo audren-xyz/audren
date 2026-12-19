@@ -2,51 +2,68 @@
 /**
  * Audren Idempotent Cluster Bootstrapper (Devnet & Mainnet).
  *
- * Ensures Pool #0, CompactLedgerPage #0, KemPage #0, Vault WSOL & USDC ATAs,
- * per-mint VaultGuards, sol_sink rent cushion, Escrow Shard #0 ATAs,
- * Relayer WSOL & USDC ATAs, and pooled 36,048 B ProofBuffer accounts are live.
+ * Ensures Epoch 0 is live and ready for zero-indexer `gMA` sync and Gateway settlement:
+ *   1. `0x01 InitMaspEpoch` (PoolConfig + MaspPool + RootHistory for epoch 0)
+ *   2. `0x0B InitLeafPage` (page 0)
+ *   3. `0x08 InitCompactMemoPage` (page 0)
+ *   4. `0x07 InitCiphertextPage` (page 0)
+ *   5. `0x02 RegisterAssetVault` for Native SOL & USDC (plus any `--register-mint <mint>` flags)
+ *   6. Relayer USDC ATA (idempotent) for Gateway fee settlement
  *
  * Credentials strictly via env vars (NEVER hardcoded):
  *   DEVNET_RPC_URL / MAINNET_RPC_URL
- *   AUDREN_KEYPAIR_PATH   (pool authority / payer)
- *   RELAYER_KEYPAIR_PATH  (optional; owns pooled ProofBuffers + fee ATAs)
+ *   AUDREN_KEYPAIR_PATH   (upgrade authority / pool authority / fee payer)
+ *   RELAYER_KEYPAIR_PATH  (optional; Gateway relayer pubkey for fee ATA setup)
  */
 
 import fs from "node:fs";
 import {
+  ASSET_KIND,
   DEFAULT_PROGRAM_ID,
-  POOL_LEN,
+  MASP_POOL_SIZE,
+  POOL_CONFIG_SIZE,
   SolanaRpcClient,
+  SPL_TOKEN_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
-  WSOL_MINT,
+  assetVaultPda,
   associatedTokenAddress,
   buildAndSignLegacyTransaction,
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
-  buildSystemCreateAccountIx,
-  buildSystemTransferIx,
   createEd25519Signer,
-  createInitOrResetBufIx,
-  createInitPoolIx,
-  createInitVaultGuardIx,
-  createOpenPageIx,
-  escrowPda,
-  generateEd25519Signer,
-  kemPagePda,
-  ledgerPagePda,
-  poolPda,
-  solSinkPda,
+  ctPagePda,
+  deriveAssetId,
+  ixInitCiphertextPage,
+  ixInitCompactMemoPage,
+  ixInitLeafPage,
+  ixInitMaspEpoch,
+  ixRegisterAssetVault,
+  leafPagePda,
+  maspPoolPda,
+  memoPagePda,
+  nfPagePda,
+  poolConfigPda,
+  rootHistPda,
   vaultAuthPda,
-  vaultGuardPda,
 } from "../packages/sdk/dist/index.js";
-
-const POOLED_BUF_SPACE = 36_048;
 
 function argVal(flag, fallback) {
   const i = process.argv.indexOf(flag);
   return i >= 0 && i + 1 < process.argv.length ? process.argv[i + 1] : fallback;
+}
+
+function hasFlag(flag) {
+  return process.argv.includes(flag);
+}
+
+function argAll(flag) {
+  const out = [];
+  for (let i = 0; i < process.argv.length - 1; i++) {
+    if (process.argv[i] === flag) out.push(process.argv[i + 1]);
+  }
+  return out;
 }
 
 function loadKeypair(path) {
@@ -65,9 +82,11 @@ const programId = process.env.AUDREN_PROGRAM_ID || DEFAULT_PROGRAM_ID;
 const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
 const relayerPath = process.env.RELAYER_KEYPAIR_PATH || payerPath;
-const numBuffers = Number(argVal("--buffers", "2"));
-const existingBuffersArg = argVal("--existing-buffers", "");
+const epoch = Number(argVal("--epoch", "0"));
+const allowCompactSuite = !hasFlag("--union-only");
+const timelockSlots = BigInt(argVal("--timelock-slots", isMainnet ? "216000" : "50"));
 const usdcMint = isMainnet ? USDC_MINT : USDC_MINT_DEVNET;
+const extraMints = argAll("--register-mint");
 
 if (!rpcUrl || !payerPath) {
   console.error("ERROR: Set DEVNET_RPC_URL / MAINNET_RPC_URL and AUDREN_KEYPAIR_PATH.");
@@ -77,7 +96,7 @@ if (!rpcUrl || !payerPath) {
 const rpc = new SolanaRpcClient(rpcUrl);
 const payer = loadKeypair(payerPath);
 const relayer = loadKeypair(relayerPath);
-const cuPrice = isMainnet ? 5_000n : 1_000n;
+const cuPrice = isMainnet ? 15_000n : 1_000n;
 
 async function sendLegacy(instructions, extraSigners = [], cuLimit = 300_000) {
   const { blockhash } = await rpc.getLatestBlockhash("confirmed");
@@ -96,24 +115,29 @@ async function sendLegacy(instructions, extraSigners = [], cuLimit = 300_000) {
   return { sig, slot: conf.slot };
 }
 
+const solAssetId = deriveAssetId(new Uint8Array(32));
+const usdcAssetId = deriveAssetId(usdcMint);
+
 const report = {
   cluster,
+  epoch,
   programId,
   authority: payer.publicKey,
   relayer: relayer.publicKey,
-  poolPda: poolPda(programId).address,
-  vaultAuthPda: vaultAuthPda(programId).address,
-  solSinkPda: solSinkPda(programId).address,
-  ledgerPage0: ledgerPagePda(programId, 0).address,
-  kemPage0: kemPagePda(programId, 0).address,
-  vaultWsolAta: associatedTokenAddress(vaultAuthPda(programId).address, WSOL_MINT).address,
-  vaultUsdcAta: associatedTokenAddress(vaultAuthPda(programId).address, usdcMint).address,
-  relayerWsolAta: associatedTokenAddress(relayer.publicKey, WSOL_MINT).address,
+  allowCompactSuite,
+  timelockDelaySlots: timelockSlots.toString(),
+  poolConfigPda: poolConfigPda(programId, epoch).address,
+  maspPoolPda: maspPoolPda(programId, epoch).address,
+  rootHistPda: rootHistPda(programId, epoch).address,
+  leafPage0: leafPagePda(programId, epoch, 0).address,
+  nfPage0: nfPagePda(programId, epoch, 0).address,
+  memoPage0: memoPagePda(programId, epoch, 0).address,
+  ctPage0: ctPagePda(programId, epoch, 0).address,
+  solAssetVault: assetVaultPda(programId, epoch, solAssetId).address,
+  solVaultAuth: vaultAuthPda(programId, epoch, solAssetId).address,
+  usdcAssetVault: assetVaultPda(programId, epoch, usdcAssetId).address,
+  usdcVaultAuth: vaultAuthPda(programId, epoch, usdcAssetId).address,
   relayerUsdcAta: associatedTokenAddress(relayer.publicKey, usdcMint).address,
-  escrow0Pda: escrowPda(programId, 0).address,
-  escrow0WsolAta: associatedTokenAddress(escrowPda(programId, 0).address, WSOL_MINT).address,
-  escrow0UsdcAta: associatedTokenAddress(escrowPda(programId, 0).address, usdcMint).address,
-  pooledBuffers: [],
   transactions: [],
 };
 
@@ -124,128 +148,133 @@ if (!progInfo || !progInfo.executable) {
   process.exit(1);
 }
 
-// 1. InitPool (0x01)
-const poolInfo = await rpc.getAccountInfo(report.poolPda, "confirmed");
-if (!poolInfo || poolInfo.data.length < POOL_LEN) {
-  const r = await sendLegacy([createInitPoolIx(payer.publicKey, programId)], [], 300_000);
-  report.transactions.push({ step: "0x01 InitPool", ...r });
-}
-
-// 2. OpenPage(0=Ledger, seq=0) and OpenPage(1=Kem, seq=0)
-const [lp0Info, kp0Info] = await rpc.getMultipleAccounts([report.ledgerPage0, report.kemPage0], "confirmed");
-const pageIxs = [];
-if (!lp0Info) {
-  pageIxs.push(createOpenPageIx({ payer: payer.publicKey, pageKind: 0, curSeq: 0, targetSeq: 0, programId }));
-}
-if (!kp0Info) {
-  pageIxs.push(createOpenPageIx({ payer: payer.publicKey, pageKind: 1, curSeq: 0, targetSeq: 0, programId }));
-}
-if (pageIxs.length > 0) {
-  const r = await sendLegacy(pageIxs, [], 200_000);
-  report.transactions.push({ step: "0x03 OpenPage (Ledger#0 + Kem#0)", ...r });
-}
-
-// 3. Vault ATAs (WSOL + USDC), Relayer ATAs (WSOL + USDC), Escrow Shard #0 ATAs (WSOL + USDC), sol_sink rent cushion
-const ataTargets = [
-  { owner: report.vaultAuthPda, mint: WSOL_MINT, addr: report.vaultWsolAta },
-  { owner: report.vaultAuthPda, mint: usdcMint, addr: report.vaultUsdcAta },
-  { owner: relayer.publicKey, mint: WSOL_MINT, addr: report.relayerWsolAta },
-  { owner: relayer.publicKey, mint: usdcMint, addr: report.relayerUsdcAta },
-  { owner: report.escrow0Pda, mint: WSOL_MINT, addr: report.escrow0WsolAta },
-  { owner: report.escrow0Pda, mint: usdcMint, addr: report.escrow0UsdcAta },
-];
-const ataExisting = await rpc.getMultipleAccounts(ataTargets.map((t) => t.addr), "confirmed");
-const setupIxs = [];
-for (let i = 0; i < ataTargets.length; i++) {
-  if (!ataExisting[i]) {
-    setupIxs.push(
-      buildCreateAtaIdempotentIx({
-        payer: payer.publicKey,
-        owner: ataTargets[i].owner,
-        mint: ataTargets[i].mint,
-      }).instruction,
-    );
-  }
-}
-const sinkBal = await rpc.getBalance(report.solSinkPda, "confirmed");
-if (sinkBal < 1_000_000n) {
-  setupIxs.push(buildSystemTransferIx({ from: payer.publicKey, to: report.solSinkPda, lamports: 1_000_000n - sinkBal }));
-}
-if (setupIxs.length > 0) {
-  const r = await sendLegacy(setupIxs, [], 400_000);
-  report.transactions.push({ step: "Create Vault/Relayer/Escrow0 ATAs + sol_sink cushion", ...r });
-}
-
-// 4. Per-mint VaultGuards (WSOL + USDC)
-const wsolGuardPda = vaultGuardPda(programId, WSOL_MINT).address;
-const usdcGuardPda = vaultGuardPda(programId, usdcMint).address;
-const [wgInfo, ugInfo] = await rpc.getMultipleAccounts([wsolGuardPda, usdcGuardPda], "confirmed");
-const guardIxs = [];
-if (!wgInfo) {
-  guardIxs.push(
-    createInitVaultGuardIx({
-      authority: payer.publicKey,
-      mint: WSOL_MINT,
-      maxSingleTx: 100_000_000_000n, // 100 SOL
-      windowCap: 500_000_000_000n,   // 500 SOL / 150-slot window
-      programId,
-    }),
-  );
-}
-if (!ugInfo) {
-  guardIxs.push(
-    createInitVaultGuardIx({
-      authority: payer.publicKey,
-      mint: usdcMint,
-      maxSingleTx: 25_000_000_000n,  // 25,000 USDC
-      windowCap: 100_000_000_000n,   // 100,000 USDC / 150-slot window
-      programId,
-    }),
-  );
-}
-if (guardIxs.length > 0) {
-  const r = await sendLegacy(guardIxs, [], 200_000);
-  report.transactions.push({ step: "0x0F InitVaultGuard (WSOL + USDC)", ...r });
-}
-
-// 5. Pooled 36,048 B ProofBuffer accounts owned by Audren program, initialized to relayer!
-const existingBufs = existingBuffersArg
-  .split(",")
-  .map((s) => s.trim())
-  .filter(Boolean);
-for (const b of existingBufs) {
-  const info = await rpc.getAccountInfo(b, "confirmed");
-  if (info && info.owner === programId && info.data.length >= POOLED_BUF_SPACE) {
-    report.pooledBuffers.push(b);
-  }
-}
-const bufRent = await rpc.getMinimumBalanceForRentExemption(POOLED_BUF_SPACE);
-while (report.pooledBuffers.length < numBuffers) {
-  const { signer: bufKp } = generateEd25519Signer();
-  const extraSigners = relayer.publicKey === payer.publicKey ? [bufKp] : [bufKp, relayer];
+// 1. 0x01 InitMaspEpoch (PoolConfig + MaspPool + RootHistory)
+const [cfgInfo, poolInfo] = await rpc.getMultipleAccounts([report.poolConfigPda, report.maspPoolPda], "confirmed");
+if (!cfgInfo || cfgInfo.length < POOL_CONFIG_SIZE || !poolInfo || poolInfo.length < MASP_POOL_SIZE) {
   const r = await sendLegacy(
     [
-      buildSystemCreateAccountIx({
-        from: payer.publicKey,
-        newAccount: bufKp.publicKey,
-        lamports: bufRent,
-        space: BigInt(POOLED_BUF_SPACE),
-        owner: programId,
-      }),
-      createInitOrResetBufIx({
-        owner: relayer.publicKey,
-        buffer: bufKp.publicKey,
-        totalLen: 0,
-        sessionId: 0,
-        chunk0: new Uint8Array(0),
+      ixInitMaspEpoch({
         programId,
+        authorityPayer: payer.publicKey,
+        epoch,
+        allowCompactSuite,
+        timelockDelaySlots: timelockSlots,
+        guardian: payer.publicKey,
       }),
     ],
-    extraSigners,
-    100_000,
+    [],
+    400_000,
   );
-  report.pooledBuffers.push(bufKp.publicKey);
-  report.transactions.push({ step: `Create + Init Pooled ProofBuffer (${bufKp.publicKey})`, rentLamports: bufRent.toString(), ...r });
+  report.transactions.push({ step: `0x01 InitMaspEpoch (epoch ${epoch})`, ...r });
+}
+
+// 2. Initial sequential pages: LeafPage #0, CompactMemoPage #0, CiphertextPage #0
+const [lp0, mp0, cp0] = await rpc.getMultipleAccounts([report.leafPage0, report.memoPage0, report.ctPage0], "confirmed");
+const pageIxs = [];
+if (!lp0) pageIxs.push(ixInitLeafPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (!mp0) pageIxs.push(ixInitCompactMemoPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (!cp0) pageIxs.push(ixInitCiphertextPage({ programId, payer: payer.publicKey, epoch, pageId: 0 }));
+if (pageIxs.length > 0) {
+  const r = await sendLegacy(pageIxs, [], 250_000);
+  report.transactions.push({ step: "0x0B/0x08/0x07 Init LeafPage#0 + CompactMemoPage#0 + CiphertextPage#0", ...r });
+}
+
+// 3. 0x02 RegisterAssetVault (Native SOL + USDC + any extra mints)
+const vaultTargets = [
+  {
+    label: "Native SOL",
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mint: undefined,
+    tokenProg: undefined,
+    vaultAddr: report.solAssetVault,
+    minDeposit: 1_000_000n, // 0.001 SOL
+    guardEnabled: true,
+    guardMaxOut: 500_000_000_000n, // 500 SOL / window
+    guardMaxSingle: 100_000_000_000n, // 100 SOL / tx
+    guardWindowSlots: 9_000n, // ~1h window
+  },
+  {
+    label: "USDC",
+    assetKind: ASSET_KIND.SPL_TOKEN,
+    mint: usdcMint,
+    tokenProg: SPL_TOKEN_PROGRAM_ID,
+    vaultAddr: report.usdcAssetVault,
+    minDeposit: 10_000n, // 0.01 USDC
+    guardEnabled: true,
+    guardMaxOut: 100_000_000_000n, // 100,000 USDC / window
+    guardMaxSingle: 25_000_000_000n, // 25,000 USDC / tx
+    guardWindowSlots: 9_000n,
+  },
+];
+
+for (const mint of extraMints) {
+  const mintInfo = await rpc.getAccountInfo(mint, "confirmed");
+  if (!mintInfo) {
+    console.error(`ERROR: --register-mint ${mint} not found on ${cluster}.`);
+    process.exit(1);
+  }
+  const isT22 = mintInfo.owner === "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  const aid = deriveAssetId(mint);
+  vaultTargets.push({
+    label: mint,
+    assetKind: isT22 ? ASSET_KIND.TOKEN_2022 : ASSET_KIND.SPL_TOKEN,
+    mint,
+    tokenProg: mintInfo.owner,
+    vaultAddr: assetVaultPda(programId, epoch, aid).address,
+    minDeposit: 1n,
+    guardEnabled: false,
+    guardMaxOut: 0n,
+    guardMaxSingle: 0n,
+    guardWindowSlots: 0n,
+  });
+}
+
+const existingVaults = await rpc.getMultipleAccounts(
+  vaultTargets.map((v) => v.vaultAddr),
+  "confirmed",
+);
+for (let i = 0; i < vaultTargets.length; i++) {
+  if (!existingVaults[i]) {
+    const v = vaultTargets[i];
+    const r = await sendLegacy(
+      [
+        ixRegisterAssetVault({
+          programId,
+          payerOrAuth: payer.publicKey,
+          epoch,
+          assetKind: v.assetKind,
+          mint: v.mint,
+          tokenProg: v.tokenProg,
+          guardEnabled: v.guardEnabled,
+          allowFreezable: true,
+          minDeposit: v.minDeposit,
+          guardMaxOut: v.guardMaxOut,
+          guardMaxSingle: v.guardMaxSingle,
+          guardWindowSlots: v.guardWindowSlots,
+        }),
+      ],
+      [],
+      250_000,
+    );
+    report.transactions.push({ step: `0x02 RegisterAssetVault (${v.label})`, vault: v.vaultAddr, ...r });
+  }
+}
+
+// 4. Relayer USDC ATA (so Gateway can collect USDC fees immediately; Native SOL requires no ATA)
+const relayerAtaInfo = await rpc.getAccountInfo(report.relayerUsdcAta, "confirmed");
+if (!relayerAtaInfo) {
+  const r = await sendLegacy(
+    [
+      buildCreateAtaIdempotentIx({
+        payer: payer.publicKey,
+        owner: relayer.publicKey,
+        mint: usdcMint,
+      }).instruction,
+    ],
+    [],
+    150_000,
+  );
+  report.transactions.push({ step: "Create Relayer USDC ATA", ata: report.relayerUsdcAta, ...r });
 }
 
 console.log(JSON.stringify(report, null, 2));

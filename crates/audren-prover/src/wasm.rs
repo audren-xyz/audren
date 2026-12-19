@@ -1,27 +1,43 @@
-//! Standalone `wasm32-unknown-unknown` `extern "C"` Prover & Verifier ABI (`0 B` proving key!).
+//! Standalone `wasm32-unknown-unknown` `extern "C"` Prover, Verifier, Mode-3 Permissions & Sandbox ABI (`0 B` proving key!).
+//!
+//! Exposes:
+//! 1. Shared linear-memory buffers: `seed_ptr()`, `witness_ptr()`, `proof_ptr()`, `pub_out_ptr()`, `wasm_clear_secrets()`.
+//! 2. Dynamic Production Spend Prover & Verifier: `prove_spend_wasm(suite_id, witness_len)`, `verify_spend_wasm(suite_id, pub_len, proof_len)`.
+//! 3. Dynamic Production Mode-3 Proof Permissions (`0-TX` off-chain balance claims): `prove_mode3_wasm(suite_id, req_len)`, `verify_mode3_wasm(suite_id, req_len, proof_len)`.
+//! 4. Self-contained Browser Sandbox & Benchmark entrypoints: `wasm_init()`, `wasm_prove_suite(...)`, `wasm_verify_last()`, `wasm_mode3_permission(...)`, `wasm_wallet_op(...)`.
 
-use audren_core::{PUB_INPUT_LEN, TREE_DEPTH};
-use audren_stark_core::field::Kb;
-use audren_stark_core::gkr_joinsplit::prover::prove_joinsplit_sw_gkr;
-use audren_stark_core::gkr_joinsplit::{verify_joinsplit_sw_gkr, GkrVerifyScratch};
-use audren_stark_core::poseidon2::{
-    compute_note_cm_kb, digest_from_bytes, merkle_compress_kb, sponge_hash_1, sponge_hash_2,
-    zero_digest_at, DigestKb, DOM_PK, DOM_STEALTH,
+use std::cell::RefCell;
+
+use audren_stark_core::field::{digest_from_bytes, digest_to_bytes, Digest, Kb, KB_P};
+use audren_stark_core::gkr::prover::{
+    prove_audren_proof, prove_mode3_permission, AudrenComputedPublic, AudrenInputWitness,
+    AudrenSpendWitness,
 };
-use audren_stark_core::prover::HostSha256;
-use audren_stark_core::witness::{
-    compute_public_inputs, InputNoteWitness, OptionAWitness, OutputNoteWitness,
+use audren_stark_core::gkr::{
+    verify_audren_proof, verify_mode3_permission, AudrenPublicInputs, AudrenVerifyScratch,
+    FOREST_SUBTREES, MERKLE_DEPTH_4ARY, SUITE_1IN_COMPACT, SUITE_1IN_UNION, SUITE_2IN_COMPACT,
+};
+use audren_stark_core::poseidon2::hash_note_u64;
+use audren_stark_core::sha_backend::HostSha256;
+use audren_stark_core::wallet::{
+    asset_id_from_mint,
+    card_pq::{derive_card_id, verify_card_reclaim_sig, verify_card_sig, PqSpendingCard},
+    forest::RedundantForestClient,
+    pq_wallet::{
+        open_self_backup, receive_stealth_xwing, seal_self_backup_deterministic,
+        send_stealth_xwing_deterministic, zeroize_bytes, AudrenIdentity, ContactChannel,
+        CH_DIR_INIT_TO_RESP,
+    },
 };
 
-use crate::params_for_mode;
-
-const MAX_PROOF_LEN: usize = 48 * 1024;
-const WITNESS_WIRE_LEN: usize = 2530;
+const MAX_WITNESS_LEN: usize = 16 * 1024;
+const MAX_PROOF_LEN: usize = 32 * 1024;
+const MAX_PUB_OUT_LEN: usize = 12 * 1024;
 
 static mut SEED_BUF: [u8; 32] = [0u8; 32];
-static mut WITNESS_BUF: [u8; 4096] = [0u8; 4096];
+static mut WITNESS_BUF: [u8; MAX_WITNESS_LEN] = [0u8; MAX_WITNESS_LEN];
 static mut PROOF_BUF: [u8; MAX_PROOF_LEN] = [0u8; MAX_PROOF_LEN];
-static mut PUB_OUT_BUF: [u8; PUB_INPUT_LEN] = [0u8; PUB_INPUT_LEN];
+static mut PUB_OUT_BUF: [u8; MAX_PUB_OUT_LEN] = [0u8; MAX_PUB_OUT_LEN];
 
 #[no_mangle]
 pub extern "C" fn seed_ptr() -> *mut u8 {
@@ -43,175 +59,769 @@ pub extern "C" fn pub_out_ptr() -> *mut u8 {
     core::ptr::addr_of_mut!(PUB_OUT_BUF) as *mut u8
 }
 
-/// Generate a `SmallWood+GKR` (`TREE_DEPTH = 31`, `0 B` proving key) proof in WASM.
-/// Returns serialized proof length (`> 0`) on success, or `0` on invalid witness/mode.
+#[inline]
+fn read_u16_le(b: &[u8], off: &mut usize) -> Option<u16> {
+    if *off + 2 > b.len() {
+        return None;
+    }
+    let v = u16::from_le_bytes([b[*off], b[*off + 1]]);
+    *off += 2;
+    Some(v)
+}
+
+#[inline]
+fn read_u32_le(b: &[u8], off: &mut usize) -> Option<u32> {
+    if *off + 4 > b.len() {
+        return None;
+    }
+    let v = u32::from_le_bytes([b[*off], b[*off + 1], b[*off + 2], b[*off + 3]]);
+    *off += 4;
+    Some(v)
+}
+
+#[inline]
+fn read_u64_le(b: &[u8], off: &mut usize) -> Option<u64> {
+    if *off + 8 > b.len() {
+        return None;
+    }
+    let v = u64::from_le_bytes(b[*off..*off + 8].try_into().ok()?);
+    *off += 8;
+    Some(v)
+}
+
+#[inline]
+fn read_bytes32(b: &[u8], off: &mut usize) -> Option<[u8; 32]> {
+    if *off + 32 > b.len() {
+        return None;
+    }
+    let arr: [u8; 32] = b[*off..*off + 32].try_into().ok()?;
+    *off += 32;
+    Some(arr)
+}
+
+#[inline]
+fn read_digest(b: &[u8], off: &mut usize) -> Option<Digest> {
+    let arr = read_bytes32(b, off)?;
+    digest_from_bytes(&arr).ok()
+}
+
+#[inline]
+fn read_asset(b: &[u8], off: &mut usize) -> Option<[Kb; 2]> {
+    let a0 = read_u32_le(b, off)?;
+    let a1 = read_u32_le(b, off)?;
+    if a0 >= KB_P || a1 >= KB_P {
+        return None;
+    }
+    Some([Kb(a0), Kb(a1)])
+}
+
+fn read_forest_snapshot(b: &[u8], off: &mut usize) -> Option<([Digest; FOREST_SUBTREES], [u32; FOREST_SUBTREES])> {
+    let mut roots = [[Kb::ZERO; 8]; FOREST_SUBTREES];
+    for r in &mut roots {
+        *r = read_digest(b, off)?;
+    }
+    let mut base_pos = [0u32; FOREST_SUBTREES];
+    for bp in &mut base_pos {
+        *bp = read_u32_le(b, off)?;
+    }
+    Some((roots, base_pos))
+}
+
+fn read_input_witness(b: &[u8], off: &mut usize) -> Option<AudrenInputWitness> {
+    let spend_sk = read_digest(b, off)?;
+    let rho = read_digest(b, off)?;
+    let amount = read_u64_le(b, off)?;
+    let asset_id = read_asset(b, off)?;
+    if *off + 2 > b.len() {
+        return None;
+    }
+    let slot = b[*off];
+    let height = b[*off + 1];
+    *off += 2;
+    let base_pos = read_u32_le(b, off)?;
+    let local_path = read_u32_le(b, off)?;
+    let mut siblings = [[[Kb::ZERO; 8]; 3]; MERKLE_DEPTH_4ARY];
+    for lvl in &mut siblings {
+        for sib in lvl {
+            *sib = read_digest(b, off)?;
+        }
+    }
+    Some(AudrenInputWitness {
+        spend_sk,
+        rho,
+        amount,
+        asset_id,
+        slot,
+        height,
+        base_pos,
+        local_path,
+        siblings,
+    })
+}
+
+/// Dynamic production `SmallWood+GKR` prover (`suite_id ∈ {1, 2, 4}`).
+///
+/// Reads serialized `AudrenSpendWitness` from `WITNESS_BUF[0..witness_len]` and 32-byte WebCrypto entropy from `SEED_BUF`:
+/// - `forest_roots[256 * 32 = 8,192 B]`
+/// - `forest_base_pos[256 * 4 = 1,024 B]`
+/// - `ctx_len: u16` + `domain_ctx[ctx_len]`
+/// - `in1: InputWitness (1,146 B)`
+/// - `has_in2: u8` + optional `in2: InputWitness (1,146 B)`
+/// - `chg_owner_pk(32) + chg_rho(32) + chg_amount(8) + has_chg(1)`
+/// - `bob_owner_pk(32) + bob_rho(32) + bob_amount(8) + has_bob(1)`
+/// - `pub_total(8) + pub_asset(8) + target_auth_cap(2)` (`0` = default)
+///
+/// Writes serialized proof into `PROOF_BUF[0..proof_len]` and `nf1(32) || nf2(32) || cm_chg(32) || cm_bob(32)` (`128 B`)
+/// into `PUB_OUT_BUF[0..128]`. Returns `proof_len` (`> 0`) on success, or `0` on failure.
 #[no_mangle]
-pub extern "C" fn prove_joinsplit_wasm(mode: u32, witness_len: u32) -> u32 {
-    if witness_len as usize != WITNESS_WIRE_LEN {
+pub extern "C" fn prove_spend_wasm(suite_id: u32, witness_len: u32) -> u32 {
+    let wlen = witness_len as usize;
+    if wlen == 0 || wlen > MAX_WITNESS_LEN {
         return 0;
     }
-    let Some(params) = params_for_mode(mode as u8) else {
+    let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..wlen] };
+    let mut off = 0usize;
+    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else {
         return 0;
     };
-    let buf = unsafe { &*core::ptr::addr_of!(WITNESS_BUF) };
-    let mut p = 0usize;
-    let Some(spend_sk) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-    p += 32;
-    let Some(tx_asset_id) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-    p += 32;
-    let mut inputs = [
-        InputNoteWitness {
-            eph: [Kb::ZERO; 8],
-            amount: 0,
-            blind: [Kb::ZERO; 4],
-            leaf_idx: 0,
-            merkle_siblings: [[Kb::ZERO; 8]; 32],
-            is_dummy: true,
-        },
-        InputNoteWitness {
-            eph: [Kb::ZERO; 8],
-            amount: 0,
-            blind: [Kb::ZERO; 4],
-            leaf_idx: 0,
-            merkle_siblings: [[Kb::ZERO; 8]; 32],
-            is_dummy: true,
-        },
-    ];
-    for inp in &mut inputs {
-        let Some(eph) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-        p += 32;
-        let amount = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-        p += 8;
-        let mut blind = [Kb::ZERO; 4];
-        for (k, slot) in blind.iter_mut().enumerate() {
-            let Some(v) = Kb::from_canonical_bytes(buf[p + k * 4..p + (k + 1) * 4].try_into().unwrap()) else {
-                return 0;
-            };
-            *slot = v;
-        }
-        p += 16;
-        let leaf_idx = u32::from_le_bytes(buf[p..p + 4].try_into().unwrap());
-        p += 4;
-        let is_dummy = buf[p] != 0;
-        p += 1;
-        let mut sibs = [[Kb::ZERO; 8]; 32];
-        for s in &mut sibs {
-            let Some(d) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-            p += 32;
-            *s = d;
-        }
-        *inp = InputNoteWitness { eph, amount, blind, leaf_idx, merkle_siblings: sibs, is_dummy };
+    let Some(ctx_len) = read_u16_le(buf, &mut off) else {
+        return 0;
+    };
+    let ctx_len = ctx_len as usize;
+    if off + ctx_len > wlen {
+        return 0;
     }
-    let mut outputs = [
-        OutputNoteWitness { recipient_pk: [Kb::ZERO; 8], amount: 0, blind: [Kb::ZERO; 8] },
-        OutputNoteWitness { recipient_pk: [Kb::ZERO; 8], amount: 0, blind: [Kb::ZERO; 8] },
-        OutputNoteWitness { recipient_pk: [Kb::ZERO; 8], amount: 0, blind: [Kb::ZERO; 8] },
-    ];
-    for out in &mut outputs {
-        let Some(recipient_pk) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-        p += 32;
-        let amount = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-        p += 8;
-        let Some(blind) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
-        p += 32;
-        *out = OutputNoteWitness { recipient_pk, amount, blind };
-    }
-    let pub_out = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-    p += 8;
-    let fee = u64::from_le_bytes(buf[p..p + 8].try_into().unwrap());
-    p += 8;
-    let mut ctx_hash = [0u8; 32];
-    ctx_hash.copy_from_slice(&buf[p..p + 32]);
-    p += 32;
-    let Some(root) = digest_from_bytes(&buf[p..p + 32]) else { return 0; };
+    let domain_ctx = buf[off..off + ctx_len].to_vec();
+    off += ctx_len;
 
-    let w = OptionAWitness { spend_sk, tx_asset_id, inputs, outputs, pub_out, fee, ctx_hash };
-    let pub_in = compute_public_inputs(&w, root);
-    let seed = unsafe { SEED_BUF };
-    let proof = prove_joinsplit_sw_gkr(HostSha256, params, &w, &pub_in, seed);
+    let Some(in1) = read_input_witness(buf, &mut off) else {
+        return 0;
+    };
+    if off >= wlen {
+        return 0;
+    }
+    let has_in2 = buf[off] != 0;
+    off += 1;
+    let in2 = if has_in2 {
+        let Some(w2) = read_input_witness(buf, &mut off) else {
+            return 0;
+        };
+        Some(w2)
+    } else {
+        None
+    };
+
+    let Some(chg_owner_pk) = read_digest(buf, &mut off) else { return 0; };
+    let Some(chg_rho) = read_digest(buf, &mut off) else { return 0; };
+    let Some(chg_amount) = read_u64_le(buf, &mut off) else { return 0; };
+    if off >= wlen { return 0; }
+    let has_chg = buf[off] != 0;
+    off += 1;
+
+    let Some(bob_owner_pk) = read_digest(buf, &mut off) else { return 0; };
+    let Some(bob_rho) = read_digest(buf, &mut off) else { return 0; };
+    let Some(bob_amount) = read_u64_le(buf, &mut off) else { return 0; };
+    if off >= wlen { return 0; }
+    let has_bob = buf[off] != 0;
+    off += 1;
+
+    let Some(pub_total) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(pub_asset) = read_asset(buf, &mut off) else { return 0; };
+    let Some(cap_u16) = read_u16_le(buf, &mut off) else { return 0; };
+    if off != wlen {
+        return 0;
+    }
+
+    let rng_seed = unsafe { *core::ptr::addr_of!(SEED_BUF) };
+    let wit = AudrenSpendWitness {
+        suite_id: suite_id as u8,
+        domain_ctx,
+        forest_roots,
+        forest_base_pos,
+        in1,
+        in2,
+        chg_owner_pk,
+        chg_rho,
+        chg_amount,
+        has_chg,
+        bob_owner_pk,
+        bob_rho,
+        bob_amount,
+        has_bob,
+        pub_total,
+        pub_asset,
+        rng_seed,
+        target_auth_cap: if cap_u16 > 0 { Some(cap_u16 as usize) } else { None },
+    };
+    let Ok((proof, pub_c)) = prove_audren_proof(HostSha256, &wit) else {
+        return 0;
+    };
     if proof.len() > MAX_PROOF_LEN {
         return 0;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(proof.as_ptr(), core::ptr::addr_of_mut!(PROOF_BUF) as *mut u8, proof.len());
-        let pb = pub_in.to_bytes();
-        core::ptr::copy_nonoverlapping(pb.as_ptr(), core::ptr::addr_of_mut!(PUB_OUT_BUF) as *mut u8, pb.len());
+        let p_dst = core::ptr::addr_of_mut!(PROOF_BUF) as *mut u8;
+        core::ptr::copy_nonoverlapping(proof.as_ptr(), p_dst, proof.len());
+        let pub_dst = &mut *core::ptr::addr_of_mut!(PUB_OUT_BUF);
+        pub_dst[0..32].copy_from_slice(&digest_to_bytes(&pub_c.nf1));
+        pub_dst[32..64].copy_from_slice(&digest_to_bytes(&pub_c.nf2));
+        pub_dst[64..96].copy_from_slice(&digest_to_bytes(&pub_c.cm_chg));
+        pub_dst[96..128].copy_from_slice(&digest_to_bytes(&pub_c.cm_bob));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
     }
     proof.len() as u32
 }
 
-/// Verify a `SmallWood+GKR` proof already loaded into `PROOF_BUF[0..proof_len]` & `PUB_OUT_BUF[0..272]`.
-/// Returns `1` if valid, `0` if invalid.
+/// Dynamic production `SmallWood+GKR` verifier (`suite_id ∈ {1, 2, 4}`).
+///
+/// Reads serialized `AudrenPublicInputs` from `PUB_OUT_BUF[0..pub_len]` and proof from `PROOF_BUF[0..proof_len]`:
+/// - `forest_roots[8,192 B] || forest_base_pos[1,024 B] || ctx_len(2) || domain_ctx[ctx_len]`
+/// - `nf1(32) || nf2(32) || cm_chg(32) || has_chg(1) || cm_bob(32) || has_bob(1) || pub_total(8) || pub_asset(8)`
+///
+/// Returns `1` on valid proof, `0` otherwise.
 #[no_mangle]
-pub extern "C" fn verify_joinsplit_wasm(mode: u32, proof_len: u32) -> u32 {
-    if proof_len as usize > MAX_PROOF_LEN {
+pub extern "C" fn verify_spend_wasm(suite_id: u32, pub_len: u32, proof_len: u32) -> u32 {
+    let plen = pub_len as usize;
+    let prf_len = proof_len as usize;
+    if plen == 0 || plen > MAX_PUB_OUT_LEN || prf_len == 0 || prf_len > MAX_PROOF_LEN {
         return 0;
     }
-    let Some(params) = params_for_mode(mode as u8) else {
+    let pbuf = unsafe { &(&*core::ptr::addr_of!(PUB_OUT_BUF))[..plen] };
+    let proof = unsafe { &(&*core::ptr::addr_of!(PROOF_BUF))[..prf_len] };
+    let mut off = 0usize;
+    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(pbuf, &mut off) else {
         return 0;
     };
-    let proof = unsafe { &(&*core::ptr::addr_of!(PROOF_BUF))[..proof_len as usize] };
-    let pub_bytes = unsafe { &*core::ptr::addr_of!(PUB_OUT_BUF) };
-    let mut sc = Box::new(GkrVerifyScratch::zeroed());
-    u32::from(verify_joinsplit_sw_gkr(HostSha256, &params, proof, pub_bytes, &mut sc).is_ok())
-}
+    let Some(ctx_len) = read_u16_le(pbuf, &mut off) else { return 0; };
+    let ctx_len = ctx_len as usize;
+    if off + ctx_len > plen { return 0; }
+    let domain_ctx = &pbuf[off..off + ctx_len];
+    off += ctx_len;
 
-fn make_d(seed: u32) -> DigestKb {
-    core::array::from_fn(|i| Kb(seed * 17 + i as u32 + 1))
-}
-
-/// Self-contained browser/Node WASM benchmark (`TREE_DEPTH = 31` prove + verify round-trip).
-#[no_mangle]
-pub extern "C" fn bench_sw_gkr_wasm(mode: u32) -> u32 {
-    let Some(params) = params_for_mode(mode as u8) else {
+    let Some(nf1) = read_digest(pbuf, &mut off) else { return 0; };
+    let Some(nf2) = read_digest(pbuf, &mut off) else { return 0; };
+    let Some(cm_chg) = read_digest(pbuf, &mut off) else { return 0; };
+    if off >= plen { return 0; }
+    let has_chg = pbuf[off] != 0;
+    off += 1;
+    let Some(cm_bob) = read_digest(pbuf, &mut off) else { return 0; };
+    if off >= plen { return 0; }
+    let has_bob = pbuf[off] != 0;
+    off += 1;
+    let Some(pub_total) = read_u64_le(pbuf, &mut off) else { return 0; };
+    let Some(pub_asset) = read_asset(pbuf, &mut off) else { return 0; };
+    if off != plen {
         return 0;
-    };
-    let sk = make_d(42);
-    let pk = sponge_hash_1(DOM_PK, &sk);
-    let asset = make_d(99);
-    let eph0 = make_d(101);
-    let stealth0 = sponge_hash_2(DOM_STEALTH, &pk, &eph0);
-    let blind0 = [Kb(11), Kb(12), Kb(13), Kb(14)];
-    let cm0 = compute_note_cm_kb(&stealth0, &asset, 1_500_000_000, &blind0);
-    let eph1 = make_d(202);
-    let stealth1 = sponge_hash_2(DOM_STEALTH, &pk, &eph1);
-    let blind1 = [Kb(21), Kb(22), Kb(23), Kb(24)];
-    let cm1 = compute_note_cm_kb(&stealth1, &asset, 500_000_000, &blind1);
-
-    let mut sib0 = [zero_digest_at(0); 32];
-    let mut sib1 = [zero_digest_at(0); 32];
-    sib0[0] = cm1;
-    sib1[0] = cm0;
-    let mut cur = merkle_compress_kb(&cm0, &cm1);
-    for lvl in 1..TREE_DEPTH {
-        let z = zero_digest_at(lvl);
-        sib0[lvl] = z;
-        sib1[lvl] = z;
-        cur = merkle_compress_kb(&cur, &z);
     }
 
-    let w = OptionAWitness {
-        spend_sk: sk,
-        tx_asset_id: asset,
-        inputs: [
-            InputNoteWitness { eph: eph0, amount: 1_500_000_000, blind: blind0, leaf_idx: 0, merkle_siblings: sib0, is_dummy: false },
-            InputNoteWitness { eph: eph1, amount: 500_000_000, blind: blind1, leaf_idx: 1, merkle_siblings: sib1, is_dummy: false },
-        ],
-        outputs: [
-            OutputNoteWitness { recipient_pk: make_d(301), amount: 1_100_000_000, blind: make_d(401) },
-            OutputNoteWitness { recipient_pk: make_d(302), amount: 400_000_000, blind: make_d(402) },
-            OutputNoteWitness { recipient_pk: make_d(303), amount: 250_000_000, blind: make_d(403) },
-        ],
-        pub_out: 249_000_000,
-        fee: 1_000_000,
-        ctx_hash: [0xAB; 32],
+    let pub_in = AudrenPublicInputs {
+        suite_id: suite_id as u8,
+        domain_ctx,
+        forest_roots: &forest_roots,
+        forest_base_pos: &forest_base_pos,
+        nf1,
+        nf2,
+        cm_chg,
+        has_chg,
+        cm_bob,
+        has_bob,
+        pub_total,
+        pub_asset,
     };
-    let pub_in = compute_public_inputs(&w, cur);
-    let seed = unsafe { SEED_BUF };
-    let proof = prove_joinsplit_sw_gkr(HostSha256, params, &w, &pub_in, seed);
-    let mut sc = Box::new(GkrVerifyScratch::zeroed());
-    if verify_joinsplit_sw_gkr(HostSha256, &params, &proof, &pub_in.to_bytes(), &mut sc).is_err() {
+    let mut sc = Box::new(AudrenVerifyScratch::zeroed());
+    u32::from(verify_audren_proof(HostSha256, &pub_in, proof, &mut sc).is_ok())
+}
+
+/// Dynamic production Mode-3 Proof Permissions prover (`0-TX` off-chain balance proof).
+///
+/// Reads request from `WITNESS_BUF[0..req_len]` and 32-byte WebCrypto entropy from `SEED_BUF`:
+/// - `program_id(32) || epoch(4) || forest_roots(8,192) || forest_base_pos(1,024)`
+/// - `in1(1,146) || has_in2(1) || [in2(1,146)]`
+/// - `min_threshold(8) || expires_at_slot(8) || verifier_id(32) || scope_id(4) || verifier_challenge(32)`
+///
+/// Writes proof to `PROOF_BUF[0..proof_len]` and `nf1(32) || nf2(32) || rem_cm(32)` (`96 B`) to `PUB_OUT_BUF[0..96]`.
+#[no_mangle]
+pub extern "C" fn prove_mode3_wasm(suite_id: u32, req_len: u32) -> u32 {
+    let rlen = req_len as usize;
+    if rlen == 0 || rlen > MAX_WITNESS_LEN {
         return 0;
+    }
+    let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..rlen] };
+    let mut off = 0usize;
+    let Some(program_id) = read_bytes32(buf, &mut off) else { return 0; };
+    let Some(epoch) = read_u32_le(buf, &mut off) else { return 0; };
+    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else { return 0; };
+    let Some(in1) = read_input_witness(buf, &mut off) else { return 0; };
+    if off >= rlen { return 0; }
+    let has_in2 = buf[off] != 0;
+    off += 1;
+    let in2 = if has_in2 {
+        let Some(w2) = read_input_witness(buf, &mut off) else { return 0; };
+        Some(w2)
+    } else {
+        None
+    };
+    let Some(min_threshold) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(expires_at_slot) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(verifier_id) = read_bytes32(buf, &mut off) else { return 0; };
+    let Some(scope_id) = read_u32_le(buf, &mut off) else { return 0; };
+    let Some(verifier_challenge) = read_bytes32(buf, &mut off) else { return 0; };
+    if off != rlen {
+        return 0;
+    }
+
+    let rng_seed = unsafe { *core::ptr::addr_of!(SEED_BUF) };
+    let Ok((proof, nf1, nf2, rem_cm)) = prove_mode3_permission(
+        HostSha256,
+        suite_id as u8,
+        &program_id,
+        epoch,
+        forest_roots,
+        forest_base_pos,
+        in1,
+        in2,
+        min_threshold,
+        expires_at_slot,
+        &verifier_id,
+        scope_id,
+        &verifier_challenge,
+        rng_seed,
+    ) else {
+        return 0;
+    };
+    if proof.len() > MAX_PROOF_LEN {
+        return 0;
+    }
+    unsafe {
+        let p_dst = core::ptr::addr_of_mut!(PROOF_BUF) as *mut u8;
+        core::ptr::copy_nonoverlapping(proof.as_ptr(), p_dst, proof.len());
+        let pub_dst = &mut *core::ptr::addr_of_mut!(PUB_OUT_BUF);
+        pub_dst[0..32].copy_from_slice(&digest_to_bytes(&nf1));
+        pub_dst[32..64].copy_from_slice(&digest_to_bytes(&nf2));
+        pub_dst[64..96].copy_from_slice(&digest_to_bytes(&rem_cm));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
     }
     proof.len() as u32
+}
+
+/// Dynamic production Mode-3 Proof Permissions verifier.
+///
+/// Reads request from `WITNESS_BUF[0..req_len]` (`9,448 B`) and proof from `PROOF_BUF[0..proof_len]`:
+/// - `program_id(32) || epoch(4) || forest_roots(8,192) || forest_base_pos(1,024)`
+/// - `nf1(32) || nf2(32) || rem_cm(32) || min_threshold(8) || asset_id(8)`
+/// - `expires_at_slot(8) || current_slot(8) || verifier_id(32) || scope_id(4) || verifier_challenge(32)`
+#[no_mangle]
+pub extern "C" fn verify_mode3_wasm(suite_id: u32, req_len: u32, proof_len: u32) -> u32 {
+    let rlen = req_len as usize;
+    let prf_len = proof_len as usize;
+    if rlen == 0 || rlen > MAX_WITNESS_LEN || prf_len == 0 || prf_len > MAX_PROOF_LEN {
+        return 0;
+    }
+    let buf = unsafe { &(&*core::ptr::addr_of!(WITNESS_BUF))[..rlen] };
+    let proof = unsafe { &(&*core::ptr::addr_of!(PROOF_BUF))[..prf_len] };
+    let mut off = 0usize;
+    let Some(program_id) = read_bytes32(buf, &mut off) else { return 0; };
+    let Some(epoch) = read_u32_le(buf, &mut off) else { return 0; };
+    let Some((forest_roots, forest_base_pos)) = read_forest_snapshot(buf, &mut off) else { return 0; };
+    let Some(nf1) = read_digest(buf, &mut off) else { return 0; };
+    let Some(nf2) = read_digest(buf, &mut off) else { return 0; };
+    let Some(rem_cm) = read_digest(buf, &mut off) else { return 0; };
+    let Some(min_threshold) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(asset_id) = read_asset(buf, &mut off) else { return 0; };
+    let Some(expires_at_slot) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(current_slot) = read_u64_le(buf, &mut off) else { return 0; };
+    let Some(verifier_id) = read_bytes32(buf, &mut off) else { return 0; };
+    let Some(scope_id) = read_u32_le(buf, &mut off) else { return 0; };
+    let Some(verifier_challenge) = read_bytes32(buf, &mut off) else { return 0; };
+    if off != rlen {
+        return 0;
+    }
+
+    let mut sc = Box::new(AudrenVerifyScratch::zeroed());
+    u32::from(
+        verify_mode3_permission(
+            HostSha256,
+            suite_id as u8,
+            &program_id,
+            epoch,
+            &forest_roots,
+            &forest_base_pos,
+            nf1,
+            nf2,
+            rem_cm,
+            min_threshold,
+            asset_id,
+            expires_at_slot,
+            current_slot,
+            &verifier_id,
+            scope_id,
+            &verifier_challenge,
+            proof,
+            &mut sc,
+        )
+        .is_ok(),
+    )
+}
+
+// =============================================================================
+// SELF-CONTAINED SANDBOX & BENCHMARK ENTRYPOINTS (ISOLATED DEMO KEYS ONLY!)
+// =============================================================================
+
+struct SandboxState {
+    alice: AudrenIdentity,
+    bob: AudrenIdentity,
+    bob_ch: Option<ContactChannel>,
+    alice_ch: Option<ContactChannel>,
+    usdc_asset: [Kb; 2],
+    forest: RedundantForestClient,
+    card: PqSpendingCard,
+    rho1: Digest,
+    gp1: u32,
+    rho2: Digest,
+    gp2: u32,
+    last_proof: Vec<u8>,
+    last_pub: Option<AudrenComputedPublic>,
+    last_suite: u8,
+    last_pub_total: u64,
+    last_has_chg: bool,
+    last_has_bob: bool,
+    scratch: Box<AudrenVerifyScratch>,
+}
+
+thread_local! {
+    static SANDBOX: RefCell<Option<SandboxState>> = const { RefCell::new(None) };
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_init() -> u32 {
+    let alice = AudrenIdentity::from_seed([0x11u8; 32]);
+    let bob = AudrenIdentity::from_seed([0x22u8; 32]);
+    let usdc_asset = asset_id_from_mint(HostSha256, &[0xAAu8; 32]);
+    let mut forest = RedundantForestClient::new();
+
+    for d in 0..7u32 {
+        let dummy_rho = [Kb(10 + d); 8];
+        let cm = hash_note_u64(&bob.owner_pk, &dummy_rho, 1_000_000 + d as u64, usdc_asset);
+        let _ = forest.append(cm);
+    }
+    let rho1 = [Kb(101), Kb(102), Kb(103), Kb(104), Kb(105), Kb(106), Kb(107), Kb(108)];
+    let cm1 = hash_note_u64(&alice.owner_pk, &rho1, 50_000_000, usdc_asset);
+    let gp1 = forest.append(cm1);
+
+    for d in 0..11u32 {
+        let dummy_rho = [Kb(500 + d); 8];
+        let cm = hash_note_u64(&bob.owner_pk, &dummy_rho, 2_000_000 + d as u64, usdc_asset);
+        let _ = forest.append(cm);
+    }
+    let rho2 = [Kb(201), Kb(202), Kb(203), Kb(204), Kb(205), Kb(206), Kb(207), Kb(208)];
+    let cm2 = hash_note_u64(&alice.owner_pk, &rho2, 18_500_000, usdc_asset);
+    let gp2 = forest.append(cm2);
+
+    let card_id = derive_card_id(
+        HostSha256, &[0x5Au8; 32], &[0x6Bu8; 32], &[0xC4u8; 32], 1, &[0xAAu8; 32], &[0x99u8; 32], 10_000,
+    );
+    let card = PqSpendingCard::from_persisted_state(HostSha256, [0x5Au8; 32], [0x6Bu8; 32], card_id, 0);
+    let bob_addr = bob.public_address();
+    let (_, cm_init, mail_init, alice_ch) = send_stealth_xwing_deterministic(
+        &bob_addr.owner_pk, &bob_addr.xwing_pk, 1_000_000, usdc_asset, [0x33u8; 64],
+    ).expect("xwing init");
+    let (_, bob_ch) = receive_stealth_xwing(&bob, &mail_init, Some(&cm_init)).expect("bob xwing init");
+
+    SANDBOX.with(|cell| {
+        *cell.borrow_mut() = Some(SandboxState {
+            alice,
+            bob,
+            bob_ch: Some(bob_ch),
+            alice_ch: Some(alice_ch),
+            usdc_asset,
+            forest,
+            card,
+            rho1,
+            gp1,
+            rho2,
+            gp2,
+            last_proof: Vec::new(),
+            last_pub: None,
+            last_suite: 0,
+            last_pub_total: 0,
+            last_has_chg: false,
+            last_has_bob: false,
+            scratch: Box::new(AudrenVerifyScratch::zeroed()),
+        });
+    });
+    1
+}
+
+/// Zeroize and drop all thread-local secret wallet/proof buffers.
+#[no_mangle]
+pub extern "C" fn wasm_clear_secrets() -> u32 {
+    unsafe {
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(SEED_BUF));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(WITNESS_BUF));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(PROOF_BUF));
+        zeroize_bytes(&mut *core::ptr::addr_of_mut!(PUB_OUT_BUF));
+    }
+    SANDBOX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if let Some(st) = guard.as_mut() {
+            for v in &mut st.rho1 {
+                unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+            }
+            for v in &mut st.rho2 {
+                unsafe { core::ptr::write_volatile(&mut v.0, 0); }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            st.last_proof.fill(0);
+            st.last_proof.clear();
+            st.last_pub = None;
+            st.last_suite = 0;
+        }
+        *guard = None;
+    });
+    1
+}
+
+/// Prove one isolated sandbox Perfect-ZK suite (`suite_id ∈ {1, 2, 4}`).
+#[no_mangle]
+pub extern "C" fn wasm_prove_suite(
+    suite_id: u8,
+    tight_cap: u32,
+    has_bob_flag: u32,
+    r0: u32, r1: u32, r2: u32, r3: u32, r4: u32, r5: u32, r6: u32, r7: u32,
+) -> u32 {
+    let mut seed = [0u8; 32];
+    for (i, w) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+        seed[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    SANDBOX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else { return 0; };
+        st.last_proof.clear();
+        st.last_pub = None;
+        st.last_suite = 0;
+
+        let is_2in = match suite_id {
+            SUITE_1IN_UNION | SUITE_1IN_COMPACT => false,
+            SUITE_2IN_COMPACT => true,
+            _ => return 0,
+        };
+        let (pub_total, chg_amt, bob_amt, has_chg, has_bob) = if is_2in {
+            (0u64, 38_500_000u64, 30_000_000u64, true, true)
+        } else if has_bob_flag != 0 {
+            (0u64, 20_000_000u64, 30_000_000u64, true, true)
+        } else {
+            (4_760_000u64, 45_240_000u64, 0u64, true, false)
+        };
+        let in1 = st.forest.witness_for(st.alice.spend_sk, st.rho1, 50_000_000, st.usdc_asset, st.gp1);
+        let in2 = if is_2in {
+            Some(st.forest.witness_for(st.alice.spend_sk, st.rho2, 18_500_000, st.usdc_asset, st.gp2))
+        } else {
+            None
+        };
+        let wit = AudrenSpendWitness {
+            suite_id,
+            domain_ctx: b"AUDREN-WASM-SANDBOX".to_vec(),
+            forest_roots: st.forest.forest_roots(),
+            forest_base_pos: st.forest.forest_base_pos(),
+            in1,
+            in2,
+            chg_owner_pk: st.alice.owner_pk,
+            chg_rho: [Kb(301); 8],
+            chg_amount: chg_amt,
+            has_chg,
+            bob_owner_pk: st.bob.owner_pk,
+            bob_rho: [Kb(401); 8],
+            bob_amount: bob_amt,
+            has_bob,
+            pub_total,
+            pub_asset: if pub_total > 0 { st.usdc_asset } else { [Kb::ZERO; 2] },
+            rng_seed: seed,
+            target_auth_cap: if tight_cap > 0 { Some(tight_cap as usize) } else { None },
+        };
+        match prove_audren_proof(HostSha256, &wit) {
+            Ok((pf, pub_c)) => {
+                let len = pf.len() as u32;
+                st.last_proof = pf;
+                st.last_pub = Some(pub_c);
+                st.last_suite = suite_id;
+                st.last_pub_total = pub_total;
+                st.last_has_chg = has_chg;
+                st.last_has_bob = has_bob;
+                len
+            }
+            Err(_) => 0,
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn wasm_verify_last() -> u32 {
+    SANDBOX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else { return 0; };
+        let Some(pub_c) = st.last_pub else { return 0; };
+        let roots = st.forest.forest_roots();
+        let bp = st.forest.forest_base_pos();
+        let pub_in = AudrenPublicInputs {
+            suite_id: st.last_suite,
+            domain_ctx: b"AUDREN-WASM-SANDBOX",
+            forest_roots: &roots,
+            forest_base_pos: &bp,
+            nf1: pub_c.nf1,
+            nf2: pub_c.nf2,
+            cm_chg: pub_c.cm_chg,
+            has_chg: st.last_has_chg,
+            cm_bob: pub_c.cm_bob,
+            has_bob: st.last_has_bob,
+            pub_total: st.last_pub_total,
+            pub_asset: if st.last_pub_total > 0 { st.usdc_asset } else { [Kb::ZERO; 2] },
+        };
+        u32::from(verify_audren_proof(HostSha256, &pub_in, &st.last_proof, &mut st.scratch).is_ok())
+    })
+}
+
+/// Prove & verify isolated sandbox Mode-3 `0-TX` Proof Permission (`is_2in = 0` for 1-in UNION, `1` for 2-in sum).
+#[no_mangle]
+pub extern "C" fn wasm_mode3_permission(
+    is_2in: u32,
+    r0: u32, r1: u32, r2: u32, r3: u32, r4: u32, r5: u32, r6: u32, r7: u32,
+) -> u32 {
+    let mut seed = [0u8; 32];
+    for (i, w) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+        seed[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    SANDBOX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else { return 0; };
+        let prog_id = [0x42u8; 32];
+        let verifier_id = [0x88u8; 32];
+        let challenge = [0x99u8; 32];
+        let (suite_id, min_threshold, in2) = if is_2in != 0 {
+            (
+                SUITE_2IN_COMPACT,
+                60_000_000u64,
+                Some(st.forest.witness_for(st.alice.spend_sk, st.rho2, 18_500_000, st.usdc_asset, st.gp2)),
+            )
+        } else {
+            (SUITE_1IN_UNION, 25_000_000u64, None)
+        };
+        let in1 = st.forest.witness_for(st.alice.spend_sk, st.rho1, 50_000_000, st.usdc_asset, st.gp1);
+        let roots = st.forest.forest_roots();
+        let bp = st.forest.forest_base_pos();
+        let Ok((pf, nf1, nf2, rem_cm)) = prove_mode3_permission(
+            HostSha256, suite_id, &prog_id, 0, roots, bp, in1, in2, min_threshold,
+            100_000, &verifier_id, 7, &challenge, seed,
+        ) else {
+            return 0;
+        };
+        if verify_mode3_permission(
+            HostSha256, suite_id, &prog_id, 0, &roots, &bp, nf1, nf2, rem_cm,
+            min_threshold, st.usdc_asset, 100_000, 99_000, &verifier_id, 7, &challenge, &pf, &mut st.scratch,
+        ).is_ok() {
+            pf.len() as u32
+        } else {
+            0
+        }
+    })
+}
+
+/// Exercise isolated sandbox PQ wallet & Spending Card primitives using caller-supplied WebCrypto entropy (`r0..r7`).
+#[no_mangle]
+pub extern "C" fn wasm_wallet_op(
+    op_id: u32,
+    r0: u32, r1: u32, r2: u32, r3: u32, r4: u32, r5: u32, r6: u32, r7: u32,
+) -> u32 {
+    let mut seed = [0u8; 32];
+    for (i, w) in [r0, r1, r2, r3, r4, r5, r6, r7].iter().enumerate() {
+        seed[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+    }
+    SANDBOX.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let Some(st) = guard.as_mut() else { return 0; };
+        match op_id {
+            1 => {
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&seed[0..12]);
+                let Ok((rho, cm, vt, bkp)) = seal_self_backup_deterministic(
+                    &st.alice.spend_sk, &st.alice.owner_pk, 45_240_000, st.usdc_asset, nonce,
+                ) else { return 0; };
+                u32::from(matches!(
+                    open_self_backup(&st.alice.spend_sk, &st.alice.owner_pk, &vt, &bkp, Some(&cm)),
+                    Some(d) if d.rho == rho && d.amount == 45_240_000
+                ))
+            }
+            2 => {
+                let id = AudrenIdentity::from_seed(seed);
+                u32::from(id.owner_pk != [Kb::ZERO; 8])
+            }
+            3 => {
+                let addr = st.bob.public_address();
+                let mut coins = [0u8; 64];
+                coins[0..32].copy_from_slice(&seed);
+                coins[32..64].copy_from_slice(&seed);
+                coins[32] ^= 0x5A;
+                let Ok((rho, cm, mail, _)) = send_stealth_xwing_deterministic(
+                    &addr.owner_pk, &addr.xwing_pk, 30_000_000, st.usdc_asset, coins,
+                ) else { return 0; };
+                let res = u32::from(matches!(
+                    receive_stealth_xwing(&st.bob, &mail, Some(&cm)),
+                    Some((d, _)) if d.rho == rho && d.amount == 30_000_000
+                ));
+                zeroize_bytes(&mut coins);
+                zeroize_bytes(&mut seed);
+                res
+            }
+            4 => {
+                let mut nonce = [0u8; 12];
+                nonce.copy_from_slice(&seed[0..12]);
+                let Ok((rho, cm, vt, memo)) = st.alice_ch.as_ref().unwrap().seal_payment_deterministic(
+                    CH_DIR_INIT_TO_RESP, nonce, 15_000_000, st.usdc_asset,
+                ) else { return 0; };
+                u32::from(matches!(
+                    st.bob_ch.as_ref().unwrap().open_payment(CH_DIR_INIT_TO_RESP, &vt, &memo, Some(&cm)),
+                    Some(d) if d.rho == rho && d.amount == 15_000_000
+                ))
+            }
+            5 => {
+                let mut rand16 = [0u8; 16];
+                rand16.copy_from_slice(&seed[0..16]);
+                let card_pda = [0xD4u8; 32];
+                let recip = [0xABu8; 32];
+                let rel = [0xCDu8; 32];
+                let expiry = 999_999u64;
+                let leaf_idx = st.card.next_tap();
+                let mut persisted = leaf_idx;
+                let Ok(pf) = st.card.sign_tap_persisted(
+                    HostSha256, &card_pda, leaf_idx, &recip, &rel, 4_990_000, 10_000, 0, expiry, rand16,
+                    |new_next| -> Result<(), ()> { persisted = new_next; Ok(()) },
+                ) else { return 0; };
+                zeroize_bytes(&mut seed);
+                u32::from(
+                    persisted == leaf_idx + 1
+                        && verify_card_sig(
+                            HostSha256, &st.card.card_id, &card_pda, &st.card.root, leaf_idx, expiry,
+                            &recip, &rel, 4_990_000, 10_000, 0, &pf,
+                        ).is_ok(),
+                )
+            }
+            6 => {
+                let cid = derive_card_id(
+                    HostSha256, &seed, &[0x77u8; 32], &[0xC5u8; 32], 1, &[0xAAu8; 32], &[0x99u8; 32], 500,
+                );
+                let c = PqSpendingCard::from_persisted_state(HostSha256, seed, [0x77u8; 32], cid, 0);
+                let card_pda = [0xD5u8; 32];
+                let dest = [0x99u8; 32];
+                let sig = c.sign_reclaim(HostSha256, &card_pda, &dest);
+                zeroize_bytes(&mut seed);
+                u32::from(
+                    verify_card_reclaim_sig(
+                        HostSha256, &c.card_id, &card_pda, &c.recovery_root, &dest, &sig,
+                    ).is_ok(),
+                )
+            }
+            _ => 0,
+        }
+    })
 }

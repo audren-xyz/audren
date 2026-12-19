@@ -1,0 +1,2519 @@
+//! **Audren Post-Quantum Shielded Protocol** — Shared `#![no_std]`:
+//! 1. `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` Tensor Forest (`889,192,448` Notes/Epoch, Unbounded Multi-Epoch).
+//! 2. `256`-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShardState` — `\$0.00` permanent nullifier rent, `1.07B` capacity PER SHARD > `889M` epoch capacity, ZERO `ins_path` wire bytes!).
+//! 3. IETF Hybrid X-Wing (`ML-KEM-768 + X25519` + `SHA3-256` combiner, `1,216 B` PK, `1,155 B` first-contact mail) +
+//!    Seed-Recoverable Unidirectional Rotatable Contact Channels (`44 B` random-nonce repeat memos -> `1 TX @ 12 KB`!) + 24-bit PQ-safe View Tags +
+//!    Unlinkable Ephemeral DeFi Keys & On-Chain Dynamic Encrypted Memos!
+//! 4. `1,024`-Tap Hash-Based WOTS+ Spending Card (`896 B` sig, skip-forward + `expiry_slot`, `1 TX` today) +
+//!    100% Deterministic Stateless Cold-Seed Lost-Phone Recovery (`576 B` sig, `0x11 CardReclaim`)!
+
+use crate::field::{digest_from_bytes, Digest, Kb, KB_P};
+#[cfg(feature = "wallet")]
+use crate::field::{amount_to_limbs, digest_to_bytes};
+use crate::poseidon2::{hash_merkle_4ary, poseidon2_compress, P2_T, TWK_NOTE};
+#[cfg(feature = "wallet")]
+use crate::poseidon2::{hash_note, hash_pk};
+use crate::sha_backend::Sha256Backend;
+use crate::gkr::{FOREST_SUBTREES, MERKLE_DEPTH_4ARY};
+
+pub const SUBTREE_CAPACITY: u32 = 1u32 << (2 * MERKLE_DEPTH_4ARY); // 4^11 = 4,194,304 notes/sealed subtree
+pub const SEALED_SLOTS: usize = 212;                               // slots 0..212 = sealed height-11 subtrees
+pub const ACTIVE_SLOT_BASE: usize = SEALED_SLOTS;                  // slots 212..256 = 11 levels × 4 active peaks
+pub const ACTIVE_SLOTS: usize = MERKLE_DEPTH_4ARY * 4;             // 44 active frontier peak slots
+pub const EPOCH_CAPACITY: u32 = SUBTREE_CAPACITY * (SEALED_SLOTS as u32); // 889,192,448 notes/epoch (unbounded multi-epoch!)
+
+/// Canonical KoalaBear sentinel `< KB_P` strictly disjoint from all valid `global_pos ∈ [0, 889_192_448)`.
+pub const UNOCCUPIED_BASE_POS: u32 = 1u32 << 30;
+
+/// Compile-time sentinel digest for unoccupied forest slots.
+/// Security against spending an unoccupied slot relies on TWO independent checks:
+/// (1) `UNOCCUPIED_BASE_POS = 1 << 30` is strictly disjoint from valid `global_pos ∈ [0, EPOCH_CAPACITY)`,
+///     and the circuit binds `base_pos[slot]` via `R_ext` + `local_path < 4^height`;
+/// (2) `inp[0..8]` has no known `hash_pk(spend_sk)` preimage (and carries `amount = 0`).
+pub const UNOCCUPIED_ROOT: Digest = {
+    let mut inp = [Kb::ZERO; P2_T];
+    inp[0] = Kb(0x4155_4452); // "AUDR"
+    inp[1] = Kb(0x554E_4F43); // "UNOC"
+    inp[2] = Kb(0x534C_4F54); // "SLOT"
+    inp[3] = Kb(0x7EFE_CAFE);
+    poseidon2_compress(&inp, TWK_NOTE)
+};
+
+/// Deterministic peak height (`0..=11`) from forest slot index `0..256` (zero storage needed!).
+#[inline(always)]
+pub const fn forest_slot_height(slot: usize) -> u32 {
+    if slot < SEALED_SLOTS {
+        MERKLE_DEPTH_4ARY as u32
+    } else {
+        ((slot - SEALED_SLOTS) >> 2) as u32
+    }
+}
+
+/// Deterministic `base_pos` for all `256` forest slots from `(active_base_pos[44], sealed_count)`.
+#[inline(never)]
+pub fn build_full_base_pos(active_base_pos: &[u32; ACTIVE_SLOTS], sealed_count: u8, out: &mut [u32; FOREST_SUBTREES]) {
+    let sc = sealed_count as usize;
+    for s in 0..SEALED_SLOTS {
+        out[s] = if s < sc { (s as u32) << (2 * MERKLE_DEPTH_4ARY) } else { UNOCCUPIED_BASE_POS };
+    }
+    for i in 0..ACTIVE_SLOTS {
+        out[ACTIVE_SLOT_BASE + i] = active_base_pos[i];
+    }
+}
+
+/// Exact `148`-byte reverse-delta record for one `append_one` mutation (`64 × 148 B + 32 B = 9,504 B <= 10 KB` CPI cap!).
+/// Enables `< 3k CU` zero-hash bit-exact reconstruction of the `256`-root + `44`-`base_pos` forest at ANY of the last `64` appends!
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ForestUndoDelta {
+    /// `0xFF` if 0-hash append, else `0..=10` (the level whose 4 peaks were merged into `dst_slot`).
+    pub merged_k: u8,
+    /// Level-0 slot (`0..=3`) where the new leaf `cm` was placed.
+    pub leaf_slot0: u8,
+    /// Destination slot (`0..255`) where merged parent was placed (only used if `merged_k != 0xFF`).
+    pub dst_slot: u8,
+    pub pad: u8,
+    /// Former `active_base_pos` of the 4 merged children at level `merged_k`.
+    pub old_base_pos: [u32; 4],
+    /// Former `roots` of the 4 merged children at level `merged_k`.
+    pub old_digests: [Digest; 4],
+}
+
+impl ForestUndoDelta {
+    pub const SERIALIZED_LEN: usize = 148;
+
+    pub const fn empty() -> Self {
+        Self {
+            merged_k: 0xFF,
+            leaf_slot0: 0,
+            dst_slot: 0,
+            pad: 0,
+            old_base_pos: [UNOCCUPIED_BASE_POS; 4],
+            old_digests: [UNOCCUPIED_ROOT; 4],
+        }
+    }
+
+    #[inline(never)]
+    pub fn write_to(&self, dst: &mut [u8]) {
+        dst[0] = self.merged_k;
+        dst[1] = self.leaf_slot0;
+        dst[2] = self.dst_slot;
+        dst[3] = 0;
+        for i in 0..4 {
+            dst[4 + i * 4..8 + i * 4].copy_from_slice(&self.old_base_pos[i].to_le_bytes());
+        }
+        let mut off = 20;
+        for c in 0..4 {
+            for l in 0..8 {
+                dst[off..off + 4].copy_from_slice(&self.old_digests[c][l].0.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    #[inline(never)]
+    pub fn read_from(src: &[u8]) -> Result<Self, u32> {
+        if src.len() < Self::SERIALIZED_LEN {
+            return Err(8410);
+        }
+        let merged_k = src[0];
+        let leaf_slot0 = src[1];
+        let dst_slot = src[2];
+        let mut old_base_pos = [UNOCCUPIED_BASE_POS; 4];
+        for i in 0..4 {
+            old_base_pos[i] = u32::from_le_bytes([src[4 + i * 4], src[5 + i * 4], src[6 + i * 4], src[7 + i * 4]]);
+        }
+        let mut old_digests = [UNOCCUPIED_ROOT; 4];
+        let mut off = 20;
+        for c in 0..4 {
+            for l in 0..8 {
+                let v = u32::from_le_bytes([src[off], src[off + 1], src[off + 2], src[off + 3]]);
+                if v >= KB_P {
+                    return Err(8102);
+                }
+                old_digests[c][l] = Kb(v);
+                off += 4;
+            }
+        }
+        Ok(Self { merged_k, leaf_slot0, dst_slot, pad: 0, old_base_pos, old_digests })
+    }
+}
+
+/// `#![no_std]` `O(1)` `<= 1`-Hash Regular Redundant 4-ary `16 × 16` Tensor Forest!
+/// - `66.67%` of appends: **0 Poseidon2 hashes!**
+/// - `33.33%` of appends: **1 Poseidon2 hash!**
+/// - Hard worst-case: **<= 1 Poseidon2 hash EVER** across all `889,192,448` notes in the epoch!
+#[derive(Clone, Copy)]
+pub struct RedundantForest {
+    pub roots: [Digest; FOREST_SUBTREES],
+    pub active_base_pos: [u32; ACTIVE_SLOTS],
+    pub digits: [u8; MERKLE_DEPTH_4ARY],
+    pub sealed_count: u8,
+    pub next_seq: u32,
+}
+
+impl RedundantForest {
+    pub const fn empty() -> Self {
+        Self {
+            roots: [UNOCCUPIED_ROOT; FOREST_SUBTREES],
+            active_base_pos: [UNOCCUPIED_BASE_POS; ACTIVE_SLOTS],
+            digits: [0u8; MERKLE_DEPTH_4ARY],
+            sealed_count: 0,
+            next_seq: 0,
+        }
+    }
+
+    /// Append ONE note commitment `cm` in `O(1)` (`<= 1` Poseidon2 hash EVER!), returning `(global_pos, undo_delta)`.
+    #[inline(never)]
+    pub fn append_one(&mut self, cm: Digest) -> Result<(u32, ForestUndoDelta), u32> {
+        if self.next_seq >= EPOCH_CAPACITY {
+            return Err(8400);
+        }
+        let mut undo = ForestUndoDelta::empty();
+
+        // Phase 1: Flush the LOWEST level `k` with `digits[k] == 4` (if any) via EXACTLY 1 Poseidon2 hash!
+        // Regular redundant radix-4 theorem guarantees `digits[k+1] < 4` ALWAYS and `digits[0] < 4` after this step!
+        let mut merge_k: Option<usize> = None;
+        for k in 0..MERKLE_DEPTH_4ARY {
+            if self.digits[k] == 4 {
+                merge_k = Some(k);
+                break;
+            }
+        }
+        if let Some(k) = merge_k {
+            let base_slot = ACTIVE_SLOT_BASE + 4 * k;
+            let base_act = 4 * k;
+            let c0 = self.roots[base_slot];
+            let c1 = self.roots[base_slot + 1];
+            let c2 = self.roots[base_slot + 2];
+            let c3 = self.roots[base_slot + 3];
+            undo.merged_k = k as u8;
+            undo.old_digests = [c0, c1, c2, c3];
+            undo.old_base_pos = [
+                self.active_base_pos[base_act],
+                self.active_base_pos[base_act + 1],
+                self.active_base_pos[base_act + 2],
+                self.active_base_pos[base_act + 3],
+            ];
+            let parent = hash_merkle_4ary(k, &c0, &c1, &c2, &c3);
+            let parent_bp = undo.old_base_pos[0];
+
+            // Clear level `k`
+            for s in 0..4 {
+                self.roots[base_slot + s] = UNOCCUPIED_ROOT;
+                self.active_base_pos[base_act + s] = UNOCCUPIED_BASE_POS;
+            }
+            self.digits[k] = 0;
+
+            // Place `parent` at level `k + 1` (or seal into `roots[sealed_count]` if `k == 10`)
+            if k + 1 < MERKLE_DEPTH_4ARY {
+                let dst_s = self.digits[k + 1] as usize;
+                if dst_s >= 4 {
+                    return Err(8403);
+                }
+                let dst_act = 4 * (k + 1) + dst_s;
+                let dst_slot = ACTIVE_SLOT_BASE + dst_act;
+                self.roots[dst_slot] = parent;
+                self.active_base_pos[dst_act] = parent_bp;
+                self.digits[k + 1] = (dst_s + 1) as u8;
+                undo.dst_slot = dst_slot as u8;
+            } else {
+                let sc = self.sealed_count as usize;
+                if sc >= SEALED_SLOTS {
+                    return Err(8400);
+                }
+                self.roots[sc] = parent;
+                self.sealed_count = (sc + 1) as u8;
+                undo.dst_slot = sc as u8;
+            }
+        }
+
+        // Phase 2: Insert new height-0 leaf `cm` at level 0 (ZERO hashes!).
+        let s0 = self.digits[0] as usize;
+        if s0 >= 4 {
+            return Err(8403);
+        }
+        let global_pos = self.next_seq;
+        self.roots[ACTIVE_SLOT_BASE + s0] = cm;
+        self.active_base_pos[s0] = global_pos;
+        self.digits[0] = (s0 + 1) as u8;
+        self.next_seq = global_pos + 1;
+        undo.leaf_slot0 = s0 as u8;
+
+        Ok((global_pos, undo))
+    }
+
+    /// Exact zero-hash inverse of `append_one`: unwinds ONE `ForestUndoDelta` in pure memory writes!
+    #[inline(never)]
+    pub fn unwind_one(&mut self, undo: &ForestUndoDelta) -> Result<(), u32> {
+        if self.next_seq == 0 || self.digits[0] == 0 {
+            return Err(8411);
+        }
+        let s0 = undo.leaf_slot0 as usize;
+        if s0 >= 4 || (s0 + 1) as u8 != self.digits[0] {
+            return Err(8411);
+        }
+        self.roots[ACTIVE_SLOT_BASE + s0] = UNOCCUPIED_ROOT;
+        self.active_base_pos[s0] = UNOCCUPIED_BASE_POS;
+        self.digits[0] -= 1;
+        self.next_seq -= 1;
+
+        if undo.merged_k != 0xFF {
+            let k = undo.merged_k as usize;
+            if k >= MERKLE_DEPTH_4ARY || self.digits[k] != 0 {
+                return Err(8412);
+            }
+            let dst = undo.dst_slot as usize;
+            if k + 1 < MERKLE_DEPTH_4ARY {
+                if !(ACTIVE_SLOT_BASE..FOREST_SUBTREES).contains(&dst) || self.digits[k + 1] == 0 {
+                    return Err(8412);
+                }
+                self.roots[dst] = UNOCCUPIED_ROOT;
+                self.active_base_pos[dst - ACTIVE_SLOT_BASE] = UNOCCUPIED_BASE_POS;
+                self.digits[k + 1] -= 1;
+            } else {
+                if dst >= SEALED_SLOTS || self.sealed_count == 0 || dst + 1 != self.sealed_count as usize {
+                    return Err(8412);
+                }
+                self.roots[dst] = UNOCCUPIED_ROOT;
+                self.sealed_count -= 1;
+            }
+            let base_slot = ACTIVE_SLOT_BASE + 4 * k;
+            let base_act = 4 * k;
+            for s in 0..4 {
+                self.roots[base_slot + s] = undo.old_digests[s];
+                self.active_base_pos[base_act + s] = undo.old_base_pos[s];
+            }
+            self.digits[k] = 4;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn full_base_pos(&self) -> [u32; FOREST_SUBTREES] {
+        let mut out = [UNOCCUPIED_BASE_POS; FOREST_SUBTREES];
+        build_full_base_pos(&self.active_base_pos, self.sealed_count, &mut out);
+        out
+    }
+}
+
+/// Derive a canonical 8-limb KoalaBear `Digest` from SHA-256 bytes via rejection sampling (`< KB_P`).
+#[inline]
+pub fn digest_from_seed<H: Sha256Backend>(h: H, tag: &[u8], seed: &[u8]) -> Digest {
+    let mut out = [Kb::ZERO; 8];
+    let mut ctr = 0u32;
+    let mut filled = 0usize;
+    while filled < 8 {
+        let cb = ctr.to_le_bytes();
+        let d = h.hash_slices(&[tag, seed, &cb]);
+        ctr += 1;
+        for chunk in d.chunks_exact(4) {
+            if filled >= 8 {
+                break;
+            }
+            let raw = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) & 0x7fff_ffff;
+            if raw < KB_P {
+                out[filled] = Kb(raw);
+                filled += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Convert a 32-byte Solana Mint pubkey (or `[0; 32]` for Native SOL) into a collision-resistant 62-bit MASP `asset_id: [Kb; 2]`.
+#[inline]
+pub fn asset_id_from_mint<H: Sha256Backend>(h: H, mint_bytes: &[u8; 32]) -> [Kb; 2] {
+    let d = digest_from_seed(h, b"AUDR-ASSET-ID|", mint_bytes);
+    [d[0], d[1]]
+}
+
+// =============================================================================
+// CLIENT-SIDE O(1) REDUNDANT 4-ARY 16×16 MASP FOREST TRACKER (`std`)
+// =============================================================================
+
+#[cfg(feature = "std")]
+pub mod forest {
+    use super::*;
+    #[cfg(feature = "prover")]
+    use crate::gkr::prover::AudrenInputWitness;
+    use std::collections::HashMap;
+
+    /// Complete `889,192,448`-note/epoch client mirror of on-chain `RedundantForest` with `O(1)` global-index witness lookup!
+    #[derive(Clone)]
+    pub struct RedundantForestClient {
+        pub state: RedundantForest,
+        /// `nodes[level]` maps `global_pos >> (2 * level)` -> `Digest` for all created nodes (`level = 0..=11`).
+        nodes: [HashMap<u32, Digest>; MERKLE_DEPTH_4ARY + 1],
+    }
+
+    impl Default for RedundantForestClient {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl RedundantForestClient {
+        pub fn new() -> Self {
+            Self {
+                state: RedundantForest::empty(),
+                nodes: core::array::from_fn(|_| HashMap::new()),
+            }
+        }
+
+        pub fn try_append(&mut self, cm: Digest) -> Result<(u32, ForestUndoDelta), u32> {
+            let (global_pos, undo) = self.state.append_one(cm)?;
+            if undo.merged_k != 0xFF {
+                let k = undo.merged_k as usize;
+                let parent_bp = undo.old_base_pos[0];
+                let parent_digest = self.state.roots[undo.dst_slot as usize];
+                self.nodes[k + 1].insert(parent_bp >> (2 * (k + 1)), parent_digest);
+            }
+            self.nodes[0].insert(global_pos, cm);
+            Ok((global_pos, undo))
+        }
+
+        pub fn append(&mut self, cm: Digest) -> u32 {
+            self.try_append(cm).expect("epoch full (889M notes)").0
+        }
+
+        /// Locate the unique current `(slot, height, base_pos)` peak owning `global_pos` (`O(1)` <= 44 checks).
+        pub fn find_peak_for(&self, global_pos: u32) -> Result<(u8, u8, u32), u32> {
+            if global_pos >= self.state.next_seq {
+                return Err(8401);
+            }
+            let sealed_idx = (global_pos >> (2 * MERKLE_DEPTH_4ARY)) as usize;
+            if sealed_idx < self.state.sealed_count as usize {
+                return Ok((sealed_idx as u8, MERKLE_DEPTH_4ARY as u8, (sealed_idx as u32) << (2 * MERKLE_DEPTH_4ARY)));
+            }
+            for k in 0..MERKLE_DEPTH_4ARY {
+                let span = 1u32 << (2 * k);
+                let cnt = self.state.digits[k] as usize;
+                for s in 0..cnt {
+                    let act = 4 * k + s;
+                    let bp = self.state.active_base_pos[act];
+                    if global_pos >= bp && global_pos < bp + span {
+                        return Ok(((ACTIVE_SLOT_BASE + act) as u8, k as u8, bp));
+                    }
+                }
+            }
+            Err(8402)
+        }
+
+        /// Build exact `AudrenInputWitness` for `global_pos` against `self`'s current snapshot (works at ANY height `0..=11`!).
+        #[cfg(feature = "prover")]
+        pub fn try_witness_for(
+            &self,
+            spend_sk: Digest,
+            rho: Digest,
+            amount: u64,
+            asset_id: [Kb; 2],
+            global_pos: u32,
+        ) -> Result<AudrenInputWitness, u32> {
+            let (slot, height, base_pos) = self.find_peak_for(global_pos)?;
+            let local_path = global_pos - base_pos;
+            let mut siblings = [[[Kb::ZERO; 8]; 3]; MERKLE_DEPTH_4ARY];
+            let h = height as usize;
+            for k in 0..h {
+                let idx_k = global_pos >> (2 * k);
+                let ch_slot = (idx_k & 3) as usize;
+                let base_k = idx_k & !3;
+                let mut si = 0usize;
+                for ch in 0..4 {
+                    if ch != ch_slot {
+                        siblings[k][si] = *self.nodes[k].get(&(base_k + ch as u32)).ok_or(8402u32)?;
+                        si += 1;
+                    }
+                }
+            }
+            Ok(AudrenInputWitness {
+                spend_sk,
+                rho,
+                amount,
+                asset_id,
+                slot,
+                height,
+                base_pos,
+                local_path,
+                siblings,
+            })
+        }
+
+        #[cfg(feature = "prover")]
+        pub fn witness_for(
+            &self,
+            spend_sk: Digest,
+            rho: Digest,
+            amount: u64,
+            asset_id: [Kb; 2],
+            global_pos: u32,
+        ) -> AudrenInputWitness {
+            self.try_witness_for(spend_sk, rho, amount, asset_id, global_pos)
+                .expect("missing node for global_pos")
+        }
+
+        /// Reconstruct an exact client mirror directly from an ordered slice of on-chain `LeafPage` commitments (ZERO indexer!).
+        pub fn from_leaf_commitments(leaves: &[Digest]) -> Result<Self, u32> {
+            let mut c = Self::new();
+            for &cm in leaves {
+                c.try_append(cm)?;
+            }
+            Ok(c)
+        }
+
+        #[inline]
+        pub fn forest_roots(&self) -> [Digest; FOREST_SUBTREES] {
+            self.state.roots
+        }
+
+        #[inline]
+        pub fn forest_base_pos(&self) -> [u32; FOREST_SUBTREES] {
+            self.state.full_base_pos()
+        }
+    }
+}
+
+// =============================================================================
+// 256-SHARD DEPTH-30 SHA-256 INDEXED MERKLE TREE (`$0` PERMANENT NULLIFIER RENT!)
+// `1,073,741,824` CAPACITY PER SHARD (> 889M EPOCH CAPACITY -> ZERO GRINDING DOS!),
+// ZERO `ins_path` WIRE BYTES, `~13k CU` ON SOLANA!
+// =============================================================================
+
+pub mod imt {
+    use crate::sha_backend::Sha256Backend;
+
+    pub const IMT_DEPTH: usize = 30; // M-4 FIX: 2^30 = 1,073,741,824 per shard > 889M epoch capacity!
+    pub const IMT_SHARDS: usize = 256;
+    pub const IMT_MAX_LEAVES_PER_SHARD: u32 = 1u32 << IMT_DEPTH; // 1,073,741,824 per shard!
+
+    /// Minimal pure-Rust `const fn` FIPS 180-4 SHA-256 (used ONLY at compile time to precompute
+    /// `EMPTY_IMT_NODES`, `IMT_SENTINEL_LEAF`, and `IMT_INIT_ROOT` -> `0 CU` on Solana!).
+    const K256: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    const fn sha256_const(msg: &[u8]) -> [u8; 32] {
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        // Supports messages up to 119 bytes (sufficient for IMT empty/leaf/node hashes <= 78 bytes).
+        let mut buf = [0u8; 128];
+        let mut i = 0;
+        while i < msg.len() {
+            buf[i] = msg[i];
+            i += 1;
+        }
+        buf[msg.len()] = 0x80;
+        let blocks = if msg.len() + 9 <= 64 { 1 } else { 2 };
+        let bit_len = (msg.len() as u64) * 8;
+        let len_off = blocks * 64 - 8;
+        let bl = bit_len.to_be_bytes();
+        let mut j = 0;
+        while j < 8 {
+            buf[len_off + j] = bl[j];
+            j += 1;
+        }
+        let mut blk = 0;
+        while blk < blocks {
+            let off = blk * 64;
+            let mut w = [0u32; 64];
+            let mut t = 0;
+            while t < 16 {
+                let p = off + t * 4;
+                w[t] = u32::from_be_bytes([buf[p], buf[p + 1], buf[p + 2], buf[p + 3]]);
+                t += 1;
+            }
+            while t < 64 {
+                let s0 = w[t - 15].rotate_right(7) ^ w[t - 15].rotate_right(18) ^ (w[t - 15] >> 3);
+                let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
+                w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
+                t += 1;
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+                (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+            let mut r = 0;
+            while r < 64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K256[r]).wrapping_add(w[r]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let t2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(t2);
+                r += 1;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+            blk += 1;
+        }
+        let mut out = [0u8; 32];
+        let mut k = 0;
+        while k < 8 {
+            let b = h[k].to_be_bytes();
+            out[k * 4] = b[0];
+            out[k * 4 + 1] = b[1];
+            out[k * 4 + 2] = b[2];
+            out[k * 4 + 3] = b[3];
+            k += 1;
+        }
+        out
+    }
+
+    const fn hash_imt_node_const(level: u8, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 75];
+        let tag = b"AUDR-IMTN|";
+        let mut i = 0;
+        while i < 10 { buf[i] = tag[i]; i += 1; }
+        buf[10] = level;
+        let mut j = 0;
+        while j < 32 {
+            buf[11 + j] = left[j];
+            buf[43 + j] = right[j];
+            j += 1;
+        }
+        sha256_const(&buf)
+    }
+
+    /// Precomputed empty subtree hashes at levels `0..30` (`0 CU` on Solana!).
+    pub const EMPTY_IMT_NODES: [[u8; 32]; IMT_DEPTH] = {
+        let mut nodes = [[0u8; 32]; IMT_DEPTH];
+        nodes[0] = sha256_const(b"AUDR-IMTE|");
+        let mut k = 1;
+        while k < IMT_DEPTH {
+            nodes[k] = hash_imt_node_const((k - 1) as u8, &nodes[k - 1], &nodes[k - 1]);
+            k += 1;
+        }
+        nodes
+    };
+
+    /// Precomputed hash of sentinel leaf `0`: `(val = [0; 32], next_val = [0xFF; 32], next_idx = 0)`.
+    pub const IMT_SENTINEL_LEAF: [u8; 32] = {
+        let mut buf = [0u8; 78];
+        let tag = b"AUDR-IMTL|";
+        let mut i = 0;
+        while i < 10 { buf[i] = tag[i]; i += 1; }
+        let mut j = 0;
+        while j < 32 { buf[42 + j] = 0xFF; j += 1; }
+        sha256_const(&buf)
+    };
+
+    /// Precomputed initial root of an empty shard containing ONLY sentinel leaf `0` (`next_idx = 1`).
+    pub const IMT_INIT_ROOT: [u8; 32] = {
+        let mut cur = IMT_SENTINEL_LEAF;
+        let mut k = 0;
+        while k < IMT_DEPTH {
+            cur = hash_imt_node_const(k as u8, &cur, &EMPTY_IMT_NODES[k]);
+            k += 1;
+        }
+        cur
+    };
+
+    /// Exact active sibling depth `0..=30` needed on the wire for `low_path` when shard has `next_idx` leaves!
+    #[inline(always)]
+    pub const fn imt_active_depth(next_idx: u32) -> usize {
+        if next_idx <= 1 {
+            0
+        } else {
+            (32 - (next_idx - 1).leading_zeros()) as usize
+        }
+    }
+
+    /// Exact byte length of one serialized `ImtWitness` when shard has `next_idx` leaves (`72 + active_depth * 32`).
+    #[inline(always)]
+    pub const fn imt_witness_len(next_idx: u32) -> usize {
+        72 + imt_active_depth(next_idx) * 32
+    }
+
+    #[inline(always)]
+    pub fn hash_imt_leaf<H: Sha256Backend>(
+        h: H,
+        val: &[u8; 32],
+        next_val: &[u8; 32],
+        next_idx: u32,
+    ) -> [u8; 32] {
+        let ni = next_idx.to_le_bytes();
+        h.hash_slices(&[b"AUDR-IMTL|", val, next_val, &ni])
+    }
+
+    #[inline(always)]
+    pub fn hash_imt_node<H: Sha256Backend>(
+        h: H,
+        level: u8,
+        left: &[u8; 32],
+        right: &[u8; 32],
+    ) -> [u8; 32] {
+        let lv = [level];
+        h.hash_slices(&[b"AUDR-IMTN|", &lv, left, right])
+    }
+
+    /// On-chain `#![no_std]` state of one of `256` IMT nullifier shards (`996 B` payload: `4 + 32 + 30*32`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ImtShardState {
+        pub next_idx: u32,
+        pub root: [u8; 32],
+        pub frontier: [[u8; 32]; IMT_DEPTH],
+    }
+
+    impl ImtShardState {
+        pub const fn empty() -> Self {
+            let mut frontier = [[0u8; 32]; IMT_DEPTH];
+            frontier[0] = IMT_SENTINEL_LEAF;
+            Self {
+                next_idx: 1,
+                root: IMT_INIT_ROOT,
+                frontier,
+            }
+        }
+
+        /// Atomic non-membership proof verification + ordered-linked-list insertion + append at `next_idx`!
+        /// Requires ONLY `low_path[0..active_depth]` (ZERO `ins_path` bytes on the wire!).
+        /// Returns `Err(8510)` on double-spend/range violation, `Err(8512)` on bad root/witness!
+        #[inline(never)]
+        pub fn verify_and_insert<H: Sha256Backend>(
+            &mut self,
+            h: H,
+            nf: &[u8; 32],
+            witness_bytes: &[u8],
+        ) -> Result<u32, u32> {
+            let n = self.next_idx;
+            if n == 0 || n >= IMT_MAX_LEAVES_PER_SHARD {
+                return Err(8511);
+            }
+            let act_d = imt_active_depth(n);
+            let need_len = 72 + act_d * 32;
+            if witness_bytes.len() != need_len {
+                return Err(8513);
+            }
+            let mut low_val = [0u8; 32];
+            let mut low_next_val = [0u8; 32];
+            low_val.copy_from_slice(&witness_bytes[0..32]);
+            low_next_val.copy_from_slice(&witness_bytes[32..64]);
+            let low_next_idx = u32::from_le_bytes([
+                witness_bytes[64], witness_bytes[65], witness_bytes[66], witness_bytes[67],
+            ]);
+            let low_idx = u32::from_le_bytes([
+                witness_bytes[68], witness_bytes[69], witness_bytes[70], witness_bytes[71],
+            ]);
+
+            // Strict ordered non-membership check: `low_val < nf < low_next_val`!
+            if low_idx >= n || !(low_val < *nf && *nf < low_next_val) {
+                return Err(8510);
+            }
+
+            // Phase 1: Verify `low_idx` membership against `self.root` AND stage updated frontier entries!
+            let mut old_h = hash_imt_leaf(h, &low_val, &low_next_val, low_next_idx);
+            let mut new_h = hash_imt_leaf(h, &low_val, nf, n);
+            let mut updated_front_k = [false; IMT_DEPTH];
+            let mut updated_front_v = [[0u8; 32]; IMT_DEPTH];
+
+            for k in 0..IMT_DEPTH {
+                if ((n >> k) & 1) == 1 && (low_idx >> k) == ((n >> k) - 1) {
+                    if old_h != self.frontier[k] {
+                        return Err(8512);
+                    }
+                    updated_front_k[k] = true;
+                    updated_front_v[k] = new_h;
+                }
+                let sib = if k < act_d {
+                    let mut s = [0u8; 32];
+                    let off = 72 + k * 32;
+                    s.copy_from_slice(&witness_bytes[off..off + 32]);
+                    s
+                } else {
+                    EMPTY_IMT_NODES[k]
+                };
+                if ((low_idx >> k) & 1) == 0 {
+                    old_h = hash_imt_node(h, k as u8, &old_h, &sib);
+                    if k < act_d {
+                        new_h = hash_imt_node(h, k as u8, &new_h, &sib);
+                    }
+                } else {
+                    old_h = hash_imt_node(h, k as u8, &sib, &old_h);
+                    if k < act_d {
+                        new_h = hash_imt_node(h, k as u8, &sib, &new_h);
+                    }
+                }
+            }
+            if old_h != self.root {
+                return Err(8512);
+            }
+
+            // Commit Phase 1 frontier updates (100% atomic after root check passed!)
+            for k in 0..IMT_DEPTH {
+                if updated_front_k[k] {
+                    self.frontier[k] = updated_front_v[k];
+                }
+            }
+
+            // Phase 2: Append new leaf `n = (nf, low_next_val, low_next_idx)` using `self.frontier` ONLY!
+            let mut cur = hash_imt_leaf(h, nf, &low_next_val, low_next_idx);
+            let tz = n.trailing_ones() as usize;
+            for k in 0..IMT_DEPTH {
+                if k == tz {
+                    self.frontier[k] = cur;
+                }
+                if ((n >> k) & 1) == 1 {
+                    cur = hash_imt_node(h, k as u8, &self.frontier[k], &cur);
+                } else {
+                    cur = hash_imt_node(h, k as u8, &cur, &EMPTY_IMT_NODES[k]);
+                }
+            }
+            self.root = cur;
+            self.next_idx = n + 1;
+            Ok(n)
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[derive(Clone, Debug)]
+    pub struct ImtLeaf {
+        pub val: [u8; 32],
+        pub next_val: [u8; 32],
+        pub next_idx: u32,
+    }
+
+    /// Complete `std` client mirror for one IMT shard (supports `O(log n)` witness generation & zero-reprove refresh!).
+    #[cfg(feature = "std")]
+    #[derive(Clone)]
+    pub struct ImtShardClient {
+        pub leaves: std::vec::Vec<ImtLeaf>,
+        /// Sorted index `(val -> leaf_idx)` for `O(log n)` predecessor lookup.
+        pub sorted: std::collections::BTreeMap<[u8; 32], u32>,
+        /// Sparse Merkle node cache `nodes[level][node_idx]` (`level = 0..=IMT_DEPTH`).
+        nodes: [std::collections::HashMap<u32, [u8; 32]>; IMT_DEPTH + 1],
+    }
+
+    #[cfg(feature = "std")]
+    impl Default for ImtShardClient {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(feature = "std")]
+    impl ImtShardClient {
+        pub fn new() -> Self {
+            let mut c = Self {
+                leaves: std::vec![ImtLeaf {
+                    val: [0u8; 32],
+                    next_val: [0xFFu8; 32],
+                    next_idx: 0,
+                }],
+                sorted: std::collections::BTreeMap::new(),
+                nodes: core::array::from_fn(|_| std::collections::HashMap::new()),
+            };
+            c.sorted.insert([0u8; 32], 0);
+            c.nodes[0].insert(0, IMT_SENTINEL_LEAF);
+            let mut cur = IMT_SENTINEL_LEAF;
+            for k in 0..IMT_DEPTH {
+                cur = hash_imt_node_const(k as u8, &cur, &EMPTY_IMT_NODES[k]);
+                c.nodes[k + 1].insert(0, cur);
+            }
+            c
+        }
+
+        pub fn root(&self) -> [u8; 32] {
+            *self.nodes[IMT_DEPTH].get(&0).unwrap_or(&IMT_INIT_ROOT)
+        }
+
+        pub fn next_idx(&self) -> u32 {
+            self.leaves.len() as u32
+        }
+
+        pub fn contains(&self, nf: &[u8; 32]) -> bool {
+            self.sorted.contains_key(nf)
+        }
+
+        fn node_at(&self, level: usize, idx: u32) -> [u8; 32] {
+            self.nodes[level].get(&idx).copied().unwrap_or(EMPTY_IMT_NODES[level])
+        }
+
+        fn set_leaf_hash<H: Sha256Backend>(&mut self, h: H, idx: u32, hash: [u8; 32]) {
+            self.nodes[0].insert(idx, hash);
+            let mut cur = hash;
+            let mut pos = idx;
+            for k in 0..IMT_DEPTH {
+                let sib = self.node_at(k, pos ^ 1);
+                cur = if (pos & 1) == 0 {
+                    hash_imt_node(h, k as u8, &cur, &sib)
+                } else {
+                    hash_imt_node(h, k as u8, &sib, &cur)
+                };
+                pos >>= 1;
+                self.nodes[k + 1].insert(pos, cur);
+            }
+        }
+
+        /// Generate compact serialized `ImtWitness` (`72 + active_depth * 32` B) proving `nf` is NOT in this shard!
+        pub fn build_witness(&self, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+            if self.sorted.contains_key(nf) {
+                return Err(8510);
+            }
+            let (&low_val, &low_idx) = self.sorted.range(..*nf).next_back().ok_or(8510u32)?;
+            let leaf = &self.leaves[low_idx as usize];
+            if !(leaf.val < *nf && *nf < leaf.next_val) {
+                return Err(8510);
+            }
+            let act_d = imt_active_depth(self.next_idx());
+            let mut out = std::vec::Vec::with_capacity(72 + act_d * 32);
+            out.extend_from_slice(&low_val);
+            out.extend_from_slice(&leaf.next_val);
+            out.extend_from_slice(&leaf.next_idx.to_le_bytes());
+            out.extend_from_slice(&low_idx.to_le_bytes());
+            let mut pos = low_idx;
+            for k in 0..act_d {
+                out.extend_from_slice(&self.node_at(k, pos ^ 1));
+                pos >>= 1;
+            }
+            Ok(out)
+        }
+
+        /// Generate witness AND apply the insertion locally (matching on-chain `ImtShardState::verify_and_insert` bit-for-bit!).
+        pub fn build_witness_and_insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+            let wit = self.build_witness(nf)?;
+            self.insert(h, nf)?;
+            Ok(wit)
+        }
+
+        pub fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<u32, u32> {
+            if self.sorted.contains_key(nf) {
+                return Err(8510);
+            }
+            let n = self.leaves.len() as u32;
+            if n >= IMT_MAX_LEAVES_PER_SHARD {
+                return Err(8511);
+            }
+            let (_, &low_idx) = self.sorted.range(..*nf).next_back().ok_or(8510u32)?;
+            let (low_val, old_next_val, old_next_idx) = {
+                let l = &mut self.leaves[low_idx as usize];
+                if !(l.val < *nf && *nf < l.next_val) {
+                    return Err(8510);
+                }
+                let onv = l.next_val;
+                let oni = l.next_idx;
+                l.next_val = *nf;
+                l.next_idx = n;
+                (l.val, onv, oni)
+            };
+            let upd_h = hash_imt_leaf(h, &low_val, nf, n);
+            self.set_leaf_hash(h, low_idx, upd_h);
+
+            self.leaves.push(ImtLeaf {
+                val: *nf,
+                next_val: old_next_val,
+                next_idx: old_next_idx,
+            });
+            self.sorted.insert(*nf, n);
+            let new_h = hash_imt_leaf(h, nf, &old_next_val, old_next_idx);
+            self.set_leaf_hash(h, n, new_h);
+            Ok(n)
+        }
+    }
+
+    /// Full `256`-shard client IMT directory (`shard = nf_bytes[0]`).
+    #[cfg(feature = "std")]
+    #[derive(Clone)]
+    pub struct ImtClient {
+        pub shards: std::vec::Vec<ImtShardClient>,
+    }
+
+    #[cfg(feature = "std")]
+    impl Default for ImtClient {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(feature = "std")]
+    impl ImtClient {
+        pub fn new() -> Self {
+            Self {
+                shards: (0..IMT_SHARDS).map(|_| ImtShardClient::new()).collect(),
+            }
+        }
+
+        #[inline]
+        pub fn shard_id(nf: &[u8; 32]) -> u8 {
+            nf[0]
+        }
+
+        pub fn contains(&self, nf: &[u8; 32]) -> bool {
+            self.shards[nf[0] as usize].contains(nf)
+        }
+
+        pub fn build_witness(&self, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+            self.shards[nf[0] as usize].build_witness(nf)
+        }
+
+        pub fn build_witness_and_insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<std::vec::Vec<u8>, u32> {
+            self.shards[nf[0] as usize].build_witness_and_insert(h, nf)
+        }
+
+        pub fn insert<H: Sha256Backend>(&mut self, h: H, nf: &[u8; 32]) -> Result<u32, u32> {
+            self.shards[nf[0] as usize].insert(h, nf)
+        }
+    }
+}
+
+// =============================================================================
+// HYBRID X-WING (`ML-KEM-768 + X25519` + `SHA3-256`, IETF CFRG) OFFLINE STEALTH WALLET
+// + 24-BIT PQ-SAFE VIEW TAGS + SEED-RECOVERABLE CONTACT CHANNELS (`44 B` REPEAT MEMOS!)
+// + UNLINKABLE EPHEMERAL DEFI KEYS & DYNAMIC ENCRYPTED MEMOS (feature = "wallet")
+// =============================================================================
+
+#[cfg(feature = "wallet")]
+pub mod pq_wallet {
+    use super::*;
+    use crate::sha_backend::HostSha256;
+    use chacha20poly1305::{
+        aead::{AeadInPlace, KeyInit},
+        ChaCha20Poly1305, Key, Nonce, Tag,
+    };
+    use hkdf::Hkdf;
+    use ml_kem::{
+        Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768,
+    };
+    use sha2::Sha256;
+    use sha3::{Digest as Sha3Digest, Sha3_256};
+    use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
+    use zeroize::Zeroizing;
+
+    /// Exact IETF `draft-connolly-cfrg-xwing-kem` 6-byte domain label (`\./^\` = `0x5c2e2f2f5e5c`).
+    pub const XWING_LABEL: [u8; 6] = [0x5c, 0x2e, 0x2f, 0x2f, 0x5e, 0x5c];
+
+    pub const MLKEM768_EK_LEN: usize = 1184;
+    pub const MLKEM768_CT_LEN: usize = 1088;
+    pub const X25519_LEN: usize = 32;
+    pub const XWING_PK_LEN: usize = MLKEM768_EK_LEN + X25519_LEN; // 1,216 B (`ek_768 || pk_X`)
+    pub const XWING_CT_LEN: usize = MLKEM768_CT_LEN + X25519_LEN; // 1,120 B (`ct_768 || ct_X`)
+    pub const VIEW_TAG_LEN: usize = 3;                             // 24-bit PQ-safe fast scan filter!
+    pub const STEALTH_XWING_MAIL_LEN: usize = XWING_CT_LEN + VIEW_TAG_LEN + 32; // 1,155 B
+
+    pub const SELF_BACKUP_LEN: usize = 44;  // 12 B nonce + 16 B ChaCha20(amount, asset) + 16 B Poly1305 tag
+    pub const CHANNEL_MEMO_LEN: usize = 44; // 12 B random nonce + 16 B ChaCha20(amount, asset) + 16 B Poly1305 tag
+    pub const DEFI_MEMO_LEN: usize = 44;    // 12 B defi_nonce + 16 B masked(amount, asset) + 16 B zero/reserved
+
+    #[inline(never)]
+    pub fn zeroize_bytes(buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline(never)]
+    fn zeroize_digest(d: &mut Digest) {
+        for x in d.iter_mut() {
+            unsafe { core::ptr::write_volatile(&mut x.0, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn check_canonical_digest(d: &Digest) -> Result<(), &'static str> {
+        for &x in d {
+            if x.0 >= KB_P {
+                return Err("non-canonical digest limb");
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_canonical_asset(asset_id: [Kb; 2]) -> Result<(), &'static str> {
+        if asset_id[0].0 >= KB_P || asset_id[1].0 >= KB_P {
+            return Err("non-canonical asset_id limb");
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn xwing_combine(ss_m: &[u8], ss_x: &[u8; 32], ct_x: &[u8; 32], pk_x: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+        let mut h = Sha3_256::new();
+        h.update(ss_m);
+        h.update(ss_x);
+        h.update(ct_x);
+        h.update(pk_x);
+        h.update(XWING_LABEL);
+        let mut out = Zeroizing::new([0u8; 32]);
+        out.copy_from_slice(&h.finalize());
+        out
+    }
+
+    /// Published static Hybrid X-Wing address for `@bob` (`1,216 B` PK: `ML-KEM-768 || X25519`).
+    #[derive(Clone, Debug)]
+    pub struct AudrenPublicAddress {
+        pub owner_pk: Digest,
+        pub xwing_pk: [u8; XWING_PK_LEN],
+    }
+
+    /// Private user wallet identity (non-Clone, zeroizes all secrets on Drop!).
+    pub struct AudrenIdentity {
+        pub spend_sk: Digest,
+        pub owner_pk: Digest,
+        kem768_seed: Zeroizing<[u8; 64]>,
+        x25519_sk: Zeroizing<[u8; 32]>,
+        xwing_pk: [u8; XWING_PK_LEN],
+    }
+
+    impl Drop for AudrenIdentity {
+        fn drop(&mut self) {
+            zeroize_digest(&mut self.spend_sk);
+        }
+    }
+
+    impl AudrenIdentity {
+        pub fn from_seed(master_seed: [u8; 32]) -> Self {
+            let seed = Zeroizing::new(master_seed);
+            let h = HostSha256;
+            let spend_sk = digest_from_seed(h, b"AUDR-SPEND-SK|", &*seed);
+            let owner_pk = hash_pk(&spend_sk);
+
+            let mut kem768_seed = Zeroizing::new([0u8; 64]);
+            kem768_seed[0..32].copy_from_slice(&h.hash_slices(&[b"AUDR-XWING-M768-A|", &*seed]));
+            kem768_seed[32..64].copy_from_slice(&h.hash_slices(&[b"AUDR-XWING-M768-B|", &*seed]));
+            let dk768 = DecapsulationKey::<MlKem768>::from_seed((*kem768_seed).into());
+
+            let x25519_sk = Zeroizing::new(h.hash_slices(&[b"AUDR-XWING-X25519|", &*seed]));
+            let sk_x = X25519StaticSecret::from(*x25519_sk);
+            let pk_x = X25519PublicKey::from(&sk_x);
+
+            let mut xwing_pk = [0u8; XWING_PK_LEN];
+            xwing_pk[0..MLKEM768_EK_LEN].copy_from_slice(dk768.encapsulation_key().to_bytes().as_slice());
+            xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].copy_from_slice(pk_x.as_bytes());
+            drop(dk768);
+            drop(sk_x);
+
+            Self { spend_sk, owner_pk, kem768_seed, x25519_sk, xwing_pk }
+        }
+
+        pub fn public_address(&self) -> AudrenPublicAddress {
+            AudrenPublicAddress {
+                owner_pk: self.owner_pk,
+                xwing_pk: self.xwing_pk,
+            }
+        }
+
+        /// Derive the non-spending 32-byte self-memo viewing key `SHA256("AUDR-SELF-VIEW|" || spend_sk)`
+        /// so Mode 2 read-only auditors can decrypt self-deposits & self-changes WITHOUT `spend_sk`!
+        pub fn self_view_key(&self) -> Zeroizing<[u8; 32]> {
+            derive_self_view_key(&self.spend_sk)
+        }
+
+        /// Export Mode 2 read-only viewing material `(self_view_key, kem768_seed, x25519_sk)` — NEVER exports `spend_sk`.
+        pub fn export_view_secrets(&self) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 64]>, Zeroizing<[u8; 32]>) {
+            (
+                derive_self_view_key(&self.spend_sk),
+                Zeroizing::new(*self.kem768_seed),
+                Zeroizing::new(*self.x25519_sk),
+            )
+        }
+    }
+
+    /// Derive the non-spending 32-byte self-memo viewing key from `spend_sk`.
+    #[inline]
+    pub fn derive_self_view_key(spend_sk: &Digest) -> Zeroizing<[u8; 32]> {
+        let sk_b = Zeroizing::new(digest_to_bytes(spend_sk));
+        Zeroizing::new(HostSha256.hash_slices(&[b"AUDR-SELF-VIEW|", &*sk_b]))
+    }
+
+    /// Decrypted private note (`rho` and optional ephemeral `spend_sk_override` zeroized on Drop!).
+    #[derive(PartialEq, Eq)]
+    pub struct DecryptedNote {
+        pub rho: Digest,
+        pub amount: u64,
+        pub asset_id: [Kb; 2],
+        pub cm: Digest,
+        /// Populated for unlinkable ephemeral DeFi output/refund notes so the wallet can spend them immediately!
+        pub ephem_spend_sk: Option<Digest>,
+    }
+
+    impl Drop for DecryptedNote {
+        fn drop(&mut self) {
+            zeroize_digest(&mut self.rho);
+            if let Some(ref mut sk) = self.ephem_spend_sk {
+                zeroize_digest(sk);
+            }
+        }
+    }
+
+    /// Domain tag for unidirectional `ContactChannel` (`sender -> recipient`, `M-6` / Defect-2 fix!).
+    /// Because X-Wing first-contact handshakes intentionally hide the sender's identity (only the recipient's `owner_pk`
+    /// is carried), each ContactChannel is strictly **unidirectional (initiator -> responder)**. For reverse payments,
+    /// the responder opens their own independent X-Wing channel to the initiator's `StealthDirectory`.
+    pub const CH_DIR_INIT_TO_RESP: u8 = 0;
+
+    /// Seed-recoverable rotatable Contact Channel derived from a Hybrid X-Wing handshake!
+    /// Uses 96-bit random nonces (`M-6`: zero cleartext `ctr`/`rot_epoch` leak, zero nonce-reuse hazard!),
+    /// explicit direction separation (`CH_DIR_*`), and `open_payment_any_epoch` cold scan across rotations (`L-8`)!
+    /// Eliminates `1,155 B` X-Wing capsules on repeat `@bob` payments -> **`44 B` memo (`1 TX @ 12 KB`!)**!
+    pub struct ContactChannel {
+        pub peer_owner_pk: Digest,
+        pub rot_epoch: u32,
+        ch_key: Zeroizing<[u8; 32]>,
+    }
+
+    impl ContactChannel {
+        fn from_xwing_ss(peer_owner_pk: Digest, ss_xwing: &[u8; 32], ct_xwing: &[u8; XWING_CT_LEN]) -> Self {
+            let h = HostSha256;
+            let salt = h.hash_slices(&[b"AUDR-CH-SALT|", ct_xwing]);
+            let hk = Hkdf::<Sha256>::new(Some(&salt), ss_xwing);
+            let mut ch_key = Zeroizing::new([0u8; 32]);
+            hk.expand(b"AUDREN-CONTACT-CH|", &mut *ch_key).expect("ch_key");
+            Self { peer_owner_pk, rot_epoch: 0, ch_key }
+        }
+
+        /// Forward-secure one-way symmetric ratchet (`rot_epoch += 1`).
+        pub fn rotate(&mut self) {
+            let next = HostSha256.hash_slices(&[
+                b"AUDR-CH-ROTATE|",
+                &*self.ch_key,
+                &self.rot_epoch.to_le_bytes(),
+            ]);
+            *self.ch_key = next;
+            self.rot_epoch = self.rot_epoch.wrapping_add(1);
+        }
+
+        /// Compute the 24-bit PQ-safe view tag for `(rot_epoch, dir, nonce_12)` (zero AEAD calls on non-matching records!).
+        pub fn view_tag_for(&self, dir: u8, nonce: &[u8; 12]) -> [u8; VIEW_TAG_LEN] {
+            let d = HostSha256.hash_slices(&[
+                b"AUDR-VT-CH|",
+                &*self.ch_key,
+                &self.rot_epoch.to_le_bytes(),
+                &[dir],
+                nonce,
+            ]);
+            [d[0], d[1], d[2]]
+        }
+
+        /// Production OS-CSPRNG `44 B` repeat `@bob` payment memo (`M-6`: fresh 96-bit random nonce, zero cleartext counter/epoch!).
+        pub fn seal_payment_random(
+            &self,
+            dir: u8,
+            amount: u64,
+            asset_id: [Kb; 2],
+        ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; CHANNEL_MEMO_LEN]), &'static str> {
+            let mut nonce = [0u8; 12];
+            crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
+            self.seal_payment_deterministic(dir, nonce, amount, asset_id)
+        }
+
+        /// Low-level / test / WebCrypto-entropy-supplied `44 B` repeat `@bob` payment memo (`nonce` MUST be fresh 96-bit random!).
+        pub fn seal_payment_deterministic(
+            &self,
+            dir: u8,
+            nonce: [u8; 12],
+            amount: u64,
+            asset_id: [Kb; 2],
+        ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; CHANNEL_MEMO_LEN]), &'static str> {
+            check_canonical_digest(&self.peer_owner_pk)?;
+            check_canonical_asset(asset_id)?;
+            let (v0, v1, v2) = amount_to_limbs(amount);
+            let h = HostSha256;
+
+            let hk = Hkdf::<Sha256>::new(Some(&nonce), &*self.ch_key);
+            let mut info = [0u8; 29];
+            info[0..24].copy_from_slice(b"AUDREN-CONTACT-CH-PAY|||");
+            info[24..28].copy_from_slice(&self.rot_epoch.to_le_bytes());
+            info[28] = dir;
+            let mut okm = Zeroizing::new([0u8; 64]);
+            hk.expand(&info, &mut *okm).expect("okm");
+            let rho = digest_from_seed(h, b"AUDR-CH-RHO|", &okm[0..32]);
+            let mut aead_key = Zeroizing::new([0u8; 32]);
+            aead_key.copy_from_slice(&okm[32..64]);
+
+            let cm = hash_note(&self.peer_owner_pk, &rho, v0, v1, v2, asset_id);
+            let mut pt = Zeroizing::new([0u8; 16]);
+            pt[0..8].copy_from_slice(&amount.to_le_bytes());
+            pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
+            pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+
+            let rot_b = self.rot_epoch.to_le_bytes();
+            let dir_b = [dir];
+            let aad = h.hash_slices(&[b"AUDR-CH-AAD|", &digest_to_bytes(&self.peer_owner_pk), &rot_b, &dir_b, &nonce]);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+            let tag = cipher
+                .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt)
+                .map_err(|_| "channel AEAD encrypt failed")?;
+
+            let mut memo = [0u8; CHANNEL_MEMO_LEN];
+            memo[0..12].copy_from_slice(&nonce);
+            memo[12..28].copy_from_slice(&*pt);
+            memo[28..44].copy_from_slice(tag.as_slice());
+            let vt = self.view_tag_for(dir, &nonce);
+            Ok((rho, cm, vt, memo))
+        }
+
+        /// Open a `44 B` Contact Channel repeat memo at the channel's CURRENT `rot_epoch` (fast 24-bit view-tag pre-filter!).
+        pub fn open_payment(
+            &self,
+            dir: u8,
+            view_tag: &[u8; VIEW_TAG_LEN],
+            memo: &[u8; CHANNEL_MEMO_LEN],
+            expected_cm: Option<&Digest>,
+        ) -> Option<DecryptedNote> {
+            let nonce: &[u8; 12] = memo[0..12].try_into().ok()?;
+            if &self.view_tag_for(dir, nonce) != view_tag {
+                return None;
+            }
+            let h = HostSha256;
+            let hk = Hkdf::<Sha256>::new(Some(nonce.as_slice()), &*self.ch_key);
+            let mut info = [0u8; 29];
+            info[0..24].copy_from_slice(b"AUDREN-CONTACT-CH-PAY|||");
+            info[24..28].copy_from_slice(&self.rot_epoch.to_le_bytes());
+            info[28] = dir;
+            let mut okm = Zeroizing::new([0u8; 64]);
+            hk.expand(&info, &mut *okm).ok()?;
+            let rho = digest_from_seed(h, b"AUDR-CH-RHO|", &okm[0..32]);
+            let mut aead_key = Zeroizing::new([0u8; 32]);
+            aead_key.copy_from_slice(&okm[32..64]);
+
+            let rot_b = self.rot_epoch.to_le_bytes();
+            let dir_b = [dir];
+            let aad = h.hash_slices(&[b"AUDR-CH-AAD|", &digest_to_bytes(&self.peer_owner_pk), &rot_b, &dir_b, nonce]);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+            let mut pt = Zeroizing::new([0u8; 16]);
+            pt.copy_from_slice(&memo[12..28]);
+            let tag = Tag::from_slice(&memo[28..44]);
+            cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), &aad, &mut *pt, tag).ok()?;
+
+            let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+            let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+            let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+            if a0 >= KB_P || a1 >= KB_P {
+                return None;
+            }
+            let (v0, v1, v2) = amount_to_limbs(amount);
+            let asset_id = [Kb(a0), Kb(a1)];
+            let cm = hash_note(&self.peer_owner_pk, &rho, v0, v1, v2, asset_id);
+            if let Some(exp) = expected_cm {
+                if &cm != exp {
+                    return None;
+                }
+            }
+            Some(DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None })
+        }
+
+        /// Seed-only cold recovery across rotated epochs (`L-8` fix!): scans `0..=max_forward_rotations`
+        /// via the one-way ratchet without mutating `self` (temporary ratchet key zeroized on drop!).
+        /// Returns `(matched_rot_epoch, DecryptedNote)` on hit!
+        pub fn open_payment_any_epoch(
+            &self,
+            dir: u8,
+            view_tag: &[u8; VIEW_TAG_LEN],
+            memo: &[u8; CHANNEL_MEMO_LEN],
+            max_forward_rotations: u32,
+            expected_cm: Option<&Digest>,
+        ) -> Option<(u32, DecryptedNote)> {
+            let mut probe = Self {
+                peer_owner_pk: self.peer_owner_pk,
+                rot_epoch: self.rot_epoch,
+                ch_key: Zeroizing::new(*self.ch_key),
+            };
+            for step in 0..=max_forward_rotations {
+                if let Some(note) = probe.open_payment(dir, view_tag, memo, expected_cm) {
+                    return Some((probe.rot_epoch, note));
+                }
+                if step < max_forward_rotations {
+                    probe.rotate();
+                }
+            }
+            None
+        }
+    }
+
+    fn derive_xwing_note_keys(
+        ss_xwing: &[u8; 32],
+        pk_bytes: &[u8; XWING_PK_LEN],
+        ct_bytes: &[u8; XWING_CT_LEN],
+    ) -> (Digest, Zeroizing<[u8; 32]>, [u8; 12], [u8; VIEW_TAG_LEN]) {
+        let h = HostSha256;
+        let pk_hash = h.hash_one(pk_bytes);
+        let salt = h.hash_slices(&[b"AUDR-XW-SALT|", &pk_hash, ct_bytes]);
+        let hk = Hkdf::<Sha256>::new(Some(&salt), ss_xwing);
+        let mut okm = Zeroizing::new([0u8; 79]); // rho_seed(32) || aead_key(32) || nonce(12) || view_tag(3)
+        hk.expand(b"AUDREN-XWING|", &mut *okm).expect("okm");
+        let rho = digest_from_seed(h, b"AUDR-XW-RHO|", &okm[0..32]);
+        let mut aead_key = Zeroizing::new([0u8; 32]);
+        aead_key.copy_from_slice(&okm[32..64]);
+        let mut nonce = [0u8; 12];
+        nonce.copy_from_slice(&okm[64..76]);
+        let vt = [okm[76], okm[77], okm[78]];
+        (rho, aead_key, nonce, vt)
+    }
+
+    /// Production OS-CSPRNG offline `@bob` **Hybrid X-Wing (`ML-KEM-768 + X25519`)** stealth encapsulation!
+    /// Returns `(rho, cm, mail_1155B, contact_channel)` — future payments to `@bob` use `contact_channel` (`44 B` memo!).
+    pub fn send_stealth_xwing_random(
+        bob_pk: &Digest,
+        bob_xwing_pk: &[u8; XWING_PK_LEN],
+        amount: u64,
+        asset_id: [Kb; 2],
+    ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel), &'static str> {
+        let mut coins = Zeroizing::new([0u8; 64]);
+        crate::fill_os_random(&mut *coins).map_err(|_| "OS CSPRNG unavailable")?;
+        send_stealth_xwing_deterministic(bob_pk, bob_xwing_pk, amount, asset_id, *coins)
+    }
+
+    /// Low-level / test / WebCrypto-entropy-supplied Hybrid X-Wing encapsulation (`coins_64 = [mlkem_32 || x25519_32]`).
+    pub fn send_stealth_xwing_deterministic(
+        bob_pk: &Digest,
+        bob_xwing_pk: &[u8; XWING_PK_LEN],
+        amount: u64,
+        asset_id: [Kb; 2],
+        coins_64: [u8; 64],
+    ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel), &'static str> {
+        check_canonical_digest(bob_pk)?;
+        check_canonical_asset(asset_id)?;
+        let coins = Zeroizing::new(coins_64);
+        let ek_arr: &[u8; MLKEM768_EK_LEN] = bob_xwing_pk[0..MLKEM768_EK_LEN].try_into().map_err(|_| "bad ek")?;
+        let pk_x_arr: [u8; 32] = bob_xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].try_into().map_err(|_| "bad pk_x")?;
+
+        let ek = EncapsulationKey::<MlKem768>::new(ek_arr.into()).map_err(|_| "bad ML-KEM-768 ek")?;
+        let m_coins = Zeroizing::new(<[u8; 32]>::try_from(&coins[0..32]).unwrap());
+        let x_coins = Zeroizing::new(<[u8; 32]>::try_from(&coins[32..64]).unwrap());
+        let (ct_m, mut ss_m) = ek.encapsulate_deterministic(&(*m_coins).into());
+
+        let eph_sk_x = X25519StaticSecret::from(*x_coins);
+        let ct_x = X25519PublicKey::from(&eph_sk_x).to_bytes();
+        let bob_pk_x = X25519PublicKey::from(pk_x_arr);
+        let ss_x_raw = eph_sk_x.diffie_hellman(&bob_pk_x);
+        let ss_x = Zeroizing::new(ss_x_raw.to_bytes());
+        drop(eph_sk_x);
+        if *ss_x == [0u8; 32] {
+            zeroize_bytes(ss_m.as_mut_slice());
+            return Err("low-order X25519 public key rejected");
+        }
+
+        let ss_xwing = xwing_combine(ss_m.as_slice(), &ss_x, &ct_x, &pk_x_arr);
+        zeroize_bytes(ss_m.as_mut_slice());
+
+        let mut ct_xwing = [0u8; XWING_CT_LEN];
+        ct_xwing[0..MLKEM768_CT_LEN].copy_from_slice(ct_m.as_slice());
+        ct_xwing[MLKEM768_CT_LEN..XWING_CT_LEN].copy_from_slice(&ct_x);
+
+        let (rho, aead_key, nonce, vt) = derive_xwing_note_keys(&ss_xwing, bob_xwing_pk, &ct_xwing);
+        let (v0, v1, v2) = amount_to_limbs(amount);
+        let cm = hash_note(bob_pk, &rho, v0, v1, v2, asset_id);
+
+        let mut pt = Zeroizing::new([0u8; 16]);
+        pt[0..8].copy_from_slice(&amount.to_le_bytes());
+        pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
+        pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+
+        let aad = HostSha256.hash_slices(&[b"AUDR-XW-AAD|", &digest_to_bytes(bob_pk), &ct_xwing, &vt]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt)
+            .map_err(|_| "xwing AEAD encrypt failed")?;
+
+        let mut mail = [0u8; STEALTH_XWING_MAIL_LEN];
+        mail[0..XWING_CT_LEN].copy_from_slice(&ct_xwing);
+        mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].copy_from_slice(&vt);
+        mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 16].copy_from_slice(&*pt);
+        mail[XWING_CT_LEN + VIEW_TAG_LEN + 16..STEALTH_XWING_MAIL_LEN].copy_from_slice(tag.as_slice());
+
+        let channel = ContactChannel::from_xwing_ss(*bob_pk, &ss_xwing, &ct_xwing);
+        Ok((rho, cm, mail, channel))
+    }
+
+    /// Scan/decrypt a `1,155 B` Hybrid X-Wing stealth mail using read-only viewing keys (ZERO `spend_sk`!).
+    pub fn receive_stealth_xwing_with_view_keys(
+        owner_pk: &Digest,
+        xwing_pk: &[u8; XWING_PK_LEN],
+        kem768_seed: &[u8; 64],
+        x25519_sk: &[u8; 32],
+        mail: &[u8; STEALTH_XWING_MAIL_LEN],
+        expected_cm: Option<&Digest>,
+    ) -> Option<(DecryptedNote, ContactChannel)> {
+        let ct_m_arr: [u8; MLKEM768_CT_LEN] = mail[0..MLKEM768_CT_LEN].try_into().ok()?;
+        let ct_x_arr: [u8; 32] = mail[MLKEM768_CT_LEN..XWING_CT_LEN].try_into().ok()?;
+        let pk_x_arr: [u8; 32] = xwing_pk[MLKEM768_EK_LEN..XWING_PK_LEN].try_into().ok()?;
+
+        let sk_x = X25519StaticSecret::from(*x25519_sk);
+        let ss_x_raw = sk_x.diffie_hellman(&X25519PublicKey::from(ct_x_arr));
+        let ss_x = Zeroizing::new(ss_x_raw.to_bytes());
+        drop(sk_x);
+        if *ss_x == [0u8; 32] {
+            return None;
+        }
+
+        let dk = DecapsulationKey::<MlKem768>::from_seed((*kem768_seed).into());
+        let ct_m: Ciphertext<MlKem768> = ct_m_arr.into();
+        let mut ss_m = dk.decapsulate(&ct_m);
+        drop(dk);
+
+        let ss_xwing = xwing_combine(ss_m.as_slice(), &ss_x, &ct_x_arr, &pk_x_arr);
+        zeroize_bytes(ss_m.as_mut_slice());
+
+        let ct_xwing: &[u8; XWING_CT_LEN] = mail[0..XWING_CT_LEN].try_into().ok()?;
+        let wire_vt: &[u8; VIEW_TAG_LEN] = mail[XWING_CT_LEN..XWING_CT_LEN + VIEW_TAG_LEN].try_into().ok()?;
+        let (rho, aead_key, nonce, exp_vt) = derive_xwing_note_keys(&ss_xwing, xwing_pk, ct_xwing);
+        if wire_vt != &exp_vt {
+            return None;
+        }
+
+        let aad = HostSha256.hash_slices(&[b"AUDR-XW-AAD|", &digest_to_bytes(owner_pk), ct_xwing, wire_vt]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+        let mut pt = Zeroizing::new([0u8; 16]);
+        pt.copy_from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN..XWING_CT_LEN + VIEW_TAG_LEN + 16]);
+        let tag = Tag::from_slice(&mail[XWING_CT_LEN + VIEW_TAG_LEN + 16..STEALTH_XWING_MAIL_LEN]);
+        cipher.decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt, tag).ok()?;
+
+        let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+        let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+        let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+        if a0 >= KB_P || a1 >= KB_P {
+            return None;
+        }
+        let (v0, v1, v2) = amount_to_limbs(amount);
+        let asset_id = [Kb(a0), Kb(a1)];
+        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
+        if let Some(exp) = expected_cm {
+            if &cm != exp {
+                return None;
+            }
+        }
+        let channel = ContactChannel::from_xwing_ss(*owner_pk, &ss_xwing, ct_xwing);
+        Some((DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None }, channel))
+    }
+
+    /// Scan/decrypt a `1,155 B` Hybrid X-Wing stealth mail on Bob's wallet.
+    /// Automatically recovers BOTH the `DecryptedNote` AND the seed-recoverable `ContactChannel` for repeat payments!
+    pub fn receive_stealth_xwing(
+        bob: &AudrenIdentity,
+        mail: &[u8; STEALTH_XWING_MAIL_LEN],
+        expected_cm: Option<&Digest>,
+    ) -> Option<(DecryptedNote, ContactChannel)> {
+        receive_stealth_xwing_with_view_keys(
+            &bob.owner_pk,
+            &bob.xwing_pk,
+            &bob.kem768_seed,
+            &bob.x25519_sk,
+            mail,
+            expected_cm,
+        )
+    }
+
+    /// Production OS-CSPRNG `44 B` HD self-change backup + `3 B` PQ-safe 24-bit view tag!
+    pub fn seal_self_backup_random(
+        spend_sk: &Digest,
+        owner_pk: &Digest,
+        amount: u64,
+        asset_id: [Kb; 2],
+    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+        let mut nonce = [0u8; 12];
+        crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
+        seal_self_backup_deterministic(spend_sk, owner_pk, amount, asset_id, nonce)
+    }
+
+    /// Low-level / test / monotonic-counter `44 B` HD self-change backup + `3 B` PQ-safe 24-bit view tag!
+    pub fn seal_self_backup_deterministic(
+        spend_sk: &Digest,
+        owner_pk: &Digest,
+        amount: u64,
+        asset_id: [Kb; 2],
+        nonce: [u8; 12],
+    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+        check_canonical_digest(spend_sk)?;
+        check_canonical_digest(owner_pk)?;
+        check_canonical_asset(asset_id)?;
+        if &hash_pk(spend_sk) != owner_pk {
+            return Err("owner_pk does not match hash_pk(spend_sk)");
+        }
+        let (v0, v1, v2) = amount_to_limbs(amount);
+        let h = HostSha256;
+        let svk = derive_self_view_key(spend_sk);
+        let hk = Hkdf::<Sha256>::new(Some(&nonce), &*svk);
+        let mut okm = Zeroizing::new([0u8; 67]); // rho_seed(32) || aead_key(32) || view_tag(3)
+        hk.expand(b"AUDREN-SELF|", &mut *okm).expect("okm");
+        let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
+        let mut aead_key = Zeroizing::new([0u8; 32]);
+        aead_key.copy_from_slice(&okm[32..64]);
+        let vt = [okm[64], okm[65], okm[66]];
+
+        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
+        let mut pt = Zeroizing::new([0u8; 16]);
+        pt[0..8].copy_from_slice(&amount.to_le_bytes());
+        pt[8..12].copy_from_slice(&asset_id[0].0.to_le_bytes());
+        pt[12..16].copy_from_slice(&asset_id[1].0.to_le_bytes());
+
+        let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(owner_pk), &nonce, &vt]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+        let tag = cipher
+            .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut *pt)
+            .map_err(|_| "self backup AEAD encrypt failed")?;
+
+        let mut out = [0u8; SELF_BACKUP_LEN];
+        out[0..12].copy_from_slice(&nonce);
+        out[12..28].copy_from_slice(&*pt);
+        out[28..44].copy_from_slice(tag.as_slice());
+        Ok((rho, cm, vt, out))
+    }
+
+    /// Explicit-nonce alias for `seal_self_backup_deterministic`.
+    pub fn seal_self_backup(
+        spend_sk: &Digest,
+        owner_pk: &Digest,
+        amount: u64,
+        asset_id: [Kb; 2],
+        nonce: [u8; 12],
+    ) -> Result<(Digest, Digest, [u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN]), &'static str> {
+        seal_self_backup_deterministic(spend_sk, owner_pk, amount, asset_id, nonce)
+    }
+
+    /// Decrypt a `44 B` HD self-change backup using ONLY the non-spending `self_view_key` (Mode 2 read-only safe!).
+    pub fn open_self_backup_with_view_key(
+        self_view_key: &[u8; 32],
+        owner_pk: &Digest,
+        view_tag: &[u8; VIEW_TAG_LEN],
+        backup: &[u8; SELF_BACKUP_LEN],
+        expected_cm: Option<&Digest>,
+    ) -> Option<DecryptedNote> {
+        check_canonical_digest(owner_pk).ok()?;
+        let h = HostSha256;
+        let nonce = &backup[0..12];
+        let hk = Hkdf::<Sha256>::new(Some(nonce), self_view_key);
+        let mut okm = Zeroizing::new([0u8; 67]);
+        hk.expand(b"AUDREN-SELF|", &mut *okm).ok()?;
+        if view_tag != &[okm[64], okm[65], okm[66]] {
+            return None;
+        }
+        let rho = digest_from_seed(h, b"AUDR-SELF-RHO|", &okm[0..32]);
+        let mut aead_key = Zeroizing::new([0u8; 32]);
+        aead_key.copy_from_slice(&okm[32..64]);
+
+        let aad = h.hash_slices(&[b"AUDR-SELF-AAD|", &digest_to_bytes(owner_pk), nonce, view_tag]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&*aead_key));
+        let mut pt = Zeroizing::new([0u8; 16]);
+        pt.copy_from_slice(&backup[12..28]);
+        let tag = Tag::from_slice(&backup[28..44]);
+        cipher.decrypt_in_place_detached(Nonce::from_slice(nonce), &aad, &mut *pt, tag).ok()?;
+
+        let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+        let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+        let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+        if a0 >= KB_P || a1 >= KB_P {
+            return None;
+        }
+        let (v0, v1, v2) = amount_to_limbs(amount);
+        let asset_id = [Kb(a0), Kb(a1)];
+        let cm = hash_note(owner_pk, &rho, v0, v1, v2, asset_id);
+        if let Some(exp) = expected_cm {
+            if &cm != exp {
+                return None;
+            }
+        }
+        Some(DecryptedNote { rho, amount, asset_id, cm, ephem_spend_sk: None })
+    }
+
+    /// Decrypt a `44 B` HD self-change backup with fast 24-bit view-tag pre-filter!
+    pub fn open_self_backup(
+        spend_sk: &Digest,
+        owner_pk: &Digest,
+        view_tag: &[u8; VIEW_TAG_LEN],
+        backup: &[u8; SELF_BACKUP_LEN],
+        expected_cm: Option<&Digest>,
+    ) -> Option<DecryptedNote> {
+        check_canonical_digest(spend_sk).ok()?;
+        check_canonical_digest(owner_pk).ok()?;
+        if &hash_pk(spend_sk) != owner_pk {
+            return None;
+        }
+        let svk = derive_self_view_key(spend_sk);
+        open_self_backup_with_view_key(&svk, owner_pk, view_tag, backup, expected_cm)
+    }
+
+    /// Unlinkable per-swap ephemeral DeFi key bundle (prevents static `owner_pk` linkability AND
+    /// enables 100% seed-only cold recovery of DeFi swap outputs, partial-fill refunds, AND timeout refunds!).
+    pub struct EphemeralDefiBundle {
+        pub defi_nonce: [u8; 12],
+        pub ephem_sk: Digest,
+        pub ephem_pk: Digest,
+        pub dst_rho: Digest,
+        pub refund_rho: Digest,
+        pub view_tag_dst: [u8; VIEW_TAG_LEN],
+        pub view_tag_ref: [u8; VIEW_TAG_LEN],
+        pub mask_dst: [u8; 16],
+        pub mask_ref: [u8; 16],
+    }
+
+    impl Drop for EphemeralDefiBundle {
+        fn drop(&mut self) {
+            zeroize_digest(&mut self.ephem_sk);
+            zeroize_digest(&mut self.dst_rho);
+            zeroize_digest(&mut self.refund_rho);
+            zeroize_bytes(&mut self.mask_dst);
+            zeroize_bytes(&mut self.mask_ref);
+        }
+    }
+
+    /// Production OS-CSPRNG ephemeral DeFi key derivation (`L-9`: fresh 96-bit random `defi_nonce`!).
+    pub fn derive_defi_ephemeral_random(spend_sk: &Digest) -> Result<EphemeralDefiBundle, &'static str> {
+        let mut nonce = [0u8; 12];
+        crate::fill_os_random(&mut nonce).map_err(|_| "OS CSPRNG unavailable")?;
+        derive_defi_ephemeral(spend_sk, nonce)
+    }
+
+    /// Derive a fresh unlinkable per-swap ephemeral DeFi key + dynamic memo masks from `(spend_sk, defi_nonce)`.
+    pub fn derive_defi_ephemeral(spend_sk: &Digest, defi_nonce: [u8; 12]) -> Result<EphemeralDefiBundle, &'static str> {
+        check_canonical_digest(spend_sk)?;
+        let h = HostSha256;
+        let sk_b = Zeroizing::new(digest_to_bytes(spend_sk));
+        let hk = Hkdf::<Sha256>::new(Some(&defi_nonce), &*sk_b);
+        let mut okm = Zeroizing::new([0u8; 134]); // ephem_sk(32) || dst_rho(32) || ref_rho(32) || mask_dst(16) || mask_ref(16) || vt_dst(3) || vt_ref(3)
+        hk.expand(b"AUDREN-DEFI-EPHEM|", &mut *okm).expect("defi okm");
+
+        let ephem_sk = digest_from_seed(h, b"AUDR-DEFI-SK|", &okm[0..32]);
+        let ephem_pk = hash_pk(&ephem_sk);
+        let dst_rho = digest_from_seed(h, b"AUDR-DEFI-DRHO|", &okm[32..64]);
+        let refund_rho = digest_from_seed(h, b"AUDR-DEFI-RRHO|", &okm[64..96]);
+        let mut mask_dst = [0u8; 16];
+        let mut mask_ref = [0u8; 16];
+        mask_dst.copy_from_slice(&okm[96..112]);
+        mask_ref.copy_from_slice(&okm[112..128]);
+        let view_tag_dst = [okm[128], okm[129], okm[130]];
+        let view_tag_ref = [okm[131], okm[132], okm[133]];
+
+        Ok(EphemeralDefiBundle {
+            defi_nonce,
+            ephem_sk,
+            ephem_pk,
+            dst_rho,
+            refund_rho,
+            view_tag_dst,
+            view_tag_ref,
+            mask_dst,
+            mask_ref,
+        })
+    }
+
+    /// Cold-recover a DeFi swap output (`is_refund = false`, `flags = 2`) OR partial-fill / timeout refund
+    /// (`is_refund = true`, `flags = 3`) from an on-chain `CompactMemoPage` entry + canonical `LeafPage` commitment!
+    /// Returns `DecryptedNote` WITH `ephem_spend_sk: Some(ephem_sk)` so the wallet can spend it immediately!
+    pub fn open_defi_dyn_memo(
+        spend_sk: &Digest,
+        is_refund: bool,
+        view_tag: &[u8; VIEW_TAG_LEN],
+        memo: &[u8; DEFI_MEMO_LEN],
+        expected_cm: &Digest,
+    ) -> Option<DecryptedNote> {
+        let defi_nonce: [u8; 12] = memo[0..12].try_into().ok()?;
+        let b = derive_defi_ephemeral(spend_sk, defi_nonce).ok()?;
+        let (exp_vt, mask, rho) = if is_refund {
+            (b.view_tag_ref, b.mask_ref, b.refund_rho)
+        } else {
+            (b.view_tag_dst, b.mask_dst, b.dst_rho)
+        };
+        if view_tag != &exp_vt {
+            return None;
+        }
+        let mut pt = Zeroizing::new([0u8; 16]);
+        for i in 0..16 {
+            pt[i] = memo[12 + i] ^ mask[i];
+        }
+        let amount = u64::from_le_bytes(pt[0..8].try_into().ok()?);
+        let a0 = u32::from_le_bytes(pt[8..12].try_into().ok()?);
+        let a1 = u32::from_le_bytes(pt[12..16].try_into().ok()?);
+        if a0 >= KB_P || a1 >= KB_P {
+            return None;
+        }
+        let (v0, v1, v2) = amount_to_limbs(amount);
+        let asset_id = [Kb(a0), Kb(a1)];
+        let cm = hash_note(&b.ephem_pk, &rho, v0, v1, v2, asset_id);
+        if &cm != expected_cm {
+            return None;
+        }
+        Some(DecryptedNote {
+            rho,
+            amount,
+            asset_id,
+            cm,
+            ephem_spend_sk: Some(b.ephem_sk),
+        })
+    }
+}
+
+/// Helper re-export for digest byte parsing inside `#![no_std]` program.
+#[inline]
+pub fn parse_digest_bytes(b: &[u8; 32]) -> Result<Digest, u32> {
+    digest_from_bytes(b)
+}
+
+// =============================================================================
+// 100% POST-QUANTUM HASH-BASED SPENDING CARD (`WOTS+ W=16, N=16 B, H=10 -> 1,024 TAPS`)
+// + COLD-SEED LOST-PHONE RECOVERY (`0x11 CardReclaim`)!
+// 1-TX EVEN TODAY ON SOLANA 4 KB (~1.3 KB WIRE, < 60k CU, $0.0005/COFFEE, 0 NULLIFIER RENT!)
+// =============================================================================
+
+pub mod card_pq {
+    use crate::sha_backend::Sha256Backend;
+
+    pub const CARD_TREE_HEIGHT: usize = 10;     // 2^10 = 1,024 taps per Spending Card!
+    pub const CARD_MAX_TAPS: u16 = 1u16 << CARD_TREE_HEIGHT;
+    pub const WOTS_N: usize = 16;               // NIST Cat-1 / 128-bit classical PQ tweaked chains (FIPS 205 / SLH-DSA-128s grade)
+    pub const WOTS_CHAINS: usize = 35;          // 32 message nibbles + 3 checksum nibbles
+    pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
+    pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 16 + 560 + 320 = 896 B!
+    /// N-1 FIX: Single-key 100% deterministic emergency cold-seed reclaim (`rand16 || 560B WOTS+ sig = 576 B`)!
+    /// Always signs the immutable pair `(card_pda, card.reclaim_dest)` with deterministic `rand16(recovery_seed, card_id, card_pda)`
+    /// -> even across infinite stateless seed restores, produces the EXACT same signature bit-for-bit (ZERO OTS reuse possible!).
+    pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B!
+    const REC_LEAF_DOMAIN: u16 = 0xFFFF;
+
+    /// N-6 FIX: Deterministic unique `card_id` bound to `(card_seed, recovery_seed, nonce_32, asset_kind, mint_key, reclaim_dest, inactivity_slots)`
+    /// so distinct card configs or recovery seeds NEVER share a WOTS+ key tree!
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_card_id<H: Sha256Backend>(
+        h: H,
+        card_seed: &[u8; 32],
+        recovery_seed: &[u8; 32],
+        nonce_32: &[u8; 32],
+        asset_kind: u8,
+        mint_key: &[u8; 32],
+        reclaim_dest: &[u8; 32],
+        inactivity_slots: u64,
+    ) -> [u8; 32] {
+        let ak = [asset_kind];
+        let inact = inactivity_slots.to_le_bytes();
+        h.hash_slices(&[
+            b"AUDR-CARD-ID||",
+            card_seed,
+            recovery_seed,
+            nonce_32,
+            &ak,
+            mint_key,
+            reclaim_dest,
+            &inact,
+        ])
+    }
+
+    /// Deterministic `config_hash` seed binding ALL immutable CardAccount parameters into `card_pda` (`C-3` + `L-2` fix!).
+    /// Combined with program-derived canonical `card_ata = PDA(["audren_crda", card_pda])` (`N-2` fix!),
+    /// prevents init squatting, `card_ata` front-running, and post-close re-init hijack with ZERO circularity!
+    #[inline(never)]
+    pub fn compute_card_config_hash<H: Sha256Backend>(
+        h: H,
+        asset_kind: u8,
+        mint_key: &[u8; 32],
+        wots_root: &[u8; 32],
+        recovery_root: &[u8; 32],
+        reclaim_dest: &[u8; 32],
+        inactivity_slots: u64,
+    ) -> [u8; 32] {
+        let ak = [asset_kind];
+        let inact = inactivity_slots.to_le_bytes();
+        h.hash_slices(&[
+            b"AUDR-CARD-CFG|",
+            &ak,
+            mint_key,
+            wots_root,
+            recovery_root,
+            reclaim_dest,
+            &inact,
+        ])
+    }
+
+    #[inline(always)]
+    fn wots_step<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        leaf_idx: u16,
+        chain: u8,
+        step: u8,
+        val: &[u8; 16],
+    ) -> [u8; 16] {
+        let mut buf = [0u8; 62];
+        buf[0..10].copy_from_slice(b"AUDR-WOTS|");
+        buf[10..42].copy_from_slice(card_id);
+        buf[42..44].copy_from_slice(&leaf_idx.to_le_bytes());
+        buf[44] = chain;
+        buf[45] = step;
+        buf[46..62].copy_from_slice(val);
+        let d = h.hash_one(&buf);
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&d[..16]);
+        out
+    }
+
+    #[inline(always)]
+    fn digest_to_wots_digits(d: &[u8; 32]) -> [u8; WOTS_CHAINS] {
+        let mut digits = [0u8; WOTS_CHAINS];
+        let mut csum: u32 = 0;
+        for i in 0..16 {
+            let lo = d[i] & 0x0f;
+            let hi = d[i] >> 4;
+            digits[i * 2] = lo;
+            digits[i * 2 + 1] = hi;
+            csum += (15 - lo as u32) + (15 - hi as u32);
+        }
+        digits[32] = ((csum >> 8) & 0x0f) as u8;
+        digits[33] = ((csum >> 4) & 0x0f) as u8;
+        digits[34] = (csum & 0x0f) as u8;
+        digits
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn wots_msg_digits<H: Sha256Backend>(
+        h: H,
+        card_pda: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        rand16: &[u8; 16],
+        recipient: &[u8; 32],
+        relayer: &[u8; 32],
+        amount: u64,
+        fee: u64,
+        flags: u8,
+    ) -> [u8; WOTS_CHAINS] {
+        let mut buf = [0u8; 153];
+        buf[0..14].copy_from_slice(b"AUDR-CARD-MSG|");
+        buf[14..46].copy_from_slice(card_pda);
+        buf[46..48].copy_from_slice(&leaf_idx.to_le_bytes());
+        buf[48..56].copy_from_slice(&expiry_slot.to_le_bytes());
+        buf[56..72].copy_from_slice(rand16);
+        buf[72..104].copy_from_slice(recipient);
+        buf[104..136].copy_from_slice(relayer);
+        buf[136..144].copy_from_slice(&amount.to_le_bytes());
+        buf[144..152].copy_from_slice(&fee.to_le_bytes());
+        buf[152] = flags;
+        let d = h.hash_one(&buf);
+        digest_to_wots_digits(&d)
+    }
+
+    /// Deterministic single-message reclaim digest binding ONLY immutable `(card_pda, reclaim_dest, rand16)`.
+    /// Eliminates fee/expiry/dest malleability so stateless seed restores NEVER produce a second distinct WOTS+ message!
+    #[inline(never)]
+    fn wots_reclaim_digits<H: Sha256Backend>(
+        h: H,
+        card_pda: &[u8; 32],
+        rand16: &[u8; 16],
+        reclaim_dest: &[u8; 32],
+    ) -> [u8; WOTS_CHAINS] {
+        let mut buf = [0u8; 94];
+        buf[0..14].copy_from_slice(b"AUDR-CARD-REC|");
+        buf[14..46].copy_from_slice(card_pda);
+        buf[46..62].copy_from_slice(rand16);
+        buf[62..94].copy_from_slice(reclaim_dest);
+        let d = h.hash_one(&buf);
+        digest_to_wots_digits(&d)
+    }
+
+    /// WOTS+ digest for `0x12 CardSwap` binding `(card_pda, leaf_idx, expiry_slot, rand16, dst_ata, router_prog, bound_payer, max_in, min_out, flags, router_ix_hash, router_accs_hash)`.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn wots_swap_digits<H: Sha256Backend>(
+        h: H,
+        card_pda: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        rand16: &[u8; 16],
+        dst_ata: &[u8; 32],
+        router_prog: &[u8; 32],
+        bound_payer: &[u8; 32],
+        max_in: u64,
+        min_out: u64,
+        flags: u8,
+        router_ix_hash: &[u8; 32],
+        router_accs_hash: &[u8; 32],
+    ) -> [u8; WOTS_CHAINS] {
+        let mut buf = [0u8; 249];
+        buf[0..14].copy_from_slice(b"AUDR-CARD-SWP|");
+        buf[14..46].copy_from_slice(card_pda);
+        buf[46..48].copy_from_slice(&leaf_idx.to_le_bytes());
+        buf[48..56].copy_from_slice(&expiry_slot.to_le_bytes());
+        buf[56..72].copy_from_slice(rand16);
+        buf[72..104].copy_from_slice(dst_ata);
+        buf[104..136].copy_from_slice(router_prog);
+        buf[136..168].copy_from_slice(bound_payer);
+        buf[168..176].copy_from_slice(&max_in.to_le_bytes());
+        buf[176..184].copy_from_slice(&min_out.to_le_bytes());
+        buf[184] = flags;
+        buf[185..217].copy_from_slice(router_ix_hash);
+        buf[217..249].copy_from_slice(router_accs_hash);
+        let d = h.hash_one(&buf);
+        digest_to_wots_digits(&d)
+    }
+
+    #[inline(never)]
+    fn hash_wots_pk<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        leaf_idx: u16,
+        pk_flat: &[u8; WOTS_SIG_LEN],
+    ) -> [u8; 32] {
+        let mut buf = [0u8; 44 + WOTS_SIG_LEN];
+        buf[0..10].copy_from_slice(b"AUDR-WPK||");
+        buf[10..42].copy_from_slice(card_id);
+        buf[42..44].copy_from_slice(&leaf_idx.to_le_bytes());
+        buf[44..44 + WOTS_SIG_LEN].copy_from_slice(pk_flat);
+        h.hash_one(&buf)
+    }
+
+    #[inline(always)]
+    fn hash_card_node<H: Sha256Backend>(
+        h: H,
+        tag: &[u8; 8],
+        card_id: &[u8; 32],
+        level: u8,
+        pos: u16,
+        left: &[u8; 32],
+        right: &[u8; 32],
+    ) -> [u8; 32] {
+        let mut buf = [0u8; 107];
+        buf[0..8].copy_from_slice(tag);
+        buf[8..40].copy_from_slice(card_id);
+        buf[40] = level;
+        buf[41..43].copy_from_slice(&pos.to_le_bytes());
+        buf[43..75].copy_from_slice(left);
+        buf[75..107].copy_from_slice(right);
+        h.hash_one(&buf)
+    }
+
+    /// Zero-alloc `#![no_std]` Solana verifier for one `0x0F CardPay` WOTS+ + Depth-10 Merkle signature (`1,024` taps, `< 60k CU`!).
+    /// Binds `card_id` (key tree), `card_pda` (immutable config PDA), `leaf_idx`, and `expiry_slot` (`H-1` + `C-3`)!
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_card_sig<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        card_pda: &[u8; 32],
+        expected_root: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        recipient: &[u8; 32],
+        relayer: &[u8; 32],
+        amount: u64,
+        fee: u64,
+        flags: u8,
+        proof: &[u8],
+    ) -> Result<(), u32> {
+        if leaf_idx >= CARD_MAX_TAPS || proof.len() != CARD_PROOF_LEN {
+            return Err(8600);
+        }
+        let mut rand16 = [0u8; 16];
+        rand16.copy_from_slice(&proof[0..16]);
+        let digits = wots_msg_digits(
+            h, card_pda, leaf_idx, expiry_slot, &rand16, recipient, relayer, amount, fee, flags,
+        );
+
+        let mut pk_flat = [0u8; WOTS_SIG_LEN];
+        for ch in 0..WOTS_CHAINS {
+            let mut cur = [0u8; 16];
+            let off = 16 + ch * WOTS_N;
+            cur.copy_from_slice(&proof[off..off + WOTS_N]);
+            let d = digits[ch];
+            for s in d..15u8 {
+                cur = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
+            }
+            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+        }
+
+        let mut node = hash_wots_pk(h, card_id, leaf_idx, &pk_flat);
+        let mut idx = leaf_idx;
+        let path_off = 16 + WOTS_SIG_LEN;
+        for lvl in 0..CARD_TREE_HEIGHT {
+            let mut sib = [0u8; 32];
+            sib.copy_from_slice(&proof[path_off + lvl * 32..path_off + (lvl + 1) * 32]);
+            let par = idx >> 1;
+            node = if (idx & 1) == 0 {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &node, &sib)
+            } else {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &sib, &node)
+            };
+            idx = par;
+        }
+        if &node != expected_root {
+            return Err(8601);
+        }
+        Ok(())
+    }
+
+    /// Zero-alloc `#![no_std]` Solana verifier for one `0x12 CardSwap` WOTS+ + Depth-10 Merkle signature (`1,024` taps, `< 60k CU`!).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_card_swap_sig<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        card_pda: &[u8; 32],
+        expected_root: &[u8; 32],
+        leaf_idx: u16,
+        expiry_slot: u64,
+        dst_ata: &[u8; 32],
+        router_prog: &[u8; 32],
+        bound_payer: &[u8; 32],
+        max_in: u64,
+        min_out: u64,
+        flags: u8,
+        router_ix_hash: &[u8; 32],
+        router_accs_hash: &[u8; 32],
+        proof: &[u8],
+    ) -> Result<(), u32> {
+        if leaf_idx >= CARD_MAX_TAPS || proof.len() != CARD_PROOF_LEN {
+            return Err(8600);
+        }
+        let mut rand16 = [0u8; 16];
+        rand16.copy_from_slice(&proof[0..16]);
+        let digits = wots_swap_digits(
+            h,
+            card_pda,
+            leaf_idx,
+            expiry_slot,
+            &rand16,
+            dst_ata,
+            router_prog,
+            bound_payer,
+            max_in,
+            min_out,
+            flags,
+            router_ix_hash,
+            router_accs_hash,
+        );
+
+        let mut pk_flat = [0u8; WOTS_SIG_LEN];
+        for ch in 0..WOTS_CHAINS {
+            let mut cur = [0u8; 16];
+            let off = 16 + ch * WOTS_N;
+            cur.copy_from_slice(&proof[off..off + WOTS_N]);
+            let d = digits[ch];
+            for s in d..15u8 {
+                cur = wots_step(h, card_id, leaf_idx, ch as u8, s, &cur);
+            }
+            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+        }
+
+        let mut node = hash_wots_pk(h, card_id, leaf_idx, &pk_flat);
+        let mut idx = leaf_idx;
+        let path_off = 16 + WOTS_SIG_LEN;
+        for lvl in 0..CARD_TREE_HEIGHT {
+            let mut sib = [0u8; 32];
+            sib.copy_from_slice(&proof[path_off + lvl * 32..path_off + (lvl + 1) * 32]);
+            let par = idx >> 1;
+            node = if (idx & 1) == 0 {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &node, &sib)
+            } else {
+                hash_card_node(h, b"AUDR-CN|", card_id, lvl as u8, par, &sib, &node)
+            };
+            idx = par;
+        }
+        if &node != expected_root {
+            return Err(8601);
+        }
+        Ok(())
+    }
+
+    /// Zero-alloc `#![no_std]` Solana verifier for instant Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`!).
+    /// N-1 FIX: Deterministic single-message WOTS+ signature over immutable `(card_pda, card.reclaim_dest)` at domain `0xFFFF`!
+    /// Even if a user restores from cold seed across 10 devices after withheld/failed TXs, the signature is bit-for-bit identical
+    /// -> mathematically ZERO OTS key reuse possible!
+    #[inline(never)]
+    pub fn verify_card_reclaim_sig<H: Sha256Backend>(
+        h: H,
+        card_id: &[u8; 32],
+        card_pda: &[u8; 32],
+        expected_recovery_root: &[u8; 32],
+        reclaim_dest: &[u8; 32],
+        sig: &[u8],
+    ) -> Result<(), u32> {
+        if sig.len() != CARD_RECLAIM_SIG_LEN {
+            return Err(8602);
+        }
+        let mut rand16 = [0u8; 16];
+        rand16.copy_from_slice(&sig[0..16]);
+        let digits = wots_reclaim_digits(h, card_pda, &rand16, reclaim_dest);
+        let mut pk_flat = [0u8; WOTS_SIG_LEN];
+        for ch in 0..WOTS_CHAINS {
+            let mut cur = [0u8; 16];
+            let off = 16 + ch * WOTS_N;
+            cur.copy_from_slice(&sig[off..off + WOTS_N]);
+            for s in digits[ch]..15u8 {
+                cur = wots_step(h, card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+            }
+            pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+        }
+        let node = hash_wots_pk(h, card_id, REC_LEAF_DOMAIN, &pk_flat);
+        if &node != expected_recovery_root {
+            return Err(8603);
+        }
+        Ok(())
+    }
+
+    /// Stateful Host / WASM Post-Quantum Spending Card keypair (`1,024` taps + 100% deterministic Cold-Seed Recovery!).
+    /// N-1 FIX: `next_tap` is strictly private (cannot be rewound); production wallets MUST construct via
+    /// `from_persisted_state` and sign taps via `sign_tap_persisted` (persisting `next_tap` to durable storage BEFORE
+    /// releasing any WOTS+ signature bytes; NEVER syncing `next_tap` downward from chain!).
+    #[cfg(feature = "prover")]
+    pub struct PqSpendingCard {
+        pub card_seed: [u8; 32],
+        pub recovery_seed: [u8; 32],
+        pub card_id: [u8; 32],
+        pub root: [u8; 32],
+        pub recovery_root: [u8; 32],
+        next_tap: u16,
+        tree: std::vec::Vec<[u8; 32]>,
+    }
+
+    #[cfg(feature = "prover")]
+    impl Drop for PqSpendingCard {
+        fn drop(&mut self) {
+            use zeroize::Zeroize;
+            self.card_seed.zeroize();
+            self.recovery_seed.zeroize();
+        }
+    }
+
+    #[cfg(feature = "prover")]
+    impl PqSpendingCard {
+        fn chain_secret<H: Sha256Backend>(h: H, seed: &[u8; 32], card_id: &[u8; 32], leaf_idx: u16, chain: u8) -> [u8; 16] {
+            let mut buf = [0u8; 77];
+            buf[0..10].copy_from_slice(b"AUDR-WSK||");
+            buf[10..42].copy_from_slice(seed);
+            buf[42..74].copy_from_slice(card_id);
+            buf[74..76].copy_from_slice(&leaf_idx.to_le_bytes());
+            buf[76] = chain;
+            let d = h.hash_one(&buf);
+            // L-9: volatile-wipe temporary seed buffer on stack!
+            for b in buf.iter_mut() {
+                unsafe { core::ptr::write_volatile(b, 0); }
+            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&d[..16]);
+            out
+        }
+
+        /// Construct a fresh card at `next_tap = 0`. For existing cards after restart, ALWAYS use `from_persisted_state`!
+        pub fn new<H: Sha256Backend>(
+            h: H,
+            card_seed: [u8; 32],
+            recovery_seed: [u8; 32],
+            card_id: [u8; 32],
+        ) -> Self {
+            Self::from_persisted_state(h, card_seed, recovery_seed, card_id, 0)
+        }
+
+        /// Restore card signer from durable local `persisted_next_tap` counter (`N-1` fix: NEVER rewind from chain!).
+        pub fn from_persisted_state<H: Sha256Backend>(
+            h: H,
+            card_seed: [u8; 32],
+            recovery_seed: [u8; 32],
+            card_id: [u8; 32],
+            persisted_next_tap: u16,
+        ) -> Self {
+            let n = CARD_MAX_TAPS as usize;
+            let mut tree = std::vec![[0u8; 32]; 2 * n];
+            let mut pk_flat = [0u8; WOTS_SIG_LEN];
+            for leaf in 0..n {
+                for ch in 0..WOTS_CHAINS {
+                    let mut cur = Self::chain_secret(h, &card_seed, &card_id, leaf as u16, ch as u8);
+                    for s in 0..15u8 {
+                        cur = wots_step(h, &card_id, leaf as u16, ch as u8, s, &cur);
+                    }
+                    pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+                }
+                tree[n + leaf] = hash_wots_pk(h, &card_id, leaf as u16, &pk_flat);
+            }
+            for lvl in 0..CARD_TREE_HEIGHT {
+                let nodes = 1usize << (CARD_TREE_HEIGHT - 1 - lvl);
+                for pos in 0..nodes {
+                    let dst = nodes + pos;
+                    tree[dst] = hash_card_node(
+                        h, b"AUDR-CN|", &card_id, lvl as u8, pos as u16, &tree[dst * 2], &tree[dst * 2 + 1],
+                    );
+                }
+            }
+
+            // Build single deterministic Cold-Recovery WOTS+ public key (`REC_LEAF_DOMAIN = 0xFFFF`)!
+            for ch in 0..WOTS_CHAINS {
+                let mut cur = Self::chain_secret(h, &recovery_seed, &card_id, REC_LEAF_DOMAIN, ch as u8);
+                for s in 0..15u8 {
+                    cur = wots_step(h, &card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                }
+                pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
+            }
+            let recovery_root = hash_wots_pk(h, &card_id, REC_LEAF_DOMAIN, &pk_flat);
+
+            let root = tree[1];
+            Self {
+                card_seed,
+                recovery_seed,
+                card_id,
+                root,
+                recovery_root,
+                next_tap: persisted_next_tap,
+                tree,
+            }
+        }
+
+        /// Read-only accessor for the monotonic local tap counter (`N-1`: cannot be decreased).
+        #[inline]
+        pub fn next_tap(&self) -> u16 {
+            self.next_tap
+        }
+
+        /// Advance `next_tap` monotonically (e.g., `max(local_persisted, chain_next_tap)` — NEVER decreases!).
+        #[inline]
+        pub fn advance_min_tap(&mut self, min_next_tap: u16) {
+            if min_next_tap > self.next_tap {
+                self.next_tap = min_next_tap;
+            }
+        }
+
+        /// Production persist-before-release tap signer (`N-1` fix!):
+        /// calls `persist_next_tap(new_next)` BEFORE computing or returning ANY WOTS+ signature bytes!
+        /// If durable persistence fails, no signature bytes are ever generated or released.
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_tap_persisted<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+            persist_next_tap: F,
+        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+            if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
+                return Err(Ok("card tap index already used or exhausted"));
+            }
+            let new_next = leaf_idx + 1;
+            // MUST durably persist `new_next` BEFORE releasing any WOTS+ signature!
+            persist_next_tap(new_next).map_err(Err)?;
+            self.next_tap = new_next;
+            Ok(self.compute_tap_proof_unchecked(
+                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
+            ))
+        }
+
+        /// Production persist-before-release `0x12 CardSwap` signer:
+        /// calls `persist_next_tap(new_next)` BEFORE computing or returning ANY WOTS+ signature bytes!
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_swap_persisted<H: Sha256Backend, E, F: FnOnce(u16) -> Result<(), E>>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            dst_ata: &[u8; 32],
+            router_prog: &[u8; 32],
+            bound_payer: &[u8; 32],
+            max_in: u64,
+            min_out: u64,
+            flags: u8,
+            expiry_slot: u64,
+            router_ix_hash: &[u8; 32],
+            router_accs_hash: &[u8; 32],
+            rand16: [u8; 16],
+            persist_next_tap: F,
+        ) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+            if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
+                return Err(Ok("card tap index already used or exhausted"));
+            }
+            let new_next = leaf_idx + 1;
+            persist_next_tap(new_next).map_err(Err)?;
+            self.next_tap = new_next;
+            let digits = wots_swap_digits(
+                h,
+                card_pda,
+                leaf_idx,
+                expiry_slot,
+                &rand16,
+                dst_ata,
+                router_prog,
+                bound_payer,
+                max_in,
+                min_out,
+                flags,
+                router_ix_hash,
+                router_accs_hash,
+            );
+            Ok(self.compute_proof_for_digits(h, leaf_idx, rand16, &digits))
+        }
+
+        /// Unpersisted test/simulation helper — NEVER use in production wallets without persisting `next_tap()` BEFORE broadcasting!
+        #[allow(clippy::too_many_arguments)]
+        pub fn unsafe_unpersisted_sign_tap<H: Sha256Backend>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+        ) -> Result<(u16, [u8; CARD_PROOF_LEN]), &'static str> {
+            let leaf_idx = self.next_tap;
+            self.unsafe_unpersisted_sign_tap_at(
+                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
+            )
+            .map(|p| (leaf_idx, p))
+        }
+
+        /// Unpersisted monotonic skip-forward test/simulation helper (`leaf_idx >= self.next_tap`).
+        #[allow(clippy::too_many_arguments)]
+        pub fn unsafe_unpersisted_sign_tap_at<H: Sha256Backend>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+        ) -> Result<[u8; CARD_PROOF_LEN], &'static str> {
+            if leaf_idx < self.next_tap || leaf_idx >= CARD_MAX_TAPS {
+                return Err("card tap index already used or exhausted");
+            }
+            self.next_tap = leaf_idx + 1;
+            Ok(self.compute_tap_proof_unchecked(
+                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
+            ))
+        }
+
+        #[cfg(test)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_tap<H: Sha256Backend>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+        ) -> Result<(u16, [u8; CARD_PROOF_LEN]), &'static str> {
+            self.unsafe_unpersisted_sign_tap(h, card_pda, recipient, relayer, amount, fee, flags, expiry_slot, rand16)
+        }
+
+        #[cfg(test)]
+        #[allow(clippy::too_many_arguments)]
+        pub fn sign_tap_at<H: Sha256Backend>(
+            &mut self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+        ) -> Result<[u8; CARD_PROOF_LEN], &'static str> {
+            self.unsafe_unpersisted_sign_tap_at(
+                h, card_pda, leaf_idx, recipient, relayer, amount, fee, flags, expiry_slot, rand16,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn compute_tap_proof_unchecked<H: Sha256Backend>(
+            &self,
+            h: H,
+            card_pda: &[u8; 32],
+            leaf_idx: u16,
+            recipient: &[u8; 32],
+            relayer: &[u8; 32],
+            amount: u64,
+            fee: u64,
+            flags: u8,
+            expiry_slot: u64,
+            rand16: [u8; 16],
+        ) -> [u8; CARD_PROOF_LEN] {
+            let digits = wots_msg_digits(
+                h, card_pda, leaf_idx, expiry_slot, &rand16, recipient, relayer, amount, fee, flags,
+            );
+            self.compute_proof_for_digits(h, leaf_idx, rand16, &digits)
+        }
+
+        fn compute_proof_for_digits<H: Sha256Backend>(
+            &self,
+            h: H,
+            leaf_idx: u16,
+            rand16: [u8; 16],
+            digits: &[u8; WOTS_CHAINS],
+        ) -> [u8; CARD_PROOF_LEN] {
+            let mut proof = [0u8; CARD_PROOF_LEN];
+            proof[0..16].copy_from_slice(&rand16);
+            for ch in 0..WOTS_CHAINS {
+                let mut cur = Self::chain_secret(h, &self.card_seed, &self.card_id, leaf_idx, ch as u8);
+                for s in 0..digits[ch] {
+                    cur = wots_step(h, &self.card_id, leaf_idx, ch as u8, s, &cur);
+                }
+                let off = 16 + ch * WOTS_N;
+                proof[off..off + WOTS_N].copy_from_slice(&cur);
+            }
+            let mut idx = (CARD_MAX_TAPS as usize) + (leaf_idx as usize);
+            let path_off = 16 + WOTS_SIG_LEN;
+            for lvl in 0..CARD_TREE_HEIGHT {
+                proof[path_off + lvl * 32..path_off + (lvl + 1) * 32].copy_from_slice(&self.tree[idx ^ 1]);
+                idx >>= 1;
+            }
+            proof
+        }
+
+        /// 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)!
+        /// N-1 FIX: Derives `rand16` deterministically from `(recovery_seed, card_id, card_pda, reclaim_dest)` and signs ONLY
+        /// immutable `(card_pda, reclaim_dest)`. Rebuilding from seed on any number of devices after failed/withheld TXs
+        /// ALWAYS produces the EXACT SAME 576 B signature -> mathematically ZERO OTS reuse possible!
+        pub fn sign_reclaim<H: Sha256Backend>(
+            &self,
+            h: H,
+            card_pda: &[u8; 32],
+            reclaim_dest: &[u8; 32],
+        ) -> [u8; CARD_RECLAIM_SIG_LEN] {
+            let r_hash = h.hash_slices(&[
+                b"AUDR-REC-R16||",
+                &self.recovery_seed,
+                &self.card_id,
+                card_pda,
+                reclaim_dest,
+            ]);
+            let mut rand16 = [0u8; 16];
+            rand16.copy_from_slice(&r_hash[..16]);
+            let digits = wots_reclaim_digits(h, card_pda, &rand16, reclaim_dest);
+            let mut sig = [0u8; CARD_RECLAIM_SIG_LEN];
+            sig[0..16].copy_from_slice(&rand16);
+            for ch in 0..WOTS_CHAINS {
+                let mut cur = Self::chain_secret(h, &self.recovery_seed, &self.card_id, REC_LEAF_DOMAIN, ch as u8);
+                for s in 0..digits[ch] {
+                    cur = wots_step(h, &self.card_id, REC_LEAF_DOMAIN, ch as u8, s, &cur);
+                }
+                let off = 16 + ch * WOTS_N;
+                sig[off..off + WOTS_N].copy_from_slice(&cur);
+            }
+            sig
+        }
+    }
+}

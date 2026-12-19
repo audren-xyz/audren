@@ -8,13 +8,14 @@ import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
-  { name: "0x13 CardPay (1-TX LMS_H10 Tap)", cu: "89k–114k CU", pct: 8.1, note: "~92% free · 0 ledger growth" },
-  { name: "0x14 CardSwap (1-TX LMS_H10 Swap)", cu: "102k–116k CU", pct: 8.3, note: "~92% free for DEX CPI" },
-  { name: "0x02 Deposit (SOL / SPL / T22 5% fee)", cu: "145k–229k CU", pct: 16.4, note: "1-TX · 182 deposits / 10 KB page" },
-  { name: "0x09 Transact (Private Transfer / 2-KEM)", cu: "214k–223k CU", pct: 15.9, note: "Depth-30 IMT + compact memos" },
-  { name: "0x0A ExecViaEscrow (Swap / 3× Auto-ATA + T22)", cu: "217k–284k CU", pct: 20.3, note: "~80% CU free for Jupiter/Kamino" },
-  { name: "0x08 VerifyAndMintTicket (SmallWood+GKR)", cu: "1,074,942 CU", pct: 76.8, note: "325k CU headroom · 0 curves" },
-  { name: "0x0B Exit (Fused Verify + WSOL Unwrap)", cu: "1,127,180 CU", pct: 80.5, note: "273k CU headroom · open in PAUSE_SOFT" },
+  { name: "0x03 DepositMasp (O(1) 0-hash / 1-hash + T22)", cu: "44k–76k CU", pct: 5.4, note: "1-TX today & 1-TX w/ ML-DSA-44 · 889M pool" },
+  { name: "0x0F CardPay (1-TX WOTS+ 1,024-Tap)", cu: "48k–57k CU", pct: 4.1, note: "~96% free · SPL & Token-2022 · $0 nullifier rent" },
+  { name: "0x12 CardSwap (1-TX WOTS+ DEX Swap)", cu: "55k CU", pct: 3.9, note: "~1.34M CU free for Jupiter/Kamino CPI" },
+  { name: "0x0E SettleDefiEscrow (TX 2 Heavy DeFi)", cu: "67k CU", pct: 4.8, note: "~1.33M CU free for 5-hop DeFi routes" },
+  { name: "0x04 SpendMasp (Express 11.4 KB · Depth-30 IMT)", cu: "935k–967k CU", pct: 69.1, note: "433k+ CU headroom · 1 TX @ 12 kB" },
+  { name: "0x05 ExecViaEscrowMasp (Private Swap + T22)", cu: "1,064k CU", pct: 76.0, note: "Zero-dust partial-fill refund + DefiRecBundle" },
+  { name: "0x04 SpendMasp (2-in/2-out Merge · Depth-30 IMT)", cu: "1,214k–1,238k CU", pct: 88.4, note: "162k–186k CU headroom · 14.1 KB proof" },
+  { name: "0x04 SpendMasp (Default Union · Depth-30 IMT)", cu: "1,233k–1,258k CU", pct: 89.9, note: "142k–167k CU headroom · 0-conjecture 15.0 KB" },
 ] as const;
 
 export function ArchitectureExperience() {
@@ -31,21 +32,21 @@ export function ArchitectureExperience() {
               <h1>Audren Protocol Architecture &amp; Technical Specification.</h1>
               <p className={s.heroLead}>
                 Complete wire, state, compute, and cryptographic reference for Audren v{AUDREN.version} (
-                <code>PROTOCOL_VERSION = {AUDREN.protocolVersion}</code>)—a zero-setup post-quantum privacy protocol
-                engineered for Solana’s sBPFv3 runtime.
+                <code>PROTOCOL_VERSION = {AUDREN.protocolVersion}</code>)—a zero-setup, 100% post-quantum Multi-Asset
+                Shielded Pool engineered for Solana’s sBPFv3 runtime.
               </p>
             </div>
             <div className={s.heroMetaStrip}>
               <div className={s.heroMetaCell}>
-                <span>Commitment Tree</span>
-                <span>Depth {AUDREN.treeDepth} ({AUDREN.maxBundles} bundles · {AUDREN.maxBundlesYearsAt100kDay})</span>
+                <span>O(1) MASP Forest</span>
+                <span>{AUDREN.maxNotesPerEpoch} notes/epoch ({AUDREN.maxNotesYearsAt100kDay})</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>Nullifier Tree (IMT)</span>
-                <span>Depth {AUDREN.imtDepth} ({AUDREN.maxNullifiers} nullifiers)</span>
+                <span>Sharded Nullifier IMT</span>
+                <span>{AUDREN.imtShards} × Depth-{AUDREN.imtDepth} ({AUDREN.maxNullifiersPerShard}/shard)</span>
               </div>
               <div className={s.heroMetaCell}>
-                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · OtterSec Verified)</span>
+                <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · Verifiable)</span>
                 <code style={{ fontSize: 12, wordBreak: "break-all" }}>{AUDREN.programId}</code>
               </div>
               <div className={s.heroMetaCell}>
@@ -68,19 +69,17 @@ export function ArchitectureExperience() {
               <code>{AUDREN.metadataSecurityPda}</code>).
             </p>
             <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
-              <strong>Capacity &amp; saturation:</strong> Depth 31 holds {AUDREN.maxBundles} 4-leaf bundles (up to 3
-              private outputs per transaction; 14.7 years at
-              100,000 bundles/day ≈ 1.16/s; 147 years at 10k/day; ~62 days at continuous 100/s). If the tree reaches
-              capacity, new appends reject cleanly while existing notes remain withdrawable via <code>0x0B Exit</code>.
-              Governance note: pre-audit release with upgrade authority currently retained during beta; the escalation-only{" "}
-              <code>PoolGuardian</code> can escalate pause levels up through hard freeze while only pool authority can
-              lower or unpause. <code>PAUSE_SOFT (1)</code> blocks deposits, transfers, DeFi escrow, and{" "}
-              <code>0x15 CardSweepClose</code> while keeping whole-note <code>0x0B Exit</code> (within per-mint{" "}
-              <code>VaultGuard</code> single-tx and fixed 150-slot window limits) and{" "}
-              <code>0x16 EmergencySweepCard</code> (not subject to <code>VaultGuard</code>) open;{" "}
-              <code>PAUSE_HARD_FREEZE (2)</code> halts Vault flows, exits, <code>CardSweepClose</code>, and{" "}
-              <code>EmergencySweepCard</code> until authority unpauses (already-funded Spending Cards keep working via{" "}
-              <code>0x13 CardPay</code> and <code>0x14 CardSwap</code>).
+              <strong>Capacity, Epochs &amp; Governance:</strong> Each epoch’s O(1) 4-ary 16×16 forest holds{" "}
+              {AUDREN.maxNotesPerEpoch} notes (24.3 years at 100,000 notes/day; 243 years at 10k/day), and new epochs
+              chain cleanly via <code>0x01 InitMaspEpoch</code> so the protocol never saturates permanently. Dual-Ring{" "}
+              <code>RootHistory</code> guarantees &ge;{AUDREN.rootHistoryMinAppends} concurrent appends of race immunity
+              (256 typical). Every spend appends its nullifier(s) to a lazy-auto-init sequential{" "}
+              <code>NullifierPage</code> (<code>AUDRNFP1</code>), allowing stateless wallets and gateways to rebuild all
+              256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
+              <code>PoolGuardian</code> is strictly capped at <code>PAUSE_SOFT (1)</code> (which blocks new private
+              mints while keeping full public exits via <code>0x04 SpendMasp</code> with zero private change open within
+              per-asset dual-cap <code>VaultGuard</code> limits); only authority can set <code>PAUSE_HARD (2)</code> or
+              unpause, and authority/parameter changes enforce a timelock delay (50 slots to 14 days, 24h execution grace).
             </p>
           </div>
         </section>
@@ -92,7 +91,7 @@ export function ArchitectureExperience() {
               <h2>Post-Quantum Readiness Matrix.</h2>
               <p>
                 Every cryptographic layer stated with radical honesty—distinguishing hash-based post-quantum primitives,
-                hybrid KEMs, and Solana’s current outer transaction signature.
+                hybrid KEMs, and Solana’s outer transaction signature roadmap.
               </p>
             </div>
             <div className={s.tableWrap}>
@@ -141,11 +140,10 @@ export function ArchitectureExperience() {
                 Client proving uses the integrity-verified WebAssembly module <code>audren_prover.wasm</code> (
                 <code>{AUDREN.wasmBytes.toLocaleString()} B</code> / <code>{(AUDREN.wasmBytes / 1024).toFixed(1)} KiB</code>,
                 SHA-256 <code>{AUDREN.wasmSha256.slice(0, 12)}…</code>, <code>0 B</code> proving key, off-thread Web
-                Worker in the browser Sandbox). Full-transaction compute below is measured against the compiled sBPFv3
-                binary (<code>audren.so</code>, SHA-256 <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM
-                under Solana’s 1,400,000 CU per-transaction cap, including worst-case Token-2022 transfer-fee and 3×
-                Auto-ATA paths. Reproduce locally after building the sBPFv3 binaries (<code>scripts/build-sbf.py</code>{" "}
-                — see the README Cold-Start Verification steps) via{" "}
+                Worker). Full-transaction compute below is measured against the compiled sBPFv3 binary (
+                <code>audren.so</code>, SHA-256 <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM under
+                Solana’s 1,400,000 CU per-transaction cap, including worst-case full Depth-30 IMT (<code>n = 2^30 - 1</code>,{" "}
+                <code>act_d = 30</code>) and Token-2022 transfer-fee paths. Reproduce locally via{" "}
                 <a
                   href={`${AUDREN.githubCore}/blob/main/crates/audren-client/tests/litesvm_e2e.rs`}
                   target="_blank"
@@ -175,7 +173,7 @@ export function ArchitectureExperience() {
         <section className={s.section} id="accounts">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Fixed-Size On-Chain Accounts (9 Canonical Layouts).</h2>
+              <h2>Canonical On-Chain Accounts ({ACCOUNTS.length} Layouts).</h2>
               <p>
                 Every account begins with an 8-byte <code>AUDR*</code> magic discriminator, uses deterministic{" "}
                 <code>audren_*</code> PDA seeds, and fits cleanly inside Solana’s CPI allocation boundaries.
@@ -208,12 +206,12 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 22 INSTRUCTIONS */}
+        {/* 18 INSTRUCTIONS */}
         <section className={s.sectionAlt} id="instructions">
           <div className="container">
             <div className={s.sectionIntro}>
-              <h2>Complete Instruction Set (22 Tags · 0x01–0x16).</h2>
-              <p>Unrecognized instruction tags fail closed with <code>InvalidInstruction (7000)</code>.</p>
+              <h2>Complete Instruction Set ({INSTRUCTIONS.length} Tags · 0x01–0x12).</h2>
+              <p>Unrecognized instruction tags fail closed with <code>BadInstruction (7101)</code>.</p>
             </div>
             <div className={s.tableWrap}>
               <table className={`${s.table} ${s.specTable}`}>

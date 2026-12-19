@@ -22,14 +22,12 @@ import {
   base58Decode,
   base58Encode,
   bytesEqual,
-  bytesToHex,
   concatBytes,
   createProgramAddress,
   findProgramAddress,
   pubkeyBytes,
   sha256Slices,
   utf8,
-  vaultAuthPda,
 } from "./pda.js";
 import {
   deriveMetaplexMetadataPda,
@@ -753,67 +751,48 @@ export interface ProofUploadChunkPlan {
 }
 
 /**
- * Computes optimal dynamic proof chunking for `0x04 InitOrResetBuf` + `0x05 WriteChunk` + `0x08`/`0x0B` tail
+ * Computes optimal dynamic proof chunking for `0x09 WriteProofChunk` + `0x04 SpendMasp` / `0x05 ExecViaEscrowMasp` / `0x0D OpenDefiEscrow`
  * across today's `4,096 B` TxV1, Jan 2027 `8,192 B` (`SIMD-0742`), and Feb 2027 `12,288 B` (`SIMD-0759` ML-DSA-44).
  *
- * Because frozen `audren.so` (`program/src/buffers.rs`) enforces ZERO hardcoded chunk-size ceiling,
- * raising `maxTxSize` automatically halves (8 kB) or cuts by 67% (12 kB) the upload TX count with zero program changes!
+ * When `proofBytes <= tailMax`, returns `estimatedUploadTxs = 0, estimatedTotalTxs = 1` (true 1-TX inline execution!).
  */
 export function computeProofUploadPlan(params: {
   totalBytes: number;
-  kind: "transact" | "escrow" | "exit";
+  kind: "spend" | "defi" | "open_defi_ticket" | "exit";
   maxTxSize?: number;
   txVersion?: 1 | 2;
   signerScheme?: TypedSignerScheme;
-  includesCreateBuffer?: boolean;
   hasSetupIxs?: boolean;
 }): ProofUploadChunkPlan {
   const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
   const signerScheme = params.signerScheme ?? TYPED_SIGNER_SCHEME.ED25519;
   const txVersion: 1 | 2 = params.txVersion ?? (signerScheme === TYPED_SIGNER_SCHEME.ML_DSA_44 ? 2 : 1);
   const sigBytes = txVersion === 2 ? typedSignatureLengthForScheme(signerScheme) : 64;
-  const includesCreateBuf = params.includesCreateBuffer ?? true;
   const hasSetup = params.hasSetupIxs ?? false;
 
-  // Backwards-compatible conservative defaults for today's 4,096 B Ed25519 Mainnet/Devnet envelope.
-  if (maxTxSize === SOLANA_TX_V1_MAX_SIZE && signerScheme === TYPED_SIGNER_SCHEME.ED25519 && txVersion === 1) {
-    const tailMax = params.kind === "exit" ? (hasSetup ? 500 : 800) : 3_100;
-    const chunk0Max = includesCreateBuf ? 3_150 : 3_300;
-    const chunkMax = 3_400;
-    const remAfter0 = Math.max(0, params.totalBytes - tailMax - chunk0Max);
-    const midChunks = remAfter0 > 0 ? Math.ceil(remAfter0 / chunkMax) : 0;
-    const estimatedUploadTxs = 1 + midChunks;
-    const estimatedTotalTxs = estimatedUploadTxs + (params.kind === "exit" ? 1 : 2);
-    return { txVersion, maxTxSize, signerScheme, chunk0Max, chunkMax, tailMax, estimatedUploadTxs, estimatedTotalTxs };
-  }
-
-  // Exact V1/V2 envelope overhead (hdr 4 + mask 4 + bh 32 + counts 2 + cfg 16 + ix headers + accounts + safety pad):
-  // - 0x05 WriteChunk (3 accounts: payer, buf, pid; 10 B hdr): 170 B + sigBytes (+30 B safety)
-  // - 0x04 InitOrResetBuf (+ optional CreateAccountWithSeed ~175 B): 170 B (+175 B) + sigBytes (+45 B safety)
-  // - 0x08 VerifyAndMintTicket (5 accounts, ~318 B data): ~545 B + sigBytes (+80 B safety)
-  // - 0x0B Exit (14 accounts, 2,358 B data, + optional setup ATAs ~320 B): ~2,950 B (+320 B) + sigBytes (+80 B safety)
   const chunkMax = maxTxSize - sigBytes - 200;
-  const chunk0Max = maxTxSize - sigBytes - (includesCreateBuf ? 390 : 215);
-  const tailMax =
-    params.kind === "exit"
-      ? Math.max(0, maxTxSize - sigBytes - (hasSetup ? 3_350 : 3_030))
-      : Math.max(0, maxTxSize - sigBytes - 625);
+  const chunk0Max = chunkMax;
+  const settleOverhead =
+    params.kind === "defi"
+      ? 1_550 + (hasSetup ? 300 : 0)
+      : params.kind === "open_defi_ticket"
+        ? 1_100 + (hasSetup ? 300 : 0)
+        : 760 + (hasSetup ? 300 : 0);
+  const tailMax = Math.max(0, maxTxSize - sigBytes - settleOverhead);
 
   if (chunkMax < 512) {
     throw new RangeError(
       `maxTxSize (${maxTxSize} B) is too small for signer scheme 0x${signerScheme.toString(16)} (${sigBytes} B sig); need >= 8,192 B for ML-DSA-44`,
     );
   }
-  const effectiveChunk0 = Math.max(0, chunk0Max);
-  const remAfter0 = Math.max(0, params.totalBytes - tailMax - effectiveChunk0);
-  const midChunks = remAfter0 > 0 ? Math.ceil(remAfter0 / chunkMax) : 0;
-  const estimatedUploadTxs = params.totalBytes <= tailMax && !includesCreateBuf ? 0 : 1 + midChunks;
-  const estimatedTotalTxs = estimatedUploadTxs + (params.kind === "exit" ? 1 : 2);
+  const remForBuf = Math.max(0, params.totalBytes - tailMax);
+  const estimatedUploadTxs = remForBuf === 0 ? 0 : Math.ceil(remForBuf / chunkMax);
+  const estimatedTotalTxs = estimatedUploadTxs + 1;
   return {
     txVersion,
     maxTxSize,
     signerScheme,
-    chunk0Max: effectiveChunk0,
+    chunk0Max,
     chunkMax,
     tailMax,
     estimatedUploadTxs,
@@ -1442,38 +1421,47 @@ export class SolanaRpcClient {
   }
 
   /**
-   * Discovers ALL arbitrary Classic SPL & Token-2022 mints that have canonical Vault ATAs on `vaultAuthPda`
-   * (including 0-balance canonical ATAs whose notes were later withdrawn!), enabling 100% arbitrary-mint
-   * shielded note recovery with ZERO hardcoded mint list and ZERO off-chain indexer!
+   * Discovers ALL registered `AssetVault` accounts (`AUDRVLT1`) on-chain for `epoch` via `getProgramAccounts`
+   * (with `dataSize = 224` + memcmp magic `"AUDRVLT1"`), returning every dynamic Native SOL, Classic SPL,
+   * and Token-2022 mint registered in the pool — ZERO hardcoded mint list and ZERO off-chain indexer!
    */
   async discoverPoolMints(
     programId: string = DEFAULT_PROGRAM_ID,
     extraMints: readonly string[] = [],
+    epoch = 0,
   ): Promise<{ mints: string[]; poolAccounts: DiscoveredPoolMint[]; classicSplMints: string[] }> {
-    const va = vaultAuthPda(programId).address;
-    const [splRes, t22Res] = await Promise.allSettled([
-      this.getTokenAccountsByOwner(va, SPL_TOKEN_PROGRAM_ID, "confirmed"),
-      this.getTokenAccountsByOwner(va, TOKEN_2022_PROGRAM_ID, "confirmed"),
-    ]);
-    const rawAll = [
-      ...(splRes.status === "fulfilled" ? splRes.value : []),
-      ...(t22Res.status === "fulfilled" ? t22Res.value : []),
-    ];
+    const r = await this.call<Array<{ pubkey: string; account: { owner: string; data: [string, string] } }>>(
+      "getProgramAccounts",
+      [
+        programId,
+        {
+          encoding: "base64",
+          commitment: "confirmed",
+          filters: [
+            { dataSize: 224 },
+            { memcmp: { offset: 0, bytes: base58Encode(utf8("AUDRVLT1")) } },
+          ],
+        },
+      ],
+    ).catch(() => []);
+
     const poolAccounts: DiscoveredPoolMint[] = [];
     const seen = new Set<string>([WSOL_MINT]);
     const classicSplSet = new Set<string>([WSOL_MINT]);
 
-    for (const acc of rawAll) {
-      const canonical = associatedTokenAddress(va, acc.mint, acc.tokenProgram).address;
-      if (canonical !== acc.pubkey) continue; // Only canonical Vault custody ATAs
-      poolAccounts.push({
-        mint: acc.mint,
-        tokenProgram: acc.tokenProgram,
-        vaultAta: acc.pubkey,
-        vaultBalance: acc.amount,
-      });
-      seen.add(acc.mint);
-      if (acc.tokenProgram === SPL_TOKEN_PROGRAM_ID) classicSplSet.add(acc.mint);
+    for (const item of r ?? []) {
+      const raw = base64ToBytes(item.account.data[0]);
+      if (raw.length !== 224) continue;
+      const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+      if (dv.getUint32(8, true) !== epoch) continue;
+      const assetKind = raw[20];
+      if (assetKind === 0) continue; // Native SOL already covered
+      const mint = base58Encode(raw.subarray(32, 64));
+      const tokenProgram = base58Encode(raw.subarray(64, 96));
+      const vaultAta = base58Encode(raw.subarray(96, 128));
+      poolAccounts.push({ mint, tokenProgram, vaultAta, vaultBalance: 0n });
+      seen.add(mint);
+      if (tokenProgram === SPL_TOKEN_PROGRAM_ID) classicSplSet.add(mint);
     }
     for (const m of extraMints) {
       if (m && m.length >= 32) seen.add(m);
@@ -1606,4 +1594,4 @@ export class SolanaRpcClient {
   }
 }
 
-export { base58Decode, base58Encode, bytesToHex };
+export { base58Decode, base58Encode };

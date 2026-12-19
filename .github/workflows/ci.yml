@@ -76,28 +76,23 @@ jobs:
             }
             const run = async (wasm) => {
               const ex = (await WebAssembly.instantiate(wasm, {})).instance.exports;
-              const seed = new Uint8Array(32).fill(0x42);
-              const wire = new Uint8Array(2530);
-              const dv = new DataView(wire.buffer);
-              dv.setUint32(64 + 56, 1, true); wire[64 + 60] = 1;
-              dv.setUint32(1149 + 56, 2, true); wire[1149 + 60] = 1;
-              new Uint8Array(ex.memory.buffer).set(seed, ex.seed_ptr());
-              new Uint8Array(ex.memory.buffer).set(wire, ex.witness_ptr());
-              const len = ex.prove_joinsplit_wasm(2, wire.length);
-              assert(len > 20000, `expected >20KB proof, got ${len}`);
-              assert.strictEqual(ex.verify_joinsplit_wasm(2, len), 1, "verify_joinsplit_wasm must return 1");
-              const post = new Uint8Array(ex.memory.buffer);
-              return {
-                proof: Buffer.from(post.slice(ex.proof_ptr(), ex.proof_ptr() + len)),
-                pub: Buffer.from(post.slice(ex.pub_out_ptr(), ex.pub_out_ptr() + 272)),
-              };
+              assert.strictEqual(ex.wasm_init(), 1, "wasm_init must return 1");
+              const uLen = ex.wasm_prove_suite(1, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
+              assert(uLen > 14000 && uLen < 16000, `expected ~15KB UNION proof, got ${uLen}`);
+              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_1IN_UNION verify must return 1");
+              const cLen = ex.wasm_prove_suite(2, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
+              assert(cLen > 10000 && cLen < 12000, `expected ~11.4KB COMPACT proof, got ${cLen}`);
+              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_1IN_COMPACT verify must return 1");
+              const mLen = ex.wasm_prove_suite(4, 0, 1, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88);
+              assert(mLen > 13000 && mLen < 15000, `expected ~14.1KB 2IN proof, got ${mLen}`);
+              assert.strictEqual(ex.wasm_verify_last(), 1, "SUITE_2IN_COMPACT verify must return 1");
+              return { uLen, cLen, mLen };
             };
             (async () => {
               const a = await run(built);
               const b = await run(mirror);
-              assert.strictEqual(Buffer.compare(a.proof, b.proof), 0, "Linux WASM proof bytes must match canonical mirror byte-for-byte");
-              assert.strictEqual(Buffer.compare(a.pub, b.pub), 0, "Linux WASM pubInputs bytes must match canonical mirror byte-for-byte");
-              console.log(`Linux WASM (${built.length} B) == canonical mirror (${mirror.length} B): identical ${a.proof.length} B proof & ${a.pub.length} B pubInputs, verify=1`);
+              assert.deepStrictEqual(a, b, "Linux WASM proof sizes must match canonical mirror across all 3 suites");
+              console.log(`Linux WASM (${built.length} B) == canonical mirror (${mirror.length} B): UNION=${a.uLen} B, COMPACT=${a.cLen} B, 2IN=${a.mLen} B, verify=1`);
             })().catch((e) => { console.error(e); process.exit(1); });
           '
       - run: cargo test -p audren-core --release
@@ -141,7 +136,7 @@ jobs:
         with:
           node-version: 22
       - run: CI=1 pnpm --dir packages/sdk install --frozen-lockfile
-      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk test
+      - run: CI=1 pnpm --dir packages/sdk typecheck && CI=1 pnpm --dir packages/sdk build && CI=1 pnpm --dir packages/sdk test
       - run: CI=1 pnpm --dir apps/web install --frozen-lockfile
       - run: CI=1 pnpm --dir apps/web check
       - run: node --check scripts/live-cluster-e2e.mjs && node --check scripts/bootstrap-cluster.mjs

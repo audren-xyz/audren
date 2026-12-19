@@ -18,72 +18,70 @@ const SNIPPETS: Record<LangId, { label: string; install: string; file: string; c
     install: "pnpm add @audren-xyz/sdk",
     file: "quickstart.ts",
     code: `import {
-  AudrenWallet, CommitmentTree, SW_MODE, WSOL_MINT,
-  decodeDepositMemo, deriveAssetIdKb, digestToBytes, encodeDepositMemo, randomDummyInput, zeroDigestAt,
+  AudrenWallet, RedundantForestClient, SUITE_1IN_UNION, WSOL_MINT,
+  deriveAssetId, hashNoteU64, sealSelfBackupRandom,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 
-// 1. Deterministic wallet from one 32-byte seed (Vault + Spending Cards + X-Wing)
+// 1. Deterministic wallet from one 32-byte seed (Vault + WOTS+ Cards + X-Wing)
 // Ephemeral demo seeds only — never use static or predictable byte arrays for real funds!
-const seed32 = crypto.getRandomValues(new Uint8Array(32));
-const alice = AudrenWallet.fromSeed(seed32);
+const alice = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
-console.log("Shareable address:", alice.view.compactAddress);
+console.log("Shareable address:", alice.fullAddress());
 
-// 2. Build a local Depth-31 commitment tree and prove in zero-setup WASM (0 B proving key)
-const assetId = deriveAssetIdKb(WSOL_MINT);
-const dep = encodeDepositMemo(alice.view.selfSs, new Uint8Array(8), alice.view.spendPk, assetId, 2_000_000_000n);
-const dec = decodeDepositMemo(alice.view.selfSs, alice.view.spendPk, digestToBytes(dep.commitment), dep.memo, [assetId], true)!;
-const tree = new CommitmentTree();
-tree.appendBundle(dep.commitment, zeroDigestAt(0), zeroDigestAt(0));
+// 2. Append a note to the O(1) 889M-note 4-ary forest and prove in zero-setup WASM (0 B proving key)
+const assetId = deriveAssetId(WSOL_MINT);
+const dep = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, 2_000_000_000n, assetId);
+const forest = new RedundantForestClient();
+const pos = forest.append(dep.cm);
 
 // Browser: serve node_modules/@audren-xyz/sdk/wasm/audren_prover.wasm at /wasm/audren_prover.wasm
-// Node.js 22+ ESM:
-//   import { readFileSync } from "node:fs";
-//   const prover = await AudrenWasmProver.fromBytes(
-//     readFileSync(new URL(import.meta.resolve("@audren-xyz/sdk/wasm/audren_prover.wasm")))
-//   );
 const prover = await AudrenWasmProver.fromUrl(\`/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}\`);
-const proof = prover.prove({
-  mode: SW_MODE.SW128_DB,
-  spendSk: alice.spendSk,
-  txAssetId: assetId,
-  cmRoot: tree.root(),
-  inputs: [
-    { eph: dec.eph, amount: dec.amount, blind4: dec.blind4, leafIdx: 0, merkleSiblings: tree.path(0), isDummy: false },
-    randomDummyInput(),
-  ],
-  outputs: [
-    { recipientPk: bob.view.spendPk, amount: 1_250_000_000n, blind: alice.view.spendPk },
-    { recipientPk: alice.view.spendPk, amount: 750_000_000n, blind: bob.view.spendPk },
-    { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-  ],
-  pubOut: 0n,
-  fee: 0n,
-  ctxHash: new Uint8Array(32).fill(7),
+const bobRho = alice.ownerPk; // use fresh CSPRNG rho in production
+const proved = prover.proveSpend({
+  suiteId: SUITE_1IN_UNION,
+  forestRoots: forest.forestRoots(),
+  forestBasePos: forest.forestBasePos(),
+  domainCtx: new Uint8Array(32).fill(7),
+  in1: forest.witnessFor(alice.spendSk, dep.rho, 2_000_000_000n, assetId, pos),
+  chgOwnerPk: alice.ownerPk,
+  chgRho: dep.rho,
+  chgAmount: 750_000_000n,
+  hasChg: true,
+  bobOwnerPk: bob.ownerPk,
+  bobRho,
+  bobAmount: 1_250_000_000n,
+  hasBob: true,
 });
-console.log("Verified locally:", prover.verify(proof.proofBytes, proof.pubInputsBytes, SW_MODE.SW128_DB));`,
+console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFixed(1));`,
   },
   rust: {
     label: "Rust",
-    install: 'audren-client & audren-prover = { git = "https://github.com/audren-xyz/audren.git" }',
+    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
     code: `use audren_client::AudrenWallet;
-use audren_prover::lms::verify_lms_h10;
-use audren_prover::sha256_slices;
+use audren_core::ASSET_KIND_SPL;
+use audren_stark_core::wallet::card_pq::{verify_card_sig, verify_card_reclaim_sig};
 
 fn main() {
     // Example seed only — generate CSPRNG 32-byte seeds for real funds!
-    let master_seed = sha256_slices(&[b"audren/example/rust-quickstart"]);
+    let master_seed = [0x42u8; 32];
     let alice = AudrenWallet::from_seed(master_seed);
-    println!("Compact address: {}", alice.view.compact_address());
+    println!("Full address: {}", alice.full_address());
 
-    // Derive Everyday Spending Card #0 (1,024 one-time RFC 8554 LMS_H10 spends + 2-step recovery)
-    let (card_kp, _rec_close, _rec_sweep, _rec_hash) = alice.derive_spending_card(0);
-    let card_pay_message = sha256_slices(&[b"audren/example/card-pay-msg"]);
-    let randomizer_c32 = [0x42u8; 32];
-    let sig = card_kp.sign(0, &card_pay_message, randomizer_c32).expect("q < 1024");
-    assert!(verify_lms_h10(&card_kp.root(), &card_kp.lms_i, 0, &card_pay_message, &sig));
+    // Derive 1,024-tap tweaked-SHA-256 WOTS+ Spending Card #0 (SPL & Token-2022)
+    let mint = [0x11u8; 32];
+    let reclaim_dest = [0x22u8; 32];
+    let mut card = alice.derive_spending_card(0, ASSET_KIND_SPL, mint, reclaim_dest, 216_000);
+    let (leaf_idx, proof) = card.sign_tap_persisted(
+        &[0x33u8; 32], &[0x44u8; 32], &[0x55u8; 32],
+        5_000_000, 0, 0, 500_000_000, |next| { let _ = next; Ok(()) },
+    ).expect("tap < 1024");
+    assert!(verify_card_sig(&card.card_id, &[0x33u8; 32], &card.root, leaf_idx, 500_000_000, &[0x44u8; 32], &[0x55u8; 32], 5_000_000, 0, 0, &proof));
+
+    // Deterministic stateless 576 B cold-seed reclaim
+    let reclaim_sig = card.sign_reclaim(&[0x33u8; 32], &reclaim_dest);
+    assert!(verify_card_reclaim_sig(&card.card_id, &[0x33u8; 32], &card.recovery_root, &reclaim_dest, &reclaim_sig));
 }`,
   },
   swift: {
@@ -93,19 +91,17 @@ fn main() {
     code: `import AudrenSDK
 
 let wallet = try deriveWalletFromSeed(masterSeed: masterSeedData)
-print("Compact address:", wallet.compactAddress)
+print("Full address:", wallet.fullAddress)
 
-// Sign an instant $5 coffee tap on Everyday Spending Card #0
-let card = try deriveSpendingCardFfi(masterSeed: masterSeedData, cardNonce: 0)
-let sig = try lmsCardSignPay(
-    cardSeed: card.cardSeed,
-    lmsI: card.lmsI,
-    q: 0,
-    cardPdaB58: cardPda,
-    cardAtaB58: srcAta,
-    dstAtaB58: merchantAta,
-    amount: 5_000_000,
-    nonceCOpt: nil
+// Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
+let card = try deriveSpendingCardFfi(
+    masterSeed: masterSeedData, cardNonce: 0, assetKind: 1,
+    mintKey: mintBytes, reclaimDest: reclaimDestBytes, inactivitySlots: 216_000
+)
+let tap = try cardSignPayFfi(
+    cardSeed: card.cardSeed, cardId: card.cardId, leafIdx: 0,
+    cardPda: cardPdaBytes, recipient: merchantAtaBytes, relayer: relayerBytes,
+    amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16Opt: nil
 )`,
   },
   kotlin: {
@@ -115,14 +111,16 @@ let sig = try lmsCardSignPay(
     code: `import xyz.audren.sdk.*
 
 val wallet = deriveWalletFromSeed(masterSeed)
-println("Compact address: \${wallet.compactAddress}")
+println("Full address: \${wallet.fullAddress}")
 
-// Sign an instant $5 coffee tap on Everyday Spending Card #0
-val card = deriveSpendingCardFfi(masterSeed, 0uL)
-val sig = lmsCardSignPay(
-    card.cardSeed, card.lmsI, 0u,
-    cardPda, srcAta, merchantAta,
-    5_000_000uL, null
+// Sign an instant 1-TX WOTS+ tap on Everyday Spending Card #0 (SPL or Token-2022)
+val card = deriveSpendingCardFfi(
+    masterSeed, 0uL, 1u, mintBytes, reclaimDestBytes, 216_000uL
+)
+val tap = cardSignPayFfi(
+    card.cardSeed, card.cardId, 0u,
+    cardPdaBytes, merchantAtaBytes, relayerBytes,
+    5_000_000uL, 0uL, 0u, 500_000_000uL, null
 )`,
   },
   cpi: {
@@ -130,25 +128,26 @@ val sig = lmsCardSignPay(
     install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" } # #![no_std], zero-alloc Pinocchio',
     file: "lib.rs",
     code: `#![no_std]
-use audren_cpi::cpi::cpi_deposit_simple;
+use audren_cpi::cpi::cpi_deposit_spl;
 
-// Deposit directly from your own Solana program into Audren with zero heap allocations
-cpi_deposit_simple(
+// Deposit directly from your own Solana program into Audren's O(1) 889M MASP (<= 1 hash, ~44k-76k CU)
+cpi_deposit_spl(
     audren_program_id,
     depositor,
-    pool,
+    masp_pool,
+    root_history,
+    pool_config,
+    asset_vault,
+    leaf_page,
+    vault_ata,
     src_ata,
     mint,
-    vault_ata,
     token_program,
-    ledger_cur,
-    system_program,
-    None, // Optional separate rent_payer for 0-lamport PDA depositors
-    flags,
-    &stealth_pk_32,
-    &blind4_16,
-    amount,
-    &compact_memo_21,
+    compact_memo_page,
+    gross_amount,
+    &owner_pk_32,
+    &rho_32,
+    Some((&view_tag_3, &self_backup_44)),
     signer_seeds,
 )?;`,
   },
@@ -157,14 +156,14 @@ cpi_deposit_simple(
     install: "Zero Audren SDK & Zero Gateway — standard Solana RPC + published Anchor/Codama IDLs",
     file: "raw-solana.mjs",
     code: `// Talk directly to Audren on Solana with ZERO Audren SDK and ZERO Gateway!
-// Instruction tags (0x01..=0x16), PDA seeds, and account sizes are published in
+// Instruction tags (0x01..=0x12), 17 PDA seeds, and 14 account layouts are published in
 // idl/audren.codama.json, idl/audren.anchor.json, and docs/WIRE_STABILITY.md;
 // canonical byte-field offsets live in crates/audren-core/src/lib.rs.
 
 const PROGRAM_ID = "${AUDREN.programId}";
-const POOL_PDA = "ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a";
+const MASP_POOL_PDA = "${AUDREN.maspPoolPda}";
 
-// 1. Read Pool #0 directly from any standard Solana JSON-RPC endpoint
+// 1. Read Epoch 0 MaspPool directly from any standard Solana JSON-RPC endpoint
 const res = await fetch("https://api.mainnet-beta.solana.com", {
   method: "POST",
   headers: { "content-type": "application/json" },
@@ -172,19 +171,21 @@ const res = await fetch("https://api.mainnet-beta.solana.com", {
     jsonrpc: "2.0",
     id: 1,
     method: "getAccountInfo",
-    params: [POOL_PDA, { encoding: "base64" }],
+    params: [MASP_POOL_PDA, { encoding: "base64" }],
   }),
 });
 const { result } = await res.json();
 const pool = Buffer.from(result.value.data[0], "base64");
-console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRPOOL"
-console.log("Bundles:", pool.readBigUInt64LE(16).toString());
+console.log("Magic:", pool.subarray(0, 8).toString("ascii")); // "AUDRMSP1"
+console.log("Notes:", pool.readUInt32LE(12));
+console.log("Nullifiers:", pool.readUInt32LE(32));
 
-// 2. Encode raw 0x03 OpenPage (kind=0 ledger page, seq=1) with zero external packages:
-const openPageData = Buffer.alloc(6);
-openPageData[0] = 0x03;        // tag: OpenPage
-openPageData[1] = 0x00;        // page_kind: 0 = CompactLedgerPage, 1 = KemPage
-openPageData.writeUInt32LE(1, 2); // page_seq: u32 LE
+// 2. Encode raw 0x0B InitLeafPage (epoch=0, page_id=1) with zero external packages:
+const initLeafData = Buffer.alloc(10);
+initLeafData[0] = 0x0b;           // tag: InitLeafPage
+initLeafData.writeUInt32LE(0, 1); // epoch: u32 LE
+initLeafData.writeUInt32LE(1, 5); // page_id: u32 LE
+initLeafData[9] = bump;           // PDA bump
 
 // Submit with @solana/kit, @solana/web3.js, solana-sdk, or any custom client!`,
   },
@@ -327,8 +328,8 @@ export function DevelopersExperience() {
                 <h3>Codama v1.8 &amp; Anchor v0.31+</h3>
                 <p className={s.cellLead}>
                   Import <code>@audren-xyz/sdk/idl</code> for deterministic, zero-drift Codama and Anchor IDLs covering
-                  all 22 instructions, 9 account types, and 25 error codes, paired with typed Tx v1 (<code>0x81</code>)
-                  builders for every instruction.
+                  all 18 instructions, 14 account types, and 36 error codes, paired with typed Tx v1 (<code>0x81</code>)
+                  and PQ Tx v2 (<code>0x82</code>) builders for every instruction.
                 </p>
               </article>
               <article className={s.ledgerCell}>

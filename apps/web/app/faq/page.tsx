@@ -27,7 +27,7 @@ const FAQ_JSON_LD = {
       name: "Does Audren require a trusted setup ceremony or elliptic-curve spend proofs?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "No. Audren's Shielded Vault uses pure hash-based SmallWood+GKR proofs over KoalaBear Poseidon2 with a 0 B proving key and zero elliptic-curve spend proofs. Everyday Spending Cards use RFC 8554 §5.1 LMS_SHA256_M32_H10 hash-based signatures. First-contact memos use hybrid post-quantum X-Wing (ML-KEM-768 + X25519), and Solana's outer transaction envelope currently uses Ed25519 until L1 enables native PQ signers.",
+        text: "No. Audren's Shielded Vault uses pure hash-based 100% Perfect-ZK SmallWood+GKR proofs over official Plonky3 Poseidon2-KoalaBear-t32 with a 0 B proving key and zero elliptic-curve spend proofs. Everyday Spending Cards use 1,024-tap tweaked-SHA-256 WOTS+ hash-based signatures (supporting both Classic SPL and Token-2022). First-contact memos use hybrid post-quantum X-Wing (ML-KEM-768 + X25519), and Solana's outer transaction envelope transitions to ML-DSA-44 under SIMD-0759.",
       },
     },
     {
@@ -51,7 +51,7 @@ const FAQ_JSON_LD = {
       name: "How do Proof Permissions work without sharing a viewing key?",
       acceptedAnswer: {
         "@type": "Answer",
-        text: "Proof Permissions separate snapshot time, proof expiration, and permission duration across 10 modes (one-time, expiring, scheduled, historical, recurring, limited uses, recipient-specific, purpose-specific, revocable, and ongoing). Each check generates a fresh SmallWood+GKR proof with zero Solana transactions and can be verified directly against Solana PoolState and SysvarClock via RPC with zero Gateway.",
+        text: "Proof Permissions separate snapshot time, proof expiration, and permission duration across 10 modes (one-time, expiring, scheduled, historical, recurring, limited uses, recipient-specific, purpose-specific, revocable, and ongoing). Each check generates a fresh SmallWood+GKR proof with zero Solana transactions and can be verified directly against Solana MaspPool, ImtShard, and SysvarClock via RPC with zero Gateway.",
       },
     },
   ],

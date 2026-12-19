@@ -54,7 +54,7 @@ function buildRows(pricing: LivePricingSnapshot | null) {
       audren: {
         label: "Yes (hash-based proofs)",
         tone: "hidden" as const,
-        note: "SmallWood+GKR & RFC 8554 LMS_H10 use 0 curves; outer Solana tx envelope still uses Ed25519 until Solana activates native PQ signers",
+        note: "SmallWood+GKR (Plonky3 Poseidon2-KB-t32) & WOTS+ Spending Cards use 0 curves; outer Solana tx envelope transitions to ML-DSA-44 under SIMD-0759",
       },
     },
     {
@@ -67,7 +67,7 @@ function buildRows(pricing: LivePricingSnapshot | null) {
         note: "Groth16 JoinSplit circuits typically require a multi-party ceremony and ~8–16 MB proving-key download",
       },
       starkOnly: { label: "Yes (0 B key)", tone: "hidden" as const, note: "Transparent hash-based setup" },
-      audren: { label: "Yes (0 B key)", tone: "hidden" as const, note: "421 KB integrity-checked WASM prover; 0 B proving key" },
+      audren: { label: "Yes (0 B key)", tone: "hidden" as const, note: "617 KiB integrity-checked WASM prover; 0 B proving key; 11.4–15.0 KB proofs" },
     },
     {
       feature: "Atomic Solana DeFi swaps & lending",
@@ -80,9 +80,9 @@ function buildRows(pricing: LivePricingSnapshot | null) {
         note: "e.g. Aspis devnet STARK verifier measured 1.15M CU / 1.4M cap on Dec 10, 2026",
       },
       audren: {
-        label: "Yes (16 escrows · SDK/CPI)",
+        label: "Yes (Zero-Dust Escrow · ~1.33M CU free)",
         tone: "hidden" as const,
-        note: "~80% CU free on 0x0A ExecViaEscrow (~92% on 0x14 CardSwap); trade pair/amounts public, subject to timing/amount side channels",
+        note: "0x05 ExecViaEscrowMasp & 2-TX Heavy-DeFi Ticket (0x0D/0x0E, ~1.33M CU free) + 0x12 CardSwap (~1.34M CU free); trade pair/amounts public, subject to timing side channels",
       },
     },
     {
@@ -92,9 +92,9 @@ function buildRows(pricing: LivePricingSnapshot | null) {
       curvePool: { label: "Often uses indexer", tone: "partial" as const, note: "Large history scans without compact pages" },
       starkOnly: { label: "Often uses indexer", tone: "partial" as const, note: "Large proof/state scans" },
       audren: {
-        label: "Yes (direct RPC reads)",
+        label: "Yes (100% pure gMA RPC)",
         tone: "hidden" as const,
-        note: "Seed restores balances via 10 KB pages + 24-bit tags (zero tx fee; bandwidth grows with history); backup preserves outgoing channels & Card counters",
+        note: "Seed restores Forest + all 256 IMT shards via LeafPage, NullifierPage & 44 B memos (zero indexer); backup preserves outgoing contact channels & Card counters",
       },
     },
     {
@@ -106,7 +106,7 @@ function buildRows(pricing: LivePricingSnapshot | null) {
       audren: {
         label: "First-class (10 modes)",
         tone: "hidden" as const,
-        note: "Scoped, expiring, revocable · verified directly against Solana PoolState + SysvarClock (0 tx, 0 Gateway)",
+        note: "Scoped, expiring, revocable · verified directly against Solana MaspPool, ImtShard & SysvarClock (0 tx, 0 Gateway)",
       },
     },
   ] as const;
@@ -237,7 +237,7 @@ export function CompareExperience() {
                 <h3>OTC desks, gated venues &amp; scoped compliance</h3>
                 <p className={s.cellLead}>
                   Control who can verify your balance, how often (once, daily, scheduled, or until revoked), and how
-                  long each proof stays valid—checked directly against Solana PoolState and SysvarClock with zero
+                  long each proof stays valid—checked directly against Solana MaspPool, ImtShard, and SysvarClock with zero
                   Gateway and without sharing a permanent viewing key.
                 </p>
               </article>

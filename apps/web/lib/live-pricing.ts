@@ -10,8 +10,7 @@ export interface LiveOperationQuote {
   feeDenomination: string;
   totalFeeAtomic: string;
   baseFeeLamports: string;
-  amortizedLedgerRentLamports: string;
-  amortizedKemRentLamports: string;
+  amortizedPageRentLamports: string;
   ataCreationRentLamports: string;
   quotedLamportsTotal: string;
   pricingMode: "cost-recovery" | "subsidized";
@@ -36,7 +35,7 @@ export interface LivePricingSnapshot {
   error?: string;
 }
 
-const SESSION_CACHE_PREFIX = "audren_live_pricing_v1:";
+const SESSION_CACHE_PREFIX = "audren_live_pricing_v2:";
 const MIN_FRESH_MARGIN_MS = 5_000;
 const MAX_CACHE_AGE_MS = 55_000;
 
@@ -97,11 +96,10 @@ function normalizeQuote(
     operation,
     feeMint: q.feeMint,
     mintDecimals: q.mintDecimals ?? 6,
-    feeDenomination: q.feeDenomination ?? "micro-usdc",
+    feeDenomination: q.feeDenomination ?? "atomic",
     totalFeeAtomic: q.totalFeeAtomic,
     baseFeeLamports: q.baseFeeLamports,
-    amortizedLedgerRentLamports: q.amortizedLedgerRentLamports,
-    amortizedKemRentLamports: q.amortizedKemRentLamports,
+    amortizedPageRentLamports: q.amortizedPageRentLamports ?? "0",
     ataCreationRentLamports: q.ataCreationRentLamports ?? "0",
     quotedLamportsTotal: q.quotedLamportsTotal ?? q.baseFeeLamports,
     pricingMode: effectivePricingMode,
@@ -164,11 +162,6 @@ export interface PaymentExampleArithmetic {
   summaryLine: string;
 }
 
-/**
- * Computes exact micro-USDC integer arithmetic for the 800 USDC -> 420 USDC payment walkthrough.
- * Guarantees `startAtomic === recipientAtomic + feeAtomic + remainingAtomic` with zero rounding drift.
- * When no live Gateway quote is available, explicitly labels the example as Sponsored (0 fee).
- */
 export function computePaymentExampleArithmetic(params: {
   startUsdc?: number;
   recipientUsdc?: number;
@@ -264,9 +257,9 @@ export async function fetchLiveGatewayPricing(opts?: {
       const [cardPayRaw, exitRaw, repeatRaw, firstRaw, swapRaw] = await Promise.all([
         postQuote({ operation: "card_pay", mint }),
         postQuote({ operation: "exit", mint }),
-        postQuote({ operation: "transact", mint, kemCount: 0, nOut: 2 }),
-        postQuote({ operation: "transact", mint, kemCount: 1, nOut: 2 }),
-        postQuote({ operation: "swap", mint }),
+        postQuote({ operation: "spend", mint, hasXwing: false, hasCompactMemo: true }),
+        postQuote({ operation: "spend", mint, hasXwing: true, hasCompactMemo: true }),
+        postQuote({ operation: "defi", mint }),
       ]);
 
       const cardPayUsdc = normalizeQuote("card_pay", cardPayRaw);

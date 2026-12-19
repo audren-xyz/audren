@@ -5,10 +5,10 @@ import { AUDREN } from "@/lib/protocol";
 export const metadata = buildPageMetadata({
   title: "Protocol Architecture",
   description:
-    "Complete technical specification of Audren: SmallWood+GKR post-quantum spend proofs (0 B setup), Depth-31 commitment tree, Depth-30 SHA-256 IMT, RFC 8554 LMS_H10 Spending Cards, all 9 account layouts, and all 22 instructions (0x01–0x16).",
+    "Complete technical specification of Audren: 100% Perfect-ZK SmallWood+GKR spend proofs over Plonky3 Poseidon2-KoalaBear-t32 (0 B setup), O(1) 889M-note MASP forest, 256-shard Depth-30 IMT + NullifierPage, tweaked-SHA-256 WOTS+ Spending Cards, all 14 account layouts, and all 18 instructions (0x01–0x12).",
   path: "/architecture/",
   ogType: "article",
-  keywords: ["Audren architecture", "Depth-31 Merkle tree", "Depth-30 IMT", "Solana sBPFv3", "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De"],
+  keywords: ["Audren architecture", "O(1) MASP forest", "Depth-30 IMT", "Solana sBPFv3", "AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De"],
 });
 
 const ARCHITECTURE_JSON_LD = {
@@ -16,7 +16,7 @@ const ARCHITECTURE_JSON_LD = {
   "@type": "TechArticle",
   headline: "Audren Protocol Architecture & On-Chain Specification (v1.0.0)",
   description:
-    "Technical specification of Audren on Solana: SmallWood+GKR spend proofs, Depth-31 commitment tree, Depth-30 SHA-256 IMT, RFC 8554 LMS_H10 Spending Cards, 16-shard DeFi escrow, and all 22 instructions.",
+    "Technical specification of Audren on Solana: SmallWood+GKR spend proofs, O(1) 889M-note MASP forest, 256-shard Depth-30 IMT, tweaked-SHA-256 WOTS+ Spending Cards, zero-dust DeFi escrow, and all 18 instructions.",
   url: `${SITE_URL}/architecture/`,
   version: AUDREN.version,
   license: "https://www.apache.org/licenses/LICENSE-2.0",
@@ -24,8 +24,8 @@ const ARCHITECTURE_JSON_LD = {
   publisher: { "@id": `${SITE_URL}/#organization` },
   about: [
     "SmallWood+GKR",
-    "KoalaBear Poseidon2",
-    "RFC 8554 LMS_SHA256_M32_H10",
+    "Plonky3 Poseidon2-KoalaBear-t32",
+    "Tweaked-SHA-256 WOTS+ Spending Card",
     "IETF X-Wing KEM",
     "Solana sBPFv3",
   ],

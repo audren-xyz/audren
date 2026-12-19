@@ -19,7 +19,7 @@ export const BASE_KEYWORDS: string[] = [
   "hash-based zero-knowledge proofs",
   "KoalaBear Poseidon2",
   "Everyday Spending Card",
-  "RFC 8554 LMS",
+  "WOTS+ post-quantum signatures",
   "X-Wing KEM",
   "Proof Permissions",
   "proof of holdings",

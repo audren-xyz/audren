@@ -2,7 +2,7 @@
 """Deterministic Codama v1.8.0 & Anchor v0.31+ IDL generator for Audren (PROTOCOL_VERSION = 1).
 
 Single source of truth: parses `crates/audren-core/src/lib.rs` directly so instruction tags
-(`0x01..=0x16`), error codes (`7000..=7047`), PDA seeds (`audren_*`), and account magics
+(`0x01..=0x12`), error codes (`7101..=7144`), PDA seeds (`audren_*`), and account magics
 (`AUDR*`) can never drift from the on-chain sBPFv3 binary.
 """
 
@@ -17,6 +17,7 @@ CORE_RS = ROOT / "crates" / "audren-core" / "src" / "lib.rs"
 OUT_CODAMA = ROOT / "idl" / "audren.codama.json"
 OUT_ANCHOR = ROOT / "idl" / "audren.anchor.json"
 
+
 def parse_core_ssot():
     src = CORE_RS.read_text(encoding="utf-8")
 
@@ -24,247 +25,241 @@ def parse_core_ssot():
     assert m_pid, "DEFAULT_PROGRAM_ID_STR not found in audren-core"
     canonical_pid = m_pid.group(1)
 
-    # Parse IxTag enum
     ix_block = re.search(r"pub enum IxTag\s*\{([^}]+)\}", src, re.S)
     assert ix_block, "IxTag enum not found in audren-core"
     ixs: list[tuple[str, int]] = []
     for name, val in re.findall(r"([A-Za-z0-9_]+)\s*=\s*(0x[0-9A-Fa-f]+)", ix_block.group(1)):
         ixs.append((name, int(val, 16)))
 
-    # Parse AudrenError enum
     err_block = re.search(r"pub enum AudrenError\s*\{([^}]+)\}", src, re.S)
     assert err_block, "AudrenError enum not found in audren-core"
     errs: list[tuple[str, int]] = []
     for name, val in re.findall(r"([A-Za-z0-9_]+)\s*=\s*(\d+)", err_block.group(1)):
         errs.append((name, int(val)))
 
-    # Parse SEED_*, MAGIC_*, JUPITER_CPI_EXCLUDED_DEXES, and timing constants
     seeds = dict(re.findall(r'pub const (SEED_[A-Z0-9_]+):\s*&\[u8\]\s*=\s*b"([^"]+)"', src))
     magics = dict(re.findall(r'pub const (MAGIC_[A-Z0-9_]+):\s*\[u8;\s*8\]\s*=\s*\*b"([^"]+)"', src))
-    m_tk = re.search(r"pub const TICKET_EXPIRY_SLOTS:\s*u64\s*=\s*(\d+);", src)
-    m_gw = re.search(r"pub const VAULT_GUARD_WINDOW_SLOTS:\s*u64\s*=\s*(\d+);", src)
     m_jup = re.search(r"pub const JUPITER_CPI_EXCLUDED_DEXES:\s*&\[&str\]\s*=\s*&\[([^\]]+)\];", src, re.S)
-    assert m_tk and m_gw and m_jup, "Timing or Jupiter constants not found in audren-core"
+    assert m_jup, "JUPITER_CPI_EXCLUDED_DEXES not found in audren-core"
     jup_dexes = re.findall(r'"([^"]+)"', m_jup.group(1))
-    return canonical_pid, ixs, errs, seeds, magics, int(m_tk.group(1)), int(m_gw.group(1)), jup_dexes
+    return canonical_pid, ixs, errs, seeds, magics, jup_dexes
 
 
 IX_SPECS: dict[str, dict] = {
-    "InitPool": {
-        "docs": "Initialize singleton PoolState (8,384 B, TREE_DEPTH=31, IMT_DEPTH=30, zero-crank).",
-        "accounts": [("authority", True, True), ("pool", False, True), ("systemProgram", False, False)],
-        "args": [],
-    },
-    "Deposit": {
-        "docs": "1-TX shielded deposit (classic SPL, native SOL, or Token-2022 TransferChecked+Hook) appending 54 B record to CompactLedgerPage. Raw trailing bytes carry optional dynMask(8) if DYNAMIC_MEMO and optional xwingCt(1120) if HAS_KEM (use @audren-xyz/sdk builders; raw trailing sections are unprefixed, not Borsh Vec<u8>).",
+    "InitMaspEpoch": {
+        "docs": "Initialize an 889,192,448-note O(1) Redundant-Forest MASP epoch (`MaspPool` 8,432 B + Dual-Ring `RootHistory` 10,048 B + `PoolConfig` 256 B). Epoch 0 requires ProgramData upgrade authority; Epoch N > 0 chains from Epoch N-1 PoolConfig.authority.",
         "accounts": [
-            ("depositor", True, True), ("pool", False, True), ("srcAtaOrSys", False, True),
-            ("mint", False, False), ("vaultAta", False, True), ("tokenProgram", False, False),
-            ("ledgerPageCur", False, True), ("systemProgram", False, False),
+            ("authority", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("systemProgram", False, False), ("authGate", False, False),
         ],
         "args": [
-            ("flags", "u8"), ("stealthPk", {"array": ["u8", 32]}),
-            ("blind4", {"array": ["u8", 16]}), ("amount", "u64"),
-            ("memo21", {"array": ["u8", 21]}), ("optionalRawTail", "bytes"),
+            ("epoch", "u32"), ("poolBump", "u8"), ("histBump", "u8"), ("cfgBump", "u8"),
+            ("allowCompactSuite", "u8"), ("timelockDelaySlots", "u64"), ("guardian", {"array": ["u8", 32]}),
         ],
     },
-    "OpenPage": {
-        "docs": "Permissionless page pre-opener unlocked at >=75% page occupancy so rollover never spikes user rent.",
+    "RegisterAssetVault": {
+        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
         "accounts": [
-            ("payer", True, True), ("pool", False, False), ("curPage", False, False),
-            ("nextPage", False, True), ("systemProgram", False, False),
-        ],
-        "args": [("pageKind", "u8"), ("targetSeq", "u32")],
-    },
-    "InitOrResetBuf": {
-        "docs": "Reset or initialize a reusable pooled 36 KB ProofBuffer (0 B ongoing rent) with optional fused chunk0.",
-        "accounts": [("owner", True, True), ("proofBuffer", False, True)],
-        "args": [("totalLen", "u32"), ("sessionId", "u32"), ("chunkIdx", "u8"), ("chunk0", "bytes")],
-    },
-    "WriteChunk": {
-        "docs": "Upload a chunk of a SmallWood+GKR proof (+ optional X-Wing CTs) into a pooled ProofBuffer.",
-        "accounts": [("owner", True, True), ("proofBuffer", False, True)],
-        "args": [("sessionId", "u32"), ("chunkIdx", "u8"), ("offset", "u32"), ("chunk", "bytes")],
-    },
-    "InitCommittedBuf": {
-        "docs": "Initialize a parallel out-of-order CommittedProofBuffer bound to SHA-256 chunk hashes (`totalLen(4) | nChunks(1) | hashes(n*32) | raw chunk0`).",
-        "accounts": [("owner", True, True), ("committedBuffer", False, True)],
-        "args": [("totalLen", "u32"), ("chunkCount", "u8"), ("chunkHashesAndChunk0", "bytes")],
-    },
-    "WriteCommittedChunk": {
-        "docs": "Upload any chunk in parallel verified against its precommitted SHA-256 digest (raw unprefixed bytes).",
-        "accounts": [("owner", True, True), ("committedBuffer", False, True)],
-        "args": [("chunkIndex", "u8"), ("offset", "u32"), ("chunk", "bytes")],
-    },
-    "VerifyAndMintTicket": {
-        "docs": "Fused tail-chunk + SmallWood+GKR (TREE_DEPTH=31) verification minting a short-lived VerifiedTicket PDA (~1.07M CU). Raw trailing bytes carry optional auxLen(u16 if VERIFY_FLAG_HAS_AUX) followed by optional tailOff(u32)+tail.",
-        "accounts": [
-            ("owner", True, True), ("proofBuffer", False, True),
-            ("ticket", False, True), ("systemProgram", False, False),
+            ("payerOrAuthority", True, True), ("maspPool", False, False), ("poolConfig", False, False),
+            ("assetVault", False, True), ("vaultAuth", False, True), ("systemProgram", False, False),
         ],
         "args": [
-            ("modeFlags", "u8"), ("nonce", "u64"), ("ticketBump", "u8"),
-            ("authExec", {"array": ["u8", 32]}), ("pubInputs", {"array": ["u8", 272]}),
-            ("optionalAuxAndTail", "bytes"),
+            ("epoch", "u32"), ("assetKind", "u8"), ("vaultBump", "u8"), ("vaBump", "u8"),
+            ("vataBump", "u8"), ("guardEnabled", "u8"), ("allowFreezable", "u8"),
+            ("minDeposit", "u64"), ("guardMaxOutflow", "u64"), ("guardMaxSingle", "u64"), ("guardWindowSlots", "u64"),
         ],
     },
-    "Transact": {
-        "docs": "Settle a VerifiedTicket private transfer: Depth-30 IMT nullifier updates, Depth-31 CM append, CompactLedgerPage + optional KemPage. Memos slice is exact `nOut * 13` raw bytes followed by 2 * 1,040 B IMT witnesses.",
+    "DepositMasp": {
+        "docs": "1-TX O(1) <=1-hash shielded deposit (Native SOL, SPL, or Token-2022 with exact post-fee net credit, full 64-bit u64 amounts). Appends commitment to sequential `LeafPage` and optional 44 B SelfBackup (`CompactMemoPage`) / 1,155 B Hybrid X-Wing stealth mail (`CiphertextPage`).",
         "accounts": [
-            ("executor", True, True), ("pool", False, True), ("ticket", False, True),
-            ("ticketOwner", False, True), ("ledgerPageCur", False, True), ("systemProgram", False, False),
+            ("depositor", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("assetVault", False, True), ("vaultAuth", False, True),
+            ("systemProgram", False, False), ("leafPage", False, True),
         ],
         "args": [
-            ("nOut", "u8"), ("nKem", "u8"), ("flags", "u8"),
-            ("memosAndImtWitnesses", "bytes"),
+            ("flags", "u8"), ("grossAmount", "u64"), ("ownerPk", {"array": ["u8", 32]}),
+            ("rho", {"array": ["u8", 32]}), ("optionalMemos", "bytes"),
         ],
     },
-    "ExecViaEscrow": {
-        "docs": "16-shard DeFi CPI router execution with ~80% CU left for Jupiter/Kamino, supporting all 7 escrow modes + gMA ledger output. Conditional accounts precede routerProgram in exact order: optional ledgerPageNext (flags2 NEXT_LEDGER), optional proofBuffer + kemPageCur + optional kemPageNext (flags OUT_KEM_CAPSULE / flags2 NEXT_KEM), optional inHookAccounts (inHookCount), optional outHookAccounts (outHookCount), followed by routerProgram and >=1 remaining routerAccounts (program minimum 22 accounts total). routerIxLen(u16) precedes raw routerIxData.",
+    "SpendMasp": {
+        "docs": "Unified 1-in/2-out (SUITE_1IN_UNION zero-conjecture default or opt-in SUITE_1IN_COMPACT) & 2-in/2-out (SUITE_2IN_COMPACT) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent) and Dual-Ring RootHistory unwind.",
         "accounts": [
-            ("executor", True, True), ("pool", False, True), ("ticket", False, True),
-            ("ticketOwner", False, True), ("vaultAuth", False, False), ("escrow", False, True),
-            ("vaultIn", False, True), ("escrowIn", False, True), ("mintIn", False, False),
-            ("tokenProgIn", False, False), ("vaultOutOrDst", False, True), ("escrowOut", False, True),
-            ("mintOut", False, False), ("tokenProgOut", False, False), ("feeAta", False, True),
-            ("guardIn", False, True), ("unwrapPda", False, True), ("solSink", False, True),
-            ("ledgerPageCur", False, True), ("systemProgram", False, False), ("routerProgram", False, False),
+            ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
         ],
         "args": [
-            ("shard", "u8"), ("escrowBump", "u8"), ("flags", "u8"), ("flags2", "u8"),
-            ("inHookCount", "u8"), ("outHookCount", "u8"), ("header183", {"array": ["u8", 183]}),
-            ("imtWitness0", {"array": ["u8", 1040]}), ("imtWitness1", {"array": ["u8", 1040]}),
-            ("routerIxLen", "u16"), ("routerIxData", "bytes"),
+            ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("proofInlineLen", "u16"),
+            ("nf1", {"array": ["u8", 32]}), ("imtWit1Len", "u16"), ("variablePayload", "bytes"),
         ],
     },
-    "Exit": {
-        "docs": "Fused SmallWood+GKR verify + Depth-30 IMT + VaultGuard + SPL/Native-SOL Unwrap/Token-2022 Hook withdrawal with optional Gateway fee (`EXIT_FLAG_HAS_FEE=0x08`). Raw trailing bytes carry optional tailOff(u32)+tail.",
+    "ExecViaEscrowMasp": {
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, and mandatory ephemeral dynamic cold-recovery memos.",
         "accounts": [
-            ("payer", True, True), ("pool", False, True), ("proofBuffer", False, True),
-            ("vaultAuth", False, False), ("vaultAta", False, True), ("mint", False, False),
-            ("destination", False, True), ("tokenProgram", False, False), ("vaultGuard", False, True),
-            ("ledgerPageCur", False, True), ("systemProgram", False, False),
+            ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
+            ("srcVault", False, True), ("srcVaultAuth", False, False), ("srcVaultAta", False, True),
+            ("srcMint", False, False), ("srcTokenProg", False, False), ("escrowAuth", False, False),
+            ("escrowSrcAta", False, True), ("escrowDstAta", False, True), ("dstMint", False, False),
+            ("dstTokenProg", False, False), ("routerProgram", False, False),
         ],
         "args": [
-            ("modeFlags", "u8"), ("pubInputs", {"array": ["u8", 272]}),
-            ("imtWitness0", {"array": ["u8", 1040]}), ("imtWitness1", {"array": ["u8", 1040]}),
-            ("optionalTailOffAndBytes", "bytes"),
+            ("suiteId", "u8"), ("flags", "u8"), ("reserved", "u8"), ("escrowBump", "u8"),
+            ("nRouter", "u8"), ("swapInAmount", "u64"), ("relayerFee", "u64"), ("minOut", "u64"),
+            ("routerIxLen", "u16"), ("proofInlineLen", "u16"), ("targetSeq", "u32"),
+            ("nf1", {"array": ["u8", 32]}), ("imtWit1Len", "u16"), ("variablePayload", "bytes"),
         ],
+    },
+    "RegisterStealthDir": {
+        "docs": "Register or rotate a static 1,296 B Hybrid X-Wing (ML-KEM-768 + X25519) stealth directory PDA for compact `aud1...` addresses.",
+        "accounts": [("owner", True, True), ("stealthDir", False, True), ("systemProgram", False, False)],
+        "args": [
+            ("kemMode", "u8"), ("bump", "u8"),
+            ("ownerPk", {"array": ["u8", 32]}), ("xwingPk", {"array": ["u8", 1216]}),
+        ],
+    },
+    "InitCiphertextPage": {
+        "docs": "Idempotently initialize sequential 9,600 B `CiphertextPage` PDA (`page_id <= active_ct_page + 2`) storing 1,155 B Hybrid X-Wing first-contact stealth mails.",
+        "accounts": [
+            ("payer", True, True), ("poolConfig", False, False),
+            ("ctPage", False, True), ("systemProgram", False, False),
+        ],
+        "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
+    },
+    "InitCompactMemoPage": {
+        "docs": "Idempotently initialize sequential 8,256 B `CompactMemoPage` PDA (`page_id <= active_memo_page + 2`, 128 × 44 B encrypted SelfBackup / ContactChannel / DeFi dynamic memos + 24-bit view tags).",
+        "accounts": [
+            ("payer", True, True), ("poolConfig", False, False),
+            ("memoPage", False, True), ("systemProgram", False, False),
+        ],
+        "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
+    },
+    "WriteProofChunk": {
+        "docs": "Upload <= 10,240 B chunk of a SmallWood+GKR proof into an authority-scoped `ProofBuf` PDA (auto-resized up to 32 KiB; automatically closed on Spend/Exec/OpenDefi for 100% rent refund).",
+        "accounts": [("authority", True, True), ("proofBuf", False, True), ("systemProgram", False, False)],
+        "args": [("nonce", "u64"), ("bump", "u8"), ("offset", "u16"), ("totalLen", "u16"), ("chunk", "bytes")],
     },
     "CloseProofBuf": {
-        "docs": "Reclaim 100% rent from an idle ProofBuffer or CommittedProofBuffer directly back to owner.",
-        "accounts": [("owner", True, True), ("proofBuffer", False, True)],
+        "docs": "Reclaim 100% rent from an unused `ProofBuf` PDA directly back to its authority.",
+        "accounts": [("authority", True, True), ("proofBuf", False, True)],
         "args": [],
     },
-    "CloseTicket": {
-        "docs": "Reclaim rent from an unconsumed or expired VerifiedTicket PDA.",
-        "accounts": [("caller", True, True), ("ticket", False, True), ("ticketOwner", False, True)],
-        "args": [],
+    "InitLeafPage": {
+        "docs": "Idempotently initialize sequential 8,256 B `LeafPage` PDA storing 256 canonical 32 B note commitments for zero-indexer `getMultipleAccounts` reconstruction.",
+        "accounts": [("payer", True, True), ("leafPage", False, True), ("systemProgram", False, False)],
+        "args": [("epoch", "u32"), ("pageId", "u32"), ("bump", "u8")],
     },
-    "RegisterKemKey": {
-        "docs": "Idempotently anchor a 1,216 B X-Wing public key on-chain for compact aud1... addresses.",
-        "accounts": [("payer", True, True), ("kemKeyRegistry", False, True), ("systemProgram", False, False)],
-        "args": [("xwingPk", {"array": ["u8", 1216]})],
-    },
-    "InitVaultGuard": {
-        "docs": "Authority-gated initialization of per-mint VaultGuard withdrawal circuit-breaker limits.",
-        "accounts": [
-            ("authority", True, True), ("pool", False, True),
-            ("vaultGuard", False, True), ("systemProgram", False, False),
-        ],
-        "args": [("mint", "pubkey"), ("maxSingleTx", "u64"), ("windowCap", "u64"), ("guardBump", "u8")],
-    },
-    "SetPaused": {
-        "docs": "Escalation-only pause (OPEN=0 -> PAUSE_SOFT=1 -> PAUSE_HARD_FREEZE=2) or authority timelocked unpause.",
-        "accounts": [("signer", True, True), ("pool", False, True)],
-        "args": [("newState", "u8")],
-    },
-    "UpdatePool": {
-        "docs": "2-step authority transfer (auto-revoking guardian), guardian management, VaultGuard adjustment (action 5 appends writable vaultGuard account at index 2), selective timelock, or guarded renounce.",
-        "accounts": [("signer", True, True), ("pool", False, True)],
-        "args": [("action", "u8"), ("payload", "bytes")],
-    },
-    "InitCard": {
-        "docs": "Create a 128 B Everyday Spending Card PDA bound to an RFC 8554 LMS_H10 root and 2-step emergency recovery hash.",
-        "accounts": [("payer", True, True), ("cardState", False, True), ("systemProgram", False, False)],
+    "InitSpendingCard": {
+        "docs": "Initialize a 288 B 1,024-tap tweaked-SHA-256 WOTS+ Spending Card PDA (`[\"audren_crd\", card_id, config_hash]`) with deterministic cold-seed recovery key and atomic canonical `cardAta` PDA creation.",
+        "accounts": [("payer", True, True), ("cardPda", False, True), ("systemProgram", False, False)],
         "args": [
-            ("lmsRoot", {"array": ["u8", 32]}),
-            ("lmsI", {"array": ["u8", 16]}),
-            ("recoveryHash", {"array": ["u8", 32]}),
+            ("assetKind", "u8"), ("cardBump", "u8"), ("allowFreezable", "u8"), ("cardAtaBump", "u8"),
+            ("cardId", {"array": ["u8", 32]}), ("wotsRoot", {"array": ["u8", 32]}),
+            ("recoveryRoot", {"array": ["u8", 32]}), ("reclaimDest", {"array": ["u8", 32]}),
+            ("inactivitySlots", "u64"),
         ],
+    },
+    "OpenDefiEscrow": {
+        "docs": "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle.",
+        "accounts": [
+            ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
+            ("ticketPda", False, True), ("srcVault", False, True), ("srcVaultAuth", False, False),
+            ("srcVaultAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
+            ("escrowAuth", False, False), ("escrowSrcAta", False, True), ("escrowDstAta", False, False),
+            ("dstVault", False, False),
+        ],
+        "args": [
+            ("suiteId", "u8"), ("flags", "u8"), ("ticketBump", "u8"), ("escrowBump", "u8"),
+            ("nRouter", "u8"), ("targetSeq", "u32"), ("swapInAmount", "u64"), ("relayerFee", "u64"),
+            ("minOut", "u64"), ("expirySlot", "u64"), ("proofInlineLen", "u16"), ("imtWit1Len", "u16"),
+            ("nf1", {"array": ["u8", 32]}), ("routerProg", {"array": ["u8", 32]}),
+            ("routerIxHash", {"array": ["u8", 32]}), ("routerAccsHash", {"array": ["u8", 32]}),
+            ("defiRecBundle", {"array": ["u8", 146]}), ("variablePayload", "bytes"),
+        ],
+    },
+    "SettleDefiEscrow": {
+        "docs": "TX 2 of permissionless 2-TX Heavy-DeFi Ticket (ZERO ZK, ~67k CU overhead leaving >1.33M CU free for Jupiter/Kamino!): mode=0 executes bound router swap (`<= 64` accounts) and shields output + refund with dynamic cold memos; mode=1 executes permissionless timeout refund after expiry.",
+        "accounts": [
+            ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
+            ("poolConfig", False, True), ("ticketPda", False, True), ("srcVault", False, True),
+            ("srcVaultAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
+            ("escrowAuth", False, False), ("escrowSrcAta", False, True), ("escrowDstAta", False, True),
+            ("dstVault", False, True), ("dstVaultAta", False, True), ("dstMint", False, False),
+            ("dstTokenProg", False, False), ("leafPage1", False, True), ("memoPage1", False, True),
+        ],
+        "args": [("mode", "u8"), ("optionalFlagsAndRouterIx", "bytes")],
     },
     "CardPay": {
-        "docs": "1-TX post-quantum everyday SPL payment verified with RFC 8554 §5.1 LMS_SHA256_M32_H10 (89k–114k CU, 0 B LedgerPage).",
-        "accounts": [
-            ("payer", True, True), ("cardState", False, True), ("cardAta", False, True),
-            ("dstAta", False, True), ("tokenProgram", False, False),
+        "docs": "1-TX (~1.3 KB wire, ~48–57k CU, $0 per-tap nullifier rent) post-quantum WOTS+ Spending Card payment with monotonic skip-forward (`next_tap <= leaf_idx < 1024`), slot expiry, and optional permanent 16 B tombstone closure.",
+        "accounts": [("payer", True, True), ("cardPda", False, True), ("recipientOrCardAta", False, True)],
+        "args": [
+            ("flags", "u8"), ("leafIdx", "u16"), ("amount", "u64"), ("fee", "u64"),
+            ("expirySlot", "u64"), ("proof", {"array": ["u8", 896]}),
         ],
-        "args": [("q", "u32"), ("amount", "u64"), ("lmsSig", {"array": ["u8", 2496]})],
+    },
+    "AdminControl": {
+        "docs": "Timelocked governance & emergency pause control: action 0 instant pause/tighten (guardian capped at PAUSE_SOFT preserving full public exits); action 1 schedule timelock; action 2 execute within [eta, eta+24h]; action 3 accept 2-step authority; action 4 authority-only cancel.",
+        "accounts": [("signer", True, True), ("poolConfig", False, True)],
+        "args": [("action", "u8"), ("epoch", "u32"), ("payload", "bytes")],
+    },
+    "CardReclaim": {
+        "docs": "Lost-phone Spending Card recovery sweeping 100% strictly to immutable `card.reclaim_dest` and writing permanent 16 B `AUDRCDCL` tombstone: mode=0 instant deterministic stateless 576 B cold-seed WOTS+ reclaim; mode=1 permissionless inactivity timeout reclaim.",
+        "accounts": [("payer", True, True), ("cardPda", False, True), ("destOrCardAta", False, True)],
+        "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
     "CardSwap": {
-        "docs": "1-TX post-quantum DeFi CPI swap from a Spending Card (102k–116k CU verifier, ~92% CU free for Jupiter, 0 B LedgerPage). Requires >=1 remaining routerAccounts after routerProgram (program minimum 7 accounts total).",
+        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`<= 64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for Jupiter/Kamino) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure.",
         "accounts": [
-            ("payer", True, True), ("cardState", False, True), ("inAta", False, True),
-            ("outAta", False, True), ("tokenProgram", False, False), ("routerProgram", False, False),
+            ("payer", True, True), ("cardPda", False, True), ("cardAta", False, True),
+            ("dstAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
+            ("dstMint", False, False), ("dstTokenProg", False, False), ("routerProgram", False, False),
         ],
         "args": [
-            ("q", "u32"), ("amountIn", "u64"), ("minOut", "u64"), ("routerIxLen", "u16"),
-            ("lmsSig", {"array": ["u8", 2496]}), ("routerIxData", "bytes"),
-        ],
-    },
-    "CardSweepClose": {
-        "docs": "Sweep remaining SPL Spending Card tokens back into Vault (54 B CompactLedgerPage). When closeCard=1, closes cardAta for rent refund and permanently tombstones CardState (next_q=LMS_LEAVES, rec_hash=0) to prevent LMS replay.",
-        "accounts": [
-            ("payer", True, True), ("cardState", False, True), ("cardAta", False, True),
-            ("pool", False, True), ("vaultAta", False, True), ("tokenProgram", False, False),
-            ("rentDestination", False, True), ("ledgerPageCur", False, True), ("systemProgram", False, False),
-        ],
-        "args": [
-            ("q", "u32"), ("closeCard", "u8"), ("flags", "u8"),
-            ("stealthPk", {"array": ["u8", 32]}), ("blind4", {"array": ["u8", 16]}),
-            ("memo21", {"array": ["u8", 21]}), ("lmsSig", {"array": ["u8", 2496]}),
-        ],
-    },
-    "EmergencySweepCard": {
-        "docs": "2-step lost-phone recovery sweeping SPL Card tokens + closed cardAta rent back to owner's Vault with on-chain rec_sweep-encrypted memos in CompactLedgerPage and permanent CardState tombstone (allowed under PAUSE_SOFT).",
-        "accounts": [
-            ("relayer", True, True), ("cardState", False, True), ("cardAta", False, True),
-            ("pool", False, True), ("vaultTok", False, True), ("vaultWsol", False, True),
-            ("tokenProgram", False, False), ("ledgerPageCur", False, True), ("systemProgram", False, False),
-        ],
-        "args": [
-            ("closeCard", "u8"), ("flags", "u8"), ("relayerTip", "u64"),
-            ("ownerSpendPk", {"array": ["u8", 32]}), ("preimage", {"array": ["u8", 32]}),
+            ("flags", "u8"), ("leafIdx", "u16"), ("maxIn", "u64"), ("minOut", "u64"),
+            ("expirySlot", "u64"), ("routerIxLen", "u16"), ("proof", {"array": ["u8", 896]}),
+            ("routerIxData", "bytes"),
         ],
     },
 }
 
-def account_specs(ticket_slots: int, guard_window_slots: int):
+
+def account_specs():
     return [
-        ("PoolState", "MAGIC_POOL", 8384, "Singleton Audren pool: Depth-31 CM frontier, Depth-30 IMT frontier, 192-root history, governance & page counters."),
-        ("CompactLedgerPage", "MAGIC_LEDGER", 10240, "Sequential 10,240 B zero-indexer gMA ledger page holding framed 54 B Deposit / 111-201 B Transact / 65 B Exit records."),
-        ("KemPage", "MAGIC_KEM_PAGE", 10240, "Sequential 10,240 B zero-indexer gMA KEM page holding framed 1,129 B KEM entries (9 B header + 1,120 B X-Wing ciphertext, 1,131 B framed; 9/page)."),
-        ("VaultGuard", "MAGIC_GUARD", 48, f"Per-mint withdrawal circuit breaker (max_single_tx + fixed {guard_window_slots}-slot window cap)."),
-        ("KemKeyRegistry", "MAGIC_KEM_REG", 1224, "Idempotent on-chain anchor mapping SHA256(DOM_KEM_ID || xwing_pk) -> 1,216 B X-Wing public key."),
-        ("CardState", "MAGIC_CARD", 128, "Everyday 1-TX Spending Card state (RFC 8554 §5.1 LMS_SHA256_M32_H10 root, lms_i, monotonic next_q, ops_count, 2-step recovery hash)."),
-        ("ProofBuffer", "MAGIC_PROOF_BUF", 36048, "Reusable pooled SmallWood+GKR proof upload buffer (48 B header + payload; standard pooled size 36,048 B, supports any allocation >= 48 + payload_len)."),
-        ("CommittedProofBuffer", "MAGIC_COMMIT_BUF", 36432, "Parallel out-of-order proof buffer with up to 12 precommitted SHA-256 chunk hashes."),
-        ("VerifiedTicket", "MAGIC_TICKET", 360, f"Short-lived (<={ticket_slots}-slot) verified SmallWood+GKR ticket consumed atomically by 0x09 Transact or 0x0A ExecViaEscrow."),
+        ("PoolConfig", "MAGIC_CFG", 256, "Governance, pause level, compact-suite toggle, timelock state, and sequential active memo/ciphertext page cursors."),
+        ("ImtShard", "MAGIC_IMT", 1056, "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."),
+        ("MaspPool", "MAGIC_POOL", 8432, "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
+        ("RootHistory", "MAGIC_HIST", 10048, "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
+        ("LeafPage", "MAGIC_LEAF", 8256, "Sequential zero-indexer commitment page storing 256 canonical 32 B note commitments."),
+        ("NullifierPage", "MAGIC_NF_PAGE", 8256, "Sequential zero-indexer spent-nullifier page storing 256 32 B nullifiers (lazy auto-init; enables pure gMA reconstruction of all 256 ImtShard trees)."),
+        ("CompactMemoPage", "MAGIC_CMP", 8256, "Sequential 128-entry encrypted memo page storing 44 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags."),
+        ("CiphertextPage", "MAGIC_CTP", 9600, "Sequential encrypted stealth mailbox page storing 1,155 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules."),
+        ("StealthDir", "MAGIC_DIR", 1296, "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
+        ("AssetVault", "MAGIC_VAULT", 224, "Per-asset custody metadata and optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling)."),
+        ("CardAccount", "MAGIC_CARD", 288, "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
+        ("CardTombstone", "MAGIC_CARD_CLOSED", 16, "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
+        ("DefiTicket", "MAGIC_TKT", 480, "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),
+        ("ProofBuf", "MAGIC_PRF", 48, "Authority-scoped variable-length SmallWood+GKR proof upload buffer (48 B header + <= 32,768 B payload; auto-closed on execute)."),
     ]
 
+
 PDA_EXTRA_SEEDS: dict[str, list[tuple[str, object]]] = {
-    "SEED_POOL": [],
-    "SEED_VAULT": [],
-    "SEED_DRAIN": [],
-    "SEED_SOL_SINK": [],
-    "SEED_ESCROW": [("shard", "u8")],
-    "SEED_LEDGER": [("seq", "u32")],
-    "SEED_KEM": [("seq", "u32")],
-    "SEED_GUARD": [("mint", "pubkey")],
-    "SEED_KEM_KEY": [("kemId", {"array": ["u8", 32]})],
-    "SEED_TICKET": [("owner", "pubkey"), ("nonce", "u64")],
-    "SEED_UNWRAP": [("nf0", {"array": ["u8", 32]})],
-    "SEED_CARD": [("lmsRoot", {"array": ["u8", 32]}), ("lmsI", {"array": ["u8", 16]}), ("recHash", {"array": ["u8", 32]})],
+    "SEED_CFG": [("epoch", "u32")],
+    "SEED_POOL": [("epoch", "u32")],
+    "SEED_HIST": [("epoch", "u32")],
+    "SEED_IMT": [("epoch", "u32"), ("shard", "u8")],
+    "SEED_VAULT": [("epoch", "u32"), ("assetIdLo", "u32"), ("assetIdHi", "u32")],
+    "SEED_VAULT_AUTH": [("epoch", "u32"), ("assetIdLo", "u32"), ("assetIdHi", "u32")],
+    "SEED_VAULT_ATA": [("epoch", "u32"), ("assetIdLo", "u32"), ("assetIdHi", "u32")],
+    "SEED_LEAF_PAGE": [("epoch", "u32"), ("pageId", "u32")],
+    "SEED_NF_PAGE": [("epoch", "u32"), ("pageId", "u32")],
+    "SEED_MEMO_PAGE": [("epoch", "u32"), ("pageId", "u32")],
+    "SEED_CT_PAGE": [("epoch", "u32"), ("pageId", "u32")],
+    "SEED_STEALTH_DIR": [("owner", "pubkey")],
+    "SEED_PROOF_BUF": [("authority", "pubkey"), ("nonce", "u64")],
+    "SEED_ESCROW_AUTH": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
+    "SEED_DEFI_TICKET": [("epoch", "u32"), ("nf1", {"array": ["u8", 32]})],
+    "SEED_CARD": [("cardId", {"array": ["u8", 32]}), ("configHash", {"array": ["u8", 32]})],
+    "SEED_CARD_ATA": [("cardPda", "pubkey")],
 }
 
 
@@ -289,15 +284,15 @@ def to_codama_type(t):
     raise ValueError(f"Unsupported type {t!r}")
 
 
-def build_anchor(canonical_pid: str, ixs, errs, magics, ticket_slots: int, guard_window_slots: int) -> dict:
-    acc_specs = account_specs(ticket_slots, guard_window_slots)
+def build_anchor(canonical_pid: str, ixs, errs, magics) -> dict:
+    acc_specs = account_specs()
     return {
         "address": canonical_pid,
         "metadata": {
             "name": "audren",
             "version": "1.0.0",
             "spec": "0.1.0",
-            "description": "Audren — Post-Quantum Zero-Indexer gMA-Native Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Note: variable-length instructions use raw unprefixed wire encoding (exceeding Anchor's 1,000 B default Borsh buffer); use @audren-xyz/sdk builders or audren-cpi for instruction encoding.",
+            "description": "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana (PROTOCOL_VERSION = 1). Variable-length instructions use compact raw wire encoding; use @audren-xyz/sdk, audren-client, or audren-cpi builders.",
         },
         "instructions": [
             {
@@ -313,17 +308,13 @@ def build_anchor(canonical_pid: str, ixs, errs, magics, ticket_slots: int, guard
             for name, tag in ixs
         ],
         "accounts": [
-            {
-                "name": aname,
-                "discriminator": list(magics[mkey].encode("ascii")),
-            }
+            {"name": aname, "discriminator": list(magics[mkey].encode("ascii"))}
             for aname, mkey, _, _ in acc_specs
         ],
         "types": [
             {
                 "name": aname,
                 "docs": [desc],
-                # Anchor's BorshAccountsCoder prepends the 8-byte discriminator separately from struct body.
                 "type": {"kind": "struct", "fields": [{"name": "body", "type": {"array": ["u8", size - 8]}}]},
             }
             for aname, _, size, desc in acc_specs
@@ -332,8 +323,8 @@ def build_anchor(canonical_pid: str, ixs, errs, magics, ticket_slots: int, guard
     }
 
 
-def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int, guard_window_slots: int) -> dict:
-    acc_specs = account_specs(ticket_slots, guard_window_slots)
+def build_codama(canonical_pid: str, ixs, errs, seeds, magics) -> dict:
+    acc_specs = account_specs()
     return {
         "kind": "rootNode",
         "standard": "codama",
@@ -345,8 +336,8 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
             "version": "1.0.0",
             "origin": "audren-core",
             "docs": [
-                "Audren — Clean-Slate Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
-                "PROTOCOL_VERSION = 1 | TREE_DEPTH = 31 | IMT_DEPTH = 30 | SmallWood+GKR + RFC 8554 LMS_H10.",
+                "Audren — Post-Quantum Zero-Indexer Privacy Protocol on Solana.",
+                "PROTOCOL_VERSION = 1 | O(1) 889M-Note MASP Forest | 256-Shard Depth-30 IMT | SmallWood+GKR + Hybrid X-Wing + 1,024-Tap WOTS+ Card.",
             ],
             "accounts": [
                 {
@@ -361,11 +352,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
                                 "kind": "structFieldTypeNode",
                                 "name": "magic",
                                 "type": to_codama_type({"array": ["u8", 8]}),
-                                "defaultValue": {
-                                    "kind": "bytesValueNode",
-                                    "encoding": "utf8",
-                                    "data": magics[mkey],
-                                },
+                                "defaultValue": {"kind": "bytesValueNode", "encoding": "utf8", "data": magics[mkey]},
                                 "defaultValueStrategy": "omitted",
                             },
                             {
@@ -395,13 +382,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
                     "name": camel(name),
                     "docs": [IX_SPECS[name]["docs"]],
                     "accounts": [
-                        {
-                            "kind": "instructionAccountNode",
-                            "name": acc,
-                            "isWritable": writable,
-                            "isSigner": signer,
-                            "isOptional": False,
-                        }
+                        {"kind": "instructionAccountNode", "name": acc, "isWritable": writable, "isSigner": signer, "isOptional": False}
                         for acc, signer, writable in IX_SPECS[name]["accounts"]
                     ],
                     "arguments": [
@@ -413,11 +394,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
                             "defaultValueStrategy": "omitted",
                         },
                         *[
-                            {
-                                "kind": "instructionArgumentNode",
-                                "name": aname,
-                                "type": to_codama_type(atype),
-                            }
+                            {"kind": "instructionArgumentNode", "name": aname, "type": to_codama_type(atype)}
                             for aname, atype in IX_SPECS[name]["args"]
                         ],
                     ],
@@ -446,11 +423,7 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
                             "value": {"kind": "stringValueNode", "string": sval},
                         },
                         *[
-                            {
-                                "kind": "variablePdaSeedNode",
-                                "name": vname,
-                                "type": to_codama_type(vtype),
-                            }
+                            {"kind": "variablePdaSeedNode", "name": vname, "type": to_codama_type(vtype)}
                             for vname, vtype in PDA_EXTRA_SEEDS[skey]
                         ],
                     ],
@@ -468,14 +441,14 @@ def build_codama(canonical_pid: str, ixs, errs, seeds, magics, ticket_slots: int
 
 
 def main() -> None:
-    canonical_pid, ixs, errs, seeds, magics, ticket_slots, guard_window_slots, _ = parse_core_ssot()
-    assert len(ixs) == 22, f"Expected 22 instructions (0x01..=0x16), got {len(ixs)}"
+    canonical_pid, ixs, errs, seeds, magics, _ = parse_core_ssot()
+    assert len(ixs) == 18, f"Expected 18 instructions (0x01..=0x12), got {len(ixs)}"
     for name, _ in ixs:
         assert name in IX_SPECS, f"Missing IX_SPECS entry for {name}"
     for skey in seeds:
         assert skey in PDA_EXTRA_SEEDS, f"Missing PDA_EXTRA_SEEDS entry for {skey}"
-    codama_str = json.dumps(build_codama(canonical_pid, ixs, errs, seeds, magics, ticket_slots, guard_window_slots), indent=2) + "\n"
-    anchor_str = json.dumps(build_anchor(canonical_pid, ixs, errs, magics, ticket_slots, guard_window_slots), indent=2) + "\n"
+    codama_str = json.dumps(build_codama(canonical_pid, ixs, errs, seeds, magics), indent=2) + "\n"
+    anchor_str = json.dumps(build_anchor(canonical_pid, ixs, errs, magics), indent=2) + "\n"
     OUT_CODAMA.write_text(codama_str, encoding="utf-8")
     OUT_ANCHOR.write_text(anchor_str, encoding="utf-8")
     sdk_idl_dir = ROOT / "packages" / "sdk" / "idl"

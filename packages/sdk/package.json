@@ -1,9 +1,9 @@
 {
   "name": "@audren-xyz/sdk",
-  "version": "1.12.0",
+  "version": "1.14.1",
   "type": "module",
   "sideEffects": false,
-  "description": "TypeScript SDK for Audren — post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (SmallWood+GKR, 0 B proving key), zero required off-chain indexer (gMA-native), X-Wing + 24-bit view-tag PQ Contact Channels, 16-shard DeFi CPI, and 1-TX RFC 8554 LMS_H10 Spending Cards.",
+  "description": "TypeScript SDK for Audren — post-quantum privacy protocol on Solana. Zero elliptic-curve spend proofs (100% Perfect-ZK SmallWood+GKR over Plonky3 Poseidon2-KoalaBear-t32, 0 B proving key), O(1) <=1-hash 889M-note Redundant Forest, 256-shard Depth-30 IMT ($0 permanent nullifier rent), zero required off-chain indexer (gMA-native), Hybrid X-Wing + 44 B rotatable Contact Channels, 2-TX 1.33M CU Private DeFi CPI, and 1-TX 1,024-tap WOTS+ Spending Cards.",
   "homepage": "https://audren.xyz",
   "bugs": {
     "url": "https://github.com/audren-xyz/audren/issues"
@@ -20,9 +20,8 @@
     "post-quantum",
     "smallwood",
     "gkr",
-    "stark",
     "x-wing",
-    "lms",
+    "wots",
     "poseidon2",
     "wasm",
     "defi"
@@ -62,7 +61,7 @@
     "@noble/post-quantum": "^0.8.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"import('node:fs').then(f=>f.rmSync('dist',{recursive:true,force:true}))\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "pnpm build && node --test test/*.test.mjs",
     "prepack": "pnpm build"

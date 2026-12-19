@@ -2,9 +2,9 @@ package xyz.audren.sdk
 
 import org.json.JSONObject
 import java.io.File
-import java.security.MessageDigest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 
 class ConformanceTest {
     private fun hexToBytes(hex: String): ByteArray =
@@ -18,88 +18,91 @@ class ConformanceTest {
         val vecFile = File("../../spec/test-vectors.json").canonicalFile
         val v = JSONObject(vecFile.readText())
 
-        val c = getProtocolConstants()
+        val c = audrenProtocolConstants()
         assertEquals(1u.toUByte(), c.protocolVersion)
-        assertEquals(31u, c.treeDepth)
+        assertEquals(11u, c.merkleDepth4ary)
+        assertEquals(889_192_448u, c.epochCapacity)
         assertEquals(30u, c.imtDepth)
+        assertEquals(1024u.toUShort(), c.cardMaxTaps)
 
         val wallets = v.getJSONObject("wallets")
         val aliceV = wallets.getJSONObject("alice")
         val bobV = wallets.getJSONObject("bob")
         val aliceSeed = hexToBytes(aliceV.getString("master_seed_hex"))
         val bobSeed = hexToBytes(bobV.getString("master_seed_hex"))
-        val alice = deriveWalletFromSeed(aliceSeed)
-        val bob = deriveWalletFromSeed(bobSeed)
+        val alice = audrenWalletFromSeed(aliceSeed)
+        val bob = audrenWalletFromSeed(bobSeed)
 
         assertEquals(aliceV.getString("spend_sk_hex"), bytesToHex(alice.spendSk))
-        assertEquals(aliceV.getString("spend_pk_hex"), bytesToHex(alice.spendPk))
-        assertEquals(aliceV.getString("compact_address"), alice.compactAddress)
+        assertEquals(aliceV.getString("owner_pk_hex"), bytesToHex(alice.ownerPk))
+        assertEquals(aliceV.getString("xwing_pk_hex"), bytesToHex(alice.xwingPk))
+        assertEquals(aliceV.getString("full_address"), alice.fullAddress)
         assertEquals(bobV.getString("full_address"), bob.fullAddress)
 
-        val decC = decodeCompactAddress(bob.compactAddress)
-        assertEquals(bytesToHex(bob.spendPk), bytesToHex(decC.spendPk))
-        assertEquals(bytesToHex(bob.kemId), bytesToHex(decC.kemId))
+        val compactAddr = bobV.getString("compact_address")
+        val decC = audrenDecodeCompactAddress(compactAddr)
+        assertEquals(bytesToHex(bob.ownerPk), bytesToHex(decC.ownerPk))
+        assertEquals(compactAddr, audrenEncodeCompactAddress(decC.ownerPk, decC.dirOwner))
 
-        val bearerV = v.getJSONObject("bearer_link")
-        val encodedBearer = bearerV.getString("encoded")
-        val decB = decodeBearerLink(encodedBearer)
-        assertEquals(bearerV.getString("bearer_seed_hex"), bytesToHex(decB.bearerSeed))
-        assertEquals(encodedBearer, encodeBearerLink(decB))
+        val bearerV = v.getJSONObject("bearer")
+        val decB = audrenDecodeBearerLink(bearerV.getString("link"))
+        assertEquals(bearerV.getString("owner_pk_hex"), bytesToHex(decB.ownerPk))
 
         val pid = v.getString("program_id")
-        val wsolMint = v.getString("wsol_mint")
+        val wsolAsset = hexToBytes(v.getJSONObject("assets").getString("wsol_asset_id_hex"))
         val pdas = v.getJSONObject("pdas")
-        assertEquals(v.getString("wsol_asset_id_hex"), bytesToHex(deriveAssetId(wsolMint)))
-        assertEquals(pdas.getJSONObject("pool").getString("address"), derivePoolPda(pid).address)
-        assertEquals(pdas.getJSONObject("escrow_7").getString("address"), deriveEscrowPda(pid, 7u.toUByte()).address)
-        assertEquals(pdas.getJSONObject("ledger_page_0").getString("address"), deriveLedgerPagePda(pid, 0u).address)
-        assertEquals(pdas.getJSONObject("kem_page_0").getString("address"), deriveKemPagePda(pid, 0u).address)
+        assertEquals(pdas.getJSONObject("pool_config_0").getString("address"), audrenPdaPoolConfig(pid, 0u).address)
+        assertEquals(pdas.getJSONObject("masp_pool_0").getString("address"), audrenPdaMaspPool(pid, 0u).address)
+        assertEquals(pdas.getJSONObject("root_hist_0").getString("address"), audrenPdaRootHist(pid, 0u).address)
+        assertEquals(pdas.getJSONObject("asset_vault_wsol").getString("address"), audrenPdaAssetVault(pid, 0u, wsolAsset).address)
+        assertEquals(pdas.getJSONObject("vault_ata_wsol").getString("address"), audrenPdaVaultAta(pid, 0u, wsolAsset).address)
+        assertEquals(pdas.getJSONObject("leaf_page_0").getString("address"), audrenPdaLeafPage(pid, 0u, 0u).address)
+        assertEquals(pdas.getJSONObject("memo_page_0").getString("address"), audrenPdaMemoPage(pid, 0u, 0u).address)
+        assertEquals(pdas.getJSONObject("ct_page_0").getString("address"), audrenPdaCtPage(pid, 0u, 0u).address)
 
         val p2 = v.getJSONObject("poseidon2_kb")
-        assertEquals(p2.getString("sponge1_dom_pk_hex"), bytesToHex(poseidon2Sponge1(1u, alice.spendSk)))
-        assertEquals(p2.getString("zero_level_31_hex"), bytesToHex(zeroCommitmentDigest(31u)))
+        val rho0 = hexToBytes(p2.getString("rho0_hex"))
+        val amt0 = p2.getLong("amount0").toULong()
+        val cm0 = audrenHashNote(alice.ownerPk, rho0, amt0, wsolAsset)
+        assertEquals(p2.getString("cm0_hex"), bytesToHex(cm0))
+        val nf0 = audrenHashNullifier(alice.spendSk, rho0, 0u)
+        assertEquals(p2.getString("nf0_pos0_hex"), bytesToHex(nf0))
 
-        val xw = v.getJSONObject("xwing")
-        val encap = xwingEncapsulateDeterministic(bob.xwingPk, hexToBytes(xw.getString("eseed_hex")))
-        assertEquals(xw.getString("ciphertext_hex"), bytesToHex(encap.ciphertext))
-        assertEquals(xw.getString("channel_ss_hex"), bytesToHex(encap.channelSs))
-        assertEquals(bytesToHex(encap.sharedSecret), bytesToHex(xwingDecapsulate(bob.xwingSeed, encap.ciphertext)))
-
-        val depV = v.getJSONObject("memos").getJSONObject("deposit")
-        val aid = hexToBytes(v.getString("wsol_asset_id_hex"))
-        val dep = encodeDepositMemoFfi(
-            alice.selfSs,
-            hexToBytes(depV.getString("dep_nonce_hex")),
-            alice.spendPk,
-            aid,
-            depV.getLong("amount").toULong(),
-            false,
+        val xw = v.getJSONObject("xwing_and_channels")
+        val sent = audrenXwingSendDeterministic(
+            bob.ownerPk,
+            bob.xwingPk,
+            xw.getLong("amount").toULong(),
+            wsolAsset,
+            hexToBytes(xw.getString("coins_hex")),
         )
-        assertEquals(depV.getString("memo21_hex"), bytesToHex(dep.memo21))
-        assertEquals(depV.getString("commitment_hex"), bytesToHex(dep.commitment))
+        assertEquals(xw.getString("mail_1155_hex"), bytesToHex(sent.mail1155))
+        val rec = audrenXwingReceive(bobSeed, sent.mail1155, sent.commitment)
+        assertEquals(xw.getLong("amount").toULong(), rec.amount)
 
-        val nf0 = computeNullifier(alice.nk, dep.commitment, 0u)
-        assertEquals(depV.getString("nullifier_leaf0_hex"), bytesToHex(nf0))
-
-        val cardV = v.getJSONObject("spending_card_lms_h10")
-        val card = deriveSpendingCardFfi(aliceSeed, 0uL)
-        assertEquals(cardV.getString("lms_root_hex"), bytesToHex(card.lmsRoot))
-        assertEquals(cardV.getString("card_pda"), deriveCardPda(pid, card.lmsRoot, card.lmsI, card.recHash).address)
-        val sig = lmsCardSignPay(
-            card.cardSeed,
-            card.lmsI,
-            0u,
-            cardV.getString("card_pda"),
-            cardV.getString("src_ata"),
-            cardV.getString("dst_ata"),
-            cardV.getLong("pay_amount").toULong(),
-            hexToBytes(cardV.getString("nonce_c_hex")),
+        val sbV = v.getJSONObject("self_backup_and_defi")
+        val sb = audrenSelfBackupSeal(
+            alice.spendSk,
+            alice.ownerPk,
+            amt0,
+            wsolAsset,
+            hexToBytes(sbV.getString("sb_nonce_hex")),
         )
-        val sigHash = MessageDigest.getInstance("SHA-256").digest(sig)
-        assertEquals(cardV.getString("sig_sha256_hex"), bytesToHex(sigHash))
+        assertEquals(sbV.getString("sb_memo44_hex"), bytesToHex(sb.memo44))
 
-        val treesV = v.getJSONObject("trees")
-        val imtRoot = computeImtRootAfterInserts(listOf(nf0, hexToBytes(treesV.getString("imt_nf1_hex"))))
-        assertEquals(treesV.getString("imt_after_2_root_hex"), bytesToHex(imtRoot))
+        val cardV = v.getJSONObject("spending_card")
+        val wsolMintBytes = byteArrayOf(
+            6, 155.toByte(), 136.toByte(), 87, 254.toByte(), 171.toByte(), 129.toByte(), 132.toByte(),
+            251.toByte(), 104, 127, 99, 70, 24, 192.toByte(), 53,
+            218.toByte(), 196.toByte(), 57, 220.toByte(), 26, 235.toByte(), 59, 85,
+            152.toByte(), 160.toByte(), 240.toByte(), 0, 0, 0, 0, 1,
+        )
+        val cder = audrenCardDerive(pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL)
+        assertEquals(cardV.getString("card_pda"), cder.cardPda)
+        assertEquals(cardV.getString("card_ata"), cder.cardAta)
+        assertEquals(cardV.getString("wots_root_hex"), bytesToHex(cder.wotsRoot))
+        val recSig = audrenCardSignReclaim(pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL)
+        assertEquals(cardV.getString("reclaim_sig_576_hex"), bytesToHex(recSig))
+        assertTrue(audrenCardVerifyReclaim(cder.cardId, cder.cardPda, cder.recoveryRoot, cardV.getString("reclaim_dest"), recSig))
     }
 }

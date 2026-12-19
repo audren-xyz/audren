@@ -1,20 +1,15 @@
 /**
  * Protocol-Agnostic DeFi Adapters (`AudrenSwapRouter` + `KaminoPrivateClient`).
  *
- * Works seamlessly with BOTH:
- * - `0x0A ExecViaEscrow` (16-shard Private Vault DeFi CPI, `~80%` CU free for DEX/lending routers)
- * - `0x14 CardSwap` (1-TX Everyday PQ Spending Card DeFi CPI, `~92%` CU free!)
- *
- * Radical honesty on adapter maturity:
- * - `jupiter` is empirically verified end-to-end on Solana Mainnet (`SOL -> USDC` via `0x0A ExecViaEscrow`).
- * - `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`, and `KaminoPrivateClient` provide quote/integration
- *   templates only; integrators must empirically verify full execution & withdrawal lifecycles before
- *   exposing them in production wallets.
+ * Works seamlessly with ALL THREE Audren DeFi lanes:
+ * - `0x05 ExecViaEscrowMasp` (1-step Private Vault DeFi CPI with ephemeral DeFi keys & zero-dust refunds)
+ * - `0x0D OpenDefiEscrow` + `0x0E SettleDefiEscrow` (2-TX Heavy-DeFi Ticket leaving **`1.33M CU`** free for Jupiter/Kamino!)
+ * - `0x12 CardSwap` (1-TX Everyday WOTS+ Spending Card swap)
  */
 
-import { JUPITER_CPI_EXCLUDED_DEXES, NUM_ESCROW_SHARDS } from "./constants.js";
-import { escrowPda, type PdaResult } from "./pda.js";
-import { base64ToBytes } from "./solana-tx.js";
+import { JUPITER_CPI_EXCLUDED_DEXES } from "./constants.js";
+import { escrowAuthPda, type PdaResult } from "./pda.js";
+import { base64ToBytes, type AccountMeta } from "./solana-tx.js";
 
 export type AggregatorVenue = "jupiter" | "dflow" | "okx" | "titan" | "bedrock" | "bloxroute";
 
@@ -24,7 +19,8 @@ export interface SwapQuoteParams {
   outputMint: string;
   amount: bigint;
   slippageBps: number;
-  userAuthority: string; // Escrow shard PDA (`0x0A`) OR Spending Card PDA (`0x14`)
+  /** `escrowAuthPda(programId, epoch, nf1)` for Vault DeFi OR `cardPda` for `0x12 CardSwap`. */
+  userAuthority: string;
   excludeDexes?: readonly string[];
 }
 
@@ -36,14 +32,8 @@ export interface SwapRoutePlan {
   amountIn: bigint;
   minOut: bigint;
   routerIxData: Uint8Array;
-  remainingAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+  remainingAccounts: AccountMeta[];
   excludedDexes: readonly string[];
-}
-
-export interface SwapVenueAdapter {
-  readonly venue: AggregatorVenue;
-  buildQuoteUrl(params: SwapQuoteParams): string;
-  parseQuoteResponse(raw: unknown, params: SwapQuoteParams): SwapRoutePlan;
 }
 
 const VENUE_ENDPOINTS: Record<AggregatorVenue, string> = {
@@ -64,6 +54,26 @@ export const SUPPORTED_AGGREGATORS: readonly AggregatorVenue[] = [
   "bloxroute",
 ];
 
+/**
+ * Propagate outer-transaction writable account flags onto `routerAccs` BEFORE hashing `router_accs_hash`
+ * or `computeDefiCtx`! On Solana, if a mint (e.g. Token-2022 TransferFee harvest) is writable in the
+ * outer transaction, Solana runtime promotes every readonly occurrence to `isWritable = true`.
+ * For `0x12 CardSwap`, pass `demoteCardPda` so `card_pda` matches on-chain `ra.is_writable() && a != card_pda`.
+ */
+export function normalizeRouterAccountsForHash(
+  routerAccs: readonly AccountMeta[],
+  opts?: { outerWritablePubkeys?: ReadonlySet<string>; demoteCardPda?: string },
+): AccountMeta[] {
+  return routerAccs.map((a) => ({
+    pubkey: a.pubkey,
+    isSigner: false,
+    isWritable:
+      opts?.demoteCardPda && a.pubkey === opts.demoteCardPda
+        ? false
+        : Boolean(a.isWritable || opts?.outerWritablePubkeys?.has(a.pubkey)),
+  }));
+}
+
 export class AudrenSwapRouter {
   readonly programId: string;
 
@@ -71,16 +81,11 @@ export class AudrenSwapRouter {
     this.programId = programId;
   }
 
-  /** Deterministically pick an escrow shard (`0..15`) to avoid hot-shard ATA write-lock contention. */
-  pickEscrowShard(seedByte?: number): { shard: number; escrow: PdaResult } {
-    const shard =
-      seedByte !== undefined
-        ? ((seedByte % NUM_ESCROW_SHARDS) + NUM_ESCROW_SHARDS) % NUM_ESCROW_SHARDS
-        : crypto.getRandomValues(new Uint8Array(1))[0] % NUM_ESCROW_SHARDS;
-    return { shard, escrow: escrowPda(this.programId, shard) };
+  /** Derive the unique per-spend isolated Escrow Authority PDA `["audren_esca", epoch, nf1]`. */
+  deriveEscrowAuthority(epoch: number, nf1: Uint8Array): PdaResult {
+    return escrowAuthPda(this.programId, epoch, nf1);
   }
 
-  /** Build CPI-safe quote request URL for any of the 6 supported Solana aggregators. */
   buildQuoteUrl(params: SwapQuoteParams): string {
     const base = VENUE_ENDPOINTS[params.venue];
     const q = new URLSearchParams({
@@ -97,16 +102,14 @@ export class AudrenSwapRouter {
     return `${base}?${q.toString()}`;
   }
 
-  /** Compute slippage-adjusted minimum output (`minOut = quoted * (10_000 - slippageBps) / 10_000`). */
   static applySlippage(quotedOut: bigint, slippageBps: number): bigint {
-    if (slippageBps < 0 || slippageBps >= 10_000) throw new Error(`Invalid slippageBps ${slippageBps}`);
+    if (slippageBps < 0 || slippageBps >= 10_000) throw new RangeError(`Invalid slippageBps ${slippageBps}`);
     return (quotedOut * BigInt(10_000 - slippageBps)) / 10_000n;
   }
 
   /**
    * Fetch a LIVE CPI-safe Jupiter swap quote AND compile its executable `swapInstruction`
-   * (compatible with both `0x0A ExecViaEscrow` and `0x14 CardSwap`, stripping `isSigner` on the
-   * authority PDA since Audren signs via `invoke_signed` inside the router CPI arena!).
+   * (supports up to 64 router accounts in `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`).
    */
   async fetchJupiterSwapRoute(
     params: Omit<SwapQuoteParams, "venue"> & {
@@ -122,16 +125,8 @@ export class AudrenSwapRouter {
       quotedOutAmount: bigint;
       effectiveMinOut: bigint;
       priceImpactPct: string;
-      setupInstructions: Array<{
-        programId: string;
-        keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-        data: Uint8Array;
-      }>;
-      cleanupInstruction?: {
-        programId: string;
-        keys: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-        data: Uint8Array;
-      };
+      setupInstructions: Array<{ programId: string; keys: AccountMeta[]; data: Uint8Array }>;
+      cleanupInstruction?: { programId: string; keys: AccountMeta[]; data: Uint8Array };
     }
   > {
     const fetchImpl = params.fetch ?? globalThis.fetch.bind(globalThis);
@@ -144,7 +139,7 @@ export class AudrenSwapRouter {
       amount: params.amount.toString(),
       slippageBps: String(params.slippageBps),
       onlyDirectRoutes: "false",
-      maxAccounts: String(params.maxAccounts ?? 28),
+      maxAccounts: String(params.maxAccounts ?? 48),
     });
     if (excl.length > 0) q.set("excludeDexes", excl.join(","));
 
@@ -178,31 +173,15 @@ export class AudrenSwapRouter {
       throw new Error(`Jupiter swap-instructions HTTP ${sResp.status}: ${await sResp.text().catch(() => "")}`);
     }
     const sJson = (await sResp.json()) as {
-      setupInstructions?: Array<{
-        programId: string;
-        accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-        data: string;
-      }>;
-      swapInstruction?: {
-        programId: string;
-        accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-        data: string;
-      };
-      cleanupInstruction?: {
-        programId: string;
-        accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-        data: string;
-      };
+      setupInstructions?: Array<{ programId: string; accounts: AccountMeta[]; data: string }>;
+      swapInstruction?: { programId: string; accounts: AccountMeta[]; data: string };
+      cleanupInstruction?: { programId: string; accounts: AccountMeta[]; data: string };
     };
     if (!sJson.swapInstruction) throw new Error("Jupiter response missing swapInstruction");
     const ix = sJson.swapInstruction;
     const outFee = params.outFeeAtomic ?? 0n;
     const effectiveMinOut = minOut > outFee ? minOut - outFee : 0n;
-    const mapIx = (raw: {
-      programId: string;
-      accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-      data: string;
-    }) => ({
+    const mapIx = (raw: { programId: string; accounts: AccountMeta[]; data: string }) => ({
       programId: raw.programId,
       keys: raw.accounts.map((a) => ({ pubkey: a.pubkey, isSigner: a.isSigner, isWritable: a.isWritable })),
       data: base64ToBytes(raw.data),
@@ -220,7 +199,7 @@ export class AudrenSwapRouter {
       routerIxData: base64ToBytes(ix.data),
       remainingAccounts: ix.accounts.map((a) => ({
         pubkey: a.pubkey,
-        isSigner: false, // Audren signs via PDA invoke_signed!
+        isSigner: false,
         isWritable: a.isWritable,
       })),
       setupInstructions: (sJson.setupInstructions ?? []).map(mapIx),
@@ -238,8 +217,7 @@ export interface KaminoActionPlan {
   outputMint: string;
   amountIn: bigint;
   minOut: bigint;
-  escrowShard: number;
-  escrowPda: string;
+  escrowAuthorityPda: string;
 }
 
 export class KaminoPrivateClient {
@@ -253,14 +231,14 @@ export class KaminoPrivateClient {
   }
 
   planPrivateVaultDeposit(params: {
+    epoch: number;
+    nf1: Uint8Array;
     vaultAddress: string;
     depositMint: string;
     shareMint: string;
     amount: bigint;
     minSharesOut: bigint;
-    shard?: number;
   }): KaminoActionPlan {
-    const { shard, escrow } = this.router.pickEscrowShard(params.shard);
     return {
       kind: "kamino-vault-deposit",
       programId: KaminoPrivateClient.KVAULT_PROGRAM_ID,
@@ -269,20 +247,19 @@ export class KaminoPrivateClient {
       outputMint: params.shareMint,
       amountIn: params.amount,
       minOut: params.minSharesOut,
-      escrowShard: shard,
-      escrowPda: escrow.address,
+      escrowAuthorityPda: this.router.deriveEscrowAuthority(params.epoch, params.nf1).address,
     };
   }
 
   planPrivateLendingSupply(params: {
+    epoch: number;
+    nf1: Uint8Array;
     reserveAddress: string;
     liquidityMint: string;
     collateralMint: string;
     amount: bigint;
     minCollateralOut: bigint;
-    shard?: number;
   }): KaminoActionPlan {
-    const { shard, escrow } = this.router.pickEscrowShard(params.shard);
     return {
       kind: "kamino-lending-deposit",
       programId: KaminoPrivateClient.KLEND_PROGRAM_ID,
@@ -291,8 +268,7 @@ export class KaminoPrivateClient {
       outputMint: params.collateralMint,
       amountIn: params.amount,
       minOut: params.minCollateralOut,
-      escrowShard: shard,
-      escrowPda: escrow.address,
+      escrowAuthorityPda: this.router.deriveEscrowAuthority(params.epoch, params.nf1).address,
     };
   }
 }

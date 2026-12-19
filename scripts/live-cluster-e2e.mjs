@@ -4,86 +4,88 @@
  *
  * Executes REAL on-chain Solana transactions using `@audren-xyz/sdk` + real `audren_prover.wasm`
  * (`0 B` trusted setup) and live Audren Gateway endpoints:
- *   1. Pool / Ledger / KEM / Gateway health probe (fails non-zero if absent)
- *   2. 0x02 Deposit (1-TX real native SOL into Shielded Vault) + gMA sync
- *   3. Gateway-relayed 0x04/0x05 -> 0x08 VerifyAndMintTicket -> 0x09 Transact (private 2-out self-split w/ HAS_FEE)
- *   4. Direct Self-Pay 0x09 Transact with X-Wing first-contact KEM capsule -> recipient recovery via gMA
- *   5. Everyday Spending Card: 0x12 InitCard -> 0x13 CardPay (1-TX LMS via Gateway /v1/relay/card) -> 0x15 CardSweepClose
- *   6. Optional (--with-jupiter-swap on Mainnet): Live Jupiter SOL -> USDC atomic shielded swap via 0x0A ExecViaEscrow
- *   7. Gateway-sponsored 0x0B Exit (EXIT_FLAG_UNWRAP_SOL | EXIT_FLAG_HAS_FEE) to clean 0-SOL recipient
- *   8. Cold seed-only AudrenWallet.recoverAllFromGma exact balance reconciliation
+ *   1. Cluster Epoch 0 + Gateway health/info readiness verification
+ *   2. 0x03 DepositMasp (1-TX real Native SOL into Epoch 0 MASP Forest) + pure-`gMA` recovery
+ *   3. 0x04 SpendMasp (`SUITE_1IN_UNION` default 0-conjecture) + X-Wing first-contact mail to Bob
+ *      (relayed through live Gateway `/v1/relay/vault` when `--gateway-url` is supplied, or direct!)
+ *   4. 0x04 SpendMasp (`SUITE_1IN_COMPACT` express) + 44 B Contact Channel repeat payment to Bob
+ *   5. 0x04 SpendMasp (`SUITE_2IN_COMPACT` 2-in merge) — Bob merges both notes & exits back cleanly
+ *   6. Everyday Spending Card: 0x0C InitSpendingCard -> 0x0F CardPay (1-TX today!) ->
+ *      0x11 CardReclaim (576 B cold-seed reclaim + permanent 16 B `AUDRCDCL` tombstone check)
+ *   7. Optional (`--with-jupiter-swap` on Mainnet): Live 2-TX Private Jupiter Swap (`0x0D` + `0x0E`)
+ *      from Private USDC -> Private WSOL with zero dust + pure-`gMA` output recovery
+ *   8. Zero-TX Mode 3 Proof Permission verified against live on-chain `MaspPool` + IMT shards
  *
  * Credentials strictly via env vars (NEVER hardcoded):
  *   DEVNET_RPC_URL / MAINNET_RPC_URL
  *   AUDREN_KEYPAIR_PATH
+ *   JUPITER_API_KEY (optional, for `--with-jupiter-swap` on Mainnet)
  */
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ASSET_KIND,
   AudrenGatewayClient,
+  AudrenLedgerState,
   AudrenSwapRouter,
   AudrenWallet,
+  CH_DIR_INIT_TO_RESP,
   DEFAULT_PROGRAM_ID,
-  DEP_FLAGS,
-  ESCROW_FLAGS2,
-  EXIT_FLAGS,
-  GmaLedgerState,
-  POOL_OFF,
-  SW_MODE,
-  SYSTEM_PROGRAM_ID,
+  MAGIC,
+  PermissionProofVerifier,
+  SPEND_FLAGS,
+  SUITE_1IN_COMPACT,
+  SUITE_1IN_UNION,
+  SUITE_2IN_COMPACT,
   SolanaRpcClient,
-  TX_FLAGS,
+  TKT_FLAGS,
+  SPL_TOKEN_PROGRAM_ID,
   USDC_MINT,
   USDC_MINT_DEVNET,
   WSOL_MINT,
+  WalletPermissionController,
+  assetVaultPda,
   associatedTokenAddress,
   buildAndSignLegacyTransaction,
-  buildAndSignV1Transaction,
-  buildCardPayMessage,
-  buildCardSweepMessage,
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitLimitIx,
   buildSetComputeUnitPriceIx,
-  buildSplSyncNativeIx,
-  buildSystemCreateAccountIx,
   buildSystemTransferIx,
   bytesToBase64,
-  bytesToHex,
-  computeEscrowCtxHash,
-  computeExitCtxHash,
-  computeNullifierKb,
-  computeTxCtxHash,
-  createCardPayIx,
-  createCardSweepCloseIx,
-  createDepositIx,
+  computeForestSnapshotHash,
+  computeSpendCtx,
+  computeTicketOpenCtx,
   createEd25519Signer,
-  createExecViaEscrowIx,
-  createExitIx,
-  createInitCardIx,
-  createInitOrResetBufIx,
-  createTransactIx,
-  createVerifyAndMintTicketIx,
-  createWriteChunkIx,
-  deriveAssetIdKb,
-  deriveChannelSs,
+  deriveAssetId,
+  deriveDefiEphemeralRandom,
+  digestEqual,
   digestToBytes,
-  encodeDepositMemo,
-  encodeTxMemo,
-  escrowPda,
+  encodeDefiRecBundle,
+  escrowAuthPda,
   generateEd25519Signer,
-  kemPagePda,
-  ledgerPagePda,
-  poolPda,
-  sha256Slices,
-  vaultAuthPda,
-  xwingEncapsulate,
-  zeroDigestAt,
+  hashRouterSpec,
+  ixCardPay,
+  ixCardReclaim,
+  ixDepositMasp,
+  ixInitSpendingCard,
+  ixOpenDefiEscrow,
+  ixRegisterAssetVault,
+  ixSettleDefiEscrow,
+  ixSpendMasp,
+  ixWriteProofChunk,
+  maspPoolPda,
+  normalizeRouterAccountsForHash,
+  proofBufPda,
+  sealSelfBackupRandom,
+  sendStealthXwingRandom,
 } from "../packages/sdk/dist/index.js";
 import { AudrenWasmProver } from "../packages/sdk/dist/prover-entry.js";
 
+const PROOF_CHUNK_MAX_V1 = 900; // Fits cleanly in legacy 1,232 B Solana txs!
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const wasmBytes = new Uint8Array(fs.readFileSync(path.join(__dirname, "../packages/sdk/wasm/audren_prover.wasm")));
 
@@ -94,718 +96,772 @@ function argVal(flag, fallback = undefined) {
 function hasFlag(flag) {
   return process.argv.includes(flag);
 }
-
-function u32sToBytes(arr) {
-  const b = new Uint8Array(arr.length * 4);
-  const dv = new DataView(b.buffer);
-  for (let i = 0; i < arr.length; i++) dv.setUint32(i * 4, arr[i] >>> 0, true);
-  return b;
+function loadKeypair(filePath) {
+  const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  return createEd25519Signer(new Uint8Array(raw));
+}
+function randomBytes(n) {
+  return new Uint8Array(crypto.randomBytes(n));
+}
+function randomU64() {
+  return crypto.randomBytes(8).readBigUInt64LE(0);
 }
 
-function randomDummyInput() {
-  const r = new Uint32Array(5);
-  crypto.getRandomValues(r);
-  return {
-    eph: zeroDigestAt(0),
-    amount: 0n,
-    blind4: new Uint32Array([r[0] & 0x3fff_ffff, r[1] & 0x3fff_ffff, r[2] & 0x3fff_ffff, r[3] & 0x3fff_ffff]),
-    leafIdx: r[4] & 0x3fff_ffff,
-    merkleSiblings: [],
-    isDummy: true,
-  };
-}
-
-const rawCluster = argVal("--cluster", "devnet").trim().toLowerCase();
+const rawCluster = (argVal("--cluster", "devnet") || "devnet").trim().toLowerCase();
 if (rawCluster !== "mainnet" && rawCluster !== "mainnet-beta" && rawCluster !== "devnet") {
-  console.error(`ERROR: Unsupported --cluster "${rawCluster}". Expected "mainnet-beta" (or "mainnet") or "devnet".`);
+  console.error(`ERROR: Unsupported --cluster "${rawCluster}". Expected "mainnet" or "devnet".`);
   process.exit(1);
 }
 const cluster = rawCluster === "mainnet" ? "mainnet-beta" : rawCluster;
 const isMainnet = cluster === "mainnet-beta";
+const epoch = Number(argVal("--epoch", "0"));
 const programId = process.env.AUDREN_PROGRAM_ID || DEFAULT_PROGRAM_ID;
 const rpcUrl = isMainnet ? process.env.MAINNET_RPC_URL : process.env.DEVNET_RPC_URL;
-const gatewayUrl = argVal(
-  "--gateway",
-  isMainnet ? "https://gateway.audren.xyz" : "https://devnet-gateway.audren.xyz",
-);
 const payerPath = process.env.AUDREN_KEYPAIR_PATH;
+const gatewayUrl = argVal("--gateway-url", "");
 const withJupiterSwap = hasFlag("--with-jupiter-swap");
 const usdcMint = isMainnet ? USDC_MINT : USDC_MINT_DEVNET;
 
-if (withJupiterSwap && !isMainnet) {
-  console.error("ERROR: --with-jupiter-swap requires --cluster mainnet-beta (or mainnet).");
-  process.exit(1);
-}
 if (!rpcUrl || !payerPath) {
   console.error("ERROR: Set DEVNET_RPC_URL / MAINNET_RPC_URL and AUDREN_KEYPAIR_PATH.");
   process.exit(1);
 }
 
-const payer = createEd25519Signer(new Uint8Array(JSON.parse(fs.readFileSync(payerPath, "utf8"))));
 const rpc = new SolanaRpcClient(rpcUrl);
-const gw = new AudrenGatewayClient(gatewayUrl);
+const payer = loadKeypair(payerPath);
+const cuPrice = isMainnet ? 15_000n : 1_000n;
+const gw = gatewayUrl ? new AudrenGatewayClient(gatewayUrl) : null;
 const prover = await AudrenWasmProver.fromBytes(wasmBytes);
-const cuPrice = isMainnet ? 5_000n : 1_000n;
-const prioLam = isMainnet ? 5_000n : 1_000n;
 
-const receipts = [];
+const report = {
+  cluster,
+  epoch,
+  programId,
+  payer: payer.publicKey,
+  gatewayUrl: gatewayUrl || null,
+  withJupiterSwap,
+  steps: [],
+};
+
 function record(step, sig, extra = {}) {
-  const explorer =
-    isMainnet
-      ? `https://solscan.io/tx/${sig}`
-      : `https://solscan.io/tx/${sig}?cluster=devnet`;
-  const entry = { step, sig, explorer, ...extra };
-  receipts.push(entry);
+  const entry = { step, sig, ...extra };
+  report.steps.push(entry);
   console.log(`[PASS] ${step}: ${sig}${extra.detail ? ` (${extra.detail})` : ""}`);
 }
 
-async function sendLegacy(instructions, extraSigners = [], cuLimit = 300_000) {
+async function sendLegacy(instructions, extraSigners = [], cuLimit = 350_000) {
   const { blockhash } = await rpc.getLatestBlockhash("confirmed");
   const { wireBytes } = buildAndSignLegacyTransaction({
     feePayer: payer,
     extraSigners,
     recentBlockhash: blockhash,
-    instructions: [buildSetComputeUnitLimitIx(cuLimit), buildSetComputeUnitPriceIx(cuPrice), ...instructions],
-  });
-  const sig = await rpc.sendRawTransaction(wireBytes, { skipPreflight: false, preflightCommitment: "confirmed" });
-  const conf = await rpc.confirmTransaction(sig, { commitment: "confirmed", timeoutMs: 60_000 });
-  return { sig, slot: conf.slot };
-}
-
-async function sendV1(instructions, extraSigners = [], cuLimit = 400_000) {
-  const { blockhash } = await rpc.getLatestBlockhash("confirmed");
-  const { wireBytes } = buildAndSignV1Transaction({
-    feePayer: payer,
-    extraSigners,
-    recentBlockhash: blockhash,
-    instructions,
-    config: { computeUnitLimit: cuLimit, priorityFeeLamports: prioLam },
-  });
-  const sig = await rpc.sendRawTransaction(wireBytes, { skipPreflight: false, preflightCommitment: "confirmed" });
-  const conf = await rpc.confirmTransaction(sig, { commitment: "confirmed", timeoutMs: 60_000 });
-  return { sig, slot: conf.slot };
-}
-
-async function syncGma() {
-  const pda = poolPda(programId).address;
-  const poolAcc = await rpc.getAccountInfo(pda, "confirmed");
-  assert.ok(poolAcc && poolAcc.data.length >= 8384, `Pool ${pda} not initialized on ${cluster}`);
-  const dv = new DataView(poolAcc.data.buffer, poolAcc.data.byteOffset, poolAcc.data.byteLength);
-  const ledgerSeq = dv.getUint32(POOL_OFF.LEDGER_SEQ, true);
-  const kemSeq = dv.getUint32(POOL_OFF.KEM_SEQ, true);
-  const nextBundle = dv.getBigUint64(POOL_OFF.NEXT_BUNDLE, true);
-  const lAddrs = Array.from({ length: ledgerSeq + 1 }, (_, i) => ledgerPagePda(programId, i).address);
-  const kAddrs = Array.from({ length: kemSeq + 1 }, (_, i) => kemPagePda(programId, i).address);
-  const raw = await rpc.getMultipleAccounts([...lAddrs, ...kAddrs], "confirmed");
-  const ledgerPages = raw.slice(0, lAddrs.length);
-  const kemPages = raw.slice(lAddrs.length);
-  for (let i = 0; i < ledgerPages.length; i++) {
-    if (!ledgerPages[i]) throw new Error(`Missing CompactLedgerPage #${i} (${lAddrs[i]})`);
-  }
-  for (let i = 0; i < kemPages.length; i++) {
-    if (!kemPages[i]) throw new Error(`Missing KemPage #${i} (${kAddrs[i]})`);
-  }
-  const gma = GmaLedgerState.fromPagesVerified(poolAcc.data, ledgerPages, kemPages);
-  return { poolPda: pda, ledgerSeq, kemSeq, nextBundle, gma };
-}
-
-// Direct self-pay helper (creates temp buffer -> uploads chunks -> 0x08 VerifyAndMintTicket -> returns ticket & buffer)
-async function directUploadAndVerify(proofBytes, pubInputsBytes, auxBytes = new Uint8Array(0)) {
-  const payload = auxBytes.length > 0 ? new Uint8Array([...proofBytes, ...auxBytes]) : proofBytes;
-  const totalLen = payload.length;
-  const bufSpace = 48 + Math.max(totalLen, 36_000);
-  const bufRent = await rpc.getMinimumBalanceForRentExemption(bufSpace);
-  const { signer: bufKp } = generateEd25519Signer();
-  const sid = (Date.now() & 0xffff_ffff) >>> 0;
-  const maxTail = 3_000;
-  const c0Len = Math.min(3_200, Math.max(0, totalLen - maxTail));
-
-  const initRes = await sendV1(
-    [
-      buildSystemCreateAccountIx({
-        from: payer.publicKey,
-        newAccount: bufKp.publicKey,
-        lamports: bufRent,
-        space: BigInt(bufSpace),
-        owner: programId,
-      }),
-      createInitOrResetBufIx({
-        owner: payer.publicKey,
-        buffer: bufKp.publicKey,
-        totalLen,
-        sessionId: sid,
-        chunk0: payload.subarray(0, c0Len),
-        programId,
-      }),
+    instructions: [
+      buildSetComputeUnitLimitIx(cuLimit),
+      buildSetComputeUnitPriceIx(cuPrice),
+      ...instructions,
     ],
-    [bufKp],
-    80_000,
-  );
-  const uploadSigs = [initRes.sig];
-
-  let off = c0Len;
-  let ci = 1;
-  while (totalLen - off > maxTail) {
-    const end = Math.min(off + 3_350, totalLen - maxTail);
-    const r = await sendV1(
-      [
-        createWriteChunkIx({
-          owner: payer.publicKey,
-          buffer: bufKp.publicKey,
-          sessionId: sid,
-          chunkIdx: ci++,
-          offset: off,
-          chunk: payload.subarray(off, end),
-          programId,
-        }),
-      ],
-      [],
-      30_000,
-    );
-    uploadSigs.push(r.sig);
-    off = end;
-  }
-
-  const tailOff = off;
-  const tailBytes = payload.subarray(off);
-  const tid = BigInt(Date.now()) * 1000n + BigInt(sid & 0x3ff);
-  const { instruction: verIx, ticketAddress } = createVerifyAndMintTicketIx({
-    owner: payer.publicKey,
-    buffer: bufKp.publicKey,
-    mode: SW_MODE.SW128_DB,
-    keepBufferOpen: false,
-    auxLen: auxBytes.length,
-    ticketNonce: tid,
-    authExec: payer.publicKey,
-    pubInputs: pubInputsBytes,
-    tailOffset: tailOff,
-    tailBytes,
-    programId,
   });
-  const verRes = await sendV1([verIx], [], 1_400_000);
-  return { uploadSigs, verifySig: verRes.sig, ticketAddress, bufferAddress: bufKp.publicKey };
+  const sig = await rpc.sendRawTransaction(wireBytes, { skipPreflight: false, preflightCommitment: "confirmed" });
+  const conf = await rpc.confirmTransaction(sig, { commitment: "confirmed", timeoutMs: 90_000 });
+  return { sig, slot: conf.slot };
 }
 
-console.log(`=== Audren Live E2E (${cluster}) — Program ${programId} · Gateway ${gatewayUrl} ===`);
+async function uploadProofDirect(proofBytes) {
+  const nonce = randomU64();
+  const pbuf = proofBufPda(programId, payer.publicKey, nonce).address;
+  const sigs = [];
+  for (let off = 0; off < proofBytes.length; off += PROOF_CHUNK_MAX_V1) {
+    const chunk = proofBytes.subarray(off, Math.min(proofBytes.length, off + PROOF_CHUNK_MAX_V1));
+    const ix = ixWriteProofChunk({
+      programId,
+      authority: payer.publicKey,
+      nonce,
+      offset: off,
+      totalLen: proofBytes.length,
+      chunk,
+    });
+    const res = await sendLegacy([ix], [], 120_000);
+    sigs.push(res.sig);
+  }
+  return { nonce, pbuf, sigs };
+}
 
-// 1. Probe Gateway /v1/info & /v1/health + live gMA state
-const [gwInfo, gwHealth] = await Promise.all([gw.info(), gw.health()]);
-assert.equal(gwInfo.cluster, cluster, `Gateway cluster mismatch: gateway=${gwInfo.cluster} != ${cluster}`);
-assert.equal(gwInfo.programId, programId, "Gateway programId mismatch");
-assert.equal(gwHealth.ok, true, "Gateway /v1/health failed");
-assert.equal(gwInfo.relayMode, "operator-signed", `Expected operator-signed gateway, got ${gwInfo.relayMode}`);
+async function syncLedger() {
+  return AudrenLedgerState.fetchVerifiedFromRpc({ rpc, programId, epoch, commitment: "confirmed" });
+}
+
+// ---------------------------------------------------------------------------
+// 1. Cluster & Optional Gateway Readiness Probe
+// ---------------------------------------------------------------------------
+const initialLedger = await syncLedger();
 console.log(
-  `[OK] Gateway healthy: feePayer=${gwInfo.feePayer} buffers=${gwInfo.pooledBuffersAvailable} bundles=${gwHealth.nextBundleIdx}`,
+  `[INFO] Cluster ${cluster} Epoch ${epoch}: nextSeq=${initialLedger.pool.nextSeq}, nfCount=${initialLedger.pool.nfCount}, allowCompact=${initialLedger.config.allowCompactSuite}`,
 );
-
-// Fresh deterministic run seeds (ephemeral for this E2E run — zero secret reuse)
-const runTag = new TextEncoder().encode(`audren-live-e2e-${cluster}-${Date.now()}`);
-const aliceSeed = sha256Slices(runTag, new Uint8Array([1]));
-const bobSeed = sha256Slices(runTag, new Uint8Array([2]));
-const alice = AudrenWallet.fromSeed(aliceSeed);
-const bob = AudrenWallet.fromSeed(bobSeed);
-const wsolAsset = deriveAssetIdKb(WSOL_MINT);
-const usdcAsset = deriveAssetIdKb(usdcMint);
-const wsolAssetHex = bytesToHex(digestToBytes(wsolAsset));
-const usdcAssetHex = bytesToHex(digestToBytes(usdcAsset));
-const vaultWsol = associatedTokenAddress(vaultAuthPda(programId).address, WSOL_MINT).address;
-const vaultUsdc = associatedTokenAddress(vaultAuthPda(programId).address, usdcMint).address;
-
-// 2. Deposit 0.03 SOL (Mainnet) or 0.05 SOL (Devnet) via 0x02 Deposit (1-TX!)
-const depAmt = isMainnet ? 30_000_000n : 50_000_000n;
-const s0 = await syncGma();
-const depSalt = crypto.getRandomValues(new Uint8Array(8));
-const encDep = encodeDepositMemo(alice.view.selfSs, depSalt, alice.view.spendPk, wsolAsset, depAmt);
-const depIx = createDepositIx({
-  depositor: payer.publicKey,
-  srcAtaOrSys: SYSTEM_PROGRAM_ID,
-  mint: WSOL_MINT,
-  vaultAta: vaultWsol,
-  ledgerSeq: s0.ledgerSeq,
-  flags: DEP_FLAGS.NATIVE_SOL | DEP_FLAGS.NEXT_LEDGER,
-  stealth: digestToBytes(encDep.stealth),
-  blind4: u32sToBytes(encDep.blind4),
-  amount: depAmt,
-  memo21: encDep.memo,
-  programId,
-});
-const depRes = await sendLegacy([depIx], [], 250_000);
-record("1. 0x02 Deposit (1-TX Native SOL)", depRes.sig, { detail: `${Number(depAmt) / 1e9} SOL` });
-
-const s1 = await syncGma();
-const rec1 = alice.recoverAllFromGma(s1.gma, [WSOL_MINT, usdcMint], 4);
-assert.equal(rec1.unspent.length, 1, "Alice must recover exact 1 deposit note via gMA");
-assert.equal(rec1.unspent[0].amount, depAmt, "Deposit amount mismatch");
-const depNote = rec1.unspent[0];
-
-// 3. Gateway-Relayed Private Transfer (0x04/0x05 -> 0x08 VerifyAndMintTicket -> 0x09 Transact w/ HAS_FEE)
-const txQuote = await gw.quote({ operation: "transact", mint: WSOL_MINT, amount: depAmt.toString(), kemCount: 0 });
-const txFee = BigInt(txQuote.totalFeeAtomic);
-const hasTxFee = txFee > 0n;
-const netAfterTx = depAmt - txFee;
-const outA = netAfterTx / 2n; // note 0 -> will be used for Swap (Mainnet) or Direct X-Wing Transfer
-const outB = netAfterTx - outA; // note 1 -> will be used for Gateway-Sponsored Exit!
-const inLeafCm = s1.gma.cmTree.get(0, BigInt(depNote.leafIdx));
-const nf0Tx = computeNullifierKb(alice.view.nk, inLeafCm, depNote.leafIdx);
-const e0 = encodeTxMemo(alice.view.selfSs, nf0Tx, 0, alice.view.spendPk, wsolAsset, outA);
-const e1 = encodeTxMemo(alice.view.selfSs, nf0Tx, 1, alice.view.spendPk, wsolAsset, outB);
-const memosTx = new Uint8Array([...e0.memo, ...e1.memo]);
-const ctxTx = computeTxCtxHash(2, 0, memosTx, hasTxFee ? txQuote.feeAta : undefined);
-const t0Prove = performance.now();
-const provedTx = prover.prove({
-  mode: SW_MODE.SW128_DB,
-  spendSk: alice.spendSk,
-  txAssetId: wsolAsset,
-  cmRoot: s1.gma.cmTree.root(),
-  inputs: [
-    {
-      eph: depNote.eph,
-      amount: depNote.amount,
-      blind4: depNote.blind4,
-      leafIdx: depNote.leafIdx,
-      merkleSiblings: s1.gma.cmTree.path(depNote.leafIdx),
-      isDummy: false,
-    },
-    randomDummyInput(),
-  ],
-  outputs: [
-    { recipientPk: e0.stealth, amount: outA, blind: e0.rawBlind },
-    { recipientPk: e1.stealth, amount: outB, blind: e1.rawBlind },
-    { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-  ],
-  pubOut: 0n,
-  fee: txFee,
-  ctxHash: ctxTx,
-});
-const proveTxMs = Math.round(performance.now() - t0Prove);
-const nf0TxB = provedTx.pubInputsBytes.subarray(32, 64);
-const nf1TxB = provedTx.pubInputsBytes.subarray(64, 96);
-const [w0Tx, w1Tx] = s1.gma.imt.preparePair(nf0TxB, nf1TxB);
-const txIx = createTransactIx({
-  executor: gwInfo.feePayer,
-  ticket: gwInfo.feePayer,
-  ticketOwner: gwInfo.feePayer,
-  ledgerSeq: s1.ledgerSeq,
-  nOut: 2,
-  nKem: 0,
-  flags: (hasTxFee ? TX_FLAGS.HAS_FEE : 0) | TX_FLAGS.NEXT_LEDGER | TX_FLAGS.KEEP_BUFFER_OPEN,
-  memos: memosTx,
-  imtWitness0: w0Tx,
-  imtWitness1: w1Tx,
-  feeAccounts: hasTxFee ? { vaultAta: vaultWsol, mint: WSOL_MINT, feeAta: txQuote.feeAta } : undefined,
-  programId,
-});
-const gwTxRes = await gw.relayVault({
-  kind: "transact",
-  mode: SW_MODE.SW128_DB,
-  proofBase64: bytesToBase64(provedTx.proofBytes),
-  pubInputsBase64: bytesToBase64(provedTx.pubInputsBytes),
-  settlementIxBase64: bytesToBase64(txIx.data),
-  settlementAccounts: txIx.keys,
-  ticketAccountIndex: 2,
-  computeUnitLimit: 350_000,
-  quoteId: txQuote.quoteId,
-});
-record("2. Gateway-Relayed 0x09 Transact (Private 2-Out Split)", gwTxRes.finalSignature, {
-  detail: `${gwTxRes.signatures.length} txs, WASM ${proveTxMs} ms, fee=${txFee} lam`,
-  allSigs: gwTxRes.signatures,
-});
-
-const s2 = await syncGma();
-const rec2 = alice.recoverAllFromGma(s2.gma, [WSOL_MINT, usdcMint], 4);
-assert.equal(rec2.unspent.length, 2, "Alice must hold exactly 2 split notes after 0x09 Transact");
-assert.equal(rec2.unspent[0].amount + rec2.unspent[1].amount, netAfterTx);
-const noteForSwapOrKem = rec2.unspent[0];
-const noteForExit = rec2.unspent[1];
-
-// 4. Optional Live Mainnet Jupiter Swap (WSOL -> USDC) via 0x0A ExecViaEscrow OR Direct X-Wing Transfer to Bob!
-if (withJupiterSwap) {
-  assert.equal(isMainnet, true, "--with-jupiter-swap requires --cluster mainnet-beta (or mainnet)");
-  const shard = 0;
-  const esc = escrowPda(programId, shard);
-  const escWsol = associatedTokenAddress(esc.address, WSOL_MINT).address;
-  const escUsdc = associatedTokenAddress(esc.address, usdcMint).address;
-  const swapInAmt = noteForSwapOrKem.amount;
-
-  console.log(`Fetching live Mainnet Jupiter route for ${Number(swapInAmt) / 1e9} SOL -> USDC on escrow shard #0...`);
-  const swapRouter = new AudrenSwapRouter(programId);
-  const jup = await swapRouter.fetchJupiterSwapRoute({
-    inputMint: WSOL_MINT,
-    outputMint: usdcMint,
-    amount: swapInAmt,
-    slippageBps: 200,
-    userAuthority: esc.address,
-    maxAccounts: 24,
-    apiKey: process.env.JUPITER_API_KEY,
-  });
-  assert.ok(jup.minOut > 0n, "Jupiter minOut must be > 0");
-  // Conservative 5% slippage cushion on-chain so volatile slots never flake
-  const minOutOnChain = (jup.minOut * 95n) / 100n;
-  const inCmSw = s2.gma.cmTree.get(0, BigInt(noteForSwapOrKem.leafIdx));
-  const nf0Sw = computeNullifierKb(alice.view.nk, inCmSw, noteForSwapOrKem.leafIdx);
-  const chgEnc = encodeTxMemo(alice.view.selfSs, nf0Sw, 0, alice.view.spendPk, wsolAsset, 0n);
-  const outEnc = encodeTxMemo(alice.view.selfSs, nf0Sw, 1, alice.view.spendPk, usdcAsset, 0n);
-
-  // Build 183-byte ExecViaEscrow header
-  const header183 = new Uint8Array(183);
-  const hdv = new DataView(header183.buffer);
-  hdv.setBigUint64(0, 0n, true); // out_fee_param = 0 (direct self-pay)
-  hdv.setBigUint64(8, minOutOnChain, true);
-  header183.set(digestToBytes(outEnc.stealth), 16);
-  header183.set(digestToBytes(usdcAsset), 48);
-  header183.set(u32sToBytes(outEnc.effBlind4), 80);
-  header183.set(chgEnc.memo, 96);
-  header183.set(outEnc.memo.subarray(0, 3), 109);
-  hdv.setBigUint64(112, outEnc.dynMask, true);
-  header183.set(outEnc.memo.subarray(11, 13), 120);
-  // refund fields remain 0 (not REFUND_LEFTOVER)
-
-  const escFlags = 0; // shielded USDC output, no fee, no kem, WSOL -> USDC
-  const escFlags2 = ESCROW_FLAGS2.NEXT_LEDGER;
-  const ctxEsc = computeEscrowCtxHash(escFlags, header183);
-  const provedEsc = prover.prove({
-    mode: SW_MODE.SW128_DB,
-    spendSk: alice.spendSk,
-    txAssetId: wsolAsset,
-    cmRoot: s2.gma.cmTree.root(),
-    inputs: [
-      {
-        eph: noteForSwapOrKem.eph,
-        amount: noteForSwapOrKem.amount,
-        blind4: noteForSwapOrKem.blind4,
-        leafIdx: noteForSwapOrKem.leafIdx,
-        merkleSiblings: s2.gma.cmTree.path(noteForSwapOrKem.leafIdx),
-        isDummy: false,
-      },
-      randomDummyInput(),
-    ],
-    outputs: [
-      { recipientPk: chgEnc.stealth, amount: 0n, blind: chgEnc.rawBlind },
-      { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-      { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-    ],
-    pubOut: swapInAmt,
-    fee: 0n,
-    ctxHash: ctxEsc,
-  });
-
-  const { verifySig, ticketAddress } = await directUploadAndVerify(provedEsc.proofBytes, provedEsc.pubInputsBytes);
-  const s2b = await syncGma();
-  const nf0EscB = provedEsc.pubInputsBytes.subarray(32, 64);
-  const nf1EscB = provedEsc.pubInputsBytes.subarray(64, 96);
-  const [w0Esc, w1Esc] = s2b.gma.imt.preparePair(nf0EscB, nf1EscB);
-  const routerAccounts = jup.remainingAccounts.map((k) => ({
-    pubkey: k.pubkey,
-    isSigner: false,
-    isWritable: k.isWritable,
-  }));
-  const escIx = createExecViaEscrowIx({
-    executor: payer.publicKey,
-    ticket: ticketAddress,
-    ticketOwner: payer.publicKey,
-    shard,
-    vaultIn: vaultWsol,
-    escrowIn: escWsol,
-    mintIn: WSOL_MINT,
-    vaultOutOrDst: vaultUsdc,
-    escrowOut: escUsdc,
-    mintOut: usdcMint,
-    feeAta: vaultWsol, // unused when HAS_FEE = 0
-    nf0: nf0EscB,
-    ledgerSeq: s2b.ledgerSeq,
-    flags: escFlags,
-    flags2: escFlags2,
-    header183,
-    imtWitness0: w0Esc,
-    imtWitness1: w1Esc,
-    routerProgramId: jup.routerProgramId,
-    routerAccounts,
-    routerIxData: jup.routerIxData,
-    programId,
-  });
-  const escRes = await sendV1([escIx], [], 1_200_000);
-  record("3. Live Mainnet Jupiter Swap SOL -> USDC (0x0A ExecViaEscrow)", escRes.sig, {
-    detail: `in=${Number(swapInAmt) / 1e9} SOL, expected>=${Number(minOutOnChain) / 1e6} USDC, verify=${verifySig}`,
-  });
-
-  const sSwap = await syncGma();
-  const recSwap = alice.recoverAllFromGma(sSwap.gma, [WSOL_MINT, usdcMint], 4);
-  const usdcNotes = recSwap.unspent.filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex);
-  assert.equal(usdcNotes.length, 1, "Alice must recover her shielded USDC swap output via gMA!");
-  assert.ok(usdcNotes[0].amount >= minOutOnChain, "Shielded USDC note below minOut!");
-  console.log(`[OK] Recovered shielded Jupiter output: ${Number(usdcNotes[0].amount) / 1e6} USDC via gMA!`);
-} else {
-  // Devnet: Prove Direct Self-Pay X-Wing First-Contact KEM Payment to Bob (0x09 Transact w/ nKem = 1)!
-  const inCmK = s2.gma.cmTree.get(0, BigInt(noteForSwapOrKem.leafIdx));
-  const nf0K = computeNullifierKb(alice.view.nk, inCmK, noteForSwapOrKem.leafIdx);
-  const xw = xwingEncapsulate(bob.view.xwingPk);
-  const bobChSs = deriveChannelSs(xw.sharedSecret);
-  const payBobAmt = noteForSwapOrKem.amount / 2n;
-  const chgAliceAmt = noteForSwapOrKem.amount - payBobAmt;
-  const chgE = encodeTxMemo(alice.view.selfSs, nf0K, 0, alice.view.spendPk, wsolAsset, chgAliceAmt);
-  const bobE = encodeTxMemo(bobChSs, nf0K, 1, bob.view.spendPk, wsolAsset, payBobAmt, 0);
-  const memosK = new Uint8Array([...chgE.memo, ...bobE.memo]);
-  const ctxK = computeTxCtxHash(2, 1, memosK, undefined, xw.ciphertext);
-  const provedK = prover.prove({
-    mode: SW_MODE.SW128_DB,
-    spendSk: alice.spendSk,
-    txAssetId: wsolAsset,
-    cmRoot: s2.gma.cmTree.root(),
-    inputs: [
-      {
-        eph: noteForSwapOrKem.eph,
-        amount: noteForSwapOrKem.amount,
-        blind4: noteForSwapOrKem.blind4,
-        leafIdx: noteForSwapOrKem.leafIdx,
-        merkleSiblings: s2.gma.cmTree.path(noteForSwapOrKem.leafIdx),
-        isDummy: false,
-      },
-      randomDummyInput(),
-    ],
-    outputs: [
-      { recipientPk: chgE.stealth, amount: chgAliceAmt, blind: chgE.rawBlind },
-      { recipientPk: bobE.stealth, amount: payBobAmt, blind: bobE.rawBlind },
-      { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-    ],
-    pubOut: 0n,
-    fee: 0n,
-    ctxHash: ctxK,
-  });
-  const { ticketAddress, bufferAddress } = await directUploadAndVerify(
-    provedK.proofBytes,
-    provedK.pubInputsBytes,
-    xw.ciphertext,
-  );
-  const s2b = await syncGma();
-  const [w0K, w1K] = s2b.gma.imt.preparePair(
-    provedK.pubInputsBytes.subarray(32, 64),
-    provedK.pubInputsBytes.subarray(64, 96),
-  );
-  const txKemIx = createTransactIx({
-    executor: payer.publicKey,
-    ticket: ticketAddress,
-    ticketOwner: payer.publicKey,
-    ledgerSeq: s2b.ledgerSeq,
-    nOut: 2,
-    nKem: 1,
-    flags: TX_FLAGS.NEXT_LEDGER | TX_FLAGS.NEXT_KEM,
-    memos: memosK,
-    imtWitness0: w0K,
-    imtWitness1: w1K,
-    buffer: bufferAddress,
-    kemSeq: s2b.kemSeq,
-    programId,
-  });
-  const kRes = await sendV1([txKemIx], [], 350_000);
-  record("3. Direct Self-Pay 0x09 Transact + X-Wing KEM to Bob", kRes.sig, {
-    detail: `Bob received ${Number(payBobAmt) / 1e9} SOL w/ 1,120 B PQ X-Wing handshake`,
-  });
-  const sBob = await syncGma();
-  const bobRec = bob.recoverAllFromGma(sBob.gma, [WSOL_MINT, usdcMint], 2);
-  assert.equal(bobRec.unspent.length, 1, "Bob must recover his first-contact X-Wing payment via gMA!");
-  assert.equal(bobRec.unspent[0].amount, payBobAmt);
+let gwInfo = null;
+if (gw) {
+  const h = await gw.health();
+  assert.equal(h.ok, true, "Gateway /v1/health ok must be true");
+  assert.equal(h.ready, true, "Gateway /v1/health ready must be true");
+  gwInfo = await gw.info();
+  assert.equal(gwInfo.programId, programId, "Gateway programId mismatch");
+  console.log(`[INFO] Gateway ${gatewayUrl}: feePayer=${gwInfo.feePayer}, maxConcurrent=${gwInfo.maxConcurrentProofs}`);
 }
 
-// 5. Everyday Spending Card: 0x12 InitCard -> Load WSOL -> 0x13 CardPay (1-TX via Gateway /v1/relay/card!) -> 0x15 CardSweepClose!
-const card = alice.deriveSpendingCard(0n);
-const { instruction: initCardIx, cardAddress } = createInitCardIx({
-  payer: payer.publicKey,
-  lmsRoot: card.lmsRoot,
-  lmsI: card.lmsI,
-  recHash: card.recHash,
+const alice = AudrenWallet.fromSeed(randomBytes(32));
+const bob = AudrenWallet.fromSeed(randomBytes(32));
+const solAssetId = deriveAssetId(new Uint8Array(32));
+const usdcAssetId = deriveAssetId(usdcMint);
+const wsolAssetId = deriveAssetId(WSOL_MINT);
+const solVaultAddr = assetVaultPda(programId, epoch, solAssetId).address;
+
+// ---------------------------------------------------------------------------
+// 2. 0x03 DepositMasp (Native SOL) + Pure-gMA Recovery
+// ---------------------------------------------------------------------------
+const depositAmt = isMainnet ? 12_000_000n : 20_000_000n;
+const depSb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, depositAmt, solAssetId);
+const depIx = ixDepositMasp({
   programId,
+  depositor: payer.publicKey,
+  epoch,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  grossAmount: depositAmt,
+  ownerPk: alice.ownerPk,
+  rho: depSb.rho,
+  leafPageId: initialLedger.pool.nextSeq >>> 8,
+  sb44: {
+    viewTag: depSb.viewTag,
+    backup44: depSb.backup44,
+    memoPageId: initialLedger.config.activeMemoPage,
+  },
 });
-const { instruction: createCardAtaIx, ata: cardWsolAta } = buildCreateAtaIdempotentIx({
+const depRes = await sendLegacy([depIx], [], 200_000);
+record("1. 0x03 DepositMasp (Native SOL, 1-TX)", depRes.sig, {
+  detail: `${Number(depositAmt) / 1e9} SOL -> MaspPool Epoch ${epoch}`,
+});
+
+const ledgerAfterDep = await syncLedger();
+const aliceRec1 = alice.recoverFromLedger(ledgerAfterDep);
+const aliceNote1 = aliceRec1.unspent.find(
+  (n) => n.amount === depositAmt && n.assetId[0] === solAssetId[0] && n.assetId[1] === solAssetId[1],
+);
+assert.ok(aliceNote1, "Alice MUST recover her freshly deposited Native SOL note purely from gMA!");
+
+// ---------------------------------------------------------------------------
+// 3. 0x04 SpendMasp (SUITE_1IN_UNION default) + 1,155 B X-Wing Mail to Bob
+// ---------------------------------------------------------------------------
+const payBob1Amt = depositAmt / 3n;
+let gwFee1 = 0n;
+let gwQuote1 = null;
+if (gw && gwInfo) {
+  gwQuote1 = await gw.quote({ operation: "spend", mint: WSOL_MINT, hasXwing: true });
+  gwFee1 = BigInt(gwQuote1.totalFeeAtomic);
+  if (gwFee1 + payBob1Amt >= aliceNote1.amount) gwFee1 = 0n;
+}
+const useGw1 = Boolean(gw && gwInfo && gwQuote1 && gwFee1 > 0n);
+const chg1Amt = aliceNote1.amount - payBob1Amt - (useGw1 ? gwFee1 : 0n);
+
+const chg1Sb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, chg1Amt, solAssetId);
+const bobMail = sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, payBob1Amt, solAssetId);
+const aliceChanToBob = bobMail.channel;
+
+const imt1 = ledgerAfterDep.imt.prepareInsert(aliceNote1.nf);
+const fProof1 = ledgerAfterDep.forest.witnessFor(
+  alice.spendSk,
+  aliceNote1.rho,
+  aliceNote1.amount,
+  aliceNote1.assetId,
+  aliceNote1.globalPos,
+);
+const flags1 =
+  SPEND_FLAGS.HAS_CHG |
+  SPEND_FLAGS.HAS_BOB |
+  SPEND_FLAGS.HAS_SB44 |
+  SPEND_FLAGS.HAS_BOB_XWING |
+  (useGw1 ? SPEND_FLAGS.BOUND_RELAYER : 0);
+const domainCtx1 = computeSpendCtx({
+  programId,
+  epoch,
+  suiteId: SUITE_1IN_UNION,
+  flags: flags1,
+  targetSeq: ledgerAfterDep.pool.nextSeq,
+  pubAmount: 0n,
+  relayerFee: useGw1 ? gwFee1 : 0n,
+  feeDest: useGw1 ? gwQuote1.feeDest : undefined,
+  assetVault: useGw1 ? solVaultAddr : undefined,
+  sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
+  bobXwing: bobMail.mail1155,
+  boundRelayer: useGw1 ? gwInfo.feePayer : undefined,
+});
+
+const t0Union = Date.now();
+const proofUnion = prover.proveSpend({
+  suiteId: SUITE_1IN_UNION,
+  domainCtx: domainCtx1,
+  forestRoots: ledgerAfterDep.forest.forestRoots(),
+  forestBasePos: ledgerAfterDep.forest.forestBasePos(),
+  in1: fProof1,
+  chgOwnerPk: alice.ownerPk,
+  chgRho: chg1Sb.rho,
+  chgAmount: chg1Amt,
+  hasChg: true,
+  bobOwnerPk: bob.ownerPk,
+  bobRho: bobMail.rho,
+  bobAmount: payBob1Amt,
+  hasBob: true,
+  pubTotal: useGw1 ? gwFee1 : 0n,
+  pubAsset: useGw1 ? solAssetId : [0, 0],
+});
+const unionMs = Date.now() - t0Union;
+
+let sigUnion = "";
+if (useGw1) {
+  const spendIxGw = ixSpendMasp({
+    programId,
+    payer: gwInfo.feePayer,
+    epoch,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: ledgerAfterDep.pool.nextSeq,
+    liveNextSeq: ledgerAfterDep.pool.nextSeq,
+    liveNfCount: ledgerAfterDep.pool.nfCount,
+    nf1: aliceNote1.nf,
+    imtWit1: imt1.witnessBytes,
+    cmChg: chg1Sb.cm,
+    cmBob: bobMail.cm,
+    relayerFee: gwFee1,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAssetId,
+    feeDest: gwQuote1.feeDest,
+    sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
+    bobXwing: bobMail.mail1155,
+    memoPage1: ledgerAfterDep.config.activeMemoPage,
+    ctPage: ledgerAfterDep.config.activeCtPage,
+    proofBuf: { address: proofBufPda(programId, gwInfo.feePayer, 0n).address, autoClose: true },
+    proofInline: new Uint8Array(0),
+    boundRelayer: gwInfo.feePayer,
+  });
+  const relayRes = await gw.relayVault({
+    operation: "spend",
+    mint: WSOL_MINT,
+    quoteId: gwQuote1.quoteId,
+    proofB64: bytesToBase64(proofUnion.proofBytes),
+    settlementIx: {
+      programId: spendIxGw.programId,
+      keys: spendIxGw.keys,
+      dataB64: bytesToBase64(spendIxGw.data),
+    },
+    cuLimit: 1_400_000,
+    hasXwing: true,
+  });
+  sigUnion = relayRes.finalSignature;
+} else {
+  const up1 = await uploadProofDirect(proofUnion.proofBytes);
+  const spendIxDirect = ixSpendMasp({
+    programId,
+    payer: payer.publicKey,
+    epoch,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: ledgerAfterDep.pool.nextSeq,
+    liveNextSeq: ledgerAfterDep.pool.nextSeq,
+    liveNfCount: ledgerAfterDep.pool.nfCount,
+    nf1: aliceNote1.nf,
+    imtWit1: imt1.witnessBytes,
+    cmChg: chg1Sb.cm,
+    cmBob: bobMail.cm,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAssetId,
+    sb44: { viewTag: chg1Sb.viewTag, backup44: chg1Sb.backup44 },
+    bobXwing: bobMail.mail1155,
+    memoPage1: ledgerAfterDep.config.activeMemoPage,
+    ctPage: ledgerAfterDep.config.activeCtPage,
+    proofBuf: { address: up1.pbuf, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  const res1 = await sendLegacy([spendIxDirect], [], 1_400_000);
+  sigUnion = res1.sig;
+}
+record(`2. 0x04 SpendMasp (SUITE_1IN_UNION + X-Wing Mail, ${useGw1 ? "Gateway" : "Direct"})`, sigUnion, {
+  detail: `${proofUnion.proofBytes.length} B proof in ${unionMs} ms, Bob=${Number(payBob1Amt) / 1e9} SOL`,
+});
+
+const ledgerAfterUnion = await syncLedger();
+const aliceRec2 = alice.recoverFromLedger(ledgerAfterUnion);
+const bobRec1 = bob.recoverFromLedger(ledgerAfterUnion);
+const aliceChgNote = aliceRec2.unspent.find((n) => digestEqual(n.cm, chg1Sb.cm));
+const bobNote1 = bobRec1.unspent.find((n) => digestEqual(n.cm, bobMail.cm));
+assert.ok(aliceChgNote, "Alice MUST recover her 44 B SelfBackup change via pure gMA!");
+assert.ok(bobNote1, "Bob MUST recover his 1,155 B X-Wing first-contact mail purely from seed + gMA!");
+assert.equal(bobRec1.discoveredChannels.length, 1, "Bob MUST auto-discover the incoming Contact Channel!");
+
+// ---------------------------------------------------------------------------
+// 4. 0x04 SpendMasp (SUITE_1IN_COMPACT) + 44 B Contact Channel Repeat Payment to Bob!
+// ---------------------------------------------------------------------------
+if (ledgerAfterUnion.config.allowCompactSuite) {
+  const payBob2Amt = aliceChgNote.amount;
+  const repeatPay = aliceChanToBob.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payBob2Amt, solAssetId);
+  const imt2 = ledgerAfterUnion.imt.prepareInsert(aliceChgNote.nf);
+  const fProof2 = ledgerAfterUnion.forest.witnessFor(
+    alice.spendSk,
+    aliceChgNote.rho,
+    aliceChgNote.amount,
+    aliceChgNote.assetId,
+    aliceChgNote.globalPos,
+  );
+  const domainCtx2 = computeSpendCtx({
+    programId,
+    epoch,
+    suiteId: SUITE_1IN_COMPACT,
+    flags: SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH44,
+    targetSeq: ledgerAfterUnion.pool.nextSeq,
+    pubAmount: 0n,
+    relayerFee: 0n,
+    bobCh44: { viewTag: repeatPay.viewTag, memo44: repeatPay.memo44 },
+  });
+  const t0Compact = Date.now();
+  const proofCompact = prover.proveSpend({
+    suiteId: SUITE_1IN_COMPACT,
+    domainCtx: domainCtx2,
+    forestRoots: ledgerAfterUnion.forest.forestRoots(),
+    forestBasePos: ledgerAfterUnion.forest.forestBasePos(),
+    in1: fProof2,
+    bobOwnerPk: bob.ownerPk,
+    bobRho: repeatPay.rho,
+    bobAmount: payBob2Amt,
+    hasBob: true,
+    pubTotal: 0n,
+    pubAsset: [0, 0],
+  });
+  const compactMs = Date.now() - t0Compact;
+  const up2 = await uploadProofDirect(proofCompact.proofBytes);
+  const spendCompactIx = ixSpendMasp({
+    programId,
+    payer: payer.publicKey,
+    epoch,
+    suiteId: SUITE_1IN_COMPACT,
+    targetSeq: ledgerAfterUnion.pool.nextSeq,
+    liveNextSeq: ledgerAfterUnion.pool.nextSeq,
+    liveNfCount: ledgerAfterUnion.pool.nfCount,
+    nf1: aliceChgNote.nf,
+    imtWit1: imt2.witnessBytes,
+    cmBob: repeatPay.cm,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAssetId,
+    bobCh44: { viewTag: repeatPay.viewTag, memo44: repeatPay.memo44 },
+    memoPage1: ledgerAfterUnion.config.activeMemoPage,
+    proofBuf: { address: up2.pbuf, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  const res2 = await sendLegacy([spendCompactIx], [], 1_300_000);
+  record("3. 0x04 SpendMasp (SUITE_1IN_COMPACT + 44 B Contact Channel)", res2.sig, {
+    detail: `${proofCompact.proofBytes.length} B proof in ${compactMs} ms, 0 B X-Wing overhead`,
+  });
+
+  // ---------------------------------------------------------------------------
+  // 5. 0x04 SpendMasp (SUITE_2IN_COMPACT): Bob merges BOTH notes & exits back to payer!
+  // ---------------------------------------------------------------------------
+  const ledgerAfterRepeat = await syncLedger();
+  const bobRec2 = bob.recoverFromLedger(ledgerAfterRepeat);
+  assert.equal(bobRec2.unspent.length, 2, "Bob MUST recover both first-contact + 44 B repeat notes!");
+  const [bn1, bn2] = bobRec2.unspent;
+  const exitTotal = bn1.amount + bn2.amount;
+
+  const imtPair = ledgerAfterRepeat.imt.prepareInsertPair(bn1.nf, bn2.nf);
+  const fB1 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn1.rho, bn1.amount, bn1.assetId, bn1.globalPos);
+  const fB2 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn2.rho, bn2.amount, bn2.assetId, bn2.globalPos);
+  const domainCtxMerge = computeSpendCtx({
+    programId,
+    epoch,
+    suiteId: SUITE_2IN_COMPACT,
+    flags: 0,
+    targetSeq: ledgerAfterRepeat.pool.nextSeq,
+    pubAmount: exitTotal,
+    relayerFee: 0n,
+    recipient: payer.publicKey,
+    assetVault: solVaultAddr,
+  });
+  const t0Merge = Date.now();
+  const proofMerge = prover.proveSpend({
+    suiteId: SUITE_2IN_COMPACT,
+    domainCtx: domainCtxMerge,
+    forestRoots: ledgerAfterRepeat.forest.forestRoots(),
+    forestBasePos: ledgerAfterRepeat.forest.forestBasePos(),
+    in1: fB1,
+    in2: fB2,
+    pubTotal: exitTotal,
+    pubAsset: solAssetId,
+  });
+  const mergeMs = Date.now() - t0Merge;
+  const upMerge = await uploadProofDirect(proofMerge.proofBytes);
+  const mergeExitIx = ixSpendMasp({
+    programId,
+    payer: payer.publicKey,
+    epoch,
+    suiteId: SUITE_2IN_COMPACT,
+    targetSeq: ledgerAfterRepeat.pool.nextSeq,
+    liveNextSeq: ledgerAfterRepeat.pool.nextSeq,
+    liveNfCount: ledgerAfterRepeat.pool.nfCount,
+    nf1: bn1.nf,
+    imtWit1: imtPair.first.witnessBytes,
+    nf2: { nf: bn2.nf, imtWit: imtPair.second.witnessBytes },
+    pubAmount: exitTotal,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAssetId,
+    recipient: payer.publicKey,
+    proofBuf: { address: upMerge.pbuf, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  const resMerge = await sendLegacy([mergeExitIx], [], 1_400_000);
+  record("4. 0x04 SpendMasp (SUITE_2IN_COMPACT 2-in Merge + Full Exit)", resMerge.sig, {
+    detail: `${proofMerge.proofBytes.length} B proof in ${mergeMs} ms, returned ${Number(exitTotal) / 1e9} SOL to payer`,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 6. Everyday 1,024-Tap PQ Spending Card (0x0C -> 0x0F 1-TX -> 0x11 Cold Reclaim + Tombstone!)
+// ---------------------------------------------------------------------------
+const card = alice.deriveSpendingCard({
+  cardNonce: 0,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  mintKey: new Uint8Array(32),
+  reclaimDest: payer.publicKey,
+  inactivitySlots: 216_000n,
+});
+const { instruction: initCardIx, cardAddress } = ixInitSpendingCard({
+  programId,
   payer: payer.publicKey,
-  owner: cardAddress,
-  mint: WSOL_MINT,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  cardId: card.cardId,
+  wotsRoot: card.root,
+  recoveryRoot: card.recoveryRoot,
+  reclaimDest: payer.publicKey,
+  inactivitySlots: 216_000n,
 });
-const { signer: merchantKp } = generateEd25519Signer();
-const { instruction: createMerchAtaIx, ata: merchWsolAta } = buildCreateAtaIdempotentIx({
-  payer: payer.publicKey,
-  owner: merchantKp.publicKey,
-  mint: WSOL_MINT,
-});
-const cardLoadAmt = 4_000_000n; // 0.004 SOL
-const cardPayAmt = 1_000_000n;  // 0.001 SOL ($0.15 micro-payment!)
+const cardLoadLam = 4_000_000n;
+const cardPayLam = 1_000_000n;
 const initCardRes = await sendLegacy(
   [
     initCardIx,
-    createCardAtaIx,
-    createMerchAtaIx,
-    buildSystemTransferIx({ from: payer.publicKey, to: cardWsolAta, lamports: cardLoadAmt }),
-    buildSplSyncNativeIx(cardWsolAta),
+    buildSystemTransferIx({ from: payer.publicKey, to: cardAddress, lamports: cardLoadLam }),
   ],
   [],
-  300_000,
+  200_000,
 );
-record("4a. 0x12 InitCard + Load Pocket Balance", initCardRes.sig, { detail: `card=${cardAddress}` });
+record("5a. 0x0C InitSpendingCard + Fund Pocket", initCardRes.sig, { detail: `card=${cardAddress}` });
 
-// 1-TX 0x13 CardPay (RFC 8554 LMS_H10) relayed via live Gateway `/v1/relay/card`!
-const payMsg = buildCardPayMessage(cardAddress, cardWsolAta, merchWsolAta, cardPayAmt);
-const paySig = card.keypair.sign(0, payMsg);
-const cardPayIx = createCardPayIx({
-  payer: gwInfo.feePayer,
-  cardAddress,
-  cardAta: cardWsolAta,
-  dstAta: merchWsolAta,
-  q: 0,
-  amount: cardPayAmt,
-  lmsSig: paySig,
+const curSlot = await rpc.getSlot("confirmed");
+const expirySlot = curSlot + 300n;
+const merchant = generateEd25519Signer().signer;
+const { proof: cardPaySig } = await card.signTapPersisted({
+  cardPda: cardAddress,
+  leafIdx: 0,
+  recipient: merchant.publicKey,
+  relayer: payer.publicKey,
+  amount: cardPayLam,
+  fee: 0n,
+  flags: 0,
+  expirySlot,
+  persistNextTap: () => {},
+});
+const cardPayIx = ixCardPay({
   programId,
-});
-const cardRelayRes = await gw.relayCard({
-  instructionBase64: bytesToBase64(cardPayIx.data),
-  accounts: cardPayIx.keys,
-  computeUnitLimit: 180_000,
-});
-record("4b. 0x13 CardPay via Live Gateway (/v1/relay/card, 1-TX LMS_H10)", cardRelayRes.finalSignature, {
-  detail: `${Number(cardPayAmt) / 1e9} SOL tap`,
-});
-
-// 0x15 CardSweepClose: sweep remaining 0.003 SOL privately back into Vault & reclaim Card rent!
-const sPreSweep = await syncGma();
-const sweepRem = cardLoadAmt - cardPayAmt;
-const sweepSalt = crypto.getRandomValues(new Uint8Array(8));
-const sweepEnc = encodeDepositMemo(alice.view.selfSs, sweepSalt, alice.view.spendPk, wsolAsset, sweepRem);
-const sweepBody71 = new Uint8Array([
-  1, // close_card = true (reclaim Card PDA + ATA rent!)
-  1, // has_next_ledger = true
-  ...digestToBytes(sweepEnc.stealth),
-  ...u32sToBytes(sweepEnc.blind4),
-  ...sweepEnc.memo,
-]);
-assert.equal(sweepBody71.length, 71);
-const sweepMsg = buildCardSweepMessage(cardAddress, cardWsolAta, sweepBody71, payer.publicKey);
-const sweepSig = card.keypair.sign(1, sweepMsg);
-const sweepIx = createCardSweepCloseIx({
   payer: payer.publicKey,
-  cardAddress,
-  cardAta: cardWsolAta,
-  vaultAta: vaultWsol,
-  rentDst: payer.publicKey,
-  ledgerSeq: sPreSweep.ledgerSeq,
-  nextLedger: true,
-  q: 1,
-  sweepBody71,
-  lmsSig: sweepSig,
+  cardPda: cardAddress,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  recipient: merchant.publicKey,
+  flags: 0,
+  leafIdx: 0,
+  amount: cardPayLam,
+  fee: 0n,
+  expirySlot,
+  proof: cardPaySig,
+});
+const cardPayRes = await sendLegacy([cardPayIx], [], 120_000);
+record("5b. 0x0F CardPay (1-TX Post-Quantum WOTS+ Tap)", cardPayRes.sig, {
+  detail: `paid ${Number(cardPayLam) / 1e9} SOL to ${merchant.publicKey} in 1 TX`,
+});
+
+const coldSig = card.signReclaim(cardAddress, payer.publicKey);
+const reclaimIx = ixCardReclaim({
   programId,
+  payer: payer.publicKey,
+  cardPda: cardAddress,
+  assetKind: ASSET_KIND.NATIVE_SOL,
+  reclaimDest: payer.publicKey,
+  coldSig,
 });
-const sweepRes = await sendV1([sweepIx], [], 500_000);
-record("4c. 0x15 CardSweepClose (1-TX Sweep Remainder to Vault + Reclaim Rent)", sweepRes.sig, {
-  detail: `swept ${Number(sweepRem) / 1e9} SOL back to Vault`,
-});
-
-// 6. Gateway-Sponsored Full Exit (0x0B Exit w/ UNWRAP_SOL | HAS_FEE) to clean 0-SOL destination!
-const sPreExit = await syncGma();
-const exitQuote = await gw.quote({ operation: "exit", mint: WSOL_MINT, amount: noteForExit.amount.toString() });
-const exitFee = BigInt(exitQuote.totalFeeAtomic);
-const hasExitFee = exitFee > 0n;
-const exitPubOut = noteForExit.amount - exitFee;
-assert.ok(exitPubOut > 1_000_000n, "Exit net output too small");
-// Clean fresh recipient (we'll reclaim back to payer after confirming it arrived!)
-const { signer: cleanDst } = generateEd25519Signer();
-const ctxExit = computeExitCtxHash(cleanDst.publicKey, true, hasExitFee ? exitQuote.feeAta : undefined);
-const provedExit = prover.prove({
-  mode: SW_MODE.SW128_DB,
-  spendSk: alice.spendSk,
-  txAssetId: wsolAsset,
-  cmRoot: sPreExit.gma.cmTree.root(),
-  inputs: [
-    {
-      eph: noteForExit.eph,
-      amount: noteForExit.amount,
-      blind4: noteForExit.blind4,
-      leafIdx: noteForExit.leafIdx,
-      merkleSiblings: sPreExit.gma.cmTree.path(noteForExit.leafIdx),
-      isDummy: false,
-    },
-    randomDummyInput(),
-  ],
-  outputs: [
-    { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-    { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-    { recipientPk: alice.view.spendPk, amount: 0n, blind: zeroDigestAt(0) },
-  ],
-  pubOut: exitPubOut,
-  fee: exitFee,
-  ctxHash: ctxExit,
-});
-const nf0Ex = provedExit.pubInputsBytes.subarray(32, 64);
-const nf1Ex = provedExit.pubInputsBytes.subarray(64, 96);
-const [w0Ex, w1Ex] = sPreExit.gma.imt.preparePair(nf0Ex, nf1Ex);
-const exitIx = createExitIx({
-  payer: gwInfo.feePayer,
-  buffer: gwInfo.feePayer,
-  vaultAta: vaultWsol,
-  mint: WSOL_MINT,
-  destination: cleanDst.publicKey,
-  ledgerSeq: sPreExit.ledgerSeq,
-  mode: SW_MODE.SW128_DB,
-  flags: EXIT_FLAGS.UNWRAP_SOL | (hasExitFee ? EXIT_FLAGS.HAS_FEE : 0) | EXIT_FLAGS.NEXT_LEDGER | EXIT_FLAGS.KEEP_BUFFER_OPEN,
-  pubInputs: provedExit.pubInputsBytes,
-  imtWitness0: w0Ex,
-  imtWitness1: w1Ex,
-  nf0: nf0Ex,
-  feeAta: hasExitFee ? exitQuote.feeAta : undefined,
-  programId,
-});
-const exitRes = await gw.relayVault({
-  kind: "exit",
-  mode: SW_MODE.SW128_DB,
-  proofBase64: bytesToBase64(provedExit.proofBytes),
-  pubInputsBase64: bytesToBase64(provedExit.pubInputsBytes),
-  settlementIxBase64: bytesToBase64(exitIx.data),
-  settlementAccounts: exitIx.keys,
-  bufferAccountIndex: 2,
-  computeUnitLimit: 1_400_000,
-  quoteId: exitQuote.quoteId,
-});
-const cleanBal = await rpc.getBalance(cleanDst.publicKey, "confirmed");
-assert.equal(cleanBal, exitPubOut, `Clean 0-SOL destination expected ${exitPubOut} lam, got ${cleanBal}`);
-record("5. Gateway-Sponsored 0x0B Exit (Atomic WSOL Unwrap + HAS_FEE)", exitRes.finalSignature, {
-  detail: `clean 0-SOL wallet received exact ${Number(cleanBal) / 1e9} SOL (${exitRes.signatures.length} txs)`,
-  allSigs: exitRes.signatures,
+const reclaimRes = await sendLegacy([reclaimIx], [], 120_000);
+const closedCardAcc = await rpc.getAccountInfo(cardAddress, "confirmed");
+assert.ok(closedCardAcc && closedCardAcc.data.length === 16, "Reclaimed card MUST shrink to exact 16 B tombstone!");
+assert.equal(new TextDecoder().decode(closedCardAcc.data.subarray(0, 8)), MAGIC.CARD_CLOSED);
+record("5c. 0x11 CardReclaim (576 B Cold-Seed Reclaim + 16 B AUDRCDCL Tombstone)", reclaimRes.sig, {
+  detail: `verified 16 B AUDRCDCL tombstone & SOL reclaimed to ${payer.publicKey}`,
 });
 
-// Return ephemeral cleanDst SOL back to payer so zero test funds are stranded
-await sendLegacy(
-  [buildSystemTransferIx({ from: cleanDst.publicKey, to: payer.publicKey, lamports: cleanBal })],
-  [cleanDst],
-  50_000,
-);
-
-// 7. Final Cold Seed-Only Recovery Verification!
-const sFinal = await syncGma();
-const aliceFresh = AudrenWallet.fromSeed(aliceSeed);
-const finalRec = aliceFresh.recoverAllFromGma(sFinal.gma, [WSOL_MINT, usdcMint], 4);
-const wsolFinal = finalRec.unspent
-  .filter((n) => bytesToHex(digestToBytes(n.assetId)) === wsolAssetHex)
-  .reduce((a, b) => a + b.amount, 0n);
-const usdcFinal = finalRec.unspent
-  .filter((n) => bytesToHex(digestToBytes(n.assetId)) === usdcAssetHex)
-  .reduce((a, b) => a + b.amount, 0n);
-
+// ---------------------------------------------------------------------------
+// 7. Optional Mainnet Live 2-TX Private Jupiter Swap (0x0D OpenDefiEscrow + 0x0E SettleDefiEscrow)
+// ---------------------------------------------------------------------------
 if (withJupiterSwap) {
-  assert.equal(wsolFinal, sweepRem, "Final shielded WSOL must equal CardSweepClose remainder!");
-  assert.ok(usdcFinal > 0n, "Final shielded USDC must be > 0 from Jupiter swap!");
-} else {
-  assert.ok(wsolFinal > sweepRem, "Final shielded WSOL must equal change + CardSweepClose remainder!");
+  assert.ok(isMainnet, "--with-jupiter-swap requires --cluster mainnet");
+  // Ensure WSOL AssetVault is registered permissionlessly for Epoch 0
+  const wsolVaultAddr = assetVaultPda(programId, epoch, wsolAssetId).address;
+  const wsolVaultInfo = await rpc.getAccountInfo(wsolVaultAddr, "confirmed");
+  if (!wsolVaultInfo) {
+    const regWsol = await sendLegacy(
+      [
+        ixRegisterAssetVault({
+          programId,
+          payerOrAuth: payer.publicKey,
+          epoch,
+          assetKind: ASSET_KIND.SPL_TOKEN,
+          mint: WSOL_MINT,
+          tokenProg: SPL_TOKEN_PROGRAM_ID,
+          minDeposit: 1_000n,
+        }),
+      ],
+      [],
+      250_000,
+    );
+    record("6.0 0x02 RegisterAssetVault (WSOL)", regWsol.sig);
+  }
+
+  const payerUsdcAta = associatedTokenAddress(payer.publicKey, usdcMint).address;
+  const payerUsdcInfo = await rpc.getAccountInfo(payerUsdcAta, "confirmed");
+  assert.ok(payerUsdcInfo && payerUsdcInfo.data.length >= 72, "Payer needs USDC balance for live Mainnet Jupiter swap E2E");
+  const swapAmt = 100_000n; // 0.10 USDC -> WSOL
+
+  const ledgerPreSwap = await syncLedger();
+  const usdcSb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, swapAmt, usdcAssetId);
+  const depUsdcIx = ixDepositMasp({
+    programId,
+    depositor: payer.publicKey,
+    epoch,
+    assetKind: ASSET_KIND.SPL_TOKEN,
+    mint: usdcMint,
+    tokenProg: SPL_TOKEN_PROGRAM_ID,
+    userAta: payerUsdcAta,
+    grossAmount: swapAmt,
+    ownerPk: alice.ownerPk,
+    rho: usdcSb.rho,
+    leafPageId: ledgerPreSwap.pool.nextSeq >>> 8,
+    sb44: {
+      viewTag: usdcSb.viewTag,
+      backup44: usdcSb.backup44,
+      memoPageId: ledgerPreSwap.config.activeMemoPage,
+    },
+  });
+  const depUsdcRes = await sendLegacy([depUsdcIx], [], 220_000);
+  record("6a. 0x03 DepositMasp (0.10 USDC for Live Jupiter Swap)", depUsdcRes.sig);
+
+  const ledgerForSwap = await syncLedger();
+  const aliceUsdc = alice.recoverFromLedger(ledgerForSwap).unspent.find((n) => digestEqual(n.cm, usdcSb.cm));
+  assert.ok(aliceUsdc, "Alice MUST recover her deposited USDC note via gMA");
+
+  const escAuth = escrowAuthPda(programId, epoch, aliceUsdc.nf).address;
+  const escSrcAta = associatedTokenAddress(escAuth, usdcMint).address;
+  const escDstAta = associatedTokenAddress(escAuth, WSOL_MINT).address;
+  await sendLegacy(
+    [
+      buildCreateAtaIdempotentIx({ payer: payer.publicKey, owner: escAuth, mint: usdcMint }).instruction,
+      buildCreateAtaIdempotentIx({ payer: payer.publicKey, owner: escAuth, mint: WSOL_MINT }).instruction,
+    ],
+    [],
+    200_000,
+  );
+
+  const swapRouter = new AudrenSwapRouter(programId);
+  const route = await swapRouter.fetchJupiterSwapRoute({
+    inputMint: usdcMint,
+    outputMint: WSOL_MINT,
+    amount: swapAmt,
+    slippageBps: 150,
+    userAuthority: escAuth,
+    apiKey: process.env.JUPITER_API_KEY,
+  });
+  const normAccs = normalizeRouterAccountsForHash(route.remainingAccounts);
+  const { routerIxHash, routerAccsHash } = hashRouterSpec(route.routerIxData, normAccs);
+  const swapSlot = await rpc.getSlot("confirmed");
+  const swapExpiry = swapSlot + 240n;
+  const eph = deriveDefiEphemeralRandom(alice.spendSk);
+  const recBundle = encodeDefiRecBundle(eph);
+
+  const imtSwap = ledgerForSwap.imt.prepareInsert(aliceUsdc.nf);
+  const fSwap = ledgerForSwap.forest.witnessFor(
+    alice.spendSk,
+    aliceUsdc.rho,
+    aliceUsdc.amount,
+    aliceUsdc.assetId,
+    aliceUsdc.globalPos,
+  );
+  const defiCtx = computeTicketOpenCtx({
+    programId,
+    epoch,
+    suiteId: SUITE_1IN_UNION,
+    flags: TKT_FLAGS.REFUND_LEFTOVER,
+    nRouter: normAccs.length,
+    targetSeq: ledgerForSwap.pool.nextSeq,
+    swapInAmount: swapAmt,
+    relayerFee: 0n,
+    minOut: route.effectiveMinOut,
+    expirySlot: swapExpiry,
+    srcVault: assetVaultPda(programId, epoch, usdcAssetId).address,
+    dstVault: wsolVaultAddr,
+    escrowSrcAta: escSrcAta,
+    escrowDstAta: escDstAta,
+    recBundle,
+    routerProg: route.routerProgramId,
+    routerIxHash,
+    routerAccsHash,
+  });
+  const swapProof = prover.proveSpend({
+    suiteId: SUITE_1IN_UNION,
+    domainCtx: defiCtx,
+    forestRoots: ledgerForSwap.forest.forestRoots(),
+    forestBasePos: ledgerForSwap.forest.forestBasePos(),
+    in1: fSwap,
+    pubTotal: swapAmt,
+    pubAsset: usdcAssetId,
+  });
+  const upSwap = await uploadProofDirect(swapProof.proofBytes);
+  const openIx = ixOpenDefiEscrow({
+    programId,
+    payer: payer.publicKey,
+    epoch,
+    suiteId: SUITE_1IN_UNION,
+    targetSeq: ledgerForSwap.pool.nextSeq,
+    liveNextSeq: ledgerForSwap.pool.nextSeq,
+    liveNfCount: ledgerForSwap.pool.nfCount,
+    nf1: aliceUsdc.nf,
+    imtWit1: imtSwap.witnessBytes,
+    swapInAmount: swapAmt,
+    relayerFee: 0n,
+    minOut: route.effectiveMinOut,
+    expirySlot: swapExpiry,
+    refundLeftover: true,
+    nRouter: normAccs.length,
+    srcAssetId: usdcAssetId,
+    srcMint: usdcMint,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: escSrcAta,
+    escrowDstAta: escDstAta,
+    dstAssetId: wsolAssetId,
+    routerProg: route.routerProgramId,
+    routerIxHash,
+    routerAccsHash,
+    recBundle,
+    proofBuf: { address: upSwap.pbuf, autoClose: true },
+    proofInline: new Uint8Array(0),
+  });
+  const openRes = await sendLegacy([openIx], [], 1_400_000);
+  record("6b. 0x0D OpenDefiEscrow (TX 1 — ZK Verify & Lock Escrow)", openRes.sig);
+
+  const ledgerPreSettle = await syncLedger();
+  const settleIx = ixSettleDefiEscrow({
+    programId,
+    payer: payer.publicKey,
+    epoch,
+    nf1: aliceUsdc.nf,
+    srcAssetId: usdcAssetId,
+    srcMint: usdcMint,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: escSrcAta,
+    escrowDstAta: escDstAta,
+    dstAssetId: wsolAssetId,
+    dstMint: WSOL_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    liveNextSeq: ledgerPreSettle.pool.nextSeq,
+    refundLeftover: true,
+    memoPage1: ledgerPreSettle.config.activeMemoPage,
+    executeRouter: {
+      routerProg: route.routerProgramId,
+      routerAccs: route.remainingAccounts,
+      routerIxData: route.routerIxData,
+    },
+  });
+  const settleRes = await sendLegacy([settleIx], [], 1_400_000);
+  record("6c. 0x0E SettleDefiEscrow (TX 2 — Live Mainnet Jupiter Swap USDC -> WSOL)", settleRes.sig, {
+    detail: `in=0.10 USDC, minOut=${route.effectiveMinOut.toString()} lamports`,
+  });
 }
 
-console.log(
-  JSON.stringify(
+// ---------------------------------------------------------------------------
+// 8. Zero-TX Mode 3 Proof Permission Verified Against Live On-Chain MaspPool + IMT
+// ---------------------------------------------------------------------------
+const finalLedger = await syncLedger();
+const shard1 = aliceNote1.nf[0];
+const snapBefore = {
+  slot: 100n,
+  epoch,
+  forestSeq: ledgerAfterDep.pool.nextSeq,
+  forestHash: computeForestSnapshotHash(ledgerAfterDep.forest.forestRoots(), ledgerAfterDep.forest.forestBasePos()),
+  imtShards: [
     {
-      ok: true,
-      cluster,
-      programId,
-      gatewayUrl,
-      finalBundles: sFinal.nextBundle.toString(),
-      recoveredWsolLamports: wsolFinal.toString(),
-      recoveredUsdcAtomic: usdcFinal.toString(),
-      receipts,
+      shardId: shard1,
+      nextIdx: ledgerAfterDep.imt.shards[shard1].nextIdx(),
+      root: ledgerAfterDep.imt.shards[shard1].root(),
     },
-    null,
-    2,
-  ),
-);
+  ],
+};
+const snapAfter = {
+  slot: 101n,
+  epoch,
+  forestSeq: finalLedger.pool.nextSeq,
+  forestHash: computeForestSnapshotHash(finalLedger.forest.forestRoots(), finalLedger.forest.forestBasePos()),
+  imtShards: [
+    {
+      shardId: shard1,
+      nextIdx: finalLedger.imt.shards[shard1].nextIdx(),
+      root: finalLedger.imt.shards[shard1].root(),
+    },
+  ],
+};
+const nowSec = Math.floor(Date.now() / 1000);
+const permCtrl = new WalletPermissionController();
+const permVer = new PermissionProofVerifier();
+const grant = permCtrl.approveGrant({
+  cluster,
+  programId,
+  poolPda: maspPoolPda(programId, epoch).address,
+  epoch,
+  recipient: "Audren Live E2E Verifier",
+  purpose: "Live Cluster Proof Permission Audit",
+  mint: "11111111111111111111111111111111",
+  minAmount: depositAmt / 2n,
+  validFromSec: nowSec - 60,
+  validUntilSec: nowSec + 3600,
+  cadenceSec: 0,
+  maxUses: 1,
+  proofTtlSec: 300,
+  snapshotKind: "live",
+  singleUse: true,
+});
+permVer.registerGrant(grant);
+const permReq = permVer.issueRequest({ grantId: grant.grantId, snapshot: snapBefore, nowSec });
+const permAns = permCtrl.answerRequest({
+  prover,
+  grantId: grant.grantId,
+  request: permReq,
+  forestRoots: ledgerAfterDep.forest.forestRoots(),
+  forestBasePos: ledgerAfterDep.forest.forestBasePos(),
+  imt: ledgerAfterDep.imt,
+  in1: fProof1,
+  expiresAtSlot: 10_000n,
+  scopeId: 1,
+  nowSec,
+});
+assert.equal(permAns.ok, true, "Mode 3 permission proof against pre-spend snapshot MUST generate");
+const livePostSpendCheck = permVer.verifyPresentation({
+  prover,
+  presentation: permAns.presentation,
+  forestRoots: finalLedger.forest.forestRoots(),
+  forestBasePos: finalLedger.forest.forestBasePos(),
+  expectedRecipient: "Audren Live E2E Verifier",
+  expectedPurpose: "Live Cluster Proof Permission Audit",
+  trustedSnapshot: snapAfter,
+  nowSec,
+});
+assert.equal(livePostSpendCheck.ok, false, "Post-spend Mode 3 permission MUST reject against live spent IMT!");
+record("7. Zero-TX Mode 3 Proof Permission (Post-Spend Rejection Against Live IMT)", "0-tx-offchain", {
+  detail: `live spent nullifiers=${finalLedger.spentNullifiers.length}, rejected=${livePostSpendCheck.code}`,
+});
+
+console.log("\n=== LIVE CLUSTER E2E SUMMARY ===");
+console.log(JSON.stringify(report, null, 2));

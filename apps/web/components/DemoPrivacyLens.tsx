@@ -79,7 +79,7 @@ export function DemoPrivacyLens({
       shortHint: "Choose whether to share a single receipt, a scoped permission, or a viewing key.",
       title: "What a recipient or verifier learns",
       summary:
-        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana PoolState and SysvarClock (no Gateway required).",
+        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana MaspPool, ImtShard, and SysvarClock (no Gateway required).",
       visibleTitle: "Only what you authorize",
       visible: [
         ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
@@ -118,7 +118,7 @@ export function DemoPrivacyLens({
         "Private sends always hide sender note, recipient, and transfer amount. When a Gateway charges an on-chain token relay fee, that fee token mint, exact fee amount, and Gateway fee account ARE public on Solana (sponsored 0-fee or Direct Self-Pay SOL transactions emit no token fee transfer). Deposits, exits, Card taps, DeFi trade sizes, and timing are public.",
       visibleTitle: "Public on Solscan",
       visible: [
-        ["Pool #0", poolBundleCount ? `${poolBundleCount} sealed bundles` : "Syncing live…"],
+        ["Pool #0", poolBundleCount ? `${poolBundleCount} shielded notes` : "Syncing live…"],
         ["Fee payer & fee leg", submissionMode === "direct" ? "Connected wallet publicly funds a temporary signer (browser) or pays directly (CLI/SDK); no token fee leg" : "Gateway fee payer + fee mint/amount/ATA when fee > 0"],
         ["Deposit, exit, Card or DeFi", "Public account/escrow, token, amount & timing"],
       ],
@@ -126,7 +126,7 @@ export function DemoPrivacyLens({
       hidden: [
         ["Source note", "SmallWood+GKR proof hides which note was spent"],
         ["Recipient", "Audren address never written on-chain"],
-        ["Payment amount & memo", "Encrypted amount & 13 B memo (subject to timing side channels)"],
+        ["Payment amount & memo", "Encrypted amount & 44 B memo (subject to timing side channels)"],
       ],
     },
   }[lens];

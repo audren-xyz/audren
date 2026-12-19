@@ -85,7 +85,7 @@ function buildScenes(opts?: {
           id: "memo",
           from: "pool",
           to: "outB",
-          label: "13 B sealed note",
+          label: "44 B sealed note",
           tone: "sealed",
           settle: { label: "+420 USDC", tone: "key" },
         },
@@ -117,8 +117,8 @@ function buildScenes(opts?: {
     },
     {
       caption:
-        "At checkout, your device signs one post-quantum hash-based authorization (RFC 8554 LMS_H10 — no proof upload) and settles in a single Solana transaction (Solana execution fee paid in SOL or by a Gateway).",
-      packets: [{ id: "sig", from: "device", to: "outA", label: "1-TX LMS tap", tone: "proof" }],
+        "At checkout, your device signs one post-quantum hash-based authorization (tweaked-SHA-256 WOTS+ — no proof upload) and settles in a single Solana transaction (Solana execution fee paid in SOL or by a Gateway).",
+      packets: [{ id: "sig", from: "device", to: "outA", label: "1-TX WOTS+ tap", tone: "proof" }],
       device: { note: "Pay $5.00", detail: cardDetail },
       outA: { title: "Spending Card", body: "Checks counter q = 0", settled: "Counter advances to 1", tone: "private" },
       outB: { title: "Coffee shop", body: "Waiting for settlement", tone: "public" },
@@ -144,7 +144,7 @@ function buildScenes(opts?: {
   swap: [
     {
       caption:
-        "Illustrative walkthrough: Solana verifies your spend proof and routes 1 WSOL from the pool into one of 16 shared escrow accounts.",
+        "Illustrative walkthrough: Solana verifies your spend proof and routes 1 WSOL from the pool into a one-time per-nullifier escrow account.",
       packets: [{ id: "tok", from: "pool", to: "outA", label: "1 WSOL", tone: "public" }],
       pulse: true,
       spend: 2,
@@ -239,7 +239,7 @@ function buildScenes(opts?: {
     },
     {
       caption:
-        "The verifier checks the hash-based proof locally and reads Solana’s finalized PoolState and SysvarClock directly (no Gateway needed) to confirm unspent status and validity window.",
+        "The verifier checks the hash-based proof locally and reads Solana’s finalized MaspPool, ImtShard, and SysvarClock directly (no Gateway needed) to confirm unspent status and validity window.",
       packets: [{ id: "hash", from: "outB", to: "pool", label: "Reads Pool & Clock", tone: "proof" }],
       pulse: true,
       device: { note: "42.8 SOL", detail: "Exact balance hidden" },

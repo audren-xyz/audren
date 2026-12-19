@@ -1,49 +1,49 @@
 # Audren
 
-> Open-source, post-quantum privacy protocol on Solana (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0) built around three independent capabilities from one recovery seed: a **Shielded Vault** (`SmallWood+GKR` zero-setup hash-based proofs over KoalaBear `Poseidon2-KB`, `0 B` proving key, zero elliptic-curve spend proofs), **1-TX Everyday Spending Cards** (`RFC 8554 §5.1 LMS_SHA256_M32_H10`, `1,024` spends/card), and **Proof Permissions** (scoped, expiring, recurring, revocable balance proofs verified directly against Solana `PoolState` + `SysvarC1ock` with zero Gateway). Completely neutral and permissionless: works directly on Solana RPC with zero required SDK, zero required Gateway, and zero required indexer.
+> Open-source, post-quantum privacy protocol on Solana (`v1.0.0`, `PROTOCOL_VERSION = 1`, Apache-2.0) built around three independent capabilities from one recovery seed: an **O(1) 889M-note Multi-Asset Shielded Vault** (100% Perfect-ZK `SmallWood+GKR` over verbatim Plonky3 `Poseidon2-KoalaBear-t32`, `0 B` proving key, zero elliptic-curve spend proofs), **1-TX Everyday Spending Cards** (1,024-tap tweaked-SHA-256 WOTS+ supporting both Classic SPL and Token-2022, `576 B` stateless cold-seed reclaim), and **Proof Permissions** (scoped, expiring, recurring, revocable balance proofs verified directly against Solana `MaspPool`, `ImtShard` & `SysvarC1ock` with zero Gateway). Completely neutral and permissionless: works directly on Solana RPC with zero required SDK, zero required Gateway, and 100% pure-`gMA` zero-indexer recovery (`LeafPage` + `NullifierPage`).
 
 - **Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De` ([OtterSec Verified Build](https://verify.osec.io/status/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De) · [Solana Explorer Verified Build](https://explorer.solana.com/address/AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De/verified-build) · On-chain Program Metadata `idl`: `AeLHpaeFFKsomEGS2fJK277iEWsUoJoA765ya9Zs782h`, `security`: `CBwehmeNbMVqhRzV2nALq98RkojehutTusdUWnZQEdQ6`)
-- **Pool `#0` PDA:** `ETJYyxHDQyVCd36p5XY2BNmVmYhXjivEPjAFSrY47W3a`
+- **Epoch 0 `MaspPool` PDA:** `CH7EJdXX9hrBkBqCBHFsaswQinEutTQeToddgZdgjNYi` · **`PoolConfig` PDA:** `FX3LH2bRXi7f33fzs4feWbq7N1r8F6FeYu8eowFbeGHM`
 - **Full Single-File Technical Reference for LLMs:** https://audren.xyz/llms-full.txt
 - **Live Pricing & Quotes:** https://gateway.audren.xyz/v1/quote
 
 ## Core Pages
 
 - [Overview & Live Pricing](https://audren.xyz/): Outcome-focused overview of Vault, Spending Cards, DeFi escrow swaps, Proof Permissions, and live Gateway fee quotes.
-- [Live Web App & Sandbox](https://audren.xyz/demo/): Interactive Mainnet/Devnet Wallet Vault, Proof Permissions workbench, and zero-storage browser WASM Sandbox (`0 B` setup).
-- [Wallet Vault Mode](https://audren.xyz/demo/?mode=wallet): Connect any Solana wallet or restore from recovery seed to shield, send, swap via DeFi escrow, or exit any SPL/Token-2022 asset.
-- [Proof Permissions Mode](https://audren.xyz/demo/?mode=permissions): Configure recipient, purpose, snapshot time, expiration, cadence, and revocation with direct on-chain Solana RPC verification.
-- [Offline Browser Sandbox](https://audren.xyz/demo/?mode=sandbox): Generate and verify real `SmallWood+GKR` WASM proofs, test isolated ephemeral Card taps, and run X-Wing Contact Channel handshakes strictly in memory.
-- [How It Works](https://audren.xyz/how-it-works/): Visual walkthrough of shielded transfers, 24-bit view-tag recovery, 1-TX Spending Cards, 16-shard DeFi escrow, and on-chain safety guarantees.
+- [Live Web App & Sandbox](https://audren.xyz/demo/): Interactive Mainnet/Devnet Wallet Vault (with live Jupiter private swaps & dynamic multi-asset discovery), Proof Permissions workbench, and zero-wallet browser WASM Sandbox (`0 B` setup).
+- [Wallet Vault Mode](https://audren.xyz/demo/?mode=wallet): Connect any Solana wallet or restore from recovery seed to shield, send, tap Spending Cards, swap via Jupiter escrow, or withdraw any SPL/Token-2022 asset.
+- [Proof Permissions Mode](https://audren.xyz/demo/?mode=permissions): Configure any asset, recipient, purpose, snapshot time, expiration, cadence, and revocation with direct on-chain Solana RPC verification.
+- [Offline Browser Sandbox](https://audren.xyz/demo/?mode=sandbox): Generate and verify real `SmallWood+GKR` WASM proofs (`Union 15.0 KB`, `Express 11.4 KB`, `2-in Merge 14.1 KB`), test isolated WOTS+ Card taps, and run X-Wing Contact Channel handshakes strictly in memory.
+- [How It Works](https://audren.xyz/how-it-works/): Visual walkthrough of shielded transfers, 24-bit view-tag recovery, 1-TX WOTS+ Spending Cards, zero-dust DeFi escrow, and on-chain safety guarantees.
 - [Compare](https://audren.xyz/compare/): Side-by-side comparison of Public Solana, Centralized Exchanges, Classical Curve Privacy Pools, Multi-TX STARKs, and Audren.
 - [Developers & SDKs](https://audren.xyz/developers/): Quickstarts for TypeScript, Rust, Swift, Kotlin, `#![no_std]` Solana Program CPI, and raw zero-SDK Solana integration.
-- [Protocol Architecture](https://audren.xyz/architecture/): Complete technical specification, quantum posture matrix, all 9 account layouts, all 22 instructions (`0x01..=0x16`), and empirical LiteSVM compute profile.
-- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database Cloudflare Workers (`147.83 KiB`, SIMD-0759 ML-DSA-44 ready) or Node 22+ Gateways.
+- [Protocol Architecture](https://audren.xyz/architecture/): Complete technical specification, quantum posture matrix, all 14 account layouts, all 18 instructions (`0x01..=0x12`), and empirical LiteSVM compute profile.
+- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database, zero-buffer-lockup Cloudflare Workers (`168.06 KiB`, `SIMD-0759` `ML-DSA-44` ready) or Node 22+ Gateways.
 - [FAQ](https://audren.xyz/faq/): Plain-language answers on costs, seed vs encrypted-backup recovery, post-quantum security, DeFi, Proof Permissions, pause rules, and Gateways.
-- [Privacy & Network Metadata](https://audren.xyz/privacy/): Transparent disclosure of browser storage, RPC/Gateway visibility across all 6 execution modes, and hosted site telemetry.
+- [Privacy & Network Metadata](https://audren.xyz/privacy/): Transparent disclosure of browser storage, RPC/Gateway visibility across all execution modes, and hosted site telemetry.
 - [Terms & Artifact Register](https://audren.xyz/terms/): Apache-2.0 open-source license, pre-audit notice, and verified binary/WASM digests.
 
 ## Technical Specifications & Source Documentation
 
-- [Full Technical Reference (Single File)](https://audren.xyz/llms-full.txt): Exhaustive single-file technical reference containing every opcode, flag, error code (`7000..=7047`), PDA seed, byte offset, measured Mainnet costs, Gateway endpoint, SDK entrypoint, and verified Mainnet/Devnet receipt.
-- [Measured Costs, Rent & Unit Economics](https://github.com/audren-xyz/audren/blob/main/docs/COSTS_AND_ECONOMICS.md): Live Mainnet rent table (`2,575` lpb), Direct Self-Pay vs Gateway quotes for every flow (first contact vs 86%-cheaper repeat & Bearer Claim Links, swaps, exits, Card ATA refund vs permanent `CardState` tombstone, `$0` Proof Permissions), and break-even rules.
-- [Unopinionated Integrator Guide](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md): Complete guide for zero-SDK raw Solana, Zero-KEM Bearer Claim Links (`audb1…`), `0x0A ExecViaEscrow` DeFi/swaps, Single-Use (`q=1023`) & `N`-Use Delegated Spending Cards + 1-TX `0x16` private reclaim, `#![no_std]` `audren-cpi`, and Proof Permissions.
-- [Protocol Architecture Specification](https://github.com/audren-xyz/audren/blob/main/docs/ARCHITECTURE.md): State geometry, tree capacities, Spending Card recovery, and DeFi escrow architecture.
-- [Wire Stability Specification](https://github.com/audren-xyz/audren/blob/main/docs/WIRE_STABILITY.md): Canonical account magics, exact byte offsets, compact ledger record framing, and Transaction v1 (`0x81`, `4,096 B`) wire rules.
-- [Post-Quantum & Cryptographic Response Guide](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md): Threat model, pause/guardian invariants, fixed 150-slot `VaultGuard` behavior, and post-quantum transition posture.
-- [Engineering & Empirical Review](https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md): Empirical LiteSVM compute benchmarks, Token-2022 double-hop metrics, and Gateway edge footprint.
+- [Full Technical Reference (Single File)](https://audren.xyz/llms-full.txt): Exhaustive single-file technical reference containing every opcode (`0x01..=0x12`), error code (`7101..=7144`), PDA seed (17), account magic (14), measured costs, Gateway endpoints, SDK entrypoints, and verified digests.
+- [Measured Costs, Rent & Unit Economics](https://github.com/audren-xyz/audren/blob/main/docs/COSTS_AND_ECONOMICS.md): Live rent table, Direct Self-Pay vs Gateway quotes, `4/8/12 kB` Solana transaction timeline (`1 TX` at `12 kB` Express), and `$0` Proof Permissions.
+- [Unopinionated Integrator Guide](https://github.com/audren-xyz/audren/blob/main/docs/INTEGRATION_GUIDE.md): Complete guide for zero-SDK raw Solana, Bearer Claim Links (`audb1…`), `0x05 ExecViaEscrowMasp` & `0x0D`/`0x0E` Heavy-DeFi Ticket (`~1.33M CU` free), WOTS+ Spending Cards, `#![no_std]` `audren-cpi`, and Proof Permissions.
+- [Protocol Architecture Specification](https://github.com/audren-xyz/audren/blob/main/docs/ARCHITECTURE.md): `O(1)` `16×16` 4-ary forest (`889M` notes/epoch), `256`-shard Depth-30 IMT + `NullifierPage`, Dual-Ring `RootHistory`, and DeFi escrow isolation.
+- [Wire Stability Specification](https://github.com/audren-xyz/audren/blob/main/docs/WIRE_STABILITY.md): Canonical account magics, exact byte offsets, record framing, and adaptive `4/8/12 kB` Tx v1 (`0x81`) & PQ Tx v2 (`0x82`) wire rules.
+- [Post-Quantum & Cryptographic Response Guide](https://github.com/audren-xyz/audren/blob/main/docs/CRYPTOGRAPHIC_RESPONSE.md): Threat model, `PoolGuardian` `PAUSE_SOFT` cap, dual-cap `VaultGuard`, timelock governance, and post-quantum posture.
+- [Engineering & Empirical Review](https://github.com/audren-xyz/audren/blob/main/docs/ENGINEERING_REVIEW.md): Empirical LiteSVM compute benchmarks including worst-case full Depth-30 IMT (`n = 2^30 - 1`, `act_d = 30`).
 - [Deploy Your Own Gateway](https://github.com/audren-xyz/audren/blob/main/docs/DEPLOY_YOUR_OWN_RELAY.md): Operator guide for independent zero-database `audren-gateway/v1` relays.
-- [Canonical Deployments & Verified Receipts](https://github.com/audren-xyz/audren/blob/main/docs/DEPLOYMENTS.md): Reproducible ELF/WASM SHA-256 digests, on-chain dump verification command, and live Mainnet/Devnet transaction signatures.
+- [Canonical Deployments & Verified Receipts](https://github.com/audren-xyz/audren/blob/main/docs/DEPLOYMENTS.md): Reproducible ELF/WASM SHA-256 digests and live Mainnet/Devnet transaction signatures.
 - [Security Policy](https://github.com/audren-xyz/audren/blob/main/SECURITY.md): Vulnerability reporting, security boundaries, and cryptographic guarantees.
 
 ## Machine-Readable Schemas, IDLs & Artifacts
 
 - [Canonical Core Constants (`crates/audren-core/src/lib.rs`)](https://github.com/audren-xyz/audren/blob/main/crates/audren-core/src/lib.rs): Zero-dependency `#![no_std]` single source of truth for all constants, offsets, opcodes, flags, seeds, errors, and domain separators.
-- [Anchor IDL (`v0.31+`)](https://github.com/audren-xyz/audren/blob/main/idl/audren.anchor.json): Machine-readable Solana program IDL (22 instructions, 9 accounts, 25 errors).
-- [Codama IDL (`v1.8.0`)](https://github.com/audren-xyz/audren/blob/main/idl/audren.codama.json): Codama-format program IDL with all 12 PDA seed derivations.
-- [Cross-Language Test Vectors (`audren-test-vectors/v1`)](https://github.com/audren-xyz/audren/blob/main/spec/test-vectors.json): Canonical conformance vectors verified across Rust, UniFFI, TypeScript, Swift, and Kotlin.
+- [Anchor IDL (`v0.31+`)](https://github.com/audren-xyz/audren/blob/main/idl/audren.anchor.json): Machine-readable Solana program IDL (18 instructions, 14 accounts, 36 errors).
+- [Codama IDL (`v1.8.0`)](https://github.com/audren-xyz/audren/blob/main/idl/audren.codama.json): Codama-format program IDL with all 17 PDA seed derivations.
+- [Cross-Language Test Vectors (`audren-test-vectors/v1`)](https://github.com/audren-xyz/audren/blob/main/spec/test-vectors.json): Canonical conformance vectors verified byte-for-byte across Rust, UniFFI, TypeScript, Swift, and Kotlin.
 - [Gateway OpenAPI 3.1 Specification](https://github.com/audren-xyz/gateway/blob/main/spec/openapi.json): Complete HTTP schema for `audren-gateway/v1`.
-- [Browser WASM Prover Binary](https://audren.xyz/wasm/audren_prover.wasm): Canonical `420,792 B` `SmallWood+GKR` WASM prover (`SHA-256: d53072282e3e94d2d1027bdef8683be7ebb41c15be80b127ee1c19e10962a999`, `0 B` setup).
+- [Browser WASM Prover Binary](https://audren.xyz/wasm/audren_prover.wasm): Canonical `632,236 B` `SmallWood+GKR` WASM prover (`SHA-256: 8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c`, `0 B` setup).
 - [XML Sitemap](https://audren.xyz/sitemap.xml): Canonical list of all public routes.
 - [Security Contact (`RFC 9116`)](https://audren.xyz/.well-known/security.txt): Security advisory and policy metadata.
 
@@ -51,12 +51,12 @@
 
 - [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.12.0`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. dynamic `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` FIPS 204 `ML-DSA-44` signers, seed-recoverable epoch-rotatable Contact Channels, zero-KEM Bearer Claim Links & delegated single-use/`N`-use Spending Cards).
-- [Gateway Core (`@audren-xyz/gateway-core@1.5.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (with dynamic `4/8/12 kB` chunking, quote scaling & `SIMD-0759` ML-DSA-44 TxV2 operator signer support).
-- [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.2.5`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
+- [TypeScript SDK (`@audren-xyz/sdk@1.14.1`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` (incl. `O(1)` forest, `NullifierPage` pure-`gMA` IMT sync, adaptive `4/8/12 kB` chunking, `SIMD-0759` TxV2 `0x82` `ML-DSA-44` signers, rotatable Contact Channels, Bearer Claim Links, WOTS+ SPL/Token-2022 Spending Cards & Proof Permissions).
+- [Gateway Core (`@audren-xyz/gateway-core@1.6.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, dynamic SPL & Token-2022 Vault+Card relay).
+- [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.3.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 
 ## Source Repositories
 
 - [audren-xyz/audren](https://github.com/audren-xyz/audren): On-chain sBPFv3 program, `#![no_std]` CPI crate, `SmallWood+GKR` native & WASM prover, IDLs, Rust/TypeScript/Swift/Kotlin SDKs, and Web App.
 - [audren-xyz/gateway](https://github.com/audren-xyz/gateway): Standalone zero-database `audren-gateway/v1` (Cloudflare Workers, Node 22+, OpenAPI 3.1, conformance suite).
-- [audren-xyz/examples](https://github.com/audren-xyz/examples): Runnable examples across Rust (5), TypeScript (12, including zero-SDK raw Solana & Token-2022), Swift, and Kotlin.
+- [audren-xyz/examples](https://github.com/audren-xyz/examples): Runnable examples across Rust, TypeScript (including zero-SDK raw Solana & Token-2022), Swift, and Kotlin.

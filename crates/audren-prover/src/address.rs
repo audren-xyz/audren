@@ -1,8 +1,8 @@
 //! BIP-350 Bech32m Address & Bearer Cash Link Encoding for Audren (`ver = 0x01`).
 //!
-//! - Compact address (`aud1...`): `[0x03 | spend_pk(32) | kem_id(32)]` (`65 B` payload)
-//! - Full offline address (`audpq1...`): `[0x03 | spend_pk(32) | xwing_pk(1,216)]` (`1,249 B` payload)
-//! - Portable bearer link (`audb1...`): `[0x03 | bearer_seed(32) | asset_hint(2)]` (`35 B` payload)
+//! - Compact address (`aud1...`): `[0x01 | owner_pk(32) | dir_owner(32)]` (`65 B` payload)
+//! - Full offline address (`audpq1...`): `[0x01 | owner_pk(32) | xwing_pk(1,216)]` (`1,249 B` payload)
+//! - Portable bearer link (`audb1...`): `[0x01 | bearer_seed(32) | asset_hint(2)]` (`35 B` payload)
 
 use audren_core::{
     ADDRESS_PAYLOAD_VERSION, HRP_ADDRESS_COMPACT, HRP_ADDRESS_FULL, HRP_BEARER, XWING_PK_LEN,

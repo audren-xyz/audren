@@ -1,12 +1,12 @@
-//! UniFFI FFI Conformance & Redaction Gate against `spec/test-vectors.json` (`audren-test-vectors/v1`).
+//! Byte-for-byte `audren-ffi` Conformance & Zero-Panic Verification against `spec/test-vectors.json`.
 
 use std::path::PathBuf;
 
 use audren_ffi::*;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 fn hex_dec(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0);
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
@@ -14,144 +14,177 @@ fn hex_dec(s: &str) -> Vec<u8> {
 }
 
 fn hex_enc(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for &x in b {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{x:02x}");
-    }
-    s
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 #[test]
-fn ffi_matches_canonical_vectors_and_redacts_secrets() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(root.join("spec/test-vectors.json")).unwrap()).unwrap();
+fn ffi_matches_canonical_test_vectors_byte_for_byte() {
+    let vec_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("spec/test-vectors.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&vec_path).unwrap()).unwrap();
+    let pid = v["program_id"].as_str().unwrap().to_string();
 
-    let c = get_protocol_constants();
+    let c = audren_protocol_constants();
     assert_eq!(c.protocol_version, 1);
-    assert_eq!(c.tree_depth, 31);
+    assert_eq!(c.merkle_depth_4ary, 11);
+    assert_eq!(c.epoch_capacity, 889_192_448);
     assert_eq!(c.imt_depth, 30);
+    assert_eq!(c.card_max_taps, 1024);
 
-    // 1. Wallet derivation + <REDACTED> secret debug check!
-    let alice = derive_wallet_from_seed(hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap())).unwrap();
-    let bob = derive_wallet_from_seed(hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap())).unwrap();
-    let dbg_str = format!("{alice:?}");
-    assert!(dbg_str.contains("<REDACTED>"));
-    assert!(!dbg_str.contains(&hex_enc(&alice.spend_sk)));
-    assert_eq!(alice.compact_address, v["wallets"]["alice"]["compact_address"].as_str().unwrap());
+    // Wallets & Redacted Debug
+    let alice = audren_wallet_from_seed(hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap())).unwrap();
+    let bob = audren_wallet_from_seed(hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap())).unwrap();
+    assert!(format!("{alice:?}").contains("<REDACTED>"));
+    assert_eq!(hex_enc(&alice.spend_sk), v["wallets"]["alice"]["spend_sk_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&alice.owner_pk), v["wallets"]["alice"]["owner_pk_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&alice.xwing_pk), v["wallets"]["alice"]["xwing_pk_hex"].as_str().unwrap());
+    assert_eq!(alice.full_address, v["wallets"]["alice"]["full_address"].as_str().unwrap());
     assert_eq!(bob.full_address, v["wallets"]["bob"]["full_address"].as_str().unwrap());
 
-    // 2. Bech32m roundtrip + bearer
-    let dec_c = decode_compact_address(bob.compact_address.clone()).unwrap();
-    assert_eq!(dec_c.spend_pk, bob.spend_pk);
-    assert_eq!(dec_c.kem_id, bob.kem_id);
-    let dec_f = decode_full_address(bob.full_address.clone()).unwrap();
+    let compact = v["wallets"]["bob"]["compact_address"].as_str().unwrap().to_string();
+    let dec_c = audren_decode_compact_address(compact.clone()).unwrap();
+    assert_eq!(hex_enc(&dec_c.owner_pk), v["wallets"]["bob"]["owner_pk_hex"].as_str().unwrap());
+    assert_eq!(audren_encode_compact_address(dec_c.owner_pk, dec_c.dir_owner).unwrap(), compact);
+    let dec_f = audren_decode_full_address(bob.full_address.clone()).unwrap();
     assert_eq!(dec_f.xwing_pk, bob.xwing_pk);
-    let bearer_s = v["bearer_link"]["encoded"].as_str().unwrap().to_string();
-    let bearer = decode_bearer_link(bearer_s.clone()).unwrap();
-    assert!(format!("{bearer:?}").contains("<REDACTED>"));
-    assert_eq!(encode_bearer_link(bearer).unwrap(), bearer_s);
 
-    // 3. PDAs & Asset ID
-    let pid = v["program_id"].as_str().unwrap().to_string();
-    let wsol = v["wsol_mint"].as_str().unwrap().to_string();
-    assert_eq!(hex_enc(&derive_asset_id(wsol.clone()).unwrap()), v["wsol_asset_id_hex"].as_str().unwrap());
-    assert_eq!(derive_pool_pda(pid.clone()).unwrap().address, v["pdas"]["pool"]["address"].as_str().unwrap());
-    assert_eq!(derive_vault_auth_pda(pid.clone()).unwrap().address, v["pdas"]["vault_auth"]["address"].as_str().unwrap());
-    assert_eq!(derive_sol_sink_pda(pid.clone()).unwrap().address, v["pdas"]["sol_sink"]["address"].as_str().unwrap());
-    assert_eq!(derive_escrow_pda(pid.clone(), 7).unwrap().address, v["pdas"]["escrow_7"]["address"].as_str().unwrap());
-    assert_eq!(derive_ledger_page_pda(pid.clone(), 0).unwrap().address, v["pdas"]["ledger_page_0"]["address"].as_str().unwrap());
-    assert_eq!(derive_kem_page_pda(pid.clone(), 0).unwrap().address, v["pdas"]["kem_page_0"]["address"].as_str().unwrap());
-    assert_eq!(derive_vault_guard_pda(pid.clone(), wsol).unwrap().address, v["pdas"]["vault_guard_wsol"]["address"].as_str().unwrap());
-    assert_eq!(derive_kem_key_registry_pda(pid.clone(), bob.xwing_pk.clone()).unwrap().address, v["pdas"]["kem_key_registry_bob"]["address"].as_str().unwrap());
+    // Assets & Poseidon2
+    let wsol_asset = audren_derive_asset_id(audren_core::WSOL_MINT.to_vec()).unwrap();
+    assert_eq!(hex_enc(&wsol_asset), v["assets"]["wsol_asset_id_hex"].as_str().unwrap());
+    let rho0 = hex_dec(v["poseidon2_kb"]["rho0_hex"].as_str().unwrap());
+    let amount0 = v["poseidon2_kb"]["amount0"].as_u64().unwrap();
+    let cm0 = audren_hash_note(alice.owner_pk.clone(), rho0.clone(), amount0, wsol_asset.clone()).unwrap();
+    assert_eq!(hex_enc(&cm0), v["poseidon2_kb"]["cm0_hex"].as_str().unwrap());
+    let nf0 = audren_hash_nullifier(alice.spend_sk.clone(), rho0.clone(), 0).unwrap();
+    assert_eq!(hex_enc(&nf0), v["poseidon2_kb"]["nf0_pos0_hex"].as_str().unwrap());
+    let m4 = audren_hash_merkle_4ary(0, cm0.clone(), alice.owner_pk.clone(), bob.owner_pk.clone(), rho0).unwrap();
+    assert_eq!(hex_enc(&m4), v["poseidon2_kb"]["merkle_4ary_l0_hex"].as_str().unwrap());
 
-    // 4. Poseidon2-KB
-    assert_eq!(
-        hex_enc(&poseidon2_sponge_1(1, alice.spend_sk.clone()).unwrap()),
-        v["poseidon2_kb"]["sponge1_dom_pk_hex"].as_str().unwrap()
-    );
-    assert_eq!(
-        hex_enc(&poseidon2_merkle_compress(alice.spend_pk.clone(), bob.spend_pk.clone()).unwrap()),
-        v["poseidon2_kb"]["merkle_compress_hex"].as_str().unwrap()
-    );
-    assert_eq!(
-        hex_enc(&zero_commitment_digest(31).unwrap()),
-        v["poseidon2_kb"]["zero_level_31_hex"].as_str().unwrap()
-    );
-
-    // 5. X-Wing + Memos
-    let encap = xwing_encapsulate_deterministic(
+    // Hybrid X-Wing
+    let xw = audren_xwing_send_deterministic(
+        bob.owner_pk.clone(),
         bob.xwing_pk.clone(),
-        hex_dec(v["xwing"]["eseed_hex"].as_str().unwrap()),
+        v["xwing_and_channels"]["amount"].as_u64().unwrap(),
+        wsol_asset.clone(),
+        hex_dec(v["xwing_and_channels"]["coins_hex"].as_str().unwrap()),
     )
     .unwrap();
-    assert!(format!("{encap:?}").contains("<REDACTED>"));
-    assert_eq!(hex_enc(&encap.ciphertext), v["xwing"]["ciphertext_hex"].as_str().unwrap());
-    assert_eq!(hex_enc(&encap.channel_ss), v["xwing"]["channel_ss_hex"].as_str().unwrap());
-    assert_eq!(xwing_decapsulate(bob.xwing_seed.clone(), encap.ciphertext.clone()).unwrap(), encap.shared_secret);
-
-    let aid = hex_dec(v["wsol_asset_id_hex"].as_str().unwrap());
-    let dep = encode_deposit_memo_ffi(
-        alice.self_ss.clone(),
-        hex_dec(v["memos"]["deposit"]["dep_nonce_hex"].as_str().unwrap()),
-        alice.spend_pk.clone(),
-        aid.clone(),
-        v["memos"]["deposit"]["amount"].as_u64().unwrap(),
-        false,
+    assert_eq!(hex_enc(&xw.mail_1155), v["xwing_and_channels"]["mail_1155_hex"].as_str().unwrap());
+    let dec_xw = audren_xwing_receive(
+        hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap()),
+        xw.mail_1155,
+        Some(xw.commitment.clone()),
     )
     .unwrap();
-    assert_eq!(hex_enc(&dep.memo21), v["memos"]["deposit"]["memo21_hex"].as_str().unwrap());
-    assert_eq!(hex_enc(&dep.commitment), v["memos"]["deposit"]["commitment_hex"].as_str().unwrap());
-    let dec_dep = decode_deposit_memo_ffi(
-        alice.self_ss.clone(),
-        alice.spend_pk.clone(),
-        dep.commitment.clone(),
-        dep.memo21.clone(),
-        vec![aid.clone()],
-        true,
-    )
-    .unwrap()
-    .unwrap();
-    assert_eq!(dec_dep.amount, v["memos"]["deposit"]["amount"].as_u64().unwrap());
+    assert_eq!(dec_xw.amount, 750_000_000);
 
-    let nf0 = compute_nullifier(alice.nk.clone(), dep.commitment.clone(), 0).unwrap();
-    assert_eq!(hex_enc(&nf0), v["memos"]["deposit"]["nullifier_leaf0_hex"].as_str().unwrap());
-
-    let txm = encode_tx_memo_ffi(
-        encap.channel_ss.clone(),
-        nf0.clone(),
-        1,
-        bob.spend_pk.clone(),
-        aid.clone(),
-        v["memos"]["transact"]["amount"].as_u64().unwrap(),
-        true,
+    // SelfBackup & Ephemeral DeFi Bundle
+    let sb = audren_self_backup_seal(
+        alice.spend_sk.clone(),
+        alice.owner_pk.clone(),
+        amount0,
+        wsol_asset.clone(),
+        hex_dec(v["self_backup_and_defi"]["sb_nonce_hex"].as_str().unwrap()),
     )
     .unwrap();
-    assert_eq!(hex_enc(&txm.memo13), v["memos"]["transact"]["memo13_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&sb.memo_44), v["self_backup_and_defi"]["sb_memo44_hex"].as_str().unwrap());
+    let dec_sb = audren_self_backup_open(
+        alice.spend_sk.clone(),
+        alice.owner_pk.clone(),
+        sb.view_tag,
+        sb.memo_44,
+        Some(sb.commitment.clone()),
+    )
+    .unwrap();
+    assert_eq!(dec_sb.amount, amount0);
 
-    // 6. RFC 8554 LMS_H10 Spending Card
-    let card = derive_spending_card_ffi(hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()), 0).unwrap();
-    assert!(format!("{card:?}").contains("<REDACTED>"));
-    assert_eq!(hex_enc(&card.lms_root), v["spending_card_lms_h10"]["lms_root_hex"].as_str().unwrap());
-    assert_eq!(derive_card_pda(pid, card.lms_root.clone(), card.lms_i.clone(), card.rec_hash.clone()).unwrap().address, v["spending_card_lms_h10"]["card_pda"].as_str().unwrap());
-    let sig = lms_card_sign_pay(
-        card.card_seed,
-        card.lms_i.clone(),
+    let defi = audren_derive_defi_ephemeral(
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        hex_dec(v["self_backup_and_defi"]["defi_nonce_hex"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&defi.rec_bundle_146), v["self_backup_and_defi"]["defi_rec_146_hex"].as_str().unwrap());
+
+    // Bearer link
+    let blink = audren_decode_bearer_link(v["bearer"]["link"].as_str().unwrap().to_string()).unwrap();
+    assert_eq!(hex_enc(&blink.owner_pk), v["bearer"]["owner_pk_hex"].as_str().unwrap());
+
+    // Spending Card (derive + tap + swap + 576 B stateless reclaim)
+    let sc = &v["spending_card"];
+    let cder = audren_card_derive(
+        pid.clone(),
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        sc["card_nonce"].as_u64().unwrap(),
+        sc["asset_kind"].as_u64().unwrap() as u8,
+        audren_core::WSOL_MINT.to_vec(),
+        sc["reclaim_dest"].as_str().unwrap().to_string(),
+        sc["inactivity_slots"].as_u64().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cder.card_pda, sc["card_pda"].as_str().unwrap());
+    assert_eq!(cder.card_ata, sc["card_ata"].as_str().unwrap());
+    assert_eq!(hex_enc(&cder.wots_root), sc["wots_root_hex"].as_str().unwrap());
+
+    let pay_pf = audren_card_sign_tap(
+        pid.clone(),
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
         0,
-        v["spending_card_lms_h10"]["card_pda"].as_str().unwrap().to_string(),
-        v["spending_card_lms_h10"]["src_ata"].as_str().unwrap().to_string(),
-        v["spending_card_lms_h10"]["dst_ata"].as_str().unwrap().to_string(),
-        v["spending_card_lms_h10"]["pay_amount"].as_u64().unwrap(),
-        Some(hex_dec(v["spending_card_lms_h10"]["nonce_c_hex"].as_str().unwrap())),
+        sc["asset_kind"].as_u64().unwrap() as u8,
+        audren_core::WSOL_MINT.to_vec(),
+        sc["reclaim_dest"].as_str().unwrap().to_string(),
+        200,
+        0,
+        sc["merchant_ata"].as_str().unwrap().to_string(),
+        None,
+        5_000_000,
+        0,
+        0,
+        10_000,
+        Some(vec![0x99u8; 16]),
     )
     .unwrap();
-    let mut h = Sha256::new();
-    h.update(&sig);
-    assert_eq!(hex_enc(&h.finalize()), v["spending_card_lms_h10"]["sig_sha256_hex"].as_str().unwrap());
+    assert_eq!(hex_enc(&pay_pf), sc["pay_tap0_proof_896_hex"].as_str().unwrap());
+    assert!(audren_card_verify_tap(
+        cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(),
+        0, 10_000, sc["merchant_ata"].as_str().unwrap().to_string(), None,
+        5_000_000, 0, 0, pay_pf,
+    ).unwrap());
 
-    // 7. Depth-30 IMT + Zero-panic error checks
-    let imt_r = compute_imt_root_after_inserts(vec![nf0, hex_dec(v["trees"]["imt_nf1_hex"].as_str().unwrap())]).unwrap();
-    assert_eq!(hex_enc(&imt_r), v["trees"]["imt_after_2_root_hex"].as_str().unwrap());
-    assert!(derive_wallet_from_seed(vec![0u8; 5]).is_err());
-    assert!(derive_escrow_pda("11111111111111111111111111111111".into(), 99).is_err());
+    let rec_sig = audren_card_sign_reclaim(
+        pid.clone(),
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        0,
+        sc["asset_kind"].as_u64().unwrap() as u8,
+        audren_core::WSOL_MINT.to_vec(),
+        sc["reclaim_dest"].as_str().unwrap().to_string(),
+        200,
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&rec_sig), sc["reclaim_sig_576_hex"].as_str().unwrap());
+    assert!(audren_card_verify_reclaim(
+        cder.card_id, cder.card_pda, cder.recovery_root,
+        sc["reclaim_dest"].as_str().unwrap().to_string(), rec_sig,
+    ).unwrap());
+
+    // All 16 PDAs
+    assert_eq!(audren_pda_pool_config(pid.clone(), 0).unwrap().address, v["pdas"]["pool_config_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_masp_pool(pid.clone(), 0).unwrap().address, v["pdas"]["masp_pool_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_root_hist(pid.clone(), 0).unwrap().address, v["pdas"]["root_hist_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_asset_vault(pid.clone(), 0, wsol_asset.clone()).unwrap().address, v["pdas"]["asset_vault_wsol"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_vault_ata(pid.clone(), 0, wsol_asset).unwrap().address, v["pdas"]["vault_ata_wsol"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_leaf_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["leaf_page_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_memo_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["memo_page_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_ct_page(pid.clone(), 0, 0).unwrap().address, v["pdas"]["ct_page_0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_proof_buf(pid.clone(), v["wallets"]["bob"]["dir_owner"].as_str().unwrap().to_string(), 42).unwrap().address, v["pdas"]["proof_buf_42"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_escrow_auth(pid.clone(), 0, nf0.clone()).unwrap().address, v["pdas"]["escrow_auth_nf0"]["address"].as_str().unwrap());
+    assert_eq!(audren_pda_defi_ticket(pid.clone(), 0, nf0).unwrap().address, v["pdas"]["defi_ticket_nf0"]["address"].as_str().unwrap());
+
+    // Zero-panic error handling checks
+    assert!(audren_wallet_from_seed(vec![1u8; 31]).is_err());
+    assert!(audren_decode_compact_address("not_a_valid_addr".into()).is_err());
+    assert!(audren_pda_masp_pool("invalid-base58!".into(), 0).is_err());
 }
