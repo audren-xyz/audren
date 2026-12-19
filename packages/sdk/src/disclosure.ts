@@ -48,6 +48,8 @@ import {
 import { imtShardPda } from "./pda.js";
 
 export const PAYMENT_RECEIPT_VERSION = "audren-receipt/v2" as const;
+export const SELECTIVE_DISCLOSURE_BUNDLE_VERSION = "audren-disclosure-bundle/v1" as const;
+export const MAX_DISCLOSURE_BUNDLE_RECEIPTS = 256;
 export const PROOF_ENVELOPE_VERSION = "audren-proof-envelope/v2" as const;
 export const MAX_PROOF_ENVELOPE_BYTES = 256 * 1024;
 
@@ -167,6 +169,115 @@ export function verifyPaymentReceipt(
     return { ok: true, survivedSpend: true };
   }
   return { ok: true, survivedSpend: true };
+}
+
+/**
+ * Multi-TX Selective Disclosure Bundle (`audren-disclosure-bundle/v1`, `0` Solana TXs):
+ * proves a chosen subset of `PaymentReceiptEnvelope`s (e.g., vendor invoices or tax-year payments)
+ * against verified on-chain `LeafPage` commitments with duplicate-receipt rejection and verified
+ * per-mint totals — WITHOUT ever sharing a viewing key!
+ */
+export interface SelectiveDisclosureBundle {
+  version: typeof SELECTIVE_DISCLOSURE_BUNDLE_VERSION;
+  label: string;
+  receipts: PaymentReceiptEnvelope[];
+  createdAtMs: number;
+}
+
+export interface SelectiveDisclosureBundleVerification {
+  ok: boolean;
+  verifiedCount: number;
+  totalsByMint: Record<string, bigint>;
+  totalsByMintAtomic: Record<string, string>;
+  reason?: string;
+  failedIndex?: number;
+}
+
+export function createSelectiveDisclosureBundle(params: {
+  label: string;
+  receipts: readonly PaymentReceiptEnvelope[];
+  nowMs?: number;
+}): SelectiveDisclosureBundle {
+  const label = params.label.trim();
+  const labelBytes = utf8(label);
+  if (labelBytes.length === 0 || labelBytes.length > 64) {
+    throw new RangeError("Selective disclosure bundle label must be 1..=64 UTF-8 bytes");
+  }
+  if (params.receipts.length === 0 || params.receipts.length > MAX_DISCLOSURE_BUNDLE_RECEIPTS) {
+    throw new RangeError(`Selective disclosure bundle must contain 1..=${MAX_DISCLOSURE_BUNDLE_RECEIPTS} receipts`);
+  }
+  return {
+    version: SELECTIVE_DISCLOSURE_BUNDLE_VERSION,
+    label,
+    receipts: params.receipts.map((r) => ({ ...r })),
+    createdAtMs: params.nowMs ?? Date.now(),
+  };
+}
+
+export function verifySelectiveDisclosureBundle(
+  bundle: SelectiveDisclosureBundle,
+  trust?: {
+    ledger?: AudrenLedgerState;
+    expectedCluster?: string;
+    expectedProgramId?: string;
+    expectedMint?: string;
+  },
+): SelectiveDisclosureBundleVerification {
+  const fail = (reason: string, failedIndex?: number): SelectiveDisclosureBundleVerification => ({
+    ok: false,
+    verifiedCount: 0,
+    totalsByMint: {},
+    totalsByMintAtomic: {},
+    reason,
+    ...(failedIndex !== undefined ? { failedIndex } : {}),
+  });
+  if (!bundle || bundle.version !== SELECTIVE_DISCLOSURE_BUNDLE_VERSION) {
+    return fail("Unsupported selective disclosure bundle version");
+  }
+  const labelBytes = utf8(typeof bundle.label === "string" ? bundle.label.trim() : "");
+  if (labelBytes.length === 0 || labelBytes.length > 64) {
+    return fail("Bundle label must be 1..=64 UTF-8 bytes");
+  }
+  if (
+    !Array.isArray(bundle.receipts) ||
+    bundle.receipts.length === 0 ||
+    bundle.receipts.length > MAX_DISCLOSURE_BUNDLE_RECEIPTS
+  ) {
+    return fail(`Bundle must contain 1..=${MAX_DISCLOSURE_BUNDLE_RECEIPTS} receipts`);
+  }
+  const seen = new Set<string>();
+  const totalsByMint: Record<string, bigint> = {};
+  const bundleCluster = bundle.receipts[0]?.cluster;
+  const bundleProgramId = bundle.receipts[0]?.programId;
+  for (let i = 0; i < bundle.receipts.length; i++) {
+    const r = bundle.receipts[i];
+    if (!r || !Number.isInteger(r.epoch) || r.epoch < 0 || !Number.isInteger(r.globalPos) || r.globalPos < 0) {
+      return fail(`Invalid epoch or globalPos at index ${i}`, i);
+    }
+    if (r.cluster !== bundleCluster || r.programId !== bundleProgramId) {
+      return fail(`Receipts in a disclosure bundle must share the same cluster and programId (mismatch at index ${i})`, i);
+    }
+    const dedupKey = `${r.epoch}|${r.globalPos}`;
+    if (seen.has(dedupKey)) {
+      return fail(`Duplicate (epoch, globalPos) receipt at index ${i}`, i);
+    }
+    seen.add(dedupKey);
+    const res = verifyPaymentReceipt(r, trust);
+    if (!res.ok) {
+      return fail(res.reason ?? `Receipt verification failed at index ${i}`, i);
+    }
+    totalsByMint[r.mint] = (totalsByMint[r.mint] ?? 0n) + BigInt(r.amountAtomic);
+  }
+  const totalsByMintAtomic: Record<string, string> = {};
+  for (const [mint, total] of Object.entries(totalsByMint)) {
+    totalsByMintAtomic[mint] = total.toString();
+  }
+  return {
+    ok: true,
+    verifiedCount: bundle.receipts.length,
+    totalsByMint,
+    totalsByMintAtomic,
+  };
 }
 
 // =============================================================================

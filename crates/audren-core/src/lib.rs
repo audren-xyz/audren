@@ -279,6 +279,7 @@ pub const SPEND_EXT_HAS_RELAYER_FEE: u8 = 0x02;
 pub const SPEND_EXT_HAS_TARGET_SEQ: u8 = 0x04;
 pub const SPEND_EXT_HAS_MEMO_PAGE2: u8 = 0x08;
 pub const SPEND_EXT_USE_CHECKPOINT: u8 = 0x10;
+pub const SPEND_EXT_HAS_VALID_UNTIL: u8 = 0x20;
 
 /// `0x14 FinishResumableSpend` flags.
 pub const FINISH_FLAG_AUTO_CLOSE_PROOF: u8 = 0x01;
@@ -294,6 +295,7 @@ pub const EXEC_FLAG_BOUND_RELAYER: u8 = 0x20;
 pub const EXEC_FLAG_REFUND_LEFTOVER: u8 = 0x40;
 pub const EXEC_FLAG_MEMO_PAGE2: u8 = 0x80;
 pub const EXEC_EXT_USE_CHECKPOINT: u8 = 0x01;
+pub const EXEC_EXT_HAS_VALID_UNTIL: u8 = 0x02;
 
 /// `0x0D OpenDefiEscrow` flags.
 pub const TKT_FLAG_PROOF_IN_ACC: u8 = 0x01;

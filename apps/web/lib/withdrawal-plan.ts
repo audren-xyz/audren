@@ -1141,6 +1141,7 @@ export interface SavedBearerLinkRecord {
   status?: BearerLinkStatus;
   operationId?: string;
   archived?: boolean;
+  linkIndex?: number;
 }
 
 export function loadBearerLinks(storage: Storage | null): SavedBearerLinkRecord[] {

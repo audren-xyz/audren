@@ -81,8 +81,13 @@ export function ArchitectureExperience() {
               mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
               per-asset dual-cap <code>VaultGuard</code> limits); Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, while unpausing
               and authority/parameter changes enforce the timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
-              Token-2022 mints pass a strict 3-extension allowlist (<code>TransferFeeConfig</code>, <code>MetadataPointer</code>,{" "}
-              <code>TokenMetadata</code>).
+              Token-2022 mints pass a safe 7-extension allowlist (<code>TransferFeeConfig</code>, <code>MetadataPointer</code>,{" "}
+              <code>TokenMetadata</code>, <code>GroupPointer</code>, <code>TokenGroup</code>,{" "}
+              <code>GroupMemberPointer</code>, <code>TokenGroupMember</code>); dangerous extensions like{" "}
+              <code>PermanentDelegate</code>, <code>TransferHook</code>, and <code>Pausable</code> are hard-blocked.
+              Every spend and DeFi proof (<code>0x04</code>, <code>0x05</code>, <code>0x0D</code>, <code>0x13/0x14</code>)
+              supports user-set on-chain slot expiry (<code>validUntilSlot</code>) bound into Fiat-Shamir{" "}
+              <code>domain_ctx</code>.
             </p>
           </div>
         </section>

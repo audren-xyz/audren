@@ -184,10 +184,11 @@ pub(crate) fn ix_exec_via_escrow_masp(
     }
 
     let exec_ext_flags = data[3];
-    if (exec_ext_flags & !0x01) != 0 {
+    if (exec_ext_flags & !0x03) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let use_checkpoint = (exec_ext_flags & 0x01) != 0;
+    let has_valid_until = (exec_ext_flags & 0x02) != 0;
     let escrow_bump = data[4];
     let n_router = data[5] as usize;
     if n_router == 0 || n_router > MAX_ROUTER_ACCOUNTS {
@@ -284,6 +285,16 @@ pub(crate) fn ix_exec_via_escrow_masp(
     } else {
         [0u8; 32]
     };
+    let valid_until_slot: Option<u64> = if has_valid_until {
+        if data.len() < pos + 8 {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let v = read_u64_le(data, pos);
+        pos += 8;
+        Some(v)
+    } else {
+        None
+    };
     if pos != data.len() {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
@@ -333,6 +344,11 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let cfg = read_pool_config(program_id, &accounts[3], epoch)?;
     if cfg.paused != PAUSE_LIVE {
         return Err(ProgramError::Custom(ERR_PAUSED));
+    }
+    if let Some(vus) = valid_until_slot {
+        if Clock::get()?.slot > vus {
+            return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
+        }
     }
 
     let fee_ata_idx = if relayer_fee > 0 { let i = cur; cur += 1; Some(i) } else { None };
@@ -477,28 +493,56 @@ pub(crate) fn ix_exec_via_escrow_masp(
     let rec_hash = rec_b.hash_for_ctx();
     let r_ix_hash = SolSha256.hash_one(router_ix_data);
     let semantic_flags = flags & !(1 | 16 | EXEC_FLAG_MEMO_PAGE2);
-    let domain_ctx = SolSha256.hash_slices(&[
-        b"AUDR-DEFI-CTX|",
-        program_id.as_ref(),
-        &ep_b,
-        &[suite_id, semantic_flags, n_router as u8],
-        &target_seq.to_le_bytes(),
-        &swap_in_amount.to_le_bytes(),
-        &relayer_fee.to_le_bytes(),
-        &min_out.to_le_bytes(),
-        accounts[6].address().as_ref(),
-        dst_v_key,
-        accounts[12].address().as_ref(), // N-7: bind exact escrow_src_ata (symmetric with 0x0D!)
-        accounts[13].address().as_ref(), // N-7: bind exact escrow_dst_ata (symmetric with 0x0D!)
-        &rec_hash,
-        fee_key,
-        router_id.as_ref(),
-        &r_ix_hash,
-        &rbuf.keys_buf[..n_router * 32],
-        &rbuf.flags_buf[..n_router],
-        &sb_hash,
-        &bound_relayer,
-    ]);
+    let domain_ctx = if let Some(vus) = valid_until_slot {
+        let vus_b = vus.to_le_bytes();
+        SolSha256.hash_slices(&[
+            b"AUDR-DEFI-CTX|",
+            program_id.as_ref(),
+            &ep_b,
+            &[suite_id, semantic_flags, n_router as u8],
+            &target_seq.to_le_bytes(),
+            &swap_in_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            accounts[6].address().as_ref(),
+            dst_v_key,
+            accounts[12].address().as_ref(), // N-7: bind exact escrow_src_ata (symmetric with 0x0D!)
+            accounts[13].address().as_ref(), // N-7: bind exact escrow_dst_ata (symmetric with 0x0D!)
+            &rec_hash,
+            fee_key,
+            router_id.as_ref(),
+            &r_ix_hash,
+            &rbuf.keys_buf[..n_router * 32],
+            &rbuf.flags_buf[..n_router],
+            &sb_hash,
+            &bound_relayer,
+            b"VUS|",
+            &vus_b,
+        ])
+    } else {
+        SolSha256.hash_slices(&[
+            b"AUDR-DEFI-CTX|",
+            program_id.as_ref(),
+            &ep_b,
+            &[suite_id, semantic_flags, n_router as u8],
+            &target_seq.to_le_bytes(),
+            &swap_in_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            accounts[6].address().as_ref(),
+            dst_v_key,
+            accounts[12].address().as_ref(), // N-7: bind exact escrow_src_ata (symmetric with 0x0D!)
+            accounts[13].address().as_ref(), // N-7: bind exact escrow_dst_ata (symmetric with 0x0D!)
+            &rec_hash,
+            fee_key,
+            router_id.as_ref(),
+            &r_ix_hash,
+            &rbuf.keys_buf[..n_router * 32],
+            &rbuf.flags_buf[..n_router],
+            &sb_hash,
+            &bound_relayer,
+        ])
+    };
 
     // 4. Verify Audren Proof
     let proof_slice: &[u8] = if let Some(pi) = prf_idx {

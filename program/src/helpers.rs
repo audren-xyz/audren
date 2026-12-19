@@ -1282,7 +1282,10 @@ pub fn validate_token_2022_mint(mint: &AccountView, allow_freezable: bool) -> Re
             if ext_type == 0 {
                 break;
             }
-            if ext_type != 1 && ext_type != 18 && ext_type != 19 {
+            // Allowlisted safe Mint-only Token-2022 extensions:
+            //   1 = TransferFeeConfig, 18 = MetadataPointer, 19 = TokenMetadata,
+            //  20 = GroupPointer, 21 = TokenGroup, 22 = GroupMemberPointer, 23 = TokenGroupMember.
+            if !matches!(ext_type, 1 | 18 | 19 | 20 | 21 | 22 | 23) {
                 return Err(ProgramError::Custom(ERR_FORBIDDEN_T22_EXT));
             }
             pos = pos

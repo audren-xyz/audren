@@ -392,6 +392,37 @@ pub fn decode_ivk_bech32(encoded: &str) -> Result<IncomingViewingKey, &'static s
     IncomingViewingKey::from_bytes(&raw)
 }
 
+/// Domain separator for deterministic seed-recoverable sender bearer claim links.
+pub const DOM_BEARER_SENDER_SEED: &[u8] = b"AUDR-BEARER-SENDER|";
+
+/// Derive the deterministic 32-byte `bearer_seed` for a sender's `link_index`-th claim link
+/// purely from their 32-byte wallet `master_seed`. Allows cold seed-only recovery & reclaim
+/// of unclaimed links without any centralized server or local backup!
+pub fn derive_sender_bearer_seed(master_seed: &[u8; 32], link_index: u64) -> [u8; 32] {
+    sha256_slices(&[DOM_BEARER_SENDER_SEED, master_seed, &link_index.to_le_bytes()])
+}
+
+/// Discovered sender-created bearer claim link recovered purely from `master_seed` + on-chain `gMA` pages.
+pub struct DiscoveredBearerLink {
+    pub link_index: u64,
+    pub bearer_seed: Zeroizing<[u8; 32]>,
+    pub link: String,
+    pub wallet: AudrenWallet,
+    pub all_notes: Vec<RecoveredNote>,
+    pub unspent_notes: Vec<RecoveredNote>,
+}
+
+impl std::fmt::Debug for DiscoveredBearerLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscoveredBearerLink")
+            .field("link_index", &self.link_index)
+            .field("total_notes", &self.all_notes.len())
+            .field("unspent_notes", &self.unspent_notes.len())
+            .field("secrets", &"<REDACTED>")
+            .finish()
+    }
+}
+
 /// Complete Audren Wallet derived deterministically from a single 32-byte `master_seed`.
 pub struct AudrenWallet {
     master_seed: Zeroizing<[u8; 32]>,
@@ -548,6 +579,77 @@ impl AudrenWallet {
         card_seed.zeroize();
         recovery_seed.zeroize();
         card
+    }
+
+    /// Derive the deterministic 32-byte `bearer_seed` for this wallet's `link_index`-th outbound Claim Link.
+    pub fn derive_sender_bearer_seed(&self, link_index: u64) -> [u8; 32] {
+        derive_sender_bearer_seed(&self.master_seed, link_index)
+    }
+
+    /// Create a seed-recoverable outbound Bearer Claim Link (`audb1...`) at `link_index`.
+    /// Because the bearer seed is deterministically derived from `master_seed`, the sender can
+    /// always scan & reclaim unclaimed links from seed alone even after losing device storage.
+    pub fn create_sender_bearer_link(
+        &self,
+        link_index: u64,
+        mint: &[u8; 32],
+    ) -> (String, [u8; 32], Digest, Digest) {
+        let seed = self.derive_sender_bearer_seed(link_index);
+        let (link, owner_pk, rho) = Self::create_bearer_link(seed, mint);
+        (link, seed, owner_pk, rho)
+    }
+
+    /// Scan `AudrenLedgerState` for outbound seed-derived Bearer Claim Links (`link_index = start_index..`).
+    /// Uses BIP-44 style gap tracking over ALL funded notes (claimed OR unclaimed) so claimed links never
+    /// hide later unclaimed links, and returns every discovered funded link (with both `all_notes` and
+    /// `unspent_notes` filtered against `spent_nullifiers`) ready to re-share or reclaim!
+    pub fn scan_sender_bearer_links(
+        &self,
+        ledger: &AudrenLedgerState,
+        spent_nullifiers: Option<&HashSet<[u8; 32]>>,
+        start_index: u64,
+        max_scan: u64,
+        gap_limit: u64,
+    ) -> Vec<DiscoveredBearerLink> {
+        let mut found = Vec::new();
+        let mut gap = 0u64;
+        let cap = max_scan.min(4_096);
+        let effective_gap = gap_limit.max(1);
+        for off in 0..cap {
+            let link_index = start_index.saturating_add(off);
+            let bearer_seed = self.derive_sender_bearer_seed(link_index);
+            let id_seed = sha256_slices(&[b"AUDR-BEARER-ID|", &bearer_seed]);
+            let bearer_wallet = AudrenWallet::from_seed(id_seed);
+            let (all_notes, _) = bearer_wallet.recover_all_from_gma(ledger, None, 0);
+            if all_notes.is_empty() {
+                gap += 1;
+                if gap >= effective_gap {
+                    break;
+                }
+                continue;
+            }
+            gap = 0;
+            let unspent_notes: Vec<RecoveredNote> = match spent_nullifiers {
+                Some(spent) => all_notes
+                    .iter()
+                    .filter(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true))
+                    .cloned()
+                    .collect(),
+                None => all_notes.clone(),
+            };
+            let asset = all_notes[0].asset_id;
+            let hint = [(asset[0].0 & 0xFF) as u8, ((asset[0].0 >> 8) & 0xFF) as u8];
+            let link = encode_bearer_link(&bearer_seed, hint);
+            found.push(DiscoveredBearerLink {
+                link_index,
+                bearer_seed: Zeroizing::new(bearer_seed),
+                link,
+                wallet: bearer_wallet,
+                all_notes,
+                unspent_notes,
+            });
+        }
+        found
     }
 
     /// Create a portable Bearer Claim Link (`audb1...`) + `(owner_pk, rho)` for gifting or claiming funds!

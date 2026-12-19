@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.15.4`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.16.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,7 +8,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.15.4` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), WASM prover (`/prover`, `/worker`), all 22 ix builders, Claim Links, Cards, Permissions, Gateway client |
+| TypeScript `@audren-xyz/sdk@1.16.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, Gateway client |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet recovery, 3-tier keys, Spending Cards, DeFi escrow ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, Cards, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.15.4`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.16.0`)
 
 ```bash
 npm install @audren-xyz/sdk

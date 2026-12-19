@@ -118,6 +118,8 @@ export function computeSpendCtx(params: {
   bobCh55?: { viewTag: Uint8Array; memo55: Uint8Array };
   bobXwing?: Uint8Array;
   boundRelayer?: string;
+  /** Optional user-set on-chain proof expiry slot (`SPEND_EXT_FLAGS.HAS_VALID_UNTIL = 0x20`). */
+  validUntilSlot?: bigint;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const recipK = params.recipient ? pubkeyBytes(params.recipient) : ZERO32;
@@ -131,6 +133,25 @@ export function computeSpendCtx(params: {
       : ZERO32;
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
   const semanticFlags = params.flags & ~(SPEND_FLAGS.PROOF_IN_ACC | SPEND_FLAGS.AUTO_CLOSE_PROOF);
+  if (params.validUntilSlot !== undefined) {
+    return sha256Slices(
+      utf8("AUDR-SPEND-CTX|"),
+      pid,
+      u32le(params.epoch),
+      new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff]),
+      u32le(params.targetSeq),
+      u64le(params.pubAmount),
+      u64le(params.relayerFee),
+      recipK,
+      feeK,
+      vaultK,
+      sbHash,
+      bobMailHash,
+      boundK,
+      utf8("VUS|"),
+      u64le(params.validUntilSlot),
+    );
+  }
   return sha256Slices(
     utf8("AUDR-SPEND-CTX|"),
     pid,
@@ -169,6 +190,8 @@ export function computeDefiCtx(params: {
   routerAccs: readonly AccountMeta[];
   sb55?: { viewTag: Uint8Array; backup55: Uint8Array };
   boundRelayer?: string;
+  /** Optional user-set on-chain proof expiry slot (`EXEC_EXT_FLAGS.HAS_VALID_UNTIL = 0x02`). */
+  validUntilSlot?: bigint;
 }): Uint8Array {
   const pid = pubkeyBytes(params.programId ?? DEFAULT_PROGRAM_ID);
   const feeK = params.feeAta ? pubkeyBytes(params.feeAta) : ZERO32;
@@ -184,6 +207,32 @@ export function computeDefiCtx(params: {
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
   const semanticFlags =
     params.flags & ~(EXEC_FLAGS.PROOF_IN_ACC | EXEC_FLAGS.AUTO_CLOSE_PROOF | EXEC_FLAGS.MEMO_PAGE2);
+  if (params.validUntilSlot !== undefined) {
+    return sha256Slices(
+      utf8("AUDR-DEFI-CTX|"),
+      pid,
+      u32le(params.epoch),
+      new Uint8Array([params.suiteId & 0xff, semanticFlags & 0xff, params.routerAccs.length & 0xff]),
+      u32le(params.targetSeq),
+      u64le(params.swapInAmount),
+      u64le(params.relayerFee),
+      u64le(params.minOut),
+      pubkeyBytes(params.srcVault),
+      pubkeyBytes(params.dstVault),
+      pubkeyBytes(params.escrowSrcAta),
+      pubkeyBytes(params.escrowDstAta),
+      recHash,
+      feeK,
+      pubkeyBytes(params.routerProg),
+      rIxHash,
+      keys,
+      wflags,
+      sbHash,
+      boundK,
+      utf8("VUS|"),
+      u64le(params.validUntilSlot),
+    );
+  }
   return sha256Slices(
     utf8("AUDR-DEFI-CTX|"),
     pid,
@@ -487,6 +536,7 @@ export function ixSpendMasp(p: {
   proofBuf?: { address: string; autoClose: boolean };
   proofInline: Uint8Array;
   boundRelayer?: string;
+  validUntilSlot?: bigint;
 }): SolanaInstruction {
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const pubAmount = p.pubAmount ?? 0n;
@@ -513,6 +563,7 @@ export function ixSpendMasp(p: {
   if (p.targetSeq !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_TARGET_SEQ;
   if (p.memoPage2 !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_MEMO_PAGE2;
   if (p.useCheckpoint) extFlags |= SPEND_EXT_FLAGS.USE_CHECKPOINT;
+  if (p.validUntilSlot !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_VALID_UNTIL;
 
   const parts: Uint8Array[] = [
     new Uint8Array([IX_TAG.SpendMasp, p.suiteId & 0xff, flags, extFlags]),
@@ -521,6 +572,7 @@ export function ixSpendMasp(p: {
     u16le(p.imtWit1.length),
   ];
   if (p.targetSeq !== undefined) parts.push(u32le(p.targetSeq));
+  if (p.validUntilSlot !== undefined) parts.push(u64le(p.validUntilSlot));
   if (pubAmount > 0n) parts.push(u64le(pubAmount));
   if (relayerFee > 0n) parts.push(u64le(relayerFee));
   if (p.cmChg) parts.push(digestToBytes(p.cmChg));
@@ -624,6 +676,7 @@ export function ixExecViaEscrowMasp(p: {
   proofBuf?: { address: string; autoClose: boolean };
   proofInline: Uint8Array;
   boundRelayer?: string;
+  validUntilSlot?: bigint;
 }): SolanaInstruction {
   if (p.suiteId !== SUITE_1IN_UNION) {
     throw new Error(`0x05 ExecViaEscrowMasp only supports SUITE_1IN_UNION (${SUITE_1IN_UNION}); received suiteId=${p.suiteId}.`);
@@ -638,7 +691,9 @@ export function ixExecViaEscrowMasp(p: {
   if (p.boundRelayer) flags |= EXEC_FLAGS.BOUND_RELAYER;
   if (p.refundLeftover) flags |= EXEC_FLAGS.REFUND_LEFTOVER;
   if (p.memoPage2 !== undefined) flags |= EXEC_FLAGS.MEMO_PAGE2;
-  const extFlags = p.useCheckpoint ? EXEC_EXT_FLAGS.USE_CHECKPOINT : 0;
+  let extFlags = 0;
+  if (p.useCheckpoint) extFlags |= EXEC_EXT_FLAGS.USE_CHECKPOINT;
+  if (p.validUntilSlot !== undefined) extFlags |= EXEC_EXT_FLAGS.HAS_VALID_UNTIL;
 
   const parts: Uint8Array[] = [
     new Uint8Array([IX_TAG.ExecViaEscrowMasp, p.suiteId & 0xff, flags, extFlags, escAuth.bump, p.routerAccs.length & 0xff]),
@@ -656,6 +711,7 @@ export function ixExecViaEscrowMasp(p: {
   parts.push(p.routerIxData, p.proofInline);
   if (p.sb55) parts.push(p.sb55.viewTag, p.sb55.backup55);
   if (p.boundRelayer) parts.push(pubkeyBytes(p.boundRelayer));
+  if (p.validUntilSlot !== undefined) parts.push(u64le(p.validUntilSlot));
 
   const keys: AccountMeta[] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
@@ -1259,6 +1315,7 @@ export function ixStartResumableSpend(p: {
   bobXwing?: Uint8Array;
   proofBuf: string;
   boundRelayer?: string;
+  validUntilSlot?: bigint;
 }): { instruction: SolanaInstruction; proofStateAddress: string } {
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   const is2In = p.suiteId === SUITE_2IN_UNION;
@@ -1284,6 +1341,7 @@ export function ixStartResumableSpend(p: {
   if (relayerFee > 0n) extFlags |= SPEND_EXT_FLAGS.HAS_RELAYER_FEE;
   if (p.targetSeq !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_TARGET_SEQ;
   if (p.useCheckpoint) extFlags |= SPEND_EXT_FLAGS.USE_CHECKPOINT;
+  if (p.validUntilSlot !== undefined) extFlags |= SPEND_EXT_FLAGS.HAS_VALID_UNTIL;
 
   const parts: Uint8Array[] = [
     new Uint8Array([IX_TAG.StartResumableSpend, p.suiteId & 0xff, flags, extFlags]),
@@ -1293,6 +1351,7 @@ export function ixStartResumableSpend(p: {
     p.nf1,
   ];
   if (p.targetSeq !== undefined) parts.push(u32le(p.targetSeq));
+  if (p.validUntilSlot !== undefined) parts.push(u64le(p.validUntilSlot));
   if (pubAmount > 0n) parts.push(u64le(pubAmount));
   if (relayerFee > 0n) parts.push(u64le(relayerFee));
   if (is2In) {

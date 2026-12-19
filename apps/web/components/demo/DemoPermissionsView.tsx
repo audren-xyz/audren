@@ -22,16 +22,19 @@ import {
   WSOL_MINT,
   computeForestSnapshotHash,
   createPaymentReceipt,
+  createSelectiveDisclosureBundle,
   digestFromSeed,
   digestToBytes,
   formatTokenAmount,
   hashNoteU64,
   hashNullifier,
+  hashPk,
   parseTokenAmount,
   selectSpendableNotes,
   sha256Slices,
   shortMintLabel,
   verifyPaymentReceipt,
+  verifySelectiveDisclosureBundle,
   type AudrenInputWitness,
   type DigestKb,
   type PermissionSnapshot,
@@ -774,6 +777,91 @@ export function DemoPermissionsView(props: {
     });
   }
 
+  function runMultiTxBundleDemo() {
+    setError(null);
+    // If user has live synced Vault notes + ledger, verify a real multi-note Selective Disclosure Bundle against live LeafPages!
+    if (wallet && ledger && shieldedNotes.length > 0) {
+      const subset = shieldedNotes.slice(0, 5);
+      const receipts = subset.map((n) => {
+        const matched = assetOptions.find((a) => {
+          const aid = assetIdForToken(a.mint, a.isNativeSol);
+          return aid[0] === n.assetId[0] && aid[1] === n.assetId[1];
+        });
+        const mint = matched?.isNativeSol ? "11111111111111111111111111111111" : (matched?.mint ?? WSOL_MINT);
+        const noteOwnerPk = n.ephemSpendSk && n.ephemNk ? hashPk(n.ephemSpendSk, n.ephemNk) : wallet.ownerPk;
+        return createPaymentReceipt({
+          cluster,
+          programId: AUDREN.programId,
+          epoch: ledger.epoch,
+          globalPos: n.globalPos,
+          ownerPk: noteOwnerPk,
+          rho: n.rho,
+          amount: n.amount,
+          mint,
+          invRef: n.invRef,
+        });
+      });
+      const bundle = createSelectiveDisclosureBundle({ label: "Live Vault Audit Subset", receipts });
+      const vOk = verifySelectiveDisclosureBundle(bundle, { ledger, expectedCluster: cluster, expectedProgramId: AUDREN.programId });
+      const vDup = verifySelectiveDisclosureBundle(
+        createSelectiveDisclosureBundle({ label: "Dup Check", receipts: [receipts[0], receipts[0]] }),
+        { ledger },
+      );
+      const mintSummary = Object.entries(vOk.totalsByMint)
+        .map(([mint, tot]) => {
+          const matched = assetOptions.find((a) => (a.isNativeSol ? "11111111111111111111111111111111" : a.mint) === mint);
+          return matched ? `${formatCompactBalance(tot, matched.decimals, 6)} ${matched.symbol}` : `${tot.toString()} units`;
+        })
+        .join(" + ");
+      setReceiptResult({
+        ok: vOk.ok && !vDup.ok,
+        detail: vOk.ok
+          ? `Live Vault Selective Disclosure Bundle verified ${vOk.verifiedCount} note${vOk.verifiedCount === 1 ? "" : "s"} (${mintSummary}) against on-chain LeafPages in 0 Solana txs (0 viewing keys shared; duplicate-note inflation rejected).`
+          : `Live bundle verification failed: ${vOk.reason ?? "mismatch"}`,
+      });
+      return;
+    }
+
+    // Offline synthetic 3-invoice vendor audit sample
+    const demoW = AudrenWallet.fromSeed(randomBytes(32));
+    const asset = activeAsset ?? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true };
+    const aid = assetIdForToken(asset.mint, asset.isNativeSol);
+    const mintStr = asset.isNativeSol ? "11111111111111111111111111111111" : asset.mint;
+    const amounts = ["125", "240", "85"].map((v) => parseTokenAmount(v, asset.decimals));
+    const f = new RedundantForestClient();
+    const leaves: DigestKb[] = [];
+    const receipts = amounts.map((amt, i) => {
+      const rho = digestFromSeed(`AUDR-DEMO-BUNDLE-${i}|`, randomBytes(32));
+      const cm = hashNoteU64(demoW.ownerPk, rho, amt, aid);
+      const pos = f.append(cm);
+      leaves.push(cm);
+      return createPaymentReceipt({
+        cluster,
+        programId: AUDREN.programId,
+        epoch: 0,
+        globalPos: pos,
+        ownerPk: demoW.ownerPk,
+        rho,
+        amount: amt,
+        mint: mintStr,
+      });
+    });
+    const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
+    const bundle = createSelectiveDisclosureBundle({ label: "Q4 Vendor Invoices (Sample)", receipts });
+    const vOk = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger });
+    const vDup = verifySelectiveDisclosureBundle(
+      createSelectiveDisclosureBundle({ label: "Dup Attack", receipts: [receipts[0], receipts[0]] }),
+      { ledger: synthLedger },
+    );
+    const total = vOk.totalsByMint[mintStr] ?? 0n;
+    setReceiptResult({
+      ok: vOk.ok && !vDup.ok,
+      detail: vOk.ok && !vDup.ok
+        ? `Offline synthetic sample: Multi-TX Selective Disclosure Bundle verified 3 invoices totaling ${formatCompactBalance(total, asset.decimals, 6)} ${asset.symbol} (0 viewing keys shared, 0 Solana txs; duplicate-receipt inflation rejected).`
+        : `Bundle verification failed: ${vOk.reason ?? "mismatch"}`,
+    });
+  }
+
   async function runDualAssetSample() {
     setBusy(true);
     setError(null);
@@ -1416,6 +1504,17 @@ export function DemoPermissionsView(props: {
           </div>
         )}
 
+        {wallet && ledger && shieldedNotes.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "10px 12px", borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
+            <span>
+              <strong>Multi-TX Selective Disclosure Bundle:</strong> Prove your live Vault notes against on-chain LeafPages in 0 txs without sharing any viewing key.
+            </span>
+            <button type="button" className="btn-secondary" disabled={busy} style={{ fontSize: 12, padding: "6px 11px" }} onClick={runMultiTxBundleDemo}>
+              <ShieldCheck size={12} /> Verify live bundle ({Math.min(5, shieldedNotes.length)} note{Math.min(5, shieldedNotes.length) === 1 ? "" : "s"})
+            </button>
+          </div>
+        )}
+
         <details style={{ borderTop: "1px solid var(--rule)", paddingTop: 14 }}>
           <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 600, color: "var(--ink)" }}>
             Try offline sample claims (synthetic)
@@ -1449,6 +1548,15 @@ export function DemoPermissionsView(props: {
               onClick={runMode1ReceiptDemo}
             >
               <Check size={12} /> Mode 1 Payment Receipt (fixture)
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={busy}
+              style={{ fontSize: 12.5, padding: "8px 12px" }}
+              onClick={runMultiTxBundleDemo}
+            >
+              <ShieldCheck size={12} /> {wallet && ledger && shieldedNotes.length > 0 ? "Multi-TX Disclosure Bundle (live)" : "Multi-TX Disclosure Bundle (fixture)"}
             </button>
           </div>
         </details>

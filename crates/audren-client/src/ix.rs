@@ -3,17 +3,18 @@
 
 use audren_core::{
     ASSET_NATIVE_SOL, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, DEFI_REC_LEN, DEP_FLAG_HAS_SB55,
-    DEP_FLAG_HAS_XWING, EXEC_EXT_USE_CHECKPOINT, EXEC_FLAG_AUTO_CLOSE_PROOF,
-    EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55, EXEC_FLAG_MEMO_PAGE2,
-    EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC, EXEC_FLAG_REFUND_LEFTOVER,
-    FINISH_FLAG_AUTO_CLOSE_PROOF, FINISH_FLAG_HAS_MEMO_PAGE2, KEM_MODE_XWING, SELF_BACKUP_LEN,
-    SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT, SPEND_EXT_HAS_RELAYER_FEE,
-    SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_USE_CHECKPOINT, SPEND_FLAG_AUTO_CLOSE_PROOF,
-    SPEND_FLAG_BOUND_RELAYER, SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55,
-    SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG, SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC,
-    STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION, SYSTEM_PROGRAM_ID, TKT_FLAG_AUTO_CLOSE_PROOF,
-    TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG, TKT_FLAG_HAS_SB55, TKT_FLAG_PROOF_IN_ACC,
-    TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT, VIEW_TAG_LEN, XWING_PK_LEN,
+    DEP_FLAG_HAS_XWING, EXEC_EXT_HAS_VALID_UNTIL, EXEC_EXT_USE_CHECKPOINT,
+    EXEC_FLAG_AUTO_CLOSE_PROOF, EXEC_FLAG_BOUND_RELAYER, EXEC_FLAG_HAS_CHG, EXEC_FLAG_HAS_SB55,
+    EXEC_FLAG_MEMO_PAGE2, EXEC_FLAG_PRIVATE_OUT, EXEC_FLAG_PROOF_IN_ACC,
+    EXEC_FLAG_REFUND_LEFTOVER, FINISH_FLAG_AUTO_CLOSE_PROOF, FINISH_FLAG_HAS_MEMO_PAGE2,
+    KEM_MODE_XWING, SELF_BACKUP_LEN, SPEND_EXT_HAS_MEMO_PAGE2, SPEND_EXT_HAS_PUB_AMOUNT,
+    SPEND_EXT_HAS_RELAYER_FEE, SPEND_EXT_HAS_TARGET_SEQ, SPEND_EXT_HAS_VALID_UNTIL,
+    SPEND_EXT_USE_CHECKPOINT, SPEND_FLAG_AUTO_CLOSE_PROOF, SPEND_FLAG_BOUND_RELAYER,
+    SPEND_FLAG_HAS_BOB, SPEND_FLAG_HAS_BOB_CH55, SPEND_FLAG_HAS_BOB_XWING, SPEND_FLAG_HAS_CHG,
+    SPEND_FLAG_HAS_SB55, SPEND_FLAG_PROOF_IN_ACC, STEALTH_XWING_MAIL_LEN, SUITE_2IN_UNION,
+    SYSTEM_PROGRAM_ID, TKT_FLAG_AUTO_CLOSE_PROOF, TKT_FLAG_BOUND_RELAYER, TKT_FLAG_HAS_CHG,
+    TKT_FLAG_HAS_SB55, TKT_FLAG_PROOF_IN_ACC, TKT_FLAG_REFUND_LEFTOVER, TKT_FLAG_USE_CHECKPOINT,
+    VIEW_TAG_LEN, XWING_PK_LEN,
 };
 use audren_prover::{
     digest_to_bytes, sha256_slices, Digest, EphemeralDefiBundle, Kb,
@@ -47,7 +48,8 @@ pub fn hash_defi_rec_bundle(rec: &[u8; DEFI_REC_LEN]) -> [u8; 32] {
     sha256_slices(&[b"AUDR-DEFI-REC|", rec])
 }
 
-/// Compute `0x04 SpendMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/spend.rs` byte-for-byte.
+/// Compute `0x04 SpendMasp` / `0x13 StartResumableSpend` 32-byte Fiat–Shamir `domain_ctx`
+/// without optional user-set proof expiry (backwards-compatible wrapper over `compute_spend_ctx_with_expiry`).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_spend_ctx(
     program_id: &Address,
@@ -64,6 +66,46 @@ pub fn compute_spend_ctx(
     bob_ch44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
     bob_xwing: Option<&[u8; STEALTH_XWING_MAIL_LEN]>,
     bound_relayer: Option<&Address>,
+) -> [u8; 32] {
+    compute_spend_ctx_with_expiry(
+        program_id,
+        epoch,
+        suite_id,
+        flags,
+        target_seq,
+        pub_amount,
+        relayer_fee,
+        recip,
+        fee_dest,
+        asset_vault,
+        sb44,
+        bob_ch44,
+        bob_xwing,
+        bound_relayer,
+        None,
+    )
+}
+
+/// Compute `0x04 SpendMasp` & `0x13 StartResumableSpend` 32-byte Fiat–Shamir `domain_ctx`
+/// matching `program/src/spend.rs` and `program/src/resumable.rs` byte-for-byte,
+/// including optional user-set `valid_until_slot` (`SPEND_EXT_HAS_VALID_UNTIL = 0x20`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_spend_ctx_with_expiry(
+    program_id: &Address,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    target_seq: u32,
+    pub_amount: u64,
+    relayer_fee: u64,
+    recip: Option<&Address>,
+    fee_dest: Option<&Address>,
+    asset_vault: Option<&Address>,
+    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bob_ch44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bob_xwing: Option<&[u8; STEALTH_XWING_MAIL_LEN]>,
+    bound_relayer: Option<&Address>,
+    valid_until_slot: Option<u64>,
 ) -> [u8; 32] {
     let zero32 = [0u8; 32];
     let recip_k: &[u8] = recip.map(|a| a.as_ref()).unwrap_or(&zero32);
@@ -82,21 +124,42 @@ pub fn compute_spend_ctx(
     };
     let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
     let semantic_flags = flags & !(SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF);
-    sha256_slices(&[
-        b"AUDR-SPEND-CTX|",
-        program_id.as_ref(),
-        &epoch.to_le_bytes(),
-        &[suite_id, semantic_flags],
-        &target_seq.to_le_bytes(),
-        &pub_amount.to_le_bytes(),
-        &relayer_fee.to_le_bytes(),
-        recip_k,
-        fee_k,
-        vault_k,
-        &sb_hash,
-        &bob_mail_hash,
-        bound_k,
-    ])
+    if let Some(vus) = valid_until_slot {
+        let vus_b = vus.to_le_bytes();
+        sha256_slices(&[
+            b"AUDR-SPEND-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags],
+            &target_seq.to_le_bytes(),
+            &pub_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            recip_k,
+            fee_k,
+            vault_k,
+            &sb_hash,
+            &bob_mail_hash,
+            bound_k,
+            b"VUS|",
+            &vus_b,
+        ])
+    } else {
+        sha256_slices(&[
+            b"AUDR-SPEND-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags],
+            &target_seq.to_le_bytes(),
+            &pub_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            recip_k,
+            fee_k,
+            vault_k,
+            &sb_hash,
+            &bob_mail_hash,
+            bound_k,
+        ])
+    }
 }
 
 /// Compute `(router_ix_hash, router_accs_hash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
@@ -112,7 +175,7 @@ pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> (
     (ix_h, accs_h)
 }
 
-/// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`.
+/// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` without optional proof expiry.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_defi_ctx(
     program_id: &Address,
@@ -135,6 +198,55 @@ pub fn compute_defi_ctx(
     sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
     bound_relayer: Option<&Address>,
 ) -> [u8; 32] {
+    compute_defi_ctx_with_expiry(
+        program_id,
+        epoch,
+        suite_id,
+        flags,
+        target_seq,
+        swap_in_amount,
+        relayer_fee,
+        min_out,
+        src_vault,
+        dst_vault,
+        escrow_src_ata,
+        escrow_dst_ata,
+        rec_bundle,
+        fee_ata,
+        router_prog,
+        router_ix_data,
+        router_accs,
+        sb44,
+        bound_relayer,
+        None,
+    )
+}
+
+/// Compute `0x05 ExecViaEscrowMasp` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`,
+/// including optional user-set `valid_until_slot` (`EXEC_EXT_HAS_VALID_UNTIL = 0x02`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_defi_ctx_with_expiry(
+    program_id: &Address,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    target_seq: u32,
+    swap_in_amount: u64,
+    relayer_fee: u64,
+    min_out: u64,
+    src_vault: &Address,
+    dst_vault: &Address,
+    escrow_src_ata: &Address,
+    escrow_dst_ata: &Address,
+    rec_bundle: &[u8; DEFI_REC_LEN],
+    fee_ata: Option<&Address>,
+    router_prog: &Address,
+    router_ix_data: &[u8],
+    router_accs: &[AccountMeta],
+    sb44: Option<(&[u8; VIEW_TAG_LEN], &[u8; SELF_BACKUP_LEN])>,
+    bound_relayer: Option<&Address>,
+    valid_until_slot: Option<u64>,
+) -> [u8; 32] {
     let zero32 = [0u8; 32];
     let fee_k: &[u8] = fee_ata.map(|a| a.as_ref()).unwrap_or(&zero32);
     let sb_hash = match sb44 {
@@ -152,28 +264,56 @@ pub fn compute_defi_ctx(
     let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
     let semantic_flags =
         flags & !(EXEC_FLAG_PROOF_IN_ACC | EXEC_FLAG_AUTO_CLOSE_PROOF | EXEC_FLAG_MEMO_PAGE2);
-    sha256_slices(&[
-        b"AUDR-DEFI-CTX|",
-        program_id.as_ref(),
-        &epoch.to_le_bytes(),
-        &[suite_id, semantic_flags, router_accs.len() as u8],
-        &target_seq.to_le_bytes(),
-        &swap_in_amount.to_le_bytes(),
-        &relayer_fee.to_le_bytes(),
-        &min_out.to_le_bytes(),
-        src_vault.as_ref(),
-        dst_vault.as_ref(),
-        escrow_src_ata.as_ref(),
-        escrow_dst_ata.as_ref(),
-        &rec_hash,
-        fee_k,
-        router_prog.as_ref(),
-        &r_ix_hash,
-        &keys,
-        &wflags,
-        &sb_hash,
-        bound_k,
-    ])
+    if let Some(vus) = valid_until_slot {
+        let vus_b = vus.to_le_bytes();
+        sha256_slices(&[
+            b"AUDR-DEFI-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags, router_accs.len() as u8],
+            &target_seq.to_le_bytes(),
+            &swap_in_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            src_vault.as_ref(),
+            dst_vault.as_ref(),
+            escrow_src_ata.as_ref(),
+            escrow_dst_ata.as_ref(),
+            &rec_hash,
+            fee_k,
+            router_prog.as_ref(),
+            &r_ix_hash,
+            &keys,
+            &wflags,
+            &sb_hash,
+            bound_k,
+            b"VUS|",
+            &vus_b,
+        ])
+    } else {
+        sha256_slices(&[
+            b"AUDR-DEFI-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags, router_accs.len() as u8],
+            &target_seq.to_le_bytes(),
+            &swap_in_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            &min_out.to_le_bytes(),
+            src_vault.as_ref(),
+            dst_vault.as_ref(),
+            escrow_src_ata.as_ref(),
+            escrow_dst_ata.as_ref(),
+            &rec_hash,
+            fee_k,
+            router_prog.as_ref(),
+            &r_ix_hash,
+            &keys,
+            &wflags,
+            &sb_hash,
+            bound_k,
+        ])
+    }
 }
 
 /// Compute `0x0D OpenDefiEscrow` 32-byte Fiat–Shamir `domain_ctx` matching `program/src/defi.rs`.
@@ -479,9 +619,10 @@ pub struct SpendMaspParams<'a> {
     pub proof_buf: Option<(&'a Address, bool)>,
     pub proof_inline: &'a [u8],
     pub bound_relayer: Option<&'a Address>,
+    pub valid_until_slot: Option<u64>,
 }
 
-/// `0x04 SpendMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback).
+/// `0x04 SpendMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback & `valid_until_slot` expiry).
 pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     let has_chg = p.cm_chg.is_some();
     let has_bob = p.cm_bob.is_some();
@@ -508,8 +649,9 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     if p.target_seq.is_some() { ext_flags |= SPEND_EXT_HAS_TARGET_SEQ; }
     if p.memo_page2.is_some() { ext_flags |= SPEND_EXT_HAS_MEMO_PAGE2; }
     if p.use_checkpoint { ext_flags |= SPEND_EXT_USE_CHECKPOINT; }
+    if p.valid_until_slot.is_some() { ext_flags |= SPEND_EXT_HAS_VALID_UNTIL; }
 
-    let mut data = Vec::with_capacity(256 + p.proof_inline.len());
+    let mut data = Vec::with_capacity(264 + p.proof_inline.len());
     data.push(0x04);
     data.push(p.suite_id);
     data.push(flags);
@@ -519,6 +661,9 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
     data.extend_from_slice(&(p.imt_wit1.len() as u16).to_le_bytes());
     if let Some(ts) = p.target_seq {
         data.extend_from_slice(&ts.to_le_bytes());
+    }
+    if let Some(vus) = p.valid_until_slot {
+        data.extend_from_slice(&vus.to_le_bytes());
     }
     if p.pub_amount > 0 {
         data.extend_from_slice(&p.pub_amount.to_le_bytes());
@@ -652,9 +797,10 @@ pub struct ExecViaEscrowParams<'a> {
     pub proof_buf: Option<(&'a Address, bool)>,
     pub proof_inline: &'a [u8],
     pub bound_relayer: Option<&'a Address>,
+    pub valid_until_slot: Option<u64>,
 }
 
-/// `0x05 ExecViaEscrowMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback).
+/// `0x05 ExecViaEscrowMasp` builder (`SUITE_1IN_UNION`, optional `CheckpointRing` fallback & `valid_until_slot` expiry).
 pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     let (esc_auth, esc_bump) = pda::escrow_auth_pda(p.pid, p.epoch, &p.nf1);
     let mut flags = EXEC_FLAG_PRIVATE_OUT;
@@ -666,11 +812,15 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     if p.refund_leftover { flags |= EXEC_FLAG_REFUND_LEFTOVER; }
     if p.memo_page2.is_some() { flags |= EXEC_FLAG_MEMO_PAGE2; }
 
-    let mut data = Vec::with_capacity(512 + p.router_ix_data.len() + p.proof_inline.len());
+    let mut exec_ext_flags = 0u8;
+    if p.use_checkpoint { exec_ext_flags |= EXEC_EXT_USE_CHECKPOINT; }
+    if p.valid_until_slot.is_some() { exec_ext_flags |= EXEC_EXT_HAS_VALID_UNTIL; }
+
+    let mut data = Vec::with_capacity(520 + p.router_ix_data.len() + p.proof_inline.len());
     data.push(0x05);
     data.push(p.suite_id);
     data.push(flags);
-    data.push(if p.use_checkpoint { EXEC_EXT_USE_CHECKPOINT } else { 0 });
+    data.push(exec_ext_flags);
     data.push(esc_bump);
     data.push(p.router_accs.len() as u8);
     data.extend_from_slice(&p.swap_in_amount.to_le_bytes());
@@ -694,6 +844,9 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     }
     if let Some(br) = p.bound_relayer {
         data.extend_from_slice(br.as_ref());
+    }
+    if let Some(vus) = p.valid_until_slot {
+        data.extend_from_slice(&vus.to_le_bytes());
     }
 
     let mut accounts = vec![
@@ -1303,6 +1456,7 @@ pub struct StartResumableSpendParams<'a> {
     pub bob_xwing: Option<&'a [u8; STEALTH_XWING_MAIL_LEN]>,
     pub proof_buf: &'a Address,
     pub bound_relayer: Option<&'a Address>,
+    pub valid_until_slot: Option<u64>,
 }
 
 /// `0x13 StartResumableSpend` builder (TX A — runs `verify_audren_stage1` and creates authenticated `ProofState` PDA).
@@ -1328,8 +1482,9 @@ pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instructi
     if p.relayer_fee > 0 { ext_flags |= SPEND_EXT_HAS_RELAYER_FEE; }
     if p.target_seq.is_some() { ext_flags |= SPEND_EXT_HAS_TARGET_SEQ; }
     if p.use_checkpoint { ext_flags |= SPEND_EXT_USE_CHECKPOINT; }
+    if p.valid_until_slot.is_some() { ext_flags |= SPEND_EXT_HAS_VALID_UNTIL; }
 
-    let mut data = Vec::with_capacity(320);
+    let mut data = Vec::with_capacity(328);
     data.push(0x13);
     data.push(p.suite_id);
     data.push(flags);
@@ -1340,6 +1495,9 @@ pub fn ix_start_resumable_spend(p: &StartResumableSpendParams<'_>) -> (Instructi
     data.extend_from_slice(&p.nf1);
     if let Some(ts) = p.target_seq {
         data.extend_from_slice(&ts.to_le_bytes());
+    }
+    if let Some(vus) = p.valid_until_slot {
+        data.extend_from_slice(&vus.to_le_bytes());
     }
     if p.pub_amount > 0 {
         data.extend_from_slice(&p.pub_amount.to_le_bytes());

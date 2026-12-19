@@ -9,7 +9,7 @@ use audren_stark_core::{
 use pinocchio::{
     cpi::{Seed, Signer},
     error::ProgramError,
-    sysvars::{rent::Rent, Sysvar},
+    sysvars::{clock::Clock, rent::Rent, Sysvar},
     AccountView, Address, ProgramResult,
 };
 
@@ -80,7 +80,7 @@ pub(crate) fn ix_spend_masp(
     let has_bound_relayer = (flags & 128) != 0;
 
     let ext_flags = data[3];
-    if (ext_flags & !0x1F) != 0 {
+    if (ext_flags & !0x3F) != 0 {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
     let has_pub_amount = (ext_flags & 1) != 0;
@@ -88,6 +88,7 @@ pub(crate) fn ix_spend_masp(
     let has_target_seq = (ext_flags & 4) != 0;
     let has_memo_page2 = (ext_flags & 8) != 0;
     let use_checkpoint = (ext_flags & 16) != 0;
+    let has_valid_until = (ext_flags & 32) != 0;
 
     if (has_bob_ch55 && has_bob_xwing)
         || (auto_close_proof && !proof_in_acc)
@@ -117,6 +118,16 @@ pub(crate) fn ix_spend_masp(
         v
     } else {
         u32::MAX
+    };
+    let valid_until_slot: Option<u64> = if has_valid_until {
+        if data.len() < pos + 8 {
+            return Err(ProgramError::Custom(ERR_BAD_IX));
+        }
+        let v = read_u64_le(data, pos);
+        pos += 8;
+        Some(v)
+    } else {
+        None
     };
     let pub_amount = if has_pub_amount {
         if data.len() < pos + 8 {
@@ -296,13 +307,18 @@ pub(crate) fn ix_spend_masp(
         )?
     };
 
-    // 2. Governance Pause Gate (checked BEFORE expensive ZK verify!)
+    // 2. Governance Pause & Optional User-Set Proof Expiry Gate (checked BEFORE expensive ZK verify!)
     let cfg = read_pool_config(program_id, &accounts[3], epoch)?;
     if cfg.paused == PAUSE_HARD {
         return Err(ProgramError::Custom(ERR_PAUSED));
     }
     if cfg.paused == PAUSE_SOFT && (has_chg || has_bob || pub_total == 0) {
         return Err(ProgramError::Custom(ERR_PAUSED));
+    }
+    if let Some(vus) = valid_until_slot {
+        if Clock::get()?.slot > vus {
+            return Err(ProgramError::Custom(ERR_TICKET_EXPIRED));
+        }
     }
 
     // 3. Parse dynamic account indices
@@ -423,21 +439,42 @@ pub(crate) fn ix_spend_masp(
         zero32
     };
     let semantic_flags = flags & !(1 | 64);
-    let domain_ctx = SolSha256.hash_slices(&[
-        b"AUDR-SPEND-CTX|",
-        program_id.as_ref(),
-        &epoch.to_le_bytes(),
-        &[suite_id, semantic_flags],
-        &target_seq.to_le_bytes(),
-        &pub_amount.to_le_bytes(),
-        &relayer_fee.to_le_bytes(),
-        recip_key,
-        fee_key,
-        vault_key,
-        &sb_hash,
-        &bob_mail_hash,
-        &bound_relayer,
-    ]);
+    let domain_ctx = if let Some(vus) = valid_until_slot {
+        let vus_b = vus.to_le_bytes();
+        SolSha256.hash_slices(&[
+            b"AUDR-SPEND-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags],
+            &target_seq.to_le_bytes(),
+            &pub_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            recip_key,
+            fee_key,
+            vault_key,
+            &sb_hash,
+            &bob_mail_hash,
+            &bound_relayer,
+            b"VUS|",
+            &vus_b,
+        ])
+    } else {
+        SolSha256.hash_slices(&[
+            b"AUDR-SPEND-CTX|",
+            program_id.as_ref(),
+            &epoch.to_le_bytes(),
+            &[suite_id, semantic_flags],
+            &target_seq.to_le_bytes(),
+            &pub_amount.to_le_bytes(),
+            &relayer_fee.to_le_bytes(),
+            recip_key,
+            fee_key,
+            vault_key,
+            &sb_hash,
+            &bob_mail_hash,
+            &bound_relayer,
+        ])
+    };
 
     // 5. Assemble proof & verify Audren Zero-Conjecture Perfect-ZK Proof!
     let proof_slice: &[u8] = if let Some(pi) = prf_idx {

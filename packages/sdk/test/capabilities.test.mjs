@@ -541,3 +541,160 @@ test("Regressions Pass-2 (H15 + M2): DeFi ix builders reject SUITE_2IN_UNION and
   const obs = await gw.waitForOperation("op1", { timeoutMs: 50, pollMs: 15 });
   assert.ok(obs && obs.status === "submitted" && obs.signatures[0] === "sig1", "Must retain submitted observation across 404s");
 });
+
+test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20..23), seed-recoverable Bearer links, and Multi-TX SelectiveDisclosureBundle", async () => {
+  const {
+    SPEND_EXT_FLAGS,
+    EXEC_EXT_FLAGS,
+    SPEND_FLAGS,
+    computeSpendCtx,
+    computeDefiCtx,
+    ixExecViaEscrowMasp,
+    deriveSenderBearerSeed,
+    createSenderBearerClaimLink,
+    scanSenderBearerLinks,
+    sealBearerFundingMemo,
+    createSelectiveDisclosureBundle,
+    verifySelectiveDisclosureBundle,
+    parseMintAccountData,
+    bytesEqual,
+    bytesToHex,
+    SYSTEM_PROGRAM_ID,
+  } = await import("../dist/index.js");
+
+  // 1. validUntilSlot domain_ctx + wire layout on 0x04, 0x05, and 0x13
+  const ctxNoVus = computeSpendCtx({
+    epoch: 0, suiteId: SUITE_1IN_UNION, flags: SPEND_FLAGS.HAS_CHG,
+    targetSeq: 0xffffffff, pubAmount: 1_000n, relayerFee: 0n,
+  });
+  const ctxVus = computeSpendCtx({
+    epoch: 0, suiteId: SUITE_1IN_UNION, flags: SPEND_FLAGS.HAS_CHG,
+    targetSeq: 0xffffffff, pubAmount: 1_000n, relayerFee: 0n, validUntilSlot: 123_456n,
+  });
+  assert.equal(bytesEqual(ctxNoVus, ctxVus), false);
+
+  const nf1 = new Uint8Array(32).fill(0x21);
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const ix04 = ixSpendMasp({
+    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 1,
+    nf1, imtWit1: new Uint8Array(72), pubAmount: 1_000n, assetKind: ASSET_KIND.NATIVE_SOL,
+    assetId: solAsset, recipient: DEFAULT_PROGRAM_ID, proofInline: new Uint8Array(16),
+    validUntilSlot: 987_654n,
+  });
+  assert.equal((ix04.data[3] & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0, true);
+  assert.equal(new DataView(ix04.data.buffer, ix04.data.byteOffset, ix04.data.byteLength).getBigUint64(40, true), 987_654n);
+
+  const { instruction: ix13 } = ixStartResumableSpend({
+    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, ttlSlots: 600n,
+    nf1, nf2: new Uint8Array(32).fill(0x22), pubAmount: 1_000n, assetId: solAsset,
+    recipient: DEFAULT_PROGRAM_ID, proofBuf: DEFAULT_PROGRAM_ID, validUntilSlot: 555_000n,
+  });
+  assert.equal((ix13.data[3] & SPEND_EXT_FLAGS.HAS_VALID_UNTIL) !== 0, true);
+  assert.equal(new DataView(ix13.data.buffer, ix13.data.byteOffset, ix13.data.byteLength).getBigUint64(53, true), 555_000n);
+
+  const ix05 = ixExecViaEscrowMasp({
+    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 0xffffffff, liveNextSeq: 1,
+    nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+    refundLeftover: true, srcAssetId: solAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID, dstAssetId: solAsset,
+    dstMint: WSOL_MINT, dstTokProg: SPL_TOKEN_PROGRAM_ID, routerProg: DEFAULT_PROGRAM_ID,
+    routerAccs: [], routerIxData: new Uint8Array(4), recBundle: new Uint8Array(146), memoPage1: 0,
+    proofInline: new Uint8Array(16), validUntilSlot: 777_888n,
+  });
+  assert.equal((ix05.data[3] & EXEC_EXT_FLAGS.HAS_VALID_UNTIL) !== 0, true);
+  assert.equal(new DataView(ix05.data.buffer, ix05.data.byteOffset, ix05.data.byteLength).getBigUint64(ix05.data.length - 8, true), 777_888n);
+  const dc0 = computeDefiCtx({
+    epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+    srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [],
+  });
+  const dc1 = computeDefiCtx({
+    epoch: 0, suiteId: SUITE_1IN_UNION, flags: 8, targetSeq: 0xffffffff, swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
+    srcVault: DEFAULT_PROGRAM_ID, dstVault: DEFAULT_PROGRAM_ID, escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID,
+    recBundle: new Uint8Array(146), routerProg: DEFAULT_PROGRAM_ID, routerIxData: new Uint8Array([1]), routerAccs: [],
+    validUntilSlot: 777_888n,
+  });
+  assert.equal(bytesEqual(dc0, dc1), false);
+
+  // 2. Expanded safe Token-2022 allowlist: extensions 20..23 PASS; extension 26 (Pausable) REJECTED!
+  const makeT22MintData = (exts) => {
+    const extLen = exts.reduce((s, [, len]) => s + 4 + len, 0);
+    const buf = new Uint8Array(166 + extLen);
+    buf[44] = 6; // decimals
+    buf[45] = 1; // initialized
+    buf[165] = 1; // AccountType::Mint
+    const dv = new DataView(buf.buffer);
+    let off = 166;
+    for (const [extType, len] of exts) {
+      dv.setUint16(off, extType, true);
+      dv.setUint16(off + 2, len, true);
+      off += 4 + len;
+    }
+    return buf;
+  };
+  const groupInfo = parseMintAccountData(
+    "GroupMint1111111111111111111111111111111111",
+    TOKEN_2022_PROGRAM_ID,
+    makeT22MintData([[20, 64], [21, 80], [22, 64], [23, 72]]),
+  );
+  assert.equal(groupInfo.unsupportedReason, undefined, `Group extensions 20..23 must be allowed: ${groupInfo.unsupportedReason}`);
+  const pausableInfo = parseMintAccountData(
+    "PauseMint1111111111111111111111111111111111",
+    TOKEN_2022_PROGRAM_ID,
+    makeT22MintData([[26, 33]]),
+  );
+  assert.ok(pausableInfo.unsupportedReason && pausableInfo.unsupportedReason.includes("26"));
+
+  // 3. Deterministic seed-recoverable Sender Bearer Claim Links (`deriveSenderBearerSeed` + `scanSenderBearerLinks`)
+  const masterSeed = new Uint8Array(32).fill(0x61);
+  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0), deriveSenderBearerSeed(masterSeed, 0n)), true);
+  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0), deriveSenderBearerSeed(masterSeed, 1)), false);
+
+  const l0 = createSenderBearerClaimLink(masterSeed, 0, SYSTEM_PROGRAM_ID);
+  const l1 = createSenderBearerClaimLink(masterSeed, 1, USDC_MINT);
+  const m0 = sealBearerFundingMemo(l0.wallet, 200_000_000n, solAsset, new Uint8Array(12).fill(1));
+  const m1 = sealBearerFundingMemo(l1.wallet, 50_000_000n, deriveAssetId(USDC_MINT), new Uint8Array(12).fill(2));
+  const ledger = {
+    epoch: 0,
+    leaves: [m0.cm, m1.cm],
+    memos: [
+      { globalPos: 0, flags: MEMO_FLAG.DEPOSIT_SB, viewTag: m0.viewTag, payload: m0.backup55 },
+      { globalPos: 1, flags: MEMO_FLAG.CONTACT_CH, viewTag: m1.viewTag, payload: m1.backup55 },
+    ],
+    mails: [],
+  };
+  const nf0Hex = bytesToHex(digestToBytes(hashNullifier(l0.wallet.nk, m0.rho, 0)));
+  const scanned = scanSenderBearerLinks(masterSeed, ledger, { spentNullifiers: new Set([nf0Hex]), gapLimit: 5 });
+  assert.equal(scanned.links.length, 2);
+  assert.equal(scanned.nextUnusedIndex, 2n);
+  assert.equal(scanned.links[0].status, "claimed");
+  assert.equal(scanned.links[1].status, "claimable");
+  assert.equal(scanned.links[1].unspentNotes[0].amount, 50_000_000n);
+  assert.equal(scanned.links[1].link, l1.link);
+
+  // 4. Multi-TX SelectiveDisclosureBundle (`audren-disclosure-bundle/v1`)
+  const r0 = createPaymentReceipt({ globalPos: 0, mint: SYSTEM_PROGRAM_ID, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
+  const r1 = createPaymentReceipt({ globalPos: 1, mint: USDC_MINT, amount: 50_000_000n, ownerPk: l1.wallet.ownerPk, rho: m1.rho });
+  const bundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [r0, r1] });
+  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger });
+  assert.equal(vOk.ok, true);
+  assert.equal(vOk.verifiedCount, 2);
+  assert.equal(vOk.totalsByMint[SYSTEM_PROGRAM_ID], 200_000_000n);
+  assert.equal(vOk.totalsByMint[USDC_MINT], 50_000_000n);
+
+  // Duplicate rejection
+  const vDup = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Dup", receipts: [r0, r0] }), { ledger });
+  assert.equal(vDup.ok, false);
+  assert.equal(vDup.failedIndex, 1);
+
+  // Mixed-cluster spoofing rejection
+  const rDev = { ...r1, cluster: "devnet" };
+  const vMix = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Mix", receipts: [r0, rDev] }), { ledger });
+  assert.equal(vMix.ok, false);
+  assert.equal(vMix.failedIndex, 1);
+
+  // Tampered amount rejection
+  const vBad = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Bad", receipts: [{ ...r1, amountAtomic: "50000001" }] }), { ledger });
+  assert.equal(vBad.ok, false);
+  assert.equal(vBad.failedIndex, 0);
+});

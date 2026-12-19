@@ -14,6 +14,8 @@ import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
 
+export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER|";
+
 export interface BearerClaimLinkCreated {
   link: string;
   urlFragment: string;
@@ -21,6 +23,102 @@ export interface BearerClaimLinkCreated {
   assetHint: Uint8Array;
   assetId: AssetIdKb;
   wallet: AudrenWallet;
+  linkIndex?: bigint;
+}
+
+export interface DiscoveredSenderBearerLink {
+  linkIndex: bigint;
+  status: "claimable" | "claimed";
+  link: string;
+  urlFragment: string;
+  bearerSeed: Uint8Array;
+  assetHint: Uint8Array;
+  wallet: AudrenWallet;
+  allNotes: RecoveredNote[];
+  unspentNotes: RecoveredNote[];
+  totalUnspentByAssetHex: Record<string, bigint>;
+}
+
+/** Deterministic sender-owned bearer seed (`SHA256("AUDR-BEARER-SENDER|" || masterSeed32 || linkIndex_le)`).
+ * Matches `crates/audren-client/src/lib.rs::derive_sender_bearer_seed` byte-for-byte. */
+export function deriveSenderBearerSeed(masterSeed32: Uint8Array, linkIndex: number | bigint): Uint8Array {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
+  if (idx < 0n || idx > 0xffff_ffff_ffff_ffffn) throw new RangeError("linkIndex must be a uint64 >= 0");
+  const idxBuf = new Uint8Array(8);
+  new DataView(idxBuf.buffer).setBigUint64(0, idx, true);
+  return sha256Slices(utf8(DOM_BEARER_SENDER_SEED), masterSeed32, idxBuf);
+}
+
+/** Creates a deterministic seed-recoverable outbound Bearer Claim Link (`audb1…`) at `linkIndex`.
+ * Allows the sender to scan and reclaim unclaimed links purely from their 32-byte recovery seed! */
+export function createSenderBearerClaimLink(
+  masterSeed32: Uint8Array,
+  linkIndex: number | bigint,
+  mint: string | Uint8Array,
+): BearerClaimLinkCreated {
+  const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
+  const seed = deriveSenderBearerSeed(masterSeed32, idx);
+  return { ...createBearerClaimLink(mint, seed), linkIndex: idx };
+}
+
+/** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links using BIP-44 gap scanning.
+ * Claimed links reset the gap counter so later unclaimed links are always found. */
+export function scanSenderBearerLinks(
+  masterSeed32: Uint8Array,
+  ledger: AudrenLedgerState,
+  opts?: {
+    spentNullifiers?: ReadonlySet<string> | ImtClient;
+    startIndex?: number | bigint;
+    maxScan?: number;
+    gapLimit?: number;
+  },
+): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint } {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  const start = BigInt(opts?.startIndex ?? 0);
+  const maxScan = Math.min(Math.max(1, opts?.maxScan ?? 256), 4096);
+  const gapLimit = Math.max(1, opts?.gapLimit ?? 20);
+  const links: DiscoveredSenderBearerLink[] = [];
+  let gap = 0;
+  let nextUnusedIndex = start;
+  const spent: ReadonlySet<string> | ImtClient =
+    opts?.spentNullifiers ??
+    (Array.isArray(ledger.spentNullifiers)
+      ? new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)))
+      : new Set<string>());
+  for (let off = 0; off < maxScan; off++) {
+    const linkIndex = start + BigInt(off);
+    const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex);
+    const { wallet } = deriveBearerNoteKeys(bearerSeed);
+    const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
+    if (allNotes.length === 0) {
+      gap += 1;
+      if (gap >= gapLimit) break;
+      continue;
+    }
+    gap = 0;
+    nextUnusedIndex = linkIndex + 1n;
+    const assetHint = assetIdToBytes(allNotes[0].assetId).slice(0, 2);
+    const link = encodeBearerLink(bearerSeed, assetHint);
+    const totalUnspentByAssetHex: Record<string, bigint> = {};
+    for (const note of unspentNotes) {
+      const key = bytesToHex(assetIdToBytes(note.assetId));
+      totalUnspentByAssetHex[key] = (totalUnspentByAssetHex[key] ?? 0n) + note.amount;
+    }
+    links.push({
+      linkIndex,
+      status: unspentNotes.length > 0 ? "claimable" : "claimed",
+      link,
+      urlFragment: `#claim=${link}`,
+      bearerSeed,
+      assetHint,
+      wallet,
+      allNotes,
+      unspentNotes,
+      totalUnspentByAssetHex,
+    });
+  }
+  return { links, nextUnusedIndex };
 }
 
 /** Deterministic bearer key + note `rho` derivation matching Rust `derive_bearer_keys`. */

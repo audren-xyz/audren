@@ -240,6 +240,7 @@ export const SPEND_EXT_FLAGS = {
   HAS_TARGET_SEQ: 0x04,
   HAS_MEMO_PAGE2: 0x08,
   USE_CHECKPOINT: 0x10,
+  HAS_VALID_UNTIL: 0x20,
 } as const;
 
 export const FINISH_FLAGS = {
@@ -260,6 +261,7 @@ export const EXEC_FLAGS = {
 
 export const EXEC_EXT_FLAGS = {
   USE_CHECKPOINT: 0x01,
+  HAS_VALID_UNTIL: 0x02,
 } as const;
 
 export const TKT_FLAGS = {

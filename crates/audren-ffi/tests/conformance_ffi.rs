@@ -201,4 +201,35 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert!(audren_wallet_from_seed(vec![1u8; 31]).is_err());
     assert!(audren_decode_compact_address("not_a_valid_addr".into()).is_err());
     assert!(audren_pda_masp_pool("invalid-base58!".into(), 0).is_err());
+
+    // Option B FFI exports: valid_until_slot domain_ctx, deterministic sender bearer link, and Multi-TX SelectiveDisclosureBundle
+    let ctx_base = audren_compute_spend_ctx(pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None).unwrap();
+    let ctx_none = audren_compute_spend_ctx_with_expiry(pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None, None).unwrap();
+    let ctx_exp = audren_compute_spend_ctx_with_expiry(pid.clone(), 0, 1, 2, u32::MAX, 1_000, 0, None, None, None, Some(123_456)).unwrap();
+    assert_eq!(ctx_base, ctx_none);
+    assert_ne!(ctx_base, ctx_exp);
+
+    let alice_seed = hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap());
+    let bseed0 = audren_derive_sender_bearer_seed(alice_seed.clone(), 0).unwrap();
+    let bseed1 = audren_derive_sender_bearer_seed(alice_seed.clone(), 1).unwrap();
+    assert_eq!(bseed0.len(), 32);
+    assert_ne!(bseed0, bseed1);
+    let blink0 = audren_create_sender_bearer_link(alice_seed, 0, vec![0u8; 32]).unwrap();
+    assert_eq!(blink0.bearer_seed, bseed0);
+    assert!(blink0.link.starts_with("audb1"));
+
+    let mint0 = vec![0u8; 32];
+    let asset0 = audren_derive_asset_id(mint0.clone()).unwrap();
+    let note_r = audren_self_backup_seal(
+        alice.fvk_bech32.clone(), 123_456, asset0.clone(), vec![0u8; 11], vec![0x77; 12],
+    ).unwrap();
+    let cm0 = audren_hash_note(alice.owner_pk.clone(), note_r.rho.clone(), 123_456, asset0.clone()).unwrap();
+    let rcpt0 = FfiPaymentReceiptInput {
+        epoch: 0, global_pos: 0, owner_pk: alice.owner_pk.clone(), rho: note_r.rho.clone(),
+        amount: 123_456, mint_bytes: mint0.clone(), inv_ref_11: vec![0u8; 11], commitment: cm0.clone(),
+    };
+    let ok_b = audren_verify_selective_disclosure_bundle("FFI Audit".into(), vec![rcpt0.clone()], Some(0), Some(vec![cm0.clone()])).unwrap();
+    assert!(ok_b.ok && ok_b.verified_count == 1 && ok_b.totals_by_mint[0].total_atomic == "123456");
+    let dup_b = audren_verify_selective_disclosure_bundle("Dup Audit".into(), vec![rcpt0.clone(), rcpt0], Some(0), Some(vec![cm0])).unwrap();
+    assert!(!dup_b.ok && dup_b.failed_index == Some(1));
 }

@@ -23,6 +23,8 @@ use crate::trees::{compute_forest_snapshot_hash, verify_imt_non_membership_bytes
 
 pub const DOM_MODE1_RECEIPT: &[u8] = b"AUDR-MODE1-RECEIPT|";
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
+pub const SELECTIVE_DISCLOSURE_BUNDLE_VERSION: &str = "audren-disclosure-bundle/v1";
+pub const MAX_DISCLOSURE_BUNDLE_RECEIPTS: usize = 256;
 
 // =============================================================================
 // Mode 1: Portable Single-Payment Receipt (`0` Solana TXs)
@@ -91,6 +93,113 @@ impl PaymentReceipt {
             }
         }
         true
+    }
+}
+
+/// Multi-TX Selective Disclosure Bundle (`audren-disclosure-bundle/v1`, `0` Solana TXs):
+/// proves a chosen subset of `PaymentReceipt`s (e.g., vendor invoices or tax-year payments)
+/// against verified on-chain `LeafPage` commitments with duplicate-receipt rejection and
+/// verified per-mint totals — WITHOUT ever sharing a viewing key!
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectiveDisclosureBundle {
+    pub version: String,
+    pub label: String,
+    pub receipts: Vec<PaymentReceipt>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectiveDisclosureVerification {
+    pub ok: bool,
+    pub verified_count: usize,
+    pub totals_by_mint: HashMap<[u8; 32], u128>,
+    pub reason: Option<String>,
+    pub failed_index: Option<usize>,
+}
+
+impl SelectiveDisclosureBundle {
+    pub fn new(
+        label: impl Into<String>,
+        receipts: Vec<PaymentReceipt>,
+        created_at_ms: u64,
+    ) -> Result<Self, &'static str> {
+        let label = label.into();
+        if label.trim().is_empty() || label.len() > 64 {
+            return Err("bundle label must be 1..=64 UTF-8 bytes");
+        }
+        if receipts.is_empty() || receipts.len() > MAX_DISCLOSURE_BUNDLE_RECEIPTS {
+            return Err("bundle must contain 1..=256 receipts");
+        }
+        Ok(Self {
+            version: SELECTIVE_DISCLOSURE_BUNDLE_VERSION.to_string(),
+            label,
+            receipts,
+            created_at_ms,
+        })
+    }
+
+    /// Verify EVERY receipt in this bundle against optional on-chain `LeafPage` commitments,
+    /// rejecting duplicate `(epoch, global_pos)` notes (preventing double-counted totals!)
+    /// and returning exact verified per-mint atomic totals.
+    pub fn verify(
+        &self,
+        ledger_epoch: Option<u32>,
+        on_chain_leaves: Option<&[Digest]>,
+    ) -> SelectiveDisclosureVerification {
+        let fail = |reason: &str, failed_index: Option<usize>| SelectiveDisclosureVerification {
+            ok: false,
+            verified_count: 0,
+            totals_by_mint: HashMap::new(),
+            reason: Some(reason.to_string()),
+            failed_index,
+        };
+        if self.version != SELECTIVE_DISCLOSURE_BUNDLE_VERSION {
+            return fail("Unsupported selective disclosure bundle version", None);
+        }
+        if self.label.trim().is_empty() || self.label.len() > 64 {
+            return fail("Bundle label must be 1..=64 UTF-8 bytes", None);
+        }
+        if self.receipts.is_empty() || self.receipts.len() > MAX_DISCLOSURE_BUNDLE_RECEIPTS {
+            return fail("Bundle must contain 1..=256 receipts", None);
+        }
+        let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(self.receipts.len());
+        let mut totals: HashMap<[u8; 32], u128> = HashMap::new();
+        for (i, r) in self.receipts.iter().enumerate() {
+            if r.amount == 0 {
+                return fail("Receipt amount must be > 0", Some(i));
+            }
+            if !seen.insert((r.epoch, r.global_pos)) {
+                return fail("Duplicate (epoch, global_pos) receipt in bundle", Some(i));
+            }
+            if let Some(ep) = ledger_epoch {
+                if r.epoch != ep {
+                    return fail("Receipt epoch mismatch against verified ledger", Some(i));
+                }
+            }
+            let leaf_bytes = if let Some(leaves) = on_chain_leaves {
+                let Some(d) = leaves.get(r.global_pos as usize) else {
+                    return fail("Receipt global_pos out of verified LeafPage bounds", Some(i));
+                };
+                Some(digest_to_bytes(d))
+            } else {
+                None
+            };
+            if !r.verify(leaf_bytes.as_ref()) {
+                return fail("Receipt commitment preimage or on-chain leaf mismatch", Some(i));
+            }
+            let entry = totals.entry(r.mint).or_insert(0u128);
+            let Some(next) = entry.checked_add(r.amount as u128) else {
+                return fail("Bundle mint total overflow", Some(i));
+            };
+            *entry = next;
+        }
+        SelectiveDisclosureVerification {
+            ok: true,
+            verified_count: self.receipts.len(),
+            totals_by_mint: totals,
+            reason: None,
+            failed_index: None,
+        }
     }
 }
 

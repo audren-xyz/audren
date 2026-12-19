@@ -20,12 +20,14 @@ use std::fmt;
 use audren_client::disclosure::{
     compute_permission_challenge, generate_mode3_threshold_proof, verify_mode3_threshold_proof,
     ImtShardSnapshot, PaymentReceipt, PermissionSnapshot, ProofPermissionGrant,
-    ProofPermissionRequest, SnapshotKind, ThresholdBalanceProof,
+    ProofPermissionRequest, SelectiveDisclosureBundle, SnapshotKind, ThresholdBalanceProof,
 };
-use audren_client::ix::{compute_spend_ctx, encode_defi_rec_bundle, hash_defi_rec_bundle};
+use audren_client::ix::{
+    compute_spend_ctx, compute_spend_ctx_with_expiry, encode_defi_rec_bundle, hash_defi_rec_bundle,
+};
 use audren_client::pda;
 use audren_client::trees::{compute_forest_snapshot_hash, AudrenLedgerState};
-use audren_client::AudrenWallet;
+use audren_client::{derive_sender_bearer_seed as client_derive_sender_bearer_seed, AudrenWallet};
 use audren_core::{
     CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CHANNEL_MEMO_LEN, DEFI_REC_LEN,
     EPOCH_CAPACITY, IMT_DEPTH, INV_REF_LEN, MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SELF_BACKUP_LEN,
@@ -1398,6 +1400,64 @@ pub fn audren_prove_mode3_threshold(
     })
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct FfiSenderBearerLink {
+    pub link_index: u64,
+    pub link: String,
+    pub bearer_seed: Vec<u8>,
+    pub owner_pk: Vec<u8>,
+    pub rho: Vec<u8>,
+}
+
+impl fmt::Debug for FfiSenderBearerLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiSenderBearerLink")
+            .field("link_index", &self.link_index)
+            .field("bearer_seed", &"<REDACTED>")
+            .field("rho", &"<REDACTED>")
+            .field("link", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiPaymentReceiptInput {
+    pub epoch: u32,
+    pub global_pos: u32,
+    pub owner_pk: Vec<u8>,
+    pub rho: Vec<u8>,
+    pub amount: u64,
+    pub mint_bytes: Vec<u8>,
+    pub inv_ref_11: Vec<u8>,
+    pub commitment: Vec<u8>,
+}
+
+impl fmt::Debug for FfiPaymentReceiptInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiPaymentReceiptInput")
+            .field("epoch", &self.epoch)
+            .field("global_pos", &self.global_pos)
+            .field("amount", &self.amount)
+            .field("rho", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiMintTotal {
+    pub mint_bytes: Vec<u8>,
+    pub total_atomic: String,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiSelectiveDisclosureVerification {
+    pub ok: bool,
+    pub verified_count: u32,
+    pub totals_by_mint: Vec<FfiMintTotal>,
+    pub reason: Option<String>,
+    pub failed_index: Option<u32>,
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn audren_compute_spend_ctx(
@@ -1430,4 +1490,127 @@ pub fn audren_compute_spend_ctx(
         r.as_ref(), f.as_ref(), v.as_ref(), None, None, None, None,
     )
     .to_vec())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn audren_compute_spend_ctx_with_expiry(
+    program_id: String,
+    epoch: u32,
+    suite_id: u8,
+    flags: u8,
+    target_seq: u32,
+    pub_amount: u64,
+    relayer_fee: u64,
+    recipient: Option<String>,
+    fee_dest: Option<String>,
+    asset_vault: Option<String>,
+    valid_until_slot: Option<u64>,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let r = match recipient {
+        Some(s) => Some(parse_addr(&s, "recipient")?),
+        None => None,
+    };
+    let f = match fee_dest {
+        Some(s) => Some(parse_addr(&s, "fee_dest")?),
+        None => None,
+    };
+    let v = match asset_vault {
+        Some(s) => Some(parse_addr(&s, "asset_vault")?),
+        None => None,
+    };
+    Ok(compute_spend_ctx_with_expiry(
+        &pid, epoch, suite_id, flags, target_seq, pub_amount, relayer_fee,
+        r.as_ref(), f.as_ref(), v.as_ref(), None, None, None, None, valid_until_slot,
+    )
+    .to_vec())
+}
+
+#[uniffi::export]
+pub fn audren_derive_sender_bearer_seed(
+    master_seed: Vec<u8>,
+    link_index: u64,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let seed = to_arr::<32>(&master_seed, "master_seed")?;
+    Ok(client_derive_sender_bearer_seed(&seed, link_index).to_vec())
+}
+
+#[uniffi::export]
+pub fn audren_create_sender_bearer_link(
+    master_seed: Vec<u8>,
+    link_index: u64,
+    mint_bytes: Vec<u8>,
+) -> Result<FfiSenderBearerLink, AudrenFfiError> {
+    let wallet = AudrenWallet::from_seed(to_arr::<32>(&master_seed, "master_seed")?);
+    let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let (link, bearer_seed, owner_pk, rho) = wallet.create_sender_bearer_link(link_index, &mint);
+    Ok(FfiSenderBearerLink {
+        link_index,
+        link,
+        bearer_seed: bearer_seed.to_vec(),
+        owner_pk: digest_to_bytes(&owner_pk).to_vec(),
+        rho: digest_to_bytes(&rho).to_vec(),
+    })
+}
+
+#[uniffi::export]
+pub fn audren_verify_selective_disclosure_bundle(
+    label: String,
+    receipts: Vec<FfiPaymentReceiptInput>,
+    ledger_epoch: Option<u32>,
+    on_chain_leaves: Option<Vec<Vec<u8>>>,
+) -> Result<FfiSelectiveDisclosureVerification, AudrenFfiError> {
+    let mut parsed_receipts = Vec::with_capacity(receipts.len());
+    for r in receipts {
+        parsed_receipts.push(PaymentReceipt {
+            epoch: r.epoch,
+            global_pos: r.global_pos,
+            owner_pk: to_arr::<32>(&r.owner_pk, "owner_pk")?,
+            rho: to_arr::<32>(&r.rho, "rho")?,
+            amount: r.amount,
+            mint: to_arr::<32>(&r.mint_bytes, "mint_bytes")?,
+            inv_ref: to_arr::<INV_REF_LEN>(&r.inv_ref_11, "inv_ref_11")?,
+            commitment: to_arr::<32>(&r.commitment, "commitment")?,
+        });
+    }
+    let parsed_leaves = match on_chain_leaves {
+        Some(ls) => {
+            let mut v = Vec::with_capacity(ls.len());
+            for l in &ls {
+                v.push(to_digest(l, "leaf")?);
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let bundle = match SelectiveDisclosureBundle::new(label, parsed_receipts, 0) {
+        Ok(b) => b,
+        Err(msg) => {
+            return Ok(FfiSelectiveDisclosureVerification {
+                ok: false,
+                verified_count: 0,
+                totals_by_mint: Vec::new(),
+                reason: Some(msg.to_string()),
+                failed_index: None,
+            });
+        }
+    };
+    let res = bundle.verify(ledger_epoch, parsed_leaves.as_deref());
+    let mut totals: Vec<FfiMintTotal> = res
+        .totals_by_mint
+        .into_iter()
+        .map(|(mint, tot)| FfiMintTotal {
+            mint_bytes: mint.to_vec(),
+            total_atomic: tot.to_string(),
+        })
+        .collect();
+    totals.sort_by(|a, b| a.mint_bytes.cmp(&b.mint_bytes));
+    Ok(FfiSelectiveDisclosureVerification {
+        ok: res.ok,
+        verified_count: res.verified_count as u32,
+        totals_by_mint: totals,
+        reason: res.reason,
+        failed_index: res.failed_index.map(|i| i as u32),
+    })
 }

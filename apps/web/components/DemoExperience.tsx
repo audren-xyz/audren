@@ -67,6 +67,7 @@ import {
   createBearerClaimLink,
   createEd25519Signer,
   createOperationId,
+  createSenderBearerClaimLink,
   ctPagePda,
   decodeCompactAddress,
   decodeFullAddress,
@@ -118,6 +119,7 @@ import {
   planProofChunks,
   proofBufPda,
   proofStatePda,
+  scanSenderBearerLinks,
   pubkeyBytes,
   receiveStealthXwing,
   sealBearerFundingMemo,
@@ -2179,6 +2181,7 @@ export function DemoExperience() {
     bobCh55?: { viewTag: Uint8Array; memo55: Uint8Array };
     bobXwing?: Uint8Array;
     boundRelayer?: string;
+    validUntilSlot?: bigint;
     quoteId?: string;
     ensureAtas?: GatewayEnsureAtaSpec[];
     directSetupIxs?: (payer: string) => SolanaInstruction[];
@@ -2311,6 +2314,7 @@ export function DemoExperience() {
           proofBuf: proofBufAddr ? { address: proofBufAddr, autoClose: true } : undefined,
           proofInline,
           boundRelayer: p.boundRelayer,
+          validUntilSlot: p.validUntilSlot,
         });
 
       if (gatewayClient && p.boundRelayer) {
@@ -2366,6 +2370,7 @@ export function DemoExperience() {
         bobXwing: p.bobXwing,
         proofBuf: proofBufAddr,
         boundRelayer: p.boundRelayer,
+        validUntilSlot: p.validUntilSlot,
       });
 
     const buildFinishWithLedger = (
@@ -2919,15 +2924,31 @@ export function DemoExperience() {
       let bobXwingPk: Uint8Array | null = null;
       let isThirdParty = false;
       let bearerLinkCreated: string | null = null;
+      let bearerLinkIndex: number | undefined;
       let bearerWalletObj: AudrenWallet | null = null;
 
       const rawRecip = opts?.selfConsolidate ? "" : sendRecipient.trim();
       if (opts?.bearerMode) {
         const bearerMint = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
-        const created = createBearerClaimLink(bearerMint);
-        bobOwnerPk = created.wallet.ownerPk;
-        bearerLinkCreated = created.link;
-        bearerWalletObj = created.wallet;
+        if (/^[0-9a-f]{64}$/i.test(seedHex)) {
+          const masterBytes = hexToBytes(seedHex);
+          const scanned = scanSenderBearerLinks(masterBytes, freshLedger, { gapLimit: 10 });
+          const maxSavedIdx = savedBearerLinks.reduce(
+            (m, item) => (item.cluster === cluster && typeof item.linkIndex === "number" && item.linkIndex >= m ? item.linkIndex + 1 : m),
+            0,
+          );
+          const nextIdx = scanned.nextUnusedIndex > BigInt(maxSavedIdx) ? scanned.nextUnusedIndex : BigInt(maxSavedIdx);
+          const created = createSenderBearerClaimLink(masterBytes, nextIdx, bearerMint);
+          bobOwnerPk = created.wallet.ownerPk;
+          bearerLinkCreated = created.link;
+          bearerLinkIndex = Number(nextIdx);
+          bearerWalletObj = created.wallet;
+        } else {
+          const created = createBearerClaimLink(bearerMint);
+          bobOwnerPk = created.wallet.ownerPk;
+          bearerLinkCreated = created.link;
+          bearerWalletObj = created.wallet;
+        }
         isThirdParty = true;
       } else if (rawRecip.length > 0) {
         const full = decodeFullAddress(rawRecip);
@@ -3155,6 +3176,8 @@ export function DemoExperience() {
       if (bobXwing) spendFlags |= SPEND_FLAGS.HAS_BOB_XWING;
       if (boundRelayer) spendFlags |= SPEND_FLAGS.BOUND_RELAYER;
 
+      const sendSlot = BigInt(await rpc.getSlot("confirmed"));
+      const validUntilSlot = sendSlot + 1_800n;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -3169,6 +3192,7 @@ export function DemoExperience() {
         bobCh55,
         bobXwing,
         boundRelayer,
+        validUntilSlot,
       });
 
       const in1 = freshLedger.forest.witnessFor(
@@ -3221,6 +3245,7 @@ export function DemoExperience() {
           cluster,
           createdAtMs: currentTimestampMs(),
           status: "pending",
+          ...(bearerLinkIndex !== undefined ? { linkIndex: bearerLinkIndex } : {}),
         };
         const updatedLinks = await upsertBearerLinkStrictLocked(getSafeLocalStorage(), savedBearerRec);
         setSavedBearerLinks(updatedLinks);
@@ -3246,6 +3271,7 @@ export function DemoExperience() {
         bobCh55,
         bobXwing,
         boundRelayer,
+        validUntilSlot,
         quoteId,
         gatewayLabel: bearerLinkCreated ? "Funding Claim Link through Gateway…" : "Submitting private spend through Gateway…",
         directLabel: bearerLinkCreated ? "Funding Claim Link via Direct Self-Pay…" : "Executing Direct Self-Pay private spend (zero gateway)…",
@@ -3426,6 +3452,8 @@ export function DemoExperience() {
       let spendFlags = SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH55;
       if (boundRelayer) spendFlags |= SPEND_FLAGS.BOUND_RELAYER;
 
+      const claimSlot = BigInt(await rpc.getSlot("confirmed"));
+      const claimValidUntil = claimSlot + 1_800n;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -3438,6 +3466,7 @@ export function DemoExperience() {
         assetVault: relayerFee > 0n ? assetVaultPda(AUDREN.programId, 0, note.assetId).address : undefined,
         bobCh55,
         boundRelayer,
+        validUntilSlot: claimValidUntil,
       });
 
       setOpBusy("Generating private claim proof locally…");
@@ -3479,6 +3508,7 @@ export function DemoExperience() {
         feeDest,
         bobCh55,
         boundRelayer,
+        validUntilSlot: claimValidUntil,
         quoteId,
         gatewayLabel: "Claiming funds into your private Vault through Gateway…",
         directLabel: "Claiming funds via Direct Self-Pay…",
@@ -3748,6 +3778,8 @@ export function DemoExperience() {
       if (hasChg) cfFlags |= SPEND_FLAGS.HAS_CHG;
       if (sb55) cfFlags |= SPEND_FLAGS.HAS_SB55;
       if (boundRelayer) cfFlags |= SPEND_FLAGS.BOUND_RELAYER;
+      const cfSlot = BigInt(await rpc.getSlot("confirmed"));
+      const cfValidUntil = cfSlot + 1_800n;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -3761,6 +3793,7 @@ export function DemoExperience() {
         assetVault: assetVaultPda(AUDREN.programId, 0, activeCardAsset.assetId).address,
         sb55,
         boundRelayer,
+        validUntilSlot: cfValidUntil,
       });
       const proved = await proveSpendInWorkerOrMain({
         suiteId,
@@ -3811,6 +3844,7 @@ export function DemoExperience() {
         feeDest,
         sb55,
         boundRelayer,
+        validUntilSlot: cfValidUntil,
         quoteId,
         gatewayLabel: "Relaying private Card funding through Gateway…",
         directLabel: "Funding Spending Card via Direct Self-Pay…",
@@ -5001,6 +5035,8 @@ export function DemoExperience() {
       if (hasChg) exFlags |= SPEND_FLAGS.HAS_CHG;
       if (sb55) exFlags |= SPEND_FLAGS.HAS_SB55;
       if (boundRelayer) exFlags |= SPEND_FLAGS.BOUND_RELAYER;
+      const exSlot = BigInt(await rpc.getSlot("confirmed"));
+      const exValidUntil = exSlot + 1_800n;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -5014,6 +5050,7 @@ export function DemoExperience() {
         assetVault: assetVaultPda(AUDREN.programId, 0, activeAsset.assetId).address,
         sb55,
         boundRelayer,
+        validUntilSlot: exValidUntil,
       });
 
       setOpBusy("Generating withdrawal proof locally…");
@@ -5067,6 +5104,7 @@ export function DemoExperience() {
         feeDest,
         sb55,
         boundRelayer,
+        validUntilSlot: exValidUntil,
         quoteId: plan.quote?.quoteId,
         ensureAtas: needsRecipientAta
           ? [{ owner: dstOwner, mint: activeAsset.mint, tokenProgram: activeAsset.tokenProgram }]
@@ -6431,18 +6469,83 @@ export function DemoExperience() {
                         <strong style={{ fontSize: 13.5 }}>
                           Saved Claim Links ({clusterSavedBearerLinks.length} on {cluster === "devnet" ? "Devnet" : "Mainnet"})
                         </strong>
-                        {clusterArchivedBearerLinks.length > 0 && (
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            style={{ fontSize: 11.5, padding: "4px 9px" }}
-                            onClick={() => setShowArchivedLinks((v) => !v)}
-                          >
-                            {showArchivedLinks
-                              ? "Hide archived"
-                              : `Show archived (${clusterArchivedBearerLinks.length})`}
-                          </button>
-                        )}
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {wallet && /^[0-9a-f]{64}$/i.test(seedHex) && (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              disabled={Boolean(opBusy)}
+                              style={{ fontSize: 11.5, padding: "4px 9px" }}
+                              onClick={() => {
+                                void (async () => {
+                                  try {
+                                    setOpBusy("Scanning recovery seed for unclaimed Claim Links…");
+                                    setOpError(null);
+                                    const liveLedger = ledger ?? (await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" }));
+                                    if (!ledger) setLedger(liveLedger);
+                                    const scanned = scanSenderBearerLinks(hexToBytes(seedHex), liveLedger, { gapLimit: 12 });
+                                    const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
+                                    const clusterQs = cluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
+                                    let nextList = savedBearerLinks;
+                                    let addedUnclaimed = 0;
+                                    for (const item of scanned.links) {
+                                      const fullUrl = `${origin}/demo/${clusterQs}#claim=${item.link}`;
+                                      const firstNote = item.unspentNotes[0] ?? item.allNotes[0];
+                                      const matched = firstNote
+                                        ? discoveredAssets.find((a) => {
+                                            const aid = assetIdForToken(a.mint, a.isNativeSol);
+                                            return aid[0] === firstNote.assetId[0] && aid[1] === firstNote.assetId[1];
+                                          })
+                                        : undefined;
+                                      const recItem: SavedBearerLinkRecord = {
+                                        link: fullUrl,
+                                        amountLabel: firstNote
+                                          ? matched
+                                            ? formatCompactBalance(firstNote.amount, matched.decimals, 6)
+                                            : firstNote.amount.toString()
+                                          : "0",
+                                        symbol: matched?.symbol ?? "units",
+                                        cluster,
+                                        createdAtMs: currentTimestampMs(),
+                                        status: item.status === "claimable" ? "outstanding" : "claimed",
+                                        linkIndex: Number(item.linkIndex),
+                                      };
+                                      nextList = await upsertBearerLinkStrictLocked(getSafeLocalStorage(), recItem);
+                                      if (item.status === "claimable") addedUnclaimed++;
+                                    }
+                                    setSavedBearerLinks(nextList);
+                                    setOpSuccess({
+                                      title: scanned.links.length > 0 ? "Seed Claim Link scan complete" : "No outbound Claim Links found",
+                                      signatures: [],
+                                      detail:
+                                        scanned.links.length > 0
+                                          ? `Recovered ${scanned.links.length} outbound Claim Link${scanned.links.length === 1 ? "" : "s"} (${addedUnclaimed} still unclaimed and ready to copy or reclaim).`
+                                          : "No outbound seed-derived Claim Links were found on-chain for this recovery seed.",
+                                    });
+                                  } catch (e) {
+                                    setOpError(describeAudrenError(e instanceof Error ? e.message : String(e)));
+                                  } finally {
+                                    setOpBusy(null);
+                                  }
+                                })();
+                              }}
+                            >
+                              Scan seed for unclaimed links
+                            </button>
+                          )}
+                          {clusterArchivedBearerLinks.length > 0 && (
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ fontSize: 11.5, padding: "4px 9px" }}
+                              onClick={() => setShowArchivedLinks((v) => !v)}
+                            >
+                              {showArchivedLinks
+                                ? "Hide archived"
+                                : `Show archived (${clusterArchivedBearerLinks.length})`}
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {clusterSavedBearerLinks.length === 0 ? (
                         <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "10px 12px", borderRadius: 4, border: "1px dashed var(--rule)" }}>

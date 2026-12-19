@@ -64,11 +64,16 @@ import {
   computeSpendCtx,
   computeTicketOpenCtx,
   createEd25519Signer,
+  createPaymentReceipt,
+  createSelectiveDisclosureBundle,
+  createSenderBearerClaimLink,
   decodeInvRefUtf8,
   deriveAssetId,
   deriveDefiEphemeralRandom,
+  deriveSenderBearerSeed,
   digestEqual,
   verifyMode3ThresholdProof,
+  verifySelectiveDisclosureBundle,
   digestToBytes,
   encodeDefiRecBundle,
   escrowAuthPda,
@@ -91,6 +96,7 @@ import {
   proofBufPda,
   scanLedgerWithFvk,
   scanLedgerWithIvk,
+  scanSenderBearerLinks,
   sealSelfBackupRandom,
   sendStealthXwingRandom,
 } from "../packages/sdk/dist/index.js";
@@ -470,6 +476,8 @@ const fProof2 = ledgerAfterUnion.forest.witnessFor(
   aliceChgNote.assetId,
   aliceChgNote.globalPos,
 );
+const slotForRep = BigInt(await rpc.getSlot("confirmed"));
+const validUntilRep = slotForRep + 900n;
 const domainCtx2 = computeSpendCtx({
   programId,
   epoch,
@@ -479,6 +487,7 @@ const domainCtx2 = computeSpendCtx({
   pubAmount: 0n,
   relayerFee: 0n,
   bobCh55: { viewTag: repeatPay.viewTag, memo55: repeatPay.memo55 },
+  validUntilSlot: validUntilRep,
 });
 const t0Rep = Date.now();
 const proofRep = prover.proveSpend({
@@ -513,10 +522,11 @@ const spendRepIx = ixSpendMasp({
   memoPage1: ledgerAfterUnion.config.activeMemoPage,
   proofBuf: { address: up2.pbuf, autoClose: true },
   proofInline: new Uint8Array(0),
+  validUntilSlot: validUntilRep,
 });
 const res2 = await sendLegacy([spendRepIx], [], 1_400_000);
-record("3. 0x04 SpendMasp (SUITE_1IN_UNION + 55 B Contact Channel + inv_ref)", res2.sig, {
-  detail: `${proofRep.proofBytes.length} B proof in ${repMs} ms, 0 B X-Wing overhead`,
+record("3. 0x04 SpendMasp (SUITE_1IN_UNION + 55 B Contact Channel + inv_ref + validUntilSlot)", res2.sig, {
+  detail: `${proofRep.proofBytes.length} B proof in ${repMs} ms, validUntilSlot=${validUntilRep.toString()}, 0 B X-Wing overhead`,
 });
 
 // ---------------------------------------------------------------------------
@@ -544,6 +554,8 @@ const exitPubAmt = exitGross - (useGwMerge ? gwFeeMerge : 0n);
 
 const fB1 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bob.nk, bn1.rho, bn1.amount, bn1.assetId, bn1.globalPos);
 const fB2 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bob.nk, bn2.rho, bn2.amount, bn2.assetId, bn2.globalPos);
+const slotForMerge = BigInt(await rpc.getSlot("confirmed"));
+const validUntilMerge = slotForMerge + 900n;
 const domainCtxMerge = computeSpendCtx({
   programId,
   epoch,
@@ -556,6 +568,7 @@ const domainCtxMerge = computeSpendCtx({
   feeDest: useGwMerge ? gwQuoteMerge.feeDest : undefined,
   assetVault: solVaultAddr,
   boundRelayer: useGwMerge ? gwInfo.feePayer : undefined,
+  validUntilSlot: validUntilMerge,
 });
 const t0Merge = Date.now();
 const proofMerge = prover.proveSpend({
@@ -587,6 +600,7 @@ if (useGwMerge) {
     feeDest: gwQuoteMerge.feeDest,
     proofBuf: placeholderBuf,
     boundRelayer: gwInfo.feePayer,
+    validUntilSlot: validUntilMerge,
   });
   const imtWitB1 = ledgerAfterRepeat.imt.buildWitnessAndInsert(bn1.nullifierBytes);
   const imtWitB2 = ledgerAfterRepeat.imt.buildWitness(bn2.nullifierBytes);
@@ -649,6 +663,7 @@ if (useGwMerge) {
     assetId: solAssetId,
     recipient: payer.publicKey,
     proofBuf: upMerge.pbuf,
+    validUntilSlot: validUntilMerge,
   });
   const startRes = await sendV1([startIx], 1_350_000, 262_144);
   record("4a. 0x13 StartResumableSpend (TX A — SUITE_2IN_UNION Zero-Conjecture)", startRes.sig, {
@@ -1089,6 +1104,39 @@ assert.match(
 record("7. Zero-TX Mode 3 Proof Permission (Pre-Spend Verified + Post-Spend Snapshot & IMT Rejected)", "0-tx-offchain", {
   detail: `live slot=${liveSlotNow.toString()}, spent nullifiers=${finalLedger.spentNullifiers.length}, preSpend=ok, permPostSpend=${livePostSpendCheck.code}, imtPostSpend=rejected`,
 });
+
+// 8. Multi-TX Selective Disclosure Bundle verified against LIVE on-chain LeafPages + Seed-Recoverable Bearer Link Scan
+if (!onlyJupiterSwap && bobRec2?.unspent?.length >= 2) {
+  const [b0, b1] = bobRec2.unspent;
+  const rcpt0 = createPaymentReceipt({
+    cluster, programId, epoch, globalPos: b0.globalPos, mint: SYSTEM_PROGRAM_ID,
+    amount: b0.amount, ownerPk: bob.ownerPk, rho: b0.rho, invRef: b0.invRef,
+  });
+  const rcpt1 = createPaymentReceipt({
+    cluster, programId, epoch, globalPos: b1.globalPos, mint: SYSTEM_PROGRAM_ID,
+    amount: b1.amount, ownerPk: bob.ownerPk, rho: b1.rho, invRef: b1.invRef,
+  });
+  const bundle = createSelectiveDisclosureBundle({ label: "Live Cluster Multi-TX Audit", receipts: [rcpt0, rcpt1] });
+  const vOk = verifySelectiveDisclosureBundle(bundle, { ledger: finalLedger, expectedCluster: cluster, expectedProgramId: programId });
+  assert.equal(vOk.ok, true, `Live SelectiveDisclosureBundle MUST verify: ${vOk.reason ?? ""}`);
+  assert.equal(vOk.verifiedCount, 2);
+  assert.equal(vOk.totalsByMint[SYSTEM_PROGRAM_ID], b0.amount + b1.amount);
+  const vDup = verifySelectiveDisclosureBundle(
+    createSelectiveDisclosureBundle({ label: "Dup Reject", receipts: [rcpt0, rcpt0] }),
+    { ledger: finalLedger },
+  );
+  assert.equal(vDup.ok, false, "Duplicate receipt MUST be rejected in live bundle");
+
+  const senderSeed = randomBytes(32);
+  const det0 = createSenderBearerClaimLink(senderSeed, 0, SYSTEM_PROGRAM_ID);
+  assert.equal(bytesToHex(det0.bearerSeed), bytesToHex(deriveSenderBearerSeed(senderSeed, 0)));
+  const scanEmpty = scanSenderBearerLinks(senderSeed, finalLedger, { gapLimit: 3 });
+  assert.equal(scanEmpty.nextUnusedIndex, 0n);
+
+  record("8. Zero-TX Multi-TX SelectiveDisclosureBundle + Seed-Recoverable Bearer Scan", "0-tx-offchain", {
+    detail: `verifiedCount=2, total=${Number(b0.amount + b1.amount) / 1e9} SOL against live LeafPages, duplicateRejected=true`,
+  });
+}
 
 console.log("\n=== LIVE CLUSTER E2E SUMMARY ===");
 console.log(JSON.stringify(report, null, 2));

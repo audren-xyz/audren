@@ -217,7 +217,7 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.BadProofLen: return "Proof length or ProofBuf size mismatch.";
     case AUDREN_ERROR.BadSuite: return "Unknown SmallWood+GKR proof suite ID.";
     case AUDREN_ERROR.BadTokenAccount: return "Token account mint, owner, or program mismatch.";
-    case AUDREN_ERROR.ForbiddenToken2022Ext: return "This Token-2022 mint carries an extension outside Audren's 3-extension allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata) and cannot be shielded.";
+    case AUDREN_ERROR.ForbiddenToken2022Ext: return "This Token-2022 mint carries an extension outside Audren's safe 7-extension allowlist (TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember) and cannot be shielded.";
     case AUDREN_ERROR.UnderCredit: return "Net token amount credited after transfer fee did not match expected credit.";
     case AUDREN_ERROR.OutflowCapExceeded: return "This withdrawal exceeds the asset's VaultGuard single-tx or rolling window safety cap.";
     case AUDREN_ERROR.SlippageExceeded: return "DeFi swap output fell below your signed minOut slippage floor — transaction safely reverted.";

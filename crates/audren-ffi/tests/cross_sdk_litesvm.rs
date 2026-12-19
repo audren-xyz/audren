@@ -184,6 +184,7 @@ fn ffi_artifacts_settle_live_on_sbpfv3_program() {
             sb55: Some((vt_chg, m_chg)), bob_ch55: None, bob_xwing: None,
             memo_page1: Some(0), memo_page2: None, ct_page: None,
             proof_buf: Some((&pbuf, true)), proof_inline: &tail, bound_relayer: None,
+            valid_until_slot: None,
         })],
     );
 

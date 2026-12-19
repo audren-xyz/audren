@@ -283,6 +283,16 @@ int8_t uniffi_audren_ffi_fn_func_audren_card_verify_tap(RustBuffer card_id, Rust
 RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
+RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustBuffer valid_until_slot, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
+RustBuffer uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(RustBuffer master_seed, uint64_t link_index, RustBuffer mint_bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_BEARER_LINK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_BEARER_LINK
 RustBuffer uniffi_audren_ffi_fn_func_audren_decode_bearer_link(RustBuffer link, RustCallStatus *_Nonnull out_status
@@ -316,6 +326,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_derive_asset_id(RustBuffer mint_byte
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_DEFI_EPHEMERAL
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_DEFI_EPHEMERAL
 RustBuffer uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(RustBuffer master_seed, RustBuffer defi_nonce_12, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
+RustBuffer uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(RustBuffer master_seed, uint64_t link_index, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_BEARER_LINK
@@ -492,6 +507,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_self_backup_seal(RustBuffer fvk_bech
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
 int8_t uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(uint32_t epoch, uint32_t global_pos, RustBuffer owner_pk, RustBuffer rho, uint64_t amount, RustBuffer mint_bytes, RustBuffer inv_ref_11, RustBuffer commitment, RustBuffer on_chain_leaf, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SELECTIVE_DISCLOSURE_BUNDLE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SELECTIVE_DISCLOSURE_BUNDLE
+RustBuffer uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(RustBuffer label, RustBuffer receipts, RustBuffer ledger_epoch, RustBuffer on_chain_leaves, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SPEND
@@ -822,6 +842,18 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
+uint16_t uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
+uint16_t uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_BEARER_LINK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_BEARER_LINK
 uint16_t uniffi_audren_ffi_checksum_func_audren_decode_bearer_link(void
@@ -861,6 +893,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_derive_asset_id(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_DEFI_EPHEMERAL
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_DEFI_EPHEMERAL
 uint16_t uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
+uint16_t uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed(void
     
 );
 #endif
@@ -1071,6 +1109,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_self_backup_seal(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_PAYMENT_RECEIPT
 uint16_t uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_SELECTIVE_DISCLOSURE_BUNDLE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_SELECTIVE_DISCLOSURE_BUNDLE
+uint16_t uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle(void
     
 );
 #endif

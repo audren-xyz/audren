@@ -59,7 +59,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "RegisterAssetVault": {
-        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
+        "docs": "Register a Native SOL, Classic SPL, or allowlisted Token-2022 asset vault (allowlisted extensions: TransferFeeConfig, MetadataPointer, TokenMetadata, GroupPointer, TokenGroup, GroupMemberPointer, TokenGroupMember; idempotent neutral safe defaults for permissionless onboarding; custom VaultGuard caps, TVL cap, or deposit attester require PoolConfig.authority). Atomically initializes canonical program-derived `vaultAta` PDA for SPL/Token-2022.",
         "accounts": [
             ("payerOrAuthority", True, True), ("maspPool", False, False), ("poolConfig", False, False),
             ("assetVault", False, True), ("vaultAuth", False, True), ("systemProgram", False, False),
@@ -84,7 +84,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "SpendMasp": {
-        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, and optional `CheckpointRing` fallback.",
+        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`).",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -95,7 +95,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrowMasp": {
-        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, and mandatory ephemeral dynamic cold-recovery memos.",
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -223,7 +223,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "StartResumableSpend": {
-        "docs": "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing`, moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState).",
+        "docs": "TX A of zero-conjecture 2-stage resumable verification (`SUITE_1IN_UNION` or `SUITE_2IN_UNION`): runs stage-1 GKR+LVCS verification against `MaspPool` + `RootHistory`/`CheckpointRing` (supporting optional user-set `validUntilSlot` via `extFlags bit 5`, which also clamps `ProofState.expiry_slot` for TX B), moves zero funds, and writes authenticated 4,288 B `ProofState` PDA (100% rent-refunded on TX B or CloseProofState).",
         "accounts": [
             ("payer", True, True), ("maspPool", False, False), ("histOrCheckpoint", False, False),
             ("poolConfig", False, False), ("proofBuf", False, False), ("proofState", False, True),
