@@ -1,6 +1,6 @@
 # Audren — Master Repository Agent & Operations Handbook
 
-Standalone Apache-2.0 repository for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) — the post-quantum Solana privacy protocol featuring 100% Perfect-ZK `SmallWood+GKR` over official Plonky3 `Poseidon2-KoalaBear-t32` (`0 B` proving key), `889,192,448`-note/epoch `O(1)` MASP forest, `256`-shard Depth-30 SHA-256 IMT (`$0` per-spend nullifier rent), pure-`gMA` zero-indexer recovery (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`), hybrid PQ X-Wing + 24-bit view-tag `44 B` Contact Channels, zero-dust private DeFi CPI (`0x05` & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket), `1,024`-tap tweaked-SHA-256 WOTS+ Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`), Zero-TX Proof Permissions, four SDKs (Rust, TypeScript `@audren-xyz/sdk@1.14.1`, Swift, Kotlin), `#![no_std]` `audren-cpi`, and the Web App (`https://audren.xyz`).
+Standalone Apache-2.0 repository for **Audren** (`v1.0.0`, `PROTOCOL_VERSION = 1`) — the post-quantum Solana privacy protocol featuring 100% Perfect-ZK `SmallWood+GKR` over official Plonky3 `Poseidon2-KoalaBear-t32` (`0 B` proving key), `889,192,448`-note/epoch `O(1)` MASP forest, `256`-shard Depth-30 SHA-256 IMT (`$0` per-spend nullifier rent), pure-`gMA` zero-indexer recovery (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`), hybrid PQ X-Wing + 24-bit view-tag `44 B` Contact Channels, zero-dust private DeFi CPI (`0x05` & `0x0D`/`0x0E` 2-TX Heavy-DeFi Ticket), `1,024`-tap tweaked-SHA-256 WOTS+ Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`), Zero-TX Proof Permissions, four SDKs (Rust, TypeScript `@audren-xyz/sdk@1.14.2`, Swift, Kotlin), `#![no_std]` `audren-cpi`, and the Web App (`https://audren.xyz`).
 
 Subsystem guides:
 - On-chain sBPFv3 program: [`program/AGENTS.md`](program/AGENTS.md)
@@ -18,10 +18,10 @@ Subsystem guides:
 - **Protocol SSOT (`crates/audren-core/`):** Zero-dependency `#![no_std]` crate defining `PROTOCOL_VERSION = 1`, **18 instructions (`0x01..=0x12`)**, **36 `AudrenError` codes (`7101..=7144`)**, **17 `audren_*` PDA seeds**, and **14 `AUDR*` account magics**.
 - **Crypto Core (`crates/audren-stark-core/`):** `#![no_std]` official Plonky3 `Poseidon2-KoalaBear-t32` (two-round SHA-256 tweaks `AUDREN-P2-TWEAK|`), 100% Perfect-ZK SmallWood+GKR (`SUITE_1IN_UNION = 1`, `SUITE_1IN_COMPACT = 2`, `SUITE_2IN_COMPACT = 4`), `O(1)` 4-ary `16×16` Forest, Depth-30 SHA-256 IMT, and 1,024-tap WOTS+ Spending Card math.
 - **WASM Prover (`crates/audren-prover/`):** Compiled to `audren_prover.wasm` (`632,236 B`, SHA-256 `8b640d4c41634dfb6a87e5cd03db518af62955ddde538ea8fcf4b369cabe427c`, `0 B` proving key), byte-identical across `packages/sdk/wasm/audren_prover.wasm` and `apps/web/public/wasm/audren_prover.wasm`.
-- **On-Chain Program (`program/`):** Isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 manifest (`audren.so`), excluded from the root Cargo workspace. Always run clippy/check on both manifests.
+- **On-Chain Program (`program/`):** Isolated `#![no_std]` `pinocchio 0.12.0` sBPFv3 manifest (`audren.so`, `557,200 B`, Docker raw SHA-256 `a9b54b64cfb5d9ea3600a0375a0087e4de87a83bd064cfa6286cd58940c25716`, `solana-verify` hash `73d6886f4da92a92beee7770eaae3d45858ffa6632b21670eb2f8ba5206b14b7`, verified commit `4cbc18302f4b12b50a3d763ef8cfc681419f6dc2`, OtterSec `is_verified: true`), excluded from the root Cargo workspace. Always run clippy/check on both manifests.
 - **CPI Crate (`crates/audren-cpi/`):** `#![no_std]` zero-allocation Solana CPI crate (`pinocchio` default + `--no-default-features`), E2E tested with `tests/mock-cpi-caller/`.
-- **TypeScript SDK (`packages/sdk/`):** Published as **`@audren-xyz/sdk@1.14.1`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`).
-- **Standalone Gateway (`audren-xyz/gateway`):** Published as **`@audren-xyz/gateway-core@1.6.0`** and **`@audren-xyz/gateway-conformance@1.3.0`**. Zero-lockup ephemeral `0x09` `ProofBuf` per proof (auto-closed back to relayer on every settlement).
+- **TypeScript SDK (`packages/sdk/`):** Published as **`@audren-xyz/sdk@1.14.2`** (`@audren-xyz/sdk`, `/idl`, `/prover`, `/worker`).
+- **Standalone Gateway (`audren-xyz/gateway`):** Published as **`@audren-xyz/gateway-core@1.6.1`** and **`@audren-xyz/gateway-conformance@1.3.0`**. Zero-lockup ephemeral `0x09` `ProofBuf` per proof (auto-closed back to relayer on every settlement).
 
 ---
 

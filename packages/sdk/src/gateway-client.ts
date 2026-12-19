@@ -71,6 +71,7 @@ export interface GatewayQuoteRequest {
   amount?: string;
   suiteId?: 1 | 2 | 4;
   hasXwing?: boolean;
+  kemCount?: number;
   hasCompactMemo?: boolean;
   createRecipientAta?: boolean;
   createEscrowAtas?: boolean;
@@ -90,6 +91,8 @@ export interface GatewayQuoteResponse {
   feeMint: string;
   feeDest: string;
   feeDestExists?: boolean;
+  feeAta?: string;
+  feeAtaExists?: boolean;
   mintDecimals?: number;
   tokenProgram?: string;
   pricingMode?: "cost-recovery" | "subsidized";
@@ -233,8 +236,19 @@ export class AudrenGatewayClient {
     return this.req("GET", "/v1/health");
   }
 
-  quote(body: GatewayQuoteRequest): Promise<GatewayQuoteResponse> {
-    return this.req("POST", "/v1/quote", body);
+  async quote(body: GatewayQuoteRequest): Promise<GatewayQuoteResponse> {
+    const wire = {
+      ...body,
+      ...(body.kemCount === undefined && body.hasXwing !== undefined ? { kemCount: body.hasXwing ? 1 : 0 } : {}),
+    };
+    const res = await this.req<GatewayQuoteResponse>("POST", "/v1/quote", wire);
+    const dest = res.feeDest ?? res.feeAta ?? "";
+    return {
+      ...res,
+      feeDest: dest,
+      feeAta: res.feeAta ?? dest,
+      feeDestExists: res.feeDestExists ?? res.feeAtaExists,
+    };
   }
 
   witness(nf1Hex: string, nf2Hex?: string): Promise<GatewayWitnessResponse> {

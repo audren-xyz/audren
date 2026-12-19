@@ -149,7 +149,26 @@ function record(step, sig, extra = {}) {
   console.log(`[PASS] ${step}: ${sig}${extra.detail ? ` (${extra.detail})` : ""}`);
 }
 
+async function sendV1(instructions, cuLimit = 350_000, heapSize = undefined) {
+  const priorityFeeLamports = cuPrice > 0n ? BigInt(Math.max(1_000, Math.ceil((Number(cuPrice) * cuLimit) / 1_000_000))) : 0n;
+  const res = await rpc.sendAndConfirmV1({
+    feePayer: payer,
+    instructions,
+    config: {
+      computeUnitLimit: cuLimit,
+      priorityFeeLamports,
+      ...(heapSize ? { heapSize } : {}),
+    },
+    commitment: "confirmed",
+    timeoutMs: 90_000,
+  });
+  return { sig: res.signature, slot: res.slot };
+}
+
 async function sendLegacy(instructions, extraSigners = [], cuLimit = 350_000) {
+  if (extraSigners.length === 0) {
+    return sendV1(instructions, cuLimit, cuLimit >= 1_000_000 ? 262_144 : undefined);
+  }
   const { blockhash } = await rpc.getLatestBlockhash("confirmed");
   const { wireBytes } = buildAndSignLegacyTransaction({
     feePayer: payer,
@@ -180,14 +199,14 @@ async function uploadProofDirect(proofBytes) {
       totalLen: proofBytes.length,
       chunk,
     });
-    const res = await sendLegacy([ix], [], 120_000);
+    const res = await sendV1([ix], 120_000);
     sigs.push(res.sig);
   }
   return { nonce, pbuf, sigs };
 }
 
 async function syncLedger() {
-  return AudrenLedgerState.fetchVerifiedFromRpc({ rpc, programId, epoch, commitment: "confirmed" });
+  return AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment: "confirmed" });
 }
 
 // ---------------------------------------------------------------------------
@@ -264,7 +283,7 @@ const chg1Sb = sealSelfBackupRandom(alice.spendSk, alice.ownerPk, chg1Amt, solAs
 const bobMail = sendStealthXwingRandom(bob.ownerPk, bob.xwingPk, payBob1Amt, solAssetId);
 const aliceChanToBob = bobMail.channel;
 
-const imt1 = ledgerAfterDep.imt.prepareInsert(aliceNote1.nf);
+const imtWit1 = ledgerAfterDep.imt.buildWitness(aliceNote1.nullifierBytes);
 const fProof1 = ledgerAfterDep.forest.witnessFor(
   alice.spendSk,
   aliceNote1.rho,
@@ -315,6 +334,7 @@ const unionMs = Date.now() - t0Union;
 
 let sigUnion = "";
 if (useGw1) {
+  const placeholderBuf = proofBufPda(programId, gwInfo.feePayer, 0n).address;
   const spendIxGw = ixSpendMasp({
     programId,
     payer: gwInfo.feePayer,
@@ -323,8 +343,8 @@ if (useGw1) {
     targetSeq: ledgerAfterDep.pool.nextSeq,
     liveNextSeq: ledgerAfterDep.pool.nextSeq,
     liveNfCount: ledgerAfterDep.pool.nfCount,
-    nf1: aliceNote1.nf,
-    imtWit1: imt1.witnessBytes,
+    nf1: aliceNote1.nullifierBytes,
+    imtWit1,
     cmChg: chg1Sb.cm,
     cmBob: bobMail.cm,
     relayerFee: gwFee1,
@@ -335,24 +355,22 @@ if (useGw1) {
     bobXwing: bobMail.mail1155,
     memoPage1: ledgerAfterDep.config.activeMemoPage,
     ctPage: ledgerAfterDep.config.activeCtPage,
-    proofBuf: { address: proofBufPda(programId, gwInfo.feePayer, 0n).address, autoClose: true },
+    proofBuf: { address: placeholderBuf, autoClose: true },
     proofInline: new Uint8Array(0),
     boundRelayer: gwInfo.feePayer,
   });
+  const proofBufIdx = spendIxGw.keys.findIndex((k) => k.pubkey === placeholderBuf);
   const relayRes = await gw.relayVault({
-    operation: "spend",
-    mint: WSOL_MINT,
+    kind: "spend",
+    suiteId: SUITE_1IN_UNION,
     quoteId: gwQuote1.quoteId,
-    proofB64: bytesToBase64(proofUnion.proofBytes),
-    settlementIx: {
-      programId: spendIxGw.programId,
-      keys: spendIxGw.keys,
-      dataB64: bytesToBase64(spendIxGw.data),
-    },
-    cuLimit: 1_400_000,
-    hasXwing: true,
+    proofBase64: bytesToBase64(proofUnion.proofBytes),
+    settlementIxBase64: bytesToBase64(spendIxGw.data),
+    settlementAccounts: spendIxGw.keys,
+    proofBufAccountIndex: proofBufIdx >= 0 ? proofBufIdx : undefined,
+    computeUnitLimit: 1_400_000,
   });
-  sigUnion = relayRes.finalSignature;
+  sigUnion = relayRes.signature ?? relayRes.finalSignature ?? "gateway-relayed";
 } else {
   const up1 = await uploadProofDirect(proofUnion.proofBytes);
   const spendIxDirect = ixSpendMasp({
@@ -363,8 +381,8 @@ if (useGw1) {
     targetSeq: ledgerAfterDep.pool.nextSeq,
     liveNextSeq: ledgerAfterDep.pool.nextSeq,
     liveNfCount: ledgerAfterDep.pool.nfCount,
-    nf1: aliceNote1.nf,
-    imtWit1: imt1.witnessBytes,
+    nf1: aliceNote1.nullifierBytes,
+    imtWit1,
     cmChg: chg1Sb.cm,
     cmBob: bobMail.cm,
     assetKind: ASSET_KIND.NATIVE_SOL,
@@ -390,7 +408,7 @@ const aliceChgNote = aliceRec2.unspent.find((n) => digestEqual(n.cm, chg1Sb.cm))
 const bobNote1 = bobRec1.unspent.find((n) => digestEqual(n.cm, bobMail.cm));
 assert.ok(aliceChgNote, "Alice MUST recover her 44 B SelfBackup change via pure gMA!");
 assert.ok(bobNote1, "Bob MUST recover his 1,155 B X-Wing first-contact mail purely from seed + gMA!");
-assert.equal(bobRec1.discoveredChannels.length, 1, "Bob MUST auto-discover the incoming Contact Channel!");
+assert.equal(bobRec1.incomingChannels.length, 1, "Bob MUST auto-discover the incoming Contact Channel!");
 
 // ---------------------------------------------------------------------------
 // 4. 0x04 SpendMasp (SUITE_1IN_COMPACT) + 44 B Contact Channel Repeat Payment to Bob!
@@ -398,7 +416,7 @@ assert.equal(bobRec1.discoveredChannels.length, 1, "Bob MUST auto-discover the i
 if (ledgerAfterUnion.config.allowCompactSuite) {
   const payBob2Amt = aliceChgNote.amount;
   const repeatPay = aliceChanToBob.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payBob2Amt, solAssetId);
-  const imt2 = ledgerAfterUnion.imt.prepareInsert(aliceChgNote.nf);
+  const imtWit2 = ledgerAfterUnion.imt.buildWitness(aliceChgNote.nullifierBytes);
   const fProof2 = ledgerAfterUnion.forest.witnessFor(
     alice.spendSk,
     aliceChgNote.rho,
@@ -440,8 +458,8 @@ if (ledgerAfterUnion.config.allowCompactSuite) {
     targetSeq: ledgerAfterUnion.pool.nextSeq,
     liveNextSeq: ledgerAfterUnion.pool.nextSeq,
     liveNfCount: ledgerAfterUnion.pool.nfCount,
-    nf1: aliceChgNote.nf,
-    imtWit1: imt2.witnessBytes,
+    nf1: aliceChgNote.nullifierBytes,
+    imtWit1: imtWit2,
     cmBob: repeatPay.cm,
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAssetId,
@@ -464,7 +482,8 @@ if (ledgerAfterUnion.config.allowCompactSuite) {
   const [bn1, bn2] = bobRec2.unspent;
   const exitTotal = bn1.amount + bn2.amount;
 
-  const imtPair = ledgerAfterRepeat.imt.prepareInsertPair(bn1.nf, bn2.nf);
+  const imtWitB1 = ledgerAfterRepeat.imt.buildWitnessAndInsert(bn1.nullifierBytes);
+  const imtWitB2 = ledgerAfterRepeat.imt.buildWitness(bn2.nullifierBytes);
   const fB1 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn1.rho, bn1.amount, bn1.assetId, bn1.globalPos);
   const fB2 = ledgerAfterRepeat.forest.witnessFor(bob.spendSk, bn2.rho, bn2.amount, bn2.assetId, bn2.globalPos);
   const domainCtxMerge = computeSpendCtx({
@@ -499,9 +518,9 @@ if (ledgerAfterUnion.config.allowCompactSuite) {
     targetSeq: ledgerAfterRepeat.pool.nextSeq,
     liveNextSeq: ledgerAfterRepeat.pool.nextSeq,
     liveNfCount: ledgerAfterRepeat.pool.nfCount,
-    nf1: bn1.nf,
-    imtWit1: imtPair.first.witnessBytes,
-    nf2: { nf: bn2.nf, imtWit: imtPair.second.witnessBytes },
+    nf1: bn1.nullifierBytes,
+    imtWit1: imtWitB1,
+    nf2: { nf: bn2.nullifierBytes, imtWit: imtWitB2 },
     pubAmount: exitTotal,
     assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAssetId,
@@ -547,7 +566,7 @@ const initCardRes = await sendLegacy(
 );
 record("5a. 0x0C InitSpendingCard + Fund Pocket", initCardRes.sig, { detail: `card=${cardAddress}` });
 
-const curSlot = await rpc.getSlot("confirmed");
+const curSlot = BigInt(await rpc.getSlot("confirmed"));
 const expirySlot = curSlot + 300n;
 const merchant = generateEd25519Signer().signer;
 const { proof: cardPaySig } = await card.signTapPersisted({
@@ -557,7 +576,7 @@ const { proof: cardPaySig } = await card.signTapPersisted({
   relayer: payer.publicKey,
   amount: cardPayLam,
   fee: 0n,
-  flags: 0,
+  flags: 2, // CARD_FLAG_BIND_PAYER
   expirySlot,
   persistNextTap: () => {},
 });
@@ -567,7 +586,7 @@ const cardPayIx = ixCardPay({
   cardPda: cardAddress,
   assetKind: ASSET_KIND.NATIVE_SOL,
   recipient: merchant.publicKey,
-  flags: 0,
+  flags: 2, // CARD_FLAG_BIND_PAYER
   leafIdx: 0,
   amount: cardPayLam,
   fee: 0n,
@@ -655,7 +674,7 @@ if (withJupiterSwap) {
   const aliceUsdc = alice.recoverFromLedger(ledgerForSwap).unspent.find((n) => digestEqual(n.cm, usdcSb.cm));
   assert.ok(aliceUsdc, "Alice MUST recover her deposited USDC note via gMA");
 
-  const escAuth = escrowAuthPda(programId, epoch, aliceUsdc.nf).address;
+  const escAuth = escrowAuthPda(programId, epoch, aliceUsdc.nullifierBytes).address;
   const escSrcAta = associatedTokenAddress(escAuth, usdcMint).address;
   const escDstAta = associatedTokenAddress(escAuth, WSOL_MINT).address;
   await sendLegacy(
@@ -678,12 +697,12 @@ if (withJupiterSwap) {
   });
   const normAccs = normalizeRouterAccountsForHash(route.remainingAccounts);
   const { routerIxHash, routerAccsHash } = hashRouterSpec(route.routerIxData, normAccs);
-  const swapSlot = await rpc.getSlot("confirmed");
+  const swapSlot = BigInt(await rpc.getSlot("confirmed"));
   const swapExpiry = swapSlot + 240n;
   const eph = deriveDefiEphemeralRandom(alice.spendSk);
   const recBundle = encodeDefiRecBundle(eph);
 
-  const imtSwap = ledgerForSwap.imt.prepareInsert(aliceUsdc.nf);
+  const imtWitSwap = ledgerForSwap.imt.buildWitness(aliceUsdc.nullifierBytes);
   const fSwap = ledgerForSwap.forest.witnessFor(
     alice.spendSk,
     aliceUsdc.rho,
@@ -729,8 +748,8 @@ if (withJupiterSwap) {
     targetSeq: ledgerForSwap.pool.nextSeq,
     liveNextSeq: ledgerForSwap.pool.nextSeq,
     liveNfCount: ledgerForSwap.pool.nfCount,
-    nf1: aliceUsdc.nf,
-    imtWit1: imtSwap.witnessBytes,
+    nf1: aliceUsdc.nullifierBytes,
+    imtWit1: imtWitSwap,
     swapInAmount: swapAmt,
     relayerFee: 0n,
     minOut: route.effectiveMinOut,
@@ -758,7 +777,7 @@ if (withJupiterSwap) {
     programId,
     payer: payer.publicKey,
     epoch,
-    nf1: aliceUsdc.nf,
+    nf1: aliceUsdc.nullifierBytes,
     srcAssetId: usdcAssetId,
     srcMint: usdcMint,
     srcTokProg: SPL_TOKEN_PROGRAM_ID,
@@ -786,7 +805,7 @@ if (withJupiterSwap) {
 // 8. Zero-TX Mode 3 Proof Permission Verified Against Live On-Chain MaspPool + IMT
 // ---------------------------------------------------------------------------
 const finalLedger = await syncLedger();
-const shard1 = aliceNote1.nf[0];
+const shard1 = aliceNote1.nullifierBytes[0];
 const snapBefore = {
   slot: 100n,
   epoch,

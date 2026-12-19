@@ -9,7 +9,7 @@
 
 - **Web App & Live Sandbox:** [https://audren.xyz](https://audren.xyz) · [Wallet & Sandbox](https://audren.xyz/demo/) · [Proof Permissions](https://audren.xyz/demo/?mode=permissions) · [Gateways](https://audren.xyz/gateways/)
 - **Program ID (Mainnet & Devnet):** `AUDDNwUhY7YPFQ7iwFev8mM1mByrTyW84oeNqeSxH3De`
-- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.6.0`, `@audren-xyz/gateway-conformance@1.3.0`)
+- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.6.1`, `@audren-xyz/gateway-conformance@1.3.0`)
 - **4-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin)
 
 ---
@@ -25,7 +25,7 @@
 | **Everyday PQ Spending Cards (`1 TX` Today)** | `1,024`-tap tweaked-SHA-256 WOTS+ (`~48.4k CU`, `1,309 B` v1, **`0.157 ms` WASM**, **1 TX today & 1 TX under `ML-DSA-44`**), canonical `card_ata` PDA, stateless `576 B` cold-seed reclaim, and permanent `16 B` `AUDRCDCL` tombstone. |
 | **Zero-Dust Private DeFi CPI** | Ephemeral unlinkable DeFi keys + mandatory `146 B` `DefiRecBundle` cold recovery + `funded_delta` dust immunity + full router firewall. Supports 1-step `0x05 ExecViaEscrowMasp` and 2-TX `0x0D`/`0x0E` Heavy-DeFi Ticket leaving **`~1.33M CU` free** for Jupiter/Kamino (`64` router accounts). |
 | **Zero-TX Proof Permissions & Disclosures** | Mode 1 (payment receipts), Mode 2 (separated `ReadOnlyViewKey`), Mode 3 (`>= $X` unspent threshold proofs), and 10-mode Proof Permissions (`audren-permission/v2`) — `0` Solana transactions, `$0` gas. |
-| **Neutral Protocol** | Integrate via our Rust, TypeScript (`@audren-xyz/sdk@1.14.1`), Swift, Kotlin, or `#![no_std]` `audren-cpi` SDKs — or directly from raw Codama/Anchor IDLs without any SDK or Gateway dependency. |
+| **Neutral Protocol** | Integrate via our Rust, TypeScript (`@audren-xyz/sdk@1.14.2`), Swift, Kotlin, or `#![no_std]` `audren-cpi` SDKs — or directly from raw Codama/Anchor IDLs without any SDK or Gateway dependency. |
 
 ---
 
@@ -40,7 +40,7 @@
 | `crates/audren-cpi/` | `#![no_std]` zero-allocation Solana program CPI SDK (`pinocchio` + `--no-default-features`). |
 | `crates/audren-client/` | Native Rust SDK, `AudrenWallet`, `ContactChannel`, `AudrenSwapRouter`, and LiteSVM E2E suite. |
 | `crates/audren-ffi/` | Zero-panic UniFFI `0.32.2` native bridge for Swift & Kotlin (`<REDACTED>` secret types). |
-| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.14.1`, `/idl`, `/prover`, `/worker`). |
+| `packages/sdk/` | TypeScript ESM SDK (`@audren-xyz/sdk@1.14.2`, `/idl`, `/prover`, `/worker`). |
 | `packages/swift/` | Native Swift SDK (`AudrenSDK`, iOS 15+ / macOS 13+). |
 | `packages/kotlin/` | Native Kotlin SDK (`xyz.audren.sdk`, Android / JVM 21). |
 | `apps/web/` | Static-exported Next.js 16 + Cloudflare Worker web app, Wallet Vault, Permissions, Sandbox & Gateways Builder (`https://audren.xyz`). |

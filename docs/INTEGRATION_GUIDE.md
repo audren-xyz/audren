@@ -1,10 +1,10 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.14.1`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.14.2`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.14.1`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.14.2`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -28,8 +28,8 @@ console.log("Full X-Wing address:", wallet.fullAddress());
 
 // 2. Sync Epoch 0 purely from Solana RPC via getMultipleAccounts (zero indexer!)
 const rpc = new SolanaRpcClient("https://api.mainnet-beta.solana.com");
-const ledger = await AudrenLedgerState.fetchVerifiedFromRpc({ rpc, epoch: 0 });
-const { unspent, discoveredChannels } = wallet.recoverFromLedger(ledger);
+const ledger = await AudrenLedgerState.syncFromRpc(rpc, { epoch: 0 });
+const { unspent, incomingChannels } = wallet.recoverFromLedger(ledger);
 
 // 3. Shield Native SOL (1 TX today, O(1) <= 1-hash)
 const solAssetId = deriveAssetId(new Uint8Array(32));

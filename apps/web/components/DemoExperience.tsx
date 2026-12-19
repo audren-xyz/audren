@@ -896,7 +896,7 @@ export function DemoExperience() {
       const settleRes = await rpc.sendAndConfirmV1({
         feePayer: burner,
         instructions: [settleIx],
-        config: { computeUnitLimit: params.computeUnitLimit ?? 1_400_000, priorityFeeLamports: 2_000n },
+        config: { computeUnitLimit: params.computeUnitLimit ?? 1_400_000, priorityFeeLamports: 2_000n, heapSize: 262_144 },
       });
       sigs.push(settleRes.signature);
 
@@ -1735,7 +1735,7 @@ export function DemoExperience() {
       let fee = 0n;
       let feeDest: string | undefined;
       let quoteId: string | undefined;
-      let flags = 0;
+      const flags = CARD_FLAGS.BIND_PAYER;
       if (gatewayClient) {
         const [gwInfo, q] = await Promise.all([
           gatewayClient.info(),
@@ -1745,14 +1745,13 @@ export function DemoExperience() {
         fee = BigInt(q.totalFeeAtomic);
         feeDest = fee > 0n ? q.feeDest : undefined;
         quoteId = q.quoteId;
-        flags = CARD_FLAGS.BIND_PAYER;
       }
       if (!payer) throw new Error("Connect wallet or select a Gateway to pay Solana base fee.");
 
       const { leafIdx, proof } = await ctx.card.signTapPersisted({
         cardPda: ctx.cPda,
         recipient: recipientDest,
-        relayer: payer,
+        relayer: feeDest ?? payer,
         amount: amt,
         fee,
         flags,
@@ -1792,19 +1791,23 @@ export function DemoExperience() {
         });
         sigs = res.signatures;
       } else {
-        const ixs: SolanaInstruction[] = [];
+        sigs = [];
         if (!ctx.isSol) {
-          ixs.push(
-            buildCreateAtaIdempotentIx({
-              payer: connectedPubkey!,
-              owner: recipOwner,
-              mint: activeCardAsset.mint,
-              tokenProgramId: activeCardAsset.tokenProgram,
-            }).instruction,
-          );
+          const existingAta = await rpc.getAccountInfo(recipientDest, "confirmed");
+          if (!existingAta) {
+            sigs.push(
+              await signAndSendWithExtension([
+                buildCreateAtaIdempotentIx({
+                  payer: connectedPubkey!,
+                  owner: recipOwner,
+                  mint: activeCardAsset.mint,
+                  tokenProgramId: activeCardAsset.tokenProgram,
+                }).instruction,
+              ]),
+            );
+          }
         }
-        ixs.push(payIx);
-        sigs = [await signAndSendWithExtension(ixs)];
+        sigs.push(await signAndSendWithExtension([payIx]));
       }
       setCardPayAmount("");
       setOpSuccess({
