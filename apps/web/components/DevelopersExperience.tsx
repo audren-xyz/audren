@@ -156,7 +156,7 @@ fun quickstart(
   },
   cpi: {
     label: "Solana Program CPI",
-    install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" }; pinocchio = "0.12" # #![no_std]',
+    install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" }\npinocchio = "0.12"',
     file: "lib.rs",
     code: `#![no_std]
 use audren_cpi::cpi::cpi_deposit_token;
@@ -344,7 +344,7 @@ export function DevelopersExperience() {
 
             <div className={s.codePanel} id="dev-quickstart-panel" role="tabpanel" aria-labelledby={lang}>
               <div className={s.codeBar}>
-                <span>
+                <span style={{ whiteSpace: "pre-wrap" }}>
                   {current.file} · <code>{current.install}</code>
                 </span>
                 <button type="button" className={s.copyBtn} onClick={copyCode}>

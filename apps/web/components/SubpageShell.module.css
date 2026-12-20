@@ -758,77 +758,8 @@
 }
 
 /* ============================================================================
-   SO-A MEMORY MAP & CU BAR CHART (Architecture)
+   CU BAR CHART (Architecture)
    ============================================================================ */
-.soaBar {
-  display: flex;
-  width: 100%;
-  min-height: 58px;
-  border: 0;
-  border-radius: 4px;
-  overflow-x: auto;
-  overflow-y: hidden;
-  scrollbar-width: none;
-  background: var(--surface-alt);
-}
-
-.soaSeg {
-  border: 0;
-  border-right: 1px solid rgba(22, 22, 20, 0.1);
-  padding: 10px 8px;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  align-items: center;
-  cursor: pointer;
-  transition: filter 140ms ease, background 140ms ease;
-  min-width: 72px;
-  text-align: center;
-  font-family: var(--font-mono), ui-monospace, monospace;
-}
-
-.soaSeg:focus-visible { outline-offset: -4px; }
-
-.soaSeg:last-child {
-  border-right: 0;
-}
-
-.soaSeg span {
-  font-size: 11.5px;
-  font-weight: 500;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-
-.soaSeg small {
-  font-size: 10.5px;
-  opacity: 0.82;
-  margin-top: 2px;
-}
-
-.soaDetail {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  gap: 8px 22px;
-  align-items: center;
-  margin-top: 14px;
-  padding: 14px 18px;
-  background: var(--surface-alt);
-  border: 0;
-  border-radius: 4px;
-  font-size: var(--text-card-action);
-  color: var(--ink-muted);
-}
-
-.soaDetail code {
-  font-family: var(--font-mono), ui-monospace, monospace;
-  font-size: 13px;
-  color: var(--green);
-  font-weight: 500;
-}
-
 .cuList {
   display: flex;
   flex-direction: column;
@@ -900,15 +831,6 @@
 /* ============================================================================
    FAQ ACCORDION
    ============================================================================ */
-.faqControls {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  align-items: center;
-  gap: 16px;
-  margin-bottom: 28px;
-}
-
 .faqList {
   border: 0;
   border-radius: var(--radius-card);
@@ -960,12 +882,6 @@
   margin-bottom: 5px;
 }
 
-.faqPanel {
-  display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows 280ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
 .faqChevron {
   flex-shrink: 0;
   color: #696b61;
@@ -976,31 +892,8 @@
   transform: rotate(180deg);
 }
 
-.faqPanel[data-open='true'] {
-  grid-template-rows: 1fr;
-}
-
-.faqPanelInner {
-  min-height: 0;
-  overflow: hidden;
-}
-
-.faqPanel .faqA {
-  opacity: 0;
-  transform: translateY(-4px);
-  transition: opacity 220ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-.faqPanel[data-open='true'] .faqA {
-  opacity: 1;
-  transform: none;
-  transition-delay: 60ms;
-}
-
 @media (prefers-reduced-motion: reduce) {
-  .faqPanel,
-  .faqChevron,
-  .faqPanel .faqA {
+  .faqChevron {
     transition: none;
   }
 }
@@ -1012,23 +905,6 @@
   font-weight: 400;
   line-height: 1.62;
   color: var(--ink-muted);
-}
-
-.faqToggleBtn {
-  border: 0;
-  border-radius: 4px;
-  background: #e8e4d8;
-  padding: 8px 14px;
-  font-family: var(--font-sans), -apple-system, BlinkMacSystemFont, sans-serif;
-  font-size: var(--text-card-action);
-  font-weight: 500;
-  color: var(--ink);
-  cursor: pointer;
-  transition: background 140ms ease;
-}
-
-.faqToggleBtn:hover {
-  background: #ded9cb;
 }
 
 /* ============================================================================
@@ -1319,31 +1195,6 @@
     padding: 3px 6px;
   }
 
-  .soaBar {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    overflow: visible;
-    border-radius: 4px;
-  }
-
-  .soaSeg {
-    min-width: 0;
-    border-right: 1px solid rgba(22, 22, 20, 0.1);
-    border-bottom: 1px solid rgba(22, 22, 20, 0.1);
-    padding: 11px 10px;
-  }
-
-  .soaSeg:nth-child(2n) {
-    border-right: 0;
-  }
-
-  .soaSeg:last-child:nth-child(odd) { grid-column: 1 / -1; }
-
-  .soaSeg:last-child,
-  .soaSeg:nth-last-child(2):nth-child(odd) {
-    border-bottom: 0;
-  }
-
   .hero {
     padding-top: 40px;
     padding-bottom: 36px;
@@ -1390,22 +1241,6 @@
     padding: 20px 18px;
   }
 
-  .faqControls {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
-  }
-
-  .faqControls > .tabBar {
-    width: 100%;
-    flex: 1 1 auto;
-    margin-bottom: 0;
-  }
-
-  .faqToggleBtn {
-    align-self: flex-start;
-  }
-
   .cuRow {
     grid-template-columns: 1fr;
     gap: 6px;
@@ -1418,11 +1253,6 @@
   .cuNote {
     grid-column: 1;
     margin-top: -2px;
-  }
-
-  .soaDetail {
-    grid-template-columns: 1fr;
-    gap: 6px;
   }
 
   .closing {
@@ -1448,77 +1278,4 @@
   .faqA {
     padding: 0 0 20px;
   }
-}
-
-
-/* ============================================================================
-   OBSERVER VIEW (compare matrix)
-   Ink bars wipe over every field a chain explorer cannot read.
-   ============================================================================ */
-.observerBar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px 18px;
-  margin: 4px 0 12px;
-}
-
-.observerToggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 36px;
-  padding: 7px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--carbon, #161614);
-  background: transparent;
-  color: var(--ink);
-  font-size: 13.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.18s ease, color 0.18s ease;
-}
-
-.observerToggle:hover {
-  background: rgba(22, 22, 20, 0.05);
-}
-
-.observerToggle[aria-pressed='true'] {
-  background: var(--carbon, #161614);
-  color: var(--paper, #f4f1ea);
-}
-
-.observerLegend {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-meta);
-  color: var(--ink-subtle);
-}
-
-.observerLegend span {
-  display: inline-block;
-  width: 18px;
-  height: 9px;
-  border-radius: 1px;
-  background: var(--carbon, #161614);
-}
-
-.observerLegend span + span {
-  margin-left: 10px;
-}
-
-.observerLegend span[data-kind='hatch'] {
-  background: repeating-linear-gradient(-45deg, var(--carbon, #161614) 0 3px, transparent 3px 6px);
-}
-
-.table[data-observer='true'] .visPublic {
-  background: #fff3dc;
-  box-shadow: 0 0 0 3px #fff3dc;
-  border-radius: 1px;
-}
-
-.matrixRow {
-  opacity: 1;
 }

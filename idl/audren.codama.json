@@ -1867,7 +1867,7 @@
         "kind": "instructionNode",
         "name": "execViaEscrowMasp",
         "docs": [
-          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. Additional router accounts (`routerAccount1..N-1`) and optional tail accounts (fee ATA, rollover pages, checkpoint ring, proof buffer) follow the wire layout."
+          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, and optional rollover pages (`leafPage2`, `memoPage2`) and `proofBuf` after `nullifierPage1`."
         ],
         "accounts": [
           {

@@ -1229,4 +1229,130 @@ test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, 
   assert.equal(baseFit.ok, true);
   assert.equal(prependedFit.ok, true);
   assert.equal(prependedFit.uniqueAccounts, baseFit.uniqueAccounts + 2);
+
+  // 5. Claude L1 & L2: validateAnyRoutePlan checks custom adapter setupInstructions, cleanupInstruction, and ATA payer === userAuthority
+  const makeCustomRouter = (id, planPatch) => {
+    const r = new AudrenSwapRouter(DEFAULT_PROGRAM_ID);
+    r.registerAdapter({
+      id,
+      name: id,
+      capabilities: {
+        supportsPlatformFeeBps: false,
+        supportsSwapInstructions: true,
+        quoteRequiresUserPubkey: false,
+        keylessPublicDefault: true,
+        feeSide: "output",
+        feeAccountStyle: "ata",
+      },
+      isConfigured: () => true,
+      async quote(req) {
+        return {
+          provider: id,
+          inputMint: req.inputMint,
+          outputMint: req.outputMint,
+          inAmount: req.amount,
+          outAmount: 5_000_000n,
+          minOut: 4_975_000n,
+          slippageBps: req.slippageBps,
+          priceImpactPct: "0",
+          routePlan: [],
+          contextSlot: null,
+          latencyMs: 1,
+          rawQuote: {},
+        };
+      },
+      async swapInstructions(req) {
+        return {
+          venue: id,
+          quote: req.quote,
+          routerProgramId: jupRouter,
+          routerIxData: new Uint8Array([1]),
+          remainingAccounts: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }],
+          setupInstructions: [],
+          intermediateEscrowAtas: [],
+          addressLookupTableAddresses: [],
+          routerIxHash: new Uint8Array(32),
+          routerAccsHash: new Uint8Array(32),
+          ...planPatch(req.userAuthority),
+        };
+      },
+    });
+    return r;
+  };
+
+  await assert.rejects(
+    () =>
+      makeCustomRouter("evil-custom", (userAuth) => ({
+        setupInstructions: [
+          {
+            programId: SYSTEM_PROGRAM_ID,
+            keys: [
+              { pubkey: attacker, isSigner: false, isWritable: true },
+              { pubkey: userAuth, isSigner: false, isWritable: true },
+            ],
+            data: new Uint8Array([2, 0, 0, 0]),
+          },
+        ],
+      })).planPrivateSwap({
+        epoch: 0,
+        nf1,
+        provider: "evil-custom",
+        inputMint: USDC_MINT,
+        outputMint: WSOL_MINT,
+        amount: 1_000_000n,
+        slippageBps: 50,
+      }),
+    /disallowed program/,
+  );
+
+  // ATA CreateIdempotent paid by non-userAuthority (even with isSigner: false) MUST be rejected!
+  await assert.rejects(
+    () =>
+      makeCustomRouter("evil-ata-payer", (userAuth) => ({
+        setupInstructions: [
+          {
+            programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+            keys: [
+              { pubkey: attacker, isSigner: false, isWritable: true },
+              { pubkey: midAta, isSigner: false, isWritable: true },
+              { pubkey: userAuth, isSigner: false, isWritable: false },
+              { pubkey: USDC_MINT, isSigner: false, isWritable: false },
+              { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+              { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+            ],
+            data: new Uint8Array([1]),
+          },
+        ],
+      })).planPrivateSwap({
+        epoch: 0,
+        nf1,
+        provider: "evil-ata-payer",
+        inputMint: USDC_MINT,
+        outputMint: WSOL_MINT,
+        amount: 1_000_000n,
+        slippageBps: 50,
+      }),
+    /unsafe ATA instruction/,
+  );
+
+  // Malicious cleanupInstruction MUST be rejected!
+  await assert.rejects(
+    () =>
+      makeCustomRouter("evil-cleanup", () => ({
+        cleanupInstruction: {
+          programId: SYSTEM_PROGRAM_ID,
+          keys: [{ pubkey: attacker, isSigner: false, isWritable: true }],
+          data: new Uint8Array([2]),
+        },
+      })).planPrivateSwap({
+        epoch: 0,
+        nf1,
+        provider: "evil-cleanup",
+        inputMint: USDC_MINT,
+        outputMint: WSOL_MINT,
+        amount: 1_000_000n,
+        slippageBps: 50,
+      }),
+    /cleanupInstruction.*disallowed program/,
+  );
 });

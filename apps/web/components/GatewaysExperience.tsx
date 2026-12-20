@@ -127,6 +127,9 @@ export function GatewaysExperience() {
 
   const clusterTokens = getWellKnownTokens(cluster);
   const marginBps = Math.max(0, Math.min(5000, Math.round((Number(marginPct) || 0) * 100)));
+  const effectiveMarginPct = marginBps / 100;
+  const parsedMarginRaw = Number(marginPct.trim());
+  const marginClamped = marginPct.trim().length > 0 && (!Number.isFinite(parsedMarginRaw) || parsedMarginRaw < 0 || parsedMarginRaw > 50);
   // Peak transient rent per concurrent 2-in resumable proof: (18,293 + 48 + 128 + 4,288 + 128) * 2,575 ≈ 0.059 SOL, plus gas/ATA buffer
   const suggestedStartSol = Math.max(0.1, maxConcurrentProofs * 0.065 + 0.05).toFixed(2);
   const balSeqRef = useRef(0);
@@ -349,7 +352,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.10.1+).",
+        fix: "Deploy from audren-xyz/gateway (v1.10.2+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -396,20 +399,38 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         if (seq !== probeSeqRef.current) return;
         const qFeeAtomic = BigInt(q.totalFeeAtomic ?? "0");
         const isSponsoredQuote = qFeeAtomic === 0n;
-        const quoteDecimals = q.mintDecimals ?? (quoteMint === WSOL_MINT || quoteMint === SYSTEM_PROGRAM_ID ? 9 : 6);
+        const catalogEntry = catalogMints.find((t) => t.mint === quoteMint);
+        const quoteDecimals =
+          typeof q.mintDecimals === "number"
+            ? q.mintDecimals
+            : quoteMint === WSOL_MINT || quoteMint === SYSTEM_PROGRAM_ID
+              ? 9
+              : catalogEntry?.decimals;
         const quoteSymbol =
           quoteMint === SYSTEM_PROGRAM_ID
             ? "SOL"
             : quoteMint === WSOL_MINT
               ? "WSOL"
-              : (catalogMints.find((t) => t.mint === quoteMint)?.symbol ?? shortMintLabel(quoteMint));
-        const formattedQuote = isSponsoredQuote ? "0" : formatTokenAmount(qFeeAtomic, quoteDecimals, 6);
+              : (catalogEntry?.symbol ?? shortMintLabel(quoteMint));
+        let formattedQuote: string;
+        if (isSponsoredQuote) {
+          formattedQuote = `0 ${quoteSymbol}`;
+        } else if (quoteDecimals === undefined) {
+          formattedQuote = `${qFeeAtomic.toString()} atomic units (${quoteSymbol})`;
+        } else {
+          const shortFmt = formatTokenAmount(qFeeAtomic, quoteDecimals, Math.min(quoteDecimals, 6));
+          const preciseFmt =
+            shortFmt === "0" && qFeeAtomic > 0n
+              ? formatTokenAmount(qFeeAtomic, quoteDecimals, quoteDecimals)
+              : shortFmt;
+          formattedQuote = `${preciseFmt} ${quoteSymbol}`;
+        }
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
           ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeDest)),
           detail: isSponsoredQuote
-            ? `Quoted 0 ${quoteSymbol} (sponsored)`
-            : `Quoted ${formattedQuote} ${quoteSymbol} (${q.pricingSource ?? "live"}) · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""}`,
+            ? `Quoted ${formattedQuote} (sponsored)`
+            : `Quoted ${formattedQuote} (${q.pricingSource ?? "live"}) · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""}`,
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {
@@ -623,6 +644,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               aria-pressed={cluster === c}
                               className={cluster === c ? "btn-ink" : "btn-secondary"}
                               onClick={() => {
+                                if (c === cluster) return;
                                 setCluster(c);
                                 balSeqRef.current += 1;
                                 setCheckingBal(false);
@@ -660,7 +682,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             }}
                           >
                             <div style={{ fontWeight: 600, fontSize: 13.5, color: pricingMode === "cost-recovery" ? "var(--vault)" : "var(--ink)" }}>
-                              Recover costs{marginPct.trim() ? ` + ${marginPct.trim()}%` : ""}
+                              Recover costs{effectiveMarginPct > 0 ? ` + ${effectiveMarginPct}%` : ""}
                             </div>
                             <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4, lineHeight: 1.45 }}>
                               Recommended. Prices SOL, stablecoins &amp; liquid tokens; rejects underpaid proofs before upload.
@@ -820,6 +842,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               onChange={(e) => setMarginPct(e.target.value)}
                               style={INPUT_STYLE}
                             />
+                            {marginClamped && (
+                              <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                                Clamped to {effectiveMarginPct}% (supported range: 0–50%).
+                              </span>
+                            )}
                           </label>
                         ) : (
                           <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
@@ -1164,7 +1191,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
           <div className="container">
             <div className={s.sectionIntro}>
               <h2>Standard <code>audren-gateway/v1</code> HTTP endpoints.</h2>
-              <p>Every independent gateway implements the same eight routes and passes <code>@audren-xyz/gateway-conformance</code>.</p>
+              <p>Every independent gateway implements the seven required routes (plus optional <code>GET /v1/ledger/pages</code>) and passes <code>@audren-xyz/gateway-conformance</code>.</p>
             </div>
             <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Gateway HTTP endpoints">
               <table className={s.table}>
@@ -1205,7 +1232,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code style={{ whiteSpace: "nowrap" }}>GET /v1/ledger/pages</code></td>
-                    <td>Serves paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots (wallets verify every byte locally against Solana RPC).</td>
+                    <td>Optional public read-only route serving paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots; when an RPC reader is provided, wallets cross-check pool/config state, active pages, and touched IMT shard roots directly against Solana RPC.</td>
                   </tr>
                 </tbody>
               </table>

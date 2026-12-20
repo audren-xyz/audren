@@ -10,7 +10,7 @@
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 - **sBPFv3 Program ELF (`audren.so`):** `609,488 B`, SHA-256 `c827337528b463442dc28aa803002213329bac93eb6f6661230deb145dd339ea`, `solana-verify` executable hash `8d8b7d694c379b711244518c18fc83c7ee146b496d996e4a1200491a2a48a1f4`, verified commit `93b435bea3ac261350f1a2b02350e04bcc622559`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.20.0`, `@audren-xyz/gateway-core@1.10.1`, `@audren-xyz/gateway-conformance@1.4.2`
+- **Published npm Packages:** `@audren-xyz/sdk@1.20.1`, `@audren-xyz/gateway-core@1.10.2`, `@audren-xyz/gateway-conformance@1.4.2`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -31,14 +31,14 @@
    - **Multi-TX Audit Bundles (`audren-disclosure-bundle/v1`) & One-Front-Door Verifier (`verifyAudrenDisclosure`):** Verifies 1..256 chosen receipts by batch-fetching only the unique `LeafPage` PDAs (up to 100/batch) + unique mint metadata with duplicate-position & duplicate-commitment rejection.
    - **3-Tier Continuous Keys (Optional):** Cold **`spend_sk`** (signs spends), Watch-only **`FullViewingKey` (`audfvk1…`, `192 B`)** (decrypts all incoming/self/DeFi notes & tracks live nullifiers without spending authority), and Merchant **`IncomingViewingKey` (`audivk1…`, `128 B`)** (decrypts incoming X-Wing/ContactChannel payments & encrypted 88-bit `inv_ref` without seeing change or spentness).
 4. **256-Shard Depth-30 SHA-256 Indexed Merkle Tree (`ImtShard`) + `NullifierPage`:**
-   - `$0` permanent per-spend nullifier PDA rent (`256 × 1,073,741,824` nullifier capacity).
+   - `$0` permanent per-spend nullifier PDA rent (`256 × 1,073,741,823` usable nullifiers across `2^30` leaf slots/shard incl. reserved sentinel).
    - Every spend appends its nullifier(s) to lazy-auto-init sequential `NullifierPage` (`AUDRNFP1`, `8,256 B`, `256` nullifiers/page, `MaspPool.nf_count` at offset `32..36`), enabling **100% pure-`getMultipleAccounts` (`gMA`) reconstruction** of both the Forest and all 256 `ImtShard` trees forever with **zero indexer**.
 5. **Race & Deposit-Burst DoS Immunity (`RootHistory` + `CheckpointRing`):**
    - Dual-Ring `RootHistory` (`10,048 B`, `256` op entries + `64` merge undo deltas) guarantees **`>= 168` concurrent appends** worst-case (`256` typical).
    - `CheckpointRing` (`AUDRCKP1`, `9,952 B`, `6` time-spaced active-peaks snapshots pinned permissionlessly via `0x16 PinCheckpoint` in `~5.4k CU`) defeats single-slot deposit-burst `RootHistory` eviction with zero re-proving.
 6. **1,024-Tap Everyday Spending Cards (`CardAccount`):**
    - Tweaked-SHA-256 WOTS+ Merkle tree (`1,024` taps, `924 B` `0x0F CardPay`, `48k–57k CU`, `1 TX` today AND `1 TX` even under `SIMD-0759` `ML-DSA-44`).
-   - Supports **Native SOL, Classic SPL, and Token-2022** with canonical `card_ata` PDA, `1-TX 0x12 CardSwap` (`~1.34M CU` free), deterministic stateless **`576 B` cold-seed reclaim (`0x11 mode=0`)**, inactivity timeout (`mode=1`), and permanent `16 B` `AUDRCDCL` tombstone.
+   - Supports **Native SOL** (lamports directly on `CardAccount`), **Classic SPL**, and **Token-2022** (canonical `card_ata` PDA), `1-TX 0x12 CardSwap` (`~1.34M CU` free), deterministic stateless **`576 B` cold-seed reclaim (`0x11 mode=0`)**, inactivity timeout (`mode=1`), and permanent `16 B` `AUDRCDCL` tombstone.
 7. **Hybrid PQ Stealth Mail, Rotatable Contact Channels & Encrypted `inv_ref`:**
    - First contact: **IETF X-Wing** (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`, verified against all 3 IETF KATs), `1,166 B` in `CiphertextPage` carrying an encrypted 88-bit (`11 B`) merchant invoice/order reference (`inv_ref`).
    - Repeat contacts & self-backups: `55 B` ChaCha20-Poly1305 memos inside the fixed `64 B` `CompactMemoPage` slot (`$0` extra rent!) with `24-bit` view tags (`99.999994%` skip rate), encrypted `inv_ref`, and forward-secure epoch rotation.
@@ -67,7 +67,7 @@
 | `0x09` | `writeProofChunk` | `~14k` | Auto-create deterministic `ProofBuf` PDA on `offset == 0` and write proof chunk (`4 / 8 / 12 kB` adaptive). |
 | `0x0A` | `closeProofBuf` | `~12k` | Close abandoned `ProofBuf` PDA and refund 100% rent to `authority`. |
 | `0x0B` | `initLeafPage` | `~24k` | Permissionlessly initialize sequential `8,256 B` `LeafPage` (`256` commitments/page). |
-| `0x0C` | `initSpendingCard` | `~15k` | Create 1,024-tap tweaked-SHA-256 WOTS+ `CardAccount` + canonical `card_ata` (SOL, SPL, or Token-2022). |
+| `0x0C` | `initSpendingCard` | `~15k` | Create 1,024-tap tweaked-SHA-256 WOTS+ `CardAccount` (plus canonical `card_ata` for SPL/Token-2022; Native SOL held directly on `CardAccount`). |
 | `0x0D` | `openDefiEscrow` | `~1,235k–1,258k` | TX 1 of 2-TX Heavy-DeFi Ticket (`SUITE_1IN_UNION`): verify proof, insert nullifier, fund escrow, create `480 B` `DefiTicket`. |
 | `0x0E` | `settleDefiEscrow` | `67k–73k` | TX 2 of 2-TX Heavy-DeFi Ticket: execute router CPI (`~1.33M CU` free) & re-shield output (`mode=0`), or permissionless timeout refund (`mode=1`). |
 | `0x0F` | `cardPay` | `48k–57k` | 1-TX everyday WOTS+ Spending Card tap (`924 B` ix data, `$0` per-tap nullifier rent). |
@@ -161,4 +161,4 @@
 5. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each, plus `checkpointSeqs[]`), cross-verified by clients.
 6. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close) + single-stage (`0x04`/`0x05`/`0x0D`/`0x0E`) OR 2-stage resumable (`kind: "resumable_spend"`, `0x13` -> live post-TX-A IMT refresh -> `0x14` + automatic `0x15`/`0x0A` failure rent reclaim).
 7. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
-8. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `228.13 KiB` raw / `80.76 KiB` gzipped; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).
+8. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `868.09 KiB` raw / `281.32 KiB` gzipped including embedded `audren_prover.wasm` verifier; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).

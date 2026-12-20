@@ -41,6 +41,9 @@ export interface BrowserWalletProvider {
   connect(opts?: { onlyIfTrusted?: boolean }): Promise<{ publicKey: { toBase58(): string } }>;
   signTransaction?(tx: unknown): Promise<{ serialize(): Uint8Array }>;
   signAndSendTransaction?(tx: unknown, opts?: unknown): Promise<{ signature: string }>;
+  on?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
+  off?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
+  removeListener?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
 }
 
 export const NATIVE_SOL_ASSET_KEY = "native:SOL";

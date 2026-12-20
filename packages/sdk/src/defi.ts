@@ -706,10 +706,11 @@ function validateAndFilterSetupInstructions(
     if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
       const isCreateIdempotent = ix.data.length === 1 && ix.data[0] === 1;
       const isCreate = ix.data.length === 0 || (ix.data.length === 1 && ix.data[0] === 0);
+      const payer = ix.keys[0]?.pubkey;
       const owner = ix.keys[2]?.pubkey;
-      if ((!isCreateIdempotent && !isCreate) || ix.keys.length < 6 || owner !== userAuthority) {
+      if ((!isCreateIdempotent && !isCreate) || ix.keys.length < 6 || payer !== userAuthority || owner !== userAuthority) {
         throw new Error(
-          `${providerLabel} setupInstruction contains unsafe ATA instruction (only ATA Create/CreateIdempotent owned by ${userAuthority} is allowed)`,
+          `${providerLabel} setupInstruction contains unsafe ATA instruction (only ATA Create/CreateIdempotent paid by and owned by ${userAuthority} is allowed)`,
         );
       }
       safe.push(ix);
@@ -990,6 +991,26 @@ function validateAnyRoutePlan(
     }
     if (a.pubkey === userAuthority && a.isWritable) {
       throw new Error(`${plan.venue} remainingAccounts must keep escrow authority ${userAuthority} readonly`);
+    }
+  }
+  if (plan.setupInstructions.length > 0) {
+    validateAndFilterSetupInstructions(plan.setupInstructions, userAuthority, plan.venue);
+  }
+  if (plan.cleanupInstruction) {
+    const c = plan.cleanupInstruction;
+    const unexpectedSigner = c.keys.find((k) => k.isSigner && k.pubkey !== userAuthority);
+    if (unexpectedSigner) {
+      throw new Error(`${plan.venue} cleanupInstruction requires unexpected signer ${unexpectedSigner.pubkey}`);
+    }
+    const isSafeCloseAccount =
+      (c.programId === SPL_TOKEN_PROGRAM_ID || c.programId === TOKEN_2022_PROGRAM_ID) &&
+      c.data.length === 1 &&
+      c.data[0] === 9 &&
+      c.keys.length >= 3 &&
+      c.keys[1]?.pubkey === userAuthority &&
+      c.keys[2]?.pubkey === userAuthority;
+    if (!isSafeCloseAccount) {
+      validateAndFilterSetupInstructions([c], userAuthority, `${plan.venue} cleanupInstruction`);
     }
   }
   if (opts?.requireNoIntermediateEscrowAtas && plan.intermediateEscrowAtas.length > 0) {

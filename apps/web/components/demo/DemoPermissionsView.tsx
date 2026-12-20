@@ -32,7 +32,6 @@ import {
   hashNoteU64,
   hashNullifier,
   hashPk,
-  parseTokenAmount,
   selectSpendableNotes,
   sha256Slices,
   shortMintLabel,
@@ -162,6 +161,18 @@ const INPUT_STYLE = {
   width: "100%",
 } as const;
 
+const U64_MAX = (1n << 64n) - 1n;
+
+function safeSampleAtomic(preferredWhole: bigint, decimals: number): bigint {
+  const safeMax = U64_MAX / 2n;
+  const scale = 10n ** BigInt(Math.max(0, Math.min(decimals, 18)));
+  const wanted = preferredWhole * scale;
+  if (wanted > 0n && wanted <= safeMax) return wanted;
+  // For high-decimal (17–18 dec) mints, pick the largest clean whole unit (or 10^12 atomic) <= safeMax
+  if (scale <= safeMax) return scale;
+  return 10n ** 12n;
+}
+
 export function DemoPermissionsView(props: {
   cluster: ClusterId;
   rpc: SolanaRpcClient;
@@ -180,7 +191,7 @@ export function DemoPermissionsView(props: {
   onAuditorDraftRecipientChange: (next: string) => void;
   auditorAutoVerifyNonce: number;
   onInspectInVerifier: (payload: string) => void;
-  onAddCustomMint: (mint: string) => Promise<void>;
+  onAddCustomMint: (mint: string) => Promise<boolean>;
   onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
   onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
@@ -332,9 +343,13 @@ export function DemoPermissionsView(props: {
     setAddingMint(true);
     setError(null);
     try {
-      await onAddCustomMint(m);
-      setSelectedAssetKey(m);
-      setCustomMintInput("");
+      const added = await onAddCustomMint(m);
+      if (added) {
+        setSelectedAssetKey(m);
+        setCustomMintInput("");
+      } else {
+        setError(`Mint ${shortMintLabel(m)} was not found on ${cluster === "devnet" ? "Devnet" : "Mainnet"} (check the address and selected network).`);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -466,7 +481,8 @@ export function DemoPermissionsView(props: {
       } else {
         // Explicit offline synthetic fixture (never confused with real wallet funds!)
         const syntheticWallet = AudrenWallet.fromSeed(randomBytes(32));
-        const syntheticAmt = minAmount + (minAmount / 2n > 0n ? minAmount / 2n : 1n);
+        const bonus = minAmount / 2n > 0n ? minAmount / 2n : 1n;
+        const syntheticAmt = minAmount + bonus <= U64_MAX ? minAmount + bonus : U64_MAX;
         const rho = digestFromSeed("AUDR-PERM-DEMO-RHO|", randomBytes(32));
         const cm = hashNoteU64(syntheticWallet.ownerPk, rho, syntheticAmt, aid);
         const f = new RedundantForestClient();
@@ -796,7 +812,8 @@ export function DemoPermissionsView(props: {
     const demoW = AudrenWallet.fromSeed(randomBytes(32));
     const asset = activeAsset ?? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true };
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
-    const amt = parseTokenAmount("420", asset.decimals);
+    const amt = safeSampleAtomic(420n, asset.decimals);
+    const amtDisplay = formatTokenAmount(amt, asset.decimals, Math.min(asset.decimals, 6));
     const rho = digestFromSeed("AUDR-DEMO-RECEIPT|", randomBytes(32));
     const cm = hashNoteU64(demoW.ownerPk, rho, amt, aid);
     const f = new RedundantForestClient();
@@ -814,7 +831,7 @@ export function DemoPermissionsView(props: {
     setReceiptResult({
       ok: ok.ok,
       detail: ok.ok
-        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for 420 ${asset.symbol} at forest pos #${pos} — all other notes stay sealed.`
+        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for ${amtDisplay} ${asset.symbol} at forest pos #${pos} — all other notes stay sealed.`
         : `Verification failed: ${ok.reason ?? "mismatch"}`,
     });
   }
@@ -1081,15 +1098,33 @@ export function DemoPermissionsView(props: {
               icon: <ShieldCheck size={14} aria-hidden="true" />,
             },
           ]
-        ).map((tab) => {
+        ).map((tab, idx, arr) => {
           const active = subView === tab.id;
           return (
             <button
               key={tab.id}
+              id={`perm-tab-${tab.id}`}
               type="button"
               role="tab"
               aria-selected={active}
+              aria-controls="perm-active-panel"
+              tabIndex={active ? 0 : -1}
               onClick={() => onSubViewChange(tab.id)}
+              onKeyDown={(e) => {
+                if (e.key !== "ArrowRight" && e.key !== "ArrowLeft" && e.key !== "Home" && e.key !== "End") return;
+                e.preventDefault();
+                const nextIdx =
+                  e.key === "ArrowRight"
+                    ? (idx + 1) % arr.length
+                    : e.key === "ArrowLeft"
+                      ? (idx - 1 + arr.length) % arr.length
+                      : e.key === "Home"
+                        ? 0
+                        : arr.length - 1;
+                const nextId = arr[nextIdx].id;
+                onSubViewChange(nextId);
+                document.getElementById(`perm-tab-${nextId}`)?.focus();
+              }}
               className={active ? "btn-primary" : "btn-secondary"}
               style={{
                 flex: "1 1 200px",
@@ -1137,6 +1172,7 @@ export function DemoPermissionsView(props: {
         </div>
       )}
 
+      <div id="perm-active-panel" role="tabpanel" aria-labelledby={`perm-tab-${subView}`}>
       {subView === "share" ? (
         <ShareTxAuditPanel
           cluster={cluster}
@@ -1705,26 +1741,34 @@ export function DemoPermissionsView(props: {
             Try offline sample claims (synthetic)
           </summary>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={busy}
-              style={{ fontSize: 12.5, padding: "8px 12px" }}
-              onClick={() =>
-                runApproveAndVerify({
-                  mint: activeAsset?.mint ?? WSOL_MINT,
-                  symbol: activeAsset?.symbol ?? "SOL",
-                  decimals: activeAsset?.decimals ?? 9,
-                  isNativeSol: activeAsset?.isNativeSol ?? true,
-                  thresholdAtomic: parseTokenAmount("20", activeAsset?.decimals ?? 9),
-                  recipientLabel: "Venue Eligibility Desk",
-                  purposeLabel: "Minimum reserve check (sample fixture)",
-                  forceSynthetic: true,
-                })
-              }
-            >
-              {busy ? "Proving…" : `Sample ≥ 20 ${activeAsset?.symbol ?? "SOL"} (fixture)`}
-            </button>
+            {(() => {
+              const sampleDec = activeAsset?.decimals ?? 9;
+              const sampleSym = activeAsset?.symbol ?? "SOL";
+              const sampleAtomic = safeSampleAtomic(20n, sampleDec);
+              const sampleLabel = formatTokenAmount(sampleAtomic, sampleDec, Math.min(sampleDec, 6));
+              return (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy}
+                  style={{ fontSize: 12.5, padding: "8px 12px" }}
+                  onClick={() =>
+                    runApproveAndVerify({
+                      mint: activeAsset?.mint ?? WSOL_MINT,
+                      symbol: sampleSym,
+                      decimals: sampleDec,
+                      isNativeSol: activeAsset?.isNativeSol ?? true,
+                      thresholdAtomic: sampleAtomic,
+                      recipientLabel: "Venue Eligibility Desk",
+                      purposeLabel: "Minimum reserve check (sample fixture)",
+                      forceSynthetic: true,
+                    })
+                  }
+                >
+                  {busy ? "Proving…" : `Sample ≥ ${sampleLabel} ${sampleSym} (fixture)`}
+                </button>
+              );
+            })()}
             <button
               type="button"
               className="btn-secondary"
@@ -1748,6 +1792,7 @@ export function DemoPermissionsView(props: {
       </div>
     </div>
       )}
+      </div>
     </div>
   );
 }

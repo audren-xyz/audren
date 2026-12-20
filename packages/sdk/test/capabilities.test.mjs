@@ -1900,3 +1900,91 @@ test("Red/Blue Audit Regressions (SDK 1.20.0): required liveNfCount, epoch-check
   assert.equal(prover.runSandboxWalletOp(1), true);
   prover.clearSecrets();
 });
+
+test("Pass 1 Convergence Regressions (SDK 1.20.1): gMA card discovery across nonce gaps & computeProofUploadPlan <= 10,192 B cap", async () => {
+  const {
+    ASSET_KIND,
+    CARD_ACCOUNT_SIZE,
+    MAGIC,
+    SOLANA_TX_SIZE_12KB,
+    base58Encode,
+    cardPda,
+    computeCardConfigHash,
+    computeProofUploadPlan,
+    discoverSpendingCards,
+    pubkeyBytes,
+  } = await import("../dist/index.js");
+
+  // 1. Codex H5: Active SOL Card at nonce 2 (with nonces 0 & 1 empty) MUST be discovered in default gMA fallback window!
+  const seed = new Uint8Array(32).fill(0x55);
+  const wallet = AudrenWallet.fromSeed(seed);
+  const ownerPk = base58Encode(new Uint8Array(32).fill(0x2b));
+  const card2 = wallet.deriveSpendingCard({
+    cardNonce: 2,
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    reclaimDest: ownerPk,
+    inactivitySlots: 432_000n,
+  });
+  const cfg2 = computeCardConfigHash({
+    assetKind: ASSET_KIND.NATIVE_SOL,
+    mintKey: new Uint8Array(32),
+    wotsRoot: card2.root,
+    recoveryRoot: card2.recoveryRoot,
+    reclaimDest: ownerPk,
+    inactivitySlots: 432_000n,
+  });
+  const addr2 = cardPda(DEFAULT_PROGRAM_ID, card2.cardId, cfg2).address;
+  const rawCard2 = new Uint8Array(CARD_ACCOUNT_SIZE);
+  const dv = new DataView(rawCard2.buffer);
+  rawCard2.set(new TextEncoder().encode(MAGIC.CARD), 0);
+  rawCard2.set(card2.cardId, 8);
+  rawCard2.set(card2.root, 40);
+  rawCard2[72] = ASSET_KIND.NATIVE_SOL;
+  rawCard2[73] = 9;
+  rawCard2.set(card2.recoveryRoot, 144);
+  rawCard2.set(pubkeyBytes(ownerPk), 176);
+  dv.setBigUint64(208, 432_000n, true);
+  rawCard2.set(cfg2, 256);
+
+  const gmaOnlyRpc = {
+    async getAccountInfo(pk) {
+      if (pk === addr2) return { data: rawCard2, owner: DEFAULT_PROGRAM_ID, lamports: 12_895_360n };
+      return null;
+    },
+    async getMinimumBalanceForRentExemption() {
+      return 2_895_360n;
+    },
+  };
+  const foundDefault = await discoverSpendingCards(seed, gmaOnlyRpc, {
+    ownerPubkey: ownerPk,
+    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
+    inactivitySlotsCandidates: [432_000n],
+    maxNonce: 4,
+  });
+  assert.equal(foundDefault.method, "gma");
+  assert.equal(foundDefault.active.length, 1, "Card at nonce 2 must NOT be skipped in default gMA window");
+  assert.equal(foundDefault.active[0].displayCardNonce, 2);
+  assert.equal(foundDefault.searchedDisplayNonces.count, 4);
+
+  // Explicit gmaGapLimit=2 stops early AND reports exact searched count=2 (never advertising 4/16!) + warning
+  const foundEarly = await discoverSpendingCards(seed, gmaOnlyRpc, {
+    ownerPubkey: ownerPk,
+    assets: [{ mint: WSOL_MINT, isNativeSol: true }],
+    inactivitySlotsCandidates: [432_000n],
+    maxNonce: 4,
+    gmaGapLimit: 2,
+  });
+  assert.equal(foundEarly.active.length, 0);
+  assert.equal(foundEarly.searchedDisplayNonces.count, 2, "Early stop must report actual searched count");
+  assert.ok(foundEarly.warnings.some((w) => w.includes("stopped early")));
+
+  // 2. Codex M16: computeProofUploadPlan caps chunk0Max and chunkMax at <= 10,192 B (program 10,240 B limit - 48 B header)
+  const plan12k = computeProofUploadPlan({
+    totalBytes: 22_000,
+    kind: "spend",
+    maxTxSize: SOLANA_TX_SIZE_12KB,
+  });
+  assert.equal(plan12k.chunk0Max, 10_192);
+  assert.equal(plan12k.chunkMax, 10_192);
+});

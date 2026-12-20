@@ -3,11 +3,11 @@
 Audren is a **neutral protocol**: users can pay Solana gas directly (`Direct Self-Pay`) or relay through any permissionless third-party Gateway implementing `audren-gateway/v1`. No Gateway can steal funds, forge a proof, or alter a payment destination — every destination, amount, fee, and router account list is bound inside the user's SmallWood+GKR `domain_ctx` or WOTS+ signature.
 
 Canonical standalone Gateway repository: **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**
-Published npm packages: **`@audren-xyz/gateway-core@1.10.1`** · **`@audren-xyz/gateway-conformance@1.4.2`**
+Published npm packages: **`@audren-xyz/gateway-core@1.10.2`** · **`@audren-xyz/gateway-conformance@1.4.2`**
 
 ## Zero-Lockup Ephemeral Architecture
 
-Because `0x09 WriteProofChunk` creates a per-proof `ProofBuf` PDA and `0x04`/`0x05`/`0x0D`/`0x14` automatically closes both `ProofBuf` and `ProofState` back to the relayer (`AUTO_CLOSE_PROOF`), operators require **zero persistent ProofBuffer rent lockup**! You only fund a normal relayer wallet with a working SOL balance (`>= 0.10 SOL` readiness floor; `>= 0.31 SOL` recommended for 4 concurrent 2-in proofs) for priority fees and ephemeral chunk rent, set `MAX_CONCURRENT_PROOFS` (default `4`), and let the gateway auto-derive and auto-create fee ATAs for any SPL/Token-2022 assets on first use, relay both 1-in (`0x04`) and 2-in resumable (`0x13` -> `0x14`) spends, and pin permissionless `0x16 PinCheckpoint` snapshots automatically.
+Because `0x09 WriteProofChunk` creates a per-proof `ProofBuf` PDA, `0x14 FinishResumableSpend` unconditionally closes `ProofState` back to its payer, and settlement instructions (`0x04`/`0x05`/`0x0D`/`0x14`) auto-close `ProofBuf` back to the relayer when `AUTO_CLOSE_PROOF` is enabled (always set by the Gateway and Web App; passed via explicit `autoClose` in `0x04`/`0x05`/`0x0D` SDK builders and defaulting to `true` in `0x14`), operators require **zero persistent ProofBuffer rent lockup**! You only fund a normal relayer wallet with a working SOL balance (`>= 0.10 SOL` readiness floor; `>= 0.31 SOL` recommended for 4 concurrent 2-in proofs) for priority fees and ephemeral chunk rent, set `MAX_CONCURRENT_PROOFS` (default `4`), and let the gateway auto-derive and auto-create fee ATAs for any SPL/Token-2022 assets on first use, relay both 1-in (`0x04`) and 2-in resumable (`0x13` -> `0x14`) spends, and pin permissionless `0x16 PinCheckpoint` snapshots automatically.
 
 ## Quickstart (Cloudflare Workers)
 
@@ -16,9 +16,10 @@ git clone https://github.com/audren-xyz/gateway.git
 cd gateway
 pnpm install && pnpm -r build
 cd cloudflare
-# Configure your RPC URL & relayer secret in Cloudflare Workers (from cloudflare/):
-#   npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
-#   npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
+cp wrangler.jsonc wrangler.prod.jsonc
+# Configure your relayer secret (and optional private RPC URL) in Cloudflare Workers:
+npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
+npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
 npx wrangler deploy --config wrangler.prod.jsonc
 ```
 

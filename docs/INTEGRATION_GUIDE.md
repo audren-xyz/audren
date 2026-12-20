@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.0`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.1`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -47,6 +47,7 @@ const ledger = await AudrenLedgerState.syncFromRpc(rpc, { epoch: 0 });
 const { unspent, incomingChannels } = wallet.recoverFromLedger(ledger);
 
 // 3. Shield Native SOL (single Solana transaction, <= 1 hash)
+const payerPubkey = "<YOUR_SOLANA_WALLET_BASE58>";
 const solAssetId = deriveAssetId(new Uint8Array(32));
 const sb = sealSelfBackupRandom(wallet.selfBackupKey, wallet.ownerPk, 100_000_000n, solAssetId);
 const depositIx = ixDepositMasp({
@@ -67,7 +68,21 @@ const depositIx = ixDepositMasp({
 
 ```ts
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
-import { SPEND_FLAGS, SUITE_1IN_UNION, computeSpendCtx } from "@audren-xyz/sdk";
+import {
+  SPEND_FLAGS,
+  SUITE_1IN_UNION,
+  computeSpendCtx,
+  sealSelfBackupRandom,
+  sendStealthXwingRandom,
+} from "@audren-xyz/sdk";
+
+// Continuing from Section 1 (`wallet`, `ledger`, `unspent`, `solAssetId`) with a recipient `bob`:
+const note = unspent[0];
+const payAmt = 50_000_000n;
+const chgAmt = note.amount - payAmt;
+const bobPk = bob.ownerPk;
+const chg = sealSelfBackupRandom(wallet.selfBackupKey, wallet.ownerPk, chgAmt, solAssetId);
+const mail = sendStealthXwingRandom(bobPk, bob.xwingPk, payAmt, solAssetId);
 
 // Browser: fetch("/wasm/audren_prover.wasm") via fromUrl(...)
 // Node.js: AudrenWasmProver.fromBytes(readFileSync(wasmPath))
@@ -128,10 +143,10 @@ const portfolio = await recoverWalletPortfolio(wallet, rpc, {
 });
 
 portfolio.vault.balancesByAsset;   // exact bigint totals across SOL, SPL & Token-2022 (+ incomingChannels)
-portfolio.cards.active;            // active Spending Cards in scanned nonce window (0..63 default, paginate via startCardNonce)
+portfolio.cards.active;            // active Spending Cards in scanned nonce window (0..63 default via gPA; 0..15 per page in gMA fallback; paginate via startCardNonce)
 portfolio.claimLinks.claimable;    // unclaimed seed-derived Claim Links (bearer SelfBackup memos) + nextUnusedIndex
 portfolio.openDefiEscrows;         // open/expired 2-TX DeFi tickets (AUDRTKT1) matched 100% locally via gPA (0 nullifiers sent to RPC)
-portfolio.stealthDir;              // optional registered aud1… short address status ("matched" | "mismatched" | "none")
+portfolio.stealthDir;              // optional registered aud1… short address status ("matched" | "mismatched" | "none" | "unavailable")
 ```
 
 Every piece is also exported individually (`discoverSpendingCards`, `findNextUnusedCardNonce`, `scanSenderBearerLinks`, `discoverOpenDefiEscrows`, `recoverOutgoingContactChannel`, `syncLedgerFromGateway`) — and every derivation is documented below so zero-SDK apps can implement the exact same discovery directly against Solana RPC. Pass `{ rpc }` to `syncLedgerFromGateway` whenever verifying Gateway ledger pages against Solana consensus (without `rpc`, pages are only self-consistent with the Gateway's own `MaspPool`).
@@ -159,7 +174,7 @@ In TypeScript, `AudrenSwapRouter` provides executable CPI adapters, `'auto'` ran
 ## 6. Portable Bearer Claim Links (`audb1…`)
 
 Fund a private bearer note that anyone with the link can claim directly into their own shielded Vault (Native SOL, Classic SPL, or compatible Token-2022):
-- **Create (seed-recoverable — recommended):** `const created = createSenderBearerClaimLink({ masterSeed, linkIndex, mint, cluster, epoch })` derives a cluster- and epoch-scoped bearer wallet deterministically from your wallet seed (`recoverWalletPortfolio` and `scanSenderBearerLinks` rediscover unclaimed links automatically!). Fund it via `sealBearerFundingMemo(created.wallet, amount, assetId)` attached to `0x04 SpendMasp` or `0x14 FinishResumableSpend` (`55 B` compact memo). For standalone one-off links outside your seed, use `createBearerClaimLink(mint)` and persist `created.link` before broadcasting.
+- **Create (seed-recoverable — recommended):** `const created = createSenderBearerClaimLink(masterSeed, linkIndex, mint, { cluster, epoch })` derives a cluster- and epoch-scoped bearer wallet deterministically from your wallet seed (`recoverWalletPortfolio` and `scanSenderBearerLinks` rediscover unclaimed links automatically!). Fund it via `sealBearerFundingMemo(created.wallet, amount, assetId)` attached to `0x04 SpendMasp` or `0x14 FinishResumableSpend` (`55 B` compact memo). For standalone one-off links outside your seed, use `createBearerClaimLink(mint)` and persist `created.link` before broadcasting.
 - **Inspect & Redeem:** `inspectBearerClaimLink(linkOrUrl, ledger)` recovers all unspent bearer notes via direct `gMA` sync; spend them into the recipient's Vault using `created.wallet` via Gateway or direct self-pay.
 
 ---

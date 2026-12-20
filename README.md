@@ -9,7 +9,7 @@
 
 - **Web App & Sandbox:** [https://audren.xyz](https://audren.xyz) · [Wallet Vault](https://audren.xyz/demo/) · [Claim Links](https://audren.xyz/demo/?tab=links) · [Proof Permissions](https://audren.xyz/demo/?mode=permissions) · [Gateways](https://audren.xyz/gateways/)
 - **Program ID (Mainnet & Devnet):** `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt` ([OtterSec Verified Build](https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt))
-- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.10.1`, `@audren-xyz/gateway-conformance@1.4.2`)
+- **Standalone Gateway (`audren-gateway/v1`):** [`audren-xyz/gateway`](https://github.com/audren-xyz/gateway) (`@audren-xyz/gateway-core@1.10.2`, `@audren-xyz/gateway-conformance@1.4.2`)
 - **4-Language Examples:** [`audren-xyz/examples`](https://github.com/audren-xyz/examples) (Rust, TypeScript, Swift, Kotlin — incl. zero-SDK raw Solana integration)
 
 ---
@@ -25,7 +25,7 @@
 | **Everyday Spending Cards** | Disposable 1,024-tap cards settling in a single Solana transaction across SOL, SPL, and compatible Token-2022, with cold-seed reclaim back to your configured wallet. |
 | **Two-Way Solana Composability** | **Outbound Escrow CPI (`0x05` / `0x0D`–`0x0E`):** invoke any compatible Solana program, DEX, aggregator, or vault with `~1.33M CU` free, partial-fill re-shielding, and router firewall (`AudrenSwapRouter` supports Jupiter, bloXroute, Titan, DFlow, OKX, Bedrock, and custom routers; plus Kamino & Jupiter Lend helpers). **Inbound Program CPI (`#![no_std]` `audren-cpi`):** any Solana program can deposit straight into the pool. |
 | **Scoped View Keys & Proof Permissions** | Scoped Single-TX View Keys (`audtx1…`), Multi-TX Audit Bundles (`audren-disclosure-bundle/v1`), 10-mode revocable balance Proof Permissions (`audren-permission/v2`), and 3-tier viewing keys (`audfvk1…` / `audivk1…`)—`0` Solana transactions. |
-| **Neutral Protocol (Zero Lock-In)** | Integrate directly from raw Solana RPC + published Codama/Anchor IDLs ([Zero-SDK Guide](docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls)), or optionally use our Rust, TypeScript (`@audren-xyz/sdk@1.20.0`), Swift, Kotlin, `#![no_std]` `audren-cpi`, or self-hosted Gateway packages. |
+| **Neutral Protocol (Zero Lock-In)** | Integrate directly from raw Solana RPC + published Codama/Anchor IDLs ([Zero-SDK Guide](docs/INTEGRATION_GUIDE.md#9-zero-sdk-raw-solana-integration-direct-rpc--published-idls)), or optionally use our Rust, TypeScript (`@audren-xyz/sdk@1.20.1`), Swift, Kotlin, `#![no_std]` `audren-cpi`, or self-hosted Gateway packages. |
 
 ---
 
@@ -66,8 +66,8 @@ python3 scripts/build-sbf.py --manifest-path tests/mock-hook/Cargo.toml --sbf-ou
 python3 scripts/build-sbf.py --manifest-path tests/mock-cpi-caller/Cargo.toml --sbf-out-dir target/deploy
 cargo test -p audren-client --release --test litesvm_e2e -- --nocapture
 cargo test -p audren-ffi --release --test cross_sdk_litesvm -- --nocapture
-CI=1 npx --yes pnpm@10 --dir packages/sdk test
-CI=1 npx --yes pnpm@10 --dir apps/web check
+CI=1 npx --yes pnpm@10 --dir packages/sdk install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir packages/sdk test
+CI=1 npx --yes pnpm@10 --dir apps/web install --frozen-lockfile && CI=1 npx --yes pnpm@10 --dir apps/web check
 ```
 
 ## License

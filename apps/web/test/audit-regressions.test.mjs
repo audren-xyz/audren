@@ -31,6 +31,10 @@ import {
   zeroDigest,
 } from "@audren-xyz/sdk";
 import {
+  computeDirectSelfPayFundingLamports,
+  computeMaxSpendableWithFee,
+  lamportsPerByteFromRent1024,
+  planScopedBackupContactsRestore,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
@@ -378,4 +382,78 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   });
   assert.deepEqual(singleCalls, [SUITE_1IN_UNION]);
   assert.equal(singleRes.suiteId, SUITE_1IN_UNION);
+});
+
+test("Pass 1 regressions: dynamic Direct Self-Pay rollover funding (M4), 2-in Max spendable (M5), and cluster-scoped backup contacts (H2)", async () => {
+  // M4: Simultaneous LeafPage (8,256 B) + CompactMemoPage (8,256 B) + ProofBuf (48 + 15,103 B) at 2,575 lam/B
+  const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
+  assert.equal(lpb, 2_575n);
+  const peakRolloverLamports = computeDirectSelfPayFundingLamports({
+    accountDataSizes: [8_256, 8_256, 48 + 15_103],
+    txCount: 8,
+    rentLamportsPerByte: lpb,
+    minBaselineLamports: 70_000_000n,
+  });
+  // Peak rent alone is 32,047 * 2,575 = 82,521,025 lamports; dynamic funding MUST exceed both rent and old 70M cap!
+  assert.ok(peakRolloverLamports > 82_521_025n, `Expected > 82,521,025 lamports, got ${peakRolloverLamports}`);
+  assert.equal(lamportsPerByteFromRent1024(null), 6_960n, "RPC rent read fallback must use conservative 6,960 lam/B");
+
+  // M5: Two 50M-lamport notes with 1-in preview fee (651,338) vs 2-in fee (752,486) MUST resolve exact 99,247,514 max
+  const solAsset = deriveNativeSolAssetId();
+  const maxRes = await computeMaxSpendableWithFee({
+    notes: [
+      { assetId: solAsset, amount: 50_000_000n },
+      { assetId: solAsset, amount: 50_000_000n },
+    ],
+    assetId: solAsset,
+    currentPreviewFee: 651_338n,
+    currentPreviewSuiteId: SUITE_1IN_UNION,
+    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
+  });
+  assert.equal(maxRes.suiteId, SUITE_2IN_UNION);
+  assert.equal(maxRes.feeLam, 752_486n);
+  assert.equal(maxRes.maxAmount, 99_247_514n);
+
+  // M5 edge case: dust second note (50,000 lam) smaller than extra 2-in fee delta (101,148 lam) keeps 1-in max!
+  const dustRes = await computeMaxSpendableWithFee({
+    notes: [
+      { assetId: solAsset, amount: 50_000_000n },
+      { assetId: solAsset, amount: 50_000n },
+    ],
+    assetId: solAsset,
+    currentPreviewFee: 651_338n,
+    currentPreviewSuiteId: SUITE_1IN_UNION,
+    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
+  });
+  assert.equal(dustRes.suiteId, SUITE_1IN_UNION);
+  assert.equal(dustRes.maxAmount, 49_348_662n);
+
+  // H2: Cluster-scoped backup contacts isolate Devnet from Mainnet and refuse unscoped legacy contacts
+  const scoped = planScopedBackupContactsRestore({
+    payloadContacts: [{ peer: "devnet-only" }],
+    permissionsState: {
+      contactsCluster: "devnet",
+      contactsByCluster: {
+        "mainnet-beta": [{ peer: "mainnet-peer" }],
+        devnet: [{ peer: "devnet-only" }],
+      },
+    },
+  });
+  assert.equal(scoped.skippedUnscopedLegacyCount, 0);
+  assert.deepEqual(scoped.byCluster["mainnet-beta"], [{ peer: "mainnet-peer" }]);
+  assert.deepEqual(scoped.byCluster.devnet, [{ peer: "devnet-only" }]);
+
+  const singleCluster = planScopedBackupContactsRestore({
+    payloadContacts: [{ peer: "devnet-only" }],
+    permissionsState: { contactsCluster: "devnet" },
+  });
+  assert.equal(singleCluster.byCluster["mainnet-beta"], undefined);
+  assert.deepEqual(singleCluster.byCluster.devnet, [{ peer: "devnet-only" }]);
+
+  const legacyUnscoped = planScopedBackupContactsRestore({
+    payloadContacts: [{ peer: "unknown-cluster-peer" }],
+    permissionsState: {},
+  });
+  assert.deepEqual(legacyUnscoped.byCluster, {});
+  assert.equal(legacyUnscoped.skippedUnscopedLegacyCount, 1);
 });

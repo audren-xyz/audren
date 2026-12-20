@@ -198,43 +198,6 @@
 }
 
 /* ---------------------------------------------------------------------------
-   Redaction: one ink bar per text line (like a redacted document). The bar
-   wipes in from the left, then the words underneath disappear.
-   --------------------------------------------------------------------------- */
-
-.redact {
-  --redact-fill: linear-gradient(var(--carbon), var(--carbon));
-  padding: 0 0.16em;
-  margin: 0 -0.16em;
-  border-radius: 1px;
-  background-image: var(--redact-fill);
-  background-repeat: no-repeat;
-  background-position: left center;
-  background-size: 0% 100%;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-  transition:
-    background-size 0.42s cubic-bezier(0.7, 0, 0.3, 1) var(--redact-delay, 0ms),
-    color 0.12s linear var(--redact-delay, 0ms);
-}
-
-.redact[data-on='true'] {
-  background-size: 100% 100%;
-  color: transparent;
-  transition:
-    background-size 0.42s cubic-bezier(0.7, 0, 0.3, 1) var(--redact-delay, 0ms),
-    color 0.12s linear calc(var(--redact-delay, 0ms) + 0.3s);
-}
-
-.redact[data-partial='true'] {
-  --redact-fill: repeating-linear-gradient(
-    -45deg,
-    var(--carbon) 0 3px,
-    transparent 3px 6px
-  );
-}
-
-/* ---------------------------------------------------------------------------
    Ink stamp
    --------------------------------------------------------------------------- */
 
@@ -344,10 +307,5 @@
   .captionText,
   .stamp {
     animation: none;
-  }
-
-  .redact,
-  .redact[data-on='true'] {
-    transition: none;
   }
 }

@@ -16,10 +16,10 @@ Audren is designed to be explicit about what is protected today, what remains ob
 
 ## 2. Solana Roadmap Alignment (`8 kB` -> `12 kB` -> `ML-DSA-44`)
 
-- **Today (`4 kB` Solana Tx v1):** Deposits (`635 B`) and Spending Card taps (`1,309 B`) are **`1 TX` today**. Zero-conjecture `SUITE_1IN_UNION` vault spends stream automatically via `0x09 WriteProofChunk` (`5 TX`), and `SUITE_2IN_UNION` 2-in merges settle via 2-stage resumable verification (`0x13` -> `0x14`, `7 TX`) with auto-closing `ProofBuf` and `ProofState`.
+- **Today (`4 kB` Solana Tx v1):** Deposits (`579 B` Native SOL / `711 B` SPL & T22) and Spending Card taps (`1,173 B` SOL / `1,272 B` SPL & T22) are **`1 TX` today**. Zero-conjecture `SUITE_1IN_UNION` vault spends stream automatically via `0x09 WriteProofChunk` (`5 TX`), and `SUITE_2IN_UNION` 2-in merges settle via 2-stage resumable verification (`0x13` -> `0x14`, `7 TX`) with auto-closing `ProofBuf` and `ProofState`.
 - **`SIMD-0742` (`8 kB` transactions):** Under Ed25519 fee-payers, `SUITE_1IN_UNION` drops to **`2 TX`** (`SUITE_2IN_UNION` to `5 TX`); under `ML-DSA-44` (`3,734 B` signer) at `8 kB`, `SUITE_1IN_UNION` takes `4 TX` (`SUITE_2IN_UNION` `7 TX`) — with zero program or proof format changes.
 - **Planned `12 kB` transactions & `SIMD-0759` (`ML-DSA-44`, `3,734 B` signer, draft Solana proposals):**
-  - `0x03 DepositMasp` (`4,305 B` w/ `ML-DSA-44`) and `0x0F CardPay` (`4,979 B` w/ `ML-DSA-44`) remain **`1 TX` even with `ML-DSA-44` fee-payers**.
+  - `0x03 DepositMasp` (`4,249 B` SOL / `4,381 B` SPL & T22 w/ `ML-DSA-44`) and `0x0F CardPay` (`4,843 B` SOL / `4,942 B` SPL & T22 w/ `ML-DSA-44`) remain **`1 TX` even with `ML-DSA-44` fee-payers**.
   - `SUITE_1IN_UNION` stays **`2 TX`** under both Ed25519 and `ML-DSA-44` fee-payers (`SUITE_2IN_UNION` drops to `4 TX` Ed25519 / `5 TX` `ML-DSA-44`).
 
 ## 3. Threat Model & Operational Safeguards

@@ -771,7 +771,9 @@ export function computeProofUploadPlan(params: {
   const sigBytes = txVersion === 2 ? typedSignatureLengthForScheme(signerScheme) : 64;
   const hasSetup = params.hasSetupIxs ?? false;
 
-  const chunkMax = maxTxSize - sigBytes - 200;
+  // On-chain `0x09 WriteProofChunk` allocates/resizes at most 10,240 B per tx (48 B ProofBuf header + 10,192 B payload).
+  const MAX_PROGRAM_PROOF_CHUNK_BYTES = 10_192;
+  const chunkMax = Math.min(MAX_PROGRAM_PROOF_CHUNK_BYTES, maxTxSize - sigBytes - 200);
   const chunk0Max = chunkMax;
   const settleOverhead =
     params.kind === "defi"

@@ -1091,6 +1091,123 @@ export function clusterCardNonceOffset(cluster: "mainnet-beta" | "devnet"): numb
   return cluster === "devnet" ? 1_000_000 : 0;
 }
 
+/**
+ * Computes exact Direct Self-Pay temporary burner funding in lamports from the live Solana
+ * rent-per-byte rate and every temporary or rollover account the session may initialize
+ * (ProofBuf, ProofState, LeafPage 8,256 B, CompactMemoPage 8,256 B, CiphertextPage 9,600 B,
+ * ATAs, AssetVault, DefiTicket), plus tx-fee headroom. Unused SOL & auto-closed temporary rent
+ * sweep back to the user's connected wallet immediately after settlement.
+ */
+export function computeDirectSelfPayFundingLamports(params: {
+  accountDataSizes: readonly number[];
+  txCount: number;
+  rentLamportsPerByte: bigint;
+  minBaselineLamports?: bigint;
+  safetyBufferLamports?: bigint;
+}): bigint {
+  const lpb = params.rentLamportsPerByte > 0n ? params.rentLamportsPerByte : 6_960n;
+  let rentTotal = 0n;
+  for (const sz of params.accountDataSizes) {
+    if (Number.isFinite(sz) && sz >= 0) {
+      rentTotal += (128n + BigInt(Math.ceil(sz))) * lpb;
+    }
+  }
+  const txFees = BigInt(Math.max(1, Math.ceil(params.txCount))) * 25_000n;
+  const safety = params.safetyBufferLamports ?? 5_000_000n;
+  const computed = rentTotal + txFees + safety;
+  const baseline = params.minBaselineLamports ?? 0n;
+  return computed > baseline ? computed : baseline;
+}
+
+/**
+ * Derives live Solana lamports-per-byte rent rate from a single `getMinimumBalanceForRentExemption(1024)`
+ * RPC response (ceiling division by `128 + 1024 = 1152`), falling back safely to 6,960 lam/B.
+ */
+export function lamportsPerByteFromRent1024(rentFor1024Bytes: bigint | null | undefined): bigint {
+  if (typeof rentFor1024Bytes !== "bigint" || rentFor1024Bytes <= 0n) return 6_960n;
+  return (rentFor1024Bytes + 1_151n) / 1_152n;
+}
+
+/**
+ * Computes the true spendable maximum for an asset without overshooting when 2 notes are needed
+ * (where a 2-input Gateway quote is larger than a 1-input preview quote) and without letting a
+ * dust second note reduce the spendable maximum below spending only the largest single note.
+ */
+export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: string }>(params: {
+  notes: readonly { assetId: readonly [number, number]; amount: bigint }[];
+  assetId: readonly [number, number];
+  currentPreviewFee: bigint;
+  currentPreviewSuiteId?: ProofSuiteId;
+  fetchSuite2Quote?: () => Promise<Q>;
+}): Promise<{ maxAmount: bigint; feeLam: bigint; suiteId: ProofSuiteId; fetchedSuite2Quote?: Q }> {
+  const matching = params.notes
+    .filter((n) => n.assetId[0] === params.assetId[0] && n.assetId[1] === params.assetId[1])
+    .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
+  if (matching.length === 0) {
+    return { maxAmount: 0n, feeLam: 0n, suiteId: SUITE_1IN_UNION };
+  }
+  const top1 = matching[0].amount;
+  const fee1 = params.currentPreviewFee;
+  const max1 = top1 > fee1 ? top1 - fee1 : 0n;
+  if (matching.length === 1) {
+    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION };
+  }
+  const gross2 = top1 + matching[1].amount;
+  let fee2 = params.currentPreviewFee;
+  let fetchedSuite2Quote: Q | undefined;
+  if (params.fetchSuite2Quote && params.currentPreviewSuiteId !== SUITE_2IN_UNION) {
+    fetchedSuite2Quote = await params.fetchSuite2Quote();
+    fee2 = BigInt(fetchedSuite2Quote.totalFeeAtomic);
+  }
+  const max2 = gross2 > fee2 ? gross2 - fee2 : 0n;
+  if (params.currentPreviewSuiteId === SUITE_1IN_UNION && max1 > max2) {
+    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION };
+  }
+  return { maxAmount: max2, feeLam: fee2, suiteId: SUITE_2IN_UNION, fetchedSuite2Quote };
+}
+
+export interface BackupContactsRestorePlan {
+  /** Cluster-scoped contact arrays to persist into each cluster's own localStorage slot. */
+  byCluster: Partial<Record<"mainnet-beta" | "devnet", unknown[]>>;
+  /** Count of unscoped legacy contacts intentionally skipped to prevent Devnet->Mainnet cross-contamination. */
+  skippedUnscopedLegacyCount: number;
+}
+
+/**
+ * Resolves backup contacts strictly by cluster so Devnet Contact Channels can never be imported
+ * into Mainnet (or vice versa). Legacy backups that lack cluster provenance are skipped with a
+ * warning rather than silently bound to the currently selected network.
+ */
+export function planScopedBackupContactsRestore(params: {
+  payloadContacts: unknown;
+  permissionsState: unknown;
+}): BackupContactsRestorePlan {
+  const perm =
+    params.permissionsState && typeof params.permissionsState === "object"
+      ? (params.permissionsState as {
+          contactsByCluster?: Record<string, unknown>;
+          contactsCluster?: unknown;
+        })
+      : undefined;
+  const byCluster: Partial<Record<"mainnet-beta" | "devnet", unknown[]>> = {};
+  if (perm?.contactsByCluster && typeof perm.contactsByCluster === "object") {
+    for (const c of ["mainnet-beta", "devnet"] as const) {
+      const arr = perm.contactsByCluster[c];
+      if (Array.isArray(arr)) byCluster[c] = arr;
+    }
+    return { byCluster, skippedUnscopedLegacyCount: 0 };
+  }
+  if (
+    (perm?.contactsCluster === "mainnet-beta" || perm?.contactsCluster === "devnet") &&
+    Array.isArray(params.payloadContacts)
+  ) {
+    byCluster[perm.contactsCluster] = params.payloadContacts;
+    return { byCluster, skippedUnscopedLegacyCount: 0 };
+  }
+  const legacyCount = Array.isArray(params.payloadContacts) ? params.payloadContacts.length : 0;
+  return { byCluster, skippedUnscopedLegacyCount: legacyCount };
+}
+
 export function readCardTapFloor(storage: Storage | null, cardAddress: string): number {
   if (!storage) return 0;
   try {

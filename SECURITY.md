@@ -13,7 +13,7 @@
 
 ## Reporting a Vulnerability
 
-Please report security issues privately through GitHub Security Advisories:
+Please report security issues privately through GitHub Security Advisories or email `security@audren.xyz`:
 
 - https://github.com/audren-xyz/audren/security/advisories/new
 

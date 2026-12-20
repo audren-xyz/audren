@@ -33,13 +33,13 @@ Additional canonical signer/custody PDA seeds (no custom header):
 
 | Flow | Wire Size (v1) | Today (`4 kB` Ed25519) | Planned `8 kB` (Ed25519 / `ML-DSA-44`) | Planned `12 kB` (Ed25519 / `ML-DSA-44`) |
 |---|---:|---|---|---|
-| `0x03 DepositMasp` (Native SOL / SPL / T22) | `635 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,305 B`) |
-| `0x0F CardPay` (1,024-tap WOTS+) | `1,309 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,979 B`) |
+| `0x03 DepositMasp` (Native SOL / SPL & T22) | `579 B` / `711 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,249 B` / `4,381 B`) |
+| `0x0F CardPay` (1,024-tap WOTS+, SOL / SPL & T22) | `1,173 B` / `1,272 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** (`4,843 B` / `4,942 B`) |
 | `0x11 CardReclaim` (`576 B` cold-seed) | `~850 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** |
 | `0x04 SpendMasp` (`SUITE_1IN_UNION`, `~15.1 KB`) | chunked | `5 TX` | `2` / `4 TX` | `2` / `2 TX` |
 | `0x13` + `0x14` Resumable (`SUITE_2IN_UNION`, `~18.3 KB`) | chunked + 2-stage | `7 TX` | `5` / `7 TX` | `4` / `5 TX` |
 | `0x0D` + `0x0E` Heavy-DeFi Ticket (`~1.33M CU` router) | `5 + 1` | `6 TX` | `3` / `5 TX` | `3` / `3 TX` |
-| `0x16 PinCheckpoint` (permissionless) | `~210 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** |
+| `0x16 PinCheckpoint` (permissionless) | `282–290 B` | **`1 TX`** | **`1`** / **`1 TX`** | **`1`** / **`1 TX`** |
 | Mode 3 Proof Permissions (`audren-permission/v2`) | off-chain | **`0 TX`** | **`0 TX`** | **`0 TX`** |
 
 ## 3. Stability Guarantees
@@ -47,4 +47,4 @@ Additional canonical signer/custody PDA seeds (no custom header):
 - Instruction tags `0x01..=0x16` and error codes `7101..=7149` are frozen for `PROTOCOL_VERSION = 1`.
 - Unrecognized instruction tags fail closed with `BadInstruction (7101)`.
 - **Mandatory `256 KiB` Heap Frame for ZK Verification:** Every transaction invoking `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, `0x0D OpenDefiEscrow`, `0x13 StartResumableSpend`, or `0x14 FinishResumableSpend` MUST request a **`262,144 B` (`256 KiB`) heap frame** (`heapSize: 262_144` in Solana Tx v1 `0x81` / v2 `0x82` config, or `ComputeBudget::RequestHeapFrame(262_144)`).
-- Ephemeral `ProofBuf` and `ProofState` PDAs are created per proof: `0x14 FinishResumableSpend` closes `ProofState` unconditionally, and `ProofBuf` is auto-closed back to the fee-payer on settlement (`0x04`/`0x05`/`0x0D`/`0x14`) when the `AUTO_CLOSE_PROOF` flag is set (enabled by default in the SDK, Web App, and Gateway), requiring **zero persistent relayer buffer lockup**.
+- Ephemeral `ProofBuf` and `ProofState` PDAs are created per proof: `0x14 FinishResumableSpend` closes `ProofState` unconditionally, and `ProofBuf` is auto-closed back to the fee-payer on settlement (`0x04`/`0x05`/`0x0D`/`0x14`) when `AUTO_CLOSE_PROOF` is set (always enabled by the Gateway and Web App; passed via explicit `autoClose` in `0x04`/`0x05`/`0x0D` SDK builders and defaulting to `true` in `0x14`), requiring **zero persistent relayer buffer lockup**.

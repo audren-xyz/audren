@@ -756,8 +756,13 @@ export async function discoverSpendingCards(
 
   const slotsList = opts.inactivitySlotsCandidates ?? [432_000n, 216_000n];
   const offsets = opts.nonceOffsets ?? (cluster === "devnet" ? [1_000_000, 0] : [0]);
-  const gapLimit = Math.max(1, opts.gmaGapLimit ?? 2);
   const gmaCount = Math.min(maxNonce, 16);
+  // By default scan the entire advertised `gmaCount` window so pagination (`startNonce: start + count`)
+  // NEVER skips cards after a nonce gap; only apply early gap termination when explicitly requested
+  // via `gmaGapLimit`, and report the actual fully-searched count when early termination occurs.
+  const explicitGapLimit = opts.gmaGapLimit !== undefined ? Math.max(1, opts.gmaGapLimit) : null;
+  let minFullySearched = gmaCount;
+  let stoppedEarly = false;
   const active: DiscoveredSpendingCard[] = [];
   const closed: ClosedSpendingCardRef[] = [];
   const seenPda = new Set<string>();
@@ -782,7 +787,8 @@ export async function discoverSpendingCards(
     for (const nonceOffset of offsets) {
       for (const inactivitySlots of slotsList) {
         let gap = 0;
-        for (let i = 0; i < gmaCount; i++) {
+        let searchedInBranch = 0;
+        const deriveCand = (i: number) => {
           const displayCardNonce = startNonce + i;
           const effectiveCardNonce = nonceOffset + displayCardNonce;
           const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
@@ -805,28 +811,52 @@ export async function discoverSpendingCards(
             inactivitySlots,
           });
           const address = cardPda(programId, cardId, cfgHash).address;
-          if (seenPda.has(address)) continue;
-          const acc = await rpc.getAccountInfo(address, commitment);
+          return { displayCardNonce, effectiveCardNonce, cardSeed, recoverySeed, address };
+        };
+
+        const precomputed =
+          explicitGapLimit === null && rpc.getMultipleAccountsRich
+            ? Array.from({ length: gmaCount }, (_, i) => deriveCand(i))
+            : null;
+        const fetchedRich =
+          precomputed && rpc.getMultipleAccountsRich
+            ? await rpc.getMultipleAccountsRich(
+                precomputed.map((c) => c.address),
+                commitment,
+              )
+            : null;
+
+        for (let i = 0; i < gmaCount; i++) {
+          searchedInBranch = i + 1;
+          const cand = precomputed ? precomputed[i] : deriveCand(i);
+          if (seenPda.has(cand.address)) continue;
+          const acc = fetchedRich ? fetchedRich[i] : await rpc.getAccountInfo(cand.address, commitment);
           if (!acc || acc.owner !== programId) {
             gap += 1;
-            if (gap >= gapLimit) break;
+            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
+              stoppedEarly = true;
+              break;
+            }
             continue;
           }
-          seenPda.add(address);
+          seenPda.add(cand.address);
           let state;
           try {
             state = parseCardState(acc.data);
           } catch {
             gap += 1;
-            if (gap >= gapLimit) break;
+            if (explicitGapLimit !== null && gap >= explicitGapLimit) {
+              stoppedEarly = true;
+              break;
+            }
             continue;
           }
           gap = 0;
           if (state.tombstone) {
             closed.push({
-              address,
-              effectiveCardNonce,
-              displayCardNonce,
+              address: cand.address,
+              effectiveCardNonce: cand.effectiveCardNonce,
+              displayCardNonce: cand.displayCardNonce,
               nonceOffset,
               assetKind,
               mint: isSol ? WSOL_MINT : asset.mint,
@@ -837,7 +867,7 @@ export async function discoverSpendingCards(
           } else {
             let bal = 0n;
             if (isSol) {
-              const lam = acc.lamports ?? (rpc.getBalance ? await rpc.getBalance(address, commitment) : 0n);
+              const lam = acc.lamports ?? (rpc.getBalance ? await rpc.getBalance(cand.address, commitment) : 0n);
               bal = lam > cardRent ? lam - cardRent : 0n;
             } else {
               const ataAcc = await rpc.getAccountInfo(state.cardAtaKey, commitment);
@@ -845,19 +875,39 @@ export async function discoverSpendingCards(
             }
             active.push(
               buildDiscovered(
-                address,
+                cand.address,
                 state,
-                { effectiveCardNonce, displayCardNonce, nonceOffset, cardSeed, recoverySeed },
+                {
+                  effectiveCardNonce: cand.effectiveCardNonce,
+                  displayCardNonce: cand.displayCardNonce,
+                  nonceOffset,
+                  cardSeed: cand.cardSeed,
+                  recoverySeed: cand.recoverySeed,
+                },
                 bal,
               ),
             );
           }
         }
+        if (searchedInBranch < minFullySearched) {
+          minFullySearched = searchedInBranch;
+        }
       }
     }
   }
 
-  return { active, closed, method: "gma", searchedDisplayNonces: { start: startNonce, count: gmaCount }, warnings };
+  if (stoppedEarly) {
+    warnings.push(
+      `gMA card fallback stopped early after gmaGapLimit=${explicitGapLimit} consecutive misses; searched ${minFullySearched}/${gmaCount} nonces starting at ${startNonce}.`,
+    );
+  }
+  return {
+    active,
+    closed,
+    method: "gma",
+    searchedDisplayNonces: { start: startNonce, count: minFullySearched },
+    warnings,
+  };
 }
 
 /**
