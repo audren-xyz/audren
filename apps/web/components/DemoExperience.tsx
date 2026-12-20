@@ -4370,10 +4370,20 @@ export function DemoExperience() {
       if (netEscrowIn <= 0n) throw new Error("Swap amount is too small after Token-2022 transfer fee.");
       const slip = parseStrictSlippageBps(swapSlippageBps);
       // M6: Exclude CPI-incompatible DEX venues identically to SDK AudrenSwapRouter!
+      // Allow compact 1-hop or 2-hop routes (<=28 unique accounts) so non-SOL/USDC pairs like JUP -> Bonk quote cleanly without a 400 fallback probe.
       const excluded = encodeURIComponent(JUPITER_CPI_EXCLUDED_DEXES.join(","));
-      const url = `/api/jupiter/quote?inputMint=${encodeURIComponent(snapInMint)}&outputMint=${encodeURIComponent(dstMint)}&amount=${netEscrowIn.toString()}&slippageBps=${slip}&onlyDirectRoutes=true&maxAccounts=28&excludeDexes=${excluded}`;
+      const url = `/api/jupiter/quote?inputMint=${encodeURIComponent(snapInMint)}&outputMint=${encodeURIComponent(dstMint)}&amount=${netEscrowIn.toString()}&slippageBps=${slip}&onlyDirectRoutes=false&maxAccounts=28&excludeDexes=${excluded}`;
       const resp = await fetch(url);
-      if (!resp.ok) throw new Error(`Aggregator quote failed (HTTP ${resp.status})`);
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { error?: string; message?: string };
+          if (errJson.error || errJson.message) detail = errJson.error ?? errJson.message ?? detail;
+        } catch {
+          // keep HTTP status
+        }
+        throw new Error(`No escrow-compatible liquidity route found for this pair (${detail}).`);
+      }
       const data = (await resp.json()) as {
         inputMint?: string;
         outputMint?: string;
@@ -4383,7 +4393,7 @@ export function DemoExperience() {
         swapMode?: string;
         priceImpactPct?: string;
       };
-      if (!data.outAmount) throw new Error("No direct escrow-compatible liquidity route found for this pair.");
+      if (!data.outAmount) throw new Error("No escrow-compatible liquidity route found for this pair.");
       // M8: Cross-check returned quote fields against requested mints, amount, mode, and slippage floor!
       if (data.inputMint && data.inputMint !== snapInMint) throw new Error("Quote input mint mismatch.");
       if (data.outputMint && data.outputMint !== dstMint) throw new Error("Quote output mint mismatch.");
@@ -4517,6 +4527,9 @@ export function DemoExperience() {
       const escDstAta = associatedTokenAddress(escAuth, dstAsset.mint, dstAsset.tokenProgram).address;
 
       // Fetch real aggregator swap instructions targeting `escAuth`!
+      // Use Jupiter's shared intermediate accounts for classic SPL pairs so multi-hop swaps (e.g. JUP -> SOL -> Bonk)
+      // need zero intermediate escrow ATAs (and zero stranded rent); Token-2022 pairs keep `useSharedAccounts: false`.
+      const useShared = !activeAsset.isToken2022 && !dstAsset.isToken2022;
       const swResp = await fetch("/api/jupiter/swap-instructions", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -4524,12 +4537,17 @@ export function DemoExperience() {
           quoteResponse: swapQuote.rawQuote,
           userPublicKey: escAuth,
           wrapAndUnwrapSol: false,
-          useSharedAccounts: false,
+          useSharedAccounts: useShared,
           dynamicComputeUnitLimit: false,
         }),
       });
       if (!swResp.ok) throw new Error(`Aggregator swap-instructions failed (HTTP ${swResp.status})`);
       const swData = (await swResp.json()) as {
+        setupInstructions?: Array<{
+          programId: string;
+          accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+          data: string;
+        }>;
         swapInstruction?: {
           programId: string;
           accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
@@ -4537,6 +4555,23 @@ export function DemoExperience() {
         };
       };
       if (!swData.swapInstruction) throw new Error("Aggregator did not return a direct swapInstruction.");
+      const nonAtaSetup = (swData.setupInstructions ?? []).filter(
+        (ix) =>
+          ix.programId !== "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
+          ix.programId !== "ComputeBudget111111111111111111111111111111",
+      );
+      if (nonAtaSetup.length > 0) {
+        throw new Error("Aggregator route requires unsupported extra setup instructions outside escrow CPI. Try a different pair or amount.");
+      }
+      // Capture any intermediate escrow ATA setup instructions (e.g. multi-hop Token-2022 swaps when useSharedAccounts=false)
+      // excluding escSrcAta / escDstAta (which Audren creates natively), so preIxs initializes them before 0x0E SettleDefiEscrow.
+      const extraAtaSetups = (swData.setupInstructions ?? []).filter(
+        (ix) =>
+          ix.programId === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
+          ix.accounts.length >= 6 &&
+          ix.accounts[1]?.pubkey !== escSrcAta &&
+          ix.accounts[1]?.pubkey !== escDstAta,
+      );
       const routerProg = swData.swapInstruction.programId;
       // M8: Pin the Jupiter v6 aggregator program ID so an upstream proxy anomaly cannot redirect escrow CPI!
       if (routerProg !== "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4") {
@@ -4761,6 +4796,17 @@ export function DemoExperience() {
             }
             if (needsRollover && !mp2Info) {
               preIxs.push(ixInitCompactMemoPage({ programId: AUDREN.programId, payer: burnerPayer, epoch: 0, pageId: mp1Id + 1 }));
+            }
+            for (const setupIx of extraAtaSetups) {
+              preIxs.push({
+                programId: setupIx.programId,
+                keys: setupIx.accounts.map((a, idx) =>
+                  idx === 0
+                    ? { pubkey: burnerPayer, isSigner: true, isWritable: true }
+                    : { pubkey: a.pubkey, isSigner: false, isWritable: a.isWritable },
+                ),
+                data: base64ToBytes(setupIx.data),
+              });
             }
             const settleIx = ixSettleDefiEscrow({
               programId: AUDREN.programId,
