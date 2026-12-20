@@ -1,0 +1,1033 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  AGGREGATOR_ROUTER_PROGRAMS,
+  AudrenSwapRouter,
+  BEDROCK_ROUTER_PROGRAM_ID,
+  BLOXROUTE_CPI_EXCLUDED_DEXES,
+  BLOXROUTE_ROUTER_PROGRAM_ID,
+  BLOXROUTE_SUPPORTED_DEXES,
+  DEFAULT_PROGRAM_ID,
+  DFLOW_ROUTER_PROGRAM_ID,
+  JUPITER_CPI_EXCLUDED_DEXES,
+  JUPITER_V6_PROGRAM_ID,
+  JupiterLendPrivateClient,
+  KaminoPrivateClient,
+  OKX_ROUTER_V2_PROGRAM_ID,
+  SPL_TOKEN_PROGRAM_ID,
+  SUPPORTED_AGGREGATORS,
+  TITAN_ROUTER_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  USDC_MINT,
+  WSOL_MINT,
+  associatedTokenAddress,
+  base58Encode,
+  bytesToBase64,
+  checkDefiSettlementTxFit,
+  compileV1Message,
+  deriveAssetId,
+  deriveDefiBurnerSigner,
+  discoverIntermediateEscrowAtas,
+  hashRouterSpec,
+  ixSettleDefiEscrow,
+  normalizeAggregatorId,
+  normalizeBloxrouteExcludeDexes,
+  planArbitraryEscrowCpi,
+  planEphemeralSignerDefi,
+  sha256Slices,
+} from "../dist/index.js";
+
+const NF1 = sha256Slices(new TextEncoder().encode("audren-defi-test-nf1"));
+const MOCK_IX_DATA = bytesToBase64(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+const MOCK_MINT_JUP = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
+const ATA_PROG = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+const SYS_PROG = "11111111111111111111111111111111";
+
+function makeMockSwapIx(programId, escrowAddr, extraAccounts = []) {
+  return {
+    programId,
+    accounts: [
+      { pubkey: escrowAddr, isSigner: true, isWritable: true }, // deliberately writable to verify readonly demotion!
+      { pubkey: associatedTokenAddress(escrowAddr, WSOL_MINT, SPL_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+      { pubkey: associatedTokenAddress(escrowAddr, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+      ...extraAccounts,
+    ],
+    data: MOCK_IX_DATA,
+  };
+}
+
+test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct + auto parallel racing", async () => {
+  const seenUrls = [];
+  const seenHeaders = new Map();
+
+  const mockFetch = async (input, init = {}) => {
+    const url = String(input);
+    seenUrls.push(url);
+    const hdrs = init.headers ?? {};
+    if (url.includes("lite-api.jup.ag/swap/v1/quote") || url.includes("api.jup.ag/swap/v1/quote")) {
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: "100000000",
+          outAmount: "15000000",
+          otherAmountThreshold: "14850000",
+          priceImpactPct: "0.01", // Jupiter decimal fraction -> normalized to 1%
+          routePlan: [{ swapInfo: { label: "Orca Whirlpool", inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: "100000000", outAmount: "15000000" }, percent: 100 }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("/swap/v1/swap-instructions")) {
+      const body = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({
+          swapInstruction: makeMockSwapIx(JUPITER_V6_PROGRAM_ID, body.userPublicKey),
+          addressLookupTableAddresses: [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("api-dev.blox.ag/v1/swap-instructions") || url.includes("api.blox.ag/v1/swap-instructions")) {
+      const u = new URL(url);
+      seenHeaders.set("bloxroute", hdrs);
+      const payer = u.searchParams.get("payer");
+      const rawJson = `{"inputMint":"${WSOL_MINT}","inputAmount":100000000,"outputMint":"${USDC_MINT}","outputAmount":15250000,"outputAmountMin":15097500,"priceImpact":0.02,"routeSteps":[{"platform":"OrcaWhirlpool","inputMint":"${WSOL_MINT}","outputMint":"${USDC_MINT}","inputAmount":100000000,"outputAmount":15250000,"percent":100}],"setupInstructions":[],"swapInstruction":${JSON.stringify(makeMockSwapIx(BLOXROUTE_ROUTER_PROGRAM_ID, payer))}}`;
+      return new Response(rawJson, { status: 200 });
+    }
+    if (url.includes("api.titan.exchange/api/v1/quote/swap")) {
+      const u = new URL(url);
+      seenHeaders.set("titan", hdrs);
+      const esc = u.searchParams.get("userPublicKey");
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          metadata: { ExpectedWinner: "bad_excluded" },
+          quotes: {
+            bad_excluded: {
+              inAmount: "100000000",
+              outAmount: "16000000",
+              steps: [{ label: "HumidiFi" }],
+              instructions: [{ p: TITAN_ROUTER_PROGRAM_ID, d: MOCK_IX_DATA, a: [{ p: esc, s: true, w: false }] }],
+            },
+            titan_good: {
+              inAmount: "100000000",
+              outAmount: "15400000",
+              steps: [{ label: "Raydium CLMM", inputMint: WSOL_MINT, outputMint: USDC_MINT }],
+              instructions: [
+                {
+                  p: TITAN_ROUTER_PROGRAM_ID,
+                  d: MOCK_IX_DATA,
+                  a: [
+                    { p: esc, s: true, w: false },
+                    { p: associatedTokenAddress(esc, WSOL_MINT, SPL_TOKEN_PROGRAM_ID).address, s: false, w: true },
+                    { p: associatedTokenAddress(esc, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address, s: false, w: true },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("quote-api.dflow.net/quote")) {
+      seenHeaders.set("dflow", hdrs);
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: "100000000",
+          outAmount: "15100000",
+          minOutAmount: "14949000",
+          priceImpactPct: "0.01", // DFlow decimal fraction -> normalized to 1%
+          routePlan: [{ venue: "Orca", inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: "100000000", outAmount: "15100000" }],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("quote-api.dflow.net/swap-instructions")) {
+      const body = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({ swapInstruction: makeMockSwapIx(DFLOW_ROUTER_PROGRAM_ID, body.userPublicKey) }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("web3.okx.com/api/v6/dex/aggregator/swap-instruction")) {
+      const u = new URL(url);
+      seenHeaders.set("okx", hdrs);
+      const esc = u.searchParams.get("userWalletAddress");
+      return new Response(
+        JSON.stringify({
+          code: "0",
+          data: [
+            {
+              routerResult: {
+                fromTokenAmount: "100000000",
+                toTokenAmount: "15300000",
+                fromToken: { tokenContractAddress: WSOL_MINT },
+                toToken: { tokenContractAddress: USDC_MINT },
+                priceImpactPercentage: "0.03",
+                dexRouterList: [{ dexProtocol: [{ dexName: "Raydium", percent: "100" }] }],
+              },
+              instructionLists: [makeMockSwapIx(OKX_ROUTER_V2_PROGRAM_ID, esc)],
+              addressLookupTableAccount: [],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("api.bedrock.test/quote")) {
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: "100000000",
+          outAmount: "15050000",
+          otherAmountThreshold: "14899500",
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.includes("api.bedrock.test/swap-instructions")) {
+      const body = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({ swapInstruction: makeMockSwapIx(BEDROCK_ROUTER_PROGRAM_ID, body.userPublicKey) }),
+        { status: 200 },
+      );
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const router = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: mockFetch,
+    jupiter: {},
+    bloxroute: { authHeader: "test-blox-token" },
+    titan: { apiKey: "test-titan-key" },
+    dflow: { apiKey: "test-dflow-key" },
+    okx: { apiKey: "k", secretKey: "s", passphrase: "p" },
+    bedrock: { apiUrl: "https://api.bedrock.test", apiKey: "test-bedrock-key" },
+  });
+
+  assert.equal(SUPPORTED_AGGREGATORS.length, 6);
+  assert.equal(normalizeAggregatorId("blox"), "bloxroute");
+  assert.equal(normalizeAggregatorId("okex"), "okx");
+  assert.equal(normalizeAggregatorId("dlow"), "dflow");
+  assert.equal(router.listProviders().every((p) => p.configured), true);
+
+  // Verify default router does NOT silently enable bloXroute public testing endpoint (M2)!
+  const defaultRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: mockFetch });
+  const defaultBlox = defaultRouter.listProviders().find((p) => p.id === "bloxroute");
+  assert.equal(defaultBlox?.configured, false, "bloXroute must not silently route production funds to api-dev.blox.ag");
+
+  // Verify buildQuoteUrl for OKX uses slippagePercent (L2)
+  const okxUrl = router.buildQuoteUrl({
+    venue: "okx",
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: 100_000_000n,
+    slippageBps: 50,
+    userAuthority: DEFAULT_PROGRAM_ID,
+  });
+  assert.ok(okxUrl.includes("slippagePercent=0.5"), "OKX buildQuoteUrl must emit slippagePercent");
+  assert.ok(!okxUrl.includes("slippageBps="), "OKX buildQuoteUrl must not emit slippageBps");
+
+  const impacts = new Map();
+  for (const venue of ["jupiter", "blox", "titan", "dflow", "okx", "bedrock"]) {
+    const res = await router.planPrivateSwap({
+      epoch: 0,
+      nf1: NF1,
+      provider: venue,
+      inputMint: WSOL_MINT,
+      outputMint: USDC_MINT,
+      amount: 100_000_000n,
+      slippageBps: 100,
+      verifySettlementTxFit: true,
+    });
+    const canonical = normalizeAggregatorId(venue);
+    impacts.set(canonical, res.quote.priceImpactPct);
+    assert.equal(res.plan.venue, canonical);
+    assert.ok(AGGREGATOR_ROUTER_PROGRAMS[canonical].includes(res.plan.routerProgramId));
+    assert.equal(res.plan.routerIxHash.length, 32);
+    assert.equal(res.plan.routerAccsHash.length, 32);
+    const escMeta = res.plan.remainingAccounts.find((a) => a.pubkey === res.escrowAuthority.address);
+    assert.ok(escMeta, `${canonical} must include escrowAuthority account`);
+    assert.equal(escMeta.isWritable, false, `${canonical} must demote escrowAuthority to readonly`);
+    assert.equal(escMeta.isSigner, false);
+  }
+
+  // Codex M5: Jupiter & DFlow decimal fractions (0.01) MUST normalize to 1 percentage point!
+  assert.equal(Number(impacts.get("jupiter")), 1);
+  assert.equal(Number(impacts.get("dflow")), 1);
+  assert.equal(Number(impacts.get("bloxroute")), 0.02);
+  assert.equal(Number(impacts.get("okx")), 0.03);
+
+  assert.equal(seenHeaders.get("bloxroute").authorization, "test-blox-token");
+  assert.equal(seenHeaders.get("titan").authorization, "Bearer test-titan-key");
+  assert.equal(seenHeaders.get("dflow")["x-api-key"], "test-dflow-key");
+  assert.equal(seenHeaders.get("okx")["OK-ACCESS-KEY"], "k");
+  assert.ok(seenHeaders.get("okx")["OK-ACCESS-SIGN"].length > 20);
+
+  const raced = await router.planPrivateSwap({
+    epoch: 0,
+    nf1: NF1,
+    provider: "auto",
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: 100_000_000n,
+    slippageBps: 100,
+    verifySettlementTxFit: true,
+  });
+  assert.equal(raced.quote.provider, "titan");
+  assert.equal(raced.quote.outAmount, 15_400_000n);
+  assert.equal(raced.candidates.length, 6);
+  assert.ok(seenUrls.length >= 12);
+});
+
+test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDirectRoutes, u64 precision & custom adapter validation", async () => {
+  // Codex M1 + Claude L1: 25 live venues including Deriverse, ZeroFi, Hadron
+  assert.equal(BLOXROUTE_SUPPORTED_DEXES.length, 25);
+  assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("Deriverse"));
+  assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("ZeroFi"));
+  assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("Hadron"));
+
+  // Copies of JUPITER_CPI_EXCLUDED_DEXES MUST preserve BLOXROUTE_CPI_EXCLUDED_DEXES
+  assert.deepEqual(normalizeBloxrouteExcludeDexes([...JUPITER_CPI_EXCLUDED_DEXES]), [...BLOXROUTE_CPI_EXCLUDED_DEXES]);
+  // Custom caller exclusions MUST union with BLOXROUTE_CPI_EXCLUDED_DEXES and preserve caller venues
+  const merged = normalizeBloxrouteExcludeDexes(["ZeroFi", "Deriverse", "Hadron"]);
+  for (const v of [...BLOXROUTE_CPI_EXCLUDED_DEXES, "ZeroFi", "Deriverse", "Hadron"]) {
+    assert.ok(merged.includes(v), `merged exclusions must include ${v}`);
+  }
+  // Strict mode rejects unknown venue names; non-strict filters them
+  assert.throws(() => normalizeBloxrouteExcludeDexes(["TotallyUnknownVenue"]), /Unsupported bloXroute excludeDexes/);
+  assert.deepEqual(
+    normalizeBloxrouteExcludeDexes(["ZeroFi", "TotallyUnknownVenue"], { strict: false, includeDefaultCpiExclusions: false }),
+    ["ZeroFi"],
+  );
+
+  const bigAmt = 9_007_199_254_740_993n;
+  const bigOut = 9_007_199_254_740_999n;
+  const escrowAddr = new AudrenSwapRouter(DEFAULT_PROGRAM_ID).deriveEscrowAuthority(0, NF1).address;
+  const intermediateWsolAta = associatedTokenAddress(escrowAddr, WSOL_MINT, SPL_TOKEN_PROGRAM_ID).address;
+
+  const bloxFetch = async (url) => {
+    const u = new URL(String(url));
+    // Verify ZeroFi was actually sent to bloXroute when caller excluded it
+    if (u.searchParams.get("excludeDexes")?.includes("ZeroFi")) {
+      return new Response(
+        `{"inputMint":"${USDC_MINT}","inputAmount":${bigAmt.toString()},"outputMint":"${MOCK_MINT_JUP}","outputAmount":${bigOut.toString()},"outputAmountMin":${(bigOut - 10n).toString()},"routeSteps":[{"platform":"OrcaWhirlpool","inputMint":"${USDC_MINT}","outputMint":"${MOCK_MINT_JUP}"}],"setupInstructions":[],"swapInstruction":{"programId":"${BLOXROUTE_ROUTER_PROGRAM_ID}","accounts":[{"pubkey":"${escrowAddr}","isSigner":true,"isWritable":false},{"pubkey":"${intermediateWsolAta}","isSigner":false,"isWritable":true},{"pubkey":"${WSOL_MINT}","isSigner":false,"isWritable":false}],"data":"${MOCK_IX_DATA}"}}`,
+        { status: 200 },
+      );
+    }
+    // Multi-hop response for onlyDirectRoutes test
+    return new Response(
+      `{"inputMint":"${USDC_MINT}","inputAmount":1000000,"outputMint":"${MOCK_MINT_JUP}","outputAmount":2000000,"outputAmountMin":1980000,"routeSteps":[{"platform":"RaydiumCLMM","inputMint":"${USDC_MINT}","outputMint":"${WSOL_MINT}"},{"platform":"OrcaWhirlpool","inputMint":"${WSOL_MINT}","outputMint":"${MOCK_MINT_JUP}"}],"setupInstructions":[],"swapInstruction":{"programId":"${BLOXROUTE_ROUTER_PROGRAM_ID}","accounts":[{"pubkey":"${escrowAddr}","isSigner":true,"isWritable":false}],"data":"${MOCK_IX_DATA}"}}`,
+      { status: 200 },
+    );
+  };
+
+  const router = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: bloxFetch,
+    bloxroute: { usePublicTestingEndpoint: true },
+  });
+  const res = await router.planPrivateSwap({
+    epoch: 0,
+    nf1: NF1,
+    provider: "bloxroute",
+    inputMint: USDC_MINT,
+    outputMint: MOCK_MINT_JUP,
+    amount: bigAmt,
+    slippageBps: 50,
+    excludeDexes: ["ZeroFi"],
+  });
+  assert.equal(res.quote.inAmount, bigAmt);
+  assert.equal(res.quote.outAmount, bigOut);
+  assert.ok(res.plan.excludedDexes.includes("ZeroFi"));
+  assert.equal(res.plan.intermediateEscrowAtas.length, 1);
+  assert.equal(res.plan.intermediateEscrowAtas[0].mint, WSOL_MINT);
+
+  // requireNoIntermediateEscrowAtas rejects routes creating unclosable intermediate ATAs (Claude M3 / Codex M3)
+  await assert.rejects(
+    () =>
+      router.planPrivateSwap({
+        epoch: 0,
+        nf1: NF1,
+        provider: "bloxroute",
+        inputMint: USDC_MINT,
+        outputMint: MOCK_MINT_JUP,
+        amount: bigAmt,
+        slippageBps: 50,
+        excludeDexes: ["ZeroFi"],
+        requireNoIntermediateEscrowAtas: true,
+      }),
+    /intermediate escrow ATA/,
+  );
+
+  // Codex M2: onlyDirectRoutes rejects 2-hop bloXroute response!
+  await assert.rejects(
+    () =>
+      router.planPrivateSwap({
+        epoch: 0,
+        nf1: NF1,
+        provider: "bloxroute",
+        inputMint: USDC_MINT,
+        outputMint: MOCK_MINT_JUP,
+        amount: 1_000_000n,
+        slippageBps: 100,
+        onlyDirectRoutes: true,
+      }),
+    /multi-hop/,
+  );
+
+  const disc = discoverIntermediateEscrowAtas({
+    escrowPubkey: escrowAddr,
+    inputMint: USDC_MINT,
+    outputMint: MOCK_MINT_JUP,
+    accounts: [{ pubkey: intermediateWsolAta, isSigner: false, isWritable: true }],
+  });
+  assert.equal(disc.length, 1);
+
+  // Custom adapter validated through shared firewall + planArbitraryEscrowCpi asserts escrowAuthority present (Claude L5 + L6)
+  const customProg = base58Encode(sha256Slices(new TextEncoder().encode("my-custom-amm-router")));
+  assert.throws(
+    () =>
+      planArbitraryEscrowCpi({
+        audrenProgramId: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        nf1: NF1,
+        targetProgramId: customProg,
+        routerIxData: new Uint8Array([1, 2, 3]),
+        remainingAccounts: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }],
+      }),
+    /must include escrowAuthority/,
+  );
+
+  router.registerAdapter({
+    id: "my-custom-amm",
+    name: "My Custom AMM",
+    capabilities: {
+      supportsPlatformFeeBps: false,
+      supportsSwapInstructions: true,
+      quoteRequiresUserPubkey: false,
+      keylessPublicDefault: true,
+      feeSide: "output",
+      feeAccountStyle: "ata",
+    },
+    isConfigured: () => true,
+    async quote(req) {
+      return {
+        provider: "my-custom-amm",
+        inputMint: req.inputMint,
+        outputMint: req.outputMint,
+        inAmount: req.amount,
+        outAmount: req.amount * 2n,
+        minOut: AudrenSwapRouter.applySlippage(req.amount * 2n, req.slippageBps),
+        slippageBps: req.slippageBps,
+        priceImpactPct: "0",
+        routePlan: [{ swapInfo: { label: "MyCustomAMM", inputMint: req.inputMint, outputMint: req.outputMint, inAmount: req.amount.toString(), outAmount: (req.amount * 2n).toString() } }],
+        contextSlot: null,
+        latencyMs: 1,
+        rawQuote: {},
+      };
+    },
+    async swapInstructions(req) {
+      const cpi = planArbitraryEscrowCpi({
+        audrenProgramId: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        nf1: NF1,
+        targetProgramId: customProg,
+        routerIxData: new Uint8Array([9, 8, 7, 6]),
+        remainingAccounts: [{ pubkey: req.userAuthority, isSigner: false, isWritable: false }],
+      });
+      return {
+        venue: "my-custom-amm",
+        routerProgramId: cpi.routerProgramId,
+        inputMint: req.quote.inputMint,
+        outputMint: req.quote.outputMint,
+        amountIn: req.quote.inAmount,
+        minOut: req.quote.minOut,
+        quotedOutAmount: req.quote.outAmount,
+        effectiveMinOut: req.quote.minOut,
+        priceImpactPct: "0",
+        routerIxData: cpi.routerIxData,
+        remainingAccounts: cpi.remainingAccounts,
+        excludedDexes: [],
+        setupInstructions: [],
+        addressLookupTableAddresses: [],
+        intermediateEscrowAtas: [],
+        routerIxHash: cpi.routerIxHash,
+        routerAccsHash: cpi.routerAccsHash,
+      };
+    },
+  });
+  const customPlan = await router.planPrivateSwap({
+    epoch: 0,
+    nf1: NF1,
+    provider: "my-custom-amm",
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: 1000n,
+    slippageBps: 50,
+    verifySettlementTxFit: true,
+  });
+  assert.equal(customPlan.plan.routerProgramId, customProg);
+});
+
+test("AudrenSwapRouter: ranked Auto fallback on 65-account/oversized winner + checkDefiSettlementTxFit + slippage floor + independent Jupiter URLs", async () => {
+  const esc = new AudrenSwapRouter(DEFAULT_PROGRAM_ID).deriveEscrowAuthority(0, NF1).address;
+  const payer = base58Encode(sha256Slices(new TextEncoder().encode("relayer-payer")));
+
+  // Codex H1: checkDefiSettlementTxFit reproduces exact rollover account & byte boundaries
+  const makeUniqueAccs = (n) =>
+    Array.from({ length: n }, (_, i) => ({
+      pubkey: base58Encode(sha256Slices(new TextEncoder().encode(`unique-acc-${i}`))),
+      isSigner: false,
+      isWritable: false,
+    }));
+  const fit28 = checkDefiSettlementTxFit({
+    payer,
+    nf1: NF1,
+    srcMint: WSOL_MINT,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: USDC_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: JUPITER_V6_PROGRAM_ID,
+    routerAccs: [{ pubkey: esc, isSigner: false, isWritable: false }, ...makeUniqueAccs(27)],
+    routerIxData: new Uint8Array(60),
+  });
+  assert.equal(fit28.ok, true);
+  assert.ok(fit28.uniqueAccounts <= 64);
+
+  const fit48Rollover = checkDefiSettlementTxFit({
+    payer,
+    nf1: NF1,
+    srcMint: WSOL_MINT,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: USDC_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: JUPITER_V6_PROGRAM_ID,
+    routerAccs: [{ pubkey: esc, isSigner: false, isWritable: false }, ...makeUniqueAccs(47)],
+    routerIxData: new Uint8Array(60),
+  });
+  assert.equal(fit48Rollover.ok, false, "48 unique router accounts + page rollover must exceed 64 V1 accounts");
+
+  const fitBigData = checkDefiSettlementTxFit({
+    payer,
+    nf1: NF1,
+    srcMint: WSOL_MINT,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: USDC_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: JUPITER_V6_PROGRAM_ID,
+    routerAccs: [{ pubkey: esc, isSigner: false, isWritable: false }, ...makeUniqueAccs(27)],
+    routerIxData: new Uint8Array(2600),
+  });
+  assert.equal(fitBigData.ok, false, "2,600 B routerIxData must exceed 4,096 B V1 ceiling");
+
+  // Codex M4: Auto selects bloXroute (higher outAmount=16M) with 65 accounts, then automatically falls back to Jupiter (15M)!
+  const fallbackFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.includes("blox.ag")) {
+      const badAccs = [{ pubkey: esc, isSigner: true, isWritable: false }, ...makeUniqueAccs(64)];
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          inputAmount: "100000000",
+          outputMint: USDC_MINT,
+          outputAmount: "16000000",
+          outputAmountMin: "15840000",
+          swapInstruction: { programId: BLOXROUTE_ROUTER_PROGRAM_ID, accounts: badAccs, data: MOCK_IX_DATA },
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.includes("/quote")) {
+      return new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: "100000000",
+          outAmount: "15000000",
+          otherAmountThreshold: "14850000",
+        }),
+        { status: 200 },
+      );
+    }
+    const body = JSON.parse(String(init.body));
+    return new Response(
+      JSON.stringify({ swapInstruction: makeMockSwapIx(JUPITER_V6_PROGRAM_ID, body.userPublicKey) }),
+      { status: 200 },
+    );
+  };
+  const fallbackRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: fallbackFetch,
+    jupiter: {},
+    bloxroute: { authHeader: "tok" },
+  });
+  const fb = await fallbackRouter.planPrivateSwap({
+    epoch: 0,
+    nf1: NF1,
+    provider: "auto",
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: 100_000_000n,
+    slippageBps: 100,
+    verifySettlementTxFit: true,
+  });
+  assert.equal(fb.quote.provider, "jupiter", "Auto MUST fall back from unexecutable bloXroute winner to valid Jupiter");
+  const bloxDiag = fb.candidates.find((c) => c.provider === "bloxroute");
+  assert.ok(bloxDiag?.error, "Rejected bloXroute candidate should retain diagnostic error");
+
+  // Claude M1: provider returning minOut below slippage floor MUST be rejected fail-closed!
+  const lowFloorRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          inputMint: WSOL_MINT,
+          outputMint: USDC_MINT,
+          inAmount: "100000000",
+          outAmount: "15000000",
+          otherAmountThreshold: "1", // maliciously low!
+        }),
+        { status: 200 },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      lowFloorRouter.quote({
+        provider: "jupiter",
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: 100_000_000n,
+        slippageBps: 50,
+        userAuthority: esc,
+      }),
+    /violates requested 50 bps slippage floor/,
+  );
+
+  // Codex M7: independent Jupiter quoteBaseUrl & swapInstructionsUrl overrides preserved verbatim!
+  const customUrls = [];
+  const urlRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID);
+  await urlRouter.fetchJupiterSwapRoute({
+    inputMint: WSOL_MINT,
+    outputMint: USDC_MINT,
+    amount: 100_000_000n,
+    slippageBps: 100,
+    userAuthority: esc,
+    quoteBaseUrl: "https://quotes.example/custom/quote",
+    swapInstructionsUrl: "https://ix.example/compose",
+    fetch: async (url, init = {}) => {
+      customUrls.push(String(url));
+      if (String(url).startsWith("https://quotes.example/custom/quote?")) {
+        return new Response(
+          JSON.stringify({
+            inputMint: WSOL_MINT,
+            outputMint: USDC_MINT,
+            inAmount: "100000000",
+            outAmount: "15000000",
+            otherAmountThreshold: "14850000",
+          }),
+          { status: 200 },
+        );
+      }
+      const body = JSON.parse(String(init.body));
+      return new Response(
+        JSON.stringify({ swapInstruction: makeMockSwapIx(JUPITER_V6_PROGRAM_ID, body.userPublicKey) }),
+        { status: 200 },
+      );
+    },
+  });
+  assert.ok(customUrls[0].startsWith("https://quotes.example/custom/quote?"));
+  assert.equal(customUrls[1], "https://ix.example/compose");
+});
+
+test("AudrenSwapRouter: fail-closed security guards (unapproved router, external signer, HTTP redirect)", async () => {
+  const unapprovedProg = base58Encode(sha256Slices(new TextEncoder().encode("malicious-router")));
+  const externalSigner = base58Encode(sha256Slices(new TextEncoder().encode("unexpected-signer")));
+
+  const r1 = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: async (url) => {
+      if (String(url).includes("/quote")) {
+        return new Response(
+          JSON.stringify({ inputMint: WSOL_MINT, outputMint: USDC_MINT, inAmount: "1000", outAmount: "500" }),
+          { status: 200 },
+        );
+      }
+      const esc = r1.deriveEscrowAuthority(0, NF1).address;
+      return new Response(
+        JSON.stringify({ swapInstruction: makeMockSwapIx(unapprovedProg, esc) }),
+        { status: 200 },
+      );
+    },
+  });
+  await assert.rejects(
+    () =>
+      r1.planPrivateSwap({
+        epoch: 0,
+        nf1: NF1,
+        provider: "jupiter",
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: 1000n,
+        slippageBps: 100,
+      }),
+    /unapproved router program/,
+  );
+
+  const badSignerFetch = async () =>
+    new Response(
+      JSON.stringify({
+        inputMint: WSOL_MINT,
+        inputAmount: "1000",
+        outputMint: USDC_MINT,
+        outputAmount: "500",
+        swapInstruction: {
+          programId: BLOXROUTE_ROUTER_PROGRAM_ID,
+          accounts: [{ pubkey: externalSigner, isSigner: true, isWritable: false }],
+          data: MOCK_IX_DATA,
+        },
+      }),
+      { status: 200 },
+    );
+  const r2 = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
+    fetch: badSignerFetch,
+    bloxroute: { usePublicTestingEndpoint: true },
+  });
+  await assert.rejects(
+    () =>
+      r2.planPrivateSwap({
+        epoch: 0,
+        nf1: NF1,
+        provider: "bloxroute",
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: 1000n,
+        slippageBps: 100,
+      }),
+    /unexpected external signer/,
+  );
+
+  const redirectFetch = async () => new Response(null, { status: 302, headers: { location: "https://evil.example" } });
+  const r3 = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: redirectFetch });
+  await assert.rejects(
+    () =>
+      r3.quote({
+        provider: "jupiter",
+        inputMint: WSOL_MINT,
+        outputMint: USDC_MINT,
+        amount: 1000n,
+        slippageBps: 100,
+        userAuthority: DEFAULT_PROGRAM_ID,
+      }),
+    /HTTP redirect/,
+  );
+});
+
+test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity (H3), refreshReserve, and strict KVault signer (L1)", () => {
+  assert.equal(KaminoPrivateClient.KLEND_PROGRAM_ID, "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
+  assert.equal(KaminoPrivateClient.KVAULT_PROGRAM_ID, "KvauGMspG5k6rtzrqqn7WNn3oZdyKqLKwK2XWQ8FLjd");
+
+  const kamino = new KaminoPrivateClient(DEFAULT_PROGRAM_ID);
+  const t22LiquidityMint = base58Encode(sha256Slices(new TextEncoder().encode("t22-pyusd-mint")));
+  const reserveAccounts = {
+    reserve: base58Encode(sha256Slices(new TextEncoder().encode("klend-t22-reserve"))),
+    lendingMarket: base58Encode(sha256Slices(new TextEncoder().encode("klend-main-market"))),
+    lendingMarketAuthority: base58Encode(sha256Slices(new TextEncoder().encode("klend-market-auth"))),
+    reserveLiquidityMint: t22LiquidityMint,
+    reserveLiquiditySupply: base58Encode(sha256Slices(new TextEncoder().encode("klend-t22-supply"))),
+    reserveCollateralMint: base58Encode(sha256Slices(new TextEncoder().encode("klend-ctoken-mint"))),
+    liquidityTokenProgram: TOKEN_2022_PROGRAM_ID,
+    collateralTokenProgram: SPL_TOKEN_PROGRAM_ID,
+  };
+
+  // Codex H3: verify BOTH supply & redeem with Token-2022 liquidity mint match compiled ixSettleDefiEscrow writability!
+  const payer = base58Encode(sha256Slices(new TextEncoder().encode("klend-relayer-payer")));
+  for (const [label, plan, srcMint, srcTok, dstMint, dstTok] of [
+    [
+      "supply",
+      kamino.buildDirectEscrowSupply({ epoch: 0, nf1: NF1, reserveAccounts, liquidityAmount: 50_000_000n }),
+      t22LiquidityMint,
+      TOKEN_2022_PROGRAM_ID,
+      reserveAccounts.reserveCollateralMint,
+      SPL_TOKEN_PROGRAM_ID,
+    ],
+    [
+      "redeem",
+      kamino.buildDirectEscrowRedeem({ epoch: 0, nf1: NF1, reserveAccounts, collateralAmount: 48_000_000n }),
+      reserveAccounts.reserveCollateralMint,
+      SPL_TOKEN_PROGRAM_ID,
+      t22LiquidityMint,
+      TOKEN_2022_PROGRAM_ID,
+    ],
+  ]) {
+    assert.equal(plan.executionLane, "direct-escrow-cpi");
+    assert.equal(plan.remainingAccounts.length, 12);
+    assert.equal(plan.remainingAccounts[0].isWritable, false);
+    assert.equal(
+      plan.remainingAccounts[4].isWritable,
+      true,
+      `${label}: Token-2022 liquidity mint at index 4 MUST be promoted to writable to match outer ixSettleDefiEscrow`,
+    );
+
+    const escSrcAta = associatedTokenAddress(plan.escrowAuthority.address, srcMint, srcTok).address;
+    const escDstAta = associatedTokenAddress(plan.escrowAuthority.address, dstMint, dstTok).address;
+    const settleIx = ixSettleDefiEscrow({
+      programId: DEFAULT_PROGRAM_ID,
+      payer,
+      epoch: 0,
+      nf1: NF1,
+      srcAssetId: deriveAssetId(srcMint),
+      srcMint,
+      srcTokProg: srcTok,
+      escrowSrcAta: escSrcAta,
+      escrowDstAta: escDstAta,
+      dstAssetId: deriveAssetId(dstMint),
+      dstMint,
+      dstTokProg: dstTok,
+      liveNextSeq: 0,
+      refundLeftover: false,
+      memoPage1: 0,
+      executeRouter: {
+        routerProg: plan.routerProgramId,
+        routerAccs: plan.remainingAccounts,
+        routerIxData: plan.routerIxData,
+      },
+    });
+    // Compute effective compiled writability across the whole transaction (matching Solana runtime)!
+    const compiledWritable = new Set([payer]);
+    for (const k of settleIx.keys) if (k.isWritable) compiledWritable.add(k.pubkey);
+    const runtimeRouterAccs = plan.remainingAccounts.map((a) => ({
+      pubkey: a.pubkey,
+      isSigner: false,
+      isWritable: compiledWritable.has(a.pubkey),
+    }));
+    const runtimeHashes = hashRouterSpec(plan.routerIxData, runtimeRouterAccs);
+    assert.deepEqual(runtimeHashes.routerAccsHash, plan.routerAccsHash, `${label}: compiled routerAccsHash must match plan`);
+
+    // Verify full V1 message compiles cleanly with refreshReserve prepended
+    const refreshIx = kamino.buildRefreshReserveInstruction({
+      reserve: reserveAccounts.reserve,
+      lendingMarket: reserveAccounts.lendingMarket,
+    });
+    assert.equal(refreshIx.keys.length, 6);
+    assert.deepEqual(Array.from(refreshIx.data), [2, 218, 138, 235, 79, 201, 25, 102]);
+    const compiled = compileV1Message({
+      feePayer: payer,
+      recentBlockhash: base58Encode(new Uint8Array(32).fill(7)),
+      instructions: [refreshIx, settleIx],
+      config: { computeUnitLimit: 1_400_000 },
+    });
+    assert.ok(compiled.messageBytes.byteLength > 0);
+  }
+
+  // Codex L1 + Claude L7: KVault requires explicit ephemeralSigner and flags instructionsBuilt: false
+  assert.throws(
+    () =>
+      kamino.planPrivateVaultDeposit({
+        epoch: 0,
+        nf1: NF1,
+        vaultAddress: "8AMY55aBV8JboErk4H4hzCsiApnxKxnFtpKi9t8qMTH",
+        depositMint: USDC_MINT,
+        shareMint: "FFC3xZPuie63y2iq7WFz8JQg9Dxa5E1kn8FDQpE3GJ31",
+        amount: 25_000_000n,
+        minSharesOut: 24_000_000n,
+        ephemeralSigner: "",
+      }),
+    /explicit ephemeralSigner/,
+  );
+
+  const burner = deriveDefiBurnerSigner(new Uint8Array(32).fill(9), 1n).publicKey;
+  const kvPlan = kamino.planPrivateVaultDeposit({
+    epoch: 0,
+    nf1: NF1,
+    vaultAddress: "8AMY55aBV8JboErk4H4hzCsiApnxKxnFtpKi9t8qMTH",
+    depositMint: USDC_MINT,
+    shareMint: "FFC3xZPuie63y2iq7WFz8JQg9Dxa5E1kn8FDQpE3GJ31",
+    amount: 25_000_000n,
+    minSharesOut: 24_000_000n,
+    ephemeralSigner: burner,
+  });
+  assert.equal(kvPlan.executionLane, "ephemeral-signer");
+  assert.equal(kvPlan.instructionsBuilt, false);
+  assert.equal(kvPlan.authority, burner);
+});
+
+test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejects malicious System/Token ixs (H1) & supports 2-step sweep (H2)", async () => {
+  const seed = new Uint8Array(32).fill(42);
+  const burner1 = deriveDefiBurnerSigner(seed, 0n);
+  const burner1Again = deriveDefiBurnerSigner(seed, 0n);
+  const burner2 = deriveDefiBurnerSigner(seed, 1n);
+  assert.equal(burner1.publicKey, burner1Again.publicKey, "deriveDefiBurnerSigner must be deterministic for seed recovery");
+  assert.notEqual(burner1.publicKey, burner2.publicKey);
+
+  const burner = burner1.publicKey;
+  const usdcAta = associatedTokenAddress(burner, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const jlUsdcAta = associatedTokenAddress(burner, JupiterLendPrivateClient.JL_USDC_SHARE_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const attacker = base58Encode(sha256Slices(new TextEncoder().encode("attacker")));
+
+  const validFetch = async (url, init = {}) => {
+    const u = String(url);
+    if (u.endsWith("/earn/tokens")) {
+      return new Response(
+        JSON.stringify([
+          {
+            symbol: "jlUSDC",
+            name: "jupiter lend USDC",
+            address: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+            assetAddress: USDC_MINT,
+            decimals: 6,
+          },
+        ]),
+        { status: 200 },
+      );
+    }
+    const body = JSON.parse(String(init.body));
+    const isDep = u.endsWith("/deposit-instructions");
+    const disc = isDep ? JupiterLendPrivateClient.EARN_DEPOSIT_DISC : JupiterLendPrivateClient.EARN_REDEEM_DISC;
+    const raw = new Uint8Array(16);
+    raw.set(disc, 0);
+    new DataView(raw.buffer).setBigUint64(8, BigInt(body.amount ?? body.shares), true);
+    const srcAta = isDep ? usdcAta : jlUsdcAta;
+    const dstAta = isDep ? jlUsdcAta : usdcAta;
+    return new Response(
+      JSON.stringify({
+        instructions: [
+          {
+            programId: ATA_PROG,
+            accounts: [
+              { pubkey: burner, isSigner: true, isWritable: true },
+              { pubkey: dstAta, isSigner: false, isWritable: true },
+              { pubkey: burner, isSigner: false, isWritable: false },
+              { pubkey: isDep ? JupiterLendPrivateClient.JL_USDC_SHARE_MINT : USDC_MINT, isSigner: false, isWritable: false },
+              { pubkey: SYS_PROG, isSigner: false, isWritable: false },
+              { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+            ],
+            data: bytesToBase64(new Uint8Array([1])), // CreateIdempotent
+          },
+          {
+            programId: JupiterLendPrivateClient.EARN_PROGRAM_ID,
+            accounts: [
+              { pubkey: burner, isSigner: true, isWritable: true },
+              { pubkey: srcAta, isSigner: false, isWritable: true },
+              { pubkey: dstAta, isSigner: false, isWritable: true },
+              { pubkey: USDC_MINT, isSigner: false, isWritable: false },
+            ],
+            data: bytesToBase64(raw),
+          },
+        ],
+      }),
+      { status: 200 },
+    );
+  };
+
+  const jupLend = new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, { fetch: validFetch });
+  const tokens = await jupLend.fetchEarnTokens();
+  assert.equal(tokens.length, 1);
+
+  const dep = await jupLend.fetchPrivateEarnDeposit({
+    assetMint: USDC_MINT,
+    shareMint: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+    amount: 10_000_000n,
+    minSharesOut: 9_900_000n,
+    ephemeralSigner: burner,
+  });
+  assert.equal(dep.executionLane, "ephemeral-signer");
+  assert.equal(dep.expectedMinOutMetadata, 9_900_000n);
+  assert.equal(dep.instructions.length, 2);
+
+  const red = await jupLend.fetchPrivateEarnRedeem({
+    assetMint: USDC_MINT,
+    shareMint: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+    shares: 9_900_000n,
+    minAssetOut: 9_850_000n,
+    ephemeralSigner: burner,
+  });
+  assert.equal(red.executionLane, "ephemeral-signer");
+  assert.equal(red.instructions.length, 2);
+
+  // Claude H1 REGRESSION: malicious System.Transfer OR Token.Approve smuggled alongside valid Earn ix MUST BE REJECTED!
+  const depData = new Uint8Array(16);
+  depData.set(JupiterLendPrivateClient.EARN_DEPOSIT_DISC, 0);
+  new DataView(depData.buffer).setBigUint64(8, 10_000_000n, true);
+  const validEarnIx = {
+    programId: JupiterLendPrivateClient.EARN_PROGRAM_ID,
+    accounts: [
+      { pubkey: burner, isSigner: true, isWritable: true },
+      { pubkey: usdcAta, isSigner: false, isWritable: true },
+      { pubkey: jlUsdcAta, isSigner: false, isWritable: true },
+    ],
+    data: bytesToBase64(depData),
+  };
+
+  for (const [label, evilIx] of [
+    [
+      "System.Transfer drain",
+      {
+        programId: SYS_PROG,
+        accounts: [
+          { pubkey: burner, isSigner: true, isWritable: true },
+          { pubkey: attacker, isSigner: false, isWritable: true },
+        ],
+        data: bytesToBase64(new Uint8Array([2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])),
+      },
+    ],
+    [
+      "Token.Approve drain",
+      {
+        programId: SPL_TOKEN_PROGRAM_ID,
+        accounts: [
+          { pubkey: usdcAta, isSigner: false, isWritable: true },
+          { pubkey: attacker, isSigner: false, isWritable: false },
+          { pubkey: burner, isSigner: true, isWritable: false },
+        ],
+        data: bytesToBase64(new Uint8Array([4, 255, 255, 255, 255, 255, 255, 255, 255])),
+      },
+    ],
+    [
+      "Attacker-owned ATA create",
+      {
+        programId: ATA_PROG,
+        accounts: [
+          { pubkey: burner, isSigner: true, isWritable: true },
+          { pubkey: associatedTokenAddress(attacker, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address, isSigner: false, isWritable: true },
+          { pubkey: attacker, isSigner: false, isWritable: false },
+          { pubkey: USDC_MINT, isSigner: false, isWritable: false },
+          { pubkey: SYS_PROG, isSigner: false, isWritable: false },
+          { pubkey: SPL_TOKEN_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data: bytesToBase64(new Uint8Array([1])),
+      },
+    ],
+  ]) {
+    const evilClient = new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, {
+      fetch: async () => new Response(JSON.stringify({ instructions: [evilIx, validEarnIx] }), { status: 200 }),
+    });
+    await assert.rejects(
+      () =>
+        evilClient.fetchPrivateEarnDeposit({
+          assetMint: USDC_MINT,
+          shareMint: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+          amount: 10_000_000n,
+          minSharesOut: 9_900_000n,
+          ephemeralSigner: burner,
+        }),
+      /disallowed program|unsafe ATA/,
+      `JupiterLendPrivateClient MUST reject ${label}`,
+    );
+  }
+
+  const customEph = planEphemeralSignerDefi({
+    protocolName: "Any Custom Anchor Protocol",
+    targetProgramId: base58Encode(sha256Slices(new TextEncoder().encode("any-anchor-prog"))),
+    ephemeralSigner: burner,
+    inputMint: USDC_MINT,
+    outputMint: WSOL_MINT,
+    amountIn: 1_000_000n,
+    minOut: 1n,
+    instructions: dep.instructions,
+  });
+  assert.equal(customEph.executionLane, "ephemeral-signer");
+  assert.equal(customEph.expectedMinOutMetadata, 1n);
+});

@@ -1458,7 +1458,7 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   const seenSharedFlags = [];
   const mockSwapFetch = async (url, init) => {
     if (String(url).includes("/quote?")) {
-      return { ok: true, status: 200, async json() { return { outAmount: "1000", otherAmountThreshold: "990" }; } };
+      return { ok: true, status: 200, async json() { return { outAmount: "1000", otherAmountThreshold: "995" }; } };
     }
     const body = JSON.parse(init.body);
     seenSharedFlags.push(body.useSharedAccounts);
@@ -1466,7 +1466,13 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
       ok: true,
       status: 200,
       async json() {
-        return { swapInstruction: { programId: DEFAULT_PROGRAM_ID, accounts: [], data: bytesToBase64(new Uint8Array([1])) } };
+        return {
+          swapInstruction: {
+            programId: "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4",
+            accounts: [{ pubkey: ownerPubkey, isSigner: true, isWritable: false }],
+            data: bytesToBase64(new Uint8Array([1])),
+          },
+        };
       },
     };
   };

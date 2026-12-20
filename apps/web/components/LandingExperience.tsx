@@ -694,10 +694,12 @@ export function LandingExperience() {
               <h2>The trade is public. The new note is private.</h2>
               <p>
                 Audren is an unopinionated Solana primitive: route shielded funds through a temporary one-time escrow
-                into any compatible Solana protocol—DEX aggregators, yield vaults, lending markets, or custom programs—and
-                shield the proceeds (plus any partial fill) back into your pool. The app demonstrates live aggregator
-                swaps with Jupiter, while the SDK ships protocol-agnostic escrow builders plus additional aggregator and
-                Kamino vault templates. Spending Cards can also swap small amounts directly in one transaction.
+                into any compatible Solana protocol—DEX aggregators, lending markets, yield vaults, or custom programs—and
+                shield the proceeds (plus any partial fill) back into your pool. The live app and SDK demonstrate
+                multi-aggregator optionality (Jupiter live by default, selectable bloXroute public testing, plus Titan,
+                DFlow, OKX, Bedrock, or any custom adapter) alongside Kamino and Jupiter Lend SDK integration
+                examples—never locking you into a single venue. Spending Cards can also swap small amounts directly in
+                one transaction.
               </p>
             </div>
             <EscrowRail />

@@ -564,6 +564,18 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   assert.ok(router.deriveEscrowAuthority(0, nf0Bytes).address === vectors.pdas.escrow_auth_nf0.address);
   const kamino = new KaminoPrivateClient(pid);
   assert.equal(
+    kamino.planPrivateLendingSupply({
+      epoch: 0,
+      nf1: nf0Bytes,
+      reserveAddress: pid,
+      liquidityMint: WSOL_MINT,
+      collateralMint: WSOL_MINT,
+      amount: 1_000_000n,
+      minCollateralOut: 950_000n,
+    }).escrowAuthorityPda,
+    vectors.pdas.escrow_auth_nf0.address,
+  );
+  assert.equal(
     kamino.planPrivateVaultDeposit({
       epoch: 0,
       nf1: nf0Bytes,
@@ -572,8 +584,9 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
       shareMint: WSOL_MINT,
       amount: 1_000_000n,
       minSharesOut: 950_000n,
-    }).escrowAuthorityPda,
-    vectors.pdas.escrow_auth_nf0.address,
+      ephemeralSigner: pid,
+    }).authority,
+    pid,
   );
 
   // Verify IMT read-only helper

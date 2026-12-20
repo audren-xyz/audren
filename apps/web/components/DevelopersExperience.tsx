@@ -369,10 +369,13 @@ export function DevelopersExperience() {
                 <span className={s.cellIndex}>Outbound Escrow CPI (0x05 · 0x0D–0x0E · 0x12)</span>
                 <h3>Call Any Compatible Solana Program</h3>
                 <p className={s.cellLead}>
-                  Route shielded funds through a temporary one-time escrow into DEX aggregators, lending markets, yield
-                  vaults, or your own custom CPI contract with ~1.33M CU free on 2-step tickets and automatic
-                  partial-fill re-shielding. Includes a live Jupiter adapter (<code>AudrenSwapRouter</code>) plus
-                  templates for DFlow, OKX, Titan, Bedrock, bloXroute, and Kamino.
+                  Route shielded funds through a temporary one-time escrow into any DEX aggregator, lending market,
+                  yield vault, or custom CPI contract with ~1.33M CU free on 2-step tickets and automatic partial-fill
+                  re-shielding—or compose mutable-signer Anchor programs via a seed-derived disposable signer (noting
+                  that burner address, target program, token pair, amounts, and timing remain public on Solana). Ships
+                  executable adapters for Jupiter, bloXroute (Blox), Titan, DFlow, OKX, Bedrock, and custom routers
+                  (<code>AudrenSwapRouter</code>), plus Kamino (<code>KLend</code> direct CPI + <code>KVault</code>{" "}
+                  planning) and Jupiter Lend Earn SDK integration helpers.
                 </p>
               </article>
               <article className={s.ledgerCell}>

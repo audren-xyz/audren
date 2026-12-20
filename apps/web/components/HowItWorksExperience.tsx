@@ -166,10 +166,12 @@ export function HowItWorksExperience() {
               <p>
                 Audren routes funds through temporary one-time escrows into any compatible Solana program—DEX
                 aggregators, lending markets, yield vaults, or custom contracts—enforcing your minimum output before
-                shielding proceeds and any partial fill back into an unlinkable note. Jupiter is wired end-to-end as the
-                demonstrated live swap adapter, alongside optional SDK templates for DFlow, OKX, Titan, bloXroute, and
-                Kamino. The pool does not disclose which shielded note funded an action or owns the output; however,
-                exact amounts, token pairs, adjacent timing, and fee payers can still create side-channel correlation.
+                shielding proceeds and any partial fill back into an unlinkable note. The app runs live Mainnet swaps
+                (with Jupiter default, selectable bloXroute public testing, and plug-in keys for Titan, DFlow, or OKX),
+                while the SDK ships executable multi-aggregator adapters (Jupiter, bloXroute, Titan, DFlow, OKX,
+                Bedrock, or custom routers) plus Kamino and Jupiter Lend integration examples. The pool does not
+                disclose which shielded note funded an action or owns the output; however, exact amounts, token pairs,
+                adjacent timing, and fee payers can still create side-channel correlation.
               </p>
             </div>
             <EscrowRail />

@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.18.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.19.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,18 +8,18 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.18.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| TypeScript `@audren-xyz/sdk@1.19.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, DeFi escrow candidate & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, DeFi ticket candidates, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
 | Raw Solana + Codama/Anchor IDLs | **Zero-SDK Protocol Path** | Direct RPC + PDA derivation + wire encoding for any instruction (see Section 9; private spends require a compatible prover) |
 | Private DeFi Escrow (`0x05`, `0x0D`/`0x0E`, `0x12`) | **General Protocol Primitive** | Works with any escrow-compatible SPL/Token-2022 Solana program, aggregator, DEX, or vault (Native SOL wraps to WSOL) |
-| `AudrenSwapRouter` (TypeScript) | **Executable Integration (Jupiter) + Quote URL Builders** | Live route fetch & account normalization for Jupiter; quote URL builders for 6 venues (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`) |
-| `KaminoPrivateClient` (TypeScript) | **Planning Helper** | Deterministic deposit/escrow planning helper for vault integrations (pair with your target vault's instruction accounts) |
+| `AudrenSwapRouter` (TypeScript) | **Executable Multi-Aggregator Router** | Live executable quote + CPI instruction builders + `'auto'` parallel racing across **Jupiter**, **bloXroute (Blox)**, **Titan**, **DFlow**, **OKX** (WebCrypto HMAC-SHA256), **Bedrock**, and `customAdapters` |
+| `KaminoPrivateClient` & `JupiterLendPrivateClient` (TypeScript) | **Optional Lending / Yield Examples** | Kamino `KLend` 12-account Direct Escrow CPI (`depositReserveLiquidity` / `redeemReserveCollateral`), Kamino `KVault` & Jupiter Lend Earn (`USDC <-> jlUSDC`) Atomic Ephemeral Signer flows, plus generic `planArbitraryEscrowCpi` / `planEphemeralSignerDefi` |
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.18.0`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.19.0`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -149,7 +149,7 @@ Audren's outbound escrow CPI is **protocol-neutral** — your application choose
 - **`0x0D OpenDefiEscrow`** (TX 1: verifies ZK proof with `256 KiB` heap frame, locks ephemeral `audren_esca` PDA + `146 B` `DefiRecBundle` cold recovery)
 - **`0x0E SettleDefiEscrow`** (TX 2: executes your chosen router/program CPI with **`~1.33M CU` free** for up to `64` router accounts, re-shields swap output + any leftover input privately with zero dust — or call `mode=1` permissionlessly after `expirySlot` to refund unspent escrow balance back into your Vault).
 
-In TypeScript, `AudrenSwapRouter` provides a live executable route adapter for Jupiter alongside quote URL builders for 6 venues (`jupiter`, `dflow`, `okx`, `titan`, `bedrock`, `bloxroute`), and `KaminoPrivateClient` provides a vault planning helper (`planPrivateVaultDeposit`). In Rust, `audren-client` exposes the raw `0x05` / `0x0D` / `0x0E` instruction builders directly for any custom program.
+In TypeScript, `AudrenSwapRouter` provides executable CPI adapters, `'auto'` ranked executable fallback, and pre-prove `checkDefiSettlementTxFit` across **Jupiter**, **bloXroute (Blox)**, **Titan**, **DFlow**, **OKX** (WebCrypto HMAC-SHA256), **Bedrock**, and user-supplied `customAdapters`. For lending & yield optionality, `KaminoPrivateClient` provides exact 12-account `KLend` Direct Escrow CPI builders (`buildDirectEscrowSupply`, `buildDirectEscrowRedeem`, `buildRefreshReserveInstruction` — readonly `owner`) alongside `KVault` planning metadata (`instructionsBuilt: false`), and `JupiterLendPrivateClient` validates live Jupiter Lend Earn (`USDC <-> jlUSDC`) instructions for Audren's **2-Step Seed-Derived Disposable Signer** sweep (`0x04 SpendMasp` -> Step A protocol IX -> read exact live share balance -> Step B `[optional ixRegisterAssetVault + 0x03 DepositMasp(exact) + CloseAccount]`, also exposed generically via `planArbitraryEscrowCpi`, `deriveDefiBurnerSigner`, and `planEphemeralSignerDefi`; note that burner address, target program, token pair, amounts, and timing remain public on Solana). In Rust, `audren-client` exposes the raw `0x05` / `0x0D` / `0x0E` instruction builders directly for any custom program.
 
 ---
 

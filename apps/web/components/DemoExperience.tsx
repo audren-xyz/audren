@@ -28,6 +28,7 @@ import {
   ASSET_KIND,
   AudrenGatewayClient,
   AudrenLedgerState,
+  AudrenSwapRouter,
   AudrenWallet,
   CARD_FLAGS,
   CH_DIR_INIT_TO_RESP,
@@ -35,7 +36,6 @@ import {
   CT_PAGE_SIZE,
   CT_REC_HDR,
   ContactChannelBook,
-  JUPITER_CPI_EXCLUDED_DEXES,
   PAUSE_STATE,
   PqSpendingCard,
   SPEND_FLAGS,
@@ -59,6 +59,7 @@ import {
   bytesToHex,
   cardAtaPda,
   cardPda,
+  checkDefiSettlementTxFit,
   compileLegacyMessage,
   compileV1Message,
   computeCardConfigHash,
@@ -97,7 +98,6 @@ import {
   generateEd25519Signer,
   hashNoteU64,
   hashNullifier,
-  hashRouterSpec,
   hexToBytes,
   inspectBearerClaimLink,
   ixCardPay,
@@ -119,7 +119,6 @@ import {
   maspPoolPda,
   memoPagePda,
   normalizeInvRef,
-  normalizeRouterAccountsForHash,
   parseAssetVault,
   parseCardState,
   parseMintAccountData,
@@ -143,7 +142,6 @@ import {
   vaultAuthPda,
   verifyCardReclaimSig,
   verifyCardSig,
-  type AccountMeta,
   type AssetIdKb,
   type BearerClaimLinkInspection,
   type ContactChannel,
@@ -152,9 +150,11 @@ import {
   type GatewayEnsureAtaSpec,
   type GatewayInfo,
   type GatewayRelayResponse,
+  type NormalizedSwapQuote,
   type ProofSuiteId,
   type RecoveredNote,
   type SolanaInstruction,
+  type SwapQuoteCandidate,
 } from "@audren-xyz/sdk";
 import {
   advanceDirectBurnerPreBroadcast,
@@ -253,8 +253,64 @@ const INPUT_STYLE = {
   width: "100%",
 } as const;
 
-function base64ToBytes(b64: string): Uint8Array {
-  return Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+type WebSwapVenueId = "auto" | "jupiter" | "bloxroute" | "titan" | "dflow" | "okx";
+
+interface WebSwapProvidersAvailability {
+  jupiter: boolean;
+  bloxroute: boolean;
+  bloxrouteMode: "production" | "public-testing";
+  titan: boolean;
+  dflow: boolean;
+  okx: boolean;
+}
+
+const DEFAULT_WEB_SWAP_PROVIDERS: WebSwapProvidersAvailability = {
+  jupiter: true,
+  bloxroute: true,
+  bloxrouteMode: "public-testing",
+  titan: false,
+  dflow: false,
+  okx: false,
+};
+
+function venueLabel(venue: string, avail?: WebSwapProvidersAvailability): string {
+  if (venue === "auto") return "Auto (Best price)";
+  if (venue === "jupiter") return "Jupiter";
+  if (venue === "bloxroute") {
+    return avail?.bloxrouteMode === "production" ? "bloXroute (Blox)" : "bloXroute (public testing)";
+  }
+  if (venue === "titan") return "Titan";
+  if (venue === "dflow") return "DFlow";
+  if (venue === "okx") return "OKX";
+  return venue;
+}
+
+function activeAutoVenueNames(avail: WebSwapProvidersAvailability): string[] {
+  const names: string[] = [];
+  if (avail.jupiter) names.push("Jupiter");
+  if (avail.bloxroute && avail.bloxrouteMode === "production") names.push("bloXroute");
+  if (avail.titan) names.push("Titan");
+  if (avail.dflow) names.push("DFlow");
+  if (avail.okx) names.push("OKX");
+  return names;
+}
+
+function buildWebSwapRouter(avail: WebSwapProvidersAvailability, allowBloxPublicTesting = false): AudrenSwapRouter {
+  const enableBlox = avail.bloxroute && (avail.bloxrouteMode === "production" || allowBloxPublicTesting);
+  return new AudrenSwapRouter(AUDREN.programId, {
+    jupiter: { apiUrl: "/api/jupiter" },
+    ...(enableBlox
+      ? {
+          bloxroute: {
+            apiUrl: "/api/bloxroute",
+            usePublicTestingEndpoint: avail.bloxrouteMode !== "production",
+          },
+        }
+      : {}),
+    ...(avail.titan ? { titan: { apiUrl: "/api/titan" } } : {}),
+    ...(avail.dflow ? { dflow: { apiUrl: "/api/dflow" } } : {}),
+    ...(avail.okx ? { okx: { apiUrl: "/api/okx" } } : {}),
+  });
 }
 
 function currentTimestampMs(): number {
@@ -588,8 +644,10 @@ export function DemoExperience() {
   const [selectedDiscoveredCard, setSelectedDiscoveredCard] = useState<DiscoveredSpendingCard | null>(null);
   const [cardDiscoveryWarnings, setCardDiscoveryWarnings] = useState<string[]>([]);
 
-  // Private DeFi State (Swap + Vaults/Custom Program Preview + Multi-Ticket Recovery Journal)
+  // Private DeFi State (Multi-Aggregator Swap + Yield/Lending + Custom Program + Multi-Ticket Recovery Journal)
   const [defiSubView, setDefiSubView] = useState<"swap" | "vaults" | "custom">("swap");
+  const [swapVenue, setSwapVenue] = useState<WebSwapVenueId>("auto");
+  const [swapProviders, setSwapProviders] = useState<WebSwapProvidersAvailability>(DEFAULT_WEB_SWAP_PROVIDERS);
   const [swapOutAssetKey, setSwapOutAssetKey] = useState<string>("");
   const [swapAmount, setSwapAmount] = useState("");
   const [swapSlippageBps, setSwapSlippageBps] = useState("100");
@@ -600,6 +658,9 @@ export function DemoExperience() {
     setSwapQuote(null);
   }
   const [swapQuote, setSwapQuote] = useState<{
+    requestedVenue: WebSwapVenueId;
+    provider: string;
+    candidates: SwapQuoteCandidate[];
     inAssetKey: string;
     inMint: string;
     outAssetKey: string;
@@ -613,7 +674,7 @@ export function DemoExperience() {
     outT22Fee: bigint;
     minOut: bigint;
     priceImpactPct: string;
-    rawQuote: Record<string, unknown>;
+    normalizedQuote: NormalizedSwapQuote;
   } | null>(null);
   const [quotingSwap, setQuotingSwap] = useState(false);
   const [pendingDefiTickets, setPendingDefiTickets] = useState<PendingDefiTicketRecord[]>([]);
@@ -4817,7 +4878,33 @@ export function DemoExperience() {
     return val;
   }
 
-  async function handleQuoteJupiterSwap() {
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/swap/providers")
+      .then((r) => (r.ok ? r.json() : null))
+      .then(
+        (data: { providers?: Partial<WebSwapProvidersAvailability>; bloxrouteMode?: "production" | "public-testing" } | null) => {
+          if (!cancelled && data?.providers) {
+            setSwapProviders({
+              jupiter: data.providers.jupiter !== false,
+              bloxroute: data.providers.bloxroute !== false,
+              bloxrouteMode: data.bloxrouteMode === "production" ? "production" : "public-testing",
+              titan: Boolean(data.providers.titan),
+              dflow: Boolean(data.providers.dflow),
+              okx: Boolean(data.providers.okx),
+            });
+          }
+        },
+      )
+      .catch(() => {
+        // Default Jupiter + bloXroute remain active
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleQuotePrivateSwap() {
     if (!activeAsset) return;
     if (cluster === "devnet") {
       setOpError("Live aggregator liquidity quoting runs on Solana Mainnet. Switch to Mainnet or use the SDK/LiteSVM mock router for Devnet testing.");
@@ -4835,6 +4922,7 @@ export function DemoExperience() {
       return;
     }
     const reqSeq = ++swapQuoteSeqRef.current;
+    const snapVenue = swapVenue;
     const snapInKey = activeAsset.assetKey;
     const snapInMint = activeAsset.mint;
     const snapOutKey = dstAsset.assetKey;
@@ -4845,7 +4933,7 @@ export function DemoExperience() {
     try {
       const inAmount = parseStrictWebAmount(swapAmount, activeAsset.decimals);
       if (inAmount <= 0n) throw new Error("Enter a swap amount greater than 0.");
-      // M12 + Pass-3: Refresh live Token-2022 mint & epoch whenever either swap asset is Token-2022 so scheduled epoch fee changes never misprice escrow input or re-shielding output!
+      // Refresh live Token-2022 mint & epoch whenever either swap asset is Token-2022 so scheduled epoch fee changes never misprice escrow input or re-shielding output.
       const resolveLiveT22Fee = async (asset: typeof activeAsset): Promise<{ bps: number; max: bigint }> => {
         if (!asset.isToken2022) return { bps: 0, max: 0n };
         let bps = asset.transferFeeBps ?? 0;
@@ -4885,44 +4973,26 @@ export function DemoExperience() {
       const netEscrowIn = inAmount > t22InFee ? inAmount - t22InFee : 0n;
       if (netEscrowIn <= 0n) throw new Error("Swap amount is too small after Token-2022 transfer fee.");
       const slip = parseStrictSlippageBps(swapSlippageBps);
-      // M6: Exclude CPI-incompatible DEX venues identically to SDK AudrenSwapRouter!
-      // Allow compact 1-hop or 2-hop routes (<=28 unique accounts) so non-SOL/USDC pairs like JUP -> Bonk quote cleanly without a 400 fallback probe.
-      const excluded = encodeURIComponent(JUPITER_CPI_EXCLUDED_DEXES.join(","));
-      const url = `/api/jupiter/quote?inputMint=${encodeURIComponent(snapInMint)}&outputMint=${encodeURIComponent(dstMint)}&amount=${netEscrowIn.toString()}&slippageBps=${slip}&onlyDirectRoutes=false&maxAccounts=28&excludeDexes=${excluded}`;
-      const resp = await fetch(url);
-      if (!resp.ok) {
-        let detail = `HTTP ${resp.status}`;
-        try {
-          const errJson = (await resp.json()) as { error?: string; message?: string };
-          if (errJson.error || errJson.message) detail = errJson.error ?? errJson.message ?? detail;
-        } catch {
-          // keep HTTP status
-        }
-        throw new Error(`No escrow-compatible liquidity route found for this pair (${detail}).`);
-      }
-      const data = (await resp.json()) as {
-        inputMint?: string;
-        outputMint?: string;
-        inAmount?: string;
-        outAmount?: string;
-        otherAmountThreshold?: string;
-        swapMode?: string;
-        priceImpactPct?: string;
-      };
-      if (!data.outAmount) throw new Error("No escrow-compatible liquidity route found for this pair.");
-      // M8: Cross-check returned quote fields against requested mints, amount, mode, and slippage floor!
-      if (data.inputMint && data.inputMint !== snapInMint) throw new Error("Quote input mint mismatch.");
-      if (data.outputMint && data.outputMint !== dstMint) throw new Error("Quote output mint mismatch.");
-      if (data.inAmount && BigInt(data.inAmount) !== netEscrowIn) throw new Error("Quote input amount mismatch.");
-      if (data.swapMode && data.swapMode !== "ExactIn") throw new Error(`Unexpected quote swapMode: ${data.swapMode}`);
-      const quotedOut = BigInt(data.outAmount);
-      const quotedMinOut = BigInt(data.otherAmountThreshold ?? data.outAmount);
+      const router = buildWebSwapRouter(swapProviders, snapVenue === "bloxroute");
+      // Fresh random preview authority so quote previews never leak the connected wallet's pubkey!
+      const previewAuthority = generateEd25519Signer().signer.publicKey;
+      const { winner, candidates } = await router.quote({
+        provider: snapVenue,
+        inputMint: snapInMint,
+        outputMint: dstMint,
+        amount: netEscrowIn,
+        slippageBps: slip,
+        userAuthority: previewAuthority,
+        maxAccounts: 28,
+      });
+      const quotedOut = winner.outAmount;
+      const quotedMinOut = winner.minOut;
       const minExpectedBySlip = (quotedOut * BigInt(10_000 - slip)) / 10_000n;
-      if (quotedOut <= 0n || quotedMinOut <= 0n || quotedMinOut + 1n < minExpectedBySlip) {
+      if (quotedOut <= 0n || quotedMinOut <= 0n || quotedMinOut < minExpectedBySlip) {
         throw new Error("Aggregator quote minimum output violates requested slippage bound.");
       }
-      // Pass-3 Neon M5 / Astra M: Subtract output Token-2022 re-shielding transfer fee (escrow_dst_ata -> dst_vault_ata)
-      // because 0x0E SettleDefiEscrow checks net_credit < min_out after the final Token-2022 transfer!
+      // Subtract output Token-2022 re-shielding transfer fee (escrow_dst_ata -> dst_vault_ata)
+      // because 0x0E SettleDefiEscrow checks net_credit < min_out after the final Token-2022 transfer.
       const outT22Fee =
         outT22Params.bps > 0 ? computeToken2022TransferFee(quotedOut, outT22Params.bps, outT22Params.max) : 0n;
       const minOutT22Fee =
@@ -4934,6 +5004,9 @@ export function DemoExperience() {
       }
       if (reqSeq !== swapQuoteSeqRef.current) return;
       setSwapQuote({
+        requestedVenue: snapVenue,
+        provider: winner.provider,
+        candidates,
         inAssetKey: snapInKey,
         inMint: snapInMint,
         outAssetKey: snapOutKey,
@@ -4946,8 +5019,8 @@ export function DemoExperience() {
         grossOutAmount: quotedOut,
         outT22Fee,
         minOut: netMinOut,
-        priceImpactPct: data.priceImpactPct ?? "0",
-        rawQuote: data as Record<string, unknown>,
+        priceImpactPct: winner.priceImpactPct,
+        normalizedQuote: winner,
       });
     } catch (e) {
       if (reqSeq === swapQuoteSeqRef.current) {
@@ -4977,6 +5050,7 @@ export function DemoExperience() {
       const curInAmount = parseStrictWebAmount(swapAmount, activeAsset.decimals);
       const curSlip = parseStrictSlippageBps(swapSlippageBps);
       if (
+        swapQuote.requestedVenue !== swapVenue ||
         swapQuote.inAmount !== curInAmount ||
         swapQuote.inAssetKey !== activeAsset.assetKey ||
         swapQuote.outAssetKey !== dstAsset.assetKey ||
@@ -4984,7 +5058,7 @@ export function DemoExperience() {
         swapQuote.slippageBps !== curSlip
       ) {
         setSwapQuote(null);
-        throw new Error("Swap amount, pair, cluster, or slippage changed after quoting — fetch a fresh quote first.");
+        throw new Error("Swap venue, amount, pair, cluster, or slippage changed after quoting — fetch a fresh quote first.");
       }
       // Pass-4 Astra #3: Re-verify live Token-2022 transfer-fee parameters on-chain right before execution
       // so an epoch rollover between quoting and clicking Execute cannot mismatch escrow input or minOut!
@@ -5008,11 +5082,13 @@ export function DemoExperience() {
         }
         return { bps: parsedLive.transferFeeBps ?? 0, max: parsedLive.transferFeeMax ?? 0n };
       };
+      let liveOutT22 = { bps: 0, max: 0n };
       if (activeAsset.isToken2022 || dstAsset.isToken2022) {
-        const [liveInT22, liveOutT22] = await Promise.all([
+        const [liveInT22, resolvedOutT22] = await Promise.all([
           checkLiveT22Fee(activeAsset),
           checkLiveT22Fee(dstAsset),
         ]);
+        liveOutT22 = resolvedOutT22;
         const liveInFee =
           liveInT22.bps > 0 ? computeToken2022TransferFee(swapQuote.inAmount, liveInT22.bps, liveInT22.max) : 0n;
         const liveOutFee =
@@ -5042,75 +5118,97 @@ export function DemoExperience() {
       const escSrcAta = associatedTokenAddress(escAuth, activeAsset.mint, activeAsset.tokenProgram).address;
       const escDstAta = associatedTokenAddress(escAuth, dstAsset.mint, dstAsset.tokenProgram).address;
 
-      // Fetch real aggregator swap instructions targeting `escAuth`!
-      // Use Jupiter's shared intermediate accounts for classic SPL pairs so multi-hop swaps (e.g. JUP -> SOL -> Bonk)
-      // need zero intermediate escrow ATAs (and zero stranded rent); Token-2022 pairs keep `useSharedAccounts: false`.
-      const useShared = !activeAsset.isToken2022 && !dstAsset.isToken2022;
-      const swResp = await fetch("/api/jupiter/swap-instructions", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          quoteResponse: swapQuote.rawQuote,
-          userPublicKey: escAuth,
-          wrapAndUnwrapSol: false,
-          useSharedAccounts: useShared,
-          dynamicComputeUnitLimit: false,
-        }),
-      });
-      if (!swResp.ok) throw new Error(`Aggregator swap-instructions failed (HTTP ${swResp.status})`);
-      const swData = (await swResp.json()) as {
-        setupInstructions?: Array<{
-          programId: string;
-          accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-          data: string;
-        }>;
-        swapInstruction?: {
-          programId: string;
-          accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-          data: string;
-        };
-      };
-      if (!swData.swapInstruction) throw new Error("Aggregator did not return a direct swapInstruction.");
-      const nonAtaSetup = (swData.setupInstructions ?? []).filter(
-        (ix) =>
-          ix.programId !== "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
-          ix.programId !== "ComputeBudget111111111111111111111111111111",
-      );
-      if (nonAtaSetup.length > 0) {
-        throw new Error("Aggregator route requires unsupported extra setup instructions outside escrow CPI. Try a different pair or amount.");
-      }
-      // Capture any intermediate escrow ATA setup instructions (e.g. multi-hop Token-2022 swaps when useSharedAccounts=false)
-      // excluding escSrcAta / escDstAta (which Audren creates natively), so preIxs initializes them before 0x0E SettleDefiEscrow.
-      const extraAtaSetups = (swData.setupInstructions ?? []).filter(
-        (ix) =>
-          ix.programId === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
-          ix.accounts.length >= 6 &&
-          ix.accounts[1]?.pubkey !== escSrcAta &&
-          ix.accounts[1]?.pubkey !== escDstAta,
-      );
-      const routerProg = swData.swapInstruction.programId;
-      // M8: Pin the Jupiter v6 aggregator program ID so an upstream proxy anomaly cannot redirect escrow CPI!
-      if (routerProg !== "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4") {
-        throw new Error(`Unexpected aggregator program ID ${routerProg} — expected Jupiter v6.`);
-      }
-      const routerIxData = base64ToBytes(swData.swapInstruction.data);
-      const rawRouterAccs: AccountMeta[] = swData.swapInstruction.accounts.map((a) => ({
-        pubkey: a.pubkey,
-        isSigner: false,
-        isWritable: a.pubkey === escAuth ? false : a.isWritable,
-      }));
-      if (rawRouterAccs.length > 64) {
-        throw new Error(`Route uses ${rawRouterAccs.length} accounts (exceeds 64-account escrow limit). Try a simpler pair or lower maxAccounts.`);
-      }
-      // H-3: Normalize router accounts with outer writable pubkeys (escrow ATAs + Token-2022 mints) so
-      // 0x0E SettleDefiEscrow's router_accs_hash matches Solana's outer-tx writability promotion (prevents ERR_ESCROW_FIREWALL 7125)!
+      // Build executable CPI instructions targeting the exact derived `escAuth` via the selected aggregator.
       const outerWritablePubkeys = new Set<string>([escSrcAta, escDstAta]);
       if (activeAsset.isToken2022) outerWritablePubkeys.add(activeAsset.mint);
       if (dstAsset.isToken2022) outerWritablePubkeys.add(dstAsset.mint);
-      const routerAccs = normalizeRouterAccountsForHash(rawRouterAccs, { outerWritablePubkeys }).map((a) =>
-        a.pubkey === escAuth ? { ...a, isWritable: false } : a,
-      );
-      const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, routerAccs);
+      const router = buildWebSwapRouter(swapProviders, swapQuote.provider === "bloxroute");
+      const providerMeta = router.listProviders().find((p) => p.id === swapQuote.provider);
+      const netEscrowIn = swapQuote.inAmount > swapQuote.inT22Fee ? swapQuote.inAmount - swapQuote.inT22Fee : 0n;
+      let routePlan;
+      if (providerMeta?.capabilities.quoteRequiresUserPubkey) {
+        // Quote-time-authority venues (bloXroute, Titan, OKX) bind `escAuth` when fetching instructions.
+        const fresh = await router.planPrivateSwap({
+          epoch: 0,
+          nf1,
+          provider: swapQuote.provider,
+          inputMint: activeAsset.mint,
+          outputMint: dstAsset.mint,
+          amount: netEscrowIn,
+          slippageBps: swapQuote.slippageBps,
+          maxAccounts: 28,
+          inputTokenProgram: activeAsset.tokenProgram,
+          outputTokenProgram: dstAsset.tokenProgram,
+          outerWritablePubkeys,
+          requireNoIntermediateEscrowAtas: true,
+          verifySettlementTxFit: true,
+        });
+        // Exact ceiling/cap Token-2022 output re-shield fee check (no proportional scaling or +1n drift!).
+        const refreshedOutFee =
+          liveOutT22.bps > 0 ? computeToken2022TransferFee(fresh.plan.minOut, liveOutT22.bps, liveOutT22.max) : 0n;
+        const refreshedNetMin = fresh.plan.minOut > refreshedOutFee ? fresh.plan.minOut - refreshedOutFee : 0n;
+        if (refreshedNetMin < swapQuote.minOut) {
+          setSwapQuote(null);
+          throw new Error("Market price moved below your quoted minimum output while preparing escrow — fetch a fresh quote.");
+        }
+        routePlan = fresh.plan;
+      } else {
+        routePlan = await router.swapInstructions({
+          quote: swapQuote.normalizedQuote,
+          userAuthority: escAuth,
+          inputTokenProgram: activeAsset.tokenProgram,
+          outputTokenProgram: dstAsset.tokenProgram,
+          useSharedAccounts: !activeAsset.isToken2022 && !dstAsset.isToken2022,
+          outerWritablePubkeys,
+          requireNoIntermediateEscrowAtas: true,
+        });
+      }
+
+      // Reject ANY route requiring unclosable extra/intermediate escrow ATAs or non-ComputeBudget setup instructions
+      // BEFORE funding the disposable signer or generating a ZK proof!
+      const unexpectedSetup = routePlan.setupInstructions.filter((ix) => {
+        if (ix.programId === "ComputeBudget111111111111111111111111111111") return false;
+        if (
+          ix.programId === "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL" &&
+          ix.keys.length >= 6 &&
+          ix.keys[2]?.pubkey === escAuth &&
+          (ix.keys[1]?.pubkey === escSrcAta || ix.keys[1]?.pubkey === escDstAta)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      if (unexpectedSetup.length > 0 || routePlan.intermediateEscrowAtas.length > 0) {
+        throw new Error(
+          "This route requires extra unclosable intermediate escrow accounts outside Audren's automatic cleanup. Try a direct pair or another aggregator.",
+        );
+      }
+
+      // Pre-flight worst-case Solana Tx v1 settlement fit check (including page rollover!) BEFORE funding or proving!
+      const settleFit = checkDefiSettlementTxFit({
+        audrenProgramId: AUDREN.programId,
+        epoch: 0,
+        payer: generateEd25519Signer().signer.publicKey,
+        nf1,
+        srcMint: activeAsset.mint,
+        srcTokProg: activeAsset.tokenProgram,
+        dstMint: dstAsset.mint,
+        dstTokProg: dstAsset.tokenProgram,
+        routerProg: routePlan.routerProgramId,
+        routerAccs: routePlan.remainingAccounts,
+        routerIxData: routePlan.routerIxData,
+      });
+      if (!settleFit.ok) {
+        throw new Error(
+          `Route exceeds Solana's single-transaction settlement ceiling (${settleFit.error ?? "too many accounts or bytes"}). Try another aggregator or pair.`,
+        );
+      }
+
+      const routerProg = routePlan.routerProgramId;
+      const routerIxData = routePlan.routerIxData;
+      const routerAccs = routePlan.remainingAccounts;
+      const routerIxHash = routePlan.routerIxHash;
+      const routerAccsHash = routePlan.routerAccsHash;
 
       // H-3 / H8 / H5: Probe destination AssetVault + 0x0D change LeafPage/MemoPage BEFORE requesting burner SOL advance!
       const dstVaultAddr = assetVaultPda(AUDREN.programId, 0, dstAsset.assetId).address;
@@ -5312,17 +5410,6 @@ export function DemoExperience() {
             }
             if (needsRollover && !mp2Info) {
               preIxs.push(ixInitCompactMemoPage({ programId: AUDREN.programId, payer: burnerPayer, epoch: 0, pageId: mp1Id + 1 }));
-            }
-            for (const setupIx of extraAtaSetups) {
-              preIxs.push({
-                programId: setupIx.programId,
-                keys: setupIx.accounts.map((a, idx) =>
-                  idx === 0
-                    ? { pubkey: burnerPayer, isSigner: true, isWritable: true }
-                    : { pubkey: a.pubkey, isSigner: false, isWritable: a.isWritable },
-                ),
-                data: base64ToBytes(setupIx.data),
-              });
             }
             const settleIx = ixSettleDefiEscrow({
               programId: AUDREN.programId,
@@ -7866,7 +7953,7 @@ export function DemoExperience() {
                       {(
                         [
                           ["swap", "Swap (Live · Mainnet)"],
-                          ["vaults", "Deposit & receive shares"],
+                          ["vaults", "Yield & lending (SDK)"],
                           ["custom", "Custom Solana program"],
                         ] as const
                       ).map(([subId, subLabel]) => (
@@ -7885,8 +7972,15 @@ export function DemoExperience() {
                     {defiSubView === "swap" ? (
                       <>
                         <div style={{ fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
-                          Routes shielded <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> through a one-time escrow into an external Solana aggregator{" "}
-                          <strong style={{ color: "var(--ink)" }}>(demonstrated live with Jupiter on Mainnet)</strong> and re-shields the output—plus any partial fill—back into an unlinkable private note.
+                          Routes shielded <strong style={{ color: "var(--ink)" }}>{activeAsset.symbol}</strong> through a one-time escrow into your chosen Solana aggregator{" "}
+                          <strong style={{ color: "var(--ink)" }}>
+                            (Auto routes across {activeAutoVenueNames(swapProviders).join(", ")}
+                            {swapProviders.bloxroute && swapProviders.bloxrouteMode !== "production"
+                              ? "; bloXroute public-testing endpoint selectable manually"
+                              : ""}
+                            ; all 6 adapters &amp; custom routers available via SDK)
+                          </strong>{" "}
+                          and re-shields the output—plus any partial fill—back into a private note.
                         </div>
                         <div style={{ fontSize: 12.5, color: "var(--muted)", padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", lineHeight: 1.5 }}>
                           <strong>Cost &amp; visibility:</strong> Your wallet temporarily advances <code>0.095 SOL</code> (<code>0.125 SOL</code> when one-time destination vault or page setup is required) for a disposable signer—unused SOL and temporary buffer rent return automatically. Trade pair, amount, escrow address, and timing are public on Solana while funding note and output ownership stay hidden.
@@ -7969,30 +8063,60 @@ export function DemoExperience() {
                             </select>
                           </label>
                         </div>
-                        <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5, maxWidth: 190 }}>
-                          <span style={{ color: "var(--muted)" }}>Max slippage (10–5000 bps)</span>
-                          <input
-                            name="swapSlippageBps"
-                            type="number"
-                            min={10}
-                            max={5000}
-                            value={swapSlippageBps}
-                            onChange={(e) => {
-                              invalidateSwapQuote();
-                              setSwapSlippageBps(e.target.value);
-                            }}
-                            style={INPUT_STYLE}
-                          />
-                        </label>
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 190px), 1fr))", gap: 10 }}>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+                            <span style={{ color: "var(--muted)" }}>Aggregator (optionality demo)</span>
+                            <select
+                              name="swapVenue"
+                              value={swapVenue}
+                              onChange={(e) => {
+                                invalidateSwapQuote();
+                                setSwapVenue(e.target.value as WebSwapVenueId);
+                              }}
+                              style={{ ...INPUT_STYLE, fontSize: 13 }}
+                            >
+                              <option value="auto">Auto (Best price)</option>
+                              <option value="jupiter">Jupiter</option>
+                              <option value="bloxroute">
+                                {swapProviders.bloxrouteMode === "production" ? "bloXroute (Blox)" : "bloXroute (public testing)"}
+                              </option>
+                              <option value="titan" disabled={!swapProviders.titan}>
+                                {swapProviders.titan ? "Titan" : "Titan (SDK / self-hosted key)"}
+                              </option>
+                              <option value="dflow" disabled={!swapProviders.dflow}>
+                                {swapProviders.dflow ? "DFlow" : "DFlow (SDK / self-hosted key)"}
+                              </option>
+                              <option value="okx" disabled={!swapProviders.okx}>
+                                {swapProviders.okx ? "OKX" : "OKX (SDK / self-hosted key)"}
+                              </option>
+                            </select>
+                          </label>
+                          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+                            <span style={{ color: "var(--muted)" }}>Max slippage (10–5000 bps)</span>
+                            <input
+                              name="swapSlippageBps"
+                              type="number"
+                              min={10}
+                              max={5000}
+                              value={swapSlippageBps}
+                              onChange={(e) => {
+                                invalidateSwapQuote();
+                                setSwapSlippageBps(e.target.value);
+                              }}
+                              style={INPUT_STYLE}
+                            />
+                          </label>
+                        </div>
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                           <button
                             type="button"
                             className="btn-secondary"
                             disabled={quotingSwap || cluster === "devnet" || !swapAmount.trim() || !swapOutAssetKey || activeAsset.isNativeSol}
-                            onClick={handleQuoteJupiterSwap}
+                            onClick={handleQuotePrivateSwap}
                             style={{ padding: "10px 14px", fontSize: 13.5 }}
                           >
-                            {quotingSwap ? <Loader2 size={13} className="animate-spin" /> : <ArrowLeftRight size={13} />} Get live quote (Jupiter)
+                            {quotingSwap ? <Loader2 size={13} className="animate-spin" /> : <ArrowLeftRight size={13} />}{" "}
+                            Get live quote ({venueLabel(swapVenue, swapProviders)})
                           </button>
                           <button
                             type="button"
@@ -8039,7 +8163,11 @@ export function DemoExperience() {
                               {swapOutAsset
                                 ? `${formatCompactBalance(swapQuote.minOut, swapOutAsset.decimals, 6)} ${swapOutAsset.symbol}`
                                 : swapQuote.minOut.toString()}{" "}
-                              · Route: Jupiter (Mainnet) · Impact:{" "}
+                              · Route: {venueLabel(swapQuote.provider, swapProviders)} (Mainnet
+                              {swapQuote.requestedVenue === "auto" && swapQuote.candidates.filter((c) => c.outAmount).length > 1
+                                ? ` · best of ${swapQuote.candidates.filter((c) => c.outAmount).length} live quotes`
+                                : ""}
+                              ) · Impact:{" "}
                               {Number.isFinite(Number(swapQuote.priceImpactPct))
                                 ? `${Number(swapQuote.priceImpactPct).toFixed(4).replace(/\.?0+$/, "") || "0"}%`
                                 : `${swapQuote.priceImpactPct}%`}
@@ -8049,19 +8177,29 @@ export function DemoExperience() {
                       </>
                     ) : defiSubView === "vaults" ? (
                       <div style={{ padding: 16, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", display: "flex", flexDirection: "column", gap: 10, fontSize: 13, lineHeight: 1.55 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                          <strong>Deposit &amp; receive yield shares privately</strong>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong>Private lending &amp; yield vaults (protocol-neutral)</strong>
                           <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, padding: "2px 8px", borderRadius: 3, border: "1px solid var(--rule)", background: "var(--sheet)" }}>
-                            Integration example
+                            Integration examples (SDK)
                           </span>
                         </div>
                         <p style={{ margin: 0, color: "var(--ink-secondary)" }}>
-                          Any compatible Solana vault or lending protocol that takes an SPL input token and mints a receipt/share token back to the caller can run through Audren&apos;s one-time escrow (<code>0x0D OpenDefiEscrow</code> → <code>0x0E SettleDefiEscrow</code>), shielding the resulting share token straight back into your private Vault with ~1.33M CU free.
+                          Audren never locks you into one lending protocol. Any Solana lending market or yield vault that accepts an SPL asset and mints a receipt/share token integrates via one of two permissionless patterns:
                         </p>
-                        <p style={{ margin: 0, color: "var(--muted)", fontSize: 12.5 }}>
-                          In TypeScript, <code>KaminoPrivateClient</code> ships as a planning helper alongside generic escrow builders; full vault execution wires your chosen vault&apos;s deposit accounts into <code>ixSettleDefiEscrow</code>.
-                        </p>
-                        <div>
+                        <ul style={{ margin: 0, paddingLeft: 18, color: "var(--ink-secondary)", display: "flex", flexDirection: "column", gap: 5 }}>
+                          <li>
+                            <strong>Kamino Lending (<code>KLend</code>) &amp; readonly-authority markets — Direct Escrow CPI (<code>0x0D</code> → <code>0x0E</code>):</strong>{" "}
+                            <code>KaminoPrivateClient</code> builds the exact 12-account <code>KLend</code> supply/redeem instruction plus permissionless <code>refreshReserve</code> targeting Audren&apos;s one-time escrow PDA (~1.33M CU free) and shields cTokens back into your Vault.
+                          </li>
+                          <li>
+                            <strong>Jupiter Lend Earn (<code>jlUSDC</code> / <code>jlWSOL</code>) &amp; Kamino Vaults (<code>KVault</code>) — Seed-derived 2-step disposable signer (<code>0x04</code> → protocol → sweep <code>0x03</code>):</strong>{" "}
+                            Protocols whose Anchor IDL requires a mutable signer run via a seed-derived disposable signer (<code>deriveDefiBurnerSigner</code> + <code>JupiterLendPrivateClient</code> / <code>KaminoPrivateClient</code> planning metadata / generic <code>planEphemeralSignerDefi</code>), read the exact live share balance after Step A, and sweep 100% into <code>0x03 DepositMasp</code> + <code>CloseAccount</code> in Step B. Burner address, target program, token pair, amounts, and timing are public on Solana while funding note and output ownership stay shielded.
+                          </li>
+                        </ul>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
+                            Run Kamino &amp; Jupiter Lend SDK examples <ArrowUpRight size={13} />
+                          </a>
                           <Link href="/developers/" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
                             View Escrow CPI developer guide <ArrowUpRight size={13} />
                           </Link>

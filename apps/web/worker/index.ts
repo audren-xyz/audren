@@ -4,6 +4,16 @@ export interface Env {
   DEVNET_RPC_URL?: string;
   JUPITER_API_URL?: string;
   JUPITER_API_KEY?: string;
+  BLOXROUTE_API_URL?: string;
+  BLOXROUTE_AUTH_HEADER?: string;
+  TITAN_API_URL?: string;
+  TITAN_API_KEY?: string;
+  DFLOW_API_URL?: string;
+  DFLOW_API_KEY?: string;
+  OKX_API_URL?: string;
+  OKX_API_KEY?: string;
+  OKX_SECRET_KEY?: string;
+  OKX_PASSPHRASE?: string;
 }
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -22,6 +32,93 @@ function isSameOriginApiRequest(request: Request): boolean {
   const fetchSite = request.headers.get("sec-fetch-site");
   if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "none") return false;
   return true;
+}
+
+/**
+ * Stricter browser same-origin guard for credentialed/aggregator proxy endpoints:
+ * rejects bare non-browser clients (e.g. `curl` with neither `Origin` nor `Sec-Fetch-Site`)
+ * so server-side API keys and HMAC signing cannot be abused by third-party scripts.
+ */
+function isStrictSameOriginBrowserRequest(request: Request): boolean {
+  const reqOrigin = new URL(request.url).origin;
+  const originHeader = request.headers.get("origin");
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (originHeader && originHeader !== reqOrigin) return false;
+  if (fetchSite && fetchSite !== "same-origin") return false;
+  return originHeader === reqOrigin || fetchSite === "same-origin";
+}
+
+const JUPITER_QUERY_PARAMS = new Set([
+  "inputMint",
+  "outputMint",
+  "amount",
+  "slippageBps",
+  "onlyDirectRoutes",
+  "maxAccounts",
+  "excludeDexes",
+  "platformFeeBps",
+  "swapMode",
+]);
+const BLOXROUTE_QUERY_PARAMS = new Set([
+  "inputMint",
+  "outputMint",
+  "amount",
+  "payer",
+  "slippageBps",
+  "wrapUnwrapSol",
+  "maxAccounts",
+  "excludeDexes",
+  "forJitoBundle",
+  "platformFeeBps",
+  "platformFeeMode",
+  "platformFeeAccount",
+]);
+const TITAN_QUERY_PARAMS = new Set([
+  "inputMint",
+  "outputMint",
+  "amount",
+  "slippageBps",
+  "userPublicKey",
+  "outputWsol",
+  "accountsLimitTotal",
+  "excludeDexes",
+  "onlyDirectRoutes",
+  "feeBps",
+  "feeAccount",
+]);
+const DFLOW_QUERY_PARAMS = new Set([
+  "inputMint",
+  "outputMint",
+  "amount",
+  "slippageBps",
+  "transactionVersion",
+  "excludeDexes",
+  "onlyDirectRoutes",
+  "maxRouteLength",
+  "platformFeeBps",
+]);
+const OKX_QUERY_PARAMS = new Set([
+  "chainIndex",
+  "amount",
+  "fromTokenAddress",
+  "toTokenAddress",
+  "slippagePercent",
+  "userWalletAddress",
+  "swapMode",
+  "directRoute",
+  "feePercent",
+  "toTokenReferrerWalletAddress",
+]);
+
+function validateAndFilterQuery(url: URL, allowed: ReadonlySet<string>): { ok: true; search: string } | { ok: false; badKey: string } {
+  const clean = new URLSearchParams();
+  for (const [k, v] of url.searchParams.entries()) {
+    if (!allowed.has(k)) return { ok: false, badKey: k };
+    if (v.length > 512) return { ok: false, badKey: k };
+    clean.append(k, v);
+  }
+  const qs = clean.toString();
+  return { ok: true, search: qs ? `?${qs}` : "" };
 }
 
 const ALLOWED_RPC_METHODS = new Set([
@@ -129,6 +226,39 @@ function jsonError(message: string, status: number): Response {
   });
 }
 
+function jsonOk(body: unknown, cacheControl = "no-store"): Response {
+  return new Response(JSON.stringify(body), {
+    status: 200,
+    headers: {
+      "content-type": "application/json",
+      "cache-control": cacheControl,
+      ...SECURITY_HEADERS,
+    },
+  });
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let s = "";
+  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]!);
+  return btoa(s);
+}
+
+async function proxyUpstream(url: string, init: RequestInit): Promise<Response> {
+  const upstream = await fetch(url, { ...init, redirect: "manual" });
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel?.().catch(() => {});
+    return jsonError(`Upstream returned unexpected redirect (${upstream.status})`, 502);
+  }
+  return new Response(upstream.body, {
+    status: upstream.status,
+    headers: {
+      "content-type": "application/json",
+      "cache-control": "no-store",
+      ...SECURITY_HEADERS,
+    },
+  });
+}
+
 async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Response> {
   if (!isSameOriginApiRequest(request)) {
     return jsonError("Cross-origin API requests are not permitted on this proxy.", 403);
@@ -180,30 +310,125 @@ async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Re
 }
 
 async function handleJupiterProxy(request: Request, env: Env, kind: "quote" | "swap-instructions"): Promise<Response> {
-  if (!isSameOriginApiRequest(request)) {
-    return jsonError("Cross-origin API requests are not permitted on this proxy.", 403);
+  const hasKey = Boolean(env.JUPITER_API_KEY?.trim());
+  const originOk = hasKey ? isStrictSameOriginBrowserRequest(request) : isSameOriginApiRequest(request);
+  if (!originOk) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
   }
   const base = (env.JUPITER_API_URL?.trim() || "https://lite-api.jup.ag/swap/v1").replace(/\/+$/, "");
-  const headers: Record<string, string> = { "content-type": "application/json" };
+  const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
   if (env.JUPITER_API_KEY?.trim()) headers["x-api-key"] = env.JUPITER_API_KEY.trim();
 
   if (kind === "quote") {
     if (request.method !== "GET") return jsonError("Method not allowed", 405);
-    const url = new URL(request.url);
-    const upstream = await fetch(`${base}/quote${url.search}`, { headers });
-    return new Response(upstream.body, {
-      status: upstream.status,
-      headers: { "content-type": "application/json", "cache-control": "no-store", ...SECURITY_HEADERS },
-    });
+    const filtered = validateAndFilterQuery(new URL(request.url), JUPITER_QUERY_PARAMS);
+    if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
+    return proxyUpstream(`${base}/quote${filtered.search}`, { headers });
   }
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
   const bodyText = await request.text();
   if (bodyText.length > 256 * 1024) return jsonError("Payload too large", 413);
-  const upstream = await fetch(`${base}/swap-instructions`, { method: "POST", headers, body: bodyText });
-  return new Response(upstream.body, {
-    status: upstream.status,
-    headers: { "content-type": "application/json", "cache-control": "no-store", ...SECURITY_HEADERS },
-  });
+  return proxyUpstream(`${base}/swap-instructions`, { method: "POST", headers, body: bodyText });
+}
+
+async function handleBloxrouteProxy(request: Request, env: Env): Promise<Response> {
+  if (!isStrictSameOriginBrowserRequest(request)) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
+  }
+  if (request.method !== "GET") return jsonError("Method not allowed", 405);
+  const filtered = validateAndFilterQuery(new URL(request.url), BLOXROUTE_QUERY_PARAMS);
+  if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
+  const auth = env.BLOXROUTE_AUTH_HEADER?.trim() ?? "";
+  const base = (
+    env.BLOXROUTE_API_URL?.trim() ||
+    (auth ? "https://api.blox.ag" : "https://api-dev.blox.ag")
+  ).replace(/\/+$/, "");
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (auth) headers.authorization = auth;
+  return proxyUpstream(`${base}/v1/swap-instructions${filtered.search}`, { headers });
+}
+
+async function handleTitanProxy(request: Request, env: Env): Promise<Response> {
+  if (!isStrictSameOriginBrowserRequest(request)) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
+  }
+  if (request.method !== "GET") return jsonError("Method not allowed", 405);
+  const filtered = validateAndFilterQuery(new URL(request.url), TITAN_QUERY_PARAMS);
+  if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
+  const apiKey = env.TITAN_API_KEY?.trim() ?? "";
+  const rawUrl = env.TITAN_API_URL?.trim() ?? "";
+  if (!apiKey && !rawUrl) {
+    return jsonError("Titan aggregator is not configured on this deployment (set TITAN_API_KEY or use the SDK directly).", 503);
+  }
+  const base = (rawUrl || "https://api.titan.exchange/api/v1").replace(/\/+$/, "");
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`;
+    headers["x-api-key"] = apiKey;
+  }
+  return proxyUpstream(`${base}/quote/swap${filtered.search}`, { headers });
+}
+
+async function handleDFlowProxy(request: Request, env: Env, kind: "quote" | "swap-instructions"): Promise<Response> {
+  if (!isStrictSameOriginBrowserRequest(request)) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
+  }
+  const apiKey = env.DFLOW_API_KEY?.trim() ?? "";
+  const rawUrl = env.DFLOW_API_URL?.trim() ?? "";
+  if (!apiKey && !rawUrl) {
+    return jsonError("DFlow aggregator is not configured on this deployment (set DFLOW_API_KEY or use the SDK directly).", 503);
+  }
+  const base = (rawUrl || "https://quote-api.dflow.net").replace(/\/+$/, "");
+  const headers: Record<string, string> = { accept: "application/json", "content-type": "application/json" };
+  if (apiKey) headers["x-api-key"] = apiKey;
+
+  if (kind === "quote") {
+    if (request.method !== "GET") return jsonError("Method not allowed", 405);
+    const filtered = validateAndFilterQuery(new URL(request.url), DFLOW_QUERY_PARAMS);
+    if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
+    return proxyUpstream(`${base}/quote${filtered.search}`, { headers });
+  }
+  if (request.method !== "POST") return jsonError("Method not allowed", 405);
+  const bodyText = await request.text();
+  if (bodyText.length > 256 * 1024) return jsonError("Payload too large", 413);
+  return proxyUpstream(`${base}/swap-instructions`, { method: "POST", headers, body: bodyText });
+}
+
+async function handleOkxProxy(request: Request, env: Env): Promise<Response> {
+  if (!isStrictSameOriginBrowserRequest(request)) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
+  }
+  if (request.method !== "GET") return jsonError("Method not allowed", 405);
+  const filtered = validateAndFilterQuery(new URL(request.url), OKX_QUERY_PARAMS);
+  if (!filtered.ok) return jsonError(`Unsupported query parameter: ${filtered.badKey}`, 400);
+  const apiKey = env.OKX_API_KEY?.trim() ?? "";
+  const secretKey = env.OKX_SECRET_KEY?.trim() ?? "";
+  const passphrase = env.OKX_PASSPHRASE?.trim() ?? "";
+  if (!apiKey || !secretKey || !passphrase) {
+    return jsonError("OKX aggregator is not configured on this deployment (set OKX_API_KEY/OKX_SECRET_KEY/OKX_PASSPHRASE or use the SDK directly).", 503);
+  }
+  const base = (env.OKX_API_URL?.trim() || "https://web3.okx.com").replace(/\/+$/, "");
+  const reqPath = "/api/v6/dex/aggregator/swap-instruction";
+  const timestamp = new Date().toISOString().replace(/\.\d{3}Z$/, ".000Z");
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(secretKey),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = new Uint8Array(
+    await crypto.subtle.sign("HMAC", key, enc.encode(`${timestamp}GET${reqPath}${filtered.search}`)),
+  );
+  const headers: Record<string, string> = {
+    accept: "application/json",
+    "OK-ACCESS-KEY": apiKey,
+    "OK-ACCESS-SIGN": bytesToBase64(sig),
+    "OK-ACCESS-TIMESTAMP": timestamp,
+    "OK-ACCESS-PASSPHRASE": passphrase,
+  };
+  return proxyUpstream(`${base}${reqPath}${filtered.search}`, { headers });
 }
 
 const worker = {
@@ -216,11 +441,46 @@ const worker = {
     if (url.pathname === "/api/rpc/devnet") {
       return handleRpcProxy(request, env.DEVNET_RPC_URL?.trim() || "https://api.devnet.solana.com");
     }
+    if (url.pathname === "/api/swap/providers") {
+      if (!isSameOriginApiRequest(request)) {
+        return jsonError("Cross-origin API requests are not permitted on this proxy.", 403);
+      }
+      if (request.method !== "GET") return jsonError("Method not allowed", 405);
+      const bloxProduction = Boolean(env.BLOXROUTE_AUTH_HEADER?.trim() || env.BLOXROUTE_API_URL?.trim());
+      return jsonOk(
+        {
+          providers: {
+            jupiter: true,
+            bloxroute: true,
+            titan: Boolean(env.TITAN_API_KEY?.trim() || env.TITAN_API_URL?.trim()),
+            dflow: Boolean(env.DFLOW_API_KEY?.trim() || env.DFLOW_API_URL?.trim()),
+            okx: Boolean(env.OKX_API_KEY?.trim() && env.OKX_SECRET_KEY?.trim() && env.OKX_PASSPHRASE?.trim()),
+          },
+          bloxrouteMode: bloxProduction ? "production" : "public-testing",
+        },
+        "public, max-age=60",
+      );
+    }
     if (url.pathname === "/api/jupiter/quote") {
       return handleJupiterProxy(request, env, "quote");
     }
     if (url.pathname === "/api/jupiter/swap-instructions") {
       return handleJupiterProxy(request, env, "swap-instructions");
+    }
+    if (url.pathname === "/api/bloxroute/swap-instructions") {
+      return handleBloxrouteProxy(request, env);
+    }
+    if (url.pathname === "/api/titan/quote/swap") {
+      return handleTitanProxy(request, env);
+    }
+    if (url.pathname === "/api/dflow/quote") {
+      return handleDFlowProxy(request, env, "quote");
+    }
+    if (url.pathname === "/api/dflow/swap-instructions") {
+      return handleDFlowProxy(request, env, "swap-instructions");
+    }
+    if (url.pathname === "/api/okx/swap-instruction") {
+      return handleOkxProxy(request, env);
     }
 
     const assetResponse = await env.ASSETS.fetch(request);
