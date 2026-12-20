@@ -151,7 +151,7 @@ const POOL_CASES: readonly PoolCase[] = [
     stageMeta: "Escrow swap · Private WSOL to Private JitoSOL",
     title: "Swap through an isolated escrow.",
     detail:
-      "Set your minimum output. Audren routes your trade through a temporary one-time escrow into any compatible Solana DEX aggregator or protocol (demonstrated live with Jupiter in the app)—handling Token-2022 transfer fees and partial fills automatically—and shields the proceeds straight back into a private note.",
+      "Set your minimum output. Audren routes your trade through a temporary one-time escrow into any compatible Solana DEX aggregator or protocol (with live multi-aggregator routing in the app)—handling Token-2022 transfer fees and partial fills automatically—and shields the proceeds straight back into a private note.",
     steps: [
       { phase: "Fund", headline: "Move 1 WSOL", detail: "Into one-time escrow" },
       { phase: "Trade", headline: "Swap publicly", detail: "Strict min output" },

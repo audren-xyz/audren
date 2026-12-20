@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { ArrowUpRight } from "lucide-react";
-import { AUDREN, shortHash } from "@/lib/protocol";
+import { CopyableId } from "@/components/CopyableId";
+import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
 import type { NavSection } from "@/components/SiteHeader";
 
 export function SiteFooter({ current }: { current?: NavSection }) {
@@ -19,9 +20,15 @@ export function SiteFooter({ current }: { current?: NavSection }) {
           <p className="footer-tagline">
             Open-source private payments, Claim Links, Spending Cards, composable DeFi, and scoped balance proofs on Solana.
           </p>
-          <span className="footer-program-link mono">
-            v{AUDREN.version} · {shortHash(AUDREN.programId, 8, 6)}
-          </span>
+          <CopyableId
+            prefix="Solana Program"
+            value={AUDREN.programId}
+            display={shortHash(AUDREN.programId, 8, 6)}
+            href={solscanAccountHref(AUDREN.programId)}
+            linkTitle={`Inspect Audren program ${AUDREN.programId} on Solscan`}
+            copyLabel="Copy Audren Solana program ID"
+            className="footer-program-link"
+          />
         </div>
 
         <div className="footer-links-group">

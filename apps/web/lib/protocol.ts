@@ -45,6 +45,12 @@ export function shortHash(value: string, head = 8, tail = 6): string {
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
 }
 
+export function solscanAccountHref(address: string, cluster: "mainnet-beta" | "devnet" = "mainnet-beta"): string {
+  return cluster === "devnet"
+    ? `https://solscan.io/account/${address}?cluster=devnet`
+    : `https://solscan.io/account/${address}`;
+}
+
 export interface InstructionRow {
   tag: string;
   name: string;

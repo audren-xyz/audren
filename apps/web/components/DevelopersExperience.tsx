@@ -3,10 +3,11 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Check, Copy } from "lucide-react";
+import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { selectTabWithKey } from "@/components/tabKeys";
-import { AUDREN } from "@/lib/protocol";
+import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 type LangId = "typescript" | "rust" | "swift" | "kotlin" | "cpi" | "raw";
@@ -296,7 +297,13 @@ export function DevelopersExperience() {
               </div>
               <div className={s.heroMetaCell}>
                 <span>Canonical Program ID</span>
-                <code style={{ fontSize: 12, wordBreak: "break-all" }}>{AUDREN.programId}</code>
+                <CopyableId
+                  value={AUDREN.programId}
+                  display={shortHash(AUDREN.programId, 10, 8)}
+                  href={solscanAccountHref(AUDREN.programId)}
+                  copyLabel="Copy Audren Program ID"
+                  linkTitle={`Inspect ${AUDREN.programId} on Solscan`}
+                />
               </div>
             </div>
           </div>

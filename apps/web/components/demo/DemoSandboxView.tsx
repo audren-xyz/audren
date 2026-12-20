@@ -15,6 +15,7 @@ import {
   SUITE_2IN_UNION,
   type ProofSuiteId,
 } from "@audren-xyz/sdk";
+import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import { loadVerifiedProver, yieldToPaint } from "./demo-types";
 
@@ -140,8 +141,10 @@ export function DemoSandboxView(props: {
           <strong style={{ color: "var(--ink)" }}>Local browser sandbox:</strong> Runs real Audren cryptography locally
           in WebAssembly—no wallet connection, no funds, and strictly isolated from any live Vault or Card state.
         </span>
-        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
-          WASM {(AUDREN.wasmBytes / 1024).toFixed(1)} KiB · SHA-256 {shortHash(AUDREN.wasmSha256, 10, 6)} · No proving-key download
+        <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)", display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <span>WASM {(AUDREN.wasmBytes / 1024).toFixed(1)} KiB · SHA-256</span>
+          <CopyableId value={AUDREN.wasmSha256} display={shortHash(AUDREN.wasmSha256, 10, 6)} copyLabel="Copy WASM prover SHA-256" />
+          <span>· No proving-key download</span>
         </span>
       </div>
 

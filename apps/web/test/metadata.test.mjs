@@ -88,3 +88,29 @@ test("Public metadata assets (OG image, icons, manifest, robots, security.txt) a
   assert.match(sec, /github\.com\/audren-xyz\/audren\/security\/advisories/);
   assert.match(sec, /mailto:security@audren\.xyz/);
 });
+
+test("Marketing & register UI never render stale v1.0.0 badges and make rendered Program IDs copyable + clickable to Solscan", () => {
+  const uiFiles = [
+    "components/SiteHeader.tsx",
+    "components/SiteFooter.tsx",
+    "components/LandingExperience.tsx",
+    "components/ArchitectureExperience.tsx",
+    "components/DevelopersExperience.tsx",
+    "app/architecture/page.tsx",
+    "app/terms/page.tsx",
+  ];
+  for (const rel of uiFiles) {
+    const src = fs.readFileSync(path.join(webDir, rel), "utf8");
+    assert.doesNotMatch(src, /\bv1\.0\.0\b|v\{AUDREN\.version\}/, `${rel} must not render v1.0.0 badge/version copy`);
+  }
+  for (const rel of [
+    "components/SiteFooter.tsx",
+    "components/ArchitectureExperience.tsx",
+    "components/DevelopersExperience.tsx",
+    "app/terms/page.tsx",
+  ]) {
+    const src = fs.readFileSync(path.join(webDir, rel), "utf8");
+    assert.match(src, /CopyableId/, `${rel} must render Program ID / hashes with CopyableId`);
+    assert.match(src, /solscanAccountHref/, `${rel} must link Program ID directly to Solscan`);
+  }
+});

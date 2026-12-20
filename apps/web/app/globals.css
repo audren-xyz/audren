@@ -438,11 +438,101 @@ pre,
 .footer-program-link {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 13px;
   color: var(--vault);
+}
+
+.copyable-id {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  max-width: 100%;
+  vertical-align: baseline;
+}
+
+.copyable-id-prefix {
+  color: var(--muted);
+  font-size: 0.92em;
+}
+
+.copyable-id-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--vault);
   border-bottom: 1px solid var(--vault-rule);
-  padding-bottom: 2px;
+  padding-bottom: 1px;
+  text-decoration: none;
+  transition: color 0.14s, border-color 0.14s;
+}
+
+.copyable-id-link:hover {
+  color: var(--ink);
+  border-bottom-color: var(--ink);
+}
+
+.copyable-id-ext {
+  flex: none;
+}
+
+.copyable-id-code {
+  font-size: inherit;
+  color: inherit;
+}
+
+.copyable-id-break {
+  word-break: break-all;
+}
+
+.copyable-id-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: var(--sheet);
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.14s, border-color 0.14s, background-color 0.14s;
+}
+
+.copyable-id-btn:hover {
+  color: var(--ink);
+  border-color: var(--ink-secondary);
+  background: var(--paper);
+}
+
+.copyable-id-btn.is-copied {
+  color: var(--vault);
+  border-color: var(--vault-rule);
+  background: var(--vault-tint);
+}
+
+.connected-wallet-chip {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--vault-rule);
+  background: var(--vault-tint);
+  color: var(--vault);
+  font-weight: 500;
+}
+
+.connected-wallet-chip .copyable-id-prefix {
+  color: var(--vault);
+  font-size: 12px;
+}
+
+.connected-wallet-chip .copyable-id-btn {
+  width: 20px;
+  height: 20px;
+  background: var(--paper);
 }
 
 .footer-links-group {

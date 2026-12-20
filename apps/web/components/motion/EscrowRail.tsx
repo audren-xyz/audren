@@ -21,10 +21,10 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "dex",
     tab: "DEX aggregator",
     stops: ["One-time escrow", "DEX aggregator"],
-    stopNotes: ["Isolated temp account", "Jupiter live · any compatible DEX"],
+    stopNotes: ["Isolated temp account", "Multi-aggregator live · any DEX"],
     chips: ["private note", "100 USDC", "SOL ≥ min out", "private note"],
     caption:
-      "A swap moves 100 USDC through a temporary one-time escrow into any compatible Solana DEX aggregator (demonstrated live with Jupiter). Audren verifies your minimum output and returns proceeds directly to a new private note.",
+      "A swap moves 100 USDC through a temporary one-time escrow into any compatible Solana DEX aggregator (live multi-aggregator routing in the app across Jupiter, bloXroute, Titan, DFlow, and OKX). Audren verifies your minimum output and returns proceeds directly to a new private note.",
   },
   {
     id: "card-swap",
@@ -39,16 +39,16 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "lend",
     tab: "Lending market",
     stops: ["One-time escrow", "Lending protocol"],
-    stopNotes: ["Isolated temp account", "Any lending CPI (e.g. Kamino template)"],
+    stopNotes: ["Isolated temp account", "Any lending CPI (Kamino · Jup Lend)"],
     chips: ["private note", "100 USDC", "deposit token", "private note"],
     caption:
-      "Illustrative SDK integration pattern: supply USDC to a Solana lending protocol (such as Kamino Lending) via a temporary one-time escrow. The supply amount and minted receipt token are public on Solana, while a fresh private note controls the output.",
+      "Illustrative SDK integration pattern: supply USDC to a Solana lending protocol (such as Kamino Lending via Direct Escrow CPI or Jupiter Lend Earn via disposable signer) while keeping your main Vault hidden. The supply amount and minted receipt token are public on Solana, while a fresh private note controls the output.",
   },
   {
     id: "vault",
     tab: "Yield vault",
     stops: ["One-time escrow", "Yield vault"],
-    stopNotes: ["Isolated temp account", "Any share vault (e.g. Kamino template)"],
+    stopNotes: ["Isolated temp account", "Any share vault (Kamino · Jup Lend)"],
     chips: ["private note", "100 USDC", "vault shares", "private note"],
     caption:
       "Illustrative SDK integration pattern: deposit into a Solana yield vault through a temporary one-time escrow and receive yield-bearing vault shares inside a shielded note.",

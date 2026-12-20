@@ -202,11 +202,12 @@ import {
   type WithdrawalPreviewContext,
   type WithdrawalQuoteInfo,
 } from "@/lib/withdrawal-plan";
+import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
 import { DemoPrivacyLens, type PerspectiveLens } from "@/components/DemoPrivacyLens";
 import { selectTabWithKey } from "@/components/tabKeys";
-import { AUDREN, shortHash } from "@/lib/protocol";
+import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
 import {
   NATIVE_SOL_ASSET_KEY,
   assetIdForToken,
@@ -6071,20 +6072,14 @@ export function DemoExperience() {
                   <RefreshCw size={12} className={syncing ? "animate-spin" : undefined} />
                 </button>
                 {connectedPubkey ? (
-                  <span
-                    style={{
-                      fontFamily: "var(--font-mono)",
-                      fontSize: 12,
-                      padding: "6px 11px",
-                      borderRadius: 4,
-                      border: "1px solid var(--vault-rule)",
-                      background: "var(--vault-tint)",
-                      color: "var(--vault)",
-                      fontWeight: 500,
-                    }}
-                  >
-                    {walletLabel ?? "Wallet"}: {shortMintLabel(connectedPubkey)}
-                  </span>
+                  <CopyableId
+                    prefix={`${walletLabel ?? "Wallet"}:`}
+                    value={connectedPubkey}
+                    display={shortMintLabel(connectedPubkey)}
+                    href={solscanAccountHref(connectedPubkey, cluster)}
+                    copyLabel="Copy connected Solana wallet address"
+                    className="connected-wallet-chip"
+                  />
                 ) : (
                   <button type="button" className="btn-primary" style={{ padding: "7px 13px", fontSize: 12.5 }} onClick={handleConnectWallet}>
                     <Wallet size={13} /> Connect Solana wallet
@@ -6246,7 +6241,13 @@ export function DemoExperience() {
                 >
                   <div>
                     <strong>Unsettled DeFi escrow ({tkt.srcSymbol} → {tkt.dstSymbol}):</strong>{" "}
-                    Ticket <code>{shortMintLabel(tkt.ticketAddress)}</code>{" "}
+                    Ticket{" "}
+                    <CopyableId
+                      value={tkt.ticketAddress}
+                      display={shortMintLabel(tkt.ticketAddress)}
+                      href={solscanAccountHref(tkt.ticketAddress, cluster)}
+                      copyLabel="Copy DeFi escrow ticket address"
+                    />{" "}
                     {tkt.status === "open" ? "is open on-chain" : "was prepared/submitted"} (expires after slot{" "}
                     <code>{tkt.expirySlot}</code>). Once expired, refund any unspent escrowed funds privately back into your Vault.
                   </div>
@@ -6399,7 +6400,12 @@ export function DemoExperience() {
                 >
                   <div>
                     <strong>Recoverable Direct Self-Pay session:</strong> Temporary signer{" "}
-                    <code>{shortMintLabel(pendingBurner.pubkey)}</code>
+                    <CopyableId
+                      value={pendingBurner.pubkey}
+                      display={shortMintLabel(pendingBurner.pubkey)}
+                      href={solscanAccountHref(pendingBurner.pubkey, cluster)}
+                      copyLabel="Copy temporary signer address"
+                    />
                     {pendingBurner.lamports !== null ? ` holds ${formatCompactBalance(pendingBurner.lamports, 9, 5)} SOL` : ""}
                     {pendingBurner.bufferOpen || pendingBurner.proofStateOpen ? " + open temporary buffer rent" : ""}.
                   </div>
@@ -7682,8 +7688,21 @@ export function DemoExperience() {
                         }}
                       >
                         <span>
-                          Recovered card <code>{shortMintLabel(selectedDiscoveredCard.address)}</code> · Reclaim destination:{" "}
-                          <code>{shortMintLabel(selectedDiscoveredCard.reclaimDest)}</code> · Timeout:{" "}
+                          Recovered card{" "}
+                          <CopyableId
+                            value={selectedDiscoveredCard.address}
+                            display={shortMintLabel(selectedDiscoveredCard.address)}
+                            href={solscanAccountHref(selectedDiscoveredCard.address, cluster)}
+                            copyLabel="Copy Spending Card address"
+                          />{" "}
+                          · Reclaim destination:{" "}
+                          <CopyableId
+                            value={selectedDiscoveredCard.reclaimDest}
+                            display={shortMintLabel(selectedDiscoveredCard.reclaimDest)}
+                            href={solscanAccountHref(selectedDiscoveredCard.reclaimDest, cluster)}
+                            copyLabel="Copy Card reclaim destination"
+                          />{" "}
+                          · Timeout:{" "}
                           {selectedDiscoveredCard.inactivitySlots.toLocaleString()} slots
                         </span>
                       </div>
@@ -7714,7 +7733,14 @@ export function DemoExperience() {
                               {formatCompactBalance(legacyCardFound.balance, activeCardAsset.decimals, 6)} {activeCardAsset.symbol}
                             </>
                           )}{" "}
-                          at <code>{shortMintLabel(legacyCardFound.address)}</code>. Close it to reclaim remaining balance &amp; excess rent.
+                          at{" "}
+                          <CopyableId
+                            value={legacyCardFound.address}
+                            display={shortMintLabel(legacyCardFound.address)}
+                            href={solscanAccountHref(legacyCardFound.address, cluster)}
+                            copyLabel="Copy previous Card address"
+                          />
+                          . Close it to reclaim remaining balance &amp; excess rent.
                         </span>
                         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           {legacyCardFound.balanceUnavailable && (
@@ -7931,7 +7957,13 @@ export function DemoExperience() {
                           <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--vermilion)", background: "var(--vermilion-tint)", color: "var(--vermilion)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
                             <span>
                               Permanently close Card #{cardNonce} and sweep remaining funds + excess rent to{" "}
-                              <code>{shortMintLabel(cardLiveInfo.reclaimDest)}</code>?
+                              <CopyableId
+                                value={cardLiveInfo.reclaimDest}
+                                display={shortMintLabel(cardLiveInfo.reclaimDest)}
+                                href={solscanAccountHref(cardLiveInfo.reclaimDest, cluster)}
+                                copyLabel="Copy reclaim destination address"
+                              />
+                              ?
                             </span>
                             <button type="button" className="btn-primary" style={{ fontSize: 12, padding: "6px 11px" }} disabled={Boolean(opBusy)} onClick={() => void handleCardReclaim()}>
                               Confirm close

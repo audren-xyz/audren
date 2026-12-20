@@ -12,6 +12,7 @@ import {
   Lock,
   Server,
 } from "lucide-react";
+import { CopyableId } from "@/components/CopyableId";
 import { AUDREN, shortHash } from "@/lib/protocol";
 import styles from "@/components/DemoPrivacyLens.module.css";
 
@@ -204,7 +205,16 @@ export function DemoPrivacyLens({
                 {content.visible.map(([label, val]) => (
                   <li key={label}>
                     <span>{label}</span>
-                    <span className={styles.lensVal}>{val}</span>
+                    {label === "Shareable address" && compactAddress ? (
+                      <CopyableId
+                        value={compactAddress}
+                        display={val}
+                        copyLabel="Copy shareable Audren address"
+                        className={styles.lensVal}
+                      />
+                    ) : (
+                      <span className={styles.lensVal}>{val}</span>
+                    )}
                   </li>
                 ))}
               </ul>
@@ -236,14 +246,14 @@ export function DemoPrivacyLens({
             >
               Inspect Vault Custody <ArrowUpRight size={12} />
             </a>
-            <a
+            <CopyableId
+              prefix="Program"
+              value={AUDREN.programId}
+              display={shortHash(AUDREN.programId, 6, 5)}
               href={solscanAccount(AUDREN.programId, cluster)}
-              target="_blank"
-              rel="noreferrer"
+              copyLabel="Copy Audren Program ID"
               className={styles.lensExtLink}
-            >
-              Program {shortHash(AUDREN.programId, 6, 5)} <ArrowUpRight size={12} />
-            </a>
+            />
           </div>
         </div>
       )}

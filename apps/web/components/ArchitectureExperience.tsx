@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { ArrowLeft, ArrowRight } from "lucide-react";
+import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
-import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX } from "@/lib/protocol";
+import { ACCOUNTS, AUDREN, INSTRUCTIONS, QUANTUM_MATRIX, shortHash, solscanAccountHref } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
 const CU_ROWS = [
@@ -31,7 +32,7 @@ export function ArchitectureExperience() {
               </Link>
               <h1>Audren Protocol Architecture &amp; Technical Specification.</h1>
               <p className={s.heroLead}>
-                Complete wire, state, compute, and cryptographic reference for Audren v{AUDREN.version} (
+                Complete wire, state, compute, and cryptographic reference for Audren (
                 <code>PROTOCOL_VERSION = {AUDREN.protocolVersion}</code>)—an open-source Multi-Asset Shielded Pool
                 engineered for Solana’s sBPFv3 runtime.
               </p>
@@ -47,7 +48,13 @@ export function ArchitectureExperience() {
               </div>
               <div className={s.heroMetaCell}>
                 <span>On-Chain Program ({(AUDREN.programSizeBytes / 1024).toFixed(1)} KiB · Verifiable)</span>
-                <code style={{ fontSize: 12, wordBreak: "break-all" }}>{AUDREN.programId}</code>
+                <CopyableId
+                  value={AUDREN.programId}
+                  display={shortHash(AUDREN.programId, 10, 8)}
+                  href={solscanAccountHref(AUDREN.programId)}
+                  copyLabel="Copy Audren Program ID"
+                  linkTitle={`Inspect ${AUDREN.programId} on Solscan`}
+                />
               </div>
               <div className={s.heroMetaCell}>
                 <span>WASM Prover ({(AUDREN.wasmBytes / 1024).toFixed(1)} KiB)</span>
@@ -63,10 +70,35 @@ export function ArchitectureExperience() {
               <a href={AUDREN.explorerVerifiedBuildUrl} target="_blank" rel="noopener noreferrer" style={{ textDecoration: "underline" }}>
                 Solana Explorer Verified Build
               </a>{" "}
-              · executable hash <code>{AUDREN.programExecutableHash.slice(0, 16)}…</code> · commit{" "}
-              <code>{AUDREN.verifiedCommit.slice(0, 12)}</code> · on-chain Program Metadata{" "}
-              <code>idl</code> (<code>{AUDREN.metadataIdlPda}</code>) &amp; <code>security</code> (
-              <code>{AUDREN.metadataSecurityPda}</code>).
+              · executable hash{" "}
+              <CopyableId
+                value={AUDREN.programExecutableHash}
+                display={shortHash(AUDREN.programExecutableHash, 10, 6)}
+                copyLabel="Copy verifiable executable hash"
+              />{" "}
+              · commit{" "}
+              <CopyableId
+                value={AUDREN.verifiedCommit}
+                display={AUDREN.verifiedCommit.slice(0, 12)}
+                href={`${AUDREN.githubCore}/commit/${AUDREN.verifiedCommit}`}
+                linkTitle={`View verified commit ${AUDREN.verifiedCommit} on GitHub`}
+                copyLabel="Copy verified commit SHA"
+              />{" "}
+              · on-chain Program Metadata <code>idl</code> (
+              <CopyableId
+                value={AUDREN.metadataIdlPda}
+                display={shortHash(AUDREN.metadataIdlPda, 8, 6)}
+                href={solscanAccountHref(AUDREN.metadataIdlPda)}
+                copyLabel="Copy on-chain IDL metadata PDA"
+              />
+              ) &amp; <code>security</code> (
+              <CopyableId
+                value={AUDREN.metadataSecurityPda}
+                display={shortHash(AUDREN.metadataSecurityPda, 8, 6)}
+                href={solscanAccountHref(AUDREN.metadataSecurityPda)}
+                copyLabel="Copy on-chain security metadata PDA"
+              />
+              ).
             </p>
             <p className="mono" style={{ marginTop: 14, fontSize: 12, color: "var(--muted)", lineHeight: 1.55 }}>
               <strong>Capacity, Epochs &amp; Governance:</strong> Each epoch’s O(1) 4-ary 16×16 forest holds{" "}
@@ -147,9 +179,21 @@ export function ArchitectureExperience() {
               <p>
                 Client proving uses the integrity-verified WebAssembly module <code>audren_prover.wasm</code> (
                 <code>{AUDREN.wasmBytes.toLocaleString()} B</code> / <code>{(AUDREN.wasmBytes / 1024).toFixed(1)} KiB</code>,
-                SHA-256 <code>{AUDREN.wasmSha256.slice(0, 12)}…</code>, <code>0 B</code> proving key, off-thread Web
+                SHA-256{" "}
+                <CopyableId
+                  value={AUDREN.wasmSha256}
+                  display={shortHash(AUDREN.wasmSha256, 10, 6)}
+                  copyLabel="Copy WASM prover SHA-256"
+                />
+                , <code>0 B</code> proving key, off-thread Web
                 Worker). Full-transaction compute below is measured against the compiled sBPFv3 binary (
-                <code>audren.so</code>, SHA-256 <code>{AUDREN.programSha256.slice(0, 12)}…</code>) in LiteSVM under
+                <code>audren.so</code>, SHA-256{" "}
+                <CopyableId
+                  value={AUDREN.programSha256}
+                  display={shortHash(AUDREN.programSha256, 10, 6)}
+                  copyLabel="Copy sBPFv3 binary SHA-256"
+                />
+                ) in LiteSVM under
                 Solana’s 1,400,000 CU per-transaction cap, including worst-case full Depth-30 IMT (<code>n = 2^30 - 1</code>,{" "}
                 <code>act_d = 30</code>) and Token-2022 transfer-fee paths. Reproduce locally via{" "}
                 <a
@@ -214,7 +258,7 @@ export function ArchitectureExperience() {
           </div>
         </section>
 
-        {/* 18 INSTRUCTIONS */}
+        {/* 22 INSTRUCTIONS */}
         <section className={s.sectionAlt} id="instructions">
           <div className="container">
             <div className={s.sectionIntro}>

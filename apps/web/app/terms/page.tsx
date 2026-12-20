@@ -1,8 +1,9 @@
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
+import { CopyableId } from "@/components/CopyableId";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
-import { AUDREN } from "@/lib/protocol";
+import { AUDREN, solscanAccountHref } from "@/lib/protocol";
 import { buildPageMetadata } from "@/lib/metadata";
 import s from "@/components/SubpageShell.module.css";
 
@@ -46,19 +47,26 @@ export default function TermsPage() {
                 </thead>
                 <tbody>
                   <tr>
-                    <td className={s.tableLead}>Protocol Version</td>
-                    <td><code>v{AUDREN.version} (PROTOCOL_VERSION = {AUDREN.protocolVersion})</code></td>
-                    <td><code>Apache-2.0</code></td>
+                    <td className={s.tableLead}>Solana Program (Mainnet &amp; Devnet)</td>
+                    <td><code>PROTOCOL_VERSION = {AUDREN.protocolVersion} · Apache-2.0</code></td>
+                    <td>
+                      <CopyableId
+                        value={AUDREN.programId}
+                        href={solscanAccountHref(AUDREN.programId)}
+                        copyLabel="Copy Audren Solana Program ID"
+                        breakAll
+                      />
+                    </td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}>Solana sBPFv3 Binary (<code>audren.so</code>)</td>
                     <td><code>{AUDREN.programSizeBytes.toLocaleString()} B</code></td>
-                    <td><code>{AUDREN.programSha256}</code></td>
+                    <td><CopyableId value={AUDREN.programSha256} copyLabel="Copy audren.so SHA-256" breakAll /></td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}>Browser WASM Prover (<code>audren_prover.wasm</code>)</td>
                     <td><code>{AUDREN.wasmBytes.toLocaleString()} B · 0 B setup</code></td>
-                    <td><code>{AUDREN.wasmSha256}</code></td>
+                    <td><CopyableId value={AUDREN.wasmSha256} copyLabel="Copy WASM prover SHA-256" breakAll /></td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}>TypeScript SDK</td>

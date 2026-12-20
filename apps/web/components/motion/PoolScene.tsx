@@ -135,7 +135,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       spend: 2,
       device: { note: "1 WSOL note", detail: "Verified on Solana" },
       outA: { title: "One-time escrow", body: "Temporary account", tone: "public" },
-      outB: { title: "DeFi router", body: "Jupiter / Solana DeFi", tone: "public" },
+      outB: { title: "DeFi router", body: "DEX aggregator / DeFi", tone: "public" },
     },
     {
       caption:

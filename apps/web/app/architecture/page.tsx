@@ -14,7 +14,7 @@ export const metadata = buildPageMetadata({
 const ARCHITECTURE_JSON_LD = {
   "@context": "https://schema.org",
   "@type": "TechArticle",
-  headline: "Audren Protocol Architecture & On-Chain Specification (v1.0.0)",
+  headline: "Audren Protocol Architecture & On-Chain Specification",
   description:
     "Technical specification of Audren on Solana: zero-conjecture SmallWood+GKR spend proofs, 3-tier viewing keys, O(1) 889M-note MASP forest, CheckpointRing, 256-shard Depth-30 IMT, tweaked-SHA-256 WOTS+ Spending Cards, zero-dust DeFi escrow, and all 22 instructions.",
   url: `${SITE_URL}/architecture/`,
