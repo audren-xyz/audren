@@ -352,7 +352,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.10.2+).",
+        fix: "Deploy from audren-xyz/gateway (v1.10.3+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -493,7 +493,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>868.09 KiB raw · 281.32 KiB gzipped</span>
+                <span>868.34 KiB raw · 281.48 KiB gzipped</span>
               </div>
             </div>
           </div>

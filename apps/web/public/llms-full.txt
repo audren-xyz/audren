@@ -10,7 +10,7 @@
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 - **sBPFv3 Program ELF (`audren.so`):** `609,488 B`, SHA-256 `c827337528b463442dc28aa803002213329bac93eb6f6661230deb145dd339ea`, `solana-verify` executable hash `8d8b7d694c379b711244518c18fc83c7ee146b496d996e4a1200491a2a48a1f4`, verified commit `93b435bea3ac261350f1a2b02350e04bcc622559`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.20.2`, `@audren-xyz/gateway-core@1.10.2`, `@audren-xyz/gateway-conformance@1.4.2`
+- **Published npm Packages:** `@audren-xyz/sdk@1.20.3`, `@audren-xyz/gateway-core@1.10.3`, `@audren-xyz/gateway-conformance@1.4.2`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -160,5 +160,143 @@
 4. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`, `suiteId?: 1 | 3`), auto-derived `feeDest` & ATA creation rent.
 5. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each, plus `checkpointSeqs[]`), cross-verified by clients.
 6. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close) + single-stage (`0x04`/`0x05`/`0x0D`/`0x0E`) OR 2-stage resumable (`kind: "resumable_spend"`, `0x13` -> live post-TX-A IMT refresh -> `0x14` + automatic `0x15`/`0x0A` failure rent reclaim).
-7. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
-8. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `868.09 KiB` raw / `281.32 KiB` gzipped including embedded `audren_prover.wasm` verifier; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).
+7. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022). Mutually exclusive request body: provide EITHER `{ instructionBase64, accounts: [AccountMeta, ...] }` (non-empty `accounts[]` required) OR `{ serializedTxBase64 }`, never both (`400 INVALID_REQUEST`).
+8. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `868.34 KiB` raw / `281.48 KiB` gzipped including embedded `audren_prover.wasm` verifier; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).
+
+---
+
+## 6. End-to-End Integration Playbook (SDK & Direct RPC Recipes)
+
+### 6.1 Shield (`0x03`), Sync (Zero Indexer), Prove & Private Send (`0x04` / `0x13`+`0x14`)
+
+```ts
+import {
+  ASSET_KIND, AudrenLedgerState, AudrenWallet, CH_DIR_INIT_TO_RESP,
+  SPEND_FLAGS, SUITE_1IN_UNION, SUITE_2IN_UNION, SolanaRpcClient,
+  computeSpendCtx, deriveAssetId, ixDepositMasp, ixSpendMasp,
+  recoverOutgoingContactChannel, sealSelfBackupRandom, selectSpendableNotes,
+  sendStealthXwingSeedRecoverable,
+} from "@audren-xyz/sdk";
+import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
+
+// 1. Deterministic wallet (Vault + Spending Cards + Stealth Mail + Claim Links from one 32-byte seed)
+const wallet = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
+const rpc = new SolanaRpcClient("https://api.mainnet-beta.solana.com");
+const solAssetId = deriveAssetId(new Uint8Array(32)); // SPL/T22: deriveAssetId(mintBase58)
+
+// 2. Sync Epoch 0 purely via getMultipleAccounts (zero indexer, zero Gateway required)
+const ledger = await AudrenLedgerState.syncFromRpc(rpc, { epoch: 0, verifyTouchedShards: true });
+const { unspent, incomingChannels } = wallet.recoverFromLedger(ledger);
+
+// 3. Shield (1 TX, <= 1 hash, ~42k-72k CU)
+const depSb = sealSelfBackupRandom(wallet.selfBackupKey, wallet.ownerPk, 100_000_000n, solAssetId);
+const depIx = ixDepositMasp({
+  depositor: payerPubkey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 100_000_000n,
+  ownerPk: wallet.ownerPk, rho: depSb.rho, leafPageId: ledger.pool.nextSeq >>> 8,
+  sb55: { viewTag: depSb.viewTag, backup55: depSb.backup55, memoPageId: ledger.config.activeMemoPage },
+});
+
+// 4. First contact vs repeat Contact Channel (~83.4% lower amortized page rent on repeats)
+const existingCh = recoverOutgoingContactChannel(wallet.masterSeed, bob.ownerPk, bob.xwingPk, ledger, {
+  cluster: "mainnet-beta", epoch: 0,
+});
+// First contact: sendStealthXwingSeedRecoverable(wallet.masterSeed, bob.ownerPk, bob.xwingPk, payAmt, solAssetId, ledger, { cluster: "mainnet-beta", invRef: "INV-42", reservedIndices })
+// Repeat contact: existingCh.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payAmt, solAssetId, "INV-42")
+// Proving: AudrenWasmProver.fromUrl("/wasm/audren_prover.wasm") (browser), .fromBytes(buf) (Node), .fromModule(mod) (CF Workers)
+// Note selection: selectSpendableNotes(unspent, solAssetId, payAmt + fee, { maxInputs: 2 })
+//   - 1 input -> SUITE_1IN_UNION via 0x04 SpendMasp (computeUnitLimit: 1_400_000, heapSize: 262_144)
+//   - 2 inputs -> SUITE_2IN_UNION via 0x13 StartResumableSpend (1_350_000 CU, heapSize: 262_144)
+//                 -> re-sync fresh IMT witnesses -> 0x14 FinishResumableSpend (1_050_000 CU, heapSize: 262_144)
+```
+
+### 6.2 One-Call Portfolio Recovery & 3-Tier Viewing Keys
+
+```ts
+import { recoverWalletPortfolio, scanLedgerWithFvk, scanLedgerWithIvk } from "@audren-xyz/sdk";
+
+// Full seed recovery (zero indexer, zero Gateway required):
+// recovers Vault balances, active Spending Cards, unclaimed seed-derived Claim Links, open DeFi escrows, & StealthDir
+const portfolio = await recoverWalletPortfolio(wallet, rpc, {
+  cluster: "mainnet-beta",
+  ownerPubkey, // optional: checks StealthDir aud1… & enables gMA Card fallback
+  // gatewayClient, // optional: faster GET /v1/ledger/pages, cross-verified against `rpc`
+});
+
+// Watch-only monitoring (zero spendSk):
+const fvkState = scanLedgerWithFvk(wallet.exportFvk(), ledger); // all incoming/self/DeFi notes + live spentness
+const ivkState = scanLedgerWithIvk(wallet.exportIvk(), ledger); // merchant incoming payments + encrypted 88-bit invRef
+```
+
+### 6.3 Everyday 1-TX Spending Cards (`0x0C` / `0x0F` / `0x11` / `0x12`)
+
+- **Create (`0x0C`):** `const card = wallet.deriveSpendingCard({ cardNonce, assetKind, mintKey, reclaimDest, inactivitySlots })` + `ixInitSpendingCard(...)`. Use `clusterCardNonceOffset(cluster)` (`0` Mainnet, `+1,000,000` Devnet) so Devnet and Mainnet WOTS+ domains never collide.
+- **Fund privately:** Spend from Vault (`0x04` or `0x14`) with `recipient = cardPda` (Native SOL) or `cardAtaPda(programId, cardPda)` (SPL / Token-2022).
+- **1-TX Tap (`0x0F`, `0.157 ms` WASM, `$0` pool rent):** Always persist `nextTap` BEFORE returning a signature via `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` + `ixCardPay(...)`.
+- **Cold-Seed Reclaim (`0x11`):** `card.signReclaim(cardPda, reclaimDest)` + `ixCardReclaim({ ..., coldSig })` (`578 B` ix, closes Card to `16 B` `AUDRCDCL` tombstone and refunds remaining balance + excess rent).
+
+### 6.4 Shareable Claim Links (`audb1…`)
+
+- **Create (seed-recoverable):** `const { wallet: bearerWallet, link } = createSenderBearerClaimLink(wallet.masterSeed, linkIndex, mint, { cluster: "mainnet-beta", epoch: 0 })`, seal memo via `sealBearerFundingMemo(bearerWallet, amount, assetId)`, and fund via `0x04`/`0x14`.
+- **Inspect & Redeem:** `inspectBearerClaimLink(linkOrUrl, ledger)` finds unspent notes directly from Solana state; `scanSenderBearerLinks(wallet.masterSeed, ledger, { cluster: "mainnet-beta" })` rediscovers all unclaimed sender-created links purely from seed.
+
+### 6.5 Composable Private DeFi & Inbound Program CPI
+
+- **Multi-Aggregator Swaps (Outbound `0x0D` -> `0x0E`, `~1.33M CU` free on TX 2):** `new AudrenSwapRouter(programId, { jupiter, bloxroute, titan, dflow, okx, bedrock, customAdapters })` -> `planPrivateSwap(...)` + pre-prove `checkDefiSettlementTxFit(...)` -> `ixOpenDefiEscrow` + `ixSettleDefiEscrow`.
+- **Arbitrary Solana Programs & Lending:** Use protocol-agnostic `planArbitraryEscrowCpi` for any readonly-authority CPI program (e.g. `KaminoPrivateClient` `KLend` 12-account supply/redeem + `refreshReserve`), or `deriveDefiBurnerSigner` + `planEphemeralSignerDefi` (e.g. `JupiterLendPrivateClient` Earn / `KaminoPrivateClient` `KVault`) for mutable-signer Anchor programs (noting burner address, target program, amounts, and timing are public on Solana).
+- **Inbound `#![no_std]` Solana Program CPI (`crates/audren-cpi`):** Call `audren_cpi::cpi::cpi_deposit_sol` or `cpi_deposit_token` directly from any Pinocchio Solana program (or `--no-default-features` pure wire encoders).
+
+### 6.6 Scoped Single-TX View Keys (`audtx1…`), Audit Bundles & Zero-TX Proof Permissions
+
+- **1-Transaction View Key:** `encodeTxViewKey(createPaymentReceipt({ cluster, epoch, globalPos, ownerPk, rho, amount, mint, invRef }))` -> `audtx1…` (zero `spendSk`, zero `nk`, survives spending).
+- **Chosen Subset Audit Bundle:** `createSelectiveDisclosureBundle({ label, receipts })` (1..256 receipts, duplicate-position/commitment guarded).
+- **One-Front-Door Verification (Direct Solana RPC, Zero Gateway):** `await verifyAudrenDisclosure(pastedKeyOrBundle, rpc, { expectedRecipientAddress })` verifies `audtx1…`, `#verify=audtx1…`, `PaymentReceiptEnvelope`, `SelectiveDisclosureBundle`, `audivk1…`, or `audfvk1…` directly against Solana `LeafPage` PDAs with default `DEFAULT_PROGRAM_ID` pinning.
+- **Zero-TX Threshold Proof Permissions (`0` Solana TXs):** `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) + `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`).
+
+---
+
+## 7. Zero-SDK Raw Solana Account Offsets & Cold-Seed Derivations
+
+Raw integrators (zero Audren SDK, zero Gateway) can read canonical on-chain accounts directly via `getAccountInfo` / `getMultipleAccounts` (full IDL in `idl/audren.codama.json` & `idl/audren.anchor.json`, source SSOT in `crates/audren-core/src/lib.rs`):
+
+| Account (`Magic`) | Size | Key Byte Offsets (little-endian) |
+|---|---:|---|
+| `MaspPool` (`AUDRMSP1`) | `8,432 B` | `0..8` magic · `12..16` `epoch: u32` · `16..20` `next_seq: u32` · `20..24` `leaf_page_count: u32` · `32..36` `nf_count: u32` |
+| `PoolConfig` (`AUDRCFG1`) | `256 B` | `0..8` magic · `8..40` `authority` · `40..72` `guardian` · `72` `paused` (`0` Live, `1` Soft, `2` Hard) · active `memo_page` / `ct_page` cursors |
+| `LeafPage` (`AUDRLFP1`) | `8,256 B` | `0..8` magic · `8..12` `epoch` · `12..16` `page_id` · `16..18` `count: u16` · `64 + slot * 32` `commitment[32]` (`slot = global_pos % 256`) |
+| `NullifierPage` (`AUDRNFP1`) | `8,256 B` | `0..8` magic · `8..12` `epoch` · `12..16` `page_id` · `16..18` `count: u16` · `64 + slot * 32` `nullifier[32]` |
+| `CompactMemoPage` (`AUDRMEM1`) | `8,256 B` | `0..8` magic · `16..18` `count: u16` · `128` entries × `64 B` at `64 + i * 64` (`[0]` tree_idx, `[1..5]` global_pos, `[5]` flags, `[6..9]` 24-bit view_tag, `[9..64]` `55 B` AEAD payload) |
+| `CiphertextPage` (`AUDRCTP1`) | `9,600 B` | `0..8` magic · `16..18` `write_off: u16` · sequential framed `1,166 B` X-Wing stealth mail records |
+| `CardAccount` (`AUDRCRD1`) | `288 B` | `8..40` `card_id` · `72` `asset_kind` · `80..112` `mint_key` · `144..176` `recovery_root` · `176..208` `reclaim_dest` · `208..216` `inactivity_slots` |
+| `DefiTicket` (`AUDRTKT1`) | `480 B` | `16..24` `swap_in_amount: u64` · `24..32` `min_out: u64` · `32..40` `expiry_slot: u64` (`0x0E mode=1` unlocks when `current_slot > expiry_slot`) |
+
+- **Zero-SDK Spending Card 4-Hash Ownership Check:** `cardSeed = SHA256("AUDR-CARD-SEED|" || seed || nonce_u64_le)`, `recSeed = SHA256("AUDR-CARD-RECOVER|" || seed || nonce_u64_le)`, `nonce32 = SHA256("AUDR-CARD-NONCE|" || nonce_u64_le)`, `cardId = SHA256("AUDR-CARD-ID||" || cardSeed || recSeed || nonce32 || asset_kind || mint_key || reclaim_dest || inactivity_slots_u64_le)` (verify `recovery_root` at `144..176` too).
+- **Zero-SDK Seed-Derived Claim Link Derivation:** `bearerSeed = SHA256("AUDR-BEARER-SENDER-V2|" || program_id_32 || cluster_len_u16_le || cluster_utf8 || epoch_u32_le || master_seed_32 || link_index_u64_le)`.
+
+---
+
+## 8. Adaptive Solana TX Sizing & Measured Unit Economics
+
+| Operation | Measured Wire Size (`4 kB` Tx v1 Ed25519 / `8–12 kB` Tx v2 `ML-DSA-44`) | TX Count (`4 kB` -> `8 kB` -> `12 kB`) | Amortized Rent / Notes |
+|---|---|---|---|
+| `0x03 DepositMasp` | SOL `579 B` / `4,249 B` · SPL `711 B` / `4,381 B` | `1 -> 1 -> 1` | `~0.00024 SOL` amortized `LeafPage` + `CompactMemoPage` |
+| `0x0F CardPay` | SOL `1,173 B` / `4,843 B` · SPL `1,272 B` / `4,942 B` | `1 -> 1 -> 1` | **`0 lamports`** permanent pool rent; `0.157 ms` WASM sign |
+| `0x16 PinCheckpoint` | `282 B` / `3,952 B` | `1 -> 1 -> 1` | **`0 lamports`** (in-place 6-slot ring overwrite) |
+| `0x04 SpendMasp` (`SUITE_1IN_UNION`) | `~15,039–15,103 B` proof via `0x09 WriteProofChunk` (`<= 10,192 B`/chunk) | `5 -> 2 (4 PQ) -> 2 (2 PQ)` | `$0` nullifier PDA rent; `~83.4%` rent drop on repeat Contact Channels (`55 B` vs `1,166 B`) |
+| `0x13`+`0x14` Resumable (`SUITE_2IN_UNION`) | `~18,293 B` proof, 2-stage resumable | `7 -> 5 (7 PQ) -> 4 (5 PQ)` | `ProofBuf` & `ProofState` 100% rent-refunded on TX B |
+| `0x0D`+`0x0E` Heavy-DeFi Ticket | `~15.1 KB` proof + TX 2 (`~1.33M CU` free) | `6 -> 3 (5 PQ) -> 3 (3 PQ)` | `DefiTicket` (`480 B`) 100% rent-refunded on settle/timeout |
+| Mode 1 `audtx1…` / Mode 3 Permissions | Off-chain verification against live Solana RPC | **`0`** | **`0 lamports`** |
+
+---
+
+## 9. Critical Integrator Guardrails (Fail-Closed Rules)
+
+1. **Mandatory `256 KiB` Heap Frame on ZK Verification:** Every tx calling `0x04`, `0x05`, `0x0D`, `0x13`, or `0x14` MUST set `heapSize: 262_144` (Tx v1 config or `ComputeBudget::RequestHeapFrame(262_144)`). Missing it causes sBPFv3 heap OOM.
+2. **`SUITE_2IN_UNION` (`3`) Only Runs on `0x13`/`0x14`:** Never pass `suiteId = 3` to `0x04 SpendMasp`, `0x05 ExecViaEscrowMasp`, or `0x0D OpenDefiEscrow` (rejected on-chain and in SDK/Gateway).
+3. **`0x09 WriteProofChunk` Max Chunk Is `10,192 B`:** `ProofBuf` allocates/resizes at most `10,240 B` (`48 B` header + `10,192 B` payload) per tx. Use `computeProofUploadPlan(...)` for exact V1/V2 wire sizing with priority fees.
+4. **`0x0F CardPay` Relayer & `BIND_PAYER` Invariants:** When `fee === 0n && (flags & CARD_FLAGS.BIND_PAYER) === 0`, `relayer` MUST be all-zero (`11111111111111111111111111111111` / `[0u8; 32]`). Never combine `CARD_FLAGS.BIND_PAYER` (`flags & 2`) with `fee > 0n`. Persist `nextTap` atomically BEFORE broadcasting so a WOTS+ leaf is never reused.
+5. **Token-2022 Safety Allowlist & Fee Accounting:** Only the 7 audited extensions are permitted; dangerous extensions (`PermanentDelegate`, `TransferHook`, `NonTransferable`, `DefaultAccountState`, `ConfidentialTransfer`, `Pausable`) fail closed with `7120 ForbiddenToken2022Ext`. Transfer-fee mints credit exact net `after - before` vault delta; verify live mint + epoch before submitting.
+6. **Direct Self-Pay Rollover Peak Rent:** When submitting directly without a Gateway, size temporary burner funding for ALL missing rollover accounts (`LeafPage` `8,256 B`, `CompactMemoPage` `8,256 B`, `CiphertextPage` `9,600 B`, `NullifierPage` `8,256 B`, `ImtShard` `1,056 B`, `ProofBuf` `48 + len`, `ProofState` `4,288 B`, plus `DefiTicket` `480 B` / `AssetVault` `288 B` / ATAs `165 B` for swaps) at live RPC rent rate — unused SOL & closed buffers sweep back automatically.
+7. **Gateway `/v1/relay/card` Mutual Exclusion:** Send EITHER `{ instructionBase64, accounts: [AccountMeta, ...] }` (non-empty `accounts[]`) OR `{ serializedTxBase64 }`, never both (`400 INVALID_REQUEST`).
+8. **Gateway `GET /v1/ledger/pages` Verification:** Always pass `{ rpc }` to `syncLedgerFromGateway(gatewayClient, { rpc })` so returned public pages are cryptographically verified against live Solana `MaspPool`, `PoolConfig`, and active pages (handle `409 SNAPSHOT_CHANGED` by restarting pagination from the latest snapshot).
+9. **Never Send `audtx1…` to a Gateway:** Verify `audtx1…` keys and `audren-disclosure-bundle/v1` bundles directly against Solana RPC via `verifyAudrenDisclosure` so no relay operator ever sees `(amount, mint, ownerPk, rho, globalPos)`.
+10. **Cluster Isolation:** Never share Contact Channels, Spending Card nonces (`clusterCardNonceOffset`), or Bearer Claim Links across Mainnet and Devnet.

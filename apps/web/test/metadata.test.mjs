@@ -58,6 +58,16 @@ test("llms.txt and llms-full.txt stay 100% synced with crates/audren-core, packa
   for (const magic of magics) {
     assert.ok(llmsFull.includes(magic), `llms-full.txt missing account magic ${magic}`);
   }
+
+  // 6. Agent integration playbook, zero-SDK offsets, adaptive sizing, and fail-closed guardrails present in llms-full.txt
+  for (const heading of [
+    "## 6. End-to-End Integration Playbook",
+    "## 7. Zero-SDK Raw Solana Account Offsets",
+    "## 8. Adaptive Solana TX Sizing",
+    "## 9. Critical Integrator Guardrails",
+  ]) {
+    assert.ok(llmsFull.includes(heading), `llms-full.txt missing section ${heading}`);
+  }
 });
 
 test("Public metadata assets (OG image, icons, manifest, robots, security.txt) are valid and exact dimensions", () => {

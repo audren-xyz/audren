@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.20.2`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.20.3`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,7 +8,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.20.2` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| TypeScript `@audren-xyz/sdk@1.20.3` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, DeFi escrow candidate & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, DeFi ticket candidates, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.2`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.3`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -164,7 +164,7 @@ Every piece is also exported individually (`discoverSpendingCards`, `findNextUnu
 ## 4. Everyday 1,024-Tap Spending Cards
 
 - **Create:** `ixInitSpendingCard` (`0x0C`) creates a `288 B` `CardAccount` (`AUDRCRD1`) PDA (and canonical `card_ata` PDA for SPL/Token-2022 assets).
-- **Tap to Pay (single Solana transaction, `0.157 ms` WASM):** Call `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` and submit `ixCardPay` (`0x0F`).
+- **Tap to Pay (single Solana transaction, `0.157 ms` WASM):** Call `await card.signTapPersisted({ cardPda, recipient, relayer, amount, fee, flags, expirySlot, persistNextTap })` and submit `ixCardPay` (`0x0F`). Note the strict on-chain relayer rule: pass the all-zero pubkey (`11111111111111111111111111111111` / `[0u8; 32]`) as `relayer` when `fee == 0n && (flags & CARD_FLAGS.BIND_PAYER) === 0`, and never combine `CARD_FLAGS.BIND_PAYER` with `fee > 0n`.
 - **Cold-Seed Reclaim:** Call `card.signReclaim(cardPda, reclaimDest)` and submit `ixCardReclaim` (`0x11 mode=0`, `576 B`) — works purely from your 32-byte recovery seed even if your phone is lost, returning remaining funds to `reclaimDest` and excess rent while shrinking the PDA to a permanent `16 B` `AUDRCDCL` tombstone.
 
 ---

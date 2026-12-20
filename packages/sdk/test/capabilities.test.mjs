@@ -2044,7 +2044,11 @@ test("Pass 1 Convergence Regressions (SDK 1.20.1): gMA card discovery across non
   });
   assert.ok(txV2Pq.wireBytes.length <= SOLANA_TX_SIZE_12KB, `V2 PQ compiled ${txV2Pq.wireBytes.length}B`);
 
-  // 4. Pass 2 L1: relayCard rejects instructionBase64 without non-empty accounts[] at runtime too
+  // 4. Pass 2/3 L1: relayCard rejects instructionBase64 without non-empty accounts[] AND simultaneous serializedTxBase64 + instructionBase64
   const gw = new AudrenGatewayClient("https://example.invalid");
   assert.throws(() => gw.relayCard({ instructionBase64: "Dw==", accounts: [] }), RangeError);
+  assert.throws(
+    () => gw.relayCard({ instructionBase64: "Dw==", serializedTxBase64: "AAAA", accounts: [] }),
+    RangeError,
+  );
 });

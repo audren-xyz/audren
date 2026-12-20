@@ -198,16 +198,18 @@ export interface GatewayRelayCardBase {
   quoteId?: string;
 }
 
+export type RelayAccountMeta = { pubkey: string; isSigner: boolean; isWritable: boolean };
+
 export type GatewayRelayCardRequest =
   | (GatewayRelayCardBase & {
       serializedTxBase64: string;
-      instructionBase64?: undefined;
-      accounts?: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
+      instructionBase64?: never;
+      accounts?: readonly RelayAccountMeta[];
     })
   | (GatewayRelayCardBase & {
       instructionBase64: string;
-      accounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-      serializedTxBase64?: undefined;
+      accounts: readonly [RelayAccountMeta, ...RelayAccountMeta[]];
+      serializedTxBase64?: never;
     });
 
 export interface GatewayRelayResponse {
@@ -388,12 +390,20 @@ export class AudrenGatewayClient {
   }
 
   relayCard(body: GatewayRelayCardRequest): Promise<GatewayRelayResponse> {
-    const hasSer = typeof body.serializedTxBase64 === "string" && body.serializedTxBase64.length > 0;
-    const hasIx = typeof body.instructionBase64 === "string" && body.instructionBase64.length > 0;
+    const raw = body as {
+      serializedTxBase64?: unknown;
+      instructionBase64?: unknown;
+      accounts?: unknown;
+    };
+    const hasSer = typeof raw.serializedTxBase64 === "string" && raw.serializedTxBase64.length > 0;
+    const hasIx = typeof raw.instructionBase64 === "string" && raw.instructionBase64.length > 0;
+    if (hasSer && hasIx) {
+      throw new RangeError("relayCard accepts either serializedTxBase64 or instructionBase64, not both.");
+    }
     if (!hasSer && !hasIx) {
       throw new RangeError("relayCard requires either serializedTxBase64 or instructionBase64 with non-empty accounts[].");
     }
-    if (!hasSer && (!Array.isArray(body.accounts) || body.accounts.length === 0)) {
+    if (hasIx && (!Array.isArray(raw.accounts) || raw.accounts.length === 0)) {
       throw new RangeError("relayCard with instructionBase64 requires a non-empty accounts[] list.");
     }
     return this.req("POST", "/v1/relay/card", body);

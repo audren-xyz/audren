@@ -1161,10 +1161,10 @@ export function ixCardPay(p: {
   fee: bigint;
   expirySlot: bigint;
   proof: Uint8Array;
-}): SolanaInstruction {
+}): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B Card proof`);
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
-  const keys: AccountMeta[] = [
+  const keys: [AccountMeta, ...AccountMeta[]] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
     { pubkey: p.cardPda, isSigner: false, isWritable: true },
   ];
@@ -1225,12 +1225,12 @@ export function ixCardReclaim(p: {
   tokenProg?: string;
   reclaimDest: string;
   coldSig?: Uint8Array;
-}): SolanaInstruction {
+}): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
   if (p.coldSig && p.coldSig.length !== CARD_RECLAIM_SIG_LEN) {
     throw new RangeError(`Expected ${CARD_RECLAIM_SIG_LEN} B CardReclaim cold signature`);
   }
-  const keys: AccountMeta[] = [
+  const keys: [AccountMeta, ...AccountMeta[]] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
     { pubkey: p.cardPda, isSigner: false, isWritable: true },
   ];
@@ -1269,10 +1269,10 @@ export function ixCardSwap(p: {
   expirySlot: bigint;
   proof: Uint8Array;
   routerIxData: Uint8Array;
-}): SolanaInstruction {
+}): SolanaInstruction & { keys: [AccountMeta, ...AccountMeta[]] } {
   if (p.proof.length !== CARD_PROOF_LEN) throw new RangeError(`Expected ${CARD_PROOF_LEN} B CardSwap proof`);
   const pid = p.programId ?? DEFAULT_PROGRAM_ID;
-  const keys: AccountMeta[] = [
+  const keys: [AccountMeta, ...AccountMeta[]] = [
     { pubkey: p.payer, isSigner: true, isWritable: true },
     { pubkey: p.cardPda, isSigner: false, isWritable: true },
     { pubkey: p.cardAta, isSigner: false, isWritable: true },

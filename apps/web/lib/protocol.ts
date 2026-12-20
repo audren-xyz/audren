@@ -2,7 +2,7 @@ export const AUDREN = {
   name: "Audren",
   version: "1.0.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.20.2",
+  publishedSdkVersion: "1.20.3",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   poolConfigPda: "79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",

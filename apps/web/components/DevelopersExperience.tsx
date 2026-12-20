@@ -21,17 +21,17 @@ const SNIPPETS: Record<LangId, { label: string; install: string; file: string; c
     file: "quickstart.ts",
     code: `import {
   AudrenWallet, RedundantForestClient, SUITE_1IN_UNION, WSOL_MINT,
-  deriveAssetId, sealSelfBackupRandom,
+  deriveAssetId, digestFromSeed, sealSelfBackupRandom,
 } from "@audren-xyz/sdk";
 import { AudrenWasmProver } from "@audren-xyz/sdk/prover";
 
-// 1. Deterministic wallet from one 32-byte seed (Vault + Spending Cards + Stealth Mail)
+// 1. Deterministic wallet from one 32-byte seed (Vault + Spending Cards + Stealth Mail + Claim Links)
 // Ephemeral demo seeds only — never use static or predictable byte arrays for real funds!
 const alice = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32)));
 console.log("Shareable address:", alice.fullAddress());
 
-// 2. Append a note to the shared pool and generate a browser proof (no proving-key download)
+// 2. Append a note to the shared pool and generate a browser proof (0 B proving-key download)
 const assetId = deriveAssetId(WSOL_MINT);
 const dep = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 2_000_000_000n, assetId);
 const forest = new RedundantForestClient();
@@ -39,7 +39,8 @@ const pos = forest.append(dep.cm);
 
 // Browser: serve node_modules/@audren-xyz/sdk/wasm/audren_prover.wasm at /wasm/audren_prover.wasm
 const prover = await AudrenWasmProver.fromUrl(\`/wasm/audren_prover.wasm?v=${AUDREN.wasmSha256.slice(0, 8)}\`);
-const bobRho = alice.ownerPk; // use fresh CSPRNG rho in production
+const chg = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, 750_000_000n, assetId);
+const bobRho = digestFromSeed("AUDR-DEMO-BOB-RHO|", crypto.getRandomValues(new Uint8Array(32)));
 const proved = prover.proveSpend({
   suiteId: SUITE_1IN_UNION,
   forestRoots: forest.forestRoots(),
@@ -47,7 +48,7 @@ const proved = prover.proveSpend({
   domainCtx: new Uint8Array(32).fill(7),
   in1: forest.witnessFor(alice.spendSk, alice.nk, dep.rho, 2_000_000_000n, assetId, pos),
   chgOwnerPk: alice.ownerPk,
-  chgRho: dep.rho,
+  chgRho: chg.rho,
   chgAmount: 750_000_000n,
   hasChg: true,
   bobOwnerPk: bob.ownerPk,
@@ -59,7 +60,7 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
   },
   rust: {
     label: "Rust",
-    install: 'audren-client, audren-core, audren-stark-core from https://github.com/audren-xyz/audren.git',
+    install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }\naudren-core = { git = "https://github.com/audren-xyz/audren.git" }\naudren-stark-core = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
     code: `use audren_client::AudrenWallet;
 use audren_core::ASSET_SPL_TOKEN;
@@ -363,6 +364,199 @@ export function DevelopersExperience() {
               enforced in CI via <code>spec/test-vectors.json</code> across Rust, TypeScript, Swift, and Kotlin. Never
               use static or example seeds for real funds.
             </p>
+          </div>
+        </section>
+
+        <section className={s.sectionAlt} id="primitives">
+          <div className="container">
+            <div className={s.sectionIntro}>
+              <h2>Every capability—exact entrypoints &amp; raw opcodes.</h2>
+              <p>
+                Whether you integrate via <code>@audren-xyz/sdk</code>, Rust/Swift/Kotlin, <code>audren-cpi</code>, or
+                raw Solana instructions with zero SDK, every protocol primitive maps cleanly below.
+              </p>
+            </div>
+            <div className={s.tableWrap} tabIndex={0}>
+              <table className={s.table}>
+                <thead>
+                  <tr>
+                    <th>Primitive</th>
+                    <th>Optional SDK Entrypoints</th>
+                    <th>On-Chain Opcodes</th>
+                    <th>Runnable Example</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td className={s.tableLead}>Shielded Vault &amp; Private Send</td>
+                    <td>
+                      <code>AudrenWallet</code> · <code>ixDepositMasp</code> · <code>ixSpendMasp</code> ·{" "}
+                      <code>sendStealthXwingSeedRecoverable</code> · <code>ContactChannel</code>
+                    </td>
+                    <td><code>0x02</code> · <code>0x03</code> · <code>0x04</code> · <code>0x13</code>–<code>0x14</code></td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/quickstart.mjs`} target="_blank" rel="noreferrer">
+                        quickstart.mjs
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>Shareable Claim Links (<code>audb1…</code>)</td>
+                    <td>
+                      <code>createSenderBearerClaimLink</code> · <code>sealBearerFundingMemo</code> ·{" "}
+                      <code>inspectBearerClaimLink</code> · <code>scanSenderBearerLinks</code>
+                    </td>
+                    <td><code>0x04</code> / <code>0x14</code> (<code>55 B</code> memo)</td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/bearer-notes.mjs`} target="_blank" rel="noreferrer">
+                        bearer-notes.mjs
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>1-TX Everyday Spending Cards</td>
+                    <td>
+                      <code>deriveSpendingCard</code> · <code>ixInitSpendingCard</code> ·{" "}
+                      <code>signTapPersisted</code> · <code>ixCardPay</code> · <code>ixCardReclaim</code>
+                    </td>
+                    <td><code>0x0C</code> · <code>0x0F</code> · <code>0x11</code> · <code>0x12</code></td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/spending-card.mjs`} target="_blank" rel="noreferrer">
+                        spending-card.mjs
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>Private DeFi &amp; Custom Escrow CPI</td>
+                    <td>
+                      <code>AudrenSwapRouter</code> · <code>planArbitraryEscrowCpi</code> ·{" "}
+                      <code>checkDefiSettlementTxFit</code> · <code>KaminoPrivateClient</code> ·{" "}
+                      <code>JupiterLendPrivateClient</code>
+                    </td>
+                    <td><code>0x05</code> · <code>0x0D</code>–<code>0x0E</code> (<code>~1.33M CU</code> free)</td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/custom-escrow-cpi.mjs`} target="_blank" rel="noreferrer">
+                        custom-escrow-cpi.mjs
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>Inbound Solana Program CPI</td>
+                    <td>
+                      <code>audren_cpi::cpi::cpi_deposit_sol</code> · <code>cpi_deposit_token</code> (<code>#![no_std]</code>)
+                    </td>
+                    <td><code>0x03</code> (via CPI)</td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubCore}/tree/main/crates/audren-cpi`} target="_blank" rel="noreferrer">
+                        crates/audren-cpi
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>Scoped View Keys &amp; Proof Permissions</td>
+                    <td>
+                      <code>encodeTxViewKey</code> (<code>audtx1…</code>) · <code>createSelectiveDisclosureBundle</code> ·{" "}
+                      <code>verifyAudrenDisclosure</code> · <code>WalletPermissionController</code>
+                    </td>
+                    <td><code>0 TX</code> (direct RPC verify)</td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/holdings-proof.mjs`} target="_blank" rel="noreferrer">
+                        holdings-proof.mjs
+                      </a>
+                    </td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}>One-Call Portfolio Recovery &amp; Zero-SDK</td>
+                    <td>
+                      <code>recoverWalletPortfolio</code> · <code>AudrenLedgerState.syncFromRpc</code> ·{" "}
+                      <code>scanLedgerWithFvk</code> / <code>scanLedgerWithIvk</code>
+                    </td>
+                    <td>Pure <code>gMA</code> (zero indexer)</td>
+                    <td>
+                      <a className={s.textLink} href={`${AUDREN.githubExamples}/blob/main/typescript/examples/raw-zero-sdk.mjs`} target="_blank" rel="noreferrer">
+                        raw-zero-sdk.mjs
+                      </a>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section className={s.section} id="agents">
+          <div className="container">
+            <div className={s.sectionIntro}>
+              <h2>Built for AI agents &amp; machine-readable integration.</h2>
+              <p>
+                Point coding agents directly at our single-file technical reference, published Codama &amp; Anchor IDLs,
+                Gateway OpenAPI 3.1 schema, and cross-language test vectors—everything stays verified in CI with zero drift.
+              </p>
+            </div>
+            <div className={s.ledger4}>
+              <article className={s.ledgerCell}>
+                <span className={s.cellIndex}>Single-File Agent Reference</span>
+                <h3><code>/llms-full.txt</code></h3>
+                <p className={s.cellLead}>
+                  All 22 opcodes, 19 PDA seeds, 16 account magics, 41 error codes, byte offsets, copy-paste SDK/Zero-SDK
+                  recipes, and fail-closed guardrails in one file.
+                </p>
+                <div style={{ marginTop: 10 }}>
+                  <CopyableId
+                    value="https://audren.xyz/llms-full.txt"
+                    display="audren.xyz/llms-full.txt"
+                    href="/llms-full.txt"
+                    copyLabel="Copy llms-full.txt URL"
+                  />
+                </div>
+              </article>
+              <article className={s.ledgerCell}>
+                <span className={s.cellIndex}>Site &amp; Doc Index</span>
+                <h3><code>/llms.txt</code></h3>
+                <p className={s.cellLead}>
+                  Concise directory of every live route, specification document, on-chain PDA, npm package, and reference
+                  Gateway endpoint.
+                </p>
+                <div style={{ marginTop: 10 }}>
+                  <CopyableId
+                    value="https://audren.xyz/llms.txt"
+                    display="audren.xyz/llms.txt"
+                    href="/llms.txt"
+                    copyLabel="Copy llms.txt URL"
+                  />
+                </div>
+              </article>
+              <article className={s.ledgerCell}>
+                <span className={s.cellIndex}>Program IDLs (On-Chain + GitHub)</span>
+                <h3>Codama &amp; Anchor</h3>
+                <p className={s.cellLead}>
+                  Deterministic IDLs published on-chain at PDA <code>EeUffY…V7Xk4</code> and mirrored in{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/idl/audren.codama.json`} target="_blank" rel="noreferrer">
+                    <code>audren.codama.json</code>
+                  </a>{" "}
+                  and{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/idl/audren.anchor.json`} target="_blank" rel="noreferrer">
+                    <code>audren.anchor.json</code>
+                  </a>
+                  .
+                </p>
+              </article>
+              <article className={s.ledgerCell}>
+                <span className={s.cellIndex}>HTTP Schema &amp; Test Vectors</span>
+                <h3>OpenAPI 3.1 &amp; KATs</h3>
+                <p className={s.cellLead}>
+                  Complete Gateway schema in{" "}
+                  <a href={`${AUDREN.githubGateway}/blob/main/spec/openapi.json`} target="_blank" rel="noreferrer">
+                    <code>openapi.json</code>
+                  </a>{" "}
+                  plus cross-language vectors in{" "}
+                  <a href={`${AUDREN.githubCore}/blob/main/spec/test-vectors.json`} target="_blank" rel="noreferrer">
+                    <code>test-vectors.json</code>
+                  </a>{" "}
+                  verified byte-for-byte in CI.
+                </p>
+              </article>
+            </div>
           </div>
         </section>
 
