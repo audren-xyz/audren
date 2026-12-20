@@ -1353,6 +1353,7 @@ export function DemoExperience() {
     [modeResolved, mode, permissionsSubView, rpc, cluster, connectedPubkey, customMints, wallet, updateRecoveredNotesIfChanged],
   );
 
+  const lastHandledRestoreRef = useRef(0);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void syncAll();
@@ -1360,19 +1361,20 @@ export function DemoExperience() {
     return () => window.clearTimeout(timer);
   }, [syncAll]);
 
-  // Force a fresh sync when the user restores the identical recovery seed (wallet identity did not change).
+  // Force a single fresh sync when the user restores the identical recovery seed (wallet identity did not change).
   useEffect(() => {
-    if (seedRestoreNonce === 0) return;
+    if (seedRestoreNonce === lastHandledRestoreRef.current) return;
+    lastHandledRestoreRef.current = seedRestoreNonce;
     const timer = window.setTimeout(() => {
       void syncAll({ force: true });
     }, 0);
     return () => window.clearTimeout(timer);
   }, [seedRestoreNonce, syncAll]);
 
-  // Invalidate any in-flight async Max quote whenever asset, route, tab, cluster, or seed changes.
+  // Invalidate any in-flight async Max quote whenever asset, recipient, route, tab, cluster, or seed changes.
   useEffect(() => {
     maxResolveSeqRef.current += 1;
-  }, [selectedAssetKey, cardAssetKey, submissionMode, customGatewayUrl, cluster, walletTab, seedHex]);
+  }, [selectedAssetKey, cardAssetKey, sendRecipient, submissionMode, customGatewayUrl, cluster, walletTab, seedHex]);
 
   // Refresh active Spending Card on-chain status when on Card tab (sequence-guarded + legacy-card discovery!)
   const refreshCardInfo = useCallback(async () => {
@@ -1686,7 +1688,7 @@ export function DemoExperience() {
           quoteId: q.quoteId,
           feeAta: q.feeDest,
           expiresAtMs: q.expiresAtMs,
-          quotedAtMs: Date.now(),
+          quotedAtMs: currentTimestampMs(),
         });
       })().catch(() => {
         if (!cancelled) setSendFeePreview(null);
@@ -1919,7 +1921,7 @@ export function DemoExperience() {
           quoteId: q.quoteId,
           feeAta: q.feeDest,
           expiresAtMs: q.expiresAtMs,
-          quotedAtMs: Date.now(),
+          quotedAtMs: currentTimestampMs(),
         });
         setClaimFeePreviewStatus("ready");
         setClaimFeePreviewError(null);
@@ -3243,24 +3245,15 @@ export function DemoExperience() {
           quoteId: q.quoteId,
           feeAta: q.feeDest,
           expiresAtMs: q.expiresAtMs,
-          quotedAtMs: Date.now(),
+          quotedAtMs: currentTimestampMs(),
         });
       }
       params.setAmount(formatTokenAmount(res.maxAmount, params.asset.decimals, params.asset.decimals));
-    } catch {
+    } catch (err) {
       if (mySeq !== maxResolveSeqRef.current) return;
-      // Fallback to currently displayed fee preview if live quote fetch fails
-      const matching = recoveredNotes
-        .filter((n) => n.assetId[0] === params.asset.assetId[0] && n.assetId[1] === params.asset.assetId[1])
-        .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
-      if (matching.length === 0) {
-        params.setAmount("0");
-        return;
-      }
-      const gross = matching.length >= 2 ? matching[0].amount + matching[1].amount : matching[0].amount;
-      const fee = params.preview?.feeLam ?? 0n;
-      const net = gross > fee ? gross - fee : 0n;
-      params.setAmount(formatTokenAmount(net, params.asset.decimals, params.asset.decimals));
+      setOpError(
+        `Could not fetch a live Gateway fee quote for Max spendable (${err instanceof Error ? err.message : String(err)}) — please retry.`,
+      );
     }
   }
 
@@ -7332,7 +7325,11 @@ export function DemoExperience() {
                         name="sendRecipient"
                         type="text"
                         value={sendRecipient}
-                        onChange={(e) => setSendRecipient(e.target.value)}
+                        onChange={(e) => {
+                          maxResolveSeqRef.current += 1;
+                          setSendFeePreview(null);
+                          setSendRecipient(e.target.value);
+                        }}
                         placeholder="Paste recipient audpq1… or aud1… address"
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
                       />
