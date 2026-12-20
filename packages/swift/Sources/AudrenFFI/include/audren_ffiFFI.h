@@ -323,6 +323,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_decode_fvk(RustBuffer encoded, RustC
 RustBuffer uniffi_audren_ffi_fn_func_audren_decode_ivk(RustBuffer encoded, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_TX_VIEW_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_TX_VIEW_KEY
+RustBuffer uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(RustBuffer encoded, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_ASSET_ID
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_ASSET_ID
 RustBuffer uniffi_audren_ffi_fn_func_audren_derive_asset_id(RustBuffer mint_bytes, RustCallStatus *_Nonnull out_status
@@ -366,6 +371,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_encode_fvk(RustBuffer fvk_bytes, Rus
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_IVK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_IVK
 RustBuffer uniffi_audren_ffi_fn_func_audren_encode_ivk(RustBuffer ivk_bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_TX_VIEW_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_TX_VIEW_KEY
+RustBuffer uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(RustBuffer cluster, RustBuffer program_id, uint32_t epoch, uint32_t global_pos, uint64_t amount, RustBuffer mint_bytes, RustBuffer owner_pk, RustBuffer rho, RustBuffer inv_ref, RustBuffer tx_signature, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_GMA_RECOVER_WALLET
@@ -537,6 +547,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(R
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SPEND
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_SPEND
 int8_t uniffi_audren_ffi_fn_func_audren_verify_spend(uint8_t suite_id, RustBuffer domain_ctx, RustBuffer leaves, RustBuffer nf1, RustBuffer nf2, RustBuffer cm_chg, int8_t has_chg, RustBuffer cm_bob, int8_t has_bob, uint64_t pub_total, RustBuffer pub_asset_id, RustBuffer proof, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_TX_VIEW_KEY_LEAF_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_VERIFY_TX_VIEW_KEY_LEAF_PAGE
+int8_t uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(RustBuffer encoded, RustBuffer leaf_page_data, RustBuffer expected_program_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_WALLET_FROM_SEED
@@ -910,6 +925,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_decode_ivk(void
 
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_TX_VIEW_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DECODE_TX_VIEW_KEY
+uint16_t uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key(void
+
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_ASSET_ID
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_DERIVE_ASSET_ID
 uint16_t uniffi_audren_ffi_checksum_func_audren_derive_asset_id(void
@@ -961,6 +982,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_encode_fvk(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_IVK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_IVK
 uint16_t uniffi_audren_ffi_checksum_func_audren_encode_ivk(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_TX_VIEW_KEY
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_ENCODE_TX_VIEW_KEY
+uint16_t uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key(void
 
 );
 #endif
@@ -1165,6 +1192,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bund
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_SPEND
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_SPEND
 uint16_t uniffi_audren_ffi_checksum_func_audren_verify_spend(void
+
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_TX_VIEW_KEY_LEAF_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_VERIFY_TX_VIEW_KEY_LEAF_PAGE
+uint16_t uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page(void
 
 );
 #endif

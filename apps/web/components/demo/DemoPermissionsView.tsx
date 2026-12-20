@@ -5,14 +5,17 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  KeyRound,
   Loader2,
   Plus,
+  SearchCheck,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
 import {
   AudrenLedgerState,
   AudrenWallet,
+  ContactChannelBook,
   ImtClient,
   PermissionProofVerifier,
   RedundantForestClient,
@@ -56,7 +59,11 @@ import {
   yieldToPaint,
   type ClusterId,
   type DiscoveredAsset,
+  type SavedOutgoingReceiptRecord,
 } from "./demo-types";
+import { AuditorVerifierPanel, ShareTxAuditPanel } from "./DemoDisclosureViews";
+
+export type PermissionsSubView = "share" | "verify" | "balance";
 
 type DurationPreset = "once" | "24h" | "7d" | "30d" | "scheduled" | "until_revoked";
 type CadencePreset = "once" | "daily" | "max3";
@@ -161,11 +168,46 @@ export function DemoPermissionsView(props: {
   wallet: AudrenWallet | null;
   ledger: AudrenLedgerState | null;
   shieldedNotes: readonly RecoveredNote[];
+  allVaultNotes: readonly RecoveredNote[];
+  outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
+  contactBook: ContactChannelBook;
   discoveredAssets: readonly DiscoveredAsset[];
+  subView: PermissionsSubView;
+  onSubViewChange: (next: PermissionsSubView) => void;
+  auditorDraftInput: string;
+  onAuditorDraftInputChange: (next: string) => void;
+  auditorDraftRecipient: string;
+  onAuditorDraftRecipientChange: (next: string) => void;
+  auditorAutoVerifyNonce: number;
+  onInspectInVerifier: (payload: string) => void;
   onAddCustomMint: (mint: string) => Promise<void>;
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
+  onSwitchCluster?: (next: ClusterId) => void;
   initialSample?: string | null;
 }) {
-  const { cluster, rpc, wallet, ledger, shieldedNotes, discoveredAssets, onAddCustomMint, initialSample } = props;
+  const {
+    cluster,
+    rpc,
+    wallet,
+    ledger,
+    shieldedNotes,
+    allVaultNotes,
+    outgoingReceipts,
+    contactBook,
+    discoveredAssets,
+    subView,
+    onSubViewChange,
+    auditorDraftInput,
+    onAuditorDraftInputChange,
+    auditorDraftRecipient,
+    onAuditorDraftRecipientChange,
+    auditorAutoVerifyNonce,
+    onInspectInVerifier,
+    onAddCustomMint,
+    onSaveRecoveredOutgoing,
+    onSwitchCluster,
+    initialSample,
+  } = props;
   const preset = initialSample && initialSample in SAMPLE_PRESETS ? SAMPLE_PRESETS[initialSample] : null;
 
   // Dynamic asset list: NEVER hardcode SOL/USDC — derive from connected wallet, shielded notes, and cluster catalog!
@@ -1003,7 +1045,98 @@ export function DemoPermissionsView(props: {
   }
 
   return (
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      {/* Clean 3-tab disclosure workbench switcher */}
+      <div
+        role="tablist"
+        aria-label="Selective disclosure & auditor verification tools"
+        style={{
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 8,
+          padding: 6,
+          borderRadius: 6,
+          border: "1px solid var(--rule)",
+          background: "var(--sheet)",
+        }}
+      >
+        {(
+          [
+            {
+              id: "share" as const,
+              label: "Share TX / Audit",
+              hint: "1-TX view key (audtx1…) & bundles",
+              icon: <KeyRound size={14} aria-hidden="true" />,
+            },
+            {
+              id: "verify" as const,
+              label: "Verify (Auditor)",
+              hint: "Check any key directly on Solana",
+              icon: <SearchCheck size={14} aria-hidden="true" />,
+            },
+            {
+              id: "balance" as const,
+              label: "Prove Balance",
+              hint: "Zero-TX threshold permissions",
+              icon: <ShieldCheck size={14} aria-hidden="true" />,
+            },
+          ]
+        ).map((tab) => {
+          const active = subView === tab.id;
+          return (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              onClick={() => onSubViewChange(tab.id)}
+              className={active ? "btn-primary" : "btn-secondary"}
+              style={{
+                flex: "1 1 200px",
+                justifyContent: "flex-start",
+                padding: "10px 14px",
+                gap: 10,
+                textAlign: "left",
+              }}
+            >
+              {tab.icon}
+              <span style={{ display: "flex", flexDirection: "column", gap: 1 }}>
+                <span style={{ fontSize: 13.5, fontWeight: 600 }}>{tab.label}</span>
+                <span style={{ fontSize: 11.5, opacity: active ? 0.85 : 0.72, fontWeight: 400 }}>{tab.hint}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+
+      {subView === "share" ? (
+        <ShareTxAuditPanel
+          cluster={cluster}
+          rpc={rpc}
+          wallet={wallet}
+          ledger={ledger}
+          allVaultNotes={allVaultNotes}
+          outgoingReceipts={outgoingReceipts}
+          contactBook={contactBook}
+          discoveredAssets={discoveredAssets}
+          onSaveRecoveredOutgoing={onSaveRecoveredOutgoing}
+          onInspectInVerifier={onInspectInVerifier}
+        />
+      ) : subView === "verify" ? (
+        <AuditorVerifierPanel
+          cluster={cluster}
+          rpc={rpc}
+          wallet={wallet}
+          discoveredAssets={discoveredAssets}
+          draftInput={auditorDraftInput}
+          onDraftInputChange={onAuditorDraftInputChange}
+          draftRecipient={auditorDraftRecipient}
+          onDraftRecipientChange={onAuditorDraftRecipientChange}
+          autoVerifyNonce={auditorAutoVerifyNonce}
+          onSwitchCluster={onSwitchCluster}
+        />
+      ) : (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
       {/* LEFT: Share proof of funds builder */}
       <div
         style={{
@@ -1585,6 +1718,8 @@ export function DemoPermissionsView(props: {
           </div>
         </details>
       </div>
+    </div>
+      )}
     </div>
   );
 }

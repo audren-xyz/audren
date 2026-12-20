@@ -358,6 +358,15 @@ export const HRP_ADDRESS_FULL = "audpq";
 export const HRP_BEARER = "audb";
 export const HRP_FVK = "audfvk";
 export const HRP_IVK = "audivk";
+/** Scoped Single-Transaction View Key (`audtx1…`, BIP-350 Bech32m) — proves 1 payment with zero balance or other-TX leakage. */
+export const HRP_TX_VIEW = "audtx";
+
+export const TX_VIEW_FLAGS = {
+  CLUSTER_MASK: 0x03,
+  HAS_INV_REF: 0x04,
+  HAS_TX_SIG: 0x08,
+  HAS_CUSTOM_PID: 0x10,
+} as const;
 
 export const SYSTEM_PROGRAM_ID = "11111111111111111111111111111111";
 export const BPF_LOADER_UPGRADEABLE_ID = "BPFLoaderUpgradeab1e11111111111111111111111";

@@ -22,6 +22,7 @@ import {
   parseMintAccountData,
   shortMintLabel,
   type AssetIdKb,
+  type PaymentReceiptEnvelope,
   type TokenDescriptor,
   type WasmSpendRequest,
   type WasmSpendResult,
@@ -92,6 +93,102 @@ export function solscanTxUrl(sig: string, cluster: ClusterId): string {
   return cluster === "devnet"
     ? `https://solscan.io/tx/${sig}?cluster=devnet`
     : `https://solscan.io/tx/${sig}`;
+}
+
+export function solscanAccountUrl(addr: string, cluster: ClusterId): string {
+  return cluster === "devnet"
+    ? `https://solscan.io/account/${addr}?cluster=devnet`
+    : `https://solscan.io/account/${addr}`;
+}
+
+/** Build a zero-server-leak shareable auditor URL (`#verify=audtx1…` stays strictly in browser fragment). */
+export function buildAuditorVerifyUrl(txViewKey: string, cluster: ClusterId): string {
+  const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
+  const clusterParam = cluster === "devnet" ? "&cluster=devnet" : "";
+  return `${origin}/demo/?mode=permissions&view=verify${clusterParam}#verify=${txViewKey}`;
+}
+
+export interface SavedOutgoingReceiptRecord {
+  id: string;
+  walletOwnerPkHex: string;
+  cluster: ClusterId;
+  receipt: PaymentReceiptEnvelope;
+  symbol: string;
+  decimals: number;
+  recipientLabel?: string;
+  direction: "sent" | "deposit";
+  createdAtMs: number;
+}
+
+const OUTGOING_RECEIPTS_KEY_PREFIX = "audren_outgoing_receipts_v1_";
+
+export function loadOutgoingReceipts(storage: Storage | null, cluster: ClusterId, walletOwnerPkHex?: string): SavedOutgoingReceiptRecord[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(`${OUTGOING_RECEIPTS_KEY_PREFIX}${cluster}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (r: unknown): r is SavedOutgoingReceiptRecord =>
+        Boolean(
+          r &&
+            typeof r === "object" &&
+            typeof (r as SavedOutgoingReceiptRecord).id === "string" &&
+            typeof (r as SavedOutgoingReceiptRecord).walletOwnerPkHex === "string" &&
+            (r as SavedOutgoingReceiptRecord).receipt &&
+            typeof (r as SavedOutgoingReceiptRecord).receipt.commitmentHex === "string" &&
+            (!walletOwnerPkHex || (r as SavedOutgoingReceiptRecord).walletOwnerPkHex === walletOwnerPkHex),
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveOutgoingReceipts(
+  storage: Storage | null,
+  cluster: ClusterId,
+  records: SavedOutgoingReceiptRecord[],
+): { persisted: boolean; saved: SavedOutgoingReceiptRecord[]; error?: string } {
+  const dedup = new Map<string, SavedOutgoingReceiptRecord>();
+  for (const r of records) {
+    const k = `${r.walletOwnerPkHex}:${r.receipt.epoch}:${r.receipt.globalPos}:${r.receipt.commitmentHex}`;
+    const prev = dedup.get(k);
+    if (!prev) {
+      dedup.set(k, r);
+    } else {
+      // Merge cleanly so rescanning from seed NEVER overwrites an existing txSignature, recipientLabel, or original createdAtMs!
+      dedup.set(k, {
+        ...prev,
+        ...r,
+        recipientLabel: prev.recipientLabel ?? r.recipientLabel,
+        createdAtMs: Math.min(prev.createdAtMs || r.createdAtMs, r.createdAtMs || prev.createdAtMs),
+        receipt: {
+          ...prev.receipt,
+          ...r.receipt,
+          txSignature: prev.receipt.txSignature ?? r.receipt.txSignature,
+          invRefHex: prev.receipt.invRefHex ?? r.receipt.invRefHex,
+        },
+      });
+    }
+  }
+  const merged = Array.from(dedup.values())
+    .sort((a, b) => b.createdAtMs - a.createdAtMs)
+    .slice(0, 200);
+  if (!storage) {
+    return { persisted: false, saved: merged, error: "Browser storage is unavailable." };
+  }
+  try {
+    storage.setItem(`${OUTGOING_RECEIPTS_KEY_PREFIX}${cluster}`, JSON.stringify(merged));
+    return { persisted: true, saved: merged };
+  } catch (err) {
+    return {
+      persisted: false,
+      saved: merged,
+      error: err instanceof Error ? err.message : "Browser storage quota exceeded.",
+    };
+  }
 }
 
 export function parseSeedHex(hex: string): Uint8Array {

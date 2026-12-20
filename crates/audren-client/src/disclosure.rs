@@ -12,7 +12,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use audren_core::{INV_REF_LEN, SUITE_1IN_UNION, SUITE_2IN_UNION};
+use audren_core::{
+    ADDRESS_PAYLOAD_VERSION, DEFAULT_PROGRAM_ID, INV_REF_LEN, LEAF_PAGE_CAP, LEAF_PAGE_HDR,
+    LEAF_PAGE_SIZE, MAGIC_LEAF, SUITE_1IN_UNION, SUITE_2IN_UNION,
+};
+use audren_prover::address::{decode_bech32m, encode_bech32m};
 use audren_prover::{
     derive_asset_id, digest_from_bytes, digest_to_bytes, hash_note_u64, prove_mode3_permission,
     sha256_slices, verify_mode3_permission, AudrenInputWitness, AudrenVerifyScratch, Digest,
@@ -25,6 +29,14 @@ pub const DOM_MODE1_RECEIPT: &[u8] = b"AUDR-MODE1-RECEIPT|";
 pub const DOM_PERMISSION_CHALLENGE: &[u8] = b"AUDR-PERM-CHALLENGE-V2|";
 pub const SELECTIVE_DISCLOSURE_BUNDLE_VERSION: &str = "audren-disclosure-bundle/v1";
 pub const MAX_DISCLOSURE_BUNDLE_RECEIPTS: usize = 256;
+
+/// BIP-350 Bech32m HRP for a Scoped Single-Transaction View Key (`audtx1…`).
+pub const HRP_TX_VIEW: &str = "audtx";
+pub const TX_VIEW_FLAG_CLUSTER_MASK: u8 = 0x03;
+pub const TX_VIEW_FLAG_HAS_INV_REF: u8 = 0x04;
+pub const TX_VIEW_FLAG_HAS_TX_SIG: u8 = 0x08;
+pub const TX_VIEW_FLAG_HAS_CUSTOM_PID: u8 = 0x10;
+const TX_VIEW_BASE_LEN: usize = 114;
 
 // =============================================================================
 // Mode 1: Portable Single-Payment Receipt (`0` Solana TXs)
@@ -94,6 +106,169 @@ impl PaymentReceipt {
         }
         true
     }
+
+    /// Encode this single-transaction receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
+    /// Matches TypeScript `encodeTxViewKey` byte-for-byte. Contains ZERO spending or viewing keys (`nk` / `spend_sk`).
+    pub fn encode_tx_view_key(
+        &self,
+        cluster: &str,
+        program_id: &[u8; 32],
+        tx_sig: Option<&[u8; 64]>,
+    ) -> Result<String, &'static str> {
+        if self.amount == 0 {
+            return Err("amount must be > 0");
+        }
+        if digest_from_bytes(&self.owner_pk).is_err() || digest_from_bytes(&self.rho).is_err() {
+            return Err("owner_pk and rho must be canonical KoalaBear digests");
+        }
+        let cluster_code: u8 = match cluster.trim().to_ascii_lowercase().as_str() {
+            "mainnet-beta" | "mainnet" => 0,
+            "devnet" => 1,
+            "localnet" | "localhost" => 2,
+            _ => return Err("unsupported cluster for audtx1 key"),
+        };
+        let mut flags = cluster_code;
+        let has_inv = self.inv_ref.iter().any(|&b| b != 0);
+        if has_inv {
+            flags |= TX_VIEW_FLAG_HAS_INV_REF;
+        }
+        let has_sig = tx_sig.is_some();
+        if has_sig {
+            flags |= TX_VIEW_FLAG_HAS_TX_SIG;
+        }
+        let has_custom_pid = program_id != &DEFAULT_PROGRAM_ID;
+        if has_custom_pid {
+            flags |= TX_VIEW_FLAG_HAS_CUSTOM_PID;
+        }
+        let total_len = TX_VIEW_BASE_LEN
+            + if has_inv { INV_REF_LEN } else { 0 }
+            + if has_sig { 64 } else { 0 }
+            + if has_custom_pid { 32 } else { 0 };
+        let mut buf = Vec::with_capacity(total_len);
+        buf.push(ADDRESS_PAYLOAD_VERSION);
+        buf.push(flags);
+        buf.extend_from_slice(&self.epoch.to_le_bytes());
+        buf.extend_from_slice(&self.global_pos.to_le_bytes());
+        buf.extend_from_slice(&self.amount.to_le_bytes());
+        buf.extend_from_slice(&self.mint);
+        buf.extend_from_slice(&self.owner_pk);
+        buf.extend_from_slice(&self.rho);
+        if has_inv {
+            buf.extend_from_slice(&self.inv_ref);
+        }
+        if let Some(sig) = tx_sig {
+            buf.extend_from_slice(sig);
+        }
+        if has_custom_pid {
+            buf.extend_from_slice(program_id);
+        }
+        Ok(encode_bech32m(HRP_TX_VIEW, &buf))
+    }
+
+    /// Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into a verified `DecodedTxViewKey`.
+    pub fn decode_tx_view_key(encoded: &str) -> Option<DecodedTxViewKey> {
+        let (hrp, p) = decode_bech32m(encoded.trim())?;
+        if hrp != HRP_TX_VIEW || p.len() < TX_VIEW_BASE_LEN || p[0] != ADDRESS_PAYLOAD_VERSION {
+            return None;
+        }
+        let flags = p[1];
+        if (flags & 0xe0) != 0 {
+            return None;
+        }
+        let cluster = match flags & TX_VIEW_FLAG_CLUSTER_MASK {
+            0 => "mainnet-beta",
+            1 => "devnet",
+            2 => "localnet",
+            _ => return None,
+        };
+        let has_inv = (flags & TX_VIEW_FLAG_HAS_INV_REF) != 0;
+        let has_sig = (flags & TX_VIEW_FLAG_HAS_TX_SIG) != 0;
+        let has_custom_pid = (flags & TX_VIEW_FLAG_HAS_CUSTOM_PID) != 0;
+        let expected_len = TX_VIEW_BASE_LEN
+            + if has_inv { INV_REF_LEN } else { 0 }
+            + if has_sig { 64 } else { 0 }
+            + if has_custom_pid { 32 } else { 0 };
+        if p.len() != expected_len {
+            return None;
+        }
+        let epoch = u32::from_le_bytes(p[2..6].try_into().ok()?);
+        let global_pos = u32::from_le_bytes(p[6..10].try_into().ok()?);
+        let amount = u64::from_le_bytes(p[10..18].try_into().ok()?);
+        if amount == 0 {
+            return None;
+        }
+        let mut mint = [0u8; 32];
+        mint.copy_from_slice(&p[18..50]);
+        let mut owner_pk_b = [0u8; 32];
+        owner_pk_b.copy_from_slice(&p[50..82]);
+        let mut rho_b = [0u8; 32];
+        rho_b.copy_from_slice(&p[82..114]);
+        let owner_pk = digest_from_bytes(&owner_pk_b).ok()?;
+        let rho = digest_from_bytes(&rho_b).ok()?;
+
+        let mut off = TX_VIEW_BASE_LEN;
+        let mut inv_ref = [0u8; INV_REF_LEN];
+        if has_inv {
+            inv_ref.copy_from_slice(&p[off..off + INV_REF_LEN]);
+            if inv_ref.iter().all(|&b| b == 0) {
+                return None; // Non-canonical: HAS_INV_REF flag set on all-zero reference
+            }
+            off += INV_REF_LEN;
+        }
+        let tx_signature = if has_sig {
+            let mut sig = [0u8; 64];
+            sig.copy_from_slice(&p[off..off + 64]);
+            off += 64;
+            Some(sig)
+        } else {
+            None
+        };
+        let program_id = if has_custom_pid {
+            let mut pid = [0u8; 32];
+            pid.copy_from_slice(&p[off..off + 32]);
+            if pid == DEFAULT_PROGRAM_ID {
+                return None; // Non-canonical: HAS_CUSTOM_PID set for DEFAULT_PROGRAM_ID
+            }
+            pid
+        } else {
+            DEFAULT_PROGRAM_ID
+        };
+        let receipt = PaymentReceipt::build_with_ref(epoch, global_pos, &owner_pk, &rho, amount, mint, inv_ref);
+        Some(DecodedTxViewKey {
+            cluster: cluster.to_string(),
+            program_id,
+            receipt,
+            tx_signature,
+        })
+    }
+
+    /// Verify this receipt directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer
+    /// (zero full-pool sync needed — requires only the single `LeafPage` PDA covering `global_pos`!).
+    pub fn verify_against_leaf_page(&self, leaf_page_data: &[u8]) -> bool {
+        if leaf_page_data.len() != LEAF_PAGE_SIZE || leaf_page_data[..8] != MAGIC_LEAF {
+            return false;
+        }
+        let expected_page_id = self.global_pos / (LEAF_PAGE_CAP as u32);
+        let local_slot = (self.global_pos % (LEAF_PAGE_CAP as u32)) as usize;
+        let page_epoch = u32::from_le_bytes(leaf_page_data[8..12].try_into().unwrap());
+        let page_id = u32::from_le_bytes(leaf_page_data[12..16].try_into().unwrap());
+        let count = u16::from_le_bytes(leaf_page_data[16..18].try_into().unwrap()) as usize;
+        if page_epoch != self.epoch || page_id != expected_page_id || count > LEAF_PAGE_CAP || local_slot >= count {
+            return false;
+        }
+        let off = LEAF_PAGE_HDR + local_slot * 32;
+        let leaf: [u8; 32] = leaf_page_data[off..off + 32].try_into().unwrap();
+        self.verify(Some(&leaf))
+    }
+}
+
+/// Decoded result of a Scoped Single-TX View Key (`audtx1…`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedTxViewKey {
+    pub cluster: String,
+    pub program_id: [u8; 32],
+    pub receipt: PaymentReceipt,
+    pub tx_signature: Option<[u8; 64]>,
 }
 
 /// Multi-TX Selective Disclosure Bundle (`audren-disclosure-bundle/v1`, `0` Solana TXs):
@@ -880,9 +1055,40 @@ mod tests {
             Ok(())
         );
 
-        // Mode 7: Historical snapshot + Mode 1 PaymentReceipt
-        let receipt = PaymentReceipt::build(0, gp, &w.owner_pk(), &rho, 15_000_000_000, mint);
+        // Mode 7: Historical snapshot + Mode 1 PaymentReceipt + Scoped Single-TX View Key (`audtx1…`)
+        let receipt = PaymentReceipt::build_with_ref(
+            0,
+            gp,
+            &w.owner_pk(),
+            &rho,
+            15_000_000_000,
+            mint,
+            *b"INV-2026-01",
+        );
         assert!(receipt.verify(Some(&digest_to_bytes(&cm))));
+        let sig64 = [0x3cu8; 64];
+        let tx_key = receipt
+            .encode_tx_view_key("mainnet-beta", &DEFAULT_PROGRAM_ID, Some(&sig64))
+            .expect("encode audtx1 key");
+        assert!(tx_key.starts_with("audtx1"));
+        let decoded = PaymentReceipt::decode_tx_view_key(&tx_key).expect("decode audtx1 key");
+        assert_eq!(decoded.cluster, "mainnet-beta");
+        assert_eq!(decoded.program_id, DEFAULT_PROGRAM_ID);
+        assert_eq!(decoded.receipt, receipt);
+        assert_eq!(decoded.tx_signature, Some(sig64));
+
+        // Verify against a real 8,256 B LeafPage buffer
+        let mut lp = vec![0u8; LEAF_PAGE_SIZE];
+        lp[..8].copy_from_slice(&MAGIC_LEAF);
+        lp[8..12].copy_from_slice(&0u32.to_le_bytes()); // epoch = 0
+        lp[12..16].copy_from_slice(&0u32.to_le_bytes()); // page_id = 0
+        lp[16..18].copy_from_slice(&1u16.to_le_bytes()); // count = 1
+        lp[LEAF_PAGE_HDR..LEAF_PAGE_HDR + 32].copy_from_slice(&digest_to_bytes(&cm));
+        assert!(decoded.receipt.verify_against_leaf_page(&lp));
+        // Wrong commitment in LeafPage MUST fail!
+        lp[LEAF_PAGE_HDR] ^= 0xff;
+        assert!(!decoded.receipt.verify_against_leaf_page(&lp));
+
         let mut tampered_rcpt = receipt.clone();
         tampered_rcpt.amount += 1;
         assert!(!tampered_rcpt.verify(Some(&digest_to_bytes(&cm))));

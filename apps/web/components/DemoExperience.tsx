@@ -68,6 +68,7 @@ import {
   createBearerClaimLink,
   createEd25519Signer,
   createOperationId,
+  createPaymentReceipt,
   createSenderBearerClaimLink,
   ctPagePda,
   decodeCompactAddress,
@@ -79,15 +80,18 @@ import {
   deriveDefiEphemeralRandom,
   deriveNativeSolAssetId,
   describeAudrenError,
+  digestEqual,
   digestFromBytes,
   digestFromSeed,
   digestToBytes,
   discoverOpenDefiEscrows,
   discoverSpendingCards,
   encodeDefiRecBundle,
+  encodeTxViewKey,
   encryptVaultBackup,
   escrowAuthPda,
   extractBearerLinkFromUrl,
+  extractTxViewKeyFromUrl,
   findNextUnusedCardNonce,
   formatTokenAmount,
   generateEd25519Signer,
@@ -207,24 +211,28 @@ import {
   NATIVE_SOL_ASSET_KEY,
   assetIdForToken,
   assetIdKey,
+  buildAuditorVerifyUrl,
   discoverDynamicAssets,
   formatCompactBalance,
   getInjectedWallet,
   getSafeLocalStorage,
   isDisplayableBalance,
   isValidSolanaPubkey,
+  loadOutgoingReceipts,
   parseSeedHex,
   proveSpendInWorkerOrMain,
   randomBytes,
+  saveOutgoingReceipts,
   solscanTxUrl,
   sortAssetsForDisplay,
   type AppMode,
   type ClusterId,
   type DiscoveredAsset,
+  type SavedOutgoingReceiptRecord,
   type SubmissionMode,
   type WalletTab,
 } from "@/components/demo/demo-types";
-import { DemoPermissionsView } from "@/components/demo/DemoPermissionsView";
+import { DemoPermissionsView, type PermissionsSubView } from "@/components/demo/DemoPermissionsView";
 import { DemoSandboxView } from "@/components/demo/DemoSandboxView";
 
 const SEED_STORAGE_KEY = "audren_demo_seed_hex";
@@ -444,6 +452,7 @@ export function DemoExperience() {
     setQuotingSwap(false);
     setLedger(null);
     setRecoveredNotes([]);
+    setAllVaultNotes([]);
     setDiscoveredAssets([]);
     setPendingBurner(null);
     setPendingDefiTickets([]);
@@ -507,6 +516,13 @@ export function DemoExperience() {
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
   const [recoveredNotes, setRecoveredNotes] = useState<RecoveredNote[]>([]);
+  const [allVaultNotes, setAllVaultNotes] = useState<RecoveredNote[]>([]);
+  const [outgoingReceipts, setOutgoingReceipts] = useState<SavedOutgoingReceiptRecord[]>([]);
+  const [permissionsSubViewOverride, setPermissionsSubViewOverride] = useState<PermissionsSubView | null>(null);
+  const [auditorDraftInput, setAuditorDraftInput] = useState<string>("");
+  const [auditorDraftRecipient, setAuditorDraftRecipient] = useState<string>("");
+  const [auditorAutoVerifyNonce, setAuditorAutoVerifyNonce] = useState<number>(0);
+  const lastConsumedVerifyHashRef = useRef<string>("");
   const [discoveredAssets, setDiscoveredAssets] = useState<DiscoveredAsset[]>([]);
   const [customMints, setCustomMints] = useState<string[]>([]);
   const [customMintInput, setCustomMintInput] = useState("");
@@ -611,7 +627,7 @@ export function DemoExperience() {
   // Operation Feedback
   const [opBusy, setOpBusy] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);
-  const [opSuccess, setOpSuccess] = useState<{ title: string; signatures: string[]; detail?: string } | null>(null);
+  const [opSuccess, setOpSuccess] = useState<{ title: string; signatures: string[]; detail?: string; txViewKey?: string } | null>(null);
 
   // Direct Self-Pay Pending Burner Recovery
   const [pendingBurner, setPendingBurner] = useState<PendingDirectBurnerState | null>(null);
@@ -666,15 +682,28 @@ export function DemoExperience() {
     setRecoveredNotes((prev) => (formatWithdrawalNotesKey(prev) === nextKey ? prev : nextNotes));
   }, []);
 
-  // Clear manual tab override whenever URL ?tab= or ?mode=card changes externally
-  const lastUrlTabRef = useRef<string | null>(`${urlModeParam ?? ""}|${urlTabParam ?? ""}`);
+  const urlViewParam = searchParams.get("view");
+  const urlSampleParam = searchParams.get("sample");
+  const defaultPermissionsSubView: PermissionsSubView =
+    urlViewParam === "share" || urlViewParam === "verify" || urlViewParam === "balance"
+      ? urlViewParam
+      : urlSampleParam === "receipt"
+        ? "verify"
+        : "balance";
+  const permissionsSubView: PermissionsSubView = permissionsSubViewOverride ?? defaultPermissionsSubView;
+
+  // Clear manual tab/view override whenever URL params change externally
+  const lastUrlTabRef = useRef<string | null>(`${urlModeParam ?? ""}|${urlTabParam ?? ""}|${urlViewParam ?? ""}|${urlSampleParam ?? ""}`);
   useEffect(() => {
-    const sig = `${urlModeParam ?? ""}|${urlTabParam ?? ""}`;
+    const sig = `${urlModeParam ?? ""}|${urlTabParam ?? ""}|${urlViewParam ?? ""}|${urlSampleParam ?? ""}`;
     if (lastUrlTabRef.current !== sig) {
       lastUrlTabRef.current = sig;
-      queueMicrotask(() => setWalletTabOverride(null));
+      queueMicrotask(() => {
+        setWalletTabOverride(null);
+        setPermissionsSubViewOverride(null);
+      });
     }
-  }, [urlModeParam, urlTabParam]);
+  }, [urlModeParam, urlTabParam, urlViewParam, urlSampleParam]);
 
   // Mark hydrated immediately (Sandbox mode performs ZERO localStorage reads/writes and ZERO wallet-extension touches!)
   const walletInitDoneRef = useRef(false);
@@ -718,8 +747,22 @@ export function DemoExperience() {
         // ignore corrupt storage
       }
 
-      // Check URL #claim= fragment for incoming portable bearer claim link
+      // Check URL #claim= or #verify= fragment (fragments never leave the browser! Consume each #verify= once)
       if (typeof window !== "undefined" && window.location.hash) {
+        const foundVerify = extractTxViewKeyFromUrl(window.location.hash);
+        if (foundVerify && lastConsumedVerifyHashRef.current !== foundVerify) {
+          lastConsumedVerifyHashRef.current = foundVerify;
+          setAuditorDraftInput(foundVerify);
+          setAuditorAutoVerifyNonce((n) => n + 1);
+          setPermissionsSubViewOverride("verify");
+          if (mode !== "permissions") {
+            const params = new URLSearchParams(window.location.search);
+            params.set("mode", "permissions");
+            params.set("view", "verify");
+            params.delete("tab");
+            router.replace(`/demo/?${params.toString()}#verify=${foundVerify}`, { scroll: false });
+          }
+        }
         const found = extractBearerLinkFromUrl(window.location.hash);
         if (found) {
           setClaimLinkInput(found.link);
@@ -752,12 +795,26 @@ export function DemoExperience() {
     return () => {
       active = false;
     };
-  }, [mode]);
+  }, [mode, router]);
 
-  // Listen for hashchange to capture #claim=audb1… links dynamically
+  // Listen for hashchange to capture #claim=audb1… and #verify=audtx1… links dynamically
   useEffect(() => {
     if (mode === "sandbox" || typeof window === "undefined") return;
     const onHash = () => {
+      const foundVerify = extractTxViewKeyFromUrl(window.location.hash);
+      if (foundVerify && lastConsumedVerifyHashRef.current !== foundVerify) {
+        lastConsumedVerifyHashRef.current = foundVerify;
+        setAuditorDraftInput(foundVerify);
+        setAuditorAutoVerifyNonce((n) => n + 1);
+        setPermissionsSubViewOverride("verify");
+        if (mode !== "permissions") {
+          const params = new URLSearchParams(window.location.search);
+          params.set("mode", "permissions");
+          params.set("view", "verify");
+          params.delete("tab");
+          router.replace(`/demo/?${params.toString()}#verify=${foundVerify}`, { scroll: false });
+        }
+      }
       const found = extractBearerLinkFromUrl(window.location.hash);
       if (found) {
         setClaimLinkInput(found.link);
@@ -766,7 +823,7 @@ export function DemoExperience() {
     };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
-  }, [mode]);
+  }, [mode, router]);
 
   const wallet = useMemo(() => {
     if (!/^[0-9a-f]{64}$/i.test(seedHex)) return null;
@@ -838,9 +895,12 @@ export function DemoExperience() {
   }, [assetsWithShielded, cardAssetKey]);
 
   // Silent Auto-Sync: syncs Epoch 0 MASP ledger via pure gMA AND discovers ALL connected-wallet assets!
+  // Deferred on Auditor Verifier (`mode === "permissions" && permissionsSubView === "verify"`) unless explicitly forced
+  // so standalone auditors opening `#verify=audtx1…` never trigger an unnecessary full-pool sync!
   const syncAll = useCallback(
-    async (opts?: { extraMints?: readonly string[] }) => {
-      if (!modeResolved || mode === "sandbox") return;
+    async (opts?: { extraMints?: readonly string[]; force?: boolean }) => {
+      if (!modeResolved || mode === "sandbox") return null;
+      if (!opts?.force && mode === "permissions" && permissionsSubView === "verify") return null;
       const reqCluster = cluster;
       const seq = ++syncSeqRef.current;
       setSyncing(true);
@@ -865,7 +925,7 @@ export function DemoExperience() {
             return null;
           }),
         ]);
-        if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
+        if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return null;
         let finalAssets = assets;
         let recoveredAllNotes: RecoveredNote[] = [];
         if (syncedLedger) {
@@ -873,10 +933,11 @@ export function DemoExperience() {
           if (wallet) {
             const rec = wallet.recoverFromLedger(syncedLedger);
             recoveredAllNotes = rec.notes;
+            setAllVaultNotes(rec.notes);
             updateRecoveredNotesIfChanged(rec.unspent);
-            // M1: If recovered private notes hold unfamiliar assetIds not in wallet/catalog, auto-resolve via AssetVault PDA!
+            // Resolve unfamiliar assetIds across ALL recovered notes (both unspent AND spent!) via AssetVault PDA so spent custom-token receipts never disappear!
             const knownKeys = new Set(assets.map((a) => assetIdKey(assetIdForToken(a.mint, a.isNativeSol))));
-            const missingAids = rec.unspent
+            const missingAids = rec.notes
               .filter((n) => n.amount > 0n && !knownKeys.has(assetIdKey(n.assetId)))
               .map((n) => n.assetId);
             if (missingAids.length > 0) {
@@ -1137,11 +1198,12 @@ export function DemoExperience() {
           void upsertPendingDefiTicketLocked(getSafeLocalStorage(), recTkt).catch(() => {});
         }
         setPendingDefiTickets(surviving);
+        return syncedLedger;
       } finally {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
       }
     },
-    [modeResolved, mode, rpc, cluster, connectedPubkey, customMints, wallet, updateRecoveredNotesIfChanged],
+    [modeResolved, mode, permissionsSubView, rpc, cluster, connectedPubkey, customMints, wallet, updateRecoveredNotesIfChanged],
   );
 
   useEffect(() => {
@@ -1364,6 +1426,7 @@ export function DemoExperience() {
       } catch {
         setContactBook(new ContactChannelBook());
       }
+      setOutgoingReceipts(loadOutgoingReceipts(storage, cluster));
     });
     return () => {
       active = false;
@@ -2923,6 +2986,12 @@ export function DemoExperience() {
       return;
     }
     try {
+      const walletPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
+      const storage = getSafeLocalStorage();
+      const walletReceiptsAllClusters = [
+        ...loadOutgoingReceipts(storage, "mainnet-beta", walletPkHex),
+        ...loadOutgoingReceipts(storage, "devnet", walletPkHex),
+      ];
       const env = await encryptVaultBackup(
         {
           seedHex,
@@ -2930,7 +2999,10 @@ export function DemoExperience() {
           pendingOps: [],
           history: [],
           cardNextTap: exportAllCardTapFloors(cardNonceMap),
-          permissionsState: { bearerLinks: mergeBearerLinkLists(loadBearerLinks(getSafeLocalStorage()), savedBearerLinks) },
+          permissionsState: {
+            bearerLinks: mergeBearerLinkLists(loadBearerLinks(storage), savedBearerLinks),
+            outgoingReceipts: walletReceiptsAllClusters,
+          },
           createdAtMs: currentTimestampMs(),
         },
         pwd,
@@ -2996,7 +3068,9 @@ export function DemoExperience() {
           return merged;
         });
       }
-      const backupPermState = payload.permissionsState as { bearerLinks?: SavedBearerLinkRecord[] } | undefined;
+      const backupPermState = payload.permissionsState as
+        | { bearerLinks?: SavedBearerLinkRecord[]; outgoingReceipts?: SavedOutgoingReceiptRecord[] }
+        | undefined;
       let linksPersistWarning = "";
       if (Array.isArray(backupPermState?.bearerLinks) && backupPermState.bearerLinks.length > 0) {
         const mergedLinks = await mergeRestoredBearerLinksLocked(storage, backupPermState.bearerLinks);
@@ -3004,6 +3078,18 @@ export function DemoExperience() {
         if (!mergedLinks.persisted) {
           linksPersistWarning = ` Warning: browser storage blocked saving restored Claim Links (${mergedLinks.error ?? "storage unavailable"}) — keep your backup file safe.`;
         }
+      }
+      if (Array.isArray(backupPermState?.outgoingReceipts) && backupPermState.outgoingReceipts.length > 0) {
+        for (const targetCluster of ["mainnet-beta", "devnet"] as const) {
+          const incomingForCluster = backupPermState.outgoingReceipts.filter(
+            (r) => r && r.cluster === targetCluster,
+          );
+          if (incomingForCluster.length > 0) {
+            const existingOut = loadOutgoingReceipts(storage, targetCluster);
+            saveOutgoingReceipts(storage, targetCluster, [...existingOut, ...incomingForCluster]);
+          }
+        }
+        setOutgoingReceipts(loadOutgoingReceipts(storage, cluster));
       }
       setPendingBackupFile(null);
       setConfirmOverwriteSeed(null);
@@ -3185,12 +3271,51 @@ export function DemoExperience() {
       setOpBusy("Approve shield transaction in your wallet…");
       const sig = await signAndSendWithExtension(ixs);
       setDepositAmount("");
+      const postLedger =
+        (await syncAll({ force: true })) ??
+        (await AudrenLedgerState.syncFromRpc(rpc, {
+          programId: AUDREN.programId,
+          epoch: 0,
+          commitment: "confirmed",
+          verifyTouchedShards: false,
+        }).catch(() => null));
+      let depTxViewKey: string | undefined;
+      if (postLedger) {
+        const depPos = postLedger.leaves.findIndex((cm) => digestEqual(cm, sb.cm));
+        if (depPos >= 0) {
+          const receipt = createPaymentReceipt({
+            cluster,
+            programId: AUDREN.programId,
+            epoch: postLedger.epoch,
+            globalPos: depPos,
+            ownerPk: wallet.ownerPk,
+            rho: sb.rho,
+            amount: netCredit,
+            mint: isSol ? SYSTEM_PROGRAM_ID : activeAsset.mint,
+            txSignature: sig,
+          });
+          depTxViewKey = encodeTxViewKey({ ...receipt, txSignature: undefined });
+          const nextRec: SavedOutgoingReceiptRecord = {
+            id: `dep:${postLedger.epoch}:${depPos}:${receipt.commitmentHex}`,
+            walletOwnerPkHex: bytesToHex(digestToBytes(wallet.ownerPk)),
+            cluster,
+            receipt,
+            symbol: activeAsset.symbol,
+            decimals: activeAsset.decimals,
+            direction: "deposit",
+            createdAtMs: currentTimestampMs(),
+          };
+          const merged = [...loadOutgoingReceipts(getSafeLocalStorage(), cluster), nextRec];
+          const res = saveOutgoingReceipts(getSafeLocalStorage(), cluster, merged);
+          setOutgoingReceipts(res.saved);
+        }
+      }
       setOpSuccess({
         title: `Shielded ${formatCompactBalance(netCredit, activeAsset.decimals, 6)} ${activeAsset.symbol}`,
         signatures: [sig],
         detail: "Confirmed on Solana with encrypted self-backup for direct seed recovery.",
+        txViewKey: depTxViewKey,
       });
-      await syncAll();
     } catch (e) {
       setOpError(describeAudrenError(e instanceof Error ? e.message : String(e)));
     } finally {
@@ -3677,6 +3802,51 @@ export function DemoExperience() {
         setSendAmount("");
         setSendInvRef("");
       }
+      const postLedger =
+        (await syncAll({ force: true })) ??
+        (txConfirmed
+          ? await AudrenLedgerState.syncFromRpc(rpc, {
+              programId: AUDREN.programId,
+              epoch: 0,
+              commitment: "confirmed",
+              verifyTouchedShards: false,
+            }).catch(() => null)
+          : null);
+      let sentTxViewKey: string | undefined;
+      if (txConfirmed && postLedger && !opts?.bearerMode) {
+        const bobPos = postLedger.leaves.findIndex((cm) => digestEqual(cm, cmBob));
+        if (bobPos >= 0) {
+          const receipt = createPaymentReceipt({
+            cluster,
+            programId: AUDREN.programId,
+            epoch: postLedger.epoch,
+            globalPos: bobPos,
+            ownerPk: bobOwnerPk,
+            rho: bobRho,
+            amount: targetAmt,
+            mint: isSol ? SYSTEM_PROGRAM_ID : activeAsset.mint,
+            invRef: invRefBytes,
+            txSignature: sigs[sigs.length - 1],
+          });
+          sentTxViewKey = encodeTxViewKey({ ...receipt, txSignature: undefined });
+          if (isThirdParty) {
+            const nextRec: SavedOutgoingReceiptRecord = {
+              id: `sent:${postLedger.epoch}:${bobPos}:${receipt.commitmentHex}`,
+              walletOwnerPkHex: bytesToHex(digestToBytes(wallet.ownerPk)),
+              cluster,
+              receipt,
+              symbol: activeAsset.symbol,
+              decimals: activeAsset.decimals,
+              recipientLabel: rawRecip,
+              direction: "sent",
+              createdAtMs: currentTimestampMs(),
+            };
+            const merged = [...loadOutgoingReceipts(getSafeLocalStorage(), cluster), nextRec];
+            const res = saveOutgoingReceipts(getSafeLocalStorage(), cluster, merged);
+            setOutgoingReceipts(res.saved);
+          }
+        }
+      }
       setOpSuccess({
         title: txConfirmed
           ? bearerLinkCreated
@@ -3691,8 +3861,8 @@ export function DemoExperience() {
         detail: txConfirmed
           ? `Proved locally in ${proved.proveMs.toFixed(0)} ms (${proved.proofBytes.length.toLocaleString()} B).`
           : `Gateway accepted the proof; check Solscan or refresh shortly to verify final confirmation.`,
+        txViewKey: sentTxViewKey,
       });
-      await syncAll();
     } catch (e) {
       if (savedBearerRec) {
         const dropLink = savedBearerRec.link;
@@ -5574,17 +5744,23 @@ export function DemoExperience() {
     }
   }
 
-  function switchMode(next: AppMode) {
+  function switchMode(next: AppMode, permView?: PermissionsSubView) {
     setOpError(null);
     setOpSuccess(null);
     const params = new URLSearchParams(searchParams.toString());
     if (next === "wallet") {
       params.delete("mode");
       params.delete("sample");
+      params.delete("view");
     } else {
       params.set("mode", next);
       params.delete("tab");
-      if (next !== "permissions") params.delete("sample");
+      if (next !== "permissions") {
+        params.delete("sample");
+        params.delete("view");
+      } else if (permView) {
+        params.set("view", permView);
+      }
     }
     const qs = params.toString();
     router.push(qs ? `/demo/?${qs}` : "/demo/", { scroll: false });
@@ -5684,7 +5860,7 @@ export function DemoExperience() {
                 {!modeResolved
                   ? "Audren App"
                   : mode === "permissions"
-                    ? "Proof permissions"
+                    ? "View keys & permissions"
                     : mode === "sandbox"
                       ? "Browser sandbox"
                       : "Audren Shielded Vault"}
@@ -5693,7 +5869,7 @@ export function DemoExperience() {
                 {!modeResolved
                   ? "Loading local workspace…"
                   : mode === "permissions"
-                    ? "Control who can verify your balance, how often, and for how long—without sharing your wallet or permanent viewing key."
+                    ? "Share a scoped single-transaction view key (audtx1…), export a selected Audit Bundle, verify directly on Solana with no wallet, or issue short-lived balance proofs."
                     : mode === "sandbox"
                       ? "Try real local browser proofs, isolated Spending Card taps, and encrypted contact channels with no wallet required."
                       : "Shield compatible SOL, SPL, or Token-2022 assets, send privately, share Claim Links, pay with a Spending Card, or use Private DeFi—with or without a gateway."}
@@ -5800,7 +5976,7 @@ export function DemoExperience() {
                   type="button"
                   className="btn-secondary"
                   style={{ padding: "6px 9px", fontSize: 12 }}
-                  onClick={() => void syncAll()}
+                  onClick={() => void syncAll({ force: true })}
                   disabled={syncing || Boolean(opBusy)}
                   title="Refresh on-chain state"
                   aria-label="Refresh on-chain state"
@@ -5850,7 +6026,7 @@ export function DemoExperience() {
               }}
             >
               <span>Could not sync on-chain pool state: {syncError}</span>
-              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => void syncAll()} disabled={syncing}>
+              <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "6px 11px" }} onClick={() => void syncAll({ force: true })} disabled={syncing}>
                 Retry sync
               </button>
             </div>
@@ -5864,15 +6040,43 @@ export function DemoExperience() {
           ) : mode === "permissions" ? (
             <div id="mode-panel-permissions" role="tabpanel" aria-labelledby="mode-tab-permissions">
               <DemoPermissionsView
-                key={`${cluster}-${searchParams.get("sample") ?? "default"}`}
+                key={searchParams.get("sample") ?? "default"}
                 cluster={cluster}
                 rpc={rpc}
                 wallet={wallet}
                 ledger={ledger}
                 shieldedNotes={recoveredNotes}
+                allVaultNotes={allVaultNotes}
+                outgoingReceipts={outgoingReceipts}
+                contactBook={contactBook}
                 discoveredAssets={discoveredAssets}
+                subView={permissionsSubView}
+                onSubViewChange={(nextView) => {
+                  setPermissionsSubViewOverride(nextView);
+                  const params = new URLSearchParams(searchParams.toString());
+                  params.set("mode", "permissions");
+                  params.set("view", nextView);
+                  router.replace(`/demo/?${params.toString()}`, { scroll: false });
+                }}
+                auditorDraftInput={auditorDraftInput}
+                onAuditorDraftInputChange={setAuditorDraftInput}
+                auditorDraftRecipient={auditorDraftRecipient}
+                onAuditorDraftRecipientChange={setAuditorDraftRecipient}
+                auditorAutoVerifyNonce={auditorAutoVerifyNonce}
+                onInspectInVerifier={(payload) => {
+                  setAuditorDraftInput(payload);
+                  setAuditorAutoVerifyNonce((n) => n + 1);
+                  setPermissionsSubViewOverride("verify");
+                }}
                 initialSample={searchParams.get("sample")}
                 onAddCustomMint={handleAddCustomMint}
+                onSaveRecoveredOutgoing={(recs) => {
+                  const merged = [...loadOutgoingReceipts(getSafeLocalStorage(), cluster), ...recs];
+                  const res = saveOutgoingReceipts(getSafeLocalStorage(), cluster, merged);
+                  setOutgoingReceipts(res.saved);
+                  return { persisted: res.persisted, error: res.error };
+                }}
+                onSwitchCluster={setCluster}
               />
             </div>
           ) : mode === "sandbox" ? (
@@ -6301,7 +6505,15 @@ export function DemoExperience() {
                             {copiedId === "ivk" ? <Check size={12} /> : <Copy size={12} />} Copy Merchant Incoming Key (audivk1…)
                           </button>
                           <span style={{ fontSize: 11.5, color: "var(--muted)" }}>
-                            Read-only viewing keys can never spend your funds.
+                            Read-only (cannot spend). Only proving one payment? Use{" "}
+                            <button
+                              type="button"
+                              onClick={() => switchMode("permissions", "share")}
+                              style={{ background: "none", border: "none", padding: 0, color: "var(--vault)", textDecoration: "underline", cursor: "pointer", fontSize: 11.5, fontWeight: 600 }}
+                            >
+                              Permissions → Share TX (audtx1…)
+                            </button>{" "}
+                            instead of sharing full wallet history.
                           </span>
                         </div>
                       )}
@@ -6497,6 +6709,34 @@ export function DemoExperience() {
                             TX #{i + 1}: {shortHash(sig, 8, 6)} <ArrowUpRight size={11} style={{ display: "inline" }} />
                           </a>
                         ))}
+                      </div>
+                    )}
+                    {opSuccess.txViewKey && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8, paddingTop: 8, borderTop: "1px solid var(--vault-rule)" }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5, padding: "5px 9px" }}
+                          onClick={() => void copyText("op-tx-view-key", opSuccess.txViewKey!)}
+                        >
+                          {copiedId === "op-tx-view-key" ? <Check size={12} /> : <KeyRound size={12} />} Copy TX View Key (audtx1…)
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5, padding: "5px 9px" }}
+                          onClick={() => void copyText("op-auditor-link", buildAuditorVerifyUrl(opSuccess.txViewKey!, cluster))}
+                        >
+                          {copiedId === "op-auditor-link" ? <Check size={12} /> : <Link2 size={12} />} Copy Auditor Link
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5, padding: "5px 9px" }}
+                          onClick={() => switchMode("permissions", "share")}
+                        >
+                          <ShieldCheck size={12} /> Share &amp; Verify →
+                        </button>
                       </div>
                     )}
                   </div>
@@ -7258,7 +7498,7 @@ export function DemoExperience() {
                           type="button"
                           className="btn-secondary"
                           style={{ fontSize: 11.5, padding: "4px 9px" }}
-                          onClick={() => void syncAll()}
+                          onClick={() => void syncAll({ force: true })}
                         >
                           Retry discovery
                         </button>

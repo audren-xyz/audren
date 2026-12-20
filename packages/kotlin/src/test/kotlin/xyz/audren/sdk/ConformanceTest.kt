@@ -120,5 +120,57 @@ class ConformanceTest {
         val tktCands = audrenDeriveDefiTicketCandidates(pid, 0u, listOf(nfSample))
         assertEquals(1, tktCands.size)
         assertEquals(audrenPdaDefiTicket(pid, 0u, nfSample).address, tktCands[0].ticketPda)
+
+        // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity
+        val expectedAudtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx"
+        val txViewKey = audrenEncodeTxViewKey(
+            "mainnet-beta",
+            pid,
+            0u,
+            0u,
+            amt0,
+            wsolMintBytes,
+            alice.ownerPk,
+            rho0,
+            "INV-2026-01".toByteArray(Charsets.UTF_8),
+            null,
+        )
+        assertEquals(expectedAudtx1, txViewKey)
+        val decTx = audrenDecodeTxViewKey(txViewKey)
+        assertEquals("mainnet-beta", decTx.cluster)
+        assertEquals(amt0, decTx.amount)
+        assertEquals("INV-2026-01", decTx.invRef.toString(Charsets.UTF_8))
+        assertEquals(p2.getString("cm0_hex"), bytesToHex(decTx.commitment))
+        val leafPage = ByteArray(8_256)
+        "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(leafPage, 0)
+        leafPage[16] = 1
+        decTx.commitment.copyInto(leafPage, 64)
+        assertTrue(audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, null))
+        leafPage[64] = (leafPage[64].toInt() xor 1).toByte()
+        assertTrue(!audrenVerifyTxViewKeyLeafPage(txViewKey, leafPage, null))
+
+        // Full-flags Native SOL + short 9-byte invRef + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 default-program pinning
+        val expectedFullFlags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5"
+        val customPid = "H5hM4fqRjygvCYXnp6dgFLgZ6o4uJ8Q9z7dAsTfapHmF"
+        val fullFlagsKey = audrenEncodeTxViewKey(
+            "devnet",
+            customPid,
+            0u,
+            0u,
+            500_000_000uL,
+            ByteArray(32),
+            alice.ownerPk,
+            rho0,
+            "INV-Q4-01".toByteArray(Charsets.UTF_8),
+            ByteArray(64) { 0x55 },
+        )
+        assertEquals(expectedFullFlags, fullFlagsKey)
+        val decFull = audrenDecodeTxViewKey(fullFlagsKey)
+        val lpCustom = ByteArray(8_256)
+        "AUDRLFP1".toByteArray(Charsets.UTF_8).copyInto(lpCustom, 0)
+        lpCustom[16] = 1
+        decFull.commitment.copyInto(lpCustom, 64)
+        assertTrue(!audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, null))
+        assertTrue(audrenVerifyTxViewKeyLeafPage(fullFlagsKey, lpCustom, customPid))
     }
 }

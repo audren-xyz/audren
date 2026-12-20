@@ -2167,6 +2167,96 @@ public func FfiConverterTypeFfiSpendProofResult_lower(_ value: FfiSpendProofResu
 }
 
 
+public struct FfiTxViewKey: Equatable, Hashable {
+    public var cluster: String
+    public var programId: String
+    public var epoch: UInt32
+    public var globalPos: UInt32
+    public var amount: UInt64
+    public var mintBytes: Data
+    public var ownerPk: Data
+    public var rho: Data
+    public var commitment: Data
+    public var invRef: Data
+    public var txSignature: Data?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(cluster: String, programId: String, epoch: UInt32, globalPos: UInt32, amount: UInt64, mintBytes: Data, ownerPk: Data, rho: Data, commitment: Data, invRef: Data, txSignature: Data?) {
+        self.cluster = cluster
+        self.programId = programId
+        self.epoch = epoch
+        self.globalPos = globalPos
+        self.amount = amount
+        self.mintBytes = mintBytes
+        self.ownerPk = ownerPk
+        self.rho = rho
+        self.commitment = commitment
+        self.invRef = invRef
+        self.txSignature = txSignature
+    }
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiTxViewKey: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTxViewKey: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTxViewKey {
+        return
+            try FfiTxViewKey(
+                cluster: FfiConverterString.read(from: &buf),
+                programId: FfiConverterString.read(from: &buf),
+                epoch: FfiConverterUInt32.read(from: &buf),
+                globalPos: FfiConverterUInt32.read(from: &buf),
+                amount: FfiConverterUInt64.read(from: &buf),
+                mintBytes: FfiConverterData.read(from: &buf),
+                ownerPk: FfiConverterData.read(from: &buf),
+                rho: FfiConverterData.read(from: &buf),
+                commitment: FfiConverterData.read(from: &buf),
+                invRef: FfiConverterData.read(from: &buf),
+                txSignature: FfiConverterOptionData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTxViewKey, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.cluster, into: &buf)
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterUInt32.write(value.globalPos, into: &buf)
+        FfiConverterUInt64.write(value.amount, into: &buf)
+        FfiConverterData.write(value.mintBytes, into: &buf)
+        FfiConverterData.write(value.ownerPk, into: &buf)
+        FfiConverterData.write(value.rho, into: &buf)
+        FfiConverterData.write(value.commitment, into: &buf)
+        FfiConverterData.write(value.invRef, into: &buf)
+        FfiConverterOptionData.write(value.txSignature, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTxViewKey_lift(_ buf: RustBuffer) throws -> FfiTxViewKey {
+    return try FfiConverterTypeFfiTxViewKey.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTxViewKey_lower(_ value: FfiTxViewKey) -> RustBuffer {
+    return FfiConverterTypeFfiTxViewKey.lower(value)
+}
+
+
 public struct FfiWalletKeys: Equatable, Hashable {
     public var spendSk: Data
     public var nk: Data
@@ -3001,6 +3091,17 @@ public func audrenDecodeIvk(encoded: String)throws  -> Data  {
     )
 })
 }
+/**
+ * Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into its verified fields & commitment.
+ */
+public func audrenDecodeTxViewKey(encoded: String)throws  -> FfiTxViewKey  {
+    return try  FfiConverterTypeFfiTxViewKey_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(
+        FfiConverterString.lower(encoded),uniffiCallStatus
+    )
+})
+}
 public func audrenDeriveAssetId(mintBytes: Data)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3084,6 +3185,27 @@ public func audrenEncodeIvk(ivkBytes: Data)throws  -> String  {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_encode_ivk(
         FfiConverterData.lower(ivkBytes),uniffiCallStatus
+    )
+})
+}
+/**
+ * Encode a single-transaction Mode 1 receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
+ * Contains ZERO spending or viewing keys (`nk`/`spend_sk`); proves ONLY this 1 payment on Solana.
+ */
+public func audrenEncodeTxViewKey(cluster: String, programId: String, epoch: UInt32, globalPos: UInt32, amount: UInt64, mintBytes: Data, ownerPk: Data, rho: Data, invRef: Data?, txSignature: Data?)throws  -> String  {
+    return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(
+        FfiConverterString.lower(cluster),
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(epoch),
+        FfiConverterUInt32.lower(globalPos),
+        FfiConverterUInt64.lower(amount),
+        FfiConverterData.lower(mintBytes),
+        FfiConverterData.lower(ownerPk),
+        FfiConverterData.lower(rho),
+        FfiConverterOptionData.lower(invRef),
+        FfiConverterOptionData.lower(txSignature),uniffiCallStatus
     )
 })
 }
@@ -3487,6 +3609,21 @@ public func audrenVerifySpend(suiteId: UInt8, domainCtx: Data, leaves: [Data], n
     )
 })
 }
+/**
+ * Verify an `audtx1…` Scoped Single-TX View Key directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer.
+ * Enforces `expected_program_id` (defaulting to the canonical Audren program ID when `None`) so a spoofed custom
+ * `program_id` inside an untrusted `audtx1…` key can never verify without explicit caller opt-in.
+ */
+public func audrenVerifyTxViewKeyLeafPage(encoded: String, leafPageData: Data, expectedProgramId: String?)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(
+        FfiConverterString.lower(encoded),
+        FfiConverterData.lower(leafPageData),
+        FfiConverterOptionString.lower(expectedProgramId),uniffiCallStatus
+    )
+})
+}
 public func audrenWalletFromSeed(masterSeed: Data)throws  -> FfiWalletKeys  {
     return try  FfiConverterTypeFfiWalletKeys_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3582,6 +3719,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_decode_ivk() != 28462) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() != 13823) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_audren_derive_asset_id() != 661) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3607,6 +3747,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_encode_ivk() != 30449) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key() != 20157) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() != 1755) {
@@ -3709,6 +3852,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_verify_spend() != 28599) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() != 53738) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() != 44858) {

@@ -157,5 +157,57 @@ final class ConformanceTests: XCTestCase {
             tktCands[0].ticketPda,
             try audrenPdaDefiTicket(programId: pid, epoch: 0, nf1: Data(repeating: 0xAA, count: 32)).address
         )
+
+        // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity
+        let expectedAudtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx"
+        let txViewKey = try audrenEncodeTxViewKey(
+            cluster: "mainnet-beta",
+            programId: pid,
+            epoch: 0,
+            globalPos: 0,
+            amount: amt0,
+            mintBytes: wsolMintBytes,
+            ownerPk: alice.ownerPk,
+            rho: rho0,
+            invRef: Data("INV-2026-01".utf8),
+            txSignature: nil
+        )
+        XCTAssertEqual(txViewKey, expectedAudtx1)
+        let decTx = try audrenDecodeTxViewKey(encoded: txViewKey)
+        XCTAssertEqual(decTx.cluster, "mainnet-beta")
+        XCTAssertEqual(decTx.amount, amt0)
+        XCTAssertEqual(decTx.invRef, Data("INV-2026-01".utf8))
+        XCTAssertEqual(dataToHex(decTx.commitment), p2["cm0_hex"] as! String)
+        var leafPage = Data(repeating: 0, count: 8_256)
+        leafPage.replaceSubrange(0..<8, with: Data("AUDRLFP1".utf8))
+        leafPage[16] = 1
+        leafPage.replaceSubrange(64..<96, with: decTx.commitment)
+        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, expectedProgramId: nil))
+        leafPage[64] ^= 1
+        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: txViewKey, leafPageData: leafPage, expectedProgramId: nil))
+
+        // Full-flags Native SOL + short 9-byte invRef + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 default-program pinning
+        let expectedFullFlags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5"
+        let customPid = "H5hM4fqRjygvCYXnp6dgFLgZ6o4uJ8Q9z7dAsTfapHmF"
+        let fullFlagsKey = try audrenEncodeTxViewKey(
+            cluster: "devnet",
+            programId: customPid,
+            epoch: 0,
+            globalPos: 0,
+            amount: 500_000_000,
+            mintBytes: Data(repeating: 0, count: 32),
+            ownerPk: alice.ownerPk,
+            rho: rho0,
+            invRef: Data("INV-Q4-01".utf8),
+            txSignature: Data(repeating: 0x55, count: 64)
+        )
+        XCTAssertEqual(fullFlagsKey, expectedFullFlags)
+        let decFull = try audrenDecodeTxViewKey(encoded: fullFlagsKey)
+        var lpCustom = Data(repeating: 0, count: 8_256)
+        lpCustom.replaceSubrange(0..<8, with: Data("AUDRLFP1".utf8))
+        lpCustom[16] = 1
+        lpCustom.replaceSubrange(64..<96, with: decFull.commitment)
+        XCTAssertFalse(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, expectedProgramId: nil))
+        XCTAssertTrue(try audrenVerifyTxViewKeyLeafPage(encoded: fullFlagsKey, leafPageData: lpCustom, expectedProgramId: customPid))
     }
 }

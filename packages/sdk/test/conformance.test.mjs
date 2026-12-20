@@ -18,6 +18,7 @@ import {
   SUITE_1IN_UNION,
   SUITE_2IN_UNION,
   SUPPORTED_AGGREGATORS,
+  SYSTEM_PROGRAM_ID,
   WSOL_MINT,
   AudrenSwapRouter,
   AudrenWallet,
@@ -29,6 +30,7 @@ import {
   assetIdToBytes,
   assetVaultPda,
   base58Decode,
+  base58Encode,
   bytesToHex,
   cardAtaPda,
   cardPda,
@@ -40,12 +42,14 @@ import {
   computePermissionChallenge,
   computeSpendCtx,
   createBearerClaimLink,
+  createPaymentReceipt,
   ctPagePda,
   decodeBearerLink,
   decodeCompactAddress,
   decodeFullAddress,
   decodeFvk,
   decodeIvk,
+  decodeTxViewKey,
   defiTicketPda,
   deriveAssetId,
   deriveBearerNoteKeys,
@@ -54,6 +58,7 @@ import {
   digestFromSeed,
   digestToBytes,
   encodeDefiRecBundle,
+  encodeTxViewKey,
   escrowAuthPda,
   hashDefiRecBundle,
   hashMerkle4ary,
@@ -577,4 +582,46 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
   assert.equal(verifyImtNonMembershipBytes(imtCheck.shards[s1].root(), imtCheck.shards[s1].nextIdx(), nf0Bytes, w0), true);
   imtCheck.insert(nf0Bytes);
   assert.equal(verifyImtNonMembershipBytes(imtCheck.shards[s1].root(), imtCheck.shards[s1].nextIdx(), nf0Bytes, w0), false);
+
+  // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1…`) parity (TS == Rust/FFI == Swift == Kotlin)
+  const expectedAudtx1 =
+    "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx";
+  const txKey = encodeTxViewKey(
+    createPaymentReceipt({
+      cluster: "mainnet-beta",
+      programId: pid,
+      epoch: 0,
+      globalPos: 0,
+      ownerPk: alice.ownerPk,
+      rho: rho0,
+      amount: amount0,
+      mint: WSOL_MINT,
+      invRef: "INV-2026-01",
+    }),
+  );
+  assert.equal(txKey, expectedAudtx1);
+  const decTxKey = decodeTxViewKey(txKey);
+  assert.ok(decTxKey);
+  assert.equal(decTxKey.cluster, "mainnet-beta");
+  assert.equal(decTxKey.amountAtomic, amount0.toString());
+  assert.equal(decTxKey.commitmentHex, vectors.poseidon2_kb.cm0_hex);
+
+  // Full-flags Native SOL (`[0;32]`) + short 9-byte invRef (`INV-Q4-01`) + HAS_TX_SIG + HAS_CUSTOM_PID parity
+  const expectedFullFlags =
+    "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5";
+  const fullFlagsKey = encodeTxViewKey(
+    createPaymentReceipt({
+      cluster: "devnet",
+      programId: base58Encode(new Uint8Array(32).fill(0xee)),
+      epoch: 0,
+      globalPos: 0,
+      ownerPk: alice.ownerPk,
+      rho: rho0,
+      amount: 500_000_000n,
+      mint: SYSTEM_PROGRAM_ID,
+      invRef: "INV-Q4-01",
+      txSignature: base58Encode(new Uint8Array(64).fill(0x55)),
+    }),
+  );
+  assert.equal(fullFlagsKey, expectedFullFlags);
 });

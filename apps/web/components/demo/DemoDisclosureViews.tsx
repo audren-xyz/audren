@@ -1,0 +1,1715 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowUpRight,
+  Check,
+  CheckCircle2,
+  Copy,
+  Download,
+  ExternalLink,
+  FileJson,
+  KeyRound,
+  Link2,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+} from "lucide-react";
+import {
+  AudrenLedgerState,
+  AudrenWallet,
+  ContactChannelBook,
+  MAX_DISCLOSURE_BUNDLE_RECEIPTS,
+  RedundantForestClient,
+  SolanaRpcClient,
+  SYSTEM_PROGRAM_ID,
+  WSOL_MINT,
+  base58Decode,
+  base58Encode,
+  bytesToHex,
+  createPaymentReceipt,
+  createSelectiveDisclosureBundle,
+  decodeCompactAddress,
+  decodeFullAddress,
+  decodeInvRefUtf8,
+  decodeTxViewKey,
+  digestFromBytes,
+  digestFromSeed,
+  digestToBytes,
+  encodeTxViewKey,
+  extractTxViewKeyFromUrl,
+  formatTokenAmount,
+  hashNoteU64,
+  hashPk,
+  hexToBytes,
+  parseStealthDir,
+  parseTokenAmount,
+  recoverOutgoingContactChannel,
+  stealthDirPda,
+  verifyAudrenDisclosure,
+  verifyPaymentReceipt,
+  verifySelectiveDisclosureBundle,
+  type AudrenDisclosureVerification,
+  type DigestKb,
+  type PaymentReceiptEnvelope,
+  type PortfolioKnownAsset,
+  type RecoveredNote,
+} from "@audren-xyz/sdk";
+import { AUDREN } from "@/lib/protocol";
+import {
+  assetIdForToken,
+  buildAuditorVerifyUrl,
+  formatCompactBalance,
+  randomBytes,
+  solscanAccountUrl,
+  solscanTxUrl,
+  type ClusterId,
+  type DiscoveredAsset,
+  type SavedOutgoingReceiptRecord,
+} from "./demo-types";
+
+const INPUT_STYLE = {
+  padding: "9px 11px",
+  border: "1px solid var(--rule)",
+  borderRadius: 4,
+  background: "var(--paper)",
+  fontSize: 13.5,
+  width: "100%",
+} as const;
+
+const utf8ByteLength = (s: string) => new TextEncoder().encode(s).length;
+
+function shortMiddle(value: string, head = 10, tail = 6): string {
+  if (value.length <= head + tail + 3) return value;
+  return `${value.slice(0, head)}…${value.slice(-tail)}`;
+}
+
+function sourceLabel(source: RecoveredNote["source"]): string {
+  if (source === "xwing") return "Received (first contact)";
+  if (source === "contact_channel") return "Received (contact)";
+  if (source === "defi_dst") return "Swap output";
+  if (source === "defi_refund") return "Swap refund";
+  return "Vault deposit / change";
+}
+
+function formatAuditMintBadge(info: {
+  mint: string;
+  symbol?: string;
+  isNativeSol?: boolean;
+  isWrappedSol?: boolean;
+  verifiedToken?: boolean;
+}): string {
+  if (info.isNativeSol) return "SOL (Native)";
+  if (info.isWrappedSol) return "WSOL (Wrapped SOL)";
+  if (info.verifiedToken) return info.symbol ?? shortMiddle(info.mint, 6, 4);
+  const label = info.symbol ?? shortMiddle(info.mint, 6, 4);
+  return `${label} (unverified)`;
+}
+
+interface ShareableTxItem {
+  id: string;
+  direction: "vault" | "sent";
+  label: string;
+  statusLabel: string;
+  spent: boolean;
+  globalPos: number;
+  epoch: number;
+  amountAtomic: bigint;
+  symbol: string;
+  decimals: number;
+  mint: string;
+  invRefText?: string;
+  recipientLabel?: string;
+  txSignature?: string;
+  receipt: PaymentReceiptEnvelope;
+}
+
+export function ShareTxAuditPanel(props: {
+  cluster: ClusterId;
+  rpc: SolanaRpcClient;
+  wallet: AudrenWallet | null;
+  ledger: AudrenLedgerState | null;
+  allVaultNotes: readonly RecoveredNote[];
+  outgoingReceipts: readonly SavedOutgoingReceiptRecord[];
+  contactBook: ContactChannelBook;
+  discoveredAssets: readonly DiscoveredAsset[];
+  onSaveRecoveredOutgoing: (recs: SavedOutgoingReceiptRecord[]) => { persisted: boolean; error?: string };
+  onInspectInVerifier: (payload: string) => void;
+}) {
+  const {
+    cluster,
+    rpc,
+    wallet,
+    ledger,
+    allVaultNotes,
+    outgoingReceipts,
+    contactBook,
+    discoveredAssets,
+    onSaveRecoveredOutgoing,
+    onInspectInVerifier,
+  } = props;
+
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [bundleLabel, setBundleLabel] = useState("Audren Payment Audit");
+  const [bundleError, setBundleError] = useState<string | null>(null);
+  const [includeTxSig, setIncludeTxSig] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [manualCopyFallback, setManualCopyFallback] = useState<{ label: string; value: string } | null>(null);
+  const [recoveringOut, setRecoveringOut] = useState(false);
+  const [recoverOutMsg, setRecoverOutMsg] = useState<string | null>(null);
+
+  const copyText = useCallback(async (id: string, text: string, label: string) => {
+    try {
+      if (!navigator.clipboard?.writeText) {
+        throw new Error("Clipboard API unavailable");
+      }
+      await navigator.clipboard.writeText(text);
+      setManualCopyFallback(null);
+      setCopiedKey(id);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === id ? null : cur)), 2000);
+    } catch {
+      setManualCopyFallback({ label, value: text });
+    }
+  }, []);
+
+  const assetByIdKey = useMemo(() => {
+    const map = new Map<string, DiscoveredAsset>();
+    for (const a of discoveredAssets) {
+      const aid = assetIdForToken(a.mint, a.isNativeSol);
+      map.set(`${aid[0]}:${aid[1]}`, a);
+    }
+    return map;
+  }, [discoveredAssets]);
+
+  const { shareableItems, unresolvedVaultNotes } = useMemo(() => {
+    const out: ShareableTxItem[] = [];
+    const unresolved: Array<{ globalPos: number; amount: bigint; assetIdHex: string }> = [];
+    const seenKey = new Set<string>();
+
+    // 1. Saved / recovered outgoing payments (payments this user sent to someone else)
+    const walletPkHex = wallet ? bytesToHex(digestToBytes(wallet.ownerPk)) : null;
+    for (const rec of outgoingReceipts) {
+      if (rec.cluster !== cluster) continue;
+      if (walletPkHex && rec.walletOwnerPkHex !== walletPkHex) continue;
+      if (rec.direction !== "sent") continue;
+      const dedup = `${rec.receipt.epoch}:${rec.receipt.globalPos}:${rec.receipt.commitmentHex}`;
+      if (seenKey.has(dedup)) continue;
+      seenKey.add(dedup);
+      let invRefText: string | undefined;
+      if (rec.receipt.invRefHex) {
+        try {
+          invRefText = decodeInvRefUtf8(hexToBytes(rec.receipt.invRefHex)) || undefined;
+        } catch {
+          invRefText = undefined;
+        }
+      }
+      out.push({
+        id: `sent:${dedup}`,
+        direction: "sent",
+        label: rec.recipientLabel ? `Sent to ${shortMiddle(rec.recipientLabel, 8, 6)}` : "Sent private payment",
+        statusLabel: "Sent",
+        spent: false,
+        globalPos: rec.receipt.globalPos,
+        epoch: rec.receipt.epoch,
+        amountAtomic: BigInt(rec.receipt.amountAtomic),
+        symbol: rec.symbol,
+        decimals: rec.decimals,
+        mint: rec.receipt.mint,
+        invRefText,
+        recipientLabel: rec.recipientLabel,
+        txSignature: rec.receipt.txSignature,
+        receipt: rec.receipt,
+      });
+    }
+
+    // 2. ALL Vault notes (Deposits, Received, Change, DeFi — BOTH Unspent and Spent!)
+    if (wallet && ledger) {
+      for (const n of allVaultNotes) {
+        if (n.amount <= 0n) continue;
+        const asset = assetByIdKey.get(`${n.assetId[0]}:${n.assetId[1]}`);
+        if (!asset) {
+          unresolved.push({
+            globalPos: n.globalPos,
+            amount: n.amount,
+            assetIdHex: `${n.assetId[0].toString(16).padStart(8, "0")}${n.assetId[1].toString(16).padStart(8, "0")}`,
+          });
+          continue;
+        }
+        const mint = asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
+        const noteOwnerPk = n.ephemSpendSk && n.ephemNk ? hashPk(n.ephemSpendSk, n.ephemNk) : wallet.ownerPk;
+        const cmHex = bytesToHex(digestToBytes(n.cm));
+        const dedup = `${ledger.epoch}:${n.globalPos}:${cmHex}`;
+        if (seenKey.has(dedup)) continue;
+        seenKey.add(dedup);
+        const matchingLocal = outgoingReceipts.find(
+          (r) =>
+            r.cluster === cluster &&
+            r.receipt.epoch === ledger.epoch &&
+            r.receipt.globalPos === n.globalPos &&
+            r.receipt.commitmentHex === cmHex,
+        );
+        const spent = Boolean(n.nullifierBytes && ledger.imt.contains(n.nullifierBytes));
+        const receipt = createPaymentReceipt({
+          cluster,
+          programId: AUDREN.programId,
+          epoch: ledger.epoch,
+          globalPos: n.globalPos,
+          ownerPk: noteOwnerPk,
+          rho: n.rho,
+          amount: n.amount,
+          mint,
+          invRef: n.invRef,
+          txSignature: matchingLocal?.receipt.txSignature,
+        });
+        const invRefText = decodeInvRefUtf8(n.invRef) || undefined;
+        out.push({
+          id: `vault:${dedup}`,
+          direction: "vault",
+          label: matchingLocal?.direction === "deposit" ? "Vault deposit" : sourceLabel(n.source),
+          statusLabel: spent ? "Spent (receipt still valid)" : "Unspent",
+          spent,
+          globalPos: n.globalPos,
+          epoch: ledger.epoch,
+          amountAtomic: n.amount,
+          symbol: asset.symbol,
+          decimals: asset.decimals,
+          mint,
+          invRefText,
+          txSignature: matchingLocal?.receipt.txSignature,
+          receipt,
+        });
+      }
+    }
+
+    return {
+      shareableItems: out.sort((a, b) => b.globalPos - a.globalPos),
+      unresolvedVaultNotes: unresolved,
+    };
+  }, [allVaultNotes, outgoingReceipts, wallet, ledger, cluster, assetByIdKey]);
+
+  const validSelectedSet = useMemo(() => {
+    const existing = new Set(shareableItems.map((i) => i.id));
+    return new Set(selectedIds.filter((id) => existing.has(id)));
+  }, [selectedIds, shareableItems]);
+
+  const selectedItems = useMemo(
+    () => shareableItems.filter((item) => validSelectedSet.has(item.id)),
+    [shareableItems, validSelectedSet],
+  );
+
+  const bundleLabelBytes = utf8ByteLength(bundleLabel.trim());
+  const bundleValidationError = useMemo(() => {
+    if (selectedItems.length === 0) return null;
+    if (selectedItems.length > MAX_DISCLOSURE_BUNDLE_RECEIPTS) {
+      return `An Audit Bundle can include at most ${MAX_DISCLOSURE_BUNDLE_RECEIPTS} transactions (currently ${selectedItems.length} selected).`;
+    }
+    if (bundleLabelBytes === 0) {
+      return "Enter an Audit Bundle label (1–64 UTF-8 bytes).";
+    }
+    if (bundleLabelBytes > 64) {
+      return `Audit Bundle label must be 64 UTF-8 bytes or fewer (currently ${bundleLabelBytes} bytes).`;
+    }
+    return null;
+  }, [selectedItems.length, bundleLabelBytes]);
+
+  function receiptWithOptions(item: ShareableTxItem): PaymentReceiptEnvelope {
+    if (includeTxSig) return item.receipt;
+    const { txSignature: _omit, ...withoutSig } = item.receipt;
+    return withoutSig;
+  }
+
+  function toggleItem(id: string) {
+    setBundleError(null);
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }
+
+  function tryBuildSelectedBundleJson(): string | null {
+    if (bundleValidationError) {
+      setBundleError(bundleValidationError);
+      return null;
+    }
+    try {
+      const receipts = selectedItems.map(receiptWithOptions);
+      const bundle = createSelectiveDisclosureBundle({ label: bundleLabel.trim(), receipts });
+      setBundleError(null);
+      return JSON.stringify(bundle, null, 2);
+    } catch (e) {
+      setBundleError(e instanceof Error ? e.message : String(e));
+      return null;
+    }
+  }
+
+  function handleDownloadBundle() {
+    const json = tryBuildSelectedBundleJson();
+    if (!json) return;
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `audren-audit-bundle-${selectedItems.length}tx-${cluster}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleRecoverOutgoingFromSeed() {
+    if (!wallet || !ledger || recoveringOut) return;
+    setRecoveringOut(true);
+    setRecoverOutMsg(null);
+    try {
+      const contacts = contactBook.toJSON();
+      if (contacts.length === 0) {
+        setRecoverOutMsg("No saved contacts on this cluster yet. Send a private payment first or import a backup.");
+        return;
+      }
+      const walletPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
+      const discovered: SavedOutgoingReceiptRecord[] = [];
+      let unresolvedCount = 0;
+      for (const entry of contacts) {
+        const addr = entry.address?.trim();
+        if (!addr) continue;
+        let recOwnerPk: DigestKb | null = null;
+        let recXwingPk: Uint8Array | null = null;
+        const full = decodeFullAddress(addr);
+        if (full) {
+          recOwnerPk = digestFromBytes(full.spendPk);
+          recXwingPk = full.xwingPk;
+        } else {
+          const compact = decodeCompactAddress(addr);
+          if (compact) {
+            recOwnerPk = digestFromBytes(compact.spendPk);
+            const dirAcc = await rpc.getAccountInfo(
+              stealthDirPda(AUDREN.programId, base58Encode(compact.kemId)).address,
+              "confirmed",
+            );
+            if (dirAcc && dirAcc.owner === AUDREN.programId) {
+              try {
+                recXwingPk = parseStealthDir(dirAcc.data).xwingPk;
+              } catch {
+                recXwingPk = null;
+              }
+            }
+          } else {
+            // Also support registered raw 32-byte Base58 Solana addresses (matching handlePrivateSend!)
+            try {
+              const rawPk = base58Decode(addr);
+              if (rawPk.length === 32) {
+                const dirAcc = await rpc.getAccountInfo(
+                  stealthDirPda(AUDREN.programId, addr).address,
+                  "confirmed",
+                );
+                if (dirAcc && dirAcc.owner === AUDREN.programId) {
+                  const parsed = parseStealthDir(dirAcc.data);
+                  recOwnerPk = parsed.ownerPk;
+                  recXwingPk = parsed.xwingPk;
+                }
+              }
+            } catch {
+              // ignore non-base58 label
+            }
+          }
+        }
+        if (!recOwnerPk || !recXwingPk) continue;
+        const rec = recoverOutgoingContactChannel(wallet.masterSeed, recOwnerPk, recXwingPk, ledger, {
+          cluster,
+          programId: AUDREN.programId,
+          epoch: ledger.epoch,
+        });
+        if (!rec) continue;
+        const allOut: Array<{ globalPos: number; note: NonNullable<typeof rec.firstContactNote> }> = [];
+        if (rec.firstContactNote) {
+          allOut.push({ globalPos: rec.firstContactGlobalPos, note: rec.firstContactNote });
+        }
+        for (const rep of rec.repeatPayments) {
+          allOut.push({ globalPos: rep.globalPos, note: rep.note });
+        }
+        for (const { globalPos, note } of allOut) {
+          const asset = assetByIdKey.get(`${note.assetId[0]}:${note.assetId[1]}`);
+          if (!asset) {
+            unresolvedCount += 1;
+            continue;
+          }
+          const mint = asset.isNativeSol ? SYSTEM_PROGRAM_ID : asset.mint;
+          const receipt = createPaymentReceipt({
+            cluster,
+            programId: AUDREN.programId,
+            epoch: ledger.epoch,
+            globalPos,
+            ownerPk: recOwnerPk,
+            rho: note.rho,
+            amount: note.amount,
+            mint,
+            invRef: note.invRef,
+          });
+          discovered.push({
+            id: `out-seed:${ledger.epoch}:${globalPos}:${receipt.commitmentHex}`,
+            walletOwnerPkHex: walletPkHex,
+            cluster,
+            receipt,
+            symbol: asset.symbol,
+            decimals: asset.decimals,
+            recipientLabel: addr,
+            direction: "sent",
+            createdAtMs: Date.now(),
+          });
+        }
+      }
+      if (discovered.length > 0) {
+        const persistRes = onSaveRecoveredOutgoing(discovered);
+        const persistWarn = !persistRes.persisted
+          ? ` Warning: browser storage blocked saving (${persistRes.error ?? "storage unavailable"}) — export or copy keys now.`
+          : "";
+        const unresolvedWarn =
+          unresolvedCount > 0 ? ` (${unresolvedCount} outgoing payment(s) use a custom mint not yet added in Wallet.)` : "";
+        setRecoverOutMsg(
+          `Recovered ${discovered.length} outgoing payment receipt${discovered.length === 1 ? "" : "s"} directly from Solana using your recovery seed.${unresolvedWarn}${persistWarn}`,
+        );
+      } else if (unresolvedCount > 0) {
+        setRecoverOutMsg(
+          `Found ${unresolvedCount} outgoing contact payment(s) for a custom mint not yet loaded — add that mint in Wallet and scan again.`,
+        );
+      } else {
+        setRecoverOutMsg("No additional seed-recoverable outgoing contact payments found on this epoch.");
+      }
+    } catch (e) {
+      setRecoverOutMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRecoveringOut(false);
+    }
+  }
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+      {/* Least-privilege overview banner */}
+      <div
+        style={{
+          padding: "14px 18px",
+          borderRadius: 6,
+          border: "1px solid var(--vault-rule)",
+          background: "var(--vault-tint)",
+          display: "flex",
+          flexWrap: "wrap",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 12,
+        }}
+      >
+        <div style={{ flex: "1 1 320px", fontSize: 13.5, lineHeight: 1.55, color: "var(--ink)" }}>
+          <strong style={{ color: "var(--vault)" }}>Share only the exact transaction(s) an auditor needs.</strong>{" "}
+          A Scoped Transaction View Key (<code>audtx1…</code>) proves one payment directly against Solana via direct RPC reads (no full-pool
+          sync and no Gateway)—never revealing your other transactions, your Vault balance, or when funds are spent next. Works even after the note is spent.
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
+            <input
+              type="checkbox"
+              checked={includeTxSig}
+              onChange={(e) => setIncludeTxSig(e.target.checked)}
+            />
+            Include claimed Solana TX signature (unverified metadata)
+          </label>
+          {wallet && ledger && contactBook.toJSON().length > 0 && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={recoveringOut}
+              style={{ fontSize: 12, padding: "6px 11px" }}
+              onClick={() => void handleRecoverOutgoingFromSeed()}
+            >
+              {recoveringOut ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />} Scan sent contact receipts
+            </button>
+          )}
+        </div>
+      </div>
+
+      {recoverOutMsg && (
+        <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)", fontSize: 12.5, color: "var(--ink-secondary)" }}>
+          {recoverOutMsg}
+        </div>
+      )}
+
+      {/* Manual copy fallback whenever browser blocks clipboard access */}
+      {manualCopyFallback && (
+        <div
+          role="alert"
+          style={{
+            padding: "10px 12px",
+            borderRadius: 4,
+            border: "1px solid #c97a16",
+            background: "rgba(201, 122, 22, 0.08)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            fontSize: 12.5,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong>Clipboard access blocked — copy {manualCopyFallback.label} manually:</strong>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ fontSize: 11.5, padding: "3px 8px" }}
+              onClick={() => setManualCopyFallback(null)}
+            >
+              Dismiss
+            </button>
+          </div>
+          <input
+            type="text"
+            readOnly
+            aria-label={`Manual copy value for ${manualCopyFallback.label}`}
+            value={manualCopyFallback.value}
+            onFocus={(e) => e.currentTarget.select()}
+            style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 11.5 }}
+          />
+        </div>
+      )}
+
+      {unresolvedVaultNotes.length > 0 && (
+        <div
+          style={{
+            padding: "10px 12px",
+            borderRadius: 4,
+            border: "1px solid #c97a16",
+            background: "rgba(201, 122, 22, 0.08)",
+            fontSize: 12.5,
+            color: "var(--ink)",
+          }}
+        >
+          <strong>
+            {unresolvedVaultNotes.length} recovered Vault transaction{unresolvedVaultNotes.length === 1 ? "" : "s"}
+          </strong>{" "}
+          use a custom SPL/Token-2022 mint that is not loaded yet (positions{" "}
+          <code>{unresolvedVaultNotes.slice(0, 4).map((n) => `#${n.globalPos}`).join(", ")}</code>
+          {unresolvedVaultNotes.length > 4 ? ", …" : ""}). Add that mint address in Wallet or Prove Balance to generate their{" "}
+          <code>audtx1…</code> receipts.
+        </div>
+      )}
+
+      {/* Selected subset Multi-TX Audit Bundle bar */}
+      {selectedItems.length > 0 && (
+        <div
+          style={{
+            padding: "14px 16px",
+            borderRadius: 6,
+            border: "1.5px solid var(--vault)",
+            background: "var(--sheet)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <div style={{ fontSize: 13.5 }}>
+              <strong>{selectedItems.length} transaction{selectedItems.length === 1 ? "" : "s"} selected</strong>{" "}
+              <span style={{ color: "var(--muted)", fontSize: 12.5 }}>
+                — Auditor sees ONLY these {selectedItems.length} payment{selectedItems.length === 1 ? "" : "s"} (max {MAX_DISCLOSURE_BUNDLE_RECEIPTS}; zero other history or balances).
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ fontSize: 12, padding: "5px 10px" }}
+              onClick={() => {
+                setSelectedIds([]);
+                setBundleError(null);
+              }}
+            >
+              Clear selection
+            </button>
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+            <input
+              aria-label="Audit bundle label"
+              type="text"
+              value={bundleLabel}
+              onChange={(e) => {
+                setBundleLabel(e.target.value);
+                setBundleError(null);
+              }}
+              placeholder="Audit label (1–64 UTF-8 bytes, e.g., Q4 Vendor Invoices)"
+              style={{ ...INPUT_STYLE, flex: "1 1 200px", maxWidth: 320, fontSize: 12.5 }}
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              disabled={Boolean(bundleValidationError)}
+              style={{ fontSize: 12.5, padding: "8px 12px" }}
+              onClick={() => {
+                const json = tryBuildSelectedBundleJson();
+                if (json) void copyText("bundle-json", json, "Audit Bundle JSON");
+              }}
+            >
+              {copiedKey === "bundle-json" ? <Check size={13} /> : <FileJson size={13} />} Copy Audit Bundle JSON
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={Boolean(bundleValidationError)}
+              style={{ fontSize: 12.5, padding: "8px 12px" }}
+              onClick={handleDownloadBundle}
+            >
+              <Download size={13} /> Download .json
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={Boolean(bundleValidationError)}
+              style={{ fontSize: 12.5, padding: "8px 12px" }}
+              onClick={() => {
+                const json = tryBuildSelectedBundleJson();
+                if (json) onInspectInVerifier(json);
+              }}
+            >
+              <ShieldCheck size={13} /> Verify live on Solana →
+            </button>
+          </div>
+          {(bundleValidationError || bundleError) && (
+            <div role="alert" style={{ fontSize: 12, color: "var(--vermilion)", display: "flex", alignItems: "center", gap: 6 }}>
+              <AlertCircle size={13} /> {bundleValidationError ?? bundleError}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Transaction list */}
+      <div
+        style={{
+          background: "var(--sheet)",
+          border: "1px solid var(--rule)",
+          borderRadius: 6,
+          padding: 20,
+          display: "flex",
+          flexDirection: "column",
+          gap: 12,
+        }}
+      >
+        <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 10, borderBottom: "1px solid var(--rule)" }}>
+          <div>
+            <strong style={{ fontSize: 15 }}>Your Vault &amp; Sent Transactions ({shareableItems.length})</strong>
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 2 }}>
+              Includes both unspent and spent notes—single-transaction view keys keep verifying even after you spend the funds.
+            </div>
+          </div>
+          {shareableItems.length > 0 && (
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ fontSize: 12, padding: "6px 10px" }}
+              onClick={() => {
+                setBundleError(null);
+                setSelectedIds((prev) =>
+                  prev.length > 0
+                    ? []
+                    : shareableItems.slice(0, MAX_DISCLOSURE_BUNDLE_RECEIPTS).map((i) => i.id),
+                );
+              }}
+            >
+              {validSelectedSet.size > 0
+                ? "Deselect all"
+                : shareableItems.length > MAX_DISCLOSURE_BUNDLE_RECEIPTS
+                  ? `Select latest ${MAX_DISCLOSURE_BUNDLE_RECEIPTS} for Audit Bundle`
+                  : "Select all for Audit Bundle"}
+            </button>
+          )}
+        </div>
+
+        {shareableItems.length === 0 ? (
+          <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+            <strong style={{ color: "var(--ink)" }}>No synced Vault transactions on {cluster === "devnet" ? "Devnet" : "Mainnet"} yet.</strong>{" "}
+            Shield funds or send a private payment in the <strong>Wallet</strong> tab (or restore an existing recovery seed) to generate
+            real <code>audtx1…</code> transaction view keys and Audit Bundles—or switch to <strong>Verify (Auditor)</strong> to test with a sample receipt right now.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {shareableItems.map((item) => {
+              const checked = validSelectedSet.has(item.id);
+              const rcpt = receiptWithOptions(item);
+              const txKey = encodeTxViewKey(rcpt);
+              const verifyUrl = buildAuditorVerifyUrl(txKey, cluster);
+              return (
+                <div
+                  key={item.id}
+                  style={{
+                    padding: "12px 14px",
+                    borderRadius: 5,
+                    border: checked ? "1.5px solid var(--vault)" : "1px solid var(--rule)",
+                    background: checked ? "var(--vault-tint)" : "var(--paper)",
+                    display: "flex",
+                    flexWrap: "wrap",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                  }}
+                >
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 10, cursor: "pointer", flex: "1 1 240px" }}>
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleItem(item.id)}
+                      style={{ marginTop: 3 }}
+                    />
+                    <div>
+                      <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: 14.5, fontFamily: "var(--font-mono)" }}>
+                          {formatCompactBalance(item.amountAtomic, item.decimals, 6)} {item.symbol}
+                        </strong>
+                        <span style={{ fontSize: 12, color: "var(--ink-secondary)", fontWeight: 500 }}>
+                          {item.label}
+                        </span>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontFamily: "var(--font-mono)",
+                            padding: "2px 7px",
+                            borderRadius: 999,
+                            background: item.direction === "sent" ? "var(--bone)" : item.spent ? "var(--bone)" : "var(--vault-tint)",
+                            color: item.spent ? "var(--muted)" : "var(--vault)",
+                            border: "1px solid var(--rule)",
+                          }}
+                        >
+                          {item.statusLabel}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)", fontFamily: "var(--font-mono)", marginTop: 3 }}>
+                        Pos #{item.globalPos} · Epoch {item.epoch}
+                        {item.invRefText ? ` · Ref: ${item.invRefText}` : ""}
+                      </div>
+                    </div>
+                  </label>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12, padding: "6px 10px" }}
+                      onClick={() => void copyText(`key:${item.id}`, txKey, "audtx1… view key")}
+                    >
+                      {copiedKey === `key:${item.id}` ? <Check size={12} /> : <Copy size={12} />} Copy audtx1…
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12, padding: "6px 10px" }}
+                      onClick={() => void copyText(`link:${item.id}`, verifyUrl, "Auditor verify link")}
+                    >
+                      {copiedKey === `link:${item.id}` ? <Check size={12} /> : <Link2 size={12} />} Copy Auditor Link
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12, padding: "6px 10px" }}
+                      onClick={() => onInspectInVerifier(txKey)}
+                    >
+                      <ShieldCheck size={12} /> Verify
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible continuous watch-only keys (explicitly secondary & least-privilege warned) */}
+      <details
+        style={{
+          background: "var(--sheet)",
+          border: "1px solid var(--rule)",
+          borderRadius: 6,
+          padding: "14px 18px",
+        }}
+      >
+        <summary style={{ cursor: "pointer", fontSize: 13.5, fontWeight: 600, color: "var(--ink)" }}>
+          Need continuous read-only access instead? (Merchant audivk1… &amp; Full Watch-Only audfvk1…)
+        </summary>
+        <div style={{ marginTop: 12, display: "flex", flexDirection: "column", gap: 10, fontSize: 12.5, color: "var(--muted)", lineHeight: 1.55 }}>
+          <p style={{ margin: 0 }}>
+            <strong style={{ color: "var(--ink)" }}>Use sparingly:</strong> Only share a continuous viewing key if a merchant checkout
+            or dedicated accountant genuinely needs to see <em>all</em> transactions rather than individual receipts above. Neither key can ever spend funds.
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 10 }}>
+            <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
+              <div style={{ fontWeight: 600, color: "var(--ink)" }}>Incoming Viewing Key (<code>audivk1…</code>)</div>
+              <div style={{ marginTop: 4 }}>
+                Sees incoming payments and invoice references only. Cannot see your deposits, change, balance, or when funds are spent.
+              </div>
+              {wallet && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }}
+                  onClick={() => void copyText("ivk-drawer", wallet.exportIvk().toBech32(), "audivk1… key")}
+                >
+                  {copiedKey === "ivk-drawer" ? <Check size={12} /> : <KeyRound size={12} />} Copy audivk1…
+                </button>
+              )}
+            </div>
+            <div style={{ padding: 12, borderRadius: 4, border: "1px solid var(--rule)", background: "var(--paper)" }}>
+              <div style={{ fontWeight: 600, color: "var(--ink)" }}>Full Watch-Only Key (<code>audfvk1…</code>)</div>
+              <div style={{ marginTop: 4 }}>
+                Sees your entire Vault history, incoming payments, swaps, and live spent status—cannot spend funds or access Spending Cards.
+              </div>
+              {wallet && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ marginTop: 8, fontSize: 12, padding: "6px 10px" }}
+                  onClick={() => void copyText("fvk-drawer", wallet.exportFvk().toBech32(), "audfvk1… key")}
+                >
+                  {copiedKey === "fvk-drawer" ? <Check size={12} /> : <KeyRound size={12} />} Copy audfvk1…
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      </details>
+    </div>
+  );
+}
+
+interface ActiveVerificationReport {
+  verification: AudrenDisclosureVerification;
+  isOfflineSample: boolean;
+  offlineSampleNotice?: string;
+  elapsedMs: number;
+  submittedInput: string;
+  submittedRecipient: string;
+  submittedCluster: ClusterId;
+}
+
+export function AuditorVerifierPanel(props: {
+  cluster: ClusterId;
+  rpc: SolanaRpcClient;
+  wallet: AudrenWallet | null;
+  discoveredAssets: readonly DiscoveredAsset[];
+  draftInput: string;
+  onDraftInputChange: (next: string) => void;
+  draftRecipient: string;
+  onDraftRecipientChange: (next: string) => void;
+  autoVerifyNonce?: number;
+  onSwitchCluster?: (next: ClusterId) => void;
+}) {
+  const {
+    cluster,
+    rpc,
+    wallet,
+    discoveredAssets,
+    draftInput,
+    onDraftInputChange,
+    draftRecipient,
+    onDraftRecipientChange,
+    autoVerifyNonce,
+    onSwitchCluster,
+  } = props;
+
+  const [verifying, setVerifying] = useState(false);
+  const [report, setReport] = useState<ActiveVerificationReport | null>(null);
+  const verifySeqRef = useRef(0);
+  const lastAutoNonceRef = useRef<number>(0);
+
+  const knownAssets = useMemo<PortfolioKnownAsset[]>(
+    () =>
+      discoveredAssets.map((a) => ({
+        mint: a.mint,
+        symbol: a.symbol,
+        decimals: a.decimals,
+        isNativeSol: a.isNativeSol,
+      })),
+    [discoveredAssets],
+  );
+
+  // Detect cluster mismatch immediately on paste before even clicking Verify!
+  const detectedKeyCluster = useMemo<ClusterId | null>(() => {
+    const trimmed = draftInput.trim();
+    if (!trimmed) return null;
+    const txKey = extractTxViewKeyFromUrl(trimmed);
+    if (txKey) {
+      const dec = decodeTxViewKey(txKey);
+      if (dec && (dec.cluster === "mainnet-beta" || dec.cluster === "devnet")) return dec.cluster;
+    }
+    if (trimmed.startsWith("{")) {
+      try {
+        const obj = JSON.parse(trimmed) as { cluster?: string; receipts?: Array<{ cluster?: string }> };
+        const c = obj.cluster ?? obj.receipts?.[0]?.cluster;
+        if (c === "mainnet-beta" || c === "devnet") return c;
+      } catch {
+        // ignore partial JSON
+      }
+    }
+    return null;
+  }, [draftInput]);
+
+  // Invalidate any displayed report whenever draftInput, draftRecipient, or cluster no longer matches!
+  const activeReport = useMemo(() => {
+    if (!report) return null;
+    if (
+      report.submittedInput !== draftInput.trim() ||
+      report.submittedRecipient !== draftRecipient.trim() ||
+      report.submittedCluster !== cluster
+    ) {
+      return null;
+    }
+    return report;
+  }, [report, draftInput, draftRecipient, cluster]);
+
+  const runVerifyOnChain = useCallback(
+    async (overrideInput?: string, overrideRecipient?: string) => {
+      const text = (overrideInput ?? draftInput).trim();
+      const recAddr = (overrideRecipient ?? draftRecipient).trim();
+      const seq = ++verifySeqRef.current;
+      // Clear previous report immediately so pending requests NEVER show stale/offline badges as live!
+      setReport(null);
+      if (!text) {
+        setVerifying(false);
+        setReport({
+          verification: {
+            kind: "unknown",
+            ok: false,
+            reason: "Paste an audtx1… TX view key, #verify= link, receipt/bundle JSON, or audivk1…/audfvk1… viewing key.",
+          },
+          isOfflineSample: false,
+          elapsedMs: 0,
+          submittedInput: text,
+          submittedRecipient: recAddr,
+          submittedCluster: cluster,
+        });
+        return;
+      }
+      setVerifying(true);
+      const t0 = performance.now();
+      try {
+        const res = await verifyAudrenDisclosure(text, rpc, {
+          cluster,
+          expectedCluster: cluster,
+          expectedProgramId: AUDREN.programId,
+          expectedRecipientAddress: recAddr || undefined,
+          knownAssets,
+        });
+        if (seq !== verifySeqRef.current) return;
+        setReport({
+          verification: res,
+          isOfflineSample: false,
+          elapsedMs: performance.now() - t0,
+          submittedInput: text,
+          submittedRecipient: recAddr,
+          submittedCluster: cluster,
+        });
+      } catch (e) {
+        if (seq !== verifySeqRef.current) return;
+        setReport({
+          verification: {
+            kind: "unknown",
+            ok: false,
+            reason: e instanceof Error ? e.message : String(e),
+          },
+          isOfflineSample: false,
+          elapsedMs: performance.now() - t0,
+          submittedInput: text,
+          submittedRecipient: recAddr,
+          submittedCluster: cluster,
+        });
+      } finally {
+        if (seq === verifySeqRef.current) {
+          setVerifying(false);
+        }
+      }
+    },
+    [draftInput, draftRecipient, rpc, cluster, knownAssets],
+  );
+
+  // Trigger auto-verify ONCE per autoVerifyNonce bump (e.g. clicking "Verify" from Share TX or opening a #verify= link)
+  useEffect(() => {
+    if (!autoVerifyNonce || autoVerifyNonce === lastAutoNonceRef.current) return;
+    const trimmed = draftInput.trim();
+    if (!trimmed) return;
+    lastAutoNonceRef.current = autoVerifyNonce;
+    const txKey = extractTxViewKeyFromUrl(trimmed);
+    const dec = txKey ? decodeTxViewKey(txKey) : null;
+    if (dec && dec.cluster !== cluster) return;
+    const timer = window.setTimeout(() => {
+      void runVerifyOnChain(trimmed, draftRecipient.trim());
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [autoVerifyNonce, draftInput, draftRecipient, cluster, runVerifyOnChain]);
+
+  function handleInputChange(next: string) {
+    verifySeqRef.current += 1;
+    setVerifying(false);
+    setReport(null);
+    onDraftInputChange(next);
+  }
+
+  function handleRecipientChange(next: string) {
+    verifySeqRef.current += 1;
+    setVerifying(false);
+    setReport(null);
+    onDraftRecipientChange(next);
+  }
+
+  function runOfflineSingleTxSample() {
+    verifySeqRef.current += 1;
+    setVerifying(false);
+    const sampleW = AudrenWallet.fromSeed(randomBytes(32));
+    const aid = assetIdForToken(WSOL_MINT, true);
+    const amt = parseTokenAmount("1.25", 9);
+    const rho = digestFromSeed("AUDR-SAMPLE-TX-VIEW|", randomBytes(32));
+    const cm = hashNoteU64(sampleW.ownerPk, rho, amt, aid);
+    const f = new RedundantForestClient();
+    const pos = f.append(cm);
+    const receipt = createPaymentReceipt({
+      cluster,
+      programId: AUDREN.programId,
+      epoch: 0,
+      globalPos: pos,
+      ownerPk: sampleW.ownerPk,
+      rho,
+      amount: amt,
+      mint: SYSTEM_PROGRAM_ID,
+      invRef: "INV-2026-42",
+    });
+    const key = encodeTxViewKey(receipt);
+    const check = verifyPaymentReceipt(receipt, { onChainLeafCm: digestToBytes(cm) });
+    onDraftInputChange(key);
+    onDraftRecipientChange("");
+    setReport({
+      verification: {
+        kind: "single_tx",
+        ok: check.ok,
+        survivedSpend: true,
+        recipientChecked: false,
+        receipt,
+        txViewKey: key,
+        leafPageId: 0,
+        localSlot: pos,
+        isNativeSol: true,
+        isWrappedSol: false,
+        verifiedToken: true,
+        metadataAvailable: true,
+        symbol: "SOL",
+        decimals: 9,
+        formattedAmount: "1.25",
+        invRefUtf8: "INV-2026-42",
+      },
+      isOfflineSample: true,
+      offlineSampleNotice:
+        "Offline synthetic sample verified locally (this sample note is not on Solana—paste a real audtx1… key from Share TX to verify against live Solana consensus).",
+      elapsedMs: 0.4,
+      submittedInput: key,
+      submittedRecipient: "",
+      submittedCluster: cluster,
+    });
+  }
+
+  function runOfflineBundleSample() {
+    verifySeqRef.current += 1;
+    setVerifying(false);
+    const sampleW = AudrenWallet.fromSeed(randomBytes(32));
+    const aid = assetIdForToken(WSOL_MINT, true);
+    const amts = [parseTokenAmount("0.5", 9), parseTokenAmount("1.25", 9), parseTokenAmount("0.75", 9)];
+    const refs = ["INV-Q4-01", "INV-Q4-02", "INV-Q4-03"];
+    const f = new RedundantForestClient();
+    const leaves: DigestKb[] = [];
+    const receipts = amts.map((amt, i) => {
+      const rho = digestFromSeed(`AUDR-SAMPLE-B-${i}|`, randomBytes(32));
+      const cm = hashNoteU64(sampleW.ownerPk, rho, amt, aid);
+      const pos = f.append(cm);
+      leaves.push(cm);
+      return createPaymentReceipt({
+        cluster,
+        programId: AUDREN.programId,
+        epoch: 0,
+        globalPos: pos,
+        ownerPk: sampleW.ownerPk,
+        rho,
+        amount: amt,
+        mint: SYSTEM_PROGRAM_ID,
+        invRef: refs[i],
+      });
+    });
+    const bundle = createSelectiveDisclosureBundle({ label: "Q4 Sample Audit (3 Invoices)", receipts });
+    const synthLedger = { epoch: 0, leaves, memos: [], mails: [] } as unknown as AudrenLedgerState;
+    const verified = verifySelectiveDisclosureBundle(bundle, { ledger: synthLedger });
+    const json = JSON.stringify(bundle, null, 2);
+    onDraftInputChange(json);
+    onDraftRecipientChange("");
+    setReport({
+      verification: {
+        kind: "bundle",
+        ok: verified.ok,
+        verifiedCount: verified.verifiedCount,
+        totalsByMint: verified.totalsByMint,
+        totalsByMintAtomic: verified.totalsByMintAtomic,
+        label: bundle.label,
+        cluster,
+        programId: AUDREN.programId,
+        items: receipts.map((r, i) => ({
+          receipt: r,
+          txViewKey: encodeTxViewKey(r),
+          isNativeSol: true,
+          isWrappedSol: false,
+          verifiedToken: true,
+          metadataAvailable: true,
+          symbol: "SOL",
+          decimals: 9,
+          formattedAmount: formatTokenAmount(BigInt(r.amountAtomic), 9, 9),
+          invRefUtf8: refs[i],
+        })),
+        totalsSummary: [
+          {
+            mint: SYSTEM_PROGRAM_ID,
+            isNativeSol: true,
+            isWrappedSol: false,
+            verifiedToken: true,
+            metadataAvailable: true,
+            symbol: "SOL",
+            decimals: 9,
+            totalAtomic: verified.totalsByMint[SYSTEM_PROGRAM_ID] ?? 0n,
+            formattedTotal: formatTokenAmount(verified.totalsByMint[SYSTEM_PROGRAM_ID] ?? 0n, 9, 9),
+          },
+        ],
+      },
+      isOfflineSample: true,
+      offlineSampleNotice:
+        "Offline synthetic 3-invoice bundle verified locally (not on Solana—paste a real exported Audit Bundle JSON to verify directly against Solana LeafPages).",
+      elapsedMs: 0.9,
+      submittedInput: json,
+      submittedRecipient: "",
+      submittedCluster: cluster,
+    });
+  }
+
+  const result = activeReport?.verification ?? null;
+
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 360px), 1fr))", gap: 20, alignItems: "start" }}>
+      {/* LEFT: Universal Verifier Input */}
+      <div
+        style={{
+          background: "var(--sheet)",
+          border: "1px solid var(--rule)",
+          borderRadius: 6,
+          padding: 24,
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
+          <strong style={{ fontSize: 15 }}>Verify any view key or audit bundle</strong>
+          <span
+            style={{
+              fontFamily: "var(--font-mono)",
+              fontSize: 11.5,
+              padding: "4px 9px",
+              borderRadius: 4,
+              background: "var(--vault-tint)",
+              color: "var(--vault)",
+              border: "1px solid var(--vault-rule)",
+              whiteSpace: "nowrap",
+            }}
+          >
+            No wallet · No Gateway
+          </span>
+        </div>
+
+        <p style={{ margin: 0, fontSize: 13.5, color: "var(--muted)", lineHeight: 1.55 }}>
+          Paste a Scoped Transaction View Key (<code>audtx1…</code>), a shareable <code>#verify=…</code> link, a Payment Receipt
+          or Audit Bundle JSON, or a Read-Only Viewing Key (<code>audivk1…</code> / <code>audfvk1…</code>). Your browser checks it
+          directly against Solana via direct RPC reads (your RPC provider sees the queried LeafPage and mint, never any spending keys).
+        </p>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 12.5 }}>
+          <span style={{ color: "var(--muted)" }}>View key, auditor link, or JSON bundle</span>
+          <textarea
+            name="auditorDisclosureInput"
+            rows={5}
+            value={draftInput}
+            onChange={(e) => handleInputChange(e.target.value)}
+            placeholder="Paste audtx1…, https://audren.xyz/demo/?mode=permissions#verify=audtx1…, Audit Bundle JSON, or audivk1…/audfvk1…"
+            style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12, resize: "vertical", minHeight: 110 }}
+          />
+        </label>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <span style={{ color: "var(--muted)" }}>
+              Optional: confirm recipient matches (<code>aud1…</code>, <code>audpq1…</code>, or Solana address)
+            </span>
+            {wallet && (
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11, padding: "3px 8px" }}
+                onClick={() => handleRecipientChange(wallet.fullAddress())}
+              >
+                Use my Vault address
+              </button>
+            )}
+          </div>
+          <input
+            name="auditorExpectedRecipient"
+            aria-label="Optional recipient address to verify"
+            type="text"
+            value={draftRecipient}
+            onChange={(e) => handleRecipientChange(e.target.value)}
+            placeholder="Recommended for merchants: paste your aud1… or audpq1… address"
+            style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)", fontSize: 12 }}
+          />
+        </div>
+
+        {detectedKeyCluster && detectedKeyCluster !== cluster && (
+          <div
+            role="alert"
+            style={{
+              padding: "10px 12px",
+              borderRadius: 4,
+              border: "1px solid #c97a16",
+              background: "rgba(201, 122, 22, 0.08)",
+              fontSize: 12.5,
+              display: "flex",
+              flexWrap: "wrap",
+              justifyContent: "space-between",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <span>
+              This disclosure is for <strong>Solana {detectedKeyCluster === "devnet" ? "Devnet" : "Mainnet"}</strong>, while the workspace is currently on{" "}
+              <strong>{cluster === "devnet" ? "Devnet" : "Mainnet"}</strong>.
+            </span>
+            {onSwitchCluster && (
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ fontSize: 12, padding: "6px 10px" }}
+                onClick={() => onSwitchCluster(detectedKeyCluster)}
+              >
+                Switch to {detectedKeyCluster === "devnet" ? "Devnet" : "Mainnet"}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={verifying || !draftInput.trim()}
+            onClick={() => void runVerifyOnChain()}
+            style={{ flex: "1 1 180px", justifyContent: "center", padding: "11px 16px", fontSize: 14 }}
+          >
+            {verifying ? (
+              <>
+                <Loader2 size={15} className="animate-spin" /> Checking Solana…
+              </>
+            ) : (
+              <>
+                <ShieldCheck size={15} /> Verify directly on Solana
+              </>
+            )}
+          </button>
+          {(draftInput.trim() || draftRecipient.trim()) && (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={verifying}
+              style={{ padding: "11px 13px", fontSize: 13 }}
+              onClick={() => {
+                verifySeqRef.current += 1;
+                setVerifying(false);
+                setReport(null);
+                onDraftInputChange("");
+                onDraftRecipientChange("");
+              }}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
+        <div style={{ borderTop: "1px solid var(--rule)", paddingTop: 12, display: "flex", flexDirection: "column", gap: 8 }}>
+          <span style={{ fontSize: 12, color: "var(--muted)" }}>Don&apos;t have a key handy? Try an offline sample:</span>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={runOfflineSingleTxSample}>
+              Sample 1-TX key (audtx1…)
+            </button>
+            <button type="button" className="btn-secondary" style={{ fontSize: 12, padding: "7px 11px" }} onClick={runOfflineBundleSample}>
+              Sample 3-invoice Audit Bundle
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* RIGHT: Verified Disclosure Result */}
+      <div
+        style={{
+          background: "var(--sheet)",
+          border: "1px solid var(--rule)",
+          borderRadius: 6,
+          padding: 24,
+          display: "flex",
+          flexDirection: "column",
+          gap: 14,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 12, borderBottom: "1px solid var(--rule)" }}>
+          <strong style={{ fontSize: 15 }}>Verification report</strong>
+          {activeReport && !verifying && (
+            <span style={{ fontSize: 11.5, fontFamily: "var(--font-mono)", color: "var(--muted)" }}>
+              {activeReport.elapsedMs.toFixed(0)} ms
+            </span>
+          )}
+        </div>
+
+        {verifying ? (
+          <div style={{ padding: 20, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", display: "flex", alignItems: "center", gap: 8 }}>
+            <Loader2 size={16} className="animate-spin" /> Fetching on-chain LeafPage &amp; token metadata from Solana {cluster === "devnet" ? "Devnet" : "Mainnet"}…
+          </div>
+        ) : !result ? (
+          <div style={{ padding: 16, borderRadius: 4, background: "var(--bone)", fontSize: 13.5, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
+            Paste any Audren view key or Audit Bundle on the left and click <strong>Verify directly on Solana</strong>.
+            <ul style={{ margin: "10px 0 0", paddingLeft: 18, display: "flex", flexDirection: "column", gap: 4 }}>
+              <li><code>audtx1…</code> checks its single <code>8,256 B</code> Solana <code>LeafPage</code> plus token metadata—no full-pool sync needed.</li>
+              <li><strong>Audit Bundles</strong> batch-verify only the unique pages referenced and reject duplicate receipts.</li>
+              <li><code>audivk1…</code> / <code>audfvk1…</code> inspect continuous read-only history with <strong>zero spend capability</strong>.</li>
+            </ul>
+          </div>
+        ) : !result.ok ? (
+          <div
+            role="alert"
+            style={{
+              padding: 14,
+              borderRadius: 4,
+              border: "1px solid var(--vermilion)",
+              background: "var(--vermilion-tint)",
+              color: "var(--vermilion)",
+              display: "flex",
+              gap: 10,
+              fontSize: 13,
+              lineHeight: 1.5,
+            }}
+          >
+            <XCircle size={18} style={{ flexShrink: 0, marginTop: 1 }} />
+            <div>
+              <strong>Verification failed</strong>
+              <div style={{ marginTop: 4 }}>{result.reason ?? "Disclosure did not match on-chain Solana state."}</div>
+            </div>
+          </div>
+        ) : result.kind === "single_tx" && result.receipt ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {activeReport?.isOfflineSample && activeReport.offlineSampleNotice && (
+              <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--bone)", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                <strong>Offline sample:</strong> {activeReport.offlineSampleNotice}
+              </div>
+            )}
+
+            <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
+                <CheckCircle2 size={17} /> Single Transaction Verified {activeReport?.isOfflineSample ? "(Offline Sample)" : "on Solana"}
+              </div>
+              <div style={{ fontSize: 21, fontWeight: 700, fontFamily: "var(--font-mono)", marginTop: 8, color: "var(--ink)", wordBreak: "break-word" }}>
+                {result.formattedAmount}{" "}
+                {result.metadataAvailable !== false
+                  ? formatAuditMintBadge({
+                      mint: result.receipt.mint,
+                      symbol: result.symbol,
+                      isNativeSol: result.isNativeSol,
+                      isWrappedSol: result.isWrappedSol,
+                      verifiedToken: result.verifiedToken,
+                    })
+                  : ""}
+              </div>
+              {result.invRefUtf8 && (
+                <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
+                  Invoice / Reference: <code style={{ fontWeight: 600 }}>{result.invRefUtf8}</code>
+                </div>
+              )}
+              <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
+                Privacy scope: <strong>1 transaction only</strong> — zero other payments, zero Vault balance, read-only (cannot spend or track future spends).
+              </div>
+            </div>
+
+            {result.metadataWarning && (
+              <div
+                role="alert"
+                style={{
+                  padding: "9px 12px",
+                  borderRadius: 4,
+                  border: "1px solid #c97a16",
+                  background: "rgba(201, 122, 22, 0.08)",
+                  fontSize: 12,
+                  color: "var(--ink)",
+                  display: "flex",
+                  gap: 8,
+                  lineHeight: 1.5,
+                }}
+              >
+                <AlertTriangle size={15} color="#c97a16" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>{result.metadataWarning}</span>
+              </div>
+            )}
+
+            {!result.recipientChecked && (
+              <div
+                style={{
+                  padding: "9px 12px",
+                  borderRadius: 4,
+                  border: "1px solid #c97a16",
+                  background: "rgba(201, 122, 22, 0.08)",
+                  fontSize: 12,
+                  color: "var(--ink)",
+                  display: "flex",
+                  gap: 8,
+                  lineHeight: 1.5,
+                }}
+              >
+                <AlertTriangle size={15} color="#c97a16" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  <strong>Recipient NOT checked:</strong> This proves the shielded note exists on Solana, not who received it. Enter a
+                  recipient address (<code>aud1…</code> / <code>audpq1…</code>) above to confirm who was paid.
+                </span>
+              </div>
+            )}
+
+            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "135px 1fr", gap: "8px 12px", fontSize: 12.5 }}>
+              <dt style={{ color: "var(--muted)" }}>Cluster / Epoch</dt>
+              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{result.receipt.cluster} · Epoch {result.receipt.epoch}</dd>
+              <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
+              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
+              <dt style={{ color: "var(--muted)" }}>Commitment</dt>
+              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{shortMiddle(result.receipt.commitmentHex, 14, 10)}</dd>
+              <dt style={{ color: "var(--muted)" }}>Asset Mint</dt>
+              <dd style={{ margin: 0, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+                {result.isNativeSol ? "Native SOL (11111111111111111111111111111111)" : result.receipt.mint}
+              </dd>
+              <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
+              <dd
+                style={{
+                  margin: 0,
+                  color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
+                  fontWeight: 600,
+                }}
+              >
+                {result.recipientChecked
+                  ? result.recipientMatches
+                    ? "Matched expected recipient"
+                    : "Mismatch"
+                  : "Not checked (enter recipient above)"}
+              </dd>
+              <dt style={{ color: "var(--muted)" }}>Survives spending</dt>
+              <dd style={{ margin: 0 }}>Yes — LeafPage commitment is permanent even after the note is spent.</dd>
+              {result.leafPageAddress && !activeReport?.isOfflineSample && (
+                <>
+                  <dt style={{ color: "var(--muted)" }}>Verified PDA</dt>
+                  <dd style={{ margin: 0 }}>
+                    <a
+                      href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ fontFamily: "var(--font-mono)", color: "var(--vault)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      {shortMiddle(result.leafPageAddress, 10, 8)} <ExternalLink size={11} />
+                    </a>
+                  </dd>
+                </>
+              )}
+              {result.receipt.txSignature && !activeReport?.isOfflineSample && (
+                <>
+                  <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
+                  <dd style={{ margin: 0 }}>
+                    <a
+                      href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                      target="_blank"
+                      rel="noreferrer"
+                      style={{ fontFamily: "var(--font-mono)", color: "var(--ink-secondary)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 4 }}
+                    >
+                      {shortMiddle(result.receipt.txSignature, 10, 8)} <ArrowUpRight size={11} />
+                    </a>
+                    <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                      Sender-supplied reference; not cryptographically tied to the verified LeafPage commitment above.
+                    </div>
+                  </dd>
+                </>
+              )}
+            </dl>
+          </div>
+        ) : result.kind === "bundle" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {activeReport?.isOfflineSample && activeReport.offlineSampleNotice && (
+              <div style={{ padding: "9px 12px", borderRadius: 4, border: "1px solid var(--rule)", background: "var(--bone)", fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                <strong>Offline sample:</strong> {activeReport.offlineSampleNotice}
+              </div>
+            )}
+            <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
+                <CheckCircle2 size={17} /> Audit Bundle Verified {activeReport?.isOfflineSample ? "(Offline Sample)" : "on Solana"} ({result.verifiedCount} receipt{result.verifiedCount === 1 ? "" : "s"})
+              </div>
+              {result.label && <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>{result.label}</div>}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+                {result.totalsSummary.map((t) => (
+                  <div
+                    key={t.mint}
+                    style={{
+                      fontFamily: "var(--font-mono)",
+                      fontSize: 12.5,
+                      padding: "6px 9px",
+                      borderRadius: 4,
+                      background: "var(--sheet)",
+                      border: t.verifiedToken ? "1px solid var(--vault-rule)" : "1px solid #c97a16",
+                    }}
+                  >
+                    <strong>
+                      Total: {t.formattedTotal}{" "}
+                      {t.metadataAvailable ? formatAuditMintBadge(t) : ""}
+                    </strong>
+                    {!t.isNativeSol && (
+                      <div style={{ fontSize: 11, color: "var(--muted)", wordBreak: "break-all", marginTop: 2 }}>
+                        Mint: {t.mint}
+                      </div>
+                    )}
+                    {t.metadataWarning && (
+                      <div style={{ fontSize: 11, color: "#9a5b0c", marginTop: 2 }}>{t.metadataWarning}</div>
+                    )}
+                  </div>
+                ))}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
+                Privacy scope: <strong>Only these {result.verifiedCount} selected transaction(s)</strong> · Duplicate-receipt inflation rejected · Read-only.
+              </div>
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 300, overflowY: "auto" }}>
+              {result.items.map((item, idx) => (
+                <div
+                  key={`${item.receipt.globalPos}:${item.receipt.commitmentHex}`}
+                  style={{
+                    padding: "8px 11px",
+                    borderRadius: 4,
+                    border: "1px solid var(--rule)",
+                    background: "var(--paper)",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 8,
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div>
+                    <strong style={{ fontFamily: "var(--font-mono)" }}>
+                      #{idx + 1}: {item.formattedAmount}{" "}
+                      {item.metadataAvailable
+                        ? formatAuditMintBadge({
+                            mint: item.receipt.mint,
+                            symbol: item.symbol,
+                            isNativeSol: item.isNativeSol,
+                            isWrappedSol: item.isWrappedSol,
+                            verifiedToken: item.verifiedToken,
+                          })
+                        : ""}
+                    </strong>
+                    {item.invRefUtf8 && <span style={{ marginLeft: 8, color: "var(--muted)" }}>Ref: {item.invRefUtf8}</span>}
+                  </div>
+                  <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
+                    Pos #{item.receipt.globalPos}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : result.kind === "viewing_key" ? (
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div style={{ padding: "12px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
+                <CheckCircle2 size={17} />{" "}
+                {result.keyKind === "ivk"
+                  ? "Incoming Viewing Key (audivk1…) Verified"
+                  : "Full Watch-Only Viewing Key (audfvk1…) Verified"}
+              </div>
+              <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
+                Scope:{" "}
+                <strong>
+                  {result.keyKind === "ivk"
+                    ? "Incoming payments only (spent status unavailable)"
+                    : "Full read-only Vault history + live spentness"}
+                </strong>{" "}
+                · <strong>Read-only (cannot spend)</strong> · {result.notes.length} note{result.notes.length === 1 ? "" : "s"} found
+              </div>
+              {result.balancesByAsset.length > 0 && (
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 8 }}>
+                  {result.balancesByAsset.map((b) => (
+                    <span
+                      key={`${b.assetId[0]}:${b.assetId[1]}`}
+                      style={{
+                        fontFamily: "var(--font-mono)",
+                        fontSize: 12.5,
+                        fontWeight: 700,
+                        padding: "4px 9px",
+                        borderRadius: 4,
+                        background: "var(--sheet)",
+                        border: "1px solid var(--vault-rule)",
+                      }}
+                    >
+                      {result.spentStatusAvailable ? "Unspent" : "Total received"}:{" "}
+                      {b.decimals !== undefined
+                        ? `${formatTokenAmount(b.totalAtomic, b.decimals, b.decimals)} ${b.symbol ?? ""}`.trim()
+                        : `${b.totalAtomic.toString()} atomic units`}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {result.notes.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                No matching notes found on {result.cluster} Epoch {result.epoch}.
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280, overflowY: "auto" }}>
+                {result.notes.map((n) => {
+                  const asset = discoveredAssets.find((a) => {
+                    const aid = assetIdForToken(a.mint, a.isNativeSol);
+                    return aid[0] === n.assetId[0] && aid[1] === n.assetId[1];
+                  });
+                  const inv = decodeInvRefUtf8(n.invRef);
+                  return (
+                    <div
+                      key={`${n.globalPos}:${bytesToHex(digestToBytes(n.cm))}`}
+                      style={{
+                        padding: "8px 11px",
+                        borderRadius: 4,
+                        border: "1px solid var(--rule)",
+                        background: "var(--paper)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 12.5,
+                      }}
+                    >
+                      <div>
+                        <strong style={{ fontFamily: "var(--font-mono)" }}>
+                          {asset ? `${formatTokenAmount(n.amount, asset.decimals, asset.decimals)} ${asset.symbol}` : `${n.amount.toString()} atomic units`}
+                        </strong>
+                        <span style={{ marginLeft: 8, color: "var(--muted)" }}>{sourceLabel(n.source)}</span>
+                        {inv && <span style={{ marginLeft: 8, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>Ref: {inv}</span>}
+                      </div>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: n.spent ? "var(--muted)" : "var(--vault)" }}>
+                        Pos #{n.globalPos}{result.spentStatusAvailable ? (n.spent ? " · Spent" : " · Unspent") : ""}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        ) : (
+          <div style={{ display: "flex", gap: 8, fontSize: 13, color: "var(--muted)" }}>
+            <AlertCircle size={16} /> Unable to display verification result.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

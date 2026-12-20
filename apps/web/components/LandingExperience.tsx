@@ -47,44 +47,59 @@ interface PoolCase {
 
 const HOLDINGS_SCENARIOS = [
   {
+    id: "receipt",
+    chip: "One payment (audtx1…)",
+    vault: "420 USDC paid + 9 other transfers",
+    question: "Can my accountant verify one payment without seeing my other transactions?",
+    claim: "One verified 420 USDC payment",
+    detail:
+      "A scoped transaction view key (audtx1…) proves the asset, amount, and on-chain match for a single payment directly against Solana—hiding every other transaction, your Vault balance, and when funds move next.",
+    ctaHref: "/demo/?mode=permissions&view=share",
+    ctaLabel: "Share a TX view key",
+  },
+  {
+    id: "bundle",
+    chip: "Audit bundle",
+    vault: "3 Q4 invoices out of 40 transfers",
+    question: "Can I prove only the payments from one client or tax quarter?",
+    claim: "3 verified receipts & exact total",
+    detail:
+      "Select just the transactions an auditor needs and export one verifiable bundle. Unrelated notes stay sealed, duplicate-receipt inflation is rejected automatically, and verification runs directly on Solana.",
+    ctaHref: "/demo/?mode=permissions&view=share",
+    ctaLabel: "Build an Audit Bundle",
+  },
+  {
     id: "vip-sol",
     chip: "20 SOL minimum",
     vault: "42.8 SOL",
     question: "Do I meet the 20 SOL minimum for this group?",
-    claim: "At least 20 SOL",
-    detail: "The group verifies the minimum without receiving your wallet address or your full balance.",
+    claim: "At least 20 SOL (unspent)",
+    detail:
+      "The group verifies the minimum right now in zero Solana transactions without receiving your wallet address or your exact balance.",
+    ctaHref: "/demo/?mode=permissions&view=balance&sample=vip-sol",
+    ctaLabel: "Configure Proof Permissions",
   },
   {
     id: "otc-usdc",
-    chip: "10,000 USDC minimum",
+    chip: "10k USDC minimum",
     vault: "18,400 USDC",
-    question: "Can I show a trading desk that I have enough USDC?",
-    claim: "At least 10,000 USDC",
-    detail: "Proves liquid funds at verification time with zero on-chain transaction.",
+    question: "Can I show a trading desk I hold enough USDC for 5 minutes?",
+    claim: "At least 10,000 USDC (5-min proof)",
+    detail:
+      "Bound to one recipient, purpose, cadence, and short expiration window—so you never hand out a permanent viewing key for a temporary check.",
+    ctaHref: "/demo/?mode=permissions&view=balance&sample=otc-usdc",
+    ctaLabel: "Configure Proof Permissions",
   },
   {
-    id: "asset-only",
-    chip: "Asset ownership",
-    vault: "42.8 SOL",
-    question: "Can I show that I hold SOL without choosing a larger minimum?",
-    claim: "At least one lamport",
-    detail: "A lamport is the smallest unit of SOL. This claim proves a positive balance while keeping the exact amount sealed.",
-  },
-  {
-    id: "portfolio-sol-usdc",
-    chip: "Two assets",
-    vault: "42.8 SOL and 18,400 USDC",
-    question: "Can I meet two asset requirements in one submission?",
-    claim: "At least 20 SOL and 10,000 USDC",
-    detail: "Two proofs share one verifier challenge—each stands on its own without exposing your other balances.",
-  },
-  {
-    id: "receipt",
-    chip: "Payment receipt",
-    vault: "A 420 USDC payment",
-    question: "Can I share one payment with my accountant?",
-    claim: "One note for 420 USDC",
-    detail: "A receipt discloses only the token, amount, and on-chain match for one payment—keeping the rest of your Vault private.",
+    id: "watch-only",
+    chip: "Watch-only keys",
+    vault: "Merchant POS or continuous treasury",
+    question: "What if a checkout system or auditor truly needs ongoing visibility?",
+    claim: "Incoming-only (audivk1…) or full read-only (audfvk1…)",
+    detail:
+      "Optional continuous viewing keys track incoming payments for merchants or full Vault history for accountants—with zero spending authority.",
+    ctaHref: "/demo/?mode=permissions&view=verify",
+    ctaLabel: "Open Auditor Verifier",
   },
 ] as const;
 
@@ -602,18 +617,19 @@ export function LandingExperience() {
           </div>
         </section>
 
-        {/* PROVE WHAT YOU HOLD SPOTLIGHT */}
+        {/* PROVE & AUDIT SPOTLIGHT */}
         <section className={styles.holdingsSection} id="prove-holdings">
           <div className="container">
             <div className={styles.sectionIntro}>
-              <h2>What can you prove without sharing your wallet?</h2>
+              <h2>Show an auditor one payment—never your whole wallet.</h2>
               <p>
-                Choose a claim to compare an example vault with what a verifier learns. A holdings proof moves no funds
-                and broadcasts no Solana transaction.
+                Share a scoped single-transaction view key (<code>audtx1…</code>) for one payment, an audit bundle for a
+                chosen subset, or a short-lived balance proof. Verifies directly against Solana in zero transactions—no
+                Gateway and no permanent viewing key required.
               </p>
             </div>
 
-            <div className={styles.holdingsPresets} role="tablist" aria-label="Private proof of holdings examples">
+            <div className={styles.holdingsPresets} role="tablist" aria-label="Selective disclosure and viewing key examples">
               {HOLDINGS_SCENARIOS.map((item, idx) => (
                 <button
                   key={item.id}
@@ -647,7 +663,7 @@ export function LandingExperience() {
               </article>
               <article className={styles.holdingsCardPublic}>
                 <span className={`${styles.holdingsBadge} ${styles.holdingsBadgeVerified}`}>
-                  <ShieldCheck size={15} aria-hidden="true" /> What the verifier learns
+                  <ShieldCheck size={15} aria-hidden="true" /> What the auditor or verifier learns
                 </span>
                 <h3>{scenario.claim}</h3>
                 <p className={styles.holdingsDesc}>{scenario.detail}</p>
@@ -655,17 +671,18 @@ export function LandingExperience() {
             </div>
 
             <div className={styles.holdingsActions}>
-              <Link href={`/demo/?mode=permissions&sample=${scenario.id}`} className="btn-paper">
-                Configure Proof Permissions <ArrowRight size={15} />
+              <Link href={scenario.ctaHref} className="btn-paper">
+                {scenario.ctaLabel} <ArrowRight size={15} />
               </Link>
-              <Link href="/demo/?mode=sandbox" className={styles.holdingsDarkLink}>
-                Generate a live proof in browser
+              <Link href="/demo/?mode=permissions&view=verify" className={styles.holdingsDarkLink}>
+                Verify a view key directly on Solana (no wallet needed)
               </Link>
             </div>
             <p className={styles.holdingsNote}>
-              Control who can verify, for what purpose, how often (once, daily for 30 days, scheduled, or until revoked),
-              and how long each proof stays valid (e.g., 5 minutes)—without ever handing out a permanent viewing key or
-              broadcasting a Solana transaction.
+              Start with least privilege: share one transaction (<code>audtx1…</code>), a chosen Audit Bundle, or a
+              recipient- and expiry-bound balance proof. Only share continuous watch-only keys (<code>audivk1…</code>{" "}
+              incoming-only or <code>audfvk1…</code> full read-only) when an auditor or POS terminal genuinely needs
+              ongoing access.
             </p>
           </div>
         </section>

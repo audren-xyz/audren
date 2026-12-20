@@ -1266,6 +1266,78 @@ export class AudrenLedgerState {
 // 4. Recovered Note & High-Level Wallet Cold-Recovery Facade
 // =============================================================================
 
+/**
+ * Fixed-point ContactChannel memo scanner:
+ * - Preserves earlier epoch states (`baseEpoch..maxMatchedEpoch`) so out-of-order lower-epoch memos (`1 -> 0`) ALWAYS recover.
+ * - Dynamically expands the forward search window (`maxMatchedEpoch + maxRot`) as payments are discovered so sequential
+ *   rotations beyond `maxRot` (e.g., 68+, 200+, or reverse-ordered chains) NEVER get dropped!
+ * - Caches derived per-epoch channel clones so each epoch is rotated at most once.
+ */
+function scanContactChannelMemos(
+  incomingChannels: ContactChannel[],
+  memos: readonly CompactMemoEntry[],
+  leaves: readonly DigestKb[],
+  maxRot: number,
+  alreadySeen: ReadonlySet<number>,
+): Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> {
+  if (incomingChannels.length === 0) return [];
+  const chStates = incomingChannels.map((ch) => ({
+    ch,
+    baseEpoch: ch.rotEpoch,
+    maxMatchedEpoch: -1,
+    byOffset: [ch.clone()] as ContactChannel[],
+  }));
+  const getAtOffset = (st: (typeof chStates)[number], offset: number): ContactChannel => {
+    while (st.byOffset.length <= offset) {
+      const next = st.byOffset[st.byOffset.length - 1].clone();
+      next.rotate();
+      st.byOffset.push(next);
+    }
+    return st.byOffset[offset];
+  };
+  const remaining = memos.filter(
+    (m) => m.flags === MEMO_FLAG.CONTACT_CH && m.globalPos < leaves.length && !alreadySeen.has(m.globalPos),
+  );
+  const hits: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> = [];
+  const matchedPos = new Set<number>();
+  let progressed = true;
+  while (progressed && remaining.length > 0) {
+    progressed = false;
+    for (const m of remaining) {
+      if (matchedPos.has(m.globalPos)) continue;
+      const expectedCm = leaves[m.globalPos];
+      for (const st of chStates) {
+        const maxOffset =
+          st.maxMatchedEpoch >= st.baseEpoch ? st.maxMatchedEpoch - st.baseEpoch + maxRot : maxRot;
+        let found: { rotEpoch: number; note: DecryptedNote } | null = null;
+        for (let off = 0; off <= maxOffset; off++) {
+          const cand = getAtOffset(st, off);
+          const note = cand.openPayment(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, expectedCm);
+          if (note) {
+            found = { rotEpoch: cand.rotEpoch, note };
+            break;
+          }
+        }
+        if (found) {
+          matchedPos.add(m.globalPos);
+          if (found.rotEpoch > st.maxMatchedEpoch) {
+            st.maxMatchedEpoch = found.rotEpoch;
+          }
+          hits.push({ globalPos: m.globalPos, rotEpoch: found.rotEpoch, note: found.note });
+          progressed = true;
+          break;
+        }
+      }
+    }
+  }
+  for (const st of chStates) {
+    if (st.maxMatchedEpoch > st.ch.rotEpoch) {
+      while (st.ch.rotEpoch < st.maxMatchedEpoch) st.ch.rotate();
+    }
+  }
+  return hits;
+}
+
 export interface RecoveredNote {
   globalPos: number;
   rho: DigestKb;
@@ -1472,17 +1544,11 @@ export class AudrenWallet {
         const selfDec = openSelfBackupWithKey(this.selfBackupKey, this.ownerPk, m.viewTag, m.payload, expectedCm);
         if (selfDec) {
           pushNote(m.globalPos, selfDec, "self_backup");
-          continue;
-        }
-        for (const ch of incomingChannels) {
-          const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
-          if (hit) {
-            while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
-            pushNote(m.globalPos, hit.note, "contact_channel");
-            break;
-          }
         }
       }
+    }
+    for (const hit of scanContactChannelMemos(incomingChannels, ledger.memos, ledger.leaves, maxRot, seenPos)) {
+      pushNote(hit.globalPos, hit.note, "contact_channel");
     }
 
     notes.sort((a, b) => a.globalPos - b.globalPos);
@@ -1557,17 +1623,11 @@ export function scanLedgerWithFvk(
       const selfDec = fvk.openSelfBackup(m.viewTag, m.payload, expectedCm);
       if (selfDec) {
         pushNote(m.globalPos, selfDec, "self_backup");
-        continue;
-      }
-      for (const ch of incomingChannels) {
-        const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxRot, expectedCm);
-        if (hit) {
-          while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
-          pushNote(m.globalPos, hit.note, "contact_channel");
-          break;
-        }
       }
     }
+  }
+  for (const hit of scanContactChannelMemos(incomingChannels, ledger.memos, ledger.leaves, maxRot, seenPos)) {
+    pushNote(hit.globalPos, hit.note, "contact_channel");
   }
 
   notes.sort((a, b) => a.globalPos - b.globalPos);
@@ -1607,28 +1667,24 @@ export function scanLedgerWithIvk(
     }
   }
 
-  for (const m of ledger.memos) {
-    if (m.globalPos >= ledger.leaves.length) continue;
-    const expectedCm = ledger.leaves[m.globalPos];
-    if (m.flags === MEMO_FLAG.CONTACT_CH) {
-      for (const ch of incomingChannels) {
-        const hit = ch.openPaymentAnyEpoch(CH_DIR_INIT_TO_RESP, m.viewTag, m.payload, maxChannelRotations, expectedCm);
-        if (hit && !seenPos.has(m.globalPos)) {
-          while (ch.rotEpoch < hit.rotEpoch) ch.rotate();
-          seenPos.add(m.globalPos);
-          notes.push({
-            globalPos: m.globalPos,
-            rho: hit.note.rho,
-            amount: hit.note.amount,
-            assetId: hit.note.assetId,
-            cm: hit.note.cm,
-            invRef: hit.note.invRef,
-            source: "contact_channel",
-          });
-          break;
-        }
-      }
-    }
+  for (const hit of scanContactChannelMemos(
+    incomingChannels,
+    ledger.memos,
+    ledger.leaves,
+    maxChannelRotations,
+    seenPos,
+  )) {
+    if (seenPos.has(hit.globalPos)) continue;
+    seenPos.add(hit.globalPos);
+    notes.push({
+      globalPos: hit.globalPos,
+      rho: hit.note.rho,
+      amount: hit.note.amount,
+      assetId: hit.note.assetId,
+      cm: hit.note.cm,
+      invRef: hit.note.invRef,
+      source: "contact_channel",
+    });
   }
   notes.sort((a, b) => a.globalPos - b.globalPos);
   return { notes, incomingChannels };

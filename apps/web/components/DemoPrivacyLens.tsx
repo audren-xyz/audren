@@ -76,21 +76,22 @@ export function DemoPrivacyLens({
       ],
     },
     counterparty: {
-      shortHint: "Choose whether to share a single receipt, a scoped permission, or a viewing key.",
-      title: "What a recipient or verifier learns",
+      shortHint: "Share one transaction (audtx1…), an Audit Bundle, a balance proof, or optional watch-only keys.",
+      title: "What an auditor, recipient, or verifier learns",
       summary:
-        "Audren separates Vault, Spending Cards, and Proof Permissions so you never have to hand out a permanent viewing key just to prove funds for five minutes. Verifiers check proofs directly against Solana via RPC (no Gateway required).",
+        "Start with least privilege: share a single-transaction view key (audtx1…) or chosen Audit Bundle so an auditor sees ONLY those payments—verified directly against Solana via direct RPC reads (no full-pool sync and no Gateway; your RPC sees only the queried LeafPage and mint). Only share continuous watch-only keys (audivk1… / audfvk1…) when ongoing visibility is required.",
       visibleTitle: "Only what you authorize",
       visible: [
+        ["TX view key (audtx1…)", "Exact token, amount & on-chain match for ONE payment only"],
+        ["Audit bundle", "Chosen subset of verified payments & per-asset totals"],
         ["Proof Permission", "Minimum balance, recipient, purpose, expiry & live/historical root"],
-        ["Payment receipt", "One specific note’s token and amount"],
-        ["Viewing key", "Full incoming history (zero spend rights)"],
+        ["Watch-only keys", "Incoming-only (audivk1…) or full read-only history (audfvk1…)"],
       ],
       hiddenTitle: "Stays sealed",
       hidden: [
+        ["TX view key / Bundle", "Every other transaction, your Vault balance & when funds move next"],
         ["Proof Permission", "Exact balance, wallet address & spending key"],
-        ["Payment receipt", "All other notes and balances"],
-        ["Viewing key", "Spending authority and Spending Card keys"],
+        ["Watch-only keys", "Spending authority and Spending Card keys (zero spend rights)"],
       ],
     },
     infra: {

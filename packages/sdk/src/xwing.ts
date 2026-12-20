@@ -1079,6 +1079,8 @@ export interface RecoveredOutgoingContactChannel {
   channelIndex: number;
   channel: ContactChannel;
   firstContactGlobalPos: number;
+  /** Decrypted first-contact X-Wing payment note (verified against `ledger.leaves[firstContactGlobalPos]`), enabling seed-only `audtx1…` receipt export for outgoing first contacts too! */
+  firstContactNote: DecryptedNote | null;
   repeatPayments: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }>;
   nextRotEpoch: number;
 }
@@ -1140,6 +1142,39 @@ export function recoverOutgoingContactChannel(
     }
     gap = 0;
     const baseChannel = ContactChannel.fromXwingSharedSecret(recipientOwnerPk, ssXwing, ctXwing);
+
+    // Also decrypt the sender's own first-contact X-Wing mail using deterministic `ssXwing` so outgoing receipts recover purely from seed!
+    let firstContactNote: DecryptedNote | null = null;
+    if (mailHit.mail.length === STEALTH_XWING_MAIL_LEN && mailHit.globalPos < ledger.leaves.length) {
+      const { rho, aeadKey, nonce, viewTag } = deriveXwingNoteKeys(ssXwing, recipientXwingPk, ctXwing);
+      const mailVt = mailHit.mail.subarray(XWING_CT_LEN, XWING_CT_LEN + VIEW_TAG_LEN);
+      if (bytesEqual(mailVt, viewTag)) {
+        const aad = sha256Slices(utf8("AUDR-XW-AAD|"), ownerBytes, ctXwing, viewTag);
+        const ct27 = mailHit.mail.subarray(XWING_CT_LEN + VIEW_TAG_LEN, XWING_CT_LEN + VIEW_TAG_LEN + 27);
+        const tag16 = mailHit.mail.subarray(XWING_CT_LEN + VIEW_TAG_LEN + 27, STEALTH_XWING_MAIL_LEN);
+        const pt = chacha20Poly1305DecryptDetached(aeadKey, nonce, aad, ct27, tag16);
+        if (pt && pt.length === 27) {
+          const dv = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+          const amount = dv.getBigUint64(0, true);
+          const a0 = dv.getUint32(8, true);
+          const a1 = dv.getUint32(12, true);
+          if (a0 < KB_P && a1 < KB_P) {
+            const assetId: AssetIdKb = [a0, a1];
+            const cm = hashNoteU64(recipientOwnerPk, rho, amount, assetId);
+            if (digestEqual(cm, ledger.leaves[mailHit.globalPos])) {
+              firstContactNote = {
+                rho,
+                amount,
+                assetId,
+                cm,
+                invRef: pt.slice(16, 16 + INV_REF_LEN),
+              };
+            }
+          }
+        }
+      }
+    }
+
     const repeatPayments: Array<{ globalPos: number; rotEpoch: number; note: DecryptedNote }> = [];
     let maxUsedEpoch = -1;
     // Scan every CONTACT_CH memo from `baseChannel` (rotEpoch = 0) so out-of-order lower-epoch memos are never missed!
@@ -1159,6 +1194,7 @@ export function recoverOutgoingContactChannel(
       channelIndex,
       channel: readyChannel,
       firstContactGlobalPos: mailHit.globalPos,
+      firstContactNote,
       repeatPayments,
       nextRotEpoch: readyChannel.rotEpoch,
     };

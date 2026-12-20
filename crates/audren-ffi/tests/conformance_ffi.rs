@@ -305,4 +305,59 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
         tkt_cands[0].ticket_pda,
         audren_pda_defi_ticket(v["program_id"].as_str().unwrap().into(), 0, vec![0xAAu8; 32]).unwrap().address
     );
+
+    // Byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity (Rust/FFI == TS == Swift == Kotlin)
+    let expected_audtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx";
+    let tx_view_key = audren_encode_tx_view_key(
+        "mainnet-beta".into(),
+        v["program_id"].as_str().unwrap().into(),
+        0,
+        0,
+        amount0,
+        audren_core::WSOL_MINT.to_vec(),
+        alice.owner_pk.clone(),
+        hex_dec(v["poseidon2_kb"]["rho0_hex"].as_str().unwrap()),
+        Some(b"INV-2026-01".to_vec()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(tx_view_key, expected_audtx1, "Rust/FFI audtx1 MUST match TypeScript byte-for-byte");
+    let dec_tx = audren_decode_tx_view_key(tx_view_key.clone()).unwrap();
+    assert!(format!("{dec_tx:?}").contains("<REDACTED>"));
+    assert_eq!(dec_tx.cluster, "mainnet-beta");
+    assert_eq!(dec_tx.amount, amount0);
+    assert_eq!(dec_tx.inv_ref.as_slice(), b"INV-2026-01");
+    assert_eq!(hex_enc(&dec_tx.commitment), v["poseidon2_kb"]["cm0_hex"].as_str().unwrap());
+    let mut lp = vec![0u8; audren_core::LEAF_PAGE_SIZE];
+    lp[0..8].copy_from_slice(&audren_core::MAGIC_LEAF);
+    lp[16..18].copy_from_slice(&1u16.to_le_bytes());
+    lp[audren_core::LEAF_PAGE_HDR..audren_core::LEAF_PAGE_HDR + 32].copy_from_slice(&dec_tx.commitment);
+    assert!(audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None).unwrap());
+    lp[audren_core::LEAF_PAGE_HDR] ^= 1;
+    assert!(!audren_verify_tx_view_key_leaf_page(tx_view_key, lp, None).unwrap());
+
+    // Full-flags Native SOL (`[0;32]`) + short 9-byte invRef (`INV-Q4-01`) + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 forgery defense
+    let expected_full_flags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5";
+    let custom_pid = "H5hM4fqRjygvCYXnp6dgFLgZ6o4uJ8Q9z7dAsTfapHmF".to_string();
+    let full_flags_key = audren_encode_tx_view_key(
+        "devnet".into(),
+        custom_pid.clone(),
+        0,
+        0,
+        500_000_000,
+        vec![0u8; 32],
+        alice.owner_pk,
+        hex_dec(v["poseidon2_kb"]["rho0_hex"].as_str().unwrap()),
+        Some(b"INV-Q4-01".to_vec()),
+        Some(vec![0x55u8; 64]),
+    )
+    .unwrap();
+    assert_eq!(full_flags_key, expected_full_flags, "Full-flags Native SOL audtx1 MUST match TypeScript byte-for-byte");
+    let dec_full = audren_decode_tx_view_key(full_flags_key.clone()).unwrap();
+    let mut lp_custom = vec![0u8; audren_core::LEAF_PAGE_SIZE];
+    lp_custom[0..8].copy_from_slice(&audren_core::MAGIC_LEAF);
+    lp_custom[16..18].copy_from_slice(&1u16.to_le_bytes());
+    lp_custom[audren_core::LEAF_PAGE_HDR..audren_core::LEAF_PAGE_HDR + 32].copy_from_slice(&dec_full.commitment);
+    assert!(!audren_verify_tx_view_key_leaf_page(full_flags_key.clone(), lp_custom.clone(), None).unwrap(), "Custom program_id MUST fail default verification");
+    assert!(audren_verify_tx_view_key_leaf_page(full_flags_key, lp_custom, Some(custom_pid)).unwrap());
 }

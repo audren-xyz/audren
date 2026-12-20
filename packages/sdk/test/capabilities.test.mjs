@@ -783,20 +783,27 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
     cardPda,
     clusterCardNonceOffset,
     computeCardConfigHash,
+    createPaymentReceipt,
+    createSelectiveDisclosureBundle,
     createSenderBearerClaimLink,
+    decodeTxViewKey,
     defiTicketPda,
     deriveAssetId,
     deriveCardRecoveryRoot,
     digestToBytes,
     discoverOpenDefiEscrows,
     discoverSpendingCards,
+    encodeTxViewKey,
+    extractTxViewKeyFromUrl,
     findNextUnusedCardNonce,
     hashNullifier,
+    inspectReadOnlyViewingKeyOnChain,
     leafPagePda,
     maspPoolPda,
     matchCardAccountToMasterSeed,
     memoPagePda,
     nfPagePda,
+    normalizeInvRef,
     ctPagePda,
     poolConfigPda,
     pubkeyBytes,
@@ -808,7 +815,11 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
     signCardColdReclaim,
     stealthDirPda,
     syncLedgerFromGateway,
+    SYSTEM_PROGRAM_ID,
+    verifyAudrenDisclosure,
     verifyCardReclaimSig,
+    verifyPaymentReceiptOnChain,
+    verifySelectiveDisclosureBundleOnChain,
   } = await import("../dist/index.js");
 
   const utf8 = (s) => new TextEncoder().encode(s);
@@ -1321,14 +1332,102 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   assert.equal(wsolOnlyCards.closed.length, 0);
   assert.equal(wsolOnlyCards.active.length, 0);
 
-  // 6. Seed-recoverable Outgoing Contact Channel recovery (including out-of-order lower-epoch memos + reservedIndices guard!)
+  // 6. Seed-recoverable Outgoing Contact Channel recovery (including firstContactNote + out-of-order lower-epoch memos + reservedIndices guard!)
   const recoveredCh = recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, gwLedger, { cluster: "mainnet-beta" });
   assert.ok(recoveredCh);
   assert.equal(recoveredCh.channelIndex, 0);
   assert.equal(recoveredCh.firstContactGlobalPos, 3);
+  assert.ok(recoveredCh.firstContactNote, "firstContactNote MUST be decrypted from sender seed for outgoing receipt generation!");
+  assert.equal(recoveredCh.firstContactNote.amount, 1_000_000n);
   assert.equal(recoveredCh.repeatPayments.length, 2); // Both rotEpoch=1 and out-of-order rotEpoch=0 recovered!
   assert.equal(recoveredCh.nextRotEpoch, 2); // Fast-forwarded past epochs 0 & 1!
   assert.equal(recoveredCh.channel.rotEpoch, 2);
+
+  // 6b. Scoped Single-TX View Key (`audtx1…`), 1-RPC On-Chain Auditor Verification, Bundle Verification, & One-Front-Door `verifyAudrenDisclosure`!
+  const outRcpt = createPaymentReceipt({
+    cluster: "mainnet-beta",
+    programId: DEFAULT_PROGRAM_ID,
+    epoch: 0,
+    globalPos: recoveredCh.firstContactGlobalPos,
+    mint: USDC_MINT,
+    amount: recoveredCh.firstContactNote.amount,
+    ownerPk: bob.ownerPk,
+    rho: recoveredCh.firstContactNote.rho,
+    invRef: recoveredCh.firstContactNote.invRef,
+  });
+  const txViewKey = encodeTxViewKey(outRcpt);
+  assert.ok(txViewKey.startsWith("audtx1"));
+  const decodedRcpt = decodeTxViewKey(txViewKey);
+  assert.ok(decodedRcpt);
+  assert.equal(decodedRcpt.commitmentHex, outRcpt.commitmentHex);
+  assert.equal(decodedRcpt.amountAtomic, "1000000");
+  assert.equal(decodedRcpt.mint, USDC_MINT);
+  assert.equal(decodedRcpt.invRefHex, outRcpt.invRefHex);
+  const shareUrl = `https://audren.xyz/demo/?mode=permissions#verify=${txViewKey}`;
+  assert.equal(extractTxViewKeyFromUrl(shareUrl), txViewKey);
+
+  // 1-RPC on-chain verification against LeafPage PDA (with recipient match & mismatch checks!)
+  const vSingle = await verifyPaymentReceiptOnChain(shareUrl, mockRpc, {
+    expectedCluster: "mainnet-beta",
+    expectedRecipientAddress: bob.fullAddress(),
+  });
+  assert.equal(vSingle.ok, true);
+  assert.equal(vSingle.recipientMatches, true);
+  assert.equal(vSingle.invRefUtf8, "INV-1");
+  assert.equal(vSingle.symbol, "USDC");
+  assert.equal(vSingle.formattedAmount, "1");
+  assert.equal(vSingle.survivedSpend, true);
+
+  // Wrong recipient address MUST fail closed!
+  const vWrongRecip = await verifyPaymentReceiptOnChain(txViewKey, mockRpc, {
+    expectedCluster: "mainnet-beta",
+    expectedRecipientAddress: alice.fullAddress(),
+  });
+  assert.equal(vWrongRecip.ok, false);
+  assert.equal(vWrongRecip.recipientMatches, false);
+
+  // Multi-TX Selective Disclosure Bundle verified directly against on-chain LeafPage(s)
+  const solRcpt = createPaymentReceipt({
+    cluster: "mainnet-beta",
+    programId: DEFAULT_PROGRAM_ID,
+    epoch: 0,
+    globalPos: 0,
+    mint: SYSTEM_PROGRAM_ID,
+    amount: 250_000_000n,
+    ownerPk: alice.ownerPk,
+    rho: note0.rho,
+    invRef: normalizeInvRef("SELF-DEP"),
+  });
+  const auditBundle = createSelectiveDisclosureBundle({ label: "Q4 Audit", receipts: [solRcpt, outRcpt] });
+  const vBundle = await verifySelectiveDisclosureBundleOnChain(auditBundle, mockRpc, { expectedCluster: "mainnet-beta" });
+  assert.equal(vBundle.ok, true);
+  assert.equal(vBundle.verifiedCount, 2);
+  assert.equal(vBundle.totalsByMint[SYSTEM_PROGRAM_ID], 250_000_000n);
+  assert.equal(vBundle.totalsByMint[USDC_MINT], 1_000_000n);
+
+  // One-Front-Door `verifyAudrenDisclosure` auto-detects audtx1…, Bundle JSON, audivk1…, and audfvk1…!
+  const door1 = await verifyAudrenDisclosure(shareUrl, mockRpc, { expectedCluster: "mainnet-beta" });
+  assert.equal(door1.kind, "single_tx");
+  assert.equal(door1.ok, true);
+
+  const door2 = await verifyAudrenDisclosure(JSON.stringify(auditBundle), mockRpc, { expectedCluster: "mainnet-beta" });
+  assert.equal(door2.kind, "bundle");
+  assert.equal(door2.ok, true);
+
+  const doorFvk = await verifyAudrenDisclosure(alice.exportFvk().toBech32(), mockRpc, { cluster: "mainnet-beta", ledger: gwLedger });
+  assert.equal(doorFvk.kind, "viewing_key");
+  assert.equal(doorFvk.ok, true);
+  assert.equal(doorFvk.scope, "full_watch_only");
+  assert.equal(doorFvk.canSpend, false);
+  assert.equal(doorFvk.unspentNotes.length, 1);
+
+  const doorIvk = await inspectReadOnlyViewingKeyOnChain(bob.exportIvk().toBech32(), mockRpc, { cluster: "mainnet-beta", ledger: gwLedger });
+  assert.equal(doorIvk.ok, true);
+  assert.equal(doorIvk.scope, "incoming_only");
+  assert.equal(doorIvk.spentStatusAvailable, false);
+  assert.equal(doorIvk.unspentNotes.length, 0);
+  assert.equal(doorIvk.canSpend, false);
+  assert.equal(doorIvk.notes.length, 3); // 1 X-Wing first contact + 2 repeat Contact Channel payments!
   // Different cluster MUST NOT match mainnet channel!
   assert.equal(recoverOutgoingContactChannel(seed, bob.ownerPk, bob.xwingPk, gwLedger, { cluster: "devnet" }), null);
   // Pinned channelIndex 0 MUST fail closed because it's already on-chain!
@@ -1390,4 +1489,190 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
 
   // Verify associatedTokenAddress is unused-warning-free & exact
   assert.ok(associatedTokenAddress(ownerPubkey, jupMint, SPL_TOKEN_PROGRAM_ID).address.length >= 32);
+});
+
+test("Security & parity regressions: C1 custom-program forgery, H1 fake Token-2022 USDC spoof, H2 missing decimals/12-dec/WSOL, mixed-case/canonical audtx1, and 68+ rotation ContactChannel recovery", async () => {
+  const {
+    CH_DIR_INIT_TO_RESP,
+    LEAF_PAGE_HDR,
+    LEAF_PAGE_SIZE,
+    MAGIC,
+    SYSTEM_PROGRAM_ID,
+    base58Encode,
+    createSelectiveDisclosureBundle,
+    decodeBech32m,
+    decodeTxViewKey,
+    encodeBech32m,
+    encodeTxViewKey,
+    leafPagePda,
+    scanLedgerWithFvk,
+    scanLedgerWithIvk,
+    sendStealthXwingDeterministic,
+    verifyAudrenDisclosure,
+    verifyPaymentReceiptOnChain,
+    verifySelectiveDisclosureBundleOnChain,
+  } = await import("../dist/index.js");
+
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x31));
+  const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x32));
+
+  // 1. C1 CRITICAL: Attacker sets HAS_CUSTOM_PID to attacker program + fake LeafPage -> MUST fail closed by default!
+  const attackerPid = base58Encode(new Uint8Array(32).fill(0xee));
+  const forgedNote = sealSelfBackupDeterministic(
+    bob.selfBackupKey,
+    bob.ownerPk,
+    1_000_000_000_000n,
+    deriveAssetId(USDC_MINT),
+    new Uint8Array(12).fill(0x77),
+    "INV-777",
+  );
+  const forgedReceipt = createPaymentReceipt({
+    cluster: "mainnet-beta",
+    programId: attackerPid,
+    epoch: 0,
+    globalPos: 0,
+    ownerPk: bob.ownerPk,
+    rho: forgedNote.rho,
+    amount: 1_000_000_000_000n,
+    mint: USDC_MINT,
+    invRef: "INV-777",
+  });
+  const forgedKey = encodeTxViewKey(forgedReceipt);
+  const fakePage = new Uint8Array(LEAF_PAGE_SIZE);
+  fakePage.set(utf8(MAGIC.LEAF), 0);
+  new DataView(fakePage.buffer).setUint16(16, 1, true);
+  fakePage.set(digestToBytes(forgedNote.cm), LEAF_PAGE_HDR);
+  const fakePageAddr = leafPagePda(attackerPid, 0, 0).address;
+  const attackerRpc = {
+    async getAccountInfo(addr) {
+      if (addr === fakePageAddr) return { data: fakePage, owner: attackerPid, lamports: 1n };
+      return null;
+    },
+    async getMultipleAccountsRich(addrs) {
+      return addrs.map((a) => (a === fakePageAddr ? { data: fakePage, owner: attackerPid, lamports: 1n } : null));
+    },
+  };
+  const c1Single = await verifyAudrenDisclosure(forgedKey, attackerRpc, {
+    expectedRecipientAddress: bob.fullAddress(),
+  });
+  assert.equal(c1Single.ok, false, "Forged custom programId MUST be rejected by default");
+  assert.match(c1Single.reason ?? "", /Program ID mismatch/i);
+
+  const c1Bundle = await verifySelectiveDisclosureBundleOnChain(
+    createSelectiveDisclosureBundle({ label: "Forged Bundle", receipts: [forgedReceipt] }),
+    attackerRpc,
+  );
+  assert.equal(c1Bundle.ok, false, "Forged custom programId bundle MUST be rejected by default");
+
+  // Explicit caller opt-in to attackerPid succeeds
+  const c1OptIn = await verifyPaymentReceiptOnChain(forgedKey, attackerRpc, {
+    expectedProgramId: attackerPid,
+    expectedRecipientAddress: bob.fullAddress(),
+  });
+  assert.equal(c1OptIn.ok, true);
+  assert.equal(c1OptIn.recipientChecked, true);
+  assert.equal(c1OptIn.recipientMatches, true);
+
+  // 2. H1 + H2 + M2: Unverified mints, missing RPC mint decimals (NEVER guess 6!), 12-decimal full precision, Native SOL vs WSOL
+  const customMint = base58Encode(new Uint8Array(32).fill(0x9a));
+  const dec12Mint = base58Encode(new Uint8Array(32).fill(0x9b));
+  const nMissingMeta = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(customMint), new Uint8Array(12).fill(1));
+  const nDec12 = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1n, deriveAssetId(dec12Mint), new Uint8Array(12).fill(2));
+  const nSol = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(SYSTEM_PROGRAM_ID), new Uint8Array(12).fill(3));
+  const nWsol = sealSelfBackupDeterministic(alice.selfBackupKey, alice.ownerPk, 1_000_000_000n, deriveAssetId(WSOL_MINT), new Uint8Array(12).fill(4));
+
+  const realPage = new Uint8Array(LEAF_PAGE_SIZE);
+  realPage.set(utf8(MAGIC.LEAF), 0);
+  new DataView(realPage.buffer).setUint16(16, 4, true);
+  realPage.set(digestToBytes(nMissingMeta.cm), LEAF_PAGE_HDR);
+  realPage.set(digestToBytes(nDec12.cm), LEAF_PAGE_HDR + 32);
+  realPage.set(digestToBytes(nSol.cm), LEAF_PAGE_HDR + 64);
+  realPage.set(digestToBytes(nWsol.cm), LEAF_PAGE_HDR + 96);
+  const realPageAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+
+  const dec12MintAcc = new Uint8Array(82);
+  dec12MintAcc[44] = 12;
+  dec12MintAcc[45] = 1; // is_initialized
+
+  const metaRpc = {
+    async getAccountInfo(addr) {
+      if (addr === realPageAddr) return { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n };
+      if (addr === dec12Mint) return { data: dec12MintAcc, owner: SPL_TOKEN_PROGRAM_ID, lamports: 1n };
+      if (addr === customMint) throw new Error("RPC timeout");
+      return null;
+    },
+    async getMultipleAccountsRich(addrs) {
+      return addrs.map((a) => (a === realPageAddr ? { data: realPage, owner: DEFAULT_PROGRAM_ID, lamports: 1n } : null));
+    },
+  };
+
+  const rMissing = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 0, ownerPk: alice.ownerPk, rho: nMissingMeta.rho, amount: 1_000_000_000n, mint: customMint });
+  const vMissing = await verifyPaymentReceiptOnChain(encodeTxViewKey(rMissing), metaRpc);
+  assert.equal(vMissing.ok, true);
+  assert.equal(vMissing.recipientChecked, false);
+  assert.equal(vMissing.verifiedToken, false);
+  assert.equal(vMissing.metadataAvailable, false);
+  assert.equal(vMissing.decimals, undefined);
+  assert.equal(vMissing.formattedAmount, "1000000000 atomic units");
+  assert.ok(vMissing.metadataWarning);
+
+  const rDec12 = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 1, ownerPk: alice.ownerPk, rho: nDec12.rho, amount: 1n, mint: dec12Mint });
+  const vDec12 = await verifyPaymentReceiptOnChain(encodeTxViewKey(rDec12), metaRpc);
+  assert.equal(vDec12.ok, true);
+  assert.equal(vDec12.verifiedToken, false);
+  assert.equal(vDec12.decimals, 12);
+  assert.equal(vDec12.formattedAmount, "0.000000000001");
+
+  const rSol = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 2, ownerPk: alice.ownerPk, rho: nSol.rho, amount: 1_000_000_000n, mint: SYSTEM_PROGRAM_ID });
+  const rWsol = createPaymentReceipt({ cluster: "mainnet-beta", epoch: 0, globalPos: 3, ownerPk: alice.ownerPk, rho: nWsol.rho, amount: 1_000_000_000n, mint: WSOL_MINT });
+  const vMixed = await verifySelectiveDisclosureBundleOnChain(
+    createSelectiveDisclosureBundle({ label: "SOL + WSOL", receipts: [rSol, rWsol] }),
+    metaRpc,
+  );
+  assert.equal(vMixed.ok, true);
+  const solTotal = vMixed.totalsSummary.find((t) => t.mint === SYSTEM_PROGRAM_ID);
+  const wsolTotal = vMixed.totalsSummary.find((t) => t.mint === WSOL_MINT);
+  assert.equal(solTotal?.symbol, "SOL");
+  assert.equal(solTotal?.isNativeSol, true);
+  assert.equal(wsolTotal?.symbol, "WSOL");
+  assert.equal(wsolTotal?.isWrappedSol, true);
+
+  // 3. Mixed-case Bech32m & non-canonical HAS_INV_REF (all-zero) MUST fail closed!
+  const goodKey = encodeTxViewKey(rSol);
+  const mixedCase = goodKey.slice(0, 6).toUpperCase() + goodKey.slice(6);
+  assert.equal(decodeTxViewKey(mixedCase), null, "Mixed-case Bech32m MUST be rejected for Rust parity");
+  const rawSol = decodeBech32m(goodKey);
+  assert.ok(rawSol);
+  const badZeroInv = new Uint8Array(rawSol.payload.length + 11);
+  badZeroInv.set(rawSol.payload, 0);
+  badZeroInv[1] |= 0x04; // HAS_INV_REF with 11 zero bytes
+  assert.equal(decodeTxViewKey(encodeBech32m("audtx", badZeroInv)), null, "Non-canonical zero HAS_INV_REF MUST fail");
+
+  // 4. Codex H1 + Claude M3: ContactChannel recovery across 68 sequential rotations (> 64!) AND out-of-order (1 before 0)!
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+  const firstContact = sendStealthXwingDeterministic(bob.ownerPk, bob.xwingPk, 1_000n, solAsset, new Uint8Array(64).fill(0x5a));
+  const leaves = [firstContact.cm];
+  const mails = [{ globalPos: 0, kemMode: 1, viewTag: firstContact.mail1166.slice(1120, 1123), mail: firstContact.mail1166 }];
+  const memos = [];
+  const ch = firstContact.channel.clone();
+  const payments = [];
+  for (let rot = 0; rot < 68; rot++) {
+    const p = ch.sealPaymentRandom(CH_DIR_INIT_TO_RESP, BigInt(100 + rot), solAsset);
+    payments.push({ rot, p });
+    ch.rotate();
+  }
+  const ordered = [payments[1], payments[0], ...payments.slice(2)];
+  for (const item of ordered) {
+    const pos = leaves.length;
+    leaves.push(item.p.cm);
+    memos.push({ globalPos: pos, flags: MEMO_FLAG.CONTACT_CH, viewTag: item.p.viewTag, payload: item.p.memo55 });
+  }
+  const bigLedger = { epoch: 0, leaves, memos, mails, imt: new ImtClient(), spentNullifiers: [] };
+  const bobFull = bob.recoverFromLedger(bigLedger);
+  const bobFvk = scanLedgerWithFvk(bob.exportFvk(), bigLedger);
+  const bobIvk = scanLedgerWithIvk(bob.exportIvk(), bigLedger);
+  assert.equal(bobFull.notes.length, 69, "Wallet must recover 1 X-Wing + all 68 rotated ContactChannel payments");
+  assert.equal(bobFvk.notes.length, 69, "FVK must recover 1 X-Wing + all 68 rotated ContactChannel payments");
+  assert.equal(bobIvk.notes.length, 69, "IVK must recover 1 X-Wing + all 68 rotated ContactChannel payments");
+  assert.equal(bobFull.incomingChannels[0].rotEpoch, 67);
 });

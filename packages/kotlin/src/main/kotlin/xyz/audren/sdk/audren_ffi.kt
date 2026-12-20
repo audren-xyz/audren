@@ -706,6 +706,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_decode_ivk(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_derive_asset_id(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral(
@@ -723,6 +725,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_audren_encode_fvk(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_encode_ivk(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet(
     ): Int
@@ -792,6 +796,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_verify_spend(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_wallet_from_seed(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_xwing_receive(
@@ -845,6 +851,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_decode_ivk(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_derive_asset_id(`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(`masterSeed`: RustBuffer.ByValue,`defiNonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -862,6 +870,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_audren_encode_fvk(`fvkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_encode_ivk(`ivkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(`cluster`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`epoch`: Int,`globalPos`: Int,`amount`: Long,`mintBytes`: RustBuffer.ByValue,`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`invRef`: RustBuffer.ByValue,`txSignature`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(`masterSeed`: RustBuffer.ByValue,`poolData`: RustBuffer.ByValue,`cfgData`: RustBuffer.ByValue,`leafPages`: RustBuffer.ByValue,`memoPages`: RustBuffer.ByValue,`ctPages`: RustBuffer.ByValue,`spentNullifiers`: RustBuffer.ByValue,`maxChannelRotations`: Int,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -930,6 +940,8 @@ internal object UniffiLib {
     external fun uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(`label`: RustBuffer.ByValue,`receipts`: RustBuffer.ByValue,`ledgerEpoch`: RustBuffer.ByValue,`onChainLeaves`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_verify_spend(`suiteId`: Byte,`domainCtx`: RustBuffer.ByValue,`leaves`: RustBuffer.ByValue,`nf1`: RustBuffer.ByValue,`nf2`: RustBuffer.ByValue,`cmChg`: RustBuffer.ByValue,`hasChg`: Byte,`cmBob`: RustBuffer.ByValue,`hasBob`: Byte,`pubTotal`: Long,`pubAssetId`: RustBuffer.ByValue,`proof`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): Byte
+    external fun uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(`encoded`: RustBuffer.ByValue,`leafPageData`: RustBuffer.ByValue,`expectedProgramId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Byte
     external fun uniffi_audren_ffi_fn_func_audren_wallet_from_seed(`masterSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -1104,6 +1116,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_ivk() and 0xFFFF) != 28462) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() and 0xFFFF) != 13823) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_asset_id() and 0xFFFF) != 661) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1129,6 +1144,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_ivk() and 0xFFFF) != 30449) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key() and 0xFFFF) != 20157) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() and 0xFFFF) != 1755) {
@@ -1231,6 +1249,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_spend() and 0xFFFF) != 28599) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() and 0xFFFF) != 53738) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() and 0xFFFF) != 44858) {
@@ -2827,6 +2848,89 @@ public object FfiConverterTypeFfiSpendProofResult: FfiConverterRustBuffer<FfiSpe
 
 
 
+data class FfiTxViewKey (
+    var `cluster`: kotlin.String
+    ,
+    var `programId`: kotlin.String
+    ,
+    var `epoch`: kotlin.UInt
+    ,
+    var `globalPos`: kotlin.UInt
+    ,
+    var `amount`: kotlin.ULong
+    ,
+    var `mintBytes`: kotlin.ByteArray
+    ,
+    var `ownerPk`: kotlin.ByteArray
+    ,
+    var `rho`: kotlin.ByteArray
+    ,
+    var `commitment`: kotlin.ByteArray
+    ,
+    var `invRef`: kotlin.ByteArray
+    ,
+    var `txSignature`: kotlin.ByteArray?
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTxViewKey: FfiConverterRustBuffer<FfiTxViewKey> {
+    override fun read(buf: ByteBuffer): FfiTxViewKey {
+        return FfiTxViewKey(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiTxViewKey) = (
+            FfiConverterString.allocationSize(value.`cluster`) +
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterUInt.allocationSize(value.`globalPos`) +
+            FfiConverterULong.allocationSize(value.`amount`) +
+            FfiConverterByteArray.allocationSize(value.`mintBytes`) +
+            FfiConverterByteArray.allocationSize(value.`ownerPk`) +
+            FfiConverterByteArray.allocationSize(value.`rho`) +
+            FfiConverterByteArray.allocationSize(value.`commitment`) +
+            FfiConverterByteArray.allocationSize(value.`invRef`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`txSignature`)
+    )
+
+    override fun write(value: FfiTxViewKey, buf: ByteBuffer) {
+            FfiConverterString.write(value.`cluster`, buf)
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterUInt.write(value.`globalPos`, buf)
+            FfiConverterULong.write(value.`amount`, buf)
+            FfiConverterByteArray.write(value.`mintBytes`, buf)
+            FfiConverterByteArray.write(value.`ownerPk`, buf)
+            FfiConverterByteArray.write(value.`rho`, buf)
+            FfiConverterByteArray.write(value.`commitment`, buf)
+            FfiConverterByteArray.write(value.`invRef`, buf)
+            FfiConverterOptionalByteArray.write(value.`txSignature`, buf)
+    }
+}
+
+
+
 data class FfiWalletKeys (
     var `spendSk`: kotlin.ByteArray
     ,
@@ -3789,6 +3893,21 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
 
 
+        /**
+         * Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into its verified fields & commitment.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenDecodeTxViewKey`(`encoded`: kotlin.String): FfiTxViewKey {
+            return FfiConverterTypeFfiTxViewKey.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(
+
+
+        FfiConverterString.lower(`encoded`),_status)
+}
+    )
+    }
+
+
     @Throws(AudrenFfiException::class) fun `audrenDeriveAssetId`(`mintBytes`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
@@ -3906,6 +4025,31 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 
 
         FfiConverterByteArray.lower(`ivkBytes`),_status)
+}
+    )
+    }
+
+
+        /**
+         * Encode a single-transaction Mode 1 receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
+         * Contains ZERO spending or viewing keys (`nk`/`spend_sk`); proves ONLY this 1 payment on Solana.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenEncodeTxViewKey`(`cluster`: kotlin.String, `programId`: kotlin.String, `epoch`: kotlin.UInt, `globalPos`: kotlin.UInt, `amount`: kotlin.ULong, `mintBytes`: kotlin.ByteArray, `ownerPk`: kotlin.ByteArray, `rho`: kotlin.ByteArray, `invRef`: kotlin.ByteArray?, `txSignature`: kotlin.ByteArray?): kotlin.String {
+            return FfiConverterString.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(
+
+
+        FfiConverterString.lower(`cluster`),
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`epoch`),
+        FfiConverterUInt.lower(`globalPos`),
+        FfiConverterULong.lower(`amount`),
+        FfiConverterByteArray.lower(`mintBytes`),
+        FfiConverterByteArray.lower(`ownerPk`),
+        FfiConverterByteArray.lower(`rho`),
+        FfiConverterOptionalByteArray.lower(`invRef`),
+        FfiConverterOptionalByteArray.lower(`txSignature`),_status)
 }
     )
     }
@@ -4441,6 +4585,25 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterULong.lower(`pubTotal`),
         FfiConverterByteArray.lower(`pubAssetId`),
         FfiConverterByteArray.lower(`proof`),_status)
+}
+    )
+    }
+
+
+        /**
+         * Verify an `audtx1…` Scoped Single-TX View Key directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer.
+         * Enforces `expected_program_id` (defaulting to the canonical Audren program ID when `None`) so a spoofed custom
+         * `program_id` inside an untrusted `audtx1…` key can never verify without explicit caller opt-in.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenVerifyTxViewKeyLeafPage`(`encoded`: kotlin.String, `leafPageData`: kotlin.ByteArray, `expectedProgramId`: kotlin.String?): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(
+
+
+        FfiConverterString.lower(`encoded`),
+        FfiConverterByteArray.lower(`leafPageData`),
+        FfiConverterOptionalString.lower(`expectedProgramId`),_status)
 }
     )
     }

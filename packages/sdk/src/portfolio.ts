@@ -39,6 +39,17 @@ import {
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from "./constants.js";
+import {
+  PAYMENT_RECEIPT_VERSION,
+  SELECTIVE_DISCLOSURE_BUNDLE_VERSION,
+  extractTxViewKeyFromUrl,
+  verifyPaymentReceiptOnChain,
+  verifySelectiveDisclosureBundleOnChain,
+  type OnChainBundleVerification,
+  type OnChainReceiptVerification,
+  type PaymentReceiptEnvelope,
+  type SelectiveDisclosureBundle,
+} from "./disclosure.js";
 import type { AudrenGatewayClient } from "./gateway-client.js";
 import {
   associatedTokenAddress,
@@ -71,13 +82,15 @@ import {
   parseMaspPool,
   parsePoolConfig,
   parseStealthDir,
+  scanLedgerWithFvk,
+  scanLedgerWithIvk,
   type GmaRpcAccountReader,
   type ParsedCardAccount,
   type ParsedDefiTicket,
   type ParsedStealthDir,
   type RecoveredNote,
 } from "./trees.js";
-import type { ContactChannel } from "./xwing.js";
+import { FullViewingKey, IncomingViewingKey, type ContactChannel } from "./xwing.js";
 
 export type AudrenClusterId = "mainnet-beta" | "devnet" | "localnet";
 
@@ -1385,5 +1398,257 @@ export async function recoverWalletPortfolio(
     openDefiEscrows,
     ...(stealthDir ? { stealthDir } : {}),
     warnings,
+  };
+}
+
+// =============================================================================
+// Read-Only Viewing Key Inspection (`audivk1…` / `audfvk1…`) &
+// One-Front-Door Auditor Verifier (`verifyAudrenDisclosure`)
+// =============================================================================
+
+export interface ReadOnlyViewingKeyInspection {
+  ok: boolean;
+  reason?: string;
+  keyKind?: "ivk" | "fvk";
+  /** `"incoming_only"` for `audivk1…` (merchant receipts, no spent tracking); `"full_watch_only"` for `audfvk1…` (all notes + spentness). */
+  scope?: "incoming_only" | "full_watch_only";
+  /** `true` for `audfvk1…` (which holds `nk` to check nullifiers); `false` for `audivk1…` (incoming-only cannot determine spent status). */
+  spentStatusAvailable: boolean;
+  canSpend: false;
+  cluster: AudrenClusterId;
+  epoch: number;
+  programId: string;
+  ledgerSource?: "rpc" | "gateway_verified" | "provided";
+  ownerPkHex?: string;
+  notes: Array<RecoveredNote & { spent?: boolean }>;
+  /** Populated ONLY when `spentStatusAvailable === true` (`audfvk1…`). Empty for `audivk1…` so spent incoming notes are never misclassified as unspent! */
+  unspentNotes: RecoveredNote[];
+  /** Unspent balances for `audfvk1…`, or total incoming received amounts for `audivk1…` (`spentStatusAvailable === false`). */
+  balancesByAsset: PortfolioAssetBalance[];
+  incomingChannelCount: number;
+}
+
+/**
+ * Inspect an Audren Read-Only Viewing Key (`audivk1…` incoming-only OR `audfvk1…` full watch-only)
+ * directly against Solana RPC (or optional RPC-verified Gateway pages) — ZERO spend capability!
+ */
+export async function inspectReadOnlyViewingKeyOnChain(
+  viewKeyBech32: string,
+  rpc: PortfolioRpcReader,
+  opts?: {
+    cluster?: AudrenClusterId;
+    epoch?: number;
+    programId?: string;
+    commitment?: "processed" | "confirmed" | "finalized";
+    ledger?: AudrenLedgerState;
+    gatewayClient?: Pick<AudrenGatewayClient, "ledgerPages">;
+    knownAssets?: readonly PortfolioKnownAsset[];
+    maxChannelRotations?: number;
+  },
+): Promise<ReadOnlyViewingKeyInspection> {
+  const cluster: AudrenClusterId = opts?.cluster ?? "mainnet-beta";
+  const epoch = opts?.epoch ?? 0;
+  const programId = opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const commitment = opts?.commitment ?? "confirmed";
+  const trimmed = viewKeyBech32.trim();
+
+  let fvk: FullViewingKey | null = null;
+  let ivk: IncomingViewingKey | null = null;
+  try {
+    if (trimmed.toLowerCase().startsWith("audfvk1")) {
+      fvk = FullViewingKey.fromBech32(trimmed);
+    } else if (trimmed.toLowerCase().startsWith("audivk1")) {
+      ivk = IncomingViewingKey.fromBech32(trimmed);
+    } else {
+      return {
+        ok: false,
+        spentStatusAvailable: false,
+        canSpend: false,
+        cluster,
+        epoch,
+        programId,
+        notes: [],
+        unspentNotes: [],
+        balancesByAsset: [],
+        incomingChannelCount: 0,
+        reason: "Expected a Bech32m audivk1… (incoming-only) or audfvk1… (full watch-only) viewing key",
+      };
+    }
+  } catch (err) {
+    return {
+      ok: false,
+      spentStatusAvailable: false,
+      canSpend: false,
+      cluster,
+      epoch,
+      programId,
+      notes: [],
+      unspentNotes: [],
+      balancesByAsset: [],
+      incomingChannelCount: 0,
+      reason: `Invalid viewing key: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  let ledger: AudrenLedgerState;
+  let ledgerSource: "rpc" | "gateway_verified" | "provided";
+  if (opts?.ledger) {
+    ledger = opts.ledger;
+    ledgerSource = "provided";
+  } else if (opts?.gatewayClient) {
+    try {
+      ledger = await syncLedgerFromGateway(opts.gatewayClient, { rpc, programId, commitment });
+      ledgerSource = "gateway_verified";
+    } catch {
+      ledger = await AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment });
+      ledgerSource = "rpc";
+    }
+  } else {
+    ledger = await AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment });
+    ledgerSource = "rpc";
+  }
+
+  if (fvk) {
+    const scan = scanLedgerWithFvk(fvk, ledger, { maxChannelRotations: opts?.maxChannelRotations });
+    const annotated = scan.notes.map((n) => ({
+      ...n,
+      spent: Boolean(n.nullifierBytes && ledger.imt.contains(n.nullifierBytes)),
+    }));
+    const balancesByAsset = summarizeUnspentBalances(scan.unspent, { cluster, knownAssets: opts?.knownAssets });
+    return {
+      ok: true,
+      keyKind: "fvk",
+      scope: "full_watch_only",
+      spentStatusAvailable: true,
+      canSpend: false,
+      cluster,
+      epoch: ledger.epoch,
+      programId,
+      ledgerSource,
+      ownerPkHex: bytesToHex(digestToBytes(fvk.ownerPk)),
+      notes: annotated,
+      unspentNotes: scan.unspent,
+      balancesByAsset,
+      incomingChannelCount: scan.incomingChannels.length,
+    };
+  }
+
+  const scan = scanLedgerWithIvk(ivk!, ledger, opts?.maxChannelRotations);
+  const balancesByAsset = summarizeUnspentBalances(scan.notes, { cluster, knownAssets: opts?.knownAssets });
+  return {
+    ok: true,
+    keyKind: "ivk",
+    scope: "incoming_only",
+    spentStatusAvailable: false,
+    canSpend: false,
+    cluster,
+    epoch: ledger.epoch,
+    programId,
+    ledgerSource,
+    ownerPkHex: bytesToHex(digestToBytes(ivk!.ownerPk)),
+    notes: scan.notes,
+    unspentNotes: [],
+    balancesByAsset,
+    incomingChannelCount: scan.incomingChannels.length,
+  };
+}
+
+export type AudrenDisclosureVerification =
+  | ({ kind: "single_tx" } & OnChainReceiptVerification)
+  | ({ kind: "bundle" } & OnChainBundleVerification)
+  | ({ kind: "viewing_key" } & ReadOnlyViewingKeyInspection)
+  | { kind: "unknown"; ok: false; reason: string };
+
+/**
+ * One-Front-Door Auditor & Counterparty Verifier (`verifyAudrenDisclosure`).
+ *
+ * Accepts ANY Audren disclosure format — auto-detecting cleanly with ZERO mode switching:
+ *   1. Scoped Single-TX View Key (`audtx1…`) or `#verify=audtx1…` link -> verified in 1 RPC call (`LeafPage` PDA)
+ *   2. Mode 1 `PaymentReceiptEnvelope` JSON (`audren-receipt/v2`) -> verified in 1 RPC call (`LeafPage` PDA)
+ *   3. Multi-TX `SelectiveDisclosureBundle` JSON (`audren-disclosure-bundle/v1`) -> verified in 1 batched `LeafPage` call
+ *   4. Read-Only Viewing Key (`audivk1…` incoming-only or `audfvk1…` full watch-only) -> verified via direct RPC sync
+ */
+export async function verifyAudrenDisclosure(
+  input: string | PaymentReceiptEnvelope | SelectiveDisclosureBundle,
+  rpc: PortfolioRpcReader,
+  opts?: {
+    cluster?: AudrenClusterId;
+    epoch?: number;
+    programId?: string;
+    commitment?: "processed" | "confirmed" | "finalized";
+    expectedCluster?: string;
+    expectedProgramId?: string;
+    expectedMint?: string;
+    expectedMinAmount?: bigint;
+    expectedRecipientAddress?: string;
+    ledger?: AudrenLedgerState;
+    gatewayClient?: Pick<AudrenGatewayClient, "ledgerPages">;
+    knownAssets?: readonly PortfolioKnownAsset[];
+  },
+): Promise<AudrenDisclosureVerification> {
+  const effectiveProgramId = opts?.expectedProgramId ?? opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const verifyOpts = { ...opts, expectedProgramId: effectiveProgramId, programId: effectiveProgramId };
+
+  if (typeof input === "object" && input !== null) {
+    if ((input as PaymentReceiptEnvelope).version === PAYMENT_RECEIPT_VERSION) {
+      const res = await verifyPaymentReceiptOnChain(input as PaymentReceiptEnvelope, rpc, verifyOpts);
+      return { kind: "single_tx", ...res };
+    }
+    if ((input as SelectiveDisclosureBundle).version === SELECTIVE_DISCLOSURE_BUNDLE_VERSION) {
+      const res = await verifySelectiveDisclosureBundleOnChain(input as SelectiveDisclosureBundle, rpc, verifyOpts);
+      return { kind: "bundle", ...res };
+    }
+    return { kind: "unknown", ok: false, reason: "Unrecognized disclosure object version." };
+  }
+
+  const trimmed = typeof input === "string" ? input.trim() : "";
+  if (!trimmed) {
+    return { kind: "unknown", ok: false, reason: "Paste an audtx1… key, verify link, receipt/bundle JSON, or audivk1…/audfvk1… viewing key." };
+  }
+
+  // 1. Scoped Single-TX View Key (`audtx1…` or `#verify=audtx1…` URL)
+  const txKey = extractTxViewKeyFromUrl(trimmed);
+  if (txKey) {
+    const res = await verifyPaymentReceiptOnChain(txKey, rpc, verifyOpts);
+    return { kind: "single_tx", ...res };
+  }
+
+  // 2. Read-Only Viewing Key (`audivk1…` or `audfvk1…`)
+  if (/^aud(ivk|fvk)1[0-9a-zA-Z]+$/.test(trimmed)) {
+    const res = await inspectReadOnlyViewingKeyOnChain(trimmed, rpc, verifyOpts);
+    return { kind: "viewing_key", ...res };
+  }
+
+  // 3. JSON Envelope (`audren-receipt/v2` or `audren-disclosure-bundle/v1`)
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return { kind: "unknown", ok: false, reason: "Invalid JSON — check that the entire receipt or audit bundle was copied." };
+    }
+    if (typeof parsed === "object" && parsed !== null) {
+      const ver = (parsed as { version?: unknown }).version;
+      if (ver === PAYMENT_RECEIPT_VERSION) {
+        const res = await verifyPaymentReceiptOnChain(parsed as PaymentReceiptEnvelope, rpc, verifyOpts);
+        return { kind: "single_tx", ...res };
+      }
+      if (ver === SELECTIVE_DISCLOSURE_BUNDLE_VERSION) {
+        const res = await verifySelectiveDisclosureBundleOnChain(parsed as SelectiveDisclosureBundle, rpc, verifyOpts);
+        return { kind: "bundle", ...res };
+      }
+    }
+    return {
+      kind: "unknown",
+      ok: false,
+      reason: 'JSON must be a valid Audren Payment Receipt ("audren-receipt/v2") or Audit Bundle ("audren-disclosure-bundle/v1").',
+    };
+  }
+
+  return {
+    kind: "unknown",
+    ok: false,
+    reason:
+      "Unrecognized input. Paste a Scoped TX View Key (audtx1…), a #verify= link, a Payment Receipt / Audit Bundle JSON, or a Read-Only Viewing Key (audivk1… / audfvk1…).",
   };
 }

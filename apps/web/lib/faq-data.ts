@@ -19,6 +19,12 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     a: "Spending Card taps settle in a single Solana transaction for fractions of a cent (Solana's base network fee, or $0 when sponsored by a gateway). Private Vault transfers and exits cost a few cents in Solana network and storage fees, or can be paid directly in SOL with no gateway fee. Sending to a brand-new recipient costs a bit more once to set up a private encrypted connection; repeat payments to that same person reuse the connection and drop to a fraction of that cost. Token-2022 assets with mint-level transfer fees still apply their issuer fee on deposits, exits, and swaps.",
   },
   {
+    id: "tx-view-keys",
+    category: "Permissions",
+    q: "How do I show one payment to an auditor or accountant without exposing my whole wallet?",
+    a: "Share a Scoped Transaction View Key (audtx1…) or a shareable #verify= link for that single payment—or export a Multi-TX Audit Bundle for a chosen subset of payments. Your auditor pastes it into the Verify (Auditor) tab (or verifies it with our SDK or direct Solana RPC reads of the 8,256 B LeafPage PDA and token mint) with no wallet connected, no full-pool sync, and no Gateway required. They verify the exact token, amount, optional invoice reference, and on-chain match—even after the note has been spent—while learning nothing about your other transactions, your Vault balance, or when funds move next (your RPC provider still observes IP/timing and the queried page and mint). Continuous read-only keys (audivk1… incoming-only or audfvk1… full read-only) are completely optional and never grant spending access.",
+  },
+  {
     id: "permissions",
     category: "Permissions",
     q: "How do Proof Permissions control expiration, recurring checks, and revocation?",

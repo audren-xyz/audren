@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.17.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.18.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,7 +8,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.17.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| TypeScript `@audren-xyz/sdk@1.18.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, DeFi escrow candidate & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, DeFi ticket candidates, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.17.0`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.18.0`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -161,9 +161,27 @@ Fund a private bearer note that anyone with the link can claim directly into the
 
 ---
 
-## 7. Zero-TX Proof Permissions (`audren-permission/v2`)
+## 7. Scoped Transaction View Keys (`audtx1…`), Audit Bundles & Zero-TX Proof Permissions
 
-Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions** without ever exposing your spending key or permanent viewing key.
+Start with **least privilege** whenever an auditor, accountant, counterparty, or venue needs to verify something about a shielded Vault—never share a permanent viewing key just to prove a single payment or temporary threshold:
+
+1. **Scoped Single-TX View Key (`audtx1…` — 1 transaction only):**
+   Encode any `PaymentReceiptEnvelope` into a pasteable BIP-350 Bech32m key (`encodeTxViewKey` in TS, `PaymentReceipt::encode_tx_view_key` in Rust, `audrenEncodeTxViewKey` in Swift/Kotlin) or a zero-server-leak URL fragment (`https://audren.xyz/demo/?mode=permissions&view=verify#verify=audtx1…`). Contains ONLY `(cluster, epoch, globalPos, amount, mint, ownerPk, rho, [invRef, txSignature, programId])` — **zero `spendSk` and zero `nk`**. Verifiers check it directly against Solana consensus via **1–3 direct RPC reads** (the `8,256 B` `LeafPage` PDA + mint account metadata for non-SOL tokens + optional `StealthDir` if verifying a registered Solana recipient; no Gateway, no full-pool sync, survives spending!), learning zero about any other payment, your Vault balance, or when funds are spent next. Note that `txSignature` is optional unverified metadata, and verification always pins `expectedProgramId` to canonical `DEFAULT_PROGRAM_ID` unless explicitly overridden.
+2. **Multi-TX Audit Bundle (`audren-disclosure-bundle/v1` — chosen subset only):**
+   Export up to `256` chosen receipts with `createSelectiveDisclosureBundle({ label, receipts })` and verify directly against Solana by batch-fetching only the unique `LeafPage` PDAs (up to `100` pages per `getMultipleAccounts` batch) plus unique mint accounts (`verifySelectiveDisclosureBundleOnChain`) with automatic duplicate-position & duplicate-commitment rejection and per-mint totals.
+3. **Zero-TX Proof Permissions (`audren-permission/v2` — minimum balance without exact amount):**
+   Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions**.
+4. **One-Front-Door Auditor Verifier (`verifyAudrenDisclosure`):**
+   Accepts ANY Audren disclosure (`audtx1…`, `#verify=audtx1…`, `PaymentReceiptEnvelope` JSON, `SelectiveDisclosureBundle` JSON, `audivk1…`, or `audfvk1…`) and verifies it directly against Solana RPC with zero mode-picking, default `DEFAULT_PROGRAM_ID` pinning, and zero Gateway dependency:
+   ```ts
+   import { SolanaRpcClient, verifyAudrenDisclosure } from "@audren-xyz/sdk";
+
+   const rpc = new SolanaRpcClient("https://api.mainnet-beta.solana.com");
+   const verdict = await verifyAudrenDisclosure(pastedKeyOrBundle, rpc, {
+     expectedRecipientAddress: merchantAudAddress, // recommended: verifies ownerPk matches recipient!
+   });
+   ```
+   > **Why Gateways never verify `audtx1…` (and RPC metadata scope):** Sending a private transaction view key to a Gateway would reveal `(amount, mint, ownerPk, rho, globalPos)` to the relay operator. Direct client-side RPC verification avoids third-party Gateways entirely (your chosen Solana RPC provider still observes IP/timing, the queried 256-note `LeafPage` PDA, the mint address, and any optional `StealthDir` lookup).
 
 ---
 
@@ -178,7 +196,8 @@ Solana programs can invoke `cpi_deposit_sol` and `cpi_deposit_token` directly fr
 You do **not** need `@audren-xyz/sdk`, `audren-client`, or any Gateway to talk to `AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`:
 
 1. **Read live pool state over standard Solana RPC:** Fetch `PoolConfig` (`["audren_cfg", epoch_u32_le]`), `MaspPool` (`["audren_masp", epoch_u32_le]`, reading `next_seq` at byte offset `16..20` and `nf_count` at `32..36`), and sequential pages (`LeafPage`, `NullifierPage`, `CompactMemoPage`, `CiphertextPage`) via `getMultipleAccounts` (or optionally fetch raw public pages from any community Gateway's `GET /v1/ledger/pages` and verify every root locally).
-2. **Recover Cards, Claim Links & Open DeFi Escrows with zero SDK:**
+2. **Verify a Single-TX View Key (`audtx1…`) or Payment Receipt with zero SDK:** Fetch the single `8,256 B` `LeafPage` (`AUDRLFP1`) PDA `["audren_leaf", epoch_u32_le, floor(global_pos / 256)_u32_le]` via `getAccountInfo`, verify `owner == program_id`, `magic == "AUDRLFP1"`, `epoch`/`page_id`, and `local_slot < count`, then compare the 32-byte commitment at byte offset `64 + (global_pos % 256) * 32` against `Poseidon2(owner_pk, rho, amount, asset_id)`.
+3. **Recover Cards, Claim Links & Open DeFi Escrows with zero SDK:**
    - **Spending Cards (`AUDRCRD1`, 288 B):** Read `card_id` (`8..40`), `asset_kind` (`72`), `mint_key` (`80..112`), `recovery_root` (`144..176`), `reclaim_dest` (`176..208`), and `inactivity_slots` (`208..216`). Match ownership in 4 SHA-256 hashes per nonce: `cardSeed = SHA256("AUDR-CARD-SEED|" || seed || nonce_u64_le)`, `recSeed = SHA256("AUDR-CARD-RECOVER|" || seed || nonce_u64_le)`, `nonce32 = SHA256("AUDR-CARD-NONCE|" || nonce_u64_le)`, `cardId = SHA256("AUDR-CARD-ID||" || cardSeed || recSeed || nonce32 || asset_kind || mint_key || reclaim_dest || inactivity_slots_u64_le)`.
    - **Seed-Derived Outbound Claim Links:** Derive `bearerSeed = SHA256("AUDR-BEARER-SENDER-V2|" || program_id_32 || cluster_len_u16_le || cluster_utf8 || epoch_u32_le || master_seed_32 || link_index_u64_le)` and scan `CompactMemoPage` entries using `selfBackupKey = SHA256("AUDR-SELF-BK|" || SHA256("AUDR-BEARER-ID|" || bearerSeed))`.
    - **Open / Expired Private DeFi Tickets (`AUDRTKT1`, 480 B):** For each spent note nullifier `nf1`, check PDA `["audren_dtkt", epoch_u32_le, nf1]` via `getMultipleAccounts`; read `swap_in_amount` (`16..24`), `min_out` (`24..32`), and `expiry_slot` (`32..40`) — timeout refund (`0x0E mode=1`) unlocks permissionlessly when `current_slot > expiry_slot`.

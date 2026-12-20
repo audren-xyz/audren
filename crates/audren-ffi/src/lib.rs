@@ -1761,6 +1761,34 @@ pub struct FfiDefiTicketCandidate {
     pub escrow_auth_pda: String,
 }
 
+#[derive(Clone, uniffi::Record)]
+pub struct FfiTxViewKey {
+    pub cluster: String,
+    pub program_id: String,
+    pub epoch: u32,
+    pub global_pos: u32,
+    pub amount: u64,
+    pub mint_bytes: Vec<u8>,
+    pub owner_pk: Vec<u8>,
+    pub rho: Vec<u8>,
+    pub commitment: Vec<u8>,
+    pub inv_ref: Vec<u8>,
+    pub tx_signature: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for FfiTxViewKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiTxViewKey")
+            .field("cluster", &self.cluster)
+            .field("program_id", &self.program_id)
+            .field("epoch", &self.epoch)
+            .field("global_pos", &self.global_pos)
+            .field("amount", &self.amount)
+            .field("rho", &"<REDACTED>")
+            .finish()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn audren_scan_sender_bearer_links(
@@ -1921,4 +1949,89 @@ pub fn audren_derive_defi_ticket_candidates(
         });
     }
     Ok(out)
+}
+
+/// Encode a single-transaction Mode 1 receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
+/// Contains ZERO spending or viewing keys (`nk`/`spend_sk`); proves ONLY this 1 payment on Solana.
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn audren_encode_tx_view_key(
+    cluster: String,
+    program_id: String,
+    epoch: u32,
+    global_pos: u32,
+    amount: u64,
+    mint_bytes: Vec<u8>,
+    owner_pk: Vec<u8>,
+    rho: Vec<u8>,
+    inv_ref: Option<Vec<u8>>,
+    tx_signature: Option<Vec<u8>>,
+) -> Result<String, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
+    let pk_d = digest_from_bytes(&to_arr::<32>(&owner_pk, "owner_pk")?)
+        .map_err(|_| err_in("owner_pk must be a canonical KoalaBear digest"))?;
+    let rho_d = digest_from_bytes(&to_arr::<32>(&rho, "rho")?)
+        .map_err(|_| err_in("rho must be a canonical KoalaBear digest"))?;
+    let inv = match inv_ref {
+        Some(v) => {
+            if v.len() > INV_REF_LEN {
+                return Err(err_in("inv_ref must be 0..=11 bytes"));
+            }
+            let mut arr = [0u8; INV_REF_LEN];
+            arr[..v.len()].copy_from_slice(&v);
+            arr
+        }
+        None => [0u8; INV_REF_LEN],
+    };
+    let sig_arr = match tx_signature {
+        Some(v) => Some(to_arr::<64>(&v, "tx_signature")?),
+        None => None,
+    };
+    let receipt = PaymentReceipt::build_with_ref(epoch, global_pos, &pk_d, &rho_d, amount, mint, inv);
+    receipt
+        .encode_tx_view_key(&cluster, pid.as_array(), sig_arr.as_ref())
+        .map_err(err_in)
+}
+
+/// Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into its verified fields & commitment.
+#[uniffi::export]
+pub fn audren_decode_tx_view_key(encoded: String) -> Result<FfiTxViewKey, AudrenFfiError> {
+    let dec = PaymentReceipt::decode_tx_view_key(&encoded)
+        .ok_or_else(|| err_in("invalid audtx1 scoped transaction view key"))?;
+    Ok(FfiTxViewKey {
+        cluster: dec.cluster,
+        program_id: Address::new_from_array(dec.program_id).to_string(),
+        epoch: dec.receipt.epoch,
+        global_pos: dec.receipt.global_pos,
+        amount: dec.receipt.amount,
+        mint_bytes: dec.receipt.mint.to_vec(),
+        owner_pk: dec.receipt.owner_pk.to_vec(),
+        rho: dec.receipt.rho.to_vec(),
+        commitment: dec.receipt.commitment.to_vec(),
+        inv_ref: dec.receipt.inv_ref.to_vec(),
+        tx_signature: dec.tx_signature.map(|s| s.to_vec()),
+    })
+}
+
+/// Verify an `audtx1…` Scoped Single-TX View Key directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer.
+/// Enforces `expected_program_id` (defaulting to the canonical Audren program ID when `None`) so a spoofed custom
+/// `program_id` inside an untrusted `audtx1…` key can never verify without explicit caller opt-in.
+#[uniffi::export]
+pub fn audren_verify_tx_view_key_leaf_page(
+    encoded: String,
+    leaf_page_data: Vec<u8>,
+    expected_program_id: Option<String>,
+) -> Result<bool, AudrenFfiError> {
+    let expected_pid = match expected_program_id {
+        Some(ref s) => *parse_addr(s, "expected_program_id")?.as_array(),
+        None => audren_core::DEFAULT_PROGRAM_ID,
+    };
+    let Some(dec) = PaymentReceipt::decode_tx_view_key(&encoded) else {
+        return Ok(false);
+    };
+    if dec.program_id != expected_pid {
+        return Ok(false);
+    }
+    Ok(dec.receipt.verify_against_leaf_page(&leaf_page_data))
 }
