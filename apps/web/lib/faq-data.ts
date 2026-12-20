@@ -28,7 +28,7 @@ export const FAQ_ENTRIES: readonly FaqEntry[] = [
     id: "recovery",
     category: "Recovery",
     q: "If I lose my phone or close my browser, can I recover my money?",
-    a: "Yes. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
+    a: "Yes. Your 32-byte recovery seed alone restores your spendable Vault balances, DeFi swap outputs, unclaimed seed-derived Claim Links, spent marks, and Spending Card reclaim rights directly from Solana with no indexer required (sweeping unused Card funds back to your wallet takes a single Solana transaction). Exporting an encrypted wallet backup additionally preserves your saved outgoing contact channels, legacy random bearer links, and local Spending Card counters so repeat transfers stay cheap and cards resume seamlessly.",
   },
   {
     id: "gateways",

@@ -263,6 +263,7 @@ const depositAmt = isMainnet ? 12_000_000n : 20_000_000n;
 let ledgerAfterDep = initialLedger;
 let aliceNote1 = null;
 let fProof1 = null;
+let bobBundleNotes = [];
 if (!onlyJupiterSwap) {
 const depSb = sealSelfBackupRandom(alice.selfBackupKey, alice.ownerPk, depositAmt, solAssetId, "DEP-E2E");
 const depIx = ixDepositMasp({
@@ -535,6 +536,7 @@ record("3. 0x04 SpendMasp (SUITE_1IN_UNION + 55 B Contact Channel + inv_ref + va
 // ---------------------------------------------------------------------------
 const ledgerAfterRepeat = await syncLedger(ledgerAfterUnion.pool.nextSeq + 1, ledgerAfterUnion.pool.nfCount + 1);
 const bobRec2 = bob.recoverFromLedger(ledgerAfterRepeat);
+bobBundleNotes = bobRec2.unspent;
 assert.equal(bobRec2.unspent.length, 2, "Bob MUST recover both first-contact + 55 B repeat notes!");
 assert.ok(
   bobRec2.unspent.some((n) => decodeInvRefUtf8(n.invRef) === "INV-CH-02"),
@@ -1106,8 +1108,8 @@ record("7. Zero-TX Mode 3 Proof Permission (Pre-Spend Verified + Post-Spend Snap
 });
 
 // 8. Multi-TX Selective Disclosure Bundle verified against LIVE on-chain LeafPages + Seed-Recoverable Bearer Link Scan
-if (!onlyJupiterSwap && bobRec2?.unspent?.length >= 2) {
-  const [b0, b1] = bobRec2.unspent;
+if (!onlyJupiterSwap && bobBundleNotes.length >= 2) {
+  const [b0, b1] = bobBundleNotes;
   const rcpt0 = createPaymentReceipt({
     cluster, programId, epoch, globalPos: b0.globalPos, mint: SYSTEM_PROGRAM_ID,
     amount: b0.amount, ownerPk: bob.ownerPk, rho: b0.rho, invRef: b0.invRef,
@@ -1128,10 +1130,12 @@ if (!onlyJupiterSwap && bobRec2?.unspent?.length >= 2) {
   assert.equal(vDup.ok, false, "Duplicate receipt MUST be rejected in live bundle");
 
   const senderSeed = randomBytes(32);
-  const det0 = createSenderBearerClaimLink(senderSeed, 0, SYSTEM_PROGRAM_ID);
-  assert.equal(bytesToHex(det0.bearerSeed), bytesToHex(deriveSenderBearerSeed(senderSeed, 0)));
-  const scanEmpty = scanSenderBearerLinks(senderSeed, finalLedger, { gapLimit: 3 });
+  const bearerScope = { cluster, programId, epoch: finalLedger.epoch };
+  const det0 = createSenderBearerClaimLink(senderSeed, 0, SYSTEM_PROGRAM_ID, bearerScope);
+  assert.equal(bytesToHex(det0.bearerSeed), bytesToHex(deriveSenderBearerSeed(senderSeed, 0, bearerScope)));
+  const scanEmpty = scanSenderBearerLinks(senderSeed, finalLedger, { cluster, programId, gapLimit: 3 });
   assert.equal(scanEmpty.nextUnusedIndex, 0n);
+  assert.equal(scanEmpty.truncated, false);
 
   record("8. Zero-TX Multi-TX SelectiveDisclosureBundle + Seed-Recoverable Bearer Scan", "0-tx-offchain", {
     detail: `verifiedCount=2, total=${Number(b0.amount + b1.amount) / 1e9} SOL against live LeafPages, duplicateRejected=true`,

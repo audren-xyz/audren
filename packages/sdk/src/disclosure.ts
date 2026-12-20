@@ -137,18 +137,37 @@ export function verifyPaymentReceipt(
   } catch {
     return { ok: false, survivedSpend: false, reason: "Invalid receipt amount" };
   }
-  if (amount <= 0n) return { ok: false, survivedSpend: false, reason: "Amount must be > 0" };
+  if (amount <= 0n || amount > 0xffff_ffff_ffff_ffffn) {
+    return { ok: false, survivedSpend: false, reason: "Amount must be within 1..=u64::MAX" };
+  }
   if (trust?.expectedMinAmount !== undefined && amount < trust.expectedMinAmount) {
     return { ok: false, survivedSpend: false, reason: "Receipt amount below minimum" };
   }
-  const pk = digestFromBytes(hexToBytes(receipt.ownerPkHex));
-  const rho = digestFromBytes(hexToBytes(receipt.rhoHex));
-  if (!pk || !rho) return { ok: false, survivedSpend: false, reason: "Invalid KoalaBear digest" };
-  const assetId = deriveAssetId(receipt.mint);
-  if (bytesToHex(assetIdToBytes(assetId)) !== receipt.assetIdHex.toLowerCase()) {
-    return { ok: false, survivedSpend: false, reason: "Asset ID does not match mint" };
+  if (
+    typeof receipt.ownerPkHex !== "string" ||
+    typeof receipt.rhoHex !== "string" ||
+    typeof receipt.mint !== "string" ||
+    typeof receipt.assetIdHex !== "string" ||
+    typeof receipt.commitmentHex !== "string"
+  ) {
+    return { ok: false, survivedSpend: false, reason: "Malformed receipt fields" };
   }
-  const cmBytes = digestToBytes(hashNoteU64(pk, rho, amount, assetId));
+  let pk: DigestKb | null;
+  let rho: DigestKb | null;
+  let assetId: AssetIdKb;
+  let cmBytes: Uint8Array;
+  try {
+    pk = digestFromBytes(hexToBytes(receipt.ownerPkHex));
+    rho = digestFromBytes(hexToBytes(receipt.rhoHex));
+    if (!pk || !rho) return { ok: false, survivedSpend: false, reason: "Invalid KoalaBear digest" };
+    assetId = deriveAssetId(receipt.mint);
+    if (bytesToHex(assetIdToBytes(assetId)) !== receipt.assetIdHex.toLowerCase()) {
+      return { ok: false, survivedSpend: false, reason: "Asset ID does not match mint" };
+    }
+    cmBytes = digestToBytes(hashNoteU64(pk, rho, amount, assetId));
+  } catch (err) {
+    return { ok: false, survivedSpend: false, reason: `Malformed receipt encoding: ${err instanceof Error ? err.message : String(err)}` };
+  }
   if (bytesToHex(cmBytes) !== receipt.commitmentHex.toLowerCase()) {
     return { ok: false, survivedSpend: false, reason: "Commitment preimage mismatch" };
   }
@@ -246,6 +265,7 @@ export function verifySelectiveDisclosureBundle(
     return fail(`Bundle must contain 1..=${MAX_DISCLOSURE_BUNDLE_RECEIPTS} receipts`);
   }
   const seen = new Set<string>();
+  const seenCommitments = new Set<string>();
   const totalsByMint: Record<string, bigint> = {};
   const bundleCluster = bundle.receipts[0]?.cluster;
   const bundleProgramId = bundle.receipts[0]?.programId;
@@ -266,6 +286,11 @@ export function verifySelectiveDisclosureBundle(
     if (!res.ok) {
       return fail(res.reason ?? `Receipt verification failed at index ${i}`, i);
     }
+    const cmNorm = r.commitmentHex.toLowerCase();
+    if (seenCommitments.has(cmNorm)) {
+      return fail(`Duplicate note commitment at index ${i}`, i);
+    }
+    seenCommitments.add(cmNorm);
     totalsByMint[r.mint] = (totalsByMint[r.mint] ?? 0n) + BigInt(r.amountAtomic);
   }
   const totalsByMintAtomic: Record<string, string> = {};

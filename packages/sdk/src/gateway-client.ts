@@ -46,6 +46,7 @@ export interface GatewayInfo {
   activeMemoPage?: number;
   activeCtPage?: number;
   zeroIndexerGma: true;
+  proofExpirySupported?: boolean;
   relayMode?: "operator-signed" | "passthrough";
 }
 

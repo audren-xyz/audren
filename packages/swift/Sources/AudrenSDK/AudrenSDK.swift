@@ -2488,7 +2488,7 @@ public func audrenComputeSpendCtx(programId: String, epoch: UInt32, suiteId: UIn
     )
 })
 }
-public func audrenComputeSpendCtxWithExpiry(programId: String, epoch: UInt32, suiteId: UInt8, flags: UInt8, targetSeq: UInt32, pubAmount: UInt64, relayerFee: UInt64, recipient: String?, feeDest: String?, assetVault: String?, validUntilSlot: UInt64?)throws  -> Data  {
+public func audrenComputeSpendCtxWithExpiry(programId: String, epoch: UInt32, suiteId: UInt8, flags: UInt8, targetSeq: UInt32, pubAmount: UInt64, relayerFee: UInt64, recipient: String?, feeDest: String?, assetVault: String?, sb5558: Data?, bobCh5558: Data?, bobXwing1166: Data?, boundRelayer: String?, validUntilSlot: UInt64?)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(
@@ -2502,15 +2502,22 @@ public func audrenComputeSpendCtxWithExpiry(programId: String, epoch: UInt32, su
         FfiConverterOptionString.lower(recipient),
         FfiConverterOptionString.lower(feeDest),
         FfiConverterOptionString.lower(assetVault),
+        FfiConverterOptionData.lower(sb5558),
+        FfiConverterOptionData.lower(bobCh5558),
+        FfiConverterOptionData.lower(bobXwing1166),
+        FfiConverterOptionString.lower(boundRelayer),
         FfiConverterOptionUInt64.lower(validUntilSlot),uniffiCallStatus
     )
 })
 }
-public func audrenCreateSenderBearerLink(masterSeed: Data, linkIndex: UInt64, mintBytes: Data)throws  -> FfiSenderBearerLink  {
+public func audrenCreateSenderBearerLink(masterSeed: Data, programId: String, cluster: String, epoch: UInt32, linkIndex: UInt64, mintBytes: Data)throws  -> FfiSenderBearerLink  {
     return try  FfiConverterTypeFfiSenderBearerLink_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(
         FfiConverterData.lower(masterSeed),
+        FfiConverterString.lower(programId),
+        FfiConverterString.lower(cluster),
+        FfiConverterUInt32.lower(epoch),
         FfiConverterUInt64.lower(linkIndex),
         FfiConverterData.lower(mintBytes),uniffiCallStatus
     )
@@ -2573,11 +2580,14 @@ public func audrenDeriveDefiEphemeral(masterSeed: Data, defiNonce12: Data)throws
     )
 })
 }
-public func audrenDeriveSenderBearerSeed(masterSeed: Data, linkIndex: UInt64)throws  -> Data  {
+public func audrenDeriveSenderBearerSeed(masterSeed: Data, programId: String, cluster: String, epoch: UInt32, linkIndex: UInt64)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(
         FfiConverterData.lower(masterSeed),
+        FfiConverterString.lower(programId),
+        FfiConverterString.lower(cluster),
+        FfiConverterUInt32.lower(epoch),
         FfiConverterUInt64.lower(linkIndex),uniffiCallStatus
     )
 })
@@ -3061,10 +3071,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() != 54318) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() != 15244) {
+    if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() != 41692) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() != 63135) {
+    if (uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() != 23644) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_decode_bearer_link() != 2006) {
@@ -3088,7 +3098,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() != 43483) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() != 63119) {
+    if (uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() != 159) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() != 4225) {

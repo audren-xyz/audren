@@ -2196,5 +2196,44 @@ test("Production safety helpers: fail-closed WOTS+ card tap floor, cluster card 
   );
   // Updating an already-open ticket to open with same mints still succeeds cleanly
   upsertPendingDefiTicket(storage, { ...openTkt, status: "open" });
+
+  // Deterministic Claim Link reservation: wallet-owner scoping, failed-TX exclusion, concurrent lock, and createdAtMs preservation
+  const { reserveNextBearerLinkIndexLocked, upsertBearerLinkStrictLocked } = await import("../dist/test-lib/withdrawal-plan.js");
+  const rStore = makeMemoryStorage();
+  // Seed 12 links for Wallet A and 1 failed link for Wallet B -> Wallet B MUST still start at index 0!
+  for (let i = 0; i < 12; i++) {
+    await upsertBearerLinkStrictLocked(rStore, {
+      link: `audb1walletA_${i}`, amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta",
+      createdAtMs: 1_000 + i, status: "outstanding", linkIndex: i, walletOwnerPkHex: "aa".repeat(32),
+    });
+  }
+  await upsertBearerLinkStrictLocked(rStore, {
+    link: "audb1walletB_failed", amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta",
+    createdAtMs: 2_000, status: "failed", linkIndex: 15, walletOwnerPkHex: "bb".repeat(32),
+  });
+  const [res0, res1] = await Promise.all([
+    reserveNextBearerLinkIndexLocked(rStore, {
+      cluster: "mainnet-beta", walletOwnerPkHex: "bb".repeat(32), minIndex: 0n,
+      buildForIndex: (idx) => ({
+        payload: idx,
+        record: { link: `audb1walletB_${idx}`, amountLabel: "5", symbol: "USDC", cluster: "mainnet-beta", createdAtMs: 3_000, status: "pending" },
+      }),
+    }),
+    reserveNextBearerLinkIndexLocked(rStore, {
+      cluster: "mainnet-beta", walletOwnerPkHex: "bb".repeat(32), minIndex: 0n,
+      buildForIndex: (idx) => ({
+        payload: idx,
+        record: { link: `audb1walletB_${idx}`, amountLabel: "5", symbol: "USDC", cluster: "mainnet-beta", createdAtMs: 3_001, status: "pending" },
+      }),
+    }),
+  ]);
+  assert.deepEqual([res0.linkIndex, res1.linkIndex].sort((a, b) => Number(a - b)), [0n, 1n], "Wallet B MUST start at index 0 and serialize concurrent reservations");
+
+  // Re-upserting an existing link MUST preserve original historical createdAtMs
+  const updatedA0 = await upsertBearerLinkStrictLocked(rStore, {
+    link: "audb1walletA_0", amountLabel: "1", symbol: "SOL", cluster: "mainnet-beta",
+    createdAtMs: 9_999_999, status: "claimed", linkIndex: 0, walletOwnerPkHex: "aa".repeat(32),
+  });
+  assert.equal(updatedA0.find((x) => x.link === "audb1walletA_0")?.createdAtMs, 1_000, "Rescanning existing link MUST preserve original createdAtMs");
 });
 

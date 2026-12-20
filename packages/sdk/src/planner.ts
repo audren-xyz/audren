@@ -230,7 +230,7 @@ export function describeAudrenError(codeOrMessage: number | string): string {
     case AUDREN_ERROR.EpochMismatch: return "Account epoch does not match the instruction epoch.";
     case AUDREN_ERROR.BadLeafPage: return "Sequential LeafPage account missing or mismatched — initialize the next LeafPage and retry.";
     case AUDREN_ERROR.CardReplay: return "Spending Card tap index was already used, expired, or signature failed verification.";
-    case AUDREN_ERROR.TicketExpired: return "2-TX Heavy-DeFi Ticket expired — settle in timeout-refund mode (mode=1) to re-shield funds.";
+    case AUDREN_ERROR.TicketExpired: return "Proof or Heavy-DeFi Ticket expired (validUntilSlot / expirySlot passed) — regenerate a fresh proof for spends, or settle an expired 2-TX Heavy-DeFi Ticket in timeout-refund mode (mode=1) to re-shield funds.";
     case AUDREN_ERROR.Unauthorized: return "Signer is not authorized for this governance or guardian action.";
     case AUDREN_ERROR.PoolPaused: return "Pool is currently paused (under Soft Pause, full public exits with zero private change remain open!).";
     case AUDREN_ERROR.TimelockNotReady: return "Governance timelock delay has not elapsed yet.";

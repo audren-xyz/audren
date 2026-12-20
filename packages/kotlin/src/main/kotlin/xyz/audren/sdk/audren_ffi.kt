@@ -821,9 +821,9 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`sb5558`: RustBuffer.ByValue,`bobCh5558`: RustBuffer.ByValue,`bobXwing1166`: RustBuffer.ByValue,`boundRelayer`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(`masterSeed`: RustBuffer.ByValue,`linkIndex`: Long,`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_decode_bearer_link(`link`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -839,7 +839,7 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(`masterSeed`: RustBuffer.ByValue,`defiNonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(`masterSeed`: RustBuffer.ByValue,`linkIndex`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    external fun uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_encode_bearer_link(`bearerSeed`: RustBuffer.ByValue,`assetHint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -1064,10 +1064,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() and 0xFFFF) != 54318) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() and 0xFFFF) != 15244) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry() and 0xFFFF) != 41692) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() and 0xFFFF) != 63135) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_create_sender_bearer_link() and 0xFFFF) != 23644) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_bearer_link() and 0xFFFF) != 2006) {
@@ -1091,7 +1091,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() and 0xFFFF) != 43483) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() and 0xFFFF) != 63119) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() and 0xFFFF) != 159) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() and 0xFFFF) != 4225) {
@@ -3234,7 +3234,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtxWithExpiry`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?, `validUntilSlot`: kotlin.ULong?): kotlin.ByteArray {
+    @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtxWithExpiry`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?, `sb5558`: kotlin.ByteArray?, `bobCh5558`: kotlin.ByteArray?, `bobXwing1166`: kotlin.ByteArray?, `boundRelayer`: kotlin.String?, `validUntilSlot`: kotlin.ULong?): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(
@@ -3250,19 +3250,26 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterOptionalString.lower(`recipient`),
         FfiConverterOptionalString.lower(`feeDest`),
         FfiConverterOptionalString.lower(`assetVault`),
+        FfiConverterOptionalByteArray.lower(`sb5558`),
+        FfiConverterOptionalByteArray.lower(`bobCh5558`),
+        FfiConverterOptionalByteArray.lower(`bobXwing1166`),
+        FfiConverterOptionalString.lower(`boundRelayer`),
         FfiConverterOptionalULong.lower(`validUntilSlot`),_status)
 }
     )
     }
     
 
-    @Throws(AudrenFfiException::class) fun `audrenCreateSenderBearerLink`(`masterSeed`: kotlin.ByteArray, `linkIndex`: kotlin.ULong, `mintBytes`: kotlin.ByteArray): FfiSenderBearerLink {
+    @Throws(AudrenFfiException::class) fun `audrenCreateSenderBearerLink`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `epoch`: kotlin.UInt, `linkIndex`: kotlin.ULong, `mintBytes`: kotlin.ByteArray): FfiSenderBearerLink {
             return FfiConverterTypeFfiSenderBearerLink.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(
     
         
         FfiConverterByteArray.lower(`masterSeed`),
+        FfiConverterString.lower(`programId`),
+        FfiConverterString.lower(`cluster`),
+        FfiConverterUInt.lower(`epoch`),
         FfiConverterULong.lower(`linkIndex`),
         FfiConverterByteArray.lower(`mintBytes`),_status)
 }
@@ -3355,13 +3362,16 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
     }
     
 
-    @Throws(AudrenFfiException::class) fun `audrenDeriveSenderBearerSeed`(`masterSeed`: kotlin.ByteArray, `linkIndex`: kotlin.ULong): kotlin.ByteArray {
+    @Throws(AudrenFfiException::class) fun `audrenDeriveSenderBearerSeed`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `epoch`: kotlin.UInt, `linkIndex`: kotlin.ULong): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(
     
         
         FfiConverterByteArray.lower(`masterSeed`),
+        FfiConverterString.lower(`programId`),
+        FfiConverterString.lower(`cluster`),
+        FfiConverterUInt.lower(`epoch`),
         FfiConverterULong.lower(`linkIndex`),_status)
 }
     )

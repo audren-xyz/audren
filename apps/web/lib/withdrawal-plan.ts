@@ -1142,6 +1142,7 @@ export interface SavedBearerLinkRecord {
   operationId?: string;
   archived?: boolean;
   linkIndex?: number;
+  walletOwnerPkHex?: string;
 }
 
 export function loadBearerLinks(storage: Storage | null): SavedBearerLinkRecord[] {
@@ -1250,7 +1251,7 @@ export function upsertBearerLinkStrict(
   const idx = existing.findIndex((r) => r.link === record.link);
   const next =
     idx >= 0
-      ? existing.map((r, i) => (i === idx ? { ...r, ...record } : r))
+      ? existing.map((r, i) => (i === idx ? { ...r, ...record, createdAtMs: r.createdAtMs || record.createdAtMs } : r))
       : [record, ...existing];
   persistBearerLinksStrict(storage, next);
   return next;
@@ -1263,10 +1264,53 @@ export async function upsertBearerLinkStrictLocked(
   const res = await mutateBearerLinksLocked(storage, (existing) => {
     const idx = existing.findIndex((r) => r.link === record.link);
     return idx >= 0
-      ? existing.map((r, i) => (i === idx ? { ...r, ...record } : r))
+      ? existing.map((r, i) => (i === idx ? { ...r, ...record, createdAtMs: r.createdAtMs || record.createdAtMs } : r))
       : [record, ...existing];
   });
   return res.links;
+}
+
+/**
+ * Atomically reserves the next unused deterministic Claim Link index for `(cluster, walletOwnerPkHex)`
+ * under the cross-tab storage lock BEFORE proof generation or broadcast so concurrent tabs never derive
+ * the same bearer seed, while ignoring records belonging to other wallets or failed pre-broadcast attempts.
+ */
+export async function reserveNextBearerLinkIndexLocked<T>(
+  storage: Storage | null,
+  opts: {
+    cluster: "mainnet-beta" | "devnet";
+    walletOwnerPkHex: string;
+    minIndex: bigint;
+    buildForIndex: (linkIndex: bigint) => { record: SavedBearerLinkRecord; payload: T };
+  },
+): Promise<{ linkIndex: bigint; record: SavedBearerLinkRecord; payload: T; links: SavedBearerLinkRecord[] }> {
+  return await withStorageRecordLock("audren:bearer_links_v1", () => {
+    const existing = loadBearerLinks(storage);
+    const maxSavedIdx = existing.reduce((m, item) => {
+      if (item.cluster !== opts.cluster) return m;
+      if (item.walletOwnerPkHex !== opts.walletOwnerPkHex) return m;
+      if (item.status === "failed") return m;
+      if (typeof item.linkIndex === "number" && Number.isInteger(item.linkIndex) && item.linkIndex >= m) {
+        return item.linkIndex + 1;
+      }
+      return m;
+    }, 0);
+    const linkIndex = opts.minIndex > BigInt(maxSavedIdx) ? opts.minIndex : BigInt(maxSavedIdx);
+    const built = opts.buildForIndex(linkIndex);
+    const record: SavedBearerLinkRecord = {
+      ...built.record,
+      cluster: opts.cluster,
+      linkIndex: Number(linkIndex),
+      walletOwnerPkHex: opts.walletOwnerPkHex,
+    };
+    const idx = existing.findIndex((r) => r.link === record.link);
+    const next =
+      idx >= 0
+        ? existing.map((r, i) => (i === idx ? { ...r, ...record, createdAtMs: r.createdAtMs || record.createdAtMs } : r))
+        : [record, ...existing];
+    persistBearerLinksStrict(storage, next);
+    return { linkIndex, record, payload: built.payload, links: next };
+  });
 }
 
 export async function mergeRestoredBearerLinksLocked(

@@ -9,12 +9,22 @@
  */
 
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
-import { bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
+import { DEFAULT_PROGRAM_ID } from "./constants.js";
+import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
 
-export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER|";
+export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER-V2|";
+
+export interface SenderBearerScope {
+  /** Canonical Solana cluster identifier (e.g. "mainnet-beta", "devnet", "localnet"). Required to isolate Claim Links across clusters. */
+  cluster: string;
+  /** Audren program ID (Base58 or 32 bytes; defaults to canonical `DEFAULT_PROGRAM_ID`). */
+  programId?: string | Uint8Array;
+  /** Pool epoch (defaults to `0`). */
+  epoch?: number;
+}
 
 export interface BearerClaimLinkCreated {
   link: string;
@@ -39,61 +49,104 @@ export interface DiscoveredSenderBearerLink {
   totalUnspentByAssetHex: Record<string, bigint>;
 }
 
-/** Deterministic sender-owned bearer seed (`SHA256("AUDR-BEARER-SENDER|" || masterSeed32 || linkIndex_le)`).
- * Matches `crates/audren-client/src/lib.rs::derive_sender_bearer_seed` byte-for-byte. */
-export function deriveSenderBearerSeed(masterSeed32: Uint8Array, linkIndex: number | bigint): Uint8Array {
-  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
-  if (idx < 0n || idx > 0xffff_ffff_ffff_ffffn) throw new RangeError("linkIndex must be a uint64 >= 0");
-  const idxBuf = new Uint8Array(8);
-  new DataView(idxBuf.buffer).setBigUint64(0, idx, true);
-  return sha256Slices(utf8(DOM_BEARER_SENDER_SEED), masterSeed32, idxBuf);
+function resolveProgramIdBytes(programId?: string | Uint8Array): Uint8Array {
+  const raw = programId === undefined
+    ? base58Decode(DEFAULT_PROGRAM_ID)
+    : typeof programId === "string"
+      ? base58Decode(programId)
+      : programId;
+  if (raw.length !== 32) throw new RangeError("programId must be 32 bytes");
+  return raw;
 }
 
-/** Creates a deterministic seed-recoverable outbound Bearer Claim Link (`audb1…`) at `linkIndex`.
- * Allows the sender to scan and reclaim unclaimed links purely from their 32-byte recovery seed! */
+/** Deterministic sender-owned bearer seed scoped strictly to `(programId, cluster, epoch)`.
+ * Matches `crates/audren-client/src/lib.rs::derive_sender_bearer_seed` byte-for-byte so a Devnet
+ * or prior-epoch Claim Link can never collide with a Mainnet or future-epoch Claim Link. */
+export function deriveSenderBearerSeed(
+  masterSeed32: Uint8Array,
+  linkIndex: number | bigint,
+  scope: SenderBearerScope,
+): Uint8Array {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  if (!scope || typeof scope.cluster !== "string" || scope.cluster.trim().length === 0) {
+    throw new RangeError('scope.cluster must be a non-empty string (e.g. "mainnet-beta" or "devnet")');
+  }
+  const clBytes = utf8(scope.cluster.trim());
+  if (clBytes.length > 0xffff) throw new RangeError("scope.cluster is too long");
+  const epoch = scope.epoch ?? 0;
+  if (!Number.isInteger(epoch) || epoch < 0 || epoch > 0xffff_ffff) {
+    throw new RangeError("scope.epoch must be a uint32 >= 0");
+  }
+  const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
+  if (idx < 0n || idx > 0xffff_ffff_ffff_ffffn) throw new RangeError("linkIndex must be a uint64 >= 0");
+  const pidBytes = resolveProgramIdBytes(scope.programId);
+  const clLenBuf = new Uint8Array(2);
+  new DataView(clLenBuf.buffer).setUint16(0, clBytes.length, true);
+  const epBuf = new Uint8Array(4);
+  new DataView(epBuf.buffer).setUint32(0, epoch, true);
+  const idxBuf = new Uint8Array(8);
+  new DataView(idxBuf.buffer).setBigUint64(0, idx, true);
+  return sha256Slices(utf8(DOM_BEARER_SENDER_SEED), pidBytes, clLenBuf, clBytes, epBuf, masterSeed32, idxBuf);
+}
+
+/** Creates a deterministic seed-recoverable outbound Bearer Claim Link (`audb1…`) at `linkIndex`,
+ * strictly scoped to `(programId, cluster, epoch)`. */
 export function createSenderBearerClaimLink(
   masterSeed32: Uint8Array,
   linkIndex: number | bigint,
   mint: string | Uint8Array,
+  scope: SenderBearerScope,
 ): BearerClaimLinkCreated {
   const idx = typeof linkIndex === "bigint" ? linkIndex : BigInt(linkIndex);
-  const seed = deriveSenderBearerSeed(masterSeed32, idx);
+  const seed = deriveSenderBearerSeed(masterSeed32, idx, scope);
   return { ...createBearerClaimLink(mint, seed), linkIndex: idx };
 }
 
-/** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links using BIP-44 gap scanning.
- * Claimed links reset the gap counter so later unclaimed links are always found. */
+/** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links using BIP-44 gap scanning,
+ * scoped to `(programId, cluster, ledger.epoch)`.
+ * Claimed links reset the gap counter so later unclaimed links are always found, and `truncated`
+ * reports whether `maxScan` was reached before encountering `gapLimit` empty slots. */
 export function scanSenderBearerLinks(
   masterSeed32: Uint8Array,
   ledger: AudrenLedgerState,
-  opts?: {
+  opts: {
+    cluster: string;
+    programId?: string | Uint8Array;
     spentNullifiers?: ReadonlySet<string> | ImtClient;
     startIndex?: number | bigint;
     maxScan?: number;
     gapLimit?: number;
   },
-): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint } {
+): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint; truncated: boolean } {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
-  const start = BigInt(opts?.startIndex ?? 0);
-  const maxScan = Math.min(Math.max(1, opts?.maxScan ?? 256), 4096);
-  const gapLimit = Math.max(1, opts?.gapLimit ?? 20);
+  if (!opts || typeof opts.cluster !== "string" || opts.cluster.trim().length === 0) {
+    throw new RangeError('opts.cluster must be a non-empty string (e.g. "mainnet-beta" or "devnet")');
+  }
+  const start = BigInt(opts.startIndex ?? 0);
+  if (start < 0n) throw new RangeError("startIndex must be >= 0");
+  const maxScan = Math.min(Math.max(1, opts.maxScan ?? 4096), 16_384);
+  const gapLimit = Math.max(1, opts.gapLimit ?? 20);
+  const scope: SenderBearerScope = { cluster: opts.cluster, programId: opts.programId, epoch: ledger.epoch };
   const links: DiscoveredSenderBearerLink[] = [];
   let gap = 0;
+  let hitGap = false;
   let nextUnusedIndex = start;
   const spent: ReadonlySet<string> | ImtClient =
-    opts?.spentNullifiers ??
+    opts.spentNullifiers ??
     (Array.isArray(ledger.spentNullifiers)
       ? new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)))
       : new Set<string>());
   for (let off = 0; off < maxScan; off++) {
     const linkIndex = start + BigInt(off);
-    const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex);
+    const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex, scope);
     const { wallet } = deriveBearerNoteKeys(bearerSeed);
     const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
     if (allNotes.length === 0) {
       gap += 1;
-      if (gap >= gapLimit) break;
+      if (gap >= gapLimit) {
+        hitGap = true;
+        break;
+      }
       continue;
     }
     gap = 0;
@@ -118,7 +171,7 @@ export function scanSenderBearerLinks(
       totalUnspentByAssetHex,
     });
   }
-  return { links, nextUnusedIndex };
+  return { links, nextUnusedIndex, truncated: !hitGap };
 }
 
 /** Deterministic bearer key + note `rho` derivation matching Rust `derive_bearer_keys`. */

@@ -1505,6 +1505,10 @@ pub fn audren_compute_spend_ctx_with_expiry(
     recipient: Option<String>,
     fee_dest: Option<String>,
     asset_vault: Option<String>,
+    sb55_58: Option<Vec<u8>>,
+    bob_ch55_58: Option<Vec<u8>>,
+    bob_xwing_1166: Option<Vec<u8>>,
+    bound_relayer: Option<String>,
     valid_until_slot: Option<u64>,
 ) -> Result<Vec<u8>, AudrenFfiError> {
     let pid = parse_addr(&program_id, "program_id")?;
@@ -1520,9 +1524,52 @@ pub fn audren_compute_spend_ctx_with_expiry(
         Some(s) => Some(parse_addr(&s, "asset_vault")?),
         None => None,
     };
+    let sb_parts: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])> = match sb55_58 {
+        Some(b) => {
+            let arr = to_arr::<{ VIEW_TAG_LEN + SELF_BACKUP_LEN }>(&b, "sb55_58")?;
+            let mut vt = [0u8; VIEW_TAG_LEN];
+            let mut m = [0u8; SELF_BACKUP_LEN];
+            vt.copy_from_slice(&arr[..VIEW_TAG_LEN]);
+            m.copy_from_slice(&arr[VIEW_TAG_LEN..]);
+            Some((vt, m))
+        }
+        None => None,
+    };
+    let bob_ch_parts: Option<([u8; VIEW_TAG_LEN], [u8; SELF_BACKUP_LEN])> = match bob_ch55_58 {
+        Some(b) => {
+            let arr = to_arr::<{ VIEW_TAG_LEN + SELF_BACKUP_LEN }>(&b, "bob_ch55_58")?;
+            let mut vt = [0u8; VIEW_TAG_LEN];
+            let mut m = [0u8; SELF_BACKUP_LEN];
+            vt.copy_from_slice(&arr[..VIEW_TAG_LEN]);
+            m.copy_from_slice(&arr[VIEW_TAG_LEN..]);
+            Some((vt, m))
+        }
+        None => None,
+    };
+    let bob_xw_arr: Option<[u8; STEALTH_XWING_MAIL_LEN]> = match bob_xwing_1166 {
+        Some(b) => Some(to_arr::<STEALTH_XWING_MAIL_LEN>(&b, "bob_xwing_1166")?),
+        None => None,
+    };
+    let bound = match bound_relayer {
+        Some(s) => Some(parse_addr(&s, "bound_relayer")?),
+        None => None,
+    };
     Ok(compute_spend_ctx_with_expiry(
-        &pid, epoch, suite_id, flags, target_seq, pub_amount, relayer_fee,
-        r.as_ref(), f.as_ref(), v.as_ref(), None, None, None, None, valid_until_slot,
+        &pid,
+        epoch,
+        suite_id,
+        flags,
+        target_seq,
+        pub_amount,
+        relayer_fee,
+        r.as_ref(),
+        f.as_ref(),
+        v.as_ref(),
+        sb_parts.as_ref().map(|(vt, m)| (vt, m)),
+        bob_ch_parts.as_ref().map(|(vt, m)| (vt, m)),
+        bob_xw_arr.as_ref(),
+        bound.as_ref(),
+        valid_until_slot,
     )
     .to_vec())
 }
@@ -1530,21 +1577,42 @@ pub fn audren_compute_spend_ctx_with_expiry(
 #[uniffi::export]
 pub fn audren_derive_sender_bearer_seed(
     master_seed: Vec<u8>,
+    program_id: String,
+    cluster: String,
+    epoch: u32,
     link_index: u64,
 ) -> Result<Vec<u8>, AudrenFfiError> {
     let seed = to_arr::<32>(&master_seed, "master_seed")?;
-    Ok(client_derive_sender_bearer_seed(&seed, link_index).to_vec())
+    let pid = parse_addr(&program_id, "program_id")?;
+    let cl = cluster.trim();
+    if cl.is_empty() || cl.len() > u16::MAX as usize {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "cluster must be a non-empty string (e.g. \"mainnet-beta\" or \"devnet\")".into(),
+        });
+    }
+    Ok(client_derive_sender_bearer_seed(&seed, pid.as_array(), cl, epoch, link_index).to_vec())
 }
 
 #[uniffi::export]
 pub fn audren_create_sender_bearer_link(
     master_seed: Vec<u8>,
+    program_id: String,
+    cluster: String,
+    epoch: u32,
     link_index: u64,
     mint_bytes: Vec<u8>,
 ) -> Result<FfiSenderBearerLink, AudrenFfiError> {
     let wallet = AudrenWallet::from_seed(to_arr::<32>(&master_seed, "master_seed")?);
+    let pid = parse_addr(&program_id, "program_id")?;
+    let cl = cluster.trim();
+    if cl.is_empty() || cl.len() > u16::MAX as usize {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "cluster must be a non-empty string (e.g. \"mainnet-beta\" or \"devnet\")".into(),
+        });
+    }
     let mint = to_arr::<32>(&mint_bytes, "mint_bytes")?;
-    let (link, bearer_seed, owner_pk, rho) = wallet.create_sender_bearer_link(link_index, &mint);
+    let (link, bearer_seed, owner_pk, rho) =
+        wallet.create_sender_bearer_link(pid.as_array(), cl, epoch, link_index, &mint);
     Ok(FfiSenderBearerLink {
         link_index,
         link,
@@ -1570,7 +1638,11 @@ pub fn audren_verify_selective_disclosure_bundle(
             rho: to_arr::<32>(&r.rho, "rho")?,
             amount: r.amount,
             mint: to_arr::<32>(&r.mint_bytes, "mint_bytes")?,
-            inv_ref: to_arr::<INV_REF_LEN>(&r.inv_ref_11, "inv_ref_11")?,
+            inv_ref: if r.inv_ref_11.is_empty() {
+                [0u8; INV_REF_LEN]
+            } else {
+                to_arr::<INV_REF_LEN>(&r.inv_ref_11, "inv_ref_11")?
+            },
             commitment: to_arr::<32>(&r.commitment, "commitment")?,
         });
     }

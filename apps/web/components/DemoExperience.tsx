@@ -177,6 +177,7 @@ import {
   readCardTapFloor,
   removePendingDefiTicketLocked,
   reserveCardTapFloor,
+  reserveNextBearerLinkIndexLocked,
   resolveSpendFeeQuote,
   resolveWithdrawalPlan,
   upsertBearerLinkStrictLocked,
@@ -2900,6 +2901,7 @@ export function DemoExperience() {
     setOpError(null);
     setOpSuccess(null);
     let savedBearerRec: SavedBearerLinkRecord | null = null;
+    let broadcastAttempted = false;
     try {
       assertSubmissionRouteReady();
       const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, {
@@ -2924,31 +2926,11 @@ export function DemoExperience() {
       let bobXwingPk: Uint8Array | null = null;
       let isThirdParty = false;
       let bearerLinkCreated: string | null = null;
-      let bearerLinkIndex: number | undefined;
       let bearerWalletObj: AudrenWallet | null = null;
 
       const rawRecip = opts?.selfConsolidate ? "" : sendRecipient.trim();
       if (opts?.bearerMode) {
-        const bearerMint = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
-        if (/^[0-9a-f]{64}$/i.test(seedHex)) {
-          const masterBytes = hexToBytes(seedHex);
-          const scanned = scanSenderBearerLinks(masterBytes, freshLedger, { gapLimit: 10 });
-          const maxSavedIdx = savedBearerLinks.reduce(
-            (m, item) => (item.cluster === cluster && typeof item.linkIndex === "number" && item.linkIndex >= m ? item.linkIndex + 1 : m),
-            0,
-          );
-          const nextIdx = scanned.nextUnusedIndex > BigInt(maxSavedIdx) ? scanned.nextUnusedIndex : BigInt(maxSavedIdx);
-          const created = createSenderBearerClaimLink(masterBytes, nextIdx, bearerMint);
-          bobOwnerPk = created.wallet.ownerPk;
-          bearerLinkCreated = created.link;
-          bearerLinkIndex = Number(nextIdx);
-          bearerWalletObj = created.wallet;
-        } else {
-          const created = createBearerClaimLink(bearerMint);
-          bobOwnerPk = created.wallet.ownerPk;
-          bearerLinkCreated = created.link;
-          bearerWalletObj = created.wallet;
-        }
+        // Reserve deterministic cluster/epoch-scoped bearer link atomically AFTER quote & balance validation (before proving/broadcasting).
         isThirdParty = true;
       } else if (rawRecip.length > 0) {
         const full = decodeFullAddress(rawRecip);
@@ -2996,8 +2978,8 @@ export function DemoExperience() {
       let targetAmt = opts?.selfConsolidate && !rawAmtInput.trim() ? topTwoSum : parseStrictWebAmount(rawAmtInput, activeAsset.decimals);
       const invRefBytes = rawInvInput.trim() ? normalizeInvRef(rawInvInput.trim()) : undefined;
       const bobPkHex = bytesToHex(digestToBytes(bobOwnerPk));
-      const existingCh = isThirdParty && !bearerLinkCreated ? contactBook.getChannel(bobPkHex) : null;
-      const needsXwing = Boolean(isThirdParty && !bearerLinkCreated && !existingCh && bobXwingPk);
+      const existingCh = isThirdParty && !opts?.bearerMode ? contactBook.getChannel(bobPkHex) : null;
+      const needsXwing = Boolean(isThirdParty && !opts?.bearerMode && !existingCh && bobXwingPk);
       const sendQuoteMint = quoteMintForAsset(activeAsset);
       const activeFeePrev = opts?.bearerMode ? linkCreateFeePreview : sendFeePreview;
       const feeActionLabel = opts?.bearerMode
@@ -3011,6 +2993,7 @@ export function DemoExperience() {
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
+      let supportsProofExpiry = !gatewayClient;
       let resolvedSuiteOverride: ProofSuiteId | null = null;
       if (gatewayClient && activeGatewayUrl) {
         const sendNowMs = currentTimestampMs();
@@ -3039,6 +3022,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? activeFeePrev.feeAta : undefined;
           quoteId = activeFeePrev.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
           resolvedSuiteOverride = activeFeePrev.suiteId ?? null;
           if (opts?.selfConsolidate) {
             targetAmt = topTwoSum - relayerFee;
@@ -3099,6 +3083,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? q.feeDest : undefined;
           quoteId = q.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
           resolvedSuiteOverride = resolved.suiteId;
           if (opts?.selfConsolidate) {
             if (topTwoSum <= relayerFee) {
@@ -3127,6 +3112,77 @@ export function DemoExperience() {
       const n1 = sel.selected[0];
       const n2 = sel.selected.length === 2 ? sel.selected[1] : undefined;
       const suiteId: ProofSuiteId = n2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
+
+      // Atomically reserve cluster/epoch/wallet-scoped Claim Link index BEFORE proving or broadcasting so concurrent tabs never reuse a bearer seed!
+      if (opts?.bearerMode) {
+        const bearerMint = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
+        const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
+        const clusterQs = cluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
+        const walletOwnerPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
+        if (/^[0-9a-f]{64}$/i.test(seedHex)) {
+          const masterBytes = hexToBytes(seedHex);
+          let scanStart = 0n;
+          let nextOnChainIdx = 0n;
+          for (let page = 0; page < 4; page++) {
+            const scanned = scanSenderBearerLinks(masterBytes, freshLedger, {
+              cluster,
+              programId: AUDREN.programId,
+              startIndex: scanStart,
+              maxScan: 4096,
+              gapLimit: 12,
+            });
+            if (scanned.nextUnusedIndex > nextOnChainIdx) nextOnChainIdx = scanned.nextUnusedIndex;
+            if (!scanned.truncated) break;
+            scanStart += 4096n;
+          }
+          const reserved = await reserveNextBearerLinkIndexLocked(getSafeLocalStorage(), {
+            cluster,
+            walletOwnerPkHex,
+            minIndex: nextOnChainIdx,
+            buildForIndex: (nextIdx) => {
+              const created = createSenderBearerClaimLink(masterBytes, nextIdx, bearerMint, {
+                cluster,
+                programId: AUDREN.programId,
+                epoch: freshLedger.epoch,
+              });
+              return {
+                payload: created,
+                record: {
+                  link: `${origin}/demo/${clusterQs}#claim=${created.link}`,
+                  amountLabel: formatCompactBalance(targetAmt, activeAsset.decimals, 6),
+                  symbol: activeAsset.symbol,
+                  cluster,
+                  createdAtMs: currentTimestampMs(),
+                  status: "pending",
+                  linkIndex: Number(nextIdx),
+                  walletOwnerPkHex,
+                },
+              };
+            },
+          });
+          bobOwnerPk = reserved.payload.wallet.ownerPk;
+          bearerLinkCreated = reserved.payload.link;
+          bearerWalletObj = reserved.payload.wallet;
+          savedBearerRec = reserved.record;
+          setSavedBearerLinks(reserved.links);
+        } else {
+          const created = createBearerClaimLink(bearerMint);
+          bobOwnerPk = created.wallet.ownerPk;
+          bearerLinkCreated = created.link;
+          bearerWalletObj = created.wallet;
+          savedBearerRec = {
+            link: `${origin}/demo/${clusterQs}#claim=${created.link}`,
+            amountLabel: formatCompactBalance(targetAmt, activeAsset.decimals, 6),
+            symbol: activeAsset.symbol,
+            cluster,
+            createdAtMs: currentTimestampMs(),
+            status: "pending",
+            walletOwnerPkHex,
+          };
+          const updatedLinks = await upsertBearerLinkStrictLocked(getSafeLocalStorage(), savedBearerRec);
+          setSavedBearerLinks(updatedLinks);
+        }
+      }
 
       const chgAmt = sel.change;
       const hasChg = chgAmt > 0n;
@@ -3176,8 +3232,7 @@ export function DemoExperience() {
       if (bobXwing) spendFlags |= SPEND_FLAGS.HAS_BOB_XWING;
       if (boundRelayer) spendFlags |= SPEND_FLAGS.BOUND_RELAYER;
 
-      const sendSlot = BigInt(await rpc.getSlot("confirmed"));
-      const validUntilSlot = sendSlot + 1_800n;
+      const validUntilSlot = supportsProofExpiry ? BigInt(await rpc.getSlot("confirmed")) + 1_800n : undefined;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -3234,23 +3289,8 @@ export function DemoExperience() {
         pubAsset: relayerFee > 0n ? activeAsset.assetId : [0, 0],
       });
 
-      // H3: Persist bearer claim link STRICTLY (fail-closed!) BEFORE broadcasting so interrupted broadcast can NEVER orphan funds!
-      if (bearerLinkCreated) {
-        const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
-        const clusterQs = cluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
-        savedBearerRec = {
-          link: `${origin}/demo/${clusterQs}#claim=${bearerLinkCreated}`,
-          amountLabel: formatCompactBalance(targetAmt, activeAsset.decimals, 6),
-          symbol: activeAsset.symbol,
-          cluster,
-          createdAtMs: currentTimestampMs(),
-          status: "pending",
-          ...(bearerLinkIndex !== undefined ? { linkIndex: bearerLinkIndex } : {}),
-        };
-        const updatedLinks = await upsertBearerLinkStrictLocked(getSafeLocalStorage(), savedBearerRec);
-        setSavedBearerLinks(updatedLinks);
-      }
-
+      // Bearer Claim Link was already strictly reserved & persisted before proving; now begin broadcast.
+      broadcastAttempted = true;
       const { sigs, txConfirmed } = await submitVaultSpend({
         opPrefix: bearerLinkCreated ? "link" : "send",
         suiteId,
@@ -3319,7 +3359,7 @@ export function DemoExperience() {
     } catch (e) {
       if (savedBearerRec) {
         const dropLink = savedBearerRec.link;
-        if ((e as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
+        if (!broadcastAttempted || (e as { __audrenWalletPromptRejected?: boolean })?.__audrenWalletPromptRejected) {
           const res = await mutateBearerLinksLocked(
             getSafeLocalStorage(),
             (fresh) => fresh.filter((item) => item.link !== dropLink),
@@ -3328,7 +3368,8 @@ export function DemoExperience() {
           setSavedBearerLinks(res.links);
         } else {
           try {
-            setSavedBearerLinks(await upsertBearerLinkStrictLocked(getSafeLocalStorage(), { ...savedBearerRec, status: "failed" }));
+            // Keep ambiguous post-broadcast records as "pending" so concurrent tabs do not reuse an index that may still confirm.
+            setSavedBearerLinks(await upsertBearerLinkStrictLocked(getSafeLocalStorage(), { ...savedBearerRec, status: "pending" }));
           } catch {
             // ignore
           }
@@ -3379,6 +3420,7 @@ export function DemoExperience() {
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
+      let supportsProofExpiry = !gatewayClient;
       if (gatewayClient && activeGatewayUrl && matchedAsset) {
         const claimQuoteMint = quoteMintForAsset(matchedAsset);
         const claimNowMs = currentTimestampMs();
@@ -3398,6 +3440,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? claimFeePreview.feeAta : undefined;
           quoteId = claimFeePreview.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
         } else {
           const [gwInfo, q] = await Promise.all([
             verifyGatewayInfo(gatewayClient),
@@ -3436,6 +3479,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? q.feeDest : undefined;
           quoteId = q.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
         }
       } else if (gatewayClient && !matchedAsset) {
         throw new Error("Add this token's mint address in Your assets first to claim gaslessly via Gateway, or switch to Direct Self-Pay.");
@@ -3452,8 +3496,7 @@ export function DemoExperience() {
       let spendFlags = SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_BOB_CH55;
       if (boundRelayer) spendFlags |= SPEND_FLAGS.BOUND_RELAYER;
 
-      const claimSlot = BigInt(await rpc.getSlot("confirmed"));
-      const claimValidUntil = claimSlot + 1_800n;
+      const claimValidUntil = supportsProofExpiry ? BigInt(await rpc.getSlot("confirmed")) + 1_800n : undefined;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -3694,6 +3737,7 @@ export function DemoExperience() {
       let feeDest: string | undefined;
       let quoteId: string | undefined;
       let boundRelayer: string | undefined;
+      let supportsProofExpiry = !gatewayClient;
       let resolvedSuiteOverride: ProofSuiteId | null = null;
       if (gatewayClient && activeGatewayUrl) {
         const cardNowMs = currentTimestampMs();
@@ -3719,6 +3763,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? cardFundFeePreview.feeAta : undefined;
           quoteId = cardFundFeePreview.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
           resolvedSuiteOverride = cardFundFeePreview.suiteId ?? null;
         } else {
           const [gwInfo, resolved] = await Promise.all([
@@ -3759,6 +3804,7 @@ export function DemoExperience() {
           feeDest = relayerFee > 0n ? q.feeDest : undefined;
           quoteId = q.quoteId;
           boundRelayer = gwInfo.feePayer;
+          supportsProofExpiry = gwInfo.proofExpirySupported === true;
           resolvedSuiteOverride = resolved.suiteId;
         }
       }
@@ -3778,8 +3824,7 @@ export function DemoExperience() {
       if (hasChg) cfFlags |= SPEND_FLAGS.HAS_CHG;
       if (sb55) cfFlags |= SPEND_FLAGS.HAS_SB55;
       if (boundRelayer) cfFlags |= SPEND_FLAGS.BOUND_RELAYER;
-      const cfSlot = BigInt(await rpc.getSlot("confirmed"));
-      const cfValidUntil = cfSlot + 1_800n;
+      const cfValidUntil = supportsProofExpiry ? BigInt(await rpc.getSlot("confirmed")) + 1_800n : undefined;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -4934,9 +4979,11 @@ export function DemoExperience() {
       const needsRecipientAta = !isSol && (await rpc.getAccountInfo(recipientDest, "confirmed")) === null;
 
       let boundRelayer: string | undefined;
+      let supportsProofExpiry = !gatewayClient;
       if (gatewayClient) {
         const info = await verifyGatewayInfo(gatewayClient);
         boundRelayer = info.feePayer;
+        supportsProofExpiry = info.proofExpirySupported === true;
       }
 
       const exitMintAddr = activeAsset.isNativeSol ? "11111111111111111111111111111111" : activeAsset.mint;
@@ -5035,8 +5082,7 @@ export function DemoExperience() {
       if (hasChg) exFlags |= SPEND_FLAGS.HAS_CHG;
       if (sb55) exFlags |= SPEND_FLAGS.HAS_SB55;
       if (boundRelayer) exFlags |= SPEND_FLAGS.BOUND_RELAYER;
-      const exSlot = BigInt(await rpc.getSlot("confirmed"));
-      const exValidUntil = exSlot + 1_800n;
+      const exValidUntil = supportsProofExpiry ? BigInt(await rpc.getSlot("confirmed")) + 1_800n : undefined;
       const domainCtx = computeSpendCtx({
         programId: AUDREN.programId,
         epoch: 0,
@@ -6348,11 +6394,11 @@ export function DemoExperience() {
                               <strong style={{ fontFamily: "var(--font-mono)", color: "var(--ink)" }}>
                                 {formatCompactBalance(activeLinkCreateFeePreview.feeLam, activeAsset.decimals, 6)} {activeAsset.symbol}
                               </strong>{" "}
-                              (paid from your Vault). Treat links like cash: anyone with the URL can claim the funds. Links are saved durably in this browser and included in encrypted backups.
+                              (paid from your Vault). Treat links like cash: anyone with the URL can claim the funds. Outbound links are recoverable from your recovery seed, saved durably in this browser, and included in encrypted backups.
                             </>
                           ) : (
                             <>
-                              Treat links like cash: anyone with the URL can claim the funds. Links are saved durably before broadcast and included in encrypted backups.
+                              Treat links like cash: anyone with the URL can claim the funds. Outbound links are recoverable from your recovery seed, saved durably before broadcast, and included in encrypted backups.
                             </>
                           )}
                         </div>
@@ -6479,16 +6525,36 @@ export function DemoExperience() {
                               onClick={() => {
                                 void (async () => {
                                   try {
-                                    setOpBusy("Scanning recovery seed for unclaimed Claim Links…");
+                                    setOpBusy("Syncing Solana state & scanning recovery seed for unclaimed Claim Links…");
                                     setOpError(null);
-                                    const liveLedger = ledger ?? (await AudrenLedgerState.syncFromRpc(rpc, { programId: AUDREN.programId, epoch: 0, commitment: "confirmed" }));
-                                    if (!ledger) setLedger(liveLedger);
-                                    const scanned = scanSenderBearerLinks(hexToBytes(seedHex), liveLedger, { gapLimit: 12 });
+                                    const liveLedger = await AudrenLedgerState.syncFromRpc(rpc, {
+                                      programId: AUDREN.programId,
+                                      epoch: 0,
+                                      commitment: "confirmed",
+                                    });
+                                    setLedger(liveLedger);
+                                    const masterBytes = hexToBytes(seedHex);
+                                    const discoveredLinks = [];
+                                    let scanStart = 0n;
+                                    let scanTruncated = false;
+                                    for (let page = 0; page < 4; page++) {
+                                      const res = scanSenderBearerLinks(masterBytes, liveLedger, {
+                                        cluster,
+                                        programId: AUDREN.programId,
+                                        startIndex: scanStart,
+                                        maxScan: 4096,
+                                        gapLimit: 12,
+                                      });
+                                      discoveredLinks.push(...res.links);
+                                      scanTruncated = res.truncated;
+                                      if (!res.truncated) break;
+                                      scanStart += 4096n;
+                                    }
                                     const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
                                     const clusterQs = cluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
-                                    let nextList = savedBearerLinks;
+                                    const walletOwnerPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
                                     let addedUnclaimed = 0;
-                                    for (const item of scanned.links) {
+                                    const scannedRecs: SavedBearerLinkRecord[] = discoveredLinks.map((item) => {
                                       const fullUrl = `${origin}/demo/${clusterQs}#claim=${item.link}`;
                                       const firstNote = item.unspentNotes[0] ?? item.allNotes[0];
                                       const matched = firstNote
@@ -6497,7 +6563,8 @@ export function DemoExperience() {
                                             return aid[0] === firstNote.assetId[0] && aid[1] === firstNote.assetId[1];
                                           })
                                         : undefined;
-                                      const recItem: SavedBearerLinkRecord = {
+                                      if (item.status === "claimable") addedUnclaimed++;
+                                      return {
                                         link: fullUrl,
                                         amountLabel: firstNote
                                           ? matched
@@ -6509,18 +6576,45 @@ export function DemoExperience() {
                                         createdAtMs: currentTimestampMs(),
                                         status: item.status === "claimable" ? "outstanding" : "claimed",
                                         linkIndex: Number(item.linkIndex),
+                                        walletOwnerPkHex,
                                       };
-                                      nextList = await upsertBearerLinkStrictLocked(getSafeLocalStorage(), recItem);
-                                      if (item.status === "claimable") addedUnclaimed++;
+                                    });
+                                    const merged = await mutateBearerLinksLocked(
+                                      getSafeLocalStorage(),
+                                      (existing) => {
+                                        const out = [...existing];
+                                        for (const recItem of scannedRecs) {
+                                          const idx = out.findIndex((r) => r.link === recItem.link);
+                                          if (idx >= 0) {
+                                            out[idx] = {
+                                              ...out[idx],
+                                              ...recItem,
+                                              createdAtMs: out[idx].createdAtMs || recItem.createdAtMs,
+                                            };
+                                          } else {
+                                            out.unshift(recItem);
+                                          }
+                                        }
+                                        return out;
+                                      },
+                                      { strict: false, fallbackLinks: savedBearerLinks },
+                                    );
+                                    setSavedBearerLinks(merged.links);
+                                    const notes: string[] = [];
+                                    if (!merged.persisted && scannedRecs.length > 0) {
+                                      notes.push("Browser storage is blocked — links are shown in memory for this session.");
                                     }
-                                    setSavedBearerLinks(nextList);
+                                    if (scanTruncated) {
+                                      notes.push("Reached the 16,384-link scan ceiling; additional links beyond index 16,383 may exist.");
+                                    }
                                     setOpSuccess({
-                                      title: scanned.links.length > 0 ? "Seed Claim Link scan complete" : "No outbound Claim Links found",
+                                      title: discoveredLinks.length > 0 ? "Seed Claim Link scan complete" : "No outbound Claim Links found",
                                       signatures: [],
                                       detail:
-                                        scanned.links.length > 0
-                                          ? `Recovered ${scanned.links.length} outbound Claim Link${scanned.links.length === 1 ? "" : "s"} (${addedUnclaimed} still unclaimed and ready to copy or reclaim).`
-                                          : "No outbound seed-derived Claim Links were found on-chain for this recovery seed.",
+                                        (discoveredLinks.length > 0
+                                          ? `Recovered ${discoveredLinks.length} outbound Claim Link${discoveredLinks.length === 1 ? "" : "s"} (${addedUnclaimed} still unclaimed and ready to copy or reclaim).`
+                                          : "No outbound seed-derived Claim Links were found on-chain for this recovery seed.") +
+                                        (notes.length > 0 ? ` ${notes.join(" ")}` : ""),
                                     });
                                   } catch (e) {
                                     setOpError(describeAudrenError(e instanceof Error ? e.message : String(e)));

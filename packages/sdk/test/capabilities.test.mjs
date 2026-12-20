@@ -542,7 +542,7 @@ test("Regressions Pass-2 (H15 + M2): DeFi ix builders reject SUITE_2IN_UNION and
   assert.ok(obs && obs.status === "submitted" && obs.signatures[0] === "sig1", "Must retain submitted observation across 404s");
 });
 
-test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20..23), seed-recoverable Bearer links, and Multi-TX SelectiveDisclosureBundle", async () => {
+test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20..23), cluster-scoped seed-recoverable Bearer links, and Multi-TX SelectiveDisclosureBundle", async () => {
   const {
     SPEND_EXT_FLAGS,
     EXEC_EXT_FLAGS,
@@ -645,13 +645,25 @@ test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allo
   );
   assert.ok(pausableInfo.unsupportedReason && pausableInfo.unsupportedReason.includes("26"));
 
-  // 3. Deterministic seed-recoverable Sender Bearer Claim Links (`deriveSenderBearerSeed` + `scanSenderBearerLinks`)
+  // 3. Deterministic cluster/epoch-scoped seed-recoverable Sender Bearer Claim Links
   const masterSeed = new Uint8Array(32).fill(0x61);
-  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0), deriveSenderBearerSeed(masterSeed, 0n)), true);
-  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0), deriveSenderBearerSeed(masterSeed, 1)), false);
+  const mainScope = { cluster: "mainnet-beta", epoch: 0 };
+  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0, mainScope), deriveSenderBearerSeed(masterSeed, 0n, mainScope)), true);
+  assert.equal(bytesEqual(deriveSenderBearerSeed(masterSeed, 0, mainScope), deriveSenderBearerSeed(masterSeed, 1, mainScope)), false);
+  assert.equal(
+    bytesEqual(deriveSenderBearerSeed(masterSeed, 0, mainScope), deriveSenderBearerSeed(masterSeed, 0, { cluster: "devnet", epoch: 0 })),
+    false,
+    "Devnet and Mainnet bearer seeds MUST never collide",
+  );
+  assert.equal(
+    bytesEqual(deriveSenderBearerSeed(masterSeed, 0, mainScope), deriveSenderBearerSeed(masterSeed, 0, { cluster: "mainnet-beta", epoch: 1 })),
+    false,
+    "Epoch 0 and Epoch 1 bearer seeds MUST never collide",
+  );
+  assert.throws(() => deriveSenderBearerSeed(masterSeed, 0, { cluster: "   " }), RangeError);
 
-  const l0 = createSenderBearerClaimLink(masterSeed, 0, SYSTEM_PROGRAM_ID);
-  const l1 = createSenderBearerClaimLink(masterSeed, 1, USDC_MINT);
+  const l0 = createSenderBearerClaimLink(masterSeed, 0, SYSTEM_PROGRAM_ID, mainScope);
+  const l1 = createSenderBearerClaimLink(masterSeed, 1, USDC_MINT, mainScope);
   const m0 = sealBearerFundingMemo(l0.wallet, 200_000_000n, solAsset, new Uint8Array(12).fill(1));
   const m1 = sealBearerFundingMemo(l1.wallet, 50_000_000n, deriveAssetId(USDC_MINT), new Uint8Array(12).fill(2));
   const ledger = {
@@ -664,13 +676,19 @@ test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allo
     mails: [],
   };
   const nf0Hex = bytesToHex(digestToBytes(hashNullifier(l0.wallet.nk, m0.rho, 0)));
-  const scanned = scanSenderBearerLinks(masterSeed, ledger, { spentNullifiers: new Set([nf0Hex]), gapLimit: 5 });
+  const scanned = scanSenderBearerLinks(masterSeed, ledger, { cluster: "mainnet-beta", spentNullifiers: new Set([nf0Hex]), gapLimit: 5 });
   assert.equal(scanned.links.length, 2);
   assert.equal(scanned.nextUnusedIndex, 2n);
+  assert.equal(scanned.truncated, false);
   assert.equal(scanned.links[0].status, "claimed");
   assert.equal(scanned.links[1].status, "claimable");
   assert.equal(scanned.links[1].unspentNotes[0].amount, 50_000_000n);
   assert.equal(scanned.links[1].link, l1.link);
+
+  // Truncated pagination signal when maxScan hits before gapLimit
+  const paged = scanSenderBearerLinks(masterSeed, ledger, { cluster: "mainnet-beta", maxScan: 2, gapLimit: 5 });
+  assert.equal(paged.truncated, true);
+  assert.equal(paged.nextUnusedIndex, 2n);
 
   // 4. Multi-TX SelectiveDisclosureBundle (`audren-disclosure-bundle/v1`)
   const r0 = createPaymentReceipt({ globalPos: 0, mint: SYSTEM_PROGRAM_ID, amount: 200_000_000n, ownerPk: l0.wallet.ownerPk, rho: m0.rho });
@@ -682,10 +700,27 @@ test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allo
   assert.equal(vOk.totalsByMint[SYSTEM_PROGRAM_ID], 200_000_000n);
   assert.equal(vOk.totalsByMint[USDC_MINT], 50_000_000n);
 
-  // Duplicate rejection
+  // Duplicate rejection + cross-epoch same-commitment offline inflation rejection
   const vDup = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Dup", receipts: [r0, r0] }), { ledger });
   assert.equal(vDup.ok, false);
   assert.equal(vDup.failedIndex, 1);
+  const vCrossEpochClone = verifySelectiveDisclosureBundle(
+    createSelectiveDisclosureBundle({ label: "Clone", receipts: [r0, { ...r0, epoch: 1 }] }),
+  );
+  assert.equal(vCrossEpochClone.ok, false);
+  assert.equal(vCrossEpochClone.failedIndex, 1);
+
+  // Malformed / out-of-u64-range untrusted receipts MUST return { ok: false } without throwing
+  const vOverflow = verifySelectiveDisclosureBundle(
+    createSelectiveDisclosureBundle({ label: "U64Overflow", receipts: [{ ...r0, amountAtomic: "18446744073709551616" }] }),
+  );
+  assert.equal(vOverflow.ok, false);
+  assert.equal(vOverflow.failedIndex, 0);
+  const vBadHex = verifySelectiveDisclosureBundle(
+    createSelectiveDisclosureBundle({ label: "BadHex", receipts: [{ ...r0, ownerPkHex: "not-hex!" }] }),
+  );
+  assert.equal(vBadHex.ok, false);
+  assert.equal(vBadHex.failedIndex, 0);
 
   // Mixed-cluster spoofing rejection
   const rDev = { ...r1, cluster: "devnet" };
@@ -697,4 +732,8 @@ test("Option B: validUntilSlot domain_ctx + wire encoding, Token-2022 Group allo
   const vBad = verifySelectiveDisclosureBundle(createSelectiveDisclosureBundle({ label: "Bad", receipts: [{ ...r1, amountAtomic: "50000001" }] }), { ledger });
   assert.equal(vBad.ok, false);
   assert.equal(vBad.failedIndex, 0);
+
+  // 7136 error guidance covers both validUntilSlot and Heavy-DeFi Ticket expiry
+  const { describeAudrenError } = await import("../dist/index.js");
+  assert.match(describeAudrenError(7136), /validUntilSlot/i);
 });

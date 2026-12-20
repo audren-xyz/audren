@@ -162,14 +162,21 @@ impl SelectiveDisclosureBundle {
         if self.receipts.is_empty() || self.receipts.len() > MAX_DISCLOSURE_BUNDLE_RECEIPTS {
             return fail("Bundle must contain 1..=256 receipts", None);
         }
-        let mut seen: HashSet<(u32, u32)> = HashSet::with_capacity(self.receipts.len());
+        if on_chain_leaves.is_some() && ledger_epoch.is_none() {
+            return fail("ledger_epoch is required whenever on_chain_leaves is supplied", None);
+        }
+        let mut seen_pos: HashSet<(u32, u32)> = HashSet::with_capacity(self.receipts.len());
+        let mut seen_cm: HashSet<[u8; 32]> = HashSet::with_capacity(self.receipts.len());
         let mut totals: HashMap<[u8; 32], u128> = HashMap::new();
         for (i, r) in self.receipts.iter().enumerate() {
             if r.amount == 0 {
                 return fail("Receipt amount must be > 0", Some(i));
             }
-            if !seen.insert((r.epoch, r.global_pos)) {
+            if !seen_pos.insert((r.epoch, r.global_pos)) {
                 return fail("Duplicate (epoch, global_pos) receipt in bundle", Some(i));
+            }
+            if !seen_cm.insert(r.commitment) {
+                return fail("Duplicate note commitment in bundle", Some(i));
             }
             if let Some(ep) = ledger_epoch {
                 if r.epoch != ep {

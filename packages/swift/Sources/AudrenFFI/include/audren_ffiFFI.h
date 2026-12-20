@@ -285,12 +285,12 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(RustBuffer program
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_COMPUTE_SPEND_CTX_WITH_EXPIRY
-RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustBuffer valid_until_slot, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(RustBuffer program_id, uint32_t epoch, uint8_t suite_id, uint8_t flags, uint32_t target_seq, uint64_t pub_amount, uint64_t relayer_fee, RustBuffer recipient, RustBuffer fee_dest, RustBuffer asset_vault, RustBuffer sb55_58, RustBuffer bob_ch55_58, RustBuffer bob_xwing_1166, RustBuffer bound_relayer, RustBuffer valid_until_slot, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_CREATE_SENDER_BEARER_LINK
-RustBuffer uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(RustBuffer master_seed, uint64_t link_index, RustBuffer mint_bytes, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(RustBuffer master_seed, RustBuffer program_id, RustBuffer cluster, uint32_t epoch, uint64_t link_index, RustBuffer mint_bytes, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DECODE_BEARER_LINK
@@ -330,7 +330,7 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(RustBuffer mas
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_DERIVE_SENDER_BEARER_SEED
-RustBuffer uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(RustBuffer master_seed, uint64_t link_index, RustCallStatus *_Nonnull out_status
+RustBuffer uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(RustBuffer master_seed, RustBuffer program_id, RustBuffer cluster, uint32_t epoch, uint64_t link_index, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_ENCODE_BEARER_LINK

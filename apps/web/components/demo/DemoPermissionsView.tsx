@@ -781,13 +781,32 @@ export function DemoPermissionsView(props: {
     setError(null);
     // If user has live synced Vault notes + ledger, verify a real multi-note Selective Disclosure Bundle against live LeafPages!
     if (wallet && ledger && shieldedNotes.length > 0) {
-      const subset = shieldedNotes.slice(0, 5);
-      const receipts = subset.map((n) => {
+      const resolvedEntries: Array<{ note: RecoveredNote; mint: string }> = [];
+      let skippedUnknownMints = 0;
+      for (const n of shieldedNotes) {
         const matched = assetOptions.find((a) => {
           const aid = assetIdForToken(a.mint, a.isNativeSol);
           return aid[0] === n.assetId[0] && aid[1] === n.assetId[1];
         });
-        const mint = matched?.isNativeSol ? "11111111111111111111111111111111" : (matched?.mint ?? WSOL_MINT);
+        if (!matched) {
+          skippedUnknownMints += 1;
+          continue;
+        }
+        resolvedEntries.push({
+          note: n,
+          mint: matched.isNativeSol ? "11111111111111111111111111111111" : matched.mint,
+        });
+        if (resolvedEntries.length >= 5) break;
+      }
+      if (resolvedEntries.length === 0) {
+        setReceiptResult({
+          ok: false,
+          detail:
+            "None of your shielded notes match a known mint yet — paste the custom SPL or Token-2022 mint address in the asset picker above, then re-run bundle verification.",
+        });
+        return;
+      }
+      const receipts = resolvedEntries.map(({ note: n, mint }) => {
         const noteOwnerPk = n.ephemSpendSk && n.ephemNk ? hashPk(n.ephemSpendSk, n.ephemNk) : wallet.ownerPk;
         return createPaymentReceipt({
           cluster,
@@ -813,21 +832,26 @@ export function DemoPermissionsView(props: {
           return matched ? `${formatCompactBalance(tot, matched.decimals, 6)} ${matched.symbol}` : `${tot.toString()} units`;
         })
         .join(" + ");
+      const skipSuffix =
+        skippedUnknownMints > 0
+          ? ` (${skippedUnknownMints} note${skippedUnknownMints === 1 ? "" : "s"} skipped until mint is added above)`
+          : "";
       setReceiptResult({
         ok: vOk.ok && !vDup.ok,
         detail: vOk.ok
-          ? `Live Vault Selective Disclosure Bundle verified ${vOk.verifiedCount} note${vOk.verifiedCount === 1 ? "" : "s"} (${mintSummary}) against on-chain LeafPages in 0 Solana txs (0 viewing keys shared; duplicate-note inflation rejected).`
+          ? `Live Vault Selective Disclosure Bundle verified ${vOk.verifiedCount} note${vOk.verifiedCount === 1 ? "" : "s"} (${mintSummary}) against on-chain LeafPages in 0 Solana txs (0 viewing keys shared; duplicate-note inflation rejected)${skipSuffix}.`
           : `Live bundle verification failed: ${vOk.reason ?? "mismatch"}`,
       });
       return;
     }
 
-    // Offline synthetic 3-invoice vendor audit sample
+    // Offline synthetic 3-invoice vendor audit sample (safe even for 17–18 decimal tokens: stays strictly <= u64::MAX)
     const demoW = AudrenWallet.fromSeed(randomBytes(32));
     const asset = activeAsset ?? { mint: WSOL_MINT, symbol: "SOL", decimals: 9, isNativeSol: true };
     const aid = assetIdForToken(asset.mint, asset.isNativeSol);
     const mintStr = asset.isNativeSol ? "11111111111111111111111111111111" : asset.mint;
-    const amounts = ["125", "240", "85"].map((v) => parseTokenAmount(v, asset.decimals));
+    const safeUnit = 10n ** BigInt(Math.min(asset.decimals, 12));
+    const amounts = [125n * safeUnit, 240n * safeUnit, 85n * safeUnit];
     const f = new RedundantForestClient();
     const leaves: DigestKb[] = [];
     const receipts = amounts.map((amt, i) => {

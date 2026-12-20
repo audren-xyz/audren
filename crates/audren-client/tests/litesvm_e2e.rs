@@ -2296,9 +2296,13 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     );
     assert_ne!(dc0, dc1);
 
-    // 4. Deterministic Seed-Recoverable Sender Bearer Claim Links (`derive_sender_bearer_seed` + `scan_sender_bearer_links`)
-    let (_l0, s0, _, _) = alice.create_sender_bearer_link(0, &[0u8; 32]);
-    let (_l1, s1, _, _) = alice.create_sender_bearer_link(1, &[0u8; 32]);
+    // 4. Deterministic Seed-Recoverable Sender Bearer Claim Links (`derive_sender_bearer_seed` + `scan_sender_bearer_links`, cluster/epoch isolated)
+    let (_l0, s0, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 0, &[0u8; 32]);
+    let (_l1, s1, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 1, &[0u8; 32]);
+    let s0_mainnet = alice.derive_sender_bearer_seed(pid.as_array(), "mainnet-beta", epoch, 0);
+    let s0_ep1 = alice.derive_sender_bearer_seed(pid.as_array(), "localnet", epoch + 1, 0);
+    assert_ne!(s0, s0_mainnet, "Cluster separation MUST prevent cross-cluster bearer key reuse");
+    assert_ne!(s0, s0_ep1, "Epoch separation MUST prevent cross-epoch bearer key reuse");
     let b0_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &s0]));
     let b1_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &s1]));
     let (b0_rho, b0_cm, b0_vt, b0_sb) = b0_wallet.seal_self_backup(200_000_000, sol_asset, [40; 12]).unwrap();
@@ -2364,7 +2368,10 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         &pool_data, &cfg_data, &[lp0_data.as_slice()], &[Some(mp0_data.as_slice())], &[Some(cp0_data.as_slice())],
     ).expect("Verified gMA ledger");
 
-    let discovered = alice.scan_sender_bearer_links(&ledger, Some(&spent_nfs), 0, 32, 5);
+    let scanned = alice.scan_sender_bearer_links(&ledger, pid.as_array(), "localnet", Some(&spent_nfs), 0, 32, 5);
+    assert!(!scanned.truncated);
+    assert_eq!(scanned.next_unused_index, 2);
+    let discovered = scanned.links;
     assert_eq!(discovered.len(), 2, "Must discover BOTH claimed link #0 and unclaimed link #1 purely from seed");
     assert_eq!(discovered[0].link_index, 0);
     assert_eq!(discovered[0].all_notes.len(), 1);
@@ -2390,6 +2397,15 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     assert_eq!(v_ok.verified_count, 3);
     assert_eq!(v_ok.totals_by_mint.get(&[0u8; 32]).copied(), Some(2_300_000_000));
     assert_eq!(v_ok.totals_by_mint.get(t22_group_mint.as_array()).copied(), Some(25_000_000));
+
+    let v_no_ep = bundle.verify(None, Some(&ledger.leaves));
+    assert!(!v_no_ep.ok, "on_chain_leaves with ledger_epoch=None MUST fail closed");
+
+    let mut cloned_ep = rcpt_merged.clone();
+    cloned_ep.epoch = epoch + 1;
+    let clone_bundle = SelectiveDisclosureBundle::new("Clone Attack", vec![rcpt_merged.clone(), cloned_ep], 1_766_000_000_000).unwrap();
+    let v_clone = clone_bundle.verify(None, None);
+    assert!(!v_clone.ok && v_clone.failed_index == Some(1), "Cloned commitment across distinct epochs MUST fail closed");
 
     let dup_bundle = SelectiveDisclosureBundle::new("Dup Attack", vec![rcpt_merged.clone(), rcpt_merged.clone()], 1_766_000_000_000).unwrap();
     let v_dup = dup_bundle.verify(Some(ledger.epoch), Some(&ledger.leaves));
