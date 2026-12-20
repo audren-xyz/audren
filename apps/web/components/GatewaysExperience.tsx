@@ -332,7 +332,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.8.1+).",
+        fix: "Deploy from audren-xyz/gateway (v1.9.0+).",
       });
       results.push({
         label: "Audren Program ID match",

@@ -59,16 +59,104 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       assert.equal(forwarded[forwarded.length - 1].url, expectedUpstream);
     }
 
-    // 2. Disallowed RPC methods MUST still fail closed with 403
-    const denied = await worker.fetch(
-      new Request("https://audren.xyz/api/rpc/mainnet", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [] }),
-      }),
-      env,
-    );
-    assert.equal(denied.status, 403);
+    // 2. Arbitrary / unscoped getProgramAccounts MUST still fail closed with 403
+    for (const badBody of [
+      { jsonrpc: "2.0", id: 1, method: "getProgramAccounts", params: [] },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+          { encoding: "base64", filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }] },
+        ],
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
+          { encoding: "base64", filters: [{ dataSize: 288 }] },
+        ],
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
+          { encoding: "jsonParsed", filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }] },
+        ],
+      },
+    ]) {
+      const denied = await worker.fetch(
+        new Request("https://audren.xyz/api/rpc/mainnet", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(badBody),
+        }),
+        env,
+      );
+      assert.equal(denied.status, 403, `Unscoped getProgramAccounts must be rejected: ${JSON.stringify(badBody)}`);
+    }
+
+    // 2b. Strictly scoped AUDRCRD1 (288 B) and AUDRTKT1 (480 B) discovery queries MUST be allowed (200)
+    for (const goodBody of [
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
+          {
+            encoding: "base64",
+            commitment: "confirmed",
+            filters: [{ dataSize: 288 }, { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } }],
+          },
+        ],
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
+          {
+            encoding: "base64",
+            commitment: "confirmed",
+            filters: [
+              { dataSize: 288 },
+              { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } },
+              { memcmp: { offset: 176, bytes: "3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV" } },
+            ],
+          },
+        ],
+      },
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getProgramAccounts",
+        params: [
+          "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
+          {
+            encoding: "base64",
+            commitment: "confirmed",
+            filters: [{ dataSize: 480 }, { memcmp: { offset: 0, bytes: "Bvp8mjZ7CE4" } }],
+          },
+        ],
+      },
+    ]) {
+      const okGpa = await worker.fetch(
+        new Request("https://audren.xyz/api/rpc/mainnet", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(goodBody),
+        }),
+        env,
+      );
+      assert.equal(okGpa.status, 200, `Scoped Audren discovery gPA must be allowed: ${JSON.stringify(goodBody)}`);
+    }
 
     // 3. Valid 200 /wasm/audren_prover.wasm gets immutable + application/wasm
     const okWasm = await worker.fetch(new Request("https://audren.xyz/wasm/audren_prover.wasm"), env);

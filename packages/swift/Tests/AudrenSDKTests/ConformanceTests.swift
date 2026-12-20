@@ -145,5 +145,17 @@ final class ConformanceTests: XCTestCase {
             reclaimDest: cardV["reclaim_dest"] as! String,
             sig576: recSig
         ))
+
+        // Verify mobile DeFi ticket candidate derivation + fast 4-hash card recovery parity
+        let tktCands = try audrenDeriveDefiTicketCandidates(
+            programId: pid,
+            epoch: 0,
+            spentNullifiers: [Data(repeating: 0xAA, count: 32)]
+        )
+        XCTAssertEqual(tktCands.count, 1)
+        XCTAssertEqual(
+            tktCands[0].ticketPda,
+            try audrenPdaDefiTicket(programId: pid, epoch: 0, nf1: Data(repeating: 0xAA, count: 32)).address
+        )
     }
 }

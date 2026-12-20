@@ -40,6 +40,88 @@ const ALLOWED_RPC_METHODS = new Set([
   "getTokenAccountsByOwner",
 ]);
 
+const CANONICAL_AUDREN_PROGRAM_ID = "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt";
+const CARD_ACCOUNT_SIZE = 288;
+const CARD_MAGIC_BASE58 = "Bvp8mj7wjb6"; // base58("AUDRCRD1")
+const DEFI_TICKET_SIZE = 480;
+const DEFI_TICKET_MAGIC_BASE58 = "Bvp8mjZ7CE4"; // base58("AUDRTKT1")
+const BASE58_PUBKEY_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+const ALLOWED_COMMITMENTS = new Set(["processed", "confirmed", "finalized"]);
+
+/**
+ * Strictly scoped allowlist for Audren's two small live-account discovery queries:
+ * - Active Spending Cards (`AUDRCRD1`, 288 B, optional reclaimDest filter at offset 176)
+ * - Active short-lived Heavy-DeFi Escrow Tickets (`AUDRTKT1`, 480 B, privacy-preserving local nf1 matching)
+ * All other `getProgramAccounts` calls remain blocked with HTTP 403.
+ */
+function isAllowedScopedProgramAccounts(item: unknown): boolean {
+  if (typeof item !== "object" || item === null) return false;
+  const req = item as { method?: unknown; params?: unknown };
+  if (req.method !== "getProgramAccounts" || !Array.isArray(req.params) || req.params.length !== 2) {
+    return false;
+  }
+  const [programId, cfg] = req.params;
+  if (programId !== CANONICAL_AUDREN_PROGRAM_ID) return false;
+  if (typeof cfg !== "object" || cfg === null || Array.isArray(cfg)) return false;
+  const cfgObj = cfg as Record<string, unknown>;
+  for (const key of Object.keys(cfgObj)) {
+    if (key !== "encoding" && key !== "commitment" && key !== "filters") return false;
+  }
+  if (cfgObj.encoding !== "base64") return false;
+  if (
+    cfgObj.commitment !== undefined &&
+    (typeof cfgObj.commitment !== "string" || !ALLOWED_COMMITMENTS.has(cfgObj.commitment))
+  ) {
+    return false;
+  }
+  if (!Array.isArray(cfgObj.filters) || cfgObj.filters.length < 2 || cfgObj.filters.length > 3) {
+    return false;
+  }
+
+  let dataSize: number | null = null;
+  let magicBytes: string | null = null;
+  let hasReclaimFilter = false;
+
+  for (const f of cfgObj.filters) {
+    if (typeof f !== "object" || f === null || Array.isArray(f)) return false;
+    const fObj = f as Record<string, unknown>;
+    const fKeys = Object.keys(fObj);
+    if (fKeys.length !== 1) return false;
+    if (fKeys[0] === "dataSize") {
+      if (typeof fObj.dataSize !== "number" || dataSize !== null) return false;
+      dataSize = fObj.dataSize;
+    } else if (fKeys[0] === "memcmp") {
+      const m = fObj.memcmp;
+      if (typeof m !== "object" || m === null || Array.isArray(m)) return false;
+      const mObj = m as Record<string, unknown>;
+      for (const mk of Object.keys(mObj)) {
+        if (mk !== "offset" && mk !== "bytes" && mk !== "encoding") return false;
+      }
+      if (mObj.encoding !== undefined && mObj.encoding !== "base58") return false;
+      if (typeof mObj.offset !== "number" || typeof mObj.bytes !== "string") return false;
+      if (mObj.offset === 0) {
+        if (magicBytes !== null) return false;
+        magicBytes = mObj.bytes;
+      } else if (mObj.offset === 176) {
+        if (hasReclaimFilter || !BASE58_PUBKEY_RE.test(mObj.bytes)) return false;
+        hasReclaimFilter = true;
+      } else {
+        return false;
+      }
+    } else {
+      return false;
+    }
+  }
+
+  if (dataSize === CARD_ACCOUNT_SIZE && magicBytes === CARD_MAGIC_BASE58) {
+    return true;
+  }
+  if (dataSize === DEFI_TICKET_SIZE && magicBytes === DEFI_TICKET_MAGIC_BASE58 && !hasReclaimFilter) {
+    return true;
+  }
+  return false;
+}
+
 function jsonError(message: string, status: number): Response {
   return new Response(JSON.stringify({ error: message }), {
     status,
@@ -75,7 +157,10 @@ async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Re
   if (items.length === 0 || items.length > 10) return jsonError("Invalid RPC batch size", 400);
   for (const item of items) {
     const method = typeof item === "object" && item !== null ? (item as { method?: unknown }).method : null;
-    if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
+    const allowed =
+      typeof method === "string" &&
+      (ALLOWED_RPC_METHODS.has(method) || isAllowedScopedProgramAccounts(item));
+    if (!allowed) {
       return jsonError(`RPC method not allowlisted: ${String(method)}`, 403);
     }
   }

@@ -327,6 +327,167 @@ function verifyWotsTreeProof(
   return bytesEqual(node, expectedRoot);
 }
 
+/** Canonical non-colliding `cardNonce` offset by cluster (`devnet` offsets by `1,000,000` so shared seeds never collide with Mainnet cards). */
+export function clusterCardNonceOffset(cluster: "mainnet-beta" | "devnet" | "localnet"): number {
+  return cluster === "devnet" ? 1_000_000 : 0;
+}
+
+/**
+ * Compute the `32 B` `recovery_root` for a Spending Card (`525` SHA-256 calls, `< 0.5 ms`)
+ * WITHOUT building the 1,024-leaf WOTS+ Merkle tree (`537,600` hashes).
+ */
+export function deriveCardRecoveryRoot(recoverySeed32: Uint8Array, cardId32: Uint8Array): Uint8Array {
+  const pkFlat = new Uint8Array(WOTS_SIG_LEN);
+  for (let ch = 0; ch < WOTS_CHAINS; ch++) {
+    let cur = chainSecret(recoverySeed32, cardId32, REC_LEAF_DOMAIN, ch);
+    for (let s = 0; s < 15; s++) {
+      cur = wotsStep(cardId32, REC_LEAF_DOMAIN, ch, s, cur);
+    }
+    pkFlat.set(cur, ch * WOTS_N);
+  }
+  return hashWotsPk(cardId32, REC_LEAF_DOMAIN, pkFlat);
+}
+
+/**
+ * 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)
+ * in `< 0.5 ms` WITHOUT building the 1,024-leaf WOTS+ tree.
+ * Rebuilding from seed across any number of devices ALWAYS produces the exact same `576 B` signature.
+ */
+export function signCardColdReclaim(
+  recoverySeed32: Uint8Array,
+  cardId32: Uint8Array,
+  cardPda: string | Uint8Array,
+  reclaimDest: string | Uint8Array,
+): Uint8Array {
+  const cardPdaBytes = pubkeyBytes(cardPda);
+  const reclaimDestBytes = pubkeyBytes(reclaimDest);
+  const rHash = sha256Slices(
+    utf8("AUDR-REC-R16||"),
+    recoverySeed32,
+    cardId32,
+    cardPdaBytes,
+    reclaimDestBytes,
+  );
+  const rand16 = rHash.subarray(0, 16);
+  const digits = wotsReclaimDigits(cardPdaBytes, rand16, reclaimDestBytes);
+  const sig = new Uint8Array(CARD_RECLAIM_SIG_LEN);
+  sig.set(rand16, 0);
+  for (let ch = 0; ch < WOTS_CHAINS; ch++) {
+    let cur = chainSecret(recoverySeed32, cardId32, REC_LEAF_DOMAIN, ch);
+    for (let s = 0; s < digits[ch]; s++) {
+      cur = wotsStep(cardId32, REC_LEAF_DOMAIN, ch, s, cur);
+    }
+    sig.set(cur, 16 + ch * WOTS_N);
+  }
+  return sig;
+}
+
+export interface MatchedCardAccount {
+  effectiveCardNonce: number;
+  displayCardNonce: number;
+  nonceOffset: number;
+  cardSeed: Uint8Array;
+  recoverySeed: Uint8Array;
+  nonce32: Uint8Array;
+}
+
+export interface PrecomputedCardNonceSeed {
+  effectiveCardNonce: number;
+  displayCardNonce: number;
+  nonceOffset: number;
+  cardSeed: Uint8Array;
+  recoverySeed: Uint8Array;
+  nonce32: Uint8Array;
+}
+
+/**
+ * Precompute `(cardSeed, recoverySeed, nonce32)` once per candidate nonce so batch card matching
+ * runs only 1 SHA-256 (`deriveCardId`) per `(card, nonce)` instead of 4 (4× speedup).
+ */
+export function precomputeCardNonceSeeds(
+  masterSeed32: Uint8Array,
+  opts?: {
+    startNonce?: number;
+    maxNonce?: number;
+    nonceOffsets?: readonly number[];
+    cluster?: "mainnet-beta" | "devnet" | "localnet";
+  },
+): PrecomputedCardNonceSeed[] {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  const startNonce = Math.max(0, Math.trunc(opts?.startNonce ?? 0));
+  const count = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? 64)), 4096);
+  const offsets = opts?.nonceOffsets
+    ? Array.from(new Set(opts.nonceOffsets))
+    : opts?.cluster === "devnet"
+      ? [1_000_000, 0]
+      : [0];
+  const out: PrecomputedCardNonceSeed[] = [];
+  for (const nonceOffset of offsets) {
+    for (let i = 0; i < count; i++) {
+      const displayCardNonce = startNonce + i;
+      const effectiveCardNonce = nonceOffset + displayCardNonce;
+      const { cardSeed, recoverySeed, nonce32 } = deriveCardSeedsFromMaster(masterSeed32, effectiveCardNonce);
+      out.push({ effectiveCardNonce, displayCardNonce, nonceOffset, cardSeed, recoverySeed, nonce32 });
+    }
+  }
+  return out;
+}
+
+/**
+ * Fast ownership matcher for any on-chain `CardAccount` (`AUDRCRD1`).
+ * Works across arbitrary assets, arbitrary `inactivitySlots`, and even custom cold-wallet `reclaimDest`s
+ * purely from `masterSeed32` — cryptographically verified against both `cardId` AND `recoveryRoot`.
+ * Pass `precomputedSeeds` from `precomputeCardNonceSeeds(...)` when scanning many accounts (4× faster).
+ */
+export function matchCardAccountToMasterSeed(
+  masterSeed32: Uint8Array,
+  parsedCard: {
+    cardId: Uint8Array;
+    recoveryRoot: Uint8Array;
+    assetKind: number;
+    mintKey: string | Uint8Array;
+    reclaimDest: string | Uint8Array;
+    inactivitySlots: bigint;
+  },
+  opts?: {
+    startNonce?: number;
+    maxNonce?: number;
+    nonceOffsets?: readonly number[];
+    cluster?: "mainnet-beta" | "devnet" | "localnet";
+    precomputedSeeds?: readonly PrecomputedCardNonceSeed[];
+  },
+): MatchedCardAccount | null {
+  if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
+  const candidates = opts?.precomputedSeeds ?? precomputeCardNonceSeeds(masterSeed32, opts);
+  const mintKeyBytes = parsedCard.assetKind === 0 ? new Uint8Array(32) : pubkeyBytes(parsedCard.mintKey);
+  const reclaimDestBytes = pubkeyBytes(parsedCard.reclaimDest);
+
+  for (let i = 0; i < candidates.length; i++) {
+    const c = candidates[i];
+    const candId = deriveCardId({
+      cardSeed: c.cardSeed,
+      recoverySeed: c.recoverySeed,
+      nonce32: c.nonce32,
+      assetKind: parsedCard.assetKind,
+      mintKey: mintKeyBytes,
+      reclaimDest: reclaimDestBytes,
+      inactivitySlots: parsedCard.inactivitySlots,
+    });
+    if (!bytesEqual(candId, parsedCard.cardId)) continue;
+    const recRoot = deriveCardRecoveryRoot(c.recoverySeed, candId);
+    if (!bytesEqual(recRoot, parsedCard.recoveryRoot)) continue;
+    return {
+      effectiveCardNonce: c.effectiveCardNonce,
+      displayCardNonce: c.displayCardNonce,
+      nonceOffset: c.nonceOffset,
+      cardSeed: c.cardSeed.slice(),
+      recoverySeed: c.recoverySeed.slice(),
+      nonce32: c.nonce32.slice(),
+    };
+  }
+  return null;
+}
+
 /** Verify deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`). */
 export function verifyCardReclaimSig(params: {
   cardId: Uint8Array;

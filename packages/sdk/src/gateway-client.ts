@@ -222,6 +222,45 @@ export interface GatewayOperationStatus {
   updatedAtMs: number;
 }
 
+export interface GatewayLedgerPagesRequest {
+  fromLeafPage?: number;
+  fromNfPage?: number;
+  fromMemoPage?: number;
+  fromCtPage?: number;
+  /** Optional snapshot pin returned by page 1 (`snapshotNextSeq`); Gateway returns 409 if pool advanced mid-pagination. */
+  snapshotNextSeq?: number;
+  /** Maximum pages returned per kind per request (`1..100`, default `50`). */
+  limit?: number;
+}
+
+export interface GatewayLedgerPagesResponse {
+  protocol: "audren-gateway/v1";
+  epoch: number;
+  programId: string;
+  cluster: "mainnet-beta" | "devnet" | "localnet";
+  snapshotNextSeq: number;
+  nextSeq: number;
+  nfCount: number;
+  leafPageCount: number;
+  nfPageCount: number;
+  memoPageCount: number;
+  ctPageCount: number;
+  poolBase64: string;
+  configBase64: string;
+  checkpointRingBase64: string | null;
+  leafPages: Array<{ pageId: number; dataBase64: string }>;
+  nfPages: Array<{ pageId: number; dataBase64: string }>;
+  memoPages: Array<{ pageId: number; dataBase64: string | null }>;
+  ctPages: Array<{ pageId: number; dataBase64: string | null }>;
+  hasMore: boolean;
+  nextCursor: {
+    fromLeafPage: number;
+    fromNfPage: number;
+    fromMemoPage: number;
+    fromCtPage: number;
+  };
+}
+
 export interface GatewayWitnessResponse {
   epoch: number;
   nextSeq: number;
@@ -286,6 +325,23 @@ export class AudrenGatewayClient {
 
   health(): Promise<GatewayHealth> {
     return this.req("GET", "/v1/health");
+  }
+
+  /**
+   * Optional public read-only paginated ledger pages (`GET /v1/ledger/pages`).
+   * Zero user keys or filters are ever sent; callers MUST verify returned bytes locally via
+   * `AudrenLedgerState.fromGmaVerified(...)` (or `syncLedgerFromGateway`).
+   */
+  ledgerPages(params?: GatewayLedgerPagesRequest): Promise<GatewayLedgerPagesResponse> {
+    const q = new URLSearchParams();
+    if (params?.fromLeafPage !== undefined) q.set("fromLeafPage", String(Math.max(0, Math.trunc(params.fromLeafPage))));
+    if (params?.fromNfPage !== undefined) q.set("fromNfPage", String(Math.max(0, Math.trunc(params.fromNfPage))));
+    if (params?.fromMemoPage !== undefined) q.set("fromMemoPage", String(Math.max(0, Math.trunc(params.fromMemoPage))));
+    if (params?.fromCtPage !== undefined) q.set("fromCtPage", String(Math.max(0, Math.trunc(params.fromCtPage))));
+    if (params?.snapshotNextSeq !== undefined) q.set("snapshotNextSeq", String(Math.max(0, Math.trunc(params.snapshotNextSeq))));
+    if (params?.limit !== undefined) q.set("limit", String(Math.min(100, Math.max(1, Math.trunc(params.limit)))));
+    const qs = q.toString();
+    return this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`);
   }
 
   async quote(body: GatewayQuoteRequest): Promise<GatewayQuoteResponse> {

@@ -392,10 +392,14 @@ export function DevelopersExperience() {
                 </p>
               </article>
               <article className={s.ledgerCell}>
-                <span className={s.cellIndex}>Integrator Docs, Capability Matrix &amp; AI Agents</span>
-                <h3>Guides, Costs, <code>llms.txt</code> &amp; Examples</h3>
+                <span className={s.cellIndex}>One-Call Recovery, Docs &amp; AI Agents</span>
+                <h3>Portfolio Discovery, <code>llms.txt</code> &amp; Examples</h3>
                 <p className={s.cellLead}>
-                  Read the{" "}
+                  Recover Vault balances, active Spending Cards (within the scanned nonce window), outbound Claim
+                  Links, open DeFi escrows (matched locally with zero nullifiers sent to RPC), and incoming Contact
+                  Channels from one 32-byte seed via <code>recoverWalletPortfolio</code> (plus per-recipient outgoing
+                  channel recovery via <code>recoverOutgoingContactChannel</code>, or raw Solana RPC with zero SDK). Read
+                  the{" "}
                   <a href={`${AUDREN.githubCore}/blob/main/docs/INTEGRATION_GUIDE.md`} target="_blank" rel="noreferrer">
                     Integrator Guide &amp; SDK Matrix
                   </a>{" "}
@@ -407,7 +411,7 @@ export function DevelopersExperience() {
                   <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer">
                     audren-xyz/examples
                   </a>{" "}
-                  for tested Rust, TypeScript (incl. zero-SDK &amp; custom CPI), Swift, and Kotlin apps.
+                  for tested Rust, TypeScript (incl. zero-SDK &amp; portfolio recovery), Swift, and Kotlin apps.
                 </p>
               </article>
             </div>

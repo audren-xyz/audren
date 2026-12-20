@@ -18,7 +18,7 @@
 - [Compare](https://audren.xyz/compare/): Side-by-side comparison of Public Solana, Centralized Exchanges, Classical Curve Privacy Pools, Multi-TX STARKs, and Audren.
 - [Developers & SDKs](https://audren.xyz/developers/): Quickstarts for TypeScript, Rust, Swift, Kotlin, `#![no_std]` Solana Program CPI, and raw zero-SDK Solana integration.
 - [Protocol Architecture](https://audren.xyz/architecture/): Complete technical specification, cryptographic posture matrix, all 16 account layouts, all 22 instructions (`0x01..=0x16`), and empirical LiteSVM compute profile.
-- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database Cloudflare Workers (`222.63 KiB`) or Node 22+ Gateways.
+- [Operate a Gateway](https://audren.xyz/gateways/): Interactive Policy Builder and 3-step deployment guide for independent zero-database Cloudflare Workers (`228.13 KiB`) or Node 22+ Gateways.
 - [FAQ](https://audren.xyz/faq/): Plain-language answers on costs, seed vs encrypted-backup recovery, post-quantum security, DeFi, Proof Permissions, pause rules, and Gateways.
 - [Privacy & Network Metadata](https://audren.xyz/privacy/): Transparent disclosure of browser storage, RPC/Gateway visibility across all execution modes, and hosted site telemetry.
 - [Terms & Artifact Register](https://audren.xyz/terms/): Apache-2.0 open-source license, pre-audit notice, and verified binary/WASM digests.
@@ -49,10 +49,10 @@
 
 ## Live Endpoints & Packages
 
-- [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
+- [Mainnet Reference Gateway (`audren-gateway/v1`)](https://gateway.audren.xyz/v1/info): Live Solana Mainnet zero-database relay & witness service (`GET /v1/info`, `GET /v1/health`, optional public `GET /v1/ledger/pages`, `POST /v1/quote`, `POST /v1/witness`, `POST /v1/relay/vault`, `POST /v1/relay/card`, `GET /v1/operations/:id`).
 - [Devnet Reference Gateway (`audren-gateway/v1`)](https://devnet-gateway.audren.xyz/v1/info): Live Solana Devnet reference relay & witness service.
-- [TypeScript SDK (`@audren-xyz/sdk@1.16.1`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` for shielded transfers (with user-set on-chain `validUntilSlot` proof expiry), direct RPC recovery, 3-tier viewing keys (`audfvk1…` / `audivk1…`), Contact Channels, cluster-scoped seed-recoverable Bearer Claim Links, Spending Cards, DeFi escrows, Multi-TX Selective Disclosure Bundles, and Proof Permissions.
-- [Gateway Core (`@audren-xyz/gateway-core@1.8.1`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, adaptive `4/8/12 kB` chunking, 2-stage resumable `SUITE_2IN_UNION` relay, fail-fast `validUntilSlot` expiry checking, `CheckpointRing` pinning, dynamic SPL & Token-2022 Vault+Card relay).
+- [TypeScript SDK (`@audren-xyz/sdk@1.17.0`)](https://www.npmjs.com/package/@audren-xyz/sdk): Optional ESM SDK exposing `.`, `/prover`, `/idl`, and `/worker` for one-call seed-only portfolio recovery (`recoverWalletPortfolio`: Vault + active Spending Cards + Claim Links + open DeFi escrows + Contact Channels), shielded transfers (with user-set on-chain `validUntilSlot` proof expiry), direct RPC recovery, 3-tier viewing keys (`audfvk1…` / `audivk1…`), seed-recoverable Contact Channels, cluster-scoped Bearer Claim Links, Spending Cards, DeFi escrows, Multi-TX Selective Disclosure Bundles, and Proof Permissions.
+- [Gateway Core (`@audren-xyz/gateway-core@1.9.0`)](https://www.npmjs.com/package/@audren-xyz/gateway-core): Runtime-agnostic Fetch-API Gateway engine for Cloudflare Workers & Node 22+ (zero pre-funded buffer lockup, optional paginated public `GET /v1/ledger/pages`, adaptive `4/8/12 kB` chunking, 2-stage resumable `SUITE_2IN_UNION` relay, fail-fast `validUntilSlot` expiry checking, `CheckpointRing` pinning, dynamic SPL & Token-2022 Vault+Card relay).
 - [Gateway Conformance CLI (`@audren-xyz/gateway-conformance@1.4.2`)](https://www.npmjs.com/package/@audren-xyz/gateway-conformance): Black-box HTTP conformance test runner for any `audren-gateway/v1` deployment.
 
 ## Source Repositories

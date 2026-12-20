@@ -1020,6 +1020,11 @@ export class AudrenLedgerState {
       }
     }
 
+    if (params.memoPages.length !== config.activeMemoPage + 1) {
+      throw new Error(
+        `Incomplete CompactMemoPage sequence: got ${params.memoPages.length}, expected ${config.activeMemoPage + 1}`,
+      );
+    }
     const memos: CompactMemoEntry[] = [];
     for (let pid = 0; pid < params.memoPages.length; pid++) {
       const d = params.memoPages[pid];
@@ -1047,6 +1052,11 @@ export class AudrenLedgerState {
       }
     }
 
+    if (params.ctPages.length !== config.activeCtPage + 1) {
+      throw new Error(
+        `Incomplete CiphertextPage sequence: got ${params.ctPages.length}, expected ${config.activeCtPage + 1}`,
+      );
+    }
     const mails: CiphertextMailEntry[] = [];
     for (let pid = 0; pid < params.ctPages.length; pid++) {
       const d = params.ctPages[pid];

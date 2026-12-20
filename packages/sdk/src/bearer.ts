@@ -8,12 +8,17 @@
  * Matches `crates/audren-client/src/lib.rs::derive_bearer_note_keys` byte-for-byte.
  */
 
+import { hkdfSha256 } from "./aead.js";
 import { decodeBearerLink, encodeBearerLink } from "./address.js";
-import { DEFAULT_PROGRAM_ID } from "./constants.js";
+import { DEFAULT_PROGRAM_ID, MEMO_FLAG, SELF_BACKUP_LEN, VIEW_TAG_LEN } from "./constants.js";
 import { base58Decode, bytesToHex, deriveAssetId, digestFromSeed, sha256Slices, utf8 } from "./pda.js";
 import { assetIdToBytes, type AssetIdKb, type DigestKb } from "./poseidon2.js";
 import { AudrenWallet, type AudrenLedgerState, type ImtClient, type RecoveredNote } from "./trees.js";
 import { sealSelfBackupDeterministic, sealSelfBackupRandom } from "./xwing.js";
+
+const SELF_BACKUP_HKDF_INFO = utf8("AUDREN-SELF|");
+const BEARER_ID_TAG = utf8("AUDR-BEARER-ID|");
+const SELF_BK_TAG = utf8("AUDR-SELF-BK|");
 
 export const DOM_BEARER_SENDER_SEED = "AUDR-BEARER-SENDER-V2|";
 
@@ -102,7 +107,8 @@ export function createSenderBearerClaimLink(
   return { ...createBearerClaimLink(mint, seed), linkIndex: idx };
 }
 
-/** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links using BIP-44 gap scanning,
+/** Cold-scans `AudrenLedgerState` for outbound seed-derived Bearer Claim Links funded via zero-KEM
+ * `55 B` `SelfBackup` memos (`DEPOSIT_SB`, `SPEND_CHG_SB`, `CONTACT_CH`) using BIP-44 gap scanning,
  * scoped to `(programId, cluster, ledger.epoch)`.
  * Claimed links reset the gap counter so later unclaimed links are always found, and `truncated`
  * reports whether `maxScan` was reached before encountering `gapLimit` empty slots. */
@@ -136,9 +142,36 @@ export function scanSenderBearerLinks(
     (Array.isArray(ledger.spentNullifiers)
       ? new Set(ledger.spentNullifiers.map((nf) => bytesToHex(nf)))
       : new Set<string>());
+  // Pre-filter candidate SelfBackup memos once so empty gap slots run 0 ML-KEM-768 keygens and 0 Poseidon2 hashes!
+  const candidateMemos = ledger.memos.filter(
+    (m) =>
+      m.globalPos < ledger.leaves.length &&
+      m.viewTag.length === VIEW_TAG_LEN &&
+      m.payload.length === SELF_BACKUP_LEN &&
+      (m.flags === MEMO_FLAG.DEPOSIT_SB || m.flags === MEMO_FLAG.SPEND_CHG_SB || m.flags === MEMO_FLAG.CONTACT_CH),
+  );
   for (let off = 0; off < maxScan; off++) {
     const linkIndex = start + BigInt(off);
     const bearerSeed = deriveSenderBearerSeed(masterSeed32, linkIndex, scope);
+    const idSeed = sha256Slices(BEARER_ID_TAG, bearerSeed);
+    const selfBackupKey = sha256Slices(SELF_BK_TAG, idSeed);
+    let viewTagHit = false;
+    for (let mi = 0; mi < candidateMemos.length; mi++) {
+      const m = candidateMemos[mi];
+      const okm = hkdfSha256(selfBackupKey, m.payload.subarray(0, 12), SELF_BACKUP_HKDF_INFO, 67);
+      if (m.viewTag[0] === okm[64] && m.viewTag[1] === okm[65] && m.viewTag[2] === okm[66]) {
+        viewTagHit = true;
+        break;
+      }
+    }
+    if (!viewTagHit) {
+      gap += 1;
+      if (gap >= gapLimit) {
+        hitGap = true;
+        break;
+      }
+      continue;
+    }
     const { wallet } = deriveBearerNoteKeys(bearerSeed);
     const { notes: allNotes, unspent: unspentNotes } = wallet.recoverFromLedger(ledger, { spentNullifiers: spent });
     if (allNotes.length === 0) {

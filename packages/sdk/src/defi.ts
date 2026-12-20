@@ -7,7 +7,7 @@
  * - `0x12 CardSwap` (1-TX Everyday WOTS+ Spending Card swap)
  */
 
-import { JUPITER_CPI_EXCLUDED_DEXES } from "./constants.js";
+import { JUPITER_CPI_EXCLUDED_DEXES, SPL_TOKEN_PROGRAM_ID } from "./constants.js";
 import { escrowAuthPda, type PdaResult } from "./pda.js";
 import { base64ToBytes, type AccountMeta } from "./solana-tx.js";
 
@@ -119,6 +119,14 @@ export class AudrenSwapRouter {
       fetch?: typeof fetch;
       maxAccounts?: number;
       outFeeAtomic?: bigint;
+      /**
+       * Optional token program IDs (`SPL_TOKEN_PROGRAM_ID` vs `TOKEN_2022_PROGRAM_ID`).
+       * When BOTH are classic `SPL_TOKEN_PROGRAM_ID`, `useSharedAccounts` automatically defaults to `true`
+       * (multi-hop swaps with zero intermediate escrow ATA rent); otherwise defaults safely to `false`.
+       */
+      inputTokenProgram?: string;
+      outputTokenProgram?: string;
+      useSharedAccounts?: boolean;
     },
   ): Promise<
     SwapRoutePlan & {
@@ -139,7 +147,7 @@ export class AudrenSwapRouter {
       amount: params.amount.toString(),
       slippageBps: String(params.slippageBps),
       onlyDirectRoutes: "false",
-      maxAccounts: String(params.maxAccounts ?? 48),
+      maxAccounts: String(params.maxAccounts ?? 28),
     });
     if (excl.length > 0) q.set("excludeDexes", excl.join(","));
 
@@ -158,6 +166,13 @@ export class AudrenSwapRouter {
       ? BigInt(quoteResponse.otherAmountThreshold)
       : AudrenSwapRouter.applySlippage(quotedOutAmount, params.slippageBps);
 
+    const effectiveSharedAccounts =
+      params.useSharedAccounts ??
+      Boolean(
+        params.inputTokenProgram === SPL_TOKEN_PROGRAM_ID &&
+          params.outputTokenProgram === SPL_TOKEN_PROGRAM_ID,
+      );
+
     const sResp = await fetchImpl(swapUrl, {
       method: "POST",
       headers,
@@ -165,7 +180,7 @@ export class AudrenSwapRouter {
         quoteResponse,
         userPublicKey: params.userAuthority,
         wrapAndUnwrapSol: false,
-        useSharedAccounts: false,
+        useSharedAccounts: effectiveSharedAccounts,
         dynamicComputeUnitLimit: false,
       }),
     });

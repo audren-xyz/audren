@@ -250,4 +250,59 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert!(!inflation_b.ok && inflation_b.failed_index == Some(1), "Same commitment cloned across epochs MUST be rejected");
     let dup_b = audren_verify_selective_disclosure_bundle("Dup Audit".into(), vec![rcpt0.clone(), rcpt0], Some(0), Some(vec![cm0])).unwrap();
     assert!(!dup_b.ok && dup_b.failed_index == Some(1));
+
+    // Verify new mobile portfolio recovery exports: fast card matcher + fast cold reclaim + DeFi ticket candidates
+    let card_reclaim_dest = v["spending_card"]["reclaim_dest"].as_str().unwrap().to_string();
+    let card_cder = audren_card_derive(
+        v["program_id"].as_str().unwrap().into(),
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        0,
+        1,
+        bs58::decode("So11111111111111111111111111111111111111112").into_vec().unwrap(),
+        card_reclaim_dest.clone(),
+        200,
+    ).unwrap();
+    let mut raw_card = vec![0u8; 288];
+    raw_card[0..8].copy_from_slice(b"AUDRCRD1");
+    raw_card[8..40].copy_from_slice(&card_cder.card_id);
+    raw_card[40..72].copy_from_slice(&card_cder.wots_root);
+    raw_card[72] = 1;
+    raw_card[73] = 9;
+    raw_card[80..112].copy_from_slice(&bs58::decode("So11111111111111111111111111111111111111112").into_vec().unwrap());
+    raw_card[144..176].copy_from_slice(&card_cder.recovery_root);
+    raw_card[176..208].copy_from_slice(&bs58::decode(&card_reclaim_dest).into_vec().unwrap());
+    raw_card[208..216].copy_from_slice(&200u64.to_le_bytes());
+    raw_card[224..256].copy_from_slice(&bs58::decode(&card_cder.card_ata).into_vec().unwrap());
+    raw_card[256..288].copy_from_slice(&card_cder.config_hash);
+    let matched = audren_match_card_account(
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        raw_card,
+        "mainnet-beta".into(),
+        8,
+        None,
+    )
+    .unwrap()
+    .expect("must match alice card");
+    assert_eq!(matched.display_card_nonce, 0);
+    assert_eq!(matched.remaining_taps, 1024);
+    let fast_sig = audren_card_sign_cold_reclaim_fast(
+        matched.recovery_seed,
+        matched.card_id,
+        card_cder.card_pda.clone(),
+        card_reclaim_dest.clone(),
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&fast_sig), v["spending_card"]["reclaim_sig_576_hex"].as_str().unwrap());
+
+    let tkt_cands = audren_derive_defi_ticket_candidates(
+        v["program_id"].as_str().unwrap().into(),
+        0,
+        vec![vec![0xAAu8; 32], vec![0xAAu8; 32]],
+    )
+    .unwrap();
+    assert_eq!(tkt_cands.len(), 1);
+    assert_eq!(
+        tkt_cands[0].ticket_pda,
+        audren_pda_defi_ticket(v["program_id"].as_str().unwrap().into(), 0, vec![0xAAu8; 32]).unwrap().address
+    );
 }

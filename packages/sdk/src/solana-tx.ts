@@ -1187,6 +1187,33 @@ export class SolanaRpcClient {
     return out;
   }
 
+  /** Generic `getProgramAccounts` query returning raw `base64`-decoded account data + lamports + owner. */
+  async getProgramAccounts(
+    programId: string,
+    opts?: {
+      filters?: Array<{ dataSize: number } | { memcmp: { offset: number; bytes: string } }>;
+      commitment?: "processed" | "confirmed" | "finalized";
+    },
+  ): Promise<Array<{ pubkey: string; lamports: bigint; owner: string; executable: boolean; data: Uint8Array }>> {
+    const r = await this.call<
+      Array<{ pubkey: string; account: { lamports: number; owner: string; executable: boolean; data: [string, string] } }>
+    >("getProgramAccounts", [
+      programId,
+      {
+        encoding: "base64",
+        commitment: opts?.commitment ?? "confirmed",
+        ...(opts?.filters && opts.filters.length > 0 ? { filters: opts.filters } : {}),
+      },
+    ]);
+    return (r ?? []).map((item) => ({
+      pubkey: item.pubkey,
+      lamports: BigInt(item.account.lamports),
+      owner: item.account.owner,
+      executable: item.account.executable,
+      data: base64ToBytes(item.account.data[0]),
+    }));
+  }
+
   /** Reads all SPL or Token-2022 accounts owned by `owner` using raw base64 layout (works on every standard Solana RPC!). */
   async getTokenAccountsByOwner(
     owner: string,

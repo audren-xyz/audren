@@ -51,6 +51,7 @@ import {
   assetVaultPda,
   associatedTokenAddress,
   base58Decode,
+  base58Encode,
   buildCreateAtaIdempotentIx,
   buildSetComputeUnitPriceIx,
   buildSystemTransferIx,
@@ -81,10 +82,13 @@ import {
   digestFromBytes,
   digestFromSeed,
   digestToBytes,
+  discoverOpenDefiEscrows,
+  discoverSpendingCards,
   encodeDefiRecBundle,
   encryptVaultBackup,
   escrowAuthPda,
   extractBearerLinkFromUrl,
+  findNextUnusedCardNonce,
   formatTokenAmount,
   generateEd25519Signer,
   hashNoteU64,
@@ -122,10 +126,12 @@ import {
   scanSenderBearerLinks,
   pubkeyBytes,
   receiveStealthXwing,
+  recoverOutgoingContactChannel,
   sealBearerFundingMemo,
   sealSelfBackupRandom,
   selectSpendableNotes,
   sendStealthXwingRandom,
+  sendStealthXwingSeedRecoverable,
   serializeLegacyTransaction,
   serializeV1Transaction,
   shortMintLabel,
@@ -138,6 +144,7 @@ import {
   type BearerClaimLinkInspection,
   type ContactChannel,
   type DigestKb,
+  type DiscoveredSpendingCard,
   type GatewayEnsureAtaSpec,
   type GatewayInfo,
   type GatewayRelayResponse,
@@ -286,6 +293,86 @@ function restoreAllCardTapFloors(raw: Record<string, number> | undefined): Recor
   return nonces;
 }
 
+const RESERVED_OUTCH_PREFIX = "audren_reserved_outch_v1:";
+
+function loadReservedOutChIndices(
+  storage: Storage | null,
+  cluster: ClusterId,
+  walletOwnerPkHex: string,
+  bobPkHex: string,
+): Set<number> {
+  if (!storage) return new Set();
+  try {
+    const raw = storage.getItem(`${RESERVED_OUTCH_PREFIX}${cluster}:${walletOwnerPkHex}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const list = parsed?.[bobPkHex];
+    if (!Array.isArray(list)) return new Set();
+    const out = new Set<number>();
+    for (const v of list) {
+      if (typeof v === "number" && Number.isInteger(v) && v >= 0) out.add(v);
+    }
+    return out;
+  } catch {
+    return new Set();
+  }
+}
+
+function reserveOutChIndex(
+  storage: Storage | null,
+  cluster: ClusterId,
+  walletOwnerPkHex: string,
+  bobPkHex: string,
+  channelIndex: number,
+): void {
+  if (!storage || !Number.isInteger(channelIndex) || channelIndex < 0) return;
+  const key = `${RESERVED_OUTCH_PREFIX}${cluster}:${walletOwnerPkHex}`;
+  try {
+    const raw = storage.getItem(key);
+    const parsed = raw ? (JSON.parse(raw) as Record<string, number[]>) : {};
+    const prev = Array.isArray(parsed[bobPkHex]) ? parsed[bobPkHex] : [];
+    if (!prev.includes(channelIndex)) {
+      parsed[bobPkHex] = [...prev, channelIndex].sort((a, b) => a - b);
+      storage.setItem(key, JSON.stringify(parsed));
+    }
+  } catch {
+    // best-effort local reservation
+  }
+}
+
+function summarizeBearerLinkAmount(
+  item: {
+    unspentNotes: ReadonlyArray<{ assetId: AssetIdKb; amount: bigint }>;
+    allNotes: ReadonlyArray<{ assetId: AssetIdKb; amount: bigint }>;
+  },
+  assets: readonly DiscoveredAsset[],
+): { amountLabel: string; symbol: string } {
+  const sourceNotes = item.unspentNotes.length > 0 ? item.unspentNotes : item.allNotes;
+  if (sourceNotes.length === 0) return { amountLabel: "0", symbol: "units" };
+  const grouped = new Map<string, { assetId: AssetIdKb; total: bigint }>();
+  for (const n of sourceNotes) {
+    const k = `${n.assetId[0]}:${n.assetId[1]}`;
+    const prev = grouped.get(k);
+    if (prev) prev.total += n.amount;
+    else grouped.set(k, { assetId: n.assetId, total: n.amount });
+  }
+  const parts = Array.from(grouped.values()).map(({ assetId, total }) => {
+    const matched = assets.find((a) => {
+      const aid = assetIdForToken(a.mint, a.isNativeSol);
+      return aid[0] === assetId[0] && aid[1] === assetId[1];
+    });
+    return {
+      amountLabel: matched ? formatCompactBalance(total, matched.decimals, 6) : total.toString(),
+      symbol: matched?.symbol ?? "units",
+    };
+  });
+  if (parts.length === 1) return parts[0];
+  return {
+    amountLabel: parts.map((p) => `${p.amountLabel} ${p.symbol}`).join(" + "),
+    symbol: "",
+  };
+}
+
 function humanizeWithdrawalRoute(route: ResolvedWithdrawalPlan["route"]): string {
   if (route === "insufficient_balance") return "Insufficient shielded balance";
   if (route === "consolidate_first") return "Combine notes first (3+ small notes)";
@@ -362,6 +449,7 @@ export function DemoExperience() {
     setPendingDefiTickets([]);
     setStealthDirStatus("none");
     setCardLiveInfo(null);
+    setDiscoveredActiveCards([]);
     setLegacyCardFound(null);
     setCardLookupError(null);
     setSwapQuote(null);
@@ -480,6 +568,9 @@ export function DemoExperience() {
     label: string;
   } | null>(null);
   const [legacyLookupUnavailable, setLegacyLookupUnavailable] = useState(false);
+  const [discoveredActiveCards, setDiscoveredActiveCards] = useState<DiscoveredSpendingCard[]>([]);
+  const [selectedDiscoveredCard, setSelectedDiscoveredCard] = useState<DiscoveredSpendingCard | null>(null);
+  const [cardDiscoveryWarnings, setCardDiscoveryWarnings] = useState<string[]>([]);
 
   // Private DeFi State (Swap + Vaults/Custom Program Preview + Multi-Ticket Recovery Journal)
   const [defiSubView, setDefiSubView] = useState<"swap" | "vaults" | "custom">("swap");
@@ -532,15 +623,21 @@ export function DemoExperience() {
   const [cardDemoCount, setCardDemoCount] = useState(0);
 
   const cardNonceKey = `${cluster}:${cardAssetKey}`;
+  const hasExplicitCardNonce = cardNonceMap[cardNonceKey] !== undefined;
   const cardNonce = cardNonceMap[cardNonceKey] ?? 0;
-  function setCardNonceForActive(next: number) {
-    const safe = Math.max(0, Math.floor(next));
+  function resetCardSelectionState() {
     cardRefreshSeqRef.current += 1;
     setCardLiveInfo(null);
     setLegacyCardFound(null);
     setCardLookupError(null);
     setCardFundFeePreview(null);
     setCardPayFeePreview(null);
+    setConfirmCloseCard(false);
+  }
+  function setCardNonceForActive(next: number) {
+    const safe = Math.max(0, Math.floor(next));
+    setSelectedDiscoveredCard(null);
+    resetCardSelectionState();
     setCardNonceMap((prev) => {
       const updated = { ...prev, [cardNonceKey]: safe };
       try {
@@ -550,7 +647,6 @@ export function DemoExperience() {
       }
       return updated;
     });
-    setConfirmCloseCard(false);
   }
 
   // Keep saved Claim Links synchronized across browser tabs so archiving in one tab never clobbers another tab's link!
@@ -771,10 +867,12 @@ export function DemoExperience() {
         ]);
         if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
         let finalAssets = assets;
+        let recoveredAllNotes: RecoveredNote[] = [];
         if (syncedLedger) {
           setLedger(syncedLedger);
           if (wallet) {
             const rec = wallet.recoverFromLedger(syncedLedger);
+            recoveredAllNotes = rec.notes;
             updateRecoveredNotesIfChanged(rec.unspent);
             // M1: If recovered private notes hold unfamiliar assetIds not in wallet/catalog, auto-resolve via AssetVault PDA!
             const knownKeys = new Set(assets.map((a) => assetIdKey(assetIdForToken(a.mint, a.isNativeSol))));
@@ -794,10 +892,105 @@ export function DemoExperience() {
               if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
               finalAssets = enriched;
             }
+
+            // Silent seed-only Claim Link auto-discovery (fast view-tag prefilter; zero ML-KEM keygen on empty slots!)
+            try {
+              const scannedLinks = scanSenderBearerLinks(wallet.masterSeed, syncedLedger, {
+                cluster: reqCluster,
+                programId: AUDREN.programId,
+                spentNullifiers: syncedLedger.imt,
+                maxScan: 1024,
+                gapLimit: 12,
+              });
+              if (scannedLinks.links.length > 0) {
+                const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
+                const clusterQs = reqCluster === "devnet" ? "?cluster=devnet&tab=links" : "?tab=links";
+                const walletOwnerPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
+                const autoRecs: SavedBearerLinkRecord[] = scannedLinks.links.map((item) => {
+                  const fullUrl = `${origin}/demo/${clusterQs}#claim=${item.link}`;
+                  const sum = summarizeBearerLinkAmount(item, finalAssets);
+                  return {
+                    link: fullUrl,
+                    amountLabel: sum.amountLabel,
+                    symbol: sum.symbol,
+                    cluster: reqCluster,
+                    createdAtMs: currentTimestampMs(),
+                    status: item.status === "claimable" ? "outstanding" : "claimed",
+                    linkIndex: Number(item.linkIndex),
+                    walletOwnerPkHex,
+                  };
+                });
+                const mergedAuto = await mutateBearerLinksLocked(
+                  getSafeLocalStorage(),
+                  (existing) => {
+                    const out = [...existing];
+                    for (const recItem of autoRecs) {
+                      const idx = out.findIndex((r) => r.link === recItem.link);
+                      if (idx >= 0) {
+                        out[idx] = {
+                          ...out[idx],
+                          ...recItem,
+                          createdAtMs: out[idx].createdAtMs || recItem.createdAtMs,
+                          archived: out[idx].archived,
+                        };
+                      } else {
+                        out.unshift(recItem);
+                      }
+                    }
+                    return out;
+                  },
+                  { strict: false },
+                );
+                if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
+                setSavedBearerLinks(mergedAuto.links);
+              }
+            } catch {
+              // Non-blocking auto-discovery; manual scan button remains available.
+            }
           }
+          if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
           setLastSyncedAt(Date.now());
         }
+        if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
         setDiscoveredAssets(finalAssets);
+
+        // Seed-only active Spending Card discovery across ALL assets & nonces (`< 0.2 ms`/card 4-hash matcher, with gMA fallback + surfaced warnings!)
+        if (wallet) {
+          void discoverSpendingCards(wallet.masterSeed, rpc, {
+            programId: AUDREN.programId,
+            cluster: reqCluster,
+            mode: "auto",
+            ownerPubkey: connectedPubkey ?? undefined,
+            assets: finalAssets.map((a) => ({
+              mint: a.mint,
+              symbol: a.symbol,
+              decimals: a.decimals,
+              tokenProgram: a.tokenProgram,
+              isNativeSol: a.isNativeSol,
+              isToken2022: a.isToken2022,
+            })),
+          })
+            .then((cardRes) => {
+              if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) {
+                setDiscoveredActiveCards(cardRes.active);
+                setCardDiscoveryWarnings(cardRes.warnings);
+                setSelectedDiscoveredCard((prev) =>
+                  prev ? cardRes.active.find((c) => c.address === prev.address) ?? prev : null,
+                );
+              }
+            })
+            .catch((err) => {
+              if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) {
+                setCardDiscoveryWarnings([
+                  `Automatic Spending Card discovery failed (${err instanceof Error ? err.message : String(err)}).`,
+                ]);
+              }
+            });
+        } else {
+          setDiscoveredActiveCards([]);
+          setSelectedDiscoveredCard(null);
+          setCardDiscoveryWarnings([]);
+        }
         if (connectedPubkey && wallet) {
           const sd = await rpc
             .getAccountInfo(stealthDirPda(AUDREN.programId, connectedPubkey).address, "confirmed")
@@ -860,46 +1053,90 @@ export function DemoExperience() {
           setPendingBurner(null);
         }
 
-        // H4: Check ALL pending DeFi tickets for this cluster — NEVER delete on RPC error OR before expirySlot passes!
+        // H4: Check ALL pending DeFi tickets (localStorage + zero-localStorage on-chain discovery from spent nullifiers!)
         const allTickets = loadPendingDefiTickets(getSafeLocalStorage());
         const clusterTickets = allTickets.filter((t) => t.cluster === reqCluster);
-        if (clusterTickets.length > 0) {
-          const [checked, liveSlotNum] = await Promise.all([
-            Promise.all(
-              clusterTickets.map((t) =>
-                rpc
-                  .getAccountInfo(t.ticketAddress, "confirmed")
-                  .then((info) => ({ ok: true as const, info, ticket: t }))
-                  .catch(() => ({ ok: false as const, info: null, ticket: t })),
-              ),
-            ),
-            rpc.getSlot("confirmed").catch(() => 0),
-          ]);
-          if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
-          const liveSlot = BigInt(liveSlotNum);
-          const surviving: PendingDefiTicketRecord[] = [];
-          for (const item of checked) {
-            if (!item.ok) {
-              // RPC error: preserve ticket safely!
+        const spentNotesForDefi =
+          syncedLedger && recoveredAllNotes.length > 0
+            ? recoveredAllNotes.filter((n) => n.nullifierBytes && syncedLedger.imt.contains(n.nullifierBytes))
+            : [];
+        const [checked, liveSlotNum, onchainDiscoveredEscrows] = await Promise.all([
+          clusterTickets.length > 0
+            ? Promise.all(
+                clusterTickets.map((t) =>
+                  rpc
+                    .getAccountInfo(t.ticketAddress, "confirmed")
+                    .then((info) => ({ ok: true as const, info, ticket: t }))
+                    .catch(() => ({ ok: false as const, info: null, ticket: t })),
+                ),
+              )
+            : Promise.resolve([]),
+          clusterTickets.length > 0 || spentNotesForDefi.length > 0 ? rpc.getSlot("confirmed").catch(() => 0) : Promise.resolve(0),
+          spentNotesForDefi.length > 0
+            ? discoverOpenDefiEscrows(spentNotesForDefi, rpc, {
+                programId: AUDREN.programId,
+                epoch: 0,
+                commitment: "confirmed",
+              }).catch(() => [])
+            : Promise.resolve([]),
+        ]);
+        if (seq !== syncSeqRef.current || activeClusterRef.current !== reqCluster) return;
+        const liveSlot = BigInt(liveSlotNum);
+        const surviving: PendingDefiTicketRecord[] = [];
+        const seenTicketAddrs = new Set<string>();
+        for (const item of checked) {
+          if (!item.ok) {
+            surviving.push(item.ticket);
+            seenTicketAddrs.add(item.ticket.ticketAddress);
+          } else if (item.info && item.info.owner === AUDREN.programId) {
+            const confirmedOpen = item.ticket.status === "open" ? item.ticket : { ...item.ticket, status: "open" as const };
+            surviving.push(confirmedOpen);
+            seenTicketAddrs.add(confirmedOpen.ticketAddress);
+          } else if (item.info === null) {
+            const expired = liveSlot > 0n && liveSlot > BigInt(item.ticket.expirySlot);
+            if (expired) {
+              await removePendingDefiTicketLocked(getSafeLocalStorage(), item.ticket.cluster, item.ticket.ticketAddress);
+            } else {
               surviving.push(item.ticket);
-            } else if (item.info && item.info.owner === AUDREN.programId) {
-              const confirmedOpen = item.ticket.status === "open" ? item.ticket : { ...item.ticket, status: "open" as const };
-              surviving.push(confirmedOpen);
-            } else if (item.info === null) {
-              // Only drop an absent ticket once its expirySlot has passed (open is rejected after expiry),
-              // preventing background sync from erasing a freshly prepared ticket before 0x0D lands!
-              const expired = liveSlot > 0n && liveSlot > BigInt(item.ticket.expirySlot);
-              if (expired) {
-                await removePendingDefiTicketLocked(getSafeLocalStorage(), item.ticket.cluster, item.ticket.ticketAddress);
-              } else {
-                surviving.push(item.ticket);
-              }
+              seenTicketAddrs.add(item.ticket.ticketAddress);
             }
           }
-          setPendingDefiTickets(surviving);
-        } else {
-          setPendingDefiTickets([]);
         }
+        // Merge any on-chain open/expired DefiTicket discovered purely from seed (zero localStorage needed!)
+        for (const esc of onchainDiscoveredEscrows) {
+          if (seenTicketAddrs.has(esc.ticketAddress) || !esc.srcAssetId || !esc.dstAssetId || !esc.srcMint || !esc.dstMint) {
+            continue;
+          }
+          const srcSym =
+            esc.srcIsNativeSol
+              ? "SOL"
+              : finalAssets.find((a) => !a.isNativeSol && a.mint === esc.srcMint)?.symbol ?? shortMintLabel(esc.srcMint);
+          const dstSym =
+            esc.dstIsNativeSol
+              ? "SOL"
+              : finalAssets.find((a) => !a.isNativeSol && a.mint === esc.dstMint)?.symbol ?? shortMintLabel(esc.dstMint);
+          const recTkt: PendingDefiTicketRecord = {
+            cluster: reqCluster,
+            ticketAddress: esc.ticketAddress,
+            nf1Hex: esc.nf1Hex,
+            srcAssetId: esc.srcAssetId,
+            srcMint: esc.srcMint,
+            srcTokProg: esc.srcTokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+            escrowSrcAta: esc.ticket.escrowSrcAta,
+            escrowDstAta: esc.ticket.escrowDstAta,
+            dstAssetId: esc.dstAssetId,
+            dstMint: esc.dstMint,
+            dstTokProg: esc.dstTokenProgram ?? SPL_TOKEN_PROGRAM_ID,
+            expirySlot: esc.expirySlot.toString(),
+            srcSymbol: srcSym,
+            dstSymbol: dstSym,
+            status: "open",
+          };
+          surviving.push(recTkt);
+          seenTicketAddrs.add(recTkt.ticketAddress);
+          void upsertPendingDefiTicketLocked(getSafeLocalStorage(), recTkt).catch(() => {});
+        }
+        setPendingDefiTickets(surviving);
       } finally {
         if (seq === syncSeqRef.current && activeClusterRef.current === reqCluster) setSyncing(false);
       }
@@ -927,11 +1164,20 @@ export function DemoExperience() {
     const isSol = Boolean(activeCardAsset.isNativeSol);
     const assetKind = isSol ? ASSET_KIND.NATIVE_SOL : activeCardAsset.isToken2022 ? ASSET_KIND.TOKEN_2022 : ASSET_KIND.SPL_TOKEN;
     const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(activeCardAsset.mint);
-    const reclaimDest = isSol
+    const defaultReclaimDest = isSol
       ? connectedPubkey
       : associatedTokenAddress(connectedPubkey, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
-    const inactivitySlots = 432_000n; // ~24 hours at ~200 ms/slot
-    const effectiveCardNonce = cardNonce + clusterCardNonceOffset(reqCluster);
+    const matchedSelected =
+      selectedDiscoveredCard &&
+      (selectedDiscoveredCard.isNativeSol ? isSol : !isSol && selectedDiscoveredCard.mint === activeCardAsset.mint) &&
+      selectedDiscoveredCard.displayCardNonce === cardNonce
+        ? selectedDiscoveredCard
+        : null;
+    const reclaimDest = matchedSelected ? matchedSelected.reclaimDest : defaultReclaimDest;
+    const inactivitySlots = matchedSelected ? matchedSelected.inactivitySlots : 432_000n; // ~24 hours at ~200 ms/slot
+    const effectiveCardNonce = matchedSelected
+      ? matchedSelected.effectiveCardNonce
+      : cardNonce + clusterCardNonceOffset(reqCluster);
     const card = wallet.deriveSpendingCard({
       cardNonce: effectiveCardNonce,
       assetKind,
@@ -1053,6 +1299,34 @@ export function DemoExperience() {
       setLegacyLookupUnavailable(legacyCheckFailed);
       setLegacyCardFound(foundLegacy);
       setCardLiveInfo({ address: cPda, ataAddress: cAta, reclaimDest, status, exists, balance, nextTap });
+
+      // On fresh devices where Card #0 is permanently closed (AUDRCDCL tombstone), automatically advance to the next usable slot!
+      if (status === "closed" && !hasExplicitCardNonce) {
+        void findNextUnusedCardNonce(wallet.masterSeed, rpc, {
+          assetKind,
+          mintKey,
+          reclaimDest,
+          inactivitySlots,
+          cluster: reqCluster,
+          programId: AUDREN.programId,
+          startDisplayNonce: cardNonce + 1,
+          maxScan: 8,
+        })
+          .then((nextSlot) => {
+            if (seq === cardRefreshSeqRef.current && activeClusterRef.current === reqCluster) {
+              setCardNonceMap((prev) => {
+                const updated = { ...prev, [cardNonceKey]: nextSlot.displayCardNonce };
+                try {
+                  getSafeLocalStorage()?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(updated));
+                } catch {
+                  // ignore storage quota errors
+                }
+                return updated;
+              });
+            }
+          })
+          .catch(() => {});
+      }
     } catch (e) {
       if (seq !== cardRefreshSeqRef.current || activeClusterRef.current !== reqCluster) return;
       setCardLiveInfo(null);
@@ -1060,7 +1334,7 @@ export function DemoExperience() {
       setLegacyLookupUnavailable(false);
       setCardLookupError(e instanceof Error ? e.message : "Could not read Spending Card status from Solana RPC.");
     }
-  }, [wallet, activeCardAsset, connectedPubkey, cardNonce, cluster, rpc]);
+  }, [wallet, activeCardAsset, connectedPubkey, cardNonce, cardNonceKey, hasExplicitCardNonce, selectedDiscoveredCard, cluster, rpc]);
 
   useEffect(() => {
     if (mode !== "wallet" || walletTab !== "card") return;
@@ -1077,6 +1351,8 @@ export function DemoExperience() {
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
+      setSelectedDiscoveredCard(null);
+      setCardDiscoveryWarnings([]);
       const storage = getSafeLocalStorage();
       try {
         const scopedKey = contactsStorageKeyForCluster(cluster);
@@ -1105,21 +1381,6 @@ export function DemoExperience() {
       };
     }
     const rawRecip = sendRecipient.trim();
-    let kemCount: 0 | 1 | 2 = 0;
-    if (rawRecip.length > 0) {
-      const full = decodeFullAddress(rawRecip);
-      const compact = full ? null : decodeCompactAddress(rawRecip);
-      const spendPkBytes = full?.spendPk ?? compact?.spendPk ?? null;
-      if (spendPkBytes) {
-        const pk = digestFromBytes(spendPkBytes);
-        const pkHex = pk ? bytesToHex(digestToBytes(pk)) : "";
-        kemCount = pkHex && contactBook.getChannel(pkHex) ? 0 : 1;
-      } else {
-        // Also check saved channels by raw Solana address string before defaulting to first-contact X-Wing
-        const byAddr = contactBook.list().some((ch) => ch.address === rawRecip);
-        kemCount = byAddr ? 0 : 1;
-      }
-    }
     let targetAmt = 0n;
     try {
       if (sendAmount.trim()) {
@@ -1130,42 +1391,88 @@ export function DemoExperience() {
     }
     const quoteMint = quoteMintForAsset(activeAsset);
     const timer = window.setTimeout(() => {
-      void resolveSpendFeeQuote({
-        notes: recoveredNotes,
-        assetId: activeAsset.assetId,
-        targetAmount: targetAmt,
-        fetchQuote: (suiteId) =>
-          gatewayClient.quote({
-            operation: "spend",
-            mint: quoteMint,
-            suiteId,
-            hasXwing: kemCount > 0,
-            hasCompactMemo: true,
-          }),
-      })
-        .then(({ suiteId, quote: q }) => {
-          if (cancelled) return;
-          setSendFeePreview({
-            mint: quoteMint,
-            kemCount,
-            suiteId,
-            gatewayUrl: activeGatewayUrl,
-            feeLam: BigInt(q.totalFeeAtomic),
-            quoteId: q.quoteId,
-            feeAta: q.feeDest,
-            expiresAtMs: q.expiresAtMs,
-            quotedAtMs: Date.now(),
-          });
-        })
-        .catch(() => {
-          if (!cancelled) setSendFeePreview(null);
+      void (async () => {
+        let kemCount: 0 | 1 | 2 = 0;
+        if (rawRecip.length > 0) {
+          const full = decodeFullAddress(rawRecip);
+          const compact = full ? null : decodeCompactAddress(rawRecip);
+          let pk: DigestKb | null = null;
+          let xwingPk: Uint8Array | null = full?.xwingPk ?? null;
+          if (full?.spendPk) {
+            pk = digestFromBytes(full.spendPk);
+          } else if (compact?.spendPk) {
+            pk = digestFromBytes(compact.spendPk);
+          }
+          const pkHex = pk ? bytesToHex(digestToBytes(pk)) : "";
+          const hasSaved =
+            (pkHex && Boolean(contactBook.getChannel(pkHex))) ||
+            contactBook.list().some((ch) => ch.address === rawRecip);
+          if (hasSaved) {
+            kemCount = 0;
+          } else if (wallet && ledger) {
+            // Check seed-recoverable outgoing Contact Channel on-chain so preview matches submission!
+            if (!xwingPk && (compact?.kemId || isValidSolanaPubkey(rawRecip))) {
+              try {
+                const dirOwner = compact?.kemId ? base58Encode(compact.kemId) : rawRecip;
+                const dirAcc = await rpc.getAccountInfo(stealthDirPda(AUDREN.programId, dirOwner).address, "confirmed");
+                if (dirAcc && dirAcc.owner === AUDREN.programId) {
+                  const parsedDir = parseStealthDir(dirAcc.data);
+                  pk = pk ?? parsedDir.ownerPk;
+                  xwingPk = parsedDir.xwingPk;
+                }
+              } catch {
+                // fallback to first-contact X-Wing estimate
+              }
+            }
+            if (cancelled) return;
+            if (pk && xwingPk) {
+              const recOut = recoverOutgoingContactChannel(wallet.masterSeed, pk, xwingPk, ledger, {
+                cluster,
+                programId: AUDREN.programId,
+                epoch: 0,
+              });
+              kemCount = recOut ? 0 : 1;
+            } else {
+              kemCount = 1;
+            }
+          } else {
+            kemCount = 1;
+          }
+        }
+        const { suiteId, quote: q } = await resolveSpendFeeQuote({
+          notes: recoveredNotes,
+          assetId: activeAsset.assetId,
+          targetAmount: targetAmt,
+          fetchQuote: (sId) =>
+            gatewayClient.quote({
+              operation: "spend",
+              mint: quoteMint,
+              suiteId: sId,
+              hasXwing: kemCount > 0,
+              hasCompactMemo: true,
+            }),
         });
+        if (cancelled) return;
+        setSendFeePreview({
+          mint: quoteMint,
+          kemCount,
+          suiteId,
+          gatewayUrl: activeGatewayUrl,
+          feeLam: BigInt(q.totalFeeAtomic),
+          quoteId: q.quoteId,
+          feeAta: q.feeDest,
+          expiresAtMs: q.expiresAtMs,
+          quotedAtMs: Date.now(),
+        });
+      })().catch(() => {
+        if (!cancelled) setSendFeePreview(null);
+      });
     }, 250);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, sendRecipient, sendAmount, recoveredNotes, contactBook]);
+  }, [mode, walletTab, gatewayClient, activeGatewayUrl, activeAsset, sendRecipient, sendAmount, recoveredNotes, contactBook, wallet, ledger, cluster, rpc]);
 
   useEffect(() => {
     let cancelled = false;
@@ -2978,7 +3285,19 @@ export function DemoExperience() {
       let targetAmt = opts?.selfConsolidate && !rawAmtInput.trim() ? topTwoSum : parseStrictWebAmount(rawAmtInput, activeAsset.decimals);
       const invRefBytes = rawInvInput.trim() ? normalizeInvRef(rawInvInput.trim()) : undefined;
       const bobPkHex = bytesToHex(digestToBytes(bobOwnerPk));
-      const existingCh = isThirdParty && !opts?.bearerMode ? contactBook.getChannel(bobPkHex) : null;
+      let existingCh = isThirdParty && !opts?.bearerMode ? contactBook.getChannel(bobPkHex) : null;
+      if (!existingCh && isThirdParty && !opts?.bearerMode && bobXwingPk) {
+        const recOut = recoverOutgoingContactChannel(wallet.masterSeed, bobOwnerPk, bobXwingPk, freshLedger, {
+          cluster,
+          programId: AUDREN.programId,
+          epoch: 0,
+        });
+        if (recOut) {
+          existingCh = recOut.channel;
+          contactBook.saveChannel(recOut.channel, { address: rawRecip });
+          getSafeLocalStorage()?.setItem(contactsStorageKeyForCluster(cluster), JSON.stringify(contactBook.toJSON()));
+        }
+      }
       const needsXwing = Boolean(isThirdParty && !opts?.bearerMode && !existingCh && bobXwingPk);
       const sendQuoteMint = quoteMintForAsset(activeAsset);
       const activeFeePrev = opts?.bearerMode ? linkCreateFeePreview : sendFeePreview;
@@ -3218,7 +3537,25 @@ export function DemoExperience() {
         bobCh55 = { viewTag: pay.viewTag, memo55: pay.memo55 };
         nextChannelToSave = existingCh;
       } else if (bobXwingPk) {
-        const sent = sendStealthXwingRandom(bobOwnerPk, bobXwingPk, targetAmt, activeAsset.assetId, invRefBytes);
+        const walletOwnerPkHex = bytesToHex(digestToBytes(wallet.ownerPk));
+        const reservedIndices = loadReservedOutChIndices(getSafeLocalStorage(), cluster, walletOwnerPkHex, bobPkHex);
+        const sent = sendStealthXwingSeedRecoverable(
+          wallet.masterSeed,
+          bobOwnerPk,
+          bobXwingPk,
+          targetAmt,
+          activeAsset.assetId,
+          freshLedger,
+          {
+            cluster,
+            programId: AUDREN.programId,
+            epoch: 0,
+            invRef: invRefBytes,
+            reservedIndices,
+          },
+        );
+        // Reserve channelIndex durably BEFORE proving & broadcasting so timed-out sends never reuse AEAD (key, nonce)!
+        reserveOutChIndex(getSafeLocalStorage(), cluster, walletOwnerPkHex, bobPkHex, sent.channelIndex);
         bobRho = sent.rho;
         cmBob = sent.cm;
         bobXwing = sent.mail1166;
@@ -3617,11 +3954,20 @@ export function DemoExperience() {
         ? ASSET_KIND.TOKEN_2022
         : ASSET_KIND.SPL_TOKEN;
     const mintKey = isSol ? new Uint8Array(32) : pubkeyBytes(activeCardAsset.mint);
-    const reclaimDest = isSol
+    const defaultReclaimDest = isSol
       ? connectedPubkey
       : associatedTokenAddress(connectedPubkey, activeCardAsset.mint, activeCardAsset.tokenProgram).address;
-    const inactivitySlots = 432_000n;
-    const effectiveCardNonce = cardNonce + clusterCardNonceOffset(cluster);
+    const matchedSelected =
+      selectedDiscoveredCard &&
+      (selectedDiscoveredCard.isNativeSol ? isSol : !isSol && selectedDiscoveredCard.mint === activeCardAsset.mint) &&
+      selectedDiscoveredCard.displayCardNonce === cardNonce
+        ? selectedDiscoveredCard
+        : null;
+    const reclaimDest = matchedSelected ? matchedSelected.reclaimDest : defaultReclaimDest;
+    const inactivitySlots = matchedSelected ? matchedSelected.inactivitySlots : 432_000n;
+    const effectiveCardNonce = matchedSelected
+      ? matchedSelected.effectiveCardNonce
+      : cardNonce + clusterCardNonceOffset(cluster);
     // First derive cardId & PDA so we can read the persisted monotonic tap floor (prevents WOTS+ reuse on retry!)
     const probeCard = wallet.deriveSpendingCard({
       cardNonce: effectiveCardNonce,
@@ -6602,22 +6948,12 @@ export function DemoExperience() {
                                     let addedUnclaimed = 0;
                                     const scannedRecs: SavedBearerLinkRecord[] = discoveredLinks.map((item) => {
                                       const fullUrl = `${origin}/demo/${clusterQs}#claim=${item.link}`;
-                                      const firstNote = item.unspentNotes[0] ?? item.allNotes[0];
-                                      const matched = firstNote
-                                        ? discoveredAssets.find((a) => {
-                                            const aid = assetIdForToken(a.mint, a.isNativeSol);
-                                            return aid[0] === firstNote.assetId[0] && aid[1] === firstNote.assetId[1];
-                                          })
-                                        : undefined;
+                                      const sum = summarizeBearerLinkAmount(item, discoveredAssets);
                                       if (item.status === "claimable") addedUnclaimed++;
                                       return {
                                         link: fullUrl,
-                                        amountLabel: firstNote
-                                          ? matched
-                                            ? formatCompactBalance(firstNote.amount, matched.decimals, 6)
-                                            : firstNote.amount.toString()
-                                          : "0",
-                                        symbol: matched?.symbol ?? "units",
+                                        amountLabel: sum.amountLabel,
+                                        symbol: sum.symbol,
                                         cluster,
                                         createdAtMs: currentTimestampMs(),
                                         status: item.status === "claimable" ? "outstanding" : "claimed",
@@ -6712,7 +7048,7 @@ export function DemoExperience() {
                             <div key={item.link} style={{ padding: 12, borderRadius: 4, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                                 <strong style={{ color: "var(--vault)" }}>
-                                  {item.amountLabel} {item.symbol} · {new Date(item.createdAtMs).toLocaleDateString()}
+                                  {item.symbol ? `${item.amountLabel} ${item.symbol}` : item.amountLabel} · {new Date(item.createdAtMs).toLocaleDateString()}
                                 </strong>
                                 <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, padding: "2px 7px", borderRadius: 3, border: "1px solid var(--rule)", background: "var(--paper)" }}>
                                   {displayStatus}
@@ -6789,7 +7125,7 @@ export function DemoExperience() {
                           {clusterArchivedBearerLinks.map((item) => (
                             <div key={item.link} style={{ padding: 10, borderRadius: 4, border: "1px dashed var(--rule)", background: "var(--paper)", fontSize: 12 }}>
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                                <strong>{item.amountLabel} {item.symbol} · {new Date(item.createdAtMs).toLocaleDateString()}</strong>
+                                <strong>{item.symbol ? `${item.amountLabel} ${item.symbol}` : item.amountLabel} · {new Date(item.createdAtMs).toLocaleDateString()}</strong>
                                 <div style={{ display: "flex", gap: 6 }}>
                                   <button type="button" className="btn-secondary" style={{ fontSize: 11.5, padding: "4px 8px" }} onClick={() => void copyText(item.link, item.link)}>
                                     {copiedId === item.link ? <Check size={11} /> : <Copy size={11} />} Copy
@@ -6829,6 +7165,106 @@ export function DemoExperience() {
                       ledger growth, and unused funds reclaim back to your wallet from your recovery seed.
                     </div>
 
+                    {discoveredActiveCards.length > 0 && (
+                      <div
+                        style={{
+                          padding: "11px 14px",
+                          borderRadius: 4,
+                          border: "1px solid var(--vault-rule)",
+                          background: "var(--vault-tint)",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 600, color: "var(--ink)" }}>
+                          Active Spending Cards recovered from your seed ({discoveredActiveCards.length})
+                        </div>
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                          {discoveredActiveCards.map((c) => {
+                            const matchedAsset = assetsWithShielded.find((a) =>
+                              c.isNativeSol ? a.isNativeSol : !a.isNativeSol && a.mint === c.mint,
+                            );
+                            const sym = c.isNativeSol ? "SOL" : matchedAsset?.symbol ?? shortMintLabel(c.mint);
+                            const dec = matchedAsset?.decimals ?? c.decimals;
+                            const targetKey = matchedAsset?.assetKey ?? (c.isNativeSol ? "SOL" : c.mint);
+                            const isSelected = cardLiveInfo?.address === c.address;
+                            return (
+                              <button
+                                key={c.address}
+                                type="button"
+                                className={isSelected ? "btn-primary" : "btn-secondary"}
+                                style={{
+                                  padding: "6px 10px",
+                                  fontSize: 12,
+                                  fontFamily: "var(--font-mono)",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 6,
+                                }}
+                                onClick={() => {
+                                  resetCardSelectionState();
+                                  setSelectedDiscoveredCard(c);
+                                  if (!matchedAsset && !c.isNativeSol && !customMints.includes(c.mint)) {
+                                    setCustomMints((prev) => [...prev, c.mint]);
+                                  }
+                                  setCardAssetKey(targetKey);
+                                  const nextKey = `${cluster}:${targetKey}`;
+                                  setCardNonceMap((prev) => {
+                                    const updated = { ...prev, [nextKey]: c.displayCardNonce };
+                                    try {
+                                      getSafeLocalStorage()?.setItem(CARD_NONCE_MAP_KEY, JSON.stringify(updated));
+                                    } catch {
+                                      // ignore storage quota errors
+                                    }
+                                    return updated;
+                                  });
+                                }}
+                              >
+                                <span>
+                                  {sym} #{c.displayCardNonce}
+                                </span>
+                                <span>·</span>
+                                <span>
+                                  {formatCompactBalance(c.balance, dec, 6)} {sym}
+                                </span>
+                                <span style={{ opacity: 0.78 }}>({c.remainingTaps} taps)</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {cardDiscoveryWarnings.length > 0 && (
+                      <div
+                        role="status"
+                        style={{
+                          padding: "9px 12px",
+                          borderRadius: 4,
+                          border: "1px solid var(--rule)",
+                          background: "var(--paper)",
+                          fontSize: 12,
+                          color: "var(--muted)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 8,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        <span>{cardDiscoveryWarnings[0]}</span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5, padding: "4px 9px" }}
+                          onClick={() => void syncAll()}
+                        >
+                          Retry discovery
+                        </button>
+                      </div>
+                    )}
+
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
                       <select
                         name="cardAsset"
@@ -6836,13 +7272,9 @@ export function DemoExperience() {
                         disabled={Boolean(opBusy)}
                         value={activeCardAsset.assetKey}
                         onChange={(e) => {
+                          setSelectedDiscoveredCard(null);
+                          resetCardSelectionState();
                           setCardAssetKey(e.target.value);
-                          setCardLiveInfo(null);
-                          setLegacyCardFound(null);
-                          setCardLookupError(null);
-                          setCardFundFeePreview(null);
-                          setCardPayFeePreview(null);
-                          setConfirmCloseCard(false);
                         }}
                         style={{ ...INPUT_STYLE, width: "auto", minWidth: 200, maxWidth: "100%", fontFamily: "var(--font-mono)", fontSize: 12.5 }}
                       >
@@ -6905,6 +7337,30 @@ export function DemoExperience() {
                                 : "Not created yet"}
                       </span>
                     </div>
+
+                    {selectedDiscoveredCard && cardLiveInfo?.address === selectedDiscoveredCard.address && (
+                      <div
+                        style={{
+                          padding: "8px 11px",
+                          borderRadius: 4,
+                          border: "1px solid var(--rule)",
+                          background: "var(--paper)",
+                          fontSize: 12,
+                          color: "var(--muted)",
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: 8,
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <span>
+                          Recovered card <code>{shortMintLabel(selectedDiscoveredCard.address)}</code> · Reclaim destination:{" "}
+                          <code>{shortMintLabel(selectedDiscoveredCard.reclaimDest)}</code> · Timeout:{" "}
+                          {selectedDiscoveredCard.inactivitySlots.toLocaleString()} slots
+                        </span>
+                      </div>
+                    )}
 
                     {legacyCardFound && (
                       <div

@@ -114,5 +114,11 @@ class ConformanceTest {
         val recSig = audrenCardSignReclaim(pid, aliceSeed, 0uL, 1u.toUByte(), wsolMintBytes, cardV.getString("reclaim_dest"), 200uL)
         assertEquals(cardV.getString("reclaim_sig_576_hex"), bytesToHex(recSig))
         assertTrue(audrenCardVerifyReclaim(cder.cardId, cder.cardPda, cder.recoveryRoot, cardV.getString("reclaim_dest"), recSig))
+
+        // Verify mobile DeFi ticket candidate derivation parity
+        val nfSample = ByteArray(32) { 0xAA.toByte() }
+        val tktCands = audrenDeriveDefiTicketCandidates(pid, 0u, listOf(nfSample))
+        assertEquals(1, tktCands.size)
+        assertEquals(audrenPdaDefiTicket(pid, 0u, nfSample).address, tktCands[0].ticketPda)
     }
 }

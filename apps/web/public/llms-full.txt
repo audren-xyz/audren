@@ -10,7 +10,7 @@
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 - **sBPFv3 Program ELF (`audren.so`):** `609,488 B`, SHA-256 `c827337528b463442dc28aa803002213329bac93eb6f6661230deb145dd339ea`, `solana-verify` executable hash `8d8b7d694c379b711244518c18fc83c7ee146b496d996e4a1200491a2a48a1f4`, verified commit `93b435bea3ac261350f1a2b02350e04bcc622559`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.16.1`, `@audren-xyz/gateway-core@1.8.1`, `@audren-xyz/gateway-conformance@1.4.2`
+- **Published npm Packages:** `@audren-xyz/sdk@1.17.0`, `@audren-xyz/gateway-core@1.9.0`, `@audren-xyz/gateway-conformance@1.4.2`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -154,8 +154,9 @@
 
 1. `GET /v1/info` — Cluster, program ID, Epoch 0 PDAs (`maspPoolPda`, `poolConfigPda`), `mintPolicy` (`any` | `allowlist`), `pricingMode`, `checkpointSeqs[]`, active page IDs, `zeroIndexerGma: true`.
 2. `GET /v1/health` — Live pure-`gMA` sync (Forest + `NullifierPage` + `CheckpointRing` + touched `ImtShard` verification), `forestRootHex`, `nextSeq`, `nfCount`, `checkpointSeqs[]`, `operatorBalanceLamports`, `ready`, `blockers[]`.
-3. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`, `suiteId?: 1 | 3`), auto-derived `feeDest` & ATA creation rent.
-4. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each, plus `checkpointSeqs[]`), cross-verified by clients.
-5. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close) + single-stage (`0x04`/`0x05`/`0x0D`/`0x0E`) OR 2-stage resumable (`kind: "resumable_spend"`, `0x13` -> live post-TX-A IMT refresh -> `0x14` + automatic `0x15`/`0x0A` failure rent reclaim).
-6. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
-7. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `222.63 KiB` raw / `79.27 KiB` gzipped; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).
+3. `GET /v1/ledger/pages` — Optional public read-only paginated raw on-chain ledger pages (`fromLeafPage`, `fromNfPage`, `fromMemoPage`, `fromCtPage`, optional `snapshotNextSeq` pin returning `409 SNAPSHOT_CHANGED` if the ledger advances mid-pagination, strict `limit` `1..100`) served from a `2s` TTL cache with zero user keys or account filters sent to the gateway; clients verify returned pages against live Solana RPC `MaspPool`, `PoolConfig`, and active memo/ciphertext pages via `syncLedgerFromGateway(..., { rpc })` (or sync directly from Solana RPC with zero gateway).
+4. `POST /v1/quote` — Dynamic SPL & Token-2022 fee quote (`operation: "spend" | "transact" | "swap" | "heavy_swap" | "exit" | "card_pay" | "card_swap" | "card_reclaim"`, `suiteId?: 1 | 3`), auto-derived `feeDest` & ATA creation rent.
+5. `POST /v1/witness` — Fresh Depth-30 IMT shard non-membership witness(es) (`{ nf0Hex, nf1Hex? }` -> `witness0Base64`, `witness1Base64?`, `72–1,032 B` each, plus `checkpointSeqs[]`), cross-verified by clients.
+6. `POST /v1/relay/vault` — Adaptive `4/8/12 kB` chunk upload (`0x09 WriteProofChunk` auto-create + auto-close) + single-stage (`0x04`/`0x05`/`0x0D`/`0x0E`) OR 2-stage resumable (`kind: "resumable_spend"`, `0x13` -> live post-TX-A IMT refresh -> `0x14` + automatic `0x15`/`0x0A` failure rent reclaim).
+7. `POST /v1/relay/card` — Single-transaction WOTS+ Spending Card relay (`0x0F CardPay` / `0x11 CardReclaim` / `0x12 CardSwap`, Native SOL, Classic SPL & compatible Token-2022).
+8. `GET /v1/operations/:id` — Per-instance (in-memory) idempotent operation status & transaction signatures (zero database; Cloudflare Worker bundle `228.13 KiB` raw / `80.76 KiB` gzipped; `MAX_DAILY_SPONSORED_SOL` is also tracked separately in memory per instance).

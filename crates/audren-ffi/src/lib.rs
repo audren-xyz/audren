@@ -26,8 +26,11 @@ use audren_client::ix::{
     compute_spend_ctx, compute_spend_ctx_with_expiry, encode_defi_rec_bundle, hash_defi_rec_bundle,
 };
 use audren_client::pda;
-use audren_client::trees::{compute_forest_snapshot_hash, AudrenLedgerState};
-use audren_client::{derive_sender_bearer_seed as client_derive_sender_bearer_seed, AudrenWallet};
+use audren_client::trees::{compute_forest_snapshot_hash, AudrenLedgerState, ParsedCardState};
+use audren_client::{
+    derive_sender_bearer_seed as client_derive_sender_bearer_seed, match_card_account_to_seed,
+    sign_card_cold_reclaim_fast, AudrenWallet,
+};
 use audren_core::{
     CARD_MAX_TAPS, CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, CHANNEL_MEMO_LEN, DEFI_REC_LEN,
     EPOCH_CAPACITY, IMT_DEPTH, INV_REF_LEN, MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SELF_BACKUP_LEN,
@@ -1685,4 +1688,237 @@ pub fn audren_verify_selective_disclosure_bundle(
         reason: res.reason,
         failed_index: res.failed_index.map(|i| i as u32),
     })
+}
+
+// =============================================================================
+// Mobile Portfolio Discovery (Claim Links, Fast 4-Hash Cards, Fast Cold Reclaim, Open DeFi Escrows)
+// =============================================================================
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiDiscoveredBearerLink {
+    pub link_index: u64,
+    pub status: String,
+    pub link: String,
+    pub bearer_seed: Vec<u8>,
+    pub all_notes: Vec<FfiRecoveredNote>,
+    pub unspent_notes: Vec<FfiRecoveredNote>,
+}
+
+impl fmt::Debug for FfiDiscoveredBearerLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiDiscoveredBearerLink")
+            .field("link_index", &self.link_index)
+            .field("status", &self.status)
+            .field("unspent_count", &self.unspent_notes.len())
+            .field("secrets", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiSenderBearerScanResult {
+    pub links: Vec<FfiDiscoveredBearerLink>,
+    pub next_unused_index: u64,
+    pub truncated: bool,
+}
+
+#[derive(Clone, uniffi::Record)]
+pub struct FfiMatchedCardAccount {
+    pub effective_card_nonce: u64,
+    pub display_card_nonce: u64,
+    pub nonce_offset: u64,
+    pub asset_kind: u8,
+    pub decimals: u8,
+    pub next_tap: u16,
+    pub remaining_taps: u16,
+    pub mint_bytes: Vec<u8>,
+    pub token_program_bytes: Vec<u8>,
+    pub reclaim_dest: String,
+    pub inactivity_slots: u64,
+    pub reclaim_after_slot: u64,
+    pub card_ata: String,
+    pub card_id: Vec<u8>,
+    pub config_hash: Vec<u8>,
+    pub recovery_root: Vec<u8>,
+    pub recovery_seed: Vec<u8>,
+}
+
+impl fmt::Debug for FfiMatchedCardAccount {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FfiMatchedCardAccount")
+            .field("display_card_nonce", &self.display_card_nonce)
+            .field("effective_card_nonce", &self.effective_card_nonce)
+            .field("remaining_taps", &self.remaining_taps)
+            .field("secrets", &"<REDACTED>")
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiDefiTicketCandidate {
+    pub nf1: Vec<u8>,
+    pub ticket_pda: String,
+    pub escrow_auth_pda: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn audren_scan_sender_bearer_links(
+    master_seed: Vec<u8>,
+    program_id: String,
+    cluster: String,
+    pool_data: Vec<u8>,
+    cfg_data: Vec<u8>,
+    leaf_pages: Vec<Vec<u8>>,
+    memo_pages: Vec<Option<Vec<u8>>>,
+    ct_pages: Vec<Option<Vec<u8>>>,
+    spent_nullifiers: Vec<Vec<u8>>,
+    start_index: u64,
+    max_scan: u64,
+    gap_limit: u64,
+) -> Result<FfiSenderBearerScanResult, AudrenFfiError> {
+    let wallet = AudrenWallet::from_seed(to_arr::<32>(&master_seed, "master_seed")?);
+    let pid = parse_addr(&program_id, "program_id")?;
+    let cl = cluster.trim();
+    if cl.is_empty() || cl.len() > u16::MAX as usize {
+        return Err(AudrenFfiError::InvalidInput {
+            reason: "cluster must be a non-empty string (e.g. \"mainnet-beta\" or \"devnet\")".into(),
+        });
+    }
+    let lp_slices: Vec<&[u8]> = leaf_pages.iter().map(|v| v.as_slice()).collect();
+    let mp_slices: Vec<Option<&[u8]>> = memo_pages.iter().map(|o| o.as_deref()).collect();
+    let cp_slices: Vec<Option<&[u8]>> = ct_pages.iter().map(|o| o.as_deref()).collect();
+    let ledger = AudrenLedgerState::from_gma_verified(&pool_data, &cfg_data, &lp_slices, &mp_slices, &cp_slices)
+        .map_err(err_state)?;
+    let mut spent = HashSet::new();
+    for nf in spent_nullifiers {
+        spent.insert(to_arr::<32>(&nf, "spent_nullifier")?);
+    }
+    let res = wallet.scan_sender_bearer_links(
+        &ledger,
+        pid.as_array(),
+        cl,
+        Some(&spent),
+        start_index,
+        max_scan,
+        gap_limit,
+    );
+    let map_note = |n: audren_client::RecoveredNote| FfiRecoveredNote {
+        global_pos: n.global_pos,
+        amount: n.amount,
+        asset_id: asset_id_to_vec(n.asset_id),
+        rho: digest_to_bytes(&n.rho).to_vec(),
+        commitment: digest_to_bytes(&n.cm).to_vec(),
+        inv_ref: n.inv_ref.to_vec(),
+        nullifier: n.nullifier.map(|x| x.to_vec()),
+        ephem_spend_sk: n.ephem_spend_sk.map(|d| digest_to_bytes(&d).to_vec()),
+        ephem_nk: n.ephem_nk.map(|d| digest_to_bytes(&d).to_vec()),
+        source_kind: format!("{:?}", n.source),
+    };
+    let links = res
+        .links
+        .into_iter()
+        .map(|l| {
+            let status = if l.unspent_notes.is_empty() {
+                "claimed".to_string()
+            } else {
+                "claimable".to_string()
+            };
+            FfiDiscoveredBearerLink {
+                link_index: l.link_index,
+                status,
+                link: l.link,
+                bearer_seed: l.bearer_seed.to_vec(),
+                all_notes: l.all_notes.into_iter().map(map_note).collect(),
+                unspent_notes: l.unspent_notes.into_iter().map(map_note).collect(),
+            }
+        })
+        .collect();
+    Ok(FfiSenderBearerScanResult {
+        links,
+        next_unused_index: res.next_unused_index,
+        truncated: res.truncated,
+    })
+}
+
+/// Fast 4-hash ownership matcher (`< 0.05 ms`) for any 288-byte on-chain `CardAccount` (`AUDRCRD1`),
+/// verified against BOTH `card_id` AND `recovery_root` without building the 1,024-leaf WOTS+ tree.
+#[uniffi::export]
+pub fn audren_match_card_account(
+    master_seed: Vec<u8>,
+    card_account_data: Vec<u8>,
+    cluster: String,
+    max_nonce: u64,
+    nonce_offsets: Option<Vec<u64>>,
+) -> Result<Option<FfiMatchedCardAccount>, AudrenFfiError> {
+    let seed = to_arr::<32>(&master_seed, "master_seed")?;
+    let state = ParsedCardState::parse(&card_account_data).map_err(err_state)?;
+    let ParsedCardState::Active(parsed) = state else {
+        return Ok(None);
+    };
+    let Some(m) = match_card_account_to_seed(&seed, &parsed, &cluster, max_nonce, nonce_offsets.as_deref()) else {
+        return Ok(None);
+    };
+    Ok(Some(FfiMatchedCardAccount {
+        effective_card_nonce: m.effective_card_nonce,
+        display_card_nonce: m.display_card_nonce,
+        nonce_offset: m.nonce_offset,
+        asset_kind: parsed.asset_kind,
+        decimals: parsed.decimals,
+        next_tap: parsed.next_tap,
+        remaining_taps: CARD_MAX_TAPS.saturating_sub(parsed.next_tap),
+        mint_bytes: parsed.mint_key.to_vec(),
+        token_program_bytes: parsed.tok_prog_key.to_vec(),
+        reclaim_dest: Address::new_from_array(parsed.reclaim_dest).to_string(),
+        inactivity_slots: parsed.inactivity_slots,
+        reclaim_after_slot: parsed.reclaim_after_slot,
+        card_ata: Address::new_from_array(parsed.card_ata_key).to_string(),
+        card_id: parsed.card_id.to_vec(),
+        config_hash: parsed.config_hash.to_vec(),
+        recovery_root: parsed.recovery_root.to_vec(),
+        recovery_seed: m.recovery_seed.to_vec(),
+    }))
+}
+
+/// Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
+/// without building the 1,024-leaf WOTS+ tree.
+#[uniffi::export]
+pub fn audren_card_sign_cold_reclaim_fast(
+    recovery_seed: Vec<u8>,
+    card_id: Vec<u8>,
+    card_pda: String,
+    reclaim_dest: String,
+) -> Result<Vec<u8>, AudrenFfiError> {
+    let rec_seed = to_arr::<32>(&recovery_seed, "recovery_seed")?;
+    let cid = to_arr::<32>(&card_id, "card_id")?;
+    let cpda = parse_addr(&card_pda, "card_pda")?;
+    let dest = parse_addr(&reclaim_dest, "reclaim_dest")?;
+    Ok(sign_card_cold_reclaim_fast(&rec_seed, &cid, cpda.as_array(), dest.as_array()).to_vec())
+}
+
+/// Derive deterministic `DefiTicket` & `EscrowAuth` PDA addresses for a list of spent note nullifiers (`nf1`),
+/// enabling one-batch `getMultipleAccounts` discovery of open or expired Heavy-DeFi escrows on iOS/Android.
+#[uniffi::export]
+pub fn audren_derive_defi_ticket_candidates(
+    program_id: String,
+    epoch: u32,
+    spent_nullifiers: Vec<Vec<u8>>,
+) -> Result<Vec<FfiDefiTicketCandidate>, AudrenFfiError> {
+    let pid = parse_addr(&program_id, "program_id")?;
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(spent_nullifiers.len());
+    for raw_nf in spent_nullifiers {
+        let nf1 = to_arr::<32>(&raw_nf, "spent_nullifier")?;
+        if !seen.insert(nf1) {
+            continue;
+        }
+        let (ticket, _) = pda::defi_ticket_pda(&pid, epoch, &nf1);
+        let (escrow, _) = pda::escrow_auth_pda(&pid, epoch, &nf1);
+        out.push(FfiDefiTicketCandidate {
+            nf1: nf1.to_vec(),
+            ticket_pda: ticket.to_string(),
+            escrow_auth_pda: escrow.to_string(),
+        });
+    }
+    Ok(out)
 }

@@ -22,4 +22,5 @@ export * from "./planner.js";
 export * from "./defi.js";
 export * from "./vault-store.js";
 export * from "./gateway-client.js";
+export * from "./portfolio.js";
 export * from "./idl.js";
