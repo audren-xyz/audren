@@ -1138,8 +1138,16 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
   assetId: readonly [number, number];
   currentPreviewFee: bigint;
   currentPreviewSuiteId?: ProofSuiteId;
+  fetchSuite1Quote?: () => Promise<Q>;
   fetchSuite2Quote?: () => Promise<Q>;
-}): Promise<{ maxAmount: bigint; feeLam: bigint; suiteId: ProofSuiteId; fetchedSuite2Quote?: Q }> {
+}): Promise<{
+  maxAmount: bigint;
+  feeLam: bigint;
+  suiteId: ProofSuiteId;
+  fetchedQuote?: Q;
+  /** @deprecated Alias kept for compatibility when SUITE_2IN_UNION was fetched. */
+  fetchedSuite2Quote?: Q;
+}> {
   const matching = params.notes
     .filter((n) => n.assetId[0] === params.assetId[0] && n.assetId[1] === params.assetId[1])
     .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
@@ -1147,23 +1155,44 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
     return { maxAmount: 0n, feeLam: 0n, suiteId: SUITE_1IN_UNION };
   }
   const top1 = matching[0].amount;
-  const fee1 = params.currentPreviewFee;
+  const needSuite1Fetch = Boolean(params.fetchSuite1Quote) && params.currentPreviewSuiteId !== SUITE_1IN_UNION;
+  const needSuite2Fetch =
+    matching.length >= 2 && Boolean(params.fetchSuite2Quote) && params.currentPreviewSuiteId !== SUITE_2IN_UNION;
+
+  const [q1, q2] = await Promise.all([
+    needSuite1Fetch ? params.fetchSuite1Quote!() : Promise.resolve(undefined),
+    needSuite2Fetch ? params.fetchSuite2Quote!() : Promise.resolve(undefined),
+  ]);
+
+  const fee1 = q1
+    ? BigInt(q1.totalFeeAtomic)
+    : params.currentPreviewSuiteId === SUITE_1IN_UNION || !params.fetchSuite1Quote
+      ? params.currentPreviewFee
+      : 0n;
   const max1 = top1 > fee1 ? top1 - fee1 : 0n;
+
   if (matching.length === 1) {
-    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION };
+    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION, fetchedQuote: q1 };
   }
+
   const gross2 = top1 + matching[1].amount;
-  let fee2 = params.currentPreviewFee;
-  let fetchedSuite2Quote: Q | undefined;
-  if (params.fetchSuite2Quote && params.currentPreviewSuiteId !== SUITE_2IN_UNION) {
-    fetchedSuite2Quote = await params.fetchSuite2Quote();
-    fee2 = BigInt(fetchedSuite2Quote.totalFeeAtomic);
-  }
+  const fee2 = q2
+    ? BigInt(q2.totalFeeAtomic)
+    : params.currentPreviewSuiteId === SUITE_2IN_UNION || !params.fetchSuite2Quote
+      ? params.currentPreviewFee
+      : fee1;
   const max2 = gross2 > fee2 ? gross2 - fee2 : 0n;
-  if (params.currentPreviewSuiteId === SUITE_1IN_UNION && max1 > max2) {
-    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION };
+
+  if (max1 > max2) {
+    return { maxAmount: max1, feeLam: fee1, suiteId: SUITE_1IN_UNION, fetchedQuote: q1 };
   }
-  return { maxAmount: max2, feeLam: fee2, suiteId: SUITE_2IN_UNION, fetchedSuite2Quote };
+  return {
+    maxAmount: max2,
+    feeLam: fee2,
+    suiteId: SUITE_2IN_UNION,
+    fetchedQuote: q2,
+    fetchedSuite2Quote: q2,
+  };
 }
 
 export interface BackupContactsRestorePlan {

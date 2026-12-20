@@ -90,7 +90,7 @@
         "name": "imtShard",
         "size": 1056,
         "docs": [
-          "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."
+          "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."
         ],
         "data": {
           "kind": "structTypeNode",
@@ -1867,7 +1867,7 @@
         "kind": "instructionNode",
         "name": "execViaEscrowMasp",
         "docs": [
-          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, and optional rollover pages (`leafPage2`, `memoPage2`) and `proofBuf` after `nullifierPage1`."
+          "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`."
         ],
         "accounts": [
           {

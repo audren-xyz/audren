@@ -1987,4 +1987,64 @@ test("Pass 1 Convergence Regressions (SDK 1.20.1): gMA card discovery across non
   });
   assert.equal(plan12k.chunk0Max, 10_192);
   assert.equal(plan12k.chunkMax, 10_192);
+
+  // 3. Pass 2 M2: computeProofUploadPlan advertised max chunks MUST compile strictly <= maxTxSize with priorityFeeLamports!
+  const {
+    buildAndSignV1Transaction,
+    buildAndSignV2Transaction,
+    createEd25519Signer,
+    createMlDsa44Signer,
+    ixWriteProofChunk,
+    AudrenGatewayClient,
+    TYPED_SIGNER_SCHEME,
+  } = await import("../dist/index.js");
+  const ed = createEd25519Signer(new Uint8Array(32).fill(0x51));
+  const pq = createMlDsa44Signer(new Uint8Array(32).fill(0x52));
+  const bh = "11111111111111111111111111111111";
+  for (const maxSz of [SOLANA_TX_V1_MAX_SIZE, SOLANA_TX_SIZE_SIMD_0742, SOLANA_TX_SIZE_12KB]) {
+    const pV1 = computeProofUploadPlan({ totalBytes: 18_293, kind: "spend", maxTxSize: maxSz });
+    const txV1 = buildAndSignV1Transaction({
+      feePayer: ed,
+      recentBlockhash: bh,
+      instructions: [
+        ixWriteProofChunk({
+          authority: ed.publicKey,
+          nonce: 1n,
+          offset: 0,
+          totalLen: 18_293,
+          chunk: new Uint8Array(pV1.chunkMax),
+        }),
+      ],
+      config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n },
+      maxWireSize: maxSz,
+    });
+    assert.ok(txV1.wireBytes.length <= maxSz, `V1 ${maxSz}B compiled ${txV1.wireBytes.length}B`);
+  }
+  const pV2Pq = computeProofUploadPlan({
+    totalBytes: 18_293,
+    kind: "spend",
+    maxTxSize: SOLANA_TX_SIZE_12KB,
+    txVersion: 2,
+    signerScheme: TYPED_SIGNER_SCHEME.ML_DSA_44,
+  });
+  const txV2Pq = buildAndSignV2Transaction({
+    feePayer: pq,
+    recentBlockhash: bh,
+    instructions: [
+      ixWriteProofChunk({
+        authority: pq.publicKey,
+        nonce: 1n,
+        offset: 0,
+        totalLen: 18_293,
+        chunk: new Uint8Array(pV2Pq.chunkMax),
+      }),
+    ],
+    config: { computeUnitLimit: 100_000, priorityFeeLamports: 1_000n },
+    maxWireSize: SOLANA_TX_SIZE_12KB,
+  });
+  assert.ok(txV2Pq.wireBytes.length <= SOLANA_TX_SIZE_12KB, `V2 PQ compiled ${txV2Pq.wireBytes.length}B`);
+
+  // 4. Pass 2 L1: relayCard rejects instructionBase64 without non-empty accounts[] at runtime too
+  const gw = new AudrenGatewayClient("https://example.invalid");
+  assert.throws(() => gw.relayCard({ instructionBase64: "Dw==", accounts: [] }), RangeError);
 });

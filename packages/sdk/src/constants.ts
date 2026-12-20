@@ -28,7 +28,7 @@ export const UNOCCUPIED_BASE_POS = 1 << 30;
 
 /**
  * 256-Shard Depth-30 SHA-256 Indexed Nullifier Merkle Tree (`$0` permanent rent per spend):
- * `2^30 = 1,073,741,824` nullifiers PER SHARD (`> 889M` epoch capacity).
+ * `2^30 - 1 = 1,073,741,823` usable nullifiers PER SHARD (`2^30 = 1,073,741,824` leaf slots incl. genesis sentinel, `> 889M` epoch capacity).
  */
 export const IMT_DEPTH = 30;
 export const IMT_SHARDS = 256;

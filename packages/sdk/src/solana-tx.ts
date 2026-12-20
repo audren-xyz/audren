@@ -764,6 +764,7 @@ export function computeProofUploadPlan(params: {
   txVersion?: 1 | 2;
   signerScheme?: TypedSignerScheme;
   hasSetupIxs?: boolean;
+  uploadConfig?: V1TransactionConfig;
 }): ProofUploadChunkPlan {
   const maxTxSize = params.maxTxSize ?? SOLANA_TX_V1_MAX_SIZE;
   const signerScheme = params.signerScheme ?? TYPED_SIGNER_SCHEME.ED25519;
@@ -771,9 +772,36 @@ export function computeProofUploadPlan(params: {
   const sigBytes = txVersion === 2 ? typedSignatureLengthForScheme(signerScheme) : 64;
   const hasSetup = params.hasSetupIxs ?? false;
 
+  // Compute exact `0x09 WriteProofChunk` message overhead from the real V1/V2 compiler
+  // (4 unique keys: authority, proofBuf, systemProgram, programId; 14-byte 0x09 header; default priority fee + CU + loadedData config).
+  const uploadConfig: V1TransactionConfig = params.uploadConfig ?? {
+    computeUnitLimit: 100_000,
+    priorityFeeLamports: 1_000n,
+  };
+  const probeAuthority = base58Encode(new Uint8Array(32).fill(0x11));
+  const probeProofBuf = base58Encode(new Uint8Array(32).fill(0x22));
+  const probeMsg = compileV1Message({
+    feePayer: probeAuthority,
+    recentBlockhash: SYSTEM_PROGRAM_ID,
+    instructions: [
+      {
+        programId: DEFAULT_PROGRAM_ID,
+        keys: [
+          { pubkey: probeAuthority, isSigner: true, isWritable: true },
+          { pubkey: probeProofBuf, isSigner: false, isWritable: true },
+          { pubkey: SYSTEM_PROGRAM_ID, isSigner: false, isWritable: false },
+        ],
+        data: new Uint8Array(14),
+      },
+    ],
+    config: uploadConfig,
+    maxWireSize: Math.max(maxTxSize, SOLANA_TX_SIZE_12KB),
+  });
+  const uploadTxOverhead = probeMsg.messageBytes.byteLength + sigBytes;
+
   // On-chain `0x09 WriteProofChunk` allocates/resizes at most 10,240 B per tx (48 B ProofBuf header + 10,192 B payload).
   const MAX_PROGRAM_PROOF_CHUNK_BYTES = 10_192;
-  const chunkMax = Math.min(MAX_PROGRAM_PROOF_CHUNK_BYTES, maxTxSize - sigBytes - 200);
+  const chunkMax = Math.min(MAX_PROGRAM_PROOF_CHUNK_BYTES, maxTxSize - uploadTxOverhead);
   const chunk0Max = chunkMax;
   const settleOverhead =
     params.kind === "defi"

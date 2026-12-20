@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.20.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.20.2`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,7 +8,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.20.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| TypeScript `@audren-xyz/sdk@1.20.2` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
 | Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, DeFi escrow candidate & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
 | Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, DeFi ticket candidates, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.1`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.2`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -60,6 +60,7 @@ const depositIx = ixDepositMasp({
   leafPageId: ledger.pool.nextSeq >>> 8,
   sb55: { viewTag: sb.viewTag, backup55: sb.backup55, memoPageId: ledger.config.activeMemoPage },
 });
+// Sign and submit `depositIx` via your wallet or `rpc.sendAndConfirmV1(...)`, then re-sync before spending.
 ```
 
 ---
@@ -72,14 +73,21 @@ import {
   SPEND_FLAGS,
   SUITE_1IN_UNION,
   computeSpendCtx,
-  sealSelfBackupRandom,
   sendStealthXwingRandom,
 } from "@audren-xyz/sdk";
 
-// Continuing from Section 1 (`wallet`, `ledger`, `unspent`, `solAssetId`) with a recipient `bob`:
-const note = unspent[0];
+// Continuing after Section 1's deposit confirms on-chain (`wallet`, `rpc`, `solAssetId`, `sealSelfBackupRandom`):
+const freshLedger = await AudrenLedgerState.syncFromRpc(rpc, { epoch: 0 });
+const { unspent: freshUnspent } = wallet.recoverFromLedger(freshLedger);
 const payAmt = 50_000_000n;
+const note = freshUnspent.find(
+  (n) => n.assetId[0] === solAssetId[0] && n.assetId[1] === solAssetId[1] && n.amount > payAmt,
+);
+if (!note) {
+  throw new Error("Submit and confirm Section 1's deposit transaction on-chain before proving a spend.");
+}
 const chgAmt = note.amount - payAmt;
+const bob = AudrenWallet.fromSeed(crypto.getRandomValues(new Uint8Array(32))); // replace with recipient's audpq1… keys
 const bobPk = bob.ownerPk;
 const chg = sealSelfBackupRandom(wallet.selfBackupKey, wallet.ownerPk, chgAmt, solAssetId);
 const mail = sendStealthXwingRandom(bobPk, bob.xwingPk, payAmt, solAssetId);
@@ -92,7 +100,7 @@ const domainCtx = computeSpendCtx({
   epoch: 0,
   suiteId: SUITE_1IN_UNION,
   flags: SPEND_FLAGS.HAS_CHG | SPEND_FLAGS.HAS_BOB | SPEND_FLAGS.HAS_SB55 | SPEND_FLAGS.HAS_BOB_XWING,
-  targetSeq: ledger.pool.nextSeq,
+  targetSeq: freshLedger.pool.nextSeq,
   pubAmount: 0n,
   relayerFee: 0n,
   sb55: { viewTag: chg.viewTag, backup55: chg.backup55 },
@@ -101,10 +109,10 @@ const domainCtx = computeSpendCtx({
 
 const result = prover.proveSpend({
   suiteId: SUITE_1IN_UNION, // zero-conjecture 1-in (~15.1 KB, no proving key)
-  forestRoots: ledger.forest.forestRoots(),
-  forestBasePos: ledger.forest.forestBasePos(),
+  forestRoots: freshLedger.forest.forestRoots(),
+  forestBasePos: freshLedger.forest.forestBasePos(),
   domainCtx,
-  in1: ledger.forest.witnessFor(wallet.spendSk, wallet.nk, note.rho, note.amount, note.assetId, note.globalPos),
+  in1: freshLedger.forest.witnessFor(wallet.spendSk, wallet.nk, note.rho, note.amount, note.assetId, note.globalPos),
   chgOwnerPk: wallet.ownerPk,
   chgRho: chg.rho,
   chgAmount: chgAmt,

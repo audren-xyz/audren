@@ -457,3 +457,55 @@ test("Pass 1 regressions: dynamic Direct Self-Pay rollover funding (M4), 2-in Ma
   assert.deepEqual(legacyUnscoped.byCluster, {});
   assert.equal(legacyUnscoped.skippedUnscopedLegacyCount, 1);
 });
+
+test("Pass 2 regressions: NullifierPage/ImtShard rollover funding (H1), DeFi canonical sizes (L2), and stale 2-in preview Max spendable (M6)", async () => {
+  const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
+  // H1: Missing CompactMemoPage (8,256 B) + missing NullifierPage (8,256 B) + ProofBuf (48 + 15,103 B)
+  const nfRolloverFunding = computeDirectSelfPayFundingLamports({
+    accountDataSizes: [8_256, 8_256, 48 + 15_103],
+    txCount: 8,
+    rentLamportsPerByte: lpb,
+    minBaselineLamports: 70_000_000n,
+  });
+  assert.ok(nfRolloverFunding > 82_521_025n, `Expected > 82,521,025 lamports, got ${nfRolloverFunding}`);
+
+  // L2: Canonical DeFi Direct Self-Pay sizes (escrowSrcAta 165, escrowDstAta 165, DefiTicket 480, AssetVault 288, vaultAta 165)
+  const defiOld = computeDirectSelfPayFundingLamports({
+    accountDataSizes: [165, 165, 528, 160],
+    txCount: 9,
+    rentLamportsPerByte: lpb,
+  });
+  const defiCanonical = computeDirectSelfPayFundingLamports({
+    accountDataSizes: [165, 165, 480, 288, 165],
+    txCount: 9,
+    rentLamportsPerByte: lpb,
+  });
+  assert.equal(defiCanonical - defiOld, 960_475n, "Canonical AssetVault (288 B) + vaultAta (165 B) delta matches exact 960,475 lamports");
+
+  // M6: Single 50M note or 50M+50K notes when previous preview was SUITE_2IN_UNION (752,486) MUST resolve exact 1-in max (49,348,662)!
+  const solAsset = deriveNativeSolAssetId();
+  const singleWithStale2In = await computeMaxSpendableWithFee({
+    notes: [{ assetId: solAsset, amount: 50_000_000n }],
+    assetId: solAsset,
+    currentPreviewFee: 752_486n,
+    currentPreviewSuiteId: SUITE_2IN_UNION,
+    fetchSuite1Quote: async () => ({ totalFeeAtomic: "651338" }),
+    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
+  });
+  assert.equal(singleWithStale2In.suiteId, SUITE_1IN_UNION);
+  assert.equal(singleWithStale2In.maxAmount, 49_348_662n);
+
+  const dustWithStale2In = await computeMaxSpendableWithFee({
+    notes: [
+      { assetId: solAsset, amount: 50_000_000n },
+      { assetId: solAsset, amount: 50_000n },
+    ],
+    assetId: solAsset,
+    currentPreviewFee: 752_486n,
+    currentPreviewSuiteId: SUITE_2IN_UNION,
+    fetchSuite1Quote: async () => ({ totalFeeAtomic: "651338" }),
+    fetchSuite2Quote: async () => ({ totalFeeAtomic: "752486" }),
+  });
+  assert.equal(dustWithStale2In.suiteId, SUITE_1IN_UNION);
+  assert.equal(dustWithStale2In.maxAmount, 49_348_662n);
+});

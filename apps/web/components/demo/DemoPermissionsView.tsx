@@ -348,7 +348,8 @@ export function DemoPermissionsView(props: {
         setSelectedAssetKey(m);
         setCustomMintInput("");
       } else {
-        setError(`Mint ${shortMintLabel(m)} was not found on ${cluster === "devnet" ? "Devnet" : "Mainnet"} (check the address and selected network).`);
+        // Parent displays the specific validation or RPC verification error in the top Permissions alert banner.
+        setError(null);
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));

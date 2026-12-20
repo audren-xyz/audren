@@ -493,7 +493,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>866.18 KiB raw · 280.83 KiB gzipped</span>
+                <span>868.09 KiB raw · 281.32 KiB gzipped</span>
               </div>
             </div>
           </div>

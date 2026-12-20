@@ -99,6 +99,7 @@ import {
   hashNoteU64,
   hashNullifier,
   hexToBytes,
+  imtShardPda,
   inspectBearerClaimLink,
   ixCardPay,
   ixCardReclaim,
@@ -118,6 +119,7 @@ import {
   leafPagePda,
   maspPoolPda,
   memoPagePda,
+  nfPagePda,
   normalizeInvRef,
   parseAssetVault,
   parseCardState,
@@ -522,6 +524,8 @@ export function DemoExperience() {
     clusterOverride ?? (urlClusterParam === "devnet" || urlClusterParam === "mainnet-beta" ? urlClusterParam : "mainnet-beta");
   const activeClusterRef = useRef<ClusterId>(cluster);
   const cardRefreshSeqRef = useRef(0);
+  const maxResolveSeqRef = useRef(0);
+  const [seedRestoreNonce, setSeedRestoreNonce] = useState(0);
   useEffect(() => {
     activeClusterRef.current = cluster;
   }, [cluster]);
@@ -529,6 +533,8 @@ export function DemoExperience() {
     syncSeqRef.current++;
     swapQuoteSeqRef.current++;
     cardRefreshSeqRef.current++;
+    maxResolveSeqRef.current++;
+    setSyncing(false);
     setQuotingSwap(false);
     setLedger(null);
     setLastSyncedAt(null);
@@ -544,6 +550,7 @@ export function DemoExperience() {
     setCardDiscoveryWarnings([]);
     setLegacyCardFound(null);
     setCardLookupError(null);
+    setConfirmCloseCard(false);
     setSwapQuote(null);
     setSendFeePreview(null);
     setLinkCreateFeePreview(null);
@@ -1352,6 +1359,20 @@ export function DemoExperience() {
     }, 0);
     return () => window.clearTimeout(timer);
   }, [syncAll]);
+
+  // Force a fresh sync when the user restores the identical recovery seed (wallet identity did not change).
+  useEffect(() => {
+    if (seedRestoreNonce === 0) return;
+    const timer = window.setTimeout(() => {
+      void syncAll({ force: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [seedRestoreNonce, syncAll]);
+
+  // Invalidate any in-flight async Max quote whenever asset, route, tab, cluster, or seed changes.
+  useEffect(() => {
+    maxResolveSeqRef.current += 1;
+  }, [selectedAssetKey, cardAssetKey, submissionMode, customGatewayUrl, cluster, walletTab, seedHex]);
 
   // Refresh active Spending Card on-chain status when on Card tab (sequence-guarded + legacy-card discovery!)
   const refreshCardInfo = useCallback(async () => {
@@ -2729,14 +2750,18 @@ export function DemoExperience() {
     const ctPage = p.bobXwing ? p.freshLedger.config.activeCtPage : undefined;
     const isDirectPath = !(gatewayClient && p.boundRelayer);
 
-    // Inspect live active page occupancy for rollover (`memoPage2` at 127/128) & Direct Self-Pay page auto-init (0x0B/0x08/0x07)
+    // Inspect live active page occupancy for rollover (`memoPage2` at 127/128) & Direct Self-Pay page/nullifier/shard peak rent
     let memoPage2: number | undefined;
     const directPageInits: Array<(payer: string) => SolanaInstruction> = [];
     const directInitAccountSizes: number[] = [];
-    if (memoCount > 0 || (isDirectPath && (nOut > 0 || Boolean(p.bobXwing)))) {
+    if (memoCount > 0 || isDirectPath) {
       const leafCurId = p.freshLedger.pool.nextSeq >>> 8;
       const leafEndId = nOut > 0 ? (p.freshLedger.pool.nextSeq + nOut - 1) >>> 8 : leafCurId;
       const leafNeedIds = isDirectPath && nOut > 0 ? Array.from(new Set([leafCurId, leafEndId])) : [];
+      const nfCurId = p.freshLedger.pool.nfCount >>> 8;
+      const nfEndId = (p.freshLedger.pool.nfCount + (is2In ? 1 : 0)) >>> 8;
+      const nfNeedIds = isDirectPath ? Array.from(new Set([nfCurId, nfEndId])) : [];
+      const shardIds = isDirectPath ? Array.from(new Set(p.nf2 ? [p.nf1[0], p.nf2[0]] : [p.nf1[0]])) : [];
       const probeKeys: string[] = [
         ...leafNeedIds.map((id) => leafPagePda(AUDREN.programId, 0, id).address),
         ...(memoPage1 !== undefined
@@ -2751,6 +2776,8 @@ export function DemoExperience() {
               ctPagePda(AUDREN.programId, 0, ctPage + 1).address,
             ]
           : []),
+        ...nfNeedIds.map((id) => nfPagePda(AUDREN.programId, 0, id).address),
+        ...shardIds.map((sid) => imtShardPda(AUDREN.programId, 0, sid).address),
       ];
       if (probeKeys.length > 0) {
         const probeInfos = await rpc.getMultipleAccounts(probeKeys, "confirmed").catch(() => null);
@@ -2806,6 +2833,16 @@ export function DemoExperience() {
               directInitAccountSizes.push(9_600);
             }
           }
+          for (let i = 0; i < nfNeedIds.length; i++) {
+            if (!probeInfos[cursor++]) directInitAccountSizes.push(8_256);
+          }
+          for (let i = 0; i < shardIds.length; i++) {
+            if (!probeInfos[cursor++]) directInitAccountSizes.push(1_056);
+          }
+        } else if (isDirectPath) {
+          // Conservative fallback if page probe RPC fails: budget 1 NullifierPage + 1 ImtShard per input so rollover never underfunds.
+          for (let i = 0; i < nfNeedIds.length; i++) directInitAccountSizes.push(8_256);
+          for (let i = 0; i < shardIds.length; i++) directInitAccountSizes.push(1_056);
         }
       }
     }
@@ -3087,13 +3124,23 @@ export function DemoExperience() {
     setOpError(null);
     try {
       const info = await rpc.getAccountInfo(m, "confirmed");
-      if (!info || (info.owner !== SPL_TOKEN_PROGRAM_ID && info.owner !== TOKEN_2022_PROGRAM_ID) || info.data.length < 82) {
+      const validSplMintShape = info?.owner === SPL_TOKEN_PROGRAM_ID && info.data.length === 82;
+      const validT22MintShape =
+        info?.owner === TOKEN_2022_PROGRAM_ID &&
+        (info.data.length === 82 || (info.data.length > 165 && info.data[165] === 1));
+      if (!info || (!validSplMintShape && !validT22MintShape)) {
         setOpError(
           `Mint ${shortMintLabel(m)} was not found as a valid SPL or Token-2022 mint on ${cluster === "devnet" ? "Devnet" : "Mainnet"}.`,
         );
         return false;
       }
-      parseMintAccountData(m, info.owner, info.data);
+      const parsedMint = parseMintAccountData(m, info.owner, info.data);
+      if (!parsedMint.initialized) {
+        setOpError(
+          `Account ${shortMintLabel(m)} is not an initialized token mint on ${cluster === "devnet" ? "Devnet" : "Mainnet"}.`,
+        );
+        return false;
+      }
     } catch (e) {
       setOpError(`Could not verify mint ${shortMintLabel(m)}: ${e instanceof Error ? e.message : String(e)}`);
       return false;
@@ -3162,31 +3209,35 @@ export function DemoExperience() {
     setAmount: (val: string) => void;
     kemCount: number;
   }) {
+    const mySeq = ++maxResolveSeqRef.current;
     const quoteMint = quoteMintForAsset(params.asset);
+    const quoteForSuite =
+      gatewayClient && activeGatewayUrl
+        ? (suiteId: ProofSuiteId) =>
+            gatewayClient.quote({
+              operation: "spend",
+              mint: quoteMint,
+              suiteId,
+              hasXwing: params.kemCount > 0,
+              hasCompactMemo: true,
+            })
+        : undefined;
     try {
       const res = await computeMaxSpendableWithFee({
         notes: recoveredNotes,
         assetId: params.asset.assetId,
         currentPreviewFee: params.preview?.feeLam ?? 0n,
         currentPreviewSuiteId: params.preview?.suiteId,
-        fetchSuite2Quote:
-          gatewayClient && activeGatewayUrl
-            ? () =>
-                gatewayClient.quote({
-                  operation: "spend",
-                  mint: quoteMint,
-                  suiteId: SUITE_2IN_UNION,
-                  hasXwing: params.kemCount > 0,
-                  hasCompactMemo: true,
-                })
-            : undefined,
+        fetchSuite1Quote: quoteForSuite ? () => quoteForSuite(SUITE_1IN_UNION) : undefined,
+        fetchSuite2Quote: quoteForSuite ? () => quoteForSuite(SUITE_2IN_UNION) : undefined,
       });
-      if (res.fetchedSuite2Quote && activeGatewayUrl && res.suiteId === SUITE_2IN_UNION) {
-        const q = res.fetchedSuite2Quote;
+      if (mySeq !== maxResolveSeqRef.current) return;
+      if (res.fetchedQuote && activeGatewayUrl) {
+        const q = res.fetchedQuote;
         params.setPreview({
           mint: quoteMint,
           kemCount: params.kemCount,
-          suiteId: SUITE_2IN_UNION,
+          suiteId: res.suiteId,
           gatewayUrl: activeGatewayUrl,
           feeLam: BigInt(q.totalFeeAtomic),
           quoteId: q.quoteId,
@@ -3197,7 +3248,8 @@ export function DemoExperience() {
       }
       params.setAmount(formatTokenAmount(res.maxAmount, params.asset.decimals, params.asset.decimals));
     } catch {
-      // Fallback to currently displayed fee preview if live 2-in quote fetch fails
+      if (mySeq !== maxResolveSeqRef.current) return;
+      // Fallback to currently displayed fee preview if live quote fetch fails
       const matching = recoveredNotes
         .filter((n) => n.assetId[0] === params.asset.assetId[0] && n.assetId[1] === params.asset.assetId[1])
         .sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
@@ -3296,8 +3348,10 @@ export function DemoExperience() {
       } catch {
         persistedSeed = false;
       }
+      const sameSeed = cleanHex.toLowerCase() === seedHex.toLowerCase();
       resetWalletScopedState();
       setSeedHex(cleanHex);
+      if (sameSeed) setSeedRestoreNonce((n) => n + 1);
       setSeedPersisted(persistedSeed);
       setSeedBackupAck(true);
 
@@ -4565,29 +4619,36 @@ export function DemoExperience() {
           ).getBigUint64(64, true);
         }
         if (shouldRefreshT22) {
-          if (liveMintInfo && liveEpochInfo) {
-            const parsedLive = parseMintAccountData(
-              activeCardAsset.mint,
-              liveMintInfo.owner,
-              liveMintInfo.data,
-              BigInt(liveEpochInfo.epoch),
+          if (!liveMintInfo || !liveEpochInfo) {
+            setOpError(
+              "Could not verify the live Token-2022 issuer transfer fee from Solana RPC — refused to fund Spending Card until fee terms can be confirmed. Please retry shortly.",
             );
-            const liveBps = parsedLive.transferFeeBps ?? 0;
-            const liveMax = parsedLive.transferFeeMax ?? 0n;
-            const liveUnknown = Boolean(parsedLive.transferFeeEpochUnknown);
-            const feeChanged = liveBps !== t22CardBps || liveMax !== t22CardMax || (t22CardEpochUnknown && !liveUnknown && liveBps > 0);
-            t22CardBps = liveBps;
-            t22CardMax = liveMax;
-            t22CardEpochUnknown = liveUnknown;
-            if (feeChanged) {
-              await syncAll();
-              setOpError(
-                `Token-2022 issuer transfer fee updated on-chain to ${(liveBps / 100).toFixed(2)}%. Review the updated Card credit estimate below and click Load privately again to confirm.`,
-              );
-              return;
-            }
-          } else {
-            t22CardEpochUnknown = true;
+            return;
+          }
+          const parsedLive = parseMintAccountData(
+            activeCardAsset.mint,
+            liveMintInfo.owner,
+            liveMintInfo.data,
+            BigInt(liveEpochInfo.epoch),
+          );
+          if (parsedLive.transferFeeEpochUnknown) {
+            setOpError(
+              "Could not determine the active Token-2022 issuer transfer-fee epoch — refused to fund Spending Card until fee terms can be verified. Please retry shortly.",
+            );
+            return;
+          }
+          const liveBps = parsedLive.transferFeeBps ?? 0;
+          const liveMax = parsedLive.transferFeeMax ?? 0n;
+          const feeChanged = liveBps !== t22CardBps || liveMax !== t22CardMax || (t22CardEpochUnknown && liveBps > 0);
+          t22CardBps = liveBps;
+          t22CardMax = liveMax;
+          t22CardEpochUnknown = false;
+          if (feeChanged) {
+            await syncAll();
+            setOpError(
+              `Token-2022 issuer transfer fee updated on-chain to ${(liveBps / 100).toFixed(2)}%. Review the updated Card credit estimate below and click Load privately again to confirm.`,
+            );
+            return;
           }
         }
       }
@@ -5593,10 +5654,17 @@ export function DemoExperience() {
 
       // Run BOTH 0x0D OpenDefiEscrow AND 0x0E SettleDefiEscrow (V1 0x81, 1.4M CU, up to 4,096 B!) in one burner session!
       const extraInitNeeded = !dstVaultInfo || (hasChg && !openLpInfo) || (Boolean(sb55) && !openMpInfo);
-      const defiExtraAccountSizes: number[] = [165, 165, 528];
-      if (!dstVaultInfo) defiExtraAccountSizes.push(160);
+      // Canonical sizes: escrowSrcAta (165), escrowDstAta (165), DefiTicket (480),
+      // plus AssetVault (288) + vaultAta (165) when registering dstVault, plus missing rollover Leaf/Memo/NullifierPage (8,256) & ImtShard (1,056).
+      const defiExtraAccountSizes: number[] = [165, 165, 480];
+      if (!dstVaultInfo) defiExtraAccountSizes.push(288, 165);
       if (hasChg && !openLpInfo) defiExtraAccountSizes.push(8_256);
       if (sb55 && !openMpInfo) defiExtraAccountSizes.push(8_256);
+      const defiNfPageAddr = nfPagePda(AUDREN.programId, 0, freshLedger.pool.nfCount >>> 8).address;
+      const defiShardAddr = imtShardPda(AUDREN.programId, 0, proved.nf1[0]).address;
+      const defiAuxProbe = await rpc.getMultipleAccounts([defiNfPageAddr, defiShardAddr], "confirmed").catch(() => null);
+      if (!defiAuxProbe || !defiAuxProbe[0]) defiExtraAccountSizes.push(8_256);
+      if (!defiAuxProbe || !defiAuxProbe[1]) defiExtraAccountSizes.push(1_056);
       let sigs: string[];
       try {
         sigs = await executeDirectSelfPay({
@@ -7035,8 +7103,10 @@ export function DemoExperience() {
                                   } catch {
                                     persisted = false;
                                   }
+                                  const sameSeed = clean.toLowerCase() === seedHex.toLowerCase();
                                   resetWalletScopedState();
                                   setSeedHex(clean);
+                                  if (sameSeed) setSeedRestoreNonce((n) => n + 1);
                                   setSeedPersisted(persisted);
                                   setSeedBackupAck(true);
                                   setImportSeedInput("");
@@ -7293,7 +7363,10 @@ export function DemoExperience() {
                         type="text"
                         inputMode="decimal"
                         value={sendAmount}
-                        onChange={(e) => setSendAmount(e.target.value)}
+                        onChange={(e) => {
+                          maxResolveSeqRef.current += 1;
+                          setSendAmount(e.target.value);
+                        }}
                         placeholder="0.00"
                         style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                       />
@@ -7422,7 +7495,10 @@ export function DemoExperience() {
                             type="text"
                             inputMode="decimal"
                             value={linkAmount}
-                            onChange={(e) => setLinkAmount(e.target.value)}
+                            onChange={(e) => {
+                              maxResolveSeqRef.current += 1;
+                              setLinkAmount(e.target.value);
+                            }}
                             placeholder="0.00"
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />
@@ -8194,7 +8270,10 @@ export function DemoExperience() {
                             type="text"
                             inputMode="decimal"
                             value={cardFundAmount}
-                            onChange={(e) => setCardFundAmount(e.target.value)}
+                            onChange={(e) => {
+                              maxResolveSeqRef.current += 1;
+                              setCardFundAmount(e.target.value);
+                            }}
                             placeholder={`Amount (${activeCardAsset.symbol})`}
                             style={{ ...INPUT_STYLE, fontFamily: "var(--font-mono)" }}
                           />

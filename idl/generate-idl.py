@@ -96,7 +96,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrowMasp": {
-        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, and optional rollover pages (`leafPage2`, `memoPage2`) and `proofBuf` after `nullifierPage1`.",
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. On-chain account order places additional router accounts (`routerAccount1..N-1`), optional `checkpointRing`, and optional `relayerFeeAta` before `dstVault`, optional rollover pages (`leafPage2` after `leafPage1`, `memoPage2` after `memoPage1`) before `nullifierPage1`, and optional `proofBuf` after `nullifierPage1`.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -268,7 +268,7 @@ IX_SPECS: dict[str, dict] = {
 def account_specs():
     return [
         ("PoolConfig", "MAGIC_CFG", 256, "Governance, pause level, timelock state, minimum checkpoint interval, and sequential active memo/ciphertext page cursors."),
-        ("ImtShard", "MAGIC_IMT", 1056, "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,824 nullifiers per shard, $0 permanent rent per spend)."),
+        ("ImtShard", "MAGIC_IMT", 1056, "One of 256 Depth-30 SHA-256 Indexed Merkle Tree shards (1,073,741,823 usable nullifiers per shard; 2^30 leaf slots incl. genesis sentinel, $0 permanent rent per spend)."),
         ("MaspPool", "MAGIC_POOL", 8432, "O(1) <=1-hash Redundant 4-ary 16x16 MASP Forest holding 889,192,448 shielded notes per epoch across all assets."),
         ("RootHistory", "MAGIC_HIST", 10048, "Dual-ring undo history (256 op slots + 64 merge deltas -> >=168 guaranteed, up to 256 typical concurrent appends)."),
         ("CheckpointRing", "MAGIC_CKPT", 9952, "Time-spaced 6-slot ring of 1,648 B active-peaks forest checkpoints defeating deposit-burst RootHistory eviction DoS."),
