@@ -229,6 +229,7 @@ export async function syncLedgerFromGateway(
   opts?: {
     rpc?: GmaRpcAccountReader;
     programId?: string;
+    epoch?: number;
     commitment?: string;
     pageLimit?: number;
     maxRequests?: number;
@@ -268,6 +269,9 @@ export async function syncLedgerFromGateway(
     });
     if (opts?.programId && resp.programId !== opts.programId) {
       throw new Error(`Gateway programId mismatch: expected ${opts.programId}, got ${resp.programId}`);
+    }
+    if (opts?.epoch !== undefined && resp.epoch !== opts.epoch) {
+      throw new Error(`Gateway epoch mismatch: expected epoch ${opts.epoch}, got epoch ${resp.epoch}`);
     }
     const respSnapSeq = resp.snapshotNextSeq ?? resp.nextSeq;
     if (pinnedSnapshotNextSeq === undefined) {
@@ -311,6 +315,9 @@ export async function syncLedgerFromGateway(
 
   const gwPool = parseMaspPool(poolData);
   const gwCfg = parsePoolConfig(cfgData);
+  if (opts?.epoch !== undefined && gwPool.epoch !== opts.epoch) {
+    throw new Error(`Gateway MaspPool epoch mismatch: expected epoch ${opts.epoch}, got epoch ${gwPool.epoch}`);
+  }
 
   if (expectedMemoCount !== gwCfg.activeMemoPage + 1) {
     throw new Error(
@@ -1242,6 +1249,7 @@ export async function recoverWalletPortfolio(
       ledger = await syncLedgerFromGateway(opts.gatewayClient, {
         rpc,
         programId,
+        epoch,
         commitment,
       });
       ledgerSource = "gateway_verified";
@@ -1497,7 +1505,7 @@ export async function inspectReadOnlyViewingKeyOnChain(
     ledgerSource = "provided";
   } else if (opts?.gatewayClient) {
     try {
-      ledger = await syncLedgerFromGateway(opts.gatewayClient, { rpc, programId, commitment });
+      ledger = await syncLedgerFromGateway(opts.gatewayClient, { rpc, programId, epoch, commitment });
       ledgerSource = "gateway_verified";
     } catch {
       ledger = await AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment });

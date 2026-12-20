@@ -14,6 +14,7 @@
 .DS_Store
 *.log
 .scratch/
+.credentials/
 
 *.tsbuildinfo
 dist-worker/

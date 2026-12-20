@@ -39,7 +39,24 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
     },
   };
 
+  const sameOriginRpcHeaders = {
+    "content-type": "application/json",
+    "sec-fetch-site": "same-origin",
+  };
+  const syntheticReclaimOwner = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU";
+
   try {
+    // 0. Bare non-browser curl (missing Origin & Sec-Fetch-Site) to /api/rpc/* MUST fail closed with 403
+    const bareRpc = await worker.fetch(
+      new Request("https://audren.xyz/api/rpc/mainnet", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [] }),
+      }),
+      env,
+    );
+    assert.equal(bareRpc.status, 403, "Bare curl to /api/rpc/mainnet must be rejected with 403");
+
     // 1. Both /api/rpc/mainnet and /api/rpc/devnet MUST allow getBlockHeight (required by Direct Self-Pay recovery!)
     for (const [path, expectedUpstream] of [
       ["/api/rpc/mainnet", "https://upstream-mainnet.test"],
@@ -48,7 +65,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       const res = await worker.fetch(
         new Request(`https://audren.xyz${path}`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: sameOriginRpcHeaders,
           body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBlockHeight", params: [{ commitment: "confirmed" }] }),
         }),
         env,
@@ -58,6 +75,18 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       assert.equal(body.result, 1001);
       assert.equal(forwarded[forwarded.length - 1].url, expectedUpstream);
     }
+
+    // 1b. Duplicate-key JSON smuggling MUST be neutralized by forwarding re-serialized JSON.stringify(parsed)
+    const dupRes = await worker.fetch(
+      new Request("https://audren.xyz/api/rpc/mainnet", {
+        method: "POST",
+        headers: sameOriginRpcHeaders,
+        body: '{"jsonrpc":"2.0","id":1,"method":"getProgramAccounts","method":"getSlot","params":[]}',
+      }),
+      env,
+    );
+    assert.equal(dupRes.status, 200);
+    assert.equal(forwarded[forwarded.length - 1].body.includes("getProgramAccounts"), false, "Upstream must receive normalized JSON without smuggled duplicate key");
 
     // 2. Arbitrary / unscoped getProgramAccounts MUST still fail closed with 403
     for (const badBody of [
@@ -93,7 +122,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       const denied = await worker.fetch(
         new Request("https://audren.xyz/api/rpc/mainnet", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: sameOriginRpcHeaders,
           body: JSON.stringify(badBody),
         }),
         env,
@@ -128,7 +157,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
             filters: [
               { dataSize: 288 },
               { memcmp: { offset: 0, bytes: "Bvp8mj7wjb6" } },
-              { memcmp: { offset: 176, bytes: "3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV" } },
+              { memcmp: { offset: 176, bytes: syntheticReclaimOwner } },
             ],
           },
         ],
@@ -150,7 +179,7 @@ test("Web Cloudflare Worker: allowlists getBlockHeight on mainnet/devnet RPC pro
       const okGpa = await worker.fetch(
         new Request("https://audren.xyz/api/rpc/mainnet", {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: sameOriginRpcHeaders,
           body: JSON.stringify(goodBody),
         }),
         env,

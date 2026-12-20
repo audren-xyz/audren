@@ -10,7 +10,7 @@
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 - **sBPFv3 Program ELF (`audren.so`):** `609,488 B`, SHA-256 `c827337528b463442dc28aa803002213329bac93eb6f6661230deb145dd339ea`, `solana-verify` executable hash `8d8b7d694c379b711244518c18fc83c7ee146b496d996e4a1200491a2a48a1f4`, verified commit `93b435bea3ac261350f1a2b02350e04bcc622559`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.19.0`, `@audren-xyz/gateway-core@1.9.0`, `@audren-xyz/gateway-conformance@1.4.2`
+- **Published npm Packages:** `@audren-xyz/sdk@1.20.0`, `@audren-xyz/gateway-core@1.10.1`, `@audren-xyz/gateway-conformance@1.4.2`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---

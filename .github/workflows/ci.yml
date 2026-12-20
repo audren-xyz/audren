@@ -9,6 +9,9 @@ concurrency:
   group: audren-ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   zero-drift:
     name: Zero-Drift, Zero-Curve & Docs Verification

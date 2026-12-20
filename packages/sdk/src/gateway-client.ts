@@ -29,6 +29,7 @@ export interface GatewayInfo {
   epoch: number;
   maspPoolPda: string;
   poolConfigPda: string;
+  checkpointRingPda?: string;
   feePayer: string;
   feeOwner?: string;
   feeAtas?: Record<string, string>;
@@ -40,6 +41,9 @@ export interface GatewayInfo {
   checkpointSeqs?: number[];
   maxConcurrentProofs?: number;
   availableProofSlots?: number;
+  maxTxSize?: number;
+  txVersion?: number;
+  signerScheme?: string;
   nextSeq: number;
   nfCount?: number;
   activeLeafPage?: number;

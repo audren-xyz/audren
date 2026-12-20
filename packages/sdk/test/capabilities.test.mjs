@@ -292,10 +292,10 @@ test("Note selection, SIMD-0759 ML-DSA-44 TxV2, adaptive 4/8/12 kB chunking, Tok
   assert.ok(txV1.wireBytes.length > 0);
   assert.equal(ixRegisterStealthDir({ owner: edSigner.publicKey, ownerPk: new Uint32Array(8), xwingPk: new Uint8Array(1216) }).data[0], IX_TAG.RegisterStealthDir);
   assert.equal(ixDepositMasp({ depositor: edSigner.publicKey, epoch: 0, assetKind: ASSET_KIND.NATIVE_SOL, grossAmount: 1000n, ownerPk: new Uint32Array(8), rho: new Uint32Array(8), leafPageId: 0 }).data[0], IX_TAG.DepositMasp);
-  assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
+  assert.equal(ixSpendMasp({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2], proofInline: new Uint8Array(10) }).data[0], IX_TAG.SpendMasp);
   const startRes = ixStartResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, pstateNonce: 1n, nf1: new Uint8Array(32), nf2: new Uint8Array(32).fill(2), assetId: [1, 2], proofBuf: edSigner.publicKey });
   assert.equal(startRes.instruction.data[0], IX_TAG.StartResumableSpend);
-  assert.equal(ixFinishResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: startRes.proofStateAddress, proofBuf: edSigner.publicKey, liveNextSeq: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) }, assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2] }).data[0], IX_TAG.FinishResumableSpend);
+  assert.equal(ixFinishResumableSpend({ payer: edSigner.publicKey, epoch: 0, suiteId: SUITE_2IN_UNION, proofState: startRes.proofStateAddress, proofBuf: edSigner.publicKey, liveNextSeq: 0, liveNfCount: 0, nf1: new Uint8Array(32), imtWit1: new Uint8Array(72), nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) }, assetKind: ASSET_KIND.NATIVE_SOL, assetId: [1, 2] }).data[0], IX_TAG.FinishResumableSpend);
   assert.equal(ixCloseProofState({ payer: edSigner.publicKey, proofState: startRes.proofStateAddress }).data[0], IX_TAG.CloseProofState);
   assert.equal(ixPinCheckpoint({ epoch: 0 }).data[0], IX_TAG.PinCheckpoint);
   assert.equal(ixInitSpendingCard({ payer: edSigner.publicKey, assetKind: ASSET_KIND.NATIVE_SOL, cardId: new Uint8Array(32), wotsRoot: new Uint8Array(32), recoveryRoot: new Uint8Array(32), reclaimDest: edSigner.publicKey, inactivitySlots: 200n }).instruction.data[0], IX_TAG.InitSpendingCard);
@@ -502,7 +502,7 @@ test("Regressions Pass-2 (H15 + M2): DeFi ix builders reject SUITE_2IN_UNION and
   assert.throws(
     () =>
       ixOpenDefiEscrow({
-        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0,
+        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0, liveNfCount: 0,
         nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
         expirySlot: 100n, refundLeftover: true, nRouter: 1, srcAssetId: dummyAsset, srcMint: USDC_MINT,
         srcTokProg: SPL_TOKEN_PROGRAM_ID, escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset,
@@ -514,7 +514,7 @@ test("Regressions Pass-2 (H15 + M2): DeFi ix builders reject SUITE_2IN_UNION and
   assert.throws(
     () =>
       ixExecViaEscrowMasp({
-        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0,
+        payer: dummyPk, epoch: 0, suiteId: SUITE_2IN_UNION, targetSeq: 0, liveNextSeq: 0, liveNfCount: 0,
         nf1: z32, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
         refundLeftover: true, srcAssetId: dummyAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
         escrowSrcAta: dummyPk, escrowDstAta: dummyPk, dstAssetId: dummyAsset, dstMint: WSOL_MINT,
@@ -576,7 +576,7 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   const nf1 = new Uint8Array(32).fill(0x21);
   const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
   const ix04 = ixSpendMasp({
-    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 1,
+    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, liveNextSeq: 1, liveNfCount: 0,
     nf1, imtWit1: new Uint8Array(72), pubAmount: 1_000n, assetKind: ASSET_KIND.NATIVE_SOL,
     assetId: solAsset, recipient: DEFAULT_PROGRAM_ID, proofInline: new Uint8Array(16),
     validUntilSlot: 987_654n,
@@ -593,7 +593,7 @@ test("validUntilSlot domain_ctx + wire encoding, Token-2022 Group allowlist (20.
   assert.equal(new DataView(ix13.data.buffer, ix13.data.byteOffset, ix13.data.byteLength).getBigUint64(53, true), 555_000n);
 
   const ix05 = ixExecViaEscrowMasp({
-    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 0xffffffff, liveNextSeq: 1,
+    payer: DEFAULT_PROGRAM_ID, epoch: 0, suiteId: SUITE_1IN_UNION, targetSeq: 0xffffffff, liveNextSeq: 1, liveNfCount: 0,
     nf1, imtWit1: new Uint8Array(72), swapInAmount: 100n, relayerFee: 0n, minOut: 50n,
     refundLeftover: true, srcAssetId: solAsset, srcMint: USDC_MINT, srcTokProg: SPL_TOKEN_PROGRAM_ID,
     escrowSrcAta: DEFAULT_PROGRAM_ID, escrowDstAta: DEFAULT_PROGRAM_ID, dstAssetId: solAsset,
@@ -826,7 +826,8 @@ test("Unified portfolio recovery: 4-hash Card discovery, fast cold reclaim, Open
   const seed = new Uint8Array(32).fill(0x91);
   const alice = AudrenWallet.fromSeed(seed);
   const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x92));
-  const ownerPubkey = "3WzAUVNX5tm9gJWS2Y2Vg3wMnAtTm23fFX2jHaYy67bV";
+  const { base58Encode } = await import("../dist/index.js");
+  const ownerPubkey = base58Encode(new Uint8Array(32).map((_, i) => (i * 17 + 0x53) & 0xff));
   const customColdReclaim = "11111111111111111111111111111111";
   const jupMint = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
   const solAsset = deriveAssetId(new Uint8Array(32));
@@ -1681,4 +1682,221 @@ test("Security & parity regressions: C1 custom-program forgery, H1 fake Token-20
   assert.equal(bobFvk.notes.length, 69, "FVK must recover 1 X-Wing + all 68 rotated ContactChannel payments");
   assert.equal(bobIvk.notes.length, 69, "IVK must recover 1 X-Wing + all 68 rotated ContactChannel payments");
   assert.equal(bobFull.incomingChannels[0].rotEpoch, 67);
+});
+
+test("Red/Blue Audit Regressions (SDK 1.20.0): required liveNfCount, epoch-checked Gateway sync, bundle recipient binding, and AudrenWasmProver.fromModule", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const {
+    AudrenWasmProver,
+  } = await import("../dist/prover-entry.js");
+  const {
+    AudrenWallet,
+    createPaymentReceipt,
+    createSelectiveDisclosureBundle,
+    DEFAULT_PROGRAM_ID,
+    deriveAssetId,
+    digestToBytes,
+    ixExecViaEscrowMasp,
+    ixFinishResumableSpend,
+    ixOpenDefiEscrow,
+    ixSpendMasp,
+    LEAF_PAGE_HDR,
+    LEAF_PAGE_SIZE,
+    leafPagePda,
+    MAGIC,
+    SUITE_1IN_UNION,
+    SUITE_2IN_UNION,
+    syncLedgerFromGateway,
+    SYSTEM_PROGRAM_ID,
+    verifyAudrenDisclosure,
+    verifySelectiveDisclosureBundleOnChain,
+    WSOL_MINT,
+    SPL_TOKEN_PROGRAM_ID,
+  } = await import("../dist/index.js");
+
+  const z32 = new Uint8Array(32);
+  const solAsset = deriveAssetId(SYSTEM_PROGRAM_ID);
+
+  // 1. Codex H6: missing or negative liveNfCount MUST throw RangeError (never silently default to NullifierPage #0!)
+  assert.throws(
+    () =>
+      ixSpendMasp({
+        payer: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        suiteId: SUITE_1IN_UNION,
+        liveNextSeq: 1,
+        liveNfCount: undefined,
+        nf1: z32,
+        imtWit1: new Uint8Array(72),
+        assetKind: ASSET_KIND.NATIVE_SOL,
+        assetId: solAsset,
+        proofInline: new Uint8Array(4),
+      }),
+    /liveNfCount/,
+  );
+  assert.throws(
+    () =>
+      ixExecViaEscrowMasp({
+        payer: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        suiteId: SUITE_1IN_UNION,
+        targetSeq: 0,
+        liveNextSeq: 1,
+        liveNfCount: -1,
+        nf1: z32,
+        imtWit1: new Uint8Array(72),
+        swapInAmount: 10n,
+        relayerFee: 0n,
+        minOut: 5n,
+        refundLeftover: true,
+        srcAssetId: solAsset,
+        srcMint: WSOL_MINT,
+        srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        escrowSrcAta: DEFAULT_PROGRAM_ID,
+        escrowDstAta: DEFAULT_PROGRAM_ID,
+        dstAssetId: solAsset,
+        dstMint: USDC_MINT,
+        dstTokProg: SPL_TOKEN_PROGRAM_ID,
+        routerProg: DEFAULT_PROGRAM_ID,
+        routerAccs: [],
+        routerIxData: new Uint8Array(1),
+        recBundle: new Uint8Array(146),
+        memoPage1: 0,
+        proofInline: new Uint8Array(4),
+      }),
+    /liveNfCount/,
+  );
+  assert.throws(
+    () =>
+      ixOpenDefiEscrow({
+        payer: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        suiteId: SUITE_1IN_UNION,
+        targetSeq: 0,
+        liveNextSeq: 1,
+        liveNfCount: NaN,
+        nf1: z32,
+        imtWit1: new Uint8Array(72),
+        swapInAmount: 10n,
+        relayerFee: 0n,
+        minOut: 5n,
+        expirySlot: 100n,
+        refundLeftover: true,
+        nRouter: 1,
+        srcAssetId: solAsset,
+        srcMint: WSOL_MINT,
+        srcTokProg: SPL_TOKEN_PROGRAM_ID,
+        escrowSrcAta: DEFAULT_PROGRAM_ID,
+        escrowDstAta: DEFAULT_PROGRAM_ID,
+        dstAssetId: solAsset,
+        routerProg: DEFAULT_PROGRAM_ID,
+        routerIxHash: z32,
+        routerAccsHash: z32,
+        recBundle: new Uint8Array(146),
+        proofInline: new Uint8Array(4),
+      }),
+    /liveNfCount/,
+  );
+  assert.throws(
+    () =>
+      ixFinishResumableSpend({
+        payer: DEFAULT_PROGRAM_ID,
+        epoch: 0,
+        suiteId: SUITE_2IN_UNION,
+        proofState: DEFAULT_PROGRAM_ID,
+        proofBuf: DEFAULT_PROGRAM_ID,
+        liveNextSeq: 1,
+        liveNfCount: undefined,
+        nf1: z32,
+        imtWit1: new Uint8Array(72),
+        nf2: { nf: new Uint8Array(32).fill(2), imtWit: new Uint8Array(72) },
+        assetKind: ASSET_KIND.NATIVE_SOL,
+        assetId: solAsset,
+      }),
+    /liveNfCount/,
+  );
+
+  // 2. Codex H2: syncLedgerFromGateway MUST reject when gateway serves epoch 0 but caller asked for epoch 1
+  const fakeGwEpoch0 = {
+    async ledgerPages() {
+      return {
+        protocol: "audren-gateway/v1",
+        epoch: 0,
+        programId: DEFAULT_PROGRAM_ID,
+        cluster: "mainnet-beta",
+        snapshotNextSeq: 0,
+        nextSeq: 0,
+        nfCount: 0,
+        leafPageCount: 0,
+        nfPageCount: 0,
+        memoPageCount: 1,
+        ctPageCount: 1,
+        poolBase64: "",
+        configBase64: "",
+        checkpointRingBase64: null,
+        leafPages: [],
+        nfPages: [],
+        memoPages: [],
+        ctPages: [],
+        hasMore: false,
+        nextCursor: { fromLeafPage: 0, fromNfPage: 0, fromMemoPage: 1, fromCtPage: 1 },
+      };
+    },
+  };
+  await assert.rejects(
+    () => syncLedgerFromGateway(fakeGwEpoch0, { programId: DEFAULT_PROGRAM_ID, epoch: 1 }),
+    /epoch mismatch/i,
+  );
+
+  // 3. Codex M3: verifySelectiveDisclosureBundleOnChain & verifyAudrenDisclosure enforce expectedRecipientAddress
+  const alice = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x71));
+  const bob = AudrenWallet.fromSeed(new Uint8Array(32).fill(0x72));
+  const rho0 = new Uint32Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const r0 = createPaymentReceipt({
+    cluster: "mainnet-beta",
+    programId: DEFAULT_PROGRAM_ID,
+    epoch: 0,
+    globalPos: 0,
+    mint: SYSTEM_PROGRAM_ID,
+    amount: 500_000_000n,
+    ownerPk: alice.ownerPk,
+    rho: rho0,
+  });
+  const leafPage0 = new Uint8Array(LEAF_PAGE_SIZE);
+  leafPage0.set(new TextEncoder().encode(MAGIC.LEAF), 0);
+  new DataView(leafPage0.buffer).setUint32(8, 0, true);
+  new DataView(leafPage0.buffer).setUint32(12, 0, true);
+  new DataView(leafPage0.buffer).setUint16(16, 1, true);
+  const cm0Bytes = Uint8Array.from(r0.commitmentHex.match(/../g).map((h) => parseInt(h, 16)));
+  leafPage0.set(cm0Bytes, LEAF_PAGE_HDR);
+  const lpAddr = leafPagePda(DEFAULT_PROGRAM_ID, 0, 0).address;
+  const mockRpc = {
+    async getAccountInfo(addr) {
+      if (addr === lpAddr) return { data: leafPage0, owner: DEFAULT_PROGRAM_ID, lamports: 1n };
+      return null;
+    },
+  };
+  const bundle = createSelectiveDisclosureBundle({ label: "Recipient check", receipts: [r0] });
+  const okRecip = await verifySelectiveDisclosureBundleOnChain(bundle, mockRpc, {
+    expectedRecipientAddress: alice.fullAddress(),
+  });
+  assert.equal(okRecip.ok, true);
+  assert.equal(okRecip.recipientChecked, true);
+  assert.equal(okRecip.recipientMatches, true);
+
+  const badRecip = await verifyAudrenDisclosure(bundle, mockRpc, {
+    expectedRecipientAddress: bob.fullAddress(),
+  });
+  assert.equal(badRecip.ok, false);
+  assert.equal(badRecip.kind, "bundle");
+  assert.equal(badRecip.recipientChecked, true);
+  assert.equal(badRecip.recipientMatches, false);
+
+  // 4. AudrenWasmProver.fromModule instantiates precompiled WebAssembly.Module cleanly
+  const wasmPath = fileURLToPath(new URL("../wasm/audren_prover.wasm", import.meta.url));
+  const wasmMod = await WebAssembly.compile(readFileSync(wasmPath));
+  const prover = await AudrenWasmProver.fromModule(wasmMod);
+  assert.equal(prover.runSandboxWalletOp(1), true);
+  prover.clearSecrets();
 });

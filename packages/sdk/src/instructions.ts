@@ -505,6 +505,15 @@ export function ixDepositMasp(params: {
   return { programId: pid, keys, data: concatBytes(...parts) };
 }
 
+function assertValidLiveNfCount(liveNfCount: number, ixName: string): number {
+  if (!Number.isInteger(liveNfCount) || liveNfCount < 0 || liveNfCount > 0xffff_ffff) {
+    throw new RangeError(
+      `${ixName} requires a valid non-negative integer liveNfCount (read from MaspPool.nfCount / ledger.nfCount); received ${String(liveNfCount)}.`,
+    );
+  }
+  return liveNfCount;
+}
+
 /** `0x04 SpendMasp` (single-TX zero-conjecture `SUITE_1IN_UNION` spend, exit, `55 B` ContactChannel, `1,166 B` X-Wing, optional `CheckpointRing`). */
 export function ixSpendMasp(p: {
   programId?: string;
@@ -514,7 +523,7 @@ export function ixSpendMasp(p: {
   targetSeq?: number;
   useCheckpoint?: boolean;
   liveNextSeq: number;
-  liveNfCount?: number;
+  liveNfCount: number;
   nf1: Uint8Array;
   imtWit1: Uint8Array;
   cmChg?: DigestKb;
@@ -629,7 +638,7 @@ export function ixSpendMasp(p: {
   if (hasBobXwing) {
     keys.push({ pubkey: ctPagePda(pid, p.epoch, p.ctPage!).address, isSigner: false, isWritable: true });
   }
-  const liveNfCount = p.liveNfCount ?? 0;
+  const liveNfCount = assertValidLiveNfCount(p.liveNfCount, "ixSpendMasp");
   const nfp1 = liveNfCount >>> 8;
   keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
   if (p.proofBuf) {
@@ -647,7 +656,7 @@ export function ixExecViaEscrowMasp(p: {
   targetSeq: number;
   useCheckpoint?: boolean;
   liveNextSeq: number;
-  liveNfCount?: number;
+  liveNfCount: number;
   nf1: Uint8Array;
   imtWit1: Uint8Array;
   cmChg?: DigestKb;
@@ -751,7 +760,7 @@ export function ixExecViaEscrowMasp(p: {
   if (p.memoPage2 !== undefined) {
     keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage2).address, isSigner: false, isWritable: true });
   }
-  const liveNfCount = p.liveNfCount ?? 0;
+  const liveNfCount = assertValidLiveNfCount(p.liveNfCount, "ixExecViaEscrowMasp");
   const nfp1 = liveNfCount >>> 8;
   keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
   if (p.proofBuf) {
@@ -963,7 +972,7 @@ export function ixOpenDefiEscrow(p: {
   targetSeq: number;
   useCheckpoint?: boolean;
   liveNextSeq: number;
-  liveNfCount?: number;
+  liveNfCount: number;
   nf1: Uint8Array;
   imtWit1: Uint8Array;
   cmChg?: DigestKb;
@@ -1057,7 +1066,7 @@ export function ixOpenDefiEscrow(p: {
   if (hasSb55) {
     keys.push({ pubkey: memoPagePda(pid, p.epoch, p.memoPage!).address, isSigner: false, isWritable: true });
   }
-  const liveNfCount = p.liveNfCount ?? 0;
+  const liveNfCount = assertValidLiveNfCount(p.liveNfCount, "ixOpenDefiEscrow");
   const nfp1 = liveNfCount >>> 8;
   keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
   if (p.proofBuf) {
@@ -1401,7 +1410,7 @@ export function ixFinishResumableSpend(p: {
   proofBuf: string;
   autoCloseProof?: boolean;
   liveNextSeq: number;
-  liveNfCount?: number;
+  liveNfCount: number;
   nf1: Uint8Array;
   imtWit1: Uint8Array;
   nf2?: { nf: Uint8Array; imtWit: Uint8Array };
@@ -1496,7 +1505,7 @@ export function ixFinishResumableSpend(p: {
   if (hasBobXwing) {
     keys.push({ pubkey: ctPagePda(pid, p.epoch, p.ctPage!).address, isSigner: false, isWritable: true });
   }
-  const liveNfCount = p.liveNfCount ?? 0;
+  const liveNfCount = assertValidLiveNfCount(p.liveNfCount, "ixFinishResumableSpend");
   const nfp1 = liveNfCount >>> 8;
   keys.push({ pubkey: nfPagePda(pid, p.epoch, nfp1).address, isSigner: false, isWritable: true });
   if (is2In && (liveNfCount & 255) === 255) {

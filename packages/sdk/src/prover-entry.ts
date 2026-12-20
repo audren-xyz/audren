@@ -290,6 +290,11 @@ export class AudrenWasmProver {
     this.ex = ex;
   }
 
+  static async fromModule(wasmModule: WebAssembly.Module): Promise<AudrenWasmProver> {
+    const instance = await WebAssembly.instantiate(wasmModule, {});
+    return new AudrenWasmProver(instance.exports as unknown as AudrenWasmExports);
+  }
+
   static async fromBytes(wasmBytes: Uint8Array, verifyIntegrity = true): Promise<AudrenWasmProver> {
     if (verifyIntegrity) {
       if (wasmBytes.byteLength !== CANONICAL_WASM_BYTES) {

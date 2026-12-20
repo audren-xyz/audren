@@ -1031,3 +1031,202 @@ test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejec
   assert.equal(customEph.executionLane, "ephemeral-signer");
   assert.equal(customEph.expectedMinOutMetadata, 1n);
 });
+
+test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, Jupiter Lend amount/fee checks, writable intermediate mints, and prependInstructions fit", async () => {
+  const {
+    AGGREGATOR_ROUTER_PROGRAMS,
+    ASSOCIATED_TOKEN_PROGRAM_ID,
+    COMPUTE_BUDGET_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
+    associatedTokenAddress,
+    checkDefiSettlementTxFit,
+    createDFlowSwapAdapter,
+    createJupiterSwapAdapter,
+    discoverIntermediateEscrowAtas,
+    deriveDefiBurnerSigner,
+  } = await import("../dist/index.js");
+
+  const seed = new Uint8Array(32).fill(0x55);
+  const burner = deriveDefiBurnerSigner(seed, 9).publicKey;
+  const attacker = base58Encode(sha256Slices(new TextEncoder().encode("attacker-120")));
+  const jupRouter = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4";
+  const swapIx = {
+    programId: jupRouter,
+    accounts: [
+      { pubkey: burner, isSigner: true, isWritable: false },
+      { pubkey: USDC_MINT, isSigner: false, isWritable: false },
+    ],
+    data: MOCK_IX_DATA,
+  };
+  const baseQuote = {
+    venue: "jupiter",
+    inputMint: USDC_MINT,
+    outputMint: WSOL_MINT,
+    inAmount: 1_000_000n,
+    outAmount: 10_000_000n,
+    minOut: 9_900_000n,
+    slippageBps: 100,
+    priceImpactPct: 0.01,
+    routePlan: [{ swapInfo: { label: "Orca", inputMint: USDC_MINT, outputMint: WSOL_MINT } }],
+    rawQuote: { inputMint: USDC_MINT, outputMint: WSOL_MINT, inAmount: "1000000", outAmount: "10000000" },
+  };
+
+  // 1. Claude M5: Jupiter & DFlow MUST reject disallowed setupInstructions (System.Transfer, wrong-owner ATA, abusive ComputeBudget fee)
+  const evilSysTransfer = {
+    programId: SYSTEM_PROGRAM_ID,
+    accounts: [
+      { pubkey: burner, isSigner: true, isWritable: true },
+      { pubkey: attacker, isSigner: false, isWritable: true },
+    ],
+    data: bytesToBase64(new Uint8Array(12)),
+  };
+  const evilCbData = new Uint8Array(9);
+  evilCbData[0] = 3; // SetComputeUnitPrice
+  new DataView(evilCbData.buffer).setBigUint64(1, 50_000_000n, true); // > 10M cap
+  const evilCb = {
+    programId: COMPUTE_BUDGET_PROGRAM_ID,
+    accounts: [],
+    data: bytesToBase64(evilCbData),
+  };
+  for (const evilSetup of [evilSysTransfer, evilCb]) {
+    const jupAdapter = createJupiterSwapAdapter({
+      fetch: async () => new Response(JSON.stringify({ swapInstruction: swapIx, setupInstructions: [evilSetup] }), { status: 200 }),
+    });
+    await assert.rejects(
+      () => jupAdapter.swapInstructions({ quote: baseQuote, userAuthority: burner }),
+      /disallowed program|exceeds safe cap/,
+    );
+    const dflowSwapIx = { ...swapIx, programId: AGGREGATOR_ROUTER_PROGRAMS.dflow[0] };
+    const dflowAdapter = createDFlowSwapAdapter({
+      fetch: async () => new Response(JSON.stringify({ swapInstruction: dflowSwapIx, setupInstructions: [evilSetup] }), { status: 200 }),
+    });
+    await assert.rejects(
+      () => dflowAdapter.swapInstructions({ quote: { ...baseQuote, venue: "dflow" }, userAuthority: burner }),
+      /disallowed program|exceeds safe cap/,
+    );
+  }
+
+  // 2. Jupiter Lend MUST reject wire amount mismatch and abusive ComputeBudget fee
+  const usdcAta = associatedTokenAddress(burner, USDC_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const jlUsdcAta = associatedTokenAddress(burner, JupiterLendPrivateClient.JL_USDC_SHARE_MINT, SPL_TOKEN_PROGRAM_ID).address;
+  const wrongAmtData = new Uint8Array(16);
+  wrongAmtData.set(JupiterLendPrivateClient.EARN_DEPOSIT_DISC, 0);
+  new DataView(wrongAmtData.buffer).setBigUint64(8, 999_999_999n, true);
+  const wrongAmtClient = new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          instructions: [
+            {
+              programId: JupiterLendPrivateClient.EARN_PROGRAM_ID,
+              accounts: [
+                { pubkey: burner, isSigner: true, isWritable: true },
+                { pubkey: usdcAta, isSigner: false, isWritable: true },
+                { pubkey: jlUsdcAta, isSigner: false, isWritable: true },
+              ],
+              data: bytesToBase64(wrongAmtData),
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      wrongAmtClient.fetchPrivateEarnDeposit({
+        assetMint: USDC_MINT,
+        shareMint: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+        amount: 10_000_000n,
+        minSharesOut: 9_900_000n,
+        ephemeralSigner: burner,
+      }),
+    /Earn amount mismatch/,
+  );
+
+  const okAmtData = new Uint8Array(16);
+  okAmtData.set(JupiterLendPrivateClient.EARN_DEPOSIT_DISC, 0);
+  new DataView(okAmtData.buffer).setBigUint64(8, 10_000_000n, true);
+  const abusiveFeeClient = new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, {
+    fetch: async () =>
+      new Response(
+        JSON.stringify({
+          instructions: [
+            evilCb,
+            {
+              programId: JupiterLendPrivateClient.EARN_PROGRAM_ID,
+              accounts: [
+                { pubkey: burner, isSigner: true, isWritable: true },
+                { pubkey: usdcAta, isSigner: false, isWritable: true },
+                { pubkey: jlUsdcAta, isSigner: false, isWritable: true },
+              ],
+              data: bytesToBase64(okAmtData),
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  });
+  await assert.rejects(
+    () =>
+      abusiveFeeClient.fetchPrivateEarnDeposit({
+        assetMint: USDC_MINT,
+        shareMint: JupiterLendPrivateClient.JL_USDC_SHARE_MINT,
+        amount: 10_000_000n,
+        minSharesOut: 9_900_000n,
+        ephemeralSigner: burner,
+      }),
+    /exceeds safe cap/,
+  );
+
+  // 3. discoverIntermediateEscrowAtas finds writable intermediate mints (e.g., Token-2022 TransferFee mint)
+  const midMint = base58Encode(sha256Slices(new TextEncoder().encode("writable-t22-mid-mint")));
+  const midAta = associatedTokenAddress(burner, midMint, TOKEN_2022_PROGRAM_ID).address;
+  const discovered = discoverIntermediateEscrowAtas({
+    escrowPubkey: burner,
+    inputMint: USDC_MINT,
+    outputMint: WSOL_MINT,
+    accounts: [
+      { pubkey: midMint, isSigner: false, isWritable: true },
+      { pubkey: midAta, isSigner: false, isWritable: true },
+    ],
+  });
+  assert.equal(discovered.length, 1);
+  assert.equal(discovered[0].mint, midMint);
+  assert.equal(discovered[0].tokenProgram, TOKEN_2022_PROGRAM_ID);
+
+  // 4. checkDefiSettlementTxFit accounts for prependInstructions (e.g., Kamino refreshReserve)
+  const nf1 = new Uint8Array(32).fill(0x42);
+  const baseFit = checkDefiSettlementTxFit({
+    payer: burner,
+    nf1,
+    srcMint: USDC_MINT,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: WSOL_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: jupRouter,
+    routerAccs: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }],
+    routerIxData: new Uint8Array([1, 2, 3]),
+  });
+  const prependedFit = checkDefiSettlementTxFit({
+    payer: burner,
+    nf1,
+    srcMint: USDC_MINT,
+    srcTokProg: SPL_TOKEN_PROGRAM_ID,
+    dstMint: WSOL_MINT,
+    dstTokProg: SPL_TOKEN_PROGRAM_ID,
+    routerProg: jupRouter,
+    routerAccs: [{ pubkey: USDC_MINT, isSigner: false, isWritable: false }],
+    routerIxData: new Uint8Array([1, 2, 3]),
+    prependInstructions: [
+      {
+        programId: ASSOCIATED_TOKEN_PROGRAM_ID,
+        keys: [{ pubkey: attacker, isSigner: false, isWritable: false }],
+        data: new Uint8Array([1]),
+      },
+    ],
+  });
+  assert.equal(baseFit.ok, true);
+  assert.equal(prependedFit.ok, true);
+  assert.equal(prependedFit.uniqueAccounts, baseFit.uniqueAccounts + 2);
+});

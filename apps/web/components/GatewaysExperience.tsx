@@ -91,6 +91,7 @@ export function GatewaysExperience() {
   const [customRates, setCustomRates] = useState<CustomRateRow[]>([]);
   const [rateMintInput, setRateMintInput] = useState("");
   const [rateUsdInput, setRateUsdInput] = useState("1.00");
+  const [rateError, setRateError] = useState<string | null>(null);
 
   // Output tabs & copy state
   const [outputTab, setOutputTab] = useState<"wrangler" | "cli" | "node">("wrangler");
@@ -216,10 +217,25 @@ export function GatewaysExperience() {
   function addCustomRate() {
     const mint = rateMintInput.trim();
     const usd = Number(rateUsdInput);
-    if (!isValidBase58Pubkey(mint) || !Number.isFinite(usd) || usd <= 0) return;
+    if (!isValidBase58Pubkey(mint)) {
+      setRateError("Enter a valid 32-byte Base58 Solana mint address.");
+      return;
+    }
+    if (!Number.isFinite(usd) || usd <= 0) {
+      setRateError("Enter a positive USD price greater than 0.");
+      return;
+    }
+    setRateError(null);
     setCustomRates((prev) => [...prev.filter((r) => r.mint !== mint), { mint, usdPrice: String(usd) }]);
     setRateMintInput("");
   }
+
+  const invalidFeeOwner = Boolean(feeOwner.trim()) && !isValidBase58Pubkey(feeOwner);
+  const parsedDailyCapSol = Number(dailyCapSol.trim());
+  const invalidDailyCap =
+    pricingMode === "subsidized" &&
+    Boolean(dailyCapSol.trim()) &&
+    (!Number.isFinite(parsedDailyCapSol) || parsedDailyCapSol <= 0 || parsedDailyCapSol > 1000);
 
   const probeSeqRef = useRef(0);
   const vars: Record<string, string> = {
@@ -249,7 +265,7 @@ export function GatewaysExperience() {
       vars.SOL_PRICE_USD = "<set-current-SOL-USD-price>";
     }
   }
-  if (pricingMode === "subsidized" && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
+  if (pricingMode === "subsidized" && !invalidDailyCap && dailyCapSol.trim() && dailyCapSol.trim() !== "0.25") {
     vars.MAX_DAILY_SPONSORED_SOL = dailyCapSol.trim();
   }
   if (customRates.length > 0) {
@@ -267,6 +283,7 @@ export function GatewaysExperience() {
       compatibility_date: "2026-11-01",
       minify: true,
       workers_dev: true,
+      observability: { enabled: false },
       triggers: { crons: ["*/2 * * * *"] },
       vars,
     },
@@ -332,7 +349,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
         detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.9.0+).",
+        fix: "Deploy from audren-xyz/gateway (v1.10.1+).",
       });
       results.push({
         label: "Audren Program ID match",
@@ -455,7 +472,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
               </div>
               <div className={s.heroMetaCell}>
                 <span>Worker Bundle</span>
-                <span>222.63 KiB raw · 79.27 KiB gzipped</span>
+                <span>866.18 KiB raw · 280.83 KiB gzipped</span>
               </div>
             </div>
           </div>
@@ -782,6 +799,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                           placeholder="Auto-derived from RELAYER_SECRET_KEY (ATAs still derive automatically)"
                           style={INPUT_STYLE}
                         />
+                        {invalidFeeOwner && (
+                          <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                            Enter a valid 32-byte Base58 Solana public key (ignored in config until valid).
+                          </span>
+                        )}
                       </label>
 
                       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
@@ -806,11 +828,17 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               name="dailyCapSol"
                               type="number"
                               min={0.01}
+                              max={1000}
                               step={0.05}
                               value={dailyCapSol}
                               onChange={(e) => setDailyCapSol(e.target.value)}
                               style={INPUT_STYLE}
                             />
+                            {invalidDailyCap && (
+                              <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>
+                                Daily cap must be between 0.01 and 1000 SOL.
+                              </span>
+                            )}
                           </label>
                         )}
                         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13 }}>
@@ -819,7 +847,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                             name="maxConcurrentProofs"
                             type="range"
                             min={1}
-                            max={16}
+                            max={32}
                             value={maxConcurrentProofs}
                             onChange={(e) => setMaxConcurrentProofs(Number(e.target.value))}
                           />
@@ -890,7 +918,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               aria-label="Custom token rate mint address"
                               type="text"
                               value={rateMintInput}
-                              onChange={(e) => setRateMintInput(e.target.value)}
+                              onChange={(e) => {
+                                setRateMintInput(e.target.value);
+                                if (rateError) setRateError(null);
+                              }}
                               placeholder="SPL / Token-2022 mint"
                               style={{ ...INPUT_STYLE, flex: "1 1 180px", minWidth: 160 }}
                             />
@@ -900,7 +931,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               type="number"
                               step="0.01"
                               value={rateUsdInput}
-                              onChange={(e) => setRateUsdInput(e.target.value)}
+                              onChange={(e) => {
+                                setRateUsdInput(e.target.value);
+                                if (rateError) setRateError(null);
+                              }}
                               placeholder="USD price"
                               style={{ ...INPUT_STYLE, flex: "0 1 110px", width: 110, minWidth: 96 }}
                             />
@@ -914,6 +948,9 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                               <Plus size={14} aria-hidden="true" /> Add
                             </button>
                           </div>
+                          {rateError && (
+                            <span role="alert" style={{ fontSize: 11.5, color: "var(--vermilion)" }}>{rateError}</span>
+                          )}
                           {customRates.map((r) => (
                             <div
                               key={r.mint}
@@ -1101,12 +1138,19 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   ))}
                   {probeInfo && probedUrl && probeChecks.every((c) => c.ok) && (
                     <div style={{ marginTop: 6 }}>
-                      <Link
-                        href={`/demo/?gateway=${encodeURIComponent(probedUrl)}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
-                        className="btn-ink"
-                      >
-                        Open in Web Vault <ArrowUpRight size={14} />
-                      </Link>
+                      {probeInfo.cluster === "localnet" ? (
+                        <span style={{ fontSize: 12.5, color: "var(--muted)" }}>
+                          Localnet gateway verified — connect via <code>@audren-xyz/sdk</code> or{" "}
+                          <code>@audren-xyz/gateway-conformance</code> (the hosted Web Vault targets Mainnet and Devnet).
+                        </span>
+                      ) : (
+                        <Link
+                          href={`/demo/?gateway=${encodeURIComponent(probedUrl)}&cluster=${encodeURIComponent(probeInfo.cluster)}`}
+                          className="btn-ink"
+                        >
+                          Open in Web Vault <ArrowUpRight size={14} />
+                        </Link>
+                      )}
                     </div>
                   )}
                 </div>
@@ -1120,7 +1164,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
           <div className="container">
             <div className={s.sectionIntro}>
               <h2>Standard <code>audren-gateway/v1</code> HTTP endpoints.</h2>
-              <p>Every independent gateway implements the same seven routes and passes <code>@audren-xyz/gateway-conformance</code>.</p>
+              <p>Every independent gateway implements the same eight routes and passes <code>@audren-xyz/gateway-conformance</code>.</p>
             </div>
             <div className={s.tableWrap} tabIndex={0} role="region" aria-label="Gateway HTTP endpoints">
               <table className={s.table}>
@@ -1149,7 +1193,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/vault</code></td>
-                    <td>Enforces fee policy before upload, adaptively chunks proofs (4 / 8 / 12 kB), auto-closes temporary ProofBuf, and confirms settlement.</td>
+                    <td>Verifies proofs locally in WASM before uploading, enforces fee policy, adaptively chunks proofs (4 / 8 / 12 kB), auto-closes temporary ProofBuf, and confirms settlement.</td>
                   </tr>
                   <tr>
                     <td className={s.tableLead}><code>POST /v1/relay/card</code></td>
@@ -1158,6 +1202,10 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
                   <tr>
                     <td className={s.tableLead}><code style={{ whiteSpace: "nowrap" }}>GET /v1/operations/:id</code></td>
                     <td>Recovers confirmed or in-progress status and transaction signatures after a network drop.</td>
+                  </tr>
+                  <tr>
+                    <td className={s.tableLead}><code style={{ whiteSpace: "nowrap" }}>GET /v1/ledger/pages</code></td>
+                    <td>Serves paginated raw on-chain <code>LeafPage</code>, <code>NullifierPage</code>, <code>CompactMemoPage</code>, and <code>CiphertextPage</code> snapshots (wallets verify every byte locally against Solana RPC).</td>
                   </tr>
                 </tbody>
               </table>

@@ -3,6 +3,9 @@ name: Deploy Web App
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   deploy-web:
     name: Build, Verify & Dry-Run Web Worker

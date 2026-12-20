@@ -7,6 +7,7 @@ import {
   AlertCircle,
   ArrowDownToLine,
   ArrowLeftRight,
+  ArrowRight,
   ArrowUpFromLine,
   ArrowUpRight,
   Check,
@@ -2448,7 +2449,7 @@ export function DemoExperience() {
       }
 
       if (params.resumable) {
-        setOpBusy("Verifying 2-input proof stage 1/2 on-chain…");
+        setOpBusy("Verifying 2-note proof (step 1 of 2)…");
         const { instruction: startIx, proofStateAddress } = params.resumable.buildStartIx(burner.publicKey, bufAddr, nonce);
         const startRes = await rpc.sendAndConfirmV1({
           feePayer: burner,
@@ -2461,7 +2462,7 @@ export function DemoExperience() {
         });
         sigs.push(startRes.signature);
 
-        setOpBusy("Settling 2-input spend stage 2/2 & refunding temporary rent…");
+        setOpBusy("Settling 2-note spend (step 2 of 2) & refunding temporary rent…");
         const finishIx = await params.resumable.buildFinishIx(burner.publicKey, bufAddr, proofStateAddress);
         const finRes = await rpc.sendAndConfirmV1({
           feePayer: burner,
@@ -2847,7 +2848,7 @@ export function DemoExperience() {
     };
 
     if (gatewayClient && p.boundRelayer) {
-      setOpBusy(`${p.gatewayLabel} (2-input resumable verify)…`);
+      setOpBusy(`${p.gatewayLabel} (combining 2 notes)…`);
       const placeholderBuf = proofBufPda(AUDREN.programId, p.boundRelayer, 0n).address;
       const { instruction: startIx, proofStateAddress: placeholderPs } = buildStart(p.boundRelayer, placeholderBuf, 0n);
       const finishIx = buildFinishWithLedger(p.boundRelayer, placeholderBuf, placeholderPs, p.freshLedger);
@@ -2871,7 +2872,7 @@ export function DemoExperience() {
       return { sigs: settled.signatures, txConfirmed: settled.confirmed };
     }
 
-    setOpBusy(`${p.directLabel} (2-input resumable verify)…`);
+    setOpBusy(`${p.directLabel} (combining 2 notes)…`);
     const sigs = await executeDirectSelfPay({
       proofBytes: p.proofBytes,
       setupIxs: mergedDirectSetupIxs,
@@ -2997,7 +2998,7 @@ export function DemoExperience() {
 
   async function handleRegisterStealthDir() {
     if (!wallet || !connectedPubkey) return;
-    setOpBusy("Registering your X-Wing public key on-chain (StealthDir)…");
+    setOpBusy("Registering your shorter receiving address on Solana…");
     setOpError(null);
     setOpSuccess(null);
     try {
@@ -6790,17 +6791,16 @@ export function DemoExperience() {
                     <div style={{ fontWeight: 600, color: "var(--vault)" }}>{opSuccess.title}</div>
                     {opSuccess.detail && <div style={{ color: "var(--ink-secondary)", marginTop: 3 }}>{opSuccess.detail}</div>}
                     {opSuccess.signatures.length > 0 && (
-                      <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 6 }}>
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 10, marginTop: 6 }}>
                         {opSuccess.signatures.map((sig, i) => (
-                          <a
+                          <CopyableId
                             key={sig}
+                            value={sig}
+                            display={`TX #${i + 1}: ${shortHash(sig, 8, 6)}`}
                             href={solscanTxUrl(sig, cluster)}
-                            target="_blank"
-                            rel="noreferrer"
-                            style={{ fontFamily: "var(--font-mono)", fontSize: 12, textDecoration: "underline", color: "var(--vault)" }}
-                          >
-                            TX #{i + 1}: {shortHash(sig, 8, 6)} <ArrowUpRight size={11} style={{ display: "inline" }} />
-                          </a>
+                            copyLabel={`Copy transaction #${i + 1} signature`}
+                            linkTitle={`Inspect transaction ${sig} on Solscan`}
+                          />
                         ))}
                       </div>
                     )}
@@ -7520,7 +7520,7 @@ export function DemoExperience() {
                             );
                             const sym = c.isNativeSol ? "SOL" : matchedAsset?.symbol ?? shortMintLabel(c.mint);
                             const dec = matchedAsset?.decimals ?? c.decimals;
-                            const targetKey = matchedAsset?.assetKey ?? (c.isNativeSol ? "SOL" : c.mint);
+                            const targetKey = matchedAsset?.assetKey ?? (c.isNativeSol ? NATIVE_SOL_ASSET_KEY : c.mint);
                             const isSelected = cardLiveInfo?.address === c.address;
                             return (
                               <button
@@ -8137,6 +8137,11 @@ export function DemoExperience() {
                               }}
                               style={INPUT_STYLE}
                             />
+                            {Number(swapSlippageBps) > 500 && Number(swapSlippageBps) <= 5000 && (
+                              <span role="alert" style={{ fontSize: 11.5, color: "#9a5b0c", marginTop: 2 }}>
+                                High slippage ({(Number(swapSlippageBps) / 100).toFixed(1)}%) — you could receive significantly less than quoted.
+                              </span>
+                            )}
                           </label>
                         </div>
                         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -8233,7 +8238,7 @@ export function DemoExperience() {
                             Run Kamino &amp; Jupiter Lend SDK examples <ArrowUpRight size={13} />
                           </a>
                           <Link href="/developers/" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
-                            View Escrow CPI developer guide <ArrowUpRight size={13} />
+                            View Escrow CPI developer guide <ArrowRight size={13} />
                           </Link>
                         </div>
                       </div>
@@ -8254,7 +8259,7 @@ export function DemoExperience() {
                         </ul>
                         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                           <Link href="/developers/" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
-                            Developers &amp; Zero-SDK Guide <ArrowUpRight size={13} />
+                            Developers &amp; Zero-SDK Guide <ArrowRight size={13} />
                           </Link>
                           <a href={AUDREN.githubExamples} target="_blank" rel="noreferrer" className="btn-secondary" style={{ display: "inline-flex", padding: "8px 13px", fontSize: 12.5 }}>
                             Browse custom CPI examples <ArrowUpRight size={13} />

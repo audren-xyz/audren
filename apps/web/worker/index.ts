@@ -35,9 +35,11 @@ function isSameOriginApiRequest(request: Request): boolean {
 }
 
 /**
- * Stricter browser same-origin guard for credentialed/aggregator proxy endpoints:
- * rejects bare non-browser clients (e.g. `curl` with neither `Origin` nor `Sec-Fetch-Site`)
- * so server-side API keys and HMAC signing cannot be abused by third-party scripts.
+ * Browser same-origin guard for credentialed RPC & aggregator proxy endpoints:
+ * rejects cross-origin browser requests and bare non-browser clients (missing both
+ * `Origin` and `Sec-Fetch-Site`). Note that HTTP headers can be forged by non-browser
+ * scripts, so production deployments should pair this guard with Cloudflare WAF rate
+ * limits on `/api/*`.
  */
 function isStrictSameOriginBrowserRequest(request: Request): boolean {
   const reqOrigin = new URL(request.url).origin;
@@ -260,10 +262,10 @@ async function proxyUpstream(url: string, init: RequestInit): Promise<Response> 
 }
 
 async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Response> {
-  if (!isSameOriginApiRequest(request)) {
-    return jsonError("Cross-origin API requests are not permitted on this proxy.", 403);
-  }
   if (request.method === "OPTIONS") {
+    if (!isSameOriginApiRequest(request)) {
+      return jsonError("Cross-origin API requests are not permitted on this proxy.", 403);
+    }
     return new Response(null, {
       status: 204,
       headers: {
@@ -273,6 +275,9 @@ async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Re
         vary: "Origin",
       },
     });
+  }
+  if (!isStrictSameOriginBrowserRequest(request)) {
+    return jsonError("Same-origin browser requests are required on this proxy.", 403);
   }
   if (request.method !== "POST") return jsonError("Method not allowed", 405);
   const bodyText = await request.text();
@@ -294,10 +299,11 @@ async function handleRpcProxy(request: Request, upstreamUrl: string): Promise<Re
       return jsonError(`RPC method not allowlisted: ${String(method)}`, 403);
     }
   }
+  // Forward the re-serialized parsed JSON (never raw bodyText) to eliminate duplicate-key JSON smuggling.
   const upstream = await fetch(upstreamUrl, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: bodyText,
+    body: JSON.stringify(parsed),
   });
   return new Response(upstream.body, {
     status: upstream.status,

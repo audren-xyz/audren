@@ -757,6 +757,9 @@ export interface OnChainBundleVerification extends SelectiveDisclosureBundleVeri
   label?: string;
   cluster?: string;
   programId?: string;
+  recipientChecked?: boolean;
+  recipientMatches?: boolean;
+  recipientCheckError?: string;
   items: Array<{
     receipt: PaymentReceiptEnvelope;
     txViewKey?: string;
@@ -800,10 +803,17 @@ export async function verifySelectiveDisclosureBundleOnChain(
     /** Defaults to canonical `DEFAULT_PROGRAM_ID` (`AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt`). */
     expectedProgramId?: string;
     expectedMint?: string;
+    /** Optional recipient `aud1…`, `audpq1…`, registered Solana address, or 64-hex `ownerPk` every receipt in the bundle must match. */
+    expectedRecipientAddress?: string;
   },
 ): Promise<OnChainBundleVerification> {
   const expectedProgramId = opts?.expectedProgramId ?? DEFAULT_PROGRAM_ID;
-  const fail = (reason: string, failedIndex?: number): OnChainBundleVerification => ({
+  const recipientChecked = Boolean(opts?.expectedRecipientAddress?.trim());
+  const fail = (
+    reason: string,
+    failedIndex?: number,
+    extra?: { recipientMatches?: boolean; recipientCheckError?: string },
+  ): OnChainBundleVerification => ({
     ok: false,
     verifiedCount: 0,
     totalsByMint: {},
@@ -811,6 +821,9 @@ export async function verifySelectiveDisclosureBundleOnChain(
     items: [],
     totalsSummary: [],
     reason,
+    ...(recipientChecked ? { recipientChecked: true } : {}),
+    ...(extra?.recipientMatches !== undefined ? { recipientMatches: extra.recipientMatches } : {}),
+    ...(extra?.recipientCheckError ? { recipientCheckError: extra.recipientCheckError } : {}),
     ...(failedIndex !== undefined ? { failedIndex } : {}),
   });
 
@@ -827,6 +840,26 @@ export async function verifySelectiveDisclosureBundleOnChain(
   const commitment = opts?.commitment ?? "confirmed";
   const cluster = bundle.receipts[0].cluster;
   const programId = expectedProgramId;
+
+  let expectedRecipientOwnerPkHex: string | undefined;
+  if (recipientChecked && opts?.expectedRecipientAddress) {
+    const resolved = await resolveExpectedRecipientOwnerPkHex(
+      opts.expectedRecipientAddress,
+      programId,
+      rpc,
+      commitment,
+    );
+    if (!resolved.ok) {
+      return fail(resolved.error, undefined, { recipientMatches: false, recipientCheckError: resolved.error });
+    }
+    expectedRecipientOwnerPkHex = resolved.ownerPkHex;
+    for (let i = 0; i < bundle.receipts.length; i++) {
+      if (bundle.receipts[i].ownerPkHex.toLowerCase() !== expectedRecipientOwnerPkHex) {
+        const msg = `Receipt #${i} recipient does not match the expected recipient address.`;
+        return fail(msg, i, { recipientMatches: false, recipientCheckError: msg });
+      }
+    }
+  }
 
   // Deduplicate LeafPage PDAs needed across all receipts
   const uniquePageKeys = new Map<string, { epoch: number; pageId: number; address: string }>();
@@ -943,6 +976,7 @@ export async function verifySelectiveDisclosureBundleOnChain(
     label: bundle.label,
     cluster,
     programId,
+    ...(recipientChecked ? { recipientChecked: true, recipientMatches: true } : {}),
     items,
     totalsSummary,
   };

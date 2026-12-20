@@ -657,6 +657,71 @@ function assertDirectRouteOnly(
   }
 }
 
+const MAX_SAFE_PRIORITY_FEE_MICRO_LAMPORTS = 10_000_000n;
+
+function assertSafeComputeBudgetIx(ix: SolanaInstruction, providerLabel: string): void {
+  if (ix.programId !== COMPUTE_BUDGET_PROGRAM_ID) {
+    throw new Error(`${providerLabel} expected ComputeBudget instruction`);
+  }
+  if (ix.keys.some((k) => k.isSigner)) {
+    throw new Error(`${providerLabel} ComputeBudget instruction must not require any signer`);
+  }
+  if (ix.data.length === 0) {
+    throw new Error(`${providerLabel} ComputeBudget instruction has empty data`);
+  }
+  const tag = ix.data[0];
+  if (tag === 3) {
+    if (ix.data.length !== 9) {
+      throw new Error(`${providerLabel} malformed SetComputeUnitPrice instruction`);
+    }
+    const microLamports = new DataView(ix.data.buffer, ix.data.byteOffset, ix.data.byteLength).getBigUint64(1, true);
+    if (microLamports > MAX_SAFE_PRIORITY_FEE_MICRO_LAMPORTS) {
+      throw new Error(
+        `${providerLabel} SetComputeUnitPrice (${microLamports} microLamports/CU) exceeds safe cap (${MAX_SAFE_PRIORITY_FEE_MICRO_LAMPORTS})`,
+      );
+    }
+  } else if (tag !== 0 && tag !== 1 && tag !== 2 && tag !== 4) {
+    throw new Error(`${providerLabel} returned unrecognized ComputeBudget instruction tag ${tag}`);
+  }
+}
+
+function validateAndFilterSetupInstructions(
+  ixs: readonly SolanaInstruction[],
+  userAuthority: string,
+  providerLabel: string,
+): SolanaInstruction[] {
+  const safe: SolanaInstruction[] = [];
+  for (const ix of ixs) {
+    const unexpectedSigner = ix.keys.find((k) => k.isSigner && k.pubkey !== userAuthority);
+    if (unexpectedSigner) {
+      throw new Error(
+        `${providerLabel} setupInstruction requires unexpected signer ${unexpectedSigner.pubkey}`,
+      );
+    }
+    if (ix.programId === COMPUTE_BUDGET_PROGRAM_ID) {
+      assertSafeComputeBudgetIx(ix, providerLabel);
+      safe.push(ix);
+      continue;
+    }
+    if (ix.programId === ASSOCIATED_TOKEN_PROGRAM_ID) {
+      const isCreateIdempotent = ix.data.length === 1 && ix.data[0] === 1;
+      const isCreate = ix.data.length === 0 || (ix.data.length === 1 && ix.data[0] === 0);
+      const owner = ix.keys[2]?.pubkey;
+      if ((!isCreateIdempotent && !isCreate) || ix.keys.length < 6 || owner !== userAuthority) {
+        throw new Error(
+          `${providerLabel} setupInstruction contains unsafe ATA instruction (only ATA Create/CreateIdempotent owned by ${userAuthority} is allowed)`,
+        );
+      }
+      safe.push(ix);
+      continue;
+    }
+    throw new Error(
+      `${providerLabel} setupInstruction targets disallowed program ${ix.programId} (only ComputeBudget and userAuthority-owned ATA creation are allowed)`,
+    );
+  }
+  return safe;
+}
+
 function extractMainSwapIxFromList(
   ixs: readonly RawWireIx[],
   userAuthority: string,
@@ -739,7 +804,9 @@ export function discoverIntermediateEscrowAtas(params: {
   const candidateMints = new Set<string>(COMMON_BRIDGE_MINTS);
   for (const a of params.accounts) {
     if (a.isWritable) writable.add(a.pubkey);
-    else if (a.pubkey.length >= 32 && a.pubkey.length <= 44) candidateMints.add(a.pubkey);
+    if (a.pubkey !== params.escrowPubkey && a.pubkey.length >= 32 && a.pubkey.length <= 44) {
+      candidateMints.add(a.pubkey);
+    }
   }
   if (params.candidateMints) {
     for (const m of params.candidateMints) candidateMints.add(m);
@@ -855,6 +922,11 @@ function finalizeNormalizedSwapPlan(params: {
   const { routerIxHash, routerAccsHash } = hashRouterSpec(routerIxData, remainingAccounts);
   const outFee = params.outFeeAtomic ?? 0n;
   const effectiveMinOut = params.quote.minOut > outFee ? params.quote.minOut - outFee : 0n;
+  const safeSetupInstructions = validateAndFilterSetupInstructions(
+    params.setupInstructions ?? [],
+    params.userAuthority,
+    params.venue,
+  );
   const intermediateEscrowAtas = discoverIntermediateEscrowAtas({
     escrowPubkey: params.userAuthority,
     inputMint: params.quote.inputMint,
@@ -875,7 +947,7 @@ function finalizeNormalizedSwapPlan(params: {
     routerIxData,
     remainingAccounts,
     excludedDexes: params.excludedDexes,
-    setupInstructions: params.setupInstructions ?? [],
+    setupInstructions: safeSetupInstructions,
     cleanupInstruction: params.cleanupInstruction,
     addressLookupTableAddresses: params.addressLookupTableAddresses ?? [],
     intermediateEscrowAtas,
@@ -951,6 +1023,7 @@ export function checkDefiSettlementTxFit(params: {
   routerProg: string;
   routerAccs: readonly AccountMeta[];
   routerIxData: Uint8Array;
+  prependInstructions?: readonly SolanaInstruction[];
   maxWireBytes?: number;
 }): SettlementTxFitCheck {
   const pid = params.audrenProgramId ?? DEFAULT_PROGRAM_ID;
@@ -983,14 +1056,18 @@ export function checkDefiSettlementTxFit(params: {
       routerIxData: params.routerIxData,
     },
   });
+  const allInstructions = [...(params.prependInstructions ?? []), settleIx];
   try {
-    const uniqueSet = new Set<string>([params.payer, settleIx.programId]);
-    for (const k of settleIx.keys) uniqueSet.add(k.pubkey);
+    const uniqueSet = new Set<string>([params.payer]);
+    for (const ix of allInstructions) {
+      uniqueSet.add(ix.programId);
+      for (const k of ix.keys) uniqueSet.add(k.pubkey);
+    }
     const uniqueAccounts = uniqueSet.size;
     const compiled = compileV1Message({
       feePayer: params.payer,
       recentBlockhash: base58Encode(new Uint8Array(32).fill(1)),
-      instructions: [settleIx],
+      instructions: allInstructions,
       config: { computeUnitLimit: 1_400_000, priorityFeeLamports: 1_000n },
       maxWireSize: maxBytes,
       maxAccountLocks: SOLANA_TX_V1_MAX_ACCOUNTS,
@@ -3059,6 +3136,7 @@ export class JupiterLendPrivateClient {
     body: Record<string, string>;
     ephemeralSigner: string;
     expectedDisc: Uint8Array;
+    expectedAmount: bigint;
     expectedSrcAta: string;
     expectedDstAta: string;
     timeoutMs?: number;
@@ -3090,6 +3168,7 @@ export class JupiterLendPrivateClient {
       assertOnlyAuthoritySigns(rawIx, params.ephemeralSigner, "Jupiter Lend");
       const solIx = wireIxToSolanaIx(rawIx);
       if (solIx.programId === COMPUTE_BUDGET_PROGRAM_ID) {
+        assertSafeComputeBudgetIx(solIx, `Jupiter Lend ${params.endpoint}`);
         ixs.push(solIx);
         continue;
       }
@@ -3106,6 +3185,15 @@ export class JupiterLendPrivateClient {
       if (solIx.programId === JupiterLendPrivateClient.EARN_PROGRAM_ID) {
         if (!bytesPrefixEq(solIx.data, params.expectedDisc)) {
           throw new Error(`Jupiter Lend ${params.endpoint} returned unexpected Earn discriminator`);
+        }
+        if (solIx.data.length < 16) {
+          throw new Error(`Jupiter Lend ${params.endpoint} Earn instruction data too short (${solIx.data.length} B)`);
+        }
+        const wireAmount = new DataView(solIx.data.buffer, solIx.data.byteOffset, solIx.data.byteLength).getBigUint64(8, true);
+        if (wireAmount !== params.expectedAmount) {
+          throw new Error(
+            `Jupiter Lend ${params.endpoint} Earn amount mismatch: wire=${wireAmount} != expected=${params.expectedAmount}`,
+          );
         }
         if (
           solIx.keys.length < 3 ||
@@ -3168,6 +3256,7 @@ export class JupiterLendPrivateClient {
       },
       ephemeralSigner: params.ephemeralSigner,
       expectedDisc: JupiterLendPrivateClient.EARN_DEPOSIT_DISC,
+      expectedAmount: params.amount,
       expectedSrcAta: srcAta,
       expectedDstAta: dstAta,
       timeoutMs: params.timeoutMs,
@@ -3229,6 +3318,7 @@ export class JupiterLendPrivateClient {
       },
       ephemeralSigner: params.ephemeralSigner,
       expectedDisc: JupiterLendPrivateClient.EARN_REDEEM_DISC,
+      expectedAmount: params.shares,
       expectedSrcAta: srcAta,
       expectedDstAta: dstAta,
       timeoutMs: params.timeoutMs,

@@ -54,9 +54,13 @@ jobs:
           proto = pathlib.Path("apps/web/lib/protocol.ts").read_text(encoding="utf-8")
           m_sha = re.search(r'programSha256:\s*"([0-9a-f]{64})"', proto)
           m_exec = re.search(r'programExecutableHash:\s*"([0-9a-f]{64})"', proto)
-          if m_sha and m_sha.group(1) != info["elf_sha256"]:
+          if not m_sha:
+              sys.exit("Missing programSha256 pin in apps/web/lib/protocol.ts")
+          if m_sha.group(1) != info["elf_sha256"]:
               sys.exit(f"Built ELF SHA-256 ({info['elf_sha256']}) != pinned protocol.ts ({m_sha.group(1)})")
-          if m_exec and m_exec.group(1) != info["executable_hash"]:
+          if not m_exec:
+              sys.exit("Missing programExecutableHash pin in apps/web/lib/protocol.ts")
+          if m_exec.group(1) != info["executable_hash"]:
               sys.exit(f"Built ELF executable hash ({info['executable_hash']}) != pinned protocol.ts ({m_exec.group(1)})")
           meta = {
               "head_commit": commit,

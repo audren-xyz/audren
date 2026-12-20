@@ -47,6 +47,102 @@ FORBIDDEN_CURVE_TOKENS = (
     "@noble/curves/bn254",
 )
 
+# Solana sBPFv3 invokes syscalls via `0x85 0x00 0x00 0x00 <murmur3_32(name, 0) u32le>`
+# rather than literal ASCII symbol names.
+FORBIDDEN_SBPF_SYSCALLS = (
+    "sol_alt_bn128_group_op",
+    "sol_alt_bn128_compression",
+    "sol_curve_validate_point",
+    "sol_curve_group_op",
+    "sol_curve_multiscalar_mul",
+    "sol_curve_pairing_map",
+    "sol_bls12_381_g1_addition",
+    "sol_bls12_381_pairing",
+    "sol_poseidon",
+)
+REQUIRED_SBPF_SELF_TEST_SYSCALL = "sol_sha256"
+
+MIN_PROGRAM_ACCOUNTS: dict[str, int] = {
+    "initMaspEpoch": 7,
+    "registerAssetVault": 6,
+    "depositMasp": 8,
+    "spendMasp": 7,
+    "execViaEscrowMasp": 23,
+    "registerStealthDir": 3,
+    "initCiphertextPage": 4,
+    "initCompactMemoPage": 4,
+    "writeProofChunk": 3,
+    "closeProofBuf": 2,
+    "initLeafPage": 3,
+    "initSpendingCard": 3,
+    "openDefiEscrow": 17,
+    "settleDefiEscrow": 18,
+    "cardPay": 3,
+    "adminControl": 2,
+    "cardReclaim": 3,
+    "cardSwap": 10,
+    "startResumableSpend": 7,
+    "finishResumableSpend": 9,
+    "closeProofState": 2,
+    "pinCheckpoint": 3,
+}
+
+
+def murmur3_32(data: bytes, seed: int = 0) -> int:
+    c1, c2 = 0xCC9E2D51, 0x1B873593
+    h1 = seed & 0xFFFFFFFF
+    nblocks = len(data) // 4
+    for i in range(nblocks):
+        k1 = struct.unpack_from("<I", data, i * 4)[0]
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+        h1 = ((h1 << 13) | (h1 >> 19)) & 0xFFFFFFFF
+        h1 = (h1 * 5 + 0xE6546B64) & 0xFFFFFFFF
+    tail = data[nblocks * 4 :]
+    k1 = 0
+    if len(tail) == 3:
+        k1 ^= tail[2] << 16
+    if len(tail) >= 2:
+        k1 ^= tail[1] << 8
+    if len(tail) >= 1:
+        k1 ^= tail[0]
+        k1 = (k1 * c1) & 0xFFFFFFFF
+        k1 = ((k1 << 15) | (k1 >> 17)) & 0xFFFFFFFF
+        k1 = (k1 * c2) & 0xFFFFFFFF
+        h1 ^= k1
+    h1 ^= len(data)
+    h1 ^= h1 >> 16
+    h1 = (h1 * 0x85EBCA6B) & 0xFFFFFFFF
+    h1 ^= h1 >> 13
+    h1 = (h1 * 0xC2B2AE35) & 0xFFFFFFFF
+    h1 ^= h1 >> 16
+    return h1
+
+
+def scan_sbpf_syscall_hashes(raw: bytes) -> dict[int, int]:
+    """Scan executable PT_LOAD segments of an ELF64 sBPFv3 binary for `call imm` (0x85) syscall hashes."""
+    counts: dict[int, int] = {}
+    if len(raw) < 64 or raw[:6] != b"\x7fELF\x02\x01":
+        return counts
+    e_phoff = struct.unpack_from("<Q", raw, 32)[0]
+    e_phentsize = struct.unpack_from("<H", raw, 54)[0]
+    e_phnum = struct.unpack_from("<H", raw, 56)[0]
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        if off + 56 > len(raw):
+            break
+        p_type, p_flags, p_offset, _p_vaddr, _p_paddr, p_filesz = struct.unpack_from("<IIQQQQ", raw, off)
+        # PT_LOAD (1) with PF_X (1)
+        if p_type == 1 and (p_flags & 1) != 0:
+            seg = raw[p_offset : p_offset + p_filesz]
+            for pos in range(0, len(seg) - 7, 8):
+                if seg[pos] == 0x85 and seg[pos + 1] == 0x00 and seg[pos + 2] == 0x00 and seg[pos + 3] == 0x00:
+                    imm = struct.unpack_from("<I", seg, pos + 4)[0]
+                    counts[imm] = counts.get(imm, 0) + 1
+    return counts
+
 
 def sha256_file(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -95,6 +191,16 @@ def check_idl_parity(gen) -> list[str]:
     cs_arg_names = [a["name"] for a in cs_ix["args"]]
     if cs_arg_names != ["flags", "leafIdx", "maxIn", "minOut", "expirySlot", "routerIxLen", "proof", "routerIxData"]:
         errs.append(f"CardSwap IDL arg order drifted: {cs_arg_names}")
+
+    for ix in anchor_obj["instructions"]:
+        min_req = MIN_PROGRAM_ACCOUNTS.get(ix["name"])
+        if min_req is None:
+            errs.append(f"Missing MIN_PROGRAM_ACCOUNTS entry for IDL instruction {ix['name']}")
+        elif len(ix["accounts"]) < min_req:
+            errs.append(
+                f"IDL instruction {ix['name']} declares {len(ix['accounts'])} accounts, "
+                f"below on-chain program minimum {min_req}"
+            )
 
     card_pda_node = next(p for p in codama_obj["program"]["pdas"] if p["name"] == "card")
     card_var_seeds = [s["name"] for s in card_pda_node["seeds"] if s.get("kind") == "variablePdaSeedNode"]
@@ -320,6 +426,21 @@ def check_elf_artifact(bin_path: Path) -> list[str]:
     for sym in (b"sol_alt_bn128", b"sol_curve_pairing", b"ark_bls12_381", b"ark_bn254", b"groth16_solana"):
         if sym in raw:
             errs.append(f"Forbidden EC pairing/SNARK symbol {sym!r} in binary {bin_path}")
+    syscall_counts = scan_sbpf_syscall_hashes(raw)
+    self_test_hash = murmur3_32(REQUIRED_SBPF_SELF_TEST_SYSCALL.encode("ascii"))
+    if syscall_counts.get(self_test_hash, 0) == 0:
+        errs.append(
+            f"ELF {bin_path} syscall scanner self-test failed: expected >0 calls to "
+            f"{REQUIRED_SBPF_SELF_TEST_SYSCALL} (0x{self_test_hash:08x})"
+        )
+    for sc_name in FORBIDDEN_SBPF_SYSCALLS:
+        sc_hash = murmur3_32(sc_name.encode("ascii"))
+        hits = syscall_counts.get(sc_hash, 0)
+        if hits > 0:
+            errs.append(
+                f"Forbidden sBPFv3 curve/pairing/poseidon syscall {sc_name} "
+                f"(0x{sc_hash:08x}) called {hits}x in {bin_path}"
+            )
     if bin_path.name == "audren.so":
         for marker in (
             b"=======BEGIN SECURITY.TXT V1=======\x00",

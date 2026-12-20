@@ -1,6 +1,6 @@
 # Wire Stability, Account Layouts & Transaction Budgets
 
-Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), TypeScript (`@audren-xyz/sdk@1.19.0`) constants, and WASM pin integrity verified by `python3 idl/verify-idl.py` (and cross-language crypto/wire parity verified across Rust, TypeScript, Swift, and Kotlin via `spec/test-vectors.json`).
+Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama IDL (`idl/audren.codama.json`), Anchor IDL (`idl/audren.anchor.json`), TypeScript (`@audren-xyz/sdk@1.20.0`) constants, and WASM pin integrity verified by `python3 idl/verify-idl.py` (and cross-language crypto/wire parity verified across Rust, TypeScript, Swift, and Kotlin via `spec/test-vectors.json`).
 
 ## 1. Account Layouts (16 Canonical `AUDR*` Magics)
 
@@ -17,7 +17,7 @@ Single source of truth: `crates/audren-core/src/lib.rs`, with generated Codama I
 | `CompactMemoPage` | `AUDRMEM1` | `["audren_memo", epoch, page_id]` | `8,256 B` (`128 × 64 B` entries, `55 B` payload @ `[9..64]`) |
 | `CiphertextPage` | `AUDRCTP1` | `["audren_ct", epoch, page_id]` | `9,600 B` (`8 × 1,166 B` X-Wing mails) |
 | `StealthDir` | `AUDRSDR1` | `["audren_sdir", owner_32b]` | `1,296 B` |
-| `ProofBuf` | `AUDRPBF1` | `["audren_pbuf", authority_32b, nonce_u64]` | `48 + proof_len` B (`<= 32 KiB` cap, auto-closed!) |
+| `ProofBuf` | `AUDRPBF1` | `["audren_pbuf", authority_32b, nonce_u64]` | `48 + proof_len` B (`<= 32 KiB` cap, auto-closed when `AUTO_CLOSE_PROOF` is set) |
 | `ProofState` | `AUDRPST1` | `["audren_pstate", payer_32b, nonce_u64]` | `4,288 B` (2-stage resumable checkpoint, auto-closed on TX B!) |
 | `DefiTicket` | `AUDRTKT1` | `["audren_dtkt", epoch, nf1_32b]` | `480 B` (closed on settle/refund) |
 | `CardAccount` | `AUDRCRD1` | `["audren_crd", card_id_32b, cfg_hash_32b]` | `288 B` |

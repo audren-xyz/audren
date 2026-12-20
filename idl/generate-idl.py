@@ -84,10 +84,11 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "SpendMasp": {
-        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`).",
+        "docs": "Single-TX zero-conjecture 1-in/2-out (`SUITE_1IN_UNION`) Perfect-ZK SmallWood+GKR private spend, exit, or X-Wing/ContactChannel transfer with 256-shard Depth-30 IMT ($0 permanent rent), Dual-Ring RootHistory unwind, optional `CheckpointRing` fallback, and optional user-set proof slot expiry (`extFlags bit 5` -> `validUntilSlot`, bound into Fiat-Shamir `domain_ctx`). Dynamic optional accounts (checkpoint ring, payout block, leaf/memo/ciphertext pages, proof buffer) are inserted between `systemProgram` and `nullifierPage1` / trailing `proofBuf` per wire layout.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
+            ("nullifierPage1", False, True),
         ],
         "args": [
             ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("proofInlineLen", "u16"),
@@ -95,7 +96,7 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "ExecViaEscrowMasp": {
-        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`<= 64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos.",
+        "docs": "Zero-dust private-to-private cross-asset DeFi swap (`SUITE_1IN_UNION`) via isolated per-spend escrow PDA (`1..=64` router accounts), enforcing router firewall, slippage bounds, partial-fill auto-refund, Token-2022 fee harvesting, optional `CheckpointRing` fallback, optional user-set proof slot expiry (`extFlags bit 1` -> `validUntilSlot`), and mandatory ephemeral dynamic cold-recovery memos. Additional router accounts (`routerAccount1..N-1`) and optional tail accounts (fee ATA, rollover pages, checkpoint ring, proof buffer) follow the wire layout.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
@@ -103,6 +104,8 @@ IX_SPECS: dict[str, dict] = {
             ("srcMint", False, False), ("srcTokenProg", False, False), ("escrowAuth", False, False),
             ("escrowSrcAta", False, True), ("escrowDstAta", False, True), ("dstMint", False, False),
             ("dstTokenProg", False, False), ("routerProgram", False, False),
+            ("routerAccount0", False, False), ("dstVault", False, True), ("dstVaultAta", False, True),
+            ("leafPage1", False, True), ("memoPage1", False, True), ("nullifierPage1", False, True),
         ],
         "args": [
             ("suiteId", "u8"), ("flags", "u8"), ("extFlags", "u8"), ("escrowBump", "u8"),
@@ -161,14 +164,14 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "OpenDefiEscrow": {
-        "docs": "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle.",
+        "docs": "TX 1 of permissionless 2-TX Heavy-DeFi Ticket: verifies SmallWood+GKR proof, claims IMT nullifier(s), funds isolated escrow, and creates 480 B `DefiTicket` PDA binding router program/ix/accounts + ephemeral recovery bundle. Optional dynamic accounts (checkpoint ring, fee ATA, change leaf/memo pages, trailing proof buffer) follow wire layout around `nullifierPage1`.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("imtShard1", False, True), ("systemProgram", False, False),
             ("ticketPda", False, True), ("srcVault", False, True), ("srcVaultAuth", False, False),
             ("srcVaultAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
             ("escrowAuth", False, False), ("escrowSrcAta", False, True), ("escrowDstAta", False, False),
-            ("dstVault", False, False),
+            ("dstVault", False, False), ("nullifierPage1", False, True),
         ],
         "args": [
             ("suiteId", "u8"), ("flags", "u8"), ("ticketBump", "u8"), ("escrowBump", "u8"),
@@ -210,11 +213,12 @@ IX_SPECS: dict[str, dict] = {
         "args": [("mode", "u8"), ("optionalColdSig576", "bytes")],
     },
     "CardSwap": {
-        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`<= 64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for Jupiter/Kamino) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure.",
+        "docs": "1-TX post-quantum WOTS+ Spending Card DEX swap (`1..=64` router accounts, ~55k CU verifier overhead, ~1.34M CU free for any DEX/aggregator) enforcing max_in, min_out, router firewall, clean custody, and optional permanent tombstone closure.",
         "accounts": [
             ("payer", True, True), ("cardPda", False, True), ("cardAta", False, True),
             ("dstAta", False, True), ("srcMint", False, False), ("srcTokenProg", False, False),
             ("dstMint", False, False), ("dstTokenProg", False, False), ("routerProgram", False, False),
+            ("routerAccount0", False, False),
         ],
         "args": [
             ("flags", "u8"), ("leafIdx", "u16"), ("maxIn", "u64"), ("minOut", "u64"),
@@ -236,11 +240,11 @@ IX_SPECS: dict[str, dict] = {
         ],
     },
     "FinishResumableSpend": {
-        "docs": "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent.",
+        "docs": "TX B of zero-conjecture 2-stage resumable verification: runs stage-2 DECS opening verification, validates & inserts fresh Depth-30 IMT witnesses and sequential `NullifierPage` entries, settles private/public outputs, and closes `ProofState` (plus optional `ProofBuf`) refunding 100% rent. Optional dynamic accounts (`imtShard2`, payout block, leaf/memo/ciphertext pages, `nullifierPage2`) follow wire layout.",
         "accounts": [
             ("payer", True, True), ("maspPool", False, True), ("rootHist", False, True),
             ("poolConfig", False, True), ("proofState", False, True), ("proofBuf", False, True),
-            ("imtShard1", False, True), ("systemProgram", False, False),
+            ("imtShard1", False, True), ("systemProgram", False, False), ("nullifierPage1", False, True),
         ],
         "args": [
             ("finFlags", "u8"), ("imtWit1Len", "u16"), ("imtWit2Len", "u16"), ("variablePayload", "bytes"),

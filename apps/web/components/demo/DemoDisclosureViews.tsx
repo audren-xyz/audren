@@ -4,12 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
-  ArrowUpRight,
   Check,
   CheckCircle2,
   Copy,
   Download,
-  ExternalLink,
   FileJson,
   KeyRound,
   Link2,
@@ -58,6 +56,7 @@ import {
   type PortfolioKnownAsset,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
+import { CopyableId } from "@/components/CopyableId";
 import { AUDREN } from "@/lib/protocol";
 import {
   assetIdForToken,
@@ -1423,7 +1422,8 @@ export function AuditorVerifierPanel(props: {
               </div>
               {result.invRefUtf8 && (
                 <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
-                  Invoice / Reference: <code style={{ fontWeight: 600 }}>{result.invRefUtf8}</code>
+                  Invoice / Reference <span style={{ color: "var(--muted)" }}>(unverified note metadata)</span>:{" "}
+                  <code style={{ fontWeight: 600 }}>{result.invRefUtf8}</code>
                 </div>
               )}
               <div style={{ fontSize: 12, color: "var(--vault)", marginTop: 6 }}>
@@ -1479,10 +1479,30 @@ export function AuditorVerifierPanel(props: {
               <dt style={{ color: "var(--muted)" }}>Forest Position</dt>
               <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>#{result.receipt.globalPos} (LeafPage #{result.leafPageId ?? 0}, slot #{result.localSlot ?? 0})</dd>
               <dt style={{ color: "var(--muted)" }}>Commitment</dt>
-              <dd style={{ margin: 0, fontFamily: "var(--font-mono)" }}>{shortMiddle(result.receipt.commitmentHex, 14, 10)}</dd>
+              <dd style={{ margin: 0 }}>
+                <CopyableId
+                  value={result.receipt.commitmentHex}
+                  display={shortMiddle(result.receipt.commitmentHex, 14, 10)}
+                  copyLabel="Copy note commitment hex"
+                />
+              </dd>
               <dt style={{ color: "var(--muted)" }}>Asset Mint</dt>
-              <dd style={{ margin: 0, fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
-                {result.isNativeSol ? "Native SOL (11111111111111111111111111111111)" : result.receipt.mint}
+              <dd style={{ margin: 0 }}>
+                {result.isNativeSol ? (
+                  <CopyableId
+                    value={SYSTEM_PROGRAM_ID}
+                    display="Native SOL (11111111…11111111)"
+                    copyLabel="Copy Native SOL system program ID"
+                  />
+                ) : (
+                  <CopyableId
+                    value={result.receipt.mint}
+                    display={shortMiddle(result.receipt.mint, 12, 8)}
+                    href={solscanAccountUrl(result.receipt.mint, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                    copyLabel="Copy asset mint address"
+                    linkTitle={`Inspect ${result.receipt.mint} on Solscan`}
+                  />
+                )}
               </dd>
               <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
               <dd
@@ -1504,14 +1524,13 @@ export function AuditorVerifierPanel(props: {
                 <>
                   <dt style={{ color: "var(--muted)" }}>Verified PDA</dt>
                   <dd style={{ margin: 0 }}>
-                    <a
+                    <CopyableId
+                      value={result.leafPageAddress}
+                      display={shortMiddle(result.leafPageAddress, 10, 8)}
                       href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ fontFamily: "var(--font-mono)", color: "var(--vault)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    >
-                      {shortMiddle(result.leafPageAddress, 10, 8)} <ExternalLink size={11} />
-                    </a>
+                      copyLabel="Copy verified LeafPage PDA"
+                      linkTitle={`Inspect LeafPage ${result.leafPageAddress} on Solscan`}
+                    />
                   </dd>
                 </>
               )}
@@ -1519,14 +1538,13 @@ export function AuditorVerifierPanel(props: {
                 <>
                   <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
                   <dd style={{ margin: 0 }}>
-                    <a
+                    <CopyableId
+                      value={result.receipt.txSignature}
+                      display={shortMiddle(result.receipt.txSignature, 10, 8)}
                       href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
-                      target="_blank"
-                      rel="noreferrer"
-                      style={{ fontFamily: "var(--font-mono)", color: "var(--ink-secondary)", textDecoration: "underline", display: "inline-flex", alignItems: "center", gap: 4 }}
-                    >
-                      {shortMiddle(result.receipt.txSignature, 10, 8)} <ArrowUpRight size={11} />
-                    </a>
+                      copyLabel="Copy claimed transaction signature"
+                      linkTitle={`Inspect transaction ${result.receipt.txSignature} on Solscan`}
+                    />
                     <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
                       Sender-supplied reference; not cryptographically tied to the verified LeafPage commitment above.
                     </div>
@@ -1565,8 +1583,15 @@ export function AuditorVerifierPanel(props: {
                       {t.metadataAvailable ? formatAuditMintBadge(t) : ""}
                     </strong>
                     {!t.isNativeSol && (
-                      <div style={{ fontSize: 11, color: "var(--muted)", wordBreak: "break-all", marginTop: 2 }}>
-                        Mint: {t.mint}
+                      <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 2, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span>Mint:</span>
+                        <CopyableId
+                          value={t.mint}
+                          display={shortMiddle(t.mint, 10, 8)}
+                          href={solscanAccountUrl(t.mint, result.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                          copyLabel={`Copy ${t.symbol} mint address`}
+                          linkTitle={`Inspect ${t.mint} on Solscan`}
+                        />
                       </div>
                     )}
                     {t.metadataWarning && (

@@ -1109,6 +1109,34 @@ export function DemoPermissionsView(props: {
         })}
       </div>
 
+      {initialSample === "receipt" && subView === "verify" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ padding: "10px 14px", borderRadius: 5, border: "1px solid var(--vault-rule)", background: "var(--vault-tint)", fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ color: "var(--ink)" }}>
+              <strong>Mode 1 Payment Receipt sample:</strong> Verify a single payment&apos;s exact amount without exposing the rest of your Vault.
+            </span>
+            <button type="button" className="btn-primary" style={{ padding: "6px 11px", fontSize: 12 }} disabled={busy} onClick={() => void runMode1ReceiptDemo()}>
+              Verify Mode 1 receipt sample
+            </button>
+          </div>
+          {receiptResult && (
+            <div
+              role="status"
+              style={{
+                padding: "9px 12px",
+                borderRadius: 4,
+                border: receiptResult.ok ? "1px solid var(--vault-rule)" : "1px solid var(--vermilion)",
+                background: receiptResult.ok ? "var(--vault-tint)" : "var(--vermilion-tint)",
+                fontSize: 12.5,
+                color: receiptResult.ok ? "var(--ink)" : "var(--vermilion)",
+              }}
+            >
+              {receiptResult.detail}
+            </div>
+          )}
+        </div>
+      )}
+
       {subView === "share" ? (
         <ShareTxAuditPanel
           cluster={cluster}

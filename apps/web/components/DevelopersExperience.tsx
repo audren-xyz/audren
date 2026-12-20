@@ -72,16 +72,18 @@ fn main() {
     let alice = AudrenWallet::from_seed(master_seed);
     println!("Full address: {}", alice.full_address());
 
-    // Derive 1,024-tap Everyday Spending Card #0 (SPL & Token-2022)
+    // Derive 1,024-tap Everyday Spending Card #0 (use ASSET_SPL_TOKEN = 1 or ASSET_TOKEN_2022 = 2)
     let mint = [0x11u8; 32];
     let reclaim_dest = [0x22u8; 32];
     let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &mint, &reclaim_dest, 216_000, 0);
     let rand16 = [0x99u8; 16]; // use OS CSPRNG rand16 in production
+    let expiry_slot = 500_000_000u64; // set to current_slot + 150 from Solana RPC
+    // When fee == 0 and bind_payer (flags & 2) == 0, relayer MUST be all-zero ([0u8; 32]) on-chain!
     let proof = card.sign_tap_persisted(
-        HostSha256, &[0x33u8; 32], 0, &[0x44u8; 32], &[0x55u8; 32],
-        5_000_000, 0, 0, 500_000_000, rand16, |next| -> Result<(), ()> { let _ = next; Ok(()) },
+        HostSha256, &[0x33u8; 32], 0, &[0x44u8; 32], &[0u8; 32],
+        5_000_000, 0, 0, expiry_slot, rand16, |next| -> Result<(), ()> { let _ = next; Ok(()) },
     ).expect("tap < 1024");
-    assert!(verify_card_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.root, 0, 500_000_000, &[0x44u8; 32], &[0x55u8; 32], 5_000_000, 0, 0, &proof).is_ok());
+    assert!(verify_card_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.root, 0, expiry_slot, &[0x44u8; 32], &[0u8; 32], 5_000_000, 0, 0, &proof).is_ok());
 
     // Deterministic stateless 576 B cold-seed reclaim
     let reclaim_sig = card.sign_reclaim(HostSha256, &[0x33u8; 32], &reclaim_dest);
@@ -100,23 +102,24 @@ func quickstart(
     mintData: Data,
     reclaimDestPubkey: String,
     merchantAtaPubkey: String,
-    relayerPubkey: String
+    currentSlot: UInt64
 ) throws {
     let wallet = try audrenWalletFromSeed(masterSeed: masterSeedData)
     print("Full address:", wallet.fullAddress)
 
-    // Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
+    // Sign a single-transaction tap on Everyday Spending Card #0 (assetKind: 0 = SOL, 1 = SPL, 2 = Token-2022)
     let _ = try audrenCardDerive(
         programId: "${AUDREN.programId}", masterSeed: masterSeedData,
         cardNonce: 0, assetKind: 1, mintBytes: mintData,
         reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000
     )
+    // Pass relayer: nil when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
     let _ = try audrenCardSignTap(
         programId: "${AUDREN.programId}", masterSeed: masterSeedData,
         cardNonce: 0, assetKind: 1, mintBytes: mintData,
         reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000,
-        leafIdx: 0, recipient: merchantAtaPubkey, relayer: relayerPubkey,
-        amount: 5_000_000, fee: 0, flags: 0, expirySlot: 500_000_000, rand16: nil
+        leafIdx: 0, recipient: merchantAtaPubkey, relayer: nil,
+        amount: 5_000_000, fee: 0, flags: 0, expirySlot: currentSlot + 150, rand16: nil
     )
 }`,
   },
@@ -131,28 +134,29 @@ fun quickstart(
     mintBytes: ByteArray,
     reclaimDestPubkey: String,
     merchantAtaPubkey: String,
-    relayerPubkey: String,
+    currentSlot: ULong,
 ) {
     val wallet = audrenWalletFromSeed(masterSeed)
     println("Full address: \${wallet.fullAddress}")
 
-    // Sign a single-transaction tap on Everyday Spending Card #0 (SPL or Token-2022)
+    // Sign a single-transaction tap on Everyday Spending Card #0 (assetKind: 0u = SOL, 1u = SPL, 2u = Token-2022)
     val card = audrenCardDerive(
         "${AUDREN.programId}", masterSeed, 0uL, 1u,
         mintBytes, reclaimDestPubkey, 432_000uL
     )
+    // Pass relayer = null when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
     val tapProof = audrenCardSignTap(
         "${AUDREN.programId}", masterSeed, 0uL, 1u,
         mintBytes, reclaimDestPubkey, 432_000uL,
-        0u, merchantAtaPubkey, relayerPubkey,
-        5_000_000uL, 0uL, 0u, 500_000_000uL, null
+        0u, merchantAtaPubkey, null,
+        5_000_000uL, 0uL, 0u, currentSlot + 150uL, null
     )
     check(card.cardPda.isNotEmpty() && tapProof.isNotEmpty())
 }`,
   },
   cpi: {
     label: "Solana Program CPI",
-    install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" } # #![no_std], zero-alloc Pinocchio',
+    install: 'audren-cpi = { git = "https://github.com/audren-xyz/audren.git" }; pinocchio = "0.12" # #![no_std]',
     file: "lib.rs",
     code: `#![no_std]
 use audren_cpi::cpi::cpi_deposit_token;

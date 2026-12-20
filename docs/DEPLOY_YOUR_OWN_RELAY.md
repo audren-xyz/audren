@@ -3,7 +3,7 @@
 Audren is a **neutral protocol**: users can pay Solana gas directly (`Direct Self-Pay`) or relay through any permissionless third-party Gateway implementing `audren-gateway/v1`. No Gateway can steal funds, forge a proof, or alter a payment destination — every destination, amount, fee, and router account list is bound inside the user's SmallWood+GKR `domain_ctx` or WOTS+ signature.
 
 Canonical standalone Gateway repository: **[`audren-xyz/gateway`](https://github.com/audren-xyz/gateway)**
-Published npm packages: **`@audren-xyz/gateway-core@1.9.0`** · **`@audren-xyz/gateway-conformance@1.4.2`**
+Published npm packages: **`@audren-xyz/gateway-core@1.10.1`** · **`@audren-xyz/gateway-conformance@1.4.2`**
 
 ## Zero-Lockup Ephemeral Architecture
 
@@ -15,13 +15,14 @@ Because `0x09 WriteProofChunk` creates a per-proof `ProofBuf` PDA and `0x04`/`0x
 git clone https://github.com/audren-xyz/gateway.git
 cd gateway
 pnpm install && pnpm -r build
-# Configure your RPC URL & relayer secret in Cloudflare Workers:
-#   npx wrangler secret put RELAYER_SECRET_KEY
-#   npx wrangler secret put SOLANA_RPC_URL
-pnpm --dir cloudflare run deploy
+cd cloudflare
+# Configure your RPC URL & relayer secret in Cloudflare Workers (from cloudflare/):
+#   npx wrangler secret put RELAYER_SECRET_KEY --config wrangler.prod.jsonc
+#   npx wrangler secret put SOLANA_RPC_URL --config wrangler.prod.jsonc
+npx wrangler deploy --config wrangler.prod.jsonc
 ```
 
-Or use the interactive zero-code policy builder at **[https://audren.xyz/gateways/](https://audren.xyz/gateways/)** to generate `wrangler.jsonc` and test live readiness.
+Or use the interactive zero-code policy builder at **[https://audren.xyz/gateways/](https://audren.xyz/gateways/)** to generate `cloudflare/wrangler.prod.jsonc` and test live readiness.
 
 ## Mandatory 7/7 Conformance Check
 
