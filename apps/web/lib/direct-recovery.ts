@@ -618,14 +618,29 @@ export function removeDirectBurnerIfMatches(
   return { removed: true, replacement: null };
 }
 
+/** How long after a session's last recorded step a background check leaves its record alone. */
+export const DIRECT_BURNER_QUIET_MS = 300_000;
+
 /**
- * Only auto-clear during background sync when funding was CONFIRMED AND live RPC verified
- * balance <= 5,000 lamports AND both proof buffer and ticket accounts do not exist.
+ * Whether a background check may delete a session's record (and with it the temporary signer's key).
+ *
+ * Only when funding was confirmed and a live read shows at most 5,000 lamports and no open proof
+ * buffer, proof state or ticket. A single read from a node that lags behind shows exactly that for a
+ * session that is being used right now, so the record is also left alone while a payment is running in
+ * this tab and for `DIRECT_BURNER_QUIET_MS` after the session's last recorded step (which covers a
+ * payment running in another tab).
  */
 export function canAutoClearOnSync(
-  entry: Pick<PersistedDirectBurner, "fundingConfirmed">,
+  entry: Pick<PersistedDirectBurner, "fundingConfirmed" | "fundingSubmittedAtMs" | "createdAtMs">,
   live: { lamports: bigint | null; bufferOpen: boolean | null; proofStateOpen?: boolean | null; ticketOpen: boolean | null },
+  activity: { flowRunning: boolean; nowMs: number },
 ): boolean {
+  if (activity.flowRunning) return false;
+  const lastStepMs = Math.max(
+    typeof entry.createdAtMs === "number" && Number.isFinite(entry.createdAtMs) ? entry.createdAtMs : 0,
+    typeof entry.fundingSubmittedAtMs === "number" && Number.isFinite(entry.fundingSubmittedAtMs) ? entry.fundingSubmittedAtMs : 0,
+  );
+  if (lastStepMs <= 0 || activity.nowMs - lastStepMs < DIRECT_BURNER_QUIET_MS) return false;
   return (
     entry.fundingConfirmed === true &&
     live.lamports !== null &&

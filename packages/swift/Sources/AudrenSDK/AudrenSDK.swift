@@ -398,7 +398,7 @@ private func uniffiTraitInterfaceCallWithError<T, E>(
         callStatus.pointee.errorBuf = FfiConverterString.lower(String(describing: error))
     }
 }
-// Initial value and increment amount for handles.
+// Initial value and increment amount for handles. 
 // These ensure that SWIFT handles always have the lowest bit set
 fileprivate let UNIFFI_HANDLEMAP_INITIAL: UInt64 = 1
 fileprivate let UNIFFI_HANDLEMAP_DELTA: UInt64 = 2
@@ -615,7 +615,10 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
 }
 
 
-public struct FfiBearerLink: Equatable, Hashable {
+public struct FfiBearerLink: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
+    /**
+     * Bearer spend authority over the linked note.
+     */
     public var bearerSeed: Data
     public var assetHint: Data
     public var ownerPk: Data
@@ -623,16 +626,41 @@ public struct FfiBearerLink: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(bearerSeed: Data, assetHint: Data, ownerPk: Data, rho: Data) {
+    public init(
+        /**
+         * Bearer spend authority over the linked note.
+         */bearerSeed: Data, assetHint: Data, ownerPk: Data, rho: Data) {
         self.bearerSeed = bearerSeed
         self.assetHint = assetHint
         self.ownerPk = ownerPk
         self.rho = rho
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffibearerlink_uniffi_trait_debug(
+            FfiConverterTypeFfiBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffibearerlink_uniffi_trait_display(
+            FfiConverterTypeFfiBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -646,9 +674,9 @@ public struct FfiConverterTypeFfiBearerLink: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiBearerLink {
         return
             try FfiBearerLink(
-                bearerSeed: FfiConverterData.read(from: &buf),
-                assetHint: FfiConverterData.read(from: &buf),
-                ownerPk: FfiConverterData.read(from: &buf),
+                bearerSeed: FfiConverterData.read(from: &buf), 
+                assetHint: FfiConverterData.read(from: &buf), 
+                ownerPk: FfiConverterData.read(from: &buf), 
                 rho: FfiConverterData.read(from: &buf)
         )
     }
@@ -700,9 +728,9 @@ public struct FfiCardDerived: Equatable, Hashable {
         self.cardAtaBump = cardAtaBump
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -716,13 +744,13 @@ public struct FfiConverterTypeFfiCardDerived: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCardDerived {
         return
             try FfiCardDerived(
-                cardId: FfiConverterData.read(from: &buf),
-                wotsRoot: FfiConverterData.read(from: &buf),
-                recoveryRoot: FfiConverterData.read(from: &buf),
-                configHash: FfiConverterData.read(from: &buf),
-                cardPda: FfiConverterString.read(from: &buf),
-                cardBump: FfiConverterUInt8.read(from: &buf),
-                cardAta: FfiConverterString.read(from: &buf),
+                cardId: FfiConverterData.read(from: &buf), 
+                wotsRoot: FfiConverterData.read(from: &buf), 
+                recoveryRoot: FfiConverterData.read(from: &buf), 
+                configHash: FfiConverterData.read(from: &buf), 
+                cardPda: FfiConverterString.read(from: &buf), 
+                cardBump: FfiConverterUInt8.read(from: &buf), 
+                cardAta: FfiConverterString.read(from: &buf), 
                 cardAtaBump: FfiConverterUInt8.read(from: &buf)
         )
     }
@@ -766,9 +794,9 @@ public struct FfiCompactAddress: Equatable, Hashable {
         self.dirOwner = dirOwner
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -782,7 +810,7 @@ public struct FfiConverterTypeFfiCompactAddress: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCompactAddress {
         return
             try FfiCompactAddress(
-                ownerPk: FfiConverterData.read(from: &buf),
+                ownerPk: FfiConverterData.read(from: &buf), 
                 dirOwner: FfiConverterData.read(from: &buf)
         )
     }
@@ -809,30 +837,57 @@ public func FfiConverterTypeFfiCompactAddress_lower(_ value: FfiCompactAddress) 
 }
 
 
-public struct FfiDecryptedNote: Equatable, Hashable {
+/**
+ * A note whose decrypted opening reproduces the on-chain commitment the host supplied.
+ */
+public struct FfiDecryptedNote: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var amount: UInt64
     public var assetId: Data
     public var rho: Data
     public var commitment: Data
+    /**
+     * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+     */
     public var invRef: Data
-    public var ephemSpendSk: Data?
-    public var ephemNk: Data?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(amount: UInt64, assetId: Data, rho: Data, commitment: Data, invRef: Data, ephemSpendSk: Data?, ephemNk: Data?) {
+    public init(amount: UInt64, assetId: Data, rho: Data, commitment: Data, 
+        /**
+         * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+         */invRef: Data) {
         self.amount = amount
         self.assetId = assetId
         self.rho = rho
         self.commitment = commitment
         self.invRef = invRef
-        self.ephemSpendSk = ephemSpendSk
-        self.ephemNk = ephemNk
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidecryptednote_uniffi_trait_debug(
+            FfiConverterTypeFfiDecryptedNote_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidecryptednote_uniffi_trait_display(
+            FfiConverterTypeFfiDecryptedNote_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -846,13 +901,11 @@ public struct FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDecryptedNote {
         return
             try FfiDecryptedNote(
-                amount: FfiConverterUInt64.read(from: &buf),
-                assetId: FfiConverterData.read(from: &buf),
-                rho: FfiConverterData.read(from: &buf),
-                commitment: FfiConverterData.read(from: &buf),
-                invRef: FfiConverterData.read(from: &buf),
-                ephemSpendSk: FfiConverterOptionData.read(from: &buf),
-                ephemNk: FfiConverterOptionData.read(from: &buf)
+                amount: FfiConverterUInt64.read(from: &buf), 
+                assetId: FfiConverterData.read(from: &buf), 
+                rho: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                invRef: FfiConverterData.read(from: &buf)
         )
     }
 
@@ -862,8 +915,6 @@ public struct FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer {
         FfiConverterData.write(value.rho, into: &buf)
         FfiConverterData.write(value.commitment, into: &buf)
         FfiConverterData.write(value.invRef, into: &buf)
-        FfiConverterOptionData.write(value.ephemSpendSk, into: &buf)
-        FfiConverterOptionData.write(value.ephemNk, into: &buf)
     }
 }
 
@@ -883,7 +934,7 @@ public func FfiConverterTypeFfiDecryptedNote_lower(_ value: FfiDecryptedNote) ->
 }
 
 
-public struct FfiDefiEphemeralResult: Equatable, Hashable {
+public struct FfiDefiEphemeralResult: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var defiNonce: Data
     public var ephemSk: Data
     public var ephemNk: Data
@@ -906,9 +957,31 @@ public struct FfiDefiEphemeralResult: Equatable, Hashable {
         self.recBundleHash = recBundleHash
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidefiephemeralresult_uniffi_trait_debug(
+            FfiConverterTypeFfiDefiEphemeralResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidefiephemeralresult_uniffi_trait_display(
+            FfiConverterTypeFfiDefiEphemeralResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -922,13 +995,13 @@ public struct FfiConverterTypeFfiDefiEphemeralResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDefiEphemeralResult {
         return
             try FfiDefiEphemeralResult(
-                defiNonce: FfiConverterData.read(from: &buf),
-                ephemSk: FfiConverterData.read(from: &buf),
-                ephemNk: FfiConverterData.read(from: &buf),
-                ephemPk: FfiConverterData.read(from: &buf),
-                dstRho: FfiConverterData.read(from: &buf),
-                refundRho: FfiConverterData.read(from: &buf),
-                recBundle146: FfiConverterData.read(from: &buf),
+                defiNonce: FfiConverterData.read(from: &buf), 
+                ephemSk: FfiConverterData.read(from: &buf), 
+                ephemNk: FfiConverterData.read(from: &buf), 
+                ephemPk: FfiConverterData.read(from: &buf), 
+                dstRho: FfiConverterData.read(from: &buf), 
+                refundRho: FfiConverterData.read(from: &buf), 
+                recBundle146: FfiConverterData.read(from: &buf), 
                 recBundleHash: FfiConverterData.read(from: &buf)
         )
     }
@@ -961,45 +1034,108 @@ public func FfiConverterTypeFfiDefiEphemeralResult_lower(_ value: FfiDefiEphemer
 }
 
 
-public struct FfiDefiTicketCandidate: Equatable, Hashable {
+/**
+ * Parsed `DefiTicket` account (2-TX Heavy-DeFi escrow).
+ */
+public struct FfiDefiTicket: Equatable, Hashable {
+    public var epoch: UInt32
+    /**
+     * Nullifier of the note that funded the escrow; seeds the ticket and escrow PDAs.
+     */
     public var nf1: Data
-    public var ticketPda: String
-    public var escrowAuthPda: String
+    public var refundLeftover: Bool
+    public var nRouter: UInt8
+    public var swapInAmount: UInt64
+    public var minOut: UInt64
+    /**
+     * After this slot the ticket can only be settled as a timeout refund.
+     */
+    public var expirySlot: UInt64
+    public var fundedDelta: UInt64
+    public var srcVault: String
+    public var dstVault: String
+    public var escrowSrcAta: String
+    public var escrowDstAta: String
+    public var routerProg: String
+    public var routerIxHash: Data
+    public var routerAccsHash: Data
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(nf1: Data, ticketPda: String, escrowAuthPda: String) {
+    public init(epoch: UInt32, 
+        /**
+         * Nullifier of the note that funded the escrow; seeds the ticket and escrow PDAs.
+         */nf1: Data, refundLeftover: Bool, nRouter: UInt8, swapInAmount: UInt64, minOut: UInt64, 
+        /**
+         * After this slot the ticket can only be settled as a timeout refund.
+         */expirySlot: UInt64, fundedDelta: UInt64, srcVault: String, dstVault: String, escrowSrcAta: String, escrowDstAta: String, routerProg: String, routerIxHash: Data, routerAccsHash: Data) {
+        self.epoch = epoch
         self.nf1 = nf1
-        self.ticketPda = ticketPda
-        self.escrowAuthPda = escrowAuthPda
+        self.refundLeftover = refundLeftover
+        self.nRouter = nRouter
+        self.swapInAmount = swapInAmount
+        self.minOut = minOut
+        self.expirySlot = expirySlot
+        self.fundedDelta = fundedDelta
+        self.srcVault = srcVault
+        self.dstVault = dstVault
+        self.escrowSrcAta = escrowSrcAta
+        self.escrowDstAta = escrowDstAta
+        self.routerProg = routerProg
+        self.routerIxHash = routerIxHash
+        self.routerAccsHash = routerAccsHash
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
-extension FfiDefiTicketCandidate: Sendable {}
+extension FfiDefiTicket: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeFfiDefiTicketCandidate: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDefiTicketCandidate {
+public struct FfiConverterTypeFfiDefiTicket: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDefiTicket {
         return
-            try FfiDefiTicketCandidate(
-                nf1: FfiConverterData.read(from: &buf),
-                ticketPda: FfiConverterString.read(from: &buf),
-                escrowAuthPda: FfiConverterString.read(from: &buf)
+            try FfiDefiTicket(
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                nf1: FfiConverterData.read(from: &buf), 
+                refundLeftover: FfiConverterBool.read(from: &buf), 
+                nRouter: FfiConverterUInt8.read(from: &buf), 
+                swapInAmount: FfiConverterUInt64.read(from: &buf), 
+                minOut: FfiConverterUInt64.read(from: &buf), 
+                expirySlot: FfiConverterUInt64.read(from: &buf), 
+                fundedDelta: FfiConverterUInt64.read(from: &buf), 
+                srcVault: FfiConverterString.read(from: &buf), 
+                dstVault: FfiConverterString.read(from: &buf), 
+                escrowSrcAta: FfiConverterString.read(from: &buf), 
+                escrowDstAta: FfiConverterString.read(from: &buf), 
+                routerProg: FfiConverterString.read(from: &buf), 
+                routerIxHash: FfiConverterData.read(from: &buf), 
+                routerAccsHash: FfiConverterData.read(from: &buf)
         )
     }
 
-    public static func write(_ value: FfiDefiTicketCandidate, into buf: inout [UInt8]) {
+    public static func write(_ value: FfiDefiTicket, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.epoch, into: &buf)
         FfiConverterData.write(value.nf1, into: &buf)
-        FfiConverterString.write(value.ticketPda, into: &buf)
-        FfiConverterString.write(value.escrowAuthPda, into: &buf)
+        FfiConverterBool.write(value.refundLeftover, into: &buf)
+        FfiConverterUInt8.write(value.nRouter, into: &buf)
+        FfiConverterUInt64.write(value.swapInAmount, into: &buf)
+        FfiConverterUInt64.write(value.minOut, into: &buf)
+        FfiConverterUInt64.write(value.expirySlot, into: &buf)
+        FfiConverterUInt64.write(value.fundedDelta, into: &buf)
+        FfiConverterString.write(value.srcVault, into: &buf)
+        FfiConverterString.write(value.dstVault, into: &buf)
+        FfiConverterString.write(value.escrowSrcAta, into: &buf)
+        FfiConverterString.write(value.escrowDstAta, into: &buf)
+        FfiConverterString.write(value.routerProg, into: &buf)
+        FfiConverterData.write(value.routerIxHash, into: &buf)
+        FfiConverterData.write(value.routerAccsHash, into: &buf)
     }
 }
 
@@ -1007,20 +1143,24 @@ public struct FfiConverterTypeFfiDefiTicketCandidate: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiDefiTicketCandidate_lift(_ buf: RustBuffer) throws -> FfiDefiTicketCandidate {
-    return try FfiConverterTypeFfiDefiTicketCandidate.lift(buf)
+public func FfiConverterTypeFfiDefiTicket_lift(_ buf: RustBuffer) throws -> FfiDefiTicket {
+    return try FfiConverterTypeFfiDefiTicket.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiDefiTicketCandidate_lower(_ value: FfiDefiTicketCandidate) -> RustBuffer {
-    return FfiConverterTypeFfiDefiTicketCandidate.lower(value)
+public func FfiConverterTypeFfiDefiTicket_lower(_ value: FfiDefiTicket) -> RustBuffer {
+    return FfiConverterTypeFfiDefiTicket.lower(value)
 }
 
 
-public struct FfiDiscoveredBearerLink: Equatable, Hashable {
+public struct FfiDiscoveredBearerLink: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var linkIndex: UInt64
+    /**
+     * `"claimable"` when at least one of the link's notes is absent from the authenticated
+     * spent set, `"claimed"` otherwise.
+     */
     public var status: String
     public var link: String
     public var bearerSeed: Data
@@ -1029,7 +1169,11 @@ public struct FfiDiscoveredBearerLink: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(linkIndex: UInt64, status: String, link: String, bearerSeed: Data, allNotes: [FfiRecoveredNote], unspentNotes: [FfiRecoveredNote]) {
+    public init(linkIndex: UInt64, 
+        /**
+         * `"claimable"` when at least one of the link's notes is absent from the authenticated
+         * spent set, `"claimed"` otherwise.
+         */status: String, link: String, bearerSeed: Data, allNotes: [FfiRecoveredNote], unspentNotes: [FfiRecoveredNote]) {
         self.linkIndex = linkIndex
         self.status = status
         self.link = link
@@ -1038,9 +1182,31 @@ public struct FfiDiscoveredBearerLink: Equatable, Hashable {
         self.unspentNotes = unspentNotes
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidiscoveredbearerlink_uniffi_trait_debug(
+            FfiConverterTypeFfiDiscoveredBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffidiscoveredbearerlink_uniffi_trait_display(
+            FfiConverterTypeFfiDiscoveredBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -1054,11 +1220,11 @@ public struct FfiConverterTypeFfiDiscoveredBearerLink: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDiscoveredBearerLink {
         return
             try FfiDiscoveredBearerLink(
-                linkIndex: FfiConverterUInt64.read(from: &buf),
-                status: FfiConverterString.read(from: &buf),
-                link: FfiConverterString.read(from: &buf),
-                bearerSeed: FfiConverterData.read(from: &buf),
-                allNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf),
+                linkIndex: FfiConverterUInt64.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                link: FfiConverterString.read(from: &buf), 
+                bearerSeed: FfiConverterData.read(from: &buf), 
+                allNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf), 
                 unspentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf)
         )
     }
@@ -1100,9 +1266,9 @@ public struct FfiFullAddress: Equatable, Hashable {
         self.xwingPk = xwingPk
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1116,7 +1282,7 @@ public struct FfiConverterTypeFfiFullAddress: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiFullAddress {
         return
             try FfiFullAddress(
-                ownerPk: FfiConverterData.read(from: &buf),
+                ownerPk: FfiConverterData.read(from: &buf), 
                 xwingPk: FfiConverterData.read(from: &buf)
         )
     }
@@ -1143,26 +1309,81 @@ public func FfiConverterTypeFfiFullAddress_lower(_ value: FfiFullAddress) -> Rus
 }
 
 
+/**
+ * Result of an authenticated wallet recovery.
+ */
 public struct FfiGmaScanResult: Equatable, Hashable {
+    /**
+     * The epoch that was read (`FfiLedgerAccounts.epoch`).
+     */
     public var epoch: UInt32
-    public var nextSeq: UInt32
+    /**
+     * The counters of the accepted snapshot (`min_next_seq` is `MaspPool.next_seq`,
+     * `min_nf_count` is `MaspPool.nf_count`). Store it, replacing the previous value for this
+     * `(cluster, program, epoch)`, and pass it back as `FfiLedgerAccounts.floors` next time.
+     */
+    public var floors: FfiSnapshotFloors
     public var forestSnapshotHash: Data
     public var discoveredChannels: UInt32
+    /**
+     * Notes whose nullifier is absent from the spent set authenticated against the on-chain
+     * `ImtShard` roots. This is the wallet balance.
+     */
     public var unspentNotes: [FfiRecoveredNote]
+    /**
+     * Notes whose nullifier is in the authenticated spent set (payment history; their
+     * nullifiers are the input of `audren_match_defi_tickets`).
+     *
+     * **Deciding whether a submitted spend landed.** A note appearing here proves the note was
+     * spent, not which transaction spent it: a retry, another device of the same wallet, or a
+     * spend to a different recipient all produce the same nullifier. Mark a pending operation
+     * settled only when its input note is here *and* an output note that operation created is
+     * in the ledger: its change note appears in `unspent_notes` / `spent_notes` with exactly the
+     * `commitment` the wallet computed when it built the spend. An operation that created no
+     * note this wallet can recover (a full exit, or a payment of the exact note amount) has no
+     * such witness in this result; confirm it by the status of its transaction signature.
+     */
+    public var spentNotes: [FfiRecoveredNote]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(epoch: UInt32, nextSeq: UInt32, forestSnapshotHash: Data, discoveredChannels: UInt32, unspentNotes: [FfiRecoveredNote]) {
+    public init(
+        /**
+         * The epoch that was read (`FfiLedgerAccounts.epoch`).
+         */epoch: UInt32, 
+        /**
+         * The counters of the accepted snapshot (`min_next_seq` is `MaspPool.next_seq`,
+         * `min_nf_count` is `MaspPool.nf_count`). Store it, replacing the previous value for this
+         * `(cluster, program, epoch)`, and pass it back as `FfiLedgerAccounts.floors` next time.
+         */floors: FfiSnapshotFloors, forestSnapshotHash: Data, discoveredChannels: UInt32, 
+        /**
+         * Notes whose nullifier is absent from the spent set authenticated against the on-chain
+         * `ImtShard` roots. This is the wallet balance.
+         */unspentNotes: [FfiRecoveredNote], 
+        /**
+         * Notes whose nullifier is in the authenticated spent set (payment history; their
+         * nullifiers are the input of `audren_match_defi_tickets`).
+         *
+         * **Deciding whether a submitted spend landed.** A note appearing here proves the note was
+         * spent, not which transaction spent it: a retry, another device of the same wallet, or a
+         * spend to a different recipient all produce the same nullifier. Mark a pending operation
+         * settled only when its input note is here *and* an output note that operation created is
+         * in the ledger: its change note appears in `unspent_notes` / `spent_notes` with exactly the
+         * `commitment` the wallet computed when it built the spend. An operation that created no
+         * note this wallet can recover (a full exit, or a payment of the exact note amount) has no
+         * such witness in this result; confirm it by the status of its transaction signature.
+         */spentNotes: [FfiRecoveredNote]) {
         self.epoch = epoch
-        self.nextSeq = nextSeq
+        self.floors = floors
         self.forestSnapshotHash = forestSnapshotHash
         self.discoveredChannels = discoveredChannels
         self.unspentNotes = unspentNotes
+        self.spentNotes = spentNotes
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1176,20 +1397,22 @@ public struct FfiConverterTypeFfiGmaScanResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiGmaScanResult {
         return
             try FfiGmaScanResult(
-                epoch: FfiConverterUInt32.read(from: &buf),
-                nextSeq: FfiConverterUInt32.read(from: &buf),
-                forestSnapshotHash: FfiConverterData.read(from: &buf),
-                discoveredChannels: FfiConverterUInt32.read(from: &buf),
-                unspentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf)
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                floors: FfiConverterTypeFfiSnapshotFloors.read(from: &buf), 
+                forestSnapshotHash: FfiConverterData.read(from: &buf), 
+                discoveredChannels: FfiConverterUInt32.read(from: &buf), 
+                unspentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf), 
+                spentNotes: FfiConverterSequenceTypeFfiRecoveredNote.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiGmaScanResult, into buf: inout [UInt8]) {
         FfiConverterUInt32.write(value.epoch, into: &buf)
-        FfiConverterUInt32.write(value.nextSeq, into: &buf)
+        FfiConverterTypeFfiSnapshotFloors.write(value.floors, into: &buf)
         FfiConverterData.write(value.forestSnapshotHash, into: &buf)
         FfiConverterUInt32.write(value.discoveredChannels, into: &buf)
         FfiConverterSequenceTypeFfiRecoveredNote.write(value.unspentNotes, into: &buf)
+        FfiConverterSequenceTypeFfiRecoveredNote.write(value.spentNotes, into: &buf)
     }
 }
 
@@ -1209,6 +1432,225 @@ public func FfiConverterTypeFfiGmaScanResult_lower(_ value: FfiGmaScanResult) ->
 }
 
 
+/**
+ * What a relying party requires of a grant before it accepts a proof under it. Every value is
+ * the relying party's own; the grant it is compared with came from the wallet side.
+ *
+ * Only `mint_bytes`, `min_amount` and `recipient` have to be stated. Every `nil`/`null` field
+ * takes the strict default written on it.
+ */
+public struct FfiGrantExpectations: Equatable, Hashable {
+    /**
+     * Mint the holdings must be in (32 zero bytes for native SOL).
+     */
+    public var mintBytes: Data
+    /**
+     * Smallest threshold accepted (`>= 1`). The grant's `min_amount` must be at least this.
+     */
+    public var minAmount: UInt64
+    /**
+     * Identity the proofs must be addressed to: this relying party.
+     */
+    public var recipient: String
+    /**
+     * `nil` = any purpose.
+     */
+    public var purpose: String?
+    /**
+     * `nil` = `"mainnet-beta"`.
+     */
+    public var cluster: String?
+    /**
+     * `nil` = the canonical Audren program.
+     */
+    public var programId: String?
+    /**
+     * `nil` = epoch `0`.
+     */
+    public var epoch: UInt32?
+    /**
+     * `nil` = the grant must be live: the proof holds against the chain as it is now. Set it to
+     * accept a historical grant, to the exact snapshot the relying party itself read from the
+     * chain and archived; a grant pinned to any other snapshot is refused. A proof against a
+     * past snapshot shows the funds existed then, not that they are still unspent.
+     */
+    public var historicalSnapshot: FfiPermissionSnapshot?
+    /**
+     * `nil` = `true`: the grant must make each request single-use.
+     */
+    public var singleUse: Bool?
+    /**
+     * Longest proof lifetime accepted, in seconds. `nil` = 3,600 (one hour).
+     */
+    public var maxProofTtlSec: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Mint the holdings must be in (32 zero bytes for native SOL).
+         */mintBytes: Data, 
+        /**
+         * Smallest threshold accepted (`>= 1`). The grant's `min_amount` must be at least this.
+         */minAmount: UInt64, 
+        /**
+         * Identity the proofs must be addressed to: this relying party.
+         */recipient: String, 
+        /**
+         * `nil` = any purpose.
+         */purpose: String? = nil, 
+        /**
+         * `nil` = `"mainnet-beta"`.
+         */cluster: String? = nil, 
+        /**
+         * `nil` = the canonical Audren program.
+         */programId: String? = nil, 
+        /**
+         * `nil` = epoch `0`.
+         */epoch: UInt32? = nil, 
+        /**
+         * `nil` = the grant must be live: the proof holds against the chain as it is now. Set it to
+         * accept a historical grant, to the exact snapshot the relying party itself read from the
+         * chain and archived; a grant pinned to any other snapshot is refused. A proof against a
+         * past snapshot shows the funds existed then, not that they are still unspent.
+         */historicalSnapshot: FfiPermissionSnapshot? = nil, 
+        /**
+         * `nil` = `true`: the grant must make each request single-use.
+         */singleUse: Bool? = nil, 
+        /**
+         * Longest proof lifetime accepted, in seconds. `nil` = 3,600 (one hour).
+         */maxProofTtlSec: UInt64? = nil) {
+        self.mintBytes = mintBytes
+        self.minAmount = minAmount
+        self.recipient = recipient
+        self.purpose = purpose
+        self.cluster = cluster
+        self.programId = programId
+        self.epoch = epoch
+        self.historicalSnapshot = historicalSnapshot
+        self.singleUse = singleUse
+        self.maxProofTtlSec = maxProofTtlSec
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiGrantExpectations: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiGrantExpectations: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiGrantExpectations {
+        return
+            try FfiGrantExpectations(
+                mintBytes: FfiConverterData.read(from: &buf), 
+                minAmount: FfiConverterUInt64.read(from: &buf), 
+                recipient: FfiConverterString.read(from: &buf), 
+                purpose: FfiConverterOptionString.read(from: &buf), 
+                cluster: FfiConverterOptionString.read(from: &buf), 
+                programId: FfiConverterOptionString.read(from: &buf), 
+                epoch: FfiConverterOptionUInt32.read(from: &buf), 
+                historicalSnapshot: FfiConverterOptionTypeFfiPermissionSnapshot.read(from: &buf), 
+                singleUse: FfiConverterOptionBool.read(from: &buf), 
+                maxProofTtlSec: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiGrantExpectations, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.mintBytes, into: &buf)
+        FfiConverterUInt64.write(value.minAmount, into: &buf)
+        FfiConverterString.write(value.recipient, into: &buf)
+        FfiConverterOptionString.write(value.purpose, into: &buf)
+        FfiConverterOptionString.write(value.cluster, into: &buf)
+        FfiConverterOptionString.write(value.programId, into: &buf)
+        FfiConverterOptionUInt32.write(value.epoch, into: &buf)
+        FfiConverterOptionTypeFfiPermissionSnapshot.write(value.historicalSnapshot, into: &buf)
+        FfiConverterOptionBool.write(value.singleUse, into: &buf)
+        FfiConverterOptionUInt64.write(value.maxProofTtlSec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiGrantExpectations_lift(_ buf: RustBuffer) throws -> FfiGrantExpectations {
+    return try FfiConverterTypeFfiGrantExpectations.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiGrantExpectations_lower(_ value: FfiGrantExpectations) -> RustBuffer {
+    return FfiConverterTypeFfiGrantExpectations.lower(value)
+}
+
+
+/**
+ * Raw data of one program-owned `ImtShard` PDA (`audren_pda_imt_shard(program, epoch, shard)`).
+ */
+public struct FfiImtShardAccount: Equatable, Hashable {
+    public var shard: UInt8
+    public var data: Data
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(shard: UInt8, data: Data) {
+        self.shard = shard
+        self.data = data
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiImtShardAccount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiImtShardAccount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiImtShardAccount {
+        return
+            try FfiImtShardAccount(
+                shard: FfiConverterUInt8.read(from: &buf), 
+                data: FfiConverterData.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiImtShardAccount, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.shard, into: &buf)
+        FfiConverterData.write(value.data, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiImtShardAccount_lift(_ buf: RustBuffer) throws -> FfiImtShardAccount {
+    return try FfiConverterTypeFfiImtShardAccount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiImtShardAccount_lower(_ value: FfiImtShardAccount) -> RustBuffer {
+    return FfiConverterTypeFfiImtShardAccount.lower(value)
+}
+
+
+/**
+ * `(shard_id, next_idx, root)` of one `ImtShard` inside a `FfiPermissionSnapshot`.
+ */
 public struct FfiImtShardSnap: Equatable, Hashable {
     public var shardId: UInt8
     public var nextIdx: UInt32
@@ -1222,9 +1664,9 @@ public struct FfiImtShardSnap: Equatable, Hashable {
         self.root = root
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1238,8 +1680,8 @@ public struct FfiConverterTypeFfiImtShardSnap: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiImtShardSnap {
         return
             try FfiImtShardSnap(
-                shardId: FfiConverterUInt8.read(from: &buf),
-                nextIdx: FfiConverterUInt32.read(from: &buf),
+                shardId: FfiConverterUInt8.read(from: &buf), 
+                nextIdx: FfiConverterUInt32.read(from: &buf), 
                 root: FfiConverterData.read(from: &buf)
         )
     }
@@ -1267,14 +1709,354 @@ public func FfiConverterTypeFfiImtShardSnap_lower(_ value: FfiImtShardSnap) -> R
 }
 
 
-public struct FfiMatchedCardAccount: Equatable, Hashable {
+/**
+ * One consistent snapshot of the program-owned accounts of an epoch, as raw account data.
+ * `audren_plan_ledger_fetch` gives the exact page counts for every field.
+ *
+ * **Consistency.** Every account must describe the same chain state. Read `MaspPool` and
+ * `PoolConfig` together in one `getMultipleAccounts` call, then every page the plan lists, at
+ * one commitment. When a deposit or spend lands in between, the call that consumes this record
+ * fails with `InconsistentSnapshot` instead of returning a partial result. What to do then:
+ *
+ * 1. Read the `MaspPool` account again.
+ * 2. Its bytes differ from `pool_data`: the ledger moved while it was being read. Fetch every
+ * account again (start from `audren_plan_ledger_fetch`) and repeat the call. Stop after 4
+ * attempts in total.
+ * 3. Its bytes are identical: this is not a race, and repeating the same read cannot succeed.
+ * Do not retry; report the error (the endpoint is serving pages that cannot belong together).
+ *
+ * The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when the pool
+ * bytes changed.
+ *
+ * **Ownership.** For each address pass the account's data only if its owner is the Audren
+ * program; an address that does not exist, or that merely holds lamports, is "absent".
+ *
+ * **Trust.** `MaspPool`, `PoolConfig` and the `ImtShard` accounts are the trust anchors: they
+ * are whatever the RPC endpoint reports. Leaves and nullifiers are authenticated against those
+ * anchors; an endpoint that forges the anchors themselves is only bounded by `floors`.
+ * Memo and mail payloads are not committed on-chain, so
+ * an endpoint can withhold recent entries of the active page (notes then appear on a later
+ * honest sync) but can never make the wallet credit a note that is not in the forest.
+ */
+public struct FfiLedgerAccounts: Equatable, Hashable {
+    /**
+     * `MaspPool` PDA (`audren_pda_masp_pool`). The trust anchor of the whole snapshot.
+     */
+    public var poolData: Data
+    /**
+     * `PoolConfig` PDA (`audren_pda_pool_config`).
+     */
+    public var cfgData: Data
+    /**
+     * `LeafPage` PDAs `0, 1, 2, …` in order: exactly `ceil(next_seq / 256)` pages
+     * (`next_seq` = little-endian `u32` at `pool_data[16..20]`). Authenticated against the pool.
+     */
+    public var leafPages: [Data]
+    /**
+     * `CompactMemoPage` PDAs `0..=active_memo_page` in order: exactly `active_memo_page + 1`
+     * slots (`active_memo_page` = little-endian `u32` at `cfg_data[160..164]`). Every page below
+     * the active one must be present and full. Only the last slot may be absent (`nil`/`null`
+     * or empty data) when the program has not initialised that page yet.
+     */
+    public var memoPages: [Data?]
+    /**
+     * `CiphertextPage` PDAs `0..=active_ct_page` in order (`active_ct_page` = little-endian
+     * `u32` at `cfg_data[164..168]`), same rules as `memo_pages`.
+     */
+    public var ctPages: [Data?]
+    /**
+     * `NullifierPage` PDAs `0, 1, 2, …` in order: exactly `ceil(nf_count / 256)` pages
+     * (`nf_count` = little-endian `u32` at `pool_data[32..36]`).
+     */
+    public var nfPages: [Data]
+    /**
+     * Every existing program-owned `ImtShard` PDA among shards `0..=255`. A shard that holds a
+     * nullifier and is missing here fails the call; shards that were never used do not exist
+     * on-chain and are simply omitted.
+     */
+    public var imtShards: [FfiImtShardAccount]
+    /**
+     * The epoch being read: the one every address above was derived from (default `0`).
+     * Accounts that report another epoch fail with `MalformedAccount`, so an endpoint cannot
+     * answer a read of one epoch with the accounts of another.
+     */
+    public var epoch: UInt32
+    /**
+     * `FfiGmaScanResult.floors` of the wallet's previous accepted read of this epoch, as stored
+     * by the host; `nil`/`null` on the first read. A snapshot behind it is rejected with
+     * `StaleSnapshot`, so the RPC endpoint cannot roll the wallet back or serve an old
+     * `PoolConfig` that cuts the memo and mail page lists short.
+     */
+    public var floors: FfiSnapshotFloors?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * `MaspPool` PDA (`audren_pda_masp_pool`). The trust anchor of the whole snapshot.
+         */poolData: Data, 
+        /**
+         * `PoolConfig` PDA (`audren_pda_pool_config`).
+         */cfgData: Data, 
+        /**
+         * `LeafPage` PDAs `0, 1, 2, …` in order: exactly `ceil(next_seq / 256)` pages
+         * (`next_seq` = little-endian `u32` at `pool_data[16..20]`). Authenticated against the pool.
+         */leafPages: [Data], 
+        /**
+         * `CompactMemoPage` PDAs `0..=active_memo_page` in order: exactly `active_memo_page + 1`
+         * slots (`active_memo_page` = little-endian `u32` at `cfg_data[160..164]`). Every page below
+         * the active one must be present and full. Only the last slot may be absent (`nil`/`null`
+         * or empty data) when the program has not initialised that page yet.
+         */memoPages: [Data?], 
+        /**
+         * `CiphertextPage` PDAs `0..=active_ct_page` in order (`active_ct_page` = little-endian
+         * `u32` at `cfg_data[164..168]`), same rules as `memo_pages`.
+         */ctPages: [Data?], 
+        /**
+         * `NullifierPage` PDAs `0, 1, 2, …` in order: exactly `ceil(nf_count / 256)` pages
+         * (`nf_count` = little-endian `u32` at `pool_data[32..36]`).
+         */nfPages: [Data], 
+        /**
+         * Every existing program-owned `ImtShard` PDA among shards `0..=255`. A shard that holds a
+         * nullifier and is missing here fails the call; shards that were never used do not exist
+         * on-chain and are simply omitted.
+         */imtShards: [FfiImtShardAccount], 
+        /**
+         * The epoch being read: the one every address above was derived from (default `0`).
+         * Accounts that report another epoch fail with `MalformedAccount`, so an endpoint cannot
+         * answer a read of one epoch with the accounts of another.
+         */epoch: UInt32 = UInt32(0), 
+        /**
+         * `FfiGmaScanResult.floors` of the wallet's previous accepted read of this epoch, as stored
+         * by the host; `nil`/`null` on the first read. A snapshot behind it is rejected with
+         * `StaleSnapshot`, so the RPC endpoint cannot roll the wallet back or serve an old
+         * `PoolConfig` that cuts the memo and mail page lists short.
+         */floors: FfiSnapshotFloors? = nil) {
+        self.poolData = poolData
+        self.cfgData = cfgData
+        self.leafPages = leafPages
+        self.memoPages = memoPages
+        self.ctPages = ctPages
+        self.nfPages = nfPages
+        self.imtShards = imtShards
+        self.epoch = epoch
+        self.floors = floors
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLedgerAccounts: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLedgerAccounts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLedgerAccounts {
+        return
+            try FfiLedgerAccounts(
+                poolData: FfiConverterData.read(from: &buf), 
+                cfgData: FfiConverterData.read(from: &buf), 
+                leafPages: FfiConverterSequenceData.read(from: &buf), 
+                memoPages: FfiConverterSequenceOptionData.read(from: &buf), 
+                ctPages: FfiConverterSequenceOptionData.read(from: &buf), 
+                nfPages: FfiConverterSequenceData.read(from: &buf), 
+                imtShards: FfiConverterSequenceTypeFfiImtShardAccount.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                floors: FfiConverterOptionTypeFfiSnapshotFloors.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLedgerAccounts, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.poolData, into: &buf)
+        FfiConverterData.write(value.cfgData, into: &buf)
+        FfiConverterSequenceData.write(value.leafPages, into: &buf)
+        FfiConverterSequenceOptionData.write(value.memoPages, into: &buf)
+        FfiConverterSequenceOptionData.write(value.ctPages, into: &buf)
+        FfiConverterSequenceData.write(value.nfPages, into: &buf)
+        FfiConverterSequenceTypeFfiImtShardAccount.write(value.imtShards, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterOptionTypeFfiSnapshotFloors.write(value.floors, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLedgerAccounts_lift(_ buf: RustBuffer) throws -> FfiLedgerAccounts {
+    return try FfiConverterTypeFfiLedgerAccounts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLedgerAccounts_lower(_ value: FfiLedgerAccounts) -> RustBuffer {
+    return FfiConverterTypeFfiLedgerAccounts.lower(value)
+}
+
+
+/**
+ * How many pages of each kind a wallet sync must fetch for one epoch. The plan depends only on
+ * the pool's public counters, never on which notes a wallet owns, so following it reveals
+ * nothing about the wallet. Page `i` of a family lives at `audren_pda_*_page(program, epoch, i)`.
+ */
+public struct FfiLedgerFetchPlan: Equatable, Hashable {
+    public var epoch: UInt32
+    public var nextSeq: UInt32
+    public var nfCount: UInt32
+    /**
+     * `LeafPage`s `0..leaf_page_count` (`audren_pda_leaf_page`): all must exist and be
+     * program-owned -> `FfiLedgerAccounts.leaf_pages`, in order.
+     */
+    public var leafPageCount: UInt32
+    /**
+     * `CompactMemoPage`s `0..memo_page_count` (`audren_pda_memo_page`): one slot each ->
+     * `FfiLedgerAccounts.memo_pages`; `nil`/`null` for an address that does not exist or is not
+     * program-owned (only legitimate for the last one).
+     */
+    public var memoPageCount: UInt64
+    /**
+     * `CiphertextPage`s `0..ct_page_count` (`audren_pda_ct_page`), same rule as memo pages.
+     */
+    public var ctPageCount: UInt64
+    /**
+     * `NullifierPage`s `0..nf_page_count` (`audren_pda_nf_page`): all must exist and be
+     * program-owned -> `FfiLedgerAccounts.nf_pages`, in order.
+     */
+    public var nfPageCount: UInt32
+    /**
+     * Always 256: `ImtShard`s `0..=255` (`audren_pda_imt_shard`). Pass every one that exists and
+     * is program-owned as `FfiImtShardAccount { shard, data }`; skip the others.
+     */
+    public var imtShardCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(epoch: UInt32, nextSeq: UInt32, nfCount: UInt32, 
+        /**
+         * `LeafPage`s `0..leaf_page_count` (`audren_pda_leaf_page`): all must exist and be
+         * program-owned -> `FfiLedgerAccounts.leaf_pages`, in order.
+         */leafPageCount: UInt32, 
+        /**
+         * `CompactMemoPage`s `0..memo_page_count` (`audren_pda_memo_page`): one slot each ->
+         * `FfiLedgerAccounts.memo_pages`; `nil`/`null` for an address that does not exist or is not
+         * program-owned (only legitimate for the last one).
+         */memoPageCount: UInt64, 
+        /**
+         * `CiphertextPage`s `0..ct_page_count` (`audren_pda_ct_page`), same rule as memo pages.
+         */ctPageCount: UInt64, 
+        /**
+         * `NullifierPage`s `0..nf_page_count` (`audren_pda_nf_page`): all must exist and be
+         * program-owned -> `FfiLedgerAccounts.nf_pages`, in order.
+         */nfPageCount: UInt32, 
+        /**
+         * Always 256: `ImtShard`s `0..=255` (`audren_pda_imt_shard`). Pass every one that exists and
+         * is program-owned as `FfiImtShardAccount { shard, data }`; skip the others.
+         */imtShardCount: UInt32) {
+        self.epoch = epoch
+        self.nextSeq = nextSeq
+        self.nfCount = nfCount
+        self.leafPageCount = leafPageCount
+        self.memoPageCount = memoPageCount
+        self.ctPageCount = ctPageCount
+        self.nfPageCount = nfPageCount
+        self.imtShardCount = imtShardCount
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiLedgerFetchPlan: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiLedgerFetchPlan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiLedgerFetchPlan {
+        return
+            try FfiLedgerFetchPlan(
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                nextSeq: FfiConverterUInt32.read(from: &buf), 
+                nfCount: FfiConverterUInt32.read(from: &buf), 
+                leafPageCount: FfiConverterUInt32.read(from: &buf), 
+                memoPageCount: FfiConverterUInt64.read(from: &buf), 
+                ctPageCount: FfiConverterUInt64.read(from: &buf), 
+                nfPageCount: FfiConverterUInt32.read(from: &buf), 
+                imtShardCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiLedgerFetchPlan, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterUInt32.write(value.nextSeq, into: &buf)
+        FfiConverterUInt32.write(value.nfCount, into: &buf)
+        FfiConverterUInt32.write(value.leafPageCount, into: &buf)
+        FfiConverterUInt64.write(value.memoPageCount, into: &buf)
+        FfiConverterUInt64.write(value.ctPageCount, into: &buf)
+        FfiConverterUInt32.write(value.nfPageCount, into: &buf)
+        FfiConverterUInt32.write(value.imtShardCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLedgerFetchPlan_lift(_ buf: RustBuffer) throws -> FfiLedgerFetchPlan {
+    return try FfiConverterTypeFfiLedgerFetchPlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiLedgerFetchPlan_lower(_ value: FfiLedgerFetchPlan) -> RustBuffer {
+    return FfiConverterTypeFfiLedgerFetchPlan.lower(value)
+}
+
+
+/**
+ * An on-chain `CardAccount` matched to the wallet seed.
+ *
+ * Authenticated by the match: `card_id`, `recovery_root`, `asset_kind`, `mint_bytes`,
+ * `reclaim_dest`, `inactivity_slots` (the seed derives `card_id` and `recovery_root` for exactly
+ * these values) and `config_hash` (recomputed from the account's own fields).
+ *
+ * **Not** authenticated, copied from the supplied account data and only as trustworthy as the
+ * RPC endpoint that served it: `account_next_tap`, `account_remaining_taps`, `decimals`,
+ * `token_program_bytes`, `card_ata`, `reclaim_after_slot`.
+ */
+public struct FfiMatchedCardAccount: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var effectiveCardNonce: UInt64
     public var displayCardNonce: UInt64
     public var nonceOffset: UInt64
     public var assetKind: UInt8
     public var decimals: UInt8
-    public var nextTap: UInt16
-    public var remainingTaps: UInt16
+    /**
+     * Tap counter stored in the supplied account data (unauthenticated). Use
+     * `max(persisted_next_tap, account_next_tap)` as the signing floor; never let this value
+     * lower the wallet's persisted counter.
+     *
+     * **Deciding whether a tap landed.** A tap signed for leaf `tap_index` is confirmed only
+     * when this value equals `tap_index + 1`. The program accepts any leaf at or above its
+     * counter and then stores `leaf + 1`, so a higher value means a different tap landed (this
+     * one did not pay and can no longer be submitted) and a lower value means it has not landed.
+     * A closed card (`audren_match_card_account` returns `nil`/`null` for its tombstone) is no
+     * evidence that any tap was paid.
+     */
+    public var accountNextTap: UInt16
+    /**
+     * `1024 - account_next_tap` (unauthenticated).
+     */
+    public var accountRemainingTaps: UInt16
     public var mintBytes: Data
     public var tokenProgramBytes: Data
     public var reclaimDest: String
@@ -1284,18 +2066,39 @@ public struct FfiMatchedCardAccount: Equatable, Hashable {
     public var cardId: Data
     public var configHash: Data
     public var recoveryRoot: Data
+    /**
+     * Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+     */
     public var recoverySeed: Data
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(effectiveCardNonce: UInt64, displayCardNonce: UInt64, nonceOffset: UInt64, assetKind: UInt8, decimals: UInt8, nextTap: UInt16, remainingTaps: UInt16, mintBytes: Data, tokenProgramBytes: Data, reclaimDest: String, inactivitySlots: UInt64, reclaimAfterSlot: UInt64, cardAta: String, cardId: Data, configHash: Data, recoveryRoot: Data, recoverySeed: Data) {
+    public init(effectiveCardNonce: UInt64, displayCardNonce: UInt64, nonceOffset: UInt64, assetKind: UInt8, decimals: UInt8, 
+        /**
+         * Tap counter stored in the supplied account data (unauthenticated). Use
+         * `max(persisted_next_tap, account_next_tap)` as the signing floor; never let this value
+         * lower the wallet's persisted counter.
+         *
+         * **Deciding whether a tap landed.** A tap signed for leaf `tap_index` is confirmed only
+         * when this value equals `tap_index + 1`. The program accepts any leaf at or above its
+         * counter and then stores `leaf + 1`, so a higher value means a different tap landed (this
+         * one did not pay and can no longer be submitted) and a lower value means it has not landed.
+         * A closed card (`audren_match_card_account` returns `nil`/`null` for its tombstone) is no
+         * evidence that any tap was paid.
+         */accountNextTap: UInt16, 
+        /**
+         * `1024 - account_next_tap` (unauthenticated).
+         */accountRemainingTaps: UInt16, mintBytes: Data, tokenProgramBytes: Data, reclaimDest: String, inactivitySlots: UInt64, reclaimAfterSlot: UInt64, cardAta: String, cardId: Data, configHash: Data, recoveryRoot: Data, 
+        /**
+         * Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+         */recoverySeed: Data) {
         self.effectiveCardNonce = effectiveCardNonce
         self.displayCardNonce = displayCardNonce
         self.nonceOffset = nonceOffset
         self.assetKind = assetKind
         self.decimals = decimals
-        self.nextTap = nextTap
-        self.remainingTaps = remainingTaps
+        self.accountNextTap = accountNextTap
+        self.accountRemainingTaps = accountRemainingTaps
         self.mintBytes = mintBytes
         self.tokenProgramBytes = tokenProgramBytes
         self.reclaimDest = reclaimDest
@@ -1308,9 +2111,31 @@ public struct FfiMatchedCardAccount: Equatable, Hashable {
         self.recoverySeed = recoverySeed
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffimatchedcardaccount_uniffi_trait_debug(
+            FfiConverterTypeFfiMatchedCardAccount_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffimatchedcardaccount_uniffi_trait_display(
+            FfiConverterTypeFfiMatchedCardAccount_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -1324,22 +2149,22 @@ public struct FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMatchedCardAccount {
         return
             try FfiMatchedCardAccount(
-                effectiveCardNonce: FfiConverterUInt64.read(from: &buf),
-                displayCardNonce: FfiConverterUInt64.read(from: &buf),
-                nonceOffset: FfiConverterUInt64.read(from: &buf),
-                assetKind: FfiConverterUInt8.read(from: &buf),
-                decimals: FfiConverterUInt8.read(from: &buf),
-                nextTap: FfiConverterUInt16.read(from: &buf),
-                remainingTaps: FfiConverterUInt16.read(from: &buf),
-                mintBytes: FfiConverterData.read(from: &buf),
-                tokenProgramBytes: FfiConverterData.read(from: &buf),
-                reclaimDest: FfiConverterString.read(from: &buf),
-                inactivitySlots: FfiConverterUInt64.read(from: &buf),
-                reclaimAfterSlot: FfiConverterUInt64.read(from: &buf),
-                cardAta: FfiConverterString.read(from: &buf),
-                cardId: FfiConverterData.read(from: &buf),
-                configHash: FfiConverterData.read(from: &buf),
-                recoveryRoot: FfiConverterData.read(from: &buf),
+                effectiveCardNonce: FfiConverterUInt64.read(from: &buf), 
+                displayCardNonce: FfiConverterUInt64.read(from: &buf), 
+                nonceOffset: FfiConverterUInt64.read(from: &buf), 
+                assetKind: FfiConverterUInt8.read(from: &buf), 
+                decimals: FfiConverterUInt8.read(from: &buf), 
+                accountNextTap: FfiConverterUInt16.read(from: &buf), 
+                accountRemainingTaps: FfiConverterUInt16.read(from: &buf), 
+                mintBytes: FfiConverterData.read(from: &buf), 
+                tokenProgramBytes: FfiConverterData.read(from: &buf), 
+                reclaimDest: FfiConverterString.read(from: &buf), 
+                inactivitySlots: FfiConverterUInt64.read(from: &buf), 
+                reclaimAfterSlot: FfiConverterUInt64.read(from: &buf), 
+                cardAta: FfiConverterString.read(from: &buf), 
+                cardId: FfiConverterData.read(from: &buf), 
+                configHash: FfiConverterData.read(from: &buf), 
+                recoveryRoot: FfiConverterData.read(from: &buf), 
                 recoverySeed: FfiConverterData.read(from: &buf)
         )
     }
@@ -1350,8 +2175,8 @@ public struct FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.nonceOffset, into: &buf)
         FfiConverterUInt8.write(value.assetKind, into: &buf)
         FfiConverterUInt8.write(value.decimals, into: &buf)
-        FfiConverterUInt16.write(value.nextTap, into: &buf)
-        FfiConverterUInt16.write(value.remainingTaps, into: &buf)
+        FfiConverterUInt16.write(value.accountNextTap, into: &buf)
+        FfiConverterUInt16.write(value.accountRemainingTaps, into: &buf)
         FfiConverterData.write(value.mintBytes, into: &buf)
         FfiConverterData.write(value.tokenProgramBytes, into: &buf)
         FfiConverterString.write(value.reclaimDest, into: &buf)
@@ -1381,6 +2206,67 @@ public func FfiConverterTypeFfiMatchedCardAccount_lower(_ value: FfiMatchedCardA
 }
 
 
+/**
+ * One of the wallet's own escrow tickets, with the addresses needed to settle or refund it.
+ */
+public struct FfiMatchedDefiTicket: Equatable, Hashable {
+    public var ticket: FfiDefiTicket
+    public var ticketPda: String
+    public var escrowAuthPda: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ticket: FfiDefiTicket, ticketPda: String, escrowAuthPda: String) {
+        self.ticket = ticket
+        self.ticketPda = ticketPda
+        self.escrowAuthPda = escrowAuthPda
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMatchedDefiTicket: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMatchedDefiTicket: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMatchedDefiTicket {
+        return
+            try FfiMatchedDefiTicket(
+                ticket: FfiConverterTypeFfiDefiTicket.read(from: &buf), 
+                ticketPda: FfiConverterString.read(from: &buf), 
+                escrowAuthPda: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMatchedDefiTicket, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiDefiTicket.write(value.ticket, into: &buf)
+        FfiConverterString.write(value.ticketPda, into: &buf)
+        FfiConverterString.write(value.escrowAuthPda, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMatchedDefiTicket_lift(_ buf: RustBuffer) throws -> FfiMatchedDefiTicket {
+    return try FfiConverterTypeFfiMatchedDefiTicket.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMatchedDefiTicket_lower(_ value: FfiMatchedDefiTicket) -> RustBuffer {
+    return FfiConverterTypeFfiMatchedDefiTicket.lower(value)
+}
+
+
 public struct FfiMintTotal: Equatable, Hashable {
     public var mintBytes: Data
     public var totalAtomic: String
@@ -1392,9 +2278,9 @@ public struct FfiMintTotal: Equatable, Hashable {
         self.totalAtomic = totalAtomic
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1408,7 +2294,7 @@ public struct FfiConverterTypeFfiMintTotal: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMintTotal {
         return
             try FfiMintTotal(
-                mintBytes: FfiConverterData.read(from: &buf),
+                mintBytes: FfiConverterData.read(from: &buf), 
                 totalAtomic: FfiConverterString.read(from: &buf)
         )
     }
@@ -1435,8 +2321,74 @@ public func FfiConverterTypeFfiMintTotal_lower(_ value: FfiMintTotal) -> RustBuf
 }
 
 
-public struct FfiMode3ProofResult: Equatable, Hashable {
+/**
+ * What the wallet sends back to the relying party.
+ */
+public struct FfiMode3Presentation: Equatable, Hashable {
+    public var request: FfiPermissionRequest
+    public var proof: FfiMode3Proof
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(request: FfiPermissionRequest, proof: FfiMode3Proof) {
+        self.request = request
+        self.proof = proof
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiMode3Presentation: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiMode3Presentation: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMode3Presentation {
+        return
+            try FfiMode3Presentation(
+                request: FfiConverterTypeFfiPermissionRequest.read(from: &buf), 
+                proof: FfiConverterTypeFfiMode3Proof.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiMode3Presentation, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiPermissionRequest.write(value.request, into: &buf)
+        FfiConverterTypeFfiMode3Proof.write(value.proof, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMode3Presentation_lift(_ buf: RustBuffer) throws -> FfiMode3Presentation {
+    return try FfiConverterTypeFfiMode3Presentation.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiMode3Presentation_lower(_ value: FfiMode3Presentation) -> RustBuffer {
+    return FfiConverterTypeFfiMode3Presentation.lower(value)
+}
+
+
+/**
+ * A Mode 3 threshold proof. It carries the nullifier(s) of the proved note(s): whoever receives
+ * it can recognise the later on-chain spend of those notes.
+ */
+public struct FfiMode3Proof: Equatable, Hashable {
     public var suiteId: UInt8
+    public var programId: String
+    public var epoch: UInt32
+    public var expiresAtSlot: UInt64
+    public var verifierId: Data
+    public var scopeId: UInt32
     public var proof: Data
     public var nf1: Data
     public var nf2: Data?
@@ -1444,13 +2396,22 @@ public struct FfiMode3ProofResult: Equatable, Hashable {
     public var imtShard1: UInt8
     public var imtNextIdx1: UInt32
     public var imtWitness1: Data
+    public var imtShard2: UInt8?
+    public var imtNextIdx2: UInt32?
+    public var imtWitness2: Data?
     public var threshold: UInt64
+    public var assetId: Data
     public var challenge: Data
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(suiteId: UInt8, proof: Data, nf1: Data, nf2: Data?, cmSurplus: Data, imtShard1: UInt8, imtNextIdx1: UInt32, imtWitness1: Data, threshold: UInt64, challenge: Data) {
+    public init(suiteId: UInt8, programId: String, epoch: UInt32, expiresAtSlot: UInt64, verifierId: Data, scopeId: UInt32, proof: Data, nf1: Data, nf2: Data?, cmSurplus: Data, imtShard1: UInt8, imtNextIdx1: UInt32, imtWitness1: Data, imtShard2: UInt8?, imtNextIdx2: UInt32?, imtWitness2: Data?, threshold: UInt64, assetId: Data, challenge: Data) {
         self.suiteId = suiteId
+        self.programId = programId
+        self.epoch = epoch
+        self.expiresAtSlot = expiresAtSlot
+        self.verifierId = verifierId
+        self.scopeId = scopeId
         self.proof = proof
         self.nf1 = nf1
         self.nf2 = nf2
@@ -1458,41 +2419,59 @@ public struct FfiMode3ProofResult: Equatable, Hashable {
         self.imtShard1 = imtShard1
         self.imtNextIdx1 = imtNextIdx1
         self.imtWitness1 = imtWitness1
+        self.imtShard2 = imtShard2
+        self.imtNextIdx2 = imtNextIdx2
+        self.imtWitness2 = imtWitness2
         self.threshold = threshold
+        self.assetId = assetId
         self.challenge = challenge
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
-extension FfiMode3ProofResult: Sendable {}
+extension FfiMode3Proof: Sendable {}
 #endif
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public struct FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMode3ProofResult {
+public struct FfiConverterTypeFfiMode3Proof: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiMode3Proof {
         return
-            try FfiMode3ProofResult(
-                suiteId: FfiConverterUInt8.read(from: &buf),
-                proof: FfiConverterData.read(from: &buf),
-                nf1: FfiConverterData.read(from: &buf),
-                nf2: FfiConverterOptionData.read(from: &buf),
-                cmSurplus: FfiConverterData.read(from: &buf),
-                imtShard1: FfiConverterUInt8.read(from: &buf),
-                imtNextIdx1: FfiConverterUInt32.read(from: &buf),
-                imtWitness1: FfiConverterData.read(from: &buf),
-                threshold: FfiConverterUInt64.read(from: &buf),
+            try FfiMode3Proof(
+                suiteId: FfiConverterUInt8.read(from: &buf), 
+                programId: FfiConverterString.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                expiresAtSlot: FfiConverterUInt64.read(from: &buf), 
+                verifierId: FfiConverterData.read(from: &buf), 
+                scopeId: FfiConverterUInt32.read(from: &buf), 
+                proof: FfiConverterData.read(from: &buf), 
+                nf1: FfiConverterData.read(from: &buf), 
+                nf2: FfiConverterOptionData.read(from: &buf), 
+                cmSurplus: FfiConverterData.read(from: &buf), 
+                imtShard1: FfiConverterUInt8.read(from: &buf), 
+                imtNextIdx1: FfiConverterUInt32.read(from: &buf), 
+                imtWitness1: FfiConverterData.read(from: &buf), 
+                imtShard2: FfiConverterOptionUInt8.read(from: &buf), 
+                imtNextIdx2: FfiConverterOptionUInt32.read(from: &buf), 
+                imtWitness2: FfiConverterOptionData.read(from: &buf), 
+                threshold: FfiConverterUInt64.read(from: &buf), 
+                assetId: FfiConverterData.read(from: &buf), 
                 challenge: FfiConverterData.read(from: &buf)
         )
     }
 
-    public static func write(_ value: FfiMode3ProofResult, into buf: inout [UInt8]) {
+    public static func write(_ value: FfiMode3Proof, into buf: inout [UInt8]) {
         FfiConverterUInt8.write(value.suiteId, into: &buf)
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterUInt64.write(value.expiresAtSlot, into: &buf)
+        FfiConverterData.write(value.verifierId, into: &buf)
+        FfiConverterUInt32.write(value.scopeId, into: &buf)
         FfiConverterData.write(value.proof, into: &buf)
         FfiConverterData.write(value.nf1, into: &buf)
         FfiConverterOptionData.write(value.nf2, into: &buf)
@@ -1500,7 +2479,11 @@ public struct FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer {
         FfiConverterUInt8.write(value.imtShard1, into: &buf)
         FfiConverterUInt32.write(value.imtNextIdx1, into: &buf)
         FfiConverterData.write(value.imtWitness1, into: &buf)
+        FfiConverterOptionUInt8.write(value.imtShard2, into: &buf)
+        FfiConverterOptionUInt32.write(value.imtNextIdx2, into: &buf)
+        FfiConverterOptionData.write(value.imtWitness2, into: &buf)
         FfiConverterUInt64.write(value.threshold, into: &buf)
+        FfiConverterData.write(value.assetId, into: &buf)
         FfiConverterData.write(value.challenge, into: &buf)
     }
 }
@@ -1509,19 +2492,23 @@ public struct FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiMode3ProofResult_lift(_ buf: RustBuffer) throws -> FfiMode3ProofResult {
-    return try FfiConverterTypeFfiMode3ProofResult.lift(buf)
+public func FfiConverterTypeFfiMode3Proof_lift(_ buf: RustBuffer) throws -> FfiMode3Proof {
+    return try FfiConverterTypeFfiMode3Proof.lift(buf)
 }
 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-public func FfiConverterTypeFfiMode3ProofResult_lower(_ value: FfiMode3ProofResult) -> RustBuffer {
-    return FfiConverterTypeFfiMode3ProofResult.lower(value)
+public func FfiConverterTypeFfiMode3Proof_lower(_ value: FfiMode3Proof) -> RustBuffer {
+    return FfiConverterTypeFfiMode3Proof.lower(value)
 }
 
 
-public struct FfiPaymentReceiptInput: Equatable, Hashable {
+/**
+ * One disclosed note opening. `inv_ref_11` (may be empty) is a presenter-supplied label that no
+ * check can authenticate: it is not part of the note commitment.
+ */
+public struct FfiPaymentReceiptInput: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var epoch: UInt32
     public var globalPos: UInt32
     public var ownerPk: Data
@@ -1544,9 +2531,31 @@ public struct FfiPaymentReceiptInput: Equatable, Hashable {
         self.commitment = commitment
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_debug(
+            FfiConverterTypeFfiPaymentReceiptInput_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_display(
+            FfiConverterTypeFfiPaymentReceiptInput_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -1560,13 +2569,13 @@ public struct FfiConverterTypeFfiPaymentReceiptInput: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPaymentReceiptInput {
         return
             try FfiPaymentReceiptInput(
-                epoch: FfiConverterUInt32.read(from: &buf),
-                globalPos: FfiConverterUInt32.read(from: &buf),
-                ownerPk: FfiConverterData.read(from: &buf),
-                rho: FfiConverterData.read(from: &buf),
-                amount: FfiConverterUInt64.read(from: &buf),
-                mintBytes: FfiConverterData.read(from: &buf),
-                invRef11: FfiConverterData.read(from: &buf),
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                globalPos: FfiConverterUInt32.read(from: &buf), 
+                ownerPk: FfiConverterData.read(from: &buf), 
+                rho: FfiConverterData.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                mintBytes: FfiConverterData.read(from: &buf), 
+                invRef11: FfiConverterData.read(from: &buf), 
                 commitment: FfiConverterData.read(from: &buf)
         )
     }
@@ -1612,9 +2621,9 @@ public struct FfiPdaResult: Equatable, Hashable {
         self.bump = bump
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1628,8 +2637,8 @@ public struct FfiConverterTypeFfiPdaResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPdaResult {
         return
             try FfiPdaResult(
-                address: FfiConverterString.read(from: &buf),
-                bytes: FfiConverterData.read(from: &buf),
+                address: FfiConverterString.read(from: &buf), 
+                bytes: FfiConverterData.read(from: &buf), 
                 bump: FfiConverterUInt8.read(from: &buf)
         )
     }
@@ -1657,6 +2666,479 @@ public func FfiConverterTypeFfiPdaResult_lower(_ value: FfiPdaResult) -> RustBuf
 }
 
 
+/**
+ * Terms of a Proof Permission agreed between wallet owner and relying party. Both sides must
+ * hold identical terms: every field except `proof_ttl_sec` and `revoked_at_sec` is hashed into
+ * the challenge (an absent `valid_until_sec` or `max_uses` hashes as `0`). The two unhashed
+ * fields are therefore whatever the relying party's own copy says; its
+ * `FfiGrantExpectations.max_proof_ttl_sec` bounds the proof lifetime.
+ */
+public struct FfiPermissionGrant: Equatable, Hashable {
+    public var grantId: Data
+    /**
+     * Cluster label, hashed verbatim (e.g. `"mainnet-beta"`, `"devnet"`).
+     */
+    public var cluster: String
+    public var programId: String
+    public var epoch: UInt32
+    /**
+     * Relying party the proof is restricted to; also determines the proof's verifier identity.
+     */
+    public var recipient: String
+    public var purpose: String
+    public var mintBytes: Data
+    public var minAmount: UInt64
+    public var validFromSec: UInt64
+    /**
+     * `nil` = ongoing until revoked.
+     */
+    public var validUntilSec: UInt64?
+    /**
+     * `0` = no cadence windowing.
+     */
+    public var cadenceSec: UInt64
+    /**
+     * `nil` = unlimited.
+     */
+    public var maxUses: UInt32?
+    public var proofTtlSec: UInt64
+    /**
+     * Present for a historical-snapshot permission (the pinned snapshot); `nil` for a live one.
+     */
+    public var historicalSnapshot: FfiPermissionSnapshot?
+    public var singleUse: Bool
+    public var revokedAtSec: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(grantId: Data, 
+        /**
+         * Cluster label, hashed verbatim (e.g. `"mainnet-beta"`, `"devnet"`).
+         */cluster: String, programId: String, epoch: UInt32, 
+        /**
+         * Relying party the proof is restricted to; also determines the proof's verifier identity.
+         */recipient: String, purpose: String, mintBytes: Data, minAmount: UInt64, validFromSec: UInt64, 
+        /**
+         * `nil` = ongoing until revoked.
+         */validUntilSec: UInt64?, 
+        /**
+         * `0` = no cadence windowing.
+         */cadenceSec: UInt64, 
+        /**
+         * `nil` = unlimited.
+         */maxUses: UInt32?, proofTtlSec: UInt64, 
+        /**
+         * Present for a historical-snapshot permission (the pinned snapshot); `nil` for a live one.
+         */historicalSnapshot: FfiPermissionSnapshot?, singleUse: Bool, revokedAtSec: UInt64?) {
+        self.grantId = grantId
+        self.cluster = cluster
+        self.programId = programId
+        self.epoch = epoch
+        self.recipient = recipient
+        self.purpose = purpose
+        self.mintBytes = mintBytes
+        self.minAmount = minAmount
+        self.validFromSec = validFromSec
+        self.validUntilSec = validUntilSec
+        self.cadenceSec = cadenceSec
+        self.maxUses = maxUses
+        self.proofTtlSec = proofTtlSec
+        self.historicalSnapshot = historicalSnapshot
+        self.singleUse = singleUse
+        self.revokedAtSec = revokedAtSec
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionGrant: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionGrant: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionGrant {
+        return
+            try FfiPermissionGrant(
+                grantId: FfiConverterData.read(from: &buf), 
+                cluster: FfiConverterString.read(from: &buf), 
+                programId: FfiConverterString.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                recipient: FfiConverterString.read(from: &buf), 
+                purpose: FfiConverterString.read(from: &buf), 
+                mintBytes: FfiConverterData.read(from: &buf), 
+                minAmount: FfiConverterUInt64.read(from: &buf), 
+                validFromSec: FfiConverterUInt64.read(from: &buf), 
+                validUntilSec: FfiConverterOptionUInt64.read(from: &buf), 
+                cadenceSec: FfiConverterUInt64.read(from: &buf), 
+                maxUses: FfiConverterOptionUInt32.read(from: &buf), 
+                proofTtlSec: FfiConverterUInt64.read(from: &buf), 
+                historicalSnapshot: FfiConverterOptionTypeFfiPermissionSnapshot.read(from: &buf), 
+                singleUse: FfiConverterBool.read(from: &buf), 
+                revokedAtSec: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionGrant, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.grantId, into: &buf)
+        FfiConverterString.write(value.cluster, into: &buf)
+        FfiConverterString.write(value.programId, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterString.write(value.recipient, into: &buf)
+        FfiConverterString.write(value.purpose, into: &buf)
+        FfiConverterData.write(value.mintBytes, into: &buf)
+        FfiConverterUInt64.write(value.minAmount, into: &buf)
+        FfiConverterUInt64.write(value.validFromSec, into: &buf)
+        FfiConverterOptionUInt64.write(value.validUntilSec, into: &buf)
+        FfiConverterUInt64.write(value.cadenceSec, into: &buf)
+        FfiConverterOptionUInt32.write(value.maxUses, into: &buf)
+        FfiConverterUInt64.write(value.proofTtlSec, into: &buf)
+        FfiConverterOptionTypeFfiPermissionSnapshot.write(value.historicalSnapshot, into: &buf)
+        FfiConverterBool.write(value.singleUse, into: &buf)
+        FfiConverterOptionUInt64.write(value.revokedAtSec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionGrant_lift(_ buf: RustBuffer) throws -> FfiPermissionGrant {
+    return try FfiConverterTypeFfiPermissionGrant.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionGrant_lower(_ value: FfiPermissionGrant) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionGrant.lower(value)
+}
+
+
+/**
+ * One proof request issued by the relying party.
+ */
+public struct FfiPermissionRequest: Equatable, Hashable {
+    public var grantId: Data
+    /**
+     * 32 fresh random bytes generated by the relying party for this request. Reusing a nonce
+     * makes an old proof replayable.
+     */
+    public var requestNonce: Data
+    public var periodIndex: UInt64
+    public var issuedAtSec: UInt64
+    public var notBeforeSec: UInt64
+    public var expiresAtSec: UInt64
+    public var snapshot: FfiPermissionSnapshot
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(grantId: Data, 
+        /**
+         * 32 fresh random bytes generated by the relying party for this request. Reusing a nonce
+         * makes an old proof replayable.
+         */requestNonce: Data, periodIndex: UInt64, issuedAtSec: UInt64, notBeforeSec: UInt64, expiresAtSec: UInt64, snapshot: FfiPermissionSnapshot) {
+        self.grantId = grantId
+        self.requestNonce = requestNonce
+        self.periodIndex = periodIndex
+        self.issuedAtSec = issuedAtSec
+        self.notBeforeSec = notBeforeSec
+        self.expiresAtSec = expiresAtSec
+        self.snapshot = snapshot
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionRequest {
+        return
+            try FfiPermissionRequest(
+                grantId: FfiConverterData.read(from: &buf), 
+                requestNonce: FfiConverterData.read(from: &buf), 
+                periodIndex: FfiConverterUInt64.read(from: &buf), 
+                issuedAtSec: FfiConverterUInt64.read(from: &buf), 
+                notBeforeSec: FfiConverterUInt64.read(from: &buf), 
+                expiresAtSec: FfiConverterUInt64.read(from: &buf), 
+                snapshot: FfiConverterTypeFfiPermissionSnapshot.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionRequest, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.grantId, into: &buf)
+        FfiConverterData.write(value.requestNonce, into: &buf)
+        FfiConverterUInt64.write(value.periodIndex, into: &buf)
+        FfiConverterUInt64.write(value.issuedAtSec, into: &buf)
+        FfiConverterUInt64.write(value.notBeforeSec, into: &buf)
+        FfiConverterUInt64.write(value.expiresAtSec, into: &buf)
+        FfiConverterTypeFfiPermissionSnapshot.write(value.snapshot, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionRequest_lift(_ buf: RustBuffer) throws -> FfiPermissionRequest {
+    return try FfiConverterTypeFfiPermissionRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionRequest_lower(_ value: FfiPermissionRequest) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionRequest.lower(value)
+}
+
+
+/**
+ * The relying party's part of a request: everything except the snapshot, which the prover
+ * fills in from its own authenticated ledger.
+ */
+public struct FfiPermissionRequestTerms: Equatable, Hashable {
+    /**
+     * 32 fresh random bytes generated by the relying party for this request.
+     */
+    public var requestNonce: Data
+    public var periodIndex: UInt64
+    public var issuedAtSec: UInt64
+    public var notBeforeSec: UInt64
+    public var expiresAtSec: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * 32 fresh random bytes generated by the relying party for this request.
+         */requestNonce: Data, periodIndex: UInt64, issuedAtSec: UInt64, notBeforeSec: UInt64, expiresAtSec: UInt64) {
+        self.requestNonce = requestNonce
+        self.periodIndex = periodIndex
+        self.issuedAtSec = issuedAtSec
+        self.notBeforeSec = notBeforeSec
+        self.expiresAtSec = expiresAtSec
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionRequestTerms: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionRequestTerms: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionRequestTerms {
+        return
+            try FfiPermissionRequestTerms(
+                requestNonce: FfiConverterData.read(from: &buf), 
+                periodIndex: FfiConverterUInt64.read(from: &buf), 
+                issuedAtSec: FfiConverterUInt64.read(from: &buf), 
+                notBeforeSec: FfiConverterUInt64.read(from: &buf), 
+                expiresAtSec: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionRequestTerms, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.requestNonce, into: &buf)
+        FfiConverterUInt64.write(value.periodIndex, into: &buf)
+        FfiConverterUInt64.write(value.issuedAtSec, into: &buf)
+        FfiConverterUInt64.write(value.notBeforeSec, into: &buf)
+        FfiConverterUInt64.write(value.expiresAtSec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionRequestTerms_lift(_ buf: RustBuffer) throws -> FfiPermissionRequestTerms {
+    return try FfiConverterTypeFfiPermissionRequestTerms.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionRequestTerms_lower(_ value: FfiPermissionRequestTerms) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionRequestTerms.lower(value)
+}
+
+
+/**
+ * Pool state a Mode 3 proof is made over: forest snapshot plus the `ImtShard` root(s) of the
+ * proved note(s).
+ */
+public struct FfiPermissionSnapshot: Equatable, Hashable {
+    /**
+     * Slot at which the prover read the pool. Informational; a verifier only requires that it
+     * is not in the future of its own chain clock.
+     */
+    public var slot: UInt64
+    public var epoch: UInt32
+    public var forestSeq: UInt32
+    public var forestHash: Data
+    public var imtShards: [FfiImtShardSnap]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Slot at which the prover read the pool. Informational; a verifier only requires that it
+         * is not in the future of its own chain clock.
+         */slot: UInt64, epoch: UInt32, forestSeq: UInt32, forestHash: Data, imtShards: [FfiImtShardSnap]) {
+        self.slot = slot
+        self.epoch = epoch
+        self.forestSeq = forestSeq
+        self.forestHash = forestHash
+        self.imtShards = imtShards
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionSnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionSnapshot {
+        return
+            try FfiPermissionSnapshot(
+                slot: FfiConverterUInt64.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                forestSeq: FfiConverterUInt32.read(from: &buf), 
+                forestHash: FfiConverterData.read(from: &buf), 
+                imtShards: FfiConverterSequenceTypeFfiImtShardSnap.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionSnapshot, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.slot, into: &buf)
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterUInt32.write(value.forestSeq, into: &buf)
+        FfiConverterData.write(value.forestHash, into: &buf)
+        FfiConverterSequenceTypeFfiImtShardSnap.write(value.imtShards, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionSnapshot_lift(_ buf: RustBuffer) throws -> FfiPermissionSnapshot {
+    return try FfiConverterTypeFfiPermissionSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionSnapshot_lower(_ value: FfiPermissionSnapshot) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionSnapshot.lower(value)
+}
+
+
+/**
+ * Outcome of `audren_verify_mode3_presentation`.
+ */
+public struct FfiPermissionVerdict: Equatable, Hashable {
+    public var ok: Bool
+    /**
+     * Stable rejection code; `nil` when `ok`.
+     *
+     * The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
+     * `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
+     * `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
+     * lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
+     * `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
+     * `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
+     * and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+     * account in `imt_shards`, so the note cannot be shown unspent.
+     */
+    public var code: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ok: Bool, 
+        /**
+         * Stable rejection code; `nil` when `ok`.
+         *
+         * The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
+         * `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
+         * `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
+         * lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
+         * `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
+         * `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
+         * and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+         * account in `imt_shards`, so the note cannot be shown unspent.
+         */code: String?) {
+        self.ok = ok
+        self.code = code
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPermissionVerdict: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPermissionVerdict: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPermissionVerdict {
+        return
+            try FfiPermissionVerdict(
+                ok: FfiConverterBool.read(from: &buf), 
+                code: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPermissionVerdict, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.ok, into: &buf)
+        FfiConverterOptionString.write(value.code, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionVerdict_lift(_ buf: RustBuffer) throws -> FfiPermissionVerdict {
+    return try FfiConverterTypeFfiPermissionVerdict.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPermissionVerdict_lower(_ value: FfiPermissionVerdict) -> RustBuffer {
+    return FfiConverterTypeFfiPermissionVerdict.lower(value)
+}
+
+
 public struct FfiProtocolConstants: Equatable, Hashable {
     public var protocolVersion: UInt8
     public var merkleDepth4ary: UInt32
@@ -1673,10 +3155,19 @@ public struct FfiProtocolConstants: Equatable, Hashable {
     public var cardReclaimSigLen: UInt32
     public var suite1inUnion: UInt8
     public var suite2inUnion: UInt8
+    /**
+     * Exact data size of a `DefiTicket` account (the `dataSize` filter for
+     * `audren_match_defi_tickets`).
+     */
+    public var defiTicketSize: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(protocolVersion: UInt8, merkleDepth4ary: UInt32, epochCapacity: UInt32, imtDepth: UInt32, xwingPkLen: UInt32, xwingCtLen: UInt32, stealthXwingMailLen: UInt32, selfBackupLen: UInt32, channelMemoLen: UInt32, invRefLen: UInt32, cardMaxTaps: UInt16, cardProofLen: UInt32, cardReclaimSigLen: UInt32, suite1inUnion: UInt8, suite2inUnion: UInt8) {
+    public init(protocolVersion: UInt8, merkleDepth4ary: UInt32, epochCapacity: UInt32, imtDepth: UInt32, xwingPkLen: UInt32, xwingCtLen: UInt32, stealthXwingMailLen: UInt32, selfBackupLen: UInt32, channelMemoLen: UInt32, invRefLen: UInt32, cardMaxTaps: UInt16, cardProofLen: UInt32, cardReclaimSigLen: UInt32, suite1inUnion: UInt8, suite2inUnion: UInt8, 
+        /**
+         * Exact data size of a `DefiTicket` account (the `dataSize` filter for
+         * `audren_match_defi_tickets`).
+         */defiTicketSize: UInt32) {
         self.protocolVersion = protocolVersion
         self.merkleDepth4ary = merkleDepth4ary
         self.epochCapacity = epochCapacity
@@ -1692,11 +3183,12 @@ public struct FfiProtocolConstants: Equatable, Hashable {
         self.cardReclaimSigLen = cardReclaimSigLen
         self.suite1inUnion = suite1inUnion
         self.suite2inUnion = suite2inUnion
+        self.defiTicketSize = defiTicketSize
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1710,21 +3202,22 @@ public struct FfiConverterTypeFfiProtocolConstants: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProtocolConstants {
         return
             try FfiProtocolConstants(
-                protocolVersion: FfiConverterUInt8.read(from: &buf),
-                merkleDepth4ary: FfiConverterUInt32.read(from: &buf),
-                epochCapacity: FfiConverterUInt32.read(from: &buf),
-                imtDepth: FfiConverterUInt32.read(from: &buf),
-                xwingPkLen: FfiConverterUInt32.read(from: &buf),
-                xwingCtLen: FfiConverterUInt32.read(from: &buf),
-                stealthXwingMailLen: FfiConverterUInt32.read(from: &buf),
-                selfBackupLen: FfiConverterUInt32.read(from: &buf),
-                channelMemoLen: FfiConverterUInt32.read(from: &buf),
-                invRefLen: FfiConverterUInt32.read(from: &buf),
-                cardMaxTaps: FfiConverterUInt16.read(from: &buf),
-                cardProofLen: FfiConverterUInt32.read(from: &buf),
-                cardReclaimSigLen: FfiConverterUInt32.read(from: &buf),
-                suite1inUnion: FfiConverterUInt8.read(from: &buf),
-                suite2inUnion: FfiConverterUInt8.read(from: &buf)
+                protocolVersion: FfiConverterUInt8.read(from: &buf), 
+                merkleDepth4ary: FfiConverterUInt32.read(from: &buf), 
+                epochCapacity: FfiConverterUInt32.read(from: &buf), 
+                imtDepth: FfiConverterUInt32.read(from: &buf), 
+                xwingPkLen: FfiConverterUInt32.read(from: &buf), 
+                xwingCtLen: FfiConverterUInt32.read(from: &buf), 
+                stealthXwingMailLen: FfiConverterUInt32.read(from: &buf), 
+                selfBackupLen: FfiConverterUInt32.read(from: &buf), 
+                channelMemoLen: FfiConverterUInt32.read(from: &buf), 
+                invRefLen: FfiConverterUInt32.read(from: &buf), 
+                cardMaxTaps: FfiConverterUInt16.read(from: &buf), 
+                cardProofLen: FfiConverterUInt32.read(from: &buf), 
+                cardReclaimSigLen: FfiConverterUInt32.read(from: &buf), 
+                suite1inUnion: FfiConverterUInt8.read(from: &buf), 
+                suite2inUnion: FfiConverterUInt8.read(from: &buf), 
+                defiTicketSize: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -1744,6 +3237,7 @@ public struct FfiConverterTypeFfiProtocolConstants: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.cardReclaimSigLen, into: &buf)
         FfiConverterUInt8.write(value.suite1inUnion, into: &buf)
         FfiConverterUInt8.write(value.suite2inUnion, into: &buf)
+        FfiConverterUInt32.write(value.defiTicketSize, into: &buf)
     }
 }
 
@@ -1763,7 +3257,11 @@ public func FfiConverterTypeFfiProtocolConstants_lower(_ value: FfiProtocolConst
 }
 
 
-public struct FfiRecoveredNote: Equatable, Hashable {
+/**
+ * A shielded note recovered from an authenticated ledger. Its opening was re-hashed and equals
+ * the authenticated on-chain leaf commitment at `global_pos`.
+ */
+public struct FfiRecoveredNote: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var globalPos: UInt32
     public var amount: UInt64
     public var assetId: Data
@@ -1771,13 +3269,19 @@ public struct FfiRecoveredNote: Equatable, Hashable {
     public var commitment: Data
     public var invRef: Data
     public var nullifier: Data?
+    /**
+     * Spend key of an Ephemeral DeFi output/refund note (secret).
+     */
     public var ephemSpendSk: Data?
     public var ephemNk: Data?
     public var sourceKind: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(globalPos: UInt32, amount: UInt64, assetId: Data, rho: Data, commitment: Data, invRef: Data, nullifier: Data?, ephemSpendSk: Data?, ephemNk: Data?, sourceKind: String) {
+    public init(globalPos: UInt32, amount: UInt64, assetId: Data, rho: Data, commitment: Data, invRef: Data, nullifier: Data?, 
+        /**
+         * Spend key of an Ephemeral DeFi output/refund note (secret).
+         */ephemSpendSk: Data?, ephemNk: Data?, sourceKind: String) {
         self.globalPos = globalPos
         self.amount = amount
         self.assetId = assetId
@@ -1790,9 +3294,31 @@ public struct FfiRecoveredNote: Equatable, Hashable {
         self.sourceKind = sourceKind
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffirecoverednote_uniffi_trait_debug(
+            FfiConverterTypeFfiRecoveredNote_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffirecoverednote_uniffi_trait_display(
+            FfiConverterTypeFfiRecoveredNote_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -1806,15 +3332,15 @@ public struct FfiConverterTypeFfiRecoveredNote: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRecoveredNote {
         return
             try FfiRecoveredNote(
-                globalPos: FfiConverterUInt32.read(from: &buf),
-                amount: FfiConverterUInt64.read(from: &buf),
-                assetId: FfiConverterData.read(from: &buf),
-                rho: FfiConverterData.read(from: &buf),
-                commitment: FfiConverterData.read(from: &buf),
-                invRef: FfiConverterData.read(from: &buf),
-                nullifier: FfiConverterOptionData.read(from: &buf),
-                ephemSpendSk: FfiConverterOptionData.read(from: &buf),
-                ephemNk: FfiConverterOptionData.read(from: &buf),
+                globalPos: FfiConverterUInt32.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                assetId: FfiConverterData.read(from: &buf), 
+                rho: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                invRef: FfiConverterData.read(from: &buf), 
+                nullifier: FfiConverterOptionData.read(from: &buf), 
+                ephemSpendSk: FfiConverterOptionData.read(from: &buf), 
+                ephemNk: FfiConverterOptionData.read(from: &buf), 
                 sourceKind: FfiConverterString.read(from: &buf)
         )
     }
@@ -1849,26 +3375,115 @@ public func FfiConverterTypeFfiRecoveredNote_lower(_ value: FfiRecoveredNote) ->
 }
 
 
+/**
+ * Outcome of `audren_check_selective_disclosure_bundle_preimages`. `consistent == true` means
+ * the bundle is well-formed and self-consistent; it says nothing about the chain and must not
+ * be shown as a verified payment.
+ */
+public struct FfiSelectiveDisclosureCheck: Equatable, Hashable {
+    public var consistent: Bool
+    /**
+     * Per-mint sums of the amounts the presenter *claims* (unverified).
+     */
+    public var claimedTotalsByMint: [FfiMintTotal]
+    public var reason: String?
+    public var failedIndex: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(consistent: Bool, 
+        /**
+         * Per-mint sums of the amounts the presenter *claims* (unverified).
+         */claimedTotalsByMint: [FfiMintTotal], reason: String?, failedIndex: UInt32?) {
+        self.consistent = consistent
+        self.claimedTotalsByMint = claimedTotalsByMint
+        self.reason = reason
+        self.failedIndex = failedIndex
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSelectiveDisclosureCheck: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSelectiveDisclosureCheck: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSelectiveDisclosureCheck {
+        return
+            try FfiSelectiveDisclosureCheck(
+                consistent: FfiConverterBool.read(from: &buf), 
+                claimedTotalsByMint: FfiConverterSequenceTypeFfiMintTotal.read(from: &buf), 
+                reason: FfiConverterOptionString.read(from: &buf), 
+                failedIndex: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSelectiveDisclosureCheck, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.consistent, into: &buf)
+        FfiConverterSequenceTypeFfiMintTotal.write(value.claimedTotalsByMint, into: &buf)
+        FfiConverterOptionString.write(value.reason, into: &buf)
+        FfiConverterOptionUInt32.write(value.failedIndex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSelectiveDisclosureCheck_lift(_ buf: RustBuffer) throws -> FfiSelectiveDisclosureCheck {
+    return try FfiConverterTypeFfiSelectiveDisclosureCheck.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSelectiveDisclosureCheck_lower(_ value: FfiSelectiveDisclosureCheck) -> RustBuffer {
+    return FfiConverterTypeFfiSelectiveDisclosureCheck.lower(value)
+}
+
+
+/**
+ * Outcome of `audren_verify_selective_disclosure_bundle`. `ok == true` means every receipt
+ * matches the leaf at its position in a forest authenticated against `MaspPool`.
+ */
 public struct FfiSelectiveDisclosureVerification: Equatable, Hashable {
     public var ok: Bool
     public var verifiedCount: UInt32
     public var totalsByMint: [FfiMintTotal]
     public var reason: String?
     public var failedIndex: UInt32?
+    /**
+     * The counters of the pool that was read (page counters carried over from the `floors`
+     * passed in). Store it and pass it back as `floors` on the next verification against this
+     * epoch, whatever `ok` says: it describes the chain, not the bundle.
+     */
+    public var floors: FfiSnapshotFloors
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(ok: Bool, verifiedCount: UInt32, totalsByMint: [FfiMintTotal], reason: String?, failedIndex: UInt32?) {
+    public init(ok: Bool, verifiedCount: UInt32, totalsByMint: [FfiMintTotal], reason: String?, failedIndex: UInt32?, 
+        /**
+         * The counters of the pool that was read (page counters carried over from the `floors`
+         * passed in). Store it and pass it back as `floors` on the next verification against this
+         * epoch, whatever `ok` says: it describes the chain, not the bundle.
+         */floors: FfiSnapshotFloors) {
         self.ok = ok
         self.verifiedCount = verifiedCount
         self.totalsByMint = totalsByMint
         self.reason = reason
         self.failedIndex = failedIndex
+        self.floors = floors
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -1882,11 +3497,12 @@ public struct FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSelectiveDisclosureVerification {
         return
             try FfiSelectiveDisclosureVerification(
-                ok: FfiConverterBool.read(from: &buf),
-                verifiedCount: FfiConverterUInt32.read(from: &buf),
-                totalsByMint: FfiConverterSequenceTypeFfiMintTotal.read(from: &buf),
-                reason: FfiConverterOptionString.read(from: &buf),
-                failedIndex: FfiConverterOptionUInt32.read(from: &buf)
+                ok: FfiConverterBool.read(from: &buf), 
+                verifiedCount: FfiConverterUInt32.read(from: &buf), 
+                totalsByMint: FfiConverterSequenceTypeFfiMintTotal.read(from: &buf), 
+                reason: FfiConverterOptionString.read(from: &buf), 
+                failedIndex: FfiConverterOptionUInt32.read(from: &buf), 
+                floors: FfiConverterTypeFfiSnapshotFloors.read(from: &buf)
         )
     }
 
@@ -1896,6 +3512,7 @@ public struct FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
         FfiConverterSequenceTypeFfiMintTotal.write(value.totalsByMint, into: &buf)
         FfiConverterOptionString.write(value.reason, into: &buf)
         FfiConverterOptionUInt32.write(value.failedIndex, into: &buf)
+        FfiConverterTypeFfiSnapshotFloors.write(value.floors, into: &buf)
     }
 }
 
@@ -1915,7 +3532,7 @@ public func FfiConverterTypeFfiSelectiveDisclosureVerification_lower(_ value: Ff
 }
 
 
-public struct FfiSelfBackupResult: Equatable, Hashable {
+public struct FfiSelfBackupResult: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var rho: Data
     public var commitment: Data
     public var viewTag: Data
@@ -1930,9 +3547,31 @@ public struct FfiSelfBackupResult: Equatable, Hashable {
         self.memo55 = memo55
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffiselfbackupresult_uniffi_trait_debug(
+            FfiConverterTypeFfiSelfBackupResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffiselfbackupresult_uniffi_trait_display(
+            FfiConverterTypeFfiSelfBackupResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -1946,9 +3585,9 @@ public struct FfiConverterTypeFfiSelfBackupResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSelfBackupResult {
         return
             try FfiSelfBackupResult(
-                rho: FfiConverterData.read(from: &buf),
-                commitment: FfiConverterData.read(from: &buf),
-                viewTag: FfiConverterData.read(from: &buf),
+                rho: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                viewTag: FfiConverterData.read(from: &buf), 
                 memo55: FfiConverterData.read(from: &buf)
         )
     }
@@ -1977,7 +3616,11 @@ public func FfiConverterTypeFfiSelfBackupResult_lower(_ value: FfiSelfBackupResu
 }
 
 
-public struct FfiSenderBearerLink: Equatable, Hashable {
+/**
+ * A seed-derived outbound Bearer Claim Link. `link` and `bearer_seed` are bearer spend
+ * authority over the funded note.
+ */
+public struct FfiSenderBearerLink: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var linkIndex: UInt64
     public var link: String
     public var bearerSeed: Data
@@ -1994,9 +3637,31 @@ public struct FfiSenderBearerLink: Equatable, Hashable {
         self.rho = rho
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffisenderbearerlink_uniffi_trait_debug(
+            FfiConverterTypeFfiSenderBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffisenderbearerlink_uniffi_trait_display(
+            FfiConverterTypeFfiSenderBearerLink_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -2010,10 +3675,10 @@ public struct FfiConverterTypeFfiSenderBearerLink: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSenderBearerLink {
         return
             try FfiSenderBearerLink(
-                linkIndex: FfiConverterUInt64.read(from: &buf),
-                link: FfiConverterString.read(from: &buf),
-                bearerSeed: FfiConverterData.read(from: &buf),
-                ownerPk: FfiConverterData.read(from: &buf),
+                linkIndex: FfiConverterUInt64.read(from: &buf), 
+                link: FfiConverterString.read(from: &buf), 
+                bearerSeed: FfiConverterData.read(from: &buf), 
+                ownerPk: FfiConverterData.read(from: &buf), 
                 rho: FfiConverterData.read(from: &buf)
         )
     }
@@ -2045,20 +3710,30 @@ public func FfiConverterTypeFfiSenderBearerLink_lower(_ value: FfiSenderBearerLi
 
 public struct FfiSenderBearerScanResult: Equatable, Hashable {
     public var links: [FfiDiscoveredBearerLink]
+    /**
+     * One past the highest funded link index found. Link discovery reads memo pages, which are
+     * not committed on-chain: persist the highest index you have used and never create a link
+     * below `max(next_unused_index, persisted)`.
+     */
     public var nextUnusedIndex: UInt64
     public var truncated: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(links: [FfiDiscoveredBearerLink], nextUnusedIndex: UInt64, truncated: Bool) {
+    public init(links: [FfiDiscoveredBearerLink], 
+        /**
+         * One past the highest funded link index found. Link discovery reads memo pages, which are
+         * not committed on-chain: persist the highest index you have used and never create a link
+         * below `max(next_unused_index, persisted)`.
+         */nextUnusedIndex: UInt64, truncated: Bool) {
         self.links = links
         self.nextUnusedIndex = nextUnusedIndex
         self.truncated = truncated
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -2072,8 +3747,8 @@ public struct FfiConverterTypeFfiSenderBearerScanResult: FfiConverterRustBuffer 
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSenderBearerScanResult {
         return
             try FfiSenderBearerScanResult(
-                links: FfiConverterSequenceTypeFfiDiscoveredBearerLink.read(from: &buf),
-                nextUnusedIndex: FfiConverterUInt64.read(from: &buf),
+                links: FfiConverterSequenceTypeFfiDiscoveredBearerLink.read(from: &buf), 
+                nextUnusedIndex: FfiConverterUInt64.read(from: &buf), 
                 truncated: FfiConverterBool.read(from: &buf)
         )
     }
@@ -2101,6 +3776,116 @@ public func FfiConverterTypeFfiSenderBearerScanResult_lower(_ value: FfiSenderBe
 }
 
 
+/**
+ * The counters of the last snapshot a wallet accepted for one epoch. Opaque to the host: store
+ * the value `audren_gma_recover_wallet` returns, keyed by `(cluster, program, epoch)`, and pass it
+ * back as `FfiLedgerAccounts.floors` on the next read of that epoch.
+ *
+ * All four counters only grow within an epoch, so a snapshot of the same epoch below any of them
+ * is older than state the wallet already saw and fails with `StaleSnapshot`. They restart with
+ * every epoch: floors recorded for another epoch are not applied, so the first read of a new
+ * epoch is never rejected because of the previous one.
+ *
+ * Store floors only from reads at `finalized` commitment. Counters from a `processed` or
+ * `confirmed` read that the cluster later rolls back are ahead of the canonical chain, which then
+ * fails as `StaleSnapshot` until it has passed that point.
+ */
+public struct FfiSnapshotFloors: Equatable, Hashable {
+    /**
+     * Epoch the counters were recorded in.
+     */
+    public var epoch: UInt32
+    /**
+     * `MaspPool.next_seq`.
+     */
+    public var minNextSeq: UInt32
+    /**
+     * `MaspPool.nf_count`.
+     */
+    public var minNfCount: UInt32
+    /**
+     * `PoolConfig.active_memo_page`.
+     */
+    public var minActiveMemoPage: UInt32
+    /**
+     * `PoolConfig.active_ct_page`.
+     */
+    public var minActiveCtPage: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Epoch the counters were recorded in.
+         */epoch: UInt32, 
+        /**
+         * `MaspPool.next_seq`.
+         */minNextSeq: UInt32, 
+        /**
+         * `MaspPool.nf_count`.
+         */minNfCount: UInt32, 
+        /**
+         * `PoolConfig.active_memo_page`.
+         */minActiveMemoPage: UInt32, 
+        /**
+         * `PoolConfig.active_ct_page`.
+         */minActiveCtPage: UInt32) {
+        self.epoch = epoch
+        self.minNextSeq = minNextSeq
+        self.minNfCount = minNfCount
+        self.minActiveMemoPage = minActiveMemoPage
+        self.minActiveCtPage = minActiveCtPage
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiSnapshotFloors: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiSnapshotFloors: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSnapshotFloors {
+        return
+            try FfiSnapshotFloors(
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                minNextSeq: FfiConverterUInt32.read(from: &buf), 
+                minNfCount: FfiConverterUInt32.read(from: &buf), 
+                minActiveMemoPage: FfiConverterUInt32.read(from: &buf), 
+                minActiveCtPage: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiSnapshotFloors, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.epoch, into: &buf)
+        FfiConverterUInt32.write(value.minNextSeq, into: &buf)
+        FfiConverterUInt32.write(value.minNfCount, into: &buf)
+        FfiConverterUInt32.write(value.minActiveMemoPage, into: &buf)
+        FfiConverterUInt32.write(value.minActiveCtPage, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSnapshotFloors_lift(_ buf: RustBuffer) throws -> FfiSnapshotFloors {
+    return try FfiConverterTypeFfiSnapshotFloors.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiSnapshotFloors_lower(_ value: FfiSnapshotFloors) -> RustBuffer {
+    return FfiConverterTypeFfiSnapshotFloors.lower(value)
+}
+
+
 public struct FfiSpendProofResult: Equatable, Hashable {
     public var proof: Data
     public var nf1: Data
@@ -2118,9 +3903,9 @@ public struct FfiSpendProofResult: Equatable, Hashable {
         self.cmBob = cmBob
     }
 
+    
 
-
-
+    
 }
 
 #if compiler(>=6)
@@ -2134,10 +3919,10 @@ public struct FfiConverterTypeFfiSpendProofResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiSpendProofResult {
         return
             try FfiSpendProofResult(
-                proof: FfiConverterData.read(from: &buf),
-                nf1: FfiConverterData.read(from: &buf),
-                nf2: FfiConverterData.read(from: &buf),
-                cmChg: FfiConverterData.read(from: &buf),
+                proof: FfiConverterData.read(from: &buf), 
+                nf1: FfiConverterData.read(from: &buf), 
+                nf2: FfiConverterData.read(from: &buf), 
+                cmChg: FfiConverterData.read(from: &buf), 
                 cmBob: FfiConverterData.read(from: &buf)
         )
     }
@@ -2167,7 +3952,13 @@ public func FfiConverterTypeFfiSpendProofResult_lower(_ value: FfiSpendProofResu
 }
 
 
-public struct FfiTxViewKey: Equatable, Hashable {
+/**
+ * Decoded content of an `audtx1…` key. Decoding checks the encoding and recomputes
+ * `commitment` from the embedded opening; **nothing here is verified against the chain**.
+ * `cluster`, `inv_ref` and `tx_signature` are presenter-supplied labels that no check can
+ * authenticate.
+ */
+public struct FfiTxViewKey: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var cluster: String
     public var programId: String
     public var epoch: UInt32
@@ -2196,9 +3987,31 @@ public struct FfiTxViewKey: Equatable, Hashable {
         self.txSignature = txSignature
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffitxviewkey_uniffi_trait_debug(
+            FfiConverterTypeFfiTxViewKey_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffitxviewkey_uniffi_trait_display(
+            FfiConverterTypeFfiTxViewKey_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -2212,16 +4025,16 @@ public struct FfiConverterTypeFfiTxViewKey: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTxViewKey {
         return
             try FfiTxViewKey(
-                cluster: FfiConverterString.read(from: &buf),
-                programId: FfiConverterString.read(from: &buf),
-                epoch: FfiConverterUInt32.read(from: &buf),
-                globalPos: FfiConverterUInt32.read(from: &buf),
-                amount: FfiConverterUInt64.read(from: &buf),
-                mintBytes: FfiConverterData.read(from: &buf),
-                ownerPk: FfiConverterData.read(from: &buf),
-                rho: FfiConverterData.read(from: &buf),
-                commitment: FfiConverterData.read(from: &buf),
-                invRef: FfiConverterData.read(from: &buf),
+                cluster: FfiConverterString.read(from: &buf), 
+                programId: FfiConverterString.read(from: &buf), 
+                epoch: FfiConverterUInt32.read(from: &buf), 
+                globalPos: FfiConverterUInt32.read(from: &buf), 
+                amount: FfiConverterUInt64.read(from: &buf), 
+                mintBytes: FfiConverterData.read(from: &buf), 
+                ownerPk: FfiConverterData.read(from: &buf), 
+                rho: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
+                invRef: FfiConverterData.read(from: &buf), 
                 txSignature: FfiConverterOptionData.read(from: &buf)
         )
     }
@@ -2257,24 +4070,42 @@ public func FfiConverterTypeFfiTxViewKey_lower(_ value: FfiTxViewKey) -> RustBuf
 }
 
 
-public struct FfiWalletKeys: Equatable, Hashable {
-    public var spendSk: Data
+/**
+ * Public and viewing-level keys of a wallet. Contains no spend authority: the cold `spend_sk`
+ * is only ever returned by `audren_export_spend_key`.
+ */
+public struct FfiWalletKeys: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
+    /**
+     * Viewing/nullifier key (secret: reveals which notes are spent).
+     */
     public var nk: Data
     public var ownerPk: Data
-    public var selfBackupKey: Data
     public var xwingPk: Data
     public var kemId: Data
     public var fullAddress: String
+    /**
+     * Watch-only Full Viewing Key (secret: reveals every balance and payment).
+     */
     public var fvkBech32: String
+    /**
+     * Merchant Incoming Viewing Key (secret: reveals every incoming payment).
+     */
     public var ivkBech32: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(spendSk: Data, nk: Data, ownerPk: Data, selfBackupKey: Data, xwingPk: Data, kemId: Data, fullAddress: String, fvkBech32: String, ivkBech32: String) {
-        self.spendSk = spendSk
+    public init(
+        /**
+         * Viewing/nullifier key (secret: reveals which notes are spent).
+         */nk: Data, ownerPk: Data, xwingPk: Data, kemId: Data, fullAddress: String, 
+        /**
+         * Watch-only Full Viewing Key (secret: reveals every balance and payment).
+         */fvkBech32: String, 
+        /**
+         * Merchant Incoming Viewing Key (secret: reveals every incoming payment).
+         */ivkBech32: String) {
         self.nk = nk
         self.ownerPk = ownerPk
-        self.selfBackupKey = selfBackupKey
         self.xwingPk = xwingPk
         self.kemId = kemId
         self.fullAddress = fullAddress
@@ -2282,9 +4113,31 @@ public struct FfiWalletKeys: Equatable, Hashable {
         self.ivkBech32 = ivkBech32
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_debug(
+            FfiConverterTypeFfiWalletKeys_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_display(
+            FfiConverterTypeFfiWalletKeys_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -2298,23 +4151,19 @@ public struct FfiConverterTypeFfiWalletKeys: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiWalletKeys {
         return
             try FfiWalletKeys(
-                spendSk: FfiConverterData.read(from: &buf),
-                nk: FfiConverterData.read(from: &buf),
-                ownerPk: FfiConverterData.read(from: &buf),
-                selfBackupKey: FfiConverterData.read(from: &buf),
-                xwingPk: FfiConverterData.read(from: &buf),
-                kemId: FfiConverterData.read(from: &buf),
-                fullAddress: FfiConverterString.read(from: &buf),
-                fvkBech32: FfiConverterString.read(from: &buf),
+                nk: FfiConverterData.read(from: &buf), 
+                ownerPk: FfiConverterData.read(from: &buf), 
+                xwingPk: FfiConverterData.read(from: &buf), 
+                kemId: FfiConverterData.read(from: &buf), 
+                fullAddress: FfiConverterString.read(from: &buf), 
+                fvkBech32: FfiConverterString.read(from: &buf), 
                 ivkBech32: FfiConverterString.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiWalletKeys, into buf: inout [UInt8]) {
-        FfiConverterData.write(value.spendSk, into: &buf)
         FfiConverterData.write(value.nk, into: &buf)
         FfiConverterData.write(value.ownerPk, into: &buf)
-        FfiConverterData.write(value.selfBackupKey, into: &buf)
         FfiConverterData.write(value.xwingPk, into: &buf)
         FfiConverterData.write(value.kemId, into: &buf)
         FfiConverterString.write(value.fullAddress, into: &buf)
@@ -2339,7 +4188,7 @@ public func FfiConverterTypeFfiWalletKeys_lower(_ value: FfiWalletKeys) -> RustB
 }
 
 
-public struct FfiXWingSendResult: Equatable, Hashable {
+public struct FfiXWingSendResult: Equatable, Hashable, CustomDebugStringConvertible, CustomStringConvertible {
     public var rho: Data
     public var commitment: Data
     public var mail1166: Data
@@ -2352,9 +4201,31 @@ public struct FfiXWingSendResult: Equatable, Hashable {
         self.mail1166 = mail1166
     }
 
+    
 
-
-
+    
+// The local Rust `Debug` implementation.
+public var debugDescription: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffixwingsendresult_uniffi_trait_debug(
+            FfiConverterTypeFfiXWingSendResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
+// The local Rust `Display` implementation.
+public var description: String {
+    return try!  FfiConverterString.lift(
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_method_ffixwingsendresult_uniffi_trait_display(
+            FfiConverterTypeFfiXWingSendResult_lower(self),uniffiCallStatus
+    )
+}
+    )
+}
 }
 
 #if compiler(>=6)
@@ -2368,8 +4239,8 @@ public struct FfiConverterTypeFfiXWingSendResult: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiXWingSendResult {
         return
             try FfiXWingSendResult(
-                rho: FfiConverterData.read(from: &buf),
-                commitment: FfiConverterData.read(from: &buf),
+                rho: FfiConverterData.read(from: &buf), 
+                commitment: FfiConverterData.read(from: &buf), 
                 mail1166: FfiConverterData.read(from: &buf)
         )
     }
@@ -2397,27 +4268,56 @@ public func FfiConverterTypeFfiXWingSendResult_lower(_ value: FfiXWingSendResult
 }
 
 
-public
+public 
 enum AudrenFfiError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
 
-
-
+    
+    
     case InvalidInput(reason: String
     )
     case CryptoError(reason: String
     )
     case StateError(reason: String
     )
+    /**
+     * An account passed in is not what its address must hold (size, magic, epoch, page id, an
+     * impossible count), or a page list does not have the length `audren_plan_ledger_fetch`
+     * gave. No chain state produces this.
+     */
+    case MalformedAccount(reason: String
+    )
+    /**
+     * Every account is well formed, but together they do not describe one chain state. This is
+     * what a deposit or spend landing between two reads looks like, and also what an endpoint
+     * withholding or substituting pages looks like. Read the `MaspPool` account again: if its
+     * bytes changed, fetch everything again and retry (4 attempts in total); if they did not,
+     * do not retry.
+     */
+    case InconsistentSnapshot(reason: String
+    )
+    /**
+     * The snapshot is older than the one recorded in the `floors` passed in: a rolled-back or
+     * lagging endpoint.
+     */
+    case StaleSnapshot(reason: String
+    )
+    /**
+     * The accounts describe a ledger of `needed_pages` pages, more than the `max_pages` the
+     * caller allowed for one read. Either the endpoint reports absurd counters, or the pool has
+     * grown past the budget: pass a `max_pages` of at least `needed_pages` to read it.
+     */
+    case PageBudgetExceeded(neededPages: UInt64, maxPages: UInt32
+    )
 
+    
 
+    
 
-
-
-
+    
     public var errorDescription: String? {
         String(reflecting: self)
     }
-
+    
 }
 
 #if compiler(>=6)
@@ -2434,9 +4334,9 @@ public struct FfiConverterTypeAudrenFfiError: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
 
+        
 
-
-
+        
         case 1: return .InvalidInput(
             reason: try FfiConverterString.read(from: &buf)
             )
@@ -2446,6 +4346,19 @@ public struct FfiConverterTypeAudrenFfiError: FfiConverterRustBuffer {
         case 3: return .StateError(
             reason: try FfiConverterString.read(from: &buf)
             )
+        case 4: return .MalformedAccount(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .InconsistentSnapshot(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .StaleSnapshot(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .PageBudgetExceeded(
+            neededPages: try FfiConverterUInt64.read(from: &buf), 
+            maxPages: try FfiConverterUInt32.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -2454,24 +4367,45 @@ public struct FfiConverterTypeAudrenFfiError: FfiConverterRustBuffer {
     public static func write(_ value: AudrenFfiError, into buf: inout [UInt8]) {
         switch value {
 
+        
 
-
-
-
+        
+        
         case let .InvalidInput(reason):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(reason, into: &buf)
-
-
+            
+        
         case let .CryptoError(reason):
             writeInt(&buf, Int32(2))
             FfiConverterString.write(reason, into: &buf)
-
-
+            
+        
         case let .StateError(reason):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(reason, into: &buf)
-
+            
+        
+        case let .MalformedAccount(reason):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .InconsistentSnapshot(reason):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .StaleSnapshot(reason):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .PageBudgetExceeded(neededPages,maxPages):
+            writeInt(&buf, Int32(7))
+            FfiConverterUInt64.write(neededPages, into: &buf)
+            FfiConverterUInt32.write(maxPages, into: &buf)
+            
         }
     }
 }
@@ -2489,6 +4423,30 @@ public func FfiConverterTypeAudrenFfiError_lift(_ buf: RustBuffer) throws -> Aud
 #endif
 public func FfiConverterTypeAudrenFfiError_lower(_ value: AudrenFfiError) -> RustBuffer {
     return FfiConverterTypeAudrenFfiError.lower(value)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionUInt8: FfiConverterRustBuffer {
+    typealias SwiftType = UInt8?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt8.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt8.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
 }
 
 #if swift(>=5.8)
@@ -2534,6 +4492,30 @@ fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionBool: FfiConverterRustBuffer {
+    typealias SwiftType = Bool?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterBool.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterBool.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2614,6 +4596,54 @@ fileprivate struct FfiConverterOptionTypeFfiMatchedCardAccount: FfiConverterRust
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiPermissionSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPermissionSnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiPermissionSnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiPermissionSnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiSnapshotFloors: FfiConverterRustBuffer {
+    typealias SwiftType = FfiSnapshotFloors?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiSnapshotFloors.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiSnapshotFloors.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceUInt64: FfiConverterRustBuffer {
     typealias SwiftType = [UInt64]?
 
@@ -2630,30 +4660,6 @@ fileprivate struct FfiConverterOptionSequenceUInt64: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterSequenceUInt64.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionSequenceData: FfiConverterRustBuffer {
-    typealias SwiftType = [Data]?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterSequenceData.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterSequenceData.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -2712,31 +4718,6 @@ fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterSequenceTypeFfiDefiTicketCandidate: FfiConverterRustBuffer {
-    typealias SwiftType = [FfiDefiTicketCandidate]
-
-    public static func write(_ value: [FfiDefiTicketCandidate], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeFfiDefiTicketCandidate.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDefiTicketCandidate] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [FfiDefiTicketCandidate]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeFfiDefiTicketCandidate.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterSequenceTypeFfiDiscoveredBearerLink: FfiConverterRustBuffer {
     typealias SwiftType = [FfiDiscoveredBearerLink]
 
@@ -2754,6 +4735,81 @@ fileprivate struct FfiConverterSequenceTypeFfiDiscoveredBearerLink: FfiConverter
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiDiscoveredBearerLink.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiImtShardAccount: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiImtShardAccount]
+
+    public static func write(_ value: [FfiImtShardAccount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiImtShardAccount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiImtShardAccount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiImtShardAccount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiImtShardAccount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiImtShardSnap: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiImtShardSnap]
+
+    public static func write(_ value: [FfiImtShardSnap], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiImtShardSnap.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiImtShardSnap] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiImtShardSnap]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiImtShardSnap.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiMatchedDefiTicket: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiMatchedDefiTicket]
+
+    public static func write(_ value: [FfiMatchedDefiTicket], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiMatchedDefiTicket.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiMatchedDefiTicket] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiMatchedDefiTicket]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiMatchedDefiTicket.read(from: &buf))
         }
         return seq
     }
@@ -2875,6 +4931,9 @@ public func audrenCardDerive(programId: String, masterSeed: Data, cardNonce: UIn
 /**
  * Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
  * without building the 1,024-leaf WOTS+ tree.
+ *
+ * The recovery key is one-time: sign only for the card's own canonical `card_pda`
+ * (`audren_pda_card(program_id, card_id, config_hash)`) and its configured `reclaim_dest`.
  */
 public func audrenCardSignColdReclaimFast(recoverySeed: Data, cardId: Data, cardPda: String, reclaimDest: String)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -2901,7 +4960,13 @@ public func audrenCardSignReclaim(programId: String, masterSeed: Data, cardNonce
     )
 })
 }
-public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64, leafIdx: UInt16, dstAta: String, routerProg: String, boundPayer: String?, maxIn: UInt64, minOut: UInt64, flags: UInt8, expirySlot: UInt64, routerIxHash: Data, routerAccsHash: Data, rand16: Data?)throws  -> Data  {
+/**
+ * Sign a `0x12 CardSwap` (`896 B` WOTS+ proof). The one-payment-per-`leaf_idx` rule,
+ * `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
+ * unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
+ * is a different message and must use a higher `leaf_idx`.
+ */
+public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64, persistedNextTap: UInt16, leafIdx: UInt16, dstAta: String, routerProg: String, boundPayer: String?, maxIn: UInt64, minOut: UInt64, flags: UInt8, expirySlot: UInt64, routerIxHash: Data, routerAccsHash: Data)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_card_sign_swap(
@@ -2912,6 +4977,7 @@ public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: U
         FfiConverterData.lower(mintBytes),
         FfiConverterString.lower(reclaimDest),
         FfiConverterUInt64.lower(inactivitySlots),
+        FfiConverterUInt16.lower(persistedNextTap),
         FfiConverterUInt16.lower(leafIdx),
         FfiConverterString.lower(dstAta),
         FfiConverterString.lower(routerProg),
@@ -2921,12 +4987,34 @@ public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: U
         FfiConverterUInt8.lower(flags),
         FfiConverterUInt64.lower(expirySlot),
         FfiConverterData.lower(routerIxHash),
-        FfiConverterData.lower(routerAccsHash),
-        FfiConverterOptionData.lower(rand16),uniffiCallStatus
+        FfiConverterData.lower(routerAccsHash),uniffiCallStatus
     )
 })
 }
-public func audrenCardSignTap(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64, leafIdx: UInt16, recipient: String, relayer: String?, amount: UInt64, fee: UInt64, flags: UInt8, expirySlot: UInt64, rand16: Data?)throws  -> Data  {
+/**
+ * Sign a `0x0F CardPay` tap (`896 B` WOTS+ proof).
+ *
+ * **Each `leaf_idx` may sign exactly one payment.** Two signatures over *different* payments
+ * under the same `leaf_idx` let anyone who sees both (a relayer or RPC endpoint that withheld
+ * them) forge a third signature and drain the card.
+ *
+ * - `persisted_next_tap`: the wallet's own durably stored tap counter for this card (`0` for a
+ * new card). `leaf_idx` below it is rejected. Never lower it from chain data: an RPC endpoint
+ * can report a stale on-chain counter.
+ * - Before releasing the returned signature (broadcast, relayer, QR), durably store
+ * `leaf_idx + 1` as the new `persisted_next_tap`.
+ * - Store the returned signature together with the counter. To retry the *same* payment,
+ * rebroadcast the stored bytes; never call again with a lower `persisted_next_tap`.
+ * - Any change to recipient, relayer, amount, fee, flags or expiry is a different payment and
+ * must use a higher `leaf_idx`. The earlier signature stays valid on-chain until its
+ * `expiry_slot` passes or a higher leaf lands, so keep `expiry_slot` short.
+ *
+ * Signing is deterministic (its `rand16` derives from the card secret, `leaf_idx` and the exact
+ * payment). That is a second line of defence, not a substitute for the counter: a host that
+ * calls twice with identical arguments before its counter advanced gets the same bytes instead
+ * of a second signature under the same one-time leaf.
+ */
+public func audrenCardSignTap(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64, persistedNextTap: UInt16, leafIdx: UInt16, recipient: String, relayer: String?, amount: UInt64, fee: UInt64, flags: UInt8, expirySlot: UInt64)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_card_sign_tap(
@@ -2937,14 +5025,14 @@ public func audrenCardSignTap(programId: String, masterSeed: Data, cardNonce: UI
         FfiConverterData.lower(mintBytes),
         FfiConverterString.lower(reclaimDest),
         FfiConverterUInt64.lower(inactivitySlots),
+        FfiConverterUInt16.lower(persistedNextTap),
         FfiConverterUInt16.lower(leafIdx),
         FfiConverterString.lower(recipient),
         FfiConverterOptionString.lower(relayer),
         FfiConverterUInt64.lower(amount),
         FfiConverterUInt64.lower(fee),
         FfiConverterUInt8.lower(flags),
-        FfiConverterUInt64.lower(expirySlot),
-        FfiConverterOptionData.lower(rand16),uniffiCallStatus
+        FfiConverterUInt64.lower(expirySlot),uniffiCallStatus
     )
 })
 }
@@ -2996,6 +5084,34 @@ public func audrenCardVerifyTap(cardId: Data, cardPda: String, wotsRoot: Data, l
         FfiConverterUInt64.lower(fee),
         FfiConverterUInt8.lower(flags),
         FfiConverterData.lower(proof896),uniffiCallStatus
+    )
+})
+}
+/**
+ * Structural and preimage-consistency check of a received bundle (supported `version`, label
+ * and size bounds, no duplicate notes, every opening hashes to its commitment). Useful before
+ * fetching chain data; it is not a verification of any payment.
+ */
+public func audrenCheckSelectiveDisclosureBundlePreimages(version: String, label: String, receipts: [FfiPaymentReceiptInput])throws  -> FfiSelectiveDisclosureCheck  {
+    return try  FfiConverterTypeFfiSelectiveDisclosureCheck_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_check_selective_disclosure_bundle_preimages(
+        FfiConverterString.lower(version),
+        FfiConverterString.lower(label),
+        FfiConverterSequenceTypeFfiPaymentReceiptInput.lower(receipts),uniffiCallStatus
+    )
+})
+}
+/**
+ * The 32-byte challenge a Mode 3 proof must be bound to for `(grant, request)`; byte-identical
+ * across Rust, TypeScript, Swift and Kotlin.
+ */
+public func audrenComputePermissionChallenge(grant: FfiPermissionGrant, request: FfiPermissionRequest)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_compute_permission_challenge(
+        FfiConverterTypeFfiPermissionGrant_lower(grant),
+        FfiConverterTypeFfiPermissionRequest_lower(request),uniffiCallStatus
     )
 })
 }
@@ -3092,7 +5208,8 @@ public func audrenDecodeIvk(encoded: String)throws  -> Data  {
 })
 }
 /**
- * Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into its verified fields & commitment.
+ * Decode an `audtx1…` Scoped Single-TX View Key into its fields (see `FfiTxViewKey`: decoded,
+ * not verified). Use `audren_verify_tx_view_key_leaf_page` to check it against the chain.
  */
 public func audrenDecodeTxViewKey(encoded: String)throws  -> FfiTxViewKey  {
     return try  FfiConverterTypeFfiTxViewKey_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -3110,29 +5227,28 @@ public func audrenDeriveAssetId(mintBytes: Data)throws  -> Data  {
     )
 })
 }
-public func audrenDeriveDefiEphemeral(masterSeed: Data, defiNonce12: Data)throws  -> FfiDefiEphemeralResult  {
+/**
+ * Derive the unlinkable per-swap Ephemeral DeFi key bundle.
+ *
+ * `defi_nonce_12` selects the bundle. Pass `nil`/`null`: 12 fresh OS-CSPRNG bytes are used (the
+ * nonce is returned and is published on-chain with the swap). Reusing a nonce for two swaps
+ * reuses the output `rho`s and the amount masks, which links the swaps and reveals the XOR of
+ * their amounts. Only supply a nonce to re-derive the keys of an existing swap.
+ */
+public func audrenDeriveDefiEphemeral(masterSeed: Data, defiNonce12: Data?)throws  -> FfiDefiEphemeralResult  {
     return try  FfiConverterTypeFfiDefiEphemeralResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(
         FfiConverterData.lower(masterSeed),
-        FfiConverterData.lower(defiNonce12),uniffiCallStatus
+        FfiConverterOptionData.lower(defiNonce12),uniffiCallStatus
     )
 })
 }
 /**
- * Derive deterministic `DefiTicket` & `EscrowAuth` PDA addresses for a list of spent note nullifiers (`nf1`),
- * enabling one-batch `getMultipleAccounts` discovery of open or expired Heavy-DeFi escrows on iOS/Android.
+ * Derive the 32-byte seed of the wallet's `link_index`-th outbound claim link, scoped to
+ * `(program_id, cluster, epoch)`. `cluster` is hashed verbatim after trimming whitespace:
+ * always pass the same spelling (e.g. `"mainnet-beta"`) or earlier links stop being discoverable.
  */
-public func audrenDeriveDefiTicketCandidates(programId: String, epoch: UInt32, spentNullifiers: [Data])throws  -> [FfiDefiTicketCandidate]  {
-    return try  FfiConverterSequenceTypeFfiDefiTicketCandidate.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
-        uniffiCallStatus in
-    uniffi_audren_ffi_fn_func_audren_derive_defi_ticket_candidates(
-        FfiConverterString.lower(programId),
-        FfiConverterUInt32.lower(epoch),
-        FfiConverterSequenceData.lower(spentNullifiers),uniffiCallStatus
-    )
-})
-}
 public func audrenDeriveSenderBearerSeed(masterSeed: Data, programId: String, cluster: String, epoch: UInt32, linkIndex: UInt64)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3145,6 +5261,9 @@ public func audrenDeriveSenderBearerSeed(masterSeed: Data, programId: String, cl
     )
 })
 }
+/**
+ * Encode a Bearer Claim Link (`audb1...`). The link string is bearer spend authority.
+ */
 public func audrenEncodeBearerLink(bearerSeed: Data, assetHint: Data)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3209,17 +5328,52 @@ public func audrenEncodeTxViewKey(cluster: String, programId: String, epoch: UIn
     )
 })
 }
-public func audrenGmaRecoverWallet(masterSeed: Data, poolData: Data, cfgData: Data, leafPages: [Data], memoPages: [Data?], ctPages: [Data?], spentNullifiers: [Data], maxChannelRotations: UInt32)throws  -> FfiGmaScanResult  {
+/**
+ * Export the wallet's cold 32-byte `spend_sk`: full, irrevocable spend authority over every
+ * note of the wallet.
+ *
+ * Call it only at the moment a spend proof is built (`audren_prove_spend`,
+ * `audren_prove_mode3_threshold`), keep the bytes in memory only, and overwrite them as soon as
+ * the proof call returns. Never log, persist or transmit them.
+ */
+public func audrenExportSpendKey(masterSeed: Data)throws  -> Data  {
+    return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_export_spend_key(
+        FfiConverterData.lower(masterSeed),uniffiCallStatus
+    )
+})
+}
+/**
+ * Recover a wallet's notes from one authenticated snapshot of the pool.
+ *
+ * What is checked before any note is returned:
+ * - the `LeafPage`s reproduce the `MaspPool` forest roots bit-for-bit;
+ * - the `NullifierPage`s reproduce the `ImtShard` root of every shard that holds a nullifier,
+ * so substituting nullifiers in the pages, or hiding a shard account, cannot make a spent note
+ * look unspent (the `ImtShard` accounts themselves are trust anchors, see `FfiLedgerAccounts`);
+ * - memo and mail pages are complete up to the active page and consistent with the pool;
+ * - every note's decrypted opening hashes to the authenticated leaf at its position;
+ * - the snapshot is not behind `ledger.floors`.
+ *
+ * A failed check is an error for the whole call, never a partial result, and the error variant
+ * names the cause: `MalformedAccount` (an account is not what its address must hold),
+ * `InconsistentSnapshot` (the accounts do not describe one chain state) or `StaleSnapshot` (older
+ * than `ledger.floors`). Whether to read again is decided by one test, described on
+ * `FfiLedgerAccounts`: repeat the whole read only when the `MaspPool` bytes changed since they
+ * were read, at most 4 attempts in total; when they did not change, do not retry.
+ *
+ * On success, store `floors` from the result in place of the previous value for this epoch.
+ *
+ * `max_channel_rotations` bounds how many forward rotations of each Contact Channel are tried
+ * per repeat-payment memo (values above 1,024 are treated as 1,024).
+ */
+public func audrenGmaRecoverWallet(masterSeed: Data, ledger: FfiLedgerAccounts, maxChannelRotations: UInt32)throws  -> FfiGmaScanResult  {
     return try  FfiConverterTypeFfiGmaScanResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(
         FfiConverterData.lower(masterSeed),
-        FfiConverterData.lower(poolData),
-        FfiConverterData.lower(cfgData),
-        FfiConverterSequenceData.lower(leafPages),
-        FfiConverterSequenceOptionData.lower(memoPages),
-        FfiConverterSequenceOptionData.lower(ctPages),
-        FfiConverterSequenceData.lower(spentNullifiers),
+        FfiConverterTypeFfiLedgerAccounts_lower(ledger),
         FfiConverterUInt32.lower(maxChannelRotations),uniffiCallStatus
     )
 })
@@ -3267,8 +5421,9 @@ public func audrenHashPk(spendSk: Data, nk: Data)throws  -> Data  {
 })
 }
 /**
- * Fast 4-hash ownership matcher (`< 0.05 ms`) for any 288-byte on-chain `CardAccount` (`AUDRCRD1`),
- * verified against BOTH `card_id` AND `recovery_root` without building the 1,024-leaf WOTS+ tree.
+ * Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) belongs to
+ * this seed, without building the 1,024-leaf WOTS+ tree. See `FfiMatchedCardAccount` for
+ * exactly which fields a match authenticates. Returns `nil`/`null` for a foreign or closed card.
  */
 public func audrenMatchCardAccount(masterSeed: Data, cardAccountData: Data, cluster: String, maxNonce: UInt64, nonceOffsets: [UInt64]?)throws  -> FfiMatchedCardAccount?  {
     return try  FfiConverterOptionTypeFfiMatchedCardAccount.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -3279,6 +5434,64 @@ public func audrenMatchCardAccount(masterSeed: Data, cardAccountData: Data, clus
         FfiConverterString.lower(cluster),
         FfiConverterUInt64.lower(maxNonce),
         FfiConverterOptionSequenceUInt64.lower(nonceOffsets),uniffiCallStatus
+    )
+})
+}
+/**
+ * Find the wallet's own open or expired DeFi escrow tickets without telling the RPC endpoint
+ * which notes the wallet owns.
+ *
+ * - `ticket_accounts`: the raw data of **every** `DefiTicket` account of the program, fetched
+ * with one `getProgramAccounts(program_id)` call filtered by `dataSize = 480`
+ * (`audren_protocol_constants().defi_ticket_size`) and
+ * `memcmp(offset 0, "AUDRTKT1")`. The filter is the same for every wallet. Never look tickets
+ * up by address: a ticket address is derived from a nullifier, so requesting the addresses of
+ * your own notes would reveal your complete spend history to the RPC endpoint.
+ * - `own_nullifiers`: the `nullifier` of every note returned by `audren_gma_recover_wallet`
+ * (`spent_notes` and `unspent_notes`).
+ *
+ * An account is considered only if it has the exact ticket size, magic and `epoch`; it matches
+ * when its stored `nf1` is one of `own_nullifiers`.
+ *
+ * Ticket contents are whatever the RPC endpoint returned for program-owned accounts: treat the
+ * result as a list of escrows to act on, not as proof. The program re-validates every field
+ * when the ticket is settled or refunded.
+ */
+public func audrenMatchDefiTickets(programId: String, epoch: UInt32, ticketAccounts: [Data], ownNullifiers: [Data])throws  -> [FfiMatchedDefiTicket]  {
+    return try  FfiConverterSequenceTypeFfiMatchedDefiTicket.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_match_defi_tickets(
+        FfiConverterString.lower(programId),
+        FfiConverterUInt32.lower(epoch),
+        FfiConverterSequenceData.lower(ticketAccounts),
+        FfiConverterSequenceData.lower(ownNullifiers),uniffiCallStatus
+    )
+})
+}
+/**
+ * Parse the raw data of a program-owned `DefiTicket` account (exact size + `AUDRTKT1` magic).
+ * Fails for anything else, including an address that merely holds lamports.
+ */
+public func audrenParseDefiTicket(ticketAccountData: Data)throws  -> FfiDefiTicket  {
+    return try  FfiConverterTypeFfiDefiTicket_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_parse_defi_ticket(
+        FfiConverterData.lower(ticketAccountData),uniffiCallStatus
+    )
+})
+}
+/**
+ * `true` when the receipt's `(owner_pk, rho, amount, mint)` hashes to its own `commitment`.
+ *
+ * Internal consistency only: anyone can fabricate a consistent receipt for a note that was
+ * never deposited. Never present this result as a verified payment; use
+ * `audren_verify_payment_receipt`.
+ */
+public func audrenPaymentReceiptIsPreimageConsistent(receipt: FfiPaymentReceiptInput)throws  -> Bool  {
+    return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_payment_receipt_is_preimage_consistent(
+        FfiConverterTypeFfiPaymentReceiptInput_lower(receipt),uniffiCallStatus
     )
 })
 }
@@ -3466,6 +5679,39 @@ public func audrenPdaVaultAuth(programId: String, epoch: UInt32, assetId: Data)t
     )
 })
 }
+/**
+ * Tell the host exactly how many pages of each kind to fetch for a wallet sync, from the raw
+ * data of the program-owned `MaspPool` and `PoolConfig` PDAs (`audren_pda_masp_pool` /
+ * `audren_pda_pool_config`), so no host has to decode account offsets by hand.
+ *
+ * `epoch` is the epoch those two addresses were derived for (default `0`); accounts that report
+ * another epoch are `MalformedAccount`.
+ *
+ * Fetch the pages at the same commitment as those two accounts, keep an account's data only
+ * when its owner is the Audren program, and assemble `FfiLedgerAccounts` as described on each
+ * field of the returned plan, passing the very `pool_data` and `cfg_data` the plan was made from.
+ *
+ * The ledger can move between this read and the page reads. The call that consumes the accounts
+ * then fails with `InconsistentSnapshot`; `FfiLedgerAccounts` states exactly when to read again
+ * (the `MaspPool` bytes changed) and when not to (they did not).
+ *
+ * The page counts come from the RPC endpoint, so they are bounded before the host derives a
+ * single address: `max_pages` is the most pages (leaf + nullifier + memo + mail) one read may
+ * span; `nil`/`null` = 32,768 (a pool of several million notes). A ledger above it fails with
+ * `PageBudgetExceeded`, which carries the number of pages needed. A pool whose `next_seq` exceeds
+ * the epoch capacity is rejected as `MalformedAccount`.
+ */
+public func audrenPlanLedgerFetch(poolData: Data, cfgData: Data, epoch: UInt32 = UInt32(0), maxPages: UInt32? = nil)throws  -> FfiLedgerFetchPlan  {
+    return try  FfiConverterTypeFfiLedgerFetchPlan_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_plan_ledger_fetch(
+        FfiConverterData.lower(poolData),
+        FfiConverterData.lower(cfgData),
+        FfiConverterUInt32.lower(epoch),
+        FfiConverterOptionUInt32.lower(maxPages),uniffiCallStatus
+    )
+})
+}
 public func audrenProtocolConstants() -> FfiProtocolConstants  {
     return try!  FfiConverterTypeFfiProtocolConstants_lift(try! rustCall() {
         uniffiCallStatus in
@@ -3473,29 +5719,61 @@ public func audrenProtocolConstants() -> FfiProtocolConstants  {
     )
 })
 }
-public func audrenProveMode3Threshold(programId: String, epoch: UInt32, leaves: [Data], spentNullifiers: [Data], in1SpendSk: Data, in1Nk: Data, in1Rho: Data, in1Amount: UInt64, in1AssetId: Data, in1GlobalPos: UInt32, threshold: UInt64, expiresAtSlot: UInt64, recipient: String, purpose: String, mintBytes: Data, rngSeed: Data?)throws  -> FfiMode3ProofResult  {
-    return try  FfiConverterTypeFfiMode3ProofResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+/**
+ * Wallet side: answer a relying party's proof request with a Mode 3 threshold proof over one
+ * unspent note (`in1_amount >= grant.min_amount` of `grant.mint_bytes`).
+ *
+ * - `grant`: the permission terms the wallet owner approved.
+ * - `request_terms`: the relying party's request. `request_nonce` must be the relying party's
+ * fresh 32 random bytes; a wallet must never invent it, or the proof is replayable.
+ * - `ledger`: the same authenticated account snapshot used for recovery. The proof is made
+ * over its forest and `ImtShard` state, which become the request's snapshot.
+ * - `snapshot_slot`: the RPC context slot at which `ledger` was read.
+ * - `in1_spend_sk`: from `audren_export_spend_key` (or the note's `ephem_spend_sk`).
+ * - `expires_at_slot`: last slot at which the proof is valid. A verifier rejects a proof that
+ * expires later than its current slot plus `grant.proof_ttl_sec` x 5 slots (Solana's target rate of 5 slots per second).
+ * - `scope_id`: scope agreed with the relying party; `nil`/`null` = the default scope `1`.
+ * - `rng_seed`: prover randomness; pass `nil`/`null` for fresh OS-CSPRNG bytes (see
+ * `audren_prove_spend`).
+ *
+ * The returned proof carries the note's nullifier: the relying party can recognise the note's
+ * later on-chain spend.
+ *
+ * A note can be proved only once the `ImtShard` its nullifier falls in (`nullifier[0]`) has an
+ * on-chain account, which the program creates with the first spend into that shard. Before
+ * that the call fails with `StateError`; choose another note.
+ */
+public func audrenProveMode3Threshold(grant: FfiPermissionGrant, requestTerms: FfiPermissionRequestTerms, ledger: FfiLedgerAccounts, snapshotSlot: UInt64, in1SpendSk: Data, in1Nk: Data, in1Rho: Data, in1Amount: UInt64, in1GlobalPos: UInt32, expiresAtSlot: UInt64, scopeId: UInt32?, rngSeed: Data?)throws  -> FfiMode3Presentation  {
+    return try  FfiConverterTypeFfiMode3Presentation_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(
-        FfiConverterString.lower(programId),
-        FfiConverterUInt32.lower(epoch),
-        FfiConverterSequenceData.lower(leaves),
-        FfiConverterSequenceData.lower(spentNullifiers),
+        FfiConverterTypeFfiPermissionGrant_lower(grant),
+        FfiConverterTypeFfiPermissionRequestTerms_lower(requestTerms),
+        FfiConverterTypeFfiLedgerAccounts_lower(ledger),
+        FfiConverterUInt64.lower(snapshotSlot),
         FfiConverterData.lower(in1SpendSk),
         FfiConverterData.lower(in1Nk),
         FfiConverterData.lower(in1Rho),
         FfiConverterUInt64.lower(in1Amount),
-        FfiConverterData.lower(in1AssetId),
         FfiConverterUInt32.lower(in1GlobalPos),
-        FfiConverterUInt64.lower(threshold),
         FfiConverterUInt64.lower(expiresAtSlot),
-        FfiConverterString.lower(recipient),
-        FfiConverterString.lower(purpose),
-        FfiConverterData.lower(mintBytes),
+        FfiConverterOptionUInt32.lower(scopeId),
         FfiConverterOptionData.lower(rngSeed),uniffiCallStatus
     )
 })
 }
+/**
+ * Prove a 1-input shielded spend.
+ *
+ * - `leaves`: every 32-byte note commitment of the epoch in `global_pos` order (the entries of
+ * the authenticated `LeafPage`s). The proof only verifies on-chain if they reproduce the
+ * live forest.
+ * - `in1_spend_sk`: from `audren_export_spend_key` (or the note's `ephem_spend_sk`); wiped from
+ * Rust memory before returning.
+ * - `rng_seed`: prover randomness. Pass `nil`/`null`: 32 fresh OS-CSPRNG bytes are used. The
+ * zero-knowledge property depends on this seed being fresh and secret; reusing a seed across
+ * proofs can leak note secrets. Only supply it to reproduce a test vector.
+ */
 public func audrenProveSpend(suiteId: UInt8, domainCtx: Data, leaves: [Data], in1SpendSk: Data, in1Nk: Data, in1Rho: Data, in1Amount: UInt64, in1AssetId: Data, in1GlobalPos: UInt32, chgOwnerPk: Data?, chgRho: Data?, chgAmount: UInt64, bobOwnerPk: Data?, bobRho: Data?, bobAmount: UInt64, pubTotal: UInt64, pubAssetId: Data, rngSeed: Data?)throws  -> FfiSpendProofResult  {
     return try  FfiConverterTypeFfiSpendProofResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3521,37 +5799,49 @@ public func audrenProveSpend(suiteId: UInt8, domainCtx: Data, leaves: [Data], in
     )
 })
 }
-public func audrenScanSenderBearerLinks(masterSeed: Data, programId: String, cluster: String, poolData: Data, cfgData: Data, leafPages: [Data], memoPages: [Data?], ctPages: [Data?], spentNullifiers: [Data], startIndex: UInt64, maxScan: UInt64, gapLimit: UInt64)throws  -> FfiSenderBearerScanResult  {
+/**
+ * Rediscover the wallet's outbound claim links (`link_index = start_index..`) from one
+ * authenticated snapshot (`ledger`, same contract as `audren_gma_recover_wallet`). Claimed /
+ * claimable status is decided against the spent set authenticated by the `ImtShard` roots.
+ */
+public func audrenScanSenderBearerLinks(masterSeed: Data, programId: String, cluster: String, ledger: FfiLedgerAccounts, startIndex: UInt64, maxScan: UInt64, gapLimit: UInt64)throws  -> FfiSenderBearerScanResult  {
     return try  FfiConverterTypeFfiSenderBearerScanResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(
         FfiConverterData.lower(masterSeed),
         FfiConverterString.lower(programId),
         FfiConverterString.lower(cluster),
-        FfiConverterData.lower(poolData),
-        FfiConverterData.lower(cfgData),
-        FfiConverterSequenceData.lower(leafPages),
-        FfiConverterSequenceOptionData.lower(memoPages),
-        FfiConverterSequenceOptionData.lower(ctPages),
-        FfiConverterSequenceData.lower(spentNullifiers),
+        FfiConverterTypeFfiLedgerAccounts_lower(ledger),
         FfiConverterUInt64.lower(startIndex),
         FfiConverterUInt64.lower(maxScan),
         FfiConverterUInt64.lower(gapLimit),uniffiCallStatus
     )
 })
 }
-public func audrenSelfBackupOpen(fvkBech32: String, viewTag: Data, memo55: Data, expectedCm: Data?)throws  -> FfiDecryptedNote  {
+/**
+ * Decrypt one SelfBackup memo and return its note only if the decrypted opening reproduces
+ * `on_chain_commitment` (the authenticated leaf at the memo entry's `global_pos`).
+ */
+public func audrenSelfBackupOpen(fvkBech32: String, viewTag: Data, memo55: Data, onChainCommitment: Data)throws  -> FfiDecryptedNote  {
     return try  FfiConverterTypeFfiDecryptedNote_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_self_backup_open(
         FfiConverterString.lower(fvkBech32),
         FfiConverterData.lower(viewTag),
         FfiConverterData.lower(memo55),
-        FfiConverterOptionData.lower(expectedCm),uniffiCallStatus
+        FfiConverterData.lower(onChainCommitment),uniffiCallStatus
     )
 })
 }
-public func audrenSelfBackupSeal(fvkBech32: String, amount: UInt64, assetId: Data, invRef11: Data, nonce12: Data)throws  -> FfiSelfBackupResult  {
+/**
+ * Seal a `55 B` SelfBackup memo for a deposit or change note.
+ *
+ * `nonce_12` is the memo nonce. Pass `nil`/`null`: 12 fresh OS-CSPRNG bytes are used. The note's
+ * `rho`, encryption key and nonce all derive from it, so reusing a nonce under the same viewing
+ * key reuses a key/nonce pair and produces two notes with the same `rho`. Only supply a nonce
+ * to reproduce a test vector.
+ */
+public func audrenSelfBackupSeal(fvkBech32: String, amount: UInt64, assetId: Data, invRef11: Data, nonce12: Data?)throws  -> FfiSelfBackupResult  {
     return try  FfiConverterTypeFfiSelfBackupResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_self_backup_seal(
@@ -3559,34 +5849,130 @@ public func audrenSelfBackupSeal(fvkBech32: String, amount: UInt64, assetId: Dat
         FfiConverterUInt64.lower(amount),
         FfiConverterData.lower(assetId),
         FfiConverterData.lower(invRef11),
-        FfiConverterData.lower(nonce12),uniffiCallStatus
+        FfiConverterOptionData.lower(nonce12),uniffiCallStatus
     )
 })
 }
-public func audrenVerifyPaymentReceipt(epoch: UInt32, globalPos: UInt32, ownerPk: Data, rho: Data, amount: UInt64, mintBytes: Data, invRef11: Data, commitment: Data, onChainLeaf: Data?)throws  -> Bool  {
+/**
+ * Relying-party side: verify a Mode 3 presentation against the party's own terms and its own
+ * read of the chain. Nothing the presenter declares is trusted.
+ *
+ * - `expectations`: what the relying party requires (token, minimum amount, its own identity
+ * and, unless stated otherwise, mainnet-beta, the canonical program, epoch `0`, a live grant,
+ * single-use requests, proofs valid for at most one hour). `grant` is compared with it first;
+ * a grant that differs is rejected with the code naming the field, before the proof is read.
+ * - `grant`: the relying party's **stored copy** of the terms it agreed with the wallet owner
+ * (kept from when the permission was set up, not a copy handed over with each proof). Its
+ * validity window, revocation, `max_uses` and cadence are read from this value, and
+ * `proof_ttl_sec` / `revoked_at_sec` are not bound by the challenge, so a presenter-supplied
+ * copy would decide them.
+ * - `issued_terms`: the request the relying party **itself issued** for this session (its own
+ * record of the nonce and times). The nonce and times inside `presentation.request` are
+ * ignored, so a proof made for any other request, including a replay of an earlier session
+ * or a request the wallet made up, fails with `ChallengeMismatch`.
+ * - `presentation`: the request + proof returned by the wallet. Only the proof and the pool
+ * snapshot it was made over are taken from it, and the snapshot is checked against chain.
+ * - `pool_data`: raw data of the program-owned `MaspPool` PDA
+ * (`audren_pda_masp_pool(program, epoch)`), read by the relying party. A pool that reports
+ * another epoch than `expectations.epoch` is `MalformedAccount`.
+ * - `imt_shards`: the raw data of the program-owned `ImtShard` PDA of **every** shard named by
+ * the snapshot (`presentation.request.snapshot.imt_shards`), each shard at most once (a shard
+ * listed twice is `MalformedAccount`). A named shard that is not in the list, or whose entry
+ * has empty data, is a rejection (`ShardAccountMissing`): "this account does not exist" is not
+ * something an RPC answer can prove, so it never stands in for "this shard holds no
+ * nullifiers".
+ * - **Read them together.** For a live grant, fetch `MaspPool`, the named `ImtShard` accounts
+ * and the `Clock` sysvar in ONE `getMultipleAccounts` call and take `current_slot` / `now_sec`
+ * from that `Clock` account. Accounts and clock then belong to the same bank state; a shard
+ * read from a node that lags the clock could still show a just-spent note as unspent.
+ * - For a historical grant, `expectations.historical_snapshot` is the snapshot the relying
+ * party archived, and `pool_data` / `imt_shards` are the account data it archived with it;
+ * they must reproduce that snapshot exactly. The pinned snapshot is never taken from the
+ * grant or the presentation alone.
+ * - `scope_id`: scope the relying party requires; `nil`/`null` = the default scope `1`.
+ * - `now_sec`, `current_slot`: the relying party's own reading of the chain clock
+ * (`Clock` sysvar / `getSlot` + block time). Both are required; there is no fallback to a
+ * slot or time named by the presenter.
+ *
+ * Checked, all fail-closed: the grant against `expectations`, grant validity window and
+ * revocation, request window, challenge recomputed from `(grant, issued_terms, snapshot)`,
+ * program, epoch, asset, threshold `== grant.min_amount`, verifier identity derived from
+ * `grant.recipient`, scope, proof expiry within
+ * `[current_slot, current_slot + grant.proof_ttl_sec x 5]`, pool forest and shard roots equal to
+ * the snapshot, the zero-knowledge proof itself, and non-membership of the proved note's
+ * nullifier.
+ *
+ * This call keeps no state: issue a fresh random `request_nonce` per session, mark it consumed
+ * once a presentation for it is accepted, and enforce `max_uses` / cadence across calls.
+ */
+public func audrenVerifyMode3Presentation(expectations: FfiGrantExpectations, grant: FfiPermissionGrant, issuedTerms: FfiPermissionRequestTerms, presentation: FfiMode3Presentation, poolData: Data, imtShards: [FfiImtShardAccount], scopeId: UInt32?, nowSec: UInt64, currentSlot: UInt64)throws  -> FfiPermissionVerdict  {
+    return try  FfiConverterTypeFfiPermissionVerdict_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_verify_mode3_presentation(
+        FfiConverterTypeFfiGrantExpectations_lower(expectations),
+        FfiConverterTypeFfiPermissionGrant_lower(grant),
+        FfiConverterTypeFfiPermissionRequestTerms_lower(issuedTerms),
+        FfiConverterTypeFfiMode3Presentation_lower(presentation),
+        FfiConverterData.lower(poolData),
+        FfiConverterSequenceTypeFfiImtShardAccount.lower(imtShards),
+        FfiConverterOptionUInt32.lower(scopeId),
+        FfiConverterUInt64.lower(nowSec),
+        FfiConverterUInt64.lower(currentSlot),uniffiCallStatus
+    )
+})
+}
+/**
+ * Verify a payment receipt against the on-chain `LeafPage` that covers its position.
+ *
+ * `leaf_page_data` is the raw data of the account at
+ * `audren_pda_leaf_page(program_id, receipt.epoch, receipt.global_pos / 256)`, **owned by the
+ * Audren program**, read from the cluster the payment is claimed on. Returns `true` only if the
+ * page is for that epoch and page id, holds a leaf at `global_pos`, and that leaf equals the
+ * commitment recomputed from the receipt's opening.
+ *
+ * A single page is not authenticated against the pool roots, so the result is as trustworthy
+ * as the RPC endpoint that served it; `audren_verify_selective_disclosure_bundle` authenticates
+ * the leaves against `MaspPool`. `inv_ref_11` is never verified.
+ */
+public func audrenVerifyPaymentReceipt(receipt: FfiPaymentReceiptInput, leafPageData: Data)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(
-        FfiConverterUInt32.lower(epoch),
-        FfiConverterUInt32.lower(globalPos),
-        FfiConverterData.lower(ownerPk),
-        FfiConverterData.lower(rho),
-        FfiConverterUInt64.lower(amount),
-        FfiConverterData.lower(mintBytes),
-        FfiConverterData.lower(invRef11),
-        FfiConverterData.lower(commitment),
-        FfiConverterOptionData.lower(onChainLeaf),uniffiCallStatus
+        FfiConverterTypeFfiPaymentReceiptInput_lower(receipt),
+        FfiConverterData.lower(leafPageData),uniffiCallStatus
     )
 })
 }
-public func audrenVerifySelectiveDisclosureBundle(label: String, receipts: [FfiPaymentReceiptInput], ledgerEpoch: UInt32?, onChainLeaves: [Data]?)throws  -> FfiSelectiveDisclosureVerification  {
+/**
+ * Verify a received Selective Disclosure Bundle against the chain.
+ *
+ * - `version`, `label`, `receipts`: exactly as received from the presenter (an unsupported
+ * `version` is rejected).
+ * - `pool_data`: raw data of the program-owned `MaspPool` PDA of `epoch`.
+ * - `leaf_pages`: raw data of the program-owned `LeafPage` PDAs `0, 1, 2, …` in order, exactly
+ * `ceil(next_seq / 256)` pages. They are authenticated bit-for-bit against the pool roots.
+ * - `epoch`: the epoch those addresses were derived for (default `0`). A pool that reports
+ * another epoch is `MalformedAccount`; receipts of another epoch do not verify.
+ * - `floors`: the `floors` a previous verification (or wallet recovery) returned for this
+ * epoch; an older pool is rejected (`StaleSnapshot`). `nil`/`null` = no bound.
+ *
+ * `ok == true` means every receipt's opening equals the authenticated leaf at its
+ * `(epoch, global_pos)`, no note is counted twice, and `totals_by_mint` are the exact verified
+ * sums. Accounts that are malformed, inconsistent with each other or stale are an error (the
+ * same three variants and retry rule as `FfiLedgerAccounts`); a bundle that fails verification
+ * is `ok == false`.
+ */
+public func audrenVerifySelectiveDisclosureBundle(version: String, label: String, receipts: [FfiPaymentReceiptInput], poolData: Data, leafPages: [Data], epoch: UInt32 = UInt32(0), floors: FfiSnapshotFloors? = nil)throws  -> FfiSelectiveDisclosureVerification  {
     return try  FfiConverterTypeFfiSelectiveDisclosureVerification_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(
+        FfiConverterString.lower(version),
         FfiConverterString.lower(label),
         FfiConverterSequenceTypeFfiPaymentReceiptInput.lower(receipts),
-        FfiConverterOptionUInt32.lower(ledgerEpoch),
-        FfiConverterOptionSequenceData.lower(onChainLeaves),uniffiCallStatus
+        FfiConverterData.lower(poolData),
+        FfiConverterSequenceData.lower(leafPages),
+        FfiConverterUInt32.lower(epoch),
+        FfiConverterOptionTypeFfiSnapshotFloors.lower(floors),uniffiCallStatus
     )
 })
 }
@@ -3610,20 +5996,36 @@ public func audrenVerifySpend(suiteId: UInt8, domainCtx: Data, leaves: [Data], n
 })
 }
 /**
- * Verify an `audtx1…` Scoped Single-TX View Key directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer.
- * Enforces `expected_program_id` (defaulting to the canonical Audren program ID when `None`) so a spoofed custom
- * `program_id` inside an untrusted `audtx1…` key can never verify without explicit caller opt-in.
+ * Verify an `audtx1…` Scoped Single-TX View Key against the on-chain `LeafPage` covering its
+ * position.
+ *
+ * - `leaf_page_data`: raw data of the account at
+ * `audren_pda_leaf_page(program_id, key.epoch, key.global_pos / 256)`, **owned by the Audren
+ * program**, read from `expected_cluster`.
+ * - `expected_program_id`: program the verifier accepts; `nil`/`null` = the canonical Audren
+ * program. A key naming any other program fails.
+ * - `expected_cluster`: cluster the verifier read the page from (`"mainnet-beta"`, `"devnet"`,
+ * `"localnet"`); `nil`/`null` = `"mainnet-beta"`. A key naming any other cluster fails, so a
+ * payment made with free devnet funds cannot pass as a mainnet payment.
+ *
+ * A single page is not authenticated against the pool roots: the result is as trustworthy as
+ * the RPC endpoint that served the page. The key's `inv_ref` and `tx_signature` are never verified.
  */
-public func audrenVerifyTxViewKeyLeafPage(encoded: String, leafPageData: Data, expectedProgramId: String?)throws  -> Bool  {
+public func audrenVerifyTxViewKeyLeafPage(encoded: String, leafPageData: Data, expectedProgramId: String?, expectedCluster: String?)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(
         FfiConverterString.lower(encoded),
         FfiConverterData.lower(leafPageData),
-        FfiConverterOptionString.lower(expectedProgramId),uniffiCallStatus
+        FfiConverterOptionString.lower(expectedProgramId),
+        FfiConverterOptionString.lower(expectedCluster),uniffiCallStatus
     )
 })
 }
+/**
+ * Derive a wallet's public address material and viewing keys from its 32-byte `master_seed`.
+ * The result carries no spend authority.
+ */
 public func audrenWalletFromSeed(masterSeed: Data)throws  -> FfiWalletKeys  {
     return try  FfiConverterTypeFfiWalletKeys_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
@@ -3632,26 +6034,43 @@ public func audrenWalletFromSeed(masterSeed: Data)throws  -> FfiWalletKeys  {
     )
 })
 }
-public func audrenXwingReceive(bobMasterSeed: Data, mail1166: Data, expectedCm: Data?)throws  -> FfiDecryptedNote  {
+/**
+ * Decrypt one X-Wing mail and return its note only if the decrypted opening reproduces
+ * `on_chain_commitment`.
+ *
+ * `on_chain_commitment` must be the 32-byte leaf the host read from the authenticated ledger at
+ * the mail record's `global_pos`. A mail whose content does not hash to that leaf is rejected:
+ * anyone can post a mail claiming any amount, and only the leaf says what was actually paid.
+ */
+public func audrenXwingReceive(bobMasterSeed: Data, mail1166: Data, onChainCommitment: Data)throws  -> FfiDecryptedNote  {
     return try  FfiConverterTypeFfiDecryptedNote_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
     uniffi_audren_ffi_fn_func_audren_xwing_receive(
         FfiConverterData.lower(bobMasterSeed),
         FfiConverterData.lower(mail1166),
-        FfiConverterOptionData.lower(expectedCm),uniffiCallStatus
+        FfiConverterData.lower(onChainCommitment),uniffiCallStatus
     )
 })
 }
-public func audrenXwingSendDeterministic(bobOwnerPk: Data, bobXwingPk: Data, amount: UInt64, assetId: Data, invRef11: Data, coins64: Data)throws  -> FfiXWingSendResult  {
+/**
+ * Build a `1,166 B` first-contact Hybrid X-Wing stealth mail for a recipient.
+ *
+ * `coins_64` is the KEM encapsulation randomness (`mlkem_32 || x25519_32`). Pass `nil`/`null`:
+ * 64 fresh OS-CSPRNG bytes are used. The mail's encryption key **and nonce** are a function of
+ * the coins and the recipient key, so supplying the same coins for two different
+ * `(amount, asset_id, inv_ref)` values reuses a key/nonce pair and reveals the XOR of both
+ * plaintexts on-chain. Only supply coins to reproduce a test vector.
+ */
+public func audrenXwingSend(bobOwnerPk: Data, bobXwingPk: Data, amount: UInt64, assetId: Data, invRef11: Data, coins64: Data?)throws  -> FfiXWingSendResult  {
     return try  FfiConverterTypeFfiXWingSendResult_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
         uniffiCallStatus in
-    uniffi_audren_ffi_fn_func_audren_xwing_send_deterministic(
+    uniffi_audren_ffi_fn_func_audren_xwing_send(
         FfiConverterData.lower(bobOwnerPk),
         FfiConverterData.lower(bobXwingPk),
         FfiConverterUInt64.lower(amount),
         FfiConverterData.lower(assetId),
         FfiConverterData.lower(invRef11),
-        FfiConverterData.lower(coins64),uniffiCallStatus
+        FfiConverterOptionData.lower(coins64),uniffiCallStatus
     )
 })
 }
@@ -3674,16 +6093,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_card_derive() != 60628) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 42458) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() != 59394) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() != 57422) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 43501) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 20) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_tap() != 35365) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_tap() != 42718) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_verify_reclaim() != 19422) {
@@ -3693,6 +6112,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_verify_tap() != 13186) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_check_selective_disclosure_bundle_preimages() != 27858) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge() != 52881) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() != 54318) {
@@ -3719,22 +6144,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_decode_ivk() != 28462) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() != 13823) {
+    if (uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() != 41953) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_derive_asset_id() != 661) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() != 43483) {
+    if (uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() != 29496) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_derive_defi_ticket_candidates() != 8167) {
+    if (uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() != 3013) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() != 159) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() != 4225) {
+    if (uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() != 8812) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_encode_compact_address() != 53532) {
@@ -3752,7 +6174,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key() != 20157) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() != 1755) {
+    if (uniffi_audren_ffi_checksum_func_audren_export_spend_key() != 46288) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() != 6641) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary() != 33578) {
@@ -3767,7 +6192,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_hash_pk() != 43429) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_match_card_account() != 44380) {
+    if (uniffi_audren_ffi_checksum_func_audren_match_card_account() != 13313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_match_defi_tickets() != 6622) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_parse_defi_ticket() != 2007) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_payment_receipt_is_preimage_consistent() != 11165) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_pda_asset_vault() != 37460) {
@@ -3827,43 +6261,49 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_pda_vault_auth() != 3231) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_audren_ffi_checksum_func_audren_plan_ledger_fetch() != 49523) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_audren_ffi_checksum_func_audren_protocol_constants() != 52218) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_prove_mode3_threshold() != 62970) {
+    if (uniffi_audren_ffi_checksum_func_audren_prove_mode3_threshold() != 34027) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_prove_spend() != 28605) {
+    if (uniffi_audren_ffi_checksum_func_audren_prove_spend() != 56376) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_scan_sender_bearer_links() != 2939) {
+    if (uniffi_audren_ffi_checksum_func_audren_scan_sender_bearer_links() != 26948) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_self_backup_open() != 56387) {
+    if (uniffi_audren_ffi_checksum_func_audren_self_backup_open() != 21653) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_self_backup_seal() != 63591) {
+    if (uniffi_audren_ffi_checksum_func_audren_self_backup_seal() != 20907) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() != 21895) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_mode3_presentation() != 18304) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() != 57575) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() != 62635) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() != 35013) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_verify_spend() != 28599) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() != 53738) {
+    if (uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() != 53728) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() != 44858) {
+    if (uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() != 30199) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_xwing_receive() != 20734) {
+    if (uniffi_audren_ffi_checksum_func_audren_xwing_receive() != 38676) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_xwing_send_deterministic() != 2582) {
+    if (uniffi_audren_ffi_checksum_func_audren_xwing_send() != 31633) {
         return InitializationResult.apiChecksumMismatch
     }
 

@@ -1,6 +1,6 @@
 # Audren Developer Integration Guide
 
-Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.20.3`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
+Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (**TypeScript `@audren-xyz/sdk@1.21.0`**, **Rust `audren-client`**, **`#![no_std]` `audren-cpi`**, **Swift `AudrenSDK`**, **Kotlin `xyz.audren.sdk`**), OR build raw Solana instructions directly from `idl/audren.codama.json` / `idl/audren.anchor.json` with zero SDK or Gateway dependency.
 
 ---
 
@@ -8,10 +8,10 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 | Surface / Capability | Status | Transport / Scope |
 |---|---|---|
-| TypeScript `@audren-xyz/sdk@1.20.3` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
-| Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, DeFi escrow candidate & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
+| TypeScript `@audren-xyz/sdk@1.21.0` | **Full SDK** | Built-in `SolanaRpcClient` (`gMA` sync), one-call `recoverWalletPortfolio` (Vault + Cards + Claim Links + Open DeFi Escrows + Contacts), Scoped Single-TX View Keys (`audtx1…`) + `verifyAudrenDisclosure`, WASM prover (`/prover`, `/worker`), all 22 ix builders (incl. `validUntilSlot` proof expiry), multi-aggregator `AudrenSwapRouter` + `checkDefiSettlementTxFit` + Kamino/Jupiter Lend helpers, cluster-scoped seed-recoverable Claim Links, Multi-TX Disclosure Bundles, Cards, Permissions, optional Gateway client (`GET /v1/ledger/pages`) |
+| Rust `audren-client` | **Native SDK** | Native prover, wallet & outgoing-channel recovery, 3-tier keys, fast 4-hash Spending Card matching + `< 0.1 ms` cold reclaim, local DeFi ticket matching (`match_defi_tickets`) & ix builders (`0x05`/`0x0D`/`0x0E`), Permissions, LiteSVM E2E (caller supplies RPC transport) |
 | `#![no_std]` `audren-cpi` | **Inbound CPI SDK** | On-chain Solana program CPI (`cpi_deposit_sol`, `cpi_deposit_token`) + `--no-default-features` wire encoders |
-| Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, DeFi ticket candidates, Channels, and ledger recovery from **caller-supplied RPC account pages & nullifiers** |
+| Swift `AudrenSDK` & Kotlin `xyz.audren.sdk` | **Native Mobile SDKs** | UniFFI native wallet, local proving, fast 4-hash Card matching & `< 0.1 ms` cold reclaim, outbound Claim Link scanning, local DeFi ticket matching (`audrenMatchDefiTickets`), Channels, authenticated ledger recovery from **caller-supplied account data** with persisted `floors` and typed read errors, and Mode 3 verification against the relying party's own `FfiGrantExpectations` |
 | Raw Solana + Codama/Anchor IDLs | **Zero-SDK Protocol Path** | Direct RPC + PDA derivation + wire encoding for any instruction (see Section 9; private spends require a compatible prover) |
 | Private DeFi Escrow (`0x05`, `0x0D`/`0x0E`, `0x12`) | **General Protocol Primitive** | Works with any escrow-compatible SPL/Token-2022 Solana program, aggregator, DEX, or vault (Native SOL wraps to WSOL) |
 | `AudrenSwapRouter` (TypeScript) | **Executable Multi-Aggregator Router** | Live executable quote + CPI instruction builders + `'auto'` parallel racing across **Jupiter**, **bloXroute (Blox)**, **Titan**, **DFlow**, **OKX** (WebCrypto HMAC-SHA256), **Bedrock**, and `customAdapters` |
@@ -19,7 +19,7 @@ Audren is a **neutral protocol**: integrate using our official Apache-2.0 SDKs (
 
 ---
 
-## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.20.3`)
+## 1. TypeScript Quickstart (`@audren-xyz/sdk@1.21.0`)
 
 ```bash
 npm install @audren-xyz/sdk
@@ -132,7 +132,7 @@ For non-blocking browser UIs, import the Web Worker client from `@audren-xyz/sdk
 
 ## 3. First-Contact Stealth Mail, 55 B Contact Channels & 3-Tier Viewing Keys
 
-1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingSeedRecoverable(wallet.masterSeed, bob.ownerPk, bob.xwingPk, amount, assetId, ledger, { cluster: "mainnet-beta", invRef: "INV-1001", reservedIndices })` (strictly scoped to `(programId, cluster, epoch)` — persist the returned `channelIndex` in local `reservedIndices` before proving/broadcasting so timed-out sends never reuse ChaCha20-Poly1305 `(key, nonce)`; or use `sendStealthXwingRandom(...)` for non-deterministic ephemeral handshakes), and attach `bobXwing: sent.mail1166` (`1,166 B`, carrying an encrypted 88-bit `inv_ref`).
+1. **First payment to `@bob`:** Resolve Bob's `X-Wing` public key from his `audpq1…` address or on-chain `StealthDir` (`0x06 RegisterStealthDir`), call `sendStealthXwingSeedRecoverable(wallet.masterSeed, bob.ownerPk, bob.xwingPk, amount, assetId, ledger, { cluster: "mainnet-beta", invRef: "INV-1001", minChannelIndex })` (strictly scoped to `(programId, cluster, epoch)` — persist `channelIndex + 1` as the next `minChannelIndex` before proving/broadcasting; the index chosen is never below that floor and never fills a gap below the highest index seen on chain, so a timed-out or withheld send can never reuse a ChaCha20-Poly1305 `(key, nonce)`; or use `sendStealthXwingRandom(...)` for non-deterministic ephemeral handshakes), and attach `bobXwing: sent.mail1166` (`1,166 B`, carrying an encrypted 88-bit `inv_ref`).
 2. **Repeat payments to `@bob`:** Persist `sent.channel` (a `ContactChannel` instance) — or recover it on any fresh device purely from seed via `recoverOutgoingContactChannel(wallet.masterSeed, bob.ownerPk, bob.xwingPk, ledger, { cluster: "mainnet-beta" })` — and call `channel.sealPaymentRandom(CH_DIR_INIT_TO_RESP, amount, assetId, "INV-1002")` (`55 B` memo + `24-bit` view tag + encrypted `inv_ref` at `$0` extra rent — **`~83%` lower amortized memo page rent** under default Gateway page assumptions than a fresh handshake). Call `channel.rotate()` whenever you want to advance forward-secure epochs.
 3. **Zero-Indexer Recovery & 3-Tier Keys:** On any fresh device, `wallet.recoverFromLedger(ledger)` (or `scanLedgerWithFvk(wallet.exportFvk(), ledger)` for watch-only balance tracking without `spendSk`, or `scanLedgerWithIvk(wallet.exportIvk(), ledger)` for merchant incoming detection) scans `CompactMemoPage` (skipping `99.999994%` of non-matching memos via 24-bit view tags) and `CiphertextPage`, automatically decrypting incoming X-Wing mails, discovering incoming Contact Channels, and reconstructing all unspent notes.
 
@@ -197,6 +197,7 @@ Start with **least privilege** whenever an auditor, accountant, counterparty, or
    Export up to `256` chosen receipts with `createSelectiveDisclosureBundle({ label, receipts })` and verify directly against Solana by batch-fetching only the unique `LeafPage` PDAs (up to `100` pages per `getMultipleAccounts` batch) plus unique mint accounts (`verifySelectiveDisclosureBundleOnChain`) with automatic duplicate-position & duplicate-commitment rejection and per-mint totals.
 3. **Zero-TX Proof Permissions (`audren-permission/v2` — minimum balance without exact amount):**
    Use `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) and `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`) to generate and verify recipient-bound, purpose-bound, expiring, cadence-limited, revocable threshold proofs (`>= $X` unspent against live `MaspPool` + `ImtShard` state) in **0 Solana transactions**.
+   The relying party states its own terms: `registerGrant(grant, { mint, minAmount, recipient, purpose?, cluster?, programId?, epoch?, snapshotKind?, historicalSnapshot?, singleUse?, maxProofTtlSec? })` refuses (`PermissionGrantRejectedError`) any grant that names another program, cluster, pool, token or recipient, a lower threshold, a past snapshot the verifier did not ask for, reusable proofs, or a proof lifetime above `maxProofTtlSec` (default one hour). Only requests the verifier issued itself (`issueRequest` / `registerIssuedRequest`) are accepted, and `verifyPresentation` takes the verifier's own current slot (`latestSlot`), against which proof expiry is judged; `verifyPresentationAgainstRpc` reads it from the on-chain clock. A successful verdict returns `verified` — the exact cluster, program, token, threshold, recipient and snapshot slot that were proven. Rust (`PermissionProofVerifier::register_grant(grant, &GrantExpectations)`, `register_issued_request`, `verify_presentation`) and the mobile SDKs (`audrenVerifyMode3Presentation(expectations: …)`) apply the same rules. A proof can only be verified for a note whose nullifier shard account already exists on chain: a missing shard account is a rejection, never an empty shard.
 4. **One-Front-Door Auditor Verifier (`verifyAudrenDisclosure`):**
    Accepts ANY Audren disclosure (`audtx1…`, `#verify=audtx1…`, `PaymentReceiptEnvelope` JSON, `SelectiveDisclosureBundle` JSON, `audivk1…`, or `audfvk1…`) and verifies it directly against Solana RPC with zero mode-picking, default `DEFAULT_PROGRAM_ID` pinning, and zero Gateway dependency:
    ```ts
@@ -208,6 +209,17 @@ Start with **least privilege** whenever an auditor, accountant, counterparty, or
    });
    ```
    > **Why Gateways never verify `audtx1…` (and RPC metadata scope):** Sending a private transaction view key to a Gateway would reveal `(amount, mint, ownerPk, rho, globalPos)` to the relay operator. Direct client-side RPC verification avoids third-party Gateways entirely (your chosen Solana RPC provider still observes IP/timing, the queried 256-note `LeafPage` PDA, the mint address, and any optional `StealthDir` lookup).
+
+---
+
+## 7b. Using a Gateway Without Trusting It
+
+A Gateway is a convenience relayer anyone can run, so the SDK treats everything it says as a claim to check:
+
+- **Fees.** `AudrenGatewayClient.quote(body, { amountAtomic })` throws `GatewayFeeError` when the quoted fee is in a different token than the one being moved, is above `0.05 SOL` (SOL/WSOL) or `10` units of a USD stablecoin, or — for any other token — is more than `10%` of `amountAtomic` (which stays local and is never sent). Tune the ceilings with `feePolicy`, or pass `enforceFeePolicy: false` and judge the fee yourself with `evaluateGatewayFee`.
+- **Settlement.** A Gateway's `"confirmed"` or `"failed"` is recorded, never believed. After handing over a proof, ask Solana: `findNullifiersOnChain(rpc, [nf], { sinceNfCount })` reads only the pool and the tail `NullifierPage`s and returns `{ spent, nfCount, asOfSlot }`. "It can no longer land" means `asOfSlot > validUntilSlot` with the nullifier still absent. `reconcilePendingOperations(ops, spentNullifiers, { asOfSlot, hasLeafCommitment, cardNextTaps })` applies the same rules to a journal: an operation is confirmed only when its nullifier is spent **and** one of its own output commitments is on chain (`outputCommitmentsHex` + `hasLeafCommitment`), or when its Spending Card's `next_tap` is exactly one past the tap it signed; it is failed only when that can no longer happen as of `asOfSlot`, the slot all the evidence describes. A state reached from chain evidence is marked `settledBy: "chain"` and never changes again.
+- **Ledger pages.** `syncLedgerFromGateway(client, { rpc })` pins the program and epoch, reads `MaspPool`, `PoolConfig` and `CheckpointRing` from your RPC, and verifies every page against them. Persist `ledger.floors()` after each verified sync and pass it back as `floors`: an older view of the same epoch (pool counters or `PoolConfig` page pointers) is refused with `StaleLedgerSnapshotError`.
+- **Transport.** Every Gateway, RPC and aggregator response is read under a deadline and a size ceiling, redirects are refused, and remote error text is sanitised and truncated before it reaches an `Error` message.
 
 ---
 

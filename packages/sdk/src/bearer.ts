@@ -122,6 +122,12 @@ export function scanSenderBearerLinks(
     startIndex?: number | bigint;
     maxScan?: number;
     gapLimit?: number;
+    /**
+     * Highest link index this sender has already handed out, plus one, from the sender's own durable
+     * record. Funding memos carry no on-chain commitment, so a ledger source can hide them; with this
+     * floor a hidden memo can never make `nextUnusedIndex` point at an index that was already used.
+     */
+    minNextIndex?: number | bigint;
   },
 ): { links: DiscoveredSenderBearerLink[]; nextUnusedIndex: bigint; truncated: boolean } {
   if (masterSeed32.length !== 32) throw new RangeError("masterSeed must be exactly 32 bytes");
@@ -204,7 +210,8 @@ export function scanSenderBearerLinks(
       totalUnspentByAssetHex,
     });
   }
-  return { links, nextUnusedIndex, truncated: !hitGap };
+  const floor = opts.minNextIndex !== undefined ? BigInt(opts.minNextIndex) : 0n;
+  return { links, nextUnusedIndex: nextUnusedIndex > floor ? nextUnusedIndex : floor, truncated: !hitGap };
 }
 
 /** Deterministic bearer key + note `rho` derivation matching Rust `derive_bearer_keys`. */

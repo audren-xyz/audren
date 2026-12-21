@@ -188,7 +188,7 @@ test("Direct Self-Pay: wallet-prompt rejection never matches confirmation HTTP 5
   assert.equal(isWalletPromptUserRejection(new Error("Wallet disconnected")), false);
 });
 
-test("Direct Self-Pay: legacy untimestamped entry receives full 90s cooldown & persists timestamp", async () => {
+test("Direct Self-Pay: an entry without a timestamp receives the full 90s cooldown & persists a timestamp", async () => {
   const { signer } = generateEd25519Signer();
   const storage = makeMemoryStorage({
     [DIRECT_BURNER_STORAGE_KEY]: JSON.stringify({
@@ -505,10 +505,10 @@ test("Direct Self-Pay: same-pubkey revision race & pre-broadcast abort prevent A
   }
 
   // canAutoClearOnSync strictly requires confirmed + verified 0 + closed accounts
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: false }, { lamports: 0n, bufferOpen: false, ticketOpen: false }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: null, bufferOpen: false, ticketOpen: false }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: true, ticketOpen: false }), false);
-  assert.equal(canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: false, ticketOpen: false }), true);
+  assert.equal(canAutoClearOnSync({ fundingConfirmed: false, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
+  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: null, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
+  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: true, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), false);
+  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }), true);
 });
 
 test("Direct Self-Pay: concurrent two-worker race (400 lost-reply trials) has 0/400 recovery losses without navigator.locks", async () => {

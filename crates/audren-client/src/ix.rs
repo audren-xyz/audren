@@ -378,24 +378,28 @@ pub fn compute_ticket_open_ctx(
 /// Adaptive proof chunking planner for `4 kB` (today), `8 kB` (`SIMD-0742`), and `12 kB` Solana transactions.
 /// Returns `(uploaded_chunks_for_ProofBuf, inline_tail_bytes)`.
 /// If `proof.len() <= max_inline_bytes`, returns `(vec![], proof.to_vec())` -> **true 1-TX inline execution!**
+///
+/// Fails when the proof does not fit inline and `max_chunk_bytes == 0`, since no number of
+/// zero-length chunks can upload it.
+#[allow(clippy::type_complexity)]
 pub fn plan_proof_chunks(
     proof: &[u8],
     max_chunk_bytes: usize,
     max_inline_bytes: usize,
-) -> (Vec<(usize, Vec<u8>)>, Vec<u8>) {
+) -> Result<(Vec<(usize, Vec<u8>)>, Vec<u8>), &'static str> {
     if proof.len() <= max_inline_bytes {
-        return (Vec::new(), proof.to_vec());
+        return Ok((Vec::new(), proof.to_vec()));
     }
-    let tail_len = proof.len().min(max_inline_bytes);
-    let buf_len = proof.len() - tail_len;
-    let mut chunks = Vec::new();
-    let mut off = 0usize;
-    while off < buf_len {
-        let end = (off + max_chunk_bytes).min(buf_len);
-        chunks.push((off, proof[off..end].to_vec()));
-        off = end;
+    if max_chunk_bytes == 0 {
+        return Err("max_chunk_bytes must be > 0 when the proof does not fit inline");
     }
-    (chunks, proof[buf_len..].to_vec())
+    let buf_len = proof.len() - max_inline_bytes;
+    let chunks = proof[..buf_len]
+        .chunks(max_chunk_bytes)
+        .enumerate()
+        .map(|(i, c)| (i * max_chunk_bytes, c.to_vec()))
+        .collect();
+    Ok((chunks, proof[buf_len..].to_vec()))
 }
 
 // =============================================================================
@@ -1706,4 +1710,26 @@ pub fn ix_pin_checkpoint(pid: &Address, epoch: u32) -> Instruction {
             AccountMeta::new(pda::checkpoint_ring_pda(pid, epoch).0, false),
         ],
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_chunk_planner_covers_the_proof_exactly_and_rejects_zero_chunk_size() {
+        let proof: Vec<u8> = (0..10_000u32).map(|i| i as u8).collect();
+
+        let (chunks, tail) = plan_proof_chunks(&proof, 3_600, 3_200).unwrap();
+        assert_eq!(tail, proof[6_800..]);
+        assert_eq!(chunks.iter().map(|(off, _)| *off).collect::<Vec<_>>(), vec![0, 3_600]);
+        let mut rebuilt: Vec<u8> = chunks.into_iter().flat_map(|(_, c)| c).collect();
+        rebuilt.extend_from_slice(&tail);
+        assert_eq!(rebuilt, proof);
+
+        // Fits inline: no chunks, whatever the chunk size.
+        assert_eq!(plan_proof_chunks(&proof, 0, 10_000).unwrap(), (Vec::new(), proof.clone()));
+        // Does not fit inline and chunks cannot make progress: an error, not an endless loop.
+        assert!(plan_proof_chunks(&proof, 0, 3_200).is_err());
+    }
 }

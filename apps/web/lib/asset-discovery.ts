@@ -1,0 +1,244 @@
+import {
+  SPL_TOKEN_PROGRAM_ID,
+  TOKEN_2022_PROGRAM_ID,
+  WSOL_MINT,
+  associatedTokenAddress,
+  base58Encode,
+  deriveMetaplexMetadataPda,
+  getWellKnownTokens,
+  isPubkeyString,
+  lookupWellKnownToken,
+  parseMetaplexMetadataAccount,
+  parseMintAccountData,
+  resolveTokenLabel,
+  shortMintLabel,
+  type SolanaRpcClient,
+  type TokenDescriptor,
+} from "@audren-xyz/sdk";
+
+export type AssetCluster = "mainnet-beta" | "devnet";
+
+export const NATIVE_SOL_ASSET_KEY = "native:SOL";
+
+export interface DiscoveredAsset extends TokenDescriptor {
+  /** Distinct UI key: `"native:SOL"` for Native SOL, or Base58 mint pubkey for SPL/Token-2022 (incl. SPL WSOL). */
+  assetKey: string;
+  publicBalance: bigint;
+  /** Balance held specifically in the wallet's canonical Associated Token Account (used by Shield Max). */
+  canonicalPublicBalance: bigint;
+  /** True when the RPC read for this asset's public balance failed (distinguishes RPC failure from genuine 0). */
+  balanceUnavailable?: boolean;
+  isNativeSol?: boolean;
+  hasTransferFee?: boolean;
+  transferFeeBps?: number;
+  transferFeeMax?: bigint;
+  transferFeeEpochUnknown?: boolean;
+  unsupportedReason?: string;
+}
+
+export type AssetDiscoveryRpc = Pick<
+  SolanaRpcClient,
+  "getBalance" | "call" | "getMultipleAccountsRich" | "getEpochInfo" | "discoverPoolMints"
+>;
+
+/** Text shown for a token: the symbol, marked when it is not from the curated registry. */
+export function tokenLabel(asset: { symbol: string; verified?: boolean; isNativeSol?: boolean }): string {
+  return asset.isNativeSol || asset.verified ? asset.symbol : `${asset.symbol} (unverified)`;
+}
+
+/**
+ * Lists every asset the wallet can show: Native SOL, the connected wallet's public token accounts, mints
+ * the user added by hand, the curated registry, and EVERY mint registered in the pool.
+ *
+ * The set of accounts read here never depends on which shielded notes the wallet holds. Pool mints come
+ * from one query for all asset vaults, and metadata is fetched for all of them, so an RPC provider
+ * cannot learn a hidden holding from the lookups. Shielded notes are matched to these assets locally.
+ *
+ * Labels come from `resolveTokenLabel`: a registry mint shows its registry symbol; any other mint shows
+ * its creator's symbol only when that symbol cannot be mistaken for a registry token.
+ */
+export async function discoverDynamicAssets(params: {
+  rpc: AssetDiscoveryRpc;
+  cluster: AssetCluster;
+  walletAddress: string | null;
+  extraMints?: readonly string[];
+  programId: string;
+  epoch?: number;
+}): Promise<DiscoveredAsset[]> {
+  const { rpc, cluster, walletAddress, extraMints = [], programId, epoch = 0 } = params;
+  const byKey = new Map<string, DiscoveredAsset>();
+
+  const discoveredMintBalances = new Map<string, { balance: bigint; canonicalBalance: bigint; tokenProgram: string }>();
+  const failedTokenPrograms = new Set<string>();
+  const fetchProgramTokens = async (owner: string, tokenProgram: string) => {
+    try {
+      const res = (await rpc.call("getTokenAccountsByOwner", [
+        owner,
+        { programId: tokenProgram },
+        { encoding: "base64", commitment: "confirmed" },
+      ])) as { value?: Array<{ pubkey?: string; account?: { data?: [string, string] } }> };
+      for (const item of res?.value ?? []) {
+        const b64 = item?.account?.data?.[0];
+        if (!b64) continue;
+        const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+        if (raw.length < 72) continue;
+        const mint = base58Encode(raw.slice(0, 32));
+        const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+        const amt = dv.getBigUint64(64, true);
+        const canonicalAta = associatedTokenAddress(owner, mint, tokenProgram).address;
+        const isCanonical = !item.pubkey || item.pubkey === canonicalAta;
+        const prev = discoveredMintBalances.get(mint);
+        discoveredMintBalances.set(mint, {
+          balance: (prev?.balance ?? 0n) + amt,
+          canonicalBalance: (prev?.canonicalBalance ?? 0n) + (isCanonical ? amt : 0n),
+          tokenProgram,
+        });
+      }
+    } catch {
+      failedTokenPrograms.add(tokenProgram);
+    }
+  };
+
+  let solBalance = 0n;
+  let solUnavailable = false;
+  const [poolMints] = await Promise.all([
+    rpc.discoverPoolMints(programId, [], epoch).catch(() => null),
+    walletAddress
+      ? rpc.getBalance(walletAddress, "confirmed").then(
+          (lamports) => {
+            solBalance = lamports;
+          },
+          () => {
+            solUnavailable = true;
+          },
+        )
+      : Promise.resolve(),
+    walletAddress ? fetchProgramTokens(walletAddress, SPL_TOKEN_PROGRAM_ID) : Promise.resolve(),
+    walletAddress ? fetchProgramTokens(walletAddress, TOKEN_2022_PROGRAM_ID) : Promise.resolve(),
+  ]);
+
+  byKey.set(NATIVE_SOL_ASSET_KEY, {
+    assetKey: NATIVE_SOL_ASSET_KEY,
+    mint: WSOL_MINT,
+    symbol: "SOL",
+    name: "Native Solana",
+    decimals: 9,
+    tokenProgram: SPL_TOKEN_PROGRAM_ID,
+    isToken2022: false,
+    isNativeSol: true,
+    verified: true,
+    shortMint: shortMintLabel(WSOL_MINT),
+    isCardSupported: true,
+    publicBalance: solBalance,
+    canonicalPublicBalance: solBalance,
+    balanceUnavailable: solUnavailable,
+  });
+
+  const wellKnown = getWellKnownTokens(cluster);
+  const mintsToInspect = new Set<string>();
+  for (const m of discoveredMintBalances.keys()) mintsToInspect.add(m);
+  for (const m of extraMints) {
+    if (isPubkeyString(m)) mintsToInspect.add(m);
+  }
+  for (const wk of wellKnown) mintsToInspect.add(wk.mint);
+  for (const pm of poolMints?.poolAccounts ?? []) {
+    if (isPubkeyString(pm.mint)) mintsToInspect.add(pm.mint);
+  }
+
+  const mintList = Array.from(mintsToInspect);
+  if (mintList.length > 0) {
+    try {
+      const [mintInfos, metaInfos, epochInfo] = await Promise.all([
+        rpc.getMultipleAccountsRich(mintList, "confirmed"),
+        rpc
+          .getMultipleAccountsRich(mintList.map((m) => deriveMetaplexMetadataPda(m)), "confirmed")
+          .catch(() => mintList.map(() => null)),
+        rpc.getEpochInfo("confirmed").catch(() => null),
+      ]);
+      const currentEpoch = epochInfo ? BigInt(epochInfo.epoch) : undefined;
+      for (let i = 0; i < mintList.length; i++) {
+        const mint = mintList[i];
+        const info = mintInfos[i];
+        const metaInfo = metaInfos[i];
+        const wk = lookupWellKnownToken(mint, cluster);
+        const balRec = discoveredMintBalances.get(mint);
+        const isWsolSpl = mint === WSOL_MINT;
+        if (!info) {
+          if (wk) {
+            const tokProg = wk.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
+            byKey.set(mint, {
+              ...wk,
+              assetKey: mint,
+              symbol: isWsolSpl ? "WSOL" : wk.symbol,
+              name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
+              isNativeSol: false,
+              publicBalance: balRec?.balance ?? 0n,
+              canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
+              balanceUnavailable: Boolean(walletAddress && failedTokenPrograms.has(tokProg)),
+            });
+          }
+          continue;
+        }
+        const parsed = parseMintAccountData(mint, info.owner, info.data, currentEpoch);
+        const metaplex = metaInfo?.data ? parseMetaplexMetadataAccount(metaInfo.data) : null;
+        const label = isWsolSpl
+          ? { symbol: "WSOL", name: "Wrapped SOL (SPL)", verified: true }
+          : resolveTokenLabel({
+              mint,
+              cluster,
+              embeddedSymbol: parsed.embeddedSymbol,
+              embeddedName: parsed.embeddedName,
+              metaplexSymbol: metaplex?.symbol,
+              metaplexName: metaplex?.name,
+            });
+        byKey.set(mint, {
+          assetKey: mint,
+          mint,
+          symbol: label.symbol,
+          name: label.name,
+          decimals: parsed.decimals,
+          tokenProgram: info.owner,
+          isToken2022: parsed.isToken2022,
+          isNativeSol: false,
+          verified: label.verified,
+          shortMint: shortMintLabel(mint),
+          isCardSupported: !parsed.unsupportedReason,
+          publicBalance: balRec?.balance ?? 0n,
+          canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
+          balanceUnavailable: Boolean(walletAddress && failedTokenPrograms.has(info.owner)),
+          hasTransferFee: parsed.hasTransferFee,
+          transferFeeBps: parsed.transferFeeBps,
+          transferFeeMax: parsed.transferFeeMax,
+          transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
+          unsupportedReason: parsed.unsupportedReason,
+        });
+      }
+    } catch {
+      for (const wk of wellKnown) {
+        const isWsolSpl = wk.mint === WSOL_MINT;
+        if (!byKey.has(wk.mint)) {
+          const balRec = discoveredMintBalances.get(wk.mint);
+          byKey.set(wk.mint, {
+            ...wk,
+            assetKey: wk.mint,
+            symbol: isWsolSpl ? "WSOL" : wk.symbol,
+            name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
+            isNativeSol: false,
+            publicBalance: balRec?.balance ?? 0n,
+            canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
+            balanceUnavailable: failedTokenPrograms.has(wk.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
+          });
+        }
+      }
+    }
+  }
+
+  // Wallet-held positive balances first (Native SOL leading), then the rest alphabetically.
+  return Array.from(byKey.values()).sort((a, b) => {
+    const aHas = a.publicBalance > 0n ? 1 : 0;
+    const bHas = b.publicBalance > 0n ? 1 : 0;
+    if (aHas !== bHas) return bHas - aHas;
+    if (a.isNativeSol !== b.isNativeSol) return a.isNativeSol ? -1 : 1;
+    return a.symbol.localeCompare(b.symbol);
+  });
+}

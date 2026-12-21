@@ -13,5 +13,19 @@
     "not_found_handling": "404-page",
     "html_handling": "auto-trailing-slash",
     "run_worker_first": true
-  }
+  },
+  // Per-client limit on /api/* (RPC and aggregator proxies). Cloudflare applies it separately in each
+  // of its locations and counts approximately (eventually consistent), so it is a per-location limit,
+  // not one worldwide total; put a zone rate-limiting rule in front if you need the latter. `limit`
+  // must equal API_REQUESTS_PER_MINUTE in worker/index.ts; without this binding each isolate enforces
+  // the same limit on its own. Requests the same-origin guard refuses are counted in this namespace
+  // too, under a `refused:` key per client, so they never spend the budget of the client's own
+  // requests. `namespace_id` is a positive integer, as a string, unique within your Cloudflare account.
+  "ratelimits": [
+    {
+      "name": "API_RATE_LIMITER",
+      "namespace_id": "1001",
+      "simple": { "limit": 300, "period": 60 }
+    }
+  ]
 }

@@ -4,6 +4,7 @@
 
 export * from "./constants.js";
 export * from "./aead.js";
+export * from "./http.js";
 export * from "./poseidon2.js";
 export * from "./pda.js";
 export * from "./address.js";

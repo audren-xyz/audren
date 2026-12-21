@@ -388,7 +388,7 @@ pub(crate) fn ix_spend_masp(
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
-    // L4: Preflight ALL required writable accounts BEFORE running proof verification.
+    // Preflight ALL required writable accounts BEFORE running proof verification.
     if !accounts[1].is_writable() || !accounts[nf_idx1].is_writable() {
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }

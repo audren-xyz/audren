@@ -2,7 +2,7 @@ export const AUDREN = {
   name: "Audren",
   version: "1.0.0",
   protocolVersion: 1,
-  publishedSdkVersion: "1.20.3",
+  publishedSdkVersion: "1.21.0",
   programId: "AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt",
   poolConfigPda: "79gfBwoJBqeCvH1LH1ty86hxtJohzxyMqsBsMdM8kW1z",
   maspPoolPda: "2uQotuqt6B6Q7ZRRvXWYawCfi3EwSkgWy97oHN3dan1N",
@@ -45,10 +45,14 @@ export function shortHash(value: string, head = 8, tail = 6): string {
   return `${value.slice(0, head)}…${value.slice(-tail)}`;
 }
 
+/**
+ * Solscan link for one of the protocol's own published addresses listed in `AUDREN`. Addresses that come
+ * from a user, a gateway, an RPC response or a pasted document go through `lib/explorer.ts`, which checks
+ * their shape first.
+ */
 export function solscanAccountHref(address: string, cluster: "mainnet-beta" | "devnet" = "mainnet-beta"): string {
-  return cluster === "devnet"
-    ? `https://solscan.io/account/${address}?cluster=devnet`
-    : `https://solscan.io/account/${address}`;
+  const base = `https://solscan.io/account/${encodeURIComponent(address)}`;
+  return cluster === "devnet" ? `${base}?cluster=devnet` : base;
 }
 
 export interface InstructionRow {
@@ -98,7 +102,7 @@ export const ACCOUNTS: readonly AccountRow[] = [
   { name: "RootHistory", magic: "AUDRHST1", seed: "audren_hist + epoch", bytes: "10,048 B", purpose: "Dual-Ring undo journal guaranteeing >=168-append worst-case (256-typical) concurrent race immunity." },
   { name: "CheckpointRing", magic: "AUDRCKP1", seed: "audren_ckpt + epoch", bytes: "9,952 B", purpose: "6-slot ring of 1,648 B active-peaks snapshots pinned via 0x16 PinCheckpoint — immune to single-slot deposit-burst eviction." },
   { name: "ImtShard", magic: "AUDRIM30", seed: "audren_imt + epoch + shard", bytes: "1,056 B", purpose: "256 sharded Depth-30 SHA-256 Indexed Merkle Trees (1.07B nullifiers per shard; $0 per-spend nullifier PDA rent)." },
-  { name: "AssetVault", magic: "AUDRVLT1", seed: "audren_avlt + epoch + asset_id", bytes: "288 B", purpose: "Permissionless per-asset vault config (SOL, SPL, or Token-2022) with dual-cap VaultGuard outflow limits, vault TVL cap, and optional deposit attester." },
+  { name: "AssetVault", magic: "AUDRVLT1", seed: "audren_avlt + epoch + asset_id", bytes: "288 B", purpose: "Permissionless per-asset vault config (SOL, SPL, or Token-2022) with VaultGuard limits (single-transaction cap + net outflow cap per window), vault TVL cap, and optional deposit attester." },
   { name: "LeafPage", magic: "AUDRLFP1", seed: "audren_leaf + epoch + page", bytes: "8,256 B", purpose: "Sequential page of 256 note commitments enabling pure getMultipleAccounts (gMA) wallet recovery without any indexer." },
   { name: "NullifierPage", magic: "AUDRNFP1", seed: "audren_nfp + epoch + page", bytes: "8,256 B", purpose: "Lazy-auto-init sequential page of 256 spent nullifiers enabling 100% pure-gMA Depth-30 IMT reconstruction forever." },
   { name: "CompactMemoPage", magic: "AUDRMEM1", seed: "audren_memo + epoch + page", bytes: "8,256 B", purpose: "128 packed 64 B records carrying 55 B self-backups, repeat contact channel memos (with 88-bit invoice refs), and DeFi recovery records." },

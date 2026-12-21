@@ -10,7 +10,7 @@
 - **Verifiable Build Status:** https://verify.osec.io/status/AUDReapbi3T33idXqbFxdYTPrZ2sgoVq2RvZ9R5Gk4Nt
 - **sBPFv3 Program ELF (`audren.so`):** `609,488 B`, SHA-256 `c827337528b463442dc28aa803002213329bac93eb6f6661230deb145dd339ea`, `solana-verify` executable hash `8d8b7d694c379b711244518c18fc83c7ee146b496d996e4a1200491a2a48a1f4`, verified commit `93b435bea3ac261350f1a2b02350e04bcc622559`
 - **Browser WASM Prover (`audren_prover.wasm`):** `636,513 B`, SHA-256 `149ec01bac3de768712db0a4982a0cffffffb6cfabe222e6bc6772d634d39b15`, `0 B` proving key
-- **Published npm Packages:** `@audren-xyz/sdk@1.20.3`, `@audren-xyz/gateway-core@1.10.3`, `@audren-xyz/gateway-conformance@1.4.2`
+- **Published npm Packages:** `@audren-xyz/sdk@1.21.0`, `@audren-xyz/gateway-core@1.11.0`, `@audren-xyz/gateway-conformance@1.5.0`
 - **Reference Gateways (`audren-gateway/v1`):** `https://gateway.audren.xyz` (Mainnet), `https://devnet-gateway.audren.xyz` (Devnet)
 
 ---
@@ -200,7 +200,7 @@ const depIx = ixDepositMasp({
 const existingCh = recoverOutgoingContactChannel(wallet.masterSeed, bob.ownerPk, bob.xwingPk, ledger, {
   cluster: "mainnet-beta", epoch: 0,
 });
-// First contact: sendStealthXwingSeedRecoverable(wallet.masterSeed, bob.ownerPk, bob.xwingPk, payAmt, solAssetId, ledger, { cluster: "mainnet-beta", invRef: "INV-42", reservedIndices })
+// First contact: sendStealthXwingSeedRecoverable(wallet.masterSeed, bob.ownerPk, bob.xwingPk, payAmt, solAssetId, ledger, { cluster: "mainnet-beta", invRef: "INV-42", minChannelIndex }) // persist channelIndex + 1 as the next minChannelIndex
 // Repeat contact: existingCh.sealPaymentRandom(CH_DIR_INIT_TO_RESP, payAmt, solAssetId, "INV-42")
 // Proving: AudrenWasmProver.fromUrl("/wasm/audren_prover.wasm") (browser), .fromBytes(buf) (Node), .fromModule(mod) (CF Workers)
 // Note selection: selectSpendableNotes(unspent, solAssetId, payAmt + fee, { maxInputs: 2 })
@@ -250,7 +250,7 @@ const ivkState = scanLedgerWithIvk(wallet.exportIvk(), ledger); // merchant inco
 - **1-Transaction View Key:** `encodeTxViewKey(createPaymentReceipt({ cluster, epoch, globalPos, ownerPk, rho, amount, mint, invRef }))` -> `audtx1…` (zero `spendSk`, zero `nk`, survives spending).
 - **Chosen Subset Audit Bundle:** `createSelectiveDisclosureBundle({ label, receipts })` (1..256 receipts, duplicate-position/commitment guarded).
 - **One-Front-Door Verification (Direct Solana RPC, Zero Gateway):** `await verifyAudrenDisclosure(pastedKeyOrBundle, rpc, { expectedRecipientAddress })` verifies `audtx1…`, `#verify=audtx1…`, `PaymentReceiptEnvelope`, `SelectiveDisclosureBundle`, `audivk1…`, or `audfvk1…` directly against Solana `LeafPage` PDAs with default `DEFAULT_PROGRAM_ID` pinning.
-- **Zero-TX Threshold Proof Permissions (`0` Solana TXs):** `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) + `PermissionProofVerifier` (`registerGrant`, `issueRequest`, `verifyPresentation`, `verifyPresentationAgainstRpc`).
+- **Zero-TX Threshold Proof Permissions (`0` Solana TXs):** `WalletPermissionController` (`approveGrant`, `answerRequest`, `revokeGrant`) + `PermissionProofVerifier` (`registerGrant(grant, expected)` — the verifier's own terms for program, cluster, token, threshold, recipient, snapshot kind, single-use and proof lifetime; a grant that differs is refused — `issueRequest`, `verifyPresentation({ ..., latestSlot })`, `verifyPresentationAgainstRpc`).
 
 ---
 

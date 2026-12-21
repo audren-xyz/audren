@@ -7,17 +7,44 @@
  * `0x04`/`0x05`/`0x0D`/`0x0E` Vault/DeFi settlement, 1-TX `0x0F`/`0x11`/`0x12` Card relay, and idempotent operations.
  */
 
+import { SYSTEM_PROGRAM_ID, USDC_MINT, USDC_MINT_DEVNET, WSOL_MINT } from "./constants.js";
+import {
+  HTTP_DEFAULT_TIMEOUT_MS,
+  HTTP_MAX_JSON_BYTES,
+  decodeUtf8,
+  fetchBounded,
+  normalizeRemoteBaseUrl,
+  parseBoundedJson,
+  sanitizeRemoteJson,
+  sanitizeRemoteText,
+  type BoundedResponse,
+} from "./http.js";
+import { base58Decode, isPubkeyString, isTxSignature, parseU64Decimal } from "./pda.js";
+import { USDS_MINT_MAINNET, USDT_MINT_MAINNET } from "./tokens.js";
+
+/**
+ * Error raised for any gateway answer that is not a well-formed success. A gateway is a third-party,
+ * user-selectable service, so `code`, `message` and `details` are sanitised and length-bounded before
+ * they are exposed: `code` is `[A-Z0-9_]{1,64}` (else `HTTP_<status>`), `message` is plain text of at
+ * most 300 characters, and `details` is a small flat object of primitives.
+ */
 export class GatewayClientError extends Error {
   readonly status: number;
   readonly code: string;
   readonly details?: Record<string, unknown>;
+  /**
+   * The text the gateway itself sent with its error, sanitised and truncated, or `null` when it sent
+   * none (`message` is then this client's own description of the failed request).
+   */
+  readonly gatewayMessage: string | null;
 
-  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>, gatewayMessage: string | null = null) {
     super(message);
     this.name = "GatewayClientError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.gatewayMessage = gatewayMessage;
   }
 }
 
@@ -172,12 +199,6 @@ export type GatewayRelayVaultRequest =
       startIxBase64: string;
       /** Solana AccountMeta list for `0x13 StartResumableSpend`. */
       startAccounts: Array<{ pubkey: string; isSigner: boolean; isWritable: boolean }>;
-      /** Index in `startAccounts` for operator's `ProofBuf` PDA (`default: 4`). */
-      startProofBufAccountIndex?: number;
-      /** Index in `startAccounts` for operator's `ProofState` PDA (`default: 5`). */
-      startProofStateAccountIndex?: number;
-      /** Index in `settlementAccounts` for operator's `ProofState` PDA (`default: 4`). */
-      proofStateAccountIndex?: number;
     })
   | (GatewayRelayVaultBase & {
       kind: "heavy_settle";
@@ -212,6 +233,14 @@ export type GatewayRelayCardRequest =
       serializedTxBase64?: never;
     });
 
+/**
+ * What a gateway SAYS happened to a relayed operation. `status` is the gateway's own report and proves
+ * nothing about Solana: a gateway can answer `"confirmed"` without broadcasting, or fail a request it
+ * then lands. Decide settlement from chain state you read yourself (the spent nullifier in a ledger
+ * synced from your RPC, or `SolanaRpcClient.confirmTransaction`) — see `reconcilePendingOperations`.
+ * Every entry of `signatures` is validated as a base58 transaction signature (64-byte Ed25519, or
+ * 2,420-byte ML-DSA-44 from a typed-signer relayer).
+ */
 export interface GatewayRelayResponse {
   ok: true;
   operationId?: string;
@@ -223,6 +252,7 @@ export interface GatewayRelayResponse {
   uploadTxCount?: number;
 }
 
+/** Gateway-reported operation state (unverified — see `GatewayRelayResponse`). `error` is sanitised text. */
 export interface GatewayOperationStatus {
   ok: true;
   operationId: string;
@@ -290,17 +320,364 @@ export interface GatewayWitnessResponse {
   witness1Base64?: string;
 }
 
+// =============================================================================
+// Untrusted-response normalisation
+// =============================================================================
+
+const MIN_QUOTE_VALIDITY_MS = 5_000;
+const MAX_QUOTE_VALIDITY_MS = 24 * 60 * 60 * 1000;
+const GATEWAY_CODE = /^[A-Z0-9_]{1,64}$/;
+const GATEWAY_ID = /^[A-Za-z0-9_.:\-]{1,128}$/;
+const MAX_RELAY_SIGNATURES = 64;
+const RELAY_STATUSES = ["confirmed", "submitted", "in_progress"] as const;
+const OPERATION_STATUSES = ["in_progress", "submitted", "confirmed", "failed"] as const;
+const GATEWAY_CLUSTERS = ["mainnet-beta", "devnet", "localnet"] as const;
+
+function malformed(what: string): GatewayClientError {
+  return new GatewayClientError(502, "GATEWAY_MALFORMED_RESPONSE", `Gateway returned a malformed response: ${what}`);
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function sanitizeDetails(v: unknown): Record<string, unknown> | undefined {
+  if (!isRecord(v)) return undefined;
+  const out: Record<string, unknown> = {};
+  let n = 0;
+  for (const [k, val] of Object.entries(v)) {
+    if (n >= 16) break;
+    const key = sanitizeRemoteText(k, 64);
+    if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
+    if (typeof val === "string") out[key] = sanitizeRemoteText(val, 200);
+    else if (typeof val === "number" && Number.isFinite(val)) out[key] = val;
+    else if (typeof val === "boolean" || val === null) out[key] = val;
+    else continue;
+    n++;
+  }
+  return n > 0 ? out : undefined;
+}
+
+/** base58 length range of a 2,420-byte ML-DSA-44 signature (SIMD-0759 typed signer). */
+const ML_DSA_44_SIG_B58 = /^[1-9A-HJ-NP-Za-km-z]{3200,3320}$/;
+
+/** A transaction signature a gateway may report: 64-byte Ed25519, or 2,420-byte ML-DSA-44 from a typed-signer relayer. */
+function isReportedSignature(v: unknown): v is string {
+  if (isTxSignature(v)) return true;
+  if (typeof v !== "string" || !ML_DSA_44_SIG_B58.test(v)) return false;
+  try {
+    return base58Decode(v, 3320).length === 2_420;
+  } catch {
+    return false;
+  }
+}
+
+function normalizeSignatures(v: unknown, field: string): string[] {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.length > MAX_RELAY_SIGNATURES) throw malformed(`${field} is not a short array`);
+  for (const sig of v) {
+    if (!isReportedSignature(sig)) throw malformed(`${field} holds a value that is not a transaction signature`);
+  }
+  return v as string[];
+}
+
+function optionalSlot(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined;
+}
+
+function optionalCount(v: unknown): number | undefined {
+  return typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000 ? v : undefined;
+}
+
+function normalizeRelayResponse(raw: unknown): GatewayRelayResponse {
+  if (!isRecord(raw)) throw malformed("relay body is not an object");
+  const status = raw.status;
+  if (!RELAY_STATUSES.includes(status as (typeof RELAY_STATUSES)[number])) throw malformed("relay status");
+  const signatures = normalizeSignatures(raw.signatures, "signatures");
+  if (raw.finalSignature !== undefined && !isReportedSignature(raw.finalSignature)) throw malformed("finalSignature");
+  if (raw.operationId !== undefined && (typeof raw.operationId !== "string" || !GATEWAY_ID.test(raw.operationId))) {
+    throw malformed("operationId");
+  }
+  return {
+    ok: true,
+    status: status as GatewayRelayResponse["status"],
+    signatures,
+    ...(raw.operationId !== undefined ? { operationId: raw.operationId as string } : {}),
+    ...(raw.idempotentReplay === true ? { idempotentReplay: true } : {}),
+    ...(raw.finalSignature !== undefined ? { finalSignature: raw.finalSignature as string } : {}),
+    ...(optionalSlot(raw.slot) !== undefined ? { slot: optionalSlot(raw.slot) } : {}),
+    ...(optionalCount(raw.uploadTxCount) !== undefined ? { uploadTxCount: optionalCount(raw.uploadTxCount) } : {}),
+  };
+}
+
+function normalizeOperationStatus(raw: unknown, operationId: string): GatewayOperationStatus {
+  if (!isRecord(raw)) throw malformed("operation body is not an object");
+  const status = raw.status;
+  if (!OPERATION_STATUSES.includes(status as (typeof OPERATION_STATUSES)[number])) throw malformed("operation status");
+  if (raw.operationId !== operationId) throw malformed("operationId does not match the one requested");
+  const signatures = normalizeSignatures(raw.signatures, "signatures");
+  if (raw.finalSignature !== undefined && !isReportedSignature(raw.finalSignature)) throw malformed("finalSignature");
+  const kind = sanitizeRemoteText(raw.kind, 32) as GatewayOperationStatus["kind"];
+  const errorText = sanitizeRemoteText(raw.error, 300);
+  const ms = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : 0);
+  return {
+    ok: true,
+    operationId,
+    kind,
+    status: status as GatewayOperationStatus["status"],
+    signatures,
+    ...(raw.finalSignature !== undefined ? { finalSignature: raw.finalSignature as string } : {}),
+    ...(optionalSlot(raw.slot) !== undefined ? { slot: optionalSlot(raw.slot) } : {}),
+    ...(optionalCount(raw.uploadTxCount) !== undefined ? { uploadTxCount: optionalCount(raw.uploadTxCount) } : {}),
+    ...(errorText ? { error: errorText } : {}),
+    createdAtMs: ms(raw.createdAtMs),
+    updatedAtMs: ms(raw.updatedAtMs),
+  };
+}
+
+function normalizeInfo(raw: unknown): GatewayInfo {
+  if (!isRecord(raw)) throw malformed("info body is not an object");
+  if (raw.protocol !== "audren-gateway/v1") throw malformed("protocol is not audren-gateway/v1");
+  if (!GATEWAY_CLUSTERS.includes(raw.cluster as (typeof GATEWAY_CLUSTERS)[number])) throw malformed("cluster");
+  for (const field of ["programId", "maspPoolPda", "poolConfigPda", "feePayer"] as const) {
+    if (!isPubkeyString(raw[field])) throw malformed(`${field} is not a Solana address`);
+  }
+  for (const field of ["checkpointRingPda", "feeOwner"] as const) {
+    if (raw[field] !== undefined && raw[field] !== null && !isPubkeyString(raw[field])) {
+      throw malformed(`${field} is not a Solana address`);
+    }
+  }
+  if (typeof raw.epoch !== "number" || !Number.isSafeInteger(raw.epoch) || raw.epoch < 0 || raw.epoch > 0xffff_ffff) {
+    throw malformed("epoch");
+  }
+  if (!Array.isArray(raw.supportedMints) || raw.supportedMints.length > 4096 || !raw.supportedMints.every(isPubkeyString)) {
+    throw malformed("supportedMints");
+  }
+  return sanitizeRemoteJson(raw) as GatewayInfo;
+}
+
+function normalizeQuote(raw: unknown): GatewayQuoteResponse {
+  if (!isRecord(raw)) throw malformed("quote body is not an object");
+  if (typeof raw.quoteId !== "string" || !GATEWAY_ID.test(raw.quoteId)) throw malformed("quoteId");
+  if (typeof raw.expiresAtMs !== "number" || !Number.isFinite(raw.expiresAtMs) || raw.expiresAtMs < 0) {
+    throw malformed("expiresAtMs");
+  }
+  if (parseU64Decimal(raw.totalFeeAtomic) === null) throw malformed("totalFeeAtomic is not a u64 decimal string");
+  if (parseU64Decimal(raw.baseFeeLamports) === null) throw malformed("baseFeeLamports is not a u64 decimal string");
+  for (const field of [
+    "amortizedLedgerRentLamports",
+    "amortizedKemRentLamports",
+    "amortizedPageRentLamports",
+    "ataCreationRentLamports",
+    "quotedLamportsTotal",
+  ] as const) {
+    if (raw[field] !== undefined && parseU64Decimal(raw[field]) === null) {
+      throw malformed(`${field} is not a u64 decimal string`);
+    }
+  }
+  if (!isPubkeyString(raw.feeMint)) throw malformed("feeMint is not a Solana address");
+  const dest = raw.feeDest ?? raw.feeAta;
+  if (!isPubkeyString(dest)) throw malformed("feeDest is not a Solana address");
+  if (raw.feeAta !== undefined && !isPubkeyString(raw.feeAta)) throw malformed("feeAta is not a Solana address");
+  if (raw.tokenProgram !== undefined && !isPubkeyString(raw.tokenProgram)) throw malformed("tokenProgram");
+  if (
+    raw.mintDecimals !== undefined &&
+    (typeof raw.mintDecimals !== "number" || !Number.isInteger(raw.mintDecimals) || raw.mintDecimals < 0 || raw.mintDecimals > 18)
+  ) {
+    throw malformed("mintDecimals");
+  }
+  if (
+    raw.transferFeeBps !== undefined &&
+    (typeof raw.transferFeeBps !== "number" || !Number.isInteger(raw.transferFeeBps) || raw.transferFeeBps < 0 || raw.transferFeeBps > 10_000)
+  ) {
+    throw malformed("transferFeeBps");
+  }
+  for (const field of ["feeDestExists", "feeAtaExists"] as const) {
+    if (raw[field] !== undefined && typeof raw[field] !== "boolean") throw malformed(`${field} is not a boolean`);
+  }
+  const ledgerRent = parseU64Decimal(raw.amortizedLedgerRentLamports) ?? 0n;
+  const kemRent = parseU64Decimal(raw.amortizedKemRentLamports) ?? 0n;
+  const q = sanitizeRemoteJson(raw) as GatewayQuoteResponse;
+  return {
+    ...q,
+    ...(q.pricingSource !== undefined ? { pricingSource: sanitizeRemoteText(q.pricingSource, 32) as GatewayQuoteResponse["pricingSource"] } : {}),
+    ...(q.operation !== undefined ? { operation: sanitizeRemoteText(q.operation, 32) } : {}),
+    amortizedPageRentLamports: q.amortizedPageRentLamports ?? (ledgerRent + kemRent).toString(),
+    feeDest: dest as string,
+    feeAta: (raw.feeAta as string | undefined) ?? (dest as string),
+    feeDestExists: q.feeDestExists ?? q.feeAtaExists,
+  };
+}
+
+// =============================================================================
+// Fee ceiling
+// =============================================================================
+
+/**
+ * What a relay fee may cost before the caller has to opt in explicitly. A gateway recovers Solana
+ * transaction fees and amortised rent — a few thousand to a few million lamports — so anything far above
+ * that is a mistake or a hostile gateway, whatever the size of the payment.
+ */
+export interface GatewayFeePolicy {
+  /** Ceiling for a fee paid in SOL / WSOL (default 0.05 SOL). */
+  maxLamports: bigint;
+  /** Ceiling for a fee paid in a 6-decimal USD stablecoin, in atomic units (default 10.000000). */
+  maxUsdStableAtomic: bigint;
+  /** Ceiling for a fee paid in any other mint, in basis points of the amount moved (default 1,000 = 10%). */
+  maxShareBps: number;
+}
+
+export const DEFAULT_GATEWAY_FEE_POLICY: Readonly<GatewayFeePolicy> = Object.freeze({
+  maxLamports: 50_000_000n,
+  maxUsdStableAtomic: 10_000_000n,
+  maxShareBps: 1_000,
+});
+
+const USD_STABLE_MINTS: ReadonlySet<string> = new Set([USDC_MINT, USDC_MINT_DEVNET, USDT_MINT_MAINNET, USDS_MINT_MAINNET]);
+
+export type GatewayFeeRejection =
+  | "malformed_fee"
+  | "fee_mint_mismatch"
+  | "above_lamport_ceiling"
+  | "above_stablecoin_ceiling"
+  | "above_share_ceiling"
+  | "share_unknown";
+
+export type GatewayFeeVerdict =
+  | { ok: true; feeAtomic: bigint }
+  | {
+      ok: false;
+      code: GatewayFeeRejection;
+      /** Parsed fee, or `null` when the gateway's value was not a u64 decimal string. */
+      feeAtomic: bigint | null;
+      /** The ceiling the fee was measured against, in the fee mint's atomic units, when one applies. */
+      ceilingAtomic?: bigint;
+      reason: string;
+    };
+
+/**
+ * Judges a gateway-quoted fee against `GatewayFeePolicy` BEFORE a proof is built around it.
+ *
+ * - The fee must be denominated in the mint being moved (`SYSTEM_PROGRAM_ID` for native SOL).
+ * - SOL/WSOL and USD-stablecoin fees are held to an absolute ceiling, independent of the payment size.
+ * - A fee in any other mint has no price the client can check, so it is held to a share of
+ *   `amountAtomic`; without an amount the verdict is `share_unknown`, never a silent pass.
+ * A zero fee always passes.
+ */
+export function evaluateGatewayFee(params: {
+  quote: { totalFeeAtomic: string; feeMint: string };
+  /** Mint being moved (`WSOL_MINT` or `SYSTEM_PROGRAM_ID` with `isNativeSol` for native SOL). */
+  mint: string;
+  isNativeSol?: boolean;
+  /** Amount the user is moving, in the mint's atomic units. */
+  amountAtomic?: bigint;
+  policy?: Partial<GatewayFeePolicy>;
+}): GatewayFeeVerdict {
+  const policy: GatewayFeePolicy = { ...DEFAULT_GATEWAY_FEE_POLICY, ...(params.policy ?? {}) };
+  const feeAtomic = parseU64Decimal(params.quote.totalFeeAtomic);
+  if (feeAtomic === null) {
+    return { ok: false, code: "malformed_fee", feeAtomic: null, reason: "Gateway fee is not a valid unsigned amount." };
+  }
+  const nativeSol = Boolean(params.isNativeSol) || params.mint === SYSTEM_PROGRAM_ID;
+  const expectedFeeMint = nativeSol ? SYSTEM_PROGRAM_ID : params.mint;
+  const feeMintOk = params.quote.feeMint === expectedFeeMint || (nativeSol && params.quote.feeMint === WSOL_MINT);
+  if (!feeMintOk) {
+    return {
+      ok: false,
+      code: "fee_mint_mismatch",
+      feeAtomic,
+      reason: "Gateway quoted its fee in a different token than the one being moved.",
+    };
+  }
+  if (feeAtomic === 0n) return { ok: true, feeAtomic };
+  if (nativeSol || params.mint === WSOL_MINT) {
+    return feeAtomic <= policy.maxLamports
+      ? { ok: true, feeAtomic }
+      : {
+          ok: false,
+          code: "above_lamport_ceiling",
+          feeAtomic,
+          ceilingAtomic: policy.maxLamports,
+          reason: "Gateway fee is far above the Solana network cost of relaying a transaction.",
+        };
+  }
+  if (USD_STABLE_MINTS.has(params.mint)) {
+    return feeAtomic <= policy.maxUsdStableAtomic
+      ? { ok: true, feeAtomic }
+      : {
+          ok: false,
+          code: "above_stablecoin_ceiling",
+          feeAtomic,
+          ceilingAtomic: policy.maxUsdStableAtomic,
+          reason: "Gateway fee is far above the Solana network cost of relaying a transaction.",
+        };
+  }
+  if (params.amountAtomic === undefined || params.amountAtomic <= 0n) {
+    return {
+      ok: false,
+      code: "share_unknown",
+      feeAtomic,
+      reason:
+        "This token has no price the wallet can check, and no amount was given to measure the fee against. Pass `amountAtomic` (kept local), or `enforceFeePolicy: false` to judge the fee yourself.",
+    };
+  }
+  const ceilingAtomic = (params.amountAtomic * BigInt(policy.maxShareBps)) / 10_000n;
+  return feeAtomic <= ceilingAtomic
+    ? { ok: true, feeAtomic }
+    : {
+        ok: false,
+        code: "above_share_ceiling",
+        feeAtomic,
+        ceilingAtomic,
+        reason: `Gateway fee is more than ${policy.maxShareBps / 100}% of the amount being moved.`,
+      };
+}
+
+/** Thrown by `AudrenGatewayClient.quote` when the quoted fee breaks the fee policy. Carries the quote for an explicit override. */
+export class GatewayFeeError extends Error {
+  readonly verdict: Extract<GatewayFeeVerdict, { ok: false }>;
+  readonly quote: GatewayQuoteResponse;
+
+  constructor(verdict: Extract<GatewayFeeVerdict, { ok: false }>, quote: GatewayQuoteResponse) {
+    super(verdict.reason);
+    this.name = "GatewayFeeError";
+    this.verdict = verdict;
+    this.quote = quote;
+  }
+}
+
+// =============================================================================
+// Client
+// =============================================================================
+
+export interface AudrenGatewayClientOptions {
+  fetch?: typeof fetch;
+  apiKey?: string;
+  headers?: Record<string, string>;
+  /** Deadline for info, health, quote, witness and operation-status calls (default 15 s). */
+  timeoutMs?: number;
+  /** Deadline for `relayVault` / `relayCard`, which stage and settle a proof before answering (default 180 s). */
+  relayTimeoutMs?: number;
+}
+
+/** Body ceiling for `GET /v1/ledger/pages` (up to 100 pages per kind, base64). */
+const LEDGER_PAGES_MAX_BYTES = 16 * 1024 * 1024;
+const RELAY_DEFAULT_TIMEOUT_MS = 180_000;
+const LEDGER_PAGES_TIMEOUT_MS = 60_000;
+
 export class AudrenGatewayClient {
-  private readonly baseUrl: string;
+  /** Normalised gateway origin + path (https, or http on loopback). */
+  readonly baseUrl: string;
   private readonly fetchImpl: typeof fetch;
   private readonly headers: Record<string, string>;
+  private readonly timeoutMs: number;
+  private readonly relayTimeoutMs: number;
 
-  constructor(
-    baseUrl: string,
-    opts?: { fetch?: typeof fetch; apiKey?: string; headers?: Record<string, string> },
-  ) {
-    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  constructor(baseUrl: string, opts?: AudrenGatewayClientOptions) {
+    this.baseUrl = normalizeRemoteBaseUrl(baseUrl, "Gateway");
     this.fetchImpl = opts?.fetch ?? globalThis.fetch.bind(globalThis);
+    this.timeoutMs = opts?.timeoutMs ?? HTTP_DEFAULT_TIMEOUT_MS;
+    this.relayTimeoutMs = opts?.relayTimeoutMs ?? RELAY_DEFAULT_TIMEOUT_MS;
     this.headers = {
       "content-type": "application/json",
       ...(opts?.apiKey ? { "x-api-key": opts.apiKey } : {}),
@@ -308,38 +685,68 @@ export class AudrenGatewayClient {
     };
   }
 
-  private async req<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    const resp = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers: this.headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
-    });
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => "");
-      try {
-        const parsed = JSON.parse(txt) as { error?: string; message?: string; details?: Record<string, unknown> };
-        if (parsed?.error || parsed?.message) {
-          throw new GatewayClientError(
-            resp.status,
-            parsed.error ?? `HTTP_${resp.status}`,
-            parsed.message ?? txt,
-            parsed.details,
-          );
-        }
-      } catch (e) {
-        if (e instanceof GatewayClientError) throw e;
-      }
-      throw new GatewayClientError(resp.status, `HTTP_${resp.status}`, `Gateway ${method} ${path} failed (${resp.status}): ${txt}`);
+  private errorFrom(resp: BoundedResponse, method: string, path: string): GatewayClientError {
+    const text = decodeUtf8(resp.bytes);
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = null;
     }
-    return (await resp.json()) as T;
+    const route = path.split("?")[0];
+    if (isRecord(parsed)) {
+      const code = typeof parsed.error === "string" && GATEWAY_CODE.test(parsed.error) ? parsed.error : `HTTP_${resp.status}`;
+      const said = sanitizeRemoteText(parsed.message, 300);
+      return new GatewayClientError(
+        resp.status,
+        code,
+        said || `Gateway ${method} ${route} failed (${resp.status}).`,
+        sanitizeDetails(parsed.details),
+        said || null,
+      );
+    }
+    const snippet = sanitizeRemoteText(text, 200);
+    return new GatewayClientError(
+      resp.status,
+      `HTTP_${resp.status}`,
+      `Gateway ${method} ${route} failed (${resp.status})${snippet ? `: ${snippet}` : "."}`,
+      undefined,
+      snippet || null,
+    );
   }
 
-  info(): Promise<GatewayInfo> {
-    return this.req("GET", "/v1/info");
+  private async req(
+    method: "GET" | "POST",
+    path: string,
+    body: unknown,
+    bounds: { timeoutMs: number; maxBytes: number },
+  ): Promise<{ status: number; json: unknown }> {
+    const resp = await fetchBounded(
+      this.fetchImpl,
+      `${this.baseUrl}${path}`,
+      { method, headers: this.headers, body: body !== undefined ? JSON.stringify(body) : undefined },
+      // A gateway never needs to redirect: following one would re-send the request body to a host the user did not choose.
+      { label: `Gateway ${method} ${path.split("?")[0]}`, timeoutMs: bounds.timeoutMs, maxBytes: bounds.maxBytes, redirect: "manual" },
+    );
+    if (!resp.ok) throw this.errorFrom(resp, method, path);
+    return { status: resp.status, json: parseBoundedJson<unknown>(resp, "Gateway") };
   }
 
-  health(): Promise<GatewayHealth> {
-    return this.req("GET", "/v1/health");
+  private control(): { timeoutMs: number; maxBytes: number } {
+    return { timeoutMs: this.timeoutMs, maxBytes: HTTP_MAX_JSON_BYTES };
+  }
+
+  async info(): Promise<GatewayInfo> {
+    return normalizeInfo((await this.req("GET", "/v1/info", undefined, this.control())).json);
+  }
+
+  async health(): Promise<GatewayHealth> {
+    const raw = (await this.req("GET", "/v1/health", undefined, this.control())).json;
+    if (!isRecord(raw) || typeof raw.ok !== "boolean") throw malformed("health body");
+    const blockers = Array.isArray(raw.blockers)
+      ? raw.blockers.slice(0, 16).map((b) => sanitizeRemoteText(b, 200)).filter((b) => b.length > 0)
+      : undefined;
+    return { ...(sanitizeRemoteJson(raw) as GatewayHealth), ...(blockers ? { blockers } : {}) };
   }
 
   /**
@@ -347,7 +754,7 @@ export class AudrenGatewayClient {
    * Zero user keys or filters are ever sent; callers MUST verify returned bytes locally via
    * `AudrenLedgerState.fromGmaVerified(...)` (or `syncLedgerFromGateway`).
    */
-  ledgerPages(params?: GatewayLedgerPagesRequest): Promise<GatewayLedgerPagesResponse> {
+  async ledgerPages(params?: GatewayLedgerPagesRequest): Promise<GatewayLedgerPagesResponse> {
     const q = new URLSearchParams();
     if (params?.fromLeafPage !== undefined) q.set("fromLeafPage", String(Math.max(0, Math.trunc(params.fromLeafPage))));
     if (params?.fromNfPage !== undefined) q.set("fromNfPage", String(Math.max(0, Math.trunc(params.fromNfPage))));
@@ -356,10 +763,36 @@ export class AudrenGatewayClient {
     if (params?.snapshotNextSeq !== undefined) q.set("snapshotNextSeq", String(Math.max(0, Math.trunc(params.snapshotNextSeq))));
     if (params?.limit !== undefined) q.set("limit", String(Math.min(100, Math.max(1, Math.trunc(params.limit)))));
     const qs = q.toString();
-    return this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`);
+    const raw = (
+      await this.req("GET", `/v1/ledger/pages${qs ? `?${qs}` : ""}`, undefined, {
+        timeoutMs: Math.max(this.timeoutMs, LEDGER_PAGES_TIMEOUT_MS),
+        maxBytes: LEDGER_PAGES_MAX_BYTES,
+      })
+    ).json;
+    if (!isRecord(raw)) throw malformed("ledger pages body is not an object");
+    for (const field of ["leafPages", "nfPages", "memoPages", "ctPages"] as const) {
+      const pages = raw[field];
+      if (!Array.isArray(pages) || pages.length > 100) throw malformed(`${field} is not an array of at most 100 pages`);
+    }
+    return raw as unknown as GatewayLedgerPagesResponse;
   }
 
-  async quote(body: GatewayQuoteRequest): Promise<GatewayQuoteResponse> {
+  /**
+   * Fetches a fee quote and validates every field of it. Unless `opts.enforceFeePolicy` is `false`,
+   * a fee that breaks `GatewayFeePolicy` throws `GatewayFeeError` (which carries the quote, so a caller
+   * can show it and let the user override). A fee in a mint the client cannot price is judged against
+   * `opts.amountAtomic` (kept local) or, failing that, `body.amount`; with neither, the quote is
+   * refused with the `share_unknown` verdict.
+   */
+  async quote(
+    body: GatewayQuoteRequest,
+    opts?: {
+      enforceFeePolicy?: boolean;
+      feePolicy?: Partial<GatewayFeePolicy>;
+      /** Amount being moved, used only on this side to judge the fee. It is never sent to the gateway. */
+      amountAtomic?: bigint;
+    },
+  ): Promise<GatewayQuoteResponse> {
     const wire = {
       ...body,
       ...(body.kemCount === undefined && body.hasXwing !== undefined ? { kemCount: body.hasXwing ? 1 : 0 } : {}),
@@ -367,29 +800,46 @@ export class AudrenGatewayClient {
         ? { createEscrowAta: body.createEscrowAtas }
         : {}),
     };
-    const res = await this.req<GatewayQuoteResponse>("POST", "/v1/quote", wire);
-    const dest = res.feeDest ?? res.feeAta ?? "";
-    const ledgerRent = BigInt(res.amortizedLedgerRentLamports ?? "0");
-    const kemRent = BigInt(res.amortizedKemRentLamports ?? "0");
-    const combinedPageRent = res.amortizedPageRentLamports ?? (ledgerRent + kemRent).toString();
-    return {
-      ...res,
-      amortizedPageRentLamports: combinedPageRent,
-      feeDest: dest,
-      feeAta: res.feeAta ?? dest,
-      feeDestExists: res.feeDestExists ?? res.feeAtaExists,
-    };
+    const quote = normalizeQuote((await this.req("POST", "/v1/quote", wire, this.control())).json);
+    // A usable quote is valid for at least a few seconds (a proof still has to be built) and at most a day.
+    const remainingMs = quote.expiresAtMs - Date.now();
+    if (remainingMs < MIN_QUOTE_VALIDITY_MS) throw malformed("quote is expired or about to expire");
+    if (remainingMs > MAX_QUOTE_VALIDITY_MS) throw malformed("quote expiry is implausibly far in the future");
+    if (opts?.enforceFeePolicy !== false) {
+      const verdict = evaluateGatewayFee({
+        quote,
+        mint: body.mint,
+        isNativeSol: body.isNativeSol,
+        amountAtomic:
+          opts?.amountAtomic ?? (body.amount !== undefined ? (parseU64Decimal(body.amount) ?? undefined) : undefined),
+        policy: opts?.feePolicy,
+      });
+      if (!verdict.ok) throw new GatewayFeeError(verdict, quote);
+    }
+    return quote;
   }
 
-  witness(nf0Hex: string, nf1Hex?: string): Promise<GatewayWitnessResponse> {
-    return this.req("POST", "/v1/witness", { nf0Hex, ...(nf1Hex ? { nf1Hex } : {}) });
+  /**
+   * Asks the gateway for IMT non-membership witnesses. This reveals the exact nullifiers of the notes
+   * about to be spent to the gateway; prefer witnesses built locally from a ledger synced over RPC.
+   */
+  async witness(nf0Hex: string, nf1Hex?: string): Promise<GatewayWitnessResponse> {
+    const raw = (await this.req("POST", "/v1/witness", { nf0Hex, ...(nf1Hex ? { nf1Hex } : {}) }, this.control())).json;
+    if (!isRecord(raw) || typeof raw.witness0Base64 !== "string") throw malformed("witness body");
+    return raw as unknown as GatewayWitnessResponse;
   }
 
-  relayVault(body: GatewayRelayVaultRequest): Promise<GatewayRelayResponse> {
-    return this.req("POST", "/v1/relay/vault", body);
+  private relayBounds(): { timeoutMs: number; maxBytes: number } {
+    return { timeoutMs: this.relayTimeoutMs, maxBytes: HTTP_MAX_JSON_BYTES };
   }
 
-  relayCard(body: GatewayRelayCardRequest): Promise<GatewayRelayResponse> {
+  /** Relays a Vault settlement. The returned status is gateway-reported — see `GatewayRelayResponse`. */
+  async relayVault(body: GatewayRelayVaultRequest): Promise<GatewayRelayResponse> {
+    return normalizeRelayResponse((await this.req("POST", "/v1/relay/vault", body, this.relayBounds())).json);
+  }
+
+  /** Relays a Spending Card transaction. The returned status is gateway-reported — see `GatewayRelayResponse`. */
+  async relayCard(body: GatewayRelayCardRequest): Promise<GatewayRelayResponse> {
     const raw = body as {
       serializedTxBase64?: unknown;
       instructionBase64?: unknown;
@@ -406,25 +856,23 @@ export class AudrenGatewayClient {
     if (hasIx && (!Array.isArray(raw.accounts) || raw.accounts.length === 0)) {
       throw new RangeError("relayCard with instructionBase64 requires a non-empty accounts[] list.");
     }
-    return this.req("POST", "/v1/relay/card", body);
+    return normalizeRelayResponse((await this.req("POST", "/v1/relay/card", body, this.relayBounds())).json);
   }
 
   async getOperation(operationId: string): Promise<GatewayOperationStatus | null> {
-    const resp = await this.fetchImpl(
-      `${this.baseUrl}/v1/operations/${encodeURIComponent(operationId)}`,
-      { method: "GET", headers: this.headers },
-    );
-    if (resp.status === 404) return null;
-    if (!resp.ok) {
-      const txt = await resp.text().catch(() => "");
-      throw new GatewayClientError(resp.status, `HTTP_${resp.status}`, `Gateway GET /v1/operations/${operationId} failed (${resp.status}): ${txt}`);
+    try {
+      const res = await this.req("GET", `/v1/operations/${encodeURIComponent(operationId)}`, undefined, this.control());
+      return normalizeOperationStatus(res.json, operationId);
+    } catch (e) {
+      if (e instanceof GatewayClientError && e.status === 404) return null;
+      throw e;
     }
-    return (await resp.json()) as GatewayOperationStatus;
   }
 
   /**
-   * Poll `/v1/operations/:id` until the relayed operation reaches a terminal state (`confirmed` or `failed`)
-   * or `timeoutMs` elapses. Returns the latest observed status without ever mislabeling `submitted`/`in_progress` as confirmed.
+   * Polls `/v1/operations/:id` until the GATEWAY reports a terminal state (`confirmed` or `failed`) or
+   * `timeoutMs` elapses, and returns the latest report. The report is unverified: neither state is
+   * proof of what happened on Solana. Confirm settlement from chain state read through your own RPC.
    */
   async waitForOperation(
     operationId: string,

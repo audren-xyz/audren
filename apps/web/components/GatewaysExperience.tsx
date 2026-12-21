@@ -19,7 +19,6 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  AudrenGatewayClient,
   base58Decode,
   formatTokenAmount,
   generateEd25519Signer,
@@ -34,6 +33,8 @@ import {
 } from "@audren-xyz/sdk";
 import { SiteHeader } from "@/components/SiteHeader";
 import { SiteFooter } from "@/components/SiteFooter";
+import { WalletGateway, gatewayAmount } from "@/lib/gateway-fee";
+import { checkGatewayUrl, explainOperationError, gatewayReported } from "@/lib/gateway-url";
 import { AUDREN } from "@/lib/protocol";
 import s from "./SubpageShell.module.css";
 
@@ -109,17 +110,6 @@ export function GatewaysExperience() {
   function isValidBase58Pubkey(raw: string): boolean {
     try {
       return base58Decode(raw.trim()).length === 32;
-    } catch {
-      return false;
-    }
-  }
-
-  function isValidGatewayUrl(raw: string): boolean {
-    try {
-      const u = new URL(raw);
-      if (u.protocol === "https:") return Boolean(u.hostname);
-      if (u.protocol === "http:") return u.hostname === "localhost" || u.hostname === "127.0.0.1";
-      return false;
     } catch {
       return false;
     }
@@ -325,18 +315,16 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
 
   async function runLiveProbe(targetUrl?: string) {
     const seq = ++probeSeqRef.current;
-    const raw = (targetUrl ?? testUrl).trim().replace(/\/+$/, "");
-    if (!isValidGatewayUrl(raw)) {
+    const checked = checkGatewayUrl(targetUrl ?? testUrl);
+    if (!checked.ok) {
       setProbing(false);
-      setProbeError({
-        kind: "validation",
-        message: "Enter a valid https:// gateway URL (or http://localhost / http://127.0.0.1 for local testing).",
-      });
+      setProbeError({ kind: "validation", message: checked.reason });
       setProbeChecks(null);
       setProbeInfo(null);
       setProbedUrl(null);
       return;
     }
+    const raw = checked.baseUrl;
     setProbing(true);
     setProbeError(null);
     setProbeChecks(null);
@@ -344,20 +332,22 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
     setProbedUrl(raw);
     const results: ProbeCheck[] = [];
     try {
-      const client = new AudrenGatewayClient(raw);
+      const client = new WalletGateway(raw);
       const info: GatewayInfo = await client.info();
       if (seq !== probeSeqRef.current) return;
       setProbeInfo(info);
       results.push({
         label: "Protocol & direct Solana RPC sync",
         ok: info.protocol === "audren-gateway/v1" && info.zeroIndexerGma === true,
-        detail: `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
-        fix: "Deploy from audren-xyz/gateway (v1.10.3+).",
+        detail: gatewayReported(
+          `${info.protocol} · ${info.cluster} · epoch ${info.epoch} · mintPolicy=${info.mintPolicy ?? "allowlist"} · pricing=${info.pricingMode ?? "cost-recovery"}`,
+        ),
+        fix: "Deploy from audren-xyz/gateway (v1.11.0+).",
       });
       results.push({
         label: "Audren Program ID match",
         ok: info.programId === AUDREN.programId,
-        detail: info.programId === AUDREN.programId ? `Matches ${shortMintLabel(info.programId)}` : `Found ${info.programId}`,
+        detail: info.programId === AUDREN.programId ? `Matches ${shortMintLabel(info.programId)}` : gatewayReported(`program ${info.programId}`),
         fix: `Remove custom PROGRAM_ID override or set it to ${AUDREN.programId}.`,
       });
       try {
@@ -371,9 +361,11 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         results.push({
           label: "Operator signer, balance & zero-lockup relay",
           ok: Boolean(isReady),
-          detail: isReady
-            ? `Ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · checkpoints=${health.checkpointSeqs?.length ?? 0})`
-            : (health.blockers?.join(" ") || `Relay mode is ${info.relayMode ?? "passthrough"}`),
+          detail: gatewayReported(
+            isReady
+              ? `ready to relay (${info.relayMode ?? "operator-signed"} · ${balSol} · nextSeq=${health.nextSeq} · auto-ATA=${info.autoCreateAtas !== false ? "on" : "off"} · checkpoints=${health.checkpointSeqs?.length ?? 0})`
+              : health.blockers?.join(" ") || `relay mode is ${info.relayMode ?? "passthrough"}`,
+          ),
           fix: `Attach RELAYER_SECRET_KEY via wrangler secret put and fund at least ${suggestedStartSol} SOL.`,
         });
       } catch (healthErr) {
@@ -381,7 +373,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         results.push({
           label: "Operator signer, balance & zero-lockup relay",
           ok: false,
-          detail: healthErr instanceof Error ? healthErr.message : String(healthErr),
+          detail: explainOperationError(healthErr),
           fix: "Check /v1/health and ensure SOLANA_RPC_URL is reachable from the Worker.",
         });
       }
@@ -397,7 +389,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
       try {
         const q: GatewayQuoteResponse = await client.quote({ operation: "spend", mint: quoteMint, hasXwing: false, hasCompactMemo: true });
         if (seq !== probeSeqRef.current) return;
-        const qFeeAtomic = BigInt(q.totalFeeAtomic ?? "0");
+        const qFeeAtomic = gatewayAmount(q.totalFeeAtomic);
         const isSponsoredQuote = qFeeAtomic === 0n;
         const catalogEntry = catalogMints.find((t) => t.mint === quoteMint);
         const quoteDecimals =
@@ -430,7 +422,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
           ok: Boolean(q.quoteId && (isSponsoredQuote || q.feeDest)),
           detail: isSponsoredQuote
             ? `Quoted ${formattedQuote} (sponsored)`
-            : `Quoted ${formattedQuote} (${q.pricingSource ?? "live"}) · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""}`,
+            : `Quoted ${formattedQuote} · feeDest ${shortMintLabel(q.feeDest)}${q.feeDestExists === false ? " (auto-creates on first tx)" : ""} · ${gatewayReported(`pricing source ${q.pricingSource ?? "not stated"}`)}`,
           fix: "Verify SOLANA_RPC_URL and Jupiter price feed (or SOL_PRICE_USD) are reachable.",
         });
       } catch (quoteErr) {
@@ -438,7 +430,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
         results.push({
           label: "Multi-asset quote, price oracle & automatic fee ATA",
           ok: false,
-          detail: quoteErr instanceof Error ? quoteErr.message : String(quoteErr),
+          detail: explainOperationError(quoteErr),
           fix: "Check PRICE_ORACLE / SOL_PRICE_USD / SOLANA_RPC_URL configuration on the gateway.",
         });
       }
@@ -447,7 +439,7 @@ npx @audren-xyz/gateway-conformance https://<your-worker>.workers.dev --require-
     } catch (err) {
       if (seq !== probeSeqRef.current) return;
       if (results.length > 0) setProbeChecks(results);
-      setProbeError({ kind: "network", message: err instanceof Error ? err.message : String(err) });
+      setProbeError({ kind: "network", message: explainOperationError(err) });
     } finally {
       if (seq === probeSeqRef.current) setProbing(false);
     }

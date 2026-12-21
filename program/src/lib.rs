@@ -162,7 +162,7 @@ pub fn process_instruction(
 }
 
 // =============================================================================
-// 0x01 InitMaspEpoch (H-3 AUTHORITY-GATED: ProgramData upgrade_authority for epoch 0,
+// 0x01 InitMaspEpoch (AUTHORITY-GATED: ProgramData upgrade_authority for epoch 0,
 //   prev PoolConfig.authority for epoch > 0; creates `MaspPool` + Dual-Ring `RootHistory`
 //   + Active-Peaks `CheckpointRing` + `PoolConfig`):
 //   data: [disc(1), epoch(4), pool_bump(1), hist_bump(1), ckpt_bump(1), cfg_bump(1),
@@ -196,7 +196,7 @@ fn ix_init_masp_epoch(program_id: &Address, accounts: &mut [AccountView], data: 
         return Err(ProgramError::Custom(ERR_BAD_IX));
     }
 
-    // H-3 FIX: Prevent permissionless epoch-0 / epoch-N authority squatting!
+    // Prevent permissionless epoch-0 / epoch-N authority squatting!
     if epoch == 0 {
         let bpf_id = Address::new_from_array(BPF_LOADER_UPGRADEABLE_ID);
         if !accounts[6].owned_by(&bpf_id) {
@@ -952,7 +952,7 @@ fn ix_close_proof_buf(program_id: &Address, accounts: &mut [AccountView], data: 
 // 0x10 AdminControl (Emergency Pause + Selective Timelock + 2-Step Authority Transfer):
 //   accounts: [signer, pool_config (wr), (asset_vault (wr) for execute sub=4)]
 //   data:
-//     action=0 (Instant Pause ONLY; M-1: guardian capped at PAUSE_SOFT, authority can PAUSE_HARD):
+//     action=0 (Instant Pause ONLY; guardian capped at PAUSE_SOFT, authority can PAUSE_HARD):
 //       [0x10, 0, epoch(4), new_paused(1)] = 7 B
 //     action=1 (Schedule Timelock, authority ONLY):
 //       [0x10, 1, epoch(4), action_hash(32)] = 38 B
@@ -966,7 +966,7 @@ fn ix_close_proof_buf(program_id: &Address, accounts: &mut [AccountView], data: 
 //                         win_slots(8), vault_tvl_cap(8), deposit_attester(32)] (105 B) + accounts[2]=vault
 //     action=3 (Accept Authority, pending_authority ONLY):
 //       [0x10, 3, epoch(4)] = 6 B
-//     action=4 (Cancel Pending Timelock, M-1: authority ONLY!):
+//     action=4 (Cancel Pending Timelock, authority ONLY!):
 //       [0x10, 4, epoch(4)] = 6 B
 // =============================================================================
 #[inline(never)]
@@ -987,7 +987,7 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
     match action {
         0 => {
             // Instant emergency pause ONLY (never loosens!)
-            // M-1 FIX: Guardian is capped at `PAUSE_SOFT` (cannot HardPause/freeze exits!).
+            // Guardian is capped at `PAUSE_SOFT` (cannot HardPause/freeze exits!).
             if data.len() != 7 || (!is_auth && !is_guard) {
                 return Err(ProgramError::Custom(if !is_auth && !is_guard { ERR_UNAUTHORIZED } else { ERR_BAD_IX }));
             }
@@ -1146,7 +1146,7 @@ fn ix_admin_control(program_id: &Address, accounts: &mut [AccountView], data: &[
             Ok(())
         }
         4 => {
-            // M-1 FIX: Cancel pending timelock is strictly `authority` ONLY (guardian CANNOT block unpause/rotation!)
+            // Cancel pending timelock is strictly `authority` ONLY (guardian CANNOT block unpause/rotation!)
             if data.len() != 6 || !is_auth {
                 return Err(ProgramError::Custom(if !is_auth { ERR_UNAUTHORIZED } else { ERR_BAD_IX }));
             }

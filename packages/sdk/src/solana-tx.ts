@@ -19,13 +19,24 @@ import {
   WSOL_MINT,
 } from "./constants.js";
 import {
+  HTTP_MAX_JSON_BYTES,
+  HttpBoundsError,
+  decodeUtf8,
+  fetchBounded,
+  parseBoundedJson,
+  sanitizeRemoteText,
+} from "./http.js";
+import {
+  assetVaultPda,
   associatedTokenAddress,
   base58Decode,
   base58Encode,
   bytesEqual,
   concatBytes,
   createProgramAddress,
+  deriveAssetId,
   findProgramAddress,
+  isTxSignature,
   pubkeyBytes,
   sha256Slices,
   utf8,
@@ -35,6 +46,7 @@ import {
   lookupWellKnownToken,
   parseMetaplexMetadataAccount,
   parseMintAccountData,
+  resolveTokenLabel,
   shortMintLabel,
   type ParsedMintInfo,
   type TokenDescriptor,
@@ -1097,31 +1109,215 @@ export function bytesToBase64(b: Uint8Array): string {
   return btoa(s);
 }
 
-export function base64ToBytes(s: string): Uint8Array {
-  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+/** Largest account a Solana validator will store (`MAX_PERMITTED_DATA_LENGTH`). */
+export const SOLANA_MAX_ACCOUNT_BYTES = 10 * 1024 * 1024;
+
+/**
+ * Decodes standard base64 from an untrusted source. The encoded length is checked against
+ * `maxDecodedBytes` BEFORE any allocation, so an oversized payload costs nothing to reject.
+ */
+export function base64ToBytes(s: string, maxDecodedBytes: number = SOLANA_MAX_ACCOUNT_BYTES): Uint8Array {
+  if (typeof s !== "string") throw new TypeError("base64 payload must be a string");
+  if (s.length > Math.ceil(maxDecodedBytes / 3) * 4) {
+    throw new RangeError(`base64 payload exceeds ${maxDecodedBytes} decoded bytes`);
+  }
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
+
+/** A Solana RPC endpoint answered with an HTTP error status. `retryAfterMs` is set when it said when to come back. */
+export class SolanaRpcHttpError extends Error {
+  readonly status: number;
+  readonly retryAfterMs?: number;
+
+  constructor(status: number, message: string, retryAfterMs?: number) {
+    super(message);
+    this.name = "SolanaRpcHttpError";
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+/** Longest byte prefix a discovery scan is narrowed to before giving up. */
+const SCAN_RANGE_MAX_PREFIX_BYTES = 4;
+/** Pause between range requests: 120 a minute, leaving room under a typical per-minute RPC rate limit for everything else. */
+const SCAN_RANGE_DELAY_MS = 500;
+/** How often one range is asked again after the RPC said "too many requests", and the longest single wait. */
+const SCAN_RANGE_MAX_RETRIES = 5;
+const SCAN_RANGE_MAX_WAIT_MS = 30_000;
+/** The same for any single RPC call. */
+const RPC_RATE_LIMIT_RETRIES = 3;
+const RPC_RATE_LIMIT_MAX_WAIT_MS = 15_000;
+/** Most signatures asked about in one `getSignatureStatuses` request. */
+const SIGNATURE_STATUS_BATCH = 64;
+
+/** Range walks run one at a time: two at once would compete for the same per-minute allowance. */
+let scanRangeQueue: Promise<unknown> = Promise.resolve();
+/** Scans (per `memo` object and offset) already known not to fit in one answer. */
+const scansNeedingRanges = new WeakMap<object, Set<number>>();
+
+const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Runs a pool-wide `getProgramAccounts` scan that keeps working when the full answer no longer fits
+ * under the response ceiling or the deadline: the scan is repeated as 256 ranges, one per leading
+ * byte of a hash-distributed field at `prefixOffset`, and a range that is still too large is split one
+ * byte deeper (up to four bytes). The ranges are always all 256 values in order, so the requests never
+ * depend on what a wallet owns. Results are merged by `key`.
+ *
+ * A range answered with "too many requests" is asked again after the wait the RPC named. Pass the RPC
+ * client as `memo` to skip the single-answer attempt once it is known not to fit.
+ */
+export async function scanProgramAccountsInRanges<T>(
+  scan: (range?: { memcmp: { offset: number; bytes: string } }) => Promise<T[]>,
+  opts: { prefixOffset: number; key: (item: T) => string; delayMs?: number; memo?: object },
+): Promise<T[]> {
+  const doesNotFit = (err: unknown): boolean => err instanceof HttpBoundsError && (err.reason === "too_large" || err.reason === "timeout");
+  const known = opts.memo ? scansNeedingRanges.get(opts.memo) : undefined;
+  if (!known?.has(opts.prefixOffset)) {
+    try {
+      return await scan();
+    } catch (err) {
+      if (!doesNotFit(err)) throw err;
+    }
+    if (opts.memo) scansNeedingRanges.set(opts.memo, (known ?? new Set<number>()).add(opts.prefixOffset));
+  }
+  const delayMs = opts.delayMs ?? SCAN_RANGE_DELAY_MS;
+  const merged = new Map<string, T>();
+  const scanRange = async (bytes: Uint8Array): Promise<T[]> => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await scan({ memcmp: { offset: opts.prefixOffset, bytes: base58Encode(bytes) } });
+      } catch (err) {
+        if (!(err instanceof SolanaRpcHttpError) || err.status !== 429 || attempt >= SCAN_RANGE_MAX_RETRIES) throw err;
+        await pause(Math.min(err.retryAfterMs ?? 2_000, SCAN_RANGE_MAX_WAIT_MS));
+      }
+    }
+  };
+  const walk = async (prefix: number[]): Promise<void> => {
+    for (let b = 0; b < 256; b++) {
+      const bytes = Uint8Array.from([...prefix, b]);
+      if (delayMs > 0) await pause(delayMs);
+      try {
+        for (const item of await scanRange(bytes)) merged.set(opts.key(item), item);
+      } catch (err) {
+        if (!doesNotFit(err) || bytes.length >= SCAN_RANGE_MAX_PREFIX_BYTES) throw err;
+        await walk(Array.from(bytes));
+      }
+    }
+  };
+  const run = scanRangeQueue.then(() => walk([]));
+  scanRangeQueue = run.catch(() => undefined);
+  await run;
+  return Array.from(merged.values());
+}
+
+/** JSON-RPC methods whose result is a few scalars; everything else may carry account data. */
+const SCALAR_RPC_METHODS: ReadonlySet<string> = new Set([
+  "getLatestBlockhash",
+  "getSlot",
+  "getBlockHeight",
+  "getEpochInfo",
+  "getBalance",
+  "getMinimumBalanceForRentExemption",
+  "sendTransaction",
+  "getSignatureStatuses",
+  "getGenesisHash",
+  "getHealth",
+  "getVersion",
+  "getFeeForMessage",
+  "isBlockhashValid",
+]);
+
+export interface SolanaRpcClientOptions {
+  fetch?: typeof fetch;
+  /** One deadline per RPC call covering headers and body (default 20 s). */
+  timeoutMs?: number;
+  /**
+   * Ceiling on the body of account-carrying calls (default 24 MiB: one maximum-size Solana account
+   * in base64 plus framing). Scalar calls are always capped at 256 KiB.
+   */
+  maxAccountResponseBytes?: number;
+}
+
+export const RPC_DEFAULT_TIMEOUT_MS = 20_000;
+export const RPC_DEFAULT_MAX_ACCOUNT_RESPONSE_BYTES = 24 * 1024 * 1024;
 
 export class SolanaRpcClient {
   private readonly rpcUrl: string;
   private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly maxAccountResponseBytes: number;
 
-  constructor(rpcUrl: string, fetchImpl?: typeof fetch) {
+  constructor(rpcUrl: string, opts?: typeof fetch | SolanaRpcClientOptions) {
+    const o: SolanaRpcClientOptions = typeof opts === "function" ? { fetch: opts } : (opts ?? {});
     this.rpcUrl = rpcUrl;
-    this.fetchImpl = fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.fetchImpl = o.fetch ?? globalThis.fetch.bind(globalThis);
+    this.timeoutMs = o.timeoutMs ?? RPC_DEFAULT_TIMEOUT_MS;
+    this.maxAccountResponseBytes = o.maxAccountResponseBytes ?? RPC_DEFAULT_MAX_ACCOUNT_RESPONSE_BYTES;
   }
 
+  /**
+   * One JSON-RPC call under a deadline and a body ceiling. The RPC endpoint is untrusted input:
+   * an oversized or never-ending answer is an `HttpBoundsError`, and RPC-supplied error text is
+   * sanitised and truncated before it reaches the thrown message.
+   */
   async call<T>(method: string, params: unknown[]): Promise<T> {
-    const resp = await this.fetchImpl(this.rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
-    });
-    if (!resp.ok) {
-      throw new Error(`Solana RPC ${method} HTTP ${resp.status}: ${await resp.text().catch(() => "")}`);
+    // "Too many requests" is the endpoint asking for a pause, not a failure: wait as long as it said
+    // (bounded) and ask again, a limited number of times. Nothing was processed, so repeating is safe.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.callOnce<T>(method, params);
+      } catch (err) {
+        if (!(err instanceof SolanaRpcHttpError) || err.status !== 429 || attempt >= RPC_RATE_LIMIT_RETRIES) throw err;
+        await pause(Math.min(err.retryAfterMs ?? 1_000, RPC_RATE_LIMIT_MAX_WAIT_MS));
+      }
     }
-    const j = (await resp.json()) as { result?: T; error?: { code?: number; message?: string; data?: unknown } };
+  }
+
+  private async callOnce<T>(method: string, params: unknown[]): Promise<T> {
+    const resp = await fetchBounded(
+      this.fetchImpl,
+      this.rpcUrl,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      },
+      {
+        label: `Solana RPC ${method}`,
+        timeoutMs: this.timeoutMs,
+        maxBytes: SCALAR_RPC_METHODS.has(method) ? HTTP_MAX_JSON_BYTES : this.maxAccountResponseBytes,
+        redirect: "manual",
+      },
+    );
+    if (!resp.ok) {
+      const text = sanitizeRemoteText(decodeUtf8(resp.bytes), 200);
+      // A proxy in front of the RPC reports an answer above ITS ceiling with this code; it means the same as ours.
+      // (A bare 413 is not enough: it is also the status for a request body that is too large.)
+      if (/"RESPONSE_TOO_LARGE"/.test(text)) {
+        throw new HttpBoundsError("too_large", `Solana RPC ${method} answer is larger than the endpoint will relay`);
+      }
+      const retryAfter = resp.headers.get("retry-after");
+      const retryAfterSec = retryAfter !== null && /^\d{1,6}$/.test(retryAfter.trim()) ? Number(retryAfter.trim()) : undefined;
+      throw new SolanaRpcHttpError(
+        resp.status,
+        `Solana RPC ${method} HTTP ${resp.status}: ${text}`,
+        retryAfterSec !== undefined ? retryAfterSec * 1000 : undefined,
+      );
+    }
+    const j = parseBoundedJson<{ result?: T; error?: { code?: unknown; message?: unknown } } | null>(
+      resp,
+      `Solana RPC ${method}`,
+    );
+    if (j === null || typeof j !== "object" || Array.isArray(j)) {
+      throw new Error(`Solana RPC ${method} returned a malformed JSON-RPC envelope`);
+    }
     if (j.error) {
-      throw new Error(`Solana RPC ${method} error (${j.error.code ?? "?"}): ${j.error.message ?? JSON.stringify(j.error)}`);
+      const code = typeof j.error.code === "number" && Number.isInteger(j.error.code) ? String(j.error.code) : "?";
+      throw new Error(`Solana RPC ${method} error (${code}): ${sanitizeRemoteText(j.error.message, 300) || "unspecified"}`);
     }
     return j.result as T;
   }
@@ -1147,8 +1343,15 @@ export class SolanaRpcClient {
 
   async getEpochInfo(
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
-  ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number }> {
-    return this.call<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number }>("getEpochInfo", [{ commitment }]);
+  ): Promise<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number; blockHeight: number }> {
+    const info = await this.call<{ epoch: number; slotIndex: number; slotsInEpoch: number; absoluteSlot: number; blockHeight: number }>(
+      "getEpochInfo",
+      [{ commitment }],
+    );
+    for (const field of ["epoch", "slotIndex", "slotsInEpoch", "absoluteSlot", "blockHeight"] as const) {
+      if (!Number.isSafeInteger(info?.[field]) || info[field] < 0) throw new Error(`Solana RPC getEpochInfo returned a malformed ${field}`);
+    }
+    return info;
   }
 
   async getBalance(pubkey: string, commitment: "processed" | "confirmed" | "finalized" = "confirmed"): Promise<bigint> {
@@ -1190,17 +1393,46 @@ export class SolanaRpcClient {
     pubkeys: string[],
     commitment: "processed" | "confirmed" | "finalized" = "confirmed",
   ): Promise<Array<RichAccountInfo | null>> {
+    return (await this.getMultipleAccountsWithContext(pubkeys, commitment)).accounts;
+  }
+
+  /**
+   * `getMultipleAccounts` plus the slot the answer describes. `slot` is the LOWEST context slot of
+   * the batches read, so "this account did not hold X as of `slot`" is a statement the same RPC
+   * answer backs (a separate `getSlot` may be served by a node that is further ahead).
+   * `minContextSlot` makes the RPC refuse to answer from a node that has not reached that slot.
+   */
+  async getMultipleAccountsWithContext(
+    pubkeys: string[],
+    commitment: "processed" | "confirmed" | "finalized" = "confirmed",
+    opts?: { minContextSlot?: number },
+  ): Promise<{ slot: number; accounts: Array<RichAccountInfo | null> }> {
     const out: Array<RichAccountInfo | null> = [];
+    const config: Record<string, unknown> = { encoding: "base64", commitment };
+    if (opts?.minContextSlot !== undefined) {
+      if (!Number.isSafeInteger(opts.minContextSlot) || opts.minContextSlot < 0) throw new RangeError("minContextSlot must be a non-negative integer");
+      config.minContextSlot = opts.minContextSlot;
+    }
+    let slot = Number.MAX_SAFE_INTEGER;
     for (let i = 0; i < pubkeys.length; i += 100) {
       const batch = pubkeys.slice(i, i + 100);
       const r = await this.call<{
+        context?: { slot?: unknown };
         value: Array<{ lamports: number; owner: string; executable: boolean; data: [string, string] } | null>;
-      }>("getMultipleAccounts", [batch, { encoding: "base64", commitment }]);
+      }>("getMultipleAccounts", [batch, config]);
       if (!r?.value || r.value.length !== batch.length) {
         throw new Error(
           `Solana RPC getMultipleAccounts returned ${r?.value?.length ?? 0} entries for ${batch.length} requested keys`,
         );
       }
+      const ctxSlot = r.context?.slot;
+      if (typeof ctxSlot !== "number" || !Number.isSafeInteger(ctxSlot) || ctxSlot < 0) {
+        throw new Error("Solana RPC getMultipleAccounts returned no context slot");
+      }
+      if (opts?.minContextSlot !== undefined && ctxSlot < opts.minContextSlot) {
+        throw new Error("Solana RPC getMultipleAccounts answered from before the requested minContextSlot");
+      }
+      slot = Math.min(slot, ctxSlot);
       for (const acc of r.value) {
         out.push(
           acc
@@ -1214,7 +1446,7 @@ export class SolanaRpcClient {
         );
       }
     }
-    return out;
+    return { slot: pubkeys.length === 0 ? 0 : slot, accounts: out };
   }
 
   /** Generic `getProgramAccounts` query returning raw `base64`-decoded account data + lamports + owner. */
@@ -1320,8 +1552,14 @@ export class SolanaRpcClient {
       parsed = parseMintAccountData(mint, mintAcc.owner, mintAcc.data, retryEpoch);
     }
     const metaplex = accs[1] ? parseMetaplexMetadataAccount(accs[1].data) : null;
-    const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? metaplex?.symbol ?? shortMintLabel(mint);
-    const name = wk?.name ?? parsed.embeddedName ?? metaplex?.name ?? `Token ${shortMintLabel(mint)}`;
+    const { symbol, name } = resolveTokenLabel({
+      mint,
+      cluster,
+      embeddedSymbol: parsed.embeddedSymbol,
+      embeddedName: parsed.embeddedName,
+      metaplexSymbol: metaplex?.symbol,
+      metaplexName: metaplex?.name,
+    });
     return {
       mint,
       symbol,
@@ -1416,8 +1654,14 @@ export class SolanaRpcClient {
         }
       }
       const mp = metaplexByMint.get(mint);
-      const symbol = wk?.symbol ?? parsed.embeddedSymbol ?? mp?.symbol ?? shortMintLabel(mint);
-      const name = wk?.name ?? parsed.embeddedName ?? mp?.name ?? `Token ${shortMintLabel(mint)}`;
+      const { symbol, name } = resolveTokenLabel({
+        mint,
+        cluster,
+        embeddedSymbol: parsed.embeddedSymbol,
+        embeddedName: parsed.embeddedName,
+        metaplexSymbol: mp?.symbol,
+        metaplexName: mp?.name,
+      });
       mintDescriptors.set(mint, {
         mint,
         symbol,
@@ -1448,12 +1692,15 @@ export class SolanaRpcClient {
           mint: raw.mint,
           symbol: shortMintLabel(raw.mint),
           name: `Token ${shortMintLabel(raw.mint)}`,
-          decimals: 6,
+          // The mint account could not be read, so its decimals are unknown: nothing is guessed, the
+          // amount stays in atomic units and the token is not offered for use.
+          decimals: 0,
           tokenProgram: raw.tokenProgram,
           verified: false,
           isToken2022: raw.tokenProgram === TOKEN_2022_PROGRAM_ID,
           shortMint: shortMintLabel(raw.mint),
-          isCardSupported: raw.tokenProgram === SPL_TOKEN_PROGRAM_ID,
+          unsupportedReason: `Mint ${shortMintLabel(raw.mint)} could not be read from the RPC; its decimals are unknown.`,
+          isCardSupported: false,
         };
         const canonical = associatedTokenAddress(owner, raw.mint, raw.tokenProgram).address;
         const frozenReason = raw.state === "frozen" ? "This token account is frozen and cannot transfer." : undefined;
@@ -1488,33 +1735,43 @@ export class SolanaRpcClient {
     extraMints: readonly string[] = [],
     epoch = 0,
   ): Promise<{ mints: string[]; poolAccounts: DiscoveredPoolMint[]; classicSplMints: string[] }> {
-    const r = await this.call<Array<{ pubkey: string; account: { owner: string; data: [string, string] } }>>(
-      "getProgramAccounts",
-      [
-        programId,
-        {
-          encoding: "base64",
-          commitment: "confirmed",
-          filters: [
-            { dataSize: ASSET_VAULT_SIZE },
-            { memcmp: { offset: 0, bytes: base58Encode(utf8("AUDRVLT1")) } },
-          ],
-        },
-      ],
+    type VaultRow = { pubkey: string; account: { owner: string; data: [string, string] } };
+    // Offset 32 is the vault's mint: one byte of it splits the vaults evenly.
+    const r = await scanProgramAccountsInRanges<VaultRow>(
+      async (range) => {
+        const rows = await this.call<VaultRow[]>("getProgramAccounts", [
+          programId,
+          {
+            encoding: "base64",
+            commitment: "confirmed",
+            filters: [
+              { dataSize: ASSET_VAULT_SIZE },
+              { memcmp: { offset: 0, bytes: base58Encode(utf8("AUDRVLT1")) } },
+              ...(range ? [range] : []),
+            ],
+          },
+        ]);
+        if (!Array.isArray(rows)) throw new Error("Solana RPC getProgramAccounts returned a malformed result");
+        return rows.filter((row) => typeof row?.pubkey === "string");
+      },
+      { prefixOffset: 32, key: (row) => row.pubkey, memo: this },
     );
 
     const poolAccounts: DiscoveredPoolMint[] = [];
     const seen = new Set<string>([WSOL_MINT]);
     const classicSplSet = new Set<string>([WSOL_MINT]);
 
-    for (const item of r ?? []) {
-      const raw = base64ToBytes(item.account.data[0]);
+    for (const item of Array.isArray(r) ? r : []) {
+      // An RPC can return any bytes: keep only accounts the program owns, at the vault PDA of the mint they name.
+      if (item?.account?.owner !== programId || !Array.isArray(item.account.data)) continue;
+      const raw = base64ToBytes(item.account.data[0], ASSET_VAULT_SIZE);
       if (raw.length !== ASSET_VAULT_SIZE) continue;
       const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
       if (dv.getUint32(8, true) !== epoch) continue;
       const assetKind = raw[20];
       if (assetKind === 0) continue; // Native SOL already covered
       const mint = base58Encode(raw.subarray(32, 64));
+      if (item.pubkey !== assetVaultPda(programId, epoch, deriveAssetId(mint)).address) continue;
       const tokenProgram = base58Encode(raw.subarray(64, 96));
       const vaultAta = base58Encode(raw.subarray(96, 128));
       poolAccounts.push({ mint, tokenProgram, vaultAta, vaultBalance: 0n });
@@ -1539,9 +1796,29 @@ export class SolanaRpcClient {
 
   async sendRawTransaction(
     wireBytes: Uint8Array,
-    opts?: { skipPreflight?: boolean; preflightCommitment?: "processed" | "confirmed" | "finalized"; maxRetries?: number },
+    opts?: {
+      skipPreflight?: boolean;
+      preflightCommitment?: "processed" | "confirmed" | "finalized";
+      maxRetries?: number;
+      /**
+       * The transaction's signature as computed locally when it was signed. When given, it is what
+       * this method returns: the RPC's reply is only an acknowledgement, and a different string from
+       * the RPC cannot make the caller track some other transaction.
+       */
+      expectedSignature?: string;
+    },
   ): Promise<string> {
-    return this.call<string>("sendTransaction", [
+    if (opts?.expectedSignature !== undefined) {
+      if (!isTxSignature(opts.expectedSignature)) throw new RangeError("expectedSignature is not a transaction signature");
+      // The signature must be one this very transaction carries; otherwise the caller would track something never sent.
+      const sig = base58Decode(opts.expectedSignature);
+      let found = false;
+      for (let off = 0; off + sig.length <= wireBytes.length && !found; off++) {
+        found = wireBytes[off] === sig[0] && bytesEqual(wireBytes.subarray(off, off + sig.length), sig);
+      }
+      if (!found) throw new RangeError("expectedSignature is not a signature of this transaction");
+    }
+    const signature = await this.call<unknown>("sendTransaction", [
       bytesToBase64(wireBytes),
       {
         encoding: "base64",
@@ -1550,6 +1827,47 @@ export class SolanaRpcClient {
         maxRetries: opts?.maxRetries ?? 5,
       },
     ]);
+    if (!isTxSignature(signature)) throw new Error("Solana RPC sendTransaction did not return a transaction signature");
+    return opts?.expectedSignature ?? signature;
+  }
+
+  /**
+   * Reads what Solana itself reports for up to 256 transaction signatures: `"landed"` (confirmed or
+   * finalized without error), `"failed"` (confirmed or finalized with an error), or `"unknown"` (not
+   * seen at the `confirmed` level — never landed, dropped, still only processed, or not yet visible).
+   * Malformed signatures are `"unknown"`.
+   */
+  async getSignatureOutcomes(
+    signatures: readonly string[],
+  ): Promise<Array<{ outcome: "landed" | "failed" | "unknown"; slot?: number }>> {
+    if (signatures.length > 256) throw new RangeError("getSignatureOutcomes accepts at most 256 signatures");
+    const valid = signatures.map((s) => isTxSignature(s));
+    const query = signatures.filter((_, i) => valid[i]);
+    const out: Array<{ outcome: "landed" | "failed" | "unknown"; slot?: number }> = signatures.map(() => ({
+      outcome: "unknown",
+    }));
+    if (query.length === 0) return out;
+    const statuses: Array<{ slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null> = [];
+    for (let from = 0; from < query.length; from += SIGNATURE_STATUS_BATCH) {
+      const batch = query.slice(from, from + SIGNATURE_STATUS_BATCH);
+      const r = await this.call<{
+        value: Array<{ slot?: unknown; err?: unknown; confirmationStatus?: unknown } | null>;
+      }>("getSignatureStatuses", [batch, { searchTransactionHistory: true }]);
+      if (!r || !Array.isArray(r.value) || r.value.length !== batch.length) {
+        throw new Error("Solana RPC getSignatureStatuses returned a malformed result");
+      }
+      statuses.push(...r.value);
+    }
+    let qi = 0;
+    for (let i = 0; i < signatures.length; i++) {
+      if (!valid[i]) continue;
+      const st = statuses[qi++];
+      if (!st) continue;
+      const slot = typeof st.slot === "number" && Number.isSafeInteger(st.slot) && st.slot >= 0 ? st.slot : undefined;
+      if (st.confirmationStatus !== "confirmed" && st.confirmationStatus !== "finalized") continue;
+      out[i] = { outcome: st.err !== null && st.err !== undefined ? "failed" : "landed", slot };
+    }
+    return out;
   }
 
   async confirmTransaction(
@@ -1596,7 +1914,7 @@ export class SolanaRpcClient {
     timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
-    const { wireBytes } = buildAndSignV1Transaction({
+    const { wireBytes, signature: localSignature } = buildAndSignV1Transaction({
       feePayer: params.feePayer,
       extraSigners: params.extraSigners,
       recentBlockhash: blockhash,
@@ -1605,7 +1923,10 @@ export class SolanaRpcClient {
       maxWireSize: params.maxWireSize,
       maxAccountLocks: params.maxAccountLocks,
     });
-    const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
+    const signature = await this.sendRawTransaction(wireBytes, {
+      skipPreflight: params.skipPreflight,
+      ...(isTxSignature(localSignature) ? { expectedSignature: localSignature } : {}),
+    });
     const conf = await this.confirmTransaction(signature, {
       commitment: params.commitment ?? "confirmed",
       timeoutMs: params.timeoutMs,
@@ -1626,7 +1947,7 @@ export class SolanaRpcClient {
     timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
-    const { wireBytes } = buildAndSignV2Transaction({
+    const { wireBytes, signature: localSignature } = buildAndSignV2Transaction({
       feePayer: params.feePayer,
       extraSigners: params.extraSigners,
       recentBlockhash: blockhash,
@@ -1635,7 +1956,10 @@ export class SolanaRpcClient {
       maxWireSize: params.maxWireSize,
       maxAccountLocks: params.maxAccountLocks,
     });
-    const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
+    const signature = await this.sendRawTransaction(wireBytes, {
+      skipPreflight: params.skipPreflight,
+      ...(isTxSignature(localSignature) ? { expectedSignature: localSignature } : {}),
+    });
     const conf = await this.confirmTransaction(signature, {
       commitment: params.commitment ?? "confirmed",
       timeoutMs: params.timeoutMs,
@@ -1652,13 +1976,16 @@ export class SolanaRpcClient {
     timeoutMs?: number;
   }): Promise<{ signature: string; slot: number; wireBytes: Uint8Array }> {
     const { blockhash } = await this.getLatestBlockhash("confirmed");
-    const { wireBytes } = buildAndSignLegacyTransaction({
+    const { wireBytes, signature: localSignature } = buildAndSignLegacyTransaction({
       feePayer: params.feePayer,
       extraSigners: params.extraSigners,
       recentBlockhash: blockhash,
       instructions: params.instructions,
     });
-    const signature = await this.sendRawTransaction(wireBytes, { skipPreflight: params.skipPreflight });
+    const signature = await this.sendRawTransaction(wireBytes, {
+      skipPreflight: params.skipPreflight,
+      ...(isTxSignature(localSignature) ? { expectedSignature: localSignature } : {}),
+    });
     const conf = await this.confirmTransaction(signature, {
       commitment: params.commitment ?? "confirmed",
       timeoutMs: params.timeoutMs,

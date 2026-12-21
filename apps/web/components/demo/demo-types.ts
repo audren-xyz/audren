@@ -3,30 +3,16 @@
 import {
   AudrenWasmProver,
   AudrenWorkerProverClient,
-  TOKEN_2022_PROGRAM_ID,
-  SPL_TOKEN_PROGRAM_ID,
-  SolanaRpcClient,
-  WSOL_MINT,
-  assetVaultPda,
-  associatedTokenAddress,
   base58Decode,
-  base58Encode,
   deriveAssetId,
-  deriveMetaplexMetadataPda,
   formatTokenAmount,
-  getWellKnownTokens,
   hexToBytes,
-  lookupWellKnownToken,
-  parseAssetVault,
-  parseMetaplexMetadataAccount,
-  parseMintAccountData,
-  shortMintLabel,
   type AssetIdKb,
   type PaymentReceiptEnvelope,
-  type TokenDescriptor,
   type WasmSpendRequest,
   type WasmSpendResult,
 } from "@audren-xyz/sdk";
+import type { DiscoveredAsset } from "@/lib/asset-discovery";
 import { AUDREN } from "@/lib/protocol";
 
 export type AppMode = "wallet" | "permissions" | "sandbox";
@@ -44,33 +30,6 @@ export interface BrowserWalletProvider {
   on?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
   off?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
   removeListener?(event: "accountChanged" | "disconnect" | "connect", handler: (...args: unknown[]) => void): void;
-}
-
-export const NATIVE_SOL_ASSET_KEY = "native:SOL";
-
-export interface DiscoveredAsset extends TokenDescriptor {
-  /** Distinct UI key: `"native:SOL"` for Native SOL, or Base58 mint pubkey for SPL/Token-2022 (incl. SPL WSOL). */
-  assetKey: string;
-  publicBalance: bigint;
-  /** Balance held specifically in the wallet's canonical Associated Token Account (used by Shield Max). */
-  canonicalPublicBalance: bigint;
-  /** True when the RPC read for this asset's public balance failed (distinguishes RPC failure from genuine 0). */
-  balanceUnavailable?: boolean;
-  isNativeSol?: boolean;
-  hasTransferFee?: boolean;
-  transferFeeBps?: number;
-  transferFeeMax?: bigint;
-  transferFeeEpochUnknown?: boolean;
-  unsupportedReason?: string;
-}
-
-export function getSafeLocalStorage(): Storage | null {
-  if (typeof window === "undefined") return null;
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
 }
 
 export function getInjectedWallet(): { name: string; provider: BrowserWalletProvider } | null {
@@ -92,18 +51,6 @@ export function randomBytes(len: number): Uint8Array {
   return b;
 }
 
-export function solscanTxUrl(sig: string, cluster: ClusterId): string {
-  return cluster === "devnet"
-    ? `https://solscan.io/tx/${sig}?cluster=devnet`
-    : `https://solscan.io/tx/${sig}`;
-}
-
-export function solscanAccountUrl(addr: string, cluster: ClusterId): string {
-  return cluster === "devnet"
-    ? `https://solscan.io/account/${addr}?cluster=devnet`
-    : `https://solscan.io/account/${addr}`;
-}
-
 /** Build a zero-server-leak shareable auditor URL (`#verify=audtx1…` stays strictly in browser fragment). */
 export function buildAuditorVerifyUrl(txViewKey: string, cluster: ClusterId): string {
   const origin = typeof window !== "undefined" ? window.location.origin : "https://audren.xyz";
@@ -121,6 +68,8 @@ export interface SavedOutgoingReceiptRecord {
   recipientLabel?: string;
   direction: "sent" | "deposit";
   createdAtMs: number;
+  /** For a payment the wallet sent: what its confirmation rests on (`SpendConfirmation` in `lib/settlement.ts`). */
+  confirmedBy?: "own_outputs" | "own_transaction" | "spent_note_only";
 }
 
 const OUTGOING_RECEIPTS_KEY_PREFIX = "audren_outgoing_receipts_v1_";
@@ -341,231 +290,4 @@ export async function proveSpendInWorkerOrMain(req: WasmSpendRequest): Promise<W
   await yieldToPaint();
   const { prover } = await loadVerifiedProver();
   return prover.proveSpend(req);
-}
-
-// =============================================================================
-// Dynamic Connected-Wallet Asset Discovery (Zero Hardcoded SOL/USDC Lists!)
-// =============================================================================
-
-export async function discoverDynamicAssets(params: {
-  rpc: SolanaRpcClient;
-  cluster: ClusterId;
-  walletAddress: string | null;
-  extraMints?: readonly string[];
-  recoveredAssetIds?: readonly AssetIdKb[];
-  programId?: string;
-  epoch?: number;
-}): Promise<DiscoveredAsset[]> {
-  const {
-    rpc,
-    cluster,
-    walletAddress,
-    extraMints = [],
-    recoveredAssetIds = [],
-    programId = AUDREN.programId,
-    epoch = 0,
-  } = params;
-  const byKey = new Map<string, DiscoveredAsset>();
-
-  // 1. Native SOL entry (distinguishes RPC failure from genuine 0 SOL!) — keyed separately from SPL WSOL!
-  let solBalance = 0n;
-  let solUnavailable = false;
-  if (walletAddress) {
-    try {
-      solBalance = await rpc.getBalance(walletAddress, "confirmed");
-    } catch {
-      solBalance = 0n;
-      solUnavailable = true;
-    }
-  }
-  byKey.set(NATIVE_SOL_ASSET_KEY, {
-    assetKey: NATIVE_SOL_ASSET_KEY,
-    mint: WSOL_MINT,
-    symbol: "SOL",
-    name: "Native Solana",
-    decimals: 9,
-    tokenProgram: SPL_TOKEN_PROGRAM_ID,
-    isToken2022: false,
-    isNativeSol: true,
-    verified: true,
-    shortMint: shortMintLabel(WSOL_MINT),
-    isCardSupported: true,
-    publicBalance: solBalance,
-    canonicalPublicBalance: solBalance,
-    balanceUnavailable: solUnavailable,
-  });
-
-  // 2. Discover EVERY Classic SPL and Token-2022 account held by the connected wallet (tracking canonical ATA vs auxiliary!)
-  const discoveredMintBalances = new Map<string, { balance: bigint; canonicalBalance: bigint; tokenProgram: string }>();
-  const failedTokenPrograms = new Set<string>();
-  if (walletAddress) {
-    const fetchProgramTokens = async (tokenProgram: string) => {
-      try {
-        const res = (await rpc.call("getTokenAccountsByOwner", [
-          walletAddress,
-          { programId: tokenProgram },
-          { encoding: "base64", commitment: "confirmed" },
-        ])) as { value?: Array<{ pubkey?: string; account?: { data?: [string, string] } }> };
-        for (const item of res?.value ?? []) {
-          const b64 = item?.account?.data?.[0];
-          if (!b64) continue;
-          const raw = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-          if (raw.length < 72) continue;
-          const mint = base58Encode(raw.slice(0, 32));
-          const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
-          const amt = dv.getBigUint64(64, true);
-          const canonicalAta = associatedTokenAddress(walletAddress, mint, tokenProgram).address;
-          const isCanonical = !item.pubkey || item.pubkey === canonicalAta;
-          const prev = discoveredMintBalances.get(mint);
-          discoveredMintBalances.set(mint, {
-            balance: (prev?.balance ?? 0n) + amt,
-            canonicalBalance: (prev?.canonicalBalance ?? 0n) + (isCanonical ? amt : 0n),
-            tokenProgram,
-          });
-        }
-      } catch {
-        failedTokenPrograms.add(tokenProgram);
-      }
-    };
-    await Promise.all([
-      fetchProgramTokens(SPL_TOKEN_PROGRAM_ID),
-      fetchProgramTokens(TOKEN_2022_PROGRAM_ID),
-    ]);
-  }
-
-  // 3. Collect all mints to resolve metadata for: wallet-held mints (incl. WSOL SPL!) + custom extra mints + cluster catalog
-  const wellKnown = getWellKnownTokens(cluster);
-  const mintsToInspect = new Set<string>();
-  for (const m of discoveredMintBalances.keys()) {
-    mintsToInspect.add(m);
-  }
-  for (const m of extraMints) {
-    if (m && isValidSolanaPubkey(m)) mintsToInspect.add(m);
-  }
-  for (const wk of wellKnown) {
-    mintsToInspect.add(wk.mint);
-  }
-
-  // 3b. Auto-discover any unfamiliar recovered private note assetIds via batched AssetVault PDA lookup (M1)!
-  if (recoveredAssetIds.length > 0) {
-    const knownAidKeys = new Set<string>([assetIdKey(deriveAssetId(new Uint8Array(32)))]);
-    for (const m of mintsToInspect) {
-      knownAidKeys.add(assetIdKey(deriveAssetId(m)));
-    }
-    const missingAids: AssetIdKb[] = [];
-    const seenMissing = new Set<string>();
-    for (const aid of recoveredAssetIds) {
-      const k = assetIdKey(aid);
-      if (!knownAidKeys.has(k) && !seenMissing.has(k)) {
-        seenMissing.add(k);
-        missingAids.push(aid);
-      }
-    }
-    if (missingAids.length > 0) {
-      try {
-        const vaultAddrs = missingAids.map((aid) => assetVaultPda(programId, epoch, aid).address);
-        const vaultInfos = await rpc.getMultipleAccountsRich(vaultAddrs, "confirmed");
-        for (const vInfo of vaultInfos) {
-          if (!vInfo || vInfo.owner !== programId) continue;
-          try {
-            const parsed = parseAssetVault(vInfo.data);
-            if (parsed.assetKind !== 0 && isValidSolanaPubkey(parsed.mintKey)) {
-              mintsToInspect.add(parsed.mintKey);
-            }
-          } catch {
-            // Skip non-vault account
-          }
-        }
-      } catch {
-        // Non-fatal fallback; unresolved notes will remain surfaced
-      }
-    }
-  }
-
-  const mintList = Array.from(mintsToInspect);
-  if (mintList.length > 0) {
-    try {
-      const [mintInfos, metaInfos, epochInfo] = await Promise.all([
-        rpc.getMultipleAccountsRich(mintList, "confirmed"),
-        rpc.getMultipleAccountsRich(mintList.map((m) => deriveMetaplexMetadataPda(m)), "confirmed").catch(() => mintList.map(() => null)),
-        rpc.getEpochInfo("confirmed").catch(() => null),
-      ]);
-      const currentEpoch = epochInfo ? BigInt(epochInfo.epoch) : undefined;
-      for (let i = 0; i < mintList.length; i++) {
-        const mint = mintList[i];
-        const info = mintInfos[i];
-        const metaInfo = metaInfos[i];
-        const wk = lookupWellKnownToken(mint, cluster);
-        const balRec = discoveredMintBalances.get(mint);
-        const isWsolSpl = mint === WSOL_MINT;
-        if (!info) {
-          if (wk) {
-            const tokProg = wk.tokenProgram ?? SPL_TOKEN_PROGRAM_ID;
-            byKey.set(mint, {
-              ...wk,
-              assetKey: mint,
-              symbol: isWsolSpl ? "WSOL" : wk.symbol,
-              name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
-              isNativeSol: false,
-              publicBalance: balRec?.balance ?? 0n,
-              canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
-              balanceUnavailable: Boolean(walletAddress && failedTokenPrograms.has(tokProg)),
-            });
-          }
-          continue;
-        }
-        const parsed = parseMintAccountData(mint, info.owner, info.data, currentEpoch);
-        const metaplex = metaInfo?.data ? parseMetaplexMetadataAccount(metaInfo.data) : null;
-        const symbol = isWsolSpl ? "WSOL" : (parsed.embeddedSymbol || metaplex?.symbol || wk?.symbol || shortMintLabel(mint));
-        const name = isWsolSpl ? "Wrapped SOL (SPL)" : (parsed.embeddedName || metaplex?.name || wk?.name || `Token ${shortMintLabel(mint)}`);
-        byKey.set(mint, {
-          assetKey: mint,
-          mint,
-          symbol,
-          name,
-          decimals: parsed.decimals,
-          tokenProgram: info.owner,
-          isToken2022: parsed.isToken2022,
-          isNativeSol: false,
-          verified: Boolean(wk),
-          shortMint: shortMintLabel(mint),
-          isCardSupported: !parsed.unsupportedReason,
-          publicBalance: balRec?.balance ?? 0n,
-          canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
-          balanceUnavailable: Boolean(walletAddress && failedTokenPrograms.has(info.owner)),
-          hasTransferFee: parsed.hasTransferFee,
-          transferFeeBps: parsed.transferFeeBps,
-          transferFeeMax: parsed.transferFeeMax,
-          transferFeeEpochUnknown: parsed.transferFeeEpochUnknown,
-          unsupportedReason: parsed.unsupportedReason,
-        });
-      }
-    } catch {
-      for (const wk of wellKnown) {
-        const isWsolSpl = wk.mint === WSOL_MINT;
-        if (!byKey.has(wk.mint)) {
-          const balRec = discoveredMintBalances.get(wk.mint);
-          byKey.set(wk.mint, {
-            ...wk,
-            assetKey: wk.mint,
-            symbol: isWsolSpl ? "WSOL" : wk.symbol,
-            name: isWsolSpl ? "Wrapped SOL (SPL)" : wk.name,
-            isNativeSol: false,
-            publicBalance: balRec?.balance ?? 0n,
-            canonicalPublicBalance: balRec?.canonicalBalance ?? 0n,
-            balanceUnavailable: failedTokenPrograms.has(wk.tokenProgram ?? SPL_TOKEN_PROGRAM_ID),
-          });
-        }
-      }
-    }
-  }
-
-  // Sort: wallet-held positive balances FIRST (Native SOL first if positive, then named symbols), then remaining catalog
-  return Array.from(byKey.values()).sort((a, b) => {
-    const aHas = a.publicBalance > 0n ? 1 : 0;
-    const bHas = b.publicBalance > 0n ? 1 : 0;
-    if (aHas !== bHas) return bHas - aHas;
-    if (a.isNativeSol !== b.isNativeSol) return a.isNativeSol ? -1 : 1;
-    return a.symbol.localeCompare(b.symbol);
-  });
 }

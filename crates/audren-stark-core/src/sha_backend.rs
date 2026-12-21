@@ -64,7 +64,7 @@ impl<H: Sha256Backend> FsTranscript<H> {
 
     #[inline]
     pub fn absorb_slices(&mut self, tag: &[u8], slices: &[&[u8]]) {
-        // Combine up to 8 slices cleanly without heap alloc; reject excess slices strictly (L3).
+        // Combine up to 8 slices cleanly without heap alloc; reject excess slices strictly.
         assert!(slices.len() <= 8, "FsTranscript::absorb_slices supports at most 8 slices");
         let mut total = 32 + tag.len();
         for s in slices {

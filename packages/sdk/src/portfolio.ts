@@ -32,14 +32,22 @@ import {
   ASSET_KIND,
   CARD_ACCOUNT_SIZE,
   CARD_MAX_TAPS,
+  CHECKPOINT_RING_SIZE,
+  COMPACT_MEMO_PAGE_SIZE,
+  CT_PAGE_SIZE,
   DEFAULT_PROGRAM_ID,
   DEFI_TICKET_SIZE,
+  LEAF_PAGE_SIZE,
   MAGIC,
+  MASP_POOL_SIZE,
+  NF_PAGE_SIZE,
+  POOL_CONFIG_SIZE,
   SPL_TOKEN_PROGRAM_ID,
   TOKEN_2022_PROGRAM_ID,
   WSOL_MINT,
 } from "./constants.js";
 import {
+  MAX_PROOF_ENVELOPE_BYTES,
   PAYMENT_RECEIPT_VERSION,
   SELECTIVE_DISCLOSURE_BUNDLE_VERSION,
   extractTxViewKeyFromUrl,
@@ -59,6 +67,7 @@ import {
   bytesToHex,
   cardAtaPda,
   cardPda,
+  checkpointRingPda,
   ctPagePda,
   defiTicketPda,
   deriveAssetId,
@@ -67,11 +76,13 @@ import {
   memoPagePda,
   poolConfigPda,
   pubkeyBytes,
+  sha256Slices,
   stealthDirPda,
   utf8,
 } from "./pda.js";
+import { sanitizeRemoteText } from "./http.js";
 import { assetIdToBytes, digestEqual, digestToBytes, type AssetIdKb } from "./poseidon2.js";
-import { base64ToBytes } from "./solana-tx.js";
+import { base64ToBytes, scanProgramAccountsInRanges } from "./solana-tx.js";
 import { getWellKnownTokens } from "./tokens.js";
 import {
   AudrenLedgerState,
@@ -85,6 +96,7 @@ import {
   scanLedgerWithFvk,
   scanLedgerWithIvk,
   type GmaRpcAccountReader,
+  type LedgerFloors,
   type ParsedCardAccount,
   type ParsedDefiTicket,
   type ParsedStealthDir,
@@ -222,7 +234,13 @@ export function summarizeUnspentBalances(
  *   2. Re-fetches the mutable active `CompactMemoPage` & `CiphertextPage` directly from `opts.rpc` so a
  *      Gateway can never withhold recent memos or X-Wing mails!
  *   3. Verifies every touched `ImtShard` root directly against `opts.rpc` (unless `verifyTouchedShards === false`).
+ *   4. Reads the `CheckpointRing` from `opts.rpc`, so spend anchors never come from Gateway-supplied bytes.
  * - Without `opts.rpc`, the result is only self-consistent with the Gateway's own `MaspPool` (unverified against Solana consensus).
+ * - The program and epoch are ALWAYS the caller's (`opts.programId ?? DEFAULT_PROGRAM_ID`, `opts.epoch ?? 0`); a
+ *   Gateway that names any other program or epoch is rejected, so it can never steer verification to a pool of its own.
+ * - Historical `CompactMemoPage`/`CiphertextPage` CONTENTS carry no on-chain commitment: page counts and fullness are
+ *   checked, but a Gateway (or RPC) can still alter bytes inside a full page. Sync directly from an RPC you trust when
+ *   missing an incoming payment matters, and pass the `floors` of your last verified sync so a stale snapshot is refused.
  */
 export async function syncLedgerFromGateway(
   gatewayClient: Pick<AudrenGatewayClient, "ledgerPages">,
@@ -234,6 +252,8 @@ export async function syncLedgerFromGateway(
     pageLimit?: number;
     maxRequests?: number;
     verifyTouchedShards?: boolean;
+    /** High-water marks persisted from an earlier verified sync; a snapshot behind any of them is rejected as stale. */
+    floors?: LedgerFloors;
   },
 ): Promise<AudrenLedgerState> {
   const limit = Math.min(100, Math.max(1, opts?.pageLimit ?? 50));
@@ -247,7 +267,8 @@ export async function syncLedgerFromGateway(
   let poolData: Uint8Array | null = null;
   let cfgData: Uint8Array | null = null;
   let ckptData: Uint8Array | null = null;
-  let expectedProgramId = opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const expectedProgramId = opts?.programId ?? DEFAULT_PROGRAM_ID;
+  const expectedEpoch = opts?.epoch ?? 0;
   let expectedLeafCount = 0;
   let expectedNfCount = 0;
   let expectedMemoCount = 0;
@@ -267,11 +288,11 @@ export async function syncLedgerFromGateway(
       ...(pinnedSnapshotNextSeq !== undefined ? { snapshotNextSeq: pinnedSnapshotNextSeq } : {}),
       limit,
     });
-    if (opts?.programId && resp.programId !== opts.programId) {
-      throw new Error(`Gateway programId mismatch: expected ${opts.programId}, got ${resp.programId}`);
+    if (resp.programId !== expectedProgramId) {
+      throw new Error(`Gateway serves a different program than ${expectedProgramId}`);
     }
-    if (opts?.epoch !== undefined && resp.epoch !== opts.epoch) {
-      throw new Error(`Gateway epoch mismatch: expected epoch ${opts.epoch}, got epoch ${resp.epoch}`);
+    if (resp.epoch !== expectedEpoch) {
+      throw new Error(`Gateway epoch mismatch: expected epoch ${expectedEpoch}`);
     }
     const respSnapSeq = resp.snapshotNextSeq ?? resp.nextSeq;
     if (pinnedSnapshotNextSeq === undefined) {
@@ -282,19 +303,20 @@ export async function syncLedgerFromGateway(
       );
     }
 
-    expectedProgramId = resp.programId;
-    poolData = base64ToBytes(resp.poolBase64);
-    cfgData = base64ToBytes(resp.configBase64);
-    ckptData = resp.checkpointRingBase64 ? base64ToBytes(resp.checkpointRingBase64) : null;
+    poolData = base64ToBytes(resp.poolBase64, MASP_POOL_SIZE);
+    cfgData = base64ToBytes(resp.configBase64, POOL_CONFIG_SIZE);
+    ckptData = resp.checkpointRingBase64 ? base64ToBytes(resp.checkpointRingBase64, CHECKPOINT_RING_SIZE) : null;
     expectedLeafCount = resp.leafPageCount;
     expectedNfCount = resp.nfPageCount;
     expectedMemoCount = resp.memoPageCount;
     expectedCtCount = resp.ctPageCount;
 
-    for (const p of resp.leafPages) leafMap.set(p.pageId, base64ToBytes(p.dataBase64));
-    for (const p of resp.nfPages) nfMap.set(p.pageId, base64ToBytes(p.dataBase64));
-    for (const p of resp.memoPages) memoMap.set(p.pageId, p.dataBase64 ? base64ToBytes(p.dataBase64) : null);
-    for (const p of resp.ctPages) ctMap.set(p.pageId, p.dataBase64 ? base64ToBytes(p.dataBase64) : null);
+    for (const p of resp.leafPages) leafMap.set(p.pageId, base64ToBytes(p.dataBase64, LEAF_PAGE_SIZE));
+    for (const p of resp.nfPages) nfMap.set(p.pageId, base64ToBytes(p.dataBase64, NF_PAGE_SIZE));
+    for (const p of resp.memoPages) {
+      memoMap.set(p.pageId, p.dataBase64 ? base64ToBytes(p.dataBase64, COMPACT_MEMO_PAGE_SIZE) : null);
+    }
+    for (const p of resp.ctPages) ctMap.set(p.pageId, p.dataBase64 ? base64ToBytes(p.dataBase64, CT_PAGE_SIZE) : null);
 
     if (!resp.hasMore) break;
     const advanced =
@@ -315,8 +337,8 @@ export async function syncLedgerFromGateway(
 
   const gwPool = parseMaspPool(poolData);
   const gwCfg = parsePoolConfig(cfgData);
-  if (opts?.epoch !== undefined && gwPool.epoch !== opts.epoch) {
-    throw new Error(`Gateway MaspPool epoch mismatch: expected epoch ${opts.epoch}, got epoch ${gwPool.epoch}`);
+  if (gwPool.epoch !== expectedEpoch) {
+    throw new Error(`Gateway MaspPool epoch mismatch: expected epoch ${expectedEpoch}, got epoch ${gwPool.epoch}`);
   }
 
   if (expectedMemoCount !== gwCfg.activeMemoPage + 1) {
@@ -360,9 +382,14 @@ export async function syncLedgerFromGateway(
     const cfgAddr = poolConfigPda(expectedProgramId, gwPool.epoch).address;
     const activeMemoAddr = memoPagePda(expectedProgramId, gwPool.epoch, gwCfg.activeMemoPage).address;
     const activeCtAddr = ctPagePda(expectedProgramId, gwPool.epoch, gwCfg.activeCtPage).address;
+    const ckptAddr = checkpointRingPda(expectedProgramId, gwPool.epoch).address;
 
-    const rpcCheck = await readAccountsBatched(opts.rpc, [poolAddr, cfgAddr, activeMemoAddr, activeCtAddr], commitment);
-    const [onchainPoolAcc, onchainCfgAcc, onchainActiveMemoAcc, onchainActiveCtAcc] = rpcCheck;
+    const rpcCheck = await readAccountsBatched(
+      opts.rpc,
+      [poolAddr, cfgAddr, activeMemoAddr, activeCtAddr, ckptAddr],
+      commitment,
+    );
+    const [onchainPoolAcc, onchainCfgAcc, onchainActiveMemoAcc, onchainActiveCtAcc, onchainCkptAcc] = rpcCheck;
     if (!onchainPoolAcc || (onchainPoolAcc.owner && onchainPoolAcc.owner !== expectedProgramId)) {
       throw new Error(`RPC verification failed: MaspPool (${poolAddr}) missing or wrong owner`);
     }
@@ -409,6 +436,10 @@ export async function syncLedgerFromGateway(
         : null;
     poolData = onchainPoolAcc.data;
     cfgData = onchainCfgAcc.data;
+    ckptData =
+      onchainCkptAcc && (!onchainCkptAcc.owner || onchainCkptAcc.owner === expectedProgramId)
+        ? onchainCkptAcc.data
+        : null;
   }
 
   const ledger = AudrenLedgerState.fromGmaVerified({
@@ -419,6 +450,7 @@ export async function syncLedgerFromGateway(
     nfPages,
     memoPages,
     ctPages,
+    floors: opts?.floors,
   });
 
   if (opts?.rpc && opts.verifyTouchedShards !== false && ledger.spentNullifiers.length > 0) {
@@ -518,14 +550,39 @@ async function readAccountsBatched(
   return out;
 }
 
+/** Up to this many token cards in the pool, every card token account is read (perfect cover). */
+const CARD_BALANCE_READ_ALL_LIMIT = 1024;
+/** Above that, the wallet's own card token accounts are read together with about one in this many of the others. */
+const CARD_BALANCE_COVER_ONE_IN = 8;
+
+/**
+ * Chooses which card token accounts to read so the request does not single out this wallet's cards.
+ * A companion account is read when its hash under a key derived from the seed falls below a fixed
+ * threshold. Membership depends only on the account and the seed, never on how many cards exist, so
+ * a companion read once is read on every later sync and repeated requests cannot be intersected
+ * down to this wallet's cards as the pool grows.
+ */
+function cardBalanceCoverSet(masterSeed32: Uint8Array, all: ReadonlySet<string>, owned: readonly string[]): string[] {
+  if (all.size <= CARD_BALANCE_READ_ALL_LIMIT) return Array.from(all).sort();
+  const key = sha256Slices(utf8("AUDR-CARD-BALANCE-COVER|"), masterSeed32);
+  const threshold = Math.floor(0x1_0000_0000 / CARD_BALANCE_COVER_ONE_IN);
+  const companions: string[] = [];
+  for (const a of all) {
+    const h = sha256Slices(key, utf8(a));
+    const rank = ((h[0] << 24) | (h[1] << 16) | (h[2] << 8) | h[3]) >>> 0;
+    if (rank < threshold) companions.push(a);
+  }
+  return Array.from(new Set([...owned, ...companions])).sort();
+}
+
 /**
  * Discover active Spending Cards owned by `masterSeed32` within `startNonce .. startNonce + maxNonce - 1`
  * across all assets, `inactivitySlots`, and custom `reclaimDest`s — purely from standard Solana RPC!
  *
- * - **Primary fast path (`mode: "auto" | "gpa"`):** queries `CardAccount` (`AUDRCRD1`, 288 B),
+ * - **Default (`mode: "gpa"`):** queries `CardAccount` (`AUDRCRD1`, 288 B),
  *   precomputes per-nonce seeds ONCE, matches ownership in 1 SHA-256 per `(card, nonce)` + `recoveryRoot`
  *   verification (zero WOTS+ tree builds!), and fetches all SPL/Token-2022 balances in ONE batched `getMultipleAccounts` call.
- * - **Automatic `gMA` fallback (`mode: "gma"` or if RPC blocks `getProgramAccounts`):** deterministically scans
+ * - **Per-address lookup (`mode: "gma"` only, never automatic):** deterministically scans
  *   `cardPda` candidates for supplied `assets` + `ownerPubkey` across `inactivitySlotsCandidates` with gap limit,
  *   detecting both active `AUDRCRD1` cards and closed `AUDRCDCL` tombstones while keeping Native SOL distinct from SPL `WSOL_MINT`.
  */
@@ -536,7 +593,8 @@ export async function discoverSpendingCards(
     programId?: string;
     cluster?: AudrenClusterId;
     commitment?: "processed" | "confirmed" | "finalized";
-    mode?: "auto" | "gpa" | "gma";
+    /** `"gpa"` (default) scans all card accounts and matches locally; `"gma"` looks this wallet's card addresses up one by one, which reveals them to the RPC. */
+    mode?: "gpa" | "gma";
     startNonce?: number;
     maxNonce?: number;
     nonceOffsets?: readonly number[];
@@ -553,7 +611,7 @@ export async function discoverSpendingCards(
   const programId = opts?.programId ?? DEFAULT_PROGRAM_ID;
   const cluster = opts?.cluster ?? "mainnet-beta";
   const commitment = opts?.commitment ?? "confirmed";
-  const mode = opts?.mode ?? "auto";
+  const mode = opts?.mode ?? "gpa";
   const startNonce = Math.max(0, Math.trunc(opts?.startNonce ?? 0));
   const maxNonce = Math.min(Math.max(1, Math.trunc(opts?.maxNonce ?? 64)), 4096);
   const warnings: string[] = [];
@@ -641,13 +699,17 @@ export async function discoverSpendingCards(
         }
         rawAccounts = Array.from(byPk.values());
       } else {
-        rawAccounts = await rpc.getProgramAccounts(programId, {
-          commitment,
-          filters: [
-            { dataSize: CARD_ACCOUNT_SIZE },
-            { memcmp: { offset: 0, bytes: magicB58 } },
-          ],
-        });
+        // Offset 256 is the card's config hash, which the program computes from the card's fixed
+        // parameters: choosing its leading bytes costs a hash search per card, unlike the free-form card id.
+        const scanAll = rpc.getProgramAccounts.bind(rpc);
+        rawAccounts = await scanProgramAccountsInRanges(
+          (range) =>
+            scanAll(programId, {
+              commitment,
+              filters: [{ dataSize: CARD_ACCOUNT_SIZE }, { memcmp: { offset: 0, bytes: magicB58 } }, ...(range ? [range] : [])],
+            }),
+          { prefixOffset: 256, key: (item) => item.pubkey, memo: rpc },
+        );
       }
 
       // Precompute per-nonce seeds ONCE across all returned cards (4× speedup!)
@@ -665,6 +727,7 @@ export async function discoverSpendingCards(
         matched: ReturnType<typeof matchCardAccountToMasterSeed> & {};
       }> = [];
 
+      const everyTokenCardAta = new Set<string>();
       for (const acc of rawAccounts) {
         if (acc.owner !== programId || acc.data.length !== CARD_ACCOUNT_SIZE) continue;
         let state;
@@ -674,18 +737,22 @@ export async function discoverSpendingCards(
           continue;
         }
         if (state.tombstone) continue;
+        if (state.assetKind !== ASSET_KIND.NATIVE_SOL) everyTokenCardAta.add(state.cardAtaKey);
         const matched = matchCardAccountToMasterSeed(masterSeed32, state, { precomputedSeeds });
         if (!matched) continue;
         matchedEntries.push({ address: acc.pubkey, lamports: acc.lamports, parsed: state, matched });
       }
 
-      const hasSolCard = matchedEntries.some((e) => e.parsed.assetKind === ASSET_KIND.NATIVE_SOL);
-      const tokenCardAtas = matchedEntries
-        .filter((e) => e.parsed.assetKind !== ASSET_KIND.NATIVE_SOL)
-        .map((e) => e.parsed.cardAtaKey);
+      // The balance read must not tell the RPC which cards are this wallet's: the rent call is always
+      // made, and the token accounts requested are a cover set chosen independently of ownership.
+      const tokenCardAtas = cardBalanceCoverSet(
+        masterSeed32,
+        everyTokenCardAta,
+        matchedEntries.filter((e) => e.parsed.assetKind !== ASSET_KIND.NATIVE_SOL).map((e) => e.parsed.cardAtaKey),
+      );
 
       const [cardRent, ataInfos] = await Promise.all([
-        hasSolCard && rpc.getMinimumBalanceForRentExemption
+        rpc.getMinimumBalanceForRentExemption
           ? rpc.getMinimumBalanceForRentExemption(CARD_ACCOUNT_SIZE).catch(() => 2_895_360n)
           : Promise.resolve(2_895_360n),
         tokenCardAtas.length > 0 ? readAccountsBatched(rpc, tokenCardAtas, commitment) : Promise.resolve([]),
@@ -717,20 +784,22 @@ export async function discoverSpendingCards(
       return { active, closed: [], method: "gpa", searchedDisplayNonces: { start: startNonce, count: maxNonce }, warnings };
     } catch (err) {
       warnings.push(
-        `getProgramAccounts card discovery unavailable (${err instanceof Error ? err.message : String(err)}).`,
+        `getProgramAccounts card discovery unavailable (${sanitizeRemoteText(err instanceof Error ? err.message : String(err), 200)}). ` +
+          'Pass mode: "gma" to look cards up by address instead; that reveals this wallet\'s card addresses to the RPC.',
       );
-      if (mode === "gpa") {
-        return {
-          active: [],
-          closed: [],
-          method: "skipped",
-          searchedDisplayNonces: { start: startNonce, count: 0 },
-          warnings,
-        };
-      }
+      return {
+        active: [],
+        closed: [],
+        method: "skipped",
+        searchedDisplayNonces: { start: startNonce, count: 0 },
+        warnings,
+      };
     }
-  } else if (mode === "gpa") {
-    warnings.push("RPC reader does not implement getProgramAccounts; card discovery skipped.");
+  } else if (mode !== "gma") {
+    warnings.push(
+      'RPC reader does not implement getProgramAccounts; card discovery skipped. Pass mode: "gma" to look cards up by ' +
+        "address instead; that reveals this wallet's card addresses to the RPC.",
+    );
     return {
       active: [],
       closed: [],
@@ -740,10 +809,11 @@ export async function discoverSpendingCards(
     };
   }
 
-  // Deterministic pure-gMA fallback (zero getProgramAccounts required!)
+  // Explicit `mode: "gma"`: per-address lookups of this wallet's own card PDAs. The RPC sees exactly
+  // which card addresses this wallet derives, so this path is never taken unless the caller asks for it.
   if (!opts?.ownerPubkey || !opts?.assets || opts.assets.length === 0) {
     warnings.push(
-      "Spending Card discovery skipped: getProgramAccounts was unavailable and deterministic gMA fallback requires both `ownerPubkey` and non-empty `assets`.",
+      "Spending Card discovery skipped: gMA lookup requires both `ownerPubkey` and non-empty `assets`.",
     );
     return {
       active: [],
@@ -1094,14 +1164,21 @@ export async function discoverOpenDefiEscrows(
         'RPC reader does not implement getProgramAccounts for privacy-preserving AUDRTKT1 discovery (pass mode: "gma" explicitly if you accept per-nullifier PDA lookups).',
       );
     }
+    const scanTickets = rpc.getProgramAccounts.bind(rpc);
     const [rawTickets, slotRes] = await Promise.all([
-      rpc.getProgramAccounts(programId, {
-        commitment,
-        filters: [
-          { dataSize: DEFI_TICKET_SIZE },
-          { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.TKT)) } },
-        ],
-      }),
+      // Offset 56 is the ticket's nullifier: one byte of it splits the tickets evenly.
+      scanProgramAccountsInRanges(
+        (range) =>
+          scanTickets(programId, {
+            commitment,
+            filters: [
+              { dataSize: DEFI_TICKET_SIZE },
+              { memcmp: { offset: 0, bytes: base58Encode(utf8(MAGIC.TKT)) } },
+              ...(range ? [range] : []),
+            ],
+          }),
+        { prefixOffset: 56, key: (item) => item.pubkey, memo: rpc },
+      ),
       opts?.currentSlot !== undefined
         ? Promise.resolve(opts.currentSlot)
         : rpc.getSlot
@@ -1118,14 +1195,15 @@ export async function discoverOpenDefiEscrows(
         continue;
       }
       if (parsed.epoch !== epoch) continue;
+      // Vault metadata is read for every open ticket's vaults, so the follow-up read does not single out this wallet's tickets.
+      vaultKeys.add(parsed.srcVault);
+      vaultKeys.add(parsed.dstVault);
       const nf1Hex = bytesToHex(parsed.nf1);
       const localNf = nfMap.get(nf1Hex);
       if (!localNf) continue;
       // Verify canonical PDA address to prevent spoofed accounts
       if (defiTicketPda(programId, epoch, localNf).address !== acc.pubkey) continue;
       found.push({ ticketAddress: acc.pubkey, nf1: localNf, nf1Hex, ticket: parsed });
-      vaultKeys.add(parsed.srcVault);
-      vaultKeys.add(parsed.dstVault);
     }
   } else {
     const ticketAddrs = uniqueNfs.map(([, nf]) => defiTicketPda(programId, epoch, nf).address);
@@ -1269,7 +1347,10 @@ export async function recoverWalletPortfolio(
     /** Optional additional known assets for balance symbol enrichment and `gMA` card fallback. */
     knownAssets?: readonly PortfolioKnownAsset[];
     includeCards?: boolean;
-    cardMode?: "auto" | "gpa" | "gma";
+    /** `"gpa"` (default) never reveals card addresses; `"gma"` looks this wallet's card addresses up one by one. */
+    cardMode?: "gpa" | "gma";
+    /** High-water marks this wallet persisted from earlier syncs (`ledger.floors()`); a snapshot behind any of them is refused as stale. */
+    floors?: LedgerFloors;
     startCardNonce?: number;
     maxCardNonce?: number;
     includeClaimLinks?: boolean;
@@ -1301,17 +1382,28 @@ export async function recoverWalletPortfolio(
         programId,
         epoch,
         commitment,
+        floors: opts.floors,
       });
       ledgerSource = "gateway_verified";
     } catch (err) {
       warnings.push(
         `Gateway ledger sync failed (${err instanceof Error ? err.message : String(err)}); fell back directly to Solana RPC.`,
       );
-      ledger = await AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment });
+      ledger = await AudrenLedgerState.syncFromRpc(rpc, {
+        programId,
+        epoch,
+        commitment,
+        floors: opts.floors,
+      });
       ledgerSource = "rpc";
     }
   } else {
-    ledger = await AudrenLedgerState.syncFromRpc(rpc, { programId, epoch, commitment });
+    ledger = await AudrenLedgerState.syncFromRpc(rpc, {
+      programId,
+      epoch,
+      commitment,
+      floors: opts?.floors,
+    });
     ledgerSource = "rpc";
   }
 
@@ -1385,7 +1477,7 @@ export async function recoverWalletPortfolio(
           programId,
           cluster,
           commitment,
-          mode: opts?.cardMode ?? "auto",
+          mode: opts?.cardMode ?? "gpa",
           startNonce: opts?.startCardNonce,
           maxNonce: opts?.maxCardNonce,
           ownerPubkey: opts?.ownerPubkey,
@@ -1645,7 +1737,13 @@ export async function verifyAudrenDisclosure(
   },
 ): Promise<AudrenDisclosureVerification> {
   const effectiveProgramId = opts?.expectedProgramId ?? opts?.programId ?? DEFAULT_PROGRAM_ID;
-  const verifyOpts = { ...opts, expectedProgramId: effectiveProgramId, programId: effectiveProgramId };
+  const verifyOpts = {
+    ...opts,
+    expectedProgramId: effectiveProgramId,
+    programId: effectiveProgramId,
+    // The cluster the verifier is connected to is the cluster a disclosure must be for.
+    expectedCluster: opts?.expectedCluster ?? opts?.cluster,
+  };
 
   if (typeof input === "object" && input !== null) {
     if ((input as PaymentReceiptEnvelope).version === PAYMENT_RECEIPT_VERSION) {
@@ -1659,6 +1757,9 @@ export async function verifyAudrenDisclosure(
     return { kind: "unknown", ok: false, reason: "Unrecognized disclosure object version." };
   }
 
+  if (typeof input === "string" && input.length > MAX_PROOF_ENVELOPE_BYTES) {
+    return { kind: "unknown", ok: false, reason: `Disclosure text exceeds ${MAX_PROOF_ENVELOPE_BYTES} characters.` };
+  }
   const trimmed = typeof input === "string" ? input.trim() : "";
   if (!trimmed) {
     return { kind: "unknown", ok: false, reason: "Paste an audtx1… key, verify link, receipt/bundle JSON, or audivk1…/audfvk1… viewing key." };

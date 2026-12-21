@@ -7,6 +7,7 @@ import {
   deriveAssetId,
   formatTokenAmount,
   parseTokenAmount,
+  parseU64Decimal,
   selectSpendableNotes,
   stealthDirPda,
   type AssetIdKb,
@@ -115,6 +116,8 @@ function planPaymentRoute(params: {
 export interface WithdrawalQuoteInfo {
   operation: "exit" | "spend";
   feeAmt: bigint;
+  /** Token the gateway said the fee is quoted in (the System Program address for native SOL). */
+  feeMint?: string;
   feeDest?: string;
   feeAta?: string;
   quoteId?: string;
@@ -863,6 +866,10 @@ export interface SendFeePreviewRecord {
   suiteId?: ProofSuiteId;
   gatewayUrl: string;
   feeLam: bigint;
+  /** Token the gateway said the fee is quoted in (the System Program address for native SOL). */
+  feeMint?: string;
+  /** Notes the quoted spend would consume (1 or 2), or `null` when the balance cannot cover amount plus fee. */
+  selectedNotes?: number | null;
   quoteId?: string;
   feeAta?: string;
   expiresAtMs?: number;
@@ -877,7 +884,7 @@ export interface SendFeePreviewRecord {
  * alone fits in 1 note but `targetAmount + fee` requires merging 2 notes. Shared by both the live
  * fee preview and submission handler so previews always match execution on the first click.
  */
-export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: string | number | bigint }>(params: {
+export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: string }>(params: {
   notes: readonly RecoveredNote[];
   assetId: AssetIdKb;
   targetAmount: bigint;
@@ -888,7 +895,7 @@ export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: stri
   const preSel = targetAmount > 0n ? selectSpendableNotes(notes, assetId, targetAmount) : null;
   const firstSuite: ProofSuiteId = preSel?.ok && preSel.selected.length === 2 ? SUITE_2IN_UNION : SUITE_1IN_UNION;
   const qFirst = await fetchQuote(firstSuite);
-  const fee1 = BigInt(qFirst.totalFeeAtomic);
+  const fee1 = gatewayAmount(qFirst.totalFeeAtomic);
 
   if (firstSuite === SUITE_1IN_UNION) {
     const selSingle = selectSpendableNotes(notes, assetId, probeTarget + fee1, { maxInputs: 1 });
@@ -896,7 +903,7 @@ export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: stri
       return { suiteId: SUITE_1IN_UNION, quote: qFirst, selection: selSingle };
     }
     const qTwo = await fetchQuote(SUITE_2IN_UNION);
-    const fee2 = BigInt(qTwo.totalFeeAtomic);
+    const fee2 = gatewayAmount(qTwo.totalFeeAtomic);
     const selTwo = selectSpendableNotes(notes, assetId, probeTarget + fee2, { maxInputs: 2 });
     if (selTwo.ok && selTwo.selected.length === 1) {
       // Defensive: if a single note somehow covers target+fee2, it also covers target+fee1 when fee1 <= fee2
@@ -914,13 +921,41 @@ export async function resolveSpendFeeQuote<TQuote extends { totalFeeAtomic: stri
     // Re-evaluating under the 2-in fee collapsed back to a single large note (e.g. [4M, 6.65M, 20M]):
     // settle cleanly on the cheaper 1-in quote with maxInputs: 1 so quote suite and note count stay identical!
     const qOne = await fetchQuote(SUITE_1IN_UNION);
-    const feeOne = BigInt(qOne.totalFeeAtomic);
+    const feeOne = gatewayAmount(qOne.totalFeeAtomic);
     const selOne = selectSpendableNotes(notes, assetId, probeTarget + feeOne, { maxInputs: 1 });
     if (selOne.ok) {
       return { suiteId: SUITE_1IN_UNION, quote: qOne, selection: selOne };
     }
   }
   return { suiteId: SUITE_2IN_UNION, quote: qFirst, selection: selTwo };
+}
+
+/**
+ * The one parser for an amount a gateway supplied (fees, rent). Only an unsigned 64-bit decimal string
+ * is an amount; anything else is refused, never coerced.
+ */
+export function gatewayAmount(value: unknown, field = "fee"): bigint {
+  const parsed = parseU64Decimal(value);
+  if (parsed === null) {
+    throw new RangeError(`The gateway sent a ${field} that is not a valid amount. Nothing was sent.`);
+  }
+  return parsed;
+}
+
+/** How many notes a resolved fee quote would actually spend; `null` when no selection covers amount plus fee. */
+export function selectedNoteCount(selection: { ok: boolean; selected?: readonly unknown[] }): number | null {
+  return selection.ok && selection.selected ? selection.selected.length : null;
+}
+
+/**
+ * What a previewed fee pays for, said only when it is true: "2-note merge" appears only when two notes
+ * are really selected for the spend, and nothing is claimed about notes when no selection exists.
+ */
+export function feeBasisLabel(params: { selectedNotes?: number | null; kemCount?: number; channel?: boolean }): string {
+  const parts: string[] = [];
+  if (params.selectedNotes === 2) parts.push("2-note merge");
+  if (params.channel) parts.push((params.kemCount ?? 0) > 0 ? "first-contact handshake" : "compact channel");
+  return parts.length > 0 ? ` (${parts.join(" · ")})` : "";
 }
 
 export type SendFeeConfirmationCheck =
@@ -1165,7 +1200,7 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
   ]);
 
   const fee1 = q1
-    ? BigInt(q1.totalFeeAtomic)
+    ? gatewayAmount(q1.totalFeeAtomic)
     : params.currentPreviewSuiteId === SUITE_1IN_UNION || !params.fetchSuite1Quote
       ? params.currentPreviewFee
       : 0n;
@@ -1177,7 +1212,7 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
 
   const gross2 = top1 + matching[1].amount;
   const fee2 = q2
-    ? BigInt(q2.totalFeeAtomic)
+    ? gatewayAmount(q2.totalFeeAtomic)
     : params.currentPreviewSuiteId === SUITE_2IN_UNION || !params.fetchSuite2Quote
       ? params.currentPreviewFee
       : fee1;
@@ -1196,27 +1231,19 @@ export async function computeMaxSpendableWithFee<Q extends { totalFeeAtomic: str
 }
 
 export interface BackupContactsRestorePlan {
-  /** Cluster-scoped contact arrays to persist into each cluster's own localStorage slot. */
+  /** Contact arrays to store, each under the network it belongs to. */
   byCluster: Partial<Record<"mainnet-beta" | "devnet", unknown[]>>;
-  /** Count of unscoped legacy contacts intentionally skipped to prevent Devnet->Mainnet cross-contamination. */
-  skippedUnscopedLegacyCount: number;
 }
 
 /**
- * Resolves backup contacts strictly by cluster so Devnet Contact Channels can never be imported
- * into Mainnet (or vice versa). Legacy backups that lack cluster provenance are skipped with a
- * warning rather than silently bound to the currently selected network.
+ * Reads the contact channels of a backup. A channel belongs to one network, so only contacts stored
+ * per network (`permissionsState.contactsByCluster`) are restored; nothing is ever assigned to a network
+ * by guessing.
  */
-export function planScopedBackupContactsRestore(params: {
-  payloadContacts: unknown;
-  permissionsState: unknown;
-}): BackupContactsRestorePlan {
+export function planScopedBackupContactsRestore(params: { permissionsState: unknown }): BackupContactsRestorePlan {
   const perm =
     params.permissionsState && typeof params.permissionsState === "object"
-      ? (params.permissionsState as {
-          contactsByCluster?: Record<string, unknown>;
-          contactsCluster?: unknown;
-        })
+      ? (params.permissionsState as { contactsByCluster?: Record<string, unknown> })
       : undefined;
   const byCluster: Partial<Record<"mainnet-beta" | "devnet", unknown[]>> = {};
   if (perm?.contactsByCluster && typeof perm.contactsByCluster === "object") {
@@ -1224,17 +1251,8 @@ export function planScopedBackupContactsRestore(params: {
       const arr = perm.contactsByCluster[c];
       if (Array.isArray(arr)) byCluster[c] = arr;
     }
-    return { byCluster, skippedUnscopedLegacyCount: 0 };
   }
-  if (
-    (perm?.contactsCluster === "mainnet-beta" || perm?.contactsCluster === "devnet") &&
-    Array.isArray(params.payloadContacts)
-  ) {
-    byCluster[perm.contactsCluster] = params.payloadContacts;
-    return { byCluster, skippedUnscopedLegacyCount: 0 };
-  }
-  const legacyCount = Array.isArray(params.payloadContacts) ? params.payloadContacts.length : 0;
-  return { byCluster, skippedUnscopedLegacyCount: legacyCount };
+  return { byCluster };
 }
 
 export function readCardTapFloor(storage: Storage | null, cardAddress: string): number {

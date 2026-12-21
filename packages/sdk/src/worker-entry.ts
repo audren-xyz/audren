@@ -13,7 +13,8 @@ import {
   type WasmSpendResult,
 } from "./prover-entry.js";
 
-export type WorkerProveStage = "initializing" | "proving" | "verified" | "cancelled";
+/** `"proved"` means the worker returned a proof; the worker does not verify it. */
+export type WorkerProveStage = "initializing" | "proving" | "proved" | "cancelled";
 
 export interface WorkerProveOptions {
   signal?: AbortSignal;
@@ -57,7 +58,7 @@ export class AudrenWorkerProverClient {
       if (!slot) return;
       this.pending.delete(id);
       if (ok) {
-        slot.onProgress?.("verified");
+        slot.onProgress?.("proved");
         slot.resolve({ proofBytes, pubOutBytes, proveMs });
       } else {
         slot.reject(new Error(error ?? "Worker proving failed"));

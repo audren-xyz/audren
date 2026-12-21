@@ -278,7 +278,7 @@ def account_specs():
         ("CompactMemoPage", "MAGIC_CMP", 8256, "Sequential 128-entry encrypted memo page storing 55 B SelfBackup, ContactChannel, and dynamic DeFi memos with 24-bit view tags and 88-bit encrypted inv_ref."),
         ("CiphertextPage", "MAGIC_CTP", 9600, "Sequential encrypted stealth mailbox page storing 1,166 B Hybrid X-Wing (ML-KEM-768 + X25519) first-contact capsules with 88-bit encrypted inv_ref."),
         ("StealthDir", "MAGIC_DIR", 1296, "Rotatable on-chain Hybrid X-Wing static receiving directory for compact `aud1...` addresses."),
-        ("AssetVault", "MAGIC_VAULT", 288, "Per-asset custody metadata, optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling), per-asset TVL cap, and optional deposit attester."),
+        ("AssetVault", "MAGIC_VAULT", 288, "Per-asset custody metadata, optional VaultGuard (single-transaction cap + net outflow cap per window), per-asset TVL cap, and optional deposit attester."),
         ("CardAccount", "MAGIC_CARD", 288, "1,024-tap tweaked-SHA-256 WOTS+ Spending Card state bound to canonical `cardAta` and cold-seed recovery root."),
         ("CardTombstone", "MAGIC_CARD_CLOSED", 16, "Permanent 16 B post-close tombstone preventing card PDA re-initialization and WOTS+ replay."),
         ("DefiTicket", "MAGIC_TKT", 480, "Permissionless 2-TX Heavy-DeFi escrow ticket binding router hash, escrow ATAs, funded delta, and ephemeral recovery bundle."),

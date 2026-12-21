@@ -343,7 +343,7 @@ internal inline fun<T, reified E: Throwable> uniffiTraitInterfaceCallWithError(
         }
     }
 }
-// Initial value and increment amount for handles.
+// Initial value and increment amount for handles. 
 // These ensure that Kotlin-generated handles always have the lowest bit set
 private const val UNIFFI_HANDLEMAP_INITIAL = 1.toLong()
 private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
@@ -353,7 +353,7 @@ private const val UNIFFI_HANDLEMAP_DELTA = 2.toLong()
 // This is used pass an opaque 64-bit handle representing a foreign object to the Rust code.
 internal class UniffiHandleMap<T: Any> {
     private val map = ConcurrentHashMap<Long, T>()
-    // Start
+    // Start 
     private val counter = java.util.concurrent.atomic.AtomicLong(UNIFFI_HANDLEMAP_INITIAL)
 
     val size: Int
@@ -690,6 +690,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_card_verify_tap(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_check_selective_disclosure_bundle_preimages(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx_with_expiry(
@@ -712,8 +716,6 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral(
     ): Int
-    external fun uniffi_audren_ffi_checksum_func_audren_derive_defi_ticket_candidates(
-    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_encode_bearer_link(
@@ -728,6 +730,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_export_spend_key(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary(
@@ -739,6 +743,12 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_audren_hash_pk(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_match_card_account(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_match_defi_tickets(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_parse_defi_ticket(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_payment_receipt_is_preimage_consistent(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_pda_asset_vault(
     ): Int
@@ -778,6 +788,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_pda_vault_auth(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_plan_ledger_fetch(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_protocol_constants(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_prove_mode3_threshold(
@@ -789,6 +801,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_audren_ffi_checksum_func_audren_self_backup_open(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_self_backup_seal(
+    ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_verify_mode3_presentation(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt(
     ): Int
@@ -802,160 +816,222 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_xwing_receive(
     ): Int
-    external fun uniffi_audren_ffi_checksum_func_audren_xwing_send_deterministic(
+    external fun uniffi_audren_ffi_checksum_func_audren_xwing_send(
     ): Int
     external fun ffi_audren_ffi_uniffi_contract_version(
     ): Int
 
-
+        
 }
 
 internal object UniffiLib {
-
+    
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "audren_ffi"))
-
+        
     }
 
     internal fun ensureInitialized() = Unit
-    external fun uniffi_audren_ffi_fn_func_audren_card_derive(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffibearerlink_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_card_sign_cold_reclaim_fast(`recoverySeed`: RustBuffer.ByValue,`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffibearerlink_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_card_sign_reclaim(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffidecryptednote_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_card_sign_swap(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,`leafIdx`: Short,`dstAta`: RustBuffer.ByValue,`routerProg`: RustBuffer.ByValue,`boundPayer`: RustBuffer.ByValue,`maxIn`: Long,`minOut`: Long,`flags`: Byte,`expirySlot`: Long,`routerIxHash`: RustBuffer.ByValue,`routerAccsHash`: RustBuffer.ByValue,`rand16`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffidecryptednote_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_card_sign_tap(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,`leafIdx`: Short,`recipient`: RustBuffer.ByValue,`relayer`: RustBuffer.ByValue,`amount`: Long,`fee`: Long,`flags`: Byte,`expirySlot`: Long,`rand16`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffidefiephemeralresult_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_card_verify_reclaim(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`recoveryRoot`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`sig576`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_method_ffidefiephemeralresult_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffidiscoveredbearerlink_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffidiscoveredbearerlink_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffimatchedcardaccount_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffimatchedcardaccount_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffirecoverednote_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffirecoverednote_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffiselfbackupresult_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffiselfbackupresult_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffisenderbearerlink_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffisenderbearerlink_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffitxviewkey_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffitxviewkey_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffixwingsendresult_uniffi_trait_debug(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_method_ffixwingsendresult_uniffi_trait_display(`ptr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_derive(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_sign_cold_reclaim_fast(`recoverySeed`: RustBuffer.ByValue,`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_sign_reclaim(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_sign_swap(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,`persistedNextTap`: Short,`leafIdx`: Short,`dstAta`: RustBuffer.ByValue,`routerProg`: RustBuffer.ByValue,`boundPayer`: RustBuffer.ByValue,`maxIn`: Long,`minOut`: Long,`flags`: Byte,`expirySlot`: Long,`routerIxHash`: RustBuffer.ByValue,`routerAccsHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_sign_tap(`programId`: RustBuffer.ByValue,`masterSeed`: RustBuffer.ByValue,`cardNonce`: Long,`assetKind`: Byte,`mintBytes`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`inactivitySlots`: Long,`persistedNextTap`: Short,`leafIdx`: Short,`recipient`: RustBuffer.ByValue,`relayer`: RustBuffer.ByValue,`amount`: Long,`fee`: Long,`flags`: Byte,`expirySlot`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_card_verify_reclaim(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`recoveryRoot`: RustBuffer.ByValue,`reclaimDest`: RustBuffer.ByValue,`sig576`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_card_verify_swap(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`wotsRoot`: RustBuffer.ByValue,`leafIdx`: Short,`expirySlot`: Long,`dstAta`: RustBuffer.ByValue,`routerProg`: RustBuffer.ByValue,`boundPayer`: RustBuffer.ByValue,`maxIn`: Long,`minOut`: Long,`flags`: Byte,`routerIxHash`: RustBuffer.ByValue,`routerAccsHash`: RustBuffer.ByValue,`proof896`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_card_verify_swap(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`wotsRoot`: RustBuffer.ByValue,`leafIdx`: Short,`expirySlot`: Long,`dstAta`: RustBuffer.ByValue,`routerProg`: RustBuffer.ByValue,`boundPayer`: RustBuffer.ByValue,`maxIn`: Long,`minOut`: Long,`flags`: Byte,`routerIxHash`: RustBuffer.ByValue,`routerAccsHash`: RustBuffer.ByValue,`proof896`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_card_verify_tap(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`wotsRoot`: RustBuffer.ByValue,`leafIdx`: Short,`expirySlot`: Long,`recipient`: RustBuffer.ByValue,`relayer`: RustBuffer.ByValue,`amount`: Long,`fee`: Long,`flags`: Byte,`proof896`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_card_verify_tap(`cardId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,`wotsRoot`: RustBuffer.ByValue,`leafIdx`: Short,`expirySlot`: Long,`recipient`: RustBuffer.ByValue,`relayer`: RustBuffer.ByValue,`amount`: Long,`fee`: Long,`flags`: Byte,`proof896`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_check_selective_disclosure_bundle_preimages(`version`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,`receipts`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`sb5558`: RustBuffer.ByValue,`bobCh5558`: RustBuffer.ByValue,`bobXwing1166`: RustBuffer.ByValue,`boundRelayer`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_compute_permission_challenge(`grant`: RustBuffer.ByValue,`request`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_bearer_link(`link`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(`programId`: RustBuffer.ByValue,`epoch`: Int,`suiteId`: Byte,`flags`: Byte,`targetSeq`: Int,`pubAmount`: Long,`relayerFee`: Long,`recipient`: RustBuffer.ByValue,`feeDest`: RustBuffer.ByValue,`assetVault`: RustBuffer.ByValue,`sb5558`: RustBuffer.ByValue,`bobCh5558`: RustBuffer.ByValue,`bobXwing1166`: RustBuffer.ByValue,`boundRelayer`: RustBuffer.ByValue,`validUntilSlot`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_compact_address(`addr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_full_address(`addr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_bearer_link(`link`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_fvk(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_compact_address(`addr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_ivk(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_full_address(`addr`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_fvk(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_derive_asset_id(`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_ivk(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(`masterSeed`: RustBuffer.ByValue,`defiNonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(`encoded`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_derive_defi_ticket_candidates(`programId`: RustBuffer.ByValue,`epoch`: Int,`spentNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_derive_asset_id(`mintBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(`masterSeed`: RustBuffer.ByValue,`defiNonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_bearer_link(`bearerSeed`: RustBuffer.ByValue,`assetHint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`epoch`: Int,`linkIndex`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_compact_address(`ownerPk`: RustBuffer.ByValue,`dirOwner`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_bearer_link(`bearerSeed`: RustBuffer.ByValue,`assetHint`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_full_address(`ownerPk`: RustBuffer.ByValue,`xwingPk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_compact_address(`ownerPk`: RustBuffer.ByValue,`dirOwner`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_fvk(`fvkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_full_address(`ownerPk`: RustBuffer.ByValue,`xwingPk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_ivk(`ivkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_fvk(`fvkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(`cluster`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`epoch`: Int,`globalPos`: Int,`amount`: Long,`mintBytes`: RustBuffer.ByValue,`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`invRef`: RustBuffer.ByValue,`txSignature`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_ivk(`ivkBytes`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(`masterSeed`: RustBuffer.ByValue,`poolData`: RustBuffer.ByValue,`cfgData`: RustBuffer.ByValue,`leafPages`: RustBuffer.ByValue,`memoPages`: RustBuffer.ByValue,`ctPages`: RustBuffer.ByValue,`spentNullifiers`: RustBuffer.ByValue,`maxChannelRotations`: Int,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(`cluster`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`epoch`: Int,`globalPos`: Int,`amount`: Long,`mintBytes`: RustBuffer.ByValue,`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`invRef`: RustBuffer.ByValue,`txSignature`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_hash_merkle_4ary(`level`: Byte,`c0`: RustBuffer.ByValue,`c1`: RustBuffer.ByValue,`c2`: RustBuffer.ByValue,`c3`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_export_spend_key(`masterSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_hash_note(`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(`masterSeed`: RustBuffer.ByValue,`ledger`: RustBuffer.ByValue,`maxChannelRotations`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_hash_nullifier(`nk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`globalPos`: Int,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_hash_merkle_4ary(`level`: Byte,`c0`: RustBuffer.ByValue,`c1`: RustBuffer.ByValue,`c2`: RustBuffer.ByValue,`c3`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_hash_pk(`spendSk`: RustBuffer.ByValue,`nk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_hash_note(`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_match_card_account(`masterSeed`: RustBuffer.ByValue,`cardAccountData`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`maxNonce`: Long,`nonceOffsets`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_hash_nullifier(`nk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`globalPos`: Int,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_asset_vault(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_hash_pk(`spendSk`: RustBuffer.ByValue,`nk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_card(`programId`: RustBuffer.ByValue,`cardId`: RustBuffer.ByValue,`configHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_match_card_account(`masterSeed`: RustBuffer.ByValue,`cardAccountData`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`maxNonce`: Long,`nonceOffsets`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_card_ata(`programId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_match_defi_tickets(`programId`: RustBuffer.ByValue,`epoch`: Int,`ticketAccounts`: RustBuffer.ByValue,`ownNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_checkpoint_ring(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_parse_defi_ticket(`ticketAccountData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_ct_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_defi_ticket(`programId`: RustBuffer.ByValue,`epoch`: Int,`nf1`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_escrow_auth(`programId`: RustBuffer.ByValue,`epoch`: Int,`nf1`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_imt_shard(`programId`: RustBuffer.ByValue,`epoch`: Int,`shard`: Byte,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_leaf_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_masp_pool(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_memo_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_nf_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_pool_config(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_proof_buf(`programId`: RustBuffer.ByValue,`authority`: RustBuffer.ByValue,`nonce`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_proof_state(`programId`: RustBuffer.ByValue,`payer`: RustBuffer.ByValue,`nonce`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_root_hist(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_stealth_dir(`programId`: RustBuffer.ByValue,`owner`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_vault_ata(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_pda_vault_auth(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_protocol_constants(uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(`programId`: RustBuffer.ByValue,`epoch`: Int,`leaves`: RustBuffer.ByValue,`spentNullifiers`: RustBuffer.ByValue,`in1SpendSk`: RustBuffer.ByValue,`in1Nk`: RustBuffer.ByValue,`in1Rho`: RustBuffer.ByValue,`in1Amount`: Long,`in1AssetId`: RustBuffer.ByValue,`in1GlobalPos`: Int,`threshold`: Long,`expiresAtSlot`: Long,`recipient`: RustBuffer.ByValue,`purpose`: RustBuffer.ByValue,`mintBytes`: RustBuffer.ByValue,`rngSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_prove_spend(`suiteId`: Byte,`domainCtx`: RustBuffer.ByValue,`leaves`: RustBuffer.ByValue,`in1SpendSk`: RustBuffer.ByValue,`in1Nk`: RustBuffer.ByValue,`in1Rho`: RustBuffer.ByValue,`in1Amount`: Long,`in1AssetId`: RustBuffer.ByValue,`in1GlobalPos`: Int,`chgOwnerPk`: RustBuffer.ByValue,`chgRho`: RustBuffer.ByValue,`chgAmount`: Long,`bobOwnerPk`: RustBuffer.ByValue,`bobRho`: RustBuffer.ByValue,`bobAmount`: Long,`pubTotal`: Long,`pubAssetId`: RustBuffer.ByValue,`rngSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`poolData`: RustBuffer.ByValue,`cfgData`: RustBuffer.ByValue,`leafPages`: RustBuffer.ByValue,`memoPages`: RustBuffer.ByValue,`ctPages`: RustBuffer.ByValue,`spentNullifiers`: RustBuffer.ByValue,`startIndex`: Long,`maxScan`: Long,`gapLimit`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_self_backup_open(`fvkBech32`: RustBuffer.ByValue,`viewTag`: RustBuffer.ByValue,`memo55`: RustBuffer.ByValue,`expectedCm`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_self_backup_seal(`fvkBech32`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,`invRef11`: RustBuffer.ByValue,`nonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(`epoch`: Int,`globalPos`: Int,`ownerPk`: RustBuffer.ByValue,`rho`: RustBuffer.ByValue,`amount`: Long,`mintBytes`: RustBuffer.ByValue,`invRef11`: RustBuffer.ByValue,`commitment`: RustBuffer.ByValue,`onChainLeaf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_payment_receipt_is_preimage_consistent(`receipt`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(`label`: RustBuffer.ByValue,`receipts`: RustBuffer.ByValue,`ledgerEpoch`: RustBuffer.ByValue,`onChainLeaves`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_pda_asset_vault(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_verify_spend(`suiteId`: Byte,`domainCtx`: RustBuffer.ByValue,`leaves`: RustBuffer.ByValue,`nf1`: RustBuffer.ByValue,`nf2`: RustBuffer.ByValue,`cmChg`: RustBuffer.ByValue,`hasChg`: Byte,`cmBob`: RustBuffer.ByValue,`hasBob`: Byte,`pubTotal`: Long,`pubAssetId`: RustBuffer.ByValue,`proof`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_pda_card(`programId`: RustBuffer.ByValue,`cardId`: RustBuffer.ByValue,`configHash`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_card_ata(`programId`: RustBuffer.ByValue,`cardPda`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_checkpoint_ring(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_ct_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_defi_ticket(`programId`: RustBuffer.ByValue,`epoch`: Int,`nf1`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_escrow_auth(`programId`: RustBuffer.ByValue,`epoch`: Int,`nf1`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_imt_shard(`programId`: RustBuffer.ByValue,`epoch`: Int,`shard`: Byte,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_leaf_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_masp_pool(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_memo_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_nf_page(`programId`: RustBuffer.ByValue,`epoch`: Int,`pageId`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_pool_config(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_proof_buf(`programId`: RustBuffer.ByValue,`authority`: RustBuffer.ByValue,`nonce`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_proof_state(`programId`: RustBuffer.ByValue,`payer`: RustBuffer.ByValue,`nonce`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_root_hist(`programId`: RustBuffer.ByValue,`epoch`: Int,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_stealth_dir(`programId`: RustBuffer.ByValue,`owner`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_vault_ata(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_pda_vault_auth(`programId`: RustBuffer.ByValue,`epoch`: Int,`assetId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_plan_ledger_fetch(`poolData`: RustBuffer.ByValue,`cfgData`: RustBuffer.ByValue,`epoch`: Int,`maxPages`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_protocol_constants(uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(`grant`: RustBuffer.ByValue,`requestTerms`: RustBuffer.ByValue,`ledger`: RustBuffer.ByValue,`snapshotSlot`: Long,`in1SpendSk`: RustBuffer.ByValue,`in1Nk`: RustBuffer.ByValue,`in1Rho`: RustBuffer.ByValue,`in1Amount`: Long,`in1GlobalPos`: Int,`expiresAtSlot`: Long,`scopeId`: RustBuffer.ByValue,`rngSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_prove_spend(`suiteId`: Byte,`domainCtx`: RustBuffer.ByValue,`leaves`: RustBuffer.ByValue,`in1SpendSk`: RustBuffer.ByValue,`in1Nk`: RustBuffer.ByValue,`in1Rho`: RustBuffer.ByValue,`in1Amount`: Long,`in1AssetId`: RustBuffer.ByValue,`in1GlobalPos`: Int,`chgOwnerPk`: RustBuffer.ByValue,`chgRho`: RustBuffer.ByValue,`chgAmount`: Long,`bobOwnerPk`: RustBuffer.ByValue,`bobRho`: RustBuffer.ByValue,`bobAmount`: Long,`pubTotal`: Long,`pubAssetId`: RustBuffer.ByValue,`rngSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(`masterSeed`: RustBuffer.ByValue,`programId`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`ledger`: RustBuffer.ByValue,`startIndex`: Long,`maxScan`: Long,`gapLimit`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_self_backup_open(`fvkBech32`: RustBuffer.ByValue,`viewTag`: RustBuffer.ByValue,`memo55`: RustBuffer.ByValue,`onChainCommitment`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_self_backup_seal(`fvkBech32`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,`invRef11`: RustBuffer.ByValue,`nonce12`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_verify_mode3_presentation(`expectations`: RustBuffer.ByValue,`grant`: RustBuffer.ByValue,`issuedTerms`: RustBuffer.ByValue,`presentation`: RustBuffer.ByValue,`poolData`: RustBuffer.ByValue,`imtShards`: RustBuffer.ByValue,`scopeId`: RustBuffer.ByValue,`nowSec`: Long,`currentSlot`: Long,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(`receipt`: RustBuffer.ByValue,`leafPageData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(`encoded`: RustBuffer.ByValue,`leafPageData`: RustBuffer.ByValue,`expectedProgramId`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(`version`: RustBuffer.ByValue,`label`: RustBuffer.ByValue,`receipts`: RustBuffer.ByValue,`poolData`: RustBuffer.ByValue,`leafPages`: RustBuffer.ByValue,`epoch`: Int,`floors`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_verify_spend(`suiteId`: Byte,`domainCtx`: RustBuffer.ByValue,`leaves`: RustBuffer.ByValue,`nf1`: RustBuffer.ByValue,`nf2`: RustBuffer.ByValue,`cmChg`: RustBuffer.ByValue,`hasChg`: Byte,`cmBob`: RustBuffer.ByValue,`hasBob`: Byte,`pubTotal`: Long,`pubAssetId`: RustBuffer.ByValue,`proof`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
-    external fun uniffi_audren_ffi_fn_func_audren_wallet_from_seed(`masterSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(`encoded`: RustBuffer.ByValue,`leafPageData`: RustBuffer.ByValue,`expectedProgramId`: RustBuffer.ByValue,`expectedCluster`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): Byte
+    external fun uniffi_audren_ffi_fn_func_audren_wallet_from_seed(`masterSeed`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_xwing_receive(`bobMasterSeed`: RustBuffer.ByValue,`mail1166`: RustBuffer.ByValue,`expectedCm`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_xwing_receive(`bobMasterSeed`: RustBuffer.ByValue,`mail1166`: RustBuffer.ByValue,`onChainCommitment`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_audren_ffi_fn_func_audren_xwing_send_deterministic(`bobOwnerPk`: RustBuffer.ByValue,`bobXwingPk`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,`invRef11`: RustBuffer.ByValue,`coins64`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_audren_ffi_fn_func_audren_xwing_send(`bobOwnerPk`: RustBuffer.ByValue,`bobXwingPk`: RustBuffer.ByValue,`amount`: Long,`assetId`: RustBuffer.ByValue,`invRef11`: RustBuffer.ByValue,`coins64`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun ffi_audren_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun ffi_audren_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun ffi_audren_ffi_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
-    external fun ffi_audren_ffi_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_audren_ffi_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -963,7 +1039,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_u8(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun ffi_audren_ffi_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -971,7 +1047,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_i8(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Byte
     external fun ffi_audren_ffi_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -979,7 +1055,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_u16(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun ffi_audren_ffi_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -987,7 +1063,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_i16(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Short
     external fun ffi_audren_ffi_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -995,7 +1071,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_u32(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun ffi_audren_ffi_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1003,7 +1079,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_i32(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Int
     external fun ffi_audren_ffi_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1011,7 +1087,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_u64(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun ffi_audren_ffi_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1019,7 +1095,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_i64(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun ffi_audren_ffi_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1027,7 +1103,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_f32(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Float
     external fun ffi_audren_ffi_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1035,7 +1111,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_f64(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Double
     external fun ffi_audren_ffi_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1043,7 +1119,7 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_rust_buffer(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun ffi_audren_ffi_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
     ): Unit
@@ -1051,10 +1127,10 @@ internal object UniffiLib {
     ): Unit
     external fun ffi_audren_ffi_rust_future_free_void(`handle`: Long,
     ): Unit
-    external fun ffi_audren_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+    external fun ffi_audren_ffi_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): Unit
 
-
+        
 }
 
 private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
@@ -1071,16 +1147,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_derive() and 0xFFFF) != 60628) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() and 0xFFFF) != 42458) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_cold_reclaim_fast() and 0xFFFF) != 59394) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() and 0xFFFF) != 57422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_swap() and 0xFFFF) != 43501) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_swap() and 0xFFFF) != 20) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_tap() and 0xFFFF) != 35365) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_tap() and 0xFFFF) != 42718) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_verify_reclaim() and 0xFFFF) != 19422) {
@@ -1090,6 +1166,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_verify_tap() and 0xFFFF) != 13186) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_check_selective_disclosure_bundle_preimages() and 0xFFFF) != 27858) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_permission_challenge() and 0xFFFF) != 52881) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_compute_spend_ctx() and 0xFFFF) != 54318) {
@@ -1116,22 +1198,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_ivk() and 0xFFFF) != 28462) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() and 0xFFFF) != 13823) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_decode_tx_view_key() and 0xFFFF) != 41953) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_asset_id() and 0xFFFF) != 661) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() and 0xFFFF) != 43483) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_defi_ephemeral() and 0xFFFF) != 29496) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_defi_ticket_candidates() and 0xFFFF) != 8167) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() and 0xFFFF) != 3013) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_derive_sender_bearer_seed() and 0xFFFF) != 159) {
-        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
-    }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() and 0xFFFF) != 4225) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_bearer_link() and 0xFFFF) != 8812) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_compact_address() and 0xFFFF) != 53532) {
@@ -1149,7 +1228,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_encode_tx_view_key() and 0xFFFF) != 20157) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() and 0xFFFF) != 1755) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_export_spend_key() and 0xFFFF) != 46288) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_gma_recover_wallet() and 0xFFFF) != 6641) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_hash_merkle_4ary() and 0xFFFF) != 33578) {
@@ -1164,7 +1246,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_hash_pk() and 0xFFFF) != 43429) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_match_card_account() and 0xFFFF) != 44380) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_match_card_account() and 0xFFFF) != 13313) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_match_defi_tickets() and 0xFFFF) != 6622) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_parse_defi_ticket() and 0xFFFF) != 2007) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_payment_receipt_is_preimage_consistent() and 0xFFFF) != 11165) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_pda_asset_vault() and 0xFFFF) != 37460) {
@@ -1224,43 +1315,49 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_pda_vault_auth() and 0xFFFF) != 3231) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_plan_ledger_fetch() and 0xFFFF) != 49523) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_protocol_constants() and 0xFFFF) != 52218) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_prove_mode3_threshold() and 0xFFFF) != 62970) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_prove_mode3_threshold() and 0xFFFF) != 34027) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_prove_spend() and 0xFFFF) != 28605) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_prove_spend() and 0xFFFF) != 56376) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_scan_sender_bearer_links() and 0xFFFF) != 2939) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_scan_sender_bearer_links() and 0xFFFF) != 26948) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_self_backup_open() and 0xFFFF) != 56387) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_self_backup_open() and 0xFFFF) != 21653) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_self_backup_seal() and 0xFFFF) != 63591) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_self_backup_seal() and 0xFFFF) != 20907) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() and 0xFFFF) != 21895) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_mode3_presentation() and 0xFFFF) != 18304) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() and 0xFFFF) != 57575) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_payment_receipt() and 0xFFFF) != 62635) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_selective_disclosure_bundle() and 0xFFFF) != 35013) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_spend() and 0xFFFF) != 28599) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() and 0xFFFF) != 53738) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_verify_tx_view_key_leaf_page() and 0xFFFF) != 53728) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() and 0xFFFF) != 44858) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_wallet_from_seed() and 0xFFFF) != 30199) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_xwing_receive() and 0xFFFF) != 20734) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_xwing_receive() and 0xFFFF) != 38676) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_xwing_send_deterministic() and 0xFFFF) != 2582) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_xwing_send() and 0xFFFF) != 31633) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1338,7 +1435,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
         }
     }
 
-/**
+/** 
  * Placeholder object used to signal that we're constructing an interface with a FFI handle.
  *
  * This is the first argument for interface constructors that input a raw handle. It exists is that
@@ -1349,7 +1446,7 @@ inline fun <T : Disposable?, R> T.use(block: (T) -> R) =
  * */
 object UniffiWithHandle
 
-/**
+/** 
  * Used to instantiate an interface without an actual pointer, for fakes in tests, mostly.
  *
  * @suppress
@@ -1558,20 +1655,32 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 
 
 data class FfiBearerLink (
+    /**
+     * Bearer spend authority over the linked note.
+     */
     var `bearerSeed`: kotlin.ByteArray
-    ,
+    , 
     var `assetHint`: kotlin.ByteArray
-    ,
+    , 
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffibearerlink_uniffi_trait_display(FfiConverterTypeFfiBearerLink.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -1607,27 +1716,27 @@ public object FfiConverterTypeFfiBearerLink: FfiConverterRustBuffer<FfiBearerLin
 
 data class FfiCardDerived (
     var `cardId`: kotlin.ByteArray
-    ,
+    , 
     var `wotsRoot`: kotlin.ByteArray
-    ,
+    , 
     var `recoveryRoot`: kotlin.ByteArray
-    ,
+    , 
     var `configHash`: kotlin.ByteArray
-    ,
+    , 
     var `cardPda`: kotlin.String
-    ,
+    , 
     var `cardBump`: kotlin.UByte
-    ,
+    , 
     var `cardAta`: kotlin.String
-    ,
+    , 
     var `cardAtaBump`: kotlin.UByte
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -1675,15 +1784,15 @@ public object FfiConverterTypeFfiCardDerived: FfiConverterRustBuffer<FfiCardDeri
 
 data class FfiCompactAddress (
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `dirOwner`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -1711,27 +1820,38 @@ public object FfiConverterTypeFfiCompactAddress: FfiConverterRustBuffer<FfiCompa
 
 
 
+/**
+ * A note whose decrypted opening reproduces the on-chain commitment the host supplied.
+ */
 data class FfiDecryptedNote (
     var `amount`: kotlin.ULong
-    ,
+    , 
     var `assetId`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-    ,
+    , 
+    /**
+     * 88-bit invoice reference chosen by the sender (authenticated by the memo AEAD).
+     */
     var `invRef`: kotlin.ByteArray
-    ,
-    var `ephemSpendSk`: kotlin.ByteArray?
-    ,
-    var `ephemNk`: kotlin.ByteArray?
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffidecryptednote_uniffi_trait_display(FfiConverterTypeFfiDecryptedNote.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -1746,8 +1866,6 @@ public object FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer<FfiDecryp
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
-            FfiConverterOptionalByteArray.read(buf),
-            FfiConverterOptionalByteArray.read(buf),
         )
     }
 
@@ -1756,9 +1874,7 @@ public object FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer<FfiDecryp
             FfiConverterByteArray.allocationSize(value.`assetId`) +
             FfiConverterByteArray.allocationSize(value.`rho`) +
             FfiConverterByteArray.allocationSize(value.`commitment`) +
-            FfiConverterByteArray.allocationSize(value.`invRef`) +
-            FfiConverterOptionalByteArray.allocationSize(value.`ephemSpendSk`) +
-            FfiConverterOptionalByteArray.allocationSize(value.`ephemNk`)
+            FfiConverterByteArray.allocationSize(value.`invRef`)
     )
 
     override fun write(value: FfiDecryptedNote, buf: ByteBuffer) {
@@ -1767,8 +1883,6 @@ public object FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer<FfiDecryp
             FfiConverterByteArray.write(value.`rho`, buf)
             FfiConverterByteArray.write(value.`commitment`, buf)
             FfiConverterByteArray.write(value.`invRef`, buf)
-            FfiConverterOptionalByteArray.write(value.`ephemSpendSk`, buf)
-            FfiConverterOptionalByteArray.write(value.`ephemNk`, buf)
     }
 }
 
@@ -1776,27 +1890,36 @@ public object FfiConverterTypeFfiDecryptedNote: FfiConverterRustBuffer<FfiDecryp
 
 data class FfiDefiEphemeralResult (
     var `defiNonce`: kotlin.ByteArray
-    ,
+    , 
     var `ephemSk`: kotlin.ByteArray
-    ,
+    , 
     var `ephemNk`: kotlin.ByteArray
-    ,
+    , 
     var `ephemPk`: kotlin.ByteArray
-    ,
+    , 
     var `dstRho`: kotlin.ByteArray
-    ,
+    , 
     var `refundRho`: kotlin.ByteArray
-    ,
+    , 
     var `recBundle146`: kotlin.ByteArray
-    ,
+    , 
     var `recBundleHash`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffidefiephemeralresult_uniffi_trait_display(FfiConverterTypeFfiDefiEphemeralResult.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -1842,44 +1965,113 @@ public object FfiConverterTypeFfiDefiEphemeralResult: FfiConverterRustBuffer<Ffi
 
 
 
-data class FfiDefiTicketCandidate (
+/**
+ * Parsed `DefiTicket` account (2-TX Heavy-DeFi escrow).
+ */
+data class FfiDefiTicket (
+    var `epoch`: kotlin.UInt
+    , 
+    /**
+     * Nullifier of the note that funded the escrow; seeds the ticket and escrow PDAs.
+     */
     var `nf1`: kotlin.ByteArray
-    ,
-    var `ticketPda`: kotlin.String
-    ,
-    var `escrowAuthPda`: kotlin.String
-
+    , 
+    var `refundLeftover`: kotlin.Boolean
+    , 
+    var `nRouter`: kotlin.UByte
+    , 
+    var `swapInAmount`: kotlin.ULong
+    , 
+    var `minOut`: kotlin.ULong
+    , 
+    /**
+     * After this slot the ticket can only be settled as a timeout refund.
+     */
+    var `expirySlot`: kotlin.ULong
+    , 
+    var `fundedDelta`: kotlin.ULong
+    , 
+    var `srcVault`: kotlin.String
+    , 
+    var `dstVault`: kotlin.String
+    , 
+    var `escrowSrcAta`: kotlin.String
+    , 
+    var `escrowDstAta`: kotlin.String
+    , 
+    var `routerProg`: kotlin.String
+    , 
+    var `routerIxHash`: kotlin.ByteArray
+    , 
+    var `routerAccsHash`: kotlin.ByteArray
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiDefiTicketCandidate: FfiConverterRustBuffer<FfiDefiTicketCandidate> {
-    override fun read(buf: ByteBuffer): FfiDefiTicketCandidate {
-        return FfiDefiTicketCandidate(
+public object FfiConverterTypeFfiDefiTicket: FfiConverterRustBuffer<FfiDefiTicket> {
+    override fun read(buf: ByteBuffer): FfiDefiTicket {
+        return FfiDefiTicket(
+            FfiConverterUInt.read(buf),
             FfiConverterByteArray.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUByte.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
         )
     }
 
-    override fun allocationSize(value: FfiDefiTicketCandidate) = (
+    override fun allocationSize(value: FfiDefiTicket) = (
+            FfiConverterUInt.allocationSize(value.`epoch`) +
             FfiConverterByteArray.allocationSize(value.`nf1`) +
-            FfiConverterString.allocationSize(value.`ticketPda`) +
-            FfiConverterString.allocationSize(value.`escrowAuthPda`)
+            FfiConverterBoolean.allocationSize(value.`refundLeftover`) +
+            FfiConverterUByte.allocationSize(value.`nRouter`) +
+            FfiConverterULong.allocationSize(value.`swapInAmount`) +
+            FfiConverterULong.allocationSize(value.`minOut`) +
+            FfiConverterULong.allocationSize(value.`expirySlot`) +
+            FfiConverterULong.allocationSize(value.`fundedDelta`) +
+            FfiConverterString.allocationSize(value.`srcVault`) +
+            FfiConverterString.allocationSize(value.`dstVault`) +
+            FfiConverterString.allocationSize(value.`escrowSrcAta`) +
+            FfiConverterString.allocationSize(value.`escrowDstAta`) +
+            FfiConverterString.allocationSize(value.`routerProg`) +
+            FfiConverterByteArray.allocationSize(value.`routerIxHash`) +
+            FfiConverterByteArray.allocationSize(value.`routerAccsHash`)
     )
 
-    override fun write(value: FfiDefiTicketCandidate, buf: ByteBuffer) {
+    override fun write(value: FfiDefiTicket, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`epoch`, buf)
             FfiConverterByteArray.write(value.`nf1`, buf)
-            FfiConverterString.write(value.`ticketPda`, buf)
-            FfiConverterString.write(value.`escrowAuthPda`, buf)
+            FfiConverterBoolean.write(value.`refundLeftover`, buf)
+            FfiConverterUByte.write(value.`nRouter`, buf)
+            FfiConverterULong.write(value.`swapInAmount`, buf)
+            FfiConverterULong.write(value.`minOut`, buf)
+            FfiConverterULong.write(value.`expirySlot`, buf)
+            FfiConverterULong.write(value.`fundedDelta`, buf)
+            FfiConverterString.write(value.`srcVault`, buf)
+            FfiConverterString.write(value.`dstVault`, buf)
+            FfiConverterString.write(value.`escrowSrcAta`, buf)
+            FfiConverterString.write(value.`escrowDstAta`, buf)
+            FfiConverterString.write(value.`routerProg`, buf)
+            FfiConverterByteArray.write(value.`routerIxHash`, buf)
+            FfiConverterByteArray.write(value.`routerAccsHash`, buf)
     }
 }
 
@@ -1887,23 +2079,36 @@ public object FfiConverterTypeFfiDefiTicketCandidate: FfiConverterRustBuffer<Ffi
 
 data class FfiDiscoveredBearerLink (
     var `linkIndex`: kotlin.ULong
-    ,
+    , 
+    /**
+     * `"claimable"` when at least one of the link's notes is absent from the authenticated
+     * spent set, `"claimed"` otherwise.
+     */
     var `status`: kotlin.String
-    ,
+    , 
     var `link`: kotlin.String
-    ,
+    , 
     var `bearerSeed`: kotlin.ByteArray
-    ,
+    , 
     var `allNotes`: List<FfiRecoveredNote>
-    ,
+    , 
     var `unspentNotes`: List<FfiRecoveredNote>
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffidiscoveredbearerlink_uniffi_trait_display(FfiConverterTypeFfiDiscoveredBearerLink.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -1945,15 +2150,15 @@ public object FfiConverterTypeFfiDiscoveredBearerLink: FfiConverterRustBuffer<Ff
 
 data class FfiFullAddress (
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `xwingPk`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -1981,23 +2186,53 @@ public object FfiConverterTypeFfiFullAddress: FfiConverterRustBuffer<FfiFullAddr
 
 
 
+/**
+ * Result of an authenticated wallet recovery.
+ */
 data class FfiGmaScanResult (
+    /**
+     * The epoch that was read (`FfiLedgerAccounts.epoch`).
+     */
     var `epoch`: kotlin.UInt
-    ,
-    var `nextSeq`: kotlin.UInt
-    ,
+    , 
+    /**
+     * The counters of the accepted snapshot (`min_next_seq` is `MaspPool.next_seq`,
+     * `min_nf_count` is `MaspPool.nf_count`). Store it, replacing the previous value for this
+     * `(cluster, program, epoch)`, and pass it back as `FfiLedgerAccounts.floors` next time.
+     */
+    var `floors`: FfiSnapshotFloors
+    , 
     var `forestSnapshotHash`: kotlin.ByteArray
-    ,
+    , 
     var `discoveredChannels`: kotlin.UInt
-    ,
+    , 
+    /**
+     * Notes whose nullifier is absent from the spent set authenticated against the on-chain
+     * `ImtShard` roots. This is the wallet balance.
+     */
     var `unspentNotes`: List<FfiRecoveredNote>
-
+    , 
+    /**
+     * Notes whose nullifier is in the authenticated spent set (payment history; their
+     * nullifiers are the input of `audren_match_defi_tickets`).
+     *
+     * **Deciding whether a submitted spend landed.** A note appearing here proves the note was
+     * spent, not which transaction spent it: a retry, another device of the same wallet, or a
+     * spend to a different recipient all produce the same nullifier. Mark a pending operation
+     * settled only when its input note is here *and* an output note that operation created is
+     * in the ledger: its change note appears in `unspent_notes` / `spent_notes` with exactly the
+     * `commitment` the wallet computed when it built the spend. An operation that created no
+     * note this wallet can recover (a full exit, or a payment of the exact note amount) has no
+     * such witness in this result; confirm it by the status of its transaction signature.
+     */
+    var `spentNotes`: List<FfiRecoveredNote>
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2008,45 +2243,210 @@ public object FfiConverterTypeFfiGmaScanResult: FfiConverterRustBuffer<FfiGmaSca
     override fun read(buf: ByteBuffer): FfiGmaScanResult {
         return FfiGmaScanResult(
             FfiConverterUInt.read(buf),
-            FfiConverterUInt.read(buf),
+            FfiConverterTypeFfiSnapshotFloors.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterUInt.read(buf),
+            FfiConverterSequenceTypeFfiRecoveredNote.read(buf),
             FfiConverterSequenceTypeFfiRecoveredNote.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiGmaScanResult) = (
             FfiConverterUInt.allocationSize(value.`epoch`) +
-            FfiConverterUInt.allocationSize(value.`nextSeq`) +
+            FfiConverterTypeFfiSnapshotFloors.allocationSize(value.`floors`) +
             FfiConverterByteArray.allocationSize(value.`forestSnapshotHash`) +
             FfiConverterUInt.allocationSize(value.`discoveredChannels`) +
-            FfiConverterSequenceTypeFfiRecoveredNote.allocationSize(value.`unspentNotes`)
+            FfiConverterSequenceTypeFfiRecoveredNote.allocationSize(value.`unspentNotes`) +
+            FfiConverterSequenceTypeFfiRecoveredNote.allocationSize(value.`spentNotes`)
     )
 
     override fun write(value: FfiGmaScanResult, buf: ByteBuffer) {
             FfiConverterUInt.write(value.`epoch`, buf)
-            FfiConverterUInt.write(value.`nextSeq`, buf)
+            FfiConverterTypeFfiSnapshotFloors.write(value.`floors`, buf)
             FfiConverterByteArray.write(value.`forestSnapshotHash`, buf)
             FfiConverterUInt.write(value.`discoveredChannels`, buf)
             FfiConverterSequenceTypeFfiRecoveredNote.write(value.`unspentNotes`, buf)
+            FfiConverterSequenceTypeFfiRecoveredNote.write(value.`spentNotes`, buf)
     }
 }
 
 
 
+/**
+ * What a relying party requires of a grant before it accepts a proof under it. Every value is
+ * the relying party's own; the grant it is compared with came from the wallet side.
+ *
+ * Only `mint_bytes`, `min_amount` and `recipient` have to be stated. Every `nil`/`null` field
+ * takes the strict default written on it.
+ */
+data class FfiGrantExpectations (
+    /**
+     * Mint the holdings must be in (32 zero bytes for native SOL).
+     */
+    var `mintBytes`: kotlin.ByteArray
+    , 
+    /**
+     * Smallest threshold accepted (`>= 1`). The grant's `min_amount` must be at least this.
+     */
+    var `minAmount`: kotlin.ULong
+    , 
+    /**
+     * Identity the proofs must be addressed to: this relying party.
+     */
+    var `recipient`: kotlin.String
+    , 
+    /**
+     * `nil` = any purpose.
+     */
+    var `purpose`: kotlin.String? = null 
+    , 
+    /**
+     * `nil` = `"mainnet-beta"`.
+     */
+    var `cluster`: kotlin.String? = null 
+    , 
+    /**
+     * `nil` = the canonical Audren program.
+     */
+    var `programId`: kotlin.String? = null 
+    , 
+    /**
+     * `nil` = epoch `0`.
+     */
+    var `epoch`: kotlin.UInt? = null 
+    , 
+    /**
+     * `nil` = the grant must be live: the proof holds against the chain as it is now. Set it to
+     * accept a historical grant, to the exact snapshot the relying party itself read from the
+     * chain and archived; a grant pinned to any other snapshot is refused. A proof against a
+     * past snapshot shows the funds existed then, not that they are still unspent.
+     */
+    var `historicalSnapshot`: FfiPermissionSnapshot? = null 
+    , 
+    /**
+     * `nil` = `true`: the grant must make each request single-use.
+     */
+    var `singleUse`: kotlin.Boolean? = null 
+    , 
+    /**
+     * Longest proof lifetime accepted, in seconds. `nil` = 3,600 (one hour).
+     */
+    var `maxProofTtlSec`: kotlin.ULong? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiGrantExpectations: FfiConverterRustBuffer<FfiGrantExpectations> {
+    override fun read(buf: ByteBuffer): FfiGrantExpectations {
+        return FfiGrantExpectations(
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalTypeFfiPermissionSnapshot.read(buf),
+            FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiGrantExpectations) = (
+            FfiConverterByteArray.allocationSize(value.`mintBytes`) +
+            FfiConverterULong.allocationSize(value.`minAmount`) +
+            FfiConverterString.allocationSize(value.`recipient`) +
+            FfiConverterOptionalString.allocationSize(value.`purpose`) +
+            FfiConverterOptionalString.allocationSize(value.`cluster`) +
+            FfiConverterOptionalString.allocationSize(value.`programId`) +
+            FfiConverterOptionalUInt.allocationSize(value.`epoch`) +
+            FfiConverterOptionalTypeFfiPermissionSnapshot.allocationSize(value.`historicalSnapshot`) +
+            FfiConverterOptionalBoolean.allocationSize(value.`singleUse`) +
+            FfiConverterOptionalULong.allocationSize(value.`maxProofTtlSec`)
+    )
+
+    override fun write(value: FfiGrantExpectations, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`mintBytes`, buf)
+            FfiConverterULong.write(value.`minAmount`, buf)
+            FfiConverterString.write(value.`recipient`, buf)
+            FfiConverterOptionalString.write(value.`purpose`, buf)
+            FfiConverterOptionalString.write(value.`cluster`, buf)
+            FfiConverterOptionalString.write(value.`programId`, buf)
+            FfiConverterOptionalUInt.write(value.`epoch`, buf)
+            FfiConverterOptionalTypeFfiPermissionSnapshot.write(value.`historicalSnapshot`, buf)
+            FfiConverterOptionalBoolean.write(value.`singleUse`, buf)
+            FfiConverterOptionalULong.write(value.`maxProofTtlSec`, buf)
+    }
+}
+
+
+
+/**
+ * Raw data of one program-owned `ImtShard` PDA (`audren_pda_imt_shard(program, epoch, shard)`).
+ */
+data class FfiImtShardAccount (
+    var `shard`: kotlin.UByte
+    , 
+    var `data`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiImtShardAccount: FfiConverterRustBuffer<FfiImtShardAccount> {
+    override fun read(buf: ByteBuffer): FfiImtShardAccount {
+        return FfiImtShardAccount(
+            FfiConverterUByte.read(buf),
+            FfiConverterByteArray.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiImtShardAccount) = (
+            FfiConverterUByte.allocationSize(value.`shard`) +
+            FfiConverterByteArray.allocationSize(value.`data`)
+    )
+
+    override fun write(value: FfiImtShardAccount, buf: ByteBuffer) {
+            FfiConverterUByte.write(value.`shard`, buf)
+            FfiConverterByteArray.write(value.`data`, buf)
+    }
+}
+
+
+
+/**
+ * `(shard_id, next_idx, root)` of one `ImtShard` inside a `FfiPermissionSnapshot`.
+ */
 data class FfiImtShardSnap (
     var `shardId`: kotlin.UByte
-    ,
+    , 
     var `nextIdx`: kotlin.UInt
-    ,
+    , 
     var `root`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2077,47 +2477,320 @@ public object FfiConverterTypeFfiImtShardSnap: FfiConverterRustBuffer<FfiImtShar
 
 
 
+/**
+ * One consistent snapshot of the program-owned accounts of an epoch, as raw account data.
+ * `audren_plan_ledger_fetch` gives the exact page counts for every field.
+ *
+ * **Consistency.** Every account must describe the same chain state. Read `MaspPool` and
+ * `PoolConfig` together in one `getMultipleAccounts` call, then every page the plan lists, at
+ * one commitment. When a deposit or spend lands in between, the call that consumes this record
+ * fails with `InconsistentSnapshot` instead of returning a partial result. What to do then:
+ *
+ * 1. Read the `MaspPool` account again.
+ * 2. Its bytes differ from `pool_data`: the ledger moved while it was being read. Fetch every
+ * account again (start from `audren_plan_ledger_fetch`) and repeat the call. Stop after 4
+ * attempts in total.
+ * 3. Its bytes are identical: this is not a race, and repeating the same read cannot succeed.
+ * Do not retry; report the error (the endpoint is serving pages that cannot belong together).
+ *
+ * The same rule applies to `StaleSnapshot` and `MalformedAccount`: repeat only when the pool
+ * bytes changed.
+ *
+ * **Ownership.** For each address pass the account's data only if its owner is the Audren
+ * program; an address that does not exist, or that merely holds lamports, is "absent".
+ *
+ * **Trust.** `MaspPool`, `PoolConfig` and the `ImtShard` accounts are the trust anchors: they
+ * are whatever the RPC endpoint reports. Leaves and nullifiers are authenticated against those
+ * anchors; an endpoint that forges the anchors themselves is only bounded by `floors`.
+ * Memo and mail payloads are not committed on-chain, so
+ * an endpoint can withhold recent entries of the active page (notes then appear on a later
+ * honest sync) but can never make the wallet credit a note that is not in the forest.
+ */
+data class FfiLedgerAccounts (
+    /**
+     * `MaspPool` PDA (`audren_pda_masp_pool`). The trust anchor of the whole snapshot.
+     */
+    var `poolData`: kotlin.ByteArray
+    , 
+    /**
+     * `PoolConfig` PDA (`audren_pda_pool_config`).
+     */
+    var `cfgData`: kotlin.ByteArray
+    , 
+    /**
+     * `LeafPage` PDAs `0, 1, 2, …` in order: exactly `ceil(next_seq / 256)` pages
+     * (`next_seq` = little-endian `u32` at `pool_data[16..20]`). Authenticated against the pool.
+     */
+    var `leafPages`: List<kotlin.ByteArray>
+    , 
+    /**
+     * `CompactMemoPage` PDAs `0..=active_memo_page` in order: exactly `active_memo_page + 1`
+     * slots (`active_memo_page` = little-endian `u32` at `cfg_data[160..164]`). Every page below
+     * the active one must be present and full. Only the last slot may be absent (`nil`/`null`
+     * or empty data) when the program has not initialised that page yet.
+     */
+    var `memoPages`: List<kotlin.ByteArray?>
+    , 
+    /**
+     * `CiphertextPage` PDAs `0..=active_ct_page` in order (`active_ct_page` = little-endian
+     * `u32` at `cfg_data[164..168]`), same rules as `memo_pages`.
+     */
+    var `ctPages`: List<kotlin.ByteArray?>
+    , 
+    /**
+     * `NullifierPage` PDAs `0, 1, 2, …` in order: exactly `ceil(nf_count / 256)` pages
+     * (`nf_count` = little-endian `u32` at `pool_data[32..36]`).
+     */
+    var `nfPages`: List<kotlin.ByteArray>
+    , 
+    /**
+     * Every existing program-owned `ImtShard` PDA among shards `0..=255`. A shard that holds a
+     * nullifier and is missing here fails the call; shards that were never used do not exist
+     * on-chain and are simply omitted.
+     */
+    var `imtShards`: List<FfiImtShardAccount>
+    , 
+    /**
+     * The epoch being read: the one every address above was derived from (default `0`).
+     * Accounts that report another epoch fail with `MalformedAccount`, so an endpoint cannot
+     * answer a read of one epoch with the accounts of another.
+     */
+    var `epoch`: kotlin.UInt = 0u 
+    , 
+    /**
+     * `FfiGmaScanResult.floors` of the wallet's previous accepted read of this epoch, as stored
+     * by the host; `nil`/`null` on the first read. A snapshot behind it is rejected with
+     * `StaleSnapshot`, so the RPC endpoint cannot roll the wallet back or serve an old
+     * `PoolConfig` that cuts the memo and mail page lists short.
+     */
+    var `floors`: FfiSnapshotFloors? = null 
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLedgerAccounts: FfiConverterRustBuffer<FfiLedgerAccounts> {
+    override fun read(buf: ByteBuffer): FfiLedgerAccounts {
+        return FfiLedgerAccounts(
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterSequenceByteArray.read(buf),
+            FfiConverterSequenceOptionalByteArray.read(buf),
+            FfiConverterSequenceOptionalByteArray.read(buf),
+            FfiConverterSequenceByteArray.read(buf),
+            FfiConverterSequenceTypeFfiImtShardAccount.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterOptionalTypeFfiSnapshotFloors.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLedgerAccounts) = (
+            FfiConverterByteArray.allocationSize(value.`poolData`) +
+            FfiConverterByteArray.allocationSize(value.`cfgData`) +
+            FfiConverterSequenceByteArray.allocationSize(value.`leafPages`) +
+            FfiConverterSequenceOptionalByteArray.allocationSize(value.`memoPages`) +
+            FfiConverterSequenceOptionalByteArray.allocationSize(value.`ctPages`) +
+            FfiConverterSequenceByteArray.allocationSize(value.`nfPages`) +
+            FfiConverterSequenceTypeFfiImtShardAccount.allocationSize(value.`imtShards`) +
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterOptionalTypeFfiSnapshotFloors.allocationSize(value.`floors`)
+    )
+
+    override fun write(value: FfiLedgerAccounts, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`poolData`, buf)
+            FfiConverterByteArray.write(value.`cfgData`, buf)
+            FfiConverterSequenceByteArray.write(value.`leafPages`, buf)
+            FfiConverterSequenceOptionalByteArray.write(value.`memoPages`, buf)
+            FfiConverterSequenceOptionalByteArray.write(value.`ctPages`, buf)
+            FfiConverterSequenceByteArray.write(value.`nfPages`, buf)
+            FfiConverterSequenceTypeFfiImtShardAccount.write(value.`imtShards`, buf)
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterOptionalTypeFfiSnapshotFloors.write(value.`floors`, buf)
+    }
+}
+
+
+
+/**
+ * How many pages of each kind a wallet sync must fetch for one epoch. The plan depends only on
+ * the pool's public counters, never on which notes a wallet owns, so following it reveals
+ * nothing about the wallet. Page `i` of a family lives at `audren_pda_*_page(program, epoch, i)`.
+ */
+data class FfiLedgerFetchPlan (
+    var `epoch`: kotlin.UInt
+    , 
+    var `nextSeq`: kotlin.UInt
+    , 
+    var `nfCount`: kotlin.UInt
+    , 
+    /**
+     * `LeafPage`s `0..leaf_page_count` (`audren_pda_leaf_page`): all must exist and be
+     * program-owned -> `FfiLedgerAccounts.leaf_pages`, in order.
+     */
+    var `leafPageCount`: kotlin.UInt
+    , 
+    /**
+     * `CompactMemoPage`s `0..memo_page_count` (`audren_pda_memo_page`): one slot each ->
+     * `FfiLedgerAccounts.memo_pages`; `nil`/`null` for an address that does not exist or is not
+     * program-owned (only legitimate for the last one).
+     */
+    var `memoPageCount`: kotlin.ULong
+    , 
+    /**
+     * `CiphertextPage`s `0..ct_page_count` (`audren_pda_ct_page`), same rule as memo pages.
+     */
+    var `ctPageCount`: kotlin.ULong
+    , 
+    /**
+     * `NullifierPage`s `0..nf_page_count` (`audren_pda_nf_page`): all must exist and be
+     * program-owned -> `FfiLedgerAccounts.nf_pages`, in order.
+     */
+    var `nfPageCount`: kotlin.UInt
+    , 
+    /**
+     * Always 256: `ImtShard`s `0..=255` (`audren_pda_imt_shard`). Pass every one that exists and
+     * is program-owned as `FfiImtShardAccount { shard, data }`; skip the others.
+     */
+    var `imtShardCount`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiLedgerFetchPlan: FfiConverterRustBuffer<FfiLedgerFetchPlan> {
+    override fun read(buf: ByteBuffer): FfiLedgerFetchPlan {
+        return FfiLedgerFetchPlan(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiLedgerFetchPlan) = (
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterUInt.allocationSize(value.`nextSeq`) +
+            FfiConverterUInt.allocationSize(value.`nfCount`) +
+            FfiConverterUInt.allocationSize(value.`leafPageCount`) +
+            FfiConverterULong.allocationSize(value.`memoPageCount`) +
+            FfiConverterULong.allocationSize(value.`ctPageCount`) +
+            FfiConverterUInt.allocationSize(value.`nfPageCount`) +
+            FfiConverterUInt.allocationSize(value.`imtShardCount`)
+    )
+
+    override fun write(value: FfiLedgerFetchPlan, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterUInt.write(value.`nextSeq`, buf)
+            FfiConverterUInt.write(value.`nfCount`, buf)
+            FfiConverterUInt.write(value.`leafPageCount`, buf)
+            FfiConverterULong.write(value.`memoPageCount`, buf)
+            FfiConverterULong.write(value.`ctPageCount`, buf)
+            FfiConverterUInt.write(value.`nfPageCount`, buf)
+            FfiConverterUInt.write(value.`imtShardCount`, buf)
+    }
+}
+
+
+
+/**
+ * An on-chain `CardAccount` matched to the wallet seed.
+ *
+ * Authenticated by the match: `card_id`, `recovery_root`, `asset_kind`, `mint_bytes`,
+ * `reclaim_dest`, `inactivity_slots` (the seed derives `card_id` and `recovery_root` for exactly
+ * these values) and `config_hash` (recomputed from the account's own fields).
+ *
+ * **Not** authenticated, copied from the supplied account data and only as trustworthy as the
+ * RPC endpoint that served it: `account_next_tap`, `account_remaining_taps`, `decimals`,
+ * `token_program_bytes`, `card_ata`, `reclaim_after_slot`.
+ */
 data class FfiMatchedCardAccount (
     var `effectiveCardNonce`: kotlin.ULong
-    ,
+    , 
     var `displayCardNonce`: kotlin.ULong
-    ,
+    , 
     var `nonceOffset`: kotlin.ULong
-    ,
+    , 
     var `assetKind`: kotlin.UByte
-    ,
+    , 
     var `decimals`: kotlin.UByte
-    ,
-    var `nextTap`: kotlin.UShort
-    ,
-    var `remainingTaps`: kotlin.UShort
-    ,
+    , 
+    /**
+     * Tap counter stored in the supplied account data (unauthenticated). Use
+     * `max(persisted_next_tap, account_next_tap)` as the signing floor; never let this value
+     * lower the wallet's persisted counter.
+     *
+     * **Deciding whether a tap landed.** A tap signed for leaf `tap_index` is confirmed only
+     * when this value equals `tap_index + 1`. The program accepts any leaf at or above its
+     * counter and then stores `leaf + 1`, so a higher value means a different tap landed (this
+     * one did not pay and can no longer be submitted) and a lower value means it has not landed.
+     * A closed card (`audren_match_card_account` returns `nil`/`null` for its tombstone) is no
+     * evidence that any tap was paid.
+     */
+    var `accountNextTap`: kotlin.UShort
+    , 
+    /**
+     * `1024 - account_next_tap` (unauthenticated).
+     */
+    var `accountRemainingTaps`: kotlin.UShort
+    , 
     var `mintBytes`: kotlin.ByteArray
-    ,
+    , 
     var `tokenProgramBytes`: kotlin.ByteArray
-    ,
+    , 
     var `reclaimDest`: kotlin.String
-    ,
+    , 
     var `inactivitySlots`: kotlin.ULong
-    ,
+    , 
     var `reclaimAfterSlot`: kotlin.ULong
-    ,
+    , 
     var `cardAta`: kotlin.String
-    ,
+    , 
     var `cardId`: kotlin.ByteArray
-    ,
+    , 
     var `configHash`: kotlin.ByteArray
-    ,
+    , 
     var `recoveryRoot`: kotlin.ByteArray
-    ,
+    , 
+    /**
+     * Secret: signs the card's one cold-reclaim message (`audren_card_sign_cold_reclaim_fast`).
+     */
     var `recoverySeed`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffimatchedcardaccount_uniffi_trait_display(FfiConverterTypeFfiMatchedCardAccount.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2153,8 +2826,8 @@ public object FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer<FfiM
             FfiConverterULong.allocationSize(value.`nonceOffset`) +
             FfiConverterUByte.allocationSize(value.`assetKind`) +
             FfiConverterUByte.allocationSize(value.`decimals`) +
-            FfiConverterUShort.allocationSize(value.`nextTap`) +
-            FfiConverterUShort.allocationSize(value.`remainingTaps`) +
+            FfiConverterUShort.allocationSize(value.`accountNextTap`) +
+            FfiConverterUShort.allocationSize(value.`accountRemainingTaps`) +
             FfiConverterByteArray.allocationSize(value.`mintBytes`) +
             FfiConverterByteArray.allocationSize(value.`tokenProgramBytes`) +
             FfiConverterString.allocationSize(value.`reclaimDest`) +
@@ -2173,8 +2846,8 @@ public object FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer<FfiM
             FfiConverterULong.write(value.`nonceOffset`, buf)
             FfiConverterUByte.write(value.`assetKind`, buf)
             FfiConverterUByte.write(value.`decimals`, buf)
-            FfiConverterUShort.write(value.`nextTap`, buf)
-            FfiConverterUShort.write(value.`remainingTaps`, buf)
+            FfiConverterUShort.write(value.`accountNextTap`, buf)
+            FfiConverterUShort.write(value.`accountRemainingTaps`, buf)
             FfiConverterByteArray.write(value.`mintBytes`, buf)
             FfiConverterByteArray.write(value.`tokenProgramBytes`, buf)
             FfiConverterString.write(value.`reclaimDest`, buf)
@@ -2190,17 +2863,63 @@ public object FfiConverterTypeFfiMatchedCardAccount: FfiConverterRustBuffer<FfiM
 
 
 
+/**
+ * One of the wallet's own escrow tickets, with the addresses needed to settle or refund it.
+ */
+data class FfiMatchedDefiTicket (
+    var `ticket`: FfiDefiTicket
+    , 
+    var `ticketPda`: kotlin.String
+    , 
+    var `escrowAuthPda`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMatchedDefiTicket: FfiConverterRustBuffer<FfiMatchedDefiTicket> {
+    override fun read(buf: ByteBuffer): FfiMatchedDefiTicket {
+        return FfiMatchedDefiTicket(
+            FfiConverterTypeFfiDefiTicket.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMatchedDefiTicket) = (
+            FfiConverterTypeFfiDefiTicket.allocationSize(value.`ticket`) +
+            FfiConverterString.allocationSize(value.`ticketPda`) +
+            FfiConverterString.allocationSize(value.`escrowAuthPda`)
+    )
+
+    override fun write(value: FfiMatchedDefiTicket, buf: ByteBuffer) {
+            FfiConverterTypeFfiDefiTicket.write(value.`ticket`, buf)
+            FfiConverterString.write(value.`ticketPda`, buf)
+            FfiConverterString.write(value.`escrowAuthPda`, buf)
+    }
+}
+
+
+
 data class FfiMintTotal (
     var `mintBytes`: kotlin.ByteArray
-    ,
+    , 
     var `totalAtomic`: kotlin.String
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2228,43 +2947,111 @@ public object FfiConverterTypeFfiMintTotal: FfiConverterRustBuffer<FfiMintTotal>
 
 
 
-data class FfiMode3ProofResult (
-    var `suiteId`: kotlin.UByte
-    ,
-    var `proof`: kotlin.ByteArray
-    ,
-    var `nf1`: kotlin.ByteArray
-    ,
-    var `nf2`: kotlin.ByteArray?
-    ,
-    var `cmSurplus`: kotlin.ByteArray
-    ,
-    var `imtShard1`: kotlin.UByte
-    ,
-    var `imtNextIdx1`: kotlin.UInt
-    ,
-    var `imtWitness1`: kotlin.ByteArray
-    ,
-    var `threshold`: kotlin.ULong
-    ,
-    var `challenge`: kotlin.ByteArray
-
+/**
+ * What the wallet sends back to the relying party.
+ */
+data class FfiMode3Presentation (
+    var `request`: FfiPermissionRequest
+    , 
+    var `proof`: FfiMode3Proof
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
 /**
  * @suppress
  */
-public object FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer<FfiMode3ProofResult> {
-    override fun read(buf: ByteBuffer): FfiMode3ProofResult {
-        return FfiMode3ProofResult(
+public object FfiConverterTypeFfiMode3Presentation: FfiConverterRustBuffer<FfiMode3Presentation> {
+    override fun read(buf: ByteBuffer): FfiMode3Presentation {
+        return FfiMode3Presentation(
+            FfiConverterTypeFfiPermissionRequest.read(buf),
+            FfiConverterTypeFfiMode3Proof.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiMode3Presentation) = (
+            FfiConverterTypeFfiPermissionRequest.allocationSize(value.`request`) +
+            FfiConverterTypeFfiMode3Proof.allocationSize(value.`proof`)
+    )
+
+    override fun write(value: FfiMode3Presentation, buf: ByteBuffer) {
+            FfiConverterTypeFfiPermissionRequest.write(value.`request`, buf)
+            FfiConverterTypeFfiMode3Proof.write(value.`proof`, buf)
+    }
+}
+
+
+
+/**
+ * A Mode 3 threshold proof. It carries the nullifier(s) of the proved note(s): whoever receives
+ * it can recognise the later on-chain spend of those notes.
+ */
+data class FfiMode3Proof (
+    var `suiteId`: kotlin.UByte
+    , 
+    var `programId`: kotlin.String
+    , 
+    var `epoch`: kotlin.UInt
+    , 
+    var `expiresAtSlot`: kotlin.ULong
+    , 
+    var `verifierId`: kotlin.ByteArray
+    , 
+    var `scopeId`: kotlin.UInt
+    , 
+    var `proof`: kotlin.ByteArray
+    , 
+    var `nf1`: kotlin.ByteArray
+    , 
+    var `nf2`: kotlin.ByteArray?
+    , 
+    var `cmSurplus`: kotlin.ByteArray
+    , 
+    var `imtShard1`: kotlin.UByte
+    , 
+    var `imtNextIdx1`: kotlin.UInt
+    , 
+    var `imtWitness1`: kotlin.ByteArray
+    , 
+    var `imtShard2`: kotlin.UByte?
+    , 
+    var `imtNextIdx2`: kotlin.UInt?
+    , 
+    var `imtWitness2`: kotlin.ByteArray?
+    , 
+    var `threshold`: kotlin.ULong
+    , 
+    var `assetId`: kotlin.ByteArray
+    , 
+    var `challenge`: kotlin.ByteArray
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiMode3Proof: FfiConverterRustBuffer<FfiMode3Proof> {
+    override fun read(buf: ByteBuffer): FfiMode3Proof {
+        return FfiMode3Proof(
             FfiConverterUByte.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterUInt.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterOptionalByteArray.read(buf),
@@ -2272,13 +3059,22 @@ public object FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer<FfiMod
             FfiConverterUByte.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterByteArray.read(buf),
+            FfiConverterOptionalUByte.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterOptionalByteArray.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
         )
     }
 
-    override fun allocationSize(value: FfiMode3ProofResult) = (
+    override fun allocationSize(value: FfiMode3Proof) = (
             FfiConverterUByte.allocationSize(value.`suiteId`) +
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterULong.allocationSize(value.`expiresAtSlot`) +
+            FfiConverterByteArray.allocationSize(value.`verifierId`) +
+            FfiConverterUInt.allocationSize(value.`scopeId`) +
             FfiConverterByteArray.allocationSize(value.`proof`) +
             FfiConverterByteArray.allocationSize(value.`nf1`) +
             FfiConverterOptionalByteArray.allocationSize(value.`nf2`) +
@@ -2286,12 +3082,21 @@ public object FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer<FfiMod
             FfiConverterUByte.allocationSize(value.`imtShard1`) +
             FfiConverterUInt.allocationSize(value.`imtNextIdx1`) +
             FfiConverterByteArray.allocationSize(value.`imtWitness1`) +
+            FfiConverterOptionalUByte.allocationSize(value.`imtShard2`) +
+            FfiConverterOptionalUInt.allocationSize(value.`imtNextIdx2`) +
+            FfiConverterOptionalByteArray.allocationSize(value.`imtWitness2`) +
             FfiConverterULong.allocationSize(value.`threshold`) +
+            FfiConverterByteArray.allocationSize(value.`assetId`) +
             FfiConverterByteArray.allocationSize(value.`challenge`)
     )
 
-    override fun write(value: FfiMode3ProofResult, buf: ByteBuffer) {
+    override fun write(value: FfiMode3Proof, buf: ByteBuffer) {
             FfiConverterUByte.write(value.`suiteId`, buf)
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterULong.write(value.`expiresAtSlot`, buf)
+            FfiConverterByteArray.write(value.`verifierId`, buf)
+            FfiConverterUInt.write(value.`scopeId`, buf)
             FfiConverterByteArray.write(value.`proof`, buf)
             FfiConverterByteArray.write(value.`nf1`, buf)
             FfiConverterOptionalByteArray.write(value.`nf2`, buf)
@@ -2299,36 +3104,53 @@ public object FfiConverterTypeFfiMode3ProofResult: FfiConverterRustBuffer<FfiMod
             FfiConverterUByte.write(value.`imtShard1`, buf)
             FfiConverterUInt.write(value.`imtNextIdx1`, buf)
             FfiConverterByteArray.write(value.`imtWitness1`, buf)
+            FfiConverterOptionalUByte.write(value.`imtShard2`, buf)
+            FfiConverterOptionalUInt.write(value.`imtNextIdx2`, buf)
+            FfiConverterOptionalByteArray.write(value.`imtWitness2`, buf)
             FfiConverterULong.write(value.`threshold`, buf)
+            FfiConverterByteArray.write(value.`assetId`, buf)
             FfiConverterByteArray.write(value.`challenge`, buf)
     }
 }
 
 
 
+/**
+ * One disclosed note opening. `inv_ref_11` (may be empty) is a presenter-supplied label that no
+ * check can authenticate: it is not part of the note commitment.
+ */
 data class FfiPaymentReceiptInput (
     var `epoch`: kotlin.UInt
-    ,
+    , 
     var `globalPos`: kotlin.UInt
-    ,
+    , 
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `amount`: kotlin.ULong
-    ,
+    , 
     var `mintBytes`: kotlin.ByteArray
-    ,
+    , 
     var `invRef11`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffipaymentreceiptinput_uniffi_trait_display(FfiConverterTypeFfiPaymentReceiptInput.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2376,17 +3198,17 @@ public object FfiConverterTypeFfiPaymentReceiptInput: FfiConverterRustBuffer<Ffi
 
 data class FfiPdaResult (
     var `address`: kotlin.String
-    ,
+    , 
     var `bytes`: kotlin.ByteArray
-    ,
+    , 
     var `bump`: kotlin.UByte
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2417,43 +3239,426 @@ public object FfiConverterTypeFfiPdaResult: FfiConverterRustBuffer<FfiPdaResult>
 
 
 
+/**
+ * Terms of a Proof Permission agreed between wallet owner and relying party. Both sides must
+ * hold identical terms: every field except `proof_ttl_sec` and `revoked_at_sec` is hashed into
+ * the challenge (an absent `valid_until_sec` or `max_uses` hashes as `0`). The two unhashed
+ * fields are therefore whatever the relying party's own copy says; its
+ * `FfiGrantExpectations.max_proof_ttl_sec` bounds the proof lifetime.
+ */
+data class FfiPermissionGrant (
+    var `grantId`: kotlin.ByteArray
+    , 
+    /**
+     * Cluster label, hashed verbatim (e.g. `"mainnet-beta"`, `"devnet"`).
+     */
+    var `cluster`: kotlin.String
+    , 
+    var `programId`: kotlin.String
+    , 
+    var `epoch`: kotlin.UInt
+    , 
+    /**
+     * Relying party the proof is restricted to; also determines the proof's verifier identity.
+     */
+    var `recipient`: kotlin.String
+    , 
+    var `purpose`: kotlin.String
+    , 
+    var `mintBytes`: kotlin.ByteArray
+    , 
+    var `minAmount`: kotlin.ULong
+    , 
+    var `validFromSec`: kotlin.ULong
+    , 
+    /**
+     * `nil` = ongoing until revoked.
+     */
+    var `validUntilSec`: kotlin.ULong?
+    , 
+    /**
+     * `0` = no cadence windowing.
+     */
+    var `cadenceSec`: kotlin.ULong
+    , 
+    /**
+     * `nil` = unlimited.
+     */
+    var `maxUses`: kotlin.UInt?
+    , 
+    var `proofTtlSec`: kotlin.ULong
+    , 
+    /**
+     * Present for a historical-snapshot permission (the pinned snapshot); `nil` for a live one.
+     */
+    var `historicalSnapshot`: FfiPermissionSnapshot?
+    , 
+    var `singleUse`: kotlin.Boolean
+    , 
+    var `revokedAtSec`: kotlin.ULong?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionGrant: FfiConverterRustBuffer<FfiPermissionGrant> {
+    override fun read(buf: ByteBuffer): FfiPermissionGrant {
+        return FfiPermissionGrant(
+            FfiConverterByteArray.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterOptionalTypeFfiPermissionSnapshot.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionGrant) = (
+            FfiConverterByteArray.allocationSize(value.`grantId`) +
+            FfiConverterString.allocationSize(value.`cluster`) +
+            FfiConverterString.allocationSize(value.`programId`) +
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterString.allocationSize(value.`recipient`) +
+            FfiConverterString.allocationSize(value.`purpose`) +
+            FfiConverterByteArray.allocationSize(value.`mintBytes`) +
+            FfiConverterULong.allocationSize(value.`minAmount`) +
+            FfiConverterULong.allocationSize(value.`validFromSec`) +
+            FfiConverterOptionalULong.allocationSize(value.`validUntilSec`) +
+            FfiConverterULong.allocationSize(value.`cadenceSec`) +
+            FfiConverterOptionalUInt.allocationSize(value.`maxUses`) +
+            FfiConverterULong.allocationSize(value.`proofTtlSec`) +
+            FfiConverterOptionalTypeFfiPermissionSnapshot.allocationSize(value.`historicalSnapshot`) +
+            FfiConverterBoolean.allocationSize(value.`singleUse`) +
+            FfiConverterOptionalULong.allocationSize(value.`revokedAtSec`)
+    )
+
+    override fun write(value: FfiPermissionGrant, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`grantId`, buf)
+            FfiConverterString.write(value.`cluster`, buf)
+            FfiConverterString.write(value.`programId`, buf)
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterString.write(value.`recipient`, buf)
+            FfiConverterString.write(value.`purpose`, buf)
+            FfiConverterByteArray.write(value.`mintBytes`, buf)
+            FfiConverterULong.write(value.`minAmount`, buf)
+            FfiConverterULong.write(value.`validFromSec`, buf)
+            FfiConverterOptionalULong.write(value.`validUntilSec`, buf)
+            FfiConverterULong.write(value.`cadenceSec`, buf)
+            FfiConverterOptionalUInt.write(value.`maxUses`, buf)
+            FfiConverterULong.write(value.`proofTtlSec`, buf)
+            FfiConverterOptionalTypeFfiPermissionSnapshot.write(value.`historicalSnapshot`, buf)
+            FfiConverterBoolean.write(value.`singleUse`, buf)
+            FfiConverterOptionalULong.write(value.`revokedAtSec`, buf)
+    }
+}
+
+
+
+/**
+ * One proof request issued by the relying party.
+ */
+data class FfiPermissionRequest (
+    var `grantId`: kotlin.ByteArray
+    , 
+    /**
+     * 32 fresh random bytes generated by the relying party for this request. Reusing a nonce
+     * makes an old proof replayable.
+     */
+    var `requestNonce`: kotlin.ByteArray
+    , 
+    var `periodIndex`: kotlin.ULong
+    , 
+    var `issuedAtSec`: kotlin.ULong
+    , 
+    var `notBeforeSec`: kotlin.ULong
+    , 
+    var `expiresAtSec`: kotlin.ULong
+    , 
+    var `snapshot`: FfiPermissionSnapshot
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionRequest: FfiConverterRustBuffer<FfiPermissionRequest> {
+    override fun read(buf: ByteBuffer): FfiPermissionRequest {
+        return FfiPermissionRequest(
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeFfiPermissionSnapshot.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionRequest) = (
+            FfiConverterByteArray.allocationSize(value.`grantId`) +
+            FfiConverterByteArray.allocationSize(value.`requestNonce`) +
+            FfiConverterULong.allocationSize(value.`periodIndex`) +
+            FfiConverterULong.allocationSize(value.`issuedAtSec`) +
+            FfiConverterULong.allocationSize(value.`notBeforeSec`) +
+            FfiConverterULong.allocationSize(value.`expiresAtSec`) +
+            FfiConverterTypeFfiPermissionSnapshot.allocationSize(value.`snapshot`)
+    )
+
+    override fun write(value: FfiPermissionRequest, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`grantId`, buf)
+            FfiConverterByteArray.write(value.`requestNonce`, buf)
+            FfiConverterULong.write(value.`periodIndex`, buf)
+            FfiConverterULong.write(value.`issuedAtSec`, buf)
+            FfiConverterULong.write(value.`notBeforeSec`, buf)
+            FfiConverterULong.write(value.`expiresAtSec`, buf)
+            FfiConverterTypeFfiPermissionSnapshot.write(value.`snapshot`, buf)
+    }
+}
+
+
+
+/**
+ * The relying party's part of a request: everything except the snapshot, which the prover
+ * fills in from its own authenticated ledger.
+ */
+data class FfiPermissionRequestTerms (
+    /**
+     * 32 fresh random bytes generated by the relying party for this request.
+     */
+    var `requestNonce`: kotlin.ByteArray
+    , 
+    var `periodIndex`: kotlin.ULong
+    , 
+    var `issuedAtSec`: kotlin.ULong
+    , 
+    var `notBeforeSec`: kotlin.ULong
+    , 
+    var `expiresAtSec`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionRequestTerms: FfiConverterRustBuffer<FfiPermissionRequestTerms> {
+    override fun read(buf: ByteBuffer): FfiPermissionRequestTerms {
+        return FfiPermissionRequestTerms(
+            FfiConverterByteArray.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionRequestTerms) = (
+            FfiConverterByteArray.allocationSize(value.`requestNonce`) +
+            FfiConverterULong.allocationSize(value.`periodIndex`) +
+            FfiConverterULong.allocationSize(value.`issuedAtSec`) +
+            FfiConverterULong.allocationSize(value.`notBeforeSec`) +
+            FfiConverterULong.allocationSize(value.`expiresAtSec`)
+    )
+
+    override fun write(value: FfiPermissionRequestTerms, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`requestNonce`, buf)
+            FfiConverterULong.write(value.`periodIndex`, buf)
+            FfiConverterULong.write(value.`issuedAtSec`, buf)
+            FfiConverterULong.write(value.`notBeforeSec`, buf)
+            FfiConverterULong.write(value.`expiresAtSec`, buf)
+    }
+}
+
+
+
+/**
+ * Pool state a Mode 3 proof is made over: forest snapshot plus the `ImtShard` root(s) of the
+ * proved note(s).
+ */
+data class FfiPermissionSnapshot (
+    /**
+     * Slot at which the prover read the pool. Informational; a verifier only requires that it
+     * is not in the future of its own chain clock.
+     */
+    var `slot`: kotlin.ULong
+    , 
+    var `epoch`: kotlin.UInt
+    , 
+    var `forestSeq`: kotlin.UInt
+    , 
+    var `forestHash`: kotlin.ByteArray
+    , 
+    var `imtShards`: List<FfiImtShardSnap>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionSnapshot: FfiConverterRustBuffer<FfiPermissionSnapshot> {
+    override fun read(buf: ByteBuffer): FfiPermissionSnapshot {
+        return FfiPermissionSnapshot(
+            FfiConverterULong.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterSequenceTypeFfiImtShardSnap.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionSnapshot) = (
+            FfiConverterULong.allocationSize(value.`slot`) +
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterUInt.allocationSize(value.`forestSeq`) +
+            FfiConverterByteArray.allocationSize(value.`forestHash`) +
+            FfiConverterSequenceTypeFfiImtShardSnap.allocationSize(value.`imtShards`)
+    )
+
+    override fun write(value: FfiPermissionSnapshot, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`slot`, buf)
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterUInt.write(value.`forestSeq`, buf)
+            FfiConverterByteArray.write(value.`forestHash`, buf)
+            FfiConverterSequenceTypeFfiImtShardSnap.write(value.`imtShards`, buf)
+    }
+}
+
+
+
+/**
+ * Outcome of `audren_verify_mode3_presentation`.
+ */
+data class FfiPermissionVerdict (
+    var `ok`: kotlin.Boolean
+    , 
+    /**
+     * Stable rejection code; `nil` when `ok`.
+     *
+     * The grant is not what the relying party requires: `ProgramMismatch`, `ClusterMismatch`,
+     * `PoolMismatch`, `MintMismatch`, `MinAmountMismatch`, `HistoricalSnapshotUntrusted`,
+     * `RecipientMismatch`, `PurposeMismatch`, `TermsMismatch` (single-use setting or proof
+     * lifetime). The grant or request window: `Revoked`, `NotYetActive`, `GrantExpired`,
+     * `NotYetValid`, `ProofExpired`, `LimitReached` (`max_uses` of `0`). The proof: `ChallengeMismatch`, `VerifierMismatch`,
+     * `ScopeMismatch`, `TermsMismatch`, `CryptoFailed`. The chain state: `SnapshotMismatch`,
+     * and `ShardAccountMissing` when a shard the snapshot names has no program-owned `ImtShard`
+     * account in `imt_shards`, so the note cannot be shown unspent.
+     */
+    var `code`: kotlin.String?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiPermissionVerdict: FfiConverterRustBuffer<FfiPermissionVerdict> {
+    override fun read(buf: ByteBuffer): FfiPermissionVerdict {
+        return FfiPermissionVerdict(
+            FfiConverterBoolean.read(buf),
+            FfiConverterOptionalString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiPermissionVerdict) = (
+            FfiConverterBoolean.allocationSize(value.`ok`) +
+            FfiConverterOptionalString.allocationSize(value.`code`)
+    )
+
+    override fun write(value: FfiPermissionVerdict, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`ok`, buf)
+            FfiConverterOptionalString.write(value.`code`, buf)
+    }
+}
+
+
+
 data class FfiProtocolConstants (
     var `protocolVersion`: kotlin.UByte
-    ,
+    , 
     var `merkleDepth4ary`: kotlin.UInt
-    ,
+    , 
     var `epochCapacity`: kotlin.UInt
-    ,
+    , 
     var `imtDepth`: kotlin.UInt
-    ,
+    , 
     var `xwingPkLen`: kotlin.UInt
-    ,
+    , 
     var `xwingCtLen`: kotlin.UInt
-    ,
+    , 
     var `stealthXwingMailLen`: kotlin.UInt
-    ,
+    , 
     var `selfBackupLen`: kotlin.UInt
-    ,
+    , 
     var `channelMemoLen`: kotlin.UInt
-    ,
+    , 
     var `invRefLen`: kotlin.UInt
-    ,
+    , 
     var `cardMaxTaps`: kotlin.UShort
-    ,
+    , 
     var `cardProofLen`: kotlin.UInt
-    ,
+    , 
     var `cardReclaimSigLen`: kotlin.UInt
-    ,
+    , 
     var `suite1inUnion`: kotlin.UByte
-    ,
+    , 
     var `suite2inUnion`: kotlin.UByte
-
+    , 
+    /**
+     * Exact data size of a `DefiTicket` account (the `dataSize` filter for
+     * `audren_match_defi_tickets`).
+     */
+    var `defiTicketSize`: kotlin.UInt
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2478,6 +3683,7 @@ public object FfiConverterTypeFfiProtocolConstants: FfiConverterRustBuffer<FfiPr
             FfiConverterUInt.read(buf),
             FfiConverterUByte.read(buf),
             FfiConverterUByte.read(buf),
+            FfiConverterUInt.read(buf),
         )
     }
 
@@ -2496,7 +3702,8 @@ public object FfiConverterTypeFfiProtocolConstants: FfiConverterRustBuffer<FfiPr
             FfiConverterUInt.allocationSize(value.`cardProofLen`) +
             FfiConverterUInt.allocationSize(value.`cardReclaimSigLen`) +
             FfiConverterUByte.allocationSize(value.`suite1inUnion`) +
-            FfiConverterUByte.allocationSize(value.`suite2inUnion`)
+            FfiConverterUByte.allocationSize(value.`suite2inUnion`) +
+            FfiConverterUInt.allocationSize(value.`defiTicketSize`)
     )
 
     override fun write(value: FfiProtocolConstants, buf: ByteBuffer) {
@@ -2515,38 +3722,55 @@ public object FfiConverterTypeFfiProtocolConstants: FfiConverterRustBuffer<FfiPr
             FfiConverterUInt.write(value.`cardReclaimSigLen`, buf)
             FfiConverterUByte.write(value.`suite1inUnion`, buf)
             FfiConverterUByte.write(value.`suite2inUnion`, buf)
+            FfiConverterUInt.write(value.`defiTicketSize`, buf)
     }
 }
 
 
 
+/**
+ * A shielded note recovered from an authenticated ledger. Its opening was re-hashed and equals
+ * the authenticated on-chain leaf commitment at `global_pos`.
+ */
 data class FfiRecoveredNote (
     var `globalPos`: kotlin.UInt
-    ,
+    , 
     var `amount`: kotlin.ULong
-    ,
+    , 
     var `assetId`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-    ,
+    , 
     var `invRef`: kotlin.ByteArray
-    ,
+    , 
     var `nullifier`: kotlin.ByteArray?
-    ,
+    , 
+    /**
+     * Spend key of an Ephemeral DeFi output/refund note (secret).
+     */
     var `ephemSpendSk`: kotlin.ByteArray?
-    ,
+    , 
     var `ephemNk`: kotlin.ByteArray?
-    ,
+    , 
     var `sourceKind`: kotlin.String
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffirecoverednote_uniffi_trait_display(FfiConverterTypeFfiRecoveredNote.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2598,23 +3822,90 @@ public object FfiConverterTypeFfiRecoveredNote: FfiConverterRustBuffer<FfiRecove
 
 
 
+/**
+ * Outcome of `audren_check_selective_disclosure_bundle_preimages`. `consistent == true` means
+ * the bundle is well-formed and self-consistent; it says nothing about the chain and must not
+ * be shown as a verified payment.
+ */
+data class FfiSelectiveDisclosureCheck (
+    var `consistent`: kotlin.Boolean
+    , 
+    /**
+     * Per-mint sums of the amounts the presenter *claims* (unverified).
+     */
+    var `claimedTotalsByMint`: List<FfiMintTotal>
+    , 
+    var `reason`: kotlin.String?
+    , 
+    var `failedIndex`: kotlin.UInt?
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSelectiveDisclosureCheck: FfiConverterRustBuffer<FfiSelectiveDisclosureCheck> {
+    override fun read(buf: ByteBuffer): FfiSelectiveDisclosureCheck {
+        return FfiSelectiveDisclosureCheck(
+            FfiConverterBoolean.read(buf),
+            FfiConverterSequenceTypeFfiMintTotal.read(buf),
+            FfiConverterOptionalString.read(buf),
+            FfiConverterOptionalUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSelectiveDisclosureCheck) = (
+            FfiConverterBoolean.allocationSize(value.`consistent`) +
+            FfiConverterSequenceTypeFfiMintTotal.allocationSize(value.`claimedTotalsByMint`) +
+            FfiConverterOptionalString.allocationSize(value.`reason`) +
+            FfiConverterOptionalUInt.allocationSize(value.`failedIndex`)
+    )
+
+    override fun write(value: FfiSelectiveDisclosureCheck, buf: ByteBuffer) {
+            FfiConverterBoolean.write(value.`consistent`, buf)
+            FfiConverterSequenceTypeFfiMintTotal.write(value.`claimedTotalsByMint`, buf)
+            FfiConverterOptionalString.write(value.`reason`, buf)
+            FfiConverterOptionalUInt.write(value.`failedIndex`, buf)
+    }
+}
+
+
+
+/**
+ * Outcome of `audren_verify_selective_disclosure_bundle`. `ok == true` means every receipt
+ * matches the leaf at its position in a forest authenticated against `MaspPool`.
+ */
 data class FfiSelectiveDisclosureVerification (
     var `ok`: kotlin.Boolean
-    ,
+    , 
     var `verifiedCount`: kotlin.UInt
-    ,
+    , 
     var `totalsByMint`: List<FfiMintTotal>
-    ,
+    , 
     var `reason`: kotlin.String?
-    ,
+    , 
     var `failedIndex`: kotlin.UInt?
-
+    , 
+    /**
+     * The counters of the pool that was read (page counters carried over from the `floors`
+     * passed in). Store it and pass it back as `floors` on the next verification against this
+     * epoch, whatever `ok` says: it describes the chain, not the bundle.
+     */
+    var `floors`: FfiSnapshotFloors
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2629,6 +3920,7 @@ public object FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
             FfiConverterSequenceTypeFfiMintTotal.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalUInt.read(buf),
+            FfiConverterTypeFfiSnapshotFloors.read(buf),
         )
     }
 
@@ -2637,7 +3929,8 @@ public object FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
             FfiConverterUInt.allocationSize(value.`verifiedCount`) +
             FfiConverterSequenceTypeFfiMintTotal.allocationSize(value.`totalsByMint`) +
             FfiConverterOptionalString.allocationSize(value.`reason`) +
-            FfiConverterOptionalUInt.allocationSize(value.`failedIndex`)
+            FfiConverterOptionalUInt.allocationSize(value.`failedIndex`) +
+            FfiConverterTypeFfiSnapshotFloors.allocationSize(value.`floors`)
     )
 
     override fun write(value: FfiSelectiveDisclosureVerification, buf: ByteBuffer) {
@@ -2646,6 +3939,7 @@ public object FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
             FfiConverterSequenceTypeFfiMintTotal.write(value.`totalsByMint`, buf)
             FfiConverterOptionalString.write(value.`reason`, buf)
             FfiConverterOptionalUInt.write(value.`failedIndex`, buf)
+            FfiConverterTypeFfiSnapshotFloors.write(value.`floors`, buf)
     }
 }
 
@@ -2653,19 +3947,28 @@ public object FfiConverterTypeFfiSelectiveDisclosureVerification: FfiConverterRu
 
 data class FfiSelfBackupResult (
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-    ,
+    , 
     var `viewTag`: kotlin.ByteArray
-    ,
+    , 
     var `memo55`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffiselfbackupresult_uniffi_trait_display(FfiConverterTypeFfiSelfBackupResult.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2699,23 +4002,36 @@ public object FfiConverterTypeFfiSelfBackupResult: FfiConverterRustBuffer<FfiSel
 
 
 
+/**
+ * A seed-derived outbound Bearer Claim Link. `link` and `bearer_seed` are bearer spend
+ * authority over the funded note.
+ */
 data class FfiSenderBearerLink (
     var `linkIndex`: kotlin.ULong
-    ,
+    , 
     var `link`: kotlin.String
-    ,
+    , 
     var `bearerSeed`: kotlin.ByteArray
-    ,
+    , 
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffisenderbearerlink_uniffi_trait_display(FfiConverterTypeFfiSenderBearerLink.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2754,17 +4070,22 @@ public object FfiConverterTypeFfiSenderBearerLink: FfiConverterRustBuffer<FfiSen
 
 data class FfiSenderBearerScanResult (
     var `links`: List<FfiDiscoveredBearerLink>
-    ,
+    , 
+    /**
+     * One past the highest funded link index found. Link discovery reads memo pages, which are
+     * not committed on-chain: persist the highest index you have used and never create a link
+     * below `max(next_unused_index, persisted)`.
+     */
     var `nextUnusedIndex`: kotlin.ULong
-    ,
+    , 
     var `truncated`: kotlin.Boolean
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2795,23 +4116,105 @@ public object FfiConverterTypeFfiSenderBearerScanResult: FfiConverterRustBuffer<
 
 
 
+/**
+ * The counters of the last snapshot a wallet accepted for one epoch. Opaque to the host: store
+ * the value `audren_gma_recover_wallet` returns, keyed by `(cluster, program, epoch)`, and pass it
+ * back as `FfiLedgerAccounts.floors` on the next read of that epoch.
+ *
+ * All four counters only grow within an epoch, so a snapshot of the same epoch below any of them
+ * is older than state the wallet already saw and fails with `StaleSnapshot`. They restart with
+ * every epoch: floors recorded for another epoch are not applied, so the first read of a new
+ * epoch is never rejected because of the previous one.
+ *
+ * Store floors only from reads at `finalized` commitment. Counters from a `processed` or
+ * `confirmed` read that the cluster later rolls back are ahead of the canonical chain, which then
+ * fails as `StaleSnapshot` until it has passed that point.
+ */
+data class FfiSnapshotFloors (
+    /**
+     * Epoch the counters were recorded in.
+     */
+    var `epoch`: kotlin.UInt
+    , 
+    /**
+     * `MaspPool.next_seq`.
+     */
+    var `minNextSeq`: kotlin.UInt
+    , 
+    /**
+     * `MaspPool.nf_count`.
+     */
+    var `minNfCount`: kotlin.UInt
+    , 
+    /**
+     * `PoolConfig.active_memo_page`.
+     */
+    var `minActiveMemoPage`: kotlin.UInt
+    , 
+    /**
+     * `PoolConfig.active_ct_page`.
+     */
+    var `minActiveCtPage`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSnapshotFloors: FfiConverterRustBuffer<FfiSnapshotFloors> {
+    override fun read(buf: ByteBuffer): FfiSnapshotFloors {
+        return FfiSnapshotFloors(
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSnapshotFloors) = (
+            FfiConverterUInt.allocationSize(value.`epoch`) +
+            FfiConverterUInt.allocationSize(value.`minNextSeq`) +
+            FfiConverterUInt.allocationSize(value.`minNfCount`) +
+            FfiConverterUInt.allocationSize(value.`minActiveMemoPage`) +
+            FfiConverterUInt.allocationSize(value.`minActiveCtPage`)
+    )
+
+    override fun write(value: FfiSnapshotFloors, buf: ByteBuffer) {
+            FfiConverterUInt.write(value.`epoch`, buf)
+            FfiConverterUInt.write(value.`minNextSeq`, buf)
+            FfiConverterUInt.write(value.`minNfCount`, buf)
+            FfiConverterUInt.write(value.`minActiveMemoPage`, buf)
+            FfiConverterUInt.write(value.`minActiveCtPage`, buf)
+    }
+}
+
+
+
 data class FfiSpendProofResult (
     var `proof`: kotlin.ByteArray
-    ,
+    , 
     var `nf1`: kotlin.ByteArray
-    ,
+    , 
     var `nf2`: kotlin.ByteArray
-    ,
+    , 
     var `cmChg`: kotlin.ByteArray
-    ,
+    , 
     var `cmBob`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    
     companion object
 }
 
@@ -2848,35 +4251,50 @@ public object FfiConverterTypeFfiSpendProofResult: FfiConverterRustBuffer<FfiSpe
 
 
 
+/**
+ * Decoded content of an `audtx1…` key. Decoding checks the encoding and recomputes
+ * `commitment` from the embedded opening; **nothing here is verified against the chain**.
+ * `cluster`, `inv_ref` and `tx_signature` are presenter-supplied labels that no check can
+ * authenticate.
+ */
 data class FfiTxViewKey (
     var `cluster`: kotlin.String
-    ,
+    , 
     var `programId`: kotlin.String
-    ,
+    , 
     var `epoch`: kotlin.UInt
-    ,
+    , 
     var `globalPos`: kotlin.UInt
-    ,
+    , 
     var `amount`: kotlin.ULong
-    ,
+    , 
     var `mintBytes`: kotlin.ByteArray
-    ,
+    , 
     var `ownerPk`: kotlin.ByteArray
-    ,
+    , 
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-    ,
+    , 
     var `invRef`: kotlin.ByteArray
-    ,
+    , 
     var `txSignature`: kotlin.ByteArray?
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffitxviewkey_uniffi_trait_display(FfiConverterTypeFfiTxViewKey.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2931,31 +4349,49 @@ public object FfiConverterTypeFfiTxViewKey: FfiConverterRustBuffer<FfiTxViewKey>
 
 
 
+/**
+ * Public and viewing-level keys of a wallet. Contains no spend authority: the cold `spend_sk`
+ * is only ever returned by `audren_export_spend_key`.
+ */
 data class FfiWalletKeys (
-    var `spendSk`: kotlin.ByteArray
-    ,
+    /**
+     * Viewing/nullifier key (secret: reveals which notes are spent).
+     */
     var `nk`: kotlin.ByteArray
-    ,
+    , 
     var `ownerPk`: kotlin.ByteArray
-    ,
-    var `selfBackupKey`: kotlin.ByteArray
-    ,
+    , 
     var `xwingPk`: kotlin.ByteArray
-    ,
+    , 
     var `kemId`: kotlin.ByteArray
-    ,
+    , 
     var `fullAddress`: kotlin.String
-    ,
+    , 
+    /**
+     * Watch-only Full Viewing Key (secret: reveals every balance and payment).
+     */
     var `fvkBech32`: kotlin.String
-    ,
+    , 
+    /**
+     * Merchant Incoming Viewing Key (secret: reveals every incoming payment).
+     */
     var `ivkBech32`: kotlin.String
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffiwalletkeys_uniffi_trait_display(FfiConverterTypeFfiWalletKeys.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -2969,8 +4405,6 @@ public object FfiConverterTypeFfiWalletKeys: FfiConverterRustBuffer<FfiWalletKey
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
             FfiConverterByteArray.read(buf),
-            FfiConverterByteArray.read(buf),
-            FfiConverterByteArray.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
@@ -2978,10 +4412,8 @@ public object FfiConverterTypeFfiWalletKeys: FfiConverterRustBuffer<FfiWalletKey
     }
 
     override fun allocationSize(value: FfiWalletKeys) = (
-            FfiConverterByteArray.allocationSize(value.`spendSk`) +
             FfiConverterByteArray.allocationSize(value.`nk`) +
             FfiConverterByteArray.allocationSize(value.`ownerPk`) +
-            FfiConverterByteArray.allocationSize(value.`selfBackupKey`) +
             FfiConverterByteArray.allocationSize(value.`xwingPk`) +
             FfiConverterByteArray.allocationSize(value.`kemId`) +
             FfiConverterString.allocationSize(value.`fullAddress`) +
@@ -2990,10 +4422,8 @@ public object FfiConverterTypeFfiWalletKeys: FfiConverterRustBuffer<FfiWalletKey
     )
 
     override fun write(value: FfiWalletKeys, buf: ByteBuffer) {
-            FfiConverterByteArray.write(value.`spendSk`, buf)
             FfiConverterByteArray.write(value.`nk`, buf)
             FfiConverterByteArray.write(value.`ownerPk`, buf)
-            FfiConverterByteArray.write(value.`selfBackupKey`, buf)
             FfiConverterByteArray.write(value.`xwingPk`, buf)
             FfiConverterByteArray.write(value.`kemId`, buf)
             FfiConverterString.write(value.`fullAddress`, buf)
@@ -3006,17 +4436,26 @@ public object FfiConverterTypeFfiWalletKeys: FfiConverterRustBuffer<FfiWalletKey
 
 data class FfiXWingSendResult (
     var `rho`: kotlin.ByteArray
-    ,
+    , 
     var `commitment`: kotlin.ByteArray
-    ,
+    , 
     var `mail1166`: kotlin.ByteArray
-
+    
 ){
+    
 
+    
 
-
-
-
+    // The local Rust `Display`/`Debug` implementation.
+    override fun toString(): String {
+        return FfiConverterString.lift(
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_method_ffixwingsendresult_uniffi_trait_display(FfiConverterTypeFfiXWingSendResult.lower(this),
+        _status)
+}
+    )
+    }
+    
     companion object
 }
 
@@ -3050,40 +4489,95 @@ public object FfiConverterTypeFfiXWingSendResult: FfiConverterRustBuffer<FfiXWin
 
 
 sealed class AudrenFfiException: kotlin.Exception() {
-
+    
     class InvalidInput(
-
+        
         val `reason`: kotlin.String
         ) : AudrenFfiException() {
         override val message
             get() = "reason=${ `reason` }"
     }
-
+    
     class CryptoException(
-
+        
         val `reason`: kotlin.String
         ) : AudrenFfiException() {
         override val message
             get() = "reason=${ `reason` }"
     }
-
+    
     class StateException(
-
+        
         val `reason`: kotlin.String
         ) : AudrenFfiException() {
         override val message
             get() = "reason=${ `reason` }"
     }
+    
+    /**
+     * An account passed in is not what its address must hold (size, magic, epoch, page id, an
+     * impossible count), or a page list does not have the length `audren_plan_ledger_fetch`
+     * gave. No chain state produces this.
+     */
+    class MalformedAccount(
+        
+        val `reason`: kotlin.String
+        ) : AudrenFfiException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+    /**
+     * Every account is well formed, but together they do not describe one chain state. This is
+     * what a deposit or spend landing between two reads looks like, and also what an endpoint
+     * withholding or substituting pages looks like. Read the `MaspPool` account again: if its
+     * bytes changed, fetch everything again and retry (4 attempts in total); if they did not,
+     * do not retry.
+     */
+    class InconsistentSnapshot(
+        
+        val `reason`: kotlin.String
+        ) : AudrenFfiException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+    /**
+     * The snapshot is older than the one recorded in the `floors` passed in: a rolled-back or
+     * lagging endpoint.
+     */
+    class StaleSnapshot(
+        
+        val `reason`: kotlin.String
+        ) : AudrenFfiException() {
+        override val message
+            get() = "reason=${ `reason` }"
+    }
+    
+    /**
+     * The accounts describe a ledger of `needed_pages` pages, more than the `max_pages` the
+     * caller allowed for one read. Either the endpoint reports absurd counters, or the pool has
+     * grown past the budget: pass a `max_pages` of at least `needed_pages` to read it.
+     */
+    class PageBudgetExceeded(
+        
+        val `neededPages`: kotlin.ULong, 
+        
+        val `maxPages`: kotlin.UInt
+        ) : AudrenFfiException() {
+        override val message
+            get() = "neededPages=${ `neededPages` }, maxPages=${ `maxPages` }"
+    }
+    
 
-
-
+    
 
 
     companion object ErrorHandler : UniffiRustCallStatusErrorHandler<AudrenFfiException> {
         override fun lift(error_buf: RustBuffer.ByValue): AudrenFfiException = FfiConverterTypeAudrenFfiError.lift(error_buf)
     }
 
-
+    
 }
 
 /**
@@ -3091,7 +4585,7 @@ sealed class AudrenFfiException: kotlin.Exception() {
  */
 public object FfiConverterTypeAudrenFfiError : FfiConverterRustBuffer<AudrenFfiException> {
     override fun read(buf: ByteBuffer): AudrenFfiException {
-
+        
 
         return when(buf.getInt()) {
             1 -> AudrenFfiException.InvalidInput(
@@ -3102,6 +4596,19 @@ public object FfiConverterTypeAudrenFfiError : FfiConverterRustBuffer<AudrenFfiE
                 )
             3 -> AudrenFfiException.StateException(
                 FfiConverterString.read(buf),
+                )
+            4 -> AudrenFfiException.MalformedAccount(
+                FfiConverterString.read(buf),
+                )
+            5 -> AudrenFfiException.InconsistentSnapshot(
+                FfiConverterString.read(buf),
+                )
+            6 -> AudrenFfiException.StaleSnapshot(
+                FfiConverterString.read(buf),
+                )
+            7 -> AudrenFfiException.PageBudgetExceeded(
+                FfiConverterULong.read(buf),
+                FfiConverterUInt.read(buf),
                 )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
@@ -3124,6 +4631,27 @@ public object FfiConverterTypeAudrenFfiError : FfiConverterRustBuffer<AudrenFfiE
                 4UL
                 + FfiConverterString.allocationSize(value.`reason`)
             )
+            is AudrenFfiException.MalformedAccount -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is AudrenFfiException.InconsistentSnapshot -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is AudrenFfiException.StaleSnapshot -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.`reason`)
+            )
+            is AudrenFfiException.PageBudgetExceeded -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterULong.allocationSize(value.`neededPages`)
+                + FfiConverterUInt.allocationSize(value.`maxPages`)
+            )
         }
     }
 
@@ -3144,9 +4672,62 @@ public object FfiConverterTypeAudrenFfiError : FfiConverterRustBuffer<AudrenFfiE
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
+            is AudrenFfiException.MalformedAccount -> {
+                buf.putInt(4)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is AudrenFfiException.InconsistentSnapshot -> {
+                buf.putInt(5)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is AudrenFfiException.StaleSnapshot -> {
+                buf.putInt(6)
+                FfiConverterString.write(value.`reason`, buf)
+                Unit
+            }
+            is AudrenFfiException.PageBudgetExceeded -> {
+                buf.putInt(7)
+                FfiConverterULong.write(value.`neededPages`, buf)
+                FfiConverterUInt.write(value.`maxPages`, buf)
+                Unit
+            }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalUByte: FfiConverterRustBuffer<kotlin.UByte?> {
+    override fun read(buf: ByteBuffer): kotlin.UByte? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterUByte.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.UByte?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterUByte.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.UByte?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterUByte.write(value, buf)
+        }
+    }
 }
 
 
@@ -3209,6 +4790,38 @@ public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
         } else {
             buf.put(1)
             FfiConverterULong.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalBoolean: FfiConverterRustBuffer<kotlin.Boolean?> {
+    override fun read(buf: ByteBuffer): kotlin.Boolean? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterBoolean.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.Boolean?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterBoolean.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.Boolean?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterBoolean.write(value, buf)
         }
     }
 }
@@ -3315,6 +4928,70 @@ public object FfiConverterOptionalTypeFfiMatchedCardAccount: FfiConverterRustBuf
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeFfiPermissionSnapshot: FfiConverterRustBuffer<FfiPermissionSnapshot?> {
+    override fun read(buf: ByteBuffer): FfiPermissionSnapshot? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiPermissionSnapshot.read(buf)
+    }
+
+    override fun allocationSize(value: FfiPermissionSnapshot?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiPermissionSnapshot.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiPermissionSnapshot?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiPermissionSnapshot.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiSnapshotFloors: FfiConverterRustBuffer<FfiSnapshotFloors?> {
+    override fun read(buf: ByteBuffer): FfiSnapshotFloors? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiSnapshotFloors.read(buf)
+    }
+
+    override fun allocationSize(value: FfiSnapshotFloors?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiSnapshotFloors.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiSnapshotFloors?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiSnapshotFloors.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalSequenceULong: FfiConverterRustBuffer<List<kotlin.ULong>?> {
     override fun read(buf: ByteBuffer): List<kotlin.ULong>? {
         if (buf.get().toInt() == 0) {
@@ -3337,38 +5014,6 @@ public object FfiConverterOptionalSequenceULong: FfiConverterRustBuffer<List<kot
         } else {
             buf.put(1)
             FfiConverterSequenceULong.write(value, buf)
-        }
-    }
-}
-
-
-
-
-/**
- * @suppress
- */
-public object FfiConverterOptionalSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>?> {
-    override fun read(buf: ByteBuffer): List<kotlin.ByteArray>? {
-        if (buf.get().toInt() == 0) {
-            return null
-        }
-        return FfiConverterSequenceByteArray.read(buf)
-    }
-
-    override fun allocationSize(value: List<kotlin.ByteArray>?): ULong {
-        if (value == null) {
-            return 1UL
-        } else {
-            return 1UL + FfiConverterSequenceByteArray.allocationSize(value)
-        }
-    }
-
-    override fun write(value: List<kotlin.ByteArray>?, buf: ByteBuffer) {
-        if (value == null) {
-            buf.put(0)
-        } else {
-            buf.put(1)
-            FfiConverterSequenceByteArray.write(value, buf)
         }
     }
 }
@@ -3435,34 +5080,6 @@ public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.
 /**
  * @suppress
  */
-public object FfiConverterSequenceTypeFfiDefiTicketCandidate: FfiConverterRustBuffer<List<FfiDefiTicketCandidate>> {
-    override fun read(buf: ByteBuffer): List<FfiDefiTicketCandidate> {
-        val len = buf.getInt()
-        return List<FfiDefiTicketCandidate>(len) {
-            FfiConverterTypeFfiDefiTicketCandidate.read(buf)
-        }
-    }
-
-    override fun allocationSize(value: List<FfiDefiTicketCandidate>): ULong {
-        val sizeForLength = 4UL
-        val sizeForItems = value.map { FfiConverterTypeFfiDefiTicketCandidate.allocationSize(it) }.sum()
-        return sizeForLength + sizeForItems
-    }
-
-    override fun write(value: List<FfiDefiTicketCandidate>, buf: ByteBuffer) {
-        buf.putInt(value.size)
-        value.iterator().forEach {
-            FfiConverterTypeFfiDefiTicketCandidate.write(it, buf)
-        }
-    }
-}
-
-
-
-
-/**
- * @suppress
- */
 public object FfiConverterSequenceTypeFfiDiscoveredBearerLink: FfiConverterRustBuffer<List<FfiDiscoveredBearerLink>> {
     override fun read(buf: ByteBuffer): List<FfiDiscoveredBearerLink> {
         val len = buf.getInt()
@@ -3481,6 +5098,90 @@ public object FfiConverterSequenceTypeFfiDiscoveredBearerLink: FfiConverterRustB
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiDiscoveredBearerLink.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiImtShardAccount: FfiConverterRustBuffer<List<FfiImtShardAccount>> {
+    override fun read(buf: ByteBuffer): List<FfiImtShardAccount> {
+        val len = buf.getInt()
+        return List<FfiImtShardAccount>(len) {
+            FfiConverterTypeFfiImtShardAccount.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiImtShardAccount>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiImtShardAccount.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiImtShardAccount>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiImtShardAccount.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiImtShardSnap: FfiConverterRustBuffer<List<FfiImtShardSnap>> {
+    override fun read(buf: ByteBuffer): List<FfiImtShardSnap> {
+        val len = buf.getInt()
+        return List<FfiImtShardSnap>(len) {
+            FfiConverterTypeFfiImtShardSnap.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiImtShardSnap>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiImtShardSnap.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiImtShardSnap>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiImtShardSnap.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiMatchedDefiTicket: FfiConverterRustBuffer<List<FfiMatchedDefiTicket>> {
+    override fun read(buf: ByteBuffer): List<FfiMatchedDefiTicket> {
+        val len = buf.getInt()
+        return List<FfiMatchedDefiTicket>(len) {
+            FfiConverterTypeFfiMatchedDefiTicket.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiMatchedDefiTicket>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiMatchedDefiTicket.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiMatchedDefiTicket>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiMatchedDefiTicket.write(it, buf)
         }
     }
 }
@@ -3600,8 +5301,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
             return FfiConverterTypeFfiCardDerived.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_derive(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterULong.lower(`cardNonce`),
@@ -3612,18 +5313,21 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
         /**
          * Instant `< 0.05 ms` deterministic `576 B` Cold-Seed Lost-Phone Recovery signature (`0x11 CardReclaim mode=0`)
          * without building the 1,024-leaf WOTS+ tree.
+         *
+         * The recovery key is one-time: sign only for the card's own canonical `card_pda`
+         * (`audren_pda_card(program_id, card_id, config_hash)`) and its configured `reclaim_dest`.
          */
     @Throws(AudrenFfiException::class) fun `audrenCardSignColdReclaimFast`(`recoverySeed`: kotlin.ByteArray, `cardId`: kotlin.ByteArray, `cardPda`: kotlin.String, `reclaimDest`: kotlin.String): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_sign_cold_reclaim_fast(
-
-
+    
+        
         FfiConverterByteArray.lower(`recoverySeed`),
         FfiConverterByteArray.lower(`cardId`),
         FfiConverterString.lower(`cardPda`),
@@ -3631,14 +5335,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenCardSignReclaim`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_sign_reclaim(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterULong.lower(`cardNonce`),
@@ -3649,14 +5353,20 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenCardSignSwap`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong, `leafIdx`: kotlin.UShort, `dstAta`: kotlin.String, `routerProg`: kotlin.String, `boundPayer`: kotlin.String?, `maxIn`: kotlin.ULong, `minOut`: kotlin.ULong, `flags`: kotlin.UByte, `expirySlot`: kotlin.ULong, `routerIxHash`: kotlin.ByteArray, `routerAccsHash`: kotlin.ByteArray, `rand16`: kotlin.ByteArray?): kotlin.ByteArray {
+        /**
+         * Sign a `0x12 CardSwap` (`896 B` WOTS+ proof). The one-payment-per-`leaf_idx` rule,
+         * `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
+         * unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
+         * is a different message and must use a higher `leaf_idx`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenCardSignSwap`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong, `persistedNextTap`: kotlin.UShort, `leafIdx`: kotlin.UShort, `dstAta`: kotlin.String, `routerProg`: kotlin.String, `boundPayer`: kotlin.String?, `maxIn`: kotlin.ULong, `minOut`: kotlin.ULong, `flags`: kotlin.UByte, `expirySlot`: kotlin.ULong, `routerIxHash`: kotlin.ByteArray, `routerAccsHash`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_sign_swap(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterULong.lower(`cardNonce`),
@@ -3664,6 +5374,7 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterByteArray.lower(`mintBytes`),
         FfiConverterString.lower(`reclaimDest`),
         FfiConverterULong.lower(`inactivitySlots`),
+        FfiConverterUShort.lower(`persistedNextTap`),
         FfiConverterUShort.lower(`leafIdx`),
         FfiConverterString.lower(`dstAta`),
         FfiConverterString.lower(`routerProg`),
@@ -3673,19 +5384,41 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterUByte.lower(`flags`),
         FfiConverterULong.lower(`expirySlot`),
         FfiConverterByteArray.lower(`routerIxHash`),
-        FfiConverterByteArray.lower(`routerAccsHash`),
-        FfiConverterOptionalByteArray.lower(`rand16`),_status)
+        FfiConverterByteArray.lower(`routerAccsHash`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenCardSignTap`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong, `leafIdx`: kotlin.UShort, `recipient`: kotlin.String, `relayer`: kotlin.String?, `amount`: kotlin.ULong, `fee`: kotlin.ULong, `flags`: kotlin.UByte, `expirySlot`: kotlin.ULong, `rand16`: kotlin.ByteArray?): kotlin.ByteArray {
+        /**
+         * Sign a `0x0F CardPay` tap (`896 B` WOTS+ proof).
+         *
+         * **Each `leaf_idx` may sign exactly one payment.** Two signatures over *different* payments
+         * under the same `leaf_idx` let anyone who sees both (a relayer or RPC endpoint that withheld
+         * them) forge a third signature and drain the card.
+         *
+         * - `persisted_next_tap`: the wallet's own durably stored tap counter for this card (`0` for a
+         * new card). `leaf_idx` below it is rejected. Never lower it from chain data: an RPC endpoint
+         * can report a stale on-chain counter.
+         * - Before releasing the returned signature (broadcast, relayer, QR), durably store
+         * `leaf_idx + 1` as the new `persisted_next_tap`.
+         * - Store the returned signature together with the counter. To retry the *same* payment,
+         * rebroadcast the stored bytes; never call again with a lower `persisted_next_tap`.
+         * - Any change to recipient, relayer, amount, fee, flags or expiry is a different payment and
+         * must use a higher `leaf_idx`. The earlier signature stays valid on-chain until its
+         * `expiry_slot` passes or a higher leaf lands, so keep `expiry_slot` short.
+         *
+         * Signing is deterministic (its `rand16` derives from the card secret, `leaf_idx` and the exact
+         * payment). That is a second line of defence, not a substitute for the counter: a host that
+         * calls twice with identical arguments before its counter advanced gets the same bytes instead
+         * of a second signature under the same one-time leaf.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenCardSignTap`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong, `persistedNextTap`: kotlin.UShort, `leafIdx`: kotlin.UShort, `recipient`: kotlin.String, `relayer`: kotlin.String?, `amount`: kotlin.ULong, `fee`: kotlin.ULong, `flags`: kotlin.UByte, `expirySlot`: kotlin.ULong): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_sign_tap(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterULong.lower(`cardNonce`),
@@ -3693,25 +5426,25 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         FfiConverterByteArray.lower(`mintBytes`),
         FfiConverterString.lower(`reclaimDest`),
         FfiConverterULong.lower(`inactivitySlots`),
+        FfiConverterUShort.lower(`persistedNextTap`),
         FfiConverterUShort.lower(`leafIdx`),
         FfiConverterString.lower(`recipient`),
         FfiConverterOptionalString.lower(`relayer`),
         FfiConverterULong.lower(`amount`),
         FfiConverterULong.lower(`fee`),
         FfiConverterUByte.lower(`flags`),
-        FfiConverterULong.lower(`expirySlot`),
-        FfiConverterOptionalByteArray.lower(`rand16`),_status)
+        FfiConverterULong.lower(`expirySlot`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenCardVerifyReclaim`(`cardId`: kotlin.ByteArray, `cardPda`: kotlin.String, `recoveryRoot`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `sig576`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_verify_reclaim(
-
-
+    
+        
         FfiConverterByteArray.lower(`cardId`),
         FfiConverterString.lower(`cardPda`),
         FfiConverterByteArray.lower(`recoveryRoot`),
@@ -3720,14 +5453,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenCardVerifySwap`(`cardId`: kotlin.ByteArray, `cardPda`: kotlin.String, `wotsRoot`: kotlin.ByteArray, `leafIdx`: kotlin.UShort, `expirySlot`: kotlin.ULong, `dstAta`: kotlin.String, `routerProg`: kotlin.String, `boundPayer`: kotlin.String?, `maxIn`: kotlin.ULong, `minOut`: kotlin.ULong, `flags`: kotlin.UByte, `routerIxHash`: kotlin.ByteArray, `routerAccsHash`: kotlin.ByteArray, `proof896`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_verify_swap(
-
-
+    
+        
         FfiConverterByteArray.lower(`cardId`),
         FfiConverterString.lower(`cardPda`),
         FfiConverterByteArray.lower(`wotsRoot`),
@@ -3745,14 +5478,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenCardVerifyTap`(`cardId`: kotlin.ByteArray, `cardPda`: kotlin.String, `wotsRoot`: kotlin.ByteArray, `leafIdx`: kotlin.UShort, `expirySlot`: kotlin.ULong, `recipient`: kotlin.String, `relayer`: kotlin.String?, `amount`: kotlin.ULong, `fee`: kotlin.ULong, `flags`: kotlin.UByte, `proof896`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_card_verify_tap(
-
-
+    
+        
         FfiConverterByteArray.lower(`cardId`),
         FfiConverterString.lower(`cardPda`),
         FfiConverterByteArray.lower(`wotsRoot`),
@@ -3767,14 +5500,50 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
+        /**
+         * Structural and preimage-consistency check of a received bundle (supported `version`, label
+         * and size bounds, no duplicate notes, every opening hashes to its commitment). Useful before
+         * fetching chain data; it is not a verification of any payment.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenCheckSelectiveDisclosureBundlePreimages`(`version`: kotlin.String, `label`: kotlin.String, `receipts`: List<FfiPaymentReceiptInput>): FfiSelectiveDisclosureCheck {
+            return FfiConverterTypeFfiSelectiveDisclosureCheck.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_check_selective_disclosure_bundle_preimages(
+    
+        
+        FfiConverterString.lower(`version`),
+        FfiConverterString.lower(`label`),
+        FfiConverterSequenceTypeFfiPaymentReceiptInput.lower(`receipts`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * The 32-byte challenge a Mode 3 proof must be bound to for `(grant, request)`; byte-identical
+         * across Rust, TypeScript, Swift and Kotlin.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenComputePermissionChallenge`(`grant`: FfiPermissionGrant, `request`: FfiPermissionRequest): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_permission_challenge(
+    
+        
+        FfiConverterTypeFfiPermissionGrant.lower(`grant`),
+        FfiConverterTypeFfiPermissionRequest.lower(`request`),_status)
+}
+    )
+    }
+    
 
     @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtx`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_spend_ctx(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUByte.lower(`suiteId`),
@@ -3788,14 +5557,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenComputeSpendCtxWithExpiry`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `suiteId`: kotlin.UByte, `flags`: kotlin.UByte, `targetSeq`: kotlin.UInt, `pubAmount`: kotlin.ULong, `relayerFee`: kotlin.ULong, `recipient`: kotlin.String?, `feeDest`: kotlin.String?, `assetVault`: kotlin.String?, `sb5558`: kotlin.ByteArray?, `bobCh5558`: kotlin.ByteArray?, `bobXwing1166`: kotlin.ByteArray?, `boundRelayer`: kotlin.String?, `validUntilSlot`: kotlin.ULong?): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_compute_spend_ctx_with_expiry(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUByte.lower(`suiteId`),
@@ -3814,14 +5583,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenCreateSenderBearerLink`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `epoch`: kotlin.UInt, `linkIndex`: kotlin.ULong, `mintBytes`: kotlin.ByteArray): FfiSenderBearerLink {
             return FfiConverterTypeFfiSenderBearerLink.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_create_sender_bearer_link(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`cluster`),
@@ -3831,132 +5600,128 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDecodeBearerLink`(`link`: kotlin.String): FfiBearerLink {
             return FfiConverterTypeFfiBearerLink.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_bearer_link(
-
-
+    
+        
         FfiConverterString.lower(`link`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDecodeCompactAddress`(`addr`: kotlin.String): FfiCompactAddress {
             return FfiConverterTypeFfiCompactAddress.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_compact_address(
-
-
+    
+        
         FfiConverterString.lower(`addr`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDecodeFullAddress`(`addr`: kotlin.String): FfiFullAddress {
             return FfiConverterTypeFfiFullAddress.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_full_address(
-
-
+    
+        
         FfiConverterString.lower(`addr`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDecodeFvk`(`encoded`: kotlin.String): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_fvk(
-
-
+    
+        
         FfiConverterString.lower(`encoded`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDecodeIvk`(`encoded`: kotlin.String): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_ivk(
-
-
+    
+        
         FfiConverterString.lower(`encoded`),_status)
 }
     )
     }
-
+    
 
         /**
-         * Decode a BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)** back into its verified fields & commitment.
+         * Decode an `audtx1…` Scoped Single-TX View Key into its fields (see `FfiTxViewKey`: decoded,
+         * not verified). Use `audren_verify_tx_view_key_leaf_page` to check it against the chain.
          */
     @Throws(AudrenFfiException::class) fun `audrenDecodeTxViewKey`(`encoded`: kotlin.String): FfiTxViewKey {
             return FfiConverterTypeFfiTxViewKey.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_decode_tx_view_key(
-
-
+    
+        
         FfiConverterString.lower(`encoded`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenDeriveAssetId`(`mintBytes`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_derive_asset_id(
-
-
+    
+        
         FfiConverterByteArray.lower(`mintBytes`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenDeriveDefiEphemeral`(`masterSeed`: kotlin.ByteArray, `defiNonce12`: kotlin.ByteArray): FfiDefiEphemeralResult {
+        /**
+         * Derive the unlinkable per-swap Ephemeral DeFi key bundle.
+         *
+         * `defi_nonce_12` selects the bundle. Pass `nil`/`null`: 12 fresh OS-CSPRNG bytes are used (the
+         * nonce is returned and is published on-chain with the swap). Reusing a nonce for two swaps
+         * reuses the output `rho`s and the amount masks, which links the swaps and reveals the XOR of
+         * their amounts. Only supply a nonce to re-derive the keys of an existing swap.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenDeriveDefiEphemeral`(`masterSeed`: kotlin.ByteArray, `defiNonce12`: kotlin.ByteArray?): FfiDefiEphemeralResult {
             return FfiConverterTypeFfiDefiEphemeralResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_derive_defi_ephemeral(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
-        FfiConverterByteArray.lower(`defiNonce12`),_status)
+        FfiConverterOptionalByteArray.lower(`defiNonce12`),_status)
 }
     )
     }
-
+    
 
         /**
-         * Derive deterministic `DefiTicket` & `EscrowAuth` PDA addresses for a list of spent note nullifiers (`nf1`),
-         * enabling one-batch `getMultipleAccounts` discovery of open or expired Heavy-DeFi escrows on iOS/Android.
+         * Derive the 32-byte seed of the wallet's `link_index`-th outbound claim link, scoped to
+         * `(program_id, cluster, epoch)`. `cluster` is hashed verbatim after trimming whitespace:
+         * always pass the same spelling (e.g. `"mainnet-beta"`) or earlier links stop being discoverable.
          */
-    @Throws(AudrenFfiException::class) fun `audrenDeriveDefiTicketCandidates`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `spentNullifiers`: List<kotlin.ByteArray>): List<FfiDefiTicketCandidate> {
-            return FfiConverterSequenceTypeFfiDefiTicketCandidate.lift(
-    uniffiRustCallWithError(AudrenFfiException) { _status ->
-    UniffiLib.uniffi_audren_ffi_fn_func_audren_derive_defi_ticket_candidates(
-
-
-        FfiConverterString.lower(`programId`),
-        FfiConverterUInt.lower(`epoch`),
-        FfiConverterSequenceByteArray.lower(`spentNullifiers`),_status)
-}
-    )
-    }
-
-
     @Throws(AudrenFfiException::class) fun `audrenDeriveSenderBearerSeed`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `epoch`: kotlin.UInt, `linkIndex`: kotlin.ULong): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_derive_sender_bearer_seed(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`cluster`),
@@ -3965,70 +5730,73 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
-
+        /**
+         * Encode a Bearer Claim Link (`audb1...`). The link string is bearer spend authority.
+         */
     @Throws(AudrenFfiException::class) fun `audrenEncodeBearerLink`(`bearerSeed`: kotlin.ByteArray, `assetHint`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_bearer_link(
-
-
+    
+        
         FfiConverterByteArray.lower(`bearerSeed`),
         FfiConverterByteArray.lower(`assetHint`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenEncodeCompactAddress`(`ownerPk`: kotlin.ByteArray, `dirOwner`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_compact_address(
-
-
+    
+        
         FfiConverterByteArray.lower(`ownerPk`),
         FfiConverterByteArray.lower(`dirOwner`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenEncodeFullAddress`(`ownerPk`: kotlin.ByteArray, `xwingPk`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_full_address(
-
-
+    
+        
         FfiConverterByteArray.lower(`ownerPk`),
         FfiConverterByteArray.lower(`xwingPk`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenEncodeFvk`(`fvkBytes`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_fvk(
-
-
+    
+        
         FfiConverterByteArray.lower(`fvkBytes`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenEncodeIvk`(`ivkBytes`: kotlin.ByteArray): kotlin.String {
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_ivk(
-
-
+    
+        
         FfiConverterByteArray.lower(`ivkBytes`),_status)
 }
     )
     }
-
+    
 
         /**
          * Encode a single-transaction Mode 1 receipt into a compact BIP-350 Bech32m **Scoped Single-TX View Key (`audtx1…`)**.
@@ -4038,8 +5806,8 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
             return FfiConverterString.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_encode_tx_view_key(
-
-
+    
+        
         FfiConverterString.lower(`cluster`),
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
@@ -4053,33 +5821,72 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
+        /**
+         * Export the wallet's cold 32-byte `spend_sk`: full, irrevocable spend authority over every
+         * note of the wallet.
+         *
+         * Call it only at the moment a spend proof is built (`audren_prove_spend`,
+         * `audren_prove_mode3_threshold`), keep the bytes in memory only, and overwrite them as soon as
+         * the proof call returns. Never log, persist or transmit them.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenExportSpendKey`(`masterSeed`: kotlin.ByteArray): kotlin.ByteArray {
+            return FfiConverterByteArray.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_export_spend_key(
+    
+        
+        FfiConverterByteArray.lower(`masterSeed`),_status)
+}
+    )
+    }
+    
 
-    @Throws(AudrenFfiException::class) fun `audrenGmaRecoverWallet`(`masterSeed`: kotlin.ByteArray, `poolData`: kotlin.ByteArray, `cfgData`: kotlin.ByteArray, `leafPages`: List<kotlin.ByteArray>, `memoPages`: List<kotlin.ByteArray?>, `ctPages`: List<kotlin.ByteArray?>, `spentNullifiers`: List<kotlin.ByteArray>, `maxChannelRotations`: kotlin.UInt): FfiGmaScanResult {
+        /**
+         * Recover a wallet's notes from one authenticated snapshot of the pool.
+         *
+         * What is checked before any note is returned:
+         * - the `LeafPage`s reproduce the `MaspPool` forest roots bit-for-bit;
+         * - the `NullifierPage`s reproduce the `ImtShard` root of every shard that holds a nullifier,
+         * so substituting nullifiers in the pages, or hiding a shard account, cannot make a spent note
+         * look unspent (the `ImtShard` accounts themselves are trust anchors, see `FfiLedgerAccounts`);
+         * - memo and mail pages are complete up to the active page and consistent with the pool;
+         * - every note's decrypted opening hashes to the authenticated leaf at its position;
+         * - the snapshot is not behind `ledger.floors`.
+         *
+         * A failed check is an error for the whole call, never a partial result, and the error variant
+         * names the cause: `MalformedAccount` (an account is not what its address must hold),
+         * `InconsistentSnapshot` (the accounts do not describe one chain state) or `StaleSnapshot` (older
+         * than `ledger.floors`). Whether to read again is decided by one test, described on
+         * `FfiLedgerAccounts`: repeat the whole read only when the `MaspPool` bytes changed since they
+         * were read, at most 4 attempts in total; when they did not change, do not retry.
+         *
+         * On success, store `floors` from the result in place of the previous value for this epoch.
+         *
+         * `max_channel_rotations` bounds how many forward rotations of each Contact Channel are tried
+         * per repeat-payment memo (values above 1,024 are treated as 1,024).
+         */
+    @Throws(AudrenFfiException::class) fun `audrenGmaRecoverWallet`(`masterSeed`: kotlin.ByteArray, `ledger`: FfiLedgerAccounts, `maxChannelRotations`: kotlin.UInt): FfiGmaScanResult {
             return FfiConverterTypeFfiGmaScanResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_gma_recover_wallet(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
-        FfiConverterByteArray.lower(`poolData`),
-        FfiConverterByteArray.lower(`cfgData`),
-        FfiConverterSequenceByteArray.lower(`leafPages`),
-        FfiConverterSequenceOptionalByteArray.lower(`memoPages`),
-        FfiConverterSequenceOptionalByteArray.lower(`ctPages`),
-        FfiConverterSequenceByteArray.lower(`spentNullifiers`),
+        FfiConverterTypeFfiLedgerAccounts.lower(`ledger`),
         FfiConverterUInt.lower(`maxChannelRotations`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenHashMerkle4ary`(`level`: kotlin.UByte, `c0`: kotlin.ByteArray, `c1`: kotlin.ByteArray, `c2`: kotlin.ByteArray, `c3`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_hash_merkle_4ary(
-
-
+    
+        
         FfiConverterUByte.lower(`level`),
         FfiConverterByteArray.lower(`c0`),
         FfiConverterByteArray.lower(`c1`),
@@ -4088,14 +5895,14 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenHashNote`(`ownerPk`: kotlin.ByteArray, `rho`: kotlin.ByteArray, `amount`: kotlin.ULong, `assetId`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_hash_note(
-
-
+    
+        
         FfiConverterByteArray.lower(`ownerPk`),
         FfiConverterByteArray.lower(`rho`),
         FfiConverterULong.lower(`amount`),
@@ -4103,45 +5910,46 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenHashNullifier`(`nk`: kotlin.ByteArray, `rho`: kotlin.ByteArray, `globalPos`: kotlin.UInt): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_hash_nullifier(
-
-
+    
+        
         FfiConverterByteArray.lower(`nk`),
         FfiConverterByteArray.lower(`rho`),
         FfiConverterUInt.lower(`globalPos`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenHashPk`(`spendSk`: kotlin.ByteArray, `nk`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_hash_pk(
-
-
+    
+        
         FfiConverterByteArray.lower(`spendSk`),
         FfiConverterByteArray.lower(`nk`),_status)
 }
     )
     }
-
+    
 
         /**
-         * Fast 4-hash ownership matcher (`< 0.05 ms`) for any 288-byte on-chain `CardAccount` (`AUDRCRD1`),
-         * verified against BOTH `card_id` AND `recovery_root` without building the 1,024-leaf WOTS+ tree.
+         * Decide whether a `CardAccount` (`AUDRCRD1`, raw data of a program-owned account) belongs to
+         * this seed, without building the 1,024-leaf WOTS+ tree. See `FfiMatchedCardAccount` for
+         * exactly which fields a match authenticates. Returns `nil`/`null` for a foreign or closed card.
          */
     @Throws(AudrenFfiException::class) fun `audrenMatchCardAccount`(`masterSeed`: kotlin.ByteArray, `cardAccountData`: kotlin.ByteArray, `cluster`: kotlin.String, `maxNonce`: kotlin.ULong, `nonceOffsets`: List<kotlin.ULong>?): FfiMatchedCardAccount? {
             return FfiConverterOptionalTypeFfiMatchedCardAccount.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_match_card_account(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterByteArray.lower(`cardAccountData`),
         FfiConverterString.lower(`cluster`),
@@ -4150,311 +5958,450 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
+        /**
+         * Find the wallet's own open or expired DeFi escrow tickets without telling the RPC endpoint
+         * which notes the wallet owns.
+         *
+         * - `ticket_accounts`: the raw data of **every** `DefiTicket` account of the program, fetched
+         * with one `getProgramAccounts(program_id)` call filtered by `dataSize = 480`
+         * (`audren_protocol_constants().defi_ticket_size`) and
+         * `memcmp(offset 0, "AUDRTKT1")`. The filter is the same for every wallet. Never look tickets
+         * up by address: a ticket address is derived from a nullifier, so requesting the addresses of
+         * your own notes would reveal your complete spend history to the RPC endpoint.
+         * - `own_nullifiers`: the `nullifier` of every note returned by `audren_gma_recover_wallet`
+         * (`spent_notes` and `unspent_notes`).
+         *
+         * An account is considered only if it has the exact ticket size, magic and `epoch`; it matches
+         * when its stored `nf1` is one of `own_nullifiers`.
+         *
+         * Ticket contents are whatever the RPC endpoint returned for program-owned accounts: treat the
+         * result as a list of escrows to act on, not as proof. The program re-validates every field
+         * when the ticket is settled or refunded.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenMatchDefiTickets`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `ticketAccounts`: List<kotlin.ByteArray>, `ownNullifiers`: List<kotlin.ByteArray>): List<FfiMatchedDefiTicket> {
+            return FfiConverterSequenceTypeFfiMatchedDefiTicket.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_match_defi_tickets(
+    
+        
+        FfiConverterString.lower(`programId`),
+        FfiConverterUInt.lower(`epoch`),
+        FfiConverterSequenceByteArray.lower(`ticketAccounts`),
+        FfiConverterSequenceByteArray.lower(`ownNullifiers`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Parse the raw data of a program-owned `DefiTicket` account (exact size + `AUDRTKT1` magic).
+         * Fails for anything else, including an address that merely holds lamports.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenParseDefiTicket`(`ticketAccountData`: kotlin.ByteArray): FfiDefiTicket {
+            return FfiConverterTypeFfiDefiTicket.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_parse_defi_ticket(
+    
+        
+        FfiConverterByteArray.lower(`ticketAccountData`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * `true` when the receipt's `(owner_pk, rho, amount, mint)` hashes to its own `commitment`.
+         *
+         * Internal consistency only: anyone can fabricate a consistent receipt for a note that was
+         * never deposited. Never present this result as a verified payment; use
+         * `audren_verify_payment_receipt`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenPaymentReceiptIsPreimageConsistent`(`receipt`: FfiPaymentReceiptInput): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_payment_receipt_is_preimage_consistent(
+    
+        
+        FfiConverterTypeFfiPaymentReceiptInput.lower(`receipt`),_status)
+}
+    )
+    }
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaAssetVault`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `assetId`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_asset_vault(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterByteArray.lower(`assetId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaCard`(`programId`: kotlin.String, `cardId`: kotlin.ByteArray, `configHash`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_card(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterByteArray.lower(`cardId`),
         FfiConverterByteArray.lower(`configHash`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaCardAta`(`programId`: kotlin.String, `cardPda`: kotlin.String): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_card_ata(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`cardPda`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaCheckpointRing`(`programId`: kotlin.String, `epoch`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_checkpoint_ring(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaCtPage`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `pageId`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_ct_page(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUInt.lower(`pageId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaDefiTicket`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `nf1`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_defi_ticket(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterByteArray.lower(`nf1`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaEscrowAuth`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `nf1`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_escrow_auth(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterByteArray.lower(`nf1`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaImtShard`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `shard`: kotlin.UByte): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_imt_shard(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUByte.lower(`shard`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaLeafPage`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `pageId`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_leaf_page(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUInt.lower(`pageId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaMaspPool`(`programId`: kotlin.String, `epoch`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_masp_pool(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaMemoPage`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `pageId`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_memo_page(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUInt.lower(`pageId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaNfPage`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `pageId`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_nf_page(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterUInt.lower(`pageId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaPoolConfig`(`programId`: kotlin.String, `epoch`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_pool_config(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaProofBuf`(`programId`: kotlin.String, `authority`: kotlin.String, `nonce`: kotlin.ULong): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_proof_buf(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`authority`),
         FfiConverterULong.lower(`nonce`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaProofState`(`programId`: kotlin.String, `payer`: kotlin.String, `nonce`: kotlin.ULong): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_proof_state(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`payer`),
         FfiConverterULong.lower(`nonce`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaRootHist`(`programId`: kotlin.String, `epoch`: kotlin.UInt): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_root_hist(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaStealthDir`(`programId`: kotlin.String, `owner`: kotlin.String): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_stealth_dir(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`owner`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaVaultAta`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `assetId`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_vault_ata(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterByteArray.lower(`assetId`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenPdaVaultAuth`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `assetId`: kotlin.ByteArray): FfiPdaResult {
             return FfiConverterTypeFfiPdaResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_pda_vault_auth(
-
-
+    
+        
         FfiConverterString.lower(`programId`),
         FfiConverterUInt.lower(`epoch`),
         FfiConverterByteArray.lower(`assetId`),_status)
 }
     )
     }
+    
 
+        /**
+         * Tell the host exactly how many pages of each kind to fetch for a wallet sync, from the raw
+         * data of the program-owned `MaspPool` and `PoolConfig` PDAs (`audren_pda_masp_pool` /
+         * `audren_pda_pool_config`), so no host has to decode account offsets by hand.
+         *
+         * `epoch` is the epoch those two addresses were derived for (default `0`); accounts that report
+         * another epoch are `MalformedAccount`.
+         *
+         * Fetch the pages at the same commitment as those two accounts, keep an account's data only
+         * when its owner is the Audren program, and assemble `FfiLedgerAccounts` as described on each
+         * field of the returned plan, passing the very `pool_data` and `cfg_data` the plan was made from.
+         *
+         * The ledger can move between this read and the page reads. The call that consumes the accounts
+         * then fails with `InconsistentSnapshot`; `FfiLedgerAccounts` states exactly when to read again
+         * (the `MaspPool` bytes changed) and when not to (they did not).
+         *
+         * The page counts come from the RPC endpoint, so they are bounded before the host derives a
+         * single address: `max_pages` is the most pages (leaf + nullifier + memo + mail) one read may
+         * span; `nil`/`null` = 32,768 (a pool of several million notes). A ledger above it fails with
+         * `PageBudgetExceeded`, which carries the number of pages needed. A pool whose `next_seq` exceeds
+         * the epoch capacity is rejected as `MalformedAccount`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenPlanLedgerFetch`(`poolData`: kotlin.ByteArray, `cfgData`: kotlin.ByteArray, `epoch`: kotlin.UInt = 0u, `maxPages`: kotlin.UInt? = null): FfiLedgerFetchPlan {
+            return FfiConverterTypeFfiLedgerFetchPlan.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_plan_ledger_fetch(
+    
+        
+        FfiConverterByteArray.lower(`poolData`),
+        FfiConverterByteArray.lower(`cfgData`),
+        FfiConverterUInt.lower(`epoch`),
+        FfiConverterOptionalUInt.lower(`maxPages`),_status)
+}
+    )
+    }
+    
  fun `audrenProtocolConstants`(): FfiProtocolConstants {
             return FfiConverterTypeFfiProtocolConstants.lift(
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_protocol_constants(
-
+    
         _status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenProveMode3Threshold`(`programId`: kotlin.String, `epoch`: kotlin.UInt, `leaves`: List<kotlin.ByteArray>, `spentNullifiers`: List<kotlin.ByteArray>, `in1SpendSk`: kotlin.ByteArray, `in1Nk`: kotlin.ByteArray, `in1Rho`: kotlin.ByteArray, `in1Amount`: kotlin.ULong, `in1AssetId`: kotlin.ByteArray, `in1GlobalPos`: kotlin.UInt, `threshold`: kotlin.ULong, `expiresAtSlot`: kotlin.ULong, `recipient`: kotlin.String, `purpose`: kotlin.String, `mintBytes`: kotlin.ByteArray, `rngSeed`: kotlin.ByteArray?): FfiMode3ProofResult {
-            return FfiConverterTypeFfiMode3ProofResult.lift(
+        /**
+         * Wallet side: answer a relying party's proof request with a Mode 3 threshold proof over one
+         * unspent note (`in1_amount >= grant.min_amount` of `grant.mint_bytes`).
+         *
+         * - `grant`: the permission terms the wallet owner approved.
+         * - `request_terms`: the relying party's request. `request_nonce` must be the relying party's
+         * fresh 32 random bytes; a wallet must never invent it, or the proof is replayable.
+         * - `ledger`: the same authenticated account snapshot used for recovery. The proof is made
+         * over its forest and `ImtShard` state, which become the request's snapshot.
+         * - `snapshot_slot`: the RPC context slot at which `ledger` was read.
+         * - `in1_spend_sk`: from `audren_export_spend_key` (or the note's `ephem_spend_sk`).
+         * - `expires_at_slot`: last slot at which the proof is valid. A verifier rejects a proof that
+         * expires later than its current slot plus `grant.proof_ttl_sec` x 5 slots (Solana's target rate of 5 slots per second).
+         * - `scope_id`: scope agreed with the relying party; `nil`/`null` = the default scope `1`.
+         * - `rng_seed`: prover randomness; pass `nil`/`null` for fresh OS-CSPRNG bytes (see
+         * `audren_prove_spend`).
+         *
+         * The returned proof carries the note's nullifier: the relying party can recognise the note's
+         * later on-chain spend.
+         *
+         * A note can be proved only once the `ImtShard` its nullifier falls in (`nullifier[0]`) has an
+         * on-chain account, which the program creates with the first spend into that shard. Before
+         * that the call fails with `StateError`; choose another note.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenProveMode3Threshold`(`grant`: FfiPermissionGrant, `requestTerms`: FfiPermissionRequestTerms, `ledger`: FfiLedgerAccounts, `snapshotSlot`: kotlin.ULong, `in1SpendSk`: kotlin.ByteArray, `in1Nk`: kotlin.ByteArray, `in1Rho`: kotlin.ByteArray, `in1Amount`: kotlin.ULong, `in1GlobalPos`: kotlin.UInt, `expiresAtSlot`: kotlin.ULong, `scopeId`: kotlin.UInt?, `rngSeed`: kotlin.ByteArray?): FfiMode3Presentation {
+            return FfiConverterTypeFfiMode3Presentation.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_prove_mode3_threshold(
-
-
-        FfiConverterString.lower(`programId`),
-        FfiConverterUInt.lower(`epoch`),
-        FfiConverterSequenceByteArray.lower(`leaves`),
-        FfiConverterSequenceByteArray.lower(`spentNullifiers`),
+    
+        
+        FfiConverterTypeFfiPermissionGrant.lower(`grant`),
+        FfiConverterTypeFfiPermissionRequestTerms.lower(`requestTerms`),
+        FfiConverterTypeFfiLedgerAccounts.lower(`ledger`),
+        FfiConverterULong.lower(`snapshotSlot`),
         FfiConverterByteArray.lower(`in1SpendSk`),
         FfiConverterByteArray.lower(`in1Nk`),
         FfiConverterByteArray.lower(`in1Rho`),
         FfiConverterULong.lower(`in1Amount`),
-        FfiConverterByteArray.lower(`in1AssetId`),
         FfiConverterUInt.lower(`in1GlobalPos`),
-        FfiConverterULong.lower(`threshold`),
         FfiConverterULong.lower(`expiresAtSlot`),
-        FfiConverterString.lower(`recipient`),
-        FfiConverterString.lower(`purpose`),
-        FfiConverterByteArray.lower(`mintBytes`),
+        FfiConverterOptionalUInt.lower(`scopeId`),
         FfiConverterOptionalByteArray.lower(`rngSeed`),_status)
 }
     )
     }
+    
 
-
+        /**
+         * Prove a 1-input shielded spend.
+         *
+         * - `leaves`: every 32-byte note commitment of the epoch in `global_pos` order (the entries of
+         * the authenticated `LeafPage`s). The proof only verifies on-chain if they reproduce the
+         * live forest.
+         * - `in1_spend_sk`: from `audren_export_spend_key` (or the note's `ephem_spend_sk`); wiped from
+         * Rust memory before returning.
+         * - `rng_seed`: prover randomness. Pass `nil`/`null`: 32 fresh OS-CSPRNG bytes are used. The
+         * zero-knowledge property depends on this seed being fresh and secret; reusing a seed across
+         * proofs can leak note secrets. Only supply it to reproduce a test vector.
+         */
     @Throws(AudrenFfiException::class) fun `audrenProveSpend`(`suiteId`: kotlin.UByte, `domainCtx`: kotlin.ByteArray, `leaves`: List<kotlin.ByteArray>, `in1SpendSk`: kotlin.ByteArray, `in1Nk`: kotlin.ByteArray, `in1Rho`: kotlin.ByteArray, `in1Amount`: kotlin.ULong, `in1AssetId`: kotlin.ByteArray, `in1GlobalPos`: kotlin.UInt, `chgOwnerPk`: kotlin.ByteArray?, `chgRho`: kotlin.ByteArray?, `chgAmount`: kotlin.ULong, `bobOwnerPk`: kotlin.ByteArray?, `bobRho`: kotlin.ByteArray?, `bobAmount`: kotlin.ULong, `pubTotal`: kotlin.ULong, `pubAssetId`: kotlin.ByteArray, `rngSeed`: kotlin.ByteArray?): FfiSpendProofResult {
             return FfiConverterTypeFfiSpendProofResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_prove_spend(
-
-
+    
+        
         FfiConverterUByte.lower(`suiteId`),
         FfiConverterByteArray.lower(`domainCtx`),
         FfiConverterSequenceByteArray.lower(`leaves`),
@@ -4476,103 +6423,215 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenScanSenderBearerLinks`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `poolData`: kotlin.ByteArray, `cfgData`: kotlin.ByteArray, `leafPages`: List<kotlin.ByteArray>, `memoPages`: List<kotlin.ByteArray?>, `ctPages`: List<kotlin.ByteArray?>, `spentNullifiers`: List<kotlin.ByteArray>, `startIndex`: kotlin.ULong, `maxScan`: kotlin.ULong, `gapLimit`: kotlin.ULong): FfiSenderBearerScanResult {
+        /**
+         * Rediscover the wallet's outbound claim links (`link_index = start_index..`) from one
+         * authenticated snapshot (`ledger`, same contract as `audren_gma_recover_wallet`). Claimed /
+         * claimable status is decided against the spent set authenticated by the `ImtShard` roots.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenScanSenderBearerLinks`(`masterSeed`: kotlin.ByteArray, `programId`: kotlin.String, `cluster`: kotlin.String, `ledger`: FfiLedgerAccounts, `startIndex`: kotlin.ULong, `maxScan`: kotlin.ULong, `gapLimit`: kotlin.ULong): FfiSenderBearerScanResult {
             return FfiConverterTypeFfiSenderBearerScanResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_scan_sender_bearer_links(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),
         FfiConverterString.lower(`programId`),
         FfiConverterString.lower(`cluster`),
-        FfiConverterByteArray.lower(`poolData`),
-        FfiConverterByteArray.lower(`cfgData`),
-        FfiConverterSequenceByteArray.lower(`leafPages`),
-        FfiConverterSequenceOptionalByteArray.lower(`memoPages`),
-        FfiConverterSequenceOptionalByteArray.lower(`ctPages`),
-        FfiConverterSequenceByteArray.lower(`spentNullifiers`),
+        FfiConverterTypeFfiLedgerAccounts.lower(`ledger`),
         FfiConverterULong.lower(`startIndex`),
         FfiConverterULong.lower(`maxScan`),
         FfiConverterULong.lower(`gapLimit`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenSelfBackupOpen`(`fvkBech32`: kotlin.String, `viewTag`: kotlin.ByteArray, `memo55`: kotlin.ByteArray, `expectedCm`: kotlin.ByteArray?): FfiDecryptedNote {
+        /**
+         * Decrypt one SelfBackup memo and return its note only if the decrypted opening reproduces
+         * `on_chain_commitment` (the authenticated leaf at the memo entry's `global_pos`).
+         */
+    @Throws(AudrenFfiException::class) fun `audrenSelfBackupOpen`(`fvkBech32`: kotlin.String, `viewTag`: kotlin.ByteArray, `memo55`: kotlin.ByteArray, `onChainCommitment`: kotlin.ByteArray): FfiDecryptedNote {
             return FfiConverterTypeFfiDecryptedNote.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_self_backup_open(
-
-
+    
+        
         FfiConverterString.lower(`fvkBech32`),
         FfiConverterByteArray.lower(`viewTag`),
         FfiConverterByteArray.lower(`memo55`),
-        FfiConverterOptionalByteArray.lower(`expectedCm`),_status)
+        FfiConverterByteArray.lower(`onChainCommitment`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenSelfBackupSeal`(`fvkBech32`: kotlin.String, `amount`: kotlin.ULong, `assetId`: kotlin.ByteArray, `invRef11`: kotlin.ByteArray, `nonce12`: kotlin.ByteArray): FfiSelfBackupResult {
+        /**
+         * Seal a `55 B` SelfBackup memo for a deposit or change note.
+         *
+         * `nonce_12` is the memo nonce. Pass `nil`/`null`: 12 fresh OS-CSPRNG bytes are used. The note's
+         * `rho`, encryption key and nonce all derive from it, so reusing a nonce under the same viewing
+         * key reuses a key/nonce pair and produces two notes with the same `rho`. Only supply a nonce
+         * to reproduce a test vector.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenSelfBackupSeal`(`fvkBech32`: kotlin.String, `amount`: kotlin.ULong, `assetId`: kotlin.ByteArray, `invRef11`: kotlin.ByteArray, `nonce12`: kotlin.ByteArray?): FfiSelfBackupResult {
             return FfiConverterTypeFfiSelfBackupResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_self_backup_seal(
-
-
+    
+        
         FfiConverterString.lower(`fvkBech32`),
         FfiConverterULong.lower(`amount`),
         FfiConverterByteArray.lower(`assetId`),
         FfiConverterByteArray.lower(`invRef11`),
-        FfiConverterByteArray.lower(`nonce12`),_status)
+        FfiConverterOptionalByteArray.lower(`nonce12`),_status)
 }
     )
     }
+    
 
+        /**
+         * Relying-party side: verify a Mode 3 presentation against the party's own terms and its own
+         * read of the chain. Nothing the presenter declares is trusted.
+         *
+         * - `expectations`: what the relying party requires (token, minimum amount, its own identity
+         * and, unless stated otherwise, mainnet-beta, the canonical program, epoch `0`, a live grant,
+         * single-use requests, proofs valid for at most one hour). `grant` is compared with it first;
+         * a grant that differs is rejected with the code naming the field, before the proof is read.
+         * - `grant`: the relying party's **stored copy** of the terms it agreed with the wallet owner
+         * (kept from when the permission was set up, not a copy handed over with each proof). Its
+         * validity window, revocation, `max_uses` and cadence are read from this value, and
+         * `proof_ttl_sec` / `revoked_at_sec` are not bound by the challenge, so a presenter-supplied
+         * copy would decide them.
+         * - `issued_terms`: the request the relying party **itself issued** for this session (its own
+         * record of the nonce and times). The nonce and times inside `presentation.request` are
+         * ignored, so a proof made for any other request, including a replay of an earlier session
+         * or a request the wallet made up, fails with `ChallengeMismatch`.
+         * - `presentation`: the request + proof returned by the wallet. Only the proof and the pool
+         * snapshot it was made over are taken from it, and the snapshot is checked against chain.
+         * - `pool_data`: raw data of the program-owned `MaspPool` PDA
+         * (`audren_pda_masp_pool(program, epoch)`), read by the relying party. A pool that reports
+         * another epoch than `expectations.epoch` is `MalformedAccount`.
+         * - `imt_shards`: the raw data of the program-owned `ImtShard` PDA of **every** shard named by
+         * the snapshot (`presentation.request.snapshot.imt_shards`), each shard at most once (a shard
+         * listed twice is `MalformedAccount`). A named shard that is not in the list, or whose entry
+         * has empty data, is a rejection (`ShardAccountMissing`): "this account does not exist" is not
+         * something an RPC answer can prove, so it never stands in for "this shard holds no
+         * nullifiers".
+         * - **Read them together.** For a live grant, fetch `MaspPool`, the named `ImtShard` accounts
+         * and the `Clock` sysvar in ONE `getMultipleAccounts` call and take `current_slot` / `now_sec`
+         * from that `Clock` account. Accounts and clock then belong to the same bank state; a shard
+         * read from a node that lags the clock could still show a just-spent note as unspent.
+         * - For a historical grant, `expectations.historical_snapshot` is the snapshot the relying
+         * party archived, and `pool_data` / `imt_shards` are the account data it archived with it;
+         * they must reproduce that snapshot exactly. The pinned snapshot is never taken from the
+         * grant or the presentation alone.
+         * - `scope_id`: scope the relying party requires; `nil`/`null` = the default scope `1`.
+         * - `now_sec`, `current_slot`: the relying party's own reading of the chain clock
+         * (`Clock` sysvar / `getSlot` + block time). Both are required; there is no fallback to a
+         * slot or time named by the presenter.
+         *
+         * Checked, all fail-closed: the grant against `expectations`, grant validity window and
+         * revocation, request window, challenge recomputed from `(grant, issued_terms, snapshot)`,
+         * program, epoch, asset, threshold `== grant.min_amount`, verifier identity derived from
+         * `grant.recipient`, scope, proof expiry within
+         * `[current_slot, current_slot + grant.proof_ttl_sec x 5]`, pool forest and shard roots equal to
+         * the snapshot, the zero-knowledge proof itself, and non-membership of the proved note's
+         * nullifier.
+         *
+         * This call keeps no state: issue a fresh random `request_nonce` per session, mark it consumed
+         * once a presentation for it is accepted, and enforce `max_uses` / cadence across calls.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenVerifyMode3Presentation`(`expectations`: FfiGrantExpectations, `grant`: FfiPermissionGrant, `issuedTerms`: FfiPermissionRequestTerms, `presentation`: FfiMode3Presentation, `poolData`: kotlin.ByteArray, `imtShards`: List<FfiImtShardAccount>, `scopeId`: kotlin.UInt?, `nowSec`: kotlin.ULong, `currentSlot`: kotlin.ULong): FfiPermissionVerdict {
+            return FfiConverterTypeFfiPermissionVerdict.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_mode3_presentation(
+    
+        
+        FfiConverterTypeFfiGrantExpectations.lower(`expectations`),
+        FfiConverterTypeFfiPermissionGrant.lower(`grant`),
+        FfiConverterTypeFfiPermissionRequestTerms.lower(`issuedTerms`),
+        FfiConverterTypeFfiMode3Presentation.lower(`presentation`),
+        FfiConverterByteArray.lower(`poolData`),
+        FfiConverterSequenceTypeFfiImtShardAccount.lower(`imtShards`),
+        FfiConverterOptionalUInt.lower(`scopeId`),
+        FfiConverterULong.lower(`nowSec`),
+        FfiConverterULong.lower(`currentSlot`),_status)
+}
+    )
+    }
+    
 
-    @Throws(AudrenFfiException::class) fun `audrenVerifyPaymentReceipt`(`epoch`: kotlin.UInt, `globalPos`: kotlin.UInt, `ownerPk`: kotlin.ByteArray, `rho`: kotlin.ByteArray, `amount`: kotlin.ULong, `mintBytes`: kotlin.ByteArray, `invRef11`: kotlin.ByteArray, `commitment`: kotlin.ByteArray, `onChainLeaf`: kotlin.ByteArray?): kotlin.Boolean {
+        /**
+         * Verify a payment receipt against the on-chain `LeafPage` that covers its position.
+         *
+         * `leaf_page_data` is the raw data of the account at
+         * `audren_pda_leaf_page(program_id, receipt.epoch, receipt.global_pos / 256)`, **owned by the
+         * Audren program**, read from the cluster the payment is claimed on. Returns `true` only if the
+         * page is for that epoch and page id, holds a leaf at `global_pos`, and that leaf equals the
+         * commitment recomputed from the receipt's opening.
+         *
+         * A single page is not authenticated against the pool roots, so the result is as trustworthy
+         * as the RPC endpoint that served it; `audren_verify_selective_disclosure_bundle` authenticates
+         * the leaves against `MaspPool`. `inv_ref_11` is never verified.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenVerifyPaymentReceipt`(`receipt`: FfiPaymentReceiptInput, `leafPageData`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_payment_receipt(
-
-
-        FfiConverterUInt.lower(`epoch`),
-        FfiConverterUInt.lower(`globalPos`),
-        FfiConverterByteArray.lower(`ownerPk`),
-        FfiConverterByteArray.lower(`rho`),
-        FfiConverterULong.lower(`amount`),
-        FfiConverterByteArray.lower(`mintBytes`),
-        FfiConverterByteArray.lower(`invRef11`),
-        FfiConverterByteArray.lower(`commitment`),
-        FfiConverterOptionalByteArray.lower(`onChainLeaf`),_status)
+    
+        
+        FfiConverterTypeFfiPaymentReceiptInput.lower(`receipt`),
+        FfiConverterByteArray.lower(`leafPageData`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenVerifySelectiveDisclosureBundle`(`label`: kotlin.String, `receipts`: List<FfiPaymentReceiptInput>, `ledgerEpoch`: kotlin.UInt?, `onChainLeaves`: List<kotlin.ByteArray>?): FfiSelectiveDisclosureVerification {
+        /**
+         * Verify a received Selective Disclosure Bundle against the chain.
+         *
+         * - `version`, `label`, `receipts`: exactly as received from the presenter (an unsupported
+         * `version` is rejected).
+         * - `pool_data`: raw data of the program-owned `MaspPool` PDA of `epoch`.
+         * - `leaf_pages`: raw data of the program-owned `LeafPage` PDAs `0, 1, 2, …` in order, exactly
+         * `ceil(next_seq / 256)` pages. They are authenticated bit-for-bit against the pool roots.
+         * - `epoch`: the epoch those addresses were derived for (default `0`). A pool that reports
+         * another epoch is `MalformedAccount`; receipts of another epoch do not verify.
+         * - `floors`: the `floors` a previous verification (or wallet recovery) returned for this
+         * epoch; an older pool is rejected (`StaleSnapshot`). `nil`/`null` = no bound.
+         *
+         * `ok == true` means every receipt's opening equals the authenticated leaf at its
+         * `(epoch, global_pos)`, no note is counted twice, and `totals_by_mint` are the exact verified
+         * sums. Accounts that are malformed, inconsistent with each other or stale are an error (the
+         * same three variants and retry rule as `FfiLedgerAccounts`); a bundle that fails verification
+         * is `ok == false`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenVerifySelectiveDisclosureBundle`(`version`: kotlin.String, `label`: kotlin.String, `receipts`: List<FfiPaymentReceiptInput>, `poolData`: kotlin.ByteArray, `leafPages`: List<kotlin.ByteArray>, `epoch`: kotlin.UInt = 0u, `floors`: FfiSnapshotFloors? = null): FfiSelectiveDisclosureVerification {
             return FfiConverterTypeFfiSelectiveDisclosureVerification.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_selective_disclosure_bundle(
-
-
+    
+        
+        FfiConverterString.lower(`version`),
         FfiConverterString.lower(`label`),
         FfiConverterSequenceTypeFfiPaymentReceiptInput.lower(`receipts`),
-        FfiConverterOptionalUInt.lower(`ledgerEpoch`),
-        FfiConverterOptionalSequenceByteArray.lower(`onChainLeaves`),_status)
+        FfiConverterByteArray.lower(`poolData`),
+        FfiConverterSequenceByteArray.lower(`leafPages`),
+        FfiConverterUInt.lower(`epoch`),
+        FfiConverterOptionalTypeFfiSnapshotFloors.lower(`floors`),_status)
 }
     )
     }
-
+    
 
     @Throws(AudrenFfiException::class) fun `audrenVerifySpend`(`suiteId`: kotlin.UByte, `domainCtx`: kotlin.ByteArray, `leaves`: List<kotlin.ByteArray>, `nf1`: kotlin.ByteArray, `nf2`: kotlin.ByteArray, `cmChg`: kotlin.ByteArray, `hasChg`: kotlin.Boolean, `cmBob`: kotlin.ByteArray, `hasBob`: kotlin.Boolean, `pubTotal`: kotlin.ULong, `pubAssetId`: kotlin.ByteArray, `proof`: kotlin.ByteArray): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_spend(
-
-
+    
+        
         FfiConverterUByte.lower(`suiteId`),
         FfiConverterByteArray.lower(`domainCtx`),
         FfiConverterSequenceByteArray.lower(`leaves`),
@@ -4588,68 +6647,101 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
 }
     )
     }
-
+    
 
         /**
-         * Verify an `audtx1…` Scoped Single-TX View Key directly against a raw `8,256 B` on-chain `LeafPage` (`AUDRLFP1`) account buffer.
-         * Enforces `expected_program_id` (defaulting to the canonical Audren program ID when `None`) so a spoofed custom
-         * `program_id` inside an untrusted `audtx1…` key can never verify without explicit caller opt-in.
+         * Verify an `audtx1…` Scoped Single-TX View Key against the on-chain `LeafPage` covering its
+         * position.
+         *
+         * - `leaf_page_data`: raw data of the account at
+         * `audren_pda_leaf_page(program_id, key.epoch, key.global_pos / 256)`, **owned by the Audren
+         * program**, read from `expected_cluster`.
+         * - `expected_program_id`: program the verifier accepts; `nil`/`null` = the canonical Audren
+         * program. A key naming any other program fails.
+         * - `expected_cluster`: cluster the verifier read the page from (`"mainnet-beta"`, `"devnet"`,
+         * `"localnet"`); `nil`/`null` = `"mainnet-beta"`. A key naming any other cluster fails, so a
+         * payment made with free devnet funds cannot pass as a mainnet payment.
+         *
+         * A single page is not authenticated against the pool roots: the result is as trustworthy as
+         * the RPC endpoint that served the page. The key's `inv_ref` and `tx_signature` are never verified.
          */
-    @Throws(AudrenFfiException::class) fun `audrenVerifyTxViewKeyLeafPage`(`encoded`: kotlin.String, `leafPageData`: kotlin.ByteArray, `expectedProgramId`: kotlin.String?): kotlin.Boolean {
+    @Throws(AudrenFfiException::class) fun `audrenVerifyTxViewKeyLeafPage`(`encoded`: kotlin.String, `leafPageData`: kotlin.ByteArray, `expectedProgramId`: kotlin.String?, `expectedCluster`: kotlin.String?): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_verify_tx_view_key_leaf_page(
-
-
+    
+        
         FfiConverterString.lower(`encoded`),
         FfiConverterByteArray.lower(`leafPageData`),
-        FfiConverterOptionalString.lower(`expectedProgramId`),_status)
+        FfiConverterOptionalString.lower(`expectedProgramId`),
+        FfiConverterOptionalString.lower(`expectedCluster`),_status)
 }
     )
     }
+    
 
-
+        /**
+         * Derive a wallet's public address material and viewing keys from its 32-byte `master_seed`.
+         * The result carries no spend authority.
+         */
     @Throws(AudrenFfiException::class) fun `audrenWalletFromSeed`(`masterSeed`: kotlin.ByteArray): FfiWalletKeys {
             return FfiConverterTypeFfiWalletKeys.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_wallet_from_seed(
-
-
+    
+        
         FfiConverterByteArray.lower(`masterSeed`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenXwingReceive`(`bobMasterSeed`: kotlin.ByteArray, `mail1166`: kotlin.ByteArray, `expectedCm`: kotlin.ByteArray?): FfiDecryptedNote {
+        /**
+         * Decrypt one X-Wing mail and return its note only if the decrypted opening reproduces
+         * `on_chain_commitment`.
+         *
+         * `on_chain_commitment` must be the 32-byte leaf the host read from the authenticated ledger at
+         * the mail record's `global_pos`. A mail whose content does not hash to that leaf is rejected:
+         * anyone can post a mail claiming any amount, and only the leaf says what was actually paid.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenXwingReceive`(`bobMasterSeed`: kotlin.ByteArray, `mail1166`: kotlin.ByteArray, `onChainCommitment`: kotlin.ByteArray): FfiDecryptedNote {
             return FfiConverterTypeFfiDecryptedNote.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
     UniffiLib.uniffi_audren_ffi_fn_func_audren_xwing_receive(
-
-
+    
+        
         FfiConverterByteArray.lower(`bobMasterSeed`),
         FfiConverterByteArray.lower(`mail1166`),
-        FfiConverterOptionalByteArray.lower(`expectedCm`),_status)
+        FfiConverterByteArray.lower(`onChainCommitment`),_status)
 }
     )
     }
+    
 
-
-    @Throws(AudrenFfiException::class) fun `audrenXwingSendDeterministic`(`bobOwnerPk`: kotlin.ByteArray, `bobXwingPk`: kotlin.ByteArray, `amount`: kotlin.ULong, `assetId`: kotlin.ByteArray, `invRef11`: kotlin.ByteArray, `coins64`: kotlin.ByteArray): FfiXWingSendResult {
+        /**
+         * Build a `1,166 B` first-contact Hybrid X-Wing stealth mail for a recipient.
+         *
+         * `coins_64` is the KEM encapsulation randomness (`mlkem_32 || x25519_32`). Pass `nil`/`null`:
+         * 64 fresh OS-CSPRNG bytes are used. The mail's encryption key **and nonce** are a function of
+         * the coins and the recipient key, so supplying the same coins for two different
+         * `(amount, asset_id, inv_ref)` values reuses a key/nonce pair and reveals the XOR of both
+         * plaintexts on-chain. Only supply coins to reproduce a test vector.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenXwingSend`(`bobOwnerPk`: kotlin.ByteArray, `bobXwingPk`: kotlin.ByteArray, `amount`: kotlin.ULong, `assetId`: kotlin.ByteArray, `invRef11`: kotlin.ByteArray, `coins64`: kotlin.ByteArray?): FfiXWingSendResult {
             return FfiConverterTypeFfiXWingSendResult.lift(
     uniffiRustCallWithError(AudrenFfiException) { _status ->
-    UniffiLib.uniffi_audren_ffi_fn_func_audren_xwing_send_deterministic(
-
-
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_xwing_send(
+    
+        
         FfiConverterByteArray.lower(`bobOwnerPk`),
         FfiConverterByteArray.lower(`bobXwingPk`),
         FfiConverterULong.lower(`amount`),
         FfiConverterByteArray.lower(`assetId`),
         FfiConverterByteArray.lower(`invRef11`),
-        FfiConverterByteArray.lower(`coins64`),_status)
+        FfiConverterOptionalByteArray.lower(`coins64`),_status)
 }
     )
     }
-
+    
 
 

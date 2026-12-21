@@ -10,11 +10,36 @@ async function sha256Hex(buf) {
   return Array.from(new Uint8Array(d), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// Reads a body whose exact size is known in advance, stopping as soon as it runs past that size.
+async function readAtMost(resp, maxBytes) {
+  const declared = Number(resp.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("WASM prover is larger than expected");
+  if (!resp.body) {
+    const all = new Uint8Array(await resp.arrayBuffer());
+    if (all.byteLength > maxBytes) throw new Error("WASM prover is larger than expected");
+    return all;
+  }
+  const reader = resp.body.getReader();
+  const out = new Uint8Array(maxBytes);
+  let n = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (n + value.byteLength > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("WASM prover is larger than expected");
+    }
+    out.set(value, n);
+    n += value.byteLength;
+  }
+  return out.subarray(0, n);
+}
+
 async function init() {
   if (ex) return ex;
   const resp = await fetch(wasmUrl);
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching WASM prover`);
-  const bytes = new Uint8Array(await resp.arrayBuffer());
+  const bytes = await readAtMost(resp, EXPECTED_BYTES);
   if (bytes.byteLength !== EXPECTED_BYTES) throw new Error(`WASM size mismatch: got ${bytes.byteLength}, expected ${EXPECTED_BYTES}`);
   const digest = await sha256Hex(bytes);
   if (digest !== EXPECTED_SHA256) throw new Error(`WASM SHA-256 mismatch: got ${digest}`);
@@ -42,6 +67,10 @@ self.onmessage = async (ev) => {
     const w = await init();
     const wireBytes = new Uint8Array(wire);
     const seedBytes = new Uint8Array(seed);
+    // The prover's seed and witness buffers are fixed-size; lengths are checked before the write.
+    if (seedBytes.length !== 32 || wireBytes.length === 0 || wireBytes.length > 20 * 1024) {
+      throw new RangeError("prover request does not fit the WASM seed/witness buffers");
+    }
     const mem = new Uint8Array(w.memory.buffer);
     mem.set(seedBytes, w.seed_ptr());
     mem.set(wireBytes, w.witness_ptr());

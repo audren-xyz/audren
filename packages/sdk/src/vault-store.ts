@@ -33,8 +33,15 @@ export type PendingOpStatus =
   | "submitted"
   | "confirmed"
   | "failed"
+  /** Can no longer land, and chain state cannot tell whether it did (e.g. a later card tap moved the counter past it). */
+  | "outcome_unknown"
   | "cancelled_local";
 
+/**
+ * One journaled operation. `status` reaches `"confirmed"` or `"failed"` ONLY on evidence read from
+ * Solana (see `reconcilePendingOperations`); what a gateway reports lives in `gatewayReported*` and is
+ * never treated as settlement.
+ */
 export interface PendingOperationRecord {
   operationId: string;
   cluster: string;
@@ -43,16 +50,29 @@ export interface PendingOperationRecord {
   mint: string;
   amountAtomic: string;
   destination?: string;
+  /** Set when the operation was handed to a gateway; absent for transactions the wallet broadcast itself. */
   gatewayUrl?: string;
   nullifier1Hex?: string;
   nullifier2Hex?: string;
   cardPda?: string;
   cardTapIndex?: number;
+  /** Last slot at which the proof or card tap can still land (`validUntilSlot` / `expirySlot`). */
+  validUntilSlot?: number;
+  /**
+   * Commitments (lowercase hex) of the notes THIS operation creates (change and recipient). They tell
+   * this operation apart from any other spend of the same input note.
+   */
+  outputCommitmentsHex?: string[];
   status: PendingOpStatus;
+  /** `"chain"` once `reconcilePendingOperations` settled this record from Solana evidence; such a record never changes again. */
+  settledBy?: "chain";
   signatures: string[];
   finalSignature?: string;
   slot?: number;
   errorMessage?: string;
+  /** The gateway's own latest report — unverified, shown as such. */
+  gatewayReportedStatus?: "in_progress" | "submitted" | "confirmed" | "failed";
+  gatewayReportedError?: string;
   createdAtMs: number;
   updatedAtMs: number;
 }
@@ -191,6 +211,10 @@ export async function decryptVaultBackup(
     env = JSON.parse(envelopeOrJson) as EncryptedVaultBackupEnvelope;
   } else {
     env = envelopeOrJson;
+    const fields = [env?.saltBase64, env?.ivBase64, env?.ciphertextBase64];
+    if (fields.some((f) => typeof f !== "string") || fields.reduce((n, f) => n + (f as string).length, 0) > MAX_VAULT_BACKUP_BYTES) {
+      throw new Error(`Backup exceeds maximum allowed size (${MAX_VAULT_BACKUP_BYTES} B).`);
+    }
   }
   if (
     !env ||
@@ -236,56 +260,177 @@ export async function decryptVaultBackup(
   };
 }
 
+export interface ReconcileEvidence {
+  /** Asked for its own report of each operation; the answer is recorded, never trusted as settlement. */
+  gatewayClient?: Pick<AudrenGatewayClient, "getOperation">;
+  /** Solana RPC used to read the outcome of the final signature of transactions the wallet broadcast itself. */
+  rpc?: { getSignatureOutcomes(signatures: readonly string[]): Promise<Array<{ outcome: "landed" | "failed" | "unknown"; slot?: number }>> };
+  /**
+   * On-chain `next_tap` per Spending Card address, read from a live card account. Leave a card out when
+   * its account is closed (a tombstone says nothing about which taps landed).
+   */
+  cardNextTaps?: ReadonlyMap<string, number>;
+  /** True when a note commitment (hex) is a leaf of the ledger the caller synced and verified. */
+  hasLeafCommitment?: (commitmentHex: string) => boolean;
+  /**
+   * The Solana slot that ALL the chain evidence passed in one call describes: the spent set, the card
+   * counters and the leaf lookup must come from one verified ledger snapshot, or from reads at or after
+   * this slot (`findNullifiersOnChain` / `findLeafCommitmentsOnChain` return it as `asOfSlot`). It is
+   * what "too late to land" and "spent by something else" are judged against; without it neither is
+   * ever concluded, and the record stays pending.
+   */
+  asOfSlot?: number;
+  nowMs?: number;
+}
+
+function normHex(hex: string): string {
+  const h = hex.trim().toLowerCase();
+  return h.startsWith("0x") ? h.slice(2) : h;
+}
+
+/**
+ * Brings journaled operations up to date from chain evidence.
+ *
+ * An operation that was handed off (`"uploading"`, `"submitted"`, or a `"confirmed"` nobody verified)
+ * becomes `"confirmed"` only when Solana shows ITS effect:
+ *   - its first nullifier is in the spent set AND, when the record lists `outputCommitmentsHex` and
+ *     `hasLeafCommitment` is supplied, one of its own output notes is on chain (a spent nullifier alone
+ *     says only that SOME spend of that note landed). A record without output commitments is attributed
+ *     the spend of its note, so record them whenever the operation creates notes;
+ *   - its Spending Card's on-chain `next_tap` is exactly one past the tap it signed (the program lets a
+ *     tap skip indices, so a later tap landing says nothing about an earlier one);
+ *   - (wallet-broadcast only) its `finalSignature` landed.
+ * It becomes `"failed"` only when its effect is absent AND can no longer happen as of `asOfSlot`:
+ * `validUntilSlot` has passed, the input note was spent by a different operation, or (wallet-broadcast,
+ * nothing else to watch) its final signature failed. A tap whose card counter has moved more than one
+ * past it becomes `"outcome_unknown"`.
+ *
+ * Every state reached from chain evidence is marked `settledBy: "chain"` and never changes again: a
+ * later call with an older or partial view cannot undo it. A gateway's report — including
+ * `"confirmed"` and `"failed"` — is stored in `gatewayReportedStatus` and moves `status` no further
+ * than `"submitted"`; a gateway-relayed record that claims `"confirmed"` without chain evidence is put
+ * back to `"submitted"`.
+ */
 export async function reconcilePendingOperations(
   ops: readonly PendingOperationRecord[],
   spentNullifiers: ReadonlySet<string> | ImtClient,
-  gatewayClient?: Pick<AudrenGatewayClient, "getOperation">,
-  nowMs = Date.now(),
+  evidence: ReconcileEvidence = {},
 ): Promise<PendingOperationRecord[]> {
+  const nowMs = evidence.nowMs ?? Date.now();
+  const asOfSlot =
+    typeof evidence.asOfSlot === "number" && Number.isSafeInteger(evidence.asOfSlot) && evidence.asOfSlot >= 0 ? evidence.asOfSlot : undefined;
   const isSpent = (hex: string): boolean => {
+    const h = normHex(hex);
     if (spentNullifiers instanceof Set || typeof (spentNullifiers as ReadonlySet<string>).has === "function") {
-      return (spentNullifiers as ReadonlySet<string>).has(hex.toLowerCase());
+      return (spentNullifiers as ReadonlySet<string>).has(h);
     }
-    return (spentNullifiers as ImtClient).contains(hexToBytes(hex));
+    return (spentNullifiers as ImtClient).contains(hexToBytes(h));
   };
+  const tooLate = (op: PendingOperationRecord): boolean =>
+    op.validUntilSlot !== undefined && asOfSlot !== undefined && asOfSlot > op.validUntilSlot;
+  const settle = (op: PendingOperationRecord, status: "confirmed" | "failed" | "outcome_unknown", errorMessage?: string, slot?: number): PendingOperationRecord => ({
+    ...op,
+    status,
+    settledBy: "chain",
+    errorMessage,
+    ...(slot !== undefined ? { slot } : {}),
+    updatedAtMs: nowMs,
+  });
 
   const out: PendingOperationRecord[] = [];
   for (const op of ops) {
-    if (op.status === "confirmed" || op.status === "cancelled_local") {
+    // Settled from chain evidence, withdrawn locally, failed before hand-off, or never handed off: nothing to learn.
+    const handedOff = op.status === "uploading" || op.status === "submitted" || op.status === "confirmed";
+    if (op.settledBy === "chain" || !handedOff) {
       out.push(op);
       continue;
     }
-    if (op.nullifier1Hex && isSpent(op.nullifier1Hex)) {
-      out.push({ ...op, status: "confirmed", errorMessage: undefined, updatedAtMs: nowMs });
-      continue;
+
+    // 1. The operation's own effect on chain.
+    if (op.nullifier1Hex) {
+      if (isSpent(op.nullifier1Hex)) {
+        const outputs = (op.outputCommitmentsHex ?? []).map(normHex);
+        if (outputs.length === 0 || !evidence.hasLeafCommitment) {
+          out.push(settle(op, "confirmed"));
+          continue;
+        }
+        const check = evidence.hasLeafCommitment;
+        if (outputs.some((cm) => check(cm))) {
+          out.push(settle(op, "confirmed"));
+          continue;
+        }
+        // The note is spent and cannot be spent again. With one consistent view of the chain, the missing
+        // outputs mean another operation spent it; without that guarantee the leaf view may simply be older.
+        if (asOfSlot !== undefined) {
+          out.push(settle(op, "failed", "The input note was spent by a different transaction; this one did not land."));
+          continue;
+        }
+      } else if (tooLate(op)) {
+        out.push(settle(op, "failed", "Expired before it landed on Solana; nothing was spent."));
+        continue;
+      }
+    } else if (op.cardPda && op.cardTapIndex !== undefined && evidence.cardNextTaps?.has(op.cardPda)) {
+      const nextTap = evidence.cardNextTaps.get(op.cardPda) as number;
+      if (nextTap === op.cardTapIndex + 1) {
+        out.push(settle(op, "confirmed"));
+        continue;
+      }
+      if (nextTap > op.cardTapIndex + 1) {
+        out.push(settle(op, "outcome_unknown", "A later tap moved the card's counter past this one; it can no longer land, and Solana's card state does not say whether it did."));
+        continue;
+      }
+      if (tooLate(op)) {
+        out.push(settle(op, "failed", "Expired before it landed on Solana; the card was not charged."));
+        continue;
+      }
     }
-    if (gatewayClient && op.operationId) {
+
+    // 2. Wallet-broadcast transactions: the final signature is the wallet's own, so its outcome is evidence.
+    //    A failed signature settles only an operation with no nullifier or tap to watch: a proof that
+    //    appeared in a failed transaction is public and can still land in another one until it expires.
+    if (!op.gatewayUrl && op.finalSignature && evidence.rpc) {
       try {
-        const remote = await gatewayClient.getOperation(op.operationId);
-        if (remote) {
-          out.push({
-            ...op,
-            status:
-              remote.status === "confirmed"
-                ? "confirmed"
-                : remote.status === "failed"
-                  ? "failed"
-                  : remote.status === "in_progress"
-                    ? "uploading"
-                    : "submitted",
-            signatures: remote.signatures.length > 0 ? remote.signatures : op.signatures,
-            finalSignature: remote.finalSignature ?? op.finalSignature,
-            slot: remote.slot ?? op.slot,
-            errorMessage: remote.error ?? op.errorMessage,
-            updatedAtMs: nowMs,
-          });
+        const [res] = await evidence.rpc.getSignatureOutcomes([op.finalSignature]);
+        if (res?.outcome === "landed") {
+          out.push(settle(op, "confirmed", undefined, res.slot ?? op.slot));
+          continue;
+        }
+        if (res?.outcome === "failed" && !op.nullifier1Hex && op.cardTapIndex === undefined) {
+          out.push(settle(op, "failed", "Transaction failed on Solana.", res.slot ?? op.slot));
           continue;
         }
       } catch {
-        // On-chain IMT state remains authoritative when gateway is unreachable.
+        // RPC unreachable: the record keeps its current state.
       }
     }
-    out.push(op);
+
+    // 3. No settling evidence. Only a gateway's word could have confirmed a relayed record without it,
+    //    so that one goes back to "submitted"; a record the wallet broadcast itself keeps its state.
+    let next: PendingOperationRecord =
+      op.status === "confirmed" && op.gatewayUrl ? { ...op, status: "submitted", updatedAtMs: nowMs } : op;
+    const sameGateway =
+      !evidence.gatewayClient ||
+      !("baseUrl" in evidence.gatewayClient) ||
+      (evidence.gatewayClient as { baseUrl?: string }).baseUrl === op.gatewayUrl?.replace(/\/+$/, "");
+    if (evidence.gatewayClient && sameGateway && op.gatewayUrl && op.operationId) {
+      try {
+        const remote = await evidence.gatewayClient.getOperation(op.operationId);
+        if (remote) {
+          next = {
+            ...next,
+            status: remote.status === "in_progress" ? (next.status === "submitted" ? "submitted" : "uploading") : "submitted",
+            gatewayReportedStatus: remote.status,
+            gatewayReportedError: remote.error,
+            signatures: remote.signatures.length > 0 ? remote.signatures : next.signatures,
+            finalSignature: remote.finalSignature ?? next.finalSignature,
+            updatedAtMs: nowMs,
+          };
+        }
+      } catch {
+        // Gateway unreachable: chain evidence remains the only authority.
+      }
+    }
+    out.push(next);
   }
   return out;
 }

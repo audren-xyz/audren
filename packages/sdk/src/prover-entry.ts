@@ -15,6 +15,7 @@ import {
   SUITE_1IN_UNION,
   type ProofSuiteId,
 } from "./constants.js";
+import { fetchBounded } from "./http.js";
 import { bytesToHex, concatBytes, pubkeyBytes } from "./pda.js";
 import {
   ZERO_NOTE_DIGEST,
@@ -283,11 +284,30 @@ interface AudrenWasmExports {
   ): number;
 }
 
+/** Sizes of the prover's fixed linear-memory buffers (`crates/audren-prover/src/wasm.rs`). */
+const WASM_SEED_LEN = 32;
+const WASM_MAX_WITNESS_LEN = 20 * 1024;
+const WASM_MAX_PROOF_LEN = 32 * 1024;
+const WASM_MAX_PUB_LEN = 12 * 1024;
+/** Ceiling for a fetched prover binary when its exact size is not being enforced. */
+const WASM_MAX_FETCH_BYTES = 8 * 1024 * 1024;
+
 export class AudrenWasmProver {
   private readonly ex: AudrenWasmExports;
 
   private constructor(ex: AudrenWasmExports) {
     this.ex = ex;
+  }
+
+  /**
+   * Copies caller bytes into one of the prover's fixed buffers. The length is checked HERE, before the
+   * write: the WASM side can only validate lengths after the bytes are already in its memory.
+   */
+  private put(bytes: Uint8Array, ptr: number, capacity: number, what: string): void {
+    if (bytes.length === 0 || bytes.length > capacity) {
+      throw new RangeError(`${what} must be 1..=${capacity} bytes, got ${bytes.length}`);
+    }
+    new Uint8Array(this.ex.memory.buffer).set(bytes, ptr);
   }
 
   static async fromModule(wasmModule: WebAssembly.Module): Promise<AudrenWasmProver> {
@@ -312,18 +332,27 @@ export class AudrenWasmProver {
   }
 
   static async fromUrl(url: string, verifyIntegrity = true): Promise<AudrenWasmProver> {
-    const resp = await fetch(url);
-    if (!resp.ok) throw new Error(`Failed to fetch ${url}: HTTP ${resp.status}`);
-    return AudrenWasmProver.fromBytes(new Uint8Array(await resp.arrayBuffer()), verifyIntegrity);
+    const resp = await fetchBounded(
+      globalThis.fetch.bind(globalThis),
+      url,
+      { method: "GET" },
+      {
+        label: "audren_prover.wasm",
+        timeoutMs: 60_000,
+        maxBytes: verifyIntegrity ? CANONICAL_WASM_BYTES : WASM_MAX_FETCH_BYTES,
+      },
+    );
+    if (!resp.ok) throw new Error(`Failed to fetch audren_prover.wasm: HTTP ${resp.status}`);
+    return AudrenWasmProver.fromBytes(resp.bytes, verifyIntegrity);
   }
 
   proveSpend(req: WasmSpendRequest): WasmSpendResult {
     const suiteId = req.suiteId ?? SUITE_1IN_UNION;
     const wire = serializeSpendWitnessWire(req);
     const seed = req.seed ?? crypto.getRandomValues(new Uint8Array(32));
-    const mem = new Uint8Array(this.ex.memory.buffer);
-    mem.set(seed, this.ex.seed_ptr());
-    mem.set(wire, this.ex.witness_ptr());
+    if (seed.length !== WASM_SEED_LEN) throw new RangeError("prover seed must be exactly 32 bytes");
+    this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
+    this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "spend witness");
     const t0 = performance.now();
     const proofLen = this.ex.prove_spend_wasm(suiteId, wire.length);
     const proveMs = performance.now() - t0;
@@ -343,18 +372,18 @@ export class AudrenWasmProver {
 
   verifySpend(req: WasmVerifySpendRequest): boolean {
     const pubWire = serializeSpendPublicWire(req);
-    const mem = new Uint8Array(this.ex.memory.buffer);
-    mem.set(pubWire, this.ex.pub_out_ptr());
-    mem.set(req.proofBytes, this.ex.proof_ptr());
+    if (req.proofBytes.length === 0 || req.proofBytes.length > WASM_MAX_PROOF_LEN) return false;
+    this.put(pubWire, this.ex.pub_out_ptr(), WASM_MAX_PUB_LEN, "spend public inputs");
+    this.put(req.proofBytes, this.ex.proof_ptr(), WASM_MAX_PROOF_LEN, "spend proof");
     return this.ex.verify_spend_wasm(req.suiteId, pubWire.length, req.proofBytes.length) === 1;
   }
 
   proveMode3(req: WasmMode3ProveRequest): WasmMode3ProveResult {
     const wire = serializeMode3ProveWire(req);
     const seed = req.seed ?? crypto.getRandomValues(new Uint8Array(32));
-    const mem = new Uint8Array(this.ex.memory.buffer);
-    mem.set(seed, this.ex.seed_ptr());
-    mem.set(wire, this.ex.witness_ptr());
+    if (seed.length !== WASM_SEED_LEN) throw new RangeError("prover seed must be exactly 32 bytes");
+    this.put(seed, this.ex.seed_ptr(), WASM_SEED_LEN, "prover seed");
+    this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "Mode-3 request");
     const t0 = performance.now();
     const proofLen = this.ex.prove_mode3_wasm(req.suiteId, wire.length);
     const proveMs = performance.now() - t0;
@@ -373,9 +402,9 @@ export class AudrenWasmProver {
 
   verifyMode3(req: WasmMode3VerifyRequest): boolean {
     const wire = serializeMode3VerifyWire(req);
-    const mem = new Uint8Array(this.ex.memory.buffer);
-    mem.set(wire, this.ex.witness_ptr());
-    mem.set(req.proofBytes, this.ex.proof_ptr());
+    if (req.proofBytes.length === 0 || req.proofBytes.length > WASM_MAX_PROOF_LEN) return false;
+    this.put(wire, this.ex.witness_ptr(), WASM_MAX_WITNESS_LEN, "Mode-3 request");
+    this.put(req.proofBytes, this.ex.proof_ptr(), WASM_MAX_PROOF_LEN, "Mode-3 proof");
     return this.ex.verify_mode3_wasm(req.suiteId, wire.length, req.proofBytes.length) === 1;
   }
 

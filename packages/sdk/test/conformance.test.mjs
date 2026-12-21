@@ -65,6 +65,8 @@ import {
   hashNoteU64,
   hashNullifier,
   hashPk,
+  deriveCardSwapRand16,
+  deriveCardTapRand16,
   hexToBytes,
   imtShardPda,
   leafPagePda,
@@ -350,6 +352,68 @@ test("TypeScript SDK matches audren-test-vectors/v1 byte-for-byte", async () => 
     }),
     true,
   );
+
+  // Default signing is deterministic: the same payment signed twice (a retry, a second device) gives one
+  // signature, so a relayer holding both copies has nothing extra to work with.
+  const signDefault = async () => {
+    const fresh = alice.deriveSpendingCard({
+      cardNonce: BigInt(sc.card_nonce),
+      assetKind: sc.asset_kind,
+      mintKey: WSOL_MINT,
+      reclaimDest: sc.reclaim_dest,
+      inactivitySlots: BigInt(sc.inactivity_slots),
+      persistedNextTap: 5,
+    });
+    return fresh.signTapPersisted({
+      cardPda: cPda.address, leafIdx: 5, recipient: sc.merchant_ata, relayer: new Uint8Array(32),
+      amount: 5_000_000n, fee: 0n, flags: 0, expirySlot: 10_000n, persistNextTap: () => {},
+    });
+  };
+  const [detA, detB] = [await signDefault(), await signDefault()];
+  assert.equal(bytesToHex(detA.proof), bytesToHex(detB.proof));
+  assert.equal(
+    verifyCardSig({
+      cardId: card.cardId, cardPda: cPda.address, expectedRoot: card.root, leafIdx: 5, expirySlot: 10_000n,
+      recipient: sc.merchant_ata, relayer: new Uint8Array(32), amount: 5_000_000n, fee: 0n, flags: 0, proof: detA.proof,
+    }),
+    true,
+  );
+
+  // Cross-language pin: the signing randomness is derived exactly as in the Rust client and the mobile bindings.
+  const r16 = vectors.card_signing_rand16;
+  const hx = (h) => hexToBytes(h);
+  assert.equal(
+    bytesToHex(
+      deriveCardTapRand16(
+        hx(r16.tap.card_seed_hex), hx(r16.tap.card_id_hex), hx(r16.tap.card_pda_hex), Number(r16.tap.leaf_idx),
+        BigInt(r16.tap.expiry_slot), hx(r16.tap.recipient_hex), hx(r16.tap.relayer_hex),
+        BigInt(r16.tap.amount), BigInt(r16.tap.fee), Number(r16.tap.flags),
+      ),
+    ),
+    r16.tap.rand16_hex,
+  );
+  assert.equal(
+    bytesToHex(
+      deriveCardSwapRand16(
+        hx(r16.swap.card_seed_hex), hx(r16.swap.card_id_hex), hx(r16.swap.card_pda_hex), Number(r16.swap.leaf_idx),
+        BigInt(r16.swap.expiry_slot), hx(r16.swap.dst_ata_hex), hx(r16.swap.router_prog_hex), hx(r16.swap.bound_payer_hex),
+        BigInt(r16.swap.max_in), BigInt(r16.swap.min_out), Number(r16.swap.flags),
+        hx(r16.swap.router_ix_hash_hex), hx(r16.swap.router_accs_hash_hex),
+      ),
+    ),
+    r16.swap.rand16_hex,
+  );
+  // The signer itself emits that randomness for the vector's payment.
+  const vecCard = alice.deriveSpendingCard({
+    cardNonce: BigInt(sc.card_nonce), assetKind: sc.asset_kind, mintKey: WSOL_MINT, reclaimDest: sc.reclaim_dest,
+    inactivitySlots: BigInt(sc.inactivity_slots), persistedNextTap: Number(r16.tap.leaf_idx),
+  });
+  const vecTap = await vecCard.signTapPersisted({
+    cardPda: hx(r16.tap.card_pda_hex), leafIdx: Number(r16.tap.leaf_idx), recipient: hx(r16.tap.recipient_hex),
+    relayer: hx(r16.tap.relayer_hex), amount: BigInt(r16.tap.amount), fee: BigInt(r16.tap.fee),
+    flags: Number(r16.tap.flags), expirySlot: BigInt(r16.tap.expiry_slot), persistNextTap: () => {},
+  });
+  assert.equal(bytesToHex(vecTap.proof.subarray(0, 16)), r16.tap.rand16_hex);
 
   const rIxH = sha256Slices(utf8("vec-router-ix"));
   const rAccH = sha256Slices(utf8("vec-router-accs"));

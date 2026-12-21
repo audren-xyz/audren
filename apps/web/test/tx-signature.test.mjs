@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  SYSTEM_PROGRAM_ID,
+  base58Encode,
+  buildAndSignLegacyTransaction,
+  buildAndSignV1Transaction,
+  buildSystemTransferIx,
+  generateEd25519Signer,
+} from "@audren-xyz/sdk";
+import { loadLib } from "./helpers/load-lib.mjs";
+
+const { signatureFromSignedWire } = await loadLib("tx-signature");
+
+const BLOCKHASH = base58Encode(new Uint8Array(32).fill(3));
+
+test("The tracked signature is read from the signed bytes for legacy and Transaction v1 layouts", () => {
+  const payer = generateEd25519Signer().signer;
+  const ix = buildSystemTransferIx({ from: payer.publicKey, to: SYSTEM_PROGRAM_ID, lamports: 1n });
+
+  const legacy = buildAndSignLegacyTransaction({ feePayer: payer, recentBlockhash: BLOCKHASH, instructions: [ix] });
+  assert.equal(signatureFromSignedWire(legacy.wireBytes), legacy.signature);
+  assert.equal(legacy.wireBytes[0], 1, "legacy wire starts with the signature count");
+
+  const v1 = buildAndSignV1Transaction({
+    feePayer: payer,
+    recentBlockhash: BLOCKHASH,
+    instructions: [ix],
+    config: { computeUnitLimit: 200_000, priorityFeeLamports: 1_000n },
+  });
+  assert.equal(v1.wireBytes[0], 0x81);
+  assert.equal(signatureFromSignedWire(v1.wireBytes), v1.signature);
+});
+
+test("With several signers the first signature is the transaction's own", () => {
+  const sigA = new Uint8Array(64).fill(7);
+  const sigB = new Uint8Array(64).fill(9);
+  const message = new Uint8Array(120).fill(1);
+
+  const legacy = new Uint8Array(1 + 128 + message.length);
+  legacy[0] = 2;
+  legacy.set(sigA, 1);
+  legacy.set(sigB, 65);
+  legacy.set(message, 129);
+  assert.equal(signatureFromSignedWire(legacy), base58Encode(sigA));
+
+  const v1Message = new Uint8Array(120).fill(1);
+  v1Message[0] = 0x81;
+  v1Message[1] = 2;
+  const v1 = new Uint8Array(v1Message.length + 128);
+  v1.set(v1Message, 0);
+  v1.set(sigA, v1Message.length);
+  v1.set(sigB, v1Message.length + 64);
+  assert.equal(signatureFromSignedWire(v1), base58Encode(sigA));
+});
+
+test("Bytes without a real signature give no signature to track", () => {
+  const unsignedLegacy = new Uint8Array(200);
+  unsignedLegacy[0] = 1;
+  assert.equal(signatureFromSignedWire(unsignedLegacy), null, "an all-zero placeholder is not a signature");
+  assert.equal(signatureFromSignedWire(new Uint8Array(10)), null);
+  assert.equal(signatureFromSignedWire(new Uint8Array([0, ...new Uint8Array(100)])), null, "zero signatures");
+  const shortV1 = new Uint8Array(66).fill(5);
+  shortV1[0] = 0x81;
+  shortV1[1] = 1;
+  assert.equal(signatureFromSignedWire(shortV1), null);
+});

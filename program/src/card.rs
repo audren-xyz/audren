@@ -1,7 +1,7 @@
 //! **100% Post-Quantum Hash-Based Spending Card (`0x0C InitSpendingCard` + `0x0F CardPay` + `0x11 CardReclaim`)**
 //!
 //! - Tweaked-SHA-256 WOTS+ (`W = 16, N = 16 B, 35` chains, **Depth-10 Merkle tree = `1,024` taps**, `896 B` proof,
-//!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` — **`H-1` OTS-reuse-proof!**).
+//!   monotonic skip-forward `leaf_idx >= next_tap` + `expiry_slot` — **OTS-reuse-proof!**).
 //! - **Immutable PDA Seed `["audren_crd", card_id, config_hash]`**, canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`,
 //!   validated `reclaim_dest`, and permanent `16 B` `MAGIC_CARD_CLOSED` tombstone —
 //!   zero init squatting, zero `card_ata` front-running, zero substitute-ATA hijack, zero post-close re-init.
@@ -9,7 +9,7 @@
 //!   funded PRIVATELY & unlinkably from the `889M` `MaspPool` via a single `0x04 SpendMasp`!
 //! - **Lost-Phone Recovery (`0x11 CardReclaim`):**
 //!   - `mode = 0`: Instant **100% Deterministic Stateless Cold-Seed WOTS+ Reclaim** (`576 B` sig over immutable `(card_pda, reclaim_dest)`,
-//!     **`N-1` fix**: rebuilding from seed produces bit-for-bit identical signature -> mathematically ZERO OTS reuse possible!)
+//!     rebuilding from seed produces bit-for-bit identical signature -> mathematically ZERO OTS reuse possible!)
 //!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card immediately!
 //!   - `mode = 1`: Permissionless Inactivity Timeout Reclaim after `reclaim_after_slot`
 //!     -> sweeps 100% strictly to `reclaim_dest` & tombstones card!
@@ -105,7 +105,7 @@ pub(crate) fn ix_init_spending_card(
         _ => return Err(ProgramError::Custom(ERR_BAD_IX)),
     };
 
-    // C-3 + L-2 FIX: Bind ALL immutable Card parameters into PDA seed `config_hash`!
+    // Bind ALL immutable Card parameters into PDA seed `config_hash`!
     let config_hash = compute_card_config_hash(
         SolSha256,
         asset_kind,
@@ -116,7 +116,7 @@ pub(crate) fn ix_init_spending_card(
         inactivity_slots,
     );
     check_canonical_pda(program_id, &accounts[1], &[b"audren_crd", &card_id, &config_hash], card_bump)?;
-    // Rejects both live CardAccount AND `MAGIC_CARD_CLOSED` tombstones (`L-3`)!
+    // Rejects both live CardAccount AND `MAGIC_CARD_CLOSED` tombstones!
     if accounts[1].owned_by(program_id) {
         return Err(ProgramError::Custom(ERR_BAD_OWNER));
     }
@@ -124,12 +124,12 @@ pub(crate) fn ix_init_spending_card(
     let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
     let mut card_ata_key = [0u8; 32];
     if asset_kind == ASSET_NATIVE_SOL {
-        // L-11: prevent self-reclaim footgun!
+        // Prevent the self-reclaim footgun!
         if reclaim_dest == card_pda_key {
             return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
         }
     } else {
-        // N-2 FIX: Enforce UNIQUE canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`
+        // Enforce UNIQUE canonical program-derived `card_ata = PDA(["audren_crda", card_pda])`
         // AND atomically create+initialize it inside `0x0C` (eliminates init front-running 100%!).
         if !accounts[5].is_writable() {
             return Err(ProgramError::Custom(ERR_BAD_IX));
@@ -165,7 +165,7 @@ pub(crate) fn ix_init_spending_card(
                 true,
             )?;
         }
-        // L-11 FIX: Verify `reclaim_dest` IS a real initialized token account for `(tok_prog, mint)` and != `card_ata`!
+        // Verify `reclaim_dest` IS a real initialized token account for `(tok_prog, mint)` and != `card_ata`!
         if accounts[6].address().as_ref() != reclaim_dest || reclaim_dest == card_ata_key {
             return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
         }
@@ -220,10 +220,10 @@ pub(crate) fn ix_init_spending_card(
 /// Data (`924 B` exact!):
 /// - `[0]`       `disc = 0x0F`
 /// - `[1]`       `flags`: `bit 0 = close_card`, `bit 1 = bind_payer` (only allowed when `fee == 0`)
-/// - `[2..4]`    `leaf_idx: u16` (**`H-1` monotonic skip-forward**: `card.next_tap <= leaf_idx < 1024`!)
+/// - `[2..4]`    `leaf_idx: u16` (**monotonic skip-forward**: `card.next_tap <= leaf_idx < 1024`!)
 /// - `[4..12]`   `amount: u64`
 /// - `[12..20]`  `fee: u64`
-/// - `[20..28]`  `expiry_slot: u64` (**`H-1` expiry**: `Clock::slot <= expiry_slot`!)
+/// - `[20..28]`  `expiry_slot: u64` (**expiry**: `Clock::slot <= expiry_slot`!)
 /// - `[28..924]` `proof: [u8; 896]` (`rand16 || 560 B WOTS+ sig || 320 B Depth-10 Merkle path`)
 #[inline(never)]
 pub(crate) fn ix_card_pay(
@@ -275,7 +275,7 @@ pub(crate) fn ix_card_pay(
             return Err(ProgramError::Custom(ERR_BAD_MAGIC));
         }
         let next_tap = read_u16_le(&d, 76);
-        // H-1 FIX: Monotonic skip-forward (`next_tap <= leaf_idx < CARD_MAX_TAPS`) -> ZERO OTS reuse on retry!
+        // Monotonic skip-forward (`next_tap <= leaf_idx < CARD_MAX_TAPS`) -> ZERO OTS reuse on retry!
         if leaf_idx < next_tap || leaf_idx >= CARD_MAX_TAPS {
             return Err(ProgramError::Custom(ERR_CARD_REPLAY));
         }
@@ -305,7 +305,7 @@ pub(crate) fn ix_card_pay(
         if accounts.len() < need {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
-        // C-3 FIX: Strictly enforce exact bound `card_ata`!
+        // Strictly enforce exact bound `card_ata`!
         if !accounts[2].is_writable()
             || accounts[2].address().as_ref() != card_ata_key
             || accounts[3].address().as_ref() != mint_key
@@ -364,7 +364,7 @@ pub(crate) fn ix_card_pay(
         }
     }
 
-    // 3. Execute SOL or SPL/T22 transfers (+ optional permanent tombstone closure `L-3`!)
+    // 3. Execute SOL or SPL/T22 transfers (+ optional permanent tombstone closure!)
     if asset_kind == ASSET_NATIVE_SOL {
         let min_rent = Rent::get()?.try_minimum_balance(CARD_ACCOUNT_SIZE)?;
         if amount > 0 {
@@ -382,7 +382,7 @@ pub(crate) fn ix_card_pay(
             transfer_native_from_vault(&mut left[1], &mut right[0], fee, min_rent)?;
         }
         if close_card {
-            // N-7 FIX: Require exact SOL balance sweep (no unintended excess SOL swept to merchant!)
+            // Require exact SOL balance sweep (no unintended excess SOL swept to merchant!)
             // and return excess PDA rent above `Rent(16)` to `payer` (`accounts[0]`), symmetric with SPL close!
             if accounts[1].lamports() != min_rent {
                 return Err(ProgramError::Custom(ERR_BAD_AMOUNT));
@@ -457,7 +457,7 @@ pub(crate) fn ix_card_pay(
 }
 
 /// `0x11 CardReclaim` — **Lost-Phone Spending Card Recovery** (Sweeps 100% strictly to `card.reclaim_dest` & tombstones card!):
-/// - `mode == 0` (**Instant 100% Deterministic Stateless Cold-Seed WOTS+ Reclaim**, `N-1` fix!):
+/// - `mode == 0` (**Instant 100% Deterministic Stateless Cold-Seed WOTS+ Reclaim**!):
 ///   - Data (`578 B`): `[0x11, 0, sig(576)]`
 ///   - Enforces `dest == card.reclaim_dest` and verifies deterministic WOTS+ sig over immutable `(card_pda, reclaim_dest)`
 ///     -> sweeps 100% of remaining balance to `card.reclaim_dest` & tombstones card!
@@ -536,7 +536,7 @@ pub(crate) fn ix_card_reclaim(
         if accounts.len() < 6 {
             return Err(ProgramError::Custom(ERR_BAD_IX));
         }
-        // C-3 + N-2 FIX: Strictly enforce exact canonical bound `card_ata`!
+        // Strictly enforce exact canonical bound `card_ata`!
         if !accounts[2].is_writable()
             || accounts[2].address().as_ref() != card_ata_key
             || accounts[3].address().as_ref() != mint_key
@@ -556,7 +556,7 @@ pub(crate) fn ix_card_reclaim(
     let now_slot = Clock::get()?.slot;
     let card_pda_key: [u8; 32] = accounts[1].address().as_ref().try_into().unwrap();
     let dest_key: [u8; 32] = accounts[dest_idx].address().as_ref().try_into().unwrap();
-    // N-1 FIX: BOTH mode=0 AND mode=1 sweep strictly to immutable `card.reclaim_dest`!
+    // BOTH mode=0 AND mode=1 sweep strictly to immutable `card.reclaim_dest`!
     if dest_key != reclaim_dest {
         return Err(ProgramError::Custom(ERR_BAD_RECIPIENT));
     }

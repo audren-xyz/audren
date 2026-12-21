@@ -42,6 +42,7 @@ jobs:
         with:
           node-version: 22
       - run: cargo clippy --manifest-path program/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path program/Cargo.toml
       - run: cargo clippy --workspace --all-features --tests -- -D warnings
       - name: Build deterministic sBPFv3 ELF & mock programs inside pinned OtterSec Docker image
         run: |
@@ -98,7 +99,7 @@ jobs:
             })().catch((e) => { console.error(e); process.exit(1); });
           '
       - run: cargo test -p audren-core --release
-      - run: cargo test -p audren-stark-core --release --features prover
+      - run: cargo test -p audren-stark-core --release --features prover,wallet
       - run: cargo test -p audren-prover --release
       - run: cargo test -p audren-cpi --release && cargo test -p audren-cpi --no-default-features --release
       - run: cargo test -p audren-client --release --lib

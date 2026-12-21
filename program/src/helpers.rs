@@ -24,7 +24,7 @@ use pinocchio_system::instructions::{Allocate, Assign, CreateAccount, Transfer};
 use crate::SolSha256;
 
 // =============================================================================
-// SCOPED LINEAR HEAP ARENA (`M8` — zero `&'static mut` aliasing risk!)
+// SCOPED LINEAR HEAP ARENA (zero `&'static mut` aliasing risk!)
 //   Single instruction-scoped `AudrenArena` acquired via non-Copy `ArenaToken`
 //   from `process_instruction` (`<= 96 KiB` inside `RequestHeapFrame(256 KiB)`!).
 // =============================================================================
@@ -266,7 +266,7 @@ pub const PAUSE_SOFT: u8 = 1;
 pub const PAUSE_HARD: u8 = 2;
 
 /// `ImtShard` (`["audren_imt", epoch_u32, shard_u8]`): **`1,056 B`** — 256-Shard Depth-30 SHA-256 Indexed Merkle Tree!
-/// **`1,073,741,824` nullifier capacity PER SHARD** (`> 889M` epoch capacity -> zero shard-grinding DoS, `M-4`!),
+/// **`1,073,741,824` nullifier capacity PER SHARD** (`> 889M` epoch capacity -> zero shard-grinding DoS!),
 /// **`$0.00` permanent rent per spend**, ZERO `ins_path` wire bytes!
 /// Layout:
 /// - `[0..8]`      magic (`AUDRIM30`)
@@ -289,7 +289,7 @@ pub const MASP_POOL_SIZE: usize = MASP_ROOTS_OFF + FOREST_SUBTREES * 32; // 8,43
 
 /// Dual-Ring `RootHistory` (`["audren_hist", epoch_u32]`): **`10,048 B <= 10,240 B`**!
 /// Stores `256` op entries (`2 B` each) + `64` 1-hash merge deltas (`148 B` each) ->
-/// **`>= 168` appends guaranteed worst-case** (carry cascade, `L-6` verified), `180–256` appends typical!
+/// **`>= 168` appends guaranteed worst-case** (carry cascade), `180–256` appends typical!
 /// Layout:
 /// - `[0..8]`       magic (`AUDRHST1`)
 /// - `[8..12]`      epoch (u32)
@@ -334,13 +334,13 @@ pub const NF_PAGE_CAP: usize = 256;
 pub const NF_PAGE_SIZE: usize = NF_PAGE_HDR + NF_PAGE_CAP * 32; // 8,256 B <= 10,240 B!
 
 /// `CardAccount` (`["audren_crd", card_id_32B, config_hash_32B]`): **`288 B`**
-/// (`1,024`-tap WOTS+ Card + 100% Deterministic Cold-Seed Recovery + canonical `card_ata` + `config_hash` — `N-1`/`N-2`/`C-3`/`L-2`!)
+/// (`1,024`-tap WOTS+ Card + 100% Deterministic Cold-Seed Recovery + canonical `card_ata` + `config_hash`!)
 pub const CARD_ACCOUNT_SIZE: usize = 288;
-/// Permanent closed CardAccount tombstone size (`16 B`: `MAGIC_CARD_CLOSED || 0..` — kills `L-3` re-init!).
+/// Permanent closed CardAccount tombstone size (`16 B`: `MAGIC_CARD_CLOSED || 0..` — blocks re-initialization!).
 pub const CARD_TOMBSTONE_SIZE: usize = 16;
 
 /// `DefiTicket` (`["audren_dtkt", epoch_u32, nf1_32B]`): **`480 B`**
-/// (2-TX `1.4M`-CU Heavy-DeFi Ticket + Dynamic Cold Recovery + bound `escrow_src_ata`/`escrow_dst_ata` + `funded_delta` — `H-2`/`M-5`!)
+/// (2-TX `1.4M`-CU Heavy-DeFi Ticket + Dynamic Cold Recovery + bound `escrow_src_ata`/`escrow_dst_ata` + `funded_delta`!)
 pub const DEFI_TICKET_SIZE: usize = 480;
 
 /// `AssetVault` (`["audren_avlt", epoch_u32, asset_id_lo_u32, asset_id_hi_u32]`): **`288 B`**!
@@ -379,7 +379,7 @@ pub const PROOF_BUF_HDR: usize = 48; // magic[8] + authority[32] + total_len[2] 
 pub const SLOTS_PER_DAY: u64 = 432_000;
 pub const MAX_GUARD_SLOTS: u64 = SLOTS_PER_DAY * 30;
 pub const MIN_GUARD_SINGLE: u64 = 1_000;
-/// Maximum `guard_max_out` such that the hard `4×` gross ceiling (`4 * guard_max_out`) always fits in `u64` without clamping!
+/// Largest `guard_max_out` (net outflow per window) a vault may be configured with.
 pub const MAX_GUARD_NET_OUTFLOW: u64 = u64::MAX / 4;
 pub const MIN_TIMELOCK_SLOTS: u64 = 100;             // >= 20s even in tests; production sets >= 432,000 (24h)
 pub const MAX_TIMELOCK_SLOTS: u64 = SLOTS_PER_DAY * 14;
@@ -408,7 +408,7 @@ pub const ASSET_NATIVE_SOL: u8 = 0;
 pub const ASSET_SPL_TOKEN: u8 = 1;
 pub const ASSET_TOKEN_2022: u8 = 2;
 
-/// Canonical Solana `BPFLoaderUpgradeab1e11111111111111111111111` program ID (`H-3` epoch-0 authority gate!).
+/// Canonical Solana `BPFLoaderUpgradeab1e11111111111111111111111` program ID (epoch-0 authority gate!).
 pub const BPF_LOADER_UPGRADEABLE_ID: [u8; 32] = [
     0x02, 0xa8, 0xf6, 0x91, 0x4e, 0x88, 0xa1, 0xb0, 0xe2, 0x10, 0x15, 0x3e, 0xf7, 0x63, 0xae, 0x2b,
     0x00, 0xc2, 0xb9, 0x3d, 0x16, 0xc1, 0x24, 0xd2, 0xc0, 0x53, 0x7a, 0x10, 0x04, 0x80, 0x00, 0x00,
@@ -523,7 +523,7 @@ pub fn check_canonical_pda(
     Ok(())
 }
 
-/// Safe PDA creation resistant to pre-funding DoS (`H-2` fix!).
+/// Safe PDA creation resistant to pre-funding DoS.
 #[inline(never)]
 pub fn create_pda_account_safe(
     payer: &AccountView,
@@ -1507,7 +1507,7 @@ pub fn transfer_native_from_vault(
 }
 
 /// Enforce optional per-asset `vault_tvl_cap` (when `enforce_tvl_cap = true`), increment `tracked_tvl`,
-/// and record verified inflow into `AssetVault` rolling window (`M-3`: VaultGuard tracks NET outflow!).
+/// and record verified inflow into `AssetVault` rolling window (VaultGuard tracks NET outflow!).
 #[inline(never)]
 pub fn record_vault_inflow_and_tvl(
     vault_acc: &mut AccountView,
@@ -1547,16 +1547,43 @@ pub fn record_vault_inflow_and_tvl(
         win_out = 0;
         win_in = 0;
     }
-    win_in = win_in.saturating_add(inflow);
+    // An inflow can only lower the net outflow, so the net-inflow side saturating is the strict direction.
+    let (net_out, net_in) = apply_window_flow(win_out, win_in, 0, inflow).unwrap_or((0, u64::MAX));
     v[160..168].copy_from_slice(&win_start.to_le_bytes());
-    v[168..176].copy_from_slice(&win_out.to_le_bytes());
-    v[176..184].copy_from_slice(&win_in.to_le_bytes());
+    v[168..176].copy_from_slice(&net_out.to_le_bytes());
+    v[176..184].copy_from_slice(&net_in.to_le_bytes());
     Ok(())
 }
 
-/// Enforce single-TX cap (`outflow <= max_single`) AND Dual-Cap rolling window AND decrement `tracked_tvl`!
-/// 1. **Net Outflow Cap:** `win_out - win_in <= max_out` (defeats honest deposit+exit cycling DoS!), AND
-/// 2. **Hard Gross Outflow Ceiling:** `win_out <= 4 * max_out` using overflow-proof `u128` math.
+/// Applies one flow to a VaultGuard window and returns its net position `(net_out, net_in)`, of which
+/// at most one is non-zero. The window is kept as a net position, never as two running totals:
+/// totals would grow with every deposit-and-exit cycle until both saturate and their difference no
+/// longer says anything. Returns `None` only when the net outflow itself does not fit in `u64`.
+#[inline(always)]
+pub fn apply_window_flow(win_out: u64, win_in: u64, outflow: u64, inflow: u64) -> Option<(u64, u64)> {
+    let out = (win_out as u128) + (outflow as u128);
+    let inn = (win_in as u128) + (inflow as u128);
+    if out >= inn {
+        let net = out - inn;
+        if net > u64::MAX as u128 {
+            return None;
+        }
+        Some((net as u64, 0))
+    } else {
+        let net = inn - out;
+        Some((0, if net > u64::MAX as u128 { u64::MAX } else { net as u64 }))
+    }
+}
+
+/// Enforce the per-instruction cap (`outflow <= max_single`) and the per-window NET outflow cap
+/// (`win_out - win_in <= max_out`), then decrement `tracked_tvl`.
+///
+/// What this bounds: within one window the vault's balance never falls more than `max_out` below
+/// its level at the window's start. Inflows recorded in the window offset outflows, so funds that
+/// arrive during a window can leave again in it, and recycling a balance inside one window (deposit
+/// -> exit -> deposit) does not consume the budget. It is a rate limit, not an allowance per holder:
+/// a real net exit of `max_out` uses the window up for everyone until inflows or the next window, and
+/// two adjacent windows allow `2 * max_out` back to back.
 #[inline(never)]
 pub fn check_and_record_vault_guard(vault_acc: &mut AccountView, outflow: u64) -> ProgramResult {
     if outflow == 0 {
@@ -1582,19 +1609,14 @@ pub fn check_and_record_vault_guard(vault_acc: &mut AccountView, outflow: u64) -
             win_out = 0;
             win_in = 0;
         }
-        let next_out_128 = (win_out as u128) + (outflow as u128);
-        let max_gross_128 = (max_out as u128) * 4u128;
-        if next_out_128 > max_gross_128 {
+        let (net_out, net_in) = apply_window_flow(win_out, win_in, outflow, 0)
+            .ok_or(ProgramError::Custom(ERR_OUTFLOW_CAP))?;
+        if net_out > max_out {
             return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
         }
-        let net_out_128 = next_out_128.saturating_sub(win_in as u128);
-        if net_out_128 > (max_out as u128) {
-            return Err(ProgramError::Custom(ERR_OUTFLOW_CAP));
-        }
-        let next_out = next_out_128 as u64;
         v[160..168].copy_from_slice(&win_start.to_le_bytes());
-        v[168..176].copy_from_slice(&next_out.to_le_bytes());
-        v[176..184].copy_from_slice(&win_in.to_le_bytes());
+        v[168..176].copy_from_slice(&net_out.to_le_bytes());
+        v[176..184].copy_from_slice(&net_in.to_le_bytes());
     }
     let tracked_tvl = read_u64_le(&v, 200).saturating_sub(outflow);
     v[200..208].copy_from_slice(&tracked_tvl.to_le_bytes());
@@ -1891,7 +1913,7 @@ pub fn close_program_account(acc: &mut AccountView, dst: &mut AccountView) -> Pr
 }
 
 /// Permanently tombstone a closed `CardAccount` to `16 B` (`MAGIC_CARD_CLOSED`) while refunding all remaining balance
-/// & excess PDA rent to `dst` (`C-3` + `L-3`: prevents ANY re-initialization of the same Card PDA forever!).
+/// & excess PDA rent to `dst` (prevents ANY re-initialization of the same Card PDA forever!).
 #[inline(never)]
 pub fn tombstone_card_account(acc: &mut AccountView, dst: &mut AccountView) -> ProgramResult {
     if acc.address() == dst.address() {
@@ -1913,4 +1935,42 @@ pub fn tombstone_card_account(acc: &mut AccountView, dst: &mut AccountView) -> P
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::apply_window_flow;
+
+    #[test]
+    fn window_is_a_net_position_with_one_side_zero() {
+        assert_eq!(apply_window_flow(0, 0, 5, 0), Some((5, 0)));
+        assert_eq!(apply_window_flow(5, 0, 0, 5), Some((0, 0)));
+        assert_eq!(apply_window_flow(5, 0, 0, 9), Some((0, 4)));
+        assert_eq!(apply_window_flow(0, 4, 6, 0), Some((2, 0)));
+        assert_eq!(apply_window_flow(0, 4, 3, 0), Some((0, 1)));
+    }
+
+    #[test]
+    fn cycling_never_accumulates() {
+        let mut w = (0u64, 0u64);
+        for _ in 0..10_000 {
+            w = apply_window_flow(w.0, w.1, 0, u64::MAX / 2).unwrap();
+            w = apply_window_flow(w.0, w.1, u64::MAX / 2, 0).unwrap();
+        }
+        assert_eq!(w, (0, 0));
+        assert_eq!(apply_window_flow(w.0, w.1, 9, 0), Some((9, 0)));
+    }
+
+    #[test]
+    fn two_totals_fold_to_their_difference() {
+        assert_eq!(apply_window_flow(u64::MAX, u64::MAX, 0, 0), Some((0, 0)));
+        assert_eq!(apply_window_flow(u64::MAX - 1, u64::MAX - 1, 5, 0), Some((5, 0)));
+        assert_eq!(apply_window_flow(u64::MAX, u64::MAX - 3, 0, 0), Some((3, 0)));
+    }
+
+    #[test]
+    fn overflow_is_strict_in_both_directions() {
+        assert_eq!(apply_window_flow(u64::MAX, 0, 1, 0), None);
+        assert_eq!(apply_window_flow(0, u64::MAX, 0, 1), Some((0, u64::MAX)));
+    }
 }

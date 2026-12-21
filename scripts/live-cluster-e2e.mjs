@@ -73,6 +73,9 @@ import {
   deriveSenderBearerSeed,
   digestEqual,
   verifyMode3ThresholdProof,
+  computePermissionChallenge,
+  sha256Slices,
+  utf8,
   verifySelectiveDisclosureBundle,
   digestToBytes,
   encodeDefiRecBundle,
@@ -633,11 +636,8 @@ if (useGwMerge) {
     proofBase64: bytesToBase64(proofMerge.proofBytes),
     startIxBase64: bytesToBase64(startIxGw.data),
     startAccounts: startIxGw.keys,
-    startProofBufAccountIndex: 4,
-    startProofStateAccountIndex: 5,
     settlementIxBase64: bytesToBase64(finIxGw.data),
     settlementAccounts: finIxGw.keys,
-    proofStateAccountIndex: 4,
     proofBufAccountIndex: 5,
     resumableNullifiers: {
       nf1Hex: bytesToHex(bn1.nullifierBytes),
@@ -1039,9 +1039,25 @@ const grant = permCtrl.approveGrant({
   snapshotKind: "live",
   singleUse: true,
 });
-permVerBefore.registerGrant(grant);
-permVerAfter.registerGrant(grant);
+// The verifier states its own terms; a grant that differs from them is refused at registration.
+const grantTerms = {
+  cluster,
+  programId,
+  epoch,
+  mint: grant.mint,
+  minAmount: grant.minAmount,
+  recipient: "Audren Live E2E Verifier",
+  purpose: "Live Cluster Proof Permission Audit",
+};
+permVerBefore.registerGrant(grant, grantTerms);
+permVerAfter.registerGrant(grant, grantTerms);
+assert.throws(
+  () => new PermissionProofVerifier().registerGrant(grant, { ...grantTerms, minAmount: grant.minAmount + 1n }),
+  (e) => e.code === "min_amount_mismatch",
+  "A grant below the verifier's own threshold MUST be refused",
+);
 const permReq = permVerBefore.issueRequest({ grantId: grant.grantId, snapshot: snapBefore, nowSec });
+permVerAfter.registerIssuedRequest(permReq);
 const permAns = permCtrl.answerRequest({
   prover,
   grantId: grant.grantId,
@@ -1050,7 +1066,7 @@ const permAns = permCtrl.answerRequest({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   imt: ledgerAfterDep.imt,
   in1: fProof1,
-  expiresAtSlot: slotBefore + 10_000n,
+  expiresAtSlot: slotBefore + BigInt(grant.proofTtlSec) * 3n,
   scopeId: 1,
   nowSec,
 });
@@ -1062,7 +1078,7 @@ const preSpendCheck = permVerBefore.verifyPresentation({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   expectedRecipient: "Audren Live E2E Verifier",
   expectedPurpose: "Live Cluster Proof Permission Audit",
-  trustedSnapshot: snapBefore,
+  trustedSnapshot: snapBefore, latestSlot: snapBefore.slot,
   nowSec,
 });
 assert.equal(preSpendCheck.ok, true, `Pre-spend Mode 3 permission MUST verify cleanly against unspent snapshot: ${preSpendCheck.reason ?? ""}`);
@@ -1073,7 +1089,7 @@ const livePostSpendCheck = permVerAfter.verifyPresentation({
   forestBasePos: finalLedger.forest.forestBasePos(),
   expectedRecipient: "Audren Live E2E Verifier",
   expectedPurpose: "Live Cluster Proof Permission Audit",
-  trustedSnapshot: snapAfter,
+  trustedSnapshot: snapAfter, latestSlot: snapAfter.slot,
   nowSec,
 });
 assert.equal(livePostSpendCheck.ok, false, "Post-spend Mode 3 permission MUST reject against live spent snapshot!");
@@ -1096,6 +1112,13 @@ const directPostSpendCrypto = verifyMode3ThresholdProof({
   forestBasePos: ledgerAfterDep.forest.forestBasePos(),
   snapshot: snapPostSpendImtOnly,
   currentSlot: liveSlotNow,
+  expected: {
+    programId,
+    mint: grant.mint,
+    minThreshold: grant.minAmount,
+    verifierId: sha256Slices(utf8("verifier|"), utf8("Audren Live E2E Verifier")),
+    challenge: computePermissionChallenge(grant, permReq),
+  },
 });
 assert.equal(directPostSpendCrypto.ok, false, "Direct Mode 3 threshold verification MUST reject spent note against live post-spend IMT!");
 assert.match(

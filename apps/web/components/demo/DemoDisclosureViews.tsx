@@ -57,16 +57,15 @@ import {
   type RecoveredNote,
 } from "@audren-xyz/sdk";
 import { CopyableId } from "@/components/CopyableId";
+import { tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { solscanAccountUrl, solscanTxUrl } from "@/lib/explorer";
 import { AUDREN } from "@/lib/protocol";
 import {
   assetIdForToken,
   buildAuditorVerifyUrl,
   formatCompactBalance,
   randomBytes,
-  solscanAccountUrl,
-  solscanTxUrl,
   type ClusterId,
-  type DiscoveredAsset,
   type SavedOutgoingReceiptRecord,
 } from "./demo-types";
 
@@ -273,7 +272,7 @@ export function ShareTxAuditPanel(props: {
           globalPos: n.globalPos,
           epoch: ledger.epoch,
           amountAtomic: n.amount,
-          symbol: asset.symbol,
+          symbol: tokenLabel(asset),
           decimals: asset.decimals,
           mint,
           invRefText,
@@ -447,7 +446,7 @@ export function ShareTxAuditPanel(props: {
             walletOwnerPkHex: walletPkHex,
             cluster,
             receipt,
-            symbol: asset.symbol,
+            symbol: tokenLabel(asset),
             decimals: asset.decimals,
             recipientLabel: addr,
             direction: "sent",
@@ -910,9 +909,10 @@ export function AuditorVerifierPanel(props: {
 
   const knownAssets = useMemo<PortfolioKnownAsset[]>(
     () =>
+      // A name that is not from the curated registry carries its "unverified" marker into every amount shown.
       discoveredAssets.map((a) => ({
         mint: a.mint,
-        symbol: a.symbol,
+        symbol: tokenLabel(a),
         decimals: a.decimals,
         isNativeSol: a.isNativeSol,
       })),
@@ -1422,7 +1422,7 @@ export function AuditorVerifierPanel(props: {
               </div>
               {result.invRefUtf8 && (
                 <div style={{ fontSize: 12.5, marginTop: 4, color: "var(--ink-secondary)" }}>
-                  Invoice / Reference <span style={{ color: "var(--muted)" }}>(unverified note metadata)</span>:{" "}
+                  Invoice / Reference <span style={{ color: "var(--muted)" }}>(not verified)</span>:{" "}
                   <code style={{ fontWeight: 600 }}>{result.invRefUtf8}</code>
                 </div>
               )}
@@ -1498,7 +1498,7 @@ export function AuditorVerifierPanel(props: {
                   <CopyableId
                     value={result.receipt.mint}
                     display={shortMiddle(result.receipt.mint, 12, 8)}
-                    href={solscanAccountUrl(result.receipt.mint, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                    href={solscanAccountUrl(result.receipt.mint, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
                     copyLabel="Copy asset mint address"
                     linkTitle={`Inspect ${result.receipt.mint} on Solscan`}
                   />
@@ -1527,21 +1527,21 @@ export function AuditorVerifierPanel(props: {
                     <CopyableId
                       value={result.leafPageAddress}
                       display={shortMiddle(result.leafPageAddress, 10, 8)}
-                      href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                      href={solscanAccountUrl(result.leafPageAddress, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
                       copyLabel="Copy verified LeafPage PDA"
                       linkTitle={`Inspect LeafPage ${result.leafPageAddress} on Solscan`}
                     />
                   </dd>
                 </>
               )}
-              {result.receipt.txSignature && !activeReport?.isOfflineSample && (
+              {typeof result.receipt.txSignature === "string" && result.receipt.txSignature !== "" && !activeReport?.isOfflineSample && (
                 <>
                   <dt style={{ color: "var(--muted)" }}>Claimed TX (unverified)</dt>
                   <dd style={{ margin: 0 }}>
                     <CopyableId
                       value={result.receipt.txSignature}
                       display={shortMiddle(result.receipt.txSignature, 10, 8)}
-                      href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                      href={solscanTxUrl(result.receipt.txSignature, result.receipt.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
                       copyLabel="Copy claimed transaction signature"
                       linkTitle={`Inspect transaction ${result.receipt.txSignature} on Solscan`}
                     />
@@ -1564,7 +1564,6 @@ export function AuditorVerifierPanel(props: {
               <div style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--vault)", fontWeight: 600, fontSize: 14 }}>
                 <CheckCircle2 size={17} /> Audit Bundle Verified {activeReport?.isOfflineSample ? "(Offline Sample)" : "on Solana"} ({result.verifiedCount} receipt{result.verifiedCount === 1 ? "" : "s"})
               </div>
-              {result.label && <div style={{ fontSize: 13, fontWeight: 600, marginTop: 4 }}>{result.label}</div>}
               <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
                 {result.totalsSummary.map((t) => (
                   <div
@@ -1588,7 +1587,7 @@ export function AuditorVerifierPanel(props: {
                         <CopyableId
                           value={t.mint}
                           display={shortMiddle(t.mint, 10, 8)}
-                          href={solscanAccountUrl(t.mint, result.cluster === "devnet" ? "devnet" : "mainnet-beta")}
+                          href={solscanAccountUrl(t.mint, result.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
                           copyLabel={`Copy ${t.symbol} mint address`}
                           linkTitle={`Inspect ${t.mint} on Solscan`}
                         />
@@ -1604,6 +1603,51 @@ export function AuditorVerifierPanel(props: {
                 Privacy scope: <strong>Only these {result.verifiedCount} selected transaction(s)</strong> · Duplicate-receipt inflation rejected · Read-only.
               </div>
             </div>
+
+            {result.label && (
+              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+                Sender-supplied label <span style={{ color: "var(--muted)" }}>(not verified)</span>:{" "}
+                <code style={{ fontWeight: 600 }}>{result.label}</code>
+              </div>
+            )}
+
+            {!result.recipientChecked && (
+              <div
+                style={{
+                  padding: "9px 12px",
+                  borderRadius: 4,
+                  border: "1px solid #c97a16",
+                  background: "rgba(201, 122, 22, 0.08)",
+                  fontSize: 12,
+                  color: "var(--ink)",
+                  display: "flex",
+                  gap: 8,
+                  lineHeight: 1.5,
+                }}
+              >
+                <AlertTriangle size={15} color="#c97a16" style={{ flexShrink: 0, marginTop: 1 }} />
+                <span>
+                  <strong>Recipient NOT checked:</strong> This proves the shielded notes exist on Solana, not who received them. Enter a
+                  recipient address (<code>aud1…</code> / <code>audpq1…</code>) above to confirm who was paid.
+                </span>
+              </div>
+            )}
+            <dl style={{ margin: 0, display: "grid", gridTemplateColumns: "135px 1fr", gap: "8px 12px", fontSize: 12.5 }}>
+              <dt style={{ color: "var(--muted)" }}>Recipient check</dt>
+              <dd
+                style={{
+                  margin: 0,
+                  color: result.recipientChecked ? (result.recipientMatches ? "var(--vault)" : "var(--vermilion)") : "#9a5b0c",
+                  fontWeight: 600,
+                }}
+              >
+                {result.recipientChecked
+                  ? result.recipientMatches
+                    ? "Every receipt matched the expected recipient"
+                    : "Mismatch"
+                  : "Not checked (enter recipient above)"}
+              </dd>
+            </dl>
 
             <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 300, overflowY: "auto" }}>
               {result.items.map((item, idx) => (
@@ -1634,7 +1678,11 @@ export function AuditorVerifierPanel(props: {
                           })
                         : ""}
                     </strong>
-                    {item.invRefUtf8 && <span style={{ marginLeft: 8, color: "var(--muted)" }}>Ref: {item.invRefUtf8}</span>}
+                    {item.invRefUtf8 && (
+                      <span style={{ marginLeft: 8, color: "var(--muted)" }}>
+                        Ref (not verified): <code>{item.invRefUtf8}</code>
+                      </span>
+                    )}
                   </div>
                   <span style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, color: "var(--muted)" }}>
                     Pos #{item.receipt.globalPos}
@@ -1678,8 +1726,24 @@ export function AuditorVerifierPanel(props: {
                     >
                       {result.spentStatusAvailable ? "Unspent" : "Total received"}:{" "}
                       {b.decimals !== undefined
-                        ? `${formatTokenAmount(b.totalAtomic, b.decimals, b.decimals)} ${b.symbol ?? ""}`.trim()
+                        ? `${formatTokenAmount(b.totalAtomic, b.decimals, b.decimals)} ${b.symbol ?? "(unknown token)"}`
                         : `${b.totalAtomic.toString()} atomic units`}
+                      {!b.isNativeSol && (
+                        <span style={{ display: "block", fontSize: 11, fontWeight: 400, color: "var(--muted)", marginTop: 2 }}>
+                          Mint:{" "}
+                          {b.mint ? (
+                            <CopyableId
+                              value={b.mint}
+                              display={shortMiddle(b.mint, 10, 8)}
+                              href={solscanAccountUrl(b.mint, result.cluster === "devnet" ? "devnet" : "mainnet-beta") ?? undefined}
+                              copyLabel="Copy token mint address"
+                              linkTitle={`Inspect ${b.mint} on Solscan`}
+                            />
+                          ) : (
+                            "not known to this browser"
+                          )}
+                        </span>
+                      )}
                     </span>
                   ))}
                 </div>
@@ -1715,7 +1779,7 @@ export function AuditorVerifierPanel(props: {
                     >
                       <div>
                         <strong style={{ fontFamily: "var(--font-mono)" }}>
-                          {asset ? `${formatTokenAmount(n.amount, asset.decimals, asset.decimals)} ${asset.symbol}` : `${n.amount.toString()} atomic units`}
+                          {asset ? `${formatTokenAmount(n.amount, asset.decimals, asset.decimals)} ${tokenLabel(asset)}` : `${n.amount.toString()} atomic units`}
                         </strong>
                         <span style={{ marginLeft: 8, color: "var(--muted)" }}>{sourceLabel(n.source)}</span>
                         {inv && <span style={{ marginLeft: 8, fontFamily: "var(--font-mono)", fontSize: 11.5 }}>Ref: {inv}</span>}

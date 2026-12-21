@@ -62,7 +62,7 @@ console.log("Proof bytes:", proved.proofBytes.length, "ms:", proved.proveMs.toFi
     label: "Rust",
     install: 'audren-client = { git = "https://github.com/audren-xyz/audren.git" }\naudren-core = { git = "https://github.com/audren-xyz/audren.git" }\naudren-stark-core = { git = "https://github.com/audren-xyz/audren.git" }',
     file: "main.rs",
-    code: `use audren_client::AudrenWallet;
+    code: `use audren_client::{sign_card_tap, AudrenWallet};
 use audren_core::ASSET_SPL_TOKEN;
 use audren_stark_core::sha_backend::HostSha256;
 use audren_stark_core::wallet::card_pq::{verify_card_sig, verify_card_reclaim_sig};
@@ -76,19 +76,22 @@ fn main() {
     // Derive 1,024-tap Everyday Spending Card #0 (use ASSET_SPL_TOKEN = 1 or ASSET_TOKEN_2022 = 2)
     let mint = [0x11u8; 32];
     let reclaim_dest = [0x22u8; 32];
+    // The last argument is the tap counter your app stored durably for this card (0 for a new card).
     let mut card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &mint, &reclaim_dest, 216_000, 0);
-    let rand16 = [0x99u8; 16]; // use OS CSPRNG rand16 in production
+    let card_pda = [0x33u8; 32];
+    let recipient = [0x44u8; 32];
     let expiry_slot = 500_000_000u64; // set to current_slot + 150 from Solana RPC
-    // When fee == 0 and bind_payer (flags & 2) == 0, relayer MUST be all-zero ([0u8; 32]) on-chain!
-    let proof = card.sign_tap_persisted(
-        HostSha256, &[0x33u8; 32], 0, &[0x44u8; 32], &[0u8; 32],
-        5_000_000, 0, 0, expiry_slot, rand16, |next| -> Result<(), ()> { let _ = next; Ok(()) },
+    // One leaf signs exactly one payment: the closure receives leaf_idx + 1 and must store it durably
+    // before it returns. When fee == 0 and bind_payer (flags & 2) == 0, relayer MUST be all-zero on-chain!
+    let proof = sign_card_tap(
+        &mut card, &card_pda, 0, &recipient, &[0u8; 32],
+        5_000_000, 0, 0, expiry_slot, |next| -> Result<(), ()> { let _ = next; Ok(()) },
     ).expect("tap < 1024");
-    assert!(verify_card_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.root, 0, expiry_slot, &[0x44u8; 32], &[0u8; 32], 5_000_000, 0, 0, &proof).is_ok());
+    assert!(verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, expiry_slot, &recipient, &[0u8; 32], 5_000_000, 0, 0, &proof).is_ok());
 
     // Deterministic stateless 576 B cold-seed reclaim
-    let reclaim_sig = card.sign_reclaim(HostSha256, &[0x33u8; 32], &reclaim_dest);
-    assert!(verify_card_reclaim_sig(HostSha256, &card.card_id, &[0x33u8; 32], &card.recovery_root, &reclaim_dest, &reclaim_sig).is_ok());
+    let reclaim_sig = card.sign_reclaim(HostSha256, &card_pda, &reclaim_dest);
+    assert!(verify_card_reclaim_sig(HostSha256, &card.card_id, &card_pda, &card.recovery_root, &reclaim_dest, &reclaim_sig).is_ok());
 }`,
   },
   swift: {
@@ -114,13 +117,16 @@ func quickstart(
         cardNonce: 0, assetKind: 1, mintBytes: mintData,
         reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000
     )
+    // persistedNextTap is the tap counter your app stored durably for this card: store leafIdx + 1 before
+    // sending the tap, because one leaf signs exactly one payment.
     // Pass relayer: nil when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
     let _ = try audrenCardSignTap(
         programId: "${AUDREN.programId}", masterSeed: masterSeedData,
         cardNonce: 0, assetKind: 1, mintBytes: mintData,
         reclaimDest: reclaimDestPubkey, inactivitySlots: 432_000,
+        persistedNextTap: 0,
         leafIdx: 0, recipient: merchantAtaPubkey, relayer: nil,
-        amount: 5_000_000, fee: 0, flags: 0, expirySlot: currentSlot + 150, rand16: nil
+        amount: 5_000_000, fee: 0, flags: 0, expirySlot: currentSlot + 150
     )
 }`,
   },
@@ -145,12 +151,14 @@ fun quickstart(
         "${AUDREN.programId}", masterSeed, 0uL, 1u,
         mintBytes, reclaimDestPubkey, 432_000uL
     )
+    // The two values after inactivitySlots are persistedNextTap (the tap counter your app stored durably for
+    // this card) and leafIdx: store leafIdx + 1 before sending the tap, because one leaf signs exactly one payment.
     // Pass relayer = null when fee == 0 and flags == 0 (or pass relayerPubkey when fee > 0 or bind_payer flag is set)
     val tapProof = audrenCardSignTap(
         "${AUDREN.programId}", masterSeed, 0uL, 1u,
         mintBytes, reclaimDestPubkey, 432_000uL,
-        0u, merchantAtaPubkey, null,
-        5_000_000uL, 0uL, 0u, currentSlot + 150uL, null
+        0u, 0u, merchantAtaPubkey, null,
+        5_000_000uL, 0uL, 0u, currentSlot + 150uL
     )
     check(card.cardPda.isNotEmpty() && tapProof.isNotEmpty())
 }`,

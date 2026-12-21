@@ -38,7 +38,7 @@ pub const SUITE_2IN_UNION: u8 = 3;
 /// Per-round / per-stage lightweight PoW bits ensuring EVERY interactive & batching event is `>= 128.10 bits` classical ROM
 /// (`~126 bits` full union bound summed across all events in a proof)!
 pub const W_POW_INIT: u8 = 10; // deg <= 32 -> 118.95 + 10 = 128.95b
-pub const W_POW_AE: u8 = 8;    // SAE|->RJA| and SBE|->RJB| (L-1): 122.95 + 8 = 130.95b
+pub const W_POW_AE: u8 = 8;    // SAE|->RJA| and SBE|->RJB|: 122.95 + 8 = 130.95b
 pub const W_POW_Z: u8 = 10;    // ZP|->RZ|/ZCH| NonLin zero-check batching (deg <= 28): 119.14 + 10 = 129.14b
 #[inline(always)]
 pub const fn w_pow_sc(n_halves: usize) -> u8 {
@@ -49,7 +49,7 @@ pub const fn w_pow_lin(n_halves: usize) -> u8 {
     if n_halves == 1 { 13 } else { 14 } // LinFold batching + RHOG|: 128.82b (1-in) / 128.93b (2-in)!
 }
 
-/// Exact committed witness-matrix cell `(blk_id, col)` storing Merkle level-10 digest `D10[half][0..8]` (C-2 fix!).
+/// Exact committed witness-matrix cell `(blk_id, col)` storing Merkle level-10 digest `D10[half][0..8]`.
 /// Fits in unused padding cells with ZERO extra rows across all 3 suites:
 /// - 1-in (`w_rows*n_blks = 204`, M_14 ends at `(203, 0..4)`): `(203, 4..12)`
 /// - 2-in (`w_rows*n_blks = 378`, M_14 ends at `(375, 12..16)`): `(376, half*8..half*8+8)`
@@ -294,7 +294,7 @@ fn is_zero_digest(d: &Digest) -> bool {
     true
 }
 
-/// Shared checked public-input preflight used by BOTH prover and verifier (`M6`).
+/// Shared checked public-input preflight used by BOTH prover and verifier.
 pub fn validate_public_inputs(pub_in: &AudrenPublicInputs<'_>) -> Result<(SwParams, usize), u32> {
     let (sw_p, n_halves) = suite_params(pub_in.suite_id)?;
     sw_p.validate()?;
@@ -346,7 +346,7 @@ pub fn validate_public_inputs(pub_in: &AudrenPublicInputs<'_>) -> Result<(SwPara
 #[inline]
 pub const fn gkr_kb4_count(n_halves: usize, b_col: usize) -> usize {
     let log_m = if n_halves == 1 { 4 } else { 5 };
-    let top = n_halves + 2;                               // claim_forest_m[0..n_halves] + claim_stepA_m + claim_nl_m (C-2!)
+    let top = n_halves + 2;                               // claim_forest_m[0..n_halves] + claim_stepA_m + claim_nl_m
     let step_a = (6 + (log_m - 1) * 3 + 24) + 4 + 1;      // 44 (1-in) / 47 (2-in)
     let step_b = 1 + (6 + (log_m - 1) * 3 + 6 + 12) + 4;  // 38 (1-in) / 41 (2-in)
     let forest = n_halves * (10 + 2);                     // 12 (1-in) / 24 (2-in)
@@ -510,7 +510,7 @@ impl AudrenVerifyScratch {
     }
 }
 
-/// Evaluate `RC_EXT[r_round]` (+ `TWEAK_RC` at `r == 1` & `TWEAK_RC_5` at `r == 5`, M-2!) at `(eq_uh, eq_ub)` for 4 lane-positions `j = 0..4`.
+/// Evaluate `RC_EXT[r_round]` (+ `TWEAK_RC` at `r == 1` & `TWEAK_RC_5` at `r == 5`) at `(eq_uh, eq_ub)` for 4 lane-positions `j = 0..4`.
 #[inline(never)]
 fn eval_full_rc_single(r_round: usize, eq_uh: &[Kb4], eq_ub: &[Kb4; 8], n_halves: usize) -> [Kb4; 4] {
     let mut out = [Kb4::ZERO; 4];
@@ -1281,7 +1281,7 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
     let degs_nl = [9usize, 5, 5, 5];
 
     // =========================================================================
-    // 1. STEP A TOP CLAIM (C-2 hardened: binds committed `D10[half][0..8]` directly!):
+    // 1. STEP A TOP CLAIM (binds committed `D10[half][0..8]` directly!):
     //   rho_0*<S_2> + rho_1*(<S_4> - <c_u1, W_part> - const_rc) + rho_2*<S_6>
     //   + rho_3*(pub_out_fixed + sum_h eq_qh[10]*<gamma_8, D10[half]>
     //            - (claim_nl_m - sum G_NL) - <W_in[0..8]> + sum_half eq_qh[11]*<W_in[12][0..8]>)
@@ -1548,7 +1548,7 @@ fn emit_all_linear_constraints<S: LinearSink>(li: &LinearInputs<'_>, sink: &mut 
                 }
                 zk += 1;
             }
-            // q = 11 (`h10_tilde`, C-2 fix!): binds `nl_h_evals[half][11] == <gamma_8, D10[half]> + u0z * z_h10`!
+            // q = 11 (`h10_tilde`): binds `nl_h_evals[half][11] == <gamma_8, D10[half]> + u0z * z_h10`!
             {
                 let w = next_lam(&mut lam);
                 rhs = rhs.add(w.mul(li.nl_h_evals[half][11]));
@@ -2009,7 +2009,7 @@ fn verify_stage_setup_and_step_a<H: Sha256Backend>(
         &sc.w_l_246, &sc.w_p_chk, &mut sc.a_s4, &mut sc.b_u3, &mut sc.c_u1,
     );
 
-    // Read TOP masked claims (`claim_forest_m[0..n_halves]`, `claim_step_a_m`, `claim_nl_m` — C-2 committed BEFORE `RZ|`/`ZCH|`!)
+    // Read TOP masked claims (`claim_forest_m[0..n_halves]`, `claim_step_a_m`, `claim_nl_m` — committed BEFORE `RZ|`/`ZCH|`!)
     let g_top = *gpos;
     sc.st.claim_forest_m = [Kb4::ZERO; 2];
     for half in 0..n_halves {
@@ -2232,7 +2232,7 @@ fn verify_stage_forest_and_nonlin<H: Sha256Backend>(
         build_eq_table(&sc.st.u_fa[half], &mut sc.eq_fa[half]);
     }
 
-    // STAGE 4: NONLIN (`claim_nl_m` ALREADY bound in `TOP|` BEFORE `ZP|`/`RZ|`/`ZCH|` — C-2 fix!)
+    // STAGE 4: NONLIN (`claim_nl_m` ALREADY bound in `TOP|` BEFORE `ZP|`/`RZ|`/`ZCH|`!)
     let z_nonce = read_pow_u16(pow_slice, ppos)?;
     tr.absorb_pow_u16(b"ZP|", &[], z_nonce, W_POW_Z)?;
     let mut r_z = [Kb4::ZERO; 4];
@@ -2445,7 +2445,7 @@ fn compute_linfold_weights_core(
         let _ = emit_all_linear_constraints(&li, &mut vsink);
         vsink.finalize_masks();
     }
-    // 4 dedicated `G_Lin` rows: weights `rho_g * [1, u, u^2, u^3]` (C-1 independent random batching!)
+    // 4 dedicated `G_Lin` rows: weights `rho_g * [1, u, u^2, u^3]` (independent random batching!)
     let mut u_pow = sc.st.rho_g;
     for l in 0..4 {
         sc.row_weights[w_rows + l] = u_pow;
@@ -2453,7 +2453,7 @@ fn compute_linfold_weights_core(
     }
 }
 
-/// Stage 5 (`#[inline(never)]`): LinFold sumcheck (C-1 hardened: `SGL|` BEFORE `LINP|`/`LLIN|`/`RHOG|`, `rho_g` batching!) + rank-1 LVCS `row_weights`/`col_weights`.
+/// Stage 5 (`#[inline(never)]`): LinFold sumcheck (`SGL|` BEFORE `LINP|`/`LLIN|`/`RHOG|`, `rho_g` batching!) + rank-1 LVCS `row_weights`/`col_weights`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn verify_stage_linfold<H: Sha256Backend>(
@@ -2470,7 +2470,7 @@ fn verify_stage_linfold<H: Sha256Backend>(
     tr: &mut FsTranscript<H>,
     sc: &mut AudrenVerifyScratch,
 ) -> Result<Kb4, u32> {
-    // C-1 FIX: Prover commits `sum_g_lin` BEFORE `LINP|`/`LLIN|`/`RHOG|` so it CANNOT cancel linear errors!
+    // Prover commits `sum_g_lin` BEFORE `LINP|`/`LLIN|`/`RHOG|` so it CANNOT cancel linear errors!
     let g_sgl = *gpos;
     let sum_g_lin = sc.gkr_kb4[*gpos];
     *gpos += 1;
@@ -2550,7 +2550,7 @@ fn verify_stage_linfold<H: Sha256Backend>(
         &mut sc.st.u_lin[..sw_p.b_col],
     )?;
 
-    // Release-mode GKR & PoW cursor checks (`L3`)!
+    // Release-mode GKR & PoW cursor checks!
     if *gpos != gkr_cnt || *ppos != pow_slice.len() {
         return Err(8399);
     }
@@ -2857,7 +2857,7 @@ pub fn verify_mode3_permission<H: Sha256Backend>(
             return Err(8305);
         }
     } else if is_zero_digest(&nf2) || nf2 == nf1 {
-        // C-4 FIX: Explicitly forbid duplicate note reuse (`nf1 == nf2`) in 2-in Mode 3 sum permissions!
+        // Explicitly forbid duplicate note reuse (`nf1 == nf2`) in 2-in Mode 3 sum permissions!
         return Err(8305);
     }
     let ctx = compute_mode3_permission_domain_ctx(
@@ -2939,7 +2939,7 @@ pub mod prover {
     }
 
     /// Full witness for ONE 1-in/2-out OR 2-in/2-out Audren spend proof.
-    /// No `Debug` / `Clone` derived (`M4`); all secrets and proving seed are zeroized on drop!
+    /// No `Debug` / `Clone` derived; all secrets and proving seed are zeroized on drop!
     pub struct AudrenSpendWitness {
         pub suite_id: u8,
         pub domain_ctx: Vec<u8>,
@@ -2983,7 +2983,7 @@ pub mod prover {
         pub cm_bob: Digest,
     }
 
-    /// Drop-safe zeroizing wrapper for secret witness matrices (`L-9`: wipes even on early `?` returns!).
+    /// Drop-safe zeroizing wrapper for secret witness matrices (wipes even on early `?` returns!).
     struct ZeroizeKbVec(Vec<Kb>);
     impl core::ops::Deref for ZeroizeKbVec {
         type Target = [Kb];
@@ -3001,7 +3001,7 @@ pub mod prover {
         }
     }
 
-    /// Drop-safe zeroizing wrapper for `Vec<Kb4>` secret witness / ZK-mask buffers (`L-9`).
+    /// Drop-safe zeroizing wrapper for `Vec<Kb4>` secret witness / ZK-mask buffers.
     struct ZeroizeKb4Vec(Vec<Kb4>);
     impl core::ops::Deref for ZeroizeKb4Vec {
         type Target = [Kb4];
@@ -3021,7 +3021,7 @@ pub mod prover {
         }
     }
 
-    /// Drop-safe zeroizing wrapper for `Vec<[Kb4; 4]>` secret witness evaluation tables (`L-9`).
+    /// Drop-safe zeroizing wrapper for `Vec<[Kb4; 4]>` secret witness evaluation tables.
     struct ZeroizeKb4x4Vec(Vec<[Kb4; 4]>);
     impl core::ops::Deref for ZeroizeKb4x4Vec {
         type Target = [[Kb4; 4]];
@@ -3043,7 +3043,7 @@ pub mod prover {
         }
     }
 
-    /// Drop-safe zeroizing guard for fixed-size NonLin secret tables (`h_tbl`, `tr_tbl`, `L-9`).
+    /// Drop-safe zeroizing guard for fixed-size NonLin secret tables (`h_tbl`, `tr_tbl`).
     struct ZeroizeNonLinTables {
         h_tbl: [[[Kb4; 16]; 12]; 2],
         tr_tbl: [[Kb4; 16]; 4],
@@ -3255,7 +3255,7 @@ pub mod prover {
             traces.push(tr_p2);
         }
 
-        // L-9: Wipe temporary witness hash_inputs array on stack before returning!
+        // Wipe temporary witness hash_inputs array on stack before returning!
         for row in &mut hash_inputs {
             for v in row.iter_mut() {
                 unsafe { core::ptr::write_volatile(&mut v.0, 0); }
@@ -3481,7 +3481,7 @@ pub mod prover {
         Ok((u_chals, cur_x[0]))
     }
 
-    /// Production OS-CSPRNG entry point (`H5`): samples a fresh 32-byte proving seed from OS entropy!
+    /// Production OS-CSPRNG entry point: samples a fresh 32-byte proving seed from OS entropy!
     /// Fails cleanly on `wasm32` / targets without OS RNG (use `prove_audren_proof_with_entropy` with WebCrypto).
     pub fn prove_audren_proof_random<H: Sha256Backend>(
         h: H,
@@ -3491,7 +3491,7 @@ pub mod prover {
         prove_audren_proof_with_budget(h, wit, DEFAULT_MAX_GRIND_ITERS)
     }
 
-    /// Low-level / test / WebCrypto-entropy-supplied entry point (`H5`): caller MUST pass fresh 32-byte entropy in `wit.rng_seed`!
+    /// Low-level / test / WebCrypto-entropy-supplied entry point: caller MUST pass fresh 32-byte entropy in `wit.rng_seed`!
     pub fn prove_audren_proof<H: Sha256Backend>(
         h: H,
         wit: &AudrenSpendWitness,
@@ -3501,15 +3501,15 @@ pub mod prover {
 
     #[cfg(test)]
     #[derive(Clone, Copy)]
-    pub(crate) enum C1ForgeMode {
+    pub(crate) enum LinFoldForgeMode {
         /// Pre-commits `sum_g_lin + sgl_delta` BEFORE `LINP|`/`LLIN|`/`RHOG|`, solves ALL PoWs honestly -> MUST fail at LVCS (`8206`)!
         PreCommitSglShift { pub_delta: u64, sgl_delta: Kb4 },
-        /// Runs the post-LLIN SGL patch regression test: computes `delta_lin = <A, W> - rhs_lin` AFTER `LLIN|` and retroactively patches
+        /// Post-LLIN SGL patch: computes `delta_lin = <A, W> - rhs_lin` AFTER `LLIN|` and retroactively patches
         /// `gkr_elems[g_sgl] = true_sum_g + delta_lin / rho_g`. Passes 100% if `SGL|` is ever omitted from `tr`; MUST fail `8390` when `SGL|` is absorbed!
         PostLlinSglPatch { pub_delta: u64 },
     }
 
-    /// Full 5-stage Perfect-ZK prover with explicit bounded PoW/auth work budget (`M9`).
+    /// Full 5-stage Perfect-ZK prover with explicit bounded PoW/auth work budget.
     pub fn prove_audren_proof_with_budget<H: Sha256Backend>(
         h: H,
         wit: &AudrenSpendWitness,
@@ -3518,29 +3518,29 @@ pub mod prover {
         prove_audren_proof_internal(h, wit, max_grind_iters, None)
     }
 
-    /// Test-only full-transcript adaptive adversary for `C-1` mutation-tested negative verification!
+    /// Test-only full-transcript adaptive adversary for mutation-tested negative verification!
     #[cfg(test)]
-    pub(crate) fn prove_audren_proof_c1_adversary<H: Sha256Backend>(
+    pub(crate) fn prove_audren_proof_with_forgery<H: Sha256Backend>(
         h: H,
         wit: &AudrenSpendWitness,
-        mode: C1ForgeMode,
+        mode: LinFoldForgeMode,
     ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
         prove_audren_proof_internal(h, wit, DEFAULT_MAX_GRIND_ITERS, Some(mode))
     }
 
     #[cfg(not(test))]
-    type C1ForgeOpt = Option<()>;
+    type LinFoldForgeOpt = Option<()>;
     #[cfg(test)]
-    type C1ForgeOpt = Option<C1ForgeMode>;
+    type LinFoldForgeOpt = Option<LinFoldForgeMode>;
 
     fn prove_audren_proof_internal<H: Sha256Backend>(
         h: H,
         wit: &AudrenSpendWitness,
         max_grind_iters: u32,
-        c1_forge: C1ForgeOpt,
+        forge: LinFoldForgeOpt,
     ) -> Result<(Vec<u8>, AudrenComputedPublic), &'static str> {
         let (sw_p, n_halves) = suite_params(wit.suite_id).map_err(|_| "unknown suite_id")?;
-        // Validate `target_auth_cap` BEFORE doing any expensive NTT / Merkle work (`M9`)!
+        // Validate `target_auth_cap` BEFORE doing any expensive NTT / Merkle work!
         let _ = resolve_auth_cap(&sw_p, wit.target_auth_cap)?;
 
         let log_m = if n_halves == 1 { 4 } else { 5 };
@@ -3599,7 +3599,7 @@ pub mod prover {
         };
         let peak_roots = [pk_root0, pk_root1];
         let h10_outs = [h10_out0, h10_out1];
-        // C-2 FIX: Commit `D10[half][0..8]` into `w_data` BEFORE `smallwood_commit` (ZERO extra rows!).
+        // Commit `D10[half][0..8]` into `w_data` BEFORE `smallwood_commit` (ZERO extra rows!).
         for half in 0..n_halves {
             for l in 0..8 {
                 let (dblk, dcol) = d10_cell(n_halves, half, l);
@@ -3649,16 +3649,16 @@ pub mod prover {
             write_block_cell(&mut w_data, sw_p.data_cols, n_blks, HALF0_BLOCKS + BLK_B0, 12, Kb(c1_in));
         }
 
-        // Validate computed public inputs with the EXACT same verifier preflight (`M6`)!
+        // Validate computed public inputs with the EXACT same verifier preflight!
         #[cfg(test)]
-        let forged_pub_total = match c1_forge {
-            Some(C1ForgeMode::PreCommitSglShift { pub_delta, .. })
-            | Some(C1ForgeMode::PostLlinSglPatch { pub_delta }) => wit.pub_total + pub_delta,
+        let forged_pub_total = match forge {
+            Some(LinFoldForgeMode::PreCommitSglShift { pub_delta, .. })
+            | Some(LinFoldForgeMode::PostLlinSglPatch { pub_delta }) => wit.pub_total + pub_delta,
             None => wit.pub_total,
         };
         #[cfg(not(test))]
         let forged_pub_total = {
-            let _ = c1_forge;
+            let _ = forge;
             wit.pub_total
         };
         let pub_in = AudrenPublicInputs {
@@ -3677,7 +3677,7 @@ pub mod prover {
         };
         validate_public_inputs(&pub_in).map_err(|_| "computed public inputs failed validation")?;
 
-        // 2. Sample ALL 100% Perfect-ZK masks (`M_14` + `G_Lin`) BEFORE SmallWood commitment (`L-9` zeroized on drop!)
+        // 2. Sample ALL 100% Perfect-ZK masks (`M_14` + `G_Lin`) BEFORE SmallWood commitment (zeroized on drop!)
         let mut mask_prg = DetPrg::new(h, &wit.rng_seed, b"AUDREN-ZK-MASKS|");
         let mut m14 = ZeroizeKb4Vec(vec![Kb4::ZERO; ml.total_kb4]);
         for i in 0..ml.total_kb4 {
@@ -3839,7 +3839,7 @@ pub mod prover {
         let sum_ga = eval_libra_mask_sum(&m14[ml.ga_off..ml.ga_off + ml.ga_len], log_m + 6, log_m, degs_a, &q_h[..log_m]);
         let claim_step_a_m = real_sum_a.add(sum_ga);
 
-        // C-2 FIX: Build NonLin tables & compute `claim_nl_m` BEFORE `TOP|` (prior to `RZ|`/`ZCH|`!)
+        // Build NonLin tables & compute `claim_nl_m` BEFORE `TOP|` (prior to `RZ|`/`ZCH|`!)
         let mut ta = [[Kb4::ZERO; 16]; 2];
         for half in 0..n_halves {
             ta[half][0] = eq_qh[half * 16 + 12];
@@ -4355,14 +4355,14 @@ pub mod prover {
         let gnl_eval_target = g_pref_nl;
 
         // =====================================================================
-        // STAGE 5: PROVE LINFOLD (C-1 hardened: `SGL|` BEFORE `LINP|`/`LLIN|`/`RHOG|`, `rho_g` scaling!)
+        // STAGE 5: PROVE LINFOLD (`SGL|` BEFORE `LINP|`/`LLIN|`/`RHOG|`, `rho_g` scaling!)
         // =====================================================================
         let mut sum_g_lin = Kb4::ZERO;
         for &v in a_lin.iter() {
             sum_g_lin = sum_g_lin.add(v);
         }
         #[cfg(test)]
-        if let Some(C1ForgeMode::PreCommitSglShift { sgl_delta, .. }) = c1_forge {
+        if let Some(LinFoldForgeMode::PreCommitSglShift { sgl_delta, .. }) = forge {
             sum_g_lin = sum_g_lin.add(sgl_delta);
         }
         let g_sgl = gkr_elems.len();
@@ -4432,8 +4432,8 @@ pub mod prover {
             emit_all_linear_constraints(&li, &mut psink)
         };
         #[cfg(test)]
-        if let Some(C1ForgeMode::PostLlinSglPatch { .. }) = c1_forge {
-            // Exact C-1 regression test: compute post-LLIN linear residual `<A, W> - rhs_lin` and patch `SGL|` retroactively!
+        if let Some(LinFoldForgeMode::PostLlinSglPatch { .. }) = forge {
+            // Adversarial path: compute post-LLIN linear residual `<A, W> - rhs_lin` and patch `SGL|` retroactively!
             // If `SGL|` were NOT absorbed in `tr` before `LINP|`/`LLIN|`/`RHOG|`, `verify_audren_proof` would return `Ok(())`!
             let mut actual_aw = Kb4::ZERO;
             for r in 0..w_rows {
@@ -4562,7 +4562,7 @@ pub mod prover {
             wit.target_auth_cap,
             max_grind_iters,
         )?;
-        // `w_data`, `w_mat` (ZeroizeKbVec) and `traces` (P2Trace::drop) zeroize unconditionally on drop (`L-9`).
+        // `w_data`, `w_mat` (ZeroizeKbVec) and `traces` (P2Trace::drop) zeroize unconditionally on drop.
         drop(w_data);
         drop(w_mat);
 
@@ -4834,13 +4834,13 @@ mod adaptive_negative_tests {
     use crate::sha_backend::HostSha256;
     use crate::wallet::{asset_id_from_mint, forest::RedundantForestClient, pq_wallet::AudrenIdentity};
 
-    /// **C-1 TRUE Full-Transcript Adaptive Prover Negative Test:**
+    /// **Full-Transcript Adaptive Prover Negative Test (LinFold batching):**
     /// Builds a COMPLETE, all-PoWs-solved forged proof for an INVALID statement (`pub_total += 1`, minting 1 unit out of thin air!)
     /// using a pre-committed `sum_g_lin + sgl_delta` BEFORE `LINP|`/`LLIN|`/`RHOG|`.
     /// Every PoW (`INITP|`, `SA|`, `SAE|`, `SB|`, `SBE|`, `FP|`, `ZP|`, `NL|`, `LINP|`, `LF|`, SmallWood DECS/LVCS)
     /// passes 100%, and `verify_audren_proof` MUST reject at the final LVCS evaluation check (NOT a PoW error `8390`)!
     #[test]
-    fn test_adaptive_c1_sum_g_lin_forgery_rejected() {
+    fn test_adaptive_sum_g_lin_forgery_rejected() {
         let alice = AudrenIdentity::from_seed([0x11u8; 32]);
         let usdc = asset_id_from_mint(HostSha256, &[0xAAu8; 32]);
         let mut forest = RedundantForestClient::new();
@@ -4849,7 +4849,7 @@ mod adaptive_negative_tests {
 
         let wit = AudrenSpendWitness {
             suite_id: SUITE_1IN_UNION,
-            domain_ctx: b"C1-ADAPTIVE-TEST".to_vec(),
+            domain_ctx: b"ADAPTIVE-SGL-TEST".to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
             in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 50_000_000, usdc, gp1),
@@ -4885,33 +4885,33 @@ mod adaptive_negative_tests {
         let mut sc = Box::new(AudrenVerifyScratch::zeroed());
         verify_audren_proof(HostSha256, &pub_in, &honest_pf, &mut sc).expect("honest passes");
 
-        // 1. TRUE full-transcript pre-committed C-1 counterfeit (ALL PoWs solved honestly, `pub_total += 1`, `sgl_delta = 777`!)
+        // 1. Full-transcript pre-committed counterfeit (ALL PoWs solved honestly, `pub_total += 1`, `sgl_delta = 777`!)
         // MUST pass every PoW (including SmallWood query PoW `8213`) and fail specifically at LVCS Merkle verification (`8206`)!
-        let (forged_pf, forged_pc) = crate::gkr::prover::prove_audren_proof_c1_adversary(
-            HostSha256, &wit, C1ForgeMode::PreCommitSglShift { pub_delta: 1, sgl_delta: Kb4::from_base(Kb(777)) },
+        let (forged_pf, forged_pc) = crate::gkr::prover::prove_audren_proof_with_forgery(
+            HostSha256, &wit, LinFoldForgeMode::PreCommitSglShift { pub_delta: 1, sgl_delta: Kb4::from_base(Kb(777)) },
         ).unwrap();
         let mut bad_pub = pub_in;
         bad_pub.nf1 = forged_pc.nf1;
         bad_pub.cm_chg = forged_pc.cm_chg;
         bad_pub.pub_total = 10_000_001; // counterfeit +1!
         let err = verify_audren_proof(HostSha256, &bad_pub, &forged_pf, &mut sc)
-            .expect_err("C-1 full-transcript pre-committed counterfeit MUST be rejected!");
+            .expect_err("full-transcript pre-committed counterfeit MUST be rejected!");
         assert_eq!(err, 8206, "Must pass ALL PoWs and fail specifically at SmallWood LVCS evaluation check (8206)! got {}", err);
 
         // 2. Pure `sum_g_lin` lie (`pub_delta = 0`, `sgl_delta = 1`, all PoWs solved) -> MUST fail specifically at LVCS (`8206`)!
-        let (forged_sgl_pf, _) = crate::gkr::prover::prove_audren_proof_c1_adversary(
-            HostSha256, &wit, C1ForgeMode::PreCommitSglShift { pub_delta: 0, sgl_delta: Kb4::ONE },
+        let (forged_sgl_pf, _) = crate::gkr::prover::prove_audren_proof_with_forgery(
+            HostSha256, &wit, LinFoldForgeMode::PreCommitSglShift { pub_delta: 0, sgl_delta: Kb4::ONE },
         ).unwrap();
         let err2 = verify_audren_proof(HostSha256, &pub_in, &forged_sgl_pf, &mut sc)
-            .expect_err("C-1 sum_g_lin lie with solved PoWs MUST be rejected!");
+            .expect_err("sum_g_lin lie with solved PoWs MUST be rejected!");
         assert_eq!(err2, 8206, "Must fail specifically at LVCS evaluation check (8206)! got {}", err2);
 
         // 3. MUTATION-TESTING REGRESSION GUARD (post-LLIN SGL patch!):
         // Retroactively patches `gkr_elems[g_sgl] = true_sum_g + (<A,W> - rhs_lin) / rho_g` AFTER `LLIN|`/`RHOG|`.
         // If anyone ever removes or reorders `SGL|` after `LINP|`/`LLIN|`, this counterfeit proof PASSES `Ok(())`!
         // With `SGL|` absorbed BEFORE `LINP|`/`LLIN|`/`RHOG|`, `verify_audren_proof` MUST reject at `LINP|` (`8390`)!
-        let (exploit_pf, exploit_pc) = crate::gkr::prover::prove_audren_proof_c1_adversary(
-            HostSha256, &wit, C1ForgeMode::PostLlinSglPatch { pub_delta: 1 },
+        let (exploit_pf, exploit_pc) = crate::gkr::prover::prove_audren_proof_with_forgery(
+            HostSha256, &wit, LinFoldForgeMode::PostLlinSglPatch { pub_delta: 1 },
         ).unwrap();
         let mut bad_pub_c1 = pub_in;
         bad_pub_c1.nf1 = exploit_pc.nf1;
@@ -4922,14 +4922,14 @@ mod adaptive_negative_tests {
         assert_eq!(err3, 8390, "Retroactive SGL| patch MUST break LINP| transcript binding (8390)! got {}", err3);
     }
 
-    /// **C-2 Adaptive Prover Negative Test:**
-    /// Verifies BOTH halves of C-2 are dead on a height < 11 (`act[10] == 0`) note:
+    /// **Adaptive Prover Negative Test (level-10 digest binding):**
+    /// Verifies BOTH bindings hold on a height < 11 (`act[10] == 0`) note:
     /// (1) `d10_cell` is strictly bound in BOTH Step A TOP CLAIM and NonLin `q = 11` (tampering `h10_tilde`
     ///     `nl_h_evals[0][11]` breaks linear constraint `q = 11` even when `act[10] == 0`!);
     /// (2) `claim_nl_m` is committed in `TOP|` BEFORE `ZP|`/`RZ|`/`ZCH|` AND `zp` starts at `z_chal^1`,
     ///     so tampering `claim_nl_m` or setting non-binary `b0 = 2` ALWAYS fails NonLin + TOP CLAIM!
     #[test]
-    fn test_adaptive_c2_free_h10_and_claim_nl_forgery_rejected() {
+    fn test_adaptive_free_h10_and_claim_nl_forgery_rejected() {
         let alice = AudrenIdentity::from_seed([0x21u8; 32]);
         let usdc = asset_id_from_mint(HostSha256, &[0xBBu8; 32]);
         let mut forest = RedundantForestClient::new();
@@ -4943,7 +4943,7 @@ mod adaptive_negative_tests {
 
         let wit = AudrenSpendWitness {
             suite_id: SUITE_1IN_UNION,
-            domain_ctx: b"C2-ADAPTIVE-TEST".to_vec(),
+            domain_ctx: b"ADAPTIVE-H10-TEST".to_vec(),
             forest_roots: forest.forest_roots(),
             forest_base_pos: forest.forest_base_pos(),
             in1: forest.witness_for(alice.spend_sk, alice.nk(), rho1, 25_000_000, usdc, gp1),
@@ -5049,7 +5049,7 @@ mod adaptive_negative_tests {
         let rhs_no10_b = emit_all_linear_constraints(&li_base, &mut RhsOnlySink);
         assert_ne!(
             rhs_no10_a, rhs_no10_b,
-            "C-2: h10_tilde MUST be independently constrained by q=11 even if eq_qh[10]==0 and act[10]==0!"
+            "h10_tilde MUST be independently constrained by q=11 even if eq_qh[10]==0 and act[10]==0!"
         );
         // And verify `claim_nl_m` is at TOP position index `n_halves + 1 = 2`, so tampering it rejects!
         let gkr_cnt = gkr_kb4_count(n_halves, sw_p.b_col);
@@ -5067,10 +5067,10 @@ mod adaptive_negative_tests {
         let _ = rhs0;
     }
 
-    /// **C-4 Negative Test:**
+    /// **Duplicate-Note Negative Test:**
     /// Both `prove_mode3_permission` and `verify_mode3_permission` MUST reject duplicate note reuse (`nf1 == nf2`)!
     #[test]
-    fn test_mode3_2in_duplicate_note_c4_rejected() {
+    fn test_mode3_2in_duplicate_note_rejected() {
         let alice = AudrenIdentity::from_seed([0x31u8; 32]);
         let usdc = asset_id_from_mint(HostSha256, &[0xCCu8; 32]);
         let mut forest = RedundantForestClient::new();

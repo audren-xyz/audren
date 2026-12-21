@@ -12,6 +12,42 @@
     "seed_hex": "0b2e0053cebf8f22411b651f540267f019364102ee47bdc5e3c62e1e26f9bfc4"
   },
   "card_max_taps": 1024,
+  "card_signing_rand16": {
+    "swap": {
+      "bound_payer": "Bp3BbhbyBNoTt3LgewDgCf2ckx5pHoUyPxdEMC6KHgyL",
+      "bound_payer_hex": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+      "card_id_hex": "4d69071396306a988c3ff1adc7e882a67168a00abcde396b2ab9443b8eaf0c15",
+      "card_pda_hex": "e731538bf54f936321e4f68711868e81d2f196fe84e596497ae214e67b994a7e",
+      "card_seed_hex": "5e2a51d12c92fd8a0a4af87cb258984725b2d80fc807da21e5ef0b0f444daa85",
+      "dst_ata": "7VEGSRoKLHnxxFLCjpLsaddo8ncwBjYVdqyEcsDyUNL6",
+      "dst_ata_hex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f",
+      "expiry_slot": "578437695752307201",
+      "flags": "9",
+      "leaf_idx": "770",
+      "max_in": "14627333968688430831",
+      "min_out": "1095216660481",
+      "rand16_hex": "acfbb55bc04a307463438db09f569539",
+      "router_accs_hash_hex": "e0e1e2e3e4e5e6e7e8e9eaebecedeeeff0f1f2f3f4f5f6f7f8f9fafbfcfdfeff",
+      "router_ix_hash_hex": "c0c1c2c3c4c5c6c7c8c9cacbcccdcecfd0d1d2d3d4d5d6d7d8d9dadbdcdddedf",
+      "router_prog": "9edj24heFqJDR9LShNnGteLCwsMNjmWjWuJEV2f9P2ei",
+      "router_prog_hex": "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f"
+    },
+    "tap": {
+      "amount": "1234605616436508552",
+      "card_id_hex": "4d69071396306a988c3ff1adc7e882a67168a00abcde396b2ab9443b8eaf0c15",
+      "card_pda_hex": "e731538bf54f936321e4f68711868e81d2f196fe84e596497ae214e67b994a7e",
+      "card_seed_hex": "5e2a51d12c92fd8a0a4af87cb258984725b2d80fc807da21e5ef0b0f444daa85",
+      "expiry_slot": "72623859790382856",
+      "fee": "4294967298",
+      "flags": "5",
+      "leaf_idx": "513",
+      "rand16_hex": "7d19a010bcc5c14ab9121f6431f7d0e7",
+      "recipient": "25iczLYW2S2qo1KbqvFNJbtmc5nqJectwCejxTe3hiXY",
+      "recipient_hex": "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",
+      "relayer": "5KporntzQkHiVMKxnFuUGcwPKhtVdhaFkneEkhnoZi1U",
+      "relayer_hex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+    }
+  },
   "epoch_capacity": 889192448,
   "forest_imt_and_proof": {
     "forest_snapshot_hash_hex": "f45c6d8217f75be1ba3ba54ac1f284f5e00f5021df91a4ba6e72156dc4f28f01",

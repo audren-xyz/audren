@@ -13,7 +13,9 @@ use audren_client::disclosure::{
 use audren_client::ix::{compute_spend_ctx, encode_defi_rec_bundle, hash_defi_rec_bundle};
 use audren_client::pda;
 use audren_client::trees::compute_forest_snapshot_hash;
-use audren_client::AudrenWallet;
+use audren_client::{
+    derive_card_swap_rand16, derive_card_tap_rand16, sign_card_swap, sign_card_tap, AudrenWallet,
+};
 use audren_core::{
     ASSET_SPL_TOKEN, CARD_MAX_TAPS, DEFAULT_PROGRAM_ID, EPOCH_CAPACITY, IMT_DEPTH, INV_REF_LEN,
     MERKLE_DEPTH_4ARY, PROTOCOL_VERSION, SPEND_FLAG_HAS_CHG, SUITE_1IN_UNION, WSOL_MINT,
@@ -54,6 +56,60 @@ fn asset_hex(a: [Kb; 2]) -> String {
     out[0..4].copy_from_slice(&a[0].0.to_le_bytes());
     out[4..8].copy_from_slice(&a[1].0.to_le_bytes());
     hex_enc(&out)
+}
+
+/// Inputs of one `card_signing_rand16.tap` vector (everything except the card's own secrets).
+struct Rand16TapVector {
+    leaf_idx: u16,
+    expiry_slot: u64,
+    recipient: [u8; 32],
+    relayer: [u8; 32],
+    amount: u64,
+    fee: u64,
+    flags: u8,
+}
+
+impl Rand16TapVector {
+    fn derive(&self, card_seed: &[u8; 32], card_id: &[u8; 32], card_pda: &[u8; 32]) -> [u8; 16] {
+        derive_card_tap_rand16(
+            card_seed, card_id, card_pda, self.leaf_idx, self.expiry_slot, &self.recipient, &self.relayer,
+            self.amount, self.fee, self.flags,
+        )
+    }
+}
+
+/// Inputs of one `card_signing_rand16.swap` vector.
+struct Rand16SwapVector {
+    leaf_idx: u16,
+    expiry_slot: u64,
+    dst_ata: [u8; 32],
+    router_prog: [u8; 32],
+    bound_payer: [u8; 32],
+    max_in: u64,
+    min_out: u64,
+    flags: u8,
+    router_ix_hash: [u8; 32],
+    router_accs_hash: [u8; 32],
+}
+
+impl Rand16SwapVector {
+    fn derive(&self, card_seed: &[u8; 32], card_id: &[u8; 32], card_pda: &[u8; 32]) -> [u8; 16] {
+        derive_card_swap_rand16(
+            card_seed, card_id, card_pda, self.leaf_idx, self.expiry_slot, &self.dst_ata, &self.router_prog,
+            &self.bound_payer, self.max_in, self.min_out, self.flags, &self.router_ix_hash, &self.router_accs_hash,
+        )
+    }
+}
+
+fn hex32(v: &Value, key: &str) -> [u8; 32] {
+    hex_dec(v[key].as_str().unwrap()).try_into().unwrap()
+}
+
+fn dec<T: std::str::FromStr>(v: &Value, key: &str) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    v[key].as_str().unwrap().parse().unwrap()
 }
 
 fn build_canonical_vectors() -> Value {
@@ -177,6 +233,61 @@ fn build_canonical_vectors() -> Value {
         0, &r_ix_h, &r_acc_h, &swap_pf,
     )
     .unwrap();
+    // 6b. Deterministic card signing randomness (`derive_card_tap_rand16` / `derive_card_swap_rand16`).
+    //     Every field has its own byte pattern, `leaf_idx` is not byte-symmetric and every 64-bit
+    //     value exceeds 2^32, so a field-order or endianness mistake in any language changes the result.
+    let seq32 = |start: u8| -> [u8; 32] { core::array::from_fn(|i| start + i as u8) };
+    let r16_tap = Rand16TapVector {
+        leaf_idx: 513,
+        expiry_slot: 0x0102_0304_0506_0708,
+        recipient: seq32(0x10),
+        relayer: seq32(0x40),
+        amount: 0x1122_3344_5566_7788,
+        fee: 0x0000_0001_0000_0002,
+        flags: 5,
+    };
+    let r16_swap = Rand16SwapVector {
+        leaf_idx: 770,
+        expiry_slot: 0x0807_0605_0403_0201,
+        dst_ata: seq32(0x60),
+        router_prog: seq32(0x80),
+        bound_payer: seq32(0xA0),
+        max_in: 0xCAFE_BABE_DEAD_BEEF,
+        min_out: 0x0000_00FF_0000_0001,
+        flags: 9,
+        router_ix_hash: seq32(0xC0),
+        router_accs_hash: seq32(0xE0),
+    };
+    let tap_rand16 = r16_tap.derive(&card.card_seed, &card.card_id, card_addr.as_array());
+    let swap_rand16 = r16_swap.derive(&card.card_seed, &card.card_id, card_addr.as_array());
+    // The signers use exactly this randomness: it is the first 16 bytes of the 896 B proof.
+    let mut tap_card = alice.derive_spending_card(0, ASSET_SPL_TOKEN, &WSOL_MINT, reclaim_dest.as_array(), 200, r16_tap.leaf_idx);
+    let det_tap = sign_card_tap(
+        &mut tap_card, card_addr.as_array(), r16_tap.leaf_idx, &r16_tap.recipient, &r16_tap.relayer,
+        r16_tap.amount, r16_tap.fee, r16_tap.flags, r16_tap.expiry_slot, |_| Ok::<_, ()>(()),
+    )
+    .unwrap();
+    assert_eq!(det_tap[..16], tap_rand16);
+    verify_card_sig(
+        HostSha256, &card.card_id, card_addr.as_array(), &card.root, r16_tap.leaf_idx, r16_tap.expiry_slot,
+        &r16_tap.recipient, &r16_tap.relayer, r16_tap.amount, r16_tap.fee, r16_tap.flags, &det_tap,
+    )
+    .unwrap();
+    let det_swap = sign_card_swap(
+        &mut tap_card, card_addr.as_array(), r16_swap.leaf_idx, &r16_swap.dst_ata, &r16_swap.router_prog,
+        &r16_swap.bound_payer, r16_swap.max_in, r16_swap.min_out, r16_swap.flags, r16_swap.expiry_slot,
+        &r16_swap.router_ix_hash, &r16_swap.router_accs_hash, |_| Ok::<_, ()>(()),
+    )
+    .unwrap();
+    assert_eq!(det_swap[..16], swap_rand16);
+    verify_card_swap_sig(
+        HostSha256, &card.card_id, card_addr.as_array(), &card.root, r16_swap.leaf_idx, r16_swap.expiry_slot,
+        &r16_swap.dst_ata, &r16_swap.router_prog, &r16_swap.bound_payer, r16_swap.max_in, r16_swap.min_out,
+        r16_swap.flags, &r16_swap.router_ix_hash, &r16_swap.router_accs_hash, &det_swap,
+    )
+    .unwrap();
+    let b58 = |k: &[u8; 32]| Address::new_from_array(*k).to_string();
+
     let reclaim_sig = card.sign_reclaim(HostSha256, card_addr.as_array(), reclaim_dest.as_array());
     verify_card_reclaim_sig(
         HostSha256, &card.card_id, card_addr.as_array(), &card.recovery_root, reclaim_dest.as_array(), &reclaim_sig,
@@ -397,6 +508,42 @@ fn build_canonical_vectors() -> Value {
             "owner_pk_hex": hex_enc(&digest_to_bytes(&bearer_pk)),
             "rho_hex": hex_enc(&digest_to_bytes(&bearer_rho))
         },
+        "card_signing_rand16": {
+            "tap": {
+                "card_seed_hex": hex_enc(&card.card_seed),
+                "card_id_hex": hex_enc(&card.card_id),
+                "card_pda_hex": hex_enc(card_addr.as_array()),
+                "leaf_idx": r16_tap.leaf_idx.to_string(),
+                "expiry_slot": r16_tap.expiry_slot.to_string(),
+                "recipient_hex": hex_enc(&r16_tap.recipient),
+                "recipient": b58(&r16_tap.recipient),
+                "relayer_hex": hex_enc(&r16_tap.relayer),
+                "relayer": b58(&r16_tap.relayer),
+                "amount": r16_tap.amount.to_string(),
+                "fee": r16_tap.fee.to_string(),
+                "flags": r16_tap.flags.to_string(),
+                "rand16_hex": hex_enc(&tap_rand16)
+            },
+            "swap": {
+                "card_seed_hex": hex_enc(&card.card_seed),
+                "card_id_hex": hex_enc(&card.card_id),
+                "card_pda_hex": hex_enc(card_addr.as_array()),
+                "leaf_idx": r16_swap.leaf_idx.to_string(),
+                "expiry_slot": r16_swap.expiry_slot.to_string(),
+                "dst_ata_hex": hex_enc(&r16_swap.dst_ata),
+                "dst_ata": b58(&r16_swap.dst_ata),
+                "router_prog_hex": hex_enc(&r16_swap.router_prog),
+                "router_prog": b58(&r16_swap.router_prog),
+                "bound_payer_hex": hex_enc(&r16_swap.bound_payer),
+                "bound_payer": b58(&r16_swap.bound_payer),
+                "max_in": r16_swap.max_in.to_string(),
+                "min_out": r16_swap.min_out.to_string(),
+                "flags": r16_swap.flags.to_string(),
+                "router_ix_hash_hex": hex_enc(&r16_swap.router_ix_hash),
+                "router_accs_hash_hex": hex_enc(&r16_swap.router_accs_hash),
+                "rand16_hex": hex_enc(&swap_rand16)
+            }
+        },
         "spending_card": {
             "card_nonce": 0u64,
             "asset_kind": ASSET_SPL_TOKEN,
@@ -475,5 +622,44 @@ fn canonical_conformance_vectors_byte_for_byte() {
     )
     .expect("valid JSON");
     assert_eq!(existing, generated, "spec/test-vectors.json drifted from canonical Rust implementation!");
+
+    // `card_signing_rand16` is self-contained: the inputs stored in the file alone reproduce
+    // `rand16_hex`, which is what every other language asserts.
+    let tap = &existing["card_signing_rand16"]["tap"];
+    let tap_vec = Rand16TapVector {
+        leaf_idx: dec(tap, "leaf_idx"),
+        expiry_slot: dec(tap, "expiry_slot"),
+        recipient: hex32(tap, "recipient_hex"),
+        relayer: hex32(tap, "relayer_hex"),
+        amount: dec(tap, "amount"),
+        fee: dec(tap, "fee"),
+        flags: dec(tap, "flags"),
+    };
+    assert_eq!(
+        hex_enc(&tap_vec.derive(&hex32(tap, "card_seed_hex"), &hex32(tap, "card_id_hex"), &hex32(tap, "card_pda_hex"))),
+        tap["rand16_hex"].as_str().unwrap()
+    );
+    assert_eq!(bs58::decode(tap["recipient"].as_str().unwrap()).into_vec().unwrap(), tap_vec.recipient);
+    assert_eq!(bs58::decode(tap["relayer"].as_str().unwrap()).into_vec().unwrap(), tap_vec.relayer);
+    assert!(tap_vec.expiry_slot > u32::MAX as u64 && tap_vec.amount > u32::MAX as u64 && tap_vec.fee > u32::MAX as u64);
+    let swap = &existing["card_signing_rand16"]["swap"];
+    let swap_vec = Rand16SwapVector {
+        leaf_idx: dec(swap, "leaf_idx"),
+        expiry_slot: dec(swap, "expiry_slot"),
+        dst_ata: hex32(swap, "dst_ata_hex"),
+        router_prog: hex32(swap, "router_prog_hex"),
+        bound_payer: hex32(swap, "bound_payer_hex"),
+        max_in: dec(swap, "max_in"),
+        min_out: dec(swap, "min_out"),
+        flags: dec(swap, "flags"),
+        router_ix_hash: hex32(swap, "router_ix_hash_hex"),
+        router_accs_hash: hex32(swap, "router_accs_hash_hex"),
+    };
+    assert_eq!(
+        hex_enc(&swap_vec.derive(&hex32(swap, "card_seed_hex"), &hex32(swap, "card_id_hex"), &hex32(swap, "card_pda_hex"))),
+        swap["rand16_hex"].as_str().unwrap()
+    );
+    assert!(swap_vec.expiry_slot > u32::MAX as u64 && swap_vec.max_in > u32::MAX as u64 && swap_vec.min_out > u32::MAX as u64);
+    assert_ne!(tap["rand16_hex"], swap["rand16_hex"]);
     assert_eq!(hex_dec(existing["spending_card"]["reclaim_sig_576_hex"].as_str().unwrap()).len(), 576);
 }

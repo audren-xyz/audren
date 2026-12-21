@@ -2060,7 +2060,7 @@
     {
       "name": "AssetVault",
       "docs": [
-        "Per-asset custody metadata, optional dual-cap VaultGuard (net outflow cap + 4x hard gross ceiling), per-asset TVL cap, and optional deposit attester."
+        "Per-asset custody metadata, optional VaultGuard (single-transaction cap + net outflow cap per window), per-asset TVL cap, and optional deposit attester."
       ],
       "type": {
         "kind": "struct",

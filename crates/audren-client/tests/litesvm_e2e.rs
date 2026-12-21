@@ -6,9 +6,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use audren_client::disclosure::{
-    compute_permission_challenge, generate_mode3_threshold_proof, verify_mode3_threshold_proof,
-    ImtShardSnapshot, PaymentReceipt, PermissionProofVerifier, PermissionSnapshot,
+    compute_permission_challenge, generate_mode3_threshold_proof, permission_verifier_id,
+    verify_mode3_threshold_proof, GrantExpectations, ImtShardSnapshot, Mode3Expectations,
+    Mode3Reject, PaymentReceipt, PermissionProofVerifier, PermissionReject, PermissionSnapshot,
     ProofPermissionGrant, ProofPermissionRequest, SelectiveDisclosureBundle, SnapshotKind,
+    DEFAULT_PERMISSION_SCOPE_ID,
 };
 use audren_client::ix::{
     compute_defi_ctx, compute_defi_ctx_with_expiry, compute_spend_ctx,
@@ -24,8 +26,8 @@ use audren_client::ix::{
 };
 use audren_client::pda;
 use audren_client::trees::{
-    AudrenLedgerState, ParsedCardState, ParsedCheckpointRing, ParsedImtShard, ParsedMaspPool,
-    ParsedPoolConfig,
+    verify_leaf_pages, AudrenLedgerState, LedgerError, ParsedCardState, ParsedCheckpointRing,
+    ParsedImtShard, ParsedMaspPool, ParsedPoolConfig, SnapshotFloors,
 };
 use audren_client::{scan_incoming_with_ivk, AudrenWallet, NoteRecoverySource};
 use audren_core::{
@@ -272,7 +274,7 @@ fn upload_proof_chunks(
     max_chunk: usize,
     max_inline: usize,
 ) -> (Option<Address>, Vec<u8>) {
-    let (chunks, tail) = plan_proof_chunks(proof, max_chunk, max_inline);
+    let (chunks, tail) = plan_proof_chunks(proof, max_chunk, max_inline).unwrap();
     if chunks.is_empty() {
         return (None, tail);
     }
@@ -1619,7 +1621,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let ct_slices: Vec<Option<&[u8]>> = ct_raws.iter().map(|o| o.as_deref()).collect();
 
     let mut ledger = AudrenLedgerState::from_gma_verified(
-        &pool_raw, &cfg_raw, &leaf_slices, &memo_slices, &ct_slices,
+        epoch, &pool_raw, &cfg_raw, &leaf_slices, &memo_slices, &ct_slices, SnapshotFloors::default(),
     )
     .expect("100% bit-exact zero-indexer RedundantForest gMA sync!");
 
@@ -1645,6 +1647,107 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
         assert_eq!(rebuilt_imt.shards[s].root(), imt.shards[s].root());
     }
 
+    // T10b: the same real accounts, as a hostile or lagging RPC endpoint would present them, fail closed.
+    {
+        let sync = |cfg: &[u8], memos: &[Option<&[u8]>], cts: &[Option<&[u8]>], floors: SnapshotFloors| {
+            AudrenLedgerState::from_gma_verified(epoch, &pool_raw, cfg, &leaf_slices, memos, cts, floors)
+        };
+        // The same accounts answered to a read of another epoch are not that epoch's ledger.
+        assert!(matches!(
+            AudrenLedgerState::from_gma_verified(epoch + 1, &pool_raw, &cfg_raw, &leaf_slices, &memo_slices, &ct_slices, SnapshotFloors::default()).err(),
+            Some(LedgerError::Malformed(_))
+        ));
+        assert!(matches!(
+            verify_leaf_pages(epoch + 1, &pool_raw, &leaf_slices, SnapshotFloors::default()).err(),
+            Some(LedgerError::Malformed(_))
+        ));
+        // The floors a wallet persists after this read are the four counters of the snapshot.
+        let at_tip = ledger.floors();
+        assert_eq!(
+            at_tip,
+            SnapshotFloors {
+                epoch,
+                min_next_seq: parsed_pool.next_seq,
+                min_nf_count: parsed_pool.nf_count,
+                min_active_memo_page: parsed_cfg.active_memo_page,
+                min_active_ct_page: parsed_cfg.active_ct_page,
+            }
+        );
+        assert!(sync(&cfg_raw, &memo_slices, &ct_slices, at_tip).is_ok(), "snapshot exactly at the persisted floors");
+        // Rollback: the wallet already accepted a newer pool or config than the one served now.
+        for behind in [
+            SnapshotFloors { min_next_seq: parsed_pool.next_seq + 1, ..at_tip },
+            SnapshotFloors { min_nf_count: parsed_pool.nf_count + 1, ..at_tip },
+            SnapshotFloors { min_active_memo_page: parsed_cfg.active_memo_page + 1, ..at_tip },
+            SnapshotFloors { min_active_ct_page: parsed_cfg.active_ct_page + 1, ..at_tip },
+        ] {
+            assert!(
+                matches!(sync(&cfg_raw, &memo_slices, &ct_slices, behind).err(), Some(LedgerError::StaleBelowFloor(_))),
+                "{behind:?}"
+            );
+            // The same counters recorded for another epoch say nothing about this one.
+            assert!(sync(&cfg_raw, &memo_slices, &ct_slices, SnapshotFloors { epoch: epoch + 1, ..behind }).is_ok());
+        }
+        // Withheld tail: fewer memo / mail pages than `active_*_page + 1`.
+        assert!(matches!(
+            sync(&cfg_raw, &memo_slices[..memo_slices.len() - 1], &ct_slices, SnapshotFloors::default()).err(),
+            Some(LedgerError::Malformed(_))
+        ));
+        assert!(matches!(
+            sync(&cfg_raw, &memo_slices, &ct_slices[..ct_slices.len() - 1], SnapshotFloors::default()).err(),
+            Some(LedgerError::Malformed(_))
+        ));
+        // A doctored PoolConfig that claims one more active page turns today's partially filled
+        // last page into a "historical" one, which must then be full.
+        let mut cfg_ahead = cfg_raw.clone();
+        cfg_ahead[160..164].copy_from_slice(&(parsed_cfg.active_memo_page + 1).to_le_bytes());
+        let mut memos_ahead = memo_slices.clone();
+        memos_ahead.push(None);
+        if memo_slices.last().is_some_and(|p| p.is_some()) {
+            assert!(matches!(
+                sync(&cfg_ahead, &memos_ahead, &ct_slices, SnapshotFloors::default()).err(),
+                Some(LedgerError::InconsistentSnapshot(_))
+            ));
+        }
+        // A memo entry pointing past the pool snapshot (pages newer than the pool, or rewritten).
+        let (hit_idx, hit_page) = memo_raws
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| p.as_ref().filter(|d| u16::from_le_bytes([d[16], d[17]]) > 0).map(|d| (i, d.clone())))
+            .expect("at least one populated CompactMemoPage");
+        let mut beyond = hit_page;
+        beyond[64 + 1..64 + 5].copy_from_slice(&parsed_pool.next_seq.to_le_bytes());
+        let mut memos_beyond = memo_slices.clone();
+        memos_beyond[hit_idx] = Some(beyond.as_slice());
+        assert!(matches!(
+            sync(&cfg_raw, &memos_beyond, &ct_slices, SnapshotFloors::default()).err(),
+            Some(LedgerError::InconsistentSnapshot(_))
+        ));
+
+        // Nullifiers: hiding the ImtShard account of a shard that holds a spend is an error, with or
+        // without a substituted nullifier in the page.
+        let victim = *spent_nfs.iter().next().expect("at least one spend");
+        let without_victim_shard: Vec<(u8, &[u8])> = shard_slices.iter().copied().filter(|(s, _)| *s != victim[0]).collect();
+        assert!(without_victim_shard.len() < shard_slices.len(), "the victim's shard account exists on-chain");
+        assert_eq!(
+            ledger.clone().reconstruct_imt_from_nf_pages(&nf_slices, &without_victim_shard).err(),
+            Some(LedgerError::InconsistentSnapshot("missing ImtShard account for a shard that holds nullifiers"))
+        );
+        assert!(ledger.clone().reconstruct_imt_from_nf_pages(&nf_slices, &[]).is_err());
+        let mut forged_nf_pages = nf_raws.clone();
+        let (page_i, slot_i) = (0..nf_raws.len())
+            .flat_map(|p| (0..256usize).map(move |s| (p, s)))
+            .find(|&(p, s)| nf_raws[p][64 + s * 32..64 + (s + 1) * 32] == victim)
+            .expect("victim nullifier is in a NullifierPage");
+        let forged = sha256_slices(&[b"forged-nullifier"]);
+        forged_nf_pages[page_i][64 + slot_i * 32..64 + (slot_i + 1) * 32].copy_from_slice(&forged);
+        let forged_slices: Vec<&[u8]> = forged_nf_pages.iter().map(|v| v.as_slice()).collect();
+        assert!(ledger.clone().reconstruct_imt_from_nf_pages(&forged_slices, &shard_slices).is_err());
+        let hidden: Vec<(u8, &[u8])> =
+            shard_slices.iter().copied().filter(|(s, _)| *s != victim[0] && *s != forged[0]).collect();
+        assert!(ledger.clone().reconstruct_imt_from_nf_pages(&forged_slices, &hidden).is_err());
+    }
+
     let (alice_notes, _) = alice.recover_all_from_gma(&ledger, Some(&rebuilt_spent), 16);
     let (bob_notes, bob_chans) = bob.recover_all_from_gma(&ledger, Some(&rebuilt_spent), 16);
     assert_eq!(bob_chans.len(), 1, "Bob cold-recovered Alice->Bob ContactChannel");
@@ -1659,12 +1762,33 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     // Verify Watch-Only FullViewingKey (`audfvk1...`, ZERO `spend_sk`!) recovers EXACT unspent balance INCLUDING DeFi outputs/refunds!
     let bob_fvk_str = bob.fvk_bech32();
     let bob_view = audren_client::ReadOnlyViewKey::from_bech32(&bob_fvk_str).unwrap();
-    let (bob_view_unspent, _) = bob_view.scan_unspent_from_gma(&ledger, Some(&rebuilt_spent), 16);
+    let bob_view_scan = bob_view.scan_unspent_from_gma(&ledger, &rebuilt_spent, 16);
+    // The watch-only balance is exactly the cold wallet's commitment-authenticated non-DeFi notes.
+    let bob_cold_non_defi: Vec<_> = bob_notes
+        .iter()
+        .filter(|n| !matches!(n.source, NoteRecoverySource::DefiOutput | NoteRecoverySource::DefiRefund))
+        .cloned()
+        .collect();
+    assert!(bob_view_scan.notes.iter().all(|n| n.commitment_authenticated));
     assert_eq!(
-        AudrenWallet::balances_by_asset(&bob_view_unspent),
-        AudrenWallet::balances_by_asset(&bob_notes),
-        "Watch-only FullViewingKey exact balance matches full cold wallet INCLUDING DeFi!"
+        AudrenWallet::balances_by_asset(&bob_view_scan.notes),
+        AudrenWallet::balances_by_asset(&bob_cold_non_defi),
+        "Watch-only balance equals the cold wallet's authenticated non-DeFi notes"
     );
+    // Ephemeral DeFi notes reach a viewing key only as unauthenticated hints, never as balance;
+    // here they coincide position-for-position and amount-for-amount with what the cold key authenticates.
+    let mut view_defi: Vec<(u32, u64)> =
+        bob_view_scan.unauthenticated_defi_notes.iter().map(|n| (n.global_pos, n.amount)).collect();
+    let mut cold_defi: Vec<(u32, u64)> = bob_notes
+        .iter()
+        .filter(|n| matches!(n.source, NoteRecoverySource::DefiOutput | NoteRecoverySource::DefiRefund))
+        .map(|n| (n.global_pos, n.amount))
+        .collect();
+    view_defi.sort_unstable();
+    cold_defi.sort_unstable();
+    assert_eq!(view_defi, cold_defi);
+    assert!(bob_view_scan.unauthenticated_defi_notes.iter().all(|n| !n.commitment_authenticated));
+    assert!(AudrenWallet::balances_by_asset(&bob_view_scan.unauthenticated_defi_notes).is_empty());
     // Verify Merchant IncomingViewingKey (`audivk1...`, ZERO `nk`!) recovers incoming X-Wing + ContactChannel WITH 88-bit `inv_ref`!
     let bob_ivk = audren_client::decode_ivk_bech32(&bob.ivk_bech32()).unwrap();
     let (bob_ivk_in, _) = scan_incoming_with_ivk(&bob_ivk, &ledger, 16);
@@ -1673,7 +1797,7 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
 
     // Verify Mode 1 PaymentReceipt & Mode 3 2-in Zero-Conjecture (`SUITE_2IN_UNION`) Proof Permission against live synced ledger!
     let rcpt = PaymentReceipt::build_with_ref(epoch, gp_bob1, &bob.owner_pk(), &bob_rho1, 40_000_000, *usdc_mint.as_array(), inv_ref_xw);
-    assert!(rcpt.verify(Some(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize]))));
+    assert!(rcpt.verify_on_chain(&digest_to_bytes(&ledger.leaves[gp_bob1 as usize])));
     let bob_defi_notes: Vec<_> = bob_notes.iter().filter(|n| n.source == NoteRecoverySource::DefiOutput).collect();
     assert_eq!(bob_defi_notes.len(), 2, "Bob recovered BOTH 0x05 and 0x0E ephemeral T22 outputs!");
     let dn0 = bob_defi_notes[0];
@@ -1708,16 +1832,51 @@ fn litesvm_full_protocol_e2e_redteam_and_cold_recovery() {
     let vid = sha256_slices(&[b"verifier|", grant.recipient.as_bytes()]);
     let m3_pf = generate_mode3_threshold_proof(
         pid.as_array(), epoch, &ledger.forest.forest_roots(), &ledger.forest.forest_base_pos(),
-        &imt, win0, Some(win1), grant.min_amount, 10_000, &vid, 1, ch, [0x77; 32],
+        &imt, win0, Some(win1), grant.min_amount, 1_200, &vid, DEFAULT_PERMISSION_SCOPE_ID, ch, [0x77; 32],
     )
     .expect("2-in Mode 3 permission over 2 ephemeral DeFi T22 outputs");
+    assert_eq!(vid, permission_verifier_id(&grant.recipient));
+    // The relying party states its own terms, accepts the grant against them, and issues the request.
+    let desk_terms = GrantExpectations {
+        program_id: *pid.as_array(),
+        purpose: Some("Institutional T22 threshold".into()),
+        ..GrantExpectations::new(*t22_mint.as_array(), 35_000_000, "desk.example")
+    };
     let mut pv = PermissionProofVerifier::new();
-    pv.verify_presentation(
-        &grant, &req, &m3_pf, &ledger.forest.forest_roots(), &ledger.forest.forest_base_pos(),
-        "desk.example", Some("Institutional T22 threshold"), 1_766_000_010, &m3_snap,
-    )
-    .expect("2-in Mode 3 permission verified!");
-    assert!(verify_mode3_threshold_proof(&m3_pf, &ledger.forest.forest_roots(), &ledger.forest.forest_base_pos(), &m3_snap, 500));
+    assert_eq!(
+        pv.register_grant(grant.clone(), &GrantExpectations { min_amount: 35_000_001, ..desk_terms.clone() }),
+        Err(PermissionReject::MinAmountMismatch)
+    );
+    pv.register_grant(grant.clone(), &desk_terms).expect("grant meets the relying party's terms");
+    let present = |pv: &mut PermissionProofVerifier| {
+        pv.verify_presentation(
+            &req, &m3_pf, &ledger.forest.forest_roots(), &ledger.forest.forest_base_pos(),
+            DEFAULT_PERMISSION_SCOPE_ID, 1_766_000_010, 510, &m3_snap,
+        )
+    };
+    assert_eq!(present(&mut pv), Err(PermissionReject::UnissuedRequest));
+    pv.register_issued_request(&req).unwrap();
+    present(&mut pv).expect("2-in Mode 3 permission verified!");
+    assert_eq!(present(&mut pv), Err(PermissionReject::AlreadyUsed));
+    let m3_expected = Mode3Expectations {
+        program_id: *pid.as_array(), epoch, asset_id: t22_asset, min_threshold: grant.min_amount,
+        verifier_id: vid, scope_id: DEFAULT_PERMISSION_SCOPE_ID, challenge: ch,
+        current_slot: 510, max_expires_at_slot: 510 + 1_500,
+    };
+    // The pool's on-chain account alone yields the verifier's forest inputs.
+    assert_eq!(parsed_pool.roots, ledger.forest.forest_roots());
+    assert_eq!(parsed_pool.forest_base_pos(), ledger.forest.forest_base_pos());
+    assert_eq!(
+        verify_mode3_threshold_proof(&m3_pf, &m3_expected, &parsed_pool.roots, &parsed_pool.forest_base_pos(), &m3_snap),
+        Ok(())
+    );
+    assert_eq!(
+        verify_mode3_threshold_proof(
+            &m3_pf, &Mode3Expectations { verifier_id: permission_verifier_id("rival.example"), ..m3_expected.clone() },
+            &parsed_pool.roots, &parsed_pool.forest_base_pos(), &m3_snap,
+        ),
+        Err(Mode3Reject::VerifierMismatch)
+    );
     println!("[T10] 100% Zero-Indexer Cold Seed Recovery ({} leaves) + Mode 1/2/3 Verified!", ledger.leaves.len());
 }
 
@@ -2297,14 +2456,14 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     assert_ne!(dc0, dc1);
 
     // 4. Deterministic Seed-Recoverable Sender Bearer Claim Links (`derive_sender_bearer_seed` + `scan_sender_bearer_links`, cluster/epoch isolated)
-    let (_l0, s0, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 0, &[0u8; 32]);
-    let (_l1, s1, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 1, &[0u8; 32]);
-    let s0_mainnet = alice.derive_sender_bearer_seed(pid.as_array(), "mainnet-beta", epoch, 0);
-    let s0_ep1 = alice.derive_sender_bearer_seed(pid.as_array(), "localnet", epoch + 1, 0);
+    let (_l0, s0, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 0, &[0u8; 32]).unwrap();
+    let (_l1, s1, _, _) = alice.create_sender_bearer_link(pid.as_array(), "localnet", epoch, 1, &[0u8; 32]).unwrap();
+    let s0_mainnet = alice.derive_sender_bearer_seed(pid.as_array(), "mainnet-beta", epoch, 0).unwrap();
+    let s0_ep1 = alice.derive_sender_bearer_seed(pid.as_array(), "localnet", epoch + 1, 0).unwrap();
     assert_ne!(s0, s0_mainnet, "Cluster separation MUST prevent cross-cluster bearer key reuse");
     assert_ne!(s0, s0_ep1, "Epoch separation MUST prevent cross-epoch bearer key reuse");
-    let b0_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &s0]));
-    let b1_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &s1]));
+    let b0_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &*s0]));
+    let b1_wallet = AudrenWallet::from_seed(sha256_slices(&[b"AUDR-BEARER-ID|", &*s1]));
     let (b0_rho, b0_cm, b0_vt, b0_sb) = b0_wallet.seal_self_backup(200_000_000, sol_asset, [40; 12]).unwrap();
     let (b1_rho, b1_cm, b1_vt, b1_sb) = b1_wallet.seal_self_backup(300_000_000, sol_asset, [41; 12]).unwrap();
 
@@ -2365,10 +2524,11 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
     let mp0_data = svm.get_account(&pda::memo_page_pda(&pid, epoch, 0).0).unwrap().data;
     let cp0_data = svm.get_account(&pda::ct_page_pda(&pid, epoch, 0).0).unwrap().data;
     let ledger = AudrenLedgerState::from_gma_verified(
-        &pool_data, &cfg_data, &[lp0_data.as_slice()], &[Some(mp0_data.as_slice())], &[Some(cp0_data.as_slice())],
+        epoch, &pool_data, &cfg_data, &[lp0_data.as_slice()], &[Some(mp0_data.as_slice())], &[Some(cp0_data.as_slice())],
+        SnapshotFloors::default(),
     ).expect("Verified gMA ledger");
 
-    let scanned = alice.scan_sender_bearer_links(&ledger, pid.as_array(), "localnet", Some(&spent_nfs), 0, 32, 5);
+    let scanned = alice.scan_sender_bearer_links(&ledger, pid.as_array(), "localnet", &spent_nfs, 0, 32, 5).unwrap();
     assert!(!scanned.truncated);
     assert_eq!(scanned.next_unused_index, 2);
     let discovered = scanned.links;
@@ -2392,34 +2552,1170 @@ fn litesvm_valid_until_t22_groups_sender_bearer_and_disclosure_bundle() {
         epoch, gp_b1, &b1_wallet.owner_pk(), &b1_rho, 300_000_000, [0u8; 32], *b"INV-SOL-003",
     );
     let bundle = SelectiveDisclosureBundle::new("Q4 Vendor Audit", vec![rcpt_grp.clone(), rcpt_merged.clone(), rcpt_b1.clone()], 1_766_000_000_000).unwrap();
-    let v_ok = bundle.verify(Some(ledger.epoch), Some(&ledger.leaves));
+    let v_ok = bundle.verify_on_chain(ledger.epoch, &ledger.leaves);
     assert!(v_ok.ok, "Multi-TX SelectiveDisclosureBundle verified against live LeafPages: {:?}", v_ok.reason);
     assert_eq!(v_ok.verified_count, 3);
     assert_eq!(v_ok.totals_by_mint.get(&[0u8; 32]).copied(), Some(2_300_000_000));
     assert_eq!(v_ok.totals_by_mint.get(t22_group_mint.as_array()).copied(), Some(25_000_000));
 
-    let v_no_ep = bundle.verify(None, Some(&ledger.leaves));
-    assert!(!v_no_ep.ok, "on_chain_leaves with ledger_epoch=None MUST fail closed");
+    assert!(!bundle.verify_on_chain(ledger.epoch + 1, &ledger.leaves).ok, "ledger of another epoch MUST fail closed");
+    assert!(bundle.check_preimage_consistency().is_ok());
 
     let mut cloned_ep = rcpt_merged.clone();
     cloned_ep.epoch = epoch + 1;
     let clone_bundle = SelectiveDisclosureBundle::new("Clone Attack", vec![rcpt_merged.clone(), cloned_ep], 1_766_000_000_000).unwrap();
-    let v_clone = clone_bundle.verify(None, None);
-    assert!(!v_clone.ok && v_clone.failed_index == Some(1), "Cloned commitment across distinct epochs MUST fail closed");
+    let v_clone = clone_bundle.check_preimage_consistency().unwrap_err();
+    assert_eq!(v_clone.failed_index, Some(1), "Cloned commitment across distinct epochs MUST fail closed");
+    assert!(!clone_bundle.verify_on_chain(ledger.epoch, &ledger.leaves).ok);
 
     let dup_bundle = SelectiveDisclosureBundle::new("Dup Attack", vec![rcpt_merged.clone(), rcpt_merged.clone()], 1_766_000_000_000).unwrap();
-    let v_dup = dup_bundle.verify(Some(ledger.epoch), Some(&ledger.leaves));
+    let v_dup = dup_bundle.verify_on_chain(ledger.epoch, &ledger.leaves);
     assert!(!v_dup.ok);
     assert_eq!(v_dup.failed_index, Some(1));
 
     let mut bad_rcpt = rcpt_grp.clone();
     bad_rcpt.amount += 1;
     let bad_bundle = SelectiveDisclosureBundle::new("Tamper Attack", vec![bad_rcpt], 1_766_000_000_000).unwrap();
-    let v_bad = bad_bundle.verify(Some(ledger.epoch), Some(&ledger.leaves));
+    let v_bad = bad_bundle.verify_on_chain(ledger.epoch, &ledger.leaves);
     assert!(!v_bad.ok);
     assert_eq!(v_bad.failed_index, Some(0));
 
     println!(
         "[T12] valid_until_slot 0x04={cu_vus_spend} CU + 0x13/0x14 clamped expiry + T22 Group(20..23) PASS/Pausable(26) 7120 + Seed-Recoverable Bearer Scan (2 links) + Multi-TX Disclosure Bundle (3 receipts, 2 mints) PASS!"
     );
+}
+
+const MOCK_HOOK_ID: Address = Address::new_from_array([0x99u8; 32]);
+
+/// Token-2022 token account for a mint that carries the `TransferHook` extension
+/// (`TransferHookAccount`, ext_type = 15, 1-byte `transferring` flag).
+fn create_hooked_token_account(svm: &mut LiteSVM, acc_addr: Address, mint: Address, owner: Address, amount: u64) {
+    let mut base = vec![0u8; SplTokenAccount::LEN];
+    let acc = SplTokenAccount {
+        mint: mint.to_bytes().into(),
+        owner: owner.to_bytes().into(),
+        amount,
+        state: spl_token_2022_interface::state::AccountState::Initialized,
+        ..SplTokenAccount::default()
+    };
+    SplTokenAccount::pack(acc, &mut base).unwrap();
+    let mut data = vec![0u8; 171];
+    data[0..165].copy_from_slice(&base);
+    data[165] = 2; // AccountType::Account
+    data[166..168].copy_from_slice(&15u16.to_le_bytes());
+    data[168..170].copy_from_slice(&1u16.to_le_bytes());
+    svm.set_account(
+        acc_addr,
+        Account {
+            lamports: 10_000_000,
+            data,
+            owner: Address::new_from_array(TOKEN_2022_PROGRAM_ID),
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+}
+
+/// T13: the adversarial Token-2022 `TransferHook` fixture (`tests/mock-hook`) is live on real
+/// Token-2022 (its hook runs on `TransferChecked`, and its signer-escalation attack mode aborts
+/// the transfer), and Audren refuses a mint that carries a `TransferHook` on every instruction
+/// that admits a Token-2022 mint (`0x02 RegisterAssetVault`, `0x0C InitSpendingCard`), so no hook
+/// program can ever run inside an Audren vault or card transfer.
+#[test]
+fn litesvm_token2022_transfer_hook_mint_is_rejected_by_vault_and_card_registration() {
+    let (mut svm, pid, authority, guardian) = setup_env();
+    svm.add_program_from_file(MOCK_HOOK_ID, workspace_root().join("target/deploy/audren_mock_hook.so"))
+        .expect("load audren_mock_hook.so");
+    let epoch = 0u32;
+    let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
+    let sys_id = Address::new_from_array(SYSTEM_PROGRAM_ID);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_init_masp_epoch(&pid, &authority.pubkey(), epoch, 100, 10, &guardian.pubkey())],
+    )
+    .expect("InitMaspEpoch");
+
+    // --- A Token-2022 mint whose TransferHook (ext_type = 14) points at the mock-hook program. ---
+    let hooked_mint = Address::new_from_array([0xA7u8; 32]);
+    let mut hook_ext = [0u8; 64]; // authority (32, none) || hook program id (32)
+    hook_ext[32..64].copy_from_slice(MOCK_HOOK_ID.as_ref());
+    create_t22_mint_with_extensions(&mut svm, hooked_mint, 6, &[(14, &hook_ext)]);
+
+    // --- The fixture is live: real Token-2022 invokes the hook on TransferChecked. ---
+    let (extra_meta_pda, _) = Address::find_program_address(&[b"extra-account-metas", hooked_mint.as_ref()], &MOCK_HOOK_ID);
+    let (hook_state_pda, _) = Address::find_program_address(&[b"hook_state", hooked_mint.as_ref()], &MOCK_HOOK_ID);
+    let victim = Keypair::new().pubkey();
+    svm.airdrop(&victim, 5_000_000_000).unwrap();
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![Instruction::new_with_bytes(
+            MOCK_HOOK_ID,
+            &[0, 1], // TAG_INIT_META, register a second writable extra account (the escalation target)
+            vec![
+                AccountMeta::new(authority.pubkey(), true),
+                AccountMeta::new_readonly(hooked_mint, false),
+                AccountMeta::new(extra_meta_pda, false),
+                AccountMeta::new(hook_state_pda, false),
+                AccountMeta::new_readonly(sys_id, false),
+                AccountMeta::new_readonly(victim, false),
+            ],
+        )],
+    )
+    .expect("mock-hook extra-account-metas initialised");
+
+    let src = Keypair::new().pubkey();
+    let dst = Keypair::new().pubkey();
+    create_hooked_token_account(&mut svm, src, hooked_mint, authority.pubkey(), 1_000_000);
+    create_hooked_token_account(&mut svm, dst, hooked_mint, authority.pubkey(), 0);
+    let hooked_transfer = |amount: u64| {
+        let mut data = vec![12u8]; // TransferChecked
+        data.extend_from_slice(&amount.to_le_bytes());
+        data.push(6);
+        Instruction::new_with_bytes(
+            t22_id,
+            &data,
+            vec![
+                AccountMeta::new(src, false),
+                AccountMeta::new_readonly(hooked_mint, false),
+                AccountMeta::new(dst, false),
+                AccountMeta::new_readonly(authority.pubkey(), true),
+                AccountMeta::new(hook_state_pda, false),
+                AccountMeta::new(victim, false),
+                AccountMeta::new_readonly(MOCK_HOOK_ID, false),
+                AccountMeta::new_readonly(extra_meta_pda, false),
+            ],
+        )
+    };
+    let hook_calls = |svm: &LiteSVM| u64::from_le_bytes(svm.get_account(&hook_state_pda).unwrap().data[0..8].try_into().unwrap());
+    assert_eq!(hook_calls(&svm), 0);
+    send_ixs(&mut svm, &authority, &[], vec![hooked_transfer(400_000)]).expect("honest-mode hooked transfer");
+    assert_eq!(hook_calls(&svm), 1, "Token-2022 executed the mock-hook program");
+    assert_eq!(read_token_amount(&svm, &dst), 400_000);
+
+    // Attack mode: the hook tries `SystemProgram::Transfer` out of the extra account. Token-2022
+    // hands extra accounts to the hook without signer privilege, so the whole transfer aborts.
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![Instruction::new_with_bytes(MOCK_HOOK_ID, &[1, 1], vec![AccountMeta::new(hook_state_pda, false)])],
+    )
+    .expect("mock-hook attack mode armed");
+    let victim_before = svm.get_account(&victim).unwrap().lamports;
+    svm.expire_blockhash();
+    assert!(
+        send_ixs(&mut svm, &authority, &[], vec![hooked_transfer(100_000)]).is_err(),
+        "signer-escalating hook must abort the transfer"
+    );
+    assert_eq!(svm.get_account(&victim).unwrap().lamports, victim_before);
+    assert_eq!(read_token_amount(&svm, &dst), 400_000);
+    assert_eq!(hook_calls(&svm), 1, "aborted transfer left no hook side effects");
+
+    // --- Audren never admits the hooked mint. ---
+    for allow_freezable in [true, false] {
+        assert_custom_err(
+            send_ixs(
+                &mut svm,
+                &authority,
+                &[],
+                vec![ix_register_asset_vault(
+                    &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&hooked_mint), Some(&t22_id),
+                    false, allow_freezable, 1, 0, 0, 0, 0, None,
+                )],
+            ),
+            7120,
+            "0x02 RegisterAssetVault: TransferHook(14) mint rejected",
+        );
+        svm.expire_blockhash();
+    }
+    // Governance-configured vault (custom guard + TVL cap) is no way around the allowlist either.
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![ix_register_asset_vault(
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&hooked_mint), Some(&t22_id),
+                true, true, 1, 1_000_000, 1_000_000, 100, 1_000_000_000, None,
+            )],
+        ),
+        7120,
+        "0x02 RegisterAssetVault (authority custom guard): TransferHook(14) mint rejected",
+    );
+    let hooked_asset = derive_asset_id(hooked_mint.as_array());
+    assert!(svm.get_account(&pda::asset_vault_pda(&pid, epoch, hooked_asset).0).is_none_or(|a| a.data.is_empty()));
+    assert!(svm.get_account(&pda::vault_ata_pda(&pid, epoch, hooked_asset).0).is_none_or(|a| a.data.is_empty()));
+
+    // A TransferHook extension with no program configured is still the forbidden extension type.
+    let dormant_hook_mint = Address::new_from_array([0xA8u8; 32]);
+    create_t22_mint_with_extensions(&mut svm, dormant_hook_mint, 6, &[(14, &[0u8; 64])]);
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![ix_register_asset_vault(
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&dormant_hook_mint), Some(&t22_id),
+                false, true, 1, 0, 0, 0, 0, None,
+            )],
+        ),
+        7120,
+        "0x02 RegisterAssetVault: dormant TransferHook(14) rejected",
+    );
+    // Hiding the hook behind an allowlisted extension does not help.
+    let layered_mint = Address::new_from_array([0xA9u8; 32]);
+    create_t22_mint_with_extensions(&mut svm, layered_mint, 6, &[(18, &[0u8; 64]), (14, &hook_ext)]);
+    assert_custom_err(
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![ix_register_asset_vault(
+                &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&layered_mint), Some(&t22_id),
+                false, true, 1, 0, 0, 0, 0, None,
+            )],
+        ),
+        7120,
+        "0x02 RegisterAssetVault: MetadataPointer(18) + TransferHook(14) rejected",
+    );
+    // Control: the same mint shape with only the allowlisted extension registers, so 7120 above
+    // is caused by the TransferHook and nothing else.
+    let plain_mint = Address::new_from_array([0xAAu8; 32]);
+    create_t22_mint_with_extensions(&mut svm, plain_mint, 6, &[(18, &[0u8; 64])]);
+    send_ixs(
+        &mut svm,
+        &authority,
+        &[],
+        vec![ix_register_asset_vault(
+            &pid, &authority.pubkey(), epoch, ASSET_TOKEN_2022, Some(&plain_mint), Some(&t22_id),
+            false, true, 1, 0, 0, 0, 0, None,
+        )],
+    )
+    .expect("allowlisted MetadataPointer(18) mint registers");
+
+    // --- The only other instruction that admits a Token-2022 mint: 0x0C InitSpendingCard. ---
+    // Each card gets a valid, initialised reclaim token account of its own mint, so the mint's
+    // extension list is the only difference between the rejected and the accepted card.
+    let alice = AudrenWallet::from_seed([0x61u8; 32]);
+    let hooked_reclaim = Keypair::new().pubkey();
+    let plain_reclaim = Keypair::new().pubkey();
+    create_hooked_token_account(&mut svm, hooked_reclaim, hooked_mint, authority.pubkey(), 0);
+    create_token_account(&mut svm, plain_reclaim, t22_id, plain_mint, authority.pubkey(), 0, false);
+    let init_card = |mint: &Address, reclaim_dest: &Address| {
+        let card = alice.derive_spending_card(0, ASSET_TOKEN_2022, mint.as_array(), reclaim_dest.as_array(), 200, 0);
+        ix_init_spending_card(
+            &pid, &authority.pubkey(), ASSET_TOKEN_2022, true, Some(mint), Some(&t22_id),
+            &card.card_id, &card.root, &card.recovery_root, reclaim_dest, 200,
+        )
+    };
+    let (hooked_card_ix, hooked_card_pda, hooked_card_ata) = init_card(&hooked_mint, &hooked_reclaim);
+    assert_custom_err(
+        send_ixs(&mut svm, &authority, &[], vec![hooked_card_ix]),
+        7120,
+        "0x0C InitSpendingCard: TransferHook(14) mint rejected",
+    );
+    assert!(svm.get_account(&hooked_card_pda).is_none_or(|a| a.data.is_empty()));
+    assert!(svm.get_account(&hooked_card_ata).is_none_or(|a| a.data.is_empty()));
+    let (plain_card_ix, plain_card_pda, _) = init_card(&plain_mint, &plain_reclaim);
+    send_ixs(&mut svm, &authority, &[], vec![plain_card_ix]).expect("allowlisted mint card initialises");
+    assert!(matches!(
+        ParsedCardState::parse(&svm.get_account(&plain_card_pda).unwrap().data),
+        Ok(ParsedCardState::Active(_))
+    ));
+
+    println!("[T13] mock-hook live on Token-2022 (honest + attack mode) | TransferHook(14) mints rejected 7120 by 0x02 RegisterAssetVault and 0x0C InitSpendingCard");
+}
+
+// =============================================================================
+// T14 / T15 / T16: VaultGuard net-outflow window and escrow-sweep accounting
+// =============================================================================
+
+const SOL: u64 = 1_000_000_000;
+
+/// Rolling-window and TVL counters of an `AssetVault`, read straight from the on-chain account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VaultCounters {
+    win_start: u64,
+    win_out: u64,
+    win_in: u64,
+    tracked_tvl: u64,
+}
+
+fn vault_counters(svm: &LiteSVM, vault: &Address) -> VaultCounters {
+    let d = svm.get_account(vault).expect("AssetVault exists").data;
+    let u = |off: usize| u64::from_le_bytes(d[off..off + 8].try_into().unwrap());
+    VaultCounters { win_start: u(160), win_out: u(168), win_in: u(176), tracked_tvl: u(200) }
+}
+
+fn pool_next_seq(svm: &LiteSVM, pid: &Address, epoch: u32) -> u32 {
+    ParsedMaspPool::parse(&svm.get_account(&pda::masp_pool_pda(pid, epoch).0).unwrap().data).unwrap().next_seq
+}
+
+/// Client forest rebuilt from the on-chain `LeafPage`s and authenticated against `MaspPool`.
+fn sync_forest(svm: &LiteSVM, pid: &Address, epoch: u32) -> (RedundantForestClient, Vec<audren_prover::Digest>) {
+    let pool_raw = svm.get_account(&pda::masp_pool_pda(pid, epoch).0).unwrap().data;
+    let pages: Vec<Vec<u8>> = (0..ParsedMaspPool::parse(&pool_raw).unwrap().leaf_page_count())
+        .map(|p| svm.get_account(&pda::leaf_page_pda(pid, epoch, p).0).unwrap().data)
+        .collect();
+    let slices: Vec<&[u8]> = pages.iter().map(|v| v.as_slice()).collect();
+    let (_, forest, leaves) = verify_leaf_pages(epoch, &pool_raw, &slices, SnapshotFloors::default()).expect("on-chain leaves match MaspPool");
+    (forest, leaves)
+}
+
+/// A shielded note of the guard test: who owns it and where it sits in the forest.
+struct GuardNote {
+    rho: audren_prover::Digest,
+    amount: u64,
+    pos: u32,
+}
+
+/// Everything a full SOL exit needs besides the note itself.
+struct GuardEnv {
+    svm: LiteSVM,
+    pid: Address,
+    relayer: Keypair,
+    epoch: u32,
+    sol_vault: Address,
+    forest: RedundantForestClient,
+    imt: ImtClient,
+    nf_count: u32,
+    proof_nonce: u64,
+}
+
+impl GuardEnv {
+    fn deposit_sol(&mut self, depositor: &Keypair, owner: &AudrenWallet, amount: u64, tag: u8) -> GuardNote {
+        let sol_asset = derive_asset_id(&[0u8; 32]);
+        let (rho, cm, _, _) = owner.seal_self_backup(amount, sol_asset, [tag; 12]).unwrap();
+        send_ixs(
+            &mut self.svm,
+            depositor,
+            &[],
+            vec![ix_deposit_masp(
+                &self.pid, &depositor.pubkey(), self.epoch, ASSET_NATIVE_SOL, None, None, None,
+                amount, &owner.owner_pk(), &rho, 0, None, None, None,
+            )],
+        )
+        .expect("SOL deposit");
+        GuardNote { rho, amount, pos: self.forest.append(cm) }
+    }
+
+    /// Full exit of `note` to `recipient` (no change note), relayed by `self.relayer`.
+    /// Local nullifier state only advances when the transaction lands.
+    fn exit_sol(&mut self, owner: &AudrenWallet, note: &GuardNote, recipient: &Address) -> Result<u64, String> {
+        let sol_asset = derive_asset_id(&[0u8; 32]);
+        let flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
+        let ctx = compute_spend_ctx(
+            &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, note.amount, 0,
+            Some(recipient), None, Some(&self.sol_vault), None, None, None, None,
+        );
+        self.proof_nonce += 1;
+        let (proof, public) = prove_audren_proof(
+            HostSha256,
+            &AudrenSpendWitness {
+                suite_id: SUITE_1IN_UNION,
+                domain_ctx: ctx.to_vec(),
+                forest_roots: self.forest.forest_roots(),
+                forest_base_pos: self.forest.forest_base_pos(),
+                in1: self.forest.witness_for(owner.spend_sk(), owner.nk(), note.rho, note.amount, sol_asset, note.pos),
+                in2: None,
+                chg_owner_pk: [Kb::ZERO; 8], chg_rho: [Kb::ZERO; 8], chg_amount: 0, has_chg: false,
+                bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
+                pub_total: note.amount,
+                pub_asset: sol_asset,
+                rng_seed: [self.proof_nonce as u8; 32],
+                target_auth_cap: None,
+            },
+        )
+        .expect("prove full exit");
+        let nf1 = digest_to_bytes(&public.nf1);
+        let wit = self.imt.build_witness(&nf1).unwrap();
+        let (pbuf, tail) =
+            upload_proof_chunks(&mut self.svm, &self.pid, &self.relayer, 9_000 + self.proof_nonce, &proof, 3_600, 3_200);
+        let res = send_ixs(
+            &mut self.svm,
+            &self.relayer,
+            &[],
+            vec![ix_spend_masp(&SpendMaspParams {
+                pid: &self.pid, payer: &self.relayer.pubkey(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
+                target_seq: None, use_checkpoint: false,
+                live_next_seq: self.forest.state.next_seq, live_nf_count: self.nf_count,
+                nf1, imt_wit1: &wit, cm_chg: None, cm_bob: None,
+                pub_amount: note.amount, relayer_fee: 0, asset_kind: ASSET_NATIVE_SOL, asset_id: sol_asset,
+                mint: None, token_prog: None, recipient: Some(recipient), fee_dest: None,
+                sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
+                proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
+                valid_until_slot: None,
+            })],
+        );
+        if res.is_ok() {
+            self.imt.insert(HostSha256, &nf1).unwrap();
+            self.nf_count += 1;
+        }
+        res
+    }
+
+    fn counters(&self) -> VaultCounters {
+        vault_counters(&self.svm, &self.sol_vault)
+    }
+
+    fn lamports(&self, addr: &Address) -> u64 {
+        self.svm.get_account(addr).map(|a| a.lamports).unwrap_or(0)
+    }
+}
+
+/// T14: the VaultGuard budget is the vault's NET loss per window, stored as a net position
+/// (`win_out`, `win_in`) of which at most one is non-zero.
+///
+/// Governed SOL vault: `max_single = 5 SOL`, `max_out = 8 SOL` net per `100`-slot window.
+/// (a) one holder recycling a single 5 SOL balance (deposit -> full exit, 7 times = 35 SOL gross,
+///     above `4 x max_out`) leaves the window budget untouched, so another holder still exits;
+/// (b) with no offsetting deposits the net cap and the single-transaction cap still reject (`7122`);
+/// (c) the window resets after `win_slots`;
+/// (d) a deposit made while the window holds a net outflow pays that outflow down;
+/// (e) the cap still binds when both stored counters sit one below `u64::MAX`.
+#[test]
+fn litesvm_vault_guard_bounds_net_outflow_and_cannot_be_exhausted_by_cycling() {
+    let (svm, pid, authority, guardian) = setup_env();
+    let epoch = 0u32;
+    let sol_asset = derive_asset_id(&[0u8; 32]);
+    let (max_out, max_single, win_slots) = (8 * SOL, 5 * SOL, 100u64);
+    let mut env = GuardEnv {
+        svm,
+        pid,
+        relayer: authority,
+        epoch,
+        sol_vault: pda::asset_vault_pda(&pid, epoch, sol_asset).0,
+        forest: RedundantForestClient::new(),
+        imt: ImtClient::new(),
+        nf_count: 0,
+        proof_nonce: 0,
+    };
+    let mut cur_slot = 100u64;
+    env.svm.warp_to_slot(cur_slot);
+    let relayer_pk = env.relayer.pubkey();
+    let setup = vec![
+        ix_init_masp_epoch(&pid, &relayer_pk, epoch, 100, 10, &guardian.pubkey()),
+        ix_init_leaf_page(&pid, &relayer_pk, epoch, 0),
+        ix_register_asset_vault(
+            &pid, &relayer_pk, epoch, ASSET_NATIVE_SOL, None, None,
+            true, true, 1_000, max_out, max_single, win_slots, 0, None,
+        ),
+    ];
+    let relayer = env.relayer.insecure_clone();
+    send_ixs(&mut env.svm, &relayer, &[], setup).expect("epoch + governed SOL vault");
+    let vault_auth = pda::vault_auth_pda(&pid, epoch, sol_asset).0;
+    let custody_base = env.lamports(&vault_auth);
+    // Custody truth: the SOL held by the vault authority above its rent equals `tracked_tvl`.
+    let assert_custody = |env: &GuardEnv, label: &str| {
+        assert_eq!(env.lamports(&vault_auth) - custody_base, env.counters().tracked_tvl, "{label}: custody == tracked_tvl");
+    };
+
+    // Window W0 (slot 100): another holder ("bystander") funds nine notes. These deposits belong
+    // to an earlier window than everything below, so they never offset later outflows.
+    let bystander = AudrenWallet::from_seed([0xB0u8; 32]);
+    let by_4 = env.deposit_sol(&relayer, &bystander, 4 * SOL, 1);
+    let by_6 = env.deposit_sol(&relayer, &bystander, 6 * SOL, 2);
+    let by_5 = env.deposit_sol(&relayer, &bystander, 5 * SOL, 3);
+    let by_3 = env.deposit_sol(&relayer, &bystander, 3 * SOL, 4);
+    let by_1 = env.deposit_sol(&relayer, &bystander, SOL, 5);
+    let paid_down_5 = env.deposit_sol(&relayer, &bystander, 5 * SOL, 6);
+    let sat_5 = env.deposit_sol(&relayer, &bystander, 5 * SOL, 7);
+    let sat_3 = env.deposit_sol(&relayer, &bystander, 3 * SOL, 8);
+    let sat_1 = env.deposit_sol(&relayer, &bystander, SOL, 9);
+    assert_eq!(env.counters(), VaultCounters { win_start: 100, win_out: 0, win_in: 33 * SOL, tracked_tvl: 33 * SOL });
+    assert_custody(&env, "after bystander deposits");
+
+    // ---- (a) Window W1 (slot 300): one holder recycles the same 5 SOL seven times. ----
+    warp_slots(&mut env.svm, &mut cur_slot, 200);
+    let cycler_wallet = AudrenWallet::from_seed([0xC1u8; 32]);
+    let cycler = Keypair::new();
+    env.svm.airdrop(&cycler.pubkey(), 5 * SOL + 100_000_000).unwrap();
+    let cycles = 7u64;
+    let mut exit_cu = Vec::new();
+    for i in 0..cycles {
+        let note = env.deposit_sol(&cycler, &cycler_wallet, 5 * SOL, 0x40 + i as u8);
+        assert_eq!(
+            env.counters(),
+            VaultCounters { win_start: 300, win_out: 0, win_in: 5 * SOL, tracked_tvl: 38 * SOL },
+            "round {}: the deposit is the window's net inflow",
+            i + 1
+        );
+        let cu = env
+            .exit_sol(&cycler_wallet, &note, &cycler.pubkey())
+            .unwrap_or_else(|e| panic!("cycle {} exit of the recycled 5 SOL must not be blocked: {e}", i + 1));
+        exit_cu.push(cu);
+        assert_eq!(
+            env.counters(),
+            VaultCounters { win_start: 300, win_out: 0, win_in: 0, tracked_tvl: 33 * SOL },
+            "round {}: the exit cancels the deposit, the window is flat",
+            i + 1
+        );
+        // The cycler is whole again after every round: the attack costs transaction fees only.
+        assert!(env.lamports(&cycler.pubkey()) >= 5 * SOL, "cycler got its 5 SOL back in round {}", i + 1);
+    }
+    assert!(cycles * 5 * SOL > 4 * max_out, "gross outflow (35 SOL) exceeds 4 x max_out (32 SOL)");
+    assert_custody(&env, "after cycling");
+
+    // A different holder exits 4 SOL in the same window: net loss 4 SOL <= 8 SOL, so it lands.
+    let by_dest = Keypair::new().pubkey();
+    let by_exit_cu = env.exit_sol(&bystander, &by_4, &by_dest).expect("bystander exit within the net budget after the cycling");
+    assert_eq!(env.lamports(&by_dest), 4 * SOL);
+    let after_bystander = VaultCounters { win_start: 300, win_out: 4 * SOL, win_in: 0, tracked_tvl: 29 * SOL };
+    assert_eq!(env.counters(), after_bystander);
+    assert_custody(&env, "after bystander exit");
+
+    // ---- (b) Window W2 (slot 500): no deposits, so the net cap binds. ----
+    warp_slots(&mut env.svm, &mut cur_slot, 200);
+    let dest_b = Keypair::new().pubkey();
+    // Single-transaction cap: a 6 SOL exit is above `max_single` whatever the window holds.
+    assert_custom_err(env.exit_sol(&bystander, &by_6, &dest_b), 7122, "6 SOL exit above max_single (5 SOL)");
+    assert_eq!(env.counters(), after_bystander, "a rejected exit records nothing");
+    env.exit_sol(&bystander, &by_5, &dest_b).expect("5 SOL exit (net 5 <= 8)");
+    env.exit_sol(&bystander, &by_3, &dest_b).expect("3 SOL exit (net 8 <= 8, the cap is inclusive)");
+    let at_cap = VaultCounters { win_start: 500, win_out: 8 * SOL, win_in: 0, tracked_tvl: 21 * SOL };
+    assert_eq!(env.counters(), at_cap);
+    assert_custom_err(env.exit_sol(&bystander, &by_1, &dest_b), 7122, "1 SOL exit would make net outflow 9 SOL > max_out (8 SOL)");
+    assert_eq!(env.counters(), at_cap, "a rejected exit records nothing");
+    assert_eq!(env.lamports(&dest_b), 8 * SOL);
+    assert_custody(&env, "at the net cap");
+
+    // ---- (c) The window resets after `win_slots`: one slot early still rejects, then it lands. ----
+    warp_slots(&mut env.svm, &mut cur_slot, win_slots - 1);
+    assert_custom_err(env.exit_sol(&bystander, &by_1, &dest_b), 7122, "slot 599 is still inside the window that started at 500");
+    warp_slots(&mut env.svm, &mut cur_slot, 1);
+    let reset_cu = env.exit_sol(&bystander, &by_1, &dest_b).expect("the exit rejected at the cap lands once the window has reset");
+    assert_eq!(env.counters(), VaultCounters { win_start: 600, win_out: SOL, win_in: 0, tracked_tvl: 20 * SOL });
+    assert_eq!(env.lamports(&dest_b), 9 * SOL);
+    assert_custody(&env, "after window reset");
+    // The single-transaction cap is independent of the window: still rejected after the reset.
+    assert_custom_err(env.exit_sol(&bystander, &by_6, &dest_b), 7122, "6 SOL exit above max_single after reset");
+
+    // ---- (d) Window W3 (slot 800): a deposit pays the window's net outflow down. ----
+    warp_slots(&mut env.svm, &mut cur_slot, 200);
+    let dest_d = Keypair::new().pubkey();
+    env.exit_sol(&bystander, &paid_down_5, &dest_d).expect("5 SOL exit in a fresh window");
+    assert_eq!(env.counters(), VaultCounters { win_start: 800, win_out: 5 * SOL, win_in: 0, tracked_tvl: 15 * SOL });
+    env.deposit_sol(&relayer, &bystander, 2 * SOL, 10);
+    assert_eq!(
+        env.counters(),
+        VaultCounters { win_start: 800, win_out: 3 * SOL, win_in: 0, tracked_tvl: 17 * SOL },
+        "a 2 SOL deposit after a 5 SOL exit leaves a 3 SOL net outflow and no net inflow"
+    );
+    assert_custody(&env, "after the paid-down outflow");
+
+    // ---- (e) Window W4 (slot 1000): both stored counters one below u64::MAX. ----
+    // Equal counters are a flat window, so the full 8 SOL budget is available and not one lamport more.
+    warp_slots(&mut env.svm, &mut cur_slot, 200);
+    let mut vault_account = env.svm.get_account(&env.sol_vault).expect("AssetVault exists");
+    vault_account.data[160..168].copy_from_slice(&cur_slot.to_le_bytes());
+    vault_account.data[168..176].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+    vault_account.data[176..184].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+    env.svm.set_account(env.sol_vault, vault_account).unwrap();
+    assert_eq!(
+        env.counters(),
+        VaultCounters { win_start: 1000, win_out: u64::MAX - 1, win_in: u64::MAX - 1, tracked_tvl: 17 * SOL }
+    );
+    let dest_e = Keypair::new().pubkey();
+    let near_max_cu = env.exit_sol(&bystander, &sat_5, &dest_e).expect("5 SOL exit from a flat window (net 5 <= 8)");
+    assert_eq!(env.counters(), VaultCounters { win_start: 1000, win_out: 5 * SOL, win_in: 0, tracked_tvl: 12 * SOL });
+    env.exit_sol(&bystander, &sat_3, &dest_e).expect("3 SOL exit (net 8 <= 8)");
+    let at_cap_near_max = VaultCounters { win_start: 1000, win_out: 8 * SOL, win_in: 0, tracked_tvl: 9 * SOL };
+    assert_eq!(env.counters(), at_cap_near_max);
+    assert_custom_err(env.exit_sol(&bystander, &sat_1, &dest_e), 7122, "1 SOL exit would make net outflow 9 SOL > max_out (8 SOL)");
+    assert_eq!(env.counters(), at_cap_near_max, "a rejected exit records nothing");
+    assert_eq!(env.lamports(&dest_e), 8 * SOL);
+    assert_custody(&env, "at the net cap from near-maximal counters");
+
+    println!(
+        "[T14] VaultGuard net window: 7x cycled 5 SOL exits (35 SOL gross > 4x max_out) = {:?} CU | bystander 4 SOL exit = {by_exit_cu} CU | net cap + max_single reject 7122 | post-reset exit = {reset_cu} CU | exit from near-u64::MAX counters = {near_max_cu} CU",
+        exit_cu
+    );
+}
+
+/// SPL / Token-2022 `TransferChecked` signed by `authority` (a plain third-party token transfer).
+fn token_transfer_checked(token_prog: Address, src: Address, mint: Address, dst: Address, authority: Address, amount: u64, decimals: u8) -> Instruction {
+    let mut data = vec![12u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.push(decimals);
+    Instruction::new_with_bytes(
+        token_prog,
+        &data,
+        vec![
+            AccountMeta::new(src, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new(dst, false),
+            AccountMeta::new_readonly(authority, true),
+        ],
+    )
+}
+
+fn token_amount_or_zero(svm: &LiteSVM, acc: &Address) -> u64 {
+    svm.get_account(acc)
+        .filter(|a| a.data.len() >= 72)
+        .map(|a| u64::from_le_bytes(a.data[64..72].try_into().unwrap()))
+        .unwrap_or(0)
+}
+
+/// Guard and cap parameters of the USDC vault in the sweep tests (all zero / `enabled = false`
+/// registers an ungoverned vault).
+#[derive(Clone, Copy, Default)]
+struct UsdcVaultPolicy {
+    guard_enabled: bool,
+    max_out: u64,
+    max_single: u64,
+    win_slots: u64,
+    tvl_cap: u64,
+}
+
+/// One opened Heavy-DeFi ticket (USDC -> Token-2022 through the mock DEX).
+struct SweepTicket {
+    bundle: audren_prover::EphemeralDefiBundle,
+    nf: [u8; 32],
+    esc_src: Address,
+    esc_dst: Address,
+    router_accs: Vec<AccountMeta>,
+}
+
+/// A pool with a USDC vault and a Token-2022 vault (2.5% transfer fee), a mock DEX with liquidity
+/// on both sides, a note holder and an unrelated third party ("donor") with plain token accounts.
+struct SweepEnv {
+    svm: LiteSVM,
+    pid: Address,
+    authority: Keypair,
+    epoch: u32,
+    cur_slot: u64,
+    spl_id: Address,
+    t22_id: Address,
+    usdc_mint: Address,
+    t22_mint: Address,
+    usdc_asset: [Kb; 2],
+    t22_asset: [Kb; 2],
+    usdc_vault: Address,
+    t22_vault: Address,
+    usdc_vault_ata: Address,
+    t22_vault_ata: Address,
+    dex_pool: Address,
+    dex_usdc_vault: Address,
+    dex_t22_vault: Address,
+    holder: AudrenWallet,
+    holder_usdc: Address,
+    donor_usdc: Address,
+    donor_t22: Address,
+    /// `(rho, amount, global_pos)` of every USDC note the holder deposited.
+    notes: Vec<(audren_prover::Digest, u64, u32)>,
+    imt: ImtClient,
+    nf_count: u32,
+}
+
+impl SweepEnv {
+    /// Gross Token-2022 amount the mock DEX pays for a ticket's whole USDC input.
+    const OUT_GROSS: u64 = 20_000_000;
+    const MIN_OUT: u64 = 18_000_000;
+
+    fn new(usdc_policy: UsdcVaultPolicy) -> Self {
+        let (mut svm, pid, authority, guardian) = setup_env();
+        let epoch = 0u32;
+        let cur_slot = 100u64;
+        svm.warp_to_slot(cur_slot);
+        let spl_id = Address::new_from_array(SPL_TOKEN_PROGRAM_ID);
+        let t22_id = Address::new_from_array(TOKEN_2022_PROGRAM_ID);
+        let usdc_mint = Address::new_from_array([0xA1u8; 32]);
+        let t22_mint = Address::new_from_array([0xB2u8; 32]);
+        create_spl_mint(&mut svm, usdc_mint, 6, None);
+        create_t22_mint(&mut svm, t22_mint, 6, Some(250), false); // 2.5% transfer fee
+        let me = authority.pubkey();
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![
+                ix_init_masp_epoch(&pid, &me, epoch, 100, 10, &guardian.pubkey()),
+                ix_init_leaf_page(&pid, &me, epoch, 0),
+                ix_init_compact_memo_page(&pid, &me, epoch, 0),
+                ix_register_asset_vault(
+                    &pid, &me, epoch, ASSET_SPL_TOKEN, Some(&usdc_mint), Some(&spl_id),
+                    usdc_policy.guard_enabled, true, 1,
+                    usdc_policy.max_out, usdc_policy.max_single, usdc_policy.win_slots, usdc_policy.tvl_cap, None,
+                ),
+                ix_register_asset_vault(&pid, &me, epoch, ASSET_TOKEN_2022, Some(&t22_mint), Some(&t22_id), false, true, 1, 0, 0, 0, 0, None),
+            ],
+        )
+        .expect("epoch + USDC and T22 vaults");
+        let usdc_asset = derive_asset_id(usdc_mint.as_array());
+        let t22_asset = derive_asset_id(t22_mint.as_array());
+
+        // Mock DEX with liquidity on both sides.
+        let (dex_pool, _) = Address::find_program_address(&[b"dex_pool"], &MOCK_ROUTER_ID);
+        let mut init_dex = vec![0u8];
+        init_dex.extend_from_slice(&10_000u64.to_le_bytes());
+        init_dex.extend_from_slice(&0u64.to_le_bytes());
+        send_ixs(
+            &mut svm,
+            &authority,
+            &[],
+            vec![Instruction::new_with_bytes(
+                MOCK_ROUTER_ID,
+                &init_dex,
+                vec![
+                    AccountMeta::new(me, true),
+                    AccountMeta::new(dex_pool, false),
+                    AccountMeta::new_readonly(Address::new_from_array(SYSTEM_PROGRAM_ID), false),
+                ],
+            )],
+        )
+        .expect("init mock DEX");
+        let dex_usdc_vault = Address::new_from_array([0x91u8; 32]);
+        let dex_t22_vault = Address::new_from_array([0x92u8; 32]);
+        create_token_account(&mut svm, dex_usdc_vault, spl_id, usdc_mint, dex_pool, 500_000_000, false);
+        create_token_account(&mut svm, dex_t22_vault, t22_id, t22_mint, dex_pool, 500_000_000, true);
+
+        let holder_usdc = Address::new_from_array([0xD1u8; 32]);
+        let donor_usdc = Address::new_from_array([0xD2u8; 32]);
+        let donor_t22 = Address::new_from_array([0xD3u8; 32]);
+        create_token_account(&mut svm, holder_usdc, spl_id, usdc_mint, me, 200_000_000, false);
+        create_token_account(&mut svm, donor_usdc, spl_id, usdc_mint, me, 200_000_000, false);
+        create_token_account(&mut svm, donor_t22, t22_id, t22_mint, me, 50_000_000, true);
+
+        Self {
+            usdc_vault: pda::asset_vault_pda(&pid, epoch, usdc_asset).0,
+            t22_vault: pda::asset_vault_pda(&pid, epoch, t22_asset).0,
+            usdc_vault_ata: pda::vault_ata_pda(&pid, epoch, usdc_asset).0,
+            t22_vault_ata: pda::vault_ata_pda(&pid, epoch, t22_asset).0,
+            svm, pid, authority, epoch, cur_slot, spl_id, t22_id, usdc_mint, t22_mint, usdc_asset, t22_asset,
+            dex_pool, dex_usdc_vault, dex_t22_vault,
+            holder: AudrenWallet::from_seed([0xD0u8; 32]),
+            holder_usdc, donor_usdc, donor_t22,
+            notes: Vec::new(),
+            imt: ImtClient::new(),
+            nf_count: 0,
+        }
+    }
+
+    fn me(&self) -> Address {
+        self.authority.pubkey()
+    }
+
+    fn send(&mut self, ixs: Vec<Instruction>) -> Result<u64, String> {
+        let payer = self.authority.insecure_clone();
+        send_ixs(&mut self.svm, &payer, &[], ixs)
+    }
+
+    fn warp(&mut self, delta: u64) {
+        warp_slots(&mut self.svm, &mut self.cur_slot, delta);
+    }
+
+    fn next_seq(&self) -> u32 {
+        pool_next_seq(&self.svm, &self.pid, self.epoch)
+    }
+
+    fn usdc(&self) -> VaultCounters {
+        vault_counters(&self.svm, &self.usdc_vault)
+    }
+
+    fn t22(&self) -> VaultCounters {
+        vault_counters(&self.svm, &self.t22_vault)
+    }
+
+    /// Token-2022 amount that arrives after one transfer of `x` (2.5% fee withheld).
+    fn t22_fee(x: u64) -> u64 {
+        x - x * 250 / 10_000
+    }
+
+    /// The invariant every step keeps: what a vault accounts for is what its token account holds.
+    fn assert_tvl_matches_custody(&self, label: &str) {
+        assert_eq!(self.usdc().tracked_tvl, read_token_amount(&self.svm, &self.usdc_vault_ata), "{label}: USDC tracked_tvl == vault balance");
+        assert_eq!(self.t22().tracked_tvl, read_token_amount(&self.svm, &self.t22_vault_ata), "{label}: T22 tracked_tvl == vault balance");
+    }
+
+    /// Holder deposit of `amount` USDC; on success returns the index of the new note.
+    fn deposit_usdc(&mut self, amount: u64, tag: u8) -> Result<usize, String> {
+        let (rho, _, _, _) = self.holder.seal_self_backup(amount, self.usdc_asset, [tag; 12]).unwrap();
+        let pos = self.next_seq();
+        let ix = ix_deposit_masp(
+            &self.pid, &self.me(), self.epoch, ASSET_SPL_TOKEN, Some(&self.usdc_mint), Some(&self.spl_id), Some(&self.holder_usdc),
+            amount, &self.holder.owner_pk(), &rho, 0, None, None, None,
+        );
+        self.send(vec![ix])?;
+        self.notes.push((rho, amount, pos));
+        Ok(self.notes.len() - 1)
+    }
+
+    /// A third party sends `amount` USDC straight to `token_account`.
+    fn donate_usdc(&mut self, token_account: Address, amount: u64) {
+        let ix = token_transfer_checked(self.spl_id, self.donor_usdc, self.usdc_mint, token_account, self.me(), amount, 6);
+        self.send(vec![ix]).expect("third-party USDC transfer");
+    }
+
+    /// Router leg: consume exactly `amount_in` USDC, pay `OUT_GROSS` Token-2022.
+    fn router_ix(amount_in: u64) -> Vec<u8> {
+        let mut ix = vec![5u8, 0u8]; // TAG_SWAP_SPL_TO_SPL, honest mode
+        ix.extend_from_slice(&amount_in.to_le_bytes());
+        ix.extend_from_slice(&Self::OUT_GROSS.to_le_bytes());
+        ix.push(6);
+        ix.push(6);
+        ix
+    }
+
+    fn escrow_for(&mut self, nf: &[u8; 32], tag: u8) -> (Address, Address, Vec<AccountMeta>) {
+        let (esc_auth, _) = pda::escrow_auth_pda(&self.pid, self.epoch, nf);
+        let esc_src = Address::new_from_array([tag; 32]);
+        let esc_dst = Address::new_from_array([tag + 1; 32]);
+        create_token_account(&mut self.svm, esc_src, self.spl_id, self.usdc_mint, esc_auth, 0, false);
+        create_token_account(&mut self.svm, esc_dst, self.t22_id, self.t22_mint, esc_auth, 0, true);
+        let router_accs = vec![
+            AccountMeta::new_readonly(esc_auth, false),
+            AccountMeta::new(esc_src, false),
+            AccountMeta::new(self.dex_usdc_vault, false),
+            AccountMeta::new_readonly(self.dex_pool, false),
+            AccountMeta::new(self.dex_t22_vault, false),
+            AccountMeta::new(esc_dst, false),
+            AccountMeta::new_readonly(self.usdc_mint, false),
+            AccountMeta::new(self.t22_mint, false),
+            AccountMeta::new_readonly(self.spl_id, false),
+            AccountMeta::new_readonly(self.t22_id, false),
+        ];
+        (esc_src, esc_dst, router_accs)
+    }
+
+    fn nullifier(&self, note_idx: usize) -> [u8; 32] {
+        let (rho, _, pos) = self.notes[note_idx];
+        digest_to_bytes(&hash_nullifier(&self.holder.nk(), &rho, pos))
+    }
+
+    /// Forest roots, base positions and the spend witness of a holder note, from on-chain leaves.
+    fn witness_for(&self, note_idx: usize) -> ([audren_prover::Digest; audren_prover::FOREST_SUBTREES], [u32; audren_prover::FOREST_SUBTREES], audren_prover::AudrenInputWitness) {
+        let (rho, amount, pos) = self.notes[note_idx];
+        let (forest, _) = sync_forest(&self.svm, &self.pid, self.epoch);
+        let in1 = forest.witness_for(self.holder.spend_sk(), self.holder.nk(), rho, amount, self.usdc_asset, pos);
+        (forest.forest_roots(), forest.forest_base_pos(), in1)
+    }
+
+    /// Spend proof of the whole note `note_idx` as public amount under `domain_ctx`.
+    fn prove_full_spend(&self, note_idx: usize, domain_ctx: [u8; 32], rng: u8) -> Vec<u8> {
+        let amount = self.notes[note_idx].1;
+        let (roots, base_pos, in1) = self.witness_for(note_idx);
+        let (proof, public) = prove_audren_proof(
+            HostSha256,
+            &AudrenSpendWitness {
+                suite_id: SUITE_1IN_UNION, domain_ctx: domain_ctx.to_vec(), forest_roots: roots, forest_base_pos: base_pos,
+                in1, in2: None,
+                chg_owner_pk: [Kb::ZERO; 8], chg_rho: [Kb::ZERO; 8], chg_amount: 0, has_chg: false,
+                bob_owner_pk: [Kb::ZERO; 8], bob_rho: [Kb::ZERO; 8], bob_amount: 0, has_bob: false,
+                pub_total: amount, pub_asset: self.usdc_asset, rng_seed: [rng; 32], target_auth_cap: None,
+            },
+        )
+        .expect("prove full spend of a holder note");
+        assert_eq!(digest_to_bytes(&public.nf1), self.nullifier(note_idx));
+        proof
+    }
+
+    /// `0x0D OpenDefiEscrow` over the whole note `note_idx` (refund-leftover ticket).
+    fn open_ticket(&mut self, note_idx: usize, defi_nonce: u8, esc_tag: u8, expiry: u64, proof_nonce: u64) -> SweepTicket {
+        let amount = self.notes[note_idx].1;
+        let bundle = self.holder.derive_defi_ephemeral([defi_nonce; 12]).unwrap();
+        let rec = encode_defi_rec_bundle(&bundle);
+        let nf = self.nullifier(note_idx);
+        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, esc_tag);
+        let (ix_hash, accs_hash) = hash_router_spec(&Self::router_ix(amount), &router_accs);
+        let flags = TKT_FLAG_PROOF_IN_ACC | TKT_FLAG_AUTO_CLOSE_PROOF | TKT_FLAG_REFUND_LEFTOVER;
+        let ctx = compute_ticket_open_ctx(
+            &self.pid, self.epoch, SUITE_1IN_UNION, flags, router_accs.len() as u8, u32::MAX,
+            amount, 0, Self::MIN_OUT, expiry,
+            &self.usdc_vault, &self.t22_vault, &esc_src, &esc_dst, &rec, None,
+            &MOCK_ROUTER_ID, &ix_hash, &accs_hash, None, None,
+        );
+        let proof = self.prove_full_spend(note_idx, ctx, defi_nonce);
+        let wit = self.imt.build_witness(&nf).unwrap();
+        let (pbuf, tail) = upload_proof_chunks(&mut self.svm, &self.pid, &self.authority, proof_nonce, &proof, 3_600, 2_500);
+        let ix = ix_open_defi_escrow(&OpenDefiEscrowParams {
+            pid: &self.pid, payer: &self.me(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: u32::MAX, use_checkpoint: false,
+            live_next_seq: self.next_seq(), live_nf_count: self.nf_count,
+            nf1: nf, imt_wit1: &wit, cm_chg: None, sb55: None,
+            swap_in_amount: amount, relayer_fee: 0, min_out: Self::MIN_OUT, expiry_slot: expiry,
+            refund_leftover: true, n_router: router_accs.len() as u8,
+            src_asset_id: self.usdc_asset, src_mint: &self.usdc_mint, src_tok_prog: &self.spl_id,
+            escrow_src_ata: &esc_src, escrow_dst_ata: &esc_dst, dst_asset_id: self.t22_asset,
+            router_prog: &MOCK_ROUTER_ID, router_ix_hash: ix_hash, router_accs_hash: accs_hash,
+            rec_bundle: rec, fee_ata: None, memo_page: None,
+            proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail,
+            bound_relayer: None,
+        });
+        self.send(vec![ix]).expect("0x0D OpenDefiEscrow");
+        self.imt.insert(HostSha256, &nf).unwrap();
+        self.nf_count += 1;
+        SweepTicket { bundle, nf, esc_src, esc_dst, router_accs }
+    }
+
+    /// `0x0E SettleDefiEscrow`: mode 0 (run the router leg) when `execute`, else mode 1 (timeout refund).
+    fn settle_ix(&self, ticket: &SweepTicket, note_idx: usize, execute: bool) -> Instruction {
+        let router_ix = Self::router_ix(self.notes[note_idx].1);
+        ix_settle_defi_escrow(
+            &self.pid, &self.me(), self.epoch, &ticket.nf,
+            self.usdc_asset, &self.usdc_mint, false, &self.spl_id, &ticket.esc_src, &ticket.esc_dst,
+            self.t22_asset, &self.t22_mint, true, &self.t22_id,
+            self.next_seq(), true, 0, None,
+            execute.then_some((&MOCK_ROUTER_ID, ticket.router_accs.as_slice(), router_ix.as_slice())),
+        )
+    }
+
+    /// Full public exit of the USDC note `note_idx` to the token account `recipient`.
+    fn exit_usdc(&mut self, note_idx: usize, recipient: &Address, proof_nonce: u64) -> Result<u64, String> {
+        let amount = self.notes[note_idx].1;
+        let flags = SPEND_FLAG_PROOF_IN_ACC | SPEND_FLAG_AUTO_CLOSE_PROOF;
+        let ctx = compute_spend_ctx(
+            &self.pid, self.epoch, SUITE_1IN_UNION, flags, u32::MAX, amount, 0,
+            Some(recipient), None, Some(&self.usdc_vault), None, None, None, None,
+        );
+        let proof = self.prove_full_spend(note_idx, ctx, proof_nonce as u8);
+        let nf = self.nullifier(note_idx);
+        let wit = self.imt.build_witness(&nf).unwrap();
+        let (pbuf, tail) = upload_proof_chunks(&mut self.svm, &self.pid, &self.authority, proof_nonce, &proof, 3_600, 3_200);
+        let ix = ix_spend_masp(&SpendMaspParams {
+            pid: &self.pid, payer: &self.me(), epoch: self.epoch, suite_id: SUITE_1IN_UNION,
+            target_seq: None, use_checkpoint: false,
+            live_next_seq: self.next_seq(), live_nf_count: self.nf_count,
+            nf1: nf, imt_wit1: &wit, cm_chg: None, cm_bob: None,
+            pub_amount: amount, relayer_fee: 0, asset_kind: ASSET_SPL_TOKEN, asset_id: self.usdc_asset,
+            mint: Some(&self.usdc_mint), token_prog: Some(&self.spl_id), recipient: Some(recipient), fee_dest: None,
+            sb55: None, bob_ch55: None, bob_xwing: None, memo_page1: None, memo_page2: None, ct_page: None,
+            proof_buf: Some((pbuf.as_ref().unwrap(), true)), proof_inline: &tail, bound_relayer: None,
+            valid_until_slot: None,
+        });
+        let res = self.send(vec![ix]);
+        if res.is_ok() {
+            self.imt.insert(HostSha256, &nf).unwrap();
+            self.nf_count += 1;
+        }
+        res
+    }
+}
+
+/// T15: tokens that reach a vault from an escrow account without a note are counted in
+/// `tracked_tvl`, so `tracked_tvl` keeps matching the vault's real token balance.
+///
+/// Three paths, each fed by a third party sending tokens straight to an escrow token account:
+/// 1. `0x0E` mode 1 (timeout refund): Token-2022 tokens left on the destination escrow account;
+/// 2. `0x0E` mode 0 (execute) with an exact-input fill: tokens left on the source escrow account;
+/// 3. `0x05` with an exact-input fill: tokens left on the source escrow account.
+#[test]
+fn litesvm_escrow_sweeps_without_a_note_are_counted_in_tracked_tvl() {
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    let t22_fee = SweepEnv::t22_fee;
+
+    // Three 30 USDC notes, one per path.
+    const NOTE: u64 = 30_000_000;
+    for tag in 1u8..=3 {
+        env.deposit_usdc(NOTE, tag).expect("USDC deposit");
+    }
+    assert_eq!(env.usdc().tracked_tvl, 3 * NOTE);
+    env.assert_tvl_matches_custody("after deposits");
+
+    // ---------------------------------------------------------------------
+    // Path 1: `0x0E` mode 1 (timeout refund) with Token-2022 tokens left on the destination escrow.
+    // ---------------------------------------------------------------------
+    let expiry1 = env.cur_slot + 50;
+    let ticket1 = env.open_ticket(0, 0x81, 0x30, expiry1, 5_001);
+    assert_eq!(env.usdc().tracked_tvl, 2 * NOTE, "the opened ticket moved 30 USDC out of the vault");
+    env.assert_tvl_matches_custody("ticket 1 open");
+    // A third party sends 4 T22 to the destination escrow token account (3.9 arrive after the 2.5% fee).
+    let donated_t22 = 4_000_000u64;
+    let donate_t22 = token_transfer_checked(env.t22_id, env.donor_t22, env.t22_mint, ticket1.esc_dst, env.me(), donated_t22, 6);
+    env.send(vec![donate_t22]).expect("third-party T22 transfer to the destination escrow account");
+    let on_escrow = read_token_amount(&env.svm, &ticket1.esc_dst);
+    assert_eq!(on_escrow, t22_fee(donated_t22));
+    let t22_before = (env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
+    assert_eq!(t22_before, (0, 0));
+    let seq_before = env.next_seq();
+
+    // Before expiry the refund is not available.
+    let early_refund = env.settle_ix(&ticket1, 0, false);
+    assert!(env.send(vec![early_refund]).is_err(), "timeout refund before expiry is rejected");
+    env.warp(60);
+    let timeout_refund = env.settle_ix(&ticket1, 0, false);
+    let refund_cu = env.send(vec![timeout_refund]).expect("0x0E mode 1 timeout refund with tokens on the destination escrow");
+
+    let swept_t22 = read_token_amount(&env.svm, &env.t22_vault_ata) - t22_before.1;
+    assert_eq!(swept_t22, t22_fee(on_escrow), "the vault token account received the escrow balance net of the transfer fee");
+    assert!(swept_t22 > 0);
+    assert_eq!(
+        env.t22().tracked_tvl - t22_before.0,
+        swept_t22,
+        "destination tracked_tvl rises by exactly what reached the vault token account"
+    );
+    assert_eq!(token_amount_or_zero(&env.svm, &ticket1.esc_dst), 0);
+    assert_eq!(token_amount_or_zero(&env.svm, &ticket1.esc_src), 0);
+    // The holder's 30 USDC came back as a refund note at the next position.
+    assert_eq!(env.usdc().tracked_tvl, 3 * NOTE);
+    assert_eq!(env.next_seq(), seq_before + 1);
+    let (_, leaves) = sync_forest(&env.svm, &env.pid, env.epoch);
+    assert_eq!(
+        leaves[seq_before as usize],
+        hash_note_u64(&ticket1.bundle.ephem_pk, &ticket1.bundle.refund_rho, NOTE, env.usdc_asset),
+        "refund note opens to (ephemeral owner, refund_rho, 30 USDC)"
+    );
+    env.assert_tvl_matches_custody("after timeout refund");
+
+    // ---------------------------------------------------------------------
+    // Path 2: `0x0E` mode 0 (execute) — exact-input fill with tokens left on the source escrow.
+    // ---------------------------------------------------------------------
+    let expiry2 = env.cur_slot + 50;
+    let ticket2 = env.open_ticket(1, 0x82, 0x40, expiry2, 5_002);
+    assert_eq!(read_token_amount(&env.svm, &ticket2.esc_src), NOTE);
+    let donated_usdc2 = 7_000_000u64;
+    env.donate_usdc(ticket2.esc_src, donated_usdc2);
+    let usdc_before = (env.usdc().tracked_tvl, read_token_amount(&env.svm, &env.usdc_vault_ata));
+    assert_eq!(usdc_before, (2 * NOTE, 2 * NOTE));
+    let t22_before = (env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
+    let seq_before = env.next_seq();
+    let execute = env.settle_ix(&ticket2, 1, true);
+    let settle_cu = env.send(vec![execute]).expect("0x0E mode 0 execute with extra tokens on the source escrow");
+    assert_eq!(read_token_amount(&env.svm, &env.usdc_vault_ata) - usdc_before.1, donated_usdc2, "the 7 USDC left on the escrow reached the vault");
+    assert_eq!(env.usdc().tracked_tvl - usdc_before.0, donated_usdc2, "source tracked_tvl counts the swept tokens");
+    // The fill was exact, so no refund note exists: only the swap output note was appended.
+    assert_eq!(env.next_seq(), seq_before + 1);
+    let out_net = t22_fee(t22_fee(SweepEnv::OUT_GROSS));
+    let (_, leaves) = sync_forest(&env.svm, &env.pid, env.epoch);
+    assert_eq!(leaves[seq_before as usize], hash_note_u64(&ticket2.bundle.ephem_pk, &ticket2.bundle.dst_rho, out_net, env.t22_asset));
+    assert_eq!(env.t22().tracked_tvl - t22_before.0, out_net);
+    env.assert_tvl_matches_custody("after 0x0E execute");
+
+    // ---------------------------------------------------------------------
+    // Path 3: `0x05` — exact-input fill, no refund flag, tokens already on the source escrow.
+    // ---------------------------------------------------------------------
+    let bundle3 = env.holder.derive_defi_ephemeral([0x83; 12]).unwrap();
+    let rec3 = encode_defi_rec_bundle(&bundle3);
+    let nf3 = env.nullifier(2);
+    let (esc_src3, esc_dst3, router_accs3) = env.escrow_for(&nf3, 0x50);
+    let donated_usdc3 = 5_000_000u64;
+    env.donate_usdc(esc_src3, donated_usdc3);
+    let router_ix = SweepEnv::router_ix(NOTE);
+    let exec_flags = audren_core::EXEC_FLAG_PROOF_IN_ACC | audren_core::EXEC_FLAG_PRIVATE_OUT | audren_core::EXEC_FLAG_AUTO_CLOSE_PROOF;
+    let ctx3 = compute_defi_ctx(
+        &env.pid, env.epoch, SUITE_1IN_UNION, exec_flags, u32::MAX, NOTE, 0, SweepEnv::MIN_OUT,
+        &env.usdc_vault, &env.t22_vault, &esc_src3, &esc_dst3, &rec3, None,
+        &MOCK_ROUTER_ID, &router_ix, &router_accs3, None, None,
+    );
+    let proof3 = env.prove_full_spend(2, ctx3, 0x83);
+    let wit3 = env.imt.build_witness(&nf3).unwrap();
+    let (pbuf3, tail3) = upload_proof_chunks(&mut env.svm, &env.pid, &env.authority, 5_003, &proof3, 3_600, 2_200);
+    let usdc_before = (env.usdc().tracked_tvl, read_token_amount(&env.svm, &env.usdc_vault_ata));
+    let t22_before = (env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
+    let seq_before = env.next_seq();
+    let exec_ix = ix_exec_via_escrow_masp(&ExecViaEscrowParams {
+        pid: &env.pid, payer: &env.me(), epoch: env.epoch, suite_id: SUITE_1IN_UNION,
+        target_seq: u32::MAX, use_checkpoint: false, live_next_seq: seq_before, live_nf_count: env.nf_count,
+        nf1: nf3, imt_wit1: &wit3, cm_chg: None, sb55: None,
+        swap_in_amount: NOTE, relayer_fee: 0, min_out: SweepEnv::MIN_OUT, refund_leftover: false,
+        src_asset_id: env.usdc_asset, src_mint: &env.usdc_mint, src_mint_writable: false, src_tok_prog: &env.spl_id,
+        escrow_src_ata: &esc_src3, escrow_dst_ata: &esc_dst3,
+        dst_asset_id: env.t22_asset, dst_mint: &env.t22_mint, dst_mint_writable: true, dst_tok_prog: &env.t22_id,
+        router_prog: &MOCK_ROUTER_ID, router_accs: &router_accs3, router_ix_data: &router_ix,
+        rec_bundle: rec3, fee_ata: None, memo_page1: 0, memo_page2: None,
+        proof_buf: Some((pbuf3.as_ref().unwrap(), true)), proof_inline: &tail3,
+        bound_relayer: None,
+        valid_until_slot: None,
+    });
+    let exec_cu = env.send(vec![exec_ix]).expect("0x05 exact-input fill with extra tokens on the source escrow");
+    // The vault paid out 30 USDC to the escrow and got back the 5 USDC that were left on it.
+    assert_eq!(read_token_amount(&env.svm, &env.usdc_vault_ata), usdc_before.1 - NOTE + donated_usdc3);
+    assert_eq!(env.usdc().tracked_tvl, usdc_before.0 - NOTE + donated_usdc3, "source tracked_tvl counts the swept tokens");
+    assert_eq!(env.next_seq(), seq_before + 1, "exact fill: only the swap output note");
+    let (_, leaves) = sync_forest(&env.svm, &env.pid, env.epoch);
+    assert_eq!(leaves[seq_before as usize], hash_note_u64(&bundle3.ephem_pk, &bundle3.dst_rho, out_net, env.t22_asset));
+    assert_eq!(env.t22().tracked_tvl - t22_before.0, out_net);
+    env.assert_tvl_matches_custody("after 0x05");
+
+    // End state: every token in custody is accounted for, including all three third-party transfers.
+    assert_eq!(env.usdc().tracked_tvl, NOTE + donated_usdc2 + donated_usdc3);
+    assert_eq!(env.t22().tracked_tvl, swept_t22 + 2 * out_net);
+
+    println!(
+        "[T15] escrow sweeps counted in tracked_tvl: 0x0E timeout refund (+{swept_t22} T22 swept) = {refund_cu} CU | 0x0E execute (+{donated_usdc2} USDC swept) = {settle_cu} CU | 0x05 (+{donated_usdc3} USDC swept) = {exec_cu} CU"
+    );
+}
+
+/// T16: a sweep without a note into a GOVERNED vault is an inflow like any other for the
+/// VaultGuard window, and is counted in `tracked_tvl` even past `vault_tvl_cap`.
+///
+/// USDC vault: `max_single = 30`, `max_out = 40` net per `100`-slot window, `vault_tvl_cap = 78`.
+/// (a) a deposit that would take `tracked_tvl` above the cap is rejected (`7145`);
+/// (b) with a 30 USDC net outflow in the window, 7 USDC swept from a source escrow account lower
+///     the net outflow to 23 and raise `tracked_tvl` by 7; the next exits are allowed exactly up
+///     to the cap from there (17 passes, one more is `7122`);
+/// (c) a 71 USDC sweep takes `tracked_tvl` to 79, above the cap, and the settlement still lands
+///     (tokens already in custody are always accounted for), while a deposit is still rejected.
+#[test]
+fn litesvm_sweep_into_a_guarded_vault_pays_down_the_window_and_is_counted_past_the_tvl_cap() {
+    const USDC: u64 = 1_000_000;
+    let policy = UsdcVaultPolicy { guard_enabled: true, max_out: 40 * USDC, max_single: 30 * USDC, win_slots: 100, tvl_cap: 78 * USDC };
+    let mut env = SweepEnv::new(policy);
+    let exit_dest = Address::new_from_array([0xE1u8; 32]);
+    let exit_owner = env.me();
+    create_token_account(&mut env.svm, exit_dest, env.spl_id, env.usdc_mint, exit_owner, 0, false);
+
+    // Window W0 (slot 100): the holder's notes fill the vault exactly to its TVL cap.
+    let ticket_a = env.deposit_usdc(30 * USDC, 1).unwrap();
+    let exit_17 = env.deposit_usdc(17 * USDC, 2).unwrap();
+    let exit_1 = env.deposit_usdc(USDC, 3).unwrap();
+    let ticket_b = env.deposit_usdc(30 * USDC, 4).unwrap();
+    let filled = VaultCounters { win_start: 100, win_out: 0, win_in: 78 * USDC, tracked_tvl: 78 * USDC };
+    assert_eq!(env.usdc(), filled);
+    // (a) One more atomic unit would exceed the cap.
+    assert_custom_err(env.deposit_usdc(1, 5).map(|_| 0), 7145, "deposit above vault_tvl_cap");
+    assert_eq!(env.usdc(), filled, "a rejected deposit records nothing");
+    env.assert_tvl_matches_custody("vault filled to its cap");
+
+    // ---- (b) Window W1 (slot 300): outflow, then a sweep without a note. ----
+    env.warp(200);
+    let expiry = env.cur_slot + 50;
+    let ticket = env.open_ticket(ticket_a, 0x91, 0x30, expiry, 6_001);
+    assert_eq!(env.usdc(), VaultCounters { win_start: 300, win_out: 30 * USDC, win_in: 0, tracked_tvl: 48 * USDC });
+    env.donate_usdc(ticket.esc_src, 7 * USDC);
+    let custody_before = read_token_amount(&env.svm, &env.usdc_vault_ata);
+    let seq_before = env.next_seq();
+    let execute = env.settle_ix(&ticket, ticket_a, true);
+    let sweep_cu = env.send(vec![execute]).expect("0x0E execute sweeping 7 USDC into the governed vault");
+    assert_eq!(read_token_amount(&env.svm, &env.usdc_vault_ata) - custody_before, 7 * USDC);
+    assert_eq!(env.next_seq(), seq_before + 1, "the sweep created no note: only the swap output was appended");
+    assert_eq!(
+        env.usdc(),
+        VaultCounters { win_start: 300, win_out: 23 * USDC, win_in: 0, tracked_tvl: 55 * USDC },
+        "the swept 7 USDC lower the window's net outflow and raise tracked_tvl"
+    );
+    env.assert_tvl_matches_custody("after the sweep");
+    // 17 USDC is more than the 10 USDC the window had left before the sweep, and exactly what it has now.
+    let exit_cu = env.exit_usdc(exit_17, &exit_dest, 6_002).expect("17 USDC exit: net outflow 40 <= max_out 40");
+    let at_cap = VaultCounters { win_start: 300, win_out: 40 * USDC, win_in: 0, tracked_tvl: 38 * USDC };
+    assert_eq!(env.usdc(), at_cap);
+    assert_custom_err(env.exit_usdc(exit_1, &exit_dest, 6_003), 7122, "1 USDC exit would make net outflow 41 > max_out 40");
+    assert_eq!(env.usdc(), at_cap, "a rejected exit records nothing");
+    assert_eq!(read_token_amount(&env.svm, &exit_dest), 17 * USDC);
+    env.assert_tvl_matches_custody("at the net cap");
+
+    // ---- (c) Window W2 (slot 500): a sweep that takes tracked_tvl above vault_tvl_cap. ----
+    env.warp(200);
+    let expiry = env.cur_slot + 50;
+    let ticket = env.open_ticket(ticket_b, 0x92, 0x40, expiry, 6_004);
+    assert_eq!(env.usdc(), VaultCounters { win_start: 500, win_out: 30 * USDC, win_in: 0, tracked_tvl: 8 * USDC });
+    env.donate_usdc(ticket.esc_src, 71 * USDC);
+    let execute = env.settle_ix(&ticket, ticket_b, true);
+    env.send(vec![execute]).expect("the settlement lands although the sweep takes tracked_tvl above the cap");
+    let above_cap = VaultCounters { win_start: 500, win_out: 0, win_in: 41 * USDC, tracked_tvl: 79 * USDC };
+    assert_eq!(env.usdc(), above_cap, "79 USDC tracked against a 78 USDC cap; the window now holds a 41 USDC net inflow");
+    env.assert_tvl_matches_custody("above the cap");
+    // The cap still binds deposits.
+    assert_custom_err(env.deposit_usdc(1, 6).map(|_| 0), 7145, "deposit while tracked_tvl is above vault_tvl_cap");
+    assert_eq!(env.usdc(), above_cap);
+    // Exits keep working and bring the vault back under the cap.
+    env.exit_usdc(exit_1, &exit_dest, 6_005).expect("1 USDC exit");
+    assert_eq!(env.usdc(), VaultCounters { win_start: 500, win_out: 0, win_in: 40 * USDC, tracked_tvl: 78 * USDC });
+    env.assert_tvl_matches_custody("end");
+
+    println!("[T16] sweep into a governed vault: 0x0E execute (+7 USDC swept, win_out 30 -> 23) = {sweep_cu} CU | 17 USDC exit to the cap = {exit_cu} CU | 71 USDC sweep past vault_tvl_cap accepted, deposits still 7145");
 }

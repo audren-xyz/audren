@@ -26,16 +26,19 @@ import {
   USDC_MINT,
   WSOL_MINT,
 } from "./constants.js";
+import { fetchBounded, sanitizeRemoteText } from "./http.js";
 import { hashRouterSpec, ixSettleDefiEscrow } from "./instructions.js";
 import {
   associatedTokenAddress,
   base58Encode,
   deriveAssetId,
   escrowAuthPda,
+  isPubkeyString,
   sha256Slices,
   utf8,
   type PdaResult,
 } from "./pda.js";
+import { foldTokenLabel, resolveTokenLabel, shortMintLabel } from "./tokens.js";
 import {
   SOLANA_TX_V1_MAX_ACCOUNTS,
   SOLANA_TX_V1_MAX_SIZE,
@@ -554,35 +557,32 @@ function validateQuoteReq(req: SwapAdapterQuoteRequest): void {
   }
 }
 
+/** Ceiling on any aggregator / DeFi API response body (quotes and instruction sets are a few tens of KiB). */
+const AGGREGATOR_MAX_RESPONSE_BYTES = 1024 * 1024;
+
+/**
+ * One aggregator / DeFi API request: no redirects, one deadline over headers and body, and a hard
+ * body ceiling. The body is read here, under those bounds, and handed back as a fresh `Response`,
+ * so every `.json()` / `.text()` on the result is already bounded.
+ */
 async function safeFetch(
   fetchImpl: typeof fetch,
   url: string,
   init: RequestInit & { timeoutMs?: number },
   providerLabel: string,
 ): Promise<Response> {
-  const timeoutMs = init.timeoutMs ?? 10_000;
-  let signal: AbortSignal | undefined = init.signal ?? undefined;
-  const timeoutSig =
-    typeof AbortSignal !== "undefined" &&
-    typeof AbortSignal.timeout === "function" &&
-    timeoutMs > 0
-      ? AbortSignal.timeout(timeoutMs)
-      : undefined;
-  if (signal && timeoutSig && typeof AbortSignal.any === "function") {
-    signal = AbortSignal.any([signal, timeoutSig]);
-  } else if (!signal) {
-    signal = timeoutSig;
-  }
-  const res = await fetchImpl(url, {
-    ...init,
+  const { timeoutMs, ...rest } = init;
+  const bounded = await fetchBounded(fetchImpl, url, rest, {
+    label: providerLabel,
+    timeoutMs: timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : 10_000,
+    maxBytes: AGGREGATOR_MAX_RESPONSE_BYTES,
     redirect: "manual",
-    signal,
   });
-  if (res.status >= 300 && res.status < 400) {
-    await res.body?.cancel?.().catch(() => {});
-    throw new Error(`${providerLabel} returned unexpected HTTP redirect (${res.status})`);
-  }
-  return res;
+  const bodyless = bounded.status === 204 || bounded.status === 205 || bounded.status === 304;
+  return new Response(bodyless ? null : (bounded.bytes as unknown as BodyInit), {
+    status: bounded.status,
+    headers: bounded.headers,
+  });
 }
 
 function isValidWireIx(v: unknown): v is RawWireIx {
@@ -801,6 +801,10 @@ export function discoverIntermediateEscrowAtas(params: {
   candidateMints?: readonly string[];
   prebuiltEscrowAtas?: readonly RequiredEscrowAta[];
 }): RequiredEscrowAta[] {
+  // Each candidate costs two address derivations, so the untrusted account list is bounded first.
+  if (params.accounts.length > MAX_ROUTER_ACCOUNTS || (params.candidateMints?.length ?? 0) > MAX_ROUTER_ACCOUNTS) {
+    throw new Error(`swapInstruction uses more than ${MAX_ROUTER_ACCOUNTS} accounts`);
+  }
   const writable = new Set<string>();
   const candidateMints = new Set<string>(COMMON_BRIDGE_MINTS);
   for (const a of params.accounts) {
@@ -1205,7 +1209,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
         "Jupiter",
       );
       if (!res.ok) {
-        throw new Error(`Jupiter quote HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        throw new Error(`Jupiter quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
       const raw = (await res.json()) as Record<string, unknown>;
       if (!isPlainObject(raw)) throw new Error("Jupiter returned non-object quote JSON");
@@ -1293,7 +1297,7 @@ export function createJupiterSwapAdapter(config: JupiterAdapterConfig = {}): Swa
       );
       if (!res.ok) {
         throw new Error(
-          `Jupiter swap-instructions HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+          `Jupiter swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
       const payload = (await res.json()) as Record<string, unknown>;
@@ -1405,7 +1409,7 @@ export function createBloxrouteSwapAdapter(config: BloxrouteAdapterConfig = {}):
       );
       if (!res.ok) {
         throw new Error(
-          `bloXroute swap-instructions HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+          `bloXroute swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
       const decoded = parseBloxrouteJsonPreserveU64(await res.text());
@@ -1613,7 +1617,7 @@ export function createTitanSwapAdapter(config: TitanAdapterConfig = {}): SwapAgg
         "Titan",
       );
       if (!res.ok) {
-        throw new Error(`Titan quote HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        throw new Error(`Titan quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
       const decoded = (await res.json()) as Record<string, unknown>;
       if (!isPlainObject(decoded) || !isPlainObject(decoded.quotes)) {
@@ -1818,7 +1822,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
         "DFlow",
       );
       if (!res.ok) {
-        throw new Error(`DFlow quote HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        throw new Error(`DFlow quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
       const raw = (await res.json()) as Record<string, unknown>;
       if (!isPlainObject(raw)) throw new Error("DFlow returned non-object quote JSON");
@@ -1890,7 +1894,7 @@ export function createDFlowSwapAdapter(config: DFlowAdapterConfig = {}): SwapAgg
       );
       if (!res.ok) {
         throw new Error(
-          `DFlow swap-instructions HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+          `DFlow swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
       const payload = (await res.json()) as Record<string, unknown>;
@@ -2012,7 +2016,7 @@ export function createOkxSwapAdapter(config: OkxAdapterConfig = {}): SwapAggrega
         "OKX",
       );
       if (!res.ok) {
-        throw new Error(`OKX swap-instruction HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        throw new Error(`OKX swap-instruction HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
       const body = (await res.json()) as Record<string, unknown>;
       if (!isPlainObject(body) || body.code !== "0") {
@@ -2206,7 +2210,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
         "Bedrock",
       );
       if (!res.ok) {
-        throw new Error(`Bedrock quote HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+        throw new Error(`Bedrock quote HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
       }
       const raw = (await res.json()) as Record<string, unknown>;
       if (!isPlainObject(raw)) throw new Error("Bedrock returned non-object quote JSON");
@@ -2274,7 +2278,7 @@ export function createBedrockSwapAdapter(config: BedrockAdapterConfig = {}): Swa
       );
       if (!res.ok) {
         throw new Error(
-          `Bedrock swap-instructions HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`,
+          `Bedrock swap-instructions HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`,
         );
       }
       const payload = (await res.json()) as Record<string, unknown>;
@@ -2574,7 +2578,7 @@ export class AudrenSwapRouter {
   }
 
   /**
-   * Backwards-compatible convenience wrapper for direct Jupiter Swap v1 routing
+   * Convenience wrapper for direct Jupiter Swap v1 routing
    * (preserves independent `quoteBaseUrl` and `swapInstructionsUrl` overrides verbatim).
    */
   async fetchJupiterSwapRoute(
@@ -2767,7 +2771,7 @@ export interface KaminoActionPlan {
   minOut: bigint;
   /** `escrowAuthPda` for `KLend` Direct Escrow CPI, or explicit `ephemeralSigner` for `KVault` planning metadata. */
   authority: string;
-  /** Backwards-compatible alias for `authority`. */
+  /** Alias for `authority`. */
   escrowAuthorityPda: string;
 }
 
@@ -3061,7 +3065,18 @@ export interface JupiterLendEarnToken {
   /** Underlying SPL asset mint (e.g. USDC). */
   assetMint: string;
   decimals: number;
+  /** `true` only for share mints pinned in this SDK; every other row is API-supplied and unverified. */
+  verified: boolean;
 }
+
+/** Share mints this SDK pins, with the label and underlying asset each one is shown under. */
+const JUPITER_LEND_PINNED_SHARES: ReadonlyMap<string, { symbol: string; name: string; assetMint: string; decimals: number }> = new Map([
+  ["9BEcn9aPEmhSPbPQeFGjidRiEKki46fVQDyPpSQXPA2D", { symbol: "jlUSDC", name: "Jupiter Lend USDC", assetMint: USDC_MINT, decimals: 6 }],
+  ["2uQsyo1fXXQkDtcpXnLofWy88PxcvnfH2L8FPSE62FVU", { symbol: "jlWSOL", name: "Jupiter Lend WSOL", assetMint: WSOL_MINT, decimals: 9 }],
+]);
+const JUPITER_LEND_PINNED_LABELS: ReadonlySet<string> = new Set(
+  Array.from(JUPITER_LEND_PINNED_SHARES.values()).flatMap((p) => [foldTokenLabel(p.symbol), foldTokenLabel(p.name)]),
+);
 
 export interface JupiterLendActionPlan extends EphemeralSignerDefiPlan {
   kind: "jupiter-lend-earn-deposit" | "jupiter-lend-earn-redeem";
@@ -3126,20 +3141,47 @@ export class JupiterLendPrivateClient {
       "Jupiter Lend",
     );
     if (!res.ok) {
-      throw new Error(`Jupiter Lend earn/tokens HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+      throw new Error(`Jupiter Lend earn/tokens HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
     }
     const rows = (await res.json()) as unknown;
     if (!Array.isArray(rows)) throw new Error("Jupiter Lend earn/tokens returned non-array JSON");
     const out: JupiterLendEarnToken[] = [];
-    for (const r of rows) {
+    const seenShareMints = new Set<string>();
+    for (const r of rows.slice(0, 512)) {
       if (!isPlainObject(r)) continue;
-      if (typeof r.address !== "string" || typeof r.assetAddress !== "string") continue;
+      // A row is kept only if both mints are real addresses and decimals are stated: nothing is guessed.
+      const shareMint = r.address;
+      const assetMint = r.assetAddress;
+      if (!isPubkeyString(shareMint) || !isPubkeyString(assetMint)) continue;
+      if (typeof r.decimals !== "number" || !Number.isInteger(r.decimals) || r.decimals < 0 || r.decimals > 18) continue;
+      if (seenShareMints.has(shareMint)) continue;
+      const pinned = JUPITER_LEND_PINNED_SHARES.get(shareMint);
+      if (pinned) {
+        // A pinned share mint is shown under the pinned label and decimals, and only for its real underlying asset.
+        if (assetMint !== pinned.assetMint || r.decimals !== pinned.decimals) continue;
+        seenShareMints.add(shareMint);
+        out.push({ symbol: pinned.symbol, name: pinned.name, shareMint, assetMint, decimals: pinned.decimals, verified: true });
+        continue;
+      }
+      // Any other row's label is text the API supplied: it goes through the same rule as mint
+      // metadata, and may not reuse a pinned share label either.
+      const label = resolveTokenLabel({
+        mint: shareMint,
+        cluster: "mainnet-beta",
+        embeddedSymbol: sanitizeRemoteText(r.symbol, 16),
+        embeddedName: sanitizeRemoteText(r.name, 48),
+      });
+      const reusesPinned =
+        JUPITER_LEND_PINNED_LABELS.has(foldTokenLabel(label.symbol)) || JUPITER_LEND_PINNED_LABELS.has(foldTokenLabel(label.name));
+      const short = shortMintLabel(shareMint);
+      seenShareMints.add(shareMint);
       out.push({
-        symbol: typeof r.symbol === "string" ? r.symbol : "jlToken",
-        name: typeof r.name === "string" ? r.name : "Jupiter Lend Earn",
-        shareMint: r.address,
-        assetMint: r.assetAddress,
-        decimals: typeof r.decimals === "number" ? r.decimals : 6,
+        symbol: reusesPinned ? short : label.symbol,
+        name: reusesPinned ? `Unverified token ${short}` : label.name,
+        shareMint,
+        assetMint,
+        decimals: r.decimals,
+        verified: false,
       });
     }
     return out;
@@ -3176,7 +3218,7 @@ export class JupiterLendPrivateClient {
       "Jupiter Lend",
     );
     if (!res.ok) {
-      throw new Error(`Jupiter Lend ${params.endpoint} HTTP ${res.status}: ${(await res.text().catch(() => "")).slice(0, 200)}`);
+      throw new Error(`Jupiter Lend ${params.endpoint} HTTP ${res.status}: ${sanitizeRemoteText(await res.text().catch(() => ""), 200)}`);
     }
     const payload = (await res.json()) as Record<string, unknown>;
     if (!isPlainObject(payload) || !Array.isArray(payload.instructions) || payload.instructions.length === 0) {

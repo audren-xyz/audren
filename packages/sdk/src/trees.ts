@@ -660,6 +660,7 @@ export function parseMaspPool(data: Uint8Array): ParsedMaspPool {
   }
   const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
   const nextSeq = dv.getUint32(16, true);
+  if (nextSeq > EPOCH_CAPACITY) throw new Error(`MaspPool nextSeq ${nextSeq} exceeds epoch capacity`);
   const nfCount = dv.getUint32(32, true);
   const digits = data.slice(20, 20 + MERKLE_DEPTH_4ARY);
   const activeBasePos = new Uint32Array(ACTIVE_SLOTS);
@@ -734,7 +735,9 @@ export interface ParsedAssetVault {
   guardMaxSingle: bigint;
   guardWindowSlots: bigint;
   winStart: bigint;
+  /** Net outflow recorded for the window that began at `winStart`, as of the vault's last guarded flow. */
   winOut: bigint;
+  /** Net inflow recorded for the window that began at `winStart`, as of the vault's last guarded flow. */
   winIn: bigint;
   vaultTvlCap: bigint;
   trackedTvl: bigint;
@@ -912,6 +915,80 @@ export interface GmaRpcAccountReader {
     pubkeys: string[],
     commitment?: string,
   ): Promise<Array<{ data: Uint8Array; owner: string; lamports?: bigint } | null>>;
+  /** Same read plus the slot the answer describes; lets a caller say "not on chain as of slot S". */
+  getMultipleAccountsWithContext?(
+    pubkeys: string[],
+    commitment?: string,
+    opts?: { minContextSlot?: number },
+  ): Promise<{ slot: number; accounts: Array<{ data: Uint8Array; owner: string; lamports?: bigint } | null> }>;
+}
+
+/**
+ * Most ledger pages one sync derives and fetches (leaf + nullifier + memo + ciphertext). The page
+ * counts come from RPC-supplied account bytes, and every page costs a PDA derivation and a fetch
+ * BEFORE any of it can be verified, so the budget is fixed up front. A pool where every note carries
+ * a memo and is later spent uses about four pages per 256 notes, so 32,768 pages cover roughly two
+ * million notes; raise `maxPages` explicitly for a larger pool.
+ */
+export const DEFAULT_MAX_SYNC_PAGES = 32_768;
+
+function assertSyncPageBudget(pool: ParsedMaspPool, config: ParsedPoolConfig, maxPages?: number): void {
+  const budget = maxPages ?? DEFAULT_MAX_SYNC_PAGES;
+  const total = pool.leafPageCount + pool.nfPageCount + (config.activeMemoPage + 1) + (config.activeCtPage + 1);
+  if (total > budget) {
+    throw new Error(
+      `Ledger spans ${total} pages, above this sync's budget of ${budget}. Pass a higher maxPages to sync a pool this large.`,
+    );
+  }
+}
+
+/**
+ * High-water marks of one epoch's ledger, as returned by `AudrenLedgerState.floors()` after a verified
+ * sync. Persist them and pass them to the next sync: a source that serves an older view of the SAME
+ * epoch is refused. Floors recorded for another epoch do not apply (a new epoch starts from zero).
+ */
+export interface LedgerFloors {
+  epoch: number;
+  minNextSeq: number;
+  minNfCount: number;
+  /** `PoolConfig.activeMemoPage` / `activeCtPage` only grow; an older config would hide every later memo or mail page. */
+  minActiveMemoPage: number;
+  minActiveCtPage: number;
+}
+
+export type LedgerFloorCounter = "nextSeq" | "nfCount" | "activeMemoPage" | "activeCtPage";
+
+/**
+ * A ledger snapshot is behind a high-water mark the caller persisted (`LedgerFloors`).
+ * The source served an older view of the pool; nothing was accepted from it.
+ */
+export class StaleLedgerSnapshotError extends Error {
+  readonly counter: LedgerFloorCounter;
+  readonly seen: number;
+  readonly floor: number;
+
+  constructor(counter: LedgerFloorCounter, seen: number, floor: number) {
+    const where = counter === "nextSeq" || counter === "nfCount" ? "MaspPool" : "PoolConfig";
+    super(`Stale ledger snapshot: ${where}.${counter} ${seen} is behind the last value this wallet saw (${floor}).`);
+    this.name = "StaleLedgerSnapshotError";
+    this.counter = counter;
+    this.seen = seen;
+    this.floor = floor;
+  }
+}
+
+function assertLedgerNotBehind(pool: ParsedMaspPool, config: ParsedPoolConfig | null, floors: LedgerFloors | undefined): void {
+  if (!floors || floors.epoch !== pool.epoch) return;
+  const check = (counter: LedgerFloorCounter, seen: number, floor: number): void => {
+    if (!Number.isSafeInteger(floor) || floor < 0) throw new RangeError(`floors: ${counter} floor must be a non-negative integer`);
+    if (seen < floor) throw new StaleLedgerSnapshotError(counter, seen, floor);
+  };
+  check("nextSeq", pool.nextSeq, floors.minNextSeq);
+  check("nfCount", pool.nfCount, floors.minNfCount);
+  if (config) {
+    check("activeMemoPage", config.activeMemoPage, floors.minActiveMemoPage);
+    check("activeCtPage", config.activeCtPage, floors.minActiveCtPage);
+  }
 }
 
 export class AudrenLedgerState {
@@ -961,9 +1038,12 @@ export class AudrenLedgerState {
     memoPages: readonly (Uint8Array | null)[];
     ctPages: readonly (Uint8Array | null)[];
     imtShardAccounts?: ReadonlyArray<{ shardId: number; data: Uint8Array }>;
+    /** High-water marks persisted from an earlier verified sync; a snapshot behind any of them is rejected as stale. */
+    floors?: LedgerFloors;
   }): AudrenLedgerState {
     const pool = parseMaspPool(params.poolData);
     const config = parsePoolConfig(params.cfgData);
+    assertLedgerNotBehind(pool, config, params.floors);
     const checkpointRing = params.ckptData ? parseCheckpointRing(params.ckptData) : null;
     if (pool.epoch !== config.epoch) {
       throw new Error(`Epoch mismatch between MaspPool (${pool.epoch}) and PoolConfig (${config.epoch})`);
@@ -1041,10 +1121,23 @@ export class AudrenLedgerState {
       }
       const count = dv.getUint16(16, true);
       if (count > COMPACT_MEMO_CAP) throw new Error(`Invalid CompactMemoPage #${pid} count ${count}`);
+      // The program advances `activeMemoPage` in the very instruction that fills a page: every page
+      // below the active one is full, and the active one never is (a full active page means the
+      // PoolConfig is older than the page, and later pages would be missing).
+      if (pid < config.activeMemoPage && count !== COMPACT_MEMO_CAP) {
+        throw new Error(`Non-full interior CompactMemoPage #${pid}`);
+      }
+      if (pid === config.activeMemoPage && count === COMPACT_MEMO_CAP) {
+        throw new Error(`Active CompactMemoPage #${pid} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
+      }
       for (let i = 0; i < count; i++) {
         const off = COMPACT_MEMO_HDR + i * COMPACT_MEMO_ENTRY;
+        const globalPos = dv.getUint32(off + 1, true);
+        if (globalPos >= pool.nextSeq) {
+          throw new Error(`CompactMemoPage #${pid} entry points past MaspPool.nextSeq (inconsistent snapshot)`);
+        }
         memos.push({
-          globalPos: dv.getUint32(off + 1, true),
+          globalPos,
           flags: d[off + 5],
           viewTag: d.slice(off + 6, off + 6 + VIEW_TAG_LEN),
           payload: d.slice(off + 9, off + 9 + SELF_BACKUP_LEN),
@@ -1086,6 +1179,9 @@ export class AudrenLedgerState {
         if (kemMode !== KEM_MODE_XWING || recLen !== STEALTH_XWING_MAIL_LEN || off + CT_REC_HDR + recLen > writeOff) {
           throw new Error(`Invalid CiphertextPage #${pid} record`);
         }
+        if (globalPos >= pool.nextSeq) {
+          throw new Error(`CiphertextPage #${pid} record points past MaspPool.nextSeq (inconsistent snapshot)`);
+        }
         mails.push({
           globalPos,
           kemMode,
@@ -1093,6 +1189,15 @@ export class AudrenLedgerState {
           mail: d.slice(off + CT_REC_HDR, off + CT_REC_HDR + recLen),
         });
         off += CT_REC_HDR + recLen;
+      }
+      if (off !== writeOff) throw new Error(`CiphertextPage #${pid} cursor does not match its records`);
+      // The program advances `activeCtPage` in the very instruction after which no further record fits.
+      const hasRoom = writeOff + CT_REC_HDR + STEALTH_XWING_MAIL_LEN <= CT_PAGE_SIZE;
+      if (pid < config.activeCtPage && hasRoom) {
+        throw new Error(`Non-full interior CiphertextPage #${pid}`);
+      }
+      if (pid === config.activeCtPage && !hasRoom) {
+        throw new Error(`Active CiphertextPage #${pid} is full: PoolConfig is older than its pages (inconsistent snapshot)`);
       }
     }
 
@@ -1159,7 +1264,61 @@ export class AudrenLedgerState {
   /** Fetch & verify full epoch ledger (Forest + 256-Shard IMT + Memos + X-Wing Mails) directly from any standard Solana RPC via `getMultipleAccounts`. */
   static async syncFromRpc(
     rpc: GmaRpcAccountReader,
-    opts?: { programId?: string; epoch?: number; commitment?: string; verifyTouchedShards?: boolean },
+    opts?: {
+      programId?: string;
+      epoch?: number;
+      commitment?: string;
+      verifyTouchedShards?: boolean;
+      /** High-water marks persisted from an earlier verified sync; a snapshot behind any of them is rejected as stale. */
+      floors?: LedgerFloors;
+      /** Ceiling on the ledger pages one sync will derive and fetch (default `DEFAULT_MAX_SYNC_PAGES`). */
+      maxPages?: number;
+      /**
+       * A ledger is read in several RPC calls, and every piece must describe the same chain state.
+       * When verification fails and the pool has moved since this sync read it, the read is repeated,
+       * up to this many attempts in total (default 4). A failure with an unchanged pool is not retried.
+       */
+      maxAttempts?: number;
+    },
+  ): Promise<AudrenLedgerState> {
+    const requested = opts?.maxAttempts ?? 4;
+    if (!Number.isSafeInteger(requested) || requested < 1) throw new RangeError("maxAttempts must be a positive integer");
+    const maxAttempts = requested;
+    const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
+    const epoch = opts?.epoch ?? 0;
+    const commitment = opts?.commitment ?? "confirmed";
+    const poolKey = maspPoolPda(pid, epoch).address;
+    const seen: { poolData: Uint8Array | null } = { poolData: null };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await AudrenLedgerState.syncFromRpcOnce(rpc, opts, seen);
+      } catch (err) {
+        if (attempt >= maxAttempts || !seen.poolData) throw err;
+        let now: Uint8Array | null = null;
+        try {
+          const acc = await rpc.getAccountInfo(poolKey, commitment);
+          now = acc && (acc.owner === pid || acc.owner === "") ? acc.data : null;
+        } catch {
+          throw err;
+        }
+        if (!now || bytesEqual(now, seen.poolData)) throw err;
+      }
+    }
+  }
+
+  private static async syncFromRpcOnce(
+    rpc: GmaRpcAccountReader,
+    opts:
+      | {
+          programId?: string;
+          epoch?: number;
+          commitment?: string;
+          verifyTouchedShards?: boolean;
+          floors?: LedgerFloors;
+          maxPages?: number;
+        }
+      | undefined,
+    seen: { poolData: Uint8Array | null },
   ): Promise<AudrenLedgerState> {
     const pid = opts?.programId ?? DEFAULT_PROGRAM_ID;
     const epoch = opts?.epoch ?? 0;
@@ -1189,8 +1348,13 @@ export class AudrenLedgerState {
     if (!poolData || !cfgData) {
       throw new Error(`Audren epoch #${epoch} is not initialized on RPC (missing MaspPool or PoolConfig)`);
     }
+    seen.poolData = poolData;
     const pool = parseMaspPool(poolData);
     const config = parsePoolConfig(cfgData);
+    // The accounts at the requested epoch's addresses must say they belong to that epoch.
+    if (pool.epoch !== epoch || config.epoch !== epoch) throw new Error(`Audren epoch #${epoch} accounts report a different epoch`);
+    assertLedgerNotBehind(pool, config, opts?.floors);
+    assertSyncPageBudget(pool, config, opts?.maxPages);
 
     const leafKeys = Array.from({ length: pool.leafPageCount }, (_, i) => leafPagePda(pid, epoch, i).address);
     const nfKeys = Array.from({ length: pool.nfPageCount }, (_, i) => nfPagePda(pid, epoch, i).address);
@@ -1217,6 +1381,7 @@ export class AudrenLedgerState {
       nfPages: nfPagesRaw as Uint8Array[],
       memoPages,
       ctPages,
+      floors: opts?.floors,
     });
 
     if (opts?.verifyTouchedShards !== false && state.spentNullifiers.length > 0) {
@@ -1260,6 +1425,194 @@ export class AudrenLedgerState {
   forestSnapshotHash(): Uint8Array {
     return this.forest.snapshotHash();
   }
+
+  /** The high-water marks of this verified snapshot: persist them and pass them to the next sync as `floors`. */
+  floors(): LedgerFloors {
+    return {
+      epoch: this.epoch,
+      minNextSeq: this.pool.nextSeq,
+      minNfCount: this.pool.nfCount,
+      minActiveMemoPage: this.config.activeMemoPage,
+      minActiveCtPage: this.config.activeCtPage,
+    };
+  }
+}
+
+/** Most NullifierPages one `findNullifiersOnChain` call reads (64 pages = 16,384 spends since the reference point). */
+const MAX_NULLIFIER_PAGES_PER_CHECK = 64;
+
+/**
+ * Answers "did these nullifiers land on Solana?" from the chain itself, with a small read that does
+ * not depend on which notes a wallet owns: the live `MaspPool` plus the tail `NullifierPage`s written
+ * since `sinceNfCount` (the pool's `nfCount` when the spend was built).
+ *
+ * This is the evidence to use after handing a proof to a gateway — whatever the gateway reports. A
+ * `true` means the note is spent. A `false` means it was not spent as of `asOfSlot` (the proof may
+ * still land until its `validUntilSlot`): decide "it can no longer land" by comparing `asOfSlot`,
+ * not a separately fetched slot, with `validUntilSlot`. `asOfSlot` is present when the RPC client
+ * offers `getMultipleAccountsWithContext` (`SolanaRpcClient` does).
+ *
+ * Throws when the RPC answers from a state older than `sinceNfCount` or `minContextSlot`: an older
+ * view cannot say whether the spend landed.
+ */
+export async function findNullifiersOnChain(
+  rpc: GmaRpcAccountReader,
+  nullifiers: readonly Uint8Array[],
+  opts: { sinceNfCount: number; programId?: string; epoch?: number; commitment?: string; minContextSlot?: number },
+): Promise<{ spent: boolean[]; nfCount: number; asOfSlot?: number }> {
+  const pid = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = opts.epoch ?? 0;
+  const commitment = opts.commitment ?? "confirmed";
+  if (!Number.isInteger(opts.sinceNfCount) || opts.sinceNfCount < 0) throw new RangeError("sinceNfCount must be a non-negative integer");
+  for (const nf of nullifiers) if (nf.length !== 32) throw new RangeError("nullifiers must be 32 bytes");
+  if (opts.minContextSlot !== undefined && !rpc.getMultipleAccountsWithContext) {
+    throw new Error("minContextSlot needs an RPC client with getMultipleAccountsWithContext");
+  }
+
+  let asOfSlot: number | undefined;
+  const readOwned = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
+    if (rpc.getMultipleAccountsWithContext) {
+      const res = await rpc.getMultipleAccountsWithContext(keys, commitment, { minContextSlot: opts.minContextSlot });
+      asOfSlot = asOfSlot === undefined ? res.slot : Math.min(asOfSlot, res.slot);
+      return res.accounts.map((a) => (a && a.owner === pid ? a.data : null));
+    }
+    if (rpc.getMultipleAccountsRich) {
+      const res = await rpc.getMultipleAccountsRich(keys, commitment);
+      return res.map((a) => (a && a.owner === pid ? a.data : null));
+    }
+    const res = await Promise.all(keys.map((k) => rpc.getAccountInfo(k, commitment)));
+    return res.map((a) => (a && a.owner === pid ? a.data : null));
+  };
+
+  const [poolData] = await readOwned([maspPoolPda(pid, epoch).address]);
+  if (!poolData) throw new Error(`Audren epoch #${epoch} MaspPool missing on RPC`);
+  const pool = parseMaspPool(poolData);
+  if (pool.epoch !== epoch) throw new Error("MaspPool epoch mismatch");
+  if (pool.nfCount < opts.sinceNfCount) {
+    throw new Error("Solana RPC answered from a pool state older than the reference point; retry or use another RPC.");
+  }
+  const spent = nullifiers.map(() => false);
+  if (pool.nfCount === opts.sinceNfCount) return { spent, nfCount: pool.nfCount, asOfSlot };
+
+  const firstPage = opts.sinceNfCount >>> 8;
+  const lastPage = (pool.nfCount - 1) >>> 8;
+  if (lastPage - firstPage + 1 > MAX_NULLIFIER_PAGES_PER_CHECK) {
+    throw new Error("Too many spends since the reference point for a tail check; sync the full ledger instead.");
+  }
+  const pageIds = Array.from({ length: lastPage - firstPage + 1 }, (_, i) => firstPage + i);
+  const pages = await readOwned(pageIds.map((id) => nfPagePda(pid, epoch, id).address));
+  for (let i = 0; i < pageIds.length; i++) {
+    const d = pages[i];
+    const pageId = pageIds[i];
+    if (!d || d.length !== NF_PAGE_SIZE || !magicMatches(d, MAGIC.NF_PAGE)) {
+      throw new Error(`NullifierPage #${pageId} missing or invalid on RPC`);
+    }
+    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
+      throw new Error(`NullifierPage #${pageId} epoch/id mismatch`);
+    }
+    // The pool and its pages are separate reads, so a page may already hold MORE entries than the
+    // pool reported (spends landed in between). Fewer means the page is from an older state.
+    const count = dv.getUint16(16, true);
+    const expected = pageId < lastPage ? NF_PAGE_CAP : pool.nfCount - pageId * NF_PAGE_CAP;
+    if (count > NF_PAGE_CAP || count < expected) {
+      throw new Error(`NullifierPage #${pageId} is older than MaspPool.nfCount; retry or use another RPC.`);
+    }
+    const firstSlot = pageId === firstPage ? opts.sinceNfCount - pageId * NF_PAGE_CAP : 0;
+    for (let slot = firstSlot; slot < count; slot++) {
+      const entry = d.subarray(NF_PAGE_HDR + slot * 32, NF_PAGE_HDR + (slot + 1) * 32);
+      for (let n = 0; n < nullifiers.length; n++) {
+        if (!spent[n] && bytesEqual(entry, nullifiers[n])) spent[n] = true;
+      }
+    }
+  }
+  return { spent, nfCount: pool.nfCount, asOfSlot };
+}
+
+/** Most LeafPages one `findLeafCommitmentsOnChain` call reads (64 pages = 16,384 notes since the reference point). */
+const MAX_LEAF_PAGES_PER_CHECK = 64;
+
+/**
+ * Answers "are these note commitments on Solana?" for notes appended since `sinceNextSeq` (the pool's
+ * `nextSeq` when the spend was built), with a small read that does not depend on which notes a wallet
+ * owns: the live `MaspPool` plus its tail `LeafPage`s.
+ *
+ * Together with `findNullifiersOnChain` this tells one spend from another: a spent nullifier says that
+ * SOME spend of the note landed; this spend's own output commitments on chain say that it was THIS one.
+ *
+ * Throws when the RPC answers from a state older than `sinceNextSeq` or `minContextSlot`.
+ */
+export async function findLeafCommitmentsOnChain(
+  rpc: GmaRpcAccountReader,
+  commitments: readonly Uint8Array[],
+  opts: { sinceNextSeq: number; programId?: string; epoch?: number; commitment?: string; minContextSlot?: number },
+): Promise<{ found: boolean[]; nextSeq: number; asOfSlot?: number }> {
+  const pid = opts.programId ?? DEFAULT_PROGRAM_ID;
+  const epoch = opts.epoch ?? 0;
+  const commitment = opts.commitment ?? "confirmed";
+  if (!Number.isInteger(opts.sinceNextSeq) || opts.sinceNextSeq < 0) throw new RangeError("sinceNextSeq must be a non-negative integer");
+  for (const cm of commitments) if (cm.length !== 32) throw new RangeError("commitments must be 32 bytes");
+  if (opts.minContextSlot !== undefined && !rpc.getMultipleAccountsWithContext) {
+    throw new Error("minContextSlot needs an RPC client with getMultipleAccountsWithContext");
+  }
+
+  let asOfSlot: number | undefined;
+  const readOwned = async (keys: string[]): Promise<Array<Uint8Array | null>> => {
+    if (rpc.getMultipleAccountsWithContext) {
+      const res = await rpc.getMultipleAccountsWithContext(keys, commitment, { minContextSlot: opts.minContextSlot });
+      asOfSlot = asOfSlot === undefined ? res.slot : Math.min(asOfSlot, res.slot);
+      return res.accounts.map((a) => (a && a.owner === pid ? a.data : null));
+    }
+    if (rpc.getMultipleAccountsRich) {
+      const res = await rpc.getMultipleAccountsRich(keys, commitment);
+      return res.map((a) => (a && a.owner === pid ? a.data : null));
+    }
+    const res = await Promise.all(keys.map((k) => rpc.getAccountInfo(k, commitment)));
+    return res.map((a) => (a && a.owner === pid ? a.data : null));
+  };
+
+  const [poolData] = await readOwned([maspPoolPda(pid, epoch).address]);
+  if (!poolData) throw new Error(`Audren epoch #${epoch} MaspPool missing on RPC`);
+  const pool = parseMaspPool(poolData);
+  if (pool.epoch !== epoch) throw new Error("MaspPool epoch mismatch");
+  if (pool.nextSeq < opts.sinceNextSeq) {
+    throw new Error("Solana RPC answered from a pool state older than the reference point; retry or use another RPC.");
+  }
+  const found = commitments.map(() => false);
+  if (pool.nextSeq === opts.sinceNextSeq) return { found, nextSeq: pool.nextSeq, asOfSlot };
+
+  const firstPage = Math.floor(opts.sinceNextSeq / LEAF_PAGE_CAP);
+  const lastPage = Math.floor((pool.nextSeq - 1) / LEAF_PAGE_CAP);
+  if (lastPage - firstPage + 1 > MAX_LEAF_PAGES_PER_CHECK) {
+    throw new Error("Too many notes since the reference point for a tail check; sync the full ledger instead.");
+  }
+  const pageIds = Array.from({ length: lastPage - firstPage + 1 }, (_, i) => firstPage + i);
+  const pages = await readOwned(pageIds.map((id) => leafPagePda(pid, epoch, id).address));
+  for (let i = 0; i < pageIds.length; i++) {
+    const d = pages[i];
+    const pageId = pageIds[i];
+    if (!d || d.length !== LEAF_PAGE_SIZE || !magicMatches(d, MAGIC.LEAF)) {
+      throw new Error(`LeafPage #${pageId} missing or invalid on RPC`);
+    }
+    const dv = new DataView(d.buffer, d.byteOffset, d.byteLength);
+    if (dv.getUint32(8, true) !== epoch || dv.getUint32(12, true) !== pageId) {
+      throw new Error(`LeafPage #${pageId} epoch/id mismatch`);
+    }
+    // A page read after the pool may hold more leaves than the pool reported; fewer means an older view.
+    const count = dv.getUint16(16, true);
+    const expected = pageId < lastPage ? LEAF_PAGE_CAP : pool.nextSeq - pageId * LEAF_PAGE_CAP;
+    if (count > LEAF_PAGE_CAP || count < expected) {
+      throw new Error(`LeafPage #${pageId} is older than MaspPool.nextSeq; retry or use another RPC.`);
+    }
+    const firstSlot = pageId === firstPage ? opts.sinceNextSeq - pageId * LEAF_PAGE_CAP : 0;
+    for (let slot = firstSlot; slot < count; slot++) {
+      const entry = d.subarray(LEAF_PAGE_HDR + slot * 32, LEAF_PAGE_HDR + (slot + 1) * 32);
+      for (let n = 0; n < commitments.length; n++) {
+        if (!found[n] && bytesEqual(entry, commitments[n])) found[n] = true;
+      }
+    }
+  }
+  return { found, nextSeq: pool.nextSeq, asOfSlot };
 }
 
 // =============================================================================
@@ -1353,6 +1706,13 @@ export interface RecoveredNote {
   /** Nullifier bytes (`32 B`) if `nk` is present (`FullViewingKey` or full wallet; `undefined` for merchant `ivk`). */
   nullifierBytes?: Uint8Array;
   source: "self_backup" | "xwing" | "contact_channel" | "defi_dst" | "defi_refund";
+  /**
+   * `true` when the note's amount and asset were checked against the on-chain commitment. A DeFi
+   * output or refund read with a viewing key alone is `false`: recomputing its commitment needs the
+   * cold spend key, so the amount shown is what the memo says, matched only by a 24-bit view tag.
+   * Such notes are listed but never counted in `unspent`.
+   */
+  commitmentAuthenticated: boolean;
 }
 
 export interface WalletRecoveryResult {
@@ -1511,6 +1871,7 @@ export class AudrenWallet {
         ephemNk: dec.ephemNk,
         nullifierBytes: nf,
         source,
+        commitmentAuthenticated: true,
       });
     };
 
@@ -1593,6 +1954,7 @@ export function scanLedgerWithFvk(
       ephemNk: dec.ephemNk,
       nullifierBytes: nf,
       source,
+      commitmentAuthenticated: source !== "defi_dst" && source !== "defi_refund",
     });
   };
 
@@ -1631,7 +1993,10 @@ export function scanLedgerWithFvk(
   }
 
   notes.sort((a, b) => a.globalPos - b.globalPos);
-  const unspent = notes.filter((n) => !n.nullifierBytes || !isSpent(n.nullifierBytes));
+  // Counted as unspent only when the amount is commitment-checked and the nullifier is known to be absent.
+  const unspent = notes.filter(
+    (n) => n.commitmentAuthenticated && n.nullifierBytes !== undefined && !isSpent(n.nullifierBytes),
+  );
   return { notes, unspent, incomingChannels };
 }
 
@@ -1662,6 +2027,7 @@ export function scanLedgerWithIvk(
           cm: rec.note.cm,
           invRef: rec.note.invRef,
           source: "xwing",
+          commitmentAuthenticated: true,
         });
       }
     }
@@ -1684,13 +2050,14 @@ export function scanLedgerWithIvk(
       cm: hit.note.cm,
       invRef: hit.note.invRef,
       source: "contact_channel",
+      commitmentAuthenticated: true,
     });
   }
   notes.sort((a, b) => a.globalPos - b.globalPos);
   return { notes, incomingChannels };
 }
 
-/** Backwards-compatible alias for `scanLedgerWithFvk`. */
+/** Alias for `scanLedgerWithFvk`. */
 export function scanLedgerReadOnly(
   viewKey: FullViewingKey,
   ledger: AudrenLedgerState,

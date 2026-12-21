@@ -217,12 +217,12 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
   assert.equal(normalizeAggregatorId("dlow"), "dflow");
   assert.equal(router.listProviders().every((p) => p.configured), true);
 
-  // Verify default router does NOT silently enable bloXroute public testing endpoint (M2)!
+  // Verify default router does NOT silently enable bloXroute public testing endpoint!
   const defaultRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, { fetch: mockFetch });
   const defaultBlox = defaultRouter.listProviders().find((p) => p.id === "bloxroute");
   assert.equal(defaultBlox?.configured, false, "bloXroute must not silently route production funds to api-dev.blox.ag");
 
-  // Verify buildQuoteUrl for OKX uses slippagePercent (L2)
+  // Verify buildQuoteUrl for OKX uses slippagePercent
   const okxUrl = router.buildQuoteUrl({
     venue: "okx",
     inputMint: WSOL_MINT,
@@ -258,7 +258,7 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
     assert.equal(escMeta.isSigner, false);
   }
 
-  // Codex M5: Jupiter & DFlow decimal fractions (0.01) MUST normalize to 1 percentage point!
+  // Jupiter & DFlow decimal fractions (0.01) MUST normalize to 1 percentage point!
   assert.equal(Number(impacts.get("jupiter")), 1);
   assert.equal(Number(impacts.get("dflow")), 1);
   assert.equal(Number(impacts.get("bloxroute")), 0.02);
@@ -287,7 +287,7 @@ test("AudrenSwapRouter: all 6 built-in aggregators + normalized priceImpactPct +
 });
 
 test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDirectRoutes, u64 precision & custom adapter validation", async () => {
-  // Codex M1 + Claude L1: 25 live venues including Deriverse, ZeroFi, Hadron
+  // 25 live venues including Deriverse, ZeroFi, Hadron
   assert.equal(BLOXROUTE_SUPPORTED_DEXES.length, 25);
   assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("Deriverse"));
   assert.ok(BLOXROUTE_SUPPORTED_DEXES.includes("ZeroFi"));
@@ -348,7 +348,7 @@ test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDire
   assert.equal(res.plan.intermediateEscrowAtas.length, 1);
   assert.equal(res.plan.intermediateEscrowAtas[0].mint, WSOL_MINT);
 
-  // requireNoIntermediateEscrowAtas rejects routes creating unclosable intermediate ATAs (Claude M3 / Codex M3)
+  // requireNoIntermediateEscrowAtas rejects routes creating unclosable intermediate ATAs
   await assert.rejects(
     () =>
       router.planPrivateSwap({
@@ -365,7 +365,7 @@ test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDire
     /intermediate escrow ATA/,
   );
 
-  // Codex M2: onlyDirectRoutes rejects 2-hop bloXroute response!
+  // onlyDirectRoutes rejects 2-hop bloXroute response!
   await assert.rejects(
     () =>
       router.planPrivateSwap({
@@ -389,7 +389,7 @@ test("AudrenSwapRouter: bloXroute 25-venue registry, strict exclusions, onlyDire
   });
   assert.equal(disc.length, 1);
 
-  // Custom adapter validated through shared firewall + planArbitraryEscrowCpi asserts escrowAuthority present (Claude L5 + L6)
+  // Custom adapter validated through shared firewall + planArbitraryEscrowCpi asserts escrowAuthority present
   const customProg = base58Encode(sha256Slices(new TextEncoder().encode("my-custom-amm-router")));
   assert.throws(
     () =>
@@ -479,7 +479,7 @@ test("AudrenSwapRouter: ranked Auto fallback on 65-account/oversized winner + ch
   const esc = new AudrenSwapRouter(DEFAULT_PROGRAM_ID).deriveEscrowAuthority(0, NF1).address;
   const payer = base58Encode(sha256Slices(new TextEncoder().encode("relayer-payer")));
 
-  // Codex H1: checkDefiSettlementTxFit reproduces exact rollover account & byte boundaries
+  // checkDefiSettlementTxFit reproduces exact rollover account & byte boundaries
   const makeUniqueAccs = (n) =>
     Array.from({ length: n }, (_, i) => ({
       pubkey: base58Encode(sha256Slices(new TextEncoder().encode(`unique-acc-${i}`))),
@@ -526,7 +526,7 @@ test("AudrenSwapRouter: ranked Auto fallback on 65-account/oversized winner + ch
   });
   assert.equal(fitBigData.ok, false, "2,600 B routerIxData must exceed 4,096 B V1 ceiling");
 
-  // Codex M4: Auto selects bloXroute (higher outAmount=16M) with 65 accounts, then automatically falls back to Jupiter (15M)!
+  // Auto selects bloXroute (higher outAmount=16M) with 65 accounts, then automatically falls back to Jupiter (15M)!
   const fallbackFetch = async (url, init = {}) => {
     const u = String(url);
     if (u.includes("blox.ag")) {
@@ -580,7 +580,7 @@ test("AudrenSwapRouter: ranked Auto fallback on 65-account/oversized winner + ch
   const bloxDiag = fb.candidates.find((c) => c.provider === "bloxroute");
   assert.ok(bloxDiag?.error, "Rejected bloXroute candidate should retain diagnostic error");
 
-  // Claude M1: provider returning minOut below slippage floor MUST be rejected fail-closed!
+  // A provider returning minOut below slippage floor MUST be rejected fail-closed!
   const lowFloorRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID, {
     fetch: async () =>
       new Response(
@@ -607,7 +607,7 @@ test("AudrenSwapRouter: ranked Auto fallback on 65-account/oversized winner + ch
     /violates requested 50 bps slippage floor/,
   );
 
-  // Codex M7: independent Jupiter quoteBaseUrl & swapInstructionsUrl overrides preserved verbatim!
+  // Independent Jupiter quoteBaseUrl & swapInstructionsUrl overrides preserved verbatim!
   const customUrls = [];
   const urlRouter = new AudrenSwapRouter(DEFAULT_PROGRAM_ID);
   await urlRouter.fetchJupiterSwapRoute({
@@ -725,7 +725,7 @@ test("AudrenSwapRouter: fail-closed security guards (unapproved router, external
   );
 });
 
-test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity (H3), refreshReserve, and strict KVault signer (L1)", () => {
+test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity, refreshReserve, and strict KVault signer", () => {
   assert.equal(KaminoPrivateClient.KLEND_PROGRAM_ID, "KLend2g3cP87fffoy8q1mQqGKjrxjC8boSyAYavgmjD");
   assert.equal(KaminoPrivateClient.KVAULT_PROGRAM_ID, "KvauGMspG5k6rtzrqqn7WNn3oZdyKqLKwK2XWQ8FLjd");
 
@@ -742,7 +742,7 @@ test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity (H3), re
     collateralTokenProgram: SPL_TOKEN_PROGRAM_ID,
   };
 
-  // Codex H3: verify BOTH supply & redeem with Token-2022 liquidity mint match compiled ixSettleDefiEscrow writability!
+  // Verify BOTH supply & redeem with Token-2022 liquidity mint match compiled ixSettleDefiEscrow writability!
   const payer = base58Encode(sha256Slices(new TextEncoder().encode("klend-relayer-payer")));
   for (const [label, plan, srcMint, srcTok, dstMint, dstTok] of [
     [
@@ -822,7 +822,7 @@ test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity (H3), re
     assert.ok(compiled.messageBytes.byteLength > 0);
   }
 
-  // Codex L1 + Claude L7: KVault requires explicit ephemeralSigner and flags instructionsBuilt: false
+  // KVault requires explicit ephemeralSigner and flags instructionsBuilt: false
   assert.throws(
     () =>
       kamino.planPrivateVaultDeposit({
@@ -854,7 +854,7 @@ test("KaminoPrivateClient: live IDs, Token-2022 compiled-message parity (H3), re
   assert.equal(kvPlan.authority, burner);
 });
 
-test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejects malicious System/Token ixs (H1) & supports 2-step sweep (H2)", async () => {
+test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejects malicious System/Token ixs & supports 2-step sweep", async () => {
   const seed = new Uint8Array(32).fill(42);
   const burner1 = deriveDefiBurnerSigner(seed, 0n);
   const burner1Again = deriveDefiBurnerSigner(seed, 0n);
@@ -947,7 +947,7 @@ test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejec
   assert.equal(red.executionLane, "ephemeral-signer");
   assert.equal(red.instructions.length, 2);
 
-  // Claude H1 REGRESSION: malicious System.Transfer OR Token.Approve smuggled alongside valid Earn ix MUST BE REJECTED!
+  // Malicious System.Transfer OR Token.Approve smuggled alongside valid Earn ix MUST BE REJECTED!
   const depData = new Uint8Array(16);
   depData.set(JupiterLendPrivateClient.EARN_DEPOSIT_DISC, 0);
   new DataView(depData.buffer).setBigUint64(8, 10_000_000n, true);
@@ -1032,7 +1032,7 @@ test("JupiterLendPrivateClient & deriveDefiBurnerSigner: strict validation rejec
   assert.equal(customEph.expectedMinOutMetadata, 1n);
 });
 
-test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, Jupiter Lend amount/fee checks, writable intermediate mints, and prependInstructions fit", async () => {
+test("DeFi route validation: setupInstructions firewall, Jupiter Lend amount/fee checks, writable intermediate mints, and prependInstructions fit", async () => {
   const {
     AGGREGATOR_ROUTER_PROGRAMS,
     ASSOCIATED_TOKEN_PROGRAM_ID,
@@ -1072,7 +1072,7 @@ test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, 
     rawQuote: { inputMint: USDC_MINT, outputMint: WSOL_MINT, inAmount: "1000000", outAmount: "10000000" },
   };
 
-  // 1. Claude M5: Jupiter & DFlow MUST reject disallowed setupInstructions (System.Transfer, wrong-owner ATA, abusive ComputeBudget fee)
+  // 1. Jupiter & DFlow MUST reject disallowed setupInstructions (System.Transfer, wrong-owner ATA, abusive ComputeBudget fee)
   const evilSysTransfer = {
     programId: SYSTEM_PROGRAM_ID,
     accounts: [
@@ -1230,7 +1230,7 @@ test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, 
   assert.equal(prependedFit.ok, true);
   assert.equal(prependedFit.uniqueAccounts, baseFit.uniqueAccounts + 2);
 
-  // 5. Claude L1 & L2: validateAnyRoutePlan checks custom adapter setupInstructions, cleanupInstruction, and ATA payer === userAuthority
+  // 5. validateAnyRoutePlan checks custom adapter setupInstructions, cleanupInstruction, and ATA payer === userAuthority
   const makeCustomRouter = (id, planPatch) => {
     const r = new AudrenSwapRouter(DEFAULT_PROGRAM_ID);
     r.registerAdapter({
@@ -1355,4 +1355,99 @@ test("Red/Blue Audit Regressions (DeFi SDK 1.20.0): setupInstructions firewall, 
       }),
     /cleanupInstruction.*disallowed program/,
   );
+});
+
+test("Third-party APIs and token metadata are untrusted: bounded bodies, bounded derivation, no guessed decimals, no look-alike labels", async () => {
+  const { resolveTokenLabel, shortMintLabel } = await import("../dist/index.js");
+  const escrow = base58Encode(sha256Slices(new TextEncoder().encode("audren-defi-test-escrow")));
+  const fakeMint = base58Encode(sha256Slices(new TextEncoder().encode("audren-defi-test-fake-usdc")));
+
+  // An aggregator / lending API body above the ceiling is refused instead of buffered.
+  const hugeFetch = async () => new Response(JSON.stringify(Array.from({ length: 40_000 }, () => ({ pad: "x".repeat(64) }))), { status: 200 });
+  await assert.rejects(
+    () => new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, { fetch: hugeFetch }).fetchEarnTokens(),
+    (e) => e.name === "HttpBoundsError" && e.reason === "too_large",
+  );
+
+  // Token rows: both mints must be real addresses and decimals must be stated; text is sanitised; only pinned mints are verified.
+  const otherMint = (tag) => base58Encode(sha256Slices(new TextEncoder().encode(`audren-defi-test-share-${tag}`)));
+  const [mintA, mintB, mintC, mintD] = ["a", "b", "c", "d"].map(otherMint);
+  const rowsFetch = async () =>
+    new Response(
+      JSON.stringify([
+        { address: JupiterLendPrivateClient.JL_USDC_SHARE_MINT, assetAddress: USDC_MINT, symbol: "anything", name: "the API chose this", decimals: 6 },
+        { address: JupiterLendPrivateClient.JL_WSOL_SHARE_MINT, assetAddress: USDC_MINT, symbol: "jlWSOL", name: "wrong underlying", decimals: 9 },
+        { address: JupiterLendPrivateClient.JL_WSOL_SHARE_MINT, assetAddress: WSOL_MINT, symbol: "jlWSOL", name: "wrong decimals", decimals: 0 },
+        { address: JupiterLendPrivateClient.JL_WSOL_SHARE_MINT, assetAddress: WSOL_MINT, symbol: "x", name: "y", decimals: 9 },
+        { address: mintA, assetAddress: USDC_MINT, symbol: "USDC\u202E", name: "x", decimals: 6 },
+        { address: mintB, assetAddress: USDC_MINT, symbol: "jl-USDC", name: "x", decimals: 6 },
+        { address: mintC, assetAddress: USDC_MINT, symbol: "MYVAULT", name: "Jupiter Lend WSOL", decimals: 6 },
+        { address: mintD, assetAddress: USDC_MINT, symbol: "jlPYUSD", name: "Jupiter Lend PYUSD", decimals: 6 },
+        { address: mintD, assetAddress: USDC_MINT, symbol: "second row for the same share mint", name: "ignored", decimals: 6 },
+        { address: fakeMint, assetAddress: USDC_MINT, symbol: "noDecimals" },
+        { address: fakeMint, assetAddress: USDC_MINT, symbol: "badDecimals", decimals: 99 },
+        { address: "not-a-mint", assetAddress: USDC_MINT, symbol: "badMint", decimals: 6 },
+      ]),
+      { status: 200 },
+    );
+  const tokens = await new JupiterLendPrivateClient(DEFAULT_PROGRAM_ID, { fetch: rowsFetch }).fetchEarnTokens();
+  const unverified = (mint) => [shortMintLabel(mint), `Unverified token ${shortMintLabel(mint)}`, 6, false];
+  assert.deepEqual(
+    tokens.map((t) => [t.symbol, t.name, t.decimals, t.verified]),
+    [
+      // A pinned share mint carries the pinned label and decimals whatever the API says, and only for
+      // its real underlying asset; rows that disagree on underlying or decimals are dropped.
+      ["jlUSDC", "Jupiter Lend USDC", 6, true],
+      ["jlWSOL", "Jupiter Lend WSOL", 9, true],
+      // Any other row may not borrow a registry label or a pinned share label; one row per share mint.
+      unverified(mintA),
+      unverified(mintB),
+      unverified(mintC),
+      ["jlPYUSD", "Jupiter Lend PYUSD", 6, false],
+    ],
+  );
+
+  // Intermediate-account discovery refuses an account list longer than a router instruction can carry.
+  const manyAccounts = Array.from({ length: 65 }, (_, i) => ({
+    pubkey: base58Encode(sha256Slices(new TextEncoder().encode(`acct-${i}`))),
+    isSigner: false,
+    isWritable: true,
+  }));
+  assert.throws(
+    () => discoverIntermediateEscrowAtas({ escrowPubkey: escrow, inputMint: USDC_MINT, outputMint: WSOL_MINT, accounts: manyAccounts }),
+    /more than 64 accounts/,
+  );
+  assert.deepEqual(
+    discoverIntermediateEscrowAtas({ escrowPubkey: escrow, inputMint: USDC_MINT, outputMint: WSOL_MINT, accounts: manyAccounts.slice(0, 64) }),
+    [],
+  );
+
+  // A mint its creator named after a registry token is shown by address, never by that name.
+  const short = shortMintLabel(fakeMint);
+  // Includes letters from other scripts and combining marks that render like a registry symbol.
+  for (const spoof of ["USDC", "usdc", " U S D C ", "USDC\u200B", "ＵＳＤＣ", "SOL", "Wrapped SOL", "USD\u0421", "U\u0405DC", "USDC\u0301", "\u0405OL", "\u{1F4B0}", "USDC (Official)", "Real USDC", "USDC.e", "wrapped-usdt", "ABCDEFGHIJKLMNOPQ"]) {
+    assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: spoof }), {
+      symbol: short,
+      name: `Unverified token ${short}`,
+      verified: false,
+    });
+  }
+  assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "MYCOIN", embeddedName: "USD Coin" }).symbol, short);
+  assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "MYCOIN", embeddedName: "USD Coin (Official)" }).symbol, short);
+  assert.equal(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "  MY   COIN " }).symbol, "MY COIN");
+  assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", metaplexSymbol: "MYCOIN", metaplexName: "My Coin" }), {
+    symbol: "MYCOIN",
+    name: "My Coin",
+    verified: false,
+  });
+  assert.deepEqual(resolveTokenLabel({ mint: fakeMint, cluster: "mainnet-beta", embeddedSymbol: "MYCOIN", embeddedName: "My \u0421oin" }), {
+    symbol: "MYCOIN",
+    name: `Token ${short}`,
+    verified: false,
+  });
+  assert.deepEqual(resolveTokenLabel({ mint: USDC_MINT, cluster: "mainnet-beta", embeddedSymbol: "FAKE" }), {
+    symbol: "USDC",
+    name: "USD Coin",
+    verified: true,
+  });
 });

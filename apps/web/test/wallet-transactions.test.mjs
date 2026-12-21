@@ -39,9 +39,9 @@ import {
   resolveWithdrawalPlan,
   verifySendFeeConfirmation,
 } from "../dist/test-lib/withdrawal-plan.js";
-import { canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
+import { DIRECT_BURNER_QUIET_MS, canAutoClearOnSync } from "../dist/test-lib/direct-recovery.js";
 
-test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
+test("Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 4,096 B V1 across all proof suites", () => {
   const { signer: burner } = generateEd25519Signer();
   const recentBlockhash = "11111111111111111111111111111111";
   for (const proofLen of [15_039, 15_103, 18_293]) {
@@ -77,7 +77,7 @@ test("H1: Direct Self-Pay proof chunking (3,600 B / 0 inline) stays strictly <= 
   }
 });
 
-test("H4 + H5 + H6 + Bearer: 1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take 32-byte mint", () => {
+test("1-in Spend/OpenDefiEscrow & 2-in Resumable Spend build cleanly, V1 SPL CardPay fits <= 4,096 B, T22 CardReclaim sets writable mint, Bearer links take 32-byte mint", () => {
   const { signer: payer } = generateEd25519Signer();
   const { signer: other } = generateEd25519Signer();
   const buf = proofBufPda(DEFAULT_PROGRAM_ID, payer.publicKey, 1n).address;
@@ -227,7 +227,7 @@ test("H4 + H5 + H6 + Bearer: 1-in Spend/OpenDefiEscrow & 2-in Resumable Spend bu
   assert.ok(bSol.link.startsWith("audb1") && bUsdc.link.startsWith("audb1"));
 });
 
-test("A-2 + F-W: 2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), and RPC error never auto-clears Direct Self-Pay burner", async () => {
+test("2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fee bump), and RPC error never auto-clears Direct Self-Pay burner", async () => {
   const solAsset = deriveNativeSolAssetId();
   const makeNote = (pos, amount) => ({
     globalPos: pos,
@@ -290,15 +290,26 @@ test("A-2 + F-W: 2-note withdrawal requests SUITE_2IN_UNION quote (incl. 1->2 fe
 
   // RPC failure (bufferOpen: null) MUST NOT auto-clear persisted burner record
   assert.equal(
-    canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: null, proofStateOpen: false, ticketOpen: false }),
+    canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: null, proofStateOpen: false, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }),
     false,
     "RPC error reading bufferOpen must never auto-clear burner record",
   );
   assert.equal(
-    canAutoClearOnSync({ fundingConfirmed: true }, { lamports: 0n, bufferOpen: false, proofStateOpen: null, ticketOpen: false }),
+    canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: 1 }, { lamports: 0n, bufferOpen: false, proofStateOpen: null, ticketOpen: false }, { flowRunning: false, nowMs: 1_000_000 }),
     false,
     "RPC error reading proofStateOpen must never auto-clear burner record",
   );
+});
+
+test("A temporary signer's record is left alone while its payment is running and shortly after its last step", () => {
+  const funded = { fundingConfirmed: true, createdAtMs: 1_000, fundingSubmittedAtMs: 5_000 };
+  // What a node that lags behind reports for a signer that was funded a moment ago.
+  const emptyOnChain = { lamports: 0n, bufferOpen: false, proofStateOpen: false, ticketOpen: false };
+  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: true, nowMs: 10_000_000 }), false);
+  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: false, nowMs: 5_000 + DIRECT_BURNER_QUIET_MS - 1 }), false);
+  assert.equal(canAutoClearOnSync(funded, emptyOnChain, { flowRunning: false, nowMs: 5_000 + DIRECT_BURNER_QUIET_MS }), true);
+  // A record without a usable timestamp is never cleared in the background.
+  assert.equal(canAutoClearOnSync({ fundingConfirmed: true, createdAtMs: Number.NaN }, emptyOnChain, { flowRunning: false, nowMs: 10_000_000 }), false);
 });
 
 test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION identically for preview & submit (no reconfirm loop)", async () => {
@@ -384,7 +395,7 @@ test("Send/Card fee preview parity: 1->2 fee bump resolves SUITE_2IN_UNION ident
   assert.equal(singleRes.suiteId, SUITE_1IN_UNION);
 });
 
-test("Pass 1 regressions: dynamic Direct Self-Pay rollover funding (M4), 2-in Max spendable (M5), and cluster-scoped backup contacts (H2)", async () => {
+test("Dynamic Direct Self-Pay rollover funding, 2-in Max spendable, and cluster-scoped backup contacts", async () => {
   // M4: Simultaneous LeafPage (8,256 B) + CompactMemoPage (8,256 B) + ProofBuf (48 + 15,103 B) at 2,575 lam/B
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
   assert.equal(lpb, 2_575n);
@@ -428,37 +439,24 @@ test("Pass 1 regressions: dynamic Direct Self-Pay rollover funding (M4), 2-in Ma
   assert.equal(dustRes.suiteId, SUITE_1IN_UNION);
   assert.equal(dustRes.maxAmount, 49_348_662n);
 
-  // H2: Cluster-scoped backup contacts isolate Devnet from Mainnet and refuse unscoped legacy contacts
+  // Backup contacts are restored per network; contacts without a network are not assigned to one.
   const scoped = planScopedBackupContactsRestore({
-    payloadContacts: [{ peer: "devnet-only" }],
     permissionsState: {
-      contactsCluster: "devnet",
       contactsByCluster: {
         "mainnet-beta": [{ peer: "mainnet-peer" }],
         devnet: [{ peer: "devnet-only" }],
       },
     },
   });
-  assert.equal(scoped.skippedUnscopedLegacyCount, 0);
   assert.deepEqual(scoped.byCluster["mainnet-beta"], [{ peer: "mainnet-peer" }]);
   assert.deepEqual(scoped.byCluster.devnet, [{ peer: "devnet-only" }]);
 
-  const singleCluster = planScopedBackupContactsRestore({
-    payloadContacts: [{ peer: "devnet-only" }],
-    permissionsState: { contactsCluster: "devnet" },
-  });
-  assert.equal(singleCluster.byCluster["mainnet-beta"], undefined);
-  assert.deepEqual(singleCluster.byCluster.devnet, [{ peer: "devnet-only" }]);
-
-  const legacyUnscoped = planScopedBackupContactsRestore({
-    payloadContacts: [{ peer: "unknown-cluster-peer" }],
-    permissionsState: {},
-  });
-  assert.deepEqual(legacyUnscoped.byCluster, {});
-  assert.equal(legacyUnscoped.skippedUnscopedLegacyCount, 1);
+  const withoutNetwork = planScopedBackupContactsRestore({ permissionsState: { contactsCluster: "devnet" } });
+  assert.deepEqual(withoutNetwork.byCluster, {});
+  assert.deepEqual(planScopedBackupContactsRestore({ permissionsState: undefined }).byCluster, {});
 });
 
-test("Pass 2 regressions: NullifierPage/ImtShard rollover funding (H1), DeFi canonical sizes (L2), and stale 2-in preview Max spendable (M6)", async () => {
+test("NullifierPage/ImtShard rollover funding, DeFi canonical sizes, and stale 2-in preview Max spendable", async () => {
   const lpb = lamportsPerByteFromRent1024((128n + 1_024n) * 2_575n);
   // H1: Missing CompactMemoPage (8,256 B) + missing NullifierPage (8,256 B) + ProofBuf (48 + 15,103 B)
   const nfRolloverFunding = computeDirectSelfPayFundingLamports({

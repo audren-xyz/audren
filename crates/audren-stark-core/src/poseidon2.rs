@@ -88,7 +88,7 @@ const TWEAK_RC_R1: [[u32; P2_T]; 14] = {
 };
 
 /// Pre-added Round-5 constants `RC_EXT[5][l] + TWEAK_RC_5[twk][l]` (35 nonlinear rounds after Round 1,
-/// eliminating single-round tweak cancellation M-2!).
+/// eliminating single-round tweak cancellation!).
 const TWEAK_RC_R5: [[u32; P2_T]; 14] = {
     let mut out = [[0u32; P2_T]; 14];
     let mut t = 0;
@@ -335,7 +335,7 @@ pub fn apply_m_int_kb4(s: &mut [Kb4; P2_T]) {
 }
 
 /// Effective round constant for full round `r ∈ 0..8`, lane `l ∈ 0..32`, and tweak `twk ∈ 0..14`.
-/// Rounds 1 AND 5 inject independent deterministic SHA-256 domain-separation tweaks (35 nonlinear rounds apart, fixing M-2!).
+/// Rounds 1 AND 5 inject independent deterministic SHA-256 domain-separation tweaks (35 nonlinear rounds apart, so no single-round tweak cancellation exists!).
 #[inline(always)]
 pub const fn full_round_rc(r: usize, l: usize, twk: usize) -> Kb {
     if r == 1 {

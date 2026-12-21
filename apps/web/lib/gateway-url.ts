@@ -1,0 +1,170 @@
+import {
+  GatewayClientError,
+  HttpBoundsError,
+  SolanaRpcHttpError,
+  describeAudrenError,
+  normalizeRemoteBaseUrl,
+  sanitizeRemoteText,
+} from "@audren-xyz/sdk";
+
+export type GatewayUrlCheck =
+  | { ok: true; baseUrl: string; origin: string; host: string }
+  | { ok: false; reason: string };
+
+/**
+ * The single rule for every gateway address the wallet accepts, whether it arrives in a link or is typed:
+ * `https://` anywhere, `http://` only on this machine, no embedded credentials. `baseUrl` is the exact
+ * address requests go to; `origin` and `host` are what the interface shows.
+ */
+export function checkGatewayUrl(raw: string): GatewayUrlCheck {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return { ok: false, reason: "Enter a gateway address that starts with https://." };
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, reason: "This is not a complete web address. Use the form https://gateway.example.com." };
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    return { ok: false, reason: `A gateway must use https://, not ${sanitizeRemoteText(parsed.protocol, 16)}` };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "A gateway address cannot contain a username or password." };
+  }
+  // Requests go to fixed paths under the address, so a query string or fragment could never be sent as typed.
+  if (parsed.search || parsed.hash) {
+    return { ok: false, reason: "A gateway address cannot contain a query string (?…) or a fragment (#…). Remove it." };
+  }
+  // A browser's content security policy cannot name an IPv6 loopback source, so the request would be blocked.
+  if (parsed.protocol === "http:" && parsed.hostname === "[::1]") {
+    return { ok: false, reason: "Use http://localhost or http://127.0.0.1 for a gateway on this machine; browsers block http://[::1]." };
+  }
+  let baseUrl: string;
+  try {
+    baseUrl = normalizeRemoteBaseUrl(trimmed, "Gateway");
+  } catch {
+    return { ok: false, reason: "A gateway must use https://. Plain http:// is accepted only for localhost." };
+  }
+  const normalized = new URL(baseUrl);
+  return { ok: true, baseUrl, origin: normalized.origin, host: normalized.host };
+}
+
+/**
+ * Which gateway the wallet talks to. A custom gateway is in use only while the field still shows the
+ * address that was applied from it; an empty, invalid or edited field means no gateway at all, never a
+ * silent fall-back to another route.
+ */
+export function resolveActiveGateway(params: {
+  route: "gateway" | "custom" | "direct";
+  customDraft: string;
+  customApplied: string;
+  defaultUrl: string;
+}): { url: string | null; thirdPartyHost: string | null } {
+  if (params.route === "direct") return { url: null, thirdPartyHost: null };
+  if (params.route === "gateway") return { url: params.defaultUrl, thirdPartyHost: null };
+  const draft = checkGatewayUrl(params.customDraft);
+  if (!draft.ok || draft.baseUrl !== params.customApplied) return { url: null, thirdPartyHost: null };
+  return { url: draft.baseUrl, thirdPartyHost: draft.host };
+}
+
+/**
+ * What to do with a gateway address that arrived in a link: ask the user (showing the full address),
+ * report why it was ignored, or nothing once dismissed. It is never applied without a click.
+ */
+export function linkedGatewayPrompt(
+  param: string | null,
+  dismissedParam: string | null,
+): { kind: "none" } | { kind: "confirm"; baseUrl: string; host: string } | { kind: "rejected"; reason: string } {
+  if (!param || param === dismissedParam) return { kind: "none" };
+  const check = checkGatewayUrl(param);
+  return check.ok ? { kind: "confirm", baseUrl: check.baseUrl, host: check.host } : { kind: "rejected", reason: check.reason };
+}
+
+export const GATEWAY_REPORTED_PREFIX = "Gateway reported:";
+
+/** Labels text that a gateway supplied so a reader never mistakes it for the wallet's own statement. */
+export function gatewayReported(text: unknown, maxLen = 240): string {
+  const clean = sanitizeRemoteText(typeof text === "string" ? text : String(text ?? ""), maxLen);
+  return `${GATEWAY_REPORTED_PREFIX} ${clean || "no details"}`;
+}
+
+/** Raised when a gateway's own description of itself does not match what the wallet is set to use. */
+export class GatewayMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GatewayMismatchError";
+  }
+}
+
+/** Errors whose message is already the final sentence for the user (and may quote a gateway). */
+const FINAL_TEXT_ERRORS: ReadonlySet<string> = new Set([
+  "GatewayMismatchError",
+  "GatewayFeeBlockedError",
+  "OutcomeUnknownError",
+  "InDoubtBlockError",
+  "RecordNotStoredError",
+  "PaymentNotCompletedError",
+  "ChannelFloorNotStoredError",
+  "ChannelFloorUnreadableError",
+  "VaultReplacedError",
+  "StaleLedgerError",
+  "ImplausibleSlotError",
+]);
+
+/** One plain sentence for a gateway's error answer, followed by the gateway's own words when it sent any. */
+function explainGatewayAnswer(err: GatewayClientError): string {
+  // The SDK raises this code itself when an answer does not have the expected shape: the wallet's verdict, not gateway text.
+  if (err.code === "GATEWAY_MALFORMED_RESPONSE") {
+    return "The gateway's answer was not in the expected format, so the wallet ignored it.";
+  }
+  const ownWords = err.gatewayMessage ?? "";
+  const base = `The gateway answered with an error (HTTP ${err.status}).`;
+  return sanitizeRemoteText(ownWords, 240) ? `${base} ${gatewayReported(ownWords)}` : base;
+}
+
+/**
+ * The sentence for an answer the wallet's own HTTP layer gave up on. It says who failed and how, and
+ * leaves out the request path and the raw limit.
+ */
+function explainUnusableAnswer(err: HttpBoundsError): string {
+  const who = err.message.startsWith("Gateway ") ? "The gateway" : err.message.startsWith("Solana RPC ") ? "Solana RPC" : null;
+  if (!who) return `${err.message}.`;
+  if (err.reason === "timeout") return `${who} did not answer in time.`;
+  if (err.reason === "too_large") return `${who} sent an answer larger than the wallet accepts, so the wallet ignored it.`;
+  return `${who} answered with a redirect, which the wallet does not follow.`;
+}
+
+/**
+ * The sentence for an HTTP error status from the RPC endpoint (not a Solana error). The SDK has already
+ * waited and asked again when the endpoint was limiting requests, so this is what was left after that.
+ */
+function explainRpcHttpError(err: SolanaRpcHttpError): string {
+  if (err.status === 429) {
+    const pause = err.retryAfterMs !== undefined ? ` It asked for a pause of ${Math.ceil(err.retryAfterMs / 1000)} s.` : "";
+    return `Solana RPC is limiting requests (HTTP 429) and still was after the wallet waited and asked again.${pause} Try again shortly, or use your own RPC endpoint.`;
+  }
+  return `Solana RPC answered with an error (HTTP ${err.status}).`;
+}
+
+/**
+ * Turns a failure into the sentence shown to the user. A gateway's answer is stated once, and any text
+ * the gateway sent is quoted and labelled as the gateway's own words; it is never interpreted as a
+ * Solana program error. Only errors raised by the wallet itself or by Solana RPC are translated into
+ * program-error explanations.
+ */
+export function explainOperationError(err: unknown): string {
+  if (err instanceof GatewayClientError) return explainGatewayAnswer(err);
+  if (err instanceof HttpBoundsError) return explainUnusableAnswer(err);
+  if (err instanceof SolanaRpcHttpError) return explainRpcHttpError(err);
+  if (err instanceof Error && FINAL_TEXT_ERRORS.has(err.name)) return err.message;
+  return describeAudrenError(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * The sentence for a failed hand-off to a gateway. A request that got no answer at all is said to be
+ * exactly that, instead of the browser's own wording for a failed fetch.
+ */
+export function explainRelayFailure(err: unknown): string {
+  if (err instanceof TypeError) return "The gateway could not be reached, or the connection dropped before it answered.";
+  return explainOperationError(err);
+}

@@ -45,7 +45,7 @@ pub const MAX_SW_ETA: usize = 27;
 pub const MAX_SW_DEG_PLUS_1: usize = MAX_SW_COLS + MAX_SW_ELL; // 45 <= 64
 pub const MAX_SW_AUTH: usize = 122;
 
-/// Default maximum PoW+auth counter iterations (`134,217,728`) so synchronous proving never hangs indefinitely (`M9`).
+/// Default maximum PoW+auth counter iterations (`134,217,728`) so synchronous proving never hangs indefinitely.
 pub const DEFAULT_MAX_GRIND_ITERS: u32 = 1 << 27;
 
 /// Parameter profile for one `SmallWood` DECS+LVCS instance.
@@ -91,7 +91,7 @@ impl SwParams {
         }
     }
 
-    /// Runtime envelope check rejecting unsupported `SwParams` shapes before touching scratch arrays (`L3`).
+    /// Runtime envelope check rejecting unsupported `SwParams` shapes before touching scratch arrays.
     #[inline]
     pub const fn validate(&self) -> Result<(), u32> {
         if self.log_n < 16 || self.log_n > 20 {
@@ -124,7 +124,7 @@ impl SwParams {
         Ok(())
     }
 
-    /// Exact minimum achievable sibling count for `ell` distinct leaves in a depth-`log_n` binary tree (`M9`).
+    /// Exact minimum achievable sibling count for `ell` distinct leaves in a depth-`log_n` binary tree.
     #[inline]
     pub const fn min_possible_auth_nodes(&self) -> usize {
         // Contiguous aligned leaves `0..ell` achieve the exact global minimum sibling count.
@@ -632,7 +632,7 @@ pub mod prover {
     use std::vec::Vec;
     use zeroize::Zeroize;
 
-    /// Deterministic SHA-256 PRG for prover blinding randomness, zeroized on drop (`M4`).
+    /// Deterministic SHA-256 PRG for prover blinding randomness, zeroized on drop.
     pub struct DetPrg<H: Sha256Backend> {
         h: H,
         seed: [u8; 32],
@@ -780,7 +780,7 @@ pub mod prover {
         out
     }
 
-    /// Committed SmallWood state retained by prover until GKR finishes; zeroized on drop (`M4`).
+    /// Committed SmallWood state retained by prover until GKR finishes; zeroized on drop.
     /// Note: stores ZERO giant `evals_data` table (64x lower RAM via chunked coset NTT + Horner opening!).
     pub struct SwCommitState {
         pub params: SwParams,
@@ -806,7 +806,7 @@ pub mod prover {
         }
     }
 
-    /// Validate an optional `target_auth_cap` BEFORE commitment (`M9`).
+    /// Validate an optional `target_auth_cap` BEFORE commitment.
     pub fn resolve_auth_cap(p: &SwParams, target_auth_cap: Option<usize>) -> Result<usize, &'static str> {
         p.validate().map_err(|_| "invalid SwParams")?;
         let min_cap = p.min_possible_auth_nodes();
@@ -912,7 +912,7 @@ pub mod prover {
             shift_c = shift_c.mul(root);
         }
 
-        // Wipe temporary chunk evaluation buffers (`M4`)
+        // Wipe temporary chunk evaluation buffers
         for v in &mut chunk_evals {
             unsafe { core::ptr::write_volatile(&mut v.0, 0); }
         }
@@ -1093,7 +1093,7 @@ pub mod prover {
         tr.absorb(b"SW_LVCS|", &lvcs_bytes);
         let open_seed = tr.state();
 
-        // 3. Bounded grind (`M9`): stops cleanly at `max_grind_iters` instead of hanging indefinitely.
+        // 3. Bounded grind: stops cleanly at `max_grind_iters` instead of hanging indefinitely.
         let mut q_indices = [0usize; MAX_SW_ELL];
         let mut found_ctr = None;
         let limit = max_grind_iters.max(1);

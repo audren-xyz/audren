@@ -37,6 +37,9 @@ import {
   bytesToHex,
   deriveAssetId,
   hexToBytes,
+  isPubkeyString,
+  isTxSignature,
+  parseU64Decimal,
   imtShardPda,
   leafPagePda,
   maspPoolPda,
@@ -67,7 +70,13 @@ import {
   type ImtClient,
 } from "./trees.js";
 import { decodeInvRefUtf8, normalizeInvRef } from "./xwing.js";
-import { formatTokenAmount, lookupWellKnownToken, parseMintAccountData, shortMintLabel } from "./tokens.js";
+import {
+  formatTokenAmount,
+  lookupWellKnownToken,
+  parseMintAccountData,
+  resolveTokenLabel,
+  shortMintLabel,
+} from "./tokens.js";
 
 export const PAYMENT_RECEIPT_VERSION = "audren-receipt/v2" as const;
 export const SELECTIVE_DISCLOSURE_BUNDLE_VERSION = "audren-disclosure-bundle/v1" as const;
@@ -131,86 +140,143 @@ export function createPaymentReceipt(params: {
   };
 }
 
-export function verifyPaymentReceipt(
+const RECEIPT_KEYS: ReadonlySet<string> = new Set([
+  "version",
+  "cluster",
+  "programId",
+  "epoch",
+  "globalPos",
+  "mint",
+  "assetIdHex",
+  "amountAtomic",
+  "ownerPkHex",
+  "rhoHex",
+  "commitmentHex",
+  "invRefHex",
+  "txSignature",
+  "createdAtMs",
+]);
+const HEX64 = /^[0-9a-fA-F]{64}$/;
+
+export interface ReceiptExpectations {
+  expectedMint?: string;
+  expectedMinAmount?: bigint;
+  expectedCluster?: string;
+  expectedProgramId?: string;
+}
+
+/**
+ * Checks that a receipt is well-formed, carries no fields beyond the defined envelope, meets the
+ * caller's expectations and that its commitment is the hash of its own (owner, rho, amount, asset).
+ * This says NOTHING about Solana: a receipt for a note that was never created passes it.
+ */
+function checkReceiptPreimage(
   receipt: PaymentReceiptEnvelope,
-  trust?: {
-    ledger?: AudrenLedgerState;
-    onChainLeafCm?: Uint8Array;
-    expectedMint?: string;
-    expectedMinAmount?: bigint;
-    expectedCluster?: string;
-    expectedProgramId?: string;
-  },
-): { ok: boolean; survivedSpend: boolean; reason?: string } {
-  if (!receipt || receipt.version !== PAYMENT_RECEIPT_VERSION) {
-    return { ok: false, survivedSpend: false, reason: "Unsupported receipt version" };
+  expect?: ReceiptExpectations,
+): { ok: true; cmBytes: Uint8Array } | { ok: false; reason: string } {
+  if (!receipt || typeof receipt !== "object" || receipt.version !== PAYMENT_RECEIPT_VERSION) {
+    return { ok: false, reason: "Unsupported receipt version" };
   }
-  if (trust?.expectedCluster && receipt.cluster !== trust.expectedCluster) {
-    return { ok: false, survivedSpend: false, reason: "Cluster mismatch" };
-  }
-  if (trust?.expectedProgramId && receipt.programId !== trust.expectedProgramId) {
-    return { ok: false, survivedSpend: false, reason: "Program ID mismatch" };
-  }
-  if (trust?.expectedMint && receipt.mint !== trust.expectedMint) {
-    return { ok: false, survivedSpend: false, reason: "Mint mismatch" };
-  }
-  let amount: bigint;
-  try {
-    amount = BigInt(receipt.amountAtomic);
-  } catch {
-    return { ok: false, survivedSpend: false, reason: "Invalid receipt amount" };
-  }
-  if (amount <= 0n || amount > 0xffff_ffff_ffff_ffffn) {
-    return { ok: false, survivedSpend: false, reason: "Amount must be within 1..=u64::MAX" };
-  }
-  if (trust?.expectedMinAmount !== undefined && amount < trust.expectedMinAmount) {
-    return { ok: false, survivedSpend: false, reason: "Receipt amount below minimum" };
+  for (const key of Object.keys(receipt)) {
+    if (!RECEIPT_KEYS.has(key)) return { ok: false, reason: `Receipt carries an unknown field "${key.slice(0, 32)}"` };
   }
   if (
+    typeof receipt.cluster !== "string" ||
+    !isPubkeyString(receipt.programId) ||
+    !isPubkeyString(receipt.mint) ||
+    typeof receipt.assetIdHex !== "string" ||
     typeof receipt.ownerPkHex !== "string" ||
     typeof receipt.rhoHex !== "string" ||
-    typeof receipt.mint !== "string" ||
-    typeof receipt.assetIdHex !== "string" ||
-    typeof receipt.commitmentHex !== "string"
+    typeof receipt.commitmentHex !== "string" ||
+    !HEX64.test(receipt.ownerPkHex) ||
+    !HEX64.test(receipt.rhoHex) ||
+    !HEX64.test(receipt.commitmentHex) ||
+    !/^[0-9a-fA-F]{1,64}$/.test(receipt.assetIdHex)
   ) {
-    return { ok: false, survivedSpend: false, reason: "Malformed receipt fields" };
+    return { ok: false, reason: "Malformed receipt fields" };
   }
-  let pk: DigestKb | null;
-  let rho: DigestKb | null;
-  let assetId: AssetIdKb;
+  if (
+    !Number.isSafeInteger(receipt.epoch) ||
+    receipt.epoch < 0 ||
+    !Number.isSafeInteger(receipt.globalPos) ||
+    receipt.globalPos < 0 ||
+    receipt.cluster.length > 32 ||
+    (receipt.createdAtMs !== undefined && (typeof receipt.createdAtMs !== "number" || !Number.isFinite(receipt.createdAtMs))) ||
+    (receipt.txSignature !== undefined && !isTxSignature(receipt.txSignature)) ||
+    (receipt.invRefHex !== undefined && (typeof receipt.invRefHex !== "string" || !/^(?:[0-9a-fA-F]{2}){0,64}$/.test(receipt.invRefHex)))
+  ) {
+    return { ok: false, reason: "Malformed receipt fields" };
+  }
+  if (expect?.expectedCluster && receipt.cluster !== expect.expectedCluster) {
+    return { ok: false, reason: "Cluster mismatch" };
+  }
+  if (expect?.expectedProgramId && receipt.programId !== expect.expectedProgramId) {
+    return { ok: false, reason: "Program ID mismatch" };
+  }
+  if (expect?.expectedMint && receipt.mint !== expect.expectedMint) {
+    return { ok: false, reason: "Mint mismatch" };
+  }
+  const amount = parseU64Decimal(receipt.amountAtomic);
+  if (amount === null) return { ok: false, reason: "Invalid receipt amount" };
+  if (amount <= 0n) return { ok: false, reason: "Amount must be within 1..=u64::MAX" };
+  if (expect?.expectedMinAmount !== undefined && amount < expect.expectedMinAmount) {
+    return { ok: false, reason: "Receipt amount below minimum" };
+  }
   let cmBytes: Uint8Array;
   try {
-    pk = digestFromBytes(hexToBytes(receipt.ownerPkHex));
-    rho = digestFromBytes(hexToBytes(receipt.rhoHex));
-    if (!pk || !rho) return { ok: false, survivedSpend: false, reason: "Invalid KoalaBear digest" };
-    assetId = deriveAssetId(receipt.mint);
+    const pk = digestFromBytes(hexToBytes(receipt.ownerPkHex));
+    const rho = digestFromBytes(hexToBytes(receipt.rhoHex));
+    if (!pk || !rho) return { ok: false, reason: "Invalid KoalaBear digest" };
+    const assetId = deriveAssetId(receipt.mint);
     if (bytesToHex(assetIdToBytes(assetId)) !== receipt.assetIdHex.toLowerCase()) {
-      return { ok: false, survivedSpend: false, reason: "Asset ID does not match mint" };
+      return { ok: false, reason: "Asset ID does not match mint" };
     }
     cmBytes = digestToBytes(hashNoteU64(pk, rho, amount, assetId));
   } catch (err) {
-    return { ok: false, survivedSpend: false, reason: `Malformed receipt encoding: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: `Malformed receipt encoding: ${err instanceof Error ? err.message : String(err)}` };
   }
   if (bytesToHex(cmBytes) !== receipt.commitmentHex.toLowerCase()) {
-    return { ok: false, survivedSpend: false, reason: "Commitment preimage mismatch" };
+    return { ok: false, reason: "Commitment preimage mismatch" };
   }
+  return { ok: true, cmBytes };
+}
+
+/**
+ * Verifies a payment receipt against Solana state the CALLER obtained: either a ledger synced and
+ * verified from an RPC (`trust.ledger`) or the commitment read from the on-chain `LeafPage` slot
+ * (`trust.onChainLeafCm`). One of the two is required — without an on-chain anchor a receipt proves
+ * nothing, so the result is `ok: false`.
+ *
+ * `invRefHex`, `txSignature` and `createdAtMs` are sender-supplied annotations. They are not part of
+ * the commitment and are NOT verified by this function.
+ */
+export function verifyPaymentReceipt(
+  receipt: PaymentReceiptEnvelope,
+  trust: ReceiptExpectations & { ledger?: AudrenLedgerState; onChainLeafCm?: Uint8Array },
+): { ok: boolean; survivedSpend: boolean; reason?: string } {
+  const pre = checkReceiptPreimage(receipt, trust);
+  if (!pre.ok) return { ok: false, survivedSpend: false, reason: pre.reason };
   if (trust?.ledger) {
     if (receipt.epoch !== trust.ledger.epoch) {
       return { ok: false, survivedSpend: false, reason: "Epoch mismatch against ledger" };
     }
     const leaf = trust.ledger.leaves[receipt.globalPos];
-    if (!leaf || !bytesEqual(digestToBytes(leaf), cmBytes)) {
+    if (!leaf || !bytesEqual(digestToBytes(leaf), pre.cmBytes)) {
       return { ok: false, survivedSpend: false, reason: "Commitment not found at globalPos in verified LeafPage" };
     }
     return { ok: true, survivedSpend: true };
   }
   if (trust?.onChainLeafCm) {
-    if (!bytesEqual(trust.onChainLeafCm, cmBytes)) {
+    if (!bytesEqual(trust.onChainLeafCm, pre.cmBytes)) {
       return { ok: false, survivedSpend: false, reason: "Commitment does not match on-chain leaf" };
     }
     return { ok: true, survivedSpend: true };
   }
-  return { ok: true, survivedSpend: true };
+  return {
+    ok: false,
+    survivedSpend: false,
+    reason: "No on-chain anchor supplied: pass a verified ledger or the on-chain LeafPage commitment.",
+  };
 }
 
 // =============================================================================
@@ -542,7 +608,7 @@ async function resolveMintDisplayMeta(
     return {
       isNativeSol: false,
       isWrappedSol: false,
-      symbol: embeddedSymbol || shortMintLabel(mint),
+      symbol: resolveTokenLabel({ mint, cluster: cluster === "devnet" ? "devnet" : "mainnet-beta", embeddedSymbol }).symbol,
       decimals: onChainDecimals,
       verifiedToken: false,
       metadataAvailable: true,
@@ -624,7 +690,7 @@ export async function verifyPaymentReceiptOnChain(
   }
 
   // First check all structural, programId & preimage invariants locally before touching RPC
-  const preCheck = verifyPaymentReceipt(receipt, {
+  const preCheck = checkReceiptPreimage(receipt, {
     expectedCluster: opts?.expectedCluster,
     expectedProgramId,
     expectedMint: opts?.expectedMint,
@@ -642,13 +708,8 @@ export async function verifyPaymentReceiptOnChain(
   const localSlot = receipt.globalPos % LEAF_PAGE_CAP;
   const leafPageAddr = leafPagePda(expectedProgramId, receipt.epoch, pageId).address;
 
-  const [leafAcc, meta, recipientRes] = await Promise.all([
-    rpc.getAccountInfo(leafPageAddr, commitment),
-    resolveMintDisplayMeta(receipt.mint, receipt.cluster, rpc, commitment),
-    recipientChecked
-      ? resolveExpectedRecipientOwnerPkHex(opts!.expectedRecipientAddress!, expectedProgramId, rpc, commitment)
-      : Promise.resolve(null),
-  ]);
+  // The leaf is read and checked first: no account named by the receipt is fetched for a receipt that is not on-chain.
+  const leafAcc = await rpc.getAccountInfo(leafPageAddr, commitment);
 
   if (!leafAcc) {
     return {
@@ -696,6 +757,25 @@ export async function verifyPaymentReceiptOnChain(
     expectedMint: opts?.expectedMint,
     expectedMinAmount: opts?.expectedMinAmount,
   });
+  if (!onchainCheck.ok) {
+    return {
+      ok: false,
+      survivedSpend: false,
+      recipientChecked,
+      receipt,
+      leafPageAddress: leafPageAddr,
+      leafPageId: pageId,
+      localSlot,
+      reason: onchainCheck.reason,
+    };
+  }
+
+  const [meta, recipientRes] = await Promise.all([
+    resolveMintDisplayMeta(receipt.mint, receipt.cluster, rpc, commitment),
+    recipientChecked
+      ? resolveExpectedRecipientOwnerPkHex(opts!.expectedRecipientAddress!, expectedProgramId, rpc, commitment)
+      : Promise.resolve(null),
+  ]);
 
   let recipientMatches: boolean | undefined;
   let recipientCheckError: string | undefined;
@@ -828,11 +908,12 @@ export async function verifySelectiveDisclosureBundleOnChain(
   });
 
   // Structural + deduplication + expectedProgramId + preimage check first
-  const localCheck = verifySelectiveDisclosureBundle(bundle, {
+  const bundleExpect: ReceiptExpectations = {
     expectedCluster: opts?.expectedCluster,
     expectedProgramId,
     expectedMint: opts?.expectedMint,
-  });
+  };
+  const localCheck = checkBundle(bundle, bundleExpect, (r) => checkReceiptPreimage(r, bundleExpect));
   if (!localCheck.ok) {
     return fail(localCheck.reason ?? "Bundle validation failed", localCheck.failedIndex);
   }
@@ -1025,14 +1106,39 @@ export function createSelectiveDisclosureBundle(params: {
   };
 }
 
+/**
+ * Verifies every receipt of a bundle against a ledger the caller synced and verified from Solana.
+ * `trust.ledger` is required: without it no receipt has an on-chain anchor and the result is `ok: false`.
+ * The bundle `label` and each receipt's `invRefHex` / `txSignature` are sender-supplied text, not verified.
+ */
 export function verifySelectiveDisclosureBundle(
   bundle: SelectiveDisclosureBundle,
-  trust?: {
+  trust: {
     ledger?: AudrenLedgerState;
     expectedCluster?: string;
     expectedProgramId?: string;
     expectedMint?: string;
   },
+): SelectiveDisclosureBundleVerification {
+  if (!trust?.ledger) {
+    return {
+      ok: false,
+      verifiedCount: 0,
+      totalsByMint: {},
+      totalsByMintAtomic: {},
+      reason: "No verified ledger supplied: a disclosure bundle can only be verified against on-chain LeafPages.",
+    };
+  }
+  return checkBundle(bundle, trust, (r) => verifyPaymentReceipt(r, trust));
+}
+
+const BUNDLE_KEYS: ReadonlySet<string> = new Set(["version", "label", "receipts", "createdAtMs"]);
+
+/** Bundle shape, de-duplication and per-receipt checks; `checkReceipt` decides what a receipt is checked against. */
+function checkBundle(
+  bundle: SelectiveDisclosureBundle,
+  expect: ReceiptExpectations,
+  checkReceipt: (r: PaymentReceiptEnvelope) => { ok: boolean; reason?: string },
 ): SelectiveDisclosureBundleVerification {
   const fail = (reason: string, failedIndex?: number): SelectiveDisclosureBundleVerification => ({
     ok: false,
@@ -1042,8 +1148,11 @@ export function verifySelectiveDisclosureBundle(
     reason,
     ...(failedIndex !== undefined ? { failedIndex } : {}),
   });
-  if (!bundle || bundle.version !== SELECTIVE_DISCLOSURE_BUNDLE_VERSION) {
+  if (!bundle || typeof bundle !== "object" || bundle.version !== SELECTIVE_DISCLOSURE_BUNDLE_VERSION) {
     return fail("Unsupported selective disclosure bundle version");
+  }
+  for (const key of Object.keys(bundle)) {
+    if (!BUNDLE_KEYS.has(key)) return fail(`Bundle carries an unknown field "${key.slice(0, 32)}"`);
   }
   const labelBytes = utf8(typeof bundle.label === "string" ? bundle.label.trim() : "");
   if (labelBytes.length === 0 || labelBytes.length > 64) {
@@ -1074,7 +1183,7 @@ export function verifySelectiveDisclosureBundle(
       return fail(`Duplicate (epoch, globalPos) receipt at index ${i}`, i);
     }
     seen.add(dedupKey);
-    const res = verifyPaymentReceipt(r, trust);
+    const res = checkReceipt(r);
     if (!res.ok) {
       return fail(res.reason ?? `Receipt verification failed at index ${i}`, i);
     }
@@ -1250,7 +1359,32 @@ export function generateMode3ThresholdProof(params: {
   };
 }
 
-/** Verify a Mode 3 PQ ZK Threshold Balance Proof offline against `MaspPool` forest + `PermissionSnapshot` IMT shard root(s). */
+/**
+ * What the VERIFIER requires of a Mode 3 proof. A proof names its own threshold, asset, verifier,
+ * challenge and program, so checking it only against itself accepts a proof made for someone else,
+ * for a dust amount, or against another program. Every field here is compared with the proof before
+ * any cryptography runs.
+ */
+export interface Mode3Expectations {
+  /** Program the holdings must be in (the caller's, never the proof's). */
+  programId: string;
+  /** Mint the holdings must be denominated in (`SYSTEM_PROGRAM_ID` for native SOL). */
+  mint: string;
+  /** Smallest threshold the verifier accepts; the proof's threshold must be at least this. */
+  minThreshold: bigint;
+  /** 32-byte verifier identity the proof must be addressed to. */
+  verifierId: Uint8Array;
+  /** 32-byte challenge the verifier issued for this proof. */
+  challenge: Uint8Array;
+  /** Scope the proof must carry, when the verifier uses scopes. */
+  scopeId?: number;
+}
+
+/**
+ * Verify a Mode 3 PQ ZK Threshold Balance Proof offline against `MaspPool` forest + `PermissionSnapshot`
+ * IMT shard root(s), `expected` terms the verifier chose, and `currentSlot` from the Solana clock the
+ * verifier read itself (a proof whose `expiresAtSlot` has passed is rejected).
+ */
 export function verifyMode3ThresholdProof(params: {
   prover: AudrenWasmProver;
   proof: ThresholdBalanceProof;
@@ -1258,11 +1392,39 @@ export function verifyMode3ThresholdProof(params: {
   forestBasePos: Uint32Array;
   snapshot: PermissionSnapshot;
   currentSlot: bigint;
+  expected: Mode3Expectations;
 }): { ok: boolean; reason?: string } {
-  const { proof: tbp, forestRoots, forestBasePos, snapshot, currentSlot } = params;
+  const { proof: tbp, forestRoots, forestBasePos, snapshot, currentSlot, expected } = params;
   if (tbp.threshold <= 0n || tbp.epoch !== snapshot.epoch) {
     return { ok: false, reason: "Invalid threshold or epoch mismatch" };
   }
+  if (!expected) return { ok: false, reason: "Verifier expectations are required" };
+  if (tbp.programId !== expected.programId) return { ok: false, reason: "Proof is for a different program" };
+  let expectedAsset: AssetIdKb;
+  try {
+    expectedAsset = deriveAssetId(expected.mint);
+  } catch {
+    return { ok: false, reason: "Expected mint is not a valid address" };
+  }
+  if (tbp.assetId[0] !== expectedAsset[0] || tbp.assetId[1] !== expectedAsset[1]) {
+    return { ok: false, reason: "Proof is for a different asset" };
+  }
+  if (typeof expected.minThreshold !== "bigint" || typeof tbp.threshold !== "bigint") {
+    return { ok: false, reason: "Thresholds must be bigint values" };
+  }
+  if (expected.minThreshold <= 0n || tbp.threshold < expected.minThreshold) {
+    return { ok: false, reason: "Proof threshold is below the required minimum" };
+  }
+  if (expected.verifierId.length !== 32 || !bytesEqual(tbp.verifierId, expected.verifierId)) {
+    return { ok: false, reason: "Proof is addressed to a different verifier" };
+  }
+  if (expected.challenge.length !== 32 || !bytesEqual(tbp.challenge, expected.challenge)) {
+    return { ok: false, reason: "Proof does not answer this verifier's challenge" };
+  }
+  if (expected.scopeId !== undefined && tbp.scopeId !== expected.scopeId) {
+    return { ok: false, reason: "Proof scope mismatch" };
+  }
+  if (currentSlot > tbp.expiresAtSlot) return { ok: false, reason: "Proof has expired" };
   const fHash = computeForestSnapshotHash(forestRoots, forestBasePos);
   if (!bytesEqual(fHash, snapshot.forestHash)) {
     return { ok: false, reason: "MaspPool forest snapshot hash mismatch" };

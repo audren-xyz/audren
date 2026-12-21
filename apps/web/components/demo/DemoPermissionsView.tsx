@@ -20,7 +20,9 @@ import {
   PermissionProofVerifier,
   RedundantForestClient,
   SolanaRpcClient,
+  PERMISSION_MAX_SLOTS_PER_SEC,
   USDC_MINT,
+  USDC_MINT_DEVNET,
   WalletPermissionController,
   WSOL_MINT,
   computeForestSnapshotHash,
@@ -44,10 +46,12 @@ import {
   type ProofPermissionGrant,
   type RecoveredNote,
 } from "@audren-xyz/sdk";
+import { NATIVE_SOL_ASSET_KEY, tokenLabel, type DiscoveredAsset } from "@/lib/asset-discovery";
+import { syncLedgerAboveFloor } from "@/lib/ledger-floor";
 import { AUDREN } from "@/lib/protocol";
+import { getVaultStorage } from "@/lib/vault-storage";
 import { defaultFullExitTarget, parseStrictWebAmount } from "@/lib/withdrawal-plan";
 import {
-  NATIVE_SOL_ASSET_KEY,
   assetIdForToken,
   formatCompactBalance,
   isDisplayableBalance,
@@ -57,7 +61,6 @@ import {
   sortAssetsForDisplay,
   yieldToPaint,
   type ClusterId,
-  type DiscoveredAsset,
   type SavedOutgoingReceiptRecord,
 } from "./demo-types";
 import { AuditorVerifierPanel, ShareTxAuditPanel } from "./DemoDisclosureViews";
@@ -245,7 +248,8 @@ export function DemoPermissionsView(props: {
     const found = assetOptions.find((a) => a.assetKey === selectedAssetKey);
     if (found) return found;
     if (preset?.preferAsset === "usdc") {
-      const usdc = assetOptions.find((a) => a.symbol.toUpperCase() === "USDC");
+      // Matched by mint address: a symbol is text a token's creator chose.
+      const usdc = assetOptions.find((a) => !a.isNativeSol && (a.mint === USDC_MINT || a.mint === USDC_MINT_DEVNET));
       if (usdc) return usdc;
     } else if (preset?.preferAsset === "sol") {
       const sol = assetOptions.find((a) => a.assetKey === NATIVE_SOL_ASSET_KEY);
@@ -289,7 +293,7 @@ export function DemoPermissionsView(props: {
   const [activeResult, setActiveResult] = useState<ActivePermissionDemo | null>(null);
   const [receiptResult, setReceiptResult] = useState<{ ok: boolean; detail: string } | null>(null);
 
-  // M10: Default to the maximum currently 2-note provable amount (not total across 3+ notes)
+  // Default to the maximum currently 2-note provable amount (not total across 3+ notes)
   // so 3-note vaults never fail immediately or fall back silently to a synthetic sample.
   const maxProvableLive = useMemo(() => {
     if (!activeAsset) return 0n;
@@ -383,12 +387,14 @@ export function DemoPermissionsView(props: {
             decimals: overrideOpts.decimals ?? 6,
             isNativeSol: overrideOpts.isNativeSol ?? false,
           }
-        : activeAsset ?? {
-            mint: WSOL_MINT,
-            symbol: "SOL",
-            decimals: 9,
-            isNativeSol: true,
-          };
+        : activeAsset
+          ? { mint: activeAsset.mint, symbol: tokenLabel(activeAsset), decimals: activeAsset.decimals, isNativeSol: Boolean(activeAsset.isNativeSol) }
+          : {
+              mint: WSOL_MINT,
+              symbol: "SOL",
+              decimals: 9,
+              isNativeSol: true,
+            };
 
       const minAmount =
         overrideOpts?.thresholdAtomic ??
@@ -416,7 +422,7 @@ export function DemoPermissionsView(props: {
       const maxUses = durationPreset === "once" || effectiveCadencePreset === "once" ? 1 : effectiveCadencePreset === "max3" ? 3 : null;
       const proofTtlSec = ttlPreset === "60s" ? 60 : ttlPreset === "5m" ? 300 : 3600;
 
-      // M11: When proving live holdings, refresh ledger state and chain slot together so roots,
+      // When proving live holdings, refresh ledger state and chain slot together so roots,
       // IMT shards, and slot come from one consistent live snapshot.
       const aid = assetIdForToken(targetAsset.mint, targetAsset.isNativeSol);
       let sourceLabel: "live_vault" | "synthetic_fixture" = "synthetic_fixture";
@@ -431,12 +437,7 @@ export function DemoPermissionsView(props: {
 
       if (!overrideOpts?.forceSynthetic && wallet && ledger) {
         const [freshLedger, liveSlot] = await Promise.all([
-          AudrenLedgerState.syncFromRpc(rpc, {
-            programId: AUDREN.programId,
-            epoch: 0,
-            commitment: "confirmed",
-            verifyTouchedShards: true,
-          }),
+          syncLedgerAboveFloor(rpc, { storage: getVaultStorage(), cluster, programId: AUDREN.programId }),
           rpc.getSlot("confirmed"),
         ]);
         const freshRec = wallet.recoverFromLedger(freshLedger);
@@ -539,7 +540,23 @@ export function DemoPermissionsView(props: {
         historicalSnapshot: snapshotKind === "historical" ? snapshot : undefined,
         singleUse: true,
       });
-      verifier.registerGrant(grant);
+      // The relying party's own terms: a grant that names any other program, pool, token, threshold or
+      // recipient is refused at registration, before a single proof is looked at.
+      const liveTerms = {
+        cluster,
+        programId: AUDREN.programId,
+        epoch: 0,
+        mint: grantMintParam,
+        minAmount,
+        recipient: rec,
+        purpose: purp,
+      };
+      // A relying party accepts a proof about a past snapshot only when it asked for exactly that snapshot.
+      const grantTerms =
+        snapshotKind === "historical"
+          ? { ...liveTerms, snapshotKind: "historical" as const, historicalSnapshot: snapshot }
+          : liveTerms;
+      verifier.registerGrant(grant, grantTerms);
 
       const evalNowSec = durationPreset === "scheduled" ? validFromSec + 60 : nowSec;
       const req = verifier.issueRequest({
@@ -558,7 +575,7 @@ export function DemoPermissionsView(props: {
         imt,
         in1,
         in2,
-        expiresAtSlot: slot + 1000n,
+        expiresAtSlot: slot + BigInt(proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
         currentSnapshot: snapshot,
       });
       if (!answered.ok) {
@@ -577,7 +594,7 @@ export function DemoPermissionsView(props: {
         expectedRecipient: rec,
         expectedPurpose: purp,
         nowSec: evalNowSec,
-        trustedSnapshot: snapshot,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
       });
       checks.push({
         label:
@@ -597,7 +614,7 @@ export function DemoPermissionsView(props: {
         expectedRecipient: rec,
         expectedPurpose: purp,
         nowSec: evalNowSec,
-        trustedSnapshot: snapshot,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
       });
       checks.push({
         label: "Second use (replay) rejected",
@@ -607,7 +624,8 @@ export function DemoPermissionsView(props: {
 
       // 3. Wrong recipient rejected (fresh verifier instance)
       const freshVerifier = new PermissionProofVerifier();
-      freshVerifier.registerGrant(grant);
+      freshVerifier.registerGrant(grant, grantTerms);
+      freshVerifier.registerIssuedRequest(req);
       const wrongRec = freshVerifier.verifyPresentation({
         presentation: pres,
         prover,
@@ -616,7 +634,7 @@ export function DemoPermissionsView(props: {
         expectedRecipient: `${rec} (Unauthorized Third Party)`,
         expectedPurpose: purp,
         nowSec: evalNowSec,
-        trustedSnapshot: snapshot,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
       });
       checks.push({
         label: "Wrong recipient rejected",
@@ -633,7 +651,7 @@ export function DemoPermissionsView(props: {
         expectedRecipient: rec,
         expectedPurpose: purp,
         nowSec: req.expiresAtSec + 5,
-        trustedSnapshot: snapshot,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot,
       });
       checks.push({
         label: "Expired proof rejected",
@@ -659,7 +677,7 @@ export function DemoPermissionsView(props: {
           expectedRecipient: rec,
           expectedPurpose: purp,
           nowSec: evalNowSec,
-          trustedSnapshot: postSpendSnap,
+          trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
         });
         checks.push({
           label: "Post-spend replay rejected",
@@ -669,7 +687,8 @@ export function DemoPermissionsView(props: {
       } else {
         // Historical mode: MUST still verify against its pinned historical snapshot AND fail against post-spend live IMT!
         const histVerifier = new PermissionProofVerifier();
-        histVerifier.registerGrant(grant);
+        histVerifier.registerGrant(grant, grantTerms);
+        histVerifier.registerIssuedRequest(req);
         const histVerdict = histVerifier.verifyPresentation({
           presentation: pres,
           prover,
@@ -678,10 +697,11 @@ export function DemoPermissionsView(props: {
           expectedRecipient: rec,
           expectedPurpose: purp,
           nowSec: evalNowSec,
-          trustedSnapshot: snapshot,
+          trustedSnapshot: snapshot, latestSlot: snapshot.slot,
         });
         const liveVerifierAfterSpend = new PermissionProofVerifier();
-        liveVerifierAfterSpend.registerGrant({ ...grant, snapshotKind: "live", historicalSnapshot: undefined });
+        liveVerifierAfterSpend.registerGrant({ ...grant, snapshotKind: "live", historicalSnapshot: undefined }, liveTerms);
+        liveVerifierAfterSpend.registerIssuedRequest(req);
         const postSpendLiveVerdict = liveVerifierAfterSpend.verifyPresentation({
           presentation: pres,
           prover,
@@ -690,7 +710,7 @@ export function DemoPermissionsView(props: {
           expectedRecipient: rec,
           expectedPurpose: purp,
           nowSec: evalNowSec,
-          trustedSnapshot: postSpendSnap,
+          trustedSnapshot: postSpendSnap, latestSlot: postSpendSnap.slot,
         });
         checks.push({
           label: "Historical snapshot pinned independently of later spends",
@@ -722,7 +742,7 @@ export function DemoPermissionsView(props: {
         singleUse: true,
       });
       const revokeTestVerifier = new PermissionProofVerifier();
-      revokeTestVerifier.registerGrant(revokeTestGrant);
+      revokeTestVerifier.registerGrant(revokeTestGrant, grantTerms);
       revokeTestController.revokeGrant(revokeTestGrant.grantId, evalNowSec + 1);
       const afterRevoke = revokeTestController.answerRequest({
         grantId: revokeTestGrant.grantId,
@@ -734,7 +754,7 @@ export function DemoPermissionsView(props: {
         imt,
         in1,
         in2,
-        expiresAtSlot: slot + 1000n,
+        expiresAtSlot: slot + BigInt(proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
         currentSnapshot: snapshot,
       });
       checks.push({
@@ -792,7 +812,7 @@ export function DemoPermissionsView(props: {
       imt: activeResult.imt,
       in1: activeResult.in1,
       in2: activeResult.in2,
-      expiresAtSlot: activeResult.slot + 1000n,
+      expiresAtSlot: activeResult.slot + BigInt(activeResult.grant.proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC,
       currentSnapshot: activeResult.snapshot,
     });
     setActiveResult((prev) =>
@@ -832,7 +852,7 @@ export function DemoPermissionsView(props: {
     setReceiptResult({
       ok: ok.ok,
       detail: ok.ok
-        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for ${amtDisplay} ${asset.symbol} at forest pos #${pos} — all other notes stay sealed.`
+        ? `Offline synthetic sample: Mode 1 Payment Receipt verified for ${amtDisplay} ${tokenLabel(asset)} at forest pos #${pos} — all other notes stay sealed.`
         : `Verification failed: ${ok.reason ?? "mismatch"}`,
     });
   }
@@ -889,7 +909,7 @@ export function DemoPermissionsView(props: {
       const mintSummary = Object.entries(vOk.totalsByMint)
         .map(([mint, tot]) => {
           const matched = assetOptions.find((a) => (a.isNativeSol ? "11111111111111111111111111111111" : a.mint) === mint);
-          return matched ? `${formatCompactBalance(tot, matched.decimals, 6)} ${matched.symbol}` : `${tot.toString()} units`;
+          return matched ? `${formatCompactBalance(tot, matched.decimals, 6)} ${tokenLabel(matched)}` : `${tot.toString()} units`;
         })
         .join(" + ");
       const skipSuffix =
@@ -941,7 +961,7 @@ export function DemoPermissionsView(props: {
     setReceiptResult({
       ok: vOk.ok && !vDup.ok,
       detail: vOk.ok && !vDup.ok
-        ? `Offline synthetic sample: Multi-TX Selective Disclosure Bundle verified 3 invoices totaling ${formatCompactBalance(total, asset.decimals, 6)} ${asset.symbol} (0 viewing keys shared, 0 Solana txs; duplicate-receipt inflation rejected).`
+        ? `Offline synthetic sample: Multi-TX Selective Disclosure Bundle verified 3 invoices totaling ${formatCompactBalance(total, asset.decimals, 6)} ${tokenLabel(asset)} (0 viewing keys shared, 0 Solana txs; duplicate-receipt inflation rejected).`
         : `Bundle verification failed: ${vOk.reason ?? "mismatch"}`,
     });
   }
@@ -1021,17 +1041,23 @@ export function DemoPermissionsView(props: {
         snapshotKind: "live",
         singleUse: true,
       });
-      verifier.registerGrant(grantSol);
-      verifier.registerGrant(grantUsdc);
+      const dualTerms = { cluster, programId: AUDREN.programId, epoch: 0, recipient: rec };
+      verifier.registerGrant(grantSol, {
+        ...dualTerms,
+        mint: "11111111111111111111111111111111",
+        minAmount: 20_000_000_000n,
+        purpose: solPurp,
+      });
+      verifier.registerGrant(grantUsdc, { ...dualTerms, mint: USDC_MINT, minAmount: 10_000_000_000n, purpose: usdcPurp });
       const reqSol = verifier.issueRequest({ grantId: grantSol.grantId, nowSec, snapshot, requestNonce: solNonce });
       const reqUsdc = verifier.issueRequest({ grantId: grantUsdc.grantId, nowSec, snapshot, requestNonce: usdcNonce });
       const ansSol = controller.answerRequest({
         grantId: grantSol.grantId, request: reqSol, nowSec, prover, forestRoots, forestBasePos, imt, in1: inSol,
-        expiresAtSlot: 1001n, currentSnapshot: snapshot,
+        expiresAtSlot: snapshot.slot + 900n, currentSnapshot: snapshot,
       });
       const ansUsdc = controller.answerRequest({
         grantId: grantUsdc.grantId, request: reqUsdc, nowSec, prover, forestRoots, forestBasePos, imt, in1: inUsdc,
-        expiresAtSlot: 1001n, currentSnapshot: snapshot,
+        expiresAtSlot: snapshot.slot + 900n, currentSnapshot: snapshot,
       });
       if (!ansSol.ok || !ansSol.presentation || !ansUsdc.ok || !ansUsdc.presentation) {
         throw new Error("Dual-asset proof generation failed");
@@ -1039,12 +1065,12 @@ export function DemoPermissionsView(props: {
       const vSol = verifier.verifyPresentation({
         prover, presentation: ansSol.presentation, forestRoots, forestBasePos,
         expectedRecipient: rec, expectedPurpose: solPurp,
-        trustedSnapshot: snapshot, nowSec,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot, nowSec,
       });
       const vUsdc = verifier.verifyPresentation({
         prover, presentation: ansUsdc.presentation, forestRoots, forestBasePos,
         expectedRecipient: rec, expectedPurpose: usdcPurp,
-        trustedSnapshot: snapshot, nowSec,
+        trustedSnapshot: snapshot, latestSlot: snapshot.slot, nowSec,
       });
       const totalBytes = ansSol.presentation.proof.proofBytes.length + ansUsdc.presentation.proof.proofBytes.length;
       const totalMs = (ansSol.presentation.proof.proveMs ?? 0) + (ansUsdc.presentation.proof.proveMs ?? 0);
@@ -1264,12 +1290,12 @@ export function DemoPermissionsView(props: {
             {isLiveBacked ? "Live Vault:" : needsNoteConsolidation ? "Combine notes first:" : "Sample mode:"}
           </strong>{" "}
           {isLiveBacked
-            ? `Backed by your shielded ${activeAsset!.symbol} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — exact balance stays hidden).`
+            ? `Backed by your shielded ${tokenLabel(activeAsset!)} (${formatCompactBalance(liveEligibleSelection!.totalSelected, activeAsset!.decimals, 6)} available across ${liveEligibleSelection!.selected.length} note${liveEligibleSelection!.selected.length === 1 ? "" : "s"} — exact balance stays hidden).`
             : needsNoteConsolidation && activeAsset
-              ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${activeAsset.symbol} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${activeAsset.symbol}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
+              ? `Your ${formatCompactBalance(activeAsset.shieldedBalance, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)} spans 3+ notes (max 2-note proof right now: ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} ${tokenLabel(activeAsset)}). Lower the threshold to ${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)}, combine notes in Private Send, or try an offline sample.`
               : activeAsset && activeAsset.shieldedBalance > 0n
-                ? `Threshold exceeds your provable ${activeAsset.symbol} (${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} max right now). Lower it to prove live holdings, or try a clearly labeled offline sample.`
-                : `No shielded ${activeAsset?.symbol ?? "asset"} balance yet — you can try a clearly labeled offline sample now, or shield funds in Wallet to prove live holdings.`}
+                ? `Threshold exceeds your provable ${tokenLabel(activeAsset)} (${formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} max right now). Lower it to prove live holdings, or try a clearly labeled offline sample.`
+                : `No shielded ${activeAsset ? tokenLabel(activeAsset) : "asset"} balance yet — you can try a clearly labeled offline sample now, or shield funds in Wallet to prove live holdings.`}
         </div>
 
         {initialSample === "receipt" && (
@@ -1335,7 +1361,7 @@ export function DemoPermissionsView(props: {
                 <optgroup label="Your Wallet & Shielded Vault">
                   {ownedAssets.map((a) => (
                     <option key={a.assetKey} value={a.assetKey}>
-                      {a.symbol} {!a.isNativeSol ? `(${a.shortMint})` : "— Native Solana"}
+                      {tokenLabel(a)} {!a.isNativeSol ? `(${a.shortMint})` : "— Native Solana"}
                       {a.shieldedBalance > 0n
                         ? ` · Vault ${formatCompactBalance(a.shieldedBalance, a.decimals, 6)}`
                         : ` · Wallet ${formatCompactBalance(a.publicBalance, a.decimals, 6)}`}
@@ -1347,7 +1373,7 @@ export function DemoPermissionsView(props: {
                 <optgroup label={ownedAssets.length > 0 ? "Other Cluster Assets" : "Cluster Assets"}>
                   {otherAssets.map((a) => (
                     <option key={a.assetKey} value={a.assetKey}>
-                      {a.symbol} {!a.isNativeSol ? `(${a.shortMint})` : "— Native Solana"}
+                      {tokenLabel(a)} {!a.isNativeSol ? `(${a.shortMint})` : "— Native Solana"}
                     </option>
                   ))}
                 </optgroup>
@@ -1363,7 +1389,7 @@ export function DemoPermissionsView(props: {
                   setThresholdDirty(true);
                 }}
               >
-                Use live max ({formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} {activeAsset.symbol})
+                Use live max ({formatCompactBalance(maxProvableLive, activeAsset.decimals, 6)} {tokenLabel(activeAsset)})
               </button>
             )}
           </div>
@@ -1392,7 +1418,7 @@ export function DemoPermissionsView(props: {
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12, alignItems: "end" }}>
           <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
             <span style={{ color: "var(--muted)" }}>
-              Minimum {activeAsset?.symbol ?? "asset"} threshold (exact balance hidden)
+              Minimum {activeAsset ? tokenLabel(activeAsset) : "asset"} threshold (exact balance hidden)
             </span>
             <input
               name="permissionMinThreshold"
@@ -1667,6 +1693,20 @@ export function DemoPermissionsView(props: {
                 Threshold: &ge; {formatThresholdDisplay(activeResult.grant.minAmount, activeResult.decimals, activeResult.assetSymbol)} ·{" "}
                 {activeResult.proofBytesLen.toLocaleString()} B proof · {activeResult.proveMs.toFixed(1)} ms locally
               </div>
+              <div
+                style={{
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 11.5,
+                  marginTop: 3,
+                  color: "var(--muted)",
+                  overflowWrap: "anywhere",
+                }}
+              >
+                Token mint:{" "}
+                {activeResult.grant.mint === "11111111111111111111111111111111" ? "Native SOL" : activeResult.grant.mint} ·
+                Addressed to: {activeResult.grant.recipient} · Purpose: {activeResult.grant.purpose} · Accepted until{" "}
+                {new Date(activeResult.presentation.request.expiresAtSec * 1000).toISOString().replace(".000Z", "Z")}
+              </div>
             </div>
 
             <div style={{ fontSize: 12, color: "var(--muted)" }}>
@@ -1744,7 +1784,7 @@ export function DemoPermissionsView(props: {
           <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 10 }}>
             {(() => {
               const sampleDec = activeAsset?.decimals ?? 9;
-              const sampleSym = activeAsset?.symbol ?? "SOL";
+              const sampleSym = activeAsset ? tokenLabel(activeAsset) : "SOL";
               const sampleAtomic = safeSampleAtomic(20n, sampleDec);
               const sampleLabel = formatTokenAmount(sampleAtomic, sampleDec, Math.min(sampleDec, 6));
               return (

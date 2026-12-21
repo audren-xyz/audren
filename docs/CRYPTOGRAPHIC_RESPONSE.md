@@ -11,7 +11,7 @@ Audren is designed to be explicit about what is protected today, what remains ob
 | **Nullifier Set (`ImtShard`)** | `256`-shard Depth-30 SHA-256 Indexed Merkle Tree | **Post-quantum hash-based** | None |
 | **Everyday Spending Cards (`0x0C`/`0x0F`/`0x11`/`0x12`)** | `1,024`-tap tweaked-SHA-256 WOTS+ (`576 B` cold-seed reclaim + permanent `16 B` `AUDRCDCL` tombstone) | **Post-quantum hash-based** | None |
 | **First-Contact Recipient Mail (`CiphertextPage`)** | Hybrid IETF `X-Wing` (`draft-connolly-cfrg-xwing-kem-11`: `ML-KEM-768 + X25519`, `1,166 B`) + ChaCha20-Poly1305 | **Hybrid Post-Quantum** (secure if either `ML-KEM-768` or `X25519` holds) | None |
-| **Self-Backups & Repeat Contact Channels (`CompactMemoPage`)** | `ChaCha20-Poly1305` (`55 B` incl. 88-bit `inv_ref`) + `SHA-256` key derivation + `24-bit` view tags + forward-secure key rotation | **Post-quantum symmetric (256-bit)** | None |
+| **Self-Backups & Repeat Contact Channels (`CompactMemoPage`)** | `ChaCha20-Poly1305` (`55 B` incl. 88-bit `inv_ref`) + `SHA-256` key derivation + `24-bit` view tags + forward-secure key rotation (one-way hash ratchet: a leaked channel key cannot decrypt EARLIER payments on that channel, but it does derive every LATER key, so a channel whose key has leaked must be replaced; the wallet seed re-derives all channels) | **Post-quantum symmetric (256-bit)** | None |
 | **Solana L1 Outer Transaction Signatures** | Ed25519 today -> Solana `SIMD-0759` `ML-DSA-44` on Solana roadmap | Upgrading at Solana L1 (outer gas signature cannot redirect shielded funds) | N/A |
 
 ## 2. Solana Roadmap Alignment (`8 kB` -> `12 kB` -> `ML-DSA-44`)

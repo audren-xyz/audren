@@ -13,7 +13,7 @@ import {
   Server,
 } from "lucide-react";
 import { CopyableId } from "@/components/CopyableId";
-import { AUDREN, shortHash } from "@/lib/protocol";
+import { AUDREN, shortHash, solscanAccountHref } from "@/lib/protocol";
 import styles from "@/components/DemoPrivacyLens.module.css";
 
 export type PerspectiveLens = "owner" | "counterparty" | "infra" | "chain";
@@ -29,12 +29,6 @@ interface DemoPrivacyLensProps {
   submissionMode: "gateway" | "custom" | "direct";
   shieldedNoteCount: number;
   poolBundleCount?: string;
-}
-
-function solscanAccount(addr: string, cluster: "mainnet-beta" | "devnet"): string {
-  return cluster === "devnet"
-    ? `https://solscan.io/account/${addr}?cluster=devnet`
-    : `https://solscan.io/account/${addr}`;
 }
 
 export function DemoPrivacyLens({
@@ -99,7 +93,7 @@ export function DemoPrivacyLens({
       shortHint: "Audren is a neutral protocol—gateways and SDKs are always optional.",
       title: "What external services observe",
       summary:
-        "The protocol reads compact Solana pages directly via any Solana RPC (this hosted web app proxies RPC through audren.xyz by default; the SDK/CLI or self-hosted app can point directly at your own RPC). Whichever RPC or Gateway you use observes your IP address, requested pages, and timing.",
+        "The protocol reads compact Solana pages directly via any Solana RPC (this hosted web app proxies RPC through audren.xyz by default; the SDK/CLI or self-hosted app can point directly at your own RPC). Whichever RPC or Gateway you use observes your IP address, requested pages, and timing. When a gateway route is selected, the fee shown under a form comes from a quote request to that gateway. The wallet sends it only once the form holds a complete payment and has stopped changing; it tells the gateway the token, the kind of payment (private send, Card payment or withdrawal), whether one or two notes will be spent, whether it is your first payment to that recipient, and whether the destination's token account exists. It does not include the amount, the recipient or your notes.",
       visibleTitle: "Visible to RPC or optional gateway",
       visible: [
         ["Pool sync", "Public page reads, IP address & timing (no secret keys sent)"],
@@ -235,11 +229,11 @@ export function DemoPrivacyLens({
           </div>
 
           <div className={styles.lensLinks}>
-            <a href={solscanAccount(poolPda, cluster)} target="_blank" rel="noreferrer" className={styles.lensExtLink}>
+            <a href={solscanAccountHref(poolPda, cluster)} target="_blank" rel="noreferrer" className={styles.lensExtLink}>
               Inspect Pool #0 on Solscan <ArrowUpRight size={12} />
             </a>
             <a
-              href={solscanAccount(vaultAuthPda, cluster)}
+              href={solscanAccountHref(vaultAuthPda, cluster)}
               target="_blank"
               rel="noreferrer"
               className={styles.lensExtLink}
@@ -250,7 +244,7 @@ export function DemoPrivacyLens({
               prefix="Program"
               value={AUDREN.programId}
               display={shortHash(AUDREN.programId, 6, 5)}
-              href={solscanAccount(AUDREN.programId, cluster)}
+              href={solscanAccountHref(AUDREN.programId, cluster)}
               copyLabel="Copy Audren Program ID"
               className={styles.lensExtLink}
             />

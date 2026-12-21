@@ -19,7 +19,6 @@ import {
   base58Decode,
   bytesEqual,
   bytesToHex,
-  deriveAssetId,
   hexToBytes,
   maspPoolPda,
   sha256Slices,
@@ -30,6 +29,11 @@ import type { AudrenWasmProver } from "./prover-entry.js";
 import type { AudrenInputWitness, GmaRpcAccountReader, ImtClient } from "./trees.js";
 
 export const DOM_PERMISSION_CHALLENGE = "AUDR-PERM-CHALLENGE-V2|";
+/**
+ * Slots per second used to turn a proof lifetime in seconds into the latest slot a proof may name as
+ * its expiry: Solana's target rate, the same one the program's `SLOTS_PER_DAY = 432,000` assumes.
+ */
+export const PERMISSION_MAX_SLOTS_PER_SEC = 5n;
 
 export type SnapshotKind = "live" | "historical";
 
@@ -112,12 +116,75 @@ export type PermissionRejectCode =
   | "min_amount_mismatch"
   | "challenge_mismatch"
   | "terms_mismatch"
+  | "unissued_request"
   | "crypto_failed";
 
 export interface PermissionVerdict {
   ok: boolean;
   code?: PermissionRejectCode;
   reason?: string;
+  /** On success: exactly what was proven, taken from the verifier's own registered terms. */
+  verified?: {
+    cluster: string;
+    programId: string;
+    epoch: number;
+    mint: string;
+    minAmount: bigint;
+    recipient: string;
+    purpose: string;
+    snapshotSlot: bigint;
+  };
+}
+
+/**
+ * The terms a relying party requires before it will accept a grant. A grant object arrives from the
+ * wallet side, so every field that decides what a proof means is compared with these before the
+ * grant is registered.
+ */
+export interface GrantExpectations {
+  /** Mint the holdings must be in (`SYSTEM_PROGRAM_ID` for native SOL). */
+  mint: string;
+  /** Smallest balance threshold the relying party accepts. */
+  minAmount: bigint;
+  /** Recipient identity the proofs must be addressed to (this relying party). */
+  recipient: string;
+  purpose?: string;
+  /** Defaults to `"mainnet-beta"`. */
+  cluster?: string;
+  /** Defaults to `DEFAULT_PROGRAM_ID`. */
+  programId?: string;
+  /** Defaults to `0`. */
+  epoch?: number;
+  /**
+   * Defaults to `"live"`: every proof must hold against the chain as it is when verified. Accept
+   * `"historical"` only together with `historicalSnapshot`: a proof against an old snapshot says the
+   * funds existed then, not that they are still unspent.
+   */
+  snapshotKind?: SnapshotKind;
+  /** The exact snapshot a historical grant must be pinned to (read from chain by the relying party). */
+  historicalSnapshot?: PermissionSnapshot;
+  /** Defaults to `true`: each request is accepted once. Pass `false` to accept a grant that allows re-presenting a proof. */
+  singleUse?: boolean;
+  /** Longest proof lifetime accepted, in seconds. Defaults to `DEFAULT_MAX_PROOF_TTL_SEC` (one hour). */
+  maxProofTtlSec?: number;
+}
+
+/** Most requests one verifier keeps open at a time. */
+const MAX_OPEN_PERMISSION_REQUESTS = 4096;
+
+/** Longest `proofTtlSec` a relying party accepts unless it says otherwise. */
+export const DEFAULT_MAX_PROOF_TTL_SEC = 3600;
+
+const U64_MAX = (1n << 64n) - 1n;
+
+export class PermissionGrantRejectedError extends Error {
+  readonly code: PermissionRejectCode;
+
+  constructor(code: PermissionRejectCode, message: string) {
+    super(message);
+    this.name = "PermissionGrantRejectedError";
+    this.code = code;
+  }
 }
 
 function u32le(v: number): Uint8Array {
@@ -389,11 +456,104 @@ export class PermissionProofVerifier {
   private readonly consumedNonces = new Set<string>();
   private readonly consumedPeriods = new Set<string>();
   private readonly consumedCounts = new Map<string, number>();
+  /** requestNonce hex -> challenge hex of every request this verifier issued or adopted. */
+  private readonly issuedRequests = new Map<string, { challengeHex: string; expiresAtSec: number }>();
 
-  registerGrant(grant: ProofPermissionGrant): void {
+  /**
+   * Accepts a grant only if it matches what this relying party requires. Throws
+   * `PermissionGrantRejectedError` (nothing is registered) when the grant names another program,
+   * cluster, pool, mint or recipient, or a threshold below `expected.minAmount`.
+   */
+  registerGrant(received: ProofPermissionGrant, expected: GrantExpectations): void {
+    const reject = (code: PermissionRejectCode, message: string): never => {
+      throw new PermissionGrantRejectedError(code, message);
+    };
+    if (!expected) reject("terms_mismatch", "Grant expectations are required");
+    if (!received || typeof received !== "object" || !(received.grantId instanceof Uint8Array)) {
+      reject("terms_mismatch", "Grant is malformed");
+    }
+    // Every field is read once into a private copy; that copy is what gets checked and stored.
+    const grant: ProofPermissionGrant = {
+      ...received,
+      grantId: received.grantId.slice(),
+      historicalSnapshot: received.historicalSnapshot
+        ? {
+            ...received.historicalSnapshot,
+            forestHash: Uint8Array.from(received.historicalSnapshot.forestHash),
+            imtShards: Array.from(received.historicalSnapshot.imtShards, (sh) => ({ ...sh, root: Uint8Array.from(sh.root) })),
+          }
+        : undefined,
+    };
+    if (this.grants.has(bytesToHex(grant.grantId))) reject("terms_mismatch", "A grant with this id is already registered");
+    const programId = expected.programId ?? DEFAULT_PROGRAM_ID;
+    const cluster = expected.cluster ?? "mainnet-beta";
+    const epoch = expected.epoch ?? 0;
+    if (grant.grantId.length !== 32) reject("terms_mismatch", "grantId must be 32 bytes");
+    if (grant.programId !== programId) reject("program_mismatch", "Grant is for a different program");
+    if (grant.cluster !== cluster) reject("cluster_mismatch", "Grant is for a different cluster");
+    if (grant.epoch !== epoch || grant.poolPda !== maspPoolPda(programId, epoch).address) {
+      reject("pool_mismatch", "Grant does not name this program's pool");
+    }
+    if (grant.mint !== expected.mint) reject("mint_mismatch", "Grant is for a different token");
+    if (typeof expected.minAmount !== "bigint" || expected.minAmount <= 0n || expected.minAmount > U64_MAX) {
+      reject("min_amount_mismatch", "expected.minAmount must be a bigint between 1 and 2^64-1");
+    }
+    if (typeof grant.minAmount !== "bigint" || grant.minAmount > U64_MAX || grant.minAmount < expected.minAmount) {
+      reject("min_amount_mismatch", "Grant threshold is below the required minimum");
+    }
+    const snapshotKind = expected.snapshotKind ?? "live";
+    if (grant.snapshotKind !== snapshotKind) {
+      reject(
+        "historical_snapshot_untrusted",
+        snapshotKind === "live"
+          ? "Grant is pinned to a past snapshot; this verifier requires proofs against the live chain"
+          : "Grant is not pinned to the expected historical snapshot",
+      );
+    }
+    if (snapshotKind === "historical") {
+      if (!expected.historicalSnapshot) reject("historical_snapshot_untrusted", "expected.historicalSnapshot is required to accept a historical grant");
+      if (!grant.historicalSnapshot || !permissionSnapshotsEqual(grant.historicalSnapshot, expected.historicalSnapshot as PermissionSnapshot)) {
+        reject("historical_snapshot_untrusted", "Grant is pinned to a different snapshot than the one expected");
+      }
+    } else if (grant.historicalSnapshot !== undefined) {
+      reject("historical_snapshot_untrusted", "A live grant must not carry a historical snapshot");
+    }
+    if (grant.singleUse !== (expected.singleUse ?? true)) {
+      reject("terms_mismatch", "Grant single-use setting differs from what this verifier requires");
+    }
+    const maxTtl = expected.maxProofTtlSec ?? DEFAULT_MAX_PROOF_TTL_SEC;
+    if (typeof maxTtl !== "number" || Number.isNaN(maxTtl) || maxTtl <= 0) reject("terms_mismatch", "expected.maxProofTtlSec must be a positive number");
+    if (!Number.isSafeInteger(grant.proofTtlSec) || grant.proofTtlSec <= 0 || grant.proofTtlSec > maxTtl) {
+      reject("terms_mismatch", `Grant proof lifetime must be between 1 and ${maxTtl} seconds`);
+    }
+    if (grant.recipient !== expected.recipient) reject("recipient_mismatch", "Grant is addressed to a different recipient");
+    if (expected.purpose !== undefined && grant.purpose !== expected.purpose) {
+      reject("purpose_mismatch", "Grant is for a different purpose");
+    }
     const key = bytesToHex(grant.grantId);
-    this.grants.set(key, { ...grant, grantId: grant.grantId.slice() });
+    this.grants.set(key, grant);
     if (!this.consumedCounts.has(key)) this.consumedCounts.set(key, 0);
+  }
+
+  /**
+   * Makes this verifier accept a request another instance issued (e.g. loaded from a shared store).
+   * Only requests registered here or returned by `issueRequest` are ever accepted in a presentation.
+   */
+  registerIssuedRequest(request: ProofPermissionRequest): void {
+    const g = this.grants.get(bytesToHex(request.grantId));
+    if (!g) throw new Error("Unregistered permission grant");
+    // Requests whose window has closed can never be accepted again; dropping them keeps the table bounded.
+    const issuedAt = Number.isFinite(request.issuedAtSec) ? request.issuedAtSec : 0;
+    for (const [nonce, entry] of this.issuedRequests) {
+      if (entry.expiresAtSec <= issuedAt) this.issuedRequests.delete(nonce);
+    }
+    if (this.issuedRequests.size >= MAX_OPEN_PERMISSION_REQUESTS) {
+      throw new Error(`Too many open permission requests (${MAX_OPEN_PERMISSION_REQUESTS}); wait for some to expire`);
+    }
+    this.issuedRequests.set(bytesToHex(request.requestNonce), {
+      challengeHex: bytesToHex(computePermissionChallenge(g, request)),
+      expiresAtSec: request.expiresAtSec,
+    });
   }
 
   revokeGrant(grantId: Uint8Array, nowSec: number): boolean {
@@ -420,7 +580,7 @@ export class PermissionProofVerifier {
       expiresAtSec = Math.min(expiresAtSec, g.validFromSec + Number(periodIndex + 1n) * g.cadenceSec);
     }
     const snap = g.snapshotKind === "historical" && g.historicalSnapshot ? g.historicalSnapshot : params.snapshot;
-    return {
+    const request: ProofPermissionRequest = {
       grantId: g.grantId.slice(),
       requestNonce: params.requestNonce ? params.requestNonce.slice() : rand32(),
       periodIndex: periodIndex < 0n ? 0n : periodIndex,
@@ -429,6 +589,8 @@ export class PermissionProofVerifier {
       expiresAtSec,
       snapshot: snap,
     };
+    this.registerIssuedRequest(request);
+    return request;
   }
 
   verifyPresentation(params: {
@@ -440,13 +602,20 @@ export class PermissionProofVerifier {
     expectedPurpose?: string;
     nowSec: number;
     trustedSnapshot: PermissionSnapshot;
-    latestSlot?: bigint;
+    /** Current Solana slot, read by the verifier itself. Proof expiry is judged against it. */
+    latestSlot: bigint;
     maxSnapshotAgeSlots?: bigint;
   }): PermissionVerdict {
     const { presentation, prover, forestRoots, forestBasePos, expectedRecipient, expectedPurpose, nowSec, trustedSnapshot } = params;
     const key = bytesToHex(presentation.grantId);
     const grant = this.grants.get(key);
     if (!grant) return { ok: false, code: "unknown_grant", reason: "Unknown permission grant" };
+    if (typeof params.latestSlot !== "bigint" || params.latestSlot < 0n) {
+      return { ok: false, code: "terms_mismatch", reason: "latestSlot (the current Solana slot, read by the verifier) is required" };
+    }
+    if (typeof nowSec !== "number" || !Number.isFinite(nowSec) || nowSec < 0) {
+      return { ok: false, code: "terms_mismatch", reason: "nowSec (the current time in seconds, from the verifier's clock) is required" };
+    }
 
     const common = validatePolicyCommon({
       grant,
@@ -474,18 +643,24 @@ export class PermissionProofVerifier {
     }
 
     const expectedChallenge = computePermissionChallenge(grant, presentation.request);
+    // The request must be one THIS verifier issued: its nonce, times and snapshot are then the verifier's, not the prover's.
+    if (this.issuedRequests.get(nonceKey)?.challengeHex !== bytesToHex(expectedChallenge)) {
+      return { ok: false, code: "unissued_request", reason: "Proof answers a request this verifier did not issue" };
+    }
     if (!bytesEqual(presentation.proof.challenge, expectedChallenge)) {
       return { ok: false, code: "challenge_mismatch", reason: "Proof challenge mismatch" };
     }
-    const expectedAsset = deriveAssetId(mintBytes32(grant.mint));
-    if (
-      presentation.proof.threshold !== grant.minAmount ||
-      presentation.proof.assetId[0] !== expectedAsset[0] ||
-      presentation.proof.assetId[1] !== expectedAsset[1] ||
-      presentation.proof.programId !== grant.programId ||
-      presentation.proof.epoch !== grant.epoch
-    ) {
+    if (presentation.proof.threshold !== grant.minAmount || presentation.proof.epoch !== grant.epoch) {
       return { ok: false, code: "terms_mismatch", reason: "Proof asset, threshold, or program mismatch" };
+    }
+    // A proof may not stay valid far beyond the request it answers: its slot expiry is held to the
+    // grant's proof lifetime at Solana's target slot rate.
+    const chainSlot = params.latestSlot;
+    if (presentation.request.snapshot.slot > chainSlot) {
+      return { ok: false, code: "snapshot_mismatch", reason: "Proof snapshot slot is ahead of the chain slot" };
+    }
+    if (presentation.proof.expiresAtSlot > chainSlot + BigInt(grant.proofTtlSec) * PERMISSION_MAX_SLOTS_PER_SEC) {
+      return { ok: false, code: "terms_mismatch", reason: "Proof slot expiry exceeds the permitted proof lifetime" };
     }
 
     const cryptoRes = verifyMode3ThresholdProof({
@@ -494,7 +669,14 @@ export class PermissionProofVerifier {
       forestRoots,
       forestBasePos,
       snapshot: trustedSnapshot,
-      currentSlot: trustedSnapshot.slot,
+      currentSlot: chainSlot,
+      expected: {
+        programId: grant.programId,
+        mint: grant.mint,
+        minThreshold: grant.minAmount,
+        verifierId: sha256Slices(utf8("verifier|"), utf8(expectedRecipient)),
+        challenge: expectedChallenge,
+      },
     });
     if (!cryptoRes.ok) {
       return { ok: false, code: "crypto_failed", reason: cryptoRes.reason ?? "Cryptographic verification failed" };
@@ -503,7 +685,19 @@ export class PermissionProofVerifier {
     if (grant.singleUse) this.consumedNonces.add(nonceKey);
     if (grant.cadenceSec > 0) this.consumedPeriods.add(pKey);
     this.consumedCounts.set(key, used + 1);
-    return { ok: true };
+    return {
+      ok: true,
+      verified: {
+        cluster: grant.cluster,
+        programId: grant.programId,
+        epoch: grant.epoch,
+        mint: grant.mint,
+        minAmount: grant.minAmount,
+        recipient: grant.recipient,
+        purpose: grant.purpose,
+        snapshotSlot: trustedSnapshot.slot,
+      },
+    };
   }
 
   async verifyPresentationAgainstRpc(params: {
@@ -525,10 +719,10 @@ export class PermissionProofVerifier {
       epoch: grant.epoch,
       shardIds,
       commitment: params.commitment ?? "finalized",
-      requireOnChainClock: params.nowSec === undefined,
+      requireOnChainClock: true,
     });
     const effectiveNowSec = params.nowSec ?? snap.unixTimestamp;
-    if (effectiveNowSec === undefined) {
+    if (effectiveNowSec === undefined || snap.slot === undefined) {
       return { ok: false, code: "terms_mismatch", reason: "Unable to read authoritative on-chain Solana Clock" };
     }
     const trustedSnapshot: PermissionSnapshot =

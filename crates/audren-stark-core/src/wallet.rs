@@ -496,7 +496,7 @@ pub const CKPT_RING_SIZE: usize = CKPT_RING_HDR + CKPT_RING_CAP * ACTIVE_CKPT_SI
 pub mod imt {
     use crate::sha_backend::Sha256Backend;
 
-    pub const IMT_DEPTH: usize = 30; // M-4 FIX: 2^30 = 1,073,741,824 per shard > 889M epoch capacity!
+    pub const IMT_DEPTH: usize = 30; // 2^30 = 1,073,741,824 per shard > 889M epoch capacity!
     pub const IMT_SHARDS: usize = 256;
     pub const IMT_MAX_LEAVES_PER_SHARD: u32 = 1u32 << IMT_DEPTH; // 1,073,741,824 per shard!
 
@@ -2127,13 +2127,13 @@ pub mod card_pq {
     pub const WOTS_CHAINS: usize = 35;          // 32 message nibbles + 3 checksum nibbles
     pub const WOTS_SIG_LEN: usize = WOTS_CHAINS * WOTS_N; // 560 B
     pub const CARD_PROOF_LEN: usize = 16 + WOTS_SIG_LEN + CARD_TREE_HEIGHT * 32; // 16 + 560 + 320 = 896 B!
-    /// N-1 FIX: Single-key 100% deterministic emergency cold-seed reclaim (`rand16 || 560B WOTS+ sig = 576 B`)!
+    /// Single-key 100% deterministic emergency cold-seed reclaim (`rand16 || 560B WOTS+ sig = 576 B`)!
     /// Always signs the immutable pair `(card_pda, card.reclaim_dest)` with deterministic `rand16(recovery_seed, card_id, card_pda)`
     /// -> even across infinite stateless seed restores, produces the EXACT same signature bit-for-bit (ZERO OTS reuse possible!).
     pub const CARD_RECLAIM_SIG_LEN: usize = 16 + WOTS_SIG_LEN; // 576 B!
     const REC_LEAF_DOMAIN: u16 = 0xFFFF;
 
-    /// N-6 FIX: Deterministic unique `card_id` bound to `(card_seed, recovery_seed, nonce_32, asset_kind, mint_key, reclaim_dest, inactivity_slots)`
+    /// Deterministic unique `card_id` bound to `(card_seed, recovery_seed, nonce_32, asset_kind, mint_key, reclaim_dest, inactivity_slots)`
     /// so distinct card configs or recovery seeds NEVER share a WOTS+ key tree!
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -2161,8 +2161,8 @@ pub mod card_pq {
         ])
     }
 
-    /// Deterministic `config_hash` seed binding ALL immutable CardAccount parameters into `card_pda` (`C-3` + `L-2` fix!).
-    /// Combined with program-derived canonical `card_ata = PDA(["audren_crda", card_pda])` (`N-2` fix!),
+    /// Deterministic `config_hash` seed binding ALL immutable CardAccount parameters into `card_pda`.
+    /// Combined with program-derived canonical `card_ata = PDA(["audren_crda", card_pda])`,
     /// prevents init squatting, `card_ata` front-running, and post-close re-init hijack with ZERO circularity!
     #[inline(never)]
     pub fn compute_card_config_hash<H: Sha256Backend>(
@@ -2345,7 +2345,7 @@ pub mod card_pq {
     }
 
     /// Zero-alloc `#![no_std]` Solana verifier for one `0x0F CardPay` WOTS+ + Depth-10 Merkle signature (`1,024` taps, `< 60k CU`!).
-    /// Binds `card_id` (key tree), `card_pda` (immutable config PDA), `leaf_idx`, and `expiry_slot` (`H-1` + `C-3`)!
+    /// Binds `card_id` (key tree), `card_pda` (immutable config PDA), `leaf_idx`, and `expiry_slot`!
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub fn verify_card_sig<H: Sha256Backend>(
@@ -2477,7 +2477,7 @@ pub mod card_pq {
     }
 
     /// Zero-alloc `#![no_std]` Solana verifier for instant Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`!).
-    /// N-1 FIX: Deterministic single-message WOTS+ signature over immutable `(card_pda, card.reclaim_dest)` at domain `0xFFFF`!
+    /// Deterministic single-message WOTS+ signature over immutable `(card_pda, card.reclaim_dest)` at domain `0xFFFF`!
     /// Even if a user restores from cold seed across 10 devices after withheld/failed TXs, the signature is bit-for-bit identical
     /// -> mathematically ZERO OTS key reuse possible!
     #[inline(never)]
@@ -2513,7 +2513,7 @@ pub mod card_pq {
     }
 
     /// Stateful Host / WASM Post-Quantum Spending Card keypair (`1,024` taps + 100% deterministic Cold-Seed Recovery!).
-    /// N-1 FIX: `next_tap` is strictly private (cannot be rewound); production wallets MUST construct via
+    /// `next_tap` is strictly private (cannot be rewound); production wallets MUST construct via
     /// `from_persisted_state` and sign taps via `sign_tap_persisted` (persisting `next_tap` to durable storage BEFORE
     /// releasing any WOTS+ signature bytes; NEVER syncing `next_tap` downward from chain!).
     #[cfg(feature = "prover")]
@@ -2546,7 +2546,7 @@ pub mod card_pq {
             buf[74..76].copy_from_slice(&leaf_idx.to_le_bytes());
             buf[76] = chain;
             let d = h.hash_one(&buf);
-            // L-9: volatile-wipe temporary seed buffer on stack!
+            // Volatile-wipe temporary seed buffer on stack!
             for b in buf.iter_mut() {
                 unsafe { core::ptr::write_volatile(b, 0); }
             }
@@ -2566,7 +2566,7 @@ pub mod card_pq {
             Self::from_persisted_state(h, card_seed, recovery_seed, card_id, 0)
         }
 
-        /// Restore card signer from durable local `persisted_next_tap` counter (`N-1` fix: NEVER rewind from chain!).
+        /// Restore card signer from durable local `persisted_next_tap` counter (NEVER rewind from chain!).
         pub fn from_persisted_state<H: Sha256Backend>(
             h: H,
             card_seed: [u8; 32],
@@ -2619,7 +2619,7 @@ pub mod card_pq {
             }
         }
 
-        /// Read-only accessor for the monotonic local tap counter (`N-1`: cannot be decreased).
+        /// Read-only accessor for the monotonic local tap counter (cannot be decreased).
         #[inline]
         pub fn next_tap(&self) -> u16 {
             self.next_tap
@@ -2633,7 +2633,7 @@ pub mod card_pq {
             }
         }
 
-        /// Production persist-before-release tap signer (`N-1` fix!):
+        /// Production persist-before-release tap signer:
         /// calls `persist_next_tap(new_next)` BEFORE computing or returning ANY WOTS+ signature bytes!
         /// If durable persistence fails, no signature bytes are ever generated or released.
         #[allow(clippy::too_many_arguments)]
@@ -2836,7 +2836,7 @@ pub mod card_pq {
         }
 
         /// 100% Deterministic, Stateless-Safe Cold-Seed Lost-Phone Recovery (`0x11 CardReclaim mode=0`, `576 B`)!
-        /// N-1 FIX: Derives `rand16` deterministically from `(recovery_seed, card_id, card_pda, reclaim_dest)` and signs ONLY
+        /// Derives `rand16` deterministically from `(recovery_seed, card_id, card_pda, reclaim_dest)` and signs ONLY
         /// immutable `(card_pda, reclaim_dest)`. Rebuilding from seed on any number of devices after failed/withheld TXs
         /// ALWAYS produces the EXACT SAME 576 B signature -> mathematically ZERO OTS reuse possible!
         pub fn sign_reclaim<H: Sha256Backend>(

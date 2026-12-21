@@ -15,7 +15,7 @@ pub mod smallwood;
 pub mod gkr;
 pub mod wallet;
 
-/// Fill `dst` with cryptographic OS entropy (`H5`).
+/// Fill `dst` with cryptographic OS entropy.
 /// On native OS targets uses `getrandom`; on bare `wasm32` / `solana` targets returns `Err(8490)`
 /// so callers explicitly supply verified WebCrypto entropy rather than silently falling back.
 #[inline]
@@ -81,8 +81,8 @@ mod tests {
     };
 
     #[test]
-    fn test_field_barrett_regressions_and_pack31() {
-        // Astra L2 exact remainder regression inputs!
+    fn test_field_barrett_exact_remainders_and_pack31() {
+        // Inputs whose Barrett remainder must be exact!
         let x1: u64 = 4_509_204_147_374_915_583;
         assert_eq!(reduce_u62_u64(x1), x1 % KB_P_U64);
         let x2: u64 = 18_139_298_595_843_604_479;
@@ -99,7 +99,7 @@ mod tests {
         let u = Kb4([Kb::ZERO, Kb::ONE, Kb::ZERO, Kb::ZERO]);
         assert_eq!(a.mul_u(), a.mul(u));
 
-        // Exact upper-bound (KB_P - 1) regression tests for zero-Barrett bit-31 Solinas split dots!
+        // Exact upper-bound (KB_P - 1) cases for zero-Barrett bit-31 Solinas split dots!
         {
             let max_kb = Kb(KB_P - 1);
             let max_kb4 = Kb4([max_kb; 4]);
@@ -214,10 +214,10 @@ mod tests {
         assert_eq!(lhs_s28, rhs_all);
     }
 
-    /// **M-2 Provenance & Anti-Cancellation Test:**
+    /// **Tweak Provenance & Anti-Cancellation Test:**
     /// 1. Re-derives all 896 tweak constants (`TWEAK_RC` at Round 1 + `TWEAK_RC_5` at Round 5) from SHA-256.
-    /// 2. Executes Fable's exact Round-1 cancellation algebra `x' = M_ext^{-1}((M_ext((x+RC0)^3) + T1[a] - T1[b])^{1/3}) - RC0`,
-    ///    confirms exact Round-1 state collision `full_in[2]` (which WOULD have collided with a single-round tweak), and proves
+    /// 2. Executes the exact Round-1 cancellation algebra `x' = M_ext^{-1}((M_ext((x+RC0)^3) + T1[a] - T1[b])^{1/3}) - RC0`,
+    ///    confirms exact Round-1 state collision `full_in[2]` (which collides under a single-round tweak), and proves
     ///    `TWEAK_RC_5` (35 nonlinear rounds later) completely shatters the collision!
     #[test]
     fn test_poseidon2_two_round_tweak_provenance_and_no_r1_cancellation() {
@@ -352,15 +352,15 @@ mod tests {
 
         let tr_a = poseidon2_trace(&x_a, 0);
         let tr_b = poseidon2_trace(&x_b, 11);
-        // Round-1 cancellation STILL matches at `full_in[2]` (proving our algebra IS Fable's exact M-2 attack!)...
+        // Round-1 cancellation STILL matches at `full_in[2]` (this algebra IS the single-round tweak cancellation!)...
         assert_eq!(tr_a.full_in[2], tr_b.full_in[2], "Round-1 cancellation algebra sanity check");
         assert_eq!(tr_a.full_in[5], tr_b.full_in[5], "Pre-Round-5 states match as expected");
         // ...and Round-5 `TWEAK_RC_5` (35 nonlinear rounds apart!) COMPLETELY SHATTERS the collision!
-        assert_ne!(tr_a.full_in[6], tr_b.full_in[6], "M-2 FIX: Round 5 tweak MUST diverge!");
+        assert_ne!(tr_a.full_in[6], tr_b.full_in[6], "Round 5 tweak MUST diverge!");
         assert_ne!(
             crate::poseidon2::poseidon2_compress(&x_a, 0),
             crate::poseidon2::poseidon2_compress(&x_b, 11),
-            "M-2 FIX: Cross-domain compression outputs MUST NOT collide!"
+            "Cross-domain compression outputs MUST NOT collide!"
         );
     }
 
@@ -403,11 +403,11 @@ mod tests {
             HostSha256, &p, &state.salt, &state.merkle_root, &row_w, &col_w, claimed, &mut tr_v, &tail_b, &mut sc,
         ).expect("SmallWood W20 chunked verify MUST pass");
 
-        // M9: impossible auth cap rejected immediately!
+        // An impossible auth cap is rejected immediately!
         let mut tr_m9 = FsTranscript::new(HostSha256, b"TEST-SW-AUDR|");
         assert!(smallwood_lvcs_open(HostSha256, &state, &row_w, &col_w, &mut tr_m9, Some(5), 1000).is_err());
         assert!(smallwood_lvcs_open(HostSha256, &state, &row_w, &col_w, &mut tr_m9, Some(0), 1000).is_err());
-        // M9: tiny work budget returns clean Err without hanging!
+        // A tiny work budget returns a clean Err without hanging!
         assert!(smallwood_lvcs_open(HostSha256, &state, &row_w, &col_w, &mut tr_m9, None, 1).is_err());
 
         // Tamper checks (claimed val + rho_nonce PoW bit!)
@@ -669,7 +669,7 @@ mod tests {
             );
             assert!(proof.len() <= max_b);
 
-            // H4 PERFECT-ZK SIMULATOR CHECK
+            // PERFECT-ZK SIMULATOR CHECK
             let sim_gkr = simulate_zk_gkr_transcript(HostSha256, &pub_in, &[0xA5u8; 32])
                 .expect("PPT Perfect-ZK Simulator MUST pass all 5 verifier stages!");
             assert_eq!(sim_gkr.len(), gkr_kb4_count(n_halves, sw_p.b_col));
@@ -924,7 +924,7 @@ mod tests {
             verify_audren_proof(HostSha256, &pi, &pf, &mut sc).expect("u64::MAX 2-in verify");
         }
 
-        // 5. M6 + M9: Reject duplicate input positions and impossible `target_auth_cap` BEFORE commitment!
+        // 5. Reject duplicate input positions and impossible `target_auth_cap` BEFORE commitment!
         {
             let dup_wit = AudrenSpendWitness {
                 suite_id: SUITE_2IN_UNION,
@@ -978,12 +978,12 @@ mod tests {
         let rec_seed = [0x77u8; 32];
         let mint = [0x55u8; 32];
         let cold_dest = [0x88u8; 32];
-        // N-6: Derive config- & recovery-seed-bound unique `card_id`!
+        // Derive config- & recovery-seed-bound unique `card_id`!
         let card_id = derive_card_id(HostSha256, &card_seed, &rec_seed, &[0x42u8; 32], 1, &mint, &cold_dest, 10_000);
         let card_id_diff_cfg = derive_card_id(HostSha256, &card_seed, &rec_seed, &[0x42u8; 32], 1, &mint, &cold_dest, 20_000);
         let card_id_diff_rec = derive_card_id(HostSha256, &card_seed, &[0x78u8; 32], &[0x42u8; 32], 1, &mint, &cold_dest, 10_000);
-        assert_ne!(card_id, card_id_diff_cfg, "N-6: distinct configs MUST derive distinct card_id!");
-        assert_ne!(card_id, card_id_diff_rec, "N-6: distinct recovery seeds MUST derive distinct card_id!");
+        assert_ne!(card_id, card_id_diff_cfg, "distinct configs MUST derive distinct card_id!");
+        assert_ne!(card_id, card_id_diff_rec, "distinct recovery seeds MUST derive distinct card_id!");
         let mut card = PqSpendingCard::new(HostSha256, card_seed, rec_seed, card_id);
         let cfg_hash = compute_card_config_hash(
             HostSha256, 1, &mint, &card.root, &card.recovery_root, &cold_dest, 10_000,
@@ -993,7 +993,7 @@ mod tests {
         let rel = [0x22u8; 32];
         let expiry = 500_000u64;
 
-        // 1. N-1: `sign_tap_persisted` aborts BEFORE releasing signature if durable persist fails!
+        // 1. `sign_tap_persisted` aborts BEFORE releasing signature if durable persist fails!
         assert!(card.sign_tap_persisted(
             HostSha256, &card_pda, 0, &rcpt, &rel, 1_000, 0, 0, expiry, [0u8; 16],
             |_n| -> Result<(), &'static str> { Err("disk full") },
@@ -1032,12 +1032,12 @@ mod tests {
         assert!(card.sign_tap_at(HostSha256, &card_pda, 7, &rcpt, &rel, 1_000, 0, 0, expiry, [0; 16]).is_err());
         assert!(card.sign_tap(HostSha256, &card_pda, &rcpt, &rel, 1_000, 0, 0, expiry, [0; 16]).is_err());
 
-        // 2. N-1: 100% Deterministic Stateless Cold-Seed Lost-Phone Recovery (`576 B`)!
+        // 2. 100% Deterministic Stateless Cold-Seed Lost-Phone Recovery (`576 B`)!
         // Rebuilding from seed on a brand-new device produces the BIT-FOR-BIT IDENTICAL signature (ZERO OTS reuse possible!).
         let rec_sig_1 = card.sign_reclaim(HostSha256, &card_pda, &cold_dest);
         let cold_rebuilt = PqSpendingCard::new(HostSha256, card_seed, rec_seed, card_id);
         let rec_sig_2 = cold_rebuilt.sign_reclaim(HostSha256, &card_pda, &cold_dest);
-        assert_eq!(rec_sig_1, rec_sig_2, "N-1: stateless seed restore MUST produce identical reclaim sig!");
+        assert_eq!(rec_sig_1, rec_sig_2, "stateless seed restore MUST produce identical reclaim sig!");
         verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.recovery_root, &cold_dest, &rec_sig_1).expect("cold reclaim sig");
         assert!(verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.recovery_root, &rcpt, &rec_sig_1).is_err());
         assert!(verify_card_reclaim_sig(HostSha256, &card_id, &card_pda, &card.root, &cold_dest, &rec_sig_1).is_err());
@@ -1089,7 +1089,7 @@ mod tests {
         bad_rcpt.amount += 1;
         assert!(!bad_rcpt.verify_against_leaf(&cmxw));
 
-        // 2. M-6 + L-8: Random-nonce direction-separated Contact Channel (`55 B` repeat memos + 88-bit `inv_ref` + 24-bit view tags!)
+        // 2. Random-nonce direction-separated Contact Channel (`55 B` repeat memos + 88-bit `inv_ref` + 24-bit view tags!)
         for i in 0u64..10 {
             let amt = 1_000_000 + i * 555_555;
             let mut ref_i = [0u8; INV_REF_LEN];
@@ -1114,7 +1114,7 @@ mod tests {
         assert!(bob_ch.open_payment(CH_DIR_INIT_TO_RESP, &vt_rot, &memo_rot, Some(&cmc_rot)).is_none());
         let (matched_ep, dc_cold) = bob_ch_cold
             .open_payment_any_epoch(CH_DIR_INIT_TO_RESP, &vt_rot, &memo_rot, 8, Some(&cmc_rot))
-            .expect("L-8 cold scan across 5 rotated epochs MUST succeed!");
+            .expect("cold scan across 5 rotated epochs MUST succeed!");
         assert_eq!(matched_ep, 5);
         assert_eq!(dc_cold.rho, rc_rot);
         assert_eq!(dc_cold.amount, 42_000_000);

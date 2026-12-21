@@ -616,6 +616,26 @@ export class PqSpendingCard {
     return proof;
   }
 
+  /**
+   * Signing randomness for a `0x0F CardPay` tap, derived from the card secret and the exact message.
+   * Signing the same payment again (a retry, a second device, another SDK) yields the identical
+   * signature, so one leaf never carries two different signatures for one payment. Signing a
+   * DIFFERENT payment on the same leaf is still a one-time-signature reuse; `persistNextTap` and the
+   * host's durable tap counter are what prevent that.
+   */
+  private tapRand16(
+    cardPda: Uint8Array,
+    leafIdx: number,
+    expirySlot: bigint,
+    recipient: Uint8Array,
+    relayer: Uint8Array,
+    amount: bigint,
+    fee: bigint,
+    flags: number,
+  ): Uint8Array {
+    return deriveCardTapRand16(this.cardSeed, this.cardId, cardPda, leafIdx, expirySlot, recipient, relayer, amount, fee, flags);
+  }
+
   private _signQueue: Promise<unknown> = Promise.resolve();
 
   private runSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -634,6 +654,10 @@ export class PqSpendingCard {
     fee: bigint;
     flags: number;
     expirySlot: bigint;
+    /**
+     * Override for known-answer tests only. By default the randomness is derived from the card secret
+     * and the exact message, which is what makes signing the same payment twice yield one signature.
+     */
     rand16?: Uint8Array;
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
@@ -645,14 +669,20 @@ export class PqSpendingCard {
       const newNext = leafIdx + 1;
       await params.persistNextTap(newNext);
       this._nextTap = newNext;
-      const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
+      const cardPda = pubkeyBytes(params.cardPda);
+      const recipient = pubkeyBytes(params.recipient);
+      const relayer = pubkeyBytes(params.relayer);
+      const rand16 =
+        params.rand16?.slice(0, 16) ??
+        this.tapRand16(cardPda, leafIdx, params.expirySlot, recipient, relayer, params.amount, params.fee, params.flags);
+      if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsMsgDigits(
-        pubkeyBytes(params.cardPda),
+        cardPda,
         leafIdx,
         params.expirySlot,
         rand16,
-        pubkeyBytes(params.recipient),
-        pubkeyBytes(params.relayer),
+        recipient,
+        relayer,
         params.amount,
         params.fee,
         params.flags,
@@ -674,6 +704,10 @@ export class PqSpendingCard {
     expirySlot: bigint;
     routerIxHash: Uint8Array;
     routerAccsHash: Uint8Array;
+    /**
+     * Override for known-answer tests only. By default the randomness is derived from the card secret
+     * and the exact message, which is what makes signing the same payment twice yield one signature.
+     */
     rand16?: Uint8Array;
     persistNextTap: (newNextTap: number) => void | Promise<void>;
   }): Promise<{ leafIdx: number; proof: Uint8Array }> {
@@ -685,15 +719,36 @@ export class PqSpendingCard {
       const newNext = leafIdx + 1;
       await params.persistNextTap(newNext);
       this._nextTap = newNext;
-      const rand16 = params.rand16 ? params.rand16.slice(0, 16) : crypto.getRandomValues(new Uint8Array(16));
+      const cardPda = pubkeyBytes(params.cardPda);
+      const dstAta = pubkeyBytes(params.dstAta);
+      const routerProg = pubkeyBytes(params.routerProg);
+      const boundPayer = pubkeyBytes(params.boundPayer);
+      const rand16 =
+        params.rand16?.slice(0, 16) ??
+        deriveCardSwapRand16(
+        this.cardSeed,
+        this.cardId,
+        cardPda,
+        leafIdx,
+        params.expirySlot,
+        dstAta,
+        routerProg,
+        boundPayer,
+        params.maxIn,
+        params.minOut,
+        params.flags,
+        params.routerIxHash,
+        params.routerAccsHash,
+      );
+      if (rand16.length !== 16) throw new RangeError("rand16 must be 16 bytes");
       const digits = wotsSwapDigits(
-        pubkeyBytes(params.cardPda),
+        cardPda,
         leafIdx,
         params.expirySlot,
         rand16,
-        pubkeyBytes(params.dstAta),
-        pubkeyBytes(params.routerProg),
-        pubkeyBytes(params.boundPayer),
+        dstAta,
+        routerProg,
+        boundPayer,
         params.maxIn,
         params.minOut,
         params.flags,
@@ -731,6 +786,77 @@ export class PqSpendingCard {
     }
     return sig;
   }
+}
+
+/**
+ * Deterministic `rand16` of a `0x0F CardPay` signature: the first 16 bytes of
+ * `SHA256("AUDR-TAP-R16||" ‖ cardSeed ‖ cardId ‖ cardPda ‖ leafIdx_le16 ‖ expirySlot_le64 ‖ recipient ‖
+ * relayer ‖ amount_le64 ‖ fee_le64 ‖ flags)`. Byte-identical to `derive_card_tap_rand16` in the Rust client.
+ */
+export function deriveCardTapRand16(
+  cardSeed: Uint8Array,
+  cardId: Uint8Array,
+  cardPda: Uint8Array,
+  leafIdx: number,
+  expirySlot: bigint,
+  recipient: Uint8Array,
+  relayer: Uint8Array,
+  amount: bigint,
+  fee: bigint,
+  flags: number,
+): Uint8Array {
+  return sha256Slices(
+    utf8("AUDR-TAP-R16||"),
+    cardSeed,
+    cardId,
+    cardPda,
+    u16le(leafIdx),
+    u64le(expirySlot),
+    recipient,
+    relayer,
+    u64le(amount),
+    u64le(fee),
+    new Uint8Array([flags & 0xff]),
+  ).slice(0, 16);
+}
+
+/**
+ * Deterministic `rand16` of a `0x12 CardSwap` signature: the first 16 bytes of
+ * `SHA256("AUDR-SWP-R16||" ‖ cardSeed ‖ cardId ‖ cardPda ‖ leafIdx_le16 ‖ expirySlot_le64 ‖ dstAta ‖
+ * routerProg ‖ boundPayer ‖ maxIn_le64 ‖ minOut_le64 ‖ flags ‖ routerIxHash ‖ routerAccsHash)`.
+ * Byte-identical to `derive_card_swap_rand16` in the Rust client.
+ */
+export function deriveCardSwapRand16(
+  cardSeed: Uint8Array,
+  cardId: Uint8Array,
+  cardPda: Uint8Array,
+  leafIdx: number,
+  expirySlot: bigint,
+  dstAta: Uint8Array,
+  routerProg: Uint8Array,
+  boundPayer: Uint8Array,
+  maxIn: bigint,
+  minOut: bigint,
+  flags: number,
+  routerIxHash: Uint8Array,
+  routerAccsHash: Uint8Array,
+): Uint8Array {
+  return sha256Slices(
+    utf8("AUDR-SWP-R16||"),
+    cardSeed,
+    cardId,
+    cardPda,
+    u16le(leafIdx),
+    u64le(expirySlot),
+    dstAta,
+    routerProg,
+    boundPayer,
+    u64le(maxIn),
+    u64le(minOut),
+    new Uint8Array([flags & 0xff]),
+    routerIxHash,
+    routerAccsHash,
+  ).slice(0, 16);
 }
 
 export { u16le };

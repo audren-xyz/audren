@@ -22,7 +22,7 @@ pub use audren_stark_core;
 use std::collections::{HashMap, HashSet};
 
 use audren_core::{
-    CARD_RECLAIM_SIG_LEN, INV_REF_LEN, MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST,
+    CARD_PROOF_LEN, CARD_RECLAIM_SIG_LEN, INV_REF_LEN, MEMO_FLAG_CONTACT_CH, MEMO_FLAG_DEFI_DST,
     MEMO_FLAG_DEFI_REFUND, MEMO_FLAG_DEPOSIT_SB, MEMO_FLAG_SPEND_CHG_SB, SELF_BACKUP_LEN,
     STEALTH_XWING_MAIL_LEN, VIEW_TAG_LEN, WOTS_CHAINS, WOTS_N, WOTS_SIG_LEN, XWING_CT_LEN,
     XWING_PK_LEN,
@@ -32,17 +32,22 @@ use audren_prover::{
         decode_bearer_link, decode_fvk, decode_ivk, encode_bearer_link, encode_compact_address,
         encode_full_address, encode_fvk, encode_ivk,
     },
-    derive_asset_id, derive_bearer_note_keys, derive_card_id, digest_to_bytes, hash_nullifier,
-    sha256_slices, AudrenIdentity, AudrenPublicAddress, ContactChannel, Digest,
-    EphemeralDefiBundle, FullViewingKey, HostSha256, IncomingViewingKey, Kb, PqSpendingCard,
-    CH_DIR_INIT_TO_RESP,
+    compute_card_config_hash, derive_asset_id, derive_bearer_note_keys, derive_card_id,
+    digest_to_bytes, hash_nullifier_checked, sha256_slices, AudrenIdentity, AudrenPublicAddress,
+    ContactChannel, Digest, EphemeralDefiBundle, FullViewingKey, HostSha256, IncomingViewingKey,
+    Kb, PqSpendingCard, XWingScanner, CH_DIR_INIT_TO_RESP,
 };
 use audren_stark_core::wallet::pq_wallet::{send_stealth_xwing_deterministic, DecryptedNote};
 use sha2::{Digest as Sha2Digest, Sha256};
-use solana_address::Address;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::trees::{AudrenLedgerState, ParsedCardAccount};
+use crate::trees::{AudrenLedgerState, ParsedCardAccount, ParsedDefiTicket};
+
+/// Upper bound applied to every caller-supplied `max_channel_rotations` / `max_rotations`.
+/// A Contact Channel ratchets once per repeat payment; scanning cost is
+/// `memos x channels x rotations`, so the bound keeps a hostile ledger from turning a large
+/// caller value into unbounded CPU.
+pub const MAX_CHANNEL_ROTATIONS: u32 = 1_024;
 
 /// Unspent shielded note recovered purely from Solana `getMultipleAccounts` (`gMA`) pages.
 #[derive(Clone)]
@@ -61,6 +66,15 @@ pub struct RecoveredNote {
     /// Populated for unlinkable Ephemeral DeFi output/refund notes (available to BOTH cold wallet and watch-only FVK!).
     pub ephem_nk: Option<Digest>,
     pub source: NoteRecoverySource,
+    /// `true` when the decrypted opening `(owner, rho, amount, asset)` was re-hashed and equals
+    /// the authenticated on-chain leaf commitment at `global_pos`.
+    ///
+    /// `false` only for Ephemeral DeFi notes seen through a watch-only `FullViewingKey`: the
+    /// note owner key needs the cold `spend_sk`, so a viewing key can match them only on a
+    /// 24-bit view tag plus an unauthenticated XOR mask. Any pool user can publish a DeFi memo
+    /// that replays another wallet's `(defi_nonce, view_tag)`, so such a note's existence and
+    /// amount are a hint, never a balance.
+    pub commitment_authenticated: bool,
 }
 
 impl std::fmt::Debug for RecoveredNote {
@@ -71,6 +85,7 @@ impl std::fmt::Debug for RecoveredNote {
             .field("asset_id", &self.asset_id)
             .field("cm", &hex_short(&digest_to_bytes(&self.cm)))
             .field("source", &self.source)
+            .field("commitment_authenticated", &self.commitment_authenticated)
             .field("secrets", &"<REDACTED>")
             .finish()
     }
@@ -149,71 +164,49 @@ impl ReadOnlyViewKey {
         encode_full_address(&digest_to_bytes(&self.fvk.owner_pk), &self.fvk.ivk.xwing_pk)
     }
 
-    /// Scan `AudrenLedgerState` for ALL credits (X-Wing, rotated Contact Channels, SelfBackups, and watch-only DeFi)
-    /// WITH exact nullifiers computed strictly from `nk` (ZERO `spend_sk`!).
+    /// Scan `AudrenLedgerState` for every credit visible to this viewing key (X-Wing mails,
+    /// rotated Contact Channels, SelfBackups, and Ephemeral DeFi outputs/refunds), spent or not,
+    /// with nullifiers computed from `nk`.
+    ///
+    /// Every returned note except Ephemeral DeFi ones has `commitment_authenticated == true`:
+    /// its opening was re-hashed against the authenticated leaf at its position. Ephemeral DeFi
+    /// notes are returned with `commitment_authenticated == false` (see [`RecoveredNote`]); use
+    /// [`Self::scan_unspent_from_gma`] for balances.
     pub fn scan_credits(
         &self,
         ledger: &AudrenLedgerState,
         max_channel_rotations: u32,
     ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
+        let max_rot = max_channel_rotations.min(MAX_CHANNEL_ROTATIONS);
         let mut out = Vec::new();
-        let mut channels: Vec<ContactChannel> = Vec::new();
         let mut seen_pos = HashSet::new();
         let scanner = self.fvk.ivk.build_xwing_scanner();
 
-        // 1. Scan CiphertextPage for Hybrid X-Wing stealth mails -> recovers notes + ContactChannels!
-        for entry in &ledger.mails {
-            let expected_cm = ledger.leaves.get(entry.global_pos as usize);
-            if let Some((note, ch)) = scanner.scan_mail(&entry.mail, expected_cm) {
-                channels.push(ch);
-                if seen_pos.insert(entry.global_pos) {
-                    let nf = self.fvk.compute_nullifier_bytes(&note.rho, entry.global_pos).ok();
-                    out.push(RecoveredNote {
-                        global_pos: entry.global_pos,
-                        amount: note.amount,
-                        asset_id: note.asset_id,
-                        rho: note.rho,
-                        cm: note.cm,
-                        inv_ref: note.inv_ref,
-                        nullifier: nf,
-                        ephem_spend_sk: None,
-                        ephem_nk: None,
-                        source: NoteRecoverySource::XWingStealth,
-                    });
-                }
+        let channels = scan_authenticated_mails(&scanner, ledger, |pos, note| {
+            if seen_pos.insert(pos) {
+                let nf = self.fvk.compute_nullifier_bytes(&note.rho, pos).ok();
+                out.push(recovered_note(pos, note, nf, NoteRecoverySource::XWingStealth, true));
             }
-        }
+        });
 
-        // 2. Scan CompactMemoPage for SelfBackup deposits/changes, ContactChannel repeat payments, AND watch-only DeFi!
+        let mut defi_hints = Vec::new();
         for memo in &ledger.memos {
             let Some(&leaf_cm) = ledger.leaves.get(memo.global_pos as usize) else {
                 continue;
             };
             match memo.flags {
                 MEMO_FLAG_DEPOSIT_SB | MEMO_FLAG_SPEND_CHG_SB => {
-                    if let Some(note) = self.fvk.open_self_backup(
-                        &memo.view_tag,
-                        &memo.payload,
-                        Some(&leaf_cm),
-                    ) {
+                    if let Some(note) =
+                        self.fvk.open_self_backup(&memo.view_tag, &memo.payload, Some(&leaf_cm))
+                    {
                         if seen_pos.insert(memo.global_pos) {
                             let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
-                            out.push(RecoveredNote {
-                                global_pos: memo.global_pos,
-                                amount: note.amount,
-                                asset_id: note.asset_id,
-                                rho: note.rho,
-                                cm: note.cm,
-                                inv_ref: note.inv_ref,
-                                nullifier: nf,
-                                ephem_spend_sk: None,
-                                ephem_nk: None,
-                                source: if memo.flags == MEMO_FLAG_DEPOSIT_SB {
-                                    NoteRecoverySource::SelfDeposit
-                                } else {
-                                    NoteRecoverySource::SelfChange
-                                },
-                            });
+                            let source = if memo.flags == MEMO_FLAG_DEPOSIT_SB {
+                                NoteRecoverySource::SelfDeposit
+                            } else {
+                                NoteRecoverySource::SelfChange
+                            };
+                            out.push(recovered_note(memo.global_pos, &note, nf, source, true));
                         }
                     }
                 }
@@ -221,25 +214,18 @@ impl ReadOnlyViewKey {
                     // `bob_ch55` on `0x04 SpendMasp` / `0x14 FinishResumableSpend` writes flag
                     // `MEMO_FLAG_CONTACT_CH` for both repeat ContactChannel payments and zero-KEM
                     // SelfBackup memos (bearer claim links & self-splits).
-                    if let Some(note) = self.fvk.open_self_backup(
-                        &memo.view_tag,
-                        &memo.payload,
-                        Some(&leaf_cm),
-                    ) {
+                    if let Some(note) =
+                        self.fvk.open_self_backup(&memo.view_tag, &memo.payload, Some(&leaf_cm))
+                    {
                         if seen_pos.insert(memo.global_pos) {
                             let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
-                            out.push(RecoveredNote {
-                                global_pos: memo.global_pos,
-                                amount: note.amount,
-                                asset_id: note.asset_id,
-                                rho: note.rho,
-                                cm: note.cm,
-                                inv_ref: note.inv_ref,
-                                nullifier: nf,
-                                ephem_spend_sk: None,
-                                ephem_nk: None,
-                                source: NoteRecoverySource::SelfChange,
-                            });
+                            out.push(recovered_note(
+                                memo.global_pos,
+                                &note,
+                                nf,
+                                NoteRecoverySource::SelfChange,
+                                true,
+                            ));
                         }
                         continue;
                     }
@@ -248,23 +234,18 @@ impl ReadOnlyViewKey {
                             CH_DIR_INIT_TO_RESP,
                             &memo.view_tag,
                             &memo.payload,
-                            max_channel_rotations,
+                            max_rot,
                             Some(&leaf_cm),
                         ) {
                             if seen_pos.insert(memo.global_pos) {
                                 let nf = self.fvk.compute_nullifier_bytes(&note.rho, memo.global_pos).ok();
-                                out.push(RecoveredNote {
-                                    global_pos: memo.global_pos,
-                                    amount: note.amount,
-                                    asset_id: note.asset_id,
-                                    rho: note.rho,
-                                    cm: note.cm,
-                                    inv_ref: note.inv_ref,
-                                    nullifier: nf,
-                                    ephem_spend_sk: None,
-                                    ephem_nk: None,
-                                    source: NoteRecoverySource::ContactChannel { rot_epoch },
-                                });
+                                out.push(recovered_note(
+                                    memo.global_pos,
+                                    &note,
+                                    nf,
+                                    NoteRecoverySource::ContactChannel { rot_epoch },
+                                    true,
+                                ));
                             }
                             break;
                         }
@@ -272,88 +253,155 @@ impl ReadOnlyViewKey {
                 }
                 MEMO_FLAG_DEFI_DST | MEMO_FLAG_DEFI_REFUND => {
                     let is_refund = memo.flags == MEMO_FLAG_DEFI_REFUND;
-                    if let Some(note) = self.fvk.open_defi_dyn_memo_watch_only(
+                    let Some(note) = self.fvk.open_defi_dyn_memo_watch_only(
                         is_refund,
                         &memo.view_tag,
                         &memo.payload,
                         leaf_cm,
-                    ) {
-                        if seen_pos.insert(memo.global_pos) {
-                            let ephem_nk = note.ephem_nk.expect("ephem_nk");
-                            let nf = digest_to_bytes(&hash_nullifier(&ephem_nk, &note.rho, memo.global_pos));
-                            out.push(RecoveredNote {
-                                global_pos: memo.global_pos,
-                                amount: note.amount,
-                                asset_id: note.asset_id,
-                                rho: note.rho,
-                                cm: note.cm,
-                                inv_ref: note.inv_ref,
-                                nullifier: Some(nf),
-                                ephem_spend_sk: None,
-                                ephem_nk: Some(ephem_nk),
-                                source: if is_refund {
-                                    NoteRecoverySource::DefiRefund
-                                } else {
-                                    NoteRecoverySource::DefiOutput
-                                },
-                            });
-                        }
-                    }
+                    ) else {
+                        continue;
+                    };
+                    let Some(ephem_nk) = note.ephem_nk else {
+                        continue;
+                    };
+                    let Ok(nf) = hash_nullifier_checked(&ephem_nk, &note.rho, memo.global_pos) else {
+                        continue;
+                    };
+                    let source = if is_refund {
+                        NoteRecoverySource::DefiRefund
+                    } else {
+                        NoteRecoverySource::DefiOutput
+                    };
+                    defi_hints.push(recovered_note(
+                        memo.global_pos,
+                        &note,
+                        Some(digest_to_bytes(&nf)),
+                        source,
+                        false,
+                    ));
                 }
                 _ => {}
+            }
+        }
+        // An unauthenticated hint never displaces or duplicates an authenticated note.
+        for hint in defi_hints {
+            if seen_pos.insert(hint.global_pos) {
+                out.push(hint);
             }
         }
         out.sort_by_key(|n| n.global_pos);
         (out, channels)
     }
 
-    /// Watch-only balance scan returning ONLY unspent notes filtered against `spent_nullifiers` (ZERO `spend_sk`!).
+    /// Watch-only balance scan against an authenticated spent-nullifier set (the list returned
+    /// by [`AudrenLedgerState::reconstruct_imt_from_nf_pages`]).
+    ///
+    /// `notes` holds only commitment-authenticated unspent notes and is the balance.
+    /// Ephemeral DeFi notes, which a viewing key cannot authenticate, are reported separately in
+    /// `unauthenticated_defi_notes` and are never part of `notes`.
     pub fn scan_unspent_from_gma(
         &self,
         ledger: &AudrenLedgerState,
-        spent_nullifiers: Option<&HashSet<[u8; 32]>>,
+        spent_nullifiers: &HashSet<[u8; 32]>,
         max_channel_rotations: u32,
-    ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
-        let (mut notes, chans) = self.scan_credits(ledger, max_channel_rotations);
-        if let Some(spent) = spent_nullifiers {
-            notes.retain(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true));
-        }
-        (notes, chans)
+    ) -> WatchOnlyScan {
+        let (all, channels) = self.scan_credits(ledger, max_channel_rotations);
+        let (notes, unauthenticated_defi_notes) = all
+            .into_iter()
+            .filter(|n| n.nullifier.is_some_and(|nf| !spent_nullifiers.contains(&nf)))
+            .partition(|n| n.commitment_authenticated);
+        WatchOnlyScan { notes, unauthenticated_defi_notes, channels }
     }
 }
 
+/// Result of [`ReadOnlyViewKey::scan_unspent_from_gma`].
+pub struct WatchOnlyScan {
+    /// Unspent notes whose opening reproduces the authenticated on-chain leaf commitment.
+    pub notes: Vec<RecoveredNote>,
+    /// Unspent Ephemeral DeFi notes matched on view tag + mask only
+    /// (`commitment_authenticated == false`): existence and amount are unverified hints.
+    pub unauthenticated_defi_notes: Vec<RecoveredNote>,
+    pub channels: Vec<ContactChannel>,
+}
+
+impl std::fmt::Debug for WatchOnlyScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchOnlyScan")
+            .field("notes", &self.notes.len())
+            .field("unauthenticated_defi_notes", &self.unauthenticated_defi_notes.len())
+            .field("channels", &self.channels.len())
+            .finish()
+    }
+}
+
+fn recovered_note(
+    global_pos: u32,
+    note: &DecryptedNote,
+    nullifier: Option<[u8; 32]>,
+    source: NoteRecoverySource,
+    commitment_authenticated: bool,
+) -> RecoveredNote {
+    RecoveredNote {
+        global_pos,
+        amount: note.amount,
+        asset_id: note.asset_id,
+        rho: note.rho,
+        cm: note.cm,
+        inv_ref: note.inv_ref,
+        nullifier,
+        ephem_spend_sk: note.ephem_spend_sk,
+        ephem_nk: note.ephem_nk,
+        source,
+        commitment_authenticated,
+    }
+}
+
+/// Decrypt every X-Wing mail addressed to `scanner`, reporting a note only when a leaf exists at
+/// the mail's position and the decrypted opening reproduces that authenticated commitment.
+/// Returns one Contact Channel per distinct KEM ciphertext.
+fn scan_authenticated_mails(
+    scanner: &XWingScanner,
+    ledger: &AudrenLedgerState,
+    mut on_note: impl FnMut(u32, &DecryptedNote),
+) -> Vec<ContactChannel> {
+    let mut channels = Vec::new();
+    let mut seen_ct: HashSet<[u8; 32]> = HashSet::new();
+    for entry in &ledger.mails {
+        let Some(leaf_cm) = ledger.leaves.get(entry.global_pos as usize) else {
+            continue;
+        };
+        let Some((note, ch)) = scanner.scan_mail(&entry.mail, Some(leaf_cm)) else {
+            continue;
+        };
+        if seen_ct.insert(sha256_slices(&[&entry.mail[..XWING_CT_LEN]])) {
+            channels.push(ch);
+        }
+        on_note(entry.global_pos, &note);
+    }
+    channels
+}
+
 /// Merchant-Only `IncomingViewingKey` (`audivk1...`) — scans incoming X-Wing & Contact Channel payments
-/// (including 88-bit encrypted `inv_ref`!) with ZERO `spend_sk`, ZERO `nk`, and ZERO self-change visibility!
+/// (including 88-bit encrypted `inv_ref`!) with ZERO `spend_sk`, ZERO `nk`, and ZERO self-change visibility.
+///
+/// A payment is only reported when a leaf exists at its position in the authenticated ledger and
+/// its decrypted opening reproduces that leaf commitment. Returned notes carry no nullifier, so
+/// this scan cannot tell spent from unspent.
 pub fn scan_incoming_with_ivk(
     ivk: &IncomingViewingKey,
     ledger: &AudrenLedgerState,
     max_channel_rotations: u32,
 ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
+    let max_rot = max_channel_rotations.min(MAX_CHANNEL_ROTATIONS);
     let mut out = Vec::new();
-    let mut channels: Vec<ContactChannel> = Vec::new();
     let mut seen_pos = HashSet::new();
     let scanner = ivk.build_xwing_scanner();
 
-    for entry in &ledger.mails {
-        let expected_cm = ledger.leaves.get(entry.global_pos as usize);
-        if let Some((note, ch)) = scanner.scan_mail(&entry.mail, expected_cm) {
-            channels.push(ch);
-            if seen_pos.insert(entry.global_pos) {
-                out.push(RecoveredNote {
-                    global_pos: entry.global_pos,
-                    amount: note.amount,
-                    asset_id: note.asset_id,
-                    rho: note.rho,
-                    cm: note.cm,
-                    inv_ref: note.inv_ref,
-                    nullifier: None,
-                    ephem_spend_sk: None,
-                    ephem_nk: None,
-                    source: NoteRecoverySource::XWingStealth,
-                });
-            }
+    let channels = scan_authenticated_mails(&scanner, ledger, |pos, note| {
+        if seen_pos.insert(pos) {
+            out.push(recovered_note(pos, note, None, NoteRecoverySource::XWingStealth, true));
         }
-    }
+    });
     for memo in &ledger.memos {
         if memo.flags != MEMO_FLAG_CONTACT_CH {
             continue;
@@ -366,22 +414,17 @@ pub fn scan_incoming_with_ivk(
                 CH_DIR_INIT_TO_RESP,
                 &memo.view_tag,
                 &memo.payload,
-                max_channel_rotations,
+                max_rot,
                 Some(&leaf_cm),
             ) {
                 if seen_pos.insert(memo.global_pos) {
-                    out.push(RecoveredNote {
-                        global_pos: memo.global_pos,
-                        amount: note.amount,
-                        asset_id: note.asset_id,
-                        rho: note.rho,
-                        cm: note.cm,
-                        inv_ref: note.inv_ref,
-                        nullifier: None,
-                        ephem_spend_sk: None,
-                        ephem_nk: None,
-                        source: NoteRecoverySource::ContactChannel { rot_epoch },
-                    });
+                    out.push(recovered_note(
+                        memo.global_pos,
+                        &note,
+                        None,
+                        NoteRecoverySource::ContactChannel { rot_epoch },
+                        true,
+                    ));
                 }
                 break;
             }
@@ -405,19 +448,23 @@ pub const DOM_BEARER_SENDER_SEED: &[u8] = b"AUDR-BEARER-SENDER-V2|";
 /// purely from their 32-byte wallet `master_seed`, scoped to `(program_id, cluster, epoch)`.
 /// Binding `program_id`, `cluster`, and `epoch` ensures a Devnet or prior-epoch Claim Link
 /// can NEVER collide with a Mainnet or future-epoch Claim Link even when sharing one recovery seed.
+///
+/// `cluster` is hashed byte-for-byte after trimming surrounding whitespace: callers must always
+/// pass the same spelling (e.g. `"mainnet-beta"`) or previously created links stop being
+/// discoverable. Fails when the trimmed label is empty or longer than 65,535 bytes.
 pub fn derive_sender_bearer_seed(
     master_seed: &[u8; 32],
     program_id: &[u8; 32],
     cluster: &str,
     epoch: u32,
     link_index: u64,
-) -> [u8; 32] {
-    let cluster_norm = cluster.trim();
-    assert!(!cluster_norm.is_empty(), "cluster must be non-empty (e.g. \"mainnet-beta\" or \"devnet\")");
-    let cl_bytes = cluster_norm.as_bytes();
-    assert!(cl_bytes.len() <= u16::MAX as usize, "cluster identifier too long");
+) -> Result<Zeroizing<[u8; 32]>, &'static str> {
+    let cl_bytes = cluster.trim().as_bytes();
+    if cl_bytes.is_empty() || cl_bytes.len() > u16::MAX as usize {
+        return Err("cluster must be a non-empty string <= 65535 bytes (e.g. \"mainnet-beta\" or \"devnet\")");
+    }
     let cl_len = (cl_bytes.len() as u16).to_le_bytes();
-    sha256_slices(&[
+    Ok(Zeroizing::new(sha256_slices(&[
         DOM_BEARER_SENDER_SEED,
         program_id,
         &cl_len,
@@ -425,7 +472,7 @@ pub fn derive_sender_bearer_seed(
         &epoch.to_le_bytes(),
         master_seed,
         &link_index.to_le_bytes(),
-    ])
+    ])))
 }
 
 /// Result of scanning an `AudrenLedgerState` for outbound seed-derived Bearer Claim Links.
@@ -617,19 +664,21 @@ impl AudrenWallet {
     }
 
     /// Derive the deterministic 32-byte `bearer_seed` for this wallet's `link_index`-th outbound Claim Link,
-    /// strictly scoped to `(program_id, cluster, epoch)`.
+    /// strictly scoped to `(program_id, cluster, epoch)` (see [`derive_sender_bearer_seed`]).
     pub fn derive_sender_bearer_seed(
         &self,
         program_id: &[u8; 32],
         cluster: &str,
         epoch: u32,
         link_index: u64,
-    ) -> [u8; 32] {
+    ) -> Result<Zeroizing<[u8; 32]>, &'static str> {
         derive_sender_bearer_seed(&self.master_seed, program_id, cluster, epoch, link_index)
     }
 
     /// Create a seed-recoverable outbound Bearer Claim Link (`audb1...`) at `link_index`,
-    /// strictly scoped to `(program_id, cluster, epoch)`.
+    /// strictly scoped to `(program_id, cluster, epoch)`. Returns `(link, bearer_seed, owner_pk, rho)`;
+    /// both the link string and the seed are bearer spend authority over the funded note.
+    #[allow(clippy::type_complexity)]
     pub fn create_sender_bearer_link(
         &self,
         program_id: &[u8; 32],
@@ -637,27 +686,35 @@ impl AudrenWallet {
         epoch: u32,
         link_index: u64,
         mint: &[u8; 32],
-    ) -> (String, [u8; 32], Digest, Digest) {
-        let seed = self.derive_sender_bearer_seed(program_id, cluster, epoch, link_index);
-        let (link, owner_pk, rho) = Self::create_bearer_link(seed, mint);
-        (link, seed, owner_pk, rho)
+    ) -> Result<(String, Zeroizing<[u8; 32]>, Digest, Digest), &'static str> {
+        let seed = self.derive_sender_bearer_seed(program_id, cluster, epoch, link_index)?;
+        let (link, owner_pk, rho) = Self::create_bearer_link(*seed, mint);
+        Ok((link, seed, owner_pk, rho))
     }
 
     /// Scan `AudrenLedgerState` for outbound seed-derived Bearer Claim Links (`link_index = start_index..`),
     /// scoped to `(program_id, cluster, ledger.epoch)`.
     /// Uses BIP-44 style gap tracking over ALL funded notes (claimed OR unclaimed) so claimed links never
     /// hide later unclaimed links, and reports `next_unused_index` + `truncated` so callers can page past `max_scan`.
+    ///
+    /// `spent_nullifiers` must be the authenticated set returned by
+    /// [`AudrenLedgerState::reconstruct_imt_from_nf_pages`]; a link is reported claimable when at
+    /// least one of its notes is absent from that set.
+    ///
+    /// Discovery reads `CompactMemoPage` payloads, which are not committed on-chain: an RPC that
+    /// withholds memos can hide links and lower `next_unused_index`. A wallet that creates links
+    /// must persist the highest `link_index` it has used and never go below it.
     #[allow(clippy::too_many_arguments)]
     pub fn scan_sender_bearer_links(
         &self,
         ledger: &AudrenLedgerState,
         program_id: &[u8; 32],
         cluster: &str,
-        spent_nullifiers: Option<&HashSet<[u8; 32]>>,
+        spent_nullifiers: &HashSet<[u8; 32]>,
         start_index: u64,
         max_scan: u64,
         gap_limit: u64,
-    ) -> SenderBearerScanResult {
+    ) -> Result<SenderBearerScanResult, &'static str> {
         let mut found = Vec::new();
         let mut gap = 0u64;
         let cap = max_scan.clamp(1, 16_384);
@@ -677,13 +734,13 @@ impl AudrenWallet {
             .collect();
         for off in 0..cap {
             let link_index = start_index.saturating_add(off);
-            let bearer_seed = self.derive_sender_bearer_seed(program_id, cluster, ledger.epoch, link_index);
-            let id_seed = sha256_slices(&[b"AUDR-BEARER-ID|", &bearer_seed]);
-            let self_bk = sha256_slices(&[b"AUDR-SELF-BK|", &id_seed]);
+            let bearer_seed = self.derive_sender_bearer_seed(program_id, cluster, ledger.epoch, link_index)?;
+            let id_seed = Zeroizing::new(sha256_slices(&[b"AUDR-BEARER-ID|", &*bearer_seed]));
+            let self_bk = Zeroizing::new(sha256_slices(&[b"AUDR-SELF-BK|", &*id_seed]));
             let mut view_tag_hit = false;
             for m in &candidate_memos {
-                let mut okm = [0u8; 67];
-                hkdf_sha256_expand(&self_bk, &m.payload[..12], b"AUDREN-SELF|", &mut okm);
+                let mut okm = Zeroizing::new([0u8; 67]);
+                hkdf_sha256_expand(&*self_bk, &m.payload[..12], b"AUDREN-SELF|", &mut *okm);
                 if m.view_tag == okm[64..67] {
                     view_tag_hit = true;
                     break;
@@ -697,7 +754,7 @@ impl AudrenWallet {
                 }
                 continue;
             }
-            let bearer_wallet = AudrenWallet::from_seed(id_seed);
+            let bearer_wallet = AudrenWallet::from_seed(*id_seed);
             let (all_notes, _) = bearer_wallet.recover_all_from_gma(ledger, None, 0);
             if all_notes.is_empty() {
                 gap += 1;
@@ -709,31 +766,28 @@ impl AudrenWallet {
             }
             gap = 0;
             next_unused_index = link_index.saturating_add(1);
-            let unspent_notes: Vec<RecoveredNote> = match spent_nullifiers {
-                Some(spent) => all_notes
-                    .iter()
-                    .filter(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true))
-                    .cloned()
-                    .collect(),
-                None => all_notes.clone(),
-            };
+            let unspent_notes: Vec<RecoveredNote> = all_notes
+                .iter()
+                .filter(|n| n.nullifier.is_some_and(|nf| !spent_nullifiers.contains(&nf)))
+                .cloned()
+                .collect();
             let asset = all_notes[0].asset_id;
             let hint = [(asset[0].0 & 0xFF) as u8, ((asset[0].0 >> 8) & 0xFF) as u8];
             let link = encode_bearer_link(&bearer_seed, hint);
             found.push(DiscoveredBearerLink {
                 link_index,
-                bearer_seed: Zeroizing::new(bearer_seed),
+                bearer_seed,
                 link,
                 wallet: bearer_wallet,
                 all_notes,
                 unspent_notes,
             });
         }
-        SenderBearerScanResult {
+        Ok(SenderBearerScanResult {
             links: found,
             next_unused_index,
             truncated: !hit_gap,
-        }
+        })
     }
 
     /// Create a portable Bearer Claim Link (`audb1...`) + `(owner_pk, rho)` for gifting or claiming funds!
@@ -755,13 +809,21 @@ impl AudrenWallet {
         Some((id, rho, hint))
     }
 
-    /// Full 100% Zero-Indexer Cold Seed Recovery from `AudrenLedgerState`!
-    /// Recovers ALL 5 shielded note classes purely from `master_seed`:
+    /// Zero-indexer cold seed recovery from an authenticated `AudrenLedgerState`.
+    /// Recovers all shielded note classes purely from `master_seed`:
     /// 1. SelfBackup deposits & changes (`flags = 0 | 1`)
     /// 2. Hybrid X-Wing stealth mails (`CiphertextPage`) + discovered `ContactChannel`s
     /// 3. Rotated `55 B` Contact Channel repeat payments (`flags = 4`)
-    /// 4. Ephemeral DeFi swap outputs (`flags = 2`) & partial-fill/timeout refunds (`flags = 3`) WITH `ephem_spend_sk` & `ephem_nk`!
-    /// 5. Filters out spent notes when `spent_nullifiers` (e.g. from `NullifierPage` / `ImtClient`) is supplied.
+    /// 4. Ephemeral DeFi swap outputs (`flags = 2`) & partial-fill/timeout refunds (`flags = 3`)
+    ///    with `ephem_spend_sk` & `ephem_nk`
+    ///
+    /// Every returned note is commitment-authenticated: its opening, re-hashed with the owner key
+    /// this seed derives, equals the authenticated leaf at its position. Entries that fail are
+    /// dropped (they belong to someone else or were forged).
+    ///
+    /// `spent_nullifiers = Some(set)` returns only notes absent from `set`, which must be the
+    /// authenticated list from [`AudrenLedgerState::reconstruct_imt_from_nf_pages`];
+    /// `None` returns every credit, spent or not.
     pub fn recover_all_from_gma(
         &self,
         ledger: &AudrenLedgerState,
@@ -770,15 +832,11 @@ impl AudrenWallet {
     ) -> (Vec<RecoveredNote>, Vec<ContactChannel>) {
         let view = self.read_only_view_key();
         let (mut notes, channels) = view.scan_credits(ledger, max_channel_rotations);
+        // The viewing-key scan can only hint at Ephemeral DeFi notes; the cold key authenticates
+        // them against the leaf below, so the hints are discarded.
+        notes.retain(|n| n.commitment_authenticated);
+        let mut seen_pos: HashSet<u32> = notes.iter().map(|n| n.global_pos).collect();
 
-        // Upgrade watch-only DeFi notes with cold `ephem_spend_sk` and full commitment authentication!
-        let mut defi_by_pos: HashMap<u32, usize> = HashMap::new();
-        for (i, n) in notes.iter().enumerate() {
-            if matches!(n.source, NoteRecoverySource::DefiOutput | NoteRecoverySource::DefiRefund) {
-                defi_by_pos.insert(n.global_pos, i);
-            }
-        }
-        let mut invalid_defi_pos: HashSet<u32> = HashSet::new();
         for memo in &ledger.memos {
             if memo.flags != MEMO_FLAG_DEFI_DST && memo.flags != MEMO_FLAG_DEFI_REFUND {
                 continue;
@@ -787,48 +845,53 @@ impl AudrenWallet {
                 continue;
             };
             let is_refund = memo.flags == MEMO_FLAG_DEFI_REFUND;
-            if let Some(&idx) = defi_by_pos.get(&memo.global_pos) {
-                if let Some(auth_note) = self.identity.open_defi_dyn_memo(
-                    is_refund,
-                    &memo.view_tag,
-                    &memo.payload,
-                    &leaf_cm,
-                ) {
-                    let nk = auth_note.ephem_nk.expect("ephem_nk");
-                    let nf = digest_to_bytes(&hash_nullifier(&nk, &auth_note.rho, memo.global_pos));
-                    notes[idx].ephem_spend_sk = auth_note.ephem_spend_sk;
-                    notes[idx].ephem_nk = Some(nk);
-                    notes[idx].nullifier = Some(nf);
+            let Some(note) =
+                self.identity.open_defi_dyn_memo(is_refund, &memo.view_tag, &memo.payload, &leaf_cm)
+            else {
+                continue;
+            };
+            let Some(ephem_nk) = note.ephem_nk else {
+                continue;
+            };
+            let Ok(nf) = hash_nullifier_checked(&ephem_nk, &note.rho, memo.global_pos) else {
+                continue;
+            };
+            if seen_pos.insert(memo.global_pos) {
+                let source = if is_refund {
+                    NoteRecoverySource::DefiRefund
                 } else {
-                    invalid_defi_pos.insert(memo.global_pos);
-                }
+                    NoteRecoverySource::DefiOutput
+                };
+                notes.push(recovered_note(
+                    memo.global_pos,
+                    &note,
+                    Some(digest_to_bytes(&nf)),
+                    source,
+                    true,
+                ));
             }
         }
-        if !invalid_defi_pos.is_empty() {
-            notes.retain(|n| !invalid_defi_pos.contains(&n.global_pos));
-        }
 
-        // Filter out already-spent notes if caller provided known spent nullifiers
         if let Some(spent) = spent_nullifiers {
-            notes.retain(|n| n.nullifier.map(|nf| !spent.contains(&nf)).unwrap_or(true));
+            notes.retain(|n| n.nullifier.is_some_and(|nf| !spent.contains(&nf)));
         }
 
         notes.sort_by_key(|n| n.global_pos);
         (notes, channels)
     }
 
-    /// Group recovered unspent note balances by canonical `asset_id`.
+    /// Sum note amounts by canonical `asset_id`. Notes with
+    /// `commitment_authenticated == false` are never counted.
     pub fn balances_by_asset(notes: &[RecoveredNote]) -> HashMap<[Kb; 2], u128> {
         let mut map = HashMap::new();
-        for n in notes {
+        for n in notes.iter().filter(|n| n.commitment_authenticated) {
             *map.entry(n.asset_id).or_insert(0u128) += n.amount as u128;
         }
         map
     }
 
-    /// Fast 4-hash ownership matcher (`< 0.05 ms`) for any on-chain `CardAccount` (`AUDRCRD1`),
-    /// verified against BOTH `card_id` AND `recovery_root` without building the 1,024-leaf WOTS+ tree.
-    /// Works across arbitrary assets, arbitrary `inactivity_slots`, and custom cold-wallet `reclaim_dest`s.
+    /// Fast ownership matcher (`< 0.05 ms`) for an on-chain `CardAccount` (`AUDRCRD1`); see
+    /// [`match_card_account_to_seed`] for exactly which fields the match authenticates.
     pub fn match_card_account(
         &self,
         parsed: &ParsedCardAccount,
@@ -837,41 +900,6 @@ impl AudrenWallet {
         nonce_offsets: Option<&[u64]>,
     ) -> Option<MatchedCardAccount> {
         match_card_account_to_seed(&self.master_seed, parsed, cluster, max_nonce, nonce_offsets)
-    }
-
-    /// Derive deterministic `(nf1, defi_ticket_pda, escrow_auth_pda)` candidates for every spent note
-    /// so an app can discover all open or expired 2-TX Heavy-DeFi escrow tickets (`AUDRTKT1`) in ONE
-    /// batched `getMultipleAccounts` RPC call (zero `localStorage` required).
-    pub fn derive_defi_ticket_candidates(
-        program_id: &[u8; 32],
-        epoch: u32,
-        notes: &[RecoveredNote],
-        spent_nullifiers: Option<&HashSet<[u8; 32]>>,
-    ) -> Vec<DefiTicketCandidate> {
-        let pid = Address::new_from_array(*program_id);
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for n in notes {
-            let Some(nf1) = n.nullifier else {
-                continue;
-            };
-            if let Some(spent) = spent_nullifiers {
-                if !spent.contains(&nf1) {
-                    continue;
-                }
-            }
-            if !seen.insert(nf1) {
-                continue;
-            }
-            let (ticket_pda, _) = crate::pda::defi_ticket_pda(&pid, epoch, &nf1);
-            let (escrow_pda, _) = crate::pda::escrow_auth_pda(&pid, epoch, &nf1);
-            out.push(DefiTicketCandidate {
-                nf1,
-                ticket_pda: *ticket_pda.as_array(),
-                escrow_auth_pda: *escrow_pda.as_array(),
-            });
-        }
-        out
     }
 
     /// Recover an outgoing seed-derived Contact Channel to a recipient purely from
@@ -904,9 +932,9 @@ impl AudrenWallet {
     }
 
     /// Send a seed-recoverable first-contact Hybrid X-Wing stealth mail (`1,166 B`), strictly scoped to
-    /// `(program_id, cluster, epoch)`. Checks BOTH `reserved_indices` (local in-flight reservation) and
-    /// `ledger.mails` so `channel_index` never reuses ChaCha20-Poly1305 `(key, nonce)` with distinct plaintext.
-    #[allow(clippy::too_many_arguments)]
+    /// `(program_id, cluster, epoch)`; see [`send_stealth_xwing_seed_recoverable`] for the
+    /// `min_channel_index` contract that prevents AEAD `(key, nonce)` reuse.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn send_stealth_xwing_seed_recoverable(
         &self,
         program_id: &[u8; 32],
@@ -919,7 +947,7 @@ impl AudrenWallet {
         inv_ref: [u8; INV_REF_LEN],
         ledger: &AudrenLedgerState,
         channel_index: Option<u32>,
-        reserved_indices: Option<&HashSet<u32>>,
+        min_channel_index: u32,
         max_channels: u32,
     ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel, u32), &'static str> {
         send_stealth_xwing_seed_recoverable(
@@ -934,7 +962,7 @@ impl AudrenWallet {
             inv_ref,
             ledger,
             channel_index,
-            reserved_indices,
+            min_channel_index,
             max_channels,
         )
     }
@@ -972,17 +1000,17 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
 }
 
 fn hkdf_sha256_expand(ikm: &[u8], salt: &[u8], info: &[u8], out: &mut [u8]) {
-    let prk = hmac_sha256(salt, ikm);
-    let mut prev: [u8; 32] = [0u8; 32];
+    let prk = Zeroizing::new(hmac_sha256(salt, ikm));
+    let mut prev = Zeroizing::new([0u8; 32]);
     let mut prev_len = 0usize;
     let mut offset = 0usize;
     let mut ctr = 1u8;
     while offset < out.len() {
-        let mut msg = Vec::with_capacity(prev_len + info.len() + 1);
+        let mut msg = Zeroizing::new(Vec::with_capacity(prev_len + info.len() + 1));
         msg.extend_from_slice(&prev[..prev_len]);
         msg.extend_from_slice(info);
         msg.push(ctr);
-        prev = hmac_sha256(&prk, &msg);
+        *prev = hmac_sha256(&*prk, &msg);
         prev_len = 32;
         let take = (out.len() - offset).min(32);
         out[offset..offset + take].copy_from_slice(&prev[..take]);
@@ -1060,7 +1088,9 @@ pub fn derive_card_recovery_root(recovery_seed: &[u8; 32], card_id: &[u8; 32]) -
     for ch in 0..WOTS_CHAINS {
         let mut cur = card_chain_secret(recovery_seed, card_id, CARD_REC_LEAF_DOMAIN, ch as u8);
         for s in 0..15u8 {
-            cur = card_wots_step(card_id, CARD_REC_LEAF_DOMAIN, ch as u8, s, &cur);
+            let next = card_wots_step(card_id, CARD_REC_LEAF_DOMAIN, ch as u8, s, &cur);
+            cur.zeroize();
+            cur = next;
         }
         pk_flat[ch * WOTS_N..(ch + 1) * WOTS_N].copy_from_slice(&cur);
     }
@@ -1095,8 +1125,196 @@ pub fn sign_card_cold_reclaim_fast(
             cur = card_wots_step(card_id, CARD_REC_LEAF_DOMAIN, ch as u8, s, &cur);
         }
         sig[16 + ch * WOTS_N..16 + (ch + 1) * WOTS_N].copy_from_slice(&cur);
+        cur.zeroize();
     }
     sig
+}
+
+/// Domain separator for the deterministic `rand16` of a `0x0F CardPay` tap signature.
+pub const DOM_CARD_TAP_RAND16: &[u8] = b"AUDR-TAP-R16||";
+/// Domain separator for the deterministic `rand16` of a `0x12 CardSwap` signature.
+pub const DOM_CARD_SWAP_RAND16: &[u8] = b"AUDR-SWP-R16||";
+
+/// Deterministic `rand16` for a `0x0F CardPay` tap: the first 16 bytes of
+/// `SHA256("AUDR-TAP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
+/// recipient || relayer || amount_le || fee_le || flags)`.
+///
+/// `rand16` is part of the signed WOTS+ message, so a fresh random value on every call would turn
+/// a retry of the *same* payment into a second, different signature under the same one-time leaf
+/// key. Deriving it from the card secret and the exact message makes signing a pure function:
+/// an identical retry, on any device restored from the same seed, yields the identical signature.
+#[allow(clippy::too_many_arguments)]
+pub fn derive_card_tap_rand16(
+    card_seed: &[u8; 32],
+    card_id: &[u8; 32],
+    card_pda: &[u8; 32],
+    leaf_idx: u16,
+    expiry_slot: u64,
+    recipient: &[u8; 32],
+    relayer: &[u8; 32],
+    amount: u64,
+    fee: u64,
+    flags: u8,
+) -> [u8; 16] {
+    let d = Zeroizing::new(sha256_slices(&[
+        DOM_CARD_TAP_RAND16,
+        card_seed,
+        card_id,
+        card_pda,
+        &leaf_idx.to_le_bytes(),
+        &expiry_slot.to_le_bytes(),
+        recipient,
+        relayer,
+        &amount.to_le_bytes(),
+        &fee.to_le_bytes(),
+        &[flags],
+    ]));
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// Deterministic `rand16` for a `0x12 CardSwap`: the first 16 bytes of
+/// `SHA256("AUDR-SWP-R16||" || card_seed || card_id || card_pda || leaf_idx_le || expiry_slot_le ||
+/// dst_ata || router_prog || bound_payer || max_in_le || min_out_le || flags || router_ix_hash ||
+/// router_accs_hash)`. Same purpose as [`derive_card_tap_rand16`].
+#[allow(clippy::too_many_arguments)]
+pub fn derive_card_swap_rand16(
+    card_seed: &[u8; 32],
+    card_id: &[u8; 32],
+    card_pda: &[u8; 32],
+    leaf_idx: u16,
+    expiry_slot: u64,
+    dst_ata: &[u8; 32],
+    router_prog: &[u8; 32],
+    bound_payer: &[u8; 32],
+    max_in: u64,
+    min_out: u64,
+    flags: u8,
+    router_ix_hash: &[u8; 32],
+    router_accs_hash: &[u8; 32],
+) -> [u8; 16] {
+    let d = Zeroizing::new(sha256_slices(&[
+        DOM_CARD_SWAP_RAND16,
+        card_seed,
+        card_id,
+        card_pda,
+        &leaf_idx.to_le_bytes(),
+        &expiry_slot.to_le_bytes(),
+        dst_ata,
+        router_prog,
+        bound_payer,
+        &max_in.to_le_bytes(),
+        &min_out.to_le_bytes(),
+        &[flags],
+        router_ix_hash,
+        router_accs_hash,
+    ]));
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&d[..16]);
+    out
+}
+
+/// Sign a `0x0F CardPay` tap with the deterministic [`derive_card_tap_rand16`].
+///
+/// `card` must have been restored with `PqSpendingCard::from_persisted_state` from the wallet's
+/// durably stored tap counter: `leaf_idx` below that counter is rejected. `persist_next_tap`
+/// receives `leaf_idx + 1` and must store it durably **before** it returns; no signature byte is
+/// produced if it fails.
+///
+/// One WOTS+ leaf may sign exactly one message. Two signatures over different messages under the
+/// same `leaf_idx` let anyone who sees both forge a third and drain the card, so a different
+/// payment (other recipient, amount, fee, flags, relayer or expiry) must always use a higher
+/// `leaf_idx`. Re-signing the identical message is safe because it reproduces the same bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_card_tap<E, F: FnOnce(u16) -> Result<(), E>>(
+    card: &mut PqSpendingCard,
+    card_pda: &[u8; 32],
+    leaf_idx: u16,
+    recipient: &[u8; 32],
+    relayer: &[u8; 32],
+    amount: u64,
+    fee: u64,
+    flags: u8,
+    expiry_slot: u64,
+    persist_next_tap: F,
+) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+    let rand16 = derive_card_tap_rand16(
+        &card.card_seed,
+        &card.card_id,
+        card_pda,
+        leaf_idx,
+        expiry_slot,
+        recipient,
+        relayer,
+        amount,
+        fee,
+        flags,
+    );
+    card.sign_tap_persisted(
+        HostSha256,
+        card_pda,
+        leaf_idx,
+        recipient,
+        relayer,
+        amount,
+        fee,
+        flags,
+        expiry_slot,
+        rand16,
+        persist_next_tap,
+    )
+}
+
+/// Sign a `0x12 CardSwap` with the deterministic [`derive_card_swap_rand16`]; the persistence
+/// and one-message-per-leaf contract of [`sign_card_tap`] applies unchanged.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_card_swap<E, F: FnOnce(u16) -> Result<(), E>>(
+    card: &mut PqSpendingCard,
+    card_pda: &[u8; 32],
+    leaf_idx: u16,
+    dst_ata: &[u8; 32],
+    router_prog: &[u8; 32],
+    bound_payer: &[u8; 32],
+    max_in: u64,
+    min_out: u64,
+    flags: u8,
+    expiry_slot: u64,
+    router_ix_hash: &[u8; 32],
+    router_accs_hash: &[u8; 32],
+    persist_next_tap: F,
+) -> Result<[u8; CARD_PROOF_LEN], Result<&'static str, E>> {
+    let rand16 = derive_card_swap_rand16(
+        &card.card_seed,
+        &card.card_id,
+        card_pda,
+        leaf_idx,
+        expiry_slot,
+        dst_ata,
+        router_prog,
+        bound_payer,
+        max_in,
+        min_out,
+        flags,
+        router_ix_hash,
+        router_accs_hash,
+    );
+    card.sign_swap_persisted(
+        HostSha256,
+        card_pda,
+        leaf_idx,
+        dst_ata,
+        router_prog,
+        bound_payer,
+        max_in,
+        min_out,
+        flags,
+        expiry_slot,
+        router_ix_hash,
+        router_accs_hash,
+        rand16,
+        persist_next_tap,
+    )
 }
 
 /// Result of matching an on-chain `CardAccount` (`AUDRCRD1`) to a 32-byte `master_seed`.
@@ -1120,8 +1338,19 @@ impl std::fmt::Debug for MatchedCardAccount {
     }
 }
 
-/// Fast 4-hash ownership matcher for any on-chain `ParsedCardAccount` (`AUDRCRD1`),
-/// cryptographically verified against BOTH `card_id` AND `recovery_root`.
+/// Fast ownership matcher for an on-chain `ParsedCardAccount` (`AUDRCRD1`) that avoids building
+/// the 1,024-leaf WOTS+ tree.
+///
+/// What a match proves: this seed derives `card_id` for the account's
+/// `(asset_kind, mint_key, reclaim_dest, inactivity_slots)`, derives its `recovery_root`, and the
+/// account's `config_hash` is the canonical hash of its own
+/// `(asset_kind, mint_key, wots_root, recovery_root, reclaim_dest, inactivity_slots)`.
+///
+/// What it does **not** prove: `wots_root` itself (only that `config_hash` commits to it),
+/// `next_tap`, `decimals`, `tok_prog_key`, `card_ata_key`, `reclaim_after_slot` and `card_bump`
+/// are copied from the supplied account data and are exactly as trustworthy as its source. In
+/// particular `next_tap` read from an RPC endpoint must never lower a wallet's persisted tap
+/// counter.
 pub fn match_card_account_to_seed(
     master_seed: &[u8; 32],
     parsed: &ParsedCardAccount,
@@ -1161,6 +1390,18 @@ pub fn match_card_account_to_seed(
             if derive_card_recovery_root(&recovery_seed, &cand_id) != parsed.recovery_root {
                 continue;
             }
+            let config_hash = compute_card_config_hash(
+                HostSha256,
+                parsed.asset_kind,
+                &mint_key,
+                &parsed.wots_root,
+                &parsed.recovery_root,
+                &parsed.reclaim_dest,
+                parsed.inactivity_slots,
+            );
+            if config_hash != parsed.config_hash {
+                return None;
+            }
             return Some(MatchedCardAccount {
                 effective_card_nonce,
                 display_card_nonce,
@@ -1174,12 +1415,32 @@ pub fn match_card_account_to_seed(
     None
 }
 
-/// Deterministic `DefiTicket` + `EscrowAuth` PDA candidate derived from a spent note's `nf1`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DefiTicketCandidate {
-    pub nf1: [u8; 32],
-    pub ticket_pda: [u8; 32],
-    pub escrow_auth_pda: [u8; 32],
+/// Find the wallet's own open or expired 2-TX Heavy-DeFi escrow tickets (`AUDRTKT1`) among
+/// **all** `DefiTicket` accounts of the program.
+///
+/// `ticket_accounts` is the raw data of every program-owned account returned by a
+/// `getProgramAccounts` query filtered on `dataSize == DEFI_TICKET_SIZE` and the 8-byte
+/// `AUDRTKT1` magic at offset 0. Fetching the whole (small, short-lived) ticket set and matching
+/// locally keeps the query independent of what the wallet owns: asking an RPC endpoint for
+/// ticket addresses derived from the wallet's own nullifiers would hand it the wallet's complete
+/// spend history.
+///
+/// `own_nullifiers` holds the nullifiers of the wallet's notes, spent ones included (a ticket is
+/// funded by spending a note; use [`AudrenWallet::recover_all_from_gma`] with
+/// `spent_nullifiers = None`). An account is considered only when it has the exact ticket size,
+/// magic and `epoch`; it matches when its stored `nf1` is one of `own_nullifiers`. The ticket and
+/// escrow PDAs follow from `nf1` via [`crate::pda::defi_ticket_pda`] / [`crate::pda::escrow_auth_pda`].
+pub fn match_defi_tickets(
+    epoch: u32,
+    ticket_accounts: &[&[u8]],
+    own_nullifiers: &HashSet<[u8; 32]>,
+) -> Vec<ParsedDefiTicket> {
+    let mut seen = HashSet::new();
+    ticket_accounts
+        .iter()
+        .filter_map(|data| ParsedDefiTicket::parse(data).ok())
+        .filter(|t| t.epoch == epoch && own_nullifiers.contains(&t.nf1) && seen.insert(t.nf1))
+        .collect()
 }
 
 /// Deterministically derive a fresh 64-byte X-Wing encapsulation seed for outgoing Contact Channel recovery
@@ -1194,7 +1455,7 @@ pub fn derive_deterministic_contact_channel_coins(
     recipient_owner_pk: &[u8; 32],
     recipient_xwing_pk: &[u8; XWING_PK_LEN],
     channel_index: u32,
-) -> Result<[u8; 64], &'static str> {
+) -> Result<Zeroizing<[u8; 64]>, &'static str> {
     let cl = cluster.trim().as_bytes();
     if cl.is_empty() || cl.len() > u16::MAX as usize {
         return Err("cluster must be a non-empty string <= 65535 bytes");
@@ -1224,9 +1485,11 @@ pub fn derive_deterministic_contact_channel_coins(
         recipient_xwing_pk,
         &ch_buf,
     ]);
-    let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&p0);
-    out[32..].copy_from_slice(&p1);
+    let p0 = Zeroizing::new(p0);
+    let p1 = Zeroizing::new(p1);
+    let mut out = Zeroizing::new([0u8; 64]);
+    out[..32].copy_from_slice(&*p0);
+    out[32..].copy_from_slice(&*p1);
     Ok(out)
 }
 
@@ -1267,24 +1530,22 @@ pub fn recover_outgoing_contact_channel(
 ) -> Option<RecoveredOutgoingContactChannel> {
     let cap = max_channels.clamp(1, 256);
     let eff_gap = gap_limit.max(1);
-    let eff_rot = max_rotations.max(1);
+    let eff_rot = max_rotations.clamp(1, MAX_CHANNEL_ROTATIONS);
     let owner_bytes = digest_to_bytes(recipient_owner_pk);
     let mut latest: Option<RecoveredOutgoingContactChannel> = None;
     let mut gap = 0u32;
 
     for channel_index in 0..cap {
-        let coins = Zeroizing::new(
-            derive_deterministic_contact_channel_coins(
-                program_id,
-                cluster,
-                epoch,
-                sender_seed,
-                &owner_bytes,
-                recipient_xwing_pk,
-                channel_index,
-            )
-            .ok()?,
-        );
+        let coins = derive_deterministic_contact_channel_coins(
+            program_id,
+            cluster,
+            epoch,
+            sender_seed,
+            &owner_bytes,
+            recipient_xwing_pk,
+            channel_index,
+        )
+        .ok()?;
         let (_rho, _cm, probe_mail, base_ch) = send_stealth_xwing_deterministic(
             recipient_owner_pk,
             recipient_xwing_pk,
@@ -1343,9 +1604,28 @@ pub fn recover_outgoing_contact_channel(
 }
 
 /// Seed-recoverable first-contact X-Wing mail sender, strictly scoped to `(program_id, cluster, epoch)`.
-/// Checks BOTH `reserved_indices` (local durable reservation prior to broadcast) and `ledger.mails` to prevent
-/// ChaCha20-Poly1305 `(key, nonce)` reuse.
-#[allow(clippy::too_many_arguments)]
+///
+/// The KEM coins, and therefore the ChaCha20-Poly1305 key **and nonce** of the mail, are a pure
+/// function of `(sender_seed, recipient, channel_index)`. Using one `channel_index` for two
+/// different `(amount, asset_id, inv_ref)` plaintexts reuses the key/nonce pair, which reveals
+/// the XOR of both plaintexts to every chain observer.
+///
+/// `min_channel_index` is the guard against that: the caller durably stores, per recipient,
+/// `returned_index + 1` **before** broadcasting and passes it back on the next send. Indices
+/// below the floor are never used, so a mail that an RPC endpoint withholds, or that has not
+/// landed yet, can never cause reuse. `ledger.mails` is consulted in addition, but it is not
+/// committed on-chain and cannot replace the floor.
+///
+/// A wallet restored from seed alone has no floor (`0`) and relies on `ledger.mails` being
+/// complete; such a wallet should prefer the non-recoverable random-coin sender for the first
+/// payment after restore whenever it cannot trust its RPC endpoint.
+///
+/// `channel_index = Some(i)` pins an index (rejected when `i < min_channel_index` or already on
+/// chain). `None` selects one past the highest index seen on-chain within
+/// `min_channel_index..max_channels.clamp(1, 256)` (or `min_channel_index` when none is): holes
+/// below a later on-chain index are never filled, because a hole is exactly what a withheld or
+/// still in-flight mail looks like.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn send_stealth_xwing_seed_recoverable(
     program_id: &[u8; 32],
     cluster: &str,
@@ -1358,18 +1638,14 @@ pub fn send_stealth_xwing_seed_recoverable(
     inv_ref: [u8; INV_REF_LEN],
     ledger: &AudrenLedgerState,
     channel_index: Option<u32>,
-    reserved_indices: Option<&HashSet<u32>>,
+    min_channel_index: u32,
     max_channels: u32,
 ) -> Result<(Digest, Digest, [u8; STEALTH_XWING_MAIL_LEN], ContactChannel, u32), &'static str> {
     let owner_bytes = digest_to_bytes(recipient_owner_pk);
     let cap = max_channels.clamp(1, 256);
     let ct_on_chain = |ct: &[u8]| ledger.mails.iter().any(|m| &m.mail[..XWING_CT_LEN] == ct);
-
-    if let Some(idx) = channel_index {
-        if reserved_indices.is_some_and(|r| r.contains(&idx)) {
-            return Err("outgoing contact channel_index is already reserved locally");
-        }
-        let coins = Zeroizing::new(derive_deterministic_contact_channel_coins(
+    let seal = |idx: u32| {
+        let coins = derive_deterministic_contact_channel_coins(
             program_id,
             cluster,
             epoch,
@@ -1377,48 +1653,40 @@ pub fn send_stealth_xwing_seed_recoverable(
             &owner_bytes,
             recipient_xwing_pk,
             idx,
-        )?);
-        let (rho, cm, mail, ch) = send_stealth_xwing_deterministic(
+        )?;
+        send_stealth_xwing_deterministic(
             recipient_owner_pk,
             recipient_xwing_pk,
             amount,
             asset_id,
             inv_ref,
             *coins,
-        )?;
+        )
+    };
+
+    if let Some(idx) = channel_index {
+        if idx < min_channel_index {
+            return Err("outgoing contact channel_index is below the caller's min_channel_index floor");
+        }
+        let (rho, cm, mail, ch) = seal(idx)?;
         if ct_on_chain(&mail[..XWING_CT_LEN]) {
             return Err("outgoing contact channel_index already exists on-chain");
         }
         return Ok((rho, cm, mail, ch, idx));
     }
 
-    for idx in 0..cap {
-        if reserved_indices.is_some_and(|r| r.contains(&idx)) {
-            continue;
-        }
-        let coins = Zeroizing::new(derive_deterministic_contact_channel_coins(
-            program_id,
-            cluster,
-            epoch,
-            sender_seed,
-            &owner_bytes,
-            recipient_xwing_pk,
-            idx,
-        )?);
-        let (rho, cm, mail, ch) = send_stealth_xwing_deterministic(
-            recipient_owner_pk,
-            recipient_xwing_pk,
-            amount,
-            asset_id,
-            inv_ref,
-            *coins,
-        )?;
+    let mut next = min_channel_index;
+    for idx in min_channel_index..cap {
+        let (_, _, mail, _) = seal(idx)?;
         if ct_on_chain(&mail[..XWING_CT_LEN]) {
-            continue;
+            next = idx + 1;
         }
-        return Ok((rho, cm, mail, ch, idx));
     }
-    Err("no unused outgoing contact channel_index within scan range")
+    if next >= cap {
+        return Err("no unused outgoing contact channel_index within scan range");
+    }
+    let (rho, cm, mail, ch) = seal(next)?;
+    Ok((rho, cm, mail, ch, next))
 }
 
 #[cfg(test)]
@@ -1427,6 +1695,7 @@ mod contact_ch_self_backup_tests {
     use crate::trees::{CompactMemoEntry, ParsedMaspPool, ParsedPoolConfig};
     use audren_core::{ACTIVE_SLOTS, FOREST_SUBTREES, MERKLE_DEPTH_4ARY};
     use audren_prover::RedundantForestClient;
+    use solana_address::Address;
 
     #[test]
     fn recovers_self_backup_and_bearer_memo_under_contact_ch_flag() {
@@ -1577,11 +1846,16 @@ mod contact_ch_self_backup_tests {
         assert_eq!(matched.display_card_nonce, 2);
         assert_eq!(matched.effective_card_nonce, 2);
         assert!(bob.match_card_account(&parsed, "mainnet-beta", 16, None).is_none());
+        // A `config_hash` that is not the hash of the account's own fields is not a match.
+        let mut inconsistent = parsed.clone();
+        inconsistent.config_hash[0] ^= 1;
+        assert!(alice.match_card_account(&inconsistent, "mainnet-beta", 16, None).is_none());
 
         // 2. Seed-recoverable Claim Link fast scan + Outgoing Contact Channel recovery + DeFi ticket candidates
         let asset_id = derive_asset_id(&mint);
         let (link0, link0_seed, _, _) =
-            alice.create_sender_bearer_link(&pid, "mainnet-beta", 0, 0, &mint);
+            alice.create_sender_bearer_link(&pid, "mainnet-beta", 0, 0, &mint).unwrap();
+        assert!(alice.create_sender_bearer_link(&pid, "  ", 0, 0, &mint).is_err());
         let (bearer_id, _) = derive_bearer_note_keys(&link0_seed);
         let (_b_rho, b_cm, b_vt, b_payload) = bearer_id
             .export_fvk()
@@ -1635,7 +1909,7 @@ mod contact_ch_self_backup_tests {
                 *b"INV-001\0\0\0\0",
                 &ledger,
                 None,
-                None,
+                0,
                 16,
             )
             .expect("seed-recoverable first contact");
@@ -1653,7 +1927,7 @@ mod contact_ch_self_backup_tests {
                 *b"INV-001\0\0\0\0",
                 &ledger,
                 None,
-                None,
+                0,
                 16,
             )
             .expect("devnet first contact");
@@ -1682,7 +1956,10 @@ mod contact_ch_self_backup_tests {
             mail: mail1166,
         }];
 
-        let scan = alice.scan_sender_bearer_links(&ledger, &pid, "mainnet-beta", None, 0, 32, 4);
+        let scan = alice
+            .scan_sender_bearer_links(&ledger, &pid, "mainnet-beta", &HashSet::new(), 0, 32, 4)
+            .unwrap();
+        assert!(alice.scan_sender_bearer_links(&ledger, &pid, "", &HashSet::new(), 0, 32, 4).is_err());
         assert_eq!(scan.links.len(), 1);
         assert_eq!(scan.links[0].link, link0);
         assert_eq!(scan.next_unused_index, 1);
@@ -1720,8 +1997,8 @@ mod contact_ch_self_backup_tests {
             .is_none());
 
         // Pinning already-used channel_index=0 MUST fail closed
-        assert!(alice
-            .send_stealth_xwing_seed_recoverable(
+        let send = |ledger: &AudrenLedgerState, channel_index: Option<u32>, min_channel_index: u32| {
+            alice.send_stealth_xwing_seed_recoverable(
                 &pid,
                 "mainnet-beta",
                 0,
@@ -1730,66 +2007,310 @@ mod contact_ch_self_backup_tests {
                 999,
                 asset_id,
                 [0u8; 11],
-                &ledger,
-                Some(0),
-                None,
+                ledger,
+                channel_index,
+                min_channel_index,
                 16,
             )
-            .is_err());
-
-        // Locally reserved in-flight index=1 MUST fail closed when pinned, and skip cleanly to 2 when auto-selected!
-        let reserved = HashSet::from([1u32]);
-        assert!(alice
-            .send_stealth_xwing_seed_recoverable(
-                &pid,
-                "mainnet-beta",
-                0,
-                &bob.owner_pk(),
-                &bob.public_address().xwing_pk,
-                999,
-                asset_id,
-                [0u8; 11],
-                &ledger,
-                Some(1),
-                Some(&reserved),
-                16,
-            )
-            .is_err());
-        let (_, _, _, _, next_idx) = alice
-            .send_stealth_xwing_seed_recoverable(
-                &pid,
-                "mainnet-beta",
-                0,
-                &bob.owner_pk(),
-                &bob.public_address().xwing_pk,
-                999,
-                asset_id,
-                [0u8; 11],
-                &ledger,
-                None,
-                Some(&reserved),
-                16,
-            )
-            .expect("auto-skip reserved index");
-        assert_eq!(next_idx, 2);
-
-        // DeFi ticket candidate derivation from recovered notes
-        let nf_sample = [0xAAu8; 32];
-        let dummy_note = RecoveredNote {
-            global_pos: 0,
-            rho: [Kb::ZERO; 8],
-            amount: 100,
-            asset_id,
-            cm: b_cm,
-            inv_ref: [0u8; 11],
-            ephem_spend_sk: None,
-            ephem_nk: None,
-            nullifier: Some(nf_sample),
-            source: NoteRecoverySource::SelfDeposit,
         };
-        let spent = HashSet::from([nf_sample]);
-        let cands = AudrenWallet::derive_defi_ticket_candidates(&pid, 0, &[dummy_note], Some(&spent));
-        assert_eq!(cands.len(), 1);
-        assert_eq!(cands[0].nf1, nf_sample);
+        assert!(send(&ledger, Some(0), 0).is_err());
+
+        // The caller-persisted floor decides, not the (unauthenticated) mail pages: an RPC that
+        // withholds the index-0 mail cannot make the sender reuse index 0 and with it the AEAD
+        // key + nonce of the first mail.
+        let mut withheld = ledger.clone();
+        withheld.mails.clear();
+        let (_, _, reused_mail, _, reused_idx) = send(&withheld, None, 0).expect("no floor, no mails");
+        assert_eq!(reused_idx, 0, "without a floor the withheld mail's index is selected again");
+        assert_eq!(&reused_mail[..XWING_CT_LEN], &mail1166[..XWING_CT_LEN], "same KEM coins => same key and nonce");
+        let (_, _, floored_mail, _, floored_idx) = send(&withheld, None, ch_idx + 1).expect("floor skips used index");
+        assert_eq!(floored_idx, 1);
+        assert_ne!(&floored_mail[..XWING_CT_LEN], &mail1166[..XWING_CT_LEN]);
+        assert!(send(&withheld, Some(0), ch_idx + 1).is_err(), "pinned index below the floor is rejected");
+        assert!(send(&withheld, None, 16).is_err(), "floor at the scan ceiling leaves no index");
+        // With the mail visible the automatic selection skips it as well.
+        assert_eq!(send(&ledger, None, 0).unwrap().4, 1);
+        assert_eq!(send(&ledger, None, 2).unwrap().4, 2);
+        // A hole below a later on-chain index is what a withheld or in-flight mail looks like, so
+        // automatic selection never fills it: with only index 2 visible, the next index is 3.
+        let (_, _, mail_idx2, _, _) = send(&withheld, Some(2), 0).unwrap();
+        let mut only_idx2 = withheld.clone();
+        only_idx2.mails.push(CiphertextMailEntry {
+            global_pos: 1,
+            kem_mode: KEM_MODE_XWING,
+            view_tag: [mail_idx2[1120], mail_idx2[1121], mail_idx2[1122]],
+            mail: mail_idx2,
+        });
+        assert_eq!(send(&only_idx2, None, 0).unwrap().4, 3);
+
+        // DeFi escrow tickets are matched locally among ALL program tickets by the `nf1` stored
+        // inside each account; nothing wallet-specific is ever derived into an RPC query.
+        let own_nf = [0xAAu8; 32];
+        let ticket = |epoch: u32, nf1: [u8; 32]| {
+            let mut d = vec![0u8; audren_core::DEFI_TICKET_SIZE];
+            d[0..8].copy_from_slice(&audren_core::MAGIC_TKT);
+            d[8..12].copy_from_slice(&epoch.to_le_bytes());
+            d[32..40].copy_from_slice(&777u64.to_le_bytes());
+            d[56..88].copy_from_slice(&nf1);
+            d
+        };
+        let mine = ticket(0, own_nf);
+        let foreign = ticket(0, [0xBBu8; 32]);
+        let other_epoch = ticket(1, own_nf);
+        let mut bad_magic = ticket(0, own_nf);
+        bad_magic[0] ^= 1;
+        let lamports_only: Vec<u8> = Vec::new();
+        let truncated = mine[..100].to_vec();
+        let accounts: Vec<&[u8]> =
+            vec![&foreign, &other_epoch, &bad_magic, &lamports_only, &truncated, &mine, &mine];
+        let own = HashSet::from([own_nf]);
+        let matched = match_defi_tickets(0, &accounts, &own);
+        assert_eq!(matched.len(), 1, "only the wallet's own ticket of this epoch, once");
+        assert_eq!((matched[0].epoch, matched[0].nf1), (0, own_nf), "a ticket of another epoch never matches");
+        assert_eq!(matched[0].expiry_slot, 777);
+        assert_eq!(match_defi_tickets(1, &accounts, &own).len(), 1);
+        assert_eq!(match_defi_tickets(1, &accounts, &own)[0].epoch, 1);
+        assert!(match_defi_tickets(2, &accounts, &own).is_empty());
+        assert!(match_defi_tickets(0, &accounts, &HashSet::new()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod authenticated_scan_tests {
+    use super::*;
+    use crate::trees::test_support::{test_digest, Chain};
+    use crate::trees::{CiphertextMailEntry, CompactMemoEntry, SnapshotFloors};
+    use audren_core::KEM_MODE_XWING;
+    use audren_prover::{hash_note_u64, verify_card_sig, verify_card_swap_sig};
+
+    fn mail_entry(global_pos: u32, mail: [u8; STEALTH_XWING_MAIL_LEN]) -> CiphertextMailEntry {
+        CiphertextMailEntry {
+            global_pos,
+            kem_mode: KEM_MODE_XWING,
+            view_tag: [mail[XWING_CT_LEN], mail[XWING_CT_LEN + 1], mail[XWING_CT_LEN + 2]],
+            mail,
+        }
+    }
+
+    #[test]
+    fn mail_is_only_credited_against_the_authenticated_leaf_at_its_position() {
+        let bob = AudrenWallet::from_seed([0x92u8; 32]);
+        let asset = derive_asset_id(&[0u8; 32]);
+        let xwing_pk = bob.public_address().xwing_pk;
+        let (_, real_cm, real_mail, _) =
+            send_stealth_xwing_deterministic(&bob.owner_pk(), &xwing_pk, 5, asset, [0u8; INV_REF_LEN], [1u8; 64]).unwrap();
+        // A third party posts a mail that decrypts, for Bob, to a 1,000,000,000,000 note, next to a
+        // dust deposit whose real commitment is something else entirely.
+        let (_, _fake_cm, fake_mail, _) = send_stealth_xwing_deterministic(
+            &bob.owner_pk(),
+            &xwing_pk,
+            1_000_000_000_000,
+            asset,
+            [0u8; INV_REF_LEN],
+            [2u8; 64],
+        )
+        .unwrap();
+        let dust_cm = test_digest(77);
+
+        let chain = Chain::new(
+            &[real_cm, dust_cm],
+            &[],
+            &[mail_entry(0, real_mail), mail_entry(1, fake_mail)],
+            &[],
+        );
+        let mut ledger = chain.ledger(SnapshotFloors::default()).unwrap();
+        let ivk = bob.incoming_view_key();
+
+        let assert_only_the_real_payment = |ledger: &AudrenLedgerState| {
+            let (ivk_notes, ivk_channels) = scan_incoming_with_ivk(&ivk, ledger, 4);
+            assert_eq!(ivk_notes.len(), 1, "merchant IVK scan");
+            assert_eq!((ivk_notes[0].global_pos, ivk_notes[0].amount), (0, 5));
+            assert_eq!(ivk_channels.len(), 1);
+            let (cold_notes, cold_channels) = bob.recover_all_from_gma(ledger, None, 4);
+            assert_eq!(cold_notes.len(), 1, "cold wallet scan");
+            assert_eq!((cold_notes[0].global_pos, cold_notes[0].amount), (0, 5));
+            assert!(cold_notes[0].commitment_authenticated);
+            assert_eq!(cold_channels.len(), 1);
+            let (view_notes, _) = bob.read_only_view_key().scan_credits(ledger, 4);
+            assert_eq!(view_notes.len(), 1, "watch-only scan");
+            assert_eq!(AudrenWallet::balances_by_asset(&view_notes).get(&asset).copied(), Some(5));
+        };
+        assert_only_the_real_payment(&ledger);
+
+        // Entries whose position has no authenticated leaf (mail pages read after the pool, or
+        // rewritten by the RPC) carry no commitment to check against and are never credited:
+        // neither the forged amount nor extra copies of the real payment.
+        for pos in [2u32, 3, 1 << 30, u32::MAX] {
+            ledger.mails.push(mail_entry(pos, fake_mail));
+            ledger.mails.push(mail_entry(pos, real_mail));
+        }
+        // Exact duplicates at the real position do not multiply the payment or the channel.
+        ledger.mails.push(mail_entry(0, real_mail));
+        ledger.mails.push(mail_entry(0, real_mail));
+        assert_only_the_real_payment(&ledger);
+    }
+
+    #[test]
+    fn watch_only_defi_notes_are_hints_until_the_cold_key_authenticates_them() {
+        let alice = AudrenWallet::from_seed([0x91u8; 32]);
+        let asset = derive_asset_id(&[0x22u8; 32]);
+        let bundle = alice.derive_defi_ephemeral([7u8; 12]).unwrap();
+        let defi_memo = |global_pos: u32, amount: u64| {
+            let mut pt = [0u8; 16];
+            pt[0..8].copy_from_slice(&amount.to_le_bytes());
+            pt[8..12].copy_from_slice(&asset[0].0.to_le_bytes());
+            pt[12..16].copy_from_slice(&asset[1].0.to_le_bytes());
+            let mut payload = [0u8; SELF_BACKUP_LEN];
+            payload[0..12].copy_from_slice(&bundle.defi_nonce);
+            for i in 0..16 {
+                payload[12 + i] = pt[i] ^ bundle.mask_dst[i];
+            }
+            CompactMemoEntry { global_pos, flags: MEMO_FLAG_DEFI_DST, view_tag: bundle.view_tag_dst, payload }
+        };
+        // Position 0: Alice's real swap output. Position 1: another pool user's note whose DeFi
+        // memo replays Alice's public `(defi_nonce, view_tag)` with a mask chosen so that Alice's
+        // viewing key decodes 9,000,000,000,000,000.
+        let real_amount = 4_200_000u64;
+        let real_cm = hash_note_u64(&bundle.ephem_pk, &bundle.dst_rho, real_amount, asset);
+        let chain = Chain::new(
+            &[real_cm, test_digest(5)],
+            &[defi_memo(0, real_amount), defi_memo(1, 9_000_000_000_000_000)],
+            &[],
+            &[],
+        );
+        let ledger = chain.ledger(SnapshotFloors::default()).unwrap();
+
+        // Viewing key: both are only hints and neither is a balance.
+        let view = alice.read_only_view_key();
+        let scan = view.scan_unspent_from_gma(&ledger, &HashSet::new(), 4);
+        assert!(scan.notes.is_empty(), "no DeFi note may enter the watch-only balance");
+        assert_eq!(scan.unauthenticated_defi_notes.len(), 2);
+        assert!(scan.unauthenticated_defi_notes.iter().all(|n| !n.commitment_authenticated));
+        let (credits, _) = view.scan_credits(&ledger, 4);
+        assert_eq!(credits.len(), 2);
+        assert!(AudrenWallet::balances_by_asset(&credits).is_empty());
+        assert!(AudrenWallet::balances_by_asset(&scan.unauthenticated_defi_notes).is_empty());
+
+        // Cold key: the real output is authenticated against its leaf, the replay is dropped.
+        let (cold, _) = alice.recover_all_from_gma(&ledger, None, 4);
+        assert_eq!(cold.len(), 1);
+        assert_eq!((cold[0].global_pos, cold[0].amount), (0, real_amount));
+        assert!(cold[0].commitment_authenticated && cold[0].ephem_spend_sk.is_some());
+        assert_eq!(AudrenWallet::balances_by_asset(&cold).get(&asset).copied(), Some(real_amount as u128));
+    }
+
+    #[test]
+    fn card_signing_is_deterministic_per_message_and_rejects_rewound_leaves() {
+        let alice = AudrenWallet::from_seed([0x91u8; 32]);
+        let reclaim = [0x33u8; 32];
+        let card_pda = [0x44u8; 32];
+        let recipient = [0x55u8; 32];
+        let relayer = [0u8; 32];
+        let card_at = |persisted_next_tap: u16| alice.derive_spending_card(0, 0, &[0u8; 32], &reclaim, 200, persisted_next_tap);
+        let tap = |card: &mut PqSpendingCard, leaf: u16, amount: u64| {
+            sign_card_tap(card, &card_pda, leaf, &recipient, &relayer, amount, 0, 0, 500, |_| Ok::<_, ()>(()))
+        };
+
+        // The same payment signed twice (a retry after a dropped transaction, or on a second
+        // device restored from the seed) is the same 896 bytes: one message per one-time leaf.
+        let mut card = card_at(0);
+        let first = tap(&mut card, 0, 100).unwrap();
+        let retry = tap(&mut card_at(0), 0, 100).unwrap();
+        assert_eq!(first[..], retry[..]);
+        verify_card_sig(HostSha256, &card.card_id, &card_pda, &card.root, 0, 500, &recipient, &relayer, 100, 0, 0, &first)
+            .expect("deterministic tap signature verifies");
+        assert_eq!(
+            first[..16],
+            derive_card_tap_rand16(&card.card_seed, &card.card_id, &card_pda, 0, 500, &recipient, &relayer, 100, 0, 0)
+        );
+        // Every signed field feeds the randomness.
+        assert_ne!(
+            first[..16],
+            derive_card_tap_rand16(&card.card_seed, &card.card_id, &card_pda, 0, 500, &recipient, &relayer, 101, 0, 0)
+        );
+        assert_ne!(
+            first[..16],
+            derive_card_tap_rand16(&card.card_seed, &card.card_id, &card_pda, 1, 500, &recipient, &relayer, 100, 0, 0)
+        );
+
+        // The signer that produced leaf 0 has advanced and refuses leaf 0 again.
+        assert!(tap(&mut card, 0, 101).is_err());
+        // A signer restored from the persisted counter (1) refuses the consumed leaf for any
+        // message and signs the next one.
+        let mut restored = card_at(1);
+        assert!(tap(&mut restored, 0, 100).is_err());
+        assert!(tap(&mut restored, 0, 101).is_err());
+        assert!(tap(&mut restored, 1, 101).is_ok());
+
+        // The counter is handed to the persistence hook before any signature exists; if the
+        // hook fails, nothing is signed and the leaf stays unused.
+        let mut unpersisted = card_at(0);
+        let mut seen = None;
+        let res = sign_card_tap(&mut unpersisted, &card_pda, 0, &recipient, &relayer, 100, 0, 0, 500, |next| {
+            seen = Some(next);
+            Err::<(), &str>("disk full")
+        });
+        assert_eq!(res.err(), Some(Err("disk full")));
+        assert_eq!(seen, Some(1));
+        assert_eq!(unpersisted.next_tap(), 0);
+
+        // Same contract for swaps.
+        let swap = |card: &mut PqSpendingCard, min_out: u64| {
+            sign_card_swap(
+                card, &card_pda, 2, &[1u8; 32], &[2u8; 32], &[0u8; 32], 1_000, min_out, 0, 500, &[3u8; 32], &[4u8; 32],
+                |_| Ok::<_, ()>(()),
+            )
+        };
+        let s1 = swap(&mut card_at(2), 900).unwrap();
+        let s2 = swap(&mut card_at(2), 900).unwrap();
+        assert_eq!(s1[..], s2[..]);
+        assert_ne!(s1[..16], swap(&mut card_at(2), 901).unwrap()[..16]);
+        verify_card_swap_sig(
+            HostSha256, &card.card_id, &card_pda, &card.root, 2, 500, &[1u8; 32], &[2u8; 32], &[0u8; 32],
+            1_000, 900, 0, &[3u8; 32], &[4u8; 32], &s1,
+        )
+        .expect("deterministic swap signature verifies");
+        assert!(swap(&mut card_at(3), 900).is_err());
+    }
+
+    #[test]
+    fn caller_supplied_rotation_depth_is_bounded_and_bad_cluster_is_an_error() {
+        let alice = AudrenWallet::from_seed([0x91u8; 32]);
+        let bob = AudrenWallet::from_seed([0x92u8; 32]);
+        let asset = derive_asset_id(&[0u8; 32]);
+        let xwing_pk = bob.public_address().xwing_pk;
+        let (_, cm, mail, _) =
+            send_stealth_xwing_deterministic(&bob.owner_pk(), &xwing_pk, 5, asset, [0u8; INV_REF_LEN], [1u8; 64]).unwrap();
+        // One channel plus a Contact-Channel memo that belongs to nobody here: every rotation of
+        // the channel is tried against it.
+        let stranger = CompactMemoEntry {
+            global_pos: 1,
+            flags: MEMO_FLAG_CONTACT_CH,
+            view_tag: [9, 9, 9],
+            payload: [3u8; SELF_BACKUP_LEN],
+        };
+        let chain = Chain::new(&[cm, test_digest(1)], &[stranger], &[CiphertextMailEntry {
+            global_pos: 0,
+            kem_mode: KEM_MODE_XWING,
+            view_tag: [mail[XWING_CT_LEN], mail[XWING_CT_LEN + 1], mail[XWING_CT_LEN + 2]],
+            mail,
+        }], &[]);
+        let ledger = chain.ledger(SnapshotFloors::default()).unwrap();
+
+        // `u32::MAX` rotations would be ~4 billion ratchet steps per foreign memo; the scan
+        // returns because the depth is capped at `MAX_CHANNEL_ROTATIONS`.
+        let (notes, channels) = scan_incoming_with_ivk(&bob.incoming_view_key(), &ledger, u32::MAX);
+        assert_eq!((notes.len(), channels.len()), (1, 1));
+        let (notes, _) = bob.recover_all_from_gma(&ledger, None, u32::MAX);
+        assert_eq!(notes.len(), 1);
+        assert!(recover_outgoing_contact_channel(
+            &[0x11u8; 32], "mainnet-beta", 0, &[0x91u8; 32], &bob.owner_pk(), &xwing_pk, &ledger, 4, 2, u32::MAX,
+        )
+        .is_none());
+
+        // An empty cluster label is reported, not asserted on.
+        assert!(derive_sender_bearer_seed(&[0x91u8; 32], &[0x11u8; 32], "", 0, 0).is_err());
+        assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], " \t", 0, 0).is_err());
+        assert!(alice.derive_sender_bearer_seed(&[0x11u8; 32], "devnet", 0, 0).is_ok());
     }
 }

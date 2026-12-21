@@ -11,6 +11,7 @@ import {
   USDC_MINT_DEVNET,
   WSOL_MINT,
 } from "./constants.js";
+import { stripUnsafeText } from "./http.js";
 import { base58Decode, base58Encode, findProgramAddress, utf8 } from "./pda.js";
 
 export const METAPLEX_METADATA_PROGRAM_ID = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
@@ -198,7 +199,86 @@ function isNonZero32(slice: Uint8Array): boolean {
 }
 
 function sanitizeTokenText(raw: string, maxLen: number): string {
-  return raw.replace(/\0+$/g, "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, maxLen);
+  return stripUnsafeText(raw).trim().slice(0, maxLen);
+}
+
+/** Folds a label to the form used to compare it with registry labels: NFKC, upper case, `A-Z0-9` only. */
+export function foldTokenLabel(text: string): string {
+  return text.normalize("NFKC").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+const foldLabel = foldTokenLabel;
+
+/** Longest symbol shown for a mint outside the registry; anything longer is replaced by the mint address. */
+const MAX_UNVERIFIED_SYMBOL_CHARS = 16;
+
+/** True when every character is printable ASCII: no look-alike letters from other scripts, no combining marks. */
+function isPlainAscii(text: string): boolean {
+  return /^[\x20-\x7e]*$/.test(text);
+}
+
+const REGISTRY_TOKENS = [...WELL_KNOWN_TOKENS_MAINNET, ...WELL_KNOWN_TOKENS_DEVNET];
+const RESERVED_SYMBOL_TEXT = [...REGISTRY_TOKENS.map((t) => t.symbol), "SOL", "WSOL", "USDC", "USDT"];
+const RESERVED_NAME_TEXT = [...REGISTRY_TOKENS.map((t) => t.name), "Wrapped SOL", "USD Coin", "Tether"];
+const labelWords = (text: string): string[] => text.split(/[^A-Za-z0-9]+/).filter((w) => w !== "");
+
+/** Every registry symbol and name, folded: a label equal to one of them is reserved. */
+const RESERVED_TOKEN_LABELS: ReadonlySet<string> = new Set([...RESERVED_SYMBOL_TEXT, ...RESERVED_NAME_TEXT].map(foldLabel));
+/** Registry symbols, folded: reserved as any single word of a label ("Real USDC", "USDC.e"). */
+const RESERVED_TOKEN_SYMBOLS: ReadonlySet<string> = new Set(RESERVED_SYMBOL_TEXT.map(foldLabel));
+/** Registry names of two or more words, folded: reserved as a run of words inside a label ("USD Coin (Official)"). */
+const RESERVED_TOKEN_PHRASES: ReadonlySet<string> = new Set(RESERVED_NAME_TEXT.filter((n) => labelWords(n).length >= 2).map(foldLabel));
+
+/** True when a creator-chosen label reuses a registry label: whole, as a word (symbols), or as a run of words (names). */
+function borrowsRegistryLabel(text: string): boolean {
+  if (text === "") return false;
+  if (RESERVED_TOKEN_LABELS.has(foldLabel(text))) return true;
+  const words = labelWords(text).map(foldLabel);
+  if (words.some((w) => RESERVED_TOKEN_SYMBOLS.has(w))) return true;
+  for (let from = 0; from < words.length; from++) {
+    let run = words[from];
+    for (let to = from + 1; to < words.length; to++) {
+      run += words[to];
+      if (RESERVED_TOKEN_PHRASES.has(run)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * The symbol and name to SHOW for a mint.
+ *
+ * A mint in the curated registry gets the registry's label and `verified: true`. Any other mint's
+ * symbol and name are text its creator chose, so they are kept only when they cannot be mistaken for
+ * a registry token: a label that matches a registry symbol or name, contains a registry symbol as a
+ * word or a multi-word registry name as a run of words (ignoring case, spacing and punctuation), or
+ * that contains anything other than printable ASCII (letters from other scripts and
+ * combining marks can look identical to a registry label), is replaced by the shortened mint address.
+ */
+export function resolveTokenLabel(params: {
+  mint: string;
+  cluster: "mainnet-beta" | "devnet" | "localnet";
+  embeddedSymbol?: string;
+  embeddedName?: string;
+  metaplexSymbol?: string;
+  metaplexName?: string;
+}): { symbol: string; name: string; verified: boolean } {
+  const wk = lookupWellKnownToken(params.mint, params.cluster);
+  if (wk) return { symbol: wk.symbol, name: wk.name, verified: true };
+  const short = shortMintLabel(params.mint);
+  const tidy = (text: string | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
+  const symbolCandidate = tidy(params.embeddedSymbol) || tidy(params.metaplexSymbol);
+  const nameCandidate = tidy(params.embeddedName) || tidy(params.metaplexName);
+  const impersonates = borrowsRegistryLabel(symbolCandidate) || borrowsRegistryLabel(nameCandidate);
+  if (
+    impersonates ||
+    symbolCandidate === "" ||
+    symbolCandidate.length > MAX_UNVERIFIED_SYMBOL_CHARS ||
+    foldLabel(symbolCandidate) === "" ||
+    !isPlainAscii(symbolCandidate)
+  ) {
+    return { symbol: short, name: `Unverified token ${short}`, verified: false };
+  }
+  return { symbol: symbolCandidate, name: nameCandidate && isPlainAscii(nameCandidate) ? nameCandidate : `Token ${short}`, verified: false };
 }
 
 /**

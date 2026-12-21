@@ -38,8 +38,19 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     // Wallets & Redacted Debug
     let alice = audren_wallet_from_seed(hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap())).unwrap();
     let bob = audren_wallet_from_seed(hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap())).unwrap();
-    assert!(format!("{alice:?}").contains("<REDACTED>"));
-    assert_eq!(hex_enc(&alice.spend_sk), v["wallets"]["alice"]["spend_sk_hex"].as_str().unwrap());
+    // Redacted `Debug`/`Display` (what Kotlin `toString()` and Swift `description` print): no viewing key leaks.
+    for printed in [format!("{alice:?}"), format!("{alice}")] {
+        assert!(printed.contains("<REDACTED>"));
+        assert!(!printed.contains(&alice.fvk_bech32) && !printed.contains(&alice.ivk_bech32));
+    }
+    // `spend_sk` is never part of the wallet record; it only leaves through its dedicated export.
+    let alice_spend_sk = audren_export_spend_key(hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap())).unwrap();
+    assert_eq!(hex_enc(&alice_spend_sk), v["wallets"]["alice"]["spend_sk_hex"].as_str().unwrap());
+    assert_eq!(
+        audren_hash_pk(alice_spend_sk, alice.nk.clone()).unwrap(),
+        alice.owner_pk,
+        "owner_pk = H(spend_sk, nk)"
+    );
     assert_eq!(hex_enc(&alice.nk), v["wallets"]["alice"]["nk_hex"].as_str().unwrap());
     assert_eq!(hex_enc(&alice.owner_pk), v["wallets"]["alice"]["owner_pk_hex"].as_str().unwrap());
     assert_eq!(hex_enc(&alice.xwing_pk), v["wallets"]["alice"]["xwing_pk_hex"].as_str().unwrap());
@@ -73,24 +84,31 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
 
     // Hybrid X-Wing (`1,166 B` with 88-bit `inv_ref`)
     let xw_ref = hex_dec(v["xwing_and_channels"]["inv_ref_hex"].as_str().unwrap());
-    let xw = audren_xwing_send_deterministic(
+    let bob_seed = hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap());
+    let xw_amount = v["xwing_and_channels"]["amount"].as_u64().unwrap();
+    let xw = audren_xwing_send(
         bob.owner_pk.clone(),
         bob.xwing_pk.clone(),
-        v["xwing_and_channels"]["amount"].as_u64().unwrap(),
+        xw_amount,
         wsol_asset.clone(),
         xw_ref.clone(),
-        hex_dec(v["xwing_and_channels"]["coins_hex"].as_str().unwrap()),
+        Some(hex_dec(v["xwing_and_channels"]["coins_hex"].as_str().unwrap())),
     )
     .unwrap();
     assert_eq!(hex_enc(&xw.mail_1166), v["xwing_and_channels"]["mail_1166_hex"].as_str().unwrap());
-    let dec_xw = audren_xwing_receive(
-        hex_dec(v["wallets"]["bob"]["master_seed_hex"].as_str().unwrap()),
-        xw.mail_1166,
-        Some(xw.commitment.clone()),
-    )
-    .unwrap();
+    let dec_xw = audren_xwing_receive(bob_seed.clone(), xw.mail_1166.clone(), xw.commitment.clone()).unwrap();
     assert_eq!(dec_xw.amount, 750_000_000);
     assert_eq!(dec_xw.inv_ref, xw_ref);
+    // A mail is only opened against the on-chain commitment: any other leaf rejects it.
+    assert!(audren_xwing_receive(bob_seed.clone(), xw.mail_1166.clone(), cm0.clone()).is_err());
+    // Without explicit coins every mail uses fresh OS randomness (distinct KEM ciphertext, key and nonce).
+    let send_random = || {
+        audren_xwing_send(bob.owner_pk.clone(), bob.xwing_pk.clone(), xw_amount, wsol_asset.clone(), xw_ref.clone(), None).unwrap()
+    };
+    let (rnd_a, rnd_b) = (send_random(), send_random());
+    assert_ne!(rnd_a.mail_1166, rnd_b.mail_1166);
+    assert_ne!(rnd_a.rho, rnd_b.rho);
+    assert_eq!(audren_xwing_receive(bob_seed, rnd_a.mail_1166, rnd_a.commitment).unwrap().amount, xw_amount);
 
     // SelfBackup (`55 B` with 88-bit `inv_ref`) & Ephemeral DeFi Bundle
     let sb_ref = hex_dec(v["self_backup_and_defi"]["sb_inv_ref_hex"].as_str().unwrap());
@@ -99,26 +117,45 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
         amount0,
         wsol_asset.clone(),
         sb_ref.clone(),
-        hex_dec(v["self_backup_and_defi"]["sb_nonce_hex"].as_str().unwrap()),
+        Some(hex_dec(v["self_backup_and_defi"]["sb_nonce_hex"].as_str().unwrap())),
     )
     .unwrap();
     assert_eq!(hex_enc(&sb.memo_55), v["self_backup_and_defi"]["sb_memo55_hex"].as_str().unwrap());
     let dec_sb = audren_self_backup_open(
         alice.fvk_bech32.clone(),
-        sb.view_tag,
-        sb.memo_55,
-        Some(sb.commitment.clone()),
+        sb.view_tag.clone(),
+        sb.memo_55.clone(),
+        sb.commitment.clone(),
     )
     .unwrap();
     assert_eq!(dec_sb.amount, amount0);
     assert_eq!(dec_sb.inv_ref, sb_ref);
+    assert!(audren_self_backup_open(alice.fvk_bech32.clone(), sb.view_tag, sb.memo_55, cm0.clone()).is_err());
+    // Default nonce: fresh OS randomness, so two seals of the same note never share `rho` or key/nonce.
+    let seal_random = || {
+        audren_self_backup_seal(alice.fvk_bech32.clone(), amount0, wsol_asset.clone(), sb_ref.clone(), None).unwrap()
+    };
+    let (sb_a, sb_b) = (seal_random(), seal_random());
+    assert_ne!(sb_a.memo_55, sb_b.memo_55);
+    assert_ne!(sb_a.rho, sb_b.rho);
+    assert!(audren_self_backup_open(alice.fvk_bech32.clone(), sb_a.view_tag, sb_a.memo_55, sb_a.commitment).is_ok());
 
+    let alice_seed_v = hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap());
     let defi = audren_derive_defi_ephemeral(
-        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
-        hex_dec(v["self_backup_and_defi"]["defi_nonce_hex"].as_str().unwrap()),
+        alice_seed_v.clone(),
+        Some(hex_dec(v["self_backup_and_defi"]["defi_nonce_hex"].as_str().unwrap())),
     )
     .unwrap();
     assert_eq!(hex_enc(&defi.rec_bundle_146), v["self_backup_and_defi"]["defi_rec_146_hex"].as_str().unwrap());
+    let defi_rnd_a = audren_derive_defi_ephemeral(alice_seed_v.clone(), None).unwrap();
+    let defi_rnd_b = audren_derive_defi_ephemeral(alice_seed_v.clone(), None).unwrap();
+    assert_ne!(defi_rnd_a.defi_nonce, defi_rnd_b.defi_nonce);
+    assert_ne!(defi_rnd_a.dst_rho, defi_rnd_b.dst_rho);
+    assert_eq!(
+        audren_derive_defi_ephemeral(alice_seed_v, Some(defi_rnd_a.defi_nonce.clone())).unwrap().rec_bundle_146,
+        defi_rnd_a.rec_bundle_146,
+        "the returned nonce re-derives the same bundle"
+    );
 
     // Bearer link
     let blink = audren_decode_bearer_link(v["bearer"]["link"].as_str().unwrap().to_string()).unwrap();
@@ -140,29 +177,147 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert_eq!(cder.card_ata, sc["card_ata"].as_str().unwrap());
     assert_eq!(hex_enc(&cder.wots_root), sc["wots_root_hex"].as_str().unwrap());
 
-    let pay_pf = audren_card_sign_tap(
-        pid.clone(),
-        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
-        0,
-        sc["asset_kind"].as_u64().unwrap() as u8,
-        audren_core::WSOL_MINT.to_vec(),
-        sc["reclaim_dest"].as_str().unwrap().to_string(),
-        200,
-        0,
-        sc["merchant_ata"].as_str().unwrap().to_string(),
-        None,
-        5_000_000,
-        0,
-        0,
-        10_000,
-        Some(vec![0x99u8; 16]),
-    )
-    .unwrap();
-    assert_eq!(hex_enc(&pay_pf), sc["pay_tap0_proof_896_hex"].as_str().unwrap());
+    // The canonical vector's tap proof (explicit `rand16`, produced by the Rust core) verifies through the FFI.
+    let merchant_ata = sc["merchant_ata"].as_str().unwrap().to_string();
     assert!(audren_card_verify_tap(
         cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(),
-        0, 10_000, sc["merchant_ata"].as_str().unwrap().to_string(), None,
-        5_000_000, 0, 0, pay_pf,
+        0, 10_000, merchant_ata.clone(), None,
+        5_000_000, 0, 0, hex_dec(sc["pay_tap0_proof_896_hex"].as_str().unwrap()),
+    ).unwrap());
+
+    // FFI tap signing is a pure function of (card secret, leaf, payment): a retry returns the same bytes.
+    let sign_tap = |persisted_next_tap: u16, leaf_idx: u16, amount: u64| {
+        audren_card_sign_tap(
+            pid.clone(),
+            hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+            0,
+            sc["asset_kind"].as_u64().unwrap() as u8,
+            audren_core::WSOL_MINT.to_vec(),
+            sc["reclaim_dest"].as_str().unwrap().to_string(),
+            200,
+            persisted_next_tap,
+            leaf_idx,
+            merchant_ata.clone(),
+            None,
+            amount,
+            0,
+            0,
+            10_000,
+        )
+    };
+    let pay_pf = sign_tap(0, 0, 5_000_000).unwrap();
+    assert_eq!(pay_pf, sign_tap(0, 0, 5_000_000).unwrap(), "identical retry => identical one-time signature");
+    assert!(audren_card_verify_tap(
+        cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(),
+        0, 10_000, merchant_ata.clone(), None,
+        5_000_000, 0, 0, pay_pf.clone(),
+    ).unwrap());
+    // Once the host has persisted `leaf_idx + 1`, that leaf is refused for every message.
+    assert!(sign_tap(1, 0, 5_000_000).is_err());
+    assert!(sign_tap(1, 0, 6_000_000).is_err());
+    assert!(matches!(sign_tap(5, 4, 1), Err(AudrenFfiError::StateError { .. })));
+    let next_pf = sign_tap(1, 1, 6_000_000).unwrap();
+    assert_ne!(next_pf[..16], pay_pf[..16]);
+    assert!(sign_tap(0, 1024, 1).is_err(), "leaf beyond the 1,024-tap card");
+
+    let sign_swap = |persisted_next_tap: u16, min_out: u64| {
+        audren_card_sign_swap(
+            pid.clone(),
+            hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+            0,
+            sc["asset_kind"].as_u64().unwrap() as u8,
+            audren_core::WSOL_MINT.to_vec(),
+            sc["reclaim_dest"].as_str().unwrap().to_string(),
+            200,
+            persisted_next_tap,
+            2,
+            merchant_ata.clone(),
+            pid.clone(),
+            None,
+            1_000,
+            min_out,
+            0,
+            10_000,
+            vec![3u8; 32],
+            vec![4u8; 32],
+        )
+    };
+    let swap_pf = sign_swap(2, 900).unwrap();
+    assert_eq!(swap_pf, sign_swap(2, 900).unwrap());
+    assert!(audren_card_verify_swap(
+        cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(),
+        2, 10_000, merchant_ata.clone(), pid.clone(), None, 1_000, 900, 0, vec![3u8; 32], vec![4u8; 32], swap_pf,
+    ).unwrap());
+    assert!(sign_swap(3, 900).is_err());
+
+    // Cross-language `card_signing_rand16` vector: the signing randomness of a tap / swap is the
+    // first 16 bytes of the 896 B proof and must equal the pinned bytes in every SDK.
+    let r16 = &v["card_signing_rand16"];
+    let h32 = |o: &Value, k: &str| -> [u8; 32] { hex_dec(o[k].as_str().unwrap()).try_into().unwrap() };
+    let num = |o: &Value, k: &str| -> u64 { o[k].as_str().unwrap().parse().unwrap() };
+    let st = |o: &Value, k: &str| -> String { o[k].as_str().unwrap().to_string() };
+    let (r_tap, r_swap) = (&r16["tap"], &r16["swap"]);
+    for o in [r_tap, r_swap] {
+        assert_eq!(st(o, "card_id_hex"), hex_enc(&cder.card_id), "the vector is made over the canonical spending card");
+        assert_eq!(hex_dec(&st(o, "card_pda_hex")), bs58::decode(&cder.card_pda).into_vec().unwrap());
+    }
+    // 1. The derivation itself, from the inputs stored in the file.
+    assert_eq!(
+        hex_enc(&audren_client::derive_card_tap_rand16(
+            &h32(r_tap, "card_seed_hex"), &h32(r_tap, "card_id_hex"), &h32(r_tap, "card_pda_hex"),
+            num(r_tap, "leaf_idx") as u16, num(r_tap, "expiry_slot"), &h32(r_tap, "recipient_hex"), &h32(r_tap, "relayer_hex"),
+            num(r_tap, "amount"), num(r_tap, "fee"), num(r_tap, "flags") as u8,
+        )),
+        st(r_tap, "rand16_hex")
+    );
+    assert_eq!(
+        hex_enc(&audren_client::derive_card_swap_rand16(
+            &h32(r_swap, "card_seed_hex"), &h32(r_swap, "card_id_hex"), &h32(r_swap, "card_pda_hex"),
+            num(r_swap, "leaf_idx") as u16, num(r_swap, "expiry_slot"), &h32(r_swap, "dst_ata_hex"), &h32(r_swap, "router_prog_hex"),
+            &h32(r_swap, "bound_payer_hex"), num(r_swap, "max_in"), num(r_swap, "min_out"), num(r_swap, "flags") as u8,
+            &h32(r_swap, "router_ix_hash_hex"), &h32(r_swap, "router_accs_hash_hex"),
+        )),
+        st(r_swap, "rand16_hex")
+    );
+    // 2. The exported signers (the path Swift and Kotlin use) produce exactly that randomness.
+    let card_args = || {
+        (
+            pid.clone(),
+            hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+            sc["card_nonce"].as_u64().unwrap(),
+            sc["asset_kind"].as_u64().unwrap() as u8,
+            audren_core::WSOL_MINT.to_vec(),
+            st(sc, "reclaim_dest"),
+            sc["inactivity_slots"].as_u64().unwrap(),
+        )
+    };
+    let tap_leaf = num(r_tap, "leaf_idx") as u16;
+    let (a, b, c, d, e, f, g) = card_args();
+    let vec_tap_pf = audren_card_sign_tap(
+        a, b, c, d, e, f, g, tap_leaf, tap_leaf, st(r_tap, "recipient"), Some(st(r_tap, "relayer")),
+        num(r_tap, "amount"), num(r_tap, "fee"), num(r_tap, "flags") as u8, num(r_tap, "expiry_slot"),
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&vec_tap_pf[..16]), st(r_tap, "rand16_hex"));
+    assert!(audren_card_verify_tap(
+        cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(), tap_leaf, num(r_tap, "expiry_slot"),
+        st(r_tap, "recipient"), Some(st(r_tap, "relayer")), num(r_tap, "amount"), num(r_tap, "fee"), num(r_tap, "flags") as u8,
+        vec_tap_pf,
+    ).unwrap());
+    let swap_leaf = num(r_swap, "leaf_idx") as u16;
+    let (a, b, c, d, e, f, g) = card_args();
+    let vec_swap_pf = audren_card_sign_swap(
+        a, b, c, d, e, f, g, swap_leaf, swap_leaf, st(r_swap, "dst_ata"), st(r_swap, "router_prog"), Some(st(r_swap, "bound_payer")),
+        num(r_swap, "max_in"), num(r_swap, "min_out"), num(r_swap, "flags") as u8, num(r_swap, "expiry_slot"),
+        hex_dec(&st(r_swap, "router_ix_hash_hex")), hex_dec(&st(r_swap, "router_accs_hash_hex")),
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&vec_swap_pf[..16]), st(r_swap, "rand16_hex"));
+    assert!(audren_card_verify_swap(
+        cder.card_id.clone(), cder.card_pda.clone(), cder.wots_root.clone(), swap_leaf, num(r_swap, "expiry_slot"),
+        st(r_swap, "dst_ata"), st(r_swap, "router_prog"), Some(st(r_swap, "bound_payer")),
+        num(r_swap, "max_in"), num(r_swap, "min_out"), num(r_swap, "flags") as u8,
+        hex_dec(&st(r_swap, "router_ix_hash_hex")), hex_dec(&st(r_swap, "router_accs_hash_hex")), vec_swap_pf,
     ).unwrap());
 
     let rec_sig = audren_card_sign_reclaim(
@@ -226,32 +381,171 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     assert_ne!(bseed0, bseed1);
     assert_ne!(bseed0, bseed0_devnet, "Devnet & Mainnet bearer seeds MUST never collide");
     assert_ne!(bseed0, bseed0_ep1, "Epoch 0 & Epoch 1 bearer seeds MUST never collide");
-    let blink0 = audren_create_sender_bearer_link(alice_seed, pid, "mainnet-beta".into(), 0, 0, vec![0u8; 32]).unwrap();
+    assert!(audren_derive_sender_bearer_seed(alice_seed.clone(), pid.clone(), "  ".into(), 0, 0).is_err());
+    let blink0 = audren_create_sender_bearer_link(alice_seed, pid.clone(), "mainnet-beta".into(), 0, 0, vec![0u8; 32]).unwrap();
     assert_eq!(blink0.bearer_seed, bseed0);
     assert!(blink0.link.starts_with("audb1"));
+    for printed in [format!("{blink0:?}"), format!("{blink0}")] {
+        assert!(printed.contains("<REDACTED>") && !printed.contains(&blink0.link));
+    }
 
     let mint0 = vec![0u8; 32];
     let asset0 = audren_derive_asset_id(mint0.clone()).unwrap();
     let note_r = audren_self_backup_seal(
-        alice.fvk_bech32.clone(), 123_456, asset0.clone(), vec![0u8; 11], vec![0x77; 12],
+        alice.fvk_bech32.clone(), 123_456, asset0.clone(), vec![0u8; 11], Some(vec![0x77; 12]),
     ).unwrap();
     let cm0 = audren_hash_note(alice.owner_pk.clone(), note_r.rho.clone(), 123_456, asset0.clone()).unwrap();
     let rcpt0 = FfiPaymentReceiptInput {
         epoch: 0, global_pos: 0, owner_pk: alice.owner_pk.clone(), rho: note_r.rho.clone(),
         amount: 123_456, mint_bytes: mint0.clone(), inv_ref_11: vec![], commitment: cm0.clone(),
     };
-    let ok_b = audren_verify_selective_disclosure_bundle("FFI Audit".into(), vec![rcpt0.clone()], Some(0), Some(vec![cm0.clone()])).unwrap();
+    // Mode 1: preimage consistency is not verification; verification needs the on-chain leaf.
+    let mut fabricated = rcpt0.clone();
+    fabricated.amount = 9_000_000_000_000;
+    fabricated.commitment = audren_hash_note(alice.owner_pk.clone(), note_r.rho.clone(), 9_000_000_000_000, asset0.clone()).unwrap();
+    assert!(audren_payment_receipt_is_preimage_consistent(rcpt0.clone()).unwrap());
+    assert!(audren_payment_receipt_is_preimage_consistent(fabricated.clone()).unwrap());
+    let leaf_page = |leaves: &[Vec<u8>]| {
+        let mut lp = vec![0u8; audren_core::LEAF_PAGE_SIZE];
+        lp[0..8].copy_from_slice(&audren_core::MAGIC_LEAF);
+        lp[16..18].copy_from_slice(&(leaves.len() as u16).to_le_bytes());
+        for (i, l) in leaves.iter().enumerate() {
+            let off = audren_core::LEAF_PAGE_HDR + i * 32;
+            lp[off..off + 32].copy_from_slice(l);
+        }
+        lp
+    };
+    let page0 = leaf_page(std::slice::from_ref(&cm0));
+    assert!(audren_verify_payment_receipt(rcpt0.clone(), page0.clone()).unwrap());
+    assert!(!audren_verify_payment_receipt(fabricated.clone(), page0.clone()).unwrap(), "fabricated receipt has no matching on-chain leaf");
+    assert!(!audren_verify_payment_receipt(rcpt0.clone(), vec![]).unwrap(), "a lamport-only address has no page data");
+    let mut wrong_pos = rcpt0.clone();
+    wrong_pos.global_pos = 1;
+    assert!(!audren_verify_payment_receipt(wrong_pos, page0.clone()).unwrap(), "position is bound to the page slot");
+
+    // Bundle verification authenticates the LeafPages against the MaspPool roots.
+    let leaf_digest = audren_prover::digest_from_bytes(&cm0).unwrap();
+    let forest = audren_prover::RedundantForestClient::from_leaf_commitments(&[leaf_digest]).unwrap();
+    let mut pool = vec![0u8; audren_core::MASP_POOL_SIZE];
+    pool[0..8].copy_from_slice(&audren_core::MAGIC_POOL);
+    pool[14] = forest.state.sealed_count;
+    pool[16..20].copy_from_slice(&forest.state.next_seq.to_le_bytes());
+    pool[20..20 + audren_core::MERKLE_DEPTH_4ARY].copy_from_slice(&forest.state.digits);
+    for (i, bp) in forest.state.active_base_pos.iter().enumerate() {
+        let off = audren_core::MASP_ACT_BP_OFF + i * 4;
+        pool[off..off + 4].copy_from_slice(&bp.to_le_bytes());
+    }
+    for (i, r) in forest.state.roots.iter().enumerate() {
+        let off = audren_core::MASP_ROOTS_OFF + i * 32;
+        pool[off..off + 32].copy_from_slice(&audren_prover::digest_to_bytes(r));
+    }
+    let bundle_version = audren_client::disclosure::SELECTIVE_DISCLOSURE_BUNDLE_VERSION.to_string();
+    // The auditor keeps one floors record per epoch, the same record a wallet recovery returns.
+    let pool_floors = |min_next_seq: u32| FfiSnapshotFloors {
+        epoch: 0,
+        min_next_seq,
+        min_nf_count: 0,
+        min_active_memo_page: 4,
+        min_active_ct_page: 2,
+    };
+    let verify_bundle = |version: &str, receipts: Vec<FfiPaymentReceiptInput>, pages: Vec<Vec<u8>>, floor: Option<u32>| {
+        audren_verify_selective_disclosure_bundle(version.into(), "FFI Audit".into(), receipts, pool.clone(), pages, 0, floor.map(pool_floors))
+    };
+    let ok_b = verify_bundle(&bundle_version, vec![rcpt0.clone()], vec![page0.clone()], Some(1)).unwrap();
     assert!(ok_b.ok && ok_b.verified_count == 1 && ok_b.totals_by_mint[0].total_atomic == "123456");
-    let missing_ep = audren_verify_selective_disclosure_bundle("Missing Epoch".into(), vec![rcpt0.clone()], None, Some(vec![cm0.clone()])).unwrap();
-    assert!(!missing_ep.ok, "on_chain_leaves without ledger_epoch MUST be rejected");
+    // The floors to store afterwards: this pool's counters, page counters carried over.
+    assert_eq!(ok_b.floors, pool_floors(1));
+    let first = verify_bundle(&bundle_version, vec![rcpt0.clone()], vec![page0.clone()], None).unwrap();
+    assert_eq!(first.floors, FfiSnapshotFloors { epoch: 0, min_next_seq: 1, min_nf_count: 0, min_active_memo_page: 0, min_active_ct_page: 0 });
+    // The pool of epoch 0 is not an answer to a verification against epoch 1, and floors recorded
+    // for another epoch do not bound this one.
+    assert!(matches!(
+        audren_verify_selective_disclosure_bundle(bundle_version.clone(), "FFI Audit".into(), vec![rcpt0.clone()], pool.clone(), vec![page0.clone()], 1, None),
+        Err(AudrenFfiError::MalformedAccount { reason }) if reason.contains("different epoch")
+    ));
+    let other_epoch = audren_verify_selective_disclosure_bundle(
+        bundle_version.clone(), "FFI Audit".into(), vec![rcpt0.clone()], pool.clone(), vec![page0.clone()], 0,
+        Some(FfiSnapshotFloors { epoch: 1, ..pool_floors(9) }),
+    )
+    .unwrap();
+    assert!(other_epoch.ok);
+    assert_eq!(other_epoch.floors, first.floors);
+    // The supplied version string is what gets checked.
+    let old_b = verify_bundle("audren-disclosure-bundle/v0", vec![rcpt0.clone()], vec![page0.clone()], None).unwrap();
+    assert!(!old_b.ok && old_b.reason.as_deref() == Some("Unsupported selective disclosure bundle version"));
+    // Fabricated receipt: preimage-consistent, never "verified".
+    let fab_check = audren_check_selective_disclosure_bundle_preimages(bundle_version.clone(), "FFI Audit".into(), vec![fabricated.clone()]).unwrap();
+    assert!(fab_check.consistent && fab_check.claimed_totals_by_mint[0].total_atomic == "9000000000000");
+    let fab_b = verify_bundle(&bundle_version, vec![fabricated], vec![page0.clone()], None).unwrap();
+    assert!(!fab_b.ok && fab_b.verified_count == 0 && fab_b.totals_by_mint.is_empty());
+    // Leaf pages that do not reproduce the pool roots, or a pool behind the caller's floor, are errors.
+    let mut forged_page = page0.clone();
+    forged_page[audren_core::LEAF_PAGE_HDR] ^= 1;
+    // Each cause has its own error variant.
+    assert!(matches!(
+        verify_bundle(&bundle_version, vec![rcpt0.clone()], vec![forged_page], None),
+        Err(AudrenFfiError::InconsistentSnapshot { .. })
+    ));
+    assert!(matches!(
+        verify_bundle(&bundle_version, vec![rcpt0.clone()], vec![], None),
+        Err(AudrenFfiError::MalformedAccount { .. })
+    ));
+    assert!(matches!(
+        verify_bundle(&bundle_version, vec![rcpt0.clone()], vec![page0.clone()], Some(2)),
+        Err(AudrenFfiError::StaleSnapshot { .. })
+    ));
     let mut cloned_ep1 = rcpt0.clone();
     cloned_ep1.epoch = 1;
-    let inflation_b = audren_verify_selective_disclosure_bundle("Cross-Epoch Clone".into(), vec![rcpt0.clone(), cloned_ep1], None, None).unwrap();
-    assert!(!inflation_b.ok && inflation_b.failed_index == Some(1), "Same commitment cloned across epochs MUST be rejected");
-    let dup_b = audren_verify_selective_disclosure_bundle("Dup Audit".into(), vec![rcpt0.clone(), rcpt0], Some(0), Some(vec![cm0])).unwrap();
+    let inflation_b = audren_check_selective_disclosure_bundle_preimages(bundle_version.clone(), "Cross-Epoch Clone".into(), vec![rcpt0.clone(), cloned_ep1]).unwrap();
+    assert!(!inflation_b.consistent && inflation_b.failed_index == Some(1), "Same commitment cloned across epochs MUST be rejected");
+    let dup_b = verify_bundle(&bundle_version, vec![rcpt0.clone(), rcpt0], vec![page0.clone()], None).unwrap();
     assert!(!dup_b.ok && dup_b.failed_index == Some(1));
 
-    // Verify new mobile portfolio recovery exports: fast card matcher + fast cold reclaim + DeFi ticket candidates
+    // Wallet recovery over the same one-leaf pool, with a PoolConfig whose memo family has rolled
+    // over once (page 0 full, page 1 not created yet) and whose mail family has not. The floors a
+    // recovery returns are the four counters of that snapshot, field for field, and they are
+    // applied field for field when passed back.
+    let mut cfg = vec![0u8; audren_core::POOL_CONFIG_SIZE];
+    cfg[0..8].copy_from_slice(&audren_core::MAGIC_CFG);
+    cfg[160..164].copy_from_slice(&1u32.to_le_bytes());
+    let mut memo_page0 = vec![0u8; audren_core::COMPACT_MEMO_PAGE_SIZE];
+    memo_page0[0..8].copy_from_slice(&audren_core::MAGIC_CMP);
+    memo_page0[16..18].copy_from_slice(&(audren_core::COMPACT_MEMO_CAP as u16).to_le_bytes());
+    let ledger_with = |floors: Option<FfiSnapshotFloors>| FfiLedgerAccounts {
+        epoch: 0,
+        pool_data: pool.clone(),
+        cfg_data: cfg.clone(),
+        leaf_pages: vec![page0.clone()],
+        memo_pages: vec![Some(memo_page0.clone()), None],
+        ct_pages: vec![None],
+        nf_pages: vec![],
+        imt_shards: vec![],
+        floors,
+    };
+    let seed_a = hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap());
+    let plan = audren_plan_ledger_fetch(pool.clone(), cfg.clone(), 0, None).unwrap();
+    assert_eq!((plan.leaf_page_count, plan.memo_page_count, plan.ct_page_count, plan.nf_page_count), (1, 2, 1, 0));
+    let recovered = audren_gma_recover_wallet(seed_a.clone(), ledger_with(None), 4).unwrap();
+    let floors = FfiSnapshotFloors { epoch: 0, min_next_seq: 1, min_nf_count: 0, min_active_memo_page: 1, min_active_ct_page: 0 };
+    assert_eq!(recovered.floors, floors);
+    assert_eq!(audren_gma_recover_wallet(seed_a.clone(), ledger_with(Some(floors.clone())), 4).unwrap().floors, floors);
+    for behind in [
+        FfiSnapshotFloors { min_next_seq: 2, ..floors.clone() },
+        FfiSnapshotFloors { min_nf_count: 1, ..floors.clone() },
+        FfiSnapshotFloors { min_active_memo_page: 2, ..floors.clone() },
+        FfiSnapshotFloors { min_active_ct_page: 1, ..floors.clone() },
+    ] {
+        assert!(
+            matches!(
+                audren_gma_recover_wallet(seed_a.clone(), ledger_with(Some(behind.clone())), 4),
+                Err(AudrenFfiError::StaleSnapshot { .. })
+            ),
+            "{behind:?}"
+        );
+        assert!(audren_gma_recover_wallet(seed_a.clone(), ledger_with(Some(FfiSnapshotFloors { epoch: 1, ..behind })), 4).is_ok());
+    }
+
+    // Mobile portfolio recovery exports: fast card matcher + fast cold reclaim + local DeFi ticket matching
     let card_reclaim_dest = v["spending_card"]["reclaim_dest"].as_str().unwrap().to_string();
     let card_cder = audren_card_derive(
         v["program_id"].as_str().unwrap().into(),
@@ -274,6 +568,18 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     raw_card[208..216].copy_from_slice(&200u64.to_le_bytes());
     raw_card[224..256].copy_from_slice(&bs58::decode(&card_cder.card_ata).into_vec().unwrap());
     raw_card[256..288].copy_from_slice(&card_cder.config_hash);
+    // A `config_hash` that is not the hash of the account's own fields is not reported as a match.
+    let mut inconsistent_card = raw_card.clone();
+    inconsistent_card[256] ^= 1;
+    assert!(audren_match_card_account(
+        hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
+        inconsistent_card,
+        "mainnet-beta".into(),
+        8,
+        None,
+    )
+    .unwrap()
+    .is_none());
     let matched = audren_match_card_account(
         hex_dec(v["wallets"]["alice"]["master_seed_hex"].as_str().unwrap()),
         raw_card,
@@ -284,7 +590,9 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     .unwrap()
     .expect("must match alice card");
     assert_eq!(matched.display_card_nonce, 0);
-    assert_eq!(matched.remaining_taps, 1024);
+    assert_eq!(matched.account_remaining_taps, 1024);
+    assert_eq!(matched.account_next_tap, 0);
+    assert!(!format!("{matched}").contains(&hex_enc(&matched.recovery_seed)) && format!("{matched}").contains("<REDACTED>"));
     let fast_sig = audren_card_sign_cold_reclaim_fast(
         matched.recovery_seed,
         matched.card_id,
@@ -294,17 +602,36 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     .unwrap();
     assert_eq!(hex_enc(&fast_sig), v["spending_card"]["reclaim_sig_576_hex"].as_str().unwrap());
 
-    let tkt_cands = audren_derive_defi_ticket_candidates(
-        v["program_id"].as_str().unwrap().into(),
-        0,
-        vec![vec![0xAAu8; 32], vec![0xAAu8; 32]],
-    )
-    .unwrap();
-    assert_eq!(tkt_cands.len(), 1);
-    assert_eq!(
-        tkt_cands[0].ticket_pda,
-        audren_pda_defi_ticket(v["program_id"].as_str().unwrap().into(), 0, vec![0xAAu8; 32]).unwrap().address
-    );
+    // DeFi escrow tickets: parsed from account data and matched locally among ALL program tickets.
+    let program_id = v["program_id"].as_str().unwrap().to_string();
+    let ticket_size = audren_protocol_constants().defi_ticket_size as usize;
+    assert_eq!(ticket_size, audren_core::DEFI_TICKET_SIZE);
+    let ticket = |epoch: u32, nf1: &[u8]| {
+        let mut d = vec![0u8; ticket_size];
+        d[0..8].copy_from_slice(&audren_core::MAGIC_TKT);
+        d[8..12].copy_from_slice(&epoch.to_le_bytes());
+        d[32..40].copy_from_slice(&4_242u64.to_le_bytes());
+        d[56..88].copy_from_slice(nf1);
+        d
+    };
+    let own_nf = vec![0xAAu8; 32];
+    let parsed_tkt = audren_parse_defi_ticket(ticket(0, &own_nf)).unwrap();
+    assert_eq!((parsed_tkt.epoch, parsed_tkt.expiry_slot, parsed_tkt.nf1.clone()), (0, 4_242, own_nf.clone()));
+    assert!(audren_parse_defi_ticket(vec![]).is_err(), "a lamport-only address is not a ticket");
+    assert!(audren_parse_defi_ticket(vec![0u8; ticket_size]).is_err(), "right size, wrong magic");
+    let all_tickets = vec![
+        ticket(0, &[0xBBu8; 32]),
+        ticket(1, &own_nf),
+        vec![],
+        vec![0u8; ticket_size],
+        ticket(0, &own_nf),
+    ];
+    let mine = audren_match_defi_tickets(program_id.clone(), 0, all_tickets.clone(), vec![own_nf.clone(), vec![0xCCu8; 32]]).unwrap();
+    assert_eq!(mine.len(), 1);
+    assert_eq!((mine[0].ticket.epoch, mine[0].ticket.nf1.clone()), (0, own_nf.clone()), "a ticket of another epoch never matches");
+    assert_eq!(mine[0].ticket_pda, audren_pda_defi_ticket(program_id.clone(), 0, own_nf.clone()).unwrap().address);
+    assert_eq!(mine[0].escrow_auth_pda, audren_pda_escrow_auth(program_id.clone(), 0, own_nf.clone()).unwrap().address);
+    assert!(audren_match_defi_tickets(program_id, 0, all_tickets, vec![]).unwrap().is_empty());
 
     // Byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity (Rust/FFI == TS == Swift == Kotlin)
     let expected_audtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx";
@@ -332,11 +659,17 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     lp[0..8].copy_from_slice(&audren_core::MAGIC_LEAF);
     lp[16..18].copy_from_slice(&1u16.to_le_bytes());
     lp[audren_core::LEAF_PAGE_HDR..audren_core::LEAF_PAGE_HDR + 32].copy_from_slice(&dec_tx.commitment);
-    assert!(audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None).unwrap());
+    assert!(audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None, None).unwrap());
+    assert!(audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None, Some("mainnet".into())).unwrap());
+    assert!(
+        !audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None, Some("devnet".into())).unwrap(),
+        "a mainnet key never verifies against another cluster's page"
+    );
+    assert!(audren_verify_tx_view_key_leaf_page(tx_view_key.clone(), lp.clone(), None, Some("testnet".into())).is_err());
     lp[audren_core::LEAF_PAGE_HDR] ^= 1;
-    assert!(!audren_verify_tx_view_key_leaf_page(tx_view_key, lp, None).unwrap());
+    assert!(!audren_verify_tx_view_key_leaf_page(tx_view_key, lp, None, None).unwrap());
 
-    // Full-flags Native SOL (`[0;32]`) + short 9-byte invRef (`INV-Q4-01`) + HAS_TX_SIG + HAS_CUSTOM_PID parity & C1 forgery defense
+    // Full-flags Native SOL (`[0;32]`) + short 9-byte invRef (`INV-Q4-01`) + HAS_TX_SIG + HAS_CUSTOM_PID parity & forgery defense
     let expected_full_flags = "audtx1qywsqqqqqqqqqqqqqpju68gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz65f595crzqqq2424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424242424240wamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwamhwaccs40l5";
     let custom_pid = "H5hM4fqRjygvCYXnp6dgFLgZ6o4uJ8Q9z7dAsTfapHmF".to_string();
     let full_flags_key = audren_encode_tx_view_key(
@@ -358,6 +691,10 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
     lp_custom[0..8].copy_from_slice(&audren_core::MAGIC_LEAF);
     lp_custom[16..18].copy_from_slice(&1u16.to_le_bytes());
     lp_custom[audren_core::LEAF_PAGE_HDR..audren_core::LEAF_PAGE_HDR + 32].copy_from_slice(&dec_full.commitment);
-    assert!(!audren_verify_tx_view_key_leaf_page(full_flags_key.clone(), lp_custom.clone(), None).unwrap(), "Custom program_id MUST fail default verification");
-    assert!(audren_verify_tx_view_key_leaf_page(full_flags_key, lp_custom, Some(custom_pid)).unwrap());
+    assert!(!audren_verify_tx_view_key_leaf_page(full_flags_key.clone(), lp_custom.clone(), None, Some("devnet".into())).unwrap(), "Custom program_id MUST fail default verification");
+    assert!(
+        !audren_verify_tx_view_key_leaf_page(full_flags_key.clone(), lp_custom.clone(), Some(custom_pid.clone()), None).unwrap(),
+        "a devnet key MUST fail the default (mainnet-beta) cluster expectation"
+    );
+    assert!(audren_verify_tx_view_key_leaf_page(full_flags_key, lp_custom, Some(custom_pid), Some("devnet".into())).unwrap());
 }

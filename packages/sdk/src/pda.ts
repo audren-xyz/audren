@@ -83,7 +83,16 @@ export function base58Encode(bytes: Uint8Array): string {
   return "1".repeat(zeros) + chars.reverse().join("");
 }
 
-export function base58Decode(str: string): Uint8Array {
+/** Longest base58 text the SDK ever decodes: a 64-byte signature or secret key is at most 88 characters. */
+export const BASE58_MAX_CHARS = 128;
+
+/**
+ * Decodes base58 from an untrusted source. Input longer than `maxChars` is rejected before any
+ * big-integer work, because decoding cost grows quadratically with length.
+ */
+export function base58Decode(str: string, maxChars: number = BASE58_MAX_CHARS): Uint8Array {
+  if (typeof str !== "string") throw new TypeError("base58 input must be a string");
+  if (str.length > maxChars) throw new RangeError(`base58 input exceeds ${maxChars} characters`);
   let zeros = 0;
   while (zeros < str.length && str[zeros] === "1") zeros++;
   let num = 0n;
@@ -104,9 +113,42 @@ export function base58Decode(str: string): Uint8Array {
 }
 
 export function pubkeyBytes(pk: string | Uint8Array): Uint8Array {
-  const b = typeof pk === "string" ? base58Decode(pk) : pk;
+  const b = typeof pk === "string" ? base58Decode(pk, 44) : pk;
   if (b.length !== 32) throw new Error(`Expected 32-byte Solana pubkey, got ${b.length}`);
   return b;
+}
+
+/** True when `value` is base58 text that decodes to exactly 32 bytes (a Solana address). */
+export function isPubkeyString(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 32 || value.length > 44) return false;
+  try {
+    return base58Decode(value, 44).length === 32;
+  } catch {
+    return false;
+  }
+}
+
+/** True when `value` is base58 text that decodes to exactly 64 bytes (a Solana transaction signature). */
+export function isTxSignature(value: unknown): value is string {
+  if (typeof value !== "string" || value.length < 64 || value.length > 88) return false;
+  try {
+    return base58Decode(value, 88).length === 64;
+  } catch {
+    return false;
+  }
+}
+
+const U64_DECIMAL = /^(0|[1-9]\d{0,19})$/;
+const U64_MAX_VALUE = (1n << 64n) - 1n;
+
+/**
+ * Parses an untrusted canonical decimal string as a u64. Anything else (signs, exponents, hex,
+ * leading zeros, more than 20 digits, values above u64::MAX) returns `null` without big-integer work.
+ */
+export function parseU64Decimal(value: unknown): bigint | null {
+  if (typeof value !== "string" || !U64_DECIMAL.test(value)) return null;
+  const n = BigInt(value);
+  return n <= U64_MAX_VALUE ? n : null;
 }
 
 export function isOnEd25519Curve(bytes: Uint8Array): boolean {

@@ -111,7 +111,7 @@ export function ArchitectureExperience() {
               rebuild all 256 Depth-30 IMT shards purely via <code>getMultipleAccounts</code> with zero indexer.{" "}
               The escalation-only <code>guardian</code> is strictly capped at instant <code>PAUSE_SOFT (1)</code> (which blocks new private
               mints while keeping full public exits via <code>0x04 SpendMasp</code> or <code>0x13/0x14</code> with zero private change open within
-              per-asset dual-cap <code>VaultGuard</code> limits); Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, while unpausing
+              per-asset <code>VaultGuard</code> limits); Pool Authority can trigger an instant <code>PAUSE_HARD (2)</code>, while unpausing
               and authority/parameter changes enforce the timelock delay (100 slots to 14 days at 200 ms slots, 24h execution grace).
               Token-2022 mints pass a safe 7-extension allowlist (<code>TransferFeeConfig</code>, <code>MetadataPointer</code>,{" "}
               <code>TokenMetadata</code>, <code>GroupPointer</code>, <code>TokenGroup</code>,{" "}

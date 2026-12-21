@@ -430,7 +430,7 @@ export class FullViewingKey {
   }
 }
 
-/** Backwards-compatible alias for `FullViewingKey` (Mode 2 Watch-Only Key with zero `spendSk`). */
+/** Alias for `FullViewingKey` (Mode 2 Watch-Only Key with zero `spendSk`). */
 export type ReadOnlyViewKey = FullViewingKey;
 
 export class AudrenIdentity {
@@ -538,7 +538,11 @@ export class ContactChannel {
     return this.chKey.slice();
   }
 
-  /** Forward-secure one-way symmetric ratchet (`rotEpoch += 1`). */
+  /**
+   * One-way symmetric ratchet (`rotEpoch += 1`): the new key is a hash of the old one. Forward-secure in
+   * the standard sense — a key that leaks cannot be turned back into earlier keys — and nothing more:
+   * every later key follows from a leaked one, so a channel whose key has leaked must be replaced.
+   */
   rotate(): void {
     this.chKey = sha256Slices(utf8("AUDR-CH-ROTATE|"), this.chKey, u32le(this.rotEpoch));
     this.rotEpoch = (this.rotEpoch + 1) >>> 0;
@@ -837,7 +841,7 @@ export function openSelfBackupWithKey(
   return { rho, amount, assetId, cm, invRef };
 }
 
-/** Alias kept for compatibility with callers using `openSelfBackupWithViewKey`. */
+/** Aliases of `openSelfBackupWithKey`. */
 export const openSelfBackupWithViewKey = openSelfBackupWithKey;
 export const openSelfBackup = openSelfBackupWithKey;
 
@@ -1206,9 +1210,11 @@ export function recoverOutgoingContactChannel(
  * Send a seed-recoverable first-contact Hybrid X-Wing stealth mail (`1,166 B`), strictly scoped to
  * `(programId, cluster, epoch)`.
  *
- * Nonce-reuse hygiene: callers MUST pass a fresh verified `ledger` AND persist/reserve the returned
- * `channelIndex` in durable local state (`reservedIndices`) BEFORE broadcasting so an in-flight or
- * timed-out transaction can never reuse `(aeadKey, nonce)` with distinct plaintext.
+ * Nonce-reuse hygiene: callers MUST pass a fresh verified `ledger` AND persist `channelIndex + 1` in
+ * durable local state BEFORE broadcasting, then pass it back as `minChannelIndex`, so an in-flight,
+ * timed-out or hidden transaction can never lead to `(aeadKey, nonce)` being reused with a different
+ * plaintext. The floor is per (sender seed, recipient, program, cluster, epoch): keep one per recipient.
+ * Without a floor, two sends to one recipient built before the first is visible on chain pick the same index.
  */
 export function sendStealthXwingSeedRecoverable(
   senderSeed32: Uint8Array,
@@ -1223,7 +1229,12 @@ export function sendStealthXwingSeedRecoverable(
     epoch?: number;
     invRef?: Uint8Array | string;
     channelIndex?: number;
-    reservedIndices?: ReadonlySet<number>;
+    /**
+     * One past the highest channel index this sender has ever used, from the sender's own durable
+     * record. Mail pages carry no on-chain commitment, so a ledger source can hide an earlier first
+     * contact; with this floor a hidden mail can never cause an index (and its key and nonce) to be reused.
+     */
+    minChannelIndex?: number;
     maxChannels?: number;
   },
 ): { rho: DigestKb; cm: DigestKb; mail1166: Uint8Array; channel: ContactChannel; channelIndex: number } {
@@ -1241,34 +1252,42 @@ export function sendStealthXwingSeedRecoverable(
   const isCtOnChain = (ct: Uint8Array): boolean =>
     ledger.mails.some((m) => m.mail.length >= XWING_CT_LEN && bytesEqual(m.mail.subarray(0, XWING_CT_LEN), ct));
 
+  const floor = opts.minChannelIndex ?? 0;
+  if (!Number.isInteger(floor) || floor < 0) throw new RangeError("minChannelIndex must be a non-negative integer");
+
+  // One past the highest index seen on chain, and never below the caller's floor. Gaps below it are
+  // never filled, by either path: a gap may be a first contact the ledger source is hiding.
+  let next = floor;
+  for (let idx = maxChannels - 1; idx >= next; idx--) {
+    const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
+    const { ciphertext: ct } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
+    if (isCtOnChain(ct)) {
+      next = idx + 1;
+      break;
+    }
+  }
+
   if (opts.channelIndex !== undefined) {
     const idx = opts.channelIndex;
-    if (!Number.isInteger(idx) || idx < 0) throw new RangeError("channelIndex must be a non-negative integer");
-    if (opts.reservedIndices?.has(idx)) {
+    if (!Number.isInteger(idx) || idx < 0 || idx >= maxChannels) {
+      throw new RangeError(`channelIndex must be an integer in 0..${maxChannels - 1}`);
+    }
+    if (idx < next) {
       throw new Error(
-        `Outgoing contact channelIndex ${idx} is already reserved locally — pick the next unused channelIndex to prevent AEAD nonce reuse.`,
+        `Outgoing contact channelIndex ${idx} is below ${next}, the first index that is neither on-chain nor under minChannelIndex: it may already have been used. Use ${next} or higher to prevent AEAD nonce reuse.`,
       );
     }
     const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
     const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
-    const ct = built.mail1166.subarray(0, XWING_CT_LEN);
-    if (isCtOnChain(ct)) {
-      throw new Error(
-        `Outgoing contact channelIndex ${idx} already exists on-chain — reuse the recovered ContactChannel or pick the next unused channelIndex to prevent AEAD nonce reuse.`,
-      );
-    }
     return { ...built, channelIndex: idx };
   }
 
-  for (let idx = 0; idx < maxChannels; idx++) {
-    if (opts.reservedIndices?.has(idx)) continue;
-    const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, idx, scope);
-    const { ciphertext: ct } = xwingEncapsulateDeterministic(recipientXwingPk, coins64);
-    if (isCtOnChain(ct)) continue;
-    const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
-    return { ...built, channelIndex: idx };
+  if (next >= maxChannels) {
+    throw new Error(`No unused outgoing contact channelIndex found within 0..${maxChannels - 1}`);
   }
-  throw new Error(`No unused outgoing contact channelIndex found within 0..${maxChannels - 1}`);
+  const coins64 = deriveDeterministicContactChannelCoins(senderSeed32, ownerBytes, recipientXwingPk, next, scope);
+  const built = sendStealthXwingDeterministic(recipientOwnerPk, recipientXwingPk, amount, assetId, coins64, opts.invRef);
+  return { ...built, channelIndex: next };
 }
 
 export { u64le };
