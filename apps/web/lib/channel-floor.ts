@@ -1,3 +1,4 @@
+import { runExclusive } from "./named-lock";
 /**
  * First-contact channel indices already handed out, per network, wallet and recipient.
  *
@@ -57,11 +58,7 @@ export class ChannelFloorNotStoredError extends Error {
 /** Runs `fn` while no other tab is taking a channel index for the same wallet and recipient. */
 export type FloorLock = <T>(name: string, fn: () => T | Promise<T>) => Promise<T>;
 
-const browserLock: FloorLock = <T,>(name: string, fn: () => T | Promise<T>): Promise<T> => {
-  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  if (locks?.request) return locks.request(name, async () => fn()) as Promise<T>;
-  return Promise.resolve().then(fn);
-};
+const browserLock: FloorLock = runExclusive;
 
 /**
  * Seals a first-contact payment at an index at or above the stored floor, then moves the floor past

@@ -14,6 +14,7 @@ import {
   type VaultInput,
 } from "./sealed-storage";
 import { createSessionRecordStore, type StorageLike } from "./settlement";
+import { runExclusive } from "./named-lock";
 
 /**
  * Browser wiring for the sealed vault: `localStorage` holds ciphertext, IndexedDB holds the
@@ -194,12 +195,7 @@ export class VaultReplacedError extends Error {
   }
 }
 
-function namedLock<T>(name: string, fn: () => T | Promise<T>): Promise<T> {
-  if (typeof navigator !== "undefined" && navigator.locks?.request) {
-    return navigator.locks.request(name, async () => fn()) as Promise<T>;
-  }
-  return Promise.resolve().then(fn);
-}
+const namedLock = runExclusive;
 
 /**
  * Runs a read-modify-write of a record that guards against paying twice (an unresolved payment, a Card

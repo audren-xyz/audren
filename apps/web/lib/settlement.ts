@@ -11,6 +11,7 @@ import {
 } from "@audren-xyz/sdk";
 import { gatewayRelay, type WalletGateway } from "./gateway-fee";
 import { slotsToMinutes } from "./slot-clock";
+import { runExclusive } from "./named-lock";
 
 /**
  * Settlement is decided from Solana, never from what a relay says.
@@ -683,10 +684,7 @@ export interface SettlementDeps {
 
 function locked<T>(deps: Pick<SettlementDeps, "withLock" | "scope">, fn: () => T | Promise<T>): Promise<T> {
   if (deps.withLock) return deps.withLock(fn);
-  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-  // The callback is async so that a throw inside it rejects the request and releases the lock.
-  if (locks?.request) return locks.request(`audren-in-doubt:${deps.scope}`, async () => fn()) as Promise<T>;
-  return Promise.resolve().then(fn);
+  return runExclusive(`audren-in-doubt:${deps.scope}`, fn);
 }
 
 const sameRecord = (a: unknown, b: unknown): boolean => JSON.stringify(a) === JSON.stringify(b);
