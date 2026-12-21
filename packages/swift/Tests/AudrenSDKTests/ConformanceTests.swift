@@ -327,6 +327,28 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // Router spec hashing over the flags the program sees: one account listed writable once and
+        // read-only three times is writable everywhere, the authority is read-only everywhere, and an
+        // account the transaction marks writable is writable.
+        let wsol = "So11111111111111111111111111111111111111112"
+        let systemProgram = "11111111111111111111111111111111"
+        let listedRoute = [
+            FfiRouterAccount(pubkey: wsol, isWritable: true), FfiRouterAccount(pubkey: wsol, isWritable: false),
+            FfiRouterAccount(pubkey: pid, isWritable: true), FfiRouterAccount(pubkey: wsol, isWritable: false),
+            FfiRouterAccount(pubkey: wsol, isWritable: false), FfiRouterAccount(pubkey: systemProgram, isWritable: false),
+        ]
+        let routerSpec = try audrenHashRouterSpec(
+            routerIxData: Data("route".utf8), routerAccounts: listedRoute, outerWritable: [systemProgram], authority: pid
+        )
+        XCTAssertEqual(routerSpec.accounts.map { $0.isWritable }, [true, true, false, true, true, true])
+        XCTAssertEqual(routerSpec.accounts.map { $0.pubkey }, listedRoute.map { $0.pubkey })
+        XCTAssertEqual(dataToHex(routerSpec.routerAccsHash), "b87a455e99777f40e6bf1b2f2515b324a6c2d3c0f35bb7e66d5136b354c3152e")
+        XCTAssertEqual(dataToHex(routerSpec.routerIxHash), "8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976")
+        let routerSpecAgain = try audrenHashRouterSpec(
+            routerIxData: Data("route".utf8), routerAccounts: routerSpec.accounts, outerWritable: [], authority: pid
+        )
+        XCTAssertEqual(routerSpecAgain.routerAccsHash, routerSpec.routerAccsHash)
+
         // Verify byte-for-byte cross-language Scoped Single-TX View Key (`audtx1...`) parity
         let expectedAudtx1 = "audtx1qyzqqqqqqqqqqqqqqqhkskgqqqqqqp5m3ptla2upsnakslmrgcvvqdw6csuacxht8d2e3g8sqqqqqqqpms05jzujyvssahylhel8gs9svw5k0rjk5v9usr6y9k4r42xdcar69ucttgkqu2jlgrvfwn23950n4yva7ffquftzf73hz8n9nkl7y66ffetz6v3sxgmz6vp3635nyx"
         let txViewKey = try audrenEncodeTxViewKey(

@@ -39,6 +39,7 @@ use audren_client::disclosure::{
 };
 use audren_client::ix::{
     compute_spend_ctx, compute_spend_ctx_with_expiry, encode_defi_rec_bundle, hash_defi_rec_bundle,
+    hash_router_spec, normalize_router_accounts_for_hash, AccountMeta,
 };
 use audren_client::pda;
 use audren_client::trees::{
@@ -1424,6 +1425,10 @@ pub fn audren_card_verify_tap(
 /// `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
 /// unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
 /// is a different message and must use a higher `leaf_idx`.
+///
+/// Take `router_ix_hash` / `router_accs_hash` from `audren_hash_router_spec` (authority = the
+/// card PDA) and build the transaction with the accounts it returns: the program hashes the
+/// router accounts with the writable flags it sees at run time.
 #[allow(clippy::too_many_arguments)]
 #[uniffi::export]
 pub fn audren_card_sign_swap(
@@ -2505,6 +2510,76 @@ pub fn audren_verify_mode3_presentation(
     Ok(match verdict {
         Ok(()) => FfiPermissionVerdict { ok: true, code: None },
         Err(r) => rejected(format!("{r:?}")),
+    })
+}
+
+// =============================================================================
+// Router Account Normalisation & Hashing (`0x05`, `0x0D`/`0x0E`, `0x12`)
+// =============================================================================
+
+/// One account of the routed (DEX / lending / custom program) instruction.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRouterAccount {
+    pub pubkey: String,
+    pub is_writable: bool,
+}
+
+/// The two hashes that bind a route, and the accounts as the program will see them.
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct FfiRouterSpec {
+    /// `SHA-256(router_ix_data)`.
+    pub router_ix_hash: Vec<u8>,
+    /// `SHA-256(keys || writable flags)` over `accounts`.
+    pub router_accs_hash: Vec<u8>,
+    /// The route's accounts, same order, with the writable flag the program sees at run time
+    /// and none of them a signer. Put exactly these into the transaction's router account list.
+    pub accounts: Vec<FfiRouterAccount>,
+}
+
+/// Hash a route for `audren_card_sign_swap` (`0x12`) or a DeFi escrow (`0x05`, `0x0D`/`0x0E`),
+/// over the account flags the program sees when the transaction runs.
+///
+/// Solana gives an account one writability for the whole transaction: writable in any position
+/// means writable in every position. An account a route lists several times with different flags,
+/// or one the rest of the transaction marks writable, is therefore writable in all its
+/// occurrences. A hash taken over the flags as an aggregator listed them does not match on chain
+/// and the swap or settlement is refused (`7125`).
+///
+/// - `router_ix_data`: the routed instruction's data.
+/// - `router_accounts`: its accounts, in order, with the flags the route gave.
+/// - `outer_writable`: every account the transaction marks writable outside the router list:
+///   the fee payer, the Audren instruction's own writable accounts (for `0x12`: the card PDA,
+///   the card token account, the destination token account, the source mint if passed writable)
+///   and the writable accounts of any other instruction in the same transaction.
+/// - `authority`: the CPI authority, hashed read-only in every occurrence: the card PDA
+///   (`FfiCardDerived.card_pda`) for `0x12`, the escrow authority (`audren_pda_escrow_auth`) for
+///   `0x05` / `0x0E`.
+#[uniffi::export]
+pub fn audren_hash_router_spec(
+    router_ix_data: Vec<u8>,
+    router_accounts: Vec<FfiRouterAccount>,
+    outer_writable: Vec<String>,
+    authority: String,
+) -> Result<FfiRouterSpec, AudrenFfiError> {
+    let authority = parse_addr(&authority, "authority")?;
+    let mut listed = Vec::with_capacity(router_accounts.len());
+    for a in &router_accounts {
+        let pubkey = parse_addr(&a.pubkey, "router_accounts.pubkey")?;
+        listed.push(AccountMeta { pubkey, is_signer: false, is_writable: a.is_writable });
+    }
+    let mut outer = Vec::with_capacity(outer_writable.len());
+    for k in &outer_writable {
+        outer.push(parse_addr(k, "outer_writable")?);
+    }
+    let normalized = normalize_router_accounts_for_hash(&listed, &outer, Some(&authority));
+    let (router_ix_hash, router_accs_hash) = hash_router_spec(&router_ix_data, &normalized);
+    Ok(FfiRouterSpec {
+        router_ix_hash: router_ix_hash.to_vec(),
+        router_accs_hash: router_accs_hash.to_vec(),
+        accounts: normalized
+            .iter()
+            .map(|a| FfiRouterAccount { pubkey: a.pubkey.to_string(), is_writable: a.is_writable })
+            .collect(),
     })
 }
 

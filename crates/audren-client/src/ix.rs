@@ -20,7 +20,7 @@ use audren_prover::{
     digest_to_bytes, sha256_slices, Digest, EphemeralDefiBundle, Kb,
 };
 use solana_address::Address;
-use solana_instruction::{AccountMeta, Instruction};
+pub use solana_instruction::{AccountMeta, Instruction};
 
 use crate::pda;
 
@@ -162,15 +162,82 @@ pub fn compute_spend_ctx_with_expiry(
     }
 }
 
-/// Compute `(router_ix_hash, router_accs_hash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
-pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> ([u8; 32], [u8; 32]) {
-    let ix_h = sha256_slices(&[router_ix_data]);
+/// Give every router account the writable flag the program sees at run time. Call it BEFORE
+/// hashing the accounts ([`hash_router_spec`], [`compute_defi_ctx`]) and pass the returned metas,
+/// unchanged, to the builder that performs the CPI ([`ix_exec_via_escrow_masp`],
+/// [`ix_settle_defi_escrow`], [`ix_card_swap`]).
+///
+/// Solana decides writability per account for the whole transaction: an account that is writable
+/// in ANY position is writable in every position. An account a route lists more than once
+/// (writable here, read-only there) is therefore writable in all its occurrences, and so is an
+/// account the surrounding transaction marks writable. The program hashes the flags it sees, so a
+/// hash taken over the flags as an aggregator listed them does not match on chain and the
+/// settlement is refused (`7125`), for a two-step ticket after the ticket is already open.
+///
+/// - `router_accs`: the route's accounts, in order.
+/// - `outer_writable`: every account the transaction marks writable outside the router list: the
+///   fee payer, the writable accounts of the Audren instruction itself (escrow token accounts,
+///   vault token accounts, a mint passed as writable, leaf and memo pages) and of any other
+///   instruction in the same transaction.
+/// - `demote_authority`: the CPI authority, which is hashed and passed read-only in every
+///   occurrence: the escrow authority PDA for `0x05` / `0x0E`, the card PDA for `0x12`.
+///
+/// `is_signer` is cleared on every account (the program signs for the authority). The function is
+/// idempotent.
+pub fn normalize_router_accounts_for_hash(
+    router_accs: &[AccountMeta],
+    outer_writable: &[Address],
+    demote_authority: Option<&Address>,
+) -> Vec<AccountMeta> {
+    let writable_somewhere: Vec<&Address> = router_accs.iter().filter(|a| a.is_writable).map(|a| &a.pubkey).collect();
+    router_accs
+        .iter()
+        .map(|a| AccountMeta {
+            pubkey: a.pubkey,
+            is_signer: false,
+            is_writable: demote_authority != Some(&a.pubkey)
+                && (writable_somewhere.contains(&&a.pubkey) || outer_writable.contains(&a.pubkey)),
+        })
+        .collect()
+}
+
+/// Concatenated keys and writable flags of a router account list, as the program hashes them: an
+/// account that is writable in any position of the list is writable in every position.
+fn router_keys_and_flags(router_accs: &[AccountMeta]) -> (Vec<u8>, Vec<u8>) {
     let mut keys = Vec::with_capacity(router_accs.len() * 32);
     let mut flags = Vec::with_capacity(router_accs.len());
     for a in router_accs {
         keys.extend_from_slice(a.pubkey.as_ref());
-        flags.push(u8::from(a.is_writable));
+        flags.push(u8::from(router_accs.iter().any(|b| b.is_writable && b.pubkey == a.pubkey)));
     }
+    (keys, flags)
+}
+
+/// Replace the `n` router metas at `accounts[at..at + n]` of a built instruction with their
+/// normalised form ([`normalize_router_accounts_for_hash`]), taking every other writable account
+/// of the instruction as the outer writable set. Metas that are already normalised are unchanged.
+fn normalize_router_metas_in_place(accounts: &mut [AccountMeta], at: usize, n: usize, authority: &Address) {
+    let outer: Vec<Address> = accounts
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !(at..at + n).contains(i) && a.is_writable)
+        .map(|(_, a)| a.pubkey)
+        .collect();
+    let normalized = normalize_router_accounts_for_hash(&accounts[at..at + n], &outer, Some(authority));
+    accounts[at..at + n].clone_from_slice(&normalized);
+}
+
+/// Compute `(router_ix_hash, router_accs_hash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
+///
+/// `router_accs` must be the output of [`normalize_router_accounts_for_hash`], and the same
+/// metas must be given to the builder that performs the CPI: the program hashes the flags it sees
+/// at run time and refuses a route whose hash differs (`7125`). A repeated account with mixed
+/// flags is hashed as writable in every position even without normalising; an account made
+/// writable by the rest of the transaction and the read-only CPI authority are only right after
+/// normalising.
+pub fn hash_router_spec(router_ix_data: &[u8], router_accs: &[AccountMeta]) -> ([u8; 32], [u8; 32]) {
+    let ix_h = sha256_slices(&[router_ix_data]);
+    let (keys, flags) = router_keys_and_flags(router_accs);
     let accs_h = sha256_slices(&[&keys, &flags]);
     (ix_h, accs_h)
 }
@@ -255,12 +322,7 @@ pub fn compute_defi_ctx_with_expiry(
     };
     let rec_hash = hash_defi_rec_bundle(rec_bundle);
     let r_ix_hash = sha256_slices(&[router_ix_data]);
-    let mut keys = Vec::with_capacity(router_accs.len() * 32);
-    let mut wflags = Vec::with_capacity(router_accs.len());
-    for a in router_accs {
-        keys.extend_from_slice(a.pubkey.as_ref());
-        wflags.push(u8::from(a.is_writable));
-    }
+    let (keys, wflags) = router_keys_and_flags(router_accs);
     let bound_k: &[u8] = bound_relayer.map(|a| a.as_ref()).unwrap_or(&zero32);
     let semantic_flags =
         flags & !(EXEC_FLAG_PROOF_IN_ACC | EXEC_FLAG_AUTO_CLOSE_PROOF | EXEC_FLAG_MEMO_PAGE2);
@@ -764,6 +826,12 @@ pub fn ix_spend_masp(p: &SpendMaspParams<'_>) -> Instruction {
 }
 
 /// Parameters for `0x05 ExecViaEscrowMasp` (`SUITE_1IN_UNION`).
+///
+/// `router_accs` is bound into the proof's `domain_ctx` ([`compute_defi_ctx`]) with the writable
+/// flags the program sees at run time. Compute the context over
+/// [`normalize_router_accounts_for_hash`]`(router_accs, outer_writable, Some(&escrow_auth))` and
+/// pass the same metas here; [`ix_exec_via_escrow_masp`] emits them in normalised form whatever
+/// flags were passed in.
 pub struct ExecViaEscrowParams<'a> {
     pub pid: &'a Address,
     pub payer: &'a Address,
@@ -880,6 +948,7 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
         AccountMeta::new_readonly(*p.dst_tok_prog, false),
         AccountMeta::new_readonly(*p.router_prog, false),
     ];
+    let router_at = accounts.len();
     accounts.extend_from_slice(p.router_accs);
     if p.use_checkpoint {
         accounts.push(AccountMeta::new_readonly(pda::checkpoint_ring_pda(p.pid, p.epoch).0, false));
@@ -904,6 +973,7 @@ pub fn ix_exec_via_escrow_masp(p: &ExecViaEscrowParams<'_>) -> Instruction {
     if let Some((pbuf, ac)) = p.proof_buf {
         accounts.push(if ac { AccountMeta::new(*pbuf, false) } else { AccountMeta::new_readonly(*pbuf, false) });
     }
+    normalize_router_metas_in_place(&mut accounts, router_at, p.router_accs.len(), &esc_auth);
     Instruction::new_with_bytes(*p.pid, &data, accounts)
 }
 
@@ -1086,6 +1156,12 @@ pub fn ix_init_spending_card(
 }
 
 /// Parameters for `0x0D OpenDefiEscrow` (`SUITE_1IN_UNION`).
+///
+/// `router_accs_hash` is stored in the ticket and checked by `0x0E` against the router accounts
+/// as the program sees them then. Take it with [`hash_router_spec`] over
+/// [`normalize_router_accounts_for_hash`]`(router_accs, outer_writable, Some(&escrow_auth))`,
+/// where `outer_writable` is the writable set of the settling transaction: a hash over the flags
+/// as an aggregator listed them leaves the ticket open and unsettleable until it expires.
 pub struct OpenDefiEscrowParams<'a> {
     pub pid: &'a Address,
     pub payer: &'a Address,
@@ -1212,6 +1288,13 @@ pub fn ix_open_defi_escrow(p: &OpenDefiEscrowParams<'_>) -> Instruction {
 }
 
 /// `0x0E SettleDefiEscrow` (TX 2 of 2-TX Heavy-DeFi Ticket — `mode=0` execute OR `mode=1` timeout refund!)
+///
+/// `execute_router` is `(router_prog, router_accs, router_ix_data)`. The program hashes the router
+/// accounts with the writable flags it sees and compares the result with the `router_accs_hash`
+/// stored when the ticket was opened; a difference is refused with `7125`. The builder therefore
+/// emits the router metas in normalised form ([`normalize_router_accounts_for_hash`] with this
+/// instruction's own writable accounts and the escrow authority read-only), whatever flags were
+/// passed in. The hash given to `0x0D` must have been taken over the same normalised accounts.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_settle_defi_escrow(
     pid: &Address,
@@ -1272,7 +1355,9 @@ pub fn ix_settle_defi_escrow(
             accounts.push(AccountMeta::new(pda::memo_page_pda(pid, epoch, mp2).0, false));
         }
         accounts.push(AccountMeta::new_readonly(*router_prog, false));
+        let router_at = accounts.len();
         accounts.extend_from_slice(router_accs);
+        normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), &esc_auth);
     } else {
         data.push(1); // mode = timeout refund
     }
@@ -1384,6 +1469,11 @@ pub fn ix_card_reclaim(
 }
 
 /// `0x12 CardSwap` (`926 + router_ix.len()` B) — 1-TX WOTS+ Spending Card -> DEX swap (`<= 64` router accounts)!
+///
+/// The card signature binds `router_accs_hash`. Take it with [`hash_router_spec`] over
+/// [`normalize_router_accounts_for_hash`]`(router_accs, outer_writable, Some(card_pda))`: the
+/// program hashes the flags it sees, with the card PDA read-only in every occurrence. The builder
+/// emits the router metas in that normalised form, whatever flags were passed in.
 #[allow(clippy::too_many_arguments)]
 pub fn ix_card_swap(
     pid: &Address,
@@ -1432,7 +1522,9 @@ pub fn ix_card_swap(
         AccountMeta::new_readonly(*dst_tok_prog, false),
         AccountMeta::new_readonly(*router_prog, false),
     ];
+    let router_at = accounts.len();
     accounts.extend_from_slice(router_accs);
+    normalize_router_metas_in_place(&mut accounts, router_at, router_accs.len(), card_pda);
     Instruction::new_with_bytes(*pid, &data, accounts)
 }
 
@@ -1715,6 +1807,162 @@ pub fn ix_pin_checkpoint(pid: &Address, epoch: u32) -> Instruction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(b: u8) -> Address {
+        Address::new_from_array([b; 32])
+    }
+
+    /// `sha256(keys || flags)` over the flags exactly as listed: what a caller that hashes an
+    /// aggregator's account list by hand computes.
+    fn hash_as_listed(accs: &[AccountMeta]) -> [u8; 32] {
+        let keys: Vec<u8> = accs.iter().flat_map(|a| a.pubkey.as_ref().to_vec()).collect();
+        let flags: Vec<u8> = accs.iter().map(|a| u8::from(a.is_writable)).collect();
+        sha256_slices(&[&keys, &flags])
+    }
+
+    #[test]
+    fn router_accounts_are_normalised_to_the_flags_the_program_sees() {
+        let (pool, vault, mint, authority, token_prog) = (key(1), key(2), key(3), key(4), key(5));
+        // One account listed four times: writable once, read-only three times.
+        let listed = vec![
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new(authority, true),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new_readonly(vault, false),
+            AccountMeta::new_readonly(mint, false),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new_readonly(authority, false),
+            AccountMeta::new_readonly(token_prog, false),
+        ];
+        let flags = |accs: &[AccountMeta]| accs.iter().map(|a| a.is_writable).collect::<Vec<_>>();
+
+        // Writable in any position of the list means writable in every position.
+        let n = normalize_router_accounts_for_hash(&listed, &[], None);
+        assert_eq!(flags(&n), [true, true, true, true, false, false, true, true, false]);
+        assert!(n.iter().all(|a| !a.is_signer), "the program signs for the authority");
+        assert_eq!(n.iter().map(|a| a.pubkey).collect::<Vec<_>>(), listed.iter().map(|a| a.pubkey).collect::<Vec<_>>());
+
+        // Accounts the rest of the transaction marks writable are writable here too.
+        let n = normalize_router_accounts_for_hash(&listed, &[mint, key(9)], None);
+        assert_eq!(flags(&n), [true, true, true, true, false, true, true, true, false]);
+
+        // The CPI authority is read-only in every occurrence, whatever the route or the
+        // transaction say about it.
+        let n = normalize_router_accounts_for_hash(&listed, &[mint, authority], Some(&authority));
+        assert_eq!(flags(&n), [true, true, false, true, false, true, true, false, false]);
+
+        // Idempotent.
+        assert_eq!(normalize_router_accounts_for_hash(&n, &[mint, authority], Some(&authority)), n);
+        assert_eq!(normalize_router_accounts_for_hash(&n, &[], Some(&authority)), n);
+    }
+
+    #[test]
+    fn router_hashes_treat_a_repeated_account_as_the_program_does() {
+        let (pool, vault) = (key(1), key(2));
+        let listed = vec![
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new_readonly(vault, false),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new_readonly(pool, false),
+        ];
+        let normalized = normalize_router_accounts_for_hash(&listed, &[], None);
+        let on_chain = hash_as_listed(&normalized);
+        assert_ne!(hash_as_listed(&listed), on_chain, "the flags as listed are not what the program hashes");
+        assert_eq!(hash_router_spec(b"route", &listed).1, on_chain);
+        assert_eq!(hash_router_spec(b"route", &normalized).1, on_chain);
+
+        let ctx = |accs: &[AccountMeta]| {
+            compute_defi_ctx(
+                &key(10), 0, 0, 0, u32::MAX, 1, 0, 1, &key(11), &key(12), &key(13), &key(14),
+                &[0u8; DEFI_REC_LEN], None, &key(15), b"route", accs, None, None,
+            )
+        };
+        assert_eq!(ctx(&listed), ctx(&normalized));
+        let mut other_flag = normalized.clone();
+        other_flag[2].is_writable = true;
+        assert_ne!(ctx(&other_flag), ctx(&normalized));
+        assert_ne!(hash_router_spec(b"route", &other_flag).1, on_chain);
+    }
+
+    #[test]
+    fn cpi_builders_emit_router_metas_in_normalised_form() {
+        let (pid, payer, nf1) = (key(20), key(21), [7u8; 32]);
+        let esc_auth = pda::escrow_auth_pda(&pid, 0, &nf1).0;
+        let (esc_src, esc_dst, src_mint, dst_mint, tok) = (key(30), key(31), key(32), key(33), key(34));
+        let (pool, router) = (key(40), key(41));
+        // The route marks the authority as a writable signer, repeats `pool` with mixed flags and
+        // lists the destination mint read-only although the instruction passes it writable.
+        let listed = vec![
+            AccountMeta::new(esc_auth, true),
+            AccountMeta::new(esc_src, false),
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(pool, false),
+            AccountMeta::new_readonly(dst_mint, false),
+            AccountMeta::new_readonly(tok, false),
+        ];
+        let asset = [Kb::ZERO; 2];
+        let settle = |accs: &[AccountMeta]| {
+            ix_settle_defi_escrow(
+                &pid, &payer, 0, &nf1, asset, &src_mint, false, &tok, &esc_src, &esc_dst,
+                asset, &dst_mint, true, &tok, 5, true, 0, None, Some((&router, accs, b"route")),
+            )
+        };
+        let ix = settle(&listed);
+        let emitted = &ix.accounts[ix.accounts.len() - listed.len()..];
+        let outer: Vec<Address> =
+            ix.accounts[..ix.accounts.len() - listed.len()].iter().filter(|a| a.is_writable).map(|a| a.pubkey).collect();
+        assert!(outer.contains(&dst_mint) && outer.contains(&esc_src) && !outer.contains(&esc_auth));
+        let normalized = normalize_router_accounts_for_hash(&listed, &outer, Some(&esc_auth));
+        assert_eq!(emitted, normalized.as_slice());
+        assert_eq!(
+            emitted.iter().map(|a| (a.is_signer, a.is_writable)).collect::<Vec<_>>(),
+            [(false, false), (false, true), (false, true), (false, true), (false, true), (false, false)]
+        );
+        // Metas that are already normalised pass through unchanged: the instruction is identical.
+        assert_eq!(settle(&normalized), ix);
+
+        // `0x05 ExecViaEscrowMasp`: the router metas sit in the middle of the account list.
+        let exec = |accs: &[AccountMeta]| {
+            ix_exec_via_escrow_masp(&ExecViaEscrowParams {
+                pid: &pid, payer: &payer, epoch: 0, suite_id: 0, target_seq: u32::MAX, use_checkpoint: false,
+                live_next_seq: 5, live_nf_count: 1, nf1, imt_wit1: &[], cm_chg: None, sb55: None,
+                swap_in_amount: 1, relayer_fee: 0, min_out: 1, refund_leftover: false,
+                src_asset_id: asset, src_mint: &src_mint, src_mint_writable: false, src_tok_prog: &tok,
+                escrow_src_ata: &esc_src, escrow_dst_ata: &esc_dst,
+                dst_asset_id: asset, dst_mint: &dst_mint, dst_mint_writable: true, dst_tok_prog: &tok,
+                router_prog: &router, router_accs: accs, router_ix_data: b"route",
+                rec_bundle: [0u8; DEFI_REC_LEN], fee_ata: None, memo_page1: 0, memo_page2: None,
+                proof_buf: None, proof_inline: &[], bound_relayer: None, valid_until_slot: None,
+            })
+        };
+        let ix = exec(&listed);
+        let at = ix.accounts.iter().position(|a| a.pubkey == router).unwrap() + 1;
+        assert_eq!(&ix.accounts[at..at + listed.len()], normalized.as_slice());
+        assert_eq!(exec(&normalized), ix);
+
+        // `0x12 CardSwap`: the card PDA is the authority; the instruction itself passes it writable.
+        let card_pda = key(50);
+        let card_route = vec![
+            AccountMeta::new(card_pda, true),
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(pool, false),
+        ];
+        let swap = |accs: &[AccountMeta]| {
+            ix_card_swap(
+                &pid, &payer, &card_pda, &key(51), &key(52), &src_mint, false, &tok, &dst_mint, &tok, &router, accs,
+                0, 0, 1, 1, 9, &[0u8; CARD_PROOF_LEN], b"route",
+            )
+        };
+        let ix = swap(&card_route);
+        let emitted = &ix.accounts[ix.accounts.len() - 3..];
+        assert_eq!(
+            emitted.iter().map(|a| (a.is_signer, a.is_writable)).collect::<Vec<_>>(),
+            [(false, false), (false, true), (false, true)]
+        );
+        assert_eq!(swap(emitted), ix);
+    }
 
     #[test]
     fn proof_chunk_planner_covers_the_proof_exactly_and_rejects_zero_chunk_size() {

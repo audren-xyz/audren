@@ -1451,3 +1451,47 @@ test("Third-party APIs and token metadata are untrusted: bounded bodies, bounded
     verified: true,
   });
 });
+
+test("Router account flags are hashed as the program sees them: writable anywhere means writable everywhere", async () => {
+  const { normalizeRouterAccountsForHash, hashRouterSpec, base58Encode, sha256Slices } = await import("../dist/index.js");
+  const key = (tag) => base58Encode(sha256Slices(new TextEncoder().encode(`router-acct-${tag}`)));
+  const [pool, auth, mint, other] = ["pool", "auth", "mint", "other"].map(key);
+  // An aggregator lists one account four times: writable once, read-only three times.
+  const listed = [
+    { pubkey: auth, isSigner: true, isWritable: false },
+    { pubkey: pool, isSigner: false, isWritable: false },
+    { pubkey: other, isSigner: false, isWritable: false },
+    { pubkey: pool, isSigner: false, isWritable: true },
+    { pubkey: pool, isSigner: false, isWritable: false },
+    { pubkey: mint, isSigner: false, isWritable: false },
+    { pubkey: pool, isSigner: false, isWritable: false },
+    { pubkey: auth, isSigner: false, isWritable: true },
+  ];
+  const normalized = normalizeRouterAccountsForHash(listed, { outerWritablePubkeys: new Set([mint]), demoteEscrowAuth: auth });
+  assert.deepEqual(
+    normalized.map((a) => [a.pubkey === pool ? "pool" : a.pubkey === auth ? "auth" : a.pubkey === mint ? "mint" : "other", a.isWritable, a.isSigner]),
+    [
+      ["auth", false, false],
+      ["pool", true, false],
+      ["other", false, false],
+      ["pool", true, false],
+      ["pool", true, false],
+      ["mint", true, false],
+      ["pool", true, false],
+      ["auth", false, false],
+    ],
+  );
+  // The hasher itself treats a repeated account as writable everywhere, so a route hashed exactly as an
+  // aggregator listed it (four occurrences: w, r, r, r) gives the hash the program computes.
+  const data = new Uint8Array([1, 2, 3]);
+  const repeated = [0, 1, 2, 3].map((i) => ({ pubkey: pool, isSigner: false, isWritable: i === 0 }));
+  const allWritable = repeated.map((a) => ({ ...a, isWritable: true }));
+  const allReadonly = repeated.map((a) => ({ ...a, isWritable: false }));
+  assert.deepEqual(hashRouterSpec(data, repeated).routerAccsHash, hashRouterSpec(data, allWritable).routerAccsHash);
+  assert.notDeepEqual(hashRouterSpec(data, repeated).routerAccsHash, hashRouterSpec(data, allReadonly).routerAccsHash);
+  // What only the caller knows (outer-writable accounts, the read-only authority) still needs the normaliser.
+  const asListed = listed.map((a) => ({ ...a, isSigner: false }));
+  assert.notDeepEqual(hashRouterSpec(data, normalized).routerAccsHash, hashRouterSpec(data, asListed).routerAccsHash);
+  // Normalising twice changes nothing.
+  assert.deepEqual(normalizeRouterAccountsForHash(normalized, { outerWritablePubkeys: new Set([mint]), demoteEscrowAuth: auth }), normalized);
+});

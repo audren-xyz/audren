@@ -864,7 +864,9 @@ if (withJupiterSwap || onlyJupiterSwap) {
     userAuthority: escAuth,
     apiKey: process.env.JUPITER_API_KEY,
   });
-  const normAccs = normalizeRouterAccountsForHash(route.remainingAccounts);
+  // `route.remainingAccounts` already carries run-time writable flags; normalising again is a no-op that
+  // keeps this script correct for any hand-built route too.
+  const normAccs = normalizeRouterAccountsForHash(route.remainingAccounts, { demoteEscrowAuth: escAuth });
   const { routerIxHash, routerAccsHash } = hashRouterSpec(route.routerIxData, normAccs);
   const swapSlot = BigInt(await rpc.getSlot("confirmed"));
   const swapExpiry = swapSlot + 240n;
@@ -961,7 +963,7 @@ if (withJupiterSwap || onlyJupiterSwap) {
     memoPage1: ledgerPreSettle.config.activeMemoPage,
     executeRouter: {
       routerProg: route.routerProgramId,
-      routerAccs: route.remainingAccounts,
+      routerAccs: normAccs,
       routerIxData: route.routerIxData,
     },
   });
@@ -970,13 +972,17 @@ if (withJupiterSwap || onlyJupiterSwap) {
   const aliceWsolCold = alice.recoverFromLedger(ledgerPostSettle).unspent.find(
     (n) => n.assetId[0] === wsolAssetId[0] && n.assetId[1] === wsolAssetId[1] && n.amount >= route.effectiveMinOut,
   );
-  const aliceWsolFvk = scanLedgerWithFvk(alice.exportFvk(), ledgerPostSettle).unspent.find(
-    (n) => n.assetId[0] === wsolAssetId[0] && n.assetId[1] === wsolAssetId[1] && n.amount >= route.effectiveMinOut,
-  );
+  // A viewing key cannot recompute the commitment of a swap output (that needs the spend key), so it
+  // reports the note as a hint with `commitmentAuthenticated: false` and does not count it as balance.
+  const isSwapOutput = (n) => n.assetId[0] === wsolAssetId[0] && n.assetId[1] === wsolAssetId[1] && n.amount >= route.effectiveMinOut;
+  const fvkScan = scanLedgerWithFvk(alice.exportFvk(), ledgerPostSettle);
+  const aliceWsolFvk = fvkScan.notes.find(isSwapOutput);
   assert.ok(aliceWsolCold, "Alice cold seed MUST recover her ephemeral DeFi WSOL swap output via gMA!");
-  assert.ok(aliceWsolFvk, "Alice watch-only FullViewingKey MUST recover her ephemeral DeFi WSOL swap output without spendSk!");
+  assert.ok(aliceWsolFvk, "Alice watch-only FullViewingKey MUST see her ephemeral DeFi WSOL swap output without spendSk!");
+  assert.equal(aliceWsolFvk.commitmentAuthenticated, false, "A watch-only swap output MUST be flagged as not commitment-authenticated");
+  assert.ok(!fvkScan.unspent.some(isSwapOutput), "A watch-only swap output MUST NOT be counted as spendable balance");
   record("6c. 0x0E SettleDefiEscrow (TX 2 — Live Mainnet Jupiter Swap USDC -> WSOL)", settleRes.sig, {
-    detail: `in=0.10 USDC, out=${aliceWsolCold.amount.toString()} WSOL lamports (verified via Cold Seed + Watch-Only FVK!)`,
+    detail: `in=0.10 USDC, out=${aliceWsolCold.amount.toString()} WSOL lamports (verified via Cold Seed; Watch-Only FVK sees it as an unauthenticated hint)`,
   });
   if (onlyJupiterSwap) {
     ledgerAfterDep = ledgerForSwap;

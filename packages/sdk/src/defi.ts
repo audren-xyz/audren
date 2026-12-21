@@ -850,11 +850,17 @@ export function discoverIntermediateEscrowAtas(params: {
 }
 
 /**
- * Propagate outer-transaction writable account flags onto `routerAccs` BEFORE hashing `router_accs_hash`
- * or `computeDefiCtx`/`computeTicketOpenCtx`. On Solana, if a mint (e.g. Token-2022 TransferFee harvest)
- * or escrow ATA is writable in the outer transaction, Solana runtime promotes every readonly occurrence
- * to `isWritable = true`. Pass `demoteEscrowAuth` (for `0x05`/`0x0E`) or `demoteCardPda` (for `0x12`)
- * so the CPI authority matches on-chain readonly-signer firewall checks.
+ * Gives every router account the writable flag the program will see at run time, BEFORE hashing
+ * `router_accs_hash` or `computeDefiCtx`/`computeTicketOpenCtx`.
+ *
+ * Solana decides writability per account for the whole transaction: an account that is writable in
+ * ANY position is writable in every position. So an account a route lists more than once (writable
+ * here, read-only there) and an account the outer instruction marks writable (a Token-2022 mint being
+ * harvested, an escrow token account) are writable in all their occurrences. A hash taken over the
+ * flags as the aggregator listed them would never match on chain, and the settlement would be refused.
+ *
+ * Pass `demoteEscrowAuth` (for `0x05`/`0x0E`) or `demoteCardPda` (for `0x12`): the CPI authority must
+ * stay read-only in every occurrence, as the on-chain firewall requires.
  */
 export function normalizeRouterAccountsForHash(
   routerAccs: readonly AccountMeta[],
@@ -864,6 +870,8 @@ export function normalizeRouterAccountsForHash(
     demoteEscrowAuth?: string;
   },
 ): AccountMeta[] {
+  const writableSomewhere = new Set<string>();
+  for (const a of routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
   return routerAccs.map((a) => {
     const forceReadonly =
       (opts?.demoteCardPda && a.pubkey === opts.demoteCardPda) ||
@@ -871,9 +879,7 @@ export function normalizeRouterAccountsForHash(
     return {
       pubkey: a.pubkey,
       isSigner: false,
-      isWritable: forceReadonly
-        ? false
-        : Boolean(a.isWritable || opts?.outerWritablePubkeys?.has(a.pubkey)),
+      isWritable: forceReadonly ? false : writableSomewhere.has(a.pubkey) || Boolean(opts?.outerWritablePubkeys?.has(a.pubkey)),
     };
   });
 }

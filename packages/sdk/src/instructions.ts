@@ -86,7 +86,16 @@ export function computeTimelockHash(epoch: number, subPayload: Uint8Array): Uint
   return sha256Slices(utf8("AUDR-TL|"), u32le(epoch), subPayload);
 }
 
-/** Compute `(routerIxHash, routerAccsHash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`. */
+/**
+ * Compute `(routerIxHash, routerAccsHash)` for `0x05`, `0x0D/0x0E`, and `0x12 CardSwap`.
+ *
+ * The program hashes each router account with the writable flag it has at run time, and Solana makes
+ * an account that is writable in any position writable in every position. A repeated account is
+ * therefore hashed as writable in all its occurrences here too. Flags that depend on the rest of the
+ * transaction (an account the outer instruction marks writable, the CPI authority that must stay
+ * read-only) cannot be known here: pass accounts through `normalizeRouterAccountsForHash` first, and
+ * put those same normalised accounts in the instruction.
+ */
 export function hashRouterSpec(
   routerIxData: Uint8Array,
   routerAccs: readonly AccountMeta[],
@@ -94,9 +103,11 @@ export function hashRouterSpec(
   const routerIxHash = sha256Slices(routerIxData);
   const keys = new Uint8Array(routerAccs.length * 32);
   const flags = new Uint8Array(routerAccs.length);
+  const writableSomewhere = new Set<string>();
+  for (const a of routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
   for (let i = 0; i < routerAccs.length; i++) {
     keys.set(pubkeyBytes(routerAccs[i].pubkey), i * 32);
-    flags[i] = routerAccs[i].isWritable ? 1 : 0;
+    flags[i] = writableSomewhere.has(routerAccs[i].pubkey) ? 1 : 0;
   }
   const routerAccsHash = sha256Slices(keys, flags);
   return { routerIxHash, routerAccsHash };
@@ -200,9 +211,12 @@ export function computeDefiCtx(params: {
   const rIxHash = sha256Slices(params.routerIxData);
   const keys = new Uint8Array(params.routerAccs.length * 32);
   const wflags = new Uint8Array(params.routerAccs.length);
+  // As in `hashRouterSpec`: an account writable in any position is writable in every position at run time.
+  const writableSomewhere = new Set<string>();
+  for (const a of params.routerAccs) if (a.isWritable) writableSomewhere.add(a.pubkey);
   for (let i = 0; i < params.routerAccs.length; i++) {
     keys.set(pubkeyBytes(params.routerAccs[i].pubkey), i * 32);
-    wflags[i] = params.routerAccs[i].isWritable ? 1 : 0;
+    wflags[i] = writableSomewhere.has(params.routerAccs[i].pubkey) ? 1 : 0;
   }
   const boundK = params.boundRelayer ? pubkeyBytes(params.boundRelayer) : ZERO32;
   const semanticFlags =

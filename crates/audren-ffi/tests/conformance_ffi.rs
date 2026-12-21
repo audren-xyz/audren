@@ -545,6 +545,38 @@ fn ffi_matches_canonical_test_vectors_byte_for_byte() {
         assert!(audren_gma_recover_wallet(seed_a.clone(), ledger_with(Some(FfiSnapshotFloors { epoch: 1, ..behind })), 4).is_ok());
     }
 
+    // Router spec hashing: a route that lists one account four times (writable once, read-only
+    // three times), marks the authority a writable account and lists a token account read-only
+    // that the transaction itself marks writable.
+    let addr = |b: u8| solana_address::Address::new_from_array([b; 32]).to_string();
+    let racc = |b: u8, is_writable: bool| FfiRouterAccount { pubkey: addr(b), is_writable };
+    let listed = vec![racc(1, true), racc(1, false), racc(9, true), racc(1, false), racc(2, false), racc(1, false), racc(3, false)];
+    let spec = audren_hash_router_spec(b"route".to_vec(), listed.clone(), vec![addr(2)], addr(9)).unwrap();
+    assert_eq!(
+        spec.accounts,
+        vec![racc(1, true), racc(1, true), racc(9, false), racc(1, true), racc(2, true), racc(1, true), racc(3, false)]
+    );
+    let keys: Vec<u8> = [1u8, 1, 9, 1, 2, 1, 3].iter().flat_map(|b| [*b; 32]).collect();
+    assert_eq!(spec.router_accs_hash, audren_prover::sha256_slices(&[&keys, &[1u8, 1, 0, 1, 1, 1, 0]]).to_vec());
+    assert_eq!(spec.router_ix_hash, audren_prover::sha256_slices(&[b"route"]).to_vec());
+    // Hashing the returned accounts again changes nothing; the flags as listed hash differently.
+    let again = audren_hash_router_spec(b"route".to_vec(), spec.accounts.clone(), vec![addr(2)], addr(9)).unwrap();
+    assert_eq!((again.router_accs_hash.clone(), again.accounts), (spec.router_accs_hash.clone(), spec.accounts.clone()));
+    assert_ne!(spec.router_accs_hash, audren_prover::sha256_slices(&[&keys, &[1u8, 0, 1, 0, 0, 0, 0]]).to_vec());
+    assert!(audren_hash_router_spec(vec![], listed, vec![], "not-an-address".into()).is_err());
+    // The same route the Swift and Kotlin suites hash, with the same expected bytes.
+    let (wsol, system, pid_s) = ("So11111111111111111111111111111111111111112", "11111111111111111111111111111111", v["program_id"].as_str().unwrap());
+    let named = |k: &str, is_writable: bool| FfiRouterAccount { pubkey: k.to_string(), is_writable };
+    let shared = audren_hash_router_spec(
+        b"route".to_vec(),
+        vec![named(wsol, true), named(wsol, false), named(pid_s, true), named(wsol, false), named(wsol, false), named(system, false)],
+        vec![system.to_string()],
+        pid_s.to_string(),
+    )
+    .unwrap();
+    assert_eq!(hex_enc(&shared.router_accs_hash), "b87a455e99777f40e6bf1b2f2515b324a6c2d3c0f35bb7e66d5136b354c3152e");
+    assert_eq!(hex_enc(&shared.router_ix_hash), "8a84e406c08ac9594f47222406598f7598e15c55f8044b04813e28c9dee70976");
+
     // Mobile portfolio recovery exports: fast card matcher + fast cold reclaim + local DeFi ticket matching
     let card_reclaim_dest = v["spending_card"]["reclaim_dest"].as_str().unwrap().to_string();
     let card_cder = audren_card_derive(

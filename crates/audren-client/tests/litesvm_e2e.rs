@@ -21,7 +21,7 @@ use audren_client::ix::{
     ix_init_compact_memo_page, ix_init_leaf_page, ix_init_masp_epoch, ix_init_spending_card,
     ix_open_defi_escrow, ix_pin_checkpoint, ix_register_asset_vault, ix_register_stealth_dir,
     ix_settle_defi_escrow, ix_spend_masp, ix_start_resumable_spend, ix_write_proof_chunk,
-    plan_proof_chunks, ExecViaEscrowParams, FinishResumableSpendParams, OpenDefiEscrowParams,
+    normalize_router_accounts_for_hash, plan_proof_chunks, ExecViaEscrowParams, FinishResumableSpendParams, OpenDefiEscrowParams,
     SpendMaspParams, StartResumableSpendParams,
 };
 use audren_client::pda;
@@ -3416,12 +3416,31 @@ impl SweepEnv {
 
     /// `0x0D OpenDefiEscrow` over the whole note `note_idx` (refund-leftover ticket).
     fn open_ticket(&mut self, note_idx: usize, defi_nonce: u8, esc_tag: u8, expiry: u64, proof_nonce: u64) -> SweepTicket {
+        let nf = self.nullifier(note_idx);
+        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, esc_tag);
+        let accs_hash = hash_router_spec(&Self::router_ix(self.notes[note_idx].1), &router_accs).1;
+        self.open_ticket_on(note_idx, defi_nonce, expiry, proof_nonce, esc_src, esc_dst, router_accs, accs_hash)
+    }
+
+    /// `0x0D OpenDefiEscrow` for a given router account list and the `router_accs_hash` to store
+    /// in the ticket.
+    #[allow(clippy::too_many_arguments)]
+    fn open_ticket_on(
+        &mut self,
+        note_idx: usize,
+        defi_nonce: u8,
+        expiry: u64,
+        proof_nonce: u64,
+        esc_src: Address,
+        esc_dst: Address,
+        router_accs: Vec<AccountMeta>,
+        accs_hash: [u8; 32],
+    ) -> SweepTicket {
         let amount = self.notes[note_idx].1;
         let bundle = self.holder.derive_defi_ephemeral([defi_nonce; 12]).unwrap();
         let rec = encode_defi_rec_bundle(&bundle);
         let nf = self.nullifier(note_idx);
-        let (esc_src, esc_dst, router_accs) = self.escrow_for(&nf, esc_tag);
-        let (ix_hash, accs_hash) = hash_router_spec(&Self::router_ix(amount), &router_accs);
+        let ix_hash = hash_router_spec(&Self::router_ix(amount), &router_accs).0;
         let flags = TKT_FLAG_PROOF_IN_ACC | TKT_FLAG_AUTO_CLOSE_PROOF | TKT_FLAG_REFUND_LEFTOVER;
         let ctx = compute_ticket_open_ctx(
             &self.pid, self.epoch, SUITE_1IN_UNION, flags, router_accs.len() as u8, u32::MAX,
@@ -3718,4 +3737,71 @@ fn litesvm_sweep_into_a_guarded_vault_pays_down_the_window_and_is_counted_past_t
     env.assert_tvl_matches_custody("end");
 
     println!("[T16] sweep into a governed vault: 0x0E execute (+7 USDC swept, win_out 30 -> 23) = {sweep_cu} CU | 17 USDC exit to the cap = {exit_cu} CU | 71 USDC sweep past vault_tvl_cap accepted, deposits still 7145");
+}
+
+/// T17: a route that lists one account several times with different writable flags.
+///
+/// Solana gives an account one writability for the whole transaction, so the program sees every
+/// occurrence of the repeated account as writable and hashes it that way.
+/// (1) A ticket whose `router_accs_hash` was taken over the flags as the route lists them opens
+///     and can then never be executed: `0x0E` is refused with `7125`.
+/// (2) A ticket whose hash was taken over the normalised accounts settles, with the settle
+///     instruction built from the very same list the route gave.
+#[test]
+fn litesvm_route_repeating_an_account_with_mixed_flags_settles_only_when_hashed_as_the_program_sees_it() {
+    let mut env = SweepEnv::new(UsdcVaultPolicy::default());
+    const NOTE: u64 = 30_000_000;
+    env.deposit_usdc(NOTE, 1).unwrap();
+    env.deposit_usdc(NOTE, 2).unwrap();
+    let router_ix = SweepEnv::router_ix(NOTE);
+    // The mock DEX's ten accounts, then its input vault three more times as read-only: that vault
+    // is listed writable once (position 2) and read-only three times.
+    let route = |env: &mut SweepEnv, note_idx: usize, esc_tag: u8| {
+        let nf = env.nullifier(note_idx);
+        let (esc_src, esc_dst, mut accs) = env.escrow_for(&nf, esc_tag);
+        accs.extend(std::iter::repeat_n(AccountMeta::new_readonly(env.dex_usdc_vault, false), 3));
+        (esc_src, esc_dst, accs)
+    };
+    let hash_as_listed = |accs: &[AccountMeta]| {
+        let keys: Vec<u8> = accs.iter().flat_map(|a| a.pubkey.as_ref().to_vec()).collect();
+        let flags: Vec<u8> = accs.iter().map(|a| u8::from(a.is_writable)).collect();
+        sha256_slices(&[&keys, &flags])
+    };
+    let expiry = env.cur_slot + 50;
+
+    // ---- (1) Hash over the flags as listed. ----
+    let (esc_src, esc_dst, listed) = route(&mut env, 0, 0x30);
+    assert_eq!(listed.iter().filter(|a| a.pubkey == env.dex_usdc_vault).map(|a| a.is_writable).collect::<Vec<_>>(), [true, false, false, false]);
+    let stuck = env.open_ticket_on(0, 0x71, expiry, 7_001, esc_src, esc_dst, listed.clone(), hash_as_listed(&listed));
+    assert_eq!(read_token_amount(&env.svm, &stuck.esc_src), NOTE, "the ticket is open and funded");
+    let seq_before = env.next_seq();
+    let settle = env.settle_ix(&stuck, 0, true);
+    assert_custom_err(env.send(vec![settle]), 7125, "router_accs_hash over the flags as listed never matches on chain");
+    assert_eq!(read_token_amount(&env.svm, &stuck.esc_src), NOTE, "nothing moved");
+    assert_eq!(env.next_seq(), seq_before);
+
+    // ---- (2) Hash over the normalised accounts. ----
+    let (esc_src, esc_dst, listed) = route(&mut env, 1, 0x40);
+    let esc_auth = pda::escrow_auth_pda(&env.pid, env.epoch, &env.nullifier(1)).0;
+    let normalized = normalize_router_accounts_for_hash(&listed, &[], Some(&esc_auth));
+    assert!(normalized.iter().filter(|a| a.pubkey == env.dex_usdc_vault).all(|a| a.is_writable));
+    assert!(normalized.iter().filter(|a| a.pubkey == esc_auth).all(|a| !a.is_writable));
+    let accs_hash = hash_router_spec(&router_ix, &normalized).1;
+    assert_eq!(accs_hash, hash_as_listed(&normalized));
+    assert_ne!(accs_hash, hash_as_listed(&listed));
+    // The hasher itself treats a repeated account the way the program does.
+    assert_eq!(hash_router_spec(&router_ix, &listed).1, accs_hash);
+    let ticket = env.open_ticket_on(1, 0x72, expiry, 7_002, esc_src, esc_dst, listed, accs_hash);
+    let t22_before = env.t22().tracked_tvl;
+    let seq_before = env.next_seq();
+    // `ticket.router_accs` is the list exactly as the route gave it; the builder emits it normalised.
+    let settle = env.settle_ix(&ticket, 1, true);
+    let settle_cu = env.send(vec![settle]).expect("0x0E execute over a route that repeats an account with mixed flags");
+    let out_net = SweepEnv::t22_fee(SweepEnv::t22_fee(SweepEnv::OUT_GROSS));
+    assert_eq!(env.next_seq(), seq_before + 1, "the swap output note was appended");
+    assert_eq!(env.t22().tracked_tvl - t22_before, out_net);
+    assert_eq!(token_amount_or_zero(&env.svm, &ticket.esc_src), 0);
+    assert_eq!(env.t22().tracked_tvl, read_token_amount(&env.svm, &env.t22_vault_ata));
+
+    println!("[T17] route repeating one account (w, r, r, r): hash over listed flags -> 7125 at 0x0E | hash over normalised accounts -> settled in {settle_cu} CU");
 }

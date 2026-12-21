@@ -3376,6 +3376,144 @@ public func FfiConverterTypeFfiRecoveredNote_lower(_ value: FfiRecoveredNote) ->
 
 
 /**
+ * One account of the routed (DEX / lending / custom program) instruction.
+ */
+public struct FfiRouterAccount: Equatable, Hashable {
+    public var pubkey: String
+    public var isWritable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(pubkey: String, isWritable: Bool) {
+        self.pubkey = pubkey
+        self.isWritable = isWritable
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiRouterAccount: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiRouterAccount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRouterAccount {
+        return
+            try FfiRouterAccount(
+                pubkey: FfiConverterString.read(from: &buf), 
+                isWritable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiRouterAccount, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.pubkey, into: &buf)
+        FfiConverterBool.write(value.isWritable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRouterAccount_lift(_ buf: RustBuffer) throws -> FfiRouterAccount {
+    return try FfiConverterTypeFfiRouterAccount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRouterAccount_lower(_ value: FfiRouterAccount) -> RustBuffer {
+    return FfiConverterTypeFfiRouterAccount.lower(value)
+}
+
+
+/**
+ * The two hashes that bind a route, and the accounts as the program will see them.
+ */
+public struct FfiRouterSpec: Equatable, Hashable {
+    /**
+     * `SHA-256(router_ix_data)`.
+     */
+    public var routerIxHash: Data
+    /**
+     * `SHA-256(keys || writable flags)` over `accounts`.
+     */
+    public var routerAccsHash: Data
+    /**
+     * The route's accounts, same order, with the writable flag the program sees at run time
+     * and none of them a signer. Put exactly these into the transaction's router account list.
+     */
+    public var accounts: [FfiRouterAccount]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * `SHA-256(router_ix_data)`.
+         */routerIxHash: Data, 
+        /**
+         * `SHA-256(keys || writable flags)` over `accounts`.
+         */routerAccsHash: Data, 
+        /**
+         * The route's accounts, same order, with the writable flag the program sees at run time
+         * and none of them a signer. Put exactly these into the transaction's router account list.
+         */accounts: [FfiRouterAccount]) {
+        self.routerIxHash = routerIxHash
+        self.routerAccsHash = routerAccsHash
+        self.accounts = accounts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiRouterSpec: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiRouterSpec: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiRouterSpec {
+        return
+            try FfiRouterSpec(
+                routerIxHash: FfiConverterData.read(from: &buf), 
+                routerAccsHash: FfiConverterData.read(from: &buf), 
+                accounts: FfiConverterSequenceTypeFfiRouterAccount.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiRouterSpec, into buf: inout [UInt8]) {
+        FfiConverterData.write(value.routerIxHash, into: &buf)
+        FfiConverterData.write(value.routerAccsHash, into: &buf)
+        FfiConverterSequenceTypeFfiRouterAccount.write(value.accounts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRouterSpec_lift(_ buf: RustBuffer) throws -> FfiRouterSpec {
+    return try FfiConverterTypeFfiRouterSpec.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiRouterSpec_lower(_ value: FfiRouterSpec) -> RustBuffer {
+    return FfiConverterTypeFfiRouterSpec.lower(value)
+}
+
+
+/**
  * Outcome of `audren_check_selective_disclosure_bundle_preimages`. `consistent == true` means
  * the bundle is well-formed and self-consistent; it says nothing about the chain and must not
  * be shown as a verified payment.
@@ -4693,6 +4831,31 @@ fileprivate struct FfiConverterSequenceUInt64: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
+    typealias SwiftType = [String]
+
+    public static func write(_ value: [String], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterString.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [String] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [String]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceData: FfiConverterRustBuffer {
     typealias SwiftType = [Data]
 
@@ -4893,6 +5056,31 @@ fileprivate struct FfiConverterSequenceTypeFfiRecoveredNote: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiRouterAccount: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiRouterAccount]
+
+    public static func write(_ value: [FfiRouterAccount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiRouterAccount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiRouterAccount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiRouterAccount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiRouterAccount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceOptionData: FfiConverterRustBuffer {
     typealias SwiftType = [Data?]
 
@@ -4965,6 +5153,10 @@ public func audrenCardSignReclaim(programId: String, masterSeed: Data, cardNonce
  * `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
  * unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
  * is a different message and must use a higher `leaf_idx`.
+ *
+ * Take `router_ix_hash` / `router_accs_hash` from `audren_hash_router_spec` (authority = the
+ * card PDA) and build the transaction with the accounts it returns: the program hashes the
+ * router accounts with the writable flags it sees at run time.
  */
 public func audrenCardSignSwap(programId: String, masterSeed: Data, cardNonce: UInt64, assetKind: UInt8, mintBytes: Data, reclaimDest: String, inactivitySlots: UInt64, persistedNextTap: UInt16, leafIdx: UInt16, dstAta: String, routerProg: String, boundPayer: String?, maxIn: UInt64, minOut: UInt64, flags: UInt8, expirySlot: UInt64, routerIxHash: Data, routerAccsHash: Data)throws  -> Data  {
     return try  FfiConverterData.lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
@@ -5417,6 +5609,37 @@ public func audrenHashPk(spendSk: Data, nk: Data)throws  -> Data  {
     uniffi_audren_ffi_fn_func_audren_hash_pk(
         FfiConverterData.lower(spendSk),
         FfiConverterData.lower(nk),uniffiCallStatus
+    )
+})
+}
+/**
+ * Hash a route for `audren_card_sign_swap` (`0x12`) or a DeFi escrow (`0x05`, `0x0D`/`0x0E`),
+ * over the account flags the program sees when the transaction runs.
+ *
+ * Solana gives an account one writability for the whole transaction: writable in any position
+ * means writable in every position. An account a route lists several times with different flags,
+ * or one the rest of the transaction marks writable, is therefore writable in all its
+ * occurrences. A hash taken over the flags as an aggregator listed them does not match on chain
+ * and the swap or settlement is refused (`7125`).
+ *
+ * - `router_ix_data`: the routed instruction's data.
+ * - `router_accounts`: its accounts, in order, with the flags the route gave.
+ * - `outer_writable`: every account the transaction marks writable outside the router list:
+ * the fee payer, the Audren instruction's own writable accounts (for `0x12`: the card PDA,
+ * the card token account, the destination token account, the source mint if passed writable)
+ * and the writable accounts of any other instruction in the same transaction.
+ * - `authority`: the CPI authority, hashed read-only in every occurrence: the card PDA
+ * (`FfiCardDerived.card_pda`) for `0x12`, the escrow authority (`audren_pda_escrow_auth`) for
+ * `0x05` / `0x0E`.
+ */
+public func audrenHashRouterSpec(routerIxData: Data, routerAccounts: [FfiRouterAccount], outerWritable: [String], authority: String)throws  -> FfiRouterSpec  {
+    return try  FfiConverterTypeFfiRouterSpec_lift(try rustCallWithError(FfiConverterTypeAudrenFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_audren_ffi_fn_func_audren_hash_router_spec(
+        FfiConverterData.lower(routerIxData),
+        FfiConverterSequenceTypeFfiRouterAccount.lower(routerAccounts),
+        FfiConverterSequenceString.lower(outerWritable),
+        FfiConverterString.lower(authority),uniffiCallStatus
     )
 })
 }
@@ -6099,7 +6322,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() != 57422) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 20) {
+    if (uniffi_audren_ffi_checksum_func_audren_card_sign_swap() != 8651) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_card_sign_tap() != 42718) {
@@ -6190,6 +6413,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_hash_pk() != 43429) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_audren_ffi_checksum_func_audren_hash_router_spec() != 29437) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_audren_ffi_checksum_func_audren_match_card_account() != 13313) {

@@ -533,6 +533,11 @@ RustBuffer uniffi_audren_ffi_fn_func_audren_hash_nullifier(RustBuffer nk, RustBu
 RustBuffer uniffi_audren_ffi_fn_func_audren_hash_pk(RustBuffer spend_sk, RustBuffer nk, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_ROUTER_SPEC
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_HASH_ROUTER_SPEC
+RustBuffer uniffi_audren_ffi_fn_func_audren_hash_router_spec(RustBuffer router_ix_data, RustBuffer router_accounts, RustBuffer outer_writable, RustBuffer authority, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_MATCH_CARD_ACCOUNT
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_FN_FUNC_AUDREN_MATCH_CARD_ACCOUNT
 RustBuffer uniffi_audren_ffi_fn_func_audren_match_card_account(RustBuffer master_seed, RustBuffer card_account_data, RustBuffer cluster, uint64_t max_nonce, RustBuffer nonce_offsets, RustCallStatus *_Nonnull out_status
@@ -1185,6 +1190,12 @@ uint16_t uniffi_audren_ffi_checksum_func_audren_hash_nullifier(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_HASH_PK
 #define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_HASH_PK
 uint16_t uniffi_audren_ffi_checksum_func_audren_hash_pk(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_HASH_ROUTER_SPEC
+#define UNIFFI_FFIDEF_UNIFFI_AUDREN_FFI_CHECKSUM_FUNC_AUDREN_HASH_ROUTER_SPEC
+uint16_t uniffi_audren_ffi_checksum_func_audren_hash_router_spec(void
     
 );
 #endif

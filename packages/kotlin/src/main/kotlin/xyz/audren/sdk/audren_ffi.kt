@@ -742,6 +742,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_hash_pk(
     ): Int
+    external fun uniffi_audren_ffi_checksum_func_audren_hash_router_spec(
+    ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_match_card_account(
     ): Int
     external fun uniffi_audren_ffi_checksum_func_audren_match_defi_tickets(
@@ -949,6 +951,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_hash_pk(`spendSk`: RustBuffer.ByValue,`nk`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
+    external fun uniffi_audren_ffi_fn_func_audren_hash_router_spec(`routerIxData`: RustBuffer.ByValue,`routerAccounts`: RustBuffer.ByValue,`outerWritable`: RustBuffer.ByValue,`authority`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_match_card_account(`masterSeed`: RustBuffer.ByValue,`cardAccountData`: RustBuffer.ByValue,`cluster`: RustBuffer.ByValue,`maxNonce`: Long,`nonceOffsets`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_audren_ffi_fn_func_audren_match_defi_tickets(`programId`: RustBuffer.ByValue,`epoch`: Int,`ticketAccounts`: RustBuffer.ByValue,`ownNullifiers`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
@@ -1153,7 +1157,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_reclaim() and 0xFFFF) != 57422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_swap() and 0xFFFF) != 20) {
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_swap() and 0xFFFF) != 8651) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_card_sign_tap() and 0xFFFF) != 42718) {
@@ -1244,6 +1248,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_hash_pk() and 0xFFFF) != 43429) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_audren_ffi_checksum_func_audren_hash_router_spec() and 0xFFFF) != 29437) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_audren_ffi_checksum_func_audren_match_card_account() and 0xFFFF) != 13313) {
@@ -3823,6 +3830,103 @@ public object FfiConverterTypeFfiRecoveredNote: FfiConverterRustBuffer<FfiRecove
 
 
 /**
+ * One account of the routed (DEX / lending / custom program) instruction.
+ */
+data class FfiRouterAccount (
+    var `pubkey`: kotlin.String
+    , 
+    var `isWritable`: kotlin.Boolean
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRouterAccount: FfiConverterRustBuffer<FfiRouterAccount> {
+    override fun read(buf: ByteBuffer): FfiRouterAccount {
+        return FfiRouterAccount(
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRouterAccount) = (
+            FfiConverterString.allocationSize(value.`pubkey`) +
+            FfiConverterBoolean.allocationSize(value.`isWritable`)
+    )
+
+    override fun write(value: FfiRouterAccount, buf: ByteBuffer) {
+            FfiConverterString.write(value.`pubkey`, buf)
+            FfiConverterBoolean.write(value.`isWritable`, buf)
+    }
+}
+
+
+
+/**
+ * The two hashes that bind a route, and the accounts as the program will see them.
+ */
+data class FfiRouterSpec (
+    /**
+     * `SHA-256(router_ix_data)`.
+     */
+    var `routerIxHash`: kotlin.ByteArray
+    , 
+    /**
+     * `SHA-256(keys || writable flags)` over `accounts`.
+     */
+    var `routerAccsHash`: kotlin.ByteArray
+    , 
+    /**
+     * The route's accounts, same order, with the writable flag the program sees at run time
+     * and none of them a signer. Put exactly these into the transaction's router account list.
+     */
+    var `accounts`: List<FfiRouterAccount>
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiRouterSpec: FfiConverterRustBuffer<FfiRouterSpec> {
+    override fun read(buf: ByteBuffer): FfiRouterSpec {
+        return FfiRouterSpec(
+            FfiConverterByteArray.read(buf),
+            FfiConverterByteArray.read(buf),
+            FfiConverterSequenceTypeFfiRouterAccount.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiRouterSpec) = (
+            FfiConverterByteArray.allocationSize(value.`routerIxHash`) +
+            FfiConverterByteArray.allocationSize(value.`routerAccsHash`) +
+            FfiConverterSequenceTypeFfiRouterAccount.allocationSize(value.`accounts`)
+    )
+
+    override fun write(value: FfiRouterSpec, buf: ByteBuffer) {
+            FfiConverterByteArray.write(value.`routerIxHash`, buf)
+            FfiConverterByteArray.write(value.`routerAccsHash`, buf)
+            FfiConverterSequenceTypeFfiRouterAccount.write(value.`accounts`, buf)
+    }
+}
+
+
+
+/**
  * Outcome of `audren_check_selective_disclosure_bundle_preimages`. `consistent == true` means
  * the bundle is well-formed and self-consistent; it says nothing about the chain and must not
  * be shown as a verified payment.
@@ -5052,6 +5156,34 @@ public object FfiConverterSequenceULong: FfiConverterRustBuffer<List<kotlin.ULon
 /**
  * @suppress
  */
+public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
+    override fun read(buf: ByteBuffer): List<kotlin.String> {
+        val len = buf.getInt()
+        return List<kotlin.String>(len) {
+            FfiConverterString.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<kotlin.String>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterString.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<kotlin.String>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray>> {
     override fun read(buf: ByteBuffer): List<kotlin.ByteArray> {
         val len = buf.getInt()
@@ -5276,6 +5408,34 @@ public object FfiConverterSequenceTypeFfiRecoveredNote: FfiConverterRustBuffer<L
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeFfiRouterAccount: FfiConverterRustBuffer<List<FfiRouterAccount>> {
+    override fun read(buf: ByteBuffer): List<FfiRouterAccount> {
+        val len = buf.getInt()
+        return List<FfiRouterAccount>(len) {
+            FfiConverterTypeFfiRouterAccount.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiRouterAccount>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiRouterAccount.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiRouterAccount>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiRouterAccount.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List<kotlin.ByteArray?>> {
     override fun read(buf: ByteBuffer): List<kotlin.ByteArray?> {
         val len = buf.getInt()
@@ -5360,6 +5520,10 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
          * `persisted_next_tap` floor and deterministic-retry behaviour of `audren_card_sign_tap` apply
          * unchanged; any change to destination, router, payer, amounts, flags, expiry or router hashes
          * is a different message and must use a higher `leaf_idx`.
+         *
+         * Take `router_ix_hash` / `router_accs_hash` from `audren_hash_router_spec` (authority = the
+         * card PDA) and build the transaction with the accounts it returns: the program hashes the
+         * router accounts with the writable flags it sees at run time.
          */
     @Throws(AudrenFfiException::class) fun `audrenCardSignSwap`(`programId`: kotlin.String, `masterSeed`: kotlin.ByteArray, `cardNonce`: kotlin.ULong, `assetKind`: kotlin.UByte, `mintBytes`: kotlin.ByteArray, `reclaimDest`: kotlin.String, `inactivitySlots`: kotlin.ULong, `persistedNextTap`: kotlin.UShort, `leafIdx`: kotlin.UShort, `dstAta`: kotlin.String, `routerProg`: kotlin.String, `boundPayer`: kotlin.String?, `maxIn`: kotlin.ULong, `minOut`: kotlin.ULong, `flags`: kotlin.UByte, `expirySlot`: kotlin.ULong, `routerIxHash`: kotlin.ByteArray, `routerAccsHash`: kotlin.ByteArray): kotlin.ByteArray {
             return FfiConverterByteArray.lift(
@@ -5934,6 +6098,41 @@ public object FfiConverterSequenceOptionalByteArray: FfiConverterRustBuffer<List
         
         FfiConverterByteArray.lower(`spendSk`),
         FfiConverterByteArray.lower(`nk`),_status)
+}
+    )
+    }
+    
+
+        /**
+         * Hash a route for `audren_card_sign_swap` (`0x12`) or a DeFi escrow (`0x05`, `0x0D`/`0x0E`),
+         * over the account flags the program sees when the transaction runs.
+         *
+         * Solana gives an account one writability for the whole transaction: writable in any position
+         * means writable in every position. An account a route lists several times with different flags,
+         * or one the rest of the transaction marks writable, is therefore writable in all its
+         * occurrences. A hash taken over the flags as an aggregator listed them does not match on chain
+         * and the swap or settlement is refused (`7125`).
+         *
+         * - `router_ix_data`: the routed instruction's data.
+         * - `router_accounts`: its accounts, in order, with the flags the route gave.
+         * - `outer_writable`: every account the transaction marks writable outside the router list:
+         * the fee payer, the Audren instruction's own writable accounts (for `0x12`: the card PDA,
+         * the card token account, the destination token account, the source mint if passed writable)
+         * and the writable accounts of any other instruction in the same transaction.
+         * - `authority`: the CPI authority, hashed read-only in every occurrence: the card PDA
+         * (`FfiCardDerived.card_pda`) for `0x12`, the escrow authority (`audren_pda_escrow_auth`) for
+         * `0x05` / `0x0E`.
+         */
+    @Throws(AudrenFfiException::class) fun `audrenHashRouterSpec`(`routerIxData`: kotlin.ByteArray, `routerAccounts`: List<FfiRouterAccount>, `outerWritable`: List<kotlin.String>, `authority`: kotlin.String): FfiRouterSpec {
+            return FfiConverterTypeFfiRouterSpec.lift(
+    uniffiRustCallWithError(AudrenFfiException) { _status ->
+    UniffiLib.uniffi_audren_ffi_fn_func_audren_hash_router_spec(
+    
+        
+        FfiConverterByteArray.lower(`routerIxData`),
+        FfiConverterSequenceTypeFfiRouterAccount.lower(`routerAccounts`),
+        FfiConverterSequenceString.lower(`outerWritable`),
+        FfiConverterString.lower(`authority`),_status)
 }
     )
     }
