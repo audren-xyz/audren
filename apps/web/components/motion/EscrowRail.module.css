@@ -186,12 +186,12 @@
 
 .chip {
   position: absolute;
+  inset: 0 auto auto 0;
   z-index: 2;
   transform: translate(-50%, -50%);
   max-width: 128px;
   transition:
-    left 1s cubic-bezier(0.65, 0, 0.35, 1),
-    top 1s cubic-bezier(0.65, 0, 0.35, 1),
+    translate 1s cubic-bezier(0.65, 0, 0.35, 1),
     background 0.35s ease,
     border-color 0.35s ease,
     color 0.35s ease;
@@ -224,7 +224,7 @@
   max-width: 760px;
 }
 
-@container escrowrail (max-width: 560px) {
+@container escrowrail (max-width: 616px) {
   .stage {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(4, auto);

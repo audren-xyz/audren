@@ -4,7 +4,7 @@ import type React from "react";
 import { KeyRound, Lock } from "lucide-react";
 import m from "./motion.module.css";
 import s from "./PoolScene.module.css";
-import { dockStyle, useDocks, usePhase } from "./useDocks";
+import { dockTranslate, useDocks, usePhase } from "./useDocks";
 
 export type PoolCaseId = "pay" | "card" | "swap" | "withdraw" | "receipt";
 
@@ -211,7 +211,7 @@ const SCENES: Record<PoolCaseId, readonly [StepDef, StepDef, StepDef]> = {
       ],
       device: { note: "Note spent", detail: "Full exit (0 change)" },
       outA: { title: "Optional Gateway", body: "Fee settled", tone: "public" },
-      outB: { title: "Fresh wallet", body: "Receiving…", settled: "Net payout received", tone: "public" },
+      outB: { title: "Fresh wallet", body: "Receiving…", settled: "SOL received", tone: "public" },
     },
   ],
   receipt: [
@@ -342,8 +342,12 @@ export function PoolScene({
             const at = phase >= 1 ? p.to : p.from;
             const label = settled && p.settle ? p.settle.label : p.label;
             const tone = settled && p.settle ? p.settle.tone : p.tone;
+            // Only the bottom row has a clear travel lane. Fade in at the
+            // upper destination instead of flying through the lower labels.
+            const crossRow = p.from === "outA" || p.to === "outA";
+            const key = `${caseId}-${step}-${p.id}${crossRow ? at : ""}`;
             return (
-              <span key={p.id} className={`${m.chip} ${s.packet}`} data-tone={tone} style={dockStyle(at)}>
+              <span key={key} className={`${m.chip} ${s.packet}`} data-tone={tone} style={dockTranslate(at)}>
                 <span key={label} className={s.packetLabel}>
                   {label}
                 </span>

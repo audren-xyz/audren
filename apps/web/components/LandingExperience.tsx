@@ -1,7 +1,7 @@
 "use client";
 
-import { useSyncExternalStore } from "react";
-import Link, { useLinkStatus } from "next/link";
+import { type ComponentProps, useEffect, useSyncExternalStore } from "react";
+import NextLink, { useLinkStatus } from "next/link";
 import {
   ArrowRight,
   ArrowUpRight,
@@ -26,6 +26,56 @@ import { useAutoStepper, useInView } from "@/components/motion/hooks";
 import m from "@/components/motion/motion.module.css";
 import { AUDREN } from "@/lib/protocol";
 import styles from "./LandingExperience.module.css";
+
+function linkedSection() {
+  const id = window.location.hash.slice(1);
+  return id === "use-cases" || id === "security" ? document.getElementById(id) : null;
+}
+
+// A stale fragment can override the saved scroll position on Back.
+function keepReturnPosition() {
+  const heading = linkedSection();
+  if (!heading) return;
+  const { top, bottom } = heading.getBoundingClientRect();
+  if (bottom < 0 || top > window.innerHeight) {
+    window.history.replaceState(null, "", window.location.pathname + window.location.search);
+  }
+}
+
+function Link(props: ComponentProps<typeof NextLink>) {
+  return <NextLink onNavigate={keepReturnPosition} {...props} />;
+}
+
+// Keep an in-view section link in place when the hero switches between one
+// and two columns. WebKit reports the change before it finishes layout.
+function useSectionOrientation() {
+  useEffect(() => {
+    const visible = new Set<Element>();
+    const observer = new IntersectionObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.isIntersecting) visible.add(entry.target);
+        else visible.delete(entry.target);
+      }
+    });
+    document.querySelectorAll("main h2[id]").forEach((heading) => observer.observe(heading));
+    const orientation = window.matchMedia("(orientation: landscape)");
+    let frame = 0;
+    function reposition() {
+      const target = linkedSection();
+      if (!target || !visible.has(target)) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => target.scrollIntoView({ behavior: "instant" }));
+      });
+    }
+    orientation.addEventListener("change", reposition);
+    return () => {
+      observer.disconnect();
+      orientation.removeEventListener("change", reposition);
+      cancelAnimationFrame(frame);
+    };
+  }, []);
+}
 
 function SamplePaymentLabel() {
   const { pending } = useLinkStatus();
@@ -427,6 +477,7 @@ function chooseExample(param: string, id: string) {
 }
 
 export function LandingExperience() {
+  useSectionOrientation();
   const search = useSyncExternalStore(subscribeToHistory, () => window.location.search, () => "");
   const params = new URLSearchParams(search);
   const activeIdx = Math.max(0, POOL_CASES.findIndex(({ id }) => id === params.get("example")));

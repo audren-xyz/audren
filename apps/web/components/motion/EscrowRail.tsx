@@ -5,7 +5,7 @@ import { SceneCaption } from "./SceneControls";
 import { useAutoStepper, useInView } from "./hooks";
 import m from "./motion.module.css";
 import r from "./EscrowRail.module.css";
-import { dockStyle, useDocks, usePhase } from "./useDocks";
+import { dockTranslate, useDocks, usePhase } from "./useDocks";
 
 interface RailFlow {
   id: string;
@@ -38,7 +38,7 @@ const RAIL_FLOWS: readonly RailFlow[] = [
   {
     id: "lend",
     tab: "Lending market",
-    stops: ["One-time escrow", "Lending protocol"],
+    stops: ["One-time escrow", "Lending pool"],
     stopNotes: ["Temporary account", "SDK example"],
     chips: ["private note", "100 USDC", "deposit token", "private note"],
     caption:
@@ -66,7 +66,7 @@ const RAIL_FLOWS: readonly RailFlow[] = [
     id: "custom",
     tab: "Custom program",
     stops: ["One-time escrow", "Solana program"],
-    stopNotes: ["Temporary account", "Your contract or protocol"],
+    stopNotes: ["Temporary account", "Custom logic"],
     chips: ["private note", "100 USDC", "output token", "private note"],
     caption:
       "A developer can use a compatible Solana program to exchange tokens and return the output to the vault. The trade remains public.",
@@ -127,8 +127,8 @@ export function EscrowRail() {
             { title: flow.stops[0], note: flow.stopNotes[0] },
             { title: flow.stops[1], note: flow.stopNotes[1] },
             {
-              title: flow.id === "card-swap" ? "Output Token Account" : "Shared pool",
-              note: flow.id === "card-swap" ? "Receives tokens" : "New private note",
+              title: flow.id === "card-swap" ? "Token account" : "Shared pool",
+              note: flow.id === "card-swap" ? "Public payout" : "New private note",
             },
           ].map((node, idx) => (
             <div key={idx} className={r.node} data-idx={idx} data-reached={phase >= idx ? "true" : "false"}>
@@ -140,9 +140,10 @@ export function EscrowRail() {
           ))}
 
           <span
+            key={flow.id}
             className={`${m.chip} ${r.chip}`}
             data-tone={flow.id === "card-swap" ? "public" : phase === 0 || phase === 3 ? "sealed" : "public"}
-            style={dockStyle(`n${phase}`)}
+            style={dockTranslate(`n${phase}`)}
           >
             <span key={flow.chips[phase]} className={r.chipLabel}>
               {flow.chips[phase]}

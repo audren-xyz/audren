@@ -71,3 +71,8 @@ export function usePhase(key: string, reduced: boolean, times: readonly number[]
 export function dockStyle(dock: string): React.CSSProperties {
   return { left: `var(--dock-${dock}-x)`, top: `var(--dock-${dock}-y)` }
 }
+
+/** Move between docks without reflow, leaving transform free for centering. */
+export function dockTranslate(dock: string): React.CSSProperties {
+  return { translate: `var(--dock-${dock}-x) var(--dock-${dock}-y)` }
+}
