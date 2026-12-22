@@ -52,11 +52,13 @@ export function createSessionRecordStore(): StorageLike {
   };
 }
 
-/** What the user was last told about a proof. Decides whether a late landing must be announced. */
+/** What the user was last told about a proof. Decides how a later outcome is worded. */
 export type RelayStanding = "pending" | "accepted" | "refused";
 
 /** One proof for a note that left this browser. */
 export interface SpendAttempt {
+  /** Nullifiers of every note this proof spends, lowercase hex. */
+  nullifiersHex: string[];
   /** Output commitments this proof creates (change and recipient), lowercase hex. Empty for a spend with no outputs. */
   outputCommitmentsHex: string[];
   /** Last slot at which the proof is valid. */
@@ -130,6 +132,7 @@ export const spendRecordId = (nfHex: string): string => `spend:${nfHex}`;
 export const tapRecordId = (cardPda: string, leafIdx: number): string => `tap:${cardPda}:${leafIdx}`;
 
 const HEX64 = /^[0-9a-f]{64}$/;
+const isHexList = (v: unknown): v is string[] => Array.isArray(v) && v.every((h) => typeof h === "string" && HEX64.test(h));
 const isStanding = (v: unknown): v is RelayStanding => v === "pending" || v === "accepted" || v === "refused";
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isDecimal = (v: unknown): v is string => typeof v === "string" && /^\d{1,20}$/.test(v);
@@ -140,8 +143,8 @@ function isAttempt(v: unknown): v is SpendAttempt {
   return Boolean(
     a &&
       typeof a === "object" &&
-      Array.isArray(a.outputCommitmentsHex) &&
-      a.outputCommitmentsHex.every((h) => typeof h === "string" && HEX64.test(h)) &&
+      isHexList(a.nullifiersHex) &&
+      isHexList(a.outputCommitmentsHex) &&
       isDecimal(a.validUntilSlot) &&
       typeof a.signerBound === "boolean" &&
       (a.lastValidBlockHeight === undefined || isDecimal(a.lastValidBlockHeight)) &&
@@ -399,10 +402,12 @@ export interface SpendEvidence {
   spent: boolean;
   /**
    * For a spent note: output commitments (lowercase hex) found among the leaves appended since
-   * `sinceNextSeq`, or `null` when the source cannot vouch for which outputs exist. Ignored while
-   * `spent` is false.
+   * `sinceNextSeq`, or `null` when the source cannot vouch for which outputs exist, or for which of a
+   * proof's notes are spent. Ignored while `spent` is false.
    */
   outputsOnChain: ReadonlySet<string> | null;
+  /** For a spent note: which of the notes its recorded proofs spend are spent (nullifiers, lowercase hex). */
+  spentInputs: ReadonlySet<string>;
 }
 
 export type LandingWindow = { kind: "slot"; slot: bigint } | { kind: "block_height"; height: bigint };
@@ -453,22 +458,26 @@ export type SpendResolution =
   /** Spent, but the outputs could not be read yet. */
   | { state: "spent_unattributed" };
 
+/** True for a proof without outputs when every note it spends is spent: nothing on chain speaks against it. */
+const mayHaveSpent = (a: SpendAttempt, spentInputs: ReadonlySet<string>): boolean =>
+  a.outputCommitmentsHex.length === 0 && a.nullifiersHex.every((h) => spentInputs.has(h));
+
 /** Decides what happened to one recorded note from the evidence of a single read. */
 export function resolveSpend(entry: InDoubtSpend, evidence: SpendEvidence, view: ChainView): SpendResolution {
   if (!evidence.spent) {
     const live = entry.attempts.filter((a) => !attemptCannotLand(a, view));
     return live.length === 0 ? { state: "expired" } : { state: "alive", until: latestWindow(live.map(attemptWindow)) };
   }
-  const withOutputs = entry.attempts.some((a) => a.outputCommitmentsHex.length > 0);
-  if (withOutputs && evidence.outputsOnChain === null) return { state: "spent_unattributed" };
-  const onChain = evidence.outputsOnChain ?? new Set<string>();
+  const onChain = evidence.outputsOnChain;
+  if (onChain === null) return { state: "spent_unattributed" };
   const index = entry.attempts.findIndex(
     (a) => a.outputCommitmentsHex.length > 0 && a.outputCommitmentsHex.every((h) => onChain.has(h)),
   );
   if (index !== -1) return { state: "landed", attemptIndex: index };
   // A proof without outputs leaves nothing of its own on chain: the nullifier is all there is, and any
-  // spend of the note (by this payment or by another device with the same seed) produces the same one.
-  return entry.attempts.some((a) => a.outputCommitmentsHex.length === 0) ? { state: "spent_unattributable" } : { state: "spent_elsewhere" };
+  // spend of the note (by this payment or by another device with the same seed) produces the same one. A
+  // proof spends all its notes at once, so one that is still unspent rules the proof out.
+  return entry.attempts.some((a) => mayHaveSpent(a, evidence.spentInputs)) ? { state: "spent_unattributable" } : { state: "spent_elsewhere" };
 }
 
 export type SpendGuardVerdict =
@@ -540,13 +549,11 @@ export function judgeInDoubtSpends(params: {
     resolved.push(entry);
     if (res.state === "landed") {
       const attempt = entry.attempts[res.attemptIndex];
-      if (attempt.standing !== "accepted") announcements.push(describeLandedEarlier([attempt.label]));
+      announcements.push(describeLandedEarlier([attempt.label]));
     } else if (res.state === "spent_elsewhere") {
       announcements.push(describeSpentElsewhere(last.label));
     } else if (res.state === "spent_unattributable") {
-      // After an accepted relay this is the expected end and is not announced, like any landing that was
-      // expected. After a reported failure the user has to be told that the funds did move.
-      if (last.standing !== "accepted") announcements.push(describeSpentNoteOnlyAfterDoubt(last.label));
+      announcements.push(last.standing === "accepted" ? `${last.label}: ${SPENT_NOTE_ONLY_CAVEAT}` : describeSpentNoteOnlyAfterDoubt(last.label));
     }
   });
   const done = (verdict: SpendGuardVerdict) => ({ keep, resolved, announcements, verdict });
@@ -618,9 +625,10 @@ export async function readSpendEvidence(
       minContextSlot = info.absoluteSlot;
       blockHeight = BigInt(info.blockHeight);
     }
+    const inputs = [...new Set(entries.flatMap((e) => [e.nfHex, ...e.attempts.flatMap((a) => a.nullifiersHex)]))];
     const tail = await findNullifiersOnChain(
       rpc,
-      entries.map((e) => hexToBytes(e.nfHex)),
+      inputs.map((h) => hexToBytes(h)),
       {
         sinceNfCount: entries.reduce((min, e) => Math.min(min, e.sinceNfCount), Number.MAX_SAFE_INTEGER),
         programId: opts.programId,
@@ -629,15 +637,19 @@ export async function readSpendEvidence(
         ...(minContextSlot !== undefined ? { minContextSlot } : {}),
       },
     );
+    const spentInputs = new Set(inputs.filter((_, i) => tail.spent[i]));
     const evidence: SpendEvidence[] = [];
     for (let i = 0; i < entries.length; i++) {
-      if (!tail.spent[i]) {
-        evidence.push({ spent: false, outputsOnChain: null });
+      if (!spentInputs.has(entries[i].nfHex)) {
+        evidence.push({ spent: false, outputsOnChain: null, spentInputs });
         continue;
       }
       const outputs = entries[i].attempts.flatMap((a) => a.outputCommitmentsHex);
       if (outputs.length === 0) {
-        evidence.push({ spent: true, outputsOnChain: new Set<string>() });
+        // The pool and its pages are separate reads, so the second note of a spend that landed in between can
+        // be missing. As for outputs, what is not found proves nothing here: a full ledger decides.
+        const mayBeOurs = entries[i].attempts.some((a) => mayHaveSpent(a, spentInputs));
+        evidence.push({ spent: true, outputsOnChain: mayBeOurs ? new Set<string>() : null, spentInputs });
         continue;
       }
       const onChain = await findLeafCommitmentsOnChain(
@@ -654,7 +666,7 @@ export async function readSpendEvidence(
       // something else" is decided from a full, internally consistent ledger (`applyLedgerSnapshot`).
       const attributed =
         onChain !== null && entries[i].attempts.some((a) => a.outputCommitmentsHex.length > 0 && a.outputCommitmentsHex.every((h) => onChain.has(h)));
-      evidence.push({ spent: true, outputsOnChain: attributed ? onChain : null });
+      evidence.push({ spent: true, outputsOnChain: attributed ? onChain : null, spentInputs });
     }
     return {
       evidence,
@@ -870,7 +882,7 @@ function judgeCardTaps(
     }
     resolved.push(tap);
     if (res.state === "landed") {
-      if (tap.standing !== "accepted") announcements.push(describeLandedEarlier([tap.label]));
+      announcements.push(describeLandedEarlier([tap.label]));
     } else if (res.state === "undetermined") {
       announcements.push(describeUndeterminedTap(tap.label, res.why));
     }
@@ -1110,14 +1122,16 @@ export async function relayAndSettleSpend(
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   p.assertFeeAllowed();
   const nullifiers = p.nullifiersHex.map((h) => h.toLowerCase());
-  await guardNewSpend(deps, p);
+  // What the guard judges. Anything recorded from here on was not, and stops the hand-off.
   const knownAtGuard = liveRecordIds(deps.storage, deps.scope);
+  await guardNewSpend(deps, p);
   // A payment is recorded under one note that all its attempts spend. A repeat may pair the note of an
   // earlier attempt with another one: it joins that attempt's record, and one read settles both.
   const nfHex =
     loadInDoubtSpends(deps.storage, deps.scope).find((e) => e.intentKey === p.intentKey && nullifiers.includes(e.nfHex))?.nfHex ?? nullifiers[0];
 
   const attempt: SpendAttempt = {
+    nullifiersHex: nullifiers,
     outputCommitmentsHex: p.outputCommitmentsHex.map((h) => h.toLowerCase()),
     validUntilSlot: p.validUntilSlot.toString(),
     signerBound: p.signerBound,
@@ -1182,7 +1196,9 @@ export async function relayAndSettleSpend(
           ...(existing && existing.intentKey !== p.intentKey ? [spendRecordId(nfHex)] : []),
         ];
         if (foreign.length > 0) throw new InDoubtBlockError(STARTED_IN_ANOTHER_TAB_TEXT, "may_still_land", foreign);
-        const mine: InDoubtSpend = existing ? { ...existing, attempts: [...existing.attempts, attempt] } : ownEntry();
+        const mine: InDoubtSpend = existing
+          ? { ...existing, recipientIds: [...new Set([...existing.recipientIds, ...p.recipientIds])], attempts: [...existing.attempts, attempt] }
+          : ownEntry();
         const next = existing ? list.map((e) => (e === existing ? mine : e)) : [...list, mine];
         if (!saveInDoubtSpends(deps.storage, deps.scope, next)) throw new RecordNotStoredError();
         lastSeen = mine;
@@ -1431,8 +1447,8 @@ export async function relayAndSettleTap(
   const now = deps.now ?? (() => Date.now());
   const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   p.assertFeeAllowed();
-  await guardNewTap(deps, p);
   const knownAtGuard = liveRecordIds(deps.storage, deps.scope);
+  await guardNewTap(deps, p);
 
   const left: { tap: InDoubtCardTap | null } = { tap: null };
   let settled = () => {};
@@ -1523,7 +1539,10 @@ export async function relayAndSettleTap(
       await sleep(SETTLEMENT_POLL_MS);
     }
     if (report.accepted) {
+      // The record stays until the counter is read: until then no other tap may be signed with this index.
       await replaceMine({ ...tap, standing: "accepted" });
+      // The wallet's own RPC confirmed the transaction the wallet sent itself, so the tap landed.
+      if (!p.viaGateway) return { outcome: "landed", confirmedBy: "own_transaction", leafIdx: tap.leafIdx, reportedSignatures: report.signatures };
       return { outcome: "unconfirmed", leafIdx: tap.leafIdx, reportedSignatures: report.signatures };
     }
     await replaceMine({ ...tap, standing: "refused" });
@@ -1571,11 +1590,12 @@ export function applyLedgerSnapshot(
   return locked(deps, () => {
     const entries = loadInDoubtSpends(deps.storage, deps.scope);
     if (entries.length === 0) return { announcements: [], remaining: 0 };
-    const evidence: SpendEvidence[] = entries.map((e) =>
-      ledger.hasNullifier(e.nfHex)
-        ? { spent: true, outputsOnChain: ledger.outputsSince(e.sinceNextSeq, e.attempts.flatMap((a) => a.outputCommitmentsHex)) }
-        : { spent: false, outputsOnChain: null },
-    );
+    const evidence: SpendEvidence[] = entries.map((e) => {
+      const spentInputs = new Set([e.nfHex, ...e.attempts.flatMap((a) => a.nullifiersHex)].filter((h) => ledger.hasNullifier(h)));
+      return spentInputs.has(e.nfHex)
+        ? { spent: true, outputsOnChain: ledger.outputsSince(e.sinceNextSeq, e.attempts.flatMap((a) => a.outputCommitmentsHex)), spentInputs }
+        : { spent: false, outputsOnChain: null, spentInputs };
+    });
     const judged = judgeInDoubtSpends({ entries, evidence, view: {}, spend: null, settling: settlingHere.get(deps.scope) });
     const keep = judged.keep.map((e) =>
       ledger.hasNullifier(e.nfHex) || ledger.nfCount <= e.sinceNfCount ? e : { ...e, sinceNfCount: ledger.nfCount },

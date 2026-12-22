@@ -69,7 +69,7 @@ const entry = (nfHex, outs, over = {}) => ({
   recipientIds: [],
   sinceNfCount: 0,
   sinceNextSeq: 40,
-  attempts: [{ outputCommitmentsHex: outs, validUntilSlot: "700", signerBound: false, label: "x", standing: "refused", viaGateway: true, createdAtMs: 0, ...over }],
+  attempts: [{ nullifiersHex: [nfHex], outputCommitmentsHex: outs, validUntilSlot: "700", signerBound: false, label: "x", standing: "refused", viaGateway: true, createdAtMs: 0, ...over }],
 });
 
 test("A spent note is attributed to a recorded proof only when all of that proof's outputs are among the appended leaves", async () => {
@@ -81,7 +81,7 @@ test("A spent note is attributed to a recorded proof only when all of that proof
 
   // One of two outputs found: the read does not show this proof landed, and cannot show that it did not.
   const partial = await readSpendEvidence(chainRpc(), [entry(NF_A, [OUT_1, OUT_2])], { programId: PID, epoch: 0 });
-  assert.deepEqual(partial.evidence[0], { spent: true, outputsOnChain: null });
+  assert.deepEqual(partial.evidence[0], { spent: true, outputsOnChain: null, spentInputs: new Set([NF_A]) });
 
   // Two proofs recorded for the note: the one whose outputs are all there is the one that landed.
   const twoAttempts = entry(NF_A, [OUT_2]);
@@ -97,7 +97,7 @@ test("Outputs appended before the proof was built do not count as this proof's o
   const later = entry(NF_A, [OUT_1]);
   later.sinceNextSeq = 41;
   const { evidence } = await readSpendEvidence(chainRpc(), [later], { programId: PID, epoch: 0 });
-  assert.deepEqual(evidence[0], { spent: true, outputsOnChain: null });
+  assert.deepEqual(evidence[0], { spent: true, outputsOnChain: null, spentInputs: new Set([NF_A]) });
 });
 
 test("Leaves answered from just before the slot that spent the note do not turn a landed payment into a foreign spend", async () => {
@@ -162,6 +162,12 @@ test("A spent note with no recorded output needs no leaf read, and offers nothin
   const { evidence } = await readSpendEvidence(rpc, [entry(NF_A, [])], { programId: PID, epoch: 0 });
   assert.equal(evidence[0].spent, true);
   assert.equal(evidence[0].outputsOnChain.size, 0);
+
+  // Of the two notes this proof spends only one is seen spent. A short read cannot say more than that.
+  const pair = await readSpendEvidence(chainRpc(), [entry(NF_A, [], { nullifiersHex: [NF_A, NF_B] })], { programId: PID, epoch: 0 });
+  assert.equal(pair.evidence[0].spent, true);
+  assert.equal(pair.evidence[0].outputsOnChain, null);
+  assert.deepEqual([...pair.evidence[0].spentInputs], [NF_A]);
 });
 
 test("A card read says closed only for a closed-card account; an account the node does not show is unknown", async () => {
